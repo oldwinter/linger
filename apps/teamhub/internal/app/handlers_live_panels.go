@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
@@ -67,7 +69,7 @@ func (a *App) generateLivePanel(c *gin.Context) {
 	}
 	// Best-effort initial live data hydration for dashboard/todo templates.
 	if hydrated, changed := a.hydrateLivePanelData(c.Request.Context(), currentPrincipal(c).Session.AccountID, tenantID, created, true); changed {
-		if saved, rErr := a.pinnedWidgets.MarkRefreshed(c.Request.Context(), tenantID, ownerID, created.ID, pinnedwidget.RefreshStatusSucceeded, "", hydrated); rErr == nil {
+		if saved, rErr := a.pinnedWidgets.MarkRefreshed(c.Request.Context(), tenantID, ownerID, created.ID, created.UpdatedAt, pinnedwidget.RefreshStatusSucceeded, "", hydrated); rErr == nil {
 			created = saved
 		}
 	}
@@ -159,7 +161,7 @@ func (a *App) refreshLivePanel(c *gin.Context) {
 	}
 	syncTodos := req.SyncWorkItems != nil && *req.SyncWorkItems
 	hydratedSpec, _ := a.hydrateLivePanelData(c.Request.Context(), accountID, tenantID, widget, syncTodos)
-	updated, err := a.pinnedWidgets.MarkRefreshed(c.Request.Context(), tenantID, ownerID, widget.ID, refreshStatus, refreshErrCode, hydratedSpec)
+	updated, err := a.pinnedWidgets.MarkRefreshed(c.Request.Context(), tenantID, ownerID, widget.ID, widget.UpdatedAt, refreshStatus, refreshErrCode, hydratedSpec)
 	if a.writePinnedWidgetError(c, "refresh live panel", err) {
 		return
 	}
@@ -323,7 +325,7 @@ func (a *App) executeLivePanelAction(c *gin.Context) {
 
 	nextSpec.Blocks[blockIdx].Actions[actionIdx].LastRunAt = &now
 	nextSpec.Blocks[blockIdx].Actions[actionIdx].LastRunStatus = pinnedwidget.ActionRunStatusSucceeded
-	updated, err := a.pinnedWidgets.MarkRefreshed(c.Request.Context(), tenantID, ownerID, widget.ID, pinnedwidget.RefreshStatusSucceeded, "", nextSpec)
+	updated, err := a.pinnedWidgets.MarkRefreshed(c.Request.Context(), tenantID, ownerID, widget.ID, widget.UpdatedAt, pinnedwidget.RefreshStatusSucceeded, "", nextSpec)
 	if a.writePinnedWidgetError(c, "record live panel action run", err) {
 		return
 	}
@@ -625,7 +627,7 @@ func (a *App) hydrateLivePanelData(
 				}
 				blk.Items = append(blk.Items, pinnedwidget.LivePanelTodoItem{
 					ID:         "wi_" + wi.ID,
-					Text:       wi.Title,
+					Text:       sanitizeLivePanelTodoText(wi.Title, 240),
 					Done:       wi.State == "resolved",
 					Priority:   prio,
 					DueLabel:   "Assistant",
@@ -655,6 +657,32 @@ func (a *App) hydrateLivePanelData(
 		}
 	}
 	return spec, changed
+}
+
+func sanitizeLivePanelTodoText(raw string, maxRunes int) string {
+	valid := strings.ToValidUTF8(raw, "")
+	var b strings.Builder
+	b.Grow(len(valid))
+	prevSpace := false
+	for _, r := range valid {
+		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return "Untitled work item"
+	}
+	if maxRunes > 0 && utf8.RuneCountInString(cleaned) > maxRunes {
+		cleaned = string([]rune(cleaned)[:maxRunes])
+	}
+	return cleaned
 }
 
 func writeLivePanelSecretBlocked(c *gin.Context, findings []wikisync.SecretFinding) {

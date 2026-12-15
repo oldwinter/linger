@@ -59,17 +59,18 @@ const (
 	ActionRunStatusFailed          = "failed"
 	ActionRunStatusPendingApproval = "pending_approval"
 
-	MaxPanelSpecJSONBytes = 64 * 1024
-	MaxBlocksPerPanel     = 12
-	MaxTodosPerBlock      = 50
-	MaxHabitsPerBlock     = 20
-	MaxMetricsPerBlock    = 12
-	MaxPointsPerChart     = 31
-	MaxActionsPerBlock    = 12
-	MaxRepliesPerBlock    = 10
-	MaxFilterTagsPerBlock = 8
-	MaxShareDescription   = 400
-	LivePanelSharePrefix  = "panel_share_"
+	MaxPanelSpecJSONBytes    = 64 * 1024
+	MaxBlocksPerPanel        = 12
+	MaxTodosPerBlock         = 50
+	MaxHabitsPerBlock        = 20
+	MaxMetricsPerBlock       = 12
+	MaxPointsPerChart        = 31
+	MaxActionsPerBlock       = 12
+	MaxRepliesPerBlock       = 10
+	MaxFilterTagsPerBlock    = 8
+	MaxShareDescription      = 400
+	MaxActiveSharesPerWidget = 20
+	LivePanelSharePrefix     = "panel_share_"
 )
 
 // Sentinel errors and opaque share-token format enforced by Live Panel services.
@@ -82,6 +83,7 @@ var (
 	ErrActionNotFound       = errors.New("live panel action was not found")
 	ErrApprovalRequired     = errors.New("explicit human approval is required before executing this action")
 	ErrShareNotFound        = errors.New("live panel share was not found or has been revoked")
+	ErrShareLimitReached    = errors.New("maximum number of active live panel shares reached")
 	ErrLiveRefreshForbidden = errors.New("live refresh requires an authorized member of the owning tenant")
 )
 
@@ -709,13 +711,45 @@ func ValidateAndEncodePanelSpec(spec *LivePanelSpec) ([]byte, *LivePanelSpec, er
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(rawBytes) > MaxPanelSpecJSONBytes {
+	if len(rawBytes) > MaxPanelSpecJSONBytes || estimatePGJSONBTextBytes(rawBytes) > MaxPanelSpecJSONBytes {
 		return nil, nil, fmt.Errorf("%w: panel_spec exceeds %d bytes", ErrPayloadTooLarge, MaxPanelSpecJSONBytes)
 	}
 	if findings := scanLivePanelSecrets("panel_spec.json", string(rawBytes)); len(findings) > 0 {
 		return nil, nil, &SecretBlockedError{Findings: findings}
 	}
 	return rawBytes, normalized, nil
+}
+
+// estimatePGJSONBTextBytes computes the serialized byte length produced by
+// PostgreSQL's jsonb::text cast, which inserts one space after every structural
+// ':' and ',' outside JSON string literals.
+func estimatePGJSONBTextBytes(compactJSON []byte) int {
+	extra := 0
+	inString := false
+	escaped := false
+	for _, b := range compactJSON {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case ':', ',':
+			extra++
+		}
+	}
+	return len(compactJSON) + extra
 }
 
 func validatePanelBlock(raw LivePanelBlock) (LivePanelBlock, error) {

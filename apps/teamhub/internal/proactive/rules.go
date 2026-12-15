@@ -401,37 +401,59 @@ func (s *Service) changeRule(ctx context.Context, owner Owner, ruleID, note stri
 	}
 }
 
+func (s *Service) withGuidelineLock(ctx context.Context, owner Owner, fn func(q *store.Queries) error) error {
+	if s.pool == nil {
+		return ErrInvalidRule
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('proactive-guidelines|' || $1 || '|' || $2, 0))`, owner.TenantID, owner.ActorID); err != nil {
+		return err
+	}
+	if err := fn(store.New(tx)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (s *Service) appendGuideline(ctx context.Context, owner Owner, ruleID, note string, change func(*Guideline, int, time.Time) error) error {
-	queries := store.New(s.pool)
-	guideline, err := latestGuideline(ctx, queries, owner)
-	if err != nil {
-		return err
+	if !utf8.ValidString(note) || strings.ContainsRune(note, 0) || utf8.RuneCountInString(note) > 4000 {
+		return ErrInvalidRule
 	}
-	index := guideline.rule(ruleID)
-	if index < 0 {
-		return ErrRuleNotFound
-	}
-	before, err := json.Marshal(guideline.Rules)
-	if err != nil {
-		return err
-	}
-	if err := change(&guideline, index, s.clockNow().UTC()); err != nil {
-		return err
-	}
-	rules, err := json.Marshal(guideline.Rules)
-	if err != nil || string(rules) == string(before) {
-		return err
-	}
-	if guideline.DeletedRules == nil {
-		guideline.DeletedRules = []DeletedRule{}
-	}
-	deleted, err := json.Marshal(guideline.DeletedRules)
-	if err != nil {
-		return err
-	}
-	return queries.InsertProactiveGuideline(ctx, store.InsertProactiveGuidelineParams{
-		TenantID: owner.TenantID, OwnerActorID: owner.ActorID, Version: int32(guideline.Version + 1),
-		Rules: rules, DeletedRules: deleted, Clues: guideline.Clues, ChangeNote: note,
+	return s.withGuidelineLock(ctx, owner, func(queries *store.Queries) error {
+		guideline, err := latestGuideline(ctx, queries, owner)
+		if err != nil {
+			return err
+		}
+		index := guideline.rule(ruleID)
+		if index < 0 {
+			return ErrRuleNotFound
+		}
+		before, err := json.Marshal(guideline.Rules)
+		if err != nil {
+			return err
+		}
+		if err := change(&guideline, index, s.clockNow().UTC()); err != nil {
+			return err
+		}
+		rules, err := json.Marshal(guideline.Rules)
+		if err != nil || string(rules) == string(before) {
+			return err
+		}
+		if guideline.DeletedRules == nil {
+			guideline.DeletedRules = []DeletedRule{}
+		}
+		deleted, err := json.Marshal(guideline.DeletedRules)
+		if err != nil {
+			return err
+		}
+		return queries.InsertProactiveGuideline(ctx, store.InsertProactiveGuidelineParams{
+			TenantID: owner.TenantID, OwnerActorID: owner.ActorID, Version: int32(guideline.Version + 1),
+			Rules: rules, DeletedRules: deleted, Clues: guideline.Clues, ChangeNote: note,
+		})
 	})
 }
 
@@ -450,69 +472,77 @@ func (s *Service) UpsertHumanRuleReplacing(ctx context.Context, owner Owner, rep
 	if cleaned == "" || !utf8.ValidString(cleaned) || strings.ContainsRune(cleaned, 0) || utf8.RuneCountInString(cleaned) > maxRuleRunes {
 		return Rule{}, ErrInvalidRule
 	}
+	if !utf8.ValidString(changeNote) || strings.ContainsRune(changeNote, 0) {
+		return Rule{}, ErrInvalidRule
+	}
 	note := strings.TrimSpace(changeNote)
+	if utf8.RuneCountInString(note) > 4000 {
+		return Rule{}, ErrInvalidRule
+	}
 	if note == "" {
 		note = "human added rule"
 	}
 	replaceRuleID = strings.TrimSpace(replaceRuleID)
+	if !utf8.ValidString(replaceRuleID) || strings.ContainsRune(replaceRuleID, 0) {
+		return Rule{}, ErrInvalidRule
+	}
 	for attempt := 0; ; attempt++ {
-		queries := store.New(s.pool)
-		guideline, err := latestGuideline(ctx, queries, owner)
-		if err != nil {
-			return Rule{}, err
-		}
-		now := s.clockNow().UTC()
-		nextVersion := guideline.Version + 1
-
-		replaceIdx := -1
-		if replaceRuleID != "" {
-			replaceIdx = guideline.rule(replaceRuleID)
-		}
-		for i, existing := range guideline.Rules {
-			if existing.Status == RuleActive && strings.EqualFold(strings.TrimSpace(existing.Text), cleaned) {
-				if replaceIdx >= 0 && replaceIdx != i {
-					guideline.Rules = slices.Delete(guideline.Rules, replaceIdx, replaceIdx+1)
-					if err := s.insertGuidelineVersion(ctx, queries, owner, nextVersion, guideline, note); err != nil {
-						if attempt < 2 && isGuidelineVersionTaken(err) {
-							continue
-						}
-						return Rule{}, err
-					}
-				}
-				return existing, nil
-			}
-		}
-
 		var resultRule Rule
-		if replaceIdx >= 0 {
-			guideline.Rules[replaceIdx].Text = cleaned
-			guideline.Rules[replaceIdx].Status = RuleActive
-			guideline.Rules[replaceIdx].Source = RuleByHuman
-			guideline.Rules[replaceIdx].GuidelineVersion = nextVersion
-			if guideline.Rules[replaceIdx].PromotedAt == nil {
-				guideline.Rules[replaceIdx].PromotedAt = &now
+		err := s.withGuidelineLock(ctx, owner, func(queries *store.Queries) error {
+			guideline, err := latestGuideline(ctx, queries, owner)
+			if err != nil {
+				return err
 			}
-			resultRule = guideline.Rules[replaceIdx]
-		} else {
-			if len(guideline.Rules) >= maxSpecificRules {
-				return Rule{}, ErrRuleLimitReached
-			}
-			resultRule = Rule{
-				ID:               ids.New("pr"),
-				Text:             cleaned,
-				Status:           RuleActive,
-				Pinned:           false,
-				Source:           RuleByHuman,
-				CreatedAt:        now,
-				PromotedAt:       &now,
-				GuidelineVersion: nextVersion,
-				Mandate:          MandateNone,
-			}
-			guideline.Rules = append(guideline.Rules, resultRule)
-		}
+			now := s.clockNow().UTC()
+			nextVersion := guideline.Version + 1
 
-		err = s.insertGuidelineVersion(ctx, queries, owner, nextVersion, guideline, note)
-		if attempt < 2 && isGuidelineVersionTaken(err) {
+			replaceIdx := -1
+			if replaceRuleID != "" {
+				replaceIdx = guideline.rule(replaceRuleID)
+			}
+			for i, existing := range guideline.Rules {
+				if existing.Status == RuleActive && strings.EqualFold(strings.TrimSpace(existing.Text), cleaned) {
+					if replaceIdx >= 0 && replaceIdx != i {
+						guideline.Rules = slices.Delete(guideline.Rules, replaceIdx, replaceIdx+1)
+						if err := s.insertGuidelineVersion(ctx, queries, owner, nextVersion, guideline, note); err != nil {
+							return err
+						}
+					}
+					resultRule = existing
+					return nil
+				}
+			}
+
+			if replaceIdx >= 0 {
+				guideline.Rules[replaceIdx].Text = cleaned
+				guideline.Rules[replaceIdx].Status = RuleActive
+				guideline.Rules[replaceIdx].Source = RuleByHuman
+				guideline.Rules[replaceIdx].GuidelineVersion = nextVersion
+				if guideline.Rules[replaceIdx].PromotedAt == nil {
+					guideline.Rules[replaceIdx].PromotedAt = &now
+				}
+				resultRule = guideline.Rules[replaceIdx]
+			} else {
+				if len(guideline.Rules) >= maxSpecificRules {
+					return ErrRuleLimitReached
+				}
+				resultRule = Rule{
+					ID:               ids.New("pr"),
+					Text:             cleaned,
+					Status:           RuleActive,
+					Pinned:           false,
+					Source:           RuleByHuman,
+					CreatedAt:        now,
+					PromotedAt:       &now,
+					GuidelineVersion: nextVersion,
+					Mandate:          MandateNone,
+				}
+				guideline.Rules = append(guideline.Rules, resultRule)
+			}
+
+			return s.insertGuidelineVersion(ctx, queries, owner, nextVersion, guideline, note)
+		})
+		if attempt < 8 && isGuidelineVersionTaken(err) {
 			continue
 		}
 		if err != nil {

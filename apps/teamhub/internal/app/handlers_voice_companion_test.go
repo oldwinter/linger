@@ -599,3 +599,42 @@ func TestVoiceCompanionBriefingSourcesParallelFetchSingleBatchLookAroundAndDegra
 		}
 	})
 }
+
+func TestVoiceCompanionBargeInSegmentsAndNULRejection(t *testing.T) {
+	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	stubLocalAiLabAccess(t, nil, "acc_owner")
+	session := localAiTestSessionFor("acc_owner", "actor_human", "ten_1")
+
+	// 1. defaultCommitVoiceCompanionBargeInMsg must populate Segments so NormalizeMessageCreateRequest succeeds
+	// (reaches errVoiceCompanionServiceUnavailable on nil collaboration instead of "segments are required").
+	_, err := defaultCommitVoiceCompanionBargeInMsg(
+		t.Context(),
+		a,
+		"acc_owner",
+		"room_another_me",
+		"[Voice Briefing \u00b7 Intro] Please check status",
+		"idem_1",
+	)
+	if !errors.Is(err, errVoiceCompanionServiceUnavailable) {
+		t.Fatalf("defaultCommitVoiceCompanionBargeInMsg err=%v want errVoiceCompanionServiceUnavailable (proving Segments normalized cleanly)", err)
+	}
+
+	// 2. target_actor_id containing NUL byte returns HTTP 400 INVALID_REQUEST.
+	nulActor := "actor_\x00evil"
+	c, rec := localAiTestContextWithSession(
+		http.MethodPost,
+		"/v0/tenants/ten_1/voice-companion/barge-in",
+		httpapi.VoiceCompanionBargeInRequest{
+			BriefingId:    "brief_1",
+			ChapterTitle:  "Intro",
+			Utterance:     "Hello",
+			TargetActorId: &nulActor,
+		},
+		gin.Params{{Key: "tenantId", Value: "ten_1"}},
+		session,
+	)
+	a.submitVoiceCompanionBargeIn(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("NUL target_actor_id status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+}

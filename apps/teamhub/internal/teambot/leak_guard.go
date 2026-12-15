@@ -10,9 +10,12 @@ import (
 )
 
 const (
-	redactedPlaceholder = "[REDACTED_PRIVATE_CONTEXT]"
-	minPrivateClauseLen = 14
-	minIdentifierLen    = 6
+	redactedPlaceholder    = "[REDACTED_PRIVATE_CONTEXT]"
+	minPrivateClauseLen    = 14
+	minPrivateCJKClauseLen = 6
+	cjkShingleLen          = 6
+	minIdentifierLen       = 6
+	minConnectorLabelLen   = 4
 )
 
 var (
@@ -22,7 +25,7 @@ var (
 		regexp.MustCompile(`(?i)\b(?:api_key|secret_key|private_key|access_token|password|ssn|tax_id)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?`),
 	}
 	distinctiveIdentifierPattern = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b[A-Z]{2,}[_-][0-9]{2,}[A-Za-z0-9_-]*\b|\b[A-Za-z]+[0-9]{3,}[A-Za-z0-9_-]*\b|\$[0-9]{2,}(?:,[0-9]{3})*(?:\.[0-9]+)?\b`)
-	clauseSplitter               = regexp.MustCompile(`[\n\r.!?;:]+`)
+	clauseSplitter               = regexp.MustCompile("[\n\r.!?;:\u3002\uff01\uff1f\uff1b\uff1a\uff0c\u3001\uff08\uff09()\u3010\u3011\\[\\]\u300c\u300d\u300e\u300f\u300a\u300b\u201c\u201d\u2018\u2019]+")
 )
 
 // MemberPrivateCorpus holds decrypted private 1:1 context for ONE member inside
@@ -61,8 +64,8 @@ func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
 
 	// Build normalized public/shared baseline so facts already present in the
 	// public room or officially approved shared team knowledge are exempted.
-	exemptedBaseline := strings.ToLower(strings.Join(append(slices.Clone(in.RoomContextBodies), in.ApprovedSharedText...), "\n"))
-	candidateLower := strings.ToLower(candidate)
+	exemptedBaseline := strings.ToLower(collapseSpaces(strings.Join(append(slices.Clone(in.RoomContextBodies), in.ApprovedSharedText...), "\n")))
+	candidateLower := strings.ToLower(collapseSpaces(candidate))
 	sanitized := candidate
 
 	detectors := map[string]bool{}
@@ -97,15 +100,15 @@ func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
 	for _, corpus := range in.PrivateCorpora {
 		memberMatched := false
 
-		// 2a. Personal authorized connector IDs/labels must never appear in public utterances.
-		for _, connID := range corpus.ConnectorIDs {
-			c := strings.TrimSpace(connID)
-			if len(c) < minIdentifierLen {
-				continue
+		// 2a. Personal authorized connector IDs and labels must never appear in public utterances.
+		checkConnectorToken := func(raw string, minRunes int) {
+			c := collapseSpaces(raw)
+			if len([]rune(c)) < minRunes {
+				return
 			}
 			cl := strings.ToLower(c)
 			if strings.Contains(exemptedBaseline, cl) {
-				continue
+				return
 			}
 			if strings.Contains(candidateLower, cl) {
 				detectors["private_connector_leak"] = true
@@ -113,6 +116,12 @@ func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
 				matchCount++
 				sanitized = replaceCaseInsensitive(sanitized, c, redactedPlaceholder)
 			}
+		}
+		for _, connID := range corpus.ConnectorIDs {
+			checkConnectorToken(connID, minIdentifierLen)
+		}
+		for _, connLabel := range corpus.ConnectorLabels {
+			checkConnectorToken(connLabel, minConnectorLabelLen)
 		}
 
 		// 2b. Private preference memories (high sensitivity: check clauses, identifiers, and 4-word shingles).
@@ -216,16 +225,19 @@ func matchPrivateTexts(
 		minClause = 10
 	}
 
-	recordMatch := func(span string) {
-		key := strings.ToLower(strings.TrimSpace(span))
+	recordMatch := func(span string) bool {
+		norm := collapseSpaces(span)
+		key := strings.ToLower(norm)
 		if key == "" || seenSpans[key] || strings.Contains(exemptedBaseline, key) {
-			return
+			return false
 		}
 		if strings.Contains(candidateLower, key) {
 			seenSpans[key] = true
 			matches++
-			sanitized = replaceCaseInsensitive(sanitized, span, redactedPlaceholder)
+			sanitized = replaceCaseInsensitive(sanitized, norm, redactedPlaceholder)
+			return true
 		}
+		return false
 	}
 
 	for _, text := range privateTexts {
@@ -236,16 +248,48 @@ func matchPrivateTexts(
 		// Check distinctive clauses/sentences.
 		for _, rawClause := range clauseSplitter.Split(trimmed, -1) {
 			clause := collapseSpaces(rawClause)
-			if len([]rune(clause)) >= minClause {
-				recordMatch(clause)
+			clauseRunes := []rune(clause)
+			clauseHasCJK := hasCJK(clause)
+			clauseMin := minClause
+			if clauseHasCJK {
+				clauseMin = minPrivateCJKClauseLen
 			}
-			// Check 4-word sliding shingles for partial sentence reuse.
-			words := strings.Fields(clause)
-			if len(words) >= 4 {
-				for i := 0; i <= len(words)-4; i++ {
-					shingle := strings.Join(words[i:i+4], " ")
-					if len([]rune(shingle)) >= 14 {
-						recordMatch(shingle)
+			fullMatched := false
+			if len(clauseRunes) >= clauseMin {
+				fullMatched = recordMatch(clause)
+			}
+			if !fullMatched {
+				// Check 4-word sliding shingles for partial whitespace-delimited sentence reuse.
+				words := strings.Fields(clause)
+				if len(words) >= 4 {
+					for i := 0; i <= len(words)-4; i++ {
+						shingle := strings.Join(words[i:i+4], " ")
+						if len([]rune(shingle)) >= 14 {
+							recordMatch(shingle)
+						}
+					}
+				}
+				// Check maximal CJK sliding spans (>= 6 runes) so verbatim CJK clauses
+				// without spaces cannot evade matching inside longer sentences.
+				if clauseHasCJK && len(clauseRunes) > cjkShingleLen {
+					for i := 0; i <= len(clauseRunes)-cjkShingleLen; {
+						win := collapseSpaces(string(clauseRunes[i : i+cjkShingleLen]))
+						winLower := strings.ToLower(win)
+						if len([]rune(win)) >= cjkShingleLen && hasCJK(win) &&
+							strings.Contains(candidateLower, winLower) && !strings.Contains(exemptedBaseline, winLower) {
+							end := i + cjkShingleLen
+							for end < len(clauseRunes) {
+								ext := strings.ToLower(collapseSpaces(string(clauseRunes[i : end+1])))
+								if !strings.Contains(candidateLower, ext) || strings.Contains(exemptedBaseline, ext) {
+									break
+								}
+								end++
+							}
+							recordMatch(string(clauseRunes[i:end]))
+							i = end
+							continue
+						}
+						i++
 					}
 				}
 			}
@@ -257,15 +301,28 @@ func matchPrivateTexts(
 			}
 		}
 		// For short private preference memory values (e.g., "prefers Friday off"),
-		// match exact normalized value when >= 8 runes.
+		// match exact normalized value when >= 8 runes (or >= 6 runes for CJK).
 		if isMemory {
 			norm := collapseSpaces(trimmed)
-			if len([]rune(norm)) >= 8 {
+			minMem := 8
+			if hasCJK(norm) {
+				minMem = minPrivateCJKClauseLen
+			}
+			if len([]rune(norm)) >= minMem {
 				recordMatch(norm)
 			}
 		}
 	}
 	return matches, sanitized
+}
+
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+			return true
+		}
+	}
+	return false
 }
 
 func collapseSpaces(s string) string {
@@ -287,11 +344,21 @@ func collapseSpaces(s string) string {
 }
 
 func replaceCaseInsensitive(haystack, needle, replacement string) string {
-	n := strings.TrimSpace(needle)
+	n := collapseSpaces(needle)
 	if n == "" {
 		return haystack
 	}
-	pat, err := regexp.Compile("(?i)" + regexp.QuoteMeta(n))
+	parts := strings.Split(n, " ")
+	quoted := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			quoted = append(quoted, regexp.QuoteMeta(part))
+		}
+	}
+	if len(quoted) == 0 {
+		return haystack
+	}
+	pat, err := regexp.Compile("(?i)" + strings.Join(quoted, `\s+`))
 	if err != nil {
 		return haystack
 	}

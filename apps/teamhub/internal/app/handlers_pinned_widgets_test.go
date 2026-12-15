@@ -57,7 +57,7 @@ func (s *stubPinnedWidgetService) ReplyBlock(context.Context, string, string, st
 	return pinnedwidget.Widget{}, pinnedwidget.LivePanelBlockReply{}, false, pinnedwidget.ErrNotFound
 }
 
-func (s *stubPinnedWidgetService) MarkRefreshed(context.Context, string, string, string, string, string, *pinnedwidget.LivePanelSpec) (pinnedwidget.Widget, error) {
+func (s *stubPinnedWidgetService) MarkRefreshed(context.Context, string, string, string, time.Time, string, string, *pinnedwidget.LivePanelSpec) (pinnedwidget.Widget, error) {
 	return pinnedwidget.Widget{}, pinnedwidget.ErrNotFound
 }
 

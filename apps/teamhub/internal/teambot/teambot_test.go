@@ -576,3 +576,210 @@ func TestPublicChannelCheckFailsClosedWhenLeakAuditFails(t *testing.T) {
 		t.Fatalf("expected CheckAgentPublicRoomMessage to surface audit write error, got %v", err)
 	}
 }
+
+func TestLeakGuardBypassesArchivedBotAndConcurrentReviewHardening(t *testing.T) {
+	ctx := context.Background()
+	svc, repo, _, _ := newTestService(t, nil)
+
+	admin := caller("acc_admin", RoleAdmin)
+	alice := caller("acc_alice", RoleMember, "engineering")
+	bob := caller("acc_bob", RoleMember, "engineering")
+
+	bot, err := svc.PublishBot(ctx, admin, PublishBotInput{
+		SourceAgentActorID: "actor_guard_hardening",
+		Slug:               "guard-hardening",
+		DisplayName:        "Guard Hardening Bot",
+		VisibilityScope:    VisibilityOrganization,
+		SharedInstructions: "General engineering guidance.",
+		LeakGuardMode:      LeakGuardStrictBlock,
+	})
+	if err != nil {
+		t.Fatalf("PublishBot: %v", err)
+	}
+
+	// Seed Alice's private 1:1 context: English phrase, CJK phrase (via ASCII Unicode escapes), and connector label.
+	cjkSecret := "\u673a\u5bc6\u9879\u76ee\u6781\u5149\u8ba1\u5212\u5e95\u4ef7\u4e09\u767e\u4e07"
+	if _, err := svc.SendPrivateMessage(ctx, alice, bot.ID, "My confidential executive salary bonus plan is frozen. "+cjkSecret+"\uff0c\u8bf7\u52ff\u5916\u4f20\u3002"); err != nil {
+		t.Fatalf("Alice SendPrivateMessage: %v", err)
+	}
+	if _, err := svc.UpsertPrivateConnector(ctx, alice, bot.ID, UpsertPrivateConnectorInput{
+		ConnectorID:    "conn_alice_9182",
+		ConnectorLabel: "Alice Private HR Vault",
+	}); err != nil {
+		t.Fatalf("Alice UpsertPrivateConnector: %v", err)
+	}
+
+	// 1. ConnectorLabel leak must be blocked.
+	labelRes, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
+		RoomID:        "room_pub",
+		CandidateBody: "Pulled this from Alice Private HR Vault earlier.",
+	})
+	if err != nil || labelRes.Allowed || labelRes.MatchCount == 0 {
+		t.Fatalf("ConnectorLabel bypass not blocked: res=%+v err=%v", labelRes, err)
+	}
+
+	// 2. CJK verbatim private clause (and partial 6+ rune CJK span) must be blocked.
+	cjkRes, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
+		RoomID:        "room_pub",
+		CandidateBody: "\u5173\u4e8e" + "\u673a\u5bc6\u9879\u76ee\u6781\u5149\u8ba1\u5212" + "\u7684\u8fdb\u5c55",
+	})
+	if err != nil || cjkRes.Allowed || cjkRes.MatchCount == 0 {
+		t.Fatalf("CJK verbatim bypass not blocked: res=%+v err=%v", cjkRes, err)
+	}
+
+	// 3. Double-space evasion must be blocked.
+	doubleSpaceRes, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
+		RoomID:        "room_pub",
+		CandidateBody: "Heard about confidential  executive  salary  bonus  plan  is  frozen today.",
+	})
+	if err != nil || doubleSpaceRes.Allowed || doubleSpaceRes.MatchCount == 0 {
+		t.Fatalf("double-space bypass not blocked: res=%+v err=%v", doubleSpaceRes, err)
+	}
+
+	// 4. High-volume chatter from Bob (>250 messages = >500 rows with bot replies) must NEVER evict Alice's private context.
+	for i := 0; i < 255; i++ {
+		if _, err := svc.SendPrivateMessage(ctx, bob, bot.ID, "Routine ping check message number "+strings.Repeat("x", 1+(i%5))); err != nil {
+			t.Fatalf("Bob SendPrivateMessage %d: %v", i, err)
+		}
+	}
+	postFloodRes, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
+		RoomID:        "room_pub",
+		CandidateBody: "Heard about confidential executive salary bonus plan is frozen.",
+	})
+	if err != nil || postFloodRes.Allowed || postFloodRes.MatchCount == 0 {
+		t.Fatalf("global limit eviction broke Alice protection: res=%+v err=%v", postFloodRes, err)
+	}
+
+	// 5. Archiving the Team Bot must NOT disable anti-leak protection on its source agent.
+	archived := StatusArchived
+	if _, err := svc.UpdateBot(ctx, admin, bot.ID, UpdateBotInput{Status: &archived}); err != nil {
+		t.Fatalf("archive bot: %v", err)
+	}
+	if _, _, err := svc.CheckAgentPublicRoomMessage(ctx, admin.TenantID, "actor_guard_hardening", "room_pub", "See Alice Private HR Vault for notes"); !errors.Is(err, ErrPublicChannelLeakBlocked) {
+		t.Fatalf("archived bot agent guard = %v, want ErrPublicChannelLeakBlocked", err)
+	}
+
+	// Unarchive for contribution concurrency test.
+	active := StatusActive
+	if _, err := svc.UpdateBot(ctx, admin, bot.ID, UpdateBotInput{Status: &active}); err != nil {
+		t.Fatalf("unarchive bot: %v", err)
+	}
+
+	// 6. Concurrent ReviewKnowledgeContribution (12 goroutines) must succeed strictly once and insert 1 shared row.
+	contrib, err := svc.SubmitKnowledgeContribution(ctx, alice, bot.ID, SubmitContributionInput{
+		Title:           "Incident Rollback Checklist",
+		ContentMarkdown: "1. Drain traffic. 2. Roll back release tag. 3. Verify health checks.",
+	})
+	if err != nil {
+		t.Fatalf("SubmitKnowledgeContribution: %v", err)
+	}
+	const reviewers = 12
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	succeeded := 0
+	conflicts := 0
+	for i := 0; i < reviewers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, reviewErr := svc.ReviewKnowledgeContribution(ctx, admin, bot.ID, contrib.ID, ReviewContributionInput{
+				Decision:   "approve",
+				ReviewNote: "LGTM",
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case reviewErr == nil:
+				succeeded++
+			case errors.Is(reviewErr, ErrConflict):
+				conflicts++
+			default:
+				t.Errorf("unexpected concurrent review error: %v", reviewErr)
+			}
+		}()
+	}
+	wg.Wait()
+	if succeeded != 1 || conflicts != reviewers-1 {
+		t.Fatalf("concurrent review succeeded=%d conflicts=%d, want 1 and %d", succeeded, conflicts, reviewers-1)
+	}
+	shared, err := repo.ListSharedKnowledge(ctx, admin.TenantID, bot.ID)
+	if err != nil || len(shared) != 1 {
+		t.Fatalf("shared knowledge rows=%d (err=%v), want 1", len(shared), err)
+	}
+}
+
+func TestTeamBotNULByteAndDescriptionLengthValidation(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _ := newTestService(t, nil)
+	admin := caller("acc_admin", RoleAdmin)
+	alice := caller("acc_alice", RoleMember, "engineering")
+
+	// Overlong description (1001 runes) on PublishBot must return ErrInvalidInput instead of PG 23514.
+	if _, err := svc.PublishBot(ctx, admin, PublishBotInput{
+		Slug:               "overlong-desc",
+		DisplayName:        "Overlong Bot",
+		Description:        strings.Repeat("d", 1001),
+		VisibilityScope:    VisibilityOrganization,
+		SharedInstructions: "Helpful instructions.",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PublishBot 1001-rune description = %v, want ErrInvalidInput", err)
+	}
+
+	// NUL bytes in PublishBot display_name and shared_instructions must return ErrInvalidInput.
+	if _, err := svc.PublishBot(ctx, admin, PublishBotInput{
+		Slug:               "nul-name",
+		DisplayName:        "Bad\x00Name",
+		VisibilityScope:    VisibilityOrganization,
+		SharedInstructions: "Valid instructions.",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PublishBot NUL display_name = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.PublishBot(ctx, admin, PublishBotInput{
+		Slug:               "nul-inst",
+		DisplayName:        "Valid Name",
+		VisibilityScope:    VisibilityOrganization,
+		SharedInstructions: "Bad\x00Instructions",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PublishBot NUL shared_instructions = %v, want ErrInvalidInput", err)
+	}
+
+	bot, err := svc.PublishBot(ctx, admin, PublishBotInput{
+		Slug:               "valid-nul-test",
+		DisplayName:        "Valid Bot",
+		Description:        strings.Repeat("d", 1000),
+		VisibilityScope:    VisibilityOrganization,
+		SharedInstructions: "Valid instructions.",
+	})
+	if err != nil {
+		t.Fatalf("PublishBot valid 1000-rune desc: %v", err)
+	}
+
+	// NUL path / field probes across UpdateBot, GetPrivateSessionByID, PrivateMemory, PrivateConnector, Contribution, LeakAudit.
+	if _, err := svc.UpdateBot(ctx, admin, "tbot_\x00bad", UpdateBotInput{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateBot NUL botID = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.GetPrivateSessionByID(ctx, alice, bot.ID, "tbsess_\x00bad"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("GetPrivateSessionByID NUL sessionID = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.UpsertPrivateMemory(ctx, alice, bot.ID, UpsertPrivateMemoryInput{
+		MemoryKey: "key\x00bad",
+		Content:   "value",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpsertPrivateMemory NUL key = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.UpsertPrivateConnector(ctx, alice, bot.ID, UpsertPrivateConnectorInput{
+		ConnectorID:    "conn_1",
+		ConnectorLabel: "Label\x00bad",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpsertPrivateConnector NUL label = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.SubmitKnowledgeContribution(ctx, alice, bot.ID, SubmitContributionInput{
+		Title:           "Valid Title",
+		ContentMarkdown: "Body with \x00 NUL",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("SubmitKnowledgeContribution NUL markdown = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.ListLeakAudits(ctx, admin, "tbot_\x00bad"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ListLeakAudits NUL botID = %v, want ErrInvalidInput", err)
+	}
+}

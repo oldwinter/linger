@@ -91,20 +91,32 @@ func (r *MemoryRepository) GetBot(_ context.Context, tenantID, botID string) (Te
 }
 
 // GetBotBySourceAgent executes GetBotBySourceAgent against the in-memory Team Bot repository.
+// Archived bots remain eligible so an active source agent cannot bypass the anti-leak guard.
 func (r *MemoryRepository) GetBotBySourceAgent(_ context.Context, tenantID, sourceAgentActorID string) (TeamBot, bool, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if strings.TrimSpace(sourceAgentActorID) == "" {
 		return TeamBot{}, false, nil
 	}
+	var best TeamBot
+	found := false
 	for _, b := range r.bots {
-		if b.TenantID == tenantID && b.SourceAgentActorID == sourceAgentActorID && b.Status == StatusActive {
-			out := cloneBot(b)
-			r.populateBotCountsLocked(&out)
-			return out, true, nil
+		if b.TenantID != tenantID || b.SourceAgentActorID != sourceAgentActorID {
+			continue
+		}
+		if !found ||
+			(b.Status == StatusActive && best.Status != StatusActive) ||
+			(b.Status == best.Status && (b.UpdatedAt.After(best.UpdatedAt) || (b.UpdatedAt.Equal(best.UpdatedAt) && b.ID > best.ID))) {
+			best = b
+			found = true
 		}
 	}
-	return TeamBot{}, false, nil
+	if !found {
+		return TeamBot{}, false, nil
+	}
+	out := cloneBot(best)
+	r.populateBotCountsLocked(&out)
+	return out, true, nil
 }
 
 // ListBots executes ListBots against the in-memory Team Bot repository.
@@ -220,13 +232,29 @@ func (r *MemoryRepository) ListPrivateMessages(_ context.Context, tenantID, botI
 func (r *MemoryRepository) ListAllPrivateMessagesForLeakGuard(_ context.Context, tenantID, botID string) ([]PrivateMessage, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]PrivateMessage, 0)
+	byMember := make(map[string][]PrivateMessage)
 	for _, m := range r.messages {
-		if m.TenantID == tenantID && m.TeamBotID == botID {
+		if m.TenantID == tenantID && m.TeamBotID == botID && m.SenderRole == "member" {
 			cp := m
 			cp.BodySealed = append([]byte(nil), m.BodySealed...)
-			out = append(out, cp)
+			byMember[m.MemberAccountID] = append(byMember[m.MemberAccountID], cp)
 		}
+	}
+	out := make([]PrivateMessage, 0)
+	for _, list := range byMember {
+		slices.SortFunc(list, func(a, b PrivateMessage) int {
+			if a.CreatedAt.After(b.CreatedAt) {
+				return -1
+			}
+			if a.CreatedAt.Before(b.CreatedAt) {
+				return 1
+			}
+			return strings.Compare(b.ID, a.ID)
+		})
+		if len(list) > leakGuardPerMemberLimit {
+			list = list[:leakGuardPerMemberLimit]
+		}
+		out = append(out, list...)
 	}
 	return out, nil
 }
@@ -298,13 +326,29 @@ func (r *MemoryRepository) ListPrivateMemories(_ context.Context, tenantID, botI
 func (r *MemoryRepository) ListAllPrivateMemoriesForLeakGuard(_ context.Context, tenantID, botID string) ([]PrivateMemory, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]PrivateMemory, 0)
+	byMember := make(map[string][]PrivateMemory)
 	for _, m := range r.memories {
 		if m.TenantID == tenantID && m.TeamBotID == botID {
 			cp := m
 			cp.ContentSealed = append([]byte(nil), m.ContentSealed...)
-			out = append(out, cp)
+			byMember[m.MemberAccountID] = append(byMember[m.MemberAccountID], cp)
 		}
+	}
+	out := make([]PrivateMemory, 0)
+	for _, list := range byMember {
+		slices.SortFunc(list, func(a, b PrivateMemory) int {
+			if a.UpdatedAt.After(b.UpdatedAt) {
+				return -1
+			}
+			if a.UpdatedAt.Before(b.UpdatedAt) {
+				return 1
+			}
+			return strings.Compare(b.ID, a.ID)
+		})
+		if len(list) > leakGuardPerMemberLimit {
+			list = list[:leakGuardPerMemberLimit]
+		}
+		out = append(out, list...)
 	}
 	return out, nil
 }
@@ -447,6 +491,50 @@ func (r *MemoryRepository) UpdateKnowledgeContribution(_ context.Context, c Know
 	cp.PrivacyPrecheckWarnings = cloneStrings(c.PrivacyPrecheckWarnings)
 	r.contributions[cp.ID] = cp
 	return nil
+}
+
+// ReviewKnowledgeContributionAtomic atomically transitions a pending contribution
+// and optionally promotes it into shared knowledge while incrementing knowledge_revision.
+func (r *MemoryRepository) ReviewKnowledgeContributionAtomic(
+	_ context.Context,
+	c KnowledgeContribution,
+	shared *SharedKnowledge,
+	actorAccountID string,
+	now time.Time,
+) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	existing, ok := r.contributions[c.ID]
+	if !ok || existing.TenantID != c.TenantID || existing.TeamBotID != c.TeamBotID {
+		return 0, ErrNotFound
+	}
+	if existing.Status != ContributionStatusPending {
+		return 0, ErrConflict
+	}
+	cp := c
+	cp.Tags = cloneStrings(c.Tags)
+	cp.PrivacyPrecheckWarnings = cloneStrings(c.PrivacyPrecheckWarnings)
+	r.contributions[cp.ID] = cp
+
+	bot, ok := r.bots[c.TeamBotID]
+	if !ok || bot.TenantID != c.TenantID {
+		return 0, ErrNotFound
+	}
+	if shared != nil {
+		for _, prev := range r.shared {
+			if prev.TenantID == shared.TenantID && prev.TeamBotID == shared.TeamBotID && prev.SourceContributionID == shared.SourceContributionID && shared.SourceContributionID != "" {
+				return 0, ErrConflict
+			}
+		}
+		sc := *shared
+		sc.Tags = cloneStrings(shared.Tags)
+		r.shared = append(r.shared, sc)
+		bot.KnowledgeRevision++
+		bot.UpdatedByAccountID = actorAccountID
+		bot.UpdatedAt = now
+		r.bots[bot.ID] = bot
+	}
+	return bot.KnowledgeRevision, nil
 }
 
 // CreateSharedKnowledge executes CreateSharedKnowledge against the in-memory Team Bot repository.

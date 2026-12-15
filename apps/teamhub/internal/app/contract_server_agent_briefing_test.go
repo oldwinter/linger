@@ -446,10 +446,35 @@ func TestAgentBriefingVoiceCompanionAndIsolation(t *testing.T) {
 		t.Fatalf("expected 400 on path traversal briefing_id, got %d", recBadAudio.Code)
 	}
 
-	// 6. Transcribe audio
+	// 6. Transcribe audio + strict base64/WAV/language/mime validation (#1503)
 	recTr := performBriefingAgentRequest(t, application, http.MethodPost, "/api/agent/v1/briefing/transcribe", []byte(`{"audio_wav_base64":"`+wavB64+`","language":"en"}`))
 	if recTr.Code != http.StatusOK || !strings.Contains(recTr.Body.String(), "Ship briefing CLI parity.") {
 		t.Fatalf("transcribe code=%d body=%s", recTr.Code, recTr.Body.String())
+	}
+	for _, badBody := range []string{
+		`{"audio_wav_base64":"` + strings.Repeat("!", 60) + `"}`,
+		`{"audio_wav_base64":"` + base64.StdEncoding.EncodeToString([]byte(strings.Repeat("X", 64))) + `"}`,
+		`{"audio_wav_base64":"` + wavB64 + `","language":"` + strings.Repeat("a", 500) + `"}`,
+		`{"audio_wav_base64":"` + wavB64 + `","mime_type":"text/html"}`,
+	} {
+		recBadTr := performBriefingAgentRequest(t, application, http.MethodPost, "/api/agent/v1/briefing/transcribe", []byte(badBody))
+		if recBadTr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on invalid transcribe payload %s, got %d body=%s", badBody, recBadTr.Code, recBadTr.Body.String())
+		}
+	}
+
+	// 6b. NUL byte rejection on barge-in target_actor_id and ASR/TTS operation_id (#1503)
+	recBargeNul := performBriefingAgentRequest(t, application, http.MethodPost, "/api/agent/v1/briefing/barge-in", []byte(`{"briefing_id":"brief_1","chapter_title":"Top","utterance":"Hi","target_actor_id":"act_\u0000_nul"}`))
+	if recBargeNul.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on NUL target_actor_id, got %d body=%s", recBargeNul.Code, recBargeNul.Body.String())
+	}
+	recAsrNul := performBriefingAgentRequest(t, application, http.MethodPost, "/api/agent/v1/briefing/asr/action", []byte(`{"action":"load","model_id":"whisper-small","operation_id":"op_\u0000_nul"}`))
+	if recAsrNul.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on ASR action NUL operation_id, got %d body=%s", recAsrNul.Code, recAsrNul.Body.String())
+	}
+	recTtsNul := performBriefingAgentRequest(t, application, http.MethodPost, "/api/agent/v1/briefing/tts/action", []byte(`{"action":"load","model_id":"kokoro-82m","operation_id":"op_\u0000_nul"}`))
+	if recTtsNul.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on TTS action NUL operation_id, got %d body=%s", recTtsNul.Code, recTtsNul.Body.String())
 	}
 
 	// 7. DJ speak strips base64 in JSON mode and streams binary WAV when download=true

@@ -6,8 +6,23 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func mapTrustPGError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "22021", "23514":
+			return ErrInvalidInput
+		}
+	}
+	return err
+}
 
 // PostgresRepository persists Trusted Person A2A tables in PostgreSQL.
 type PostgresRepository struct {
@@ -39,7 +54,7 @@ func (r *PostgresRepository) GetIdentity(ctx context.Context, tenantID, accountI
 		return LocalIdentity{}, false, nil
 	}
 	if err != nil {
-		return LocalIdentity{}, false, err
+		return LocalIdentity{}, false, mapTrustPGError(err)
 	}
 	return out, true, nil
 }
@@ -58,7 +73,7 @@ func (r *PostgresRepository) SaveIdentity(ctx context.Context, id LocalIdentity)
 		id.TenantID, id.AccountID, id.HostID, id.PublicKeyB64, id.PrivateKeySealed,
 		id.DisplayName, id.RequireOwnerApproval, id.CreatedAt, id.UpdatedAt,
 	)
-	return err
+	return mapTrustPGError(err)
 }
 
 // CreateInvite executes CreateInvite against the PostgreSQL Trusted Network repository.
@@ -73,7 +88,7 @@ func (r *PostgresRepository) CreateInvite(ctx context.Context, inv InviteRecord)
 		inv.CreatorHostID, inv.CreatorPublicKeyB64, inv.Status, nullableString(inv.ClaimedByPeerID),
 		inv.ExpiresAt, inv.CreatedAt, inv.UpdatedAt,
 	)
-	return err
+	return mapTrustPGError(err)
 }
 
 // GetInvite executes GetInvite against the PostgreSQL Trusted Network repository.
@@ -98,7 +113,7 @@ func (r *PostgresRepository) GetInvite(ctx context.Context, tenantID, accountID,
 		return InviteRecord{}, false, nil
 	}
 	if err != nil {
-		return InviteRecord{}, false, err
+		return InviteRecord{}, false, mapTrustPGError(err)
 	}
 	if claimed != nil {
 		out.ClaimedByPeerID = *claimed
@@ -128,7 +143,7 @@ func (r *PostgresRepository) GetInviteByCodeHash(ctx context.Context, codeHash s
 		return InviteRecord{}, false, nil
 	}
 	if err != nil {
-		return InviteRecord{}, false, err
+		return InviteRecord{}, false, mapTrustPGError(err)
 	}
 	if claimed != nil {
 		out.ClaimedByPeerID = *claimed
@@ -182,12 +197,62 @@ func (r *PostgresRepository) UpdateInvite(ctx context.Context, inv InviteRecord)
 		inv.ID, inv.TenantID, inv.AccountID,
 	)
 	if err != nil {
-		return err
+		return mapTrustPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ClaimLocalInviteAtomic atomically claims a pending, unexpired invite via conditional UPDATE.
+func (r *PostgresRepository) ClaimLocalInviteAtomic(ctx context.Context, codeHash, claimedByPeerID string, now time.Time) (InviteRecord, error) {
+	var (
+		out     InviteRecord
+		claimed *string
+	)
+	err := r.pool.QueryRow(ctx,
+		`UPDATE public.trust_peer_invites
+		 SET status = 'claimed', claimed_by_peer_id = $2, updated_at = $3
+		 WHERE invite_code_hash = $1 AND status = 'pending' AND expires_at > $3
+		 RETURNING id, tenant_id, account_id, invite_code_hash, label, relay_url,
+		           creator_host_id, creator_public_key_b64, status, claimed_by_peer_id,
+		           expires_at, created_at, updated_at`,
+		codeHash, nullableString(claimedByPeerID), now,
+	).Scan(
+		&out.ID, &out.TenantID, &out.AccountID, &out.InviteCodeHash, &out.Label, &out.RelayURL,
+		&out.CreatorHostID, &out.CreatorPublicKeyB64, &out.Status, &claimed,
+		&out.ExpiresAt, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err == nil {
+		if claimed != nil {
+			out.ClaimedByPeerID = *claimed
+		}
+		return out, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return InviteRecord{}, mapTrustPGError(err)
+	}
+	existing, found, lookupErr := r.GetInviteByCodeHash(ctx, codeHash)
+	if lookupErr != nil {
+		return InviteRecord{}, lookupErr
+	}
+	if !found {
+		return InviteRecord{}, ErrNotFound
+	}
+	switch {
+	case existing.Status == InviteStatusRevoked:
+		return InviteRecord{}, ErrInviteRevoked
+	case existing.Status == InviteStatusClaimed:
+		return InviteRecord{}, ErrInviteUsed
+	case !existing.ExpiresAt.After(now):
+		existing.Status = InviteStatusExpired
+		existing.UpdatedAt = now
+		_ = r.UpdateInvite(ctx, existing)
+		return InviteRecord{}, ErrInviteExpired
+	default:
+		return InviteRecord{}, ErrInviteUsed
+	}
 }
 
 // UpsertPeer executes UpsertPeer against the PostgreSQL Trusted Network repository.
@@ -256,7 +321,7 @@ func (r *PostgresRepository) scanPeer(row pgx.Row) (PeerRecord, bool, error) {
 		return PeerRecord{}, false, nil
 	}
 	if err != nil {
-		return PeerRecord{}, false, err
+		return PeerRecord{}, false, mapTrustPGError(err)
 	}
 	if inviteID != nil {
 		out.InviteID = *inviteID
@@ -352,7 +417,57 @@ func (r *PostgresRepository) CreateExchange(ctx context.Context, ex ExchangeReco
 		ex.DisclosureSummary, ex.PayloadSHA256, ex.PayloadSealed, ex.WireEnvelopeB64, ex.RemoteEnvelopeID,
 		ex.FileName, ex.FileSizeBytes, ex.FileSHA256, ex.ApprovedAt, ex.DecidedAt, ex.CreatedAt, ex.UpdatedAt,
 	)
-	return err
+	return mapTrustPGError(err)
+}
+
+// CreateInboundExchangeIfNew atomically deduplicates an inbound exchange by
+// normalized remote envelope ID and ciphertext digest before inserting.
+func (r *PostgresRepository) CreateInboundExchangeIfNew(ctx context.Context, ex ExchangeRecord, remoteKey, cipherTag string) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('trust-inbound|' || $1 || '|' || $2, 0))`,
+		ex.TenantID, ex.AccountID,
+	); err != nil {
+		return mapTrustPGError(err)
+	}
+
+	var dup bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (
+			SELECT 1 FROM public.trust_a2a_exchanges
+			WHERE tenant_id = $1 AND account_id = $2 AND direction = 'inbound'
+			  AND (
+				($3 <> '' AND (remote_envelope_id = $3 OR split_part(remote_envelope_id, '|c:', 1) = $3))
+				OR ($4 <> '' AND split_part(remote_envelope_id, '|c:', 2) = $4)
+				OR ($5 <> '' AND remote_envelope_id = $5)
+			  )
+		)`,
+		ex.TenantID, ex.AccountID, remoteKey, cipherTag, ex.RemoteEnvelopeID,
+	).Scan(&dup); err != nil {
+		return mapTrustPGError(err)
+	}
+	if dup {
+		return ErrConflict
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO public.trust_a2a_exchanges (
+			id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,
+			disclosure_summary, payload_sha256, payload_sealed, wire_envelope_b64, remote_envelope_id,
+			file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+		ex.ID, ex.TenantID, ex.AccountID, ex.PeerID, nullableString(ex.GroupContextID), ex.Direction, ex.Protocol, ex.Status,
+		ex.DisclosureSummary, ex.PayloadSHA256, ex.PayloadSealed, ex.WireEnvelopeB64, ex.RemoteEnvelopeID,
+		ex.FileName, ex.FileSizeBytes, ex.FileSHA256, ex.ApprovedAt, ex.DecidedAt, ex.CreatedAt, ex.UpdatedAt,
+	); err != nil {
+		return mapTrustPGError(err)
+	}
+	return mapTrustPGError(tx.Commit(ctx))
 }
 
 // GetExchange executes GetExchange against the PostgreSQL Trusted Network repository.
@@ -377,7 +492,7 @@ func (r *PostgresRepository) GetExchange(ctx context.Context, tenantID, accountI
 		return ExchangeRecord{}, false, nil
 	}
 	if err != nil {
-		return ExchangeRecord{}, false, err
+		return ExchangeRecord{}, false, mapTrustPGError(err)
 	}
 	if grpID != nil {
 		out.GroupContextID = *grpID
@@ -400,7 +515,7 @@ func (r *PostgresRepository) ListExchanges(ctx context.Context, tenantID, accoun
 		tenantID, accountID, peerID, status,
 	)
 	if err != nil {
-		return nil, err
+		return nil, mapTrustPGError(err)
 	}
 	defer rows.Close()
 	out := []ExchangeRecord{}
@@ -436,12 +551,59 @@ func (r *PostgresRepository) UpdateExchange(ctx context.Context, ex ExchangeReco
 		ex.ID, ex.TenantID, ex.AccountID,
 	)
 	if err != nil {
-		return err
+		return mapTrustPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ClaimExchangeTransition atomically transitions an exchange from expectedStatus to nextStatus.
+func (r *PostgresRepository) ClaimExchangeTransition(ctx context.Context, in ExchangeTransitionInput) (ExchangeRecord, error) {
+	var (
+		out      ExchangeRecord
+		grpID    *string
+		decidedP *time.Time
+	)
+	if !in.DecidedAt.IsZero() {
+		ts := in.DecidedAt
+		decidedP = &ts
+	}
+	err := r.pool.QueryRow(ctx,
+		`UPDATE public.trust_a2a_exchanges
+		 SET status = $5,
+		     wire_envelope_b64 = CASE WHEN $6 <> '' THEN $6 ELSE wire_envelope_b64 END,
+		     approved_at = CASE WHEN $7 THEN $8 ELSE approved_at END,
+		     decided_at = COALESCE($8, decided_at),
+		     updated_at = $9
+		 WHERE id = $1 AND tenant_id = $2 AND account_id = $3 AND status = $4
+		 RETURNING id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,
+		           disclosure_summary, payload_sha256, payload_sealed, wire_envelope_b64, remote_envelope_id,
+		           file_name, file_size_bytes, file_sha256, approved_at, decided_at, created_at, updated_at`,
+		in.ExchangeID, in.TenantID, in.AccountID, in.ExpectedStatus, in.NextStatus, in.WireEnvelopeB64, in.SetApproved, decidedP, in.Now,
+	).Scan(
+		&out.ID, &out.TenantID, &out.AccountID, &out.PeerID, &grpID, &out.Direction, &out.Protocol, &out.Status,
+		&out.DisclosureSummary, &out.PayloadSHA256, &out.PayloadSealed, &out.WireEnvelopeB64, &out.RemoteEnvelopeID,
+		&out.FileName, &out.FileSizeBytes, &out.FileSHA256, &out.ApprovedAt, &out.DecidedAt, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err == nil {
+		if grpID != nil {
+			out.GroupContextID = *grpID
+		}
+		return out, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return ExchangeRecord{}, mapTrustPGError(err)
+	}
+	_, exists, lookupErr := r.GetExchange(ctx, in.TenantID, in.AccountID, in.ExchangeID)
+	if lookupErr != nil {
+		return ExchangeRecord{}, lookupErr
+	}
+	if !exists {
+		return ExchangeRecord{}, ErrNotFound
+	}
+	return ExchangeRecord{}, ErrConflict
 }
 
 // CancelPendingOutboundExchangesForPeer executes CancelPendingOutboundExchangesForPeer against the PostgreSQL Trusted Network repository.
@@ -491,7 +653,7 @@ func (r *PostgresRepository) GetGroupContext(ctx context.Context, tenantID, acco
 		return GroupContextRecord{}, false, nil
 	}
 	if err != nil {
-		return GroupContextRecord{}, false, err
+		return GroupContextRecord{}, false, mapTrustPGError(err)
 	}
 	return out, true, nil
 }
@@ -565,7 +727,7 @@ func (r *PostgresRepository) ListGroupMessages(ctx context.Context, tenantID, ac
 		groupID, tenantID, accountID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, mapTrustPGError(err)
 	}
 	defer rows.Close()
 	out := []GroupMessageRecord{}

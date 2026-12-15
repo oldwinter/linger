@@ -8,26 +8,37 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-func (s *Service) loadStyleProfileLocked(owner OwnerIdentity) (string, time.Time, bool) {
+func (s *Service) loadStyleProfileLocked(owner OwnerIdentity) (string, time.Time, bool, error) {
 	if s == nil || s.recoveryRoot == "" {
-		return "", time.Time{}, false
+		return "", time.Time{}, false, nil
 	}
 	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
-	raw, err := readContainedFile(recoveryDir, StyleProfileStoreFilename, MaxStyleProfileBytes)
+	// Allow one extra byte on disk for the optional trailing newline appended on save.
+	raw, err := readContainedFile(recoveryDir, StyleProfileStoreFilename, MaxStyleProfileBytes+1)
 	if err != nil {
-		return "", time.Time{}, false
+		if errors.Is(err, os.ErrNotExist) {
+			return "", time.Time{}, false, nil
+		}
+		return "", time.Time{}, false, err
+	}
+	if !utf8.Valid(raw) || strings.ContainsRune(string(raw), 0) {
+		return "", time.Time{}, false, fmt.Errorf("%w: style-profile.md contains invalid UTF-8 or NUL byte", ErrInvalid)
 	}
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return "", time.Time{}, false
+		return "", time.Time{}, false, nil
+	}
+	if len(trimmed) > MaxStyleProfileBytes {
+		return "", time.Time{}, false, fmt.Errorf("%w: style-profile.md exceeds %d bytes", ErrInvalid, MaxStyleProfileBytes)
 	}
 	updatedAt := s.now().UTC()
 	if info, statErr := os.Stat(filepath.Join(recoveryDir, StyleProfileStoreFilename)); statErr == nil {
 		updatedAt = info.ModTime().UTC()
 	}
-	return trimmed, updatedAt, true
+	return trimmed, updatedAt, true, nil
 }
 
 func (s *Service) saveStyleProfileLocked(owner OwnerIdentity, markdown string) error {
@@ -45,7 +56,11 @@ func (s *Service) saveStyleProfileLocked(owner OwnerIdentity, markdown string) e
 		}
 		return nil
 	}
-	return atomicWriteContainedFile(recoveryDir, StyleProfileStoreFilename, []byte(cleaned+"\n"), 0o600)
+	payload := []byte(cleaned)
+	if len(payload) < MaxStyleProfileBytes {
+		payload = append(payload, '\n')
+	}
+	return atomicWriteContainedFile(recoveryDir, StyleProfileStoreFilename, payload, 0o600)
 }
 
 // GetStyleProfile returns the Human owner's local writing style profile.
@@ -58,7 +73,10 @@ func (s *Service) GetStyleProfile(ctx context.Context, accountID, tenantID strin
 	mu.Lock()
 	defer mu.Unlock()
 
-	body, updatedAt, ok := s.loadStyleProfileLocked(owner)
+	body, updatedAt, ok, err := s.loadStyleProfileLocked(owner)
+	if err != nil {
+		return StyleProfileRecord{}, err
+	}
 	if !ok {
 		return StyleProfileRecord{
 			Exists:     false,
@@ -125,7 +143,10 @@ func (s *Service) PutStyleProfile(ctx context.Context, accountID, tenantID, rawM
 		}
 	}
 
-	body, updatedAt, ok := s.loadStyleProfileLocked(owner)
+	body, updatedAt, ok, err := s.loadStyleProfileLocked(owner)
+	if err != nil {
+		return StyleProfileRecord{}, err
+	}
 	if !ok {
 		return StyleProfileRecord{
 			Exists:     false,

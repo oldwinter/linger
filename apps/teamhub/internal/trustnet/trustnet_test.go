@@ -1,13 +1,18 @@
 package trustnet_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -407,10 +412,12 @@ func (w *wrappedNonMemoryRepo) MirrorMutualConsentLocal(ctx context.Context, ten
 }
 
 type fakeCloudPeerRelay struct {
-	invites   map[string]trustnet.CloudInviteRecord
-	envelopes []trustnet.CloudEnvelopeRecord
-	acked     map[string]bool
-	nextSeq   int
+	mu           sync.Mutex
+	invites      map[string]trustnet.CloudInviteRecord
+	envelopes    []trustnet.CloudEnvelopeRecord
+	acked        map[string]bool
+	nextSeq      int
+	depositCalls atomic.Int32
 }
 
 func newFakeCloudPeerRelay() *fakeCloudPeerRelay {
@@ -425,6 +432,8 @@ func (f *fakeCloudPeerRelay) RegisterHost(context.Context, string, string, strin
 }
 
 func (f *fakeCloudPeerRelay) CreateInvite(_ context.Context, _, _ string, req trustnet.CloudInviteRequest) (trustnet.CloudInviteRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	rec := trustnet.CloudInviteRecord{
 		InviteCodeHash:    req.InviteCodeHash,
 		CreatorHostID:     req.CreatorHostID,
@@ -437,6 +446,8 @@ func (f *fakeCloudPeerRelay) CreateInvite(_ context.Context, _, _ string, req tr
 }
 
 func (f *fakeCloudPeerRelay) ClaimInvite(_ context.Context, _, _ string, req trustnet.CloudClaimInviteRequest) (trustnet.CloudInviteRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	rec, ok := f.invites[req.InviteCodeHash]
 	if !ok {
 		return trustnet.CloudInviteRecord{}, trustnet.ErrNotFound
@@ -450,6 +461,8 @@ func (f *fakeCloudPeerRelay) ClaimInvite(_ context.Context, _, _ string, req tru
 }
 
 func (f *fakeCloudPeerRelay) GetInvite(_ context.Context, _, _, codeHash string) (trustnet.CloudInviteRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	rec, ok := f.invites[codeHash]
 	if !ok {
 		return trustnet.CloudInviteRecord{}, trustnet.ErrNotFound
@@ -458,6 +471,8 @@ func (f *fakeCloudPeerRelay) GetInvite(_ context.Context, _, _, codeHash string)
 }
 
 func (f *fakeCloudPeerRelay) RevokeInvite(_ context.Context, _, _, codeHash string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if rec, ok := f.invites[codeHash]; ok {
 		rec.Status = trustnet.InviteStatusRevoked
 		f.invites[codeHash] = rec
@@ -466,6 +481,9 @@ func (f *fakeCloudPeerRelay) RevokeInvite(_ context.Context, _, _, codeHash stri
 }
 
 func (f *fakeCloudPeerRelay) DepositEnvelope(_ context.Context, _, _ string, req trustnet.CloudDepositEnvelopeRequest) (trustnet.CloudEnvelopeRecord, error) {
+	f.depositCalls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.nextSeq++
 	id := req.EnvelopeID
 	if id == "" {
@@ -483,6 +501,8 @@ func (f *fakeCloudPeerRelay) DepositEnvelope(_ context.Context, _, _ string, req
 }
 
 func (f *fakeCloudPeerRelay) ListEnvelopes(_ context.Context, _, _, hostID string, limit int) ([]trustnet.CloudEnvelopeRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := []trustnet.CloudEnvelopeRecord{}
 	for _, env := range f.envelopes {
 		if env.RecipientHostID == hostID && !f.acked[env.EnvelopeID] {
@@ -496,6 +516,8 @@ func (f *fakeCloudPeerRelay) ListEnvelopes(_ context.Context, _, _, hostID strin
 }
 
 func (f *fakeCloudPeerRelay) AckEnvelope(_ context.Context, _, _, envelopeID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.acked[envelopeID] = true
 	return nil
 }
@@ -632,5 +654,252 @@ func TestCrossCloudMutualConsentReceiptSyncAndSpamResilience(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatalf("bob ProposeScheduleAvailability after mutual consent sync failed: %v", err)
+	}
+}
+
+func TestTrustNetworkIntegrityDLPTamperedClaimAndTOCTOURaces(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cloud := newFakeCloudPeerRelay()
+	linkFn := func(_ context.Context, _, _ string) trustnet.CompanionLink {
+		return trustnet.CompanionLink{
+			EndpointURL: "https://companion.example.test",
+			RelayURL:    "wss://companion.example.test/v1/connect",
+			AuthToken:   "tok_test",
+		}
+	}
+	repo := trustnet.NewMemoryRepository()
+	svc := trustnet.NewService(repo, testBox(t), trustnet.Options{
+		CompanionLink: linkFn,
+		CloudClient:   cloud,
+	})
+	tenantID := "ten_hardening"
+
+	// 1. Concurrent RedeemInvite (6 accounts racing on 1 local invite) -> strictly 1 succeeds.
+	raceInv, err := svc.CreateInvite(ctx, tenantID, "acc_inviter", trustnet.CreateInviteInput{
+		DisplayName: "Inviter",
+		Label:       "Single Use",
+	})
+	if err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+	const redeemers = 6
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	redeemSuccess := 0
+	redeemUsed := 0
+	winnerAcc := ""
+	for i := 0; i < redeemers; i++ {
+		acc := "acc_redeemer_" + string(rune('a'+i))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, rErr := svc.RedeemInvite(ctx, tenantID, acc, trustnet.RedeemInviteInput{
+				InviteInput:      raceInv.QRURI,
+				LocalDisplayName: acc,
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case rErr == nil:
+				redeemSuccess++
+				winnerAcc = acc
+			case errors.Is(rErr, trustnet.ErrInviteUsed):
+				redeemUsed++
+			default:
+				t.Errorf("unexpected RedeemInvite error for %s: %v", acc, rErr)
+			}
+		}()
+	}
+	wg.Wait()
+	if redeemSuccess != 1 || redeemUsed != redeemers-1 {
+		t.Fatalf("concurrent RedeemInvite succeeded=%d used=%d, want 1 and %d", redeemSuccess, redeemUsed, redeemers-1)
+	}
+
+	// Approve winner so Alice (acc_inviter) and Bob (winnerAcc) are active peers.
+	inviterPeers, _ := svc.ListPeers(ctx, tenantID, "acc_inviter")
+	if len(inviterPeers) != 1 {
+		t.Fatalf("expected strictly 1 pending peer on inviter, got %d", len(inviterPeers))
+	}
+	alicePeer, err := svc.RespondPeerConsent(ctx, tenantID, "acc_inviter", inviterPeers[0].ID, "approve", "Bob")
+	if err != nil || alicePeer.Status != trustnet.PeerStatusActive {
+		t.Fatalf("RespondPeerConsent: peer=%+v err=%v", alicePeer, err)
+	}
+
+	// 2. Outbound 600 KiB+ file with secret past 512 KiB must be rejected by DLP scanner.
+	largeWithSecret := append(bytes.Repeat([]byte("A"), 600*1024), []byte(" token=ghp_1234567890abcdef1234567890 ")...)
+	if _, err := svc.ProposeFileTransfer(
+		ctx, tenantID, "acc_inviter", alicePeer.ID, "", "big.txt", "text/plain",
+		base64.StdEncoding.EncodeToString(largeWithSecret), "",
+	); !errors.Is(err, trustnet.ErrSecretScanBlocked) {
+		t.Fatalf("600 KiB offset ghp_ secret = %v, want ErrSecretScanBlocked", err)
+	}
+
+	// 3. Inbound GroupContextID belonging to Alice (another account) must be stripped on Bob's side,
+	//    and concurrent ApproveExchange (10 goroutines) must succeed strictly once with 1 DepositEnvelope call.
+	aliceGrp, err := svc.CreateGroupContext(ctx, tenantID, "acc_inviter", trustnet.CreateGroupInput{
+		Title:         "Alice Private Group",
+		MemberPeerIDs: []string{alicePeer.ID},
+	})
+	if err != nil {
+		t.Fatalf("CreateGroupContext: %v", err)
+	}
+	staged, err := svc.ProposeTaskSync(ctx, tenantID, "acc_inviter", alicePeer.ID, aliceGrp.ID, trustnet.TaskSyncPayload{
+		CollabItemID: "item_1", Title: "Sync agenda", Status: "todo", OwnerSide: "shared", Revision: 1,
+	})
+	if err != nil {
+		t.Fatalf("ProposeTaskSync: %v", err)
+	}
+	cloud.depositCalls.Store(0)
+	const approvers = 10
+	approveSuccess := 0
+	approveConflict := 0
+	var approvedWire string
+	for i := 0; i < approvers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, aErr := svc.ApproveExchange(ctx, tenantID, "acc_inviter", staged.ID, staged.PayloadSHA256)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case aErr == nil:
+				approveSuccess++
+				approvedWire = res.WireEnvelopeB64
+			case errors.Is(aErr, trustnet.ErrConflict):
+				approveConflict++
+			default:
+				t.Errorf("unexpected ApproveExchange error: %v", aErr)
+			}
+		}()
+	}
+	wg.Wait()
+	if approveSuccess != 1 || approveConflict != approvers-1 || cloud.depositCalls.Load() != 1 {
+		t.Fatalf("concurrent ApproveExchange succeeded=%d conflicts=%d deposits=%d, want 1/%d/1",
+			approveSuccess, approveConflict, cloud.depositCalls.Load(), approvers-1)
+	}
+
+	aliceID, aliceKP, err := svc.EnsureIdentity(ctx, tenantID, "acc_inviter", "Inviter")
+	if err != nil {
+		t.Fatalf("EnsureIdentity alice: %v", err)
+	}
+	defer aliceKP.Zeroize()
+
+	received, err := svc.ReceiveInboundEnvelope(ctx, tenantID, winnerAcc, aliceID.HostID, approvedWire, "")
+	if err != nil {
+		t.Fatalf("ReceiveInboundEnvelope: %v", err)
+	}
+	if received.GroupContextID != "" {
+		t.Fatalf("expected foreign GroupContextID stripped, got %q", received.GroupContextID)
+	}
+
+	// 4. Replay of identical ciphertext (with empty OR new remoteEnvelopeID) must return ErrConflict.
+	if _, err := svc.ReceiveInboundEnvelope(ctx, tenantID, winnerAcc, aliceID.HostID, approvedWire, ""); !errors.Is(err, trustnet.ErrConflict) {
+		t.Fatalf("replay with empty envelope ID = %v, want ErrConflict", err)
+	}
+	if _, err := svc.ReceiveInboundEnvelope(ctx, tenantID, winnerAcc, aliceID.HostID, approvedWire, "env_replayed_other_id"); !errors.Is(err, trustnet.ErrConflict) {
+		t.Fatalf("replay with forged envelope ID = %v, want ErrConflict", err)
+	}
+
+	// 5. Inbound file transfer with path traversal filename ../../../../etc/passwd must be rejected with ErrInvalidInput.
+	_, bobKP, err := svc.EnsureIdentity(ctx, tenantID, winnerAcc, "Bob")
+	if err != nil {
+		t.Fatalf("EnsureIdentity bob: %v", err)
+	}
+	defer bobKP.Zeroize()
+	maliciousBytes := []byte("root:x:0:0")
+	maliciousSum := sha256.Sum256(maliciousBytes)
+	maliciousPayload, _ := json.Marshal(trustnet.FileTransferPayload{
+		FileName:      "../../../../etc/passwd",
+		MediaType:     "text/plain",
+		SizeBytes:     int64(len(maliciousBytes)),
+		FileSHA256:    hex.EncodeToString(maliciousSum[:]),
+		ContentBase64: base64.StdEncoding.EncodeToString(maliciousBytes),
+	})
+	innerBytes, _ := json.Marshal(trustnet.SealedA2AEnvelopeInner{
+		Version:  1,
+		Protocol: trustnet.ProtocolFileTransfer,
+		SentAt:   time.Now().UTC(),
+		Payload:  maliciousPayload,
+	})
+	maliciousCipher, err := trustnet.SealA2APacket(aliceKP, bobKP.Public, trustnet.ProtocolFileTransfer, innerBytes)
+	if err != nil {
+		t.Fatalf("SealA2APacket malicious file: %v", err)
+	}
+	if _, err := svc.ReceiveInboundEnvelope(ctx, tenantID, winnerAcc, aliceID.HostID, base64.RawURLEncoding.EncodeToString(maliciousCipher), "env_traversal"); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("inbound traversal filename = %v, want ErrInvalidInput", err)
+	}
+
+	// 6. Tampered ClaimEnvelopeB64 must fail closed and NEVER revive an explicitly revoked peer.
+	if _, err := svc.RevokePeer(ctx, tenantID, "acc_inviter", alicePeer.ID); err != nil {
+		t.Fatalf("RevokePeer: %v", err)
+	}
+	tamperInv, err := svc.CreateInvite(ctx, tenantID, "acc_inviter", trustnet.CreateInviteInput{
+		DisplayName: "Inviter",
+		Label:       "Tamper Test",
+	})
+	if err != nil {
+		t.Fatalf("CreateInvite tamper: %v", err)
+	}
+	bobID, _, _ := svc.EnsureIdentity(ctx, tenantID, winnerAcc, "Bob")
+	if _, err := cloud.ClaimInvite(ctx, "", "", trustnet.CloudClaimInviteRequest{
+		InviteCodeHash:   tamperInv.InviteCodeHash,
+		ClaimerHostID:    bobID.HostID,
+		ClaimerPublicKey: bobID.PublicKeyB64,
+		ClaimEnvelopeB64: base64.RawURLEncoding.EncodeToString([]byte("corrupted-tampered-ciphertext")),
+	}); err != nil {
+		t.Fatalf("cloud ClaimInvite tamper: %v", err)
+	}
+	syncRes, err := svc.SyncWithCloud(ctx, tenantID, "acc_inviter")
+	if err != nil {
+		t.Fatalf("SyncWithCloud tamper: %v", err)
+	}
+	if syncRes.ClaimedInvites != 0 {
+		t.Fatalf("tampered claim on revoked peer accepted %d invites, want 0", syncRes.ClaimedInvites)
+	}
+	afterPeer, ok, err := repo.GetPeerByHostID(ctx, tenantID, "acc_inviter", bobID.HostID)
+	if err != nil || !ok || afterPeer.Status != trustnet.PeerStatusRevoked {
+		t.Fatalf("revoked peer was revived: peer=%+v ok=%v err=%v", afterPeer, ok, err)
+	}
+
+	// Also verify tampered ClaimEnvelopeB64 from a brand-new host fails closed.
+	freshKP, _ := trustnet.GenerateStaticKeypair()
+	defer freshKP.Zeroize()
+	freshInv, _ := svc.CreateInvite(ctx, tenantID, "acc_inviter", trustnet.CreateInviteInput{Label: "Fresh Tamper"})
+	_, _ = cloud.ClaimInvite(ctx, "", "", trustnet.CloudClaimInviteRequest{
+		InviteCodeHash:   freshInv.InviteCodeHash,
+		ClaimerHostID:    trustnet.HostIDFromPublicKey(freshKP.Public),
+		ClaimerPublicKey: trustnet.EncodePublicKey(freshKP.Public),
+		ClaimEnvelopeB64: base64.RawURLEncoding.EncodeToString([]byte("invalid-claim-bytes")),
+	})
+	freshSync, err := svc.SyncWithCloud(ctx, tenantID, "acc_inviter")
+	if err != nil || freshSync.ClaimedInvites != 0 {
+		t.Fatalf("tampered claim from unknown host should fail closed: res=%+v err=%v", freshSync, err)
+	}
+
+	// 7. All 8 TrustNet NUL probes must return ErrInvalidInput.
+	if _, err := svc.CreateInvite(ctx, tenantID, "acc_inviter", trustnet.CreateInviteInput{Label: "bad\x00label"}); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("CreateInvite NUL label = %v, want ErrInvalidInput", err)
+	}
+	if err := svc.RevokeInvite(ctx, tenantID, "acc_inviter", "tinv_\x00bad"); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("RevokeInvite NUL path = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.RespondPeerConsent(ctx, tenantID, "acc_inviter", "tpeer_\x00bad", "approve", "Ok"); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("RespondPeerConsent NUL path = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.RevokePeer(ctx, tenantID, "acc_inviter", "tpeer_\x00bad"); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("RevokePeer NUL path = %v, want ErrInvalidInput", err)
+	}
+	if _, _, err := svc.ListGroupMessages(ctx, tenantID, "acc_inviter", "tgrp_\x00bad"); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("ListGroupMessages NUL path = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.ApproveExchange(ctx, tenantID, "acc_inviter", "ta2a_\x00bad", ""); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("ApproveExchange NUL path = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.RejectExchange(ctx, tenantID, "acc_inviter", "ta2a_\x00bad"); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("RejectExchange NUL path = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.ListExchanges(ctx, tenantID, "acc_inviter", "tpeer_\x00bad", ""); !errors.Is(err, trustnet.ErrInvalidInput) {
+		t.Fatalf("ListExchanges NUL peer query = %v, want ErrInvalidInput", err)
 	}
 }

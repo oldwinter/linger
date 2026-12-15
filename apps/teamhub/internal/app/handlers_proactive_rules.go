@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
@@ -43,8 +44,19 @@ func (a *App) createProactiveRule(c *gin.Context) {
 		return
 	}
 	note := "Confirmed permanent rule from conversation"
-	if request.Note != nil && strings.TrimSpace(*request.Note) != "" {
-		note = strings.TrimSpace(*request.Note)
+	if request.Note != nil {
+		if !utf8.ValidString(*request.Note) || strings.ContainsRune(*request.Note, 0) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "note must be valid UTF-8 without NUL bytes")
+			return
+		}
+		trimmedNote := strings.TrimSpace(*request.Note)
+		if utf8.RuneCountInString(trimmedNote) > 4000 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "note must be at most 4000 characters")
+			return
+		}
+		if trimmedNote != "" {
+			note = trimmedNote
+		}
 	}
 	a.captureVaultPreMutation(c, vaultmirror.TriggerPreRulesEdit, "", note)
 	if _, err := a.proactive.AddHumanRule(c.Request.Context(), owner, request.Text, note); err != nil {

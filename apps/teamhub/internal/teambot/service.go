@@ -165,16 +165,31 @@ func (s *Service) PublishBot(ctx context.Context, caller CallerContext, in Publi
 	if !caller.CanManage() || caller.IsAuditor() {
 		return TeamBot{}, ErrForbidden
 	}
+	if err := validateTeamBotStrings(
+		in.SourceAgentActorID, in.Slug, in.DisplayName, in.Description,
+		in.VisibilityScope, in.SharedInstructions, in.LeakGuardMode,
+	); err != nil {
+		return TeamBot{}, err
+	}
+	if err := validateTeamBotStringLists(
+		in.AllowedGroups, in.SharedSkillIDs, in.SharedDocumentIDs, in.EnterpriseConnectorIDs,
+	); err != nil {
+		return TeamBot{}, err
+	}
 	slug := strings.ToLower(strings.TrimSpace(in.Slug))
 	if !slugPattern.MatchString(slug) {
 		return TeamBot{}, fmt.Errorf("%w: slug must match ^[a-z0-9][a-z0-9_-]{1,62}$", ErrInvalidInput)
 	}
 	displayName := strings.TrimSpace(in.DisplayName)
-	if displayName == "" || len([]rune(displayName)) > 120 {
+	if displayName == "" || utf8.RuneCountInString(displayName) > 120 {
 		return TeamBot{}, fmt.Errorf("%w: display_name is required (1..120 chars)", ErrInvalidInput)
 	}
+	description := strings.TrimSpace(in.Description)
+	if utf8.RuneCountInString(description) > 1000 {
+		return TeamBot{}, fmt.Errorf("%w: description must be at most 1000 chars", ErrInvalidInput)
+	}
 	instructions := strings.TrimSpace(in.SharedInstructions)
-	if instructions == "" || len([]rune(instructions)) > 50000 {
+	if instructions == "" || utf8.RuneCountInString(instructions) > 50000 {
 		return TeamBot{}, fmt.Errorf("%w: shared_instructions is required", ErrInvalidInput)
 	}
 	scope := normalizeVisibility(in.VisibilityScope)
@@ -201,7 +216,7 @@ func (s *Service) PublishBot(ctx context.Context, caller CallerContext, in Publi
 		SourceAgentActorID:     strings.TrimSpace(in.SourceAgentActorID),
 		Slug:                   slug,
 		DisplayName:            displayName,
-		Description:            strings.TrimSpace(in.Description),
+		Description:            description,
 		VisibilityScope:        scope,
 		AllowedGroups:          allowedGroups,
 		SharedInstructions:     instructions,
@@ -246,6 +261,15 @@ func (s *Service) UpdateBot(ctx context.Context, caller CallerContext, botID str
 	}
 	if !caller.CanManage() || caller.IsAuditor() {
 		return TeamBot{}, ErrForbidden
+	}
+	if err := validateTeamBotStrings(botID); err != nil {
+		return TeamBot{}, err
+	}
+	if err := validateTeamBotPtrStrings(in.DisplayName, in.Description, in.VisibilityScope, in.SharedInstructions, in.LeakGuardMode, in.Status); err != nil {
+		return TeamBot{}, err
+	}
+	if err := validateTeamBotPtrStringLists(in.AllowedGroups, in.SharedSkillIDs, in.SharedDocumentIDs, in.EnterpriseConnectorIDs); err != nil {
+		return TeamBot{}, err
 	}
 	bot, ok, err := s.repo.GetBot(ctx, caller.TenantID, botID)
 	if err != nil {
@@ -358,6 +382,9 @@ func (s *Service) GetBot(ctx context.Context, caller CallerContext, botID string
 	if err := validateCaller(caller); err != nil {
 		return TeamBot{}, err
 	}
+	if err := validateTeamBotStrings(botID); err != nil {
+		return TeamBot{}, err
+	}
 	bot, ok, err := s.repo.GetBot(ctx, caller.TenantID, botID)
 	if err != nil {
 		return TeamBot{}, err
@@ -393,6 +420,9 @@ func (s *Service) GetPrivateSessionByID(ctx context.Context, caller CallerContex
 	if err := validateCaller(caller); err != nil {
 		return PrivateSessionView{}, err
 	}
+	if err := validateTeamBotStrings(botID, sessionID); err != nil {
+		return PrivateSessionView{}, err
+	}
 	if caller.IsAuditor() {
 		s.recordPrivateAccessDenied(ctx, caller, botID, sessionID, "auditor_blocked")
 		return PrivateSessionView{}, ErrPrivateContextIsolated
@@ -426,6 +456,9 @@ func (s *Service) GetPrivateSessionByID(ctx context.Context, caller CallerContex
 func (s *Service) SendPrivateMessage(ctx context.Context, caller CallerContext, botID, body string) (SendPrivateMessageResult, error) {
 	bot, err := s.requirePrivateBotAccess(ctx, caller, botID)
 	if err != nil {
+		return SendPrivateMessageResult{}, err
+	}
+	if err := validateTeamBotStrings(body); err != nil {
 		return SendPrivateMessageResult{}, err
 	}
 	trimmed := strings.TrimSpace(body)
@@ -508,6 +541,9 @@ func (s *Service) UpsertPrivateMemory(ctx context.Context, caller CallerContext,
 	if err != nil {
 		return PrivateMemory{}, err
 	}
+	if err := validateTeamBotStrings(in.MemoryKey, in.Content); err != nil {
+		return PrivateMemory{}, err
+	}
 	memKey := strings.TrimSpace(in.MemoryKey)
 	content := strings.TrimSpace(in.Content)
 	if memKey == "" || len([]rune(memKey)) > 120 || content == "" || len([]rune(content)) > 8000 {
@@ -541,6 +577,9 @@ func (s *Service) DeletePrivateMemory(ctx context.Context, caller CallerContext,
 	if err != nil {
 		return err
 	}
+	if err := validateTeamBotStrings(memoryID); err != nil {
+		return err
+	}
 	return s.repo.DeletePrivateMemory(ctx, caller.TenantID, bot.ID, caller.AccountID, strings.TrimSpace(memoryID))
 }
 
@@ -548,6 +587,12 @@ func (s *Service) DeletePrivateMemory(ctx context.Context, caller CallerContext,
 func (s *Service) UpsertPrivateConnector(ctx context.Context, caller CallerContext, botID string, in UpsertPrivateConnectorInput) (PrivateConnector, error) {
 	bot, err := s.requirePrivateBotAccess(ctx, caller, botID)
 	if err != nil {
+		return PrivateConnector{}, err
+	}
+	if err := validateTeamBotStrings(in.ConnectorID, in.ConnectorLabel); err != nil {
+		return PrivateConnector{}, err
+	}
+	if err := validateTeamBotStringLists(in.Scopes); err != nil {
 		return PrivateConnector{}, err
 	}
 	connID := strings.TrimSpace(in.ConnectorID)
@@ -575,6 +620,9 @@ func (s *Service) DeletePrivateConnector(ctx context.Context, caller CallerConte
 	if err != nil {
 		return err
 	}
+	if err := validateTeamBotStrings(connectorID); err != nil {
+		return err
+	}
 	return s.repo.DeletePrivateConnector(ctx, caller.TenantID, bot.ID, caller.AccountID, strings.TrimSpace(connectorID))
 }
 
@@ -590,6 +638,12 @@ func (s *Service) CheckPublicChannelMessage(ctx context.Context, caller CallerCo
 	}
 	if !caller.CanManage() || caller.IsAuditor() {
 		return PublicChannelCheckResult{}, ErrForbidden
+	}
+	if err := validateTeamBotStrings(botID, in.RoomID, in.CandidateBody); err != nil {
+		return PublicChannelCheckResult{}, err
+	}
+	if err := validateTeamBotStringLists(in.RoomContextBodies); err != nil {
+		return PublicChannelCheckResult{}, err
 	}
 	bot, ok, err := s.repo.GetBot(ctx, caller.TenantID, botID)
 	if err != nil {
@@ -623,6 +677,9 @@ func (s *Service) CheckAgentPublicRoomMessage(
 ) (sanitizedBody string, modified bool, err error) {
 	if s == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
 		return candidateBody, false, nil
+	}
+	if err := validateTeamBotStrings(tenantID, agentActorID); err != nil {
+		return "", false, err
 	}
 	bot, ok, lookupErr := s.repo.GetBotBySourceAgent(ctx, tenantID, agentActorID)
 	if lookupErr != nil {
@@ -778,6 +835,12 @@ func (s *Service) SubmitKnowledgeContribution(ctx context.Context, caller Caller
 	if err != nil {
 		return KnowledgeContribution{}, err
 	}
+	if err := validateTeamBotStrings(in.Title, in.Summary, in.ContentMarkdown); err != nil {
+		return KnowledgeContribution{}, err
+	}
+	if err := validateTeamBotStringLists(in.Tags); err != nil {
+		return KnowledgeContribution{}, err
+	}
 	title := strings.TrimSpace(in.Title)
 	content := strings.TrimSpace(in.ContentMarkdown)
 	summary := strings.TrimSpace(in.Summary)
@@ -849,6 +912,9 @@ func (s *Service) ReviewKnowledgeContribution(
 	if !caller.CanManage() || caller.IsAuditor() {
 		return KnowledgeContribution{}, nil, ErrForbidden
 	}
+	if err := validateTeamBotStrings(botID, contributionID, in.Decision, in.EditedContentMarkdown, in.ReviewNote); err != nil {
+		return KnowledgeContribution{}, nil, err
+	}
 	bot, ok, err := s.repo.GetBot(ctx, caller.TenantID, botID)
 	if err != nil {
 		return KnowledgeContribution{}, nil, err
@@ -891,9 +957,6 @@ func (s *Service) ReviewKnowledgeContribution(
 			finalMarkdown = edited
 		}
 		contrib.Status = ContributionStatusApproved
-		if err := s.repo.UpdateKnowledgeContribution(ctx, contrib); err != nil {
-			return KnowledgeContribution{}, nil, err
-		}
 		entry := SharedKnowledge{
 			ID:                   newID("tbsk"),
 			TeamBotID:            bot.ID,
@@ -907,21 +970,17 @@ func (s *Service) ReviewKnowledgeContribution(
 			ApprovedAt:           now,
 			CreatedAt:            now,
 		}
-		if err := s.repo.CreateSharedKnowledge(ctx, entry); err != nil {
-			return KnowledgeContribution{}, nil, err
-		}
-		bot.KnowledgeRevision++
-		bot.UpdatedByAccountID = caller.AccountID
-		bot.UpdatedAt = now
-		if err := s.repo.UpdateBot(ctx, bot); err != nil {
-			return KnowledgeContribution{}, nil, err
-		}
 		promoted = &entry
 	} else {
 		contrib.Status = ContributionStatusRejected
-		if err := s.repo.UpdateKnowledgeContribution(ctx, contrib); err != nil {
-			return KnowledgeContribution{}, nil, err
-		}
+	}
+
+	newRev, err := s.repo.ReviewKnowledgeContributionAtomic(ctx, contrib, promoted, caller.AccountID, now)
+	if err != nil {
+		return KnowledgeContribution{}, nil, err
+	}
+	if newRev > 0 {
+		bot.KnowledgeRevision = newRev
 	}
 
 	s.emitAudit(ctx, AuditEvent{
@@ -952,6 +1011,9 @@ func (s *Service) ListLeakAudits(ctx context.Context, caller CallerContext, botI
 	if !caller.CanManage() && !caller.IsAuditor() {
 		return nil, ErrForbidden
 	}
+	if err := validateTeamBotStrings(botID); err != nil {
+		return nil, err
+	}
 	if _, ok, err := s.repo.GetBot(ctx, caller.TenantID, botID); err != nil {
 		return nil, err
 	} else if !ok {
@@ -962,6 +1024,9 @@ func (s *Service) ListLeakAudits(ctx context.Context, caller CallerContext, botI
 
 func (s *Service) requirePrivateBotAccess(ctx context.Context, caller CallerContext, botID string) (TeamBot, error) {
 	if err := validateCaller(caller); err != nil {
+		return TeamBot{}, err
+	}
+	if err := validateTeamBotStrings(botID); err != nil {
 		return TeamBot{}, err
 	}
 	if caller.IsAuditor() {
@@ -1167,6 +1232,51 @@ func canViewBot(caller CallerContext, bot TeamBot) bool {
 func validateCaller(c CallerContext) error {
 	if strings.TrimSpace(c.TenantID) == "" || strings.TrimSpace(c.AccountID) == "" {
 		return ErrInvalidInput
+	}
+	if err := validateTeamBotStrings(c.TenantID, c.OrgID, c.AccountID, c.ActorID, c.Email, c.OrgRole); err != nil {
+		return err
+	}
+	return validateTeamBotStringLists(c.Groups)
+}
+
+func validateTeamBotStrings(values ...string) error {
+	for _, v := range values {
+		if !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+			return fmt.Errorf("%w: text must be valid UTF-8 without NUL bytes", ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
+func validateTeamBotPtrStrings(values ...*string) error {
+	for _, v := range values {
+		if v == nil {
+			continue
+		}
+		if err := validateTeamBotStrings(*v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateTeamBotStringLists(lists ...[]string) error {
+	for _, list := range lists {
+		if err := validateTeamBotStrings(list...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateTeamBotPtrStringLists(lists ...*[]string) error {
+	for _, list := range lists {
+		if list == nil {
+			continue
+		}
+		if err := validateTeamBotStrings(*list...); err != nil {
+			return err
+		}
 	}
 	return nil
 }

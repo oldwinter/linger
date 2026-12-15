@@ -117,6 +117,9 @@ func (s *Service) recordBlockedAirgap(accountID, endpointURL, kind string) {
 
 // EnsureIdentity loads or creates the owner's static X25519 peer identity.
 func (s *Service) EnsureIdentity(ctx context.Context, tenantID, accountID, displayName string) (LocalIdentity, StaticKeypair, error) {
+	if err := validateTrustStrings(tenantID, accountID, displayName); err != nil {
+		return LocalIdentity{}, StaticKeypair{}, err
+	}
 	if s.box == nil {
 		return LocalIdentity{}, StaticKeypair{}, ErrSecretBoxUnavailable
 	}
@@ -242,6 +245,9 @@ type CreateInviteInput struct {
 // its SHA-256 hash, and optionally publishes opaque client-encrypted metadata
 // to Companion Cloud when online (never sending any traffic when Air-Gapped).
 func (s *Service) CreateInvite(ctx context.Context, tenantID, accountID string, in CreateInviteInput) (InviteRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, in.DisplayName, in.Label); err != nil {
+		return InviteRecord{}, err
+	}
 	id, kp, err := s.EnsureIdentity(ctx, tenantID, accountID, in.DisplayName)
 	if err != nil {
 		return InviteRecord{}, err
@@ -256,7 +262,7 @@ func (s *Service) CreateInvite(ctx context.Context, tenantID, accountID string, 
 		}
 	}
 	label := strings.TrimSpace(in.Label)
-	if len(label) > 120 {
+	if len([]rune(label)) > 120 {
 		return InviteRecord{}, ErrInvalidInput
 	}
 	code, codeHash, err := GenerateInviteCode()
@@ -331,6 +337,9 @@ func (s *Service) ListInvites(ctx context.Context, tenantID, accountID string) (
 
 // RevokeInvite cancels an unused one-time invite locally and (when online) on Companion Cloud.
 func (s *Service) RevokeInvite(ctx context.Context, tenantID, accountID, inviteID string) error {
+	if err := validateTrustStrings(tenantID, accountID, inviteID); err != nil {
+		return err
+	}
 	inv, found, err := s.repo.GetInvite(ctx, tenantID, accountID, inviteID)
 	if err != nil {
 		return err
@@ -361,6 +370,9 @@ type RedeemInviteInput struct {
 // consent, and creates the peer in pending_remote_consent state until the inviter also
 // explicitly approves (mutual bidirectional consent).
 func (s *Service) RedeemInvite(ctx context.Context, tenantID, accountID string, in RedeemInviteInput) (PeerRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, in.InviteInput, in.LocalDisplayName, in.PeerDisplayName); err != nil {
+		return PeerRecord{}, err
+	}
 	parsed, err := ParseInviteInput(in.InviteInput)
 	if err != nil {
 		return PeerRecord{}, ErrInvalidInput
@@ -521,15 +533,12 @@ func (s *Service) RedeemInvite(ctx context.Context, tenantID, accountID string, 
 		acceptorPeer.ID = existing.ID
 		acceptorPeer.CreatedAt = existing.CreatedAt
 	}
-	if err := s.repo.UpsertPeer(ctx, acceptorPeer); err != nil {
-		return PeerRecord{}, err
-	}
 
-	// If this invite lives in the same TeamHub repository (same deployment / test),
-	// mark the invite claimed and materialize a pending_local_consent entry on the
-	// inviter's account so the inviter MUST explicitly click Approve!
+	// For same-instance invites, atomically claim the single-use invite BEFORE
+	// persisting either peer record so concurrent redemptions cannot double-redeem.
+	var inviterPeer PeerRecord
 	if localInvFound {
-		inviterPeer := PeerRecord{
+		inviterPeer = PeerRecord{
 			ID:                   newID("tpeer"),
 			TenantID:             localInv.TenantID,
 			AccountID:            localInv.AccountID,
@@ -550,13 +559,18 @@ func (s *Service) RedeemInvite(ctx context.Context, tenantID, accountID string, 
 			inviterPeer.ID = existing.ID
 			inviterPeer.CreatedAt = existing.CreatedAt
 		}
+		if _, claimErr := s.repo.ClaimLocalInviteAtomic(ctx, parsed.CodeHash, inviterPeer.ID, now); claimErr != nil {
+			return PeerRecord{}, claimErr
+		}
+	}
+
+	if err := s.repo.UpsertPeer(ctx, acceptorPeer); err != nil {
+		return PeerRecord{}, err
+	}
+	if localInvFound {
 		if err := s.repo.UpsertPeer(ctx, inviterPeer); err != nil {
 			return PeerRecord{}, err
 		}
-		localInv.Status = InviteStatusClaimed
-		localInv.ClaimedByPeerID = inviterPeer.ID
-		localInv.UpdatedAt = now
-		_ = s.repo.UpdateInvite(ctx, localInv)
 	}
 
 	return acceptorPeer, nil
@@ -570,6 +584,9 @@ func (s *Service) ListPeers(ctx context.Context, tenantID, accountID string) ([]
 // RespondPeerConsent records the owner's explicit consent decision ("approve" or "reject").
 // Mutual explicit consent transitions status to "active" only once both sides approve.
 func (s *Service) RespondPeerConsent(ctx context.Context, tenantID, accountID, peerID, decision, displayName string) (PeerRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, peerID, decision, displayName); err != nil {
+		return PeerRecord{}, err
+	}
 	peer, found, err := s.repo.GetPeer(ctx, tenantID, accountID, peerID)
 	if err != nil {
 		return PeerRecord{}, err
@@ -582,7 +599,7 @@ func (s *Service) RespondPeerConsent(ctx context.Context, tenantID, accountID, p
 	}
 	now := s.now().UTC()
 	if trimmed := strings.TrimSpace(displayName); trimmed != "" {
-		if len(trimmed) > 120 {
+		if len([]rune(trimmed)) > 120 {
 			return PeerRecord{}, ErrInvalidInput
 		}
 		peer.DisplayName = trimmed
@@ -678,6 +695,9 @@ func (s *Service) deliverConsentReceiptToCloud(ctx context.Context, tenantID, ac
 // RevokePeer immediately revokes trust for a peer in one click: cancels pending
 // outbound disclosures, rejects future packets, and notifies Companion Cloud when online.
 func (s *Service) RevokePeer(ctx context.Context, tenantID, accountID, peerID string) (PeerRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, peerID); err != nil {
+		return PeerRecord{}, err
+	}
 	peer, found, err := s.repo.GetPeer(ctx, tenantID, accountID, peerID)
 	if err != nil {
 		return PeerRecord{}, err
@@ -761,6 +781,9 @@ func (s *Service) stageOutboundExchange(
 	fileSize int64,
 	fileSHA string,
 ) (ExchangeRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, peerID, groupContextID, protocol, fileName, fileSHA); err != nil {
+		return ExchangeRecord{}, err
+	}
 	if s.box == nil {
 		return ExchangeRecord{}, ErrSecretBoxUnavailable
 	}
@@ -840,6 +863,9 @@ func (s *Service) stageOutboundExchange(
 //     a sealed wire envelope for direct peer delivery.
 //   - For inbound exchanges: accepts a received proposal/file.
 func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exchangeID, expectedPayloadSHA256 string) (ExchangeRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, exchangeID, expectedPayloadSHA256); err != nil {
+		return ExchangeRecord{}, err
+	}
 	if s.box == nil {
 		return ExchangeRecord{}, ErrSecretBoxUnavailable
 	}
@@ -856,17 +882,20 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 	now := s.now().UTC()
 
 	if ex.Direction == DirectionInbound {
-		if ex.Status != ExchangeStatusReceivedPendingAccept {
-			return ExchangeRecord{}, ErrConflict
+		claimed, claimErr := s.repo.ClaimExchangeTransition(ctx, ExchangeTransitionInput{
+			TenantID:       tenantID,
+			AccountID:      accountID,
+			ExchangeID:     ex.ID,
+			ExpectedStatus: ExchangeStatusReceivedPendingAccept,
+			NextStatus:     ExchangeStatusAccepted,
+			DecidedAt:      now,
+			Now:            now,
+		})
+		if claimErr != nil {
+			return ExchangeRecord{}, claimErr
 		}
-		ex.Status = ExchangeStatusAccepted
-		ex.DecidedAt = &now
-		ex.UpdatedAt = now
-		if err := s.repo.UpdateExchange(ctx, ex); err != nil {
-			return ExchangeRecord{}, err
-		}
-		ex.PayloadPreview = s.decryptPayloadPreview(ex)
-		return ex, nil
+		claimed.PayloadPreview = s.decryptPayloadPreview(claimed)
+		return claimed, nil
 	}
 
 	if ex.Status != ExchangeStatusPendingOwnerApproval {
@@ -889,9 +918,14 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 	link := s.resolveCompanionLink(ctx, tenantID, accountID)
 	if link.AirGapped {
 		s.recordBlockedAirgap(accountID, link.EndpointURL, "a2a_"+ex.Protocol)
-		ex.Status = ExchangeStatusBlockedAirgap
-		ex.UpdatedAt = now
-		_ = s.repo.UpdateExchange(ctx, ex)
+		_, _ = s.repo.ClaimExchangeTransition(ctx, ExchangeTransitionInput{
+			TenantID:       tenantID,
+			AccountID:      accountID,
+			ExchangeID:     ex.ID,
+			ExpectedStatus: ExchangeStatusPendingOwnerApproval,
+			NextStatus:     ExchangeStatusBlockedAirgap,
+			Now:            now,
+		})
 		return ExchangeRecord{}, ErrAirGapped
 	}
 
@@ -931,13 +965,38 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 	}
 	wireB64 := base64.RawURLEncoding.EncodeToString(sealedWire)
 
-	remoteEnvID := ""
+	// Atomically claim the pending_owner_approval -> approved_and_sent transition
+	// BEFORE depositing to Companion Cloud so concurrent approvals cannot race
+	// and duplicate outbound dispatches.
+	claimed, err := s.repo.ClaimExchangeTransition(ctx, ExchangeTransitionInput{
+		TenantID:        tenantID,
+		AccountID:       accountID,
+		ExchangeID:      ex.ID,
+		ExpectedStatus:  ExchangeStatusPendingOwnerApproval,
+		NextStatus:      ExchangeStatusApprovedAndSent,
+		WireEnvelopeB64: wireB64,
+		SetApproved:     true,
+		DecidedAt:       now,
+		Now:             now,
+	})
+	if err != nil {
+		return ExchangeRecord{}, err
+	}
+
 	if strings.TrimSpace(link.EndpointURL) != "" && strings.TrimSpace(link.AuthToken) != "" && s.cloud != nil {
+		rollback := func(targetStatus string) {
+			claimed.Status = targetStatus
+			claimed.WireEnvelopeB64 = ""
+			claimed.ApprovedAt = nil
+			claimed.DecidedAt = nil
+			claimed.UpdatedAt = now
+			_ = s.repo.UpdateExchange(ctx, claimed)
+		}
 		if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil {
 			if errors.Is(regErr, ErrAirGapped) {
-				ex.Status = ExchangeStatusBlockedAirgap
-				ex.UpdatedAt = now
-				_ = s.repo.UpdateExchange(ctx, ex)
+				rollback(ExchangeStatusBlockedAirgap)
+			} else {
+				rollback(ExchangeStatusPendingOwnerApproval)
 			}
 			return ExchangeRecord{}, regErr
 		}
@@ -955,30 +1014,30 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 		})
 		if cloudErr != nil {
 			if errors.Is(cloudErr, ErrAirGapped) {
-				ex.Status = ExchangeStatusBlockedAirgap
-				ex.UpdatedAt = now
-				_ = s.repo.UpdateExchange(ctx, ex)
+				rollback(ExchangeStatusBlockedAirgap)
+			} else {
+				rollback(ExchangeStatusPendingOwnerApproval)
 			}
 			return ExchangeRecord{}, cloudErr
 		}
-		remoteEnvID = deposited.EnvelopeID
+		if deposited.EnvelopeID != "" {
+			claimed.RemoteEnvelopeID = deposited.EnvelopeID
+			claimed.UpdatedAt = now
+			if upErr := s.repo.UpdateExchange(ctx, claimed); upErr != nil {
+				return ExchangeRecord{}, upErr
+			}
+		}
 	}
 
-	ex.Status = ExchangeStatusApprovedAndSent
-	ex.WireEnvelopeB64 = wireB64
-	ex.RemoteEnvelopeID = remoteEnvID
-	ex.ApprovedAt = &now
-	ex.DecidedAt = &now
-	ex.UpdatedAt = now
-	if err := s.repo.UpdateExchange(ctx, ex); err != nil {
-		return ExchangeRecord{}, err
-	}
-	ex.PayloadPreview = buildPayloadPreview(ex.Protocol, rawPayload)
-	return ex, nil
+	claimed.PayloadPreview = buildPayloadPreview(claimed.Protocol, rawPayload)
+	return claimed, nil
 }
 
 // RejectExchange rejects a staged outbound disclosure (0 bytes sent) or declines an incoming peer exchange.
 func (s *Service) RejectExchange(ctx context.Context, tenantID, accountID, exchangeID string) (ExchangeRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, exchangeID); err != nil {
+		return ExchangeRecord{}, err
+	}
 	ex, found, err := s.repo.GetExchange(ctx, tenantID, accountID, exchangeID)
 	if err != nil {
 		return ExchangeRecord{}, err
@@ -987,28 +1046,33 @@ func (s *Service) RejectExchange(ctx context.Context, tenantID, accountID, excha
 		return ExchangeRecord{}, ErrNotFound
 	}
 	now := s.now().UTC()
+	expectedStatus := ExchangeStatusReceivedPendingAccept
+	nextStatus := ExchangeStatusRejected
 	if ex.Direction == DirectionOutbound {
-		if ex.Status != ExchangeStatusPendingOwnerApproval {
-			return ExchangeRecord{}, ErrConflict
-		}
-		ex.Status = ExchangeStatusRejectedByOwner
-	} else {
-		if ex.Status != ExchangeStatusReceivedPendingAccept {
-			return ExchangeRecord{}, ErrConflict
-		}
-		ex.Status = ExchangeStatusRejected
+		expectedStatus = ExchangeStatusPendingOwnerApproval
+		nextStatus = ExchangeStatusRejectedByOwner
 	}
-	ex.DecidedAt = &now
-	ex.UpdatedAt = now
-	if err := s.repo.UpdateExchange(ctx, ex); err != nil {
+	claimed, err := s.repo.ClaimExchangeTransition(ctx, ExchangeTransitionInput{
+		TenantID:       tenantID,
+		AccountID:      accountID,
+		ExchangeID:     ex.ID,
+		ExpectedStatus: expectedStatus,
+		NextStatus:     nextStatus,
+		DecidedAt:      now,
+		Now:            now,
+	})
+	if err != nil {
 		return ExchangeRecord{}, err
 	}
-	ex.PayloadPreview = s.decryptPayloadPreview(ex)
-	return ex, nil
+	claimed.PayloadPreview = s.decryptPayloadPreview(claimed)
+	return claimed, nil
 }
 
 // ListExchanges returns outbound and inbound A2A exchanges with safe previews.
 func (s *Service) ListExchanges(ctx context.Context, tenantID, accountID, peerID, status string) ([]ExchangeRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, peerID, status); err != nil {
+		return nil, err
+	}
 	items, err := s.repo.ListExchanges(ctx, tenantID, accountID, peerID, status)
 	if err != nil {
 		return nil, err
@@ -1026,6 +1090,9 @@ func (s *Service) ReceiveInboundEnvelope(
 	ctx context.Context,
 	tenantID, accountID, senderHostID, ciphertextB64, remoteEnvelopeID string,
 ) (ExchangeRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, senderHostID, ciphertextB64, remoteEnvelopeID); err != nil {
+		return ExchangeRecord{}, err
+	}
 	if s.box == nil {
 		return ExchangeRecord{}, ErrSecretBoxUnavailable
 	}
@@ -1112,6 +1179,9 @@ func (s *Service) ReceiveInboundEnvelope(
 		if err := VerifyFileTransferIntegrity(p); err != nil {
 			return ExchangeRecord{}, err
 		}
+		p.FileName = strings.TrimSpace(p.FileName)
+		p.MediaType = strings.TrimSpace(p.MediaType)
+		p.Note = strings.TrimSpace(p.Note)
 		validated = p
 		fileName = p.FileName
 		fileSize = p.SizeBytes
@@ -1143,20 +1213,30 @@ func (s *Service) ReceiveInboundEnvelope(
 	if err != nil {
 		return ExchangeRecord{}, err
 	}
+	storedRemoteID, remoteKey, cipherTag, err := formatInboundDedupKeys(remoteEnvelopeID, rawCipher)
+	if err != nil {
+		return ExchangeRecord{}, err
+	}
+	localGroupID := ""
+	if candidateGroupID := strings.TrimSpace(inner.GroupContextID); candidateGroupID != "" && isValidTrustText(candidateGroupID) {
+		if _, owned, gErr := s.repo.GetGroupContext(ctx, tenantID, accountID, candidateGroupID); gErr == nil && owned {
+			localGroupID = candidateGroupID
+		}
+	}
 	now := s.now().UTC()
 	rec := ExchangeRecord{
 		ID:                exID,
 		TenantID:          tenantID,
 		AccountID:         accountID,
 		PeerID:            peer.ID,
-		GroupContextID:    inner.GroupContextID,
+		GroupContextID:    localGroupID,
 		Direction:         DirectionInbound,
 		Protocol:          protocol,
 		Status:            ExchangeStatusReceivedPendingAccept,
 		DisclosureSummary: BuildDisclosureSummary(protocol, validated),
 		PayloadSHA256:     payloadHash,
 		PayloadSealed:     sealedLocal,
-		RemoteEnvelopeID:  strings.TrimSpace(remoteEnvelopeID),
+		RemoteEnvelopeID:  storedRemoteID,
 		FileName:          fileName,
 		FileSizeBytes:     fileSize,
 		FileSHA256:        fileSHA,
@@ -1164,7 +1244,7 @@ func (s *Service) ReceiveInboundEnvelope(
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
-	if err := s.repo.CreateExchange(ctx, rec); err != nil {
+	if err := s.repo.CreateInboundExchangeIfNew(ctx, rec, remoteKey, cipherTag); err != nil {
 		return ExchangeRecord{}, err
 	}
 	return rec, nil
@@ -1211,14 +1291,16 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 			if decErr != nil || HostIDFromPublicKey(peerPub) != remote.ClaimedByHostID {
 				continue
 			}
-			peerName := "Trusted Contact"
-			if rawClaim, bErr := base64.RawURLEncoding.DecodeString(remote.ClaimEnvelopeB64); bErr == nil {
-				if plainClaim, oErr := OpenA2APacket(kp, peerPub, "trust_claim", rawClaim); oErr == nil {
-					var cp InviteClaimPayload
-					if json.Unmarshal(plainClaim, &cp) == nil && strings.TrimSpace(cp.DisplayName) != "" {
-						peerName = strings.TrimSpace(cp.DisplayName)
-					}
-				}
+			existingPeer, peerExists, pErr := s.repo.GetPeerByHostID(ctx, tenantID, accountID, remote.ClaimedByHostID)
+			if pErr != nil {
+				continue
+			}
+			if peerExists && (existingPeer.Status == PeerStatusRevoked || existingPeer.Status == PeerStatusActive) {
+				continue
+			}
+			peerName, claimOK := verifyCloudInviteClaim(kp, peerPub, inv, remote)
+			if !claimOK {
+				continue
 			}
 			peerRec := PeerRecord{
 				ID:                   newID("tpeer"),
@@ -1236,6 +1318,10 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 				InviteID:             inv.ID,
 				CreatedAt:            now,
 				UpdatedAt:            now,
+			}
+			if peerExists {
+				peerRec.ID = existingPeer.ID
+				peerRec.CreatedAt = existingPeer.CreatedAt
 			}
 			if err := s.repo.UpsertPeer(ctx, peerRec); err == nil {
 				inv.Status = InviteStatusClaimed
@@ -1292,7 +1378,8 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 					ackedInPage++
 				}
 				receivedCount++
-			case errors.Is(recvErr, ErrDecryptFailed), errors.Is(recvErr, ErrInvalidInput), errors.Is(recvErr, ErrPeerRevoked):
+			case errors.Is(recvErr, ErrDecryptFailed), errors.Is(recvErr, ErrInvalidInput), errors.Is(recvErr, ErrPeerRevoked),
+				errors.Is(recvErr, ErrConflict), errors.Is(recvErr, ErrSecretScanBlocked), errors.Is(recvErr, ErrCalendarTitleLeak):
 				if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
 					ackedInPage++
 				}

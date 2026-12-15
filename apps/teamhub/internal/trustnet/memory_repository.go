@@ -130,6 +130,38 @@ func (m *MemoryRepository) UpdateInvite(_ context.Context, inv InviteRecord) err
 	return nil
 }
 
+// ClaimLocalInviteAtomic atomically claims a pending, unexpired invite by codeHash.
+func (m *MemoryRepository) ClaimLocalInviteAtomic(_ context.Context, codeHash, claimedByPeerID string, now time.Time) (InviteRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, inv := range m.invites {
+		if inv.InviteCodeHash != codeHash {
+			continue
+		}
+		if inv.Status == InviteStatusRevoked {
+			return InviteRecord{}, ErrInviteRevoked
+		}
+		if inv.Status == InviteStatusClaimed {
+			return InviteRecord{}, ErrInviteUsed
+		}
+		if !inv.ExpiresAt.After(now) {
+			inv.Status = InviteStatusExpired
+			inv.UpdatedAt = now
+			m.invites[id] = inv
+			return InviteRecord{}, ErrInviteExpired
+		}
+		if inv.Status != InviteStatusPending {
+			return InviteRecord{}, ErrInviteUsed
+		}
+		inv.Status = InviteStatusClaimed
+		inv.ClaimedByPeerID = claimedByPeerID
+		inv.UpdatedAt = now
+		m.invites[id] = inv
+		return inv, nil
+	}
+	return InviteRecord{}, ErrNotFound
+}
+
 // UpsertPeer executes UpsertPeer against the in-memory Trusted Network repository.
 func (m *MemoryRepository) UpsertPeer(_ context.Context, peer PeerRecord) error {
 	m.mu.Lock()
@@ -233,6 +265,28 @@ func (m *MemoryRepository) CreateExchange(_ context.Context, ex ExchangeRecord) 
 	return nil
 }
 
+// CreateInboundExchangeIfNew atomically deduplicates an inbound exchange by
+// normalized remote envelope ID and ciphertext digest before inserting.
+func (m *MemoryRepository) CreateInboundExchangeIfNew(_ context.Context, ex ExchangeRecord, remoteKey, cipherTag string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.exchanges {
+		if existing.TenantID != ex.TenantID || existing.AccountID != ex.AccountID || existing.Direction != DirectionInbound {
+			continue
+		}
+		existingRemote, existingCipher := splitInboundDedupKeys(existing.RemoteEnvelopeID)
+		if (remoteKey != "" && existingRemote == remoteKey) ||
+			(cipherTag != "" && existingCipher == cipherTag) ||
+			(ex.RemoteEnvelopeID != "" && existing.RemoteEnvelopeID == ex.RemoteEnvelopeID) {
+			return ErrConflict
+		}
+	}
+	cp := ex
+	cp.PayloadSealed = append([]byte(nil), ex.PayloadSealed...)
+	m.exchanges[ex.ID] = cp
+	return nil
+}
+
 // GetExchange executes GetExchange against the in-memory Trusted Network repository.
 func (m *MemoryRepository) GetExchange(_ context.Context, tenantID, accountID, exchangeID string) (ExchangeRecord, bool, error) {
 	m.mu.RLock()
@@ -290,6 +344,36 @@ func (m *MemoryRepository) UpdateExchange(_ context.Context, ex ExchangeRecord) 
 	cp.PayloadSealed = append([]byte(nil), ex.PayloadSealed...)
 	m.exchanges[ex.ID] = cp
 	return nil
+}
+
+// ClaimExchangeTransition atomically transitions an exchange from expectedStatus to nextStatus.
+func (m *MemoryRepository) ClaimExchangeTransition(_ context.Context, in ExchangeTransitionInput) (ExchangeRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ex, ok := m.exchanges[in.ExchangeID]
+	if !ok || ex.TenantID != in.TenantID || ex.AccountID != in.AccountID {
+		return ExchangeRecord{}, ErrNotFound
+	}
+	if ex.Status != in.ExpectedStatus {
+		return ExchangeRecord{}, ErrConflict
+	}
+	ex.Status = in.NextStatus
+	if in.WireEnvelopeB64 != "" {
+		ex.WireEnvelopeB64 = in.WireEnvelopeB64
+	}
+	if in.SetApproved {
+		ts := in.DecidedAt
+		ex.ApprovedAt = &ts
+	}
+	if !in.DecidedAt.IsZero() {
+		ts := in.DecidedAt
+		ex.DecidedAt = &ts
+	}
+	ex.UpdatedAt = in.Now
+	m.exchanges[ex.ID] = ex
+	cp := ex
+	cp.PayloadSealed = append([]byte(nil), ex.PayloadSealed...)
+	return cp, nil
 }
 
 // CancelPendingOutboundExchangesForPeer executes CancelPendingOutboundExchangesForPeer against the in-memory Trusted Network repository.

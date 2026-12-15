@@ -36,7 +36,11 @@ const (
 	agentBriefingMaxUpstreamJSONBytes   = 24 << 20
 )
 
-var agentBriefingIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+var (
+	agentBriefingIDPattern       = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	agentBriefingLanguagePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
+	agentBriefingMimePattern     = regexp.MustCompile(`^audio/[A-Za-z0-9.+-]{1,48}$`)
+)
 
 type agentBriefingBargeInSender func(
 	ctx context.Context,
@@ -170,32 +174,25 @@ func (a *App) submitAgentBriefingBargeIn(c *gin.Context) {
 	if !a.decodeAgentRequest(c, &req) {
 		return
 	}
-	briefingID := strings.TrimSpace(req.BriefingId)
-	chapterTitle := strings.TrimSpace(req.ChapterTitle)
-	utterance := strings.TrimSpace(req.Utterance)
-	if briefingID == "" || len(briefingID) > 128 {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "briefing_id must be 1 to 128 characters")
+	validated, bargeInErr := validateVoiceBargeInPayload(req.BriefingId, req.ChapterTitle, req.Utterance, req.TargetActorId)
+	if bargeInErr != "" {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, bargeInErr)
 		return
 	}
-	if chapterTitle == "" || utf8.RuneCountInString(chapterTitle) > 240 {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "chapter_title must be 1 to 240 characters")
-		return
-	}
-	if utterance == "" || utf8.RuneCountInString(utterance) > 4000 {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "utterance must be 1 to 4000 characters")
-		return
-	}
-	if req.TargetActorId != nil {
-		targetActorID := strings.TrimSpace(*req.TargetActorId)
-		if targetActorID == "" {
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "target_actor_id must not be empty when provided")
+	chapterTitle := validated.chapterTitle
+	utterance := validated.utterance
+	targetActorID := validated.targetActorID
+	if req.OperationId != nil {
+		rawOpID := strings.TrimSpace(*req.OperationId)
+		if rawOpID != "" && (!utf8.ValidString(rawOpID) || !cliOperationIDPattern.MatchString(rawOpID)) {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "operation_id contains disallowed characters")
 			return
 		}
-		// Never allow an Agent to open or message a Sponsor direct room with another actor.
-		if targetActorID != auth.AgentActorID {
-			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Agent briefing barge-in cannot impersonate Sponsor to message another actor")
-			return
-		}
+	}
+	// Never allow an Agent to open or message a Sponsor direct room with another actor.
+	if targetActorID != "" && targetActorID != auth.AgentActorID {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Agent briefing barge-in cannot impersonate Sponsor to message another actor")
+		return
 	}
 	ctx := c.Request.Context()
 	roomID, err := resolveVoiceCompanionBargeInRoom(ctx, a, ownerAccountID, auth.TenantID, "")
@@ -442,12 +439,31 @@ func (a *App) transcribeAgentBriefingAudio(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "audio_wav_base64 must contain valid WAV audio")
 		return
 	}
-	payload := map[string]any{"audio_wav_base64": trimmedB64}
-	if req.Language != nil && strings.TrimSpace(*req.Language) != "" {
-		payload["language"] = strings.TrimSpace(*req.Language)
+	decodedWav, decErr := base64.StdEncoding.DecodeString(trimmedB64)
+	if decErr != nil || len(decodedWav) < 44 || string(decodedWav[0:4]) != "RIFF" || string(decodedWav[8:12]) != "WAVE" {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "audio_wav_base64 must be standard base64 encoding a RIFF/WAVE audio file")
+		return
 	}
-	if req.MimeType != nil && strings.TrimSpace(*req.MimeType) != "" {
-		payload["mime_type"] = strings.TrimSpace(*req.MimeType)
+	payload := map[string]any{"audio_wav_base64": trimmedB64}
+	if req.Language != nil {
+		lang := strings.TrimSpace(*req.Language)
+		if lang != "" {
+			if !agentBriefingLanguagePattern.MatchString(lang) {
+				a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "language must be a valid BCP-47 tag up to 32 characters")
+				return
+			}
+			payload["language"] = lang
+		}
+	}
+	if req.MimeType != nil {
+		mimeType := strings.ToLower(strings.TrimSpace(*req.MimeType))
+		if mimeType != "" {
+			if !agentBriefingMimePattern.MatchString(mimeType) {
+				a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "mime_type must be a valid audio/* media type")
+				return
+			}
+			payload["mime_type"] = mimeType
+		}
 	}
 	status, raw, _, err := a.callNodeServicesVoiceCompanion(
 		c.Request.Context(),

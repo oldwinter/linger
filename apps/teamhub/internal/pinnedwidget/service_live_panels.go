@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -122,6 +123,9 @@ func (s *Service) ReplyBlock(
 		return Widget{}, LivePanelBlockReply{}, false, err
 	}
 	htmlFragment := RenderPanelSpecHTML(current.Title, normalizedSpec)
+	if _, err := validateHTMLFragment(htmlFragment); err != nil {
+		return Widget{}, LivePanelBlockReply{}, false, err
+	}
 	derivedSummary := BuildSummaryFromPanelSpec(normalizedSpec, current.LastRefreshedAt)
 	summaryBytes, err := encodeAndValidateSummary(&derivedSummary)
 	if err != nil {
@@ -178,9 +182,14 @@ func (s *Service) ReplyBlock(
 func (s *Service) MarkRefreshed(
 	ctx context.Context,
 	tenantID, ownerActorID, widgetID string,
+	expectedUpdatedAt time.Time,
 	status, errCode string,
 	updatedSpec *LivePanelSpec,
 ) (Widget, error) {
+	widgetID = strings.TrimSpace(widgetID)
+	if !isValidPinnedWidgetID(tenantID) || !isValidPinnedWidgetID(ownerActorID) || !isValidPinnedWidgetID(widgetID) {
+		return Widget{}, fmt.Errorf("%w: tenant_id, owner_actor_id, and widget_id are invalid", ErrInvalidInput)
+	}
 	now := s.now()
 	var updated Widget
 	err := s.inTx(ctx, func(q Queries) error {
@@ -193,6 +202,9 @@ func (s *Service) MarkRefreshed(
 		existing, err := getOwnedWidget(ctx, q, tenantID, ownerActorID, widgetID)
 		if err != nil {
 			return err
+		}
+		if !expectedUpdatedAt.IsZero() && !existing.UpdatedAt.Time.Equal(expectedUpdatedAt) {
+			return ErrConflict
 		}
 		w := widgetFromRow(existing)
 		specBytes := existing.PanelSpecJson
@@ -207,6 +219,9 @@ func (s *Service) MarkRefreshed(
 			}
 			templateKind = norm.TemplateKind
 			htmlFragment = RenderPanelSpecHTML(existing.Title, norm)
+			if _, err := validateHTMLFragment(htmlFragment); err != nil {
+				return err
+			}
 			derived := BuildSummaryFromPanelSpec(norm, &now)
 			summaryBytes, err = encodeAndValidateSummary(&derived)
 			if err != nil {
@@ -283,7 +298,13 @@ func (s *Service) CreateShare(
 	if err != nil {
 		return PanelShare{}, err
 	}
+	if len(specBytes) > MaxPanelSpecJSONBytes || estimatePGJSONBTextBytes(specBytes) > MaxPanelSpecJSONBytes {
+		return PanelShare{}, fmt.Errorf("%w: share snapshot spec exceeds %d bytes", ErrPayloadTooLarge, MaxPanelSpecJSONBytes)
+	}
 	snapshotHTML := RenderPanelSpecHTML(title, sanitizedSpec)
+	if _, err := validateHTMLFragment(snapshotHTML); err != nil {
+		return PanelShare{}, err
+	}
 	if htmlFindings := scanLivePanelSecrets("share:html", snapshotHTML); len(htmlFindings) > 0 {
 		return PanelShare{}, &SecretBlockedError{Findings: htmlFindings}
 	}
@@ -291,25 +312,49 @@ func (s *Service) CreateShare(
 	if err != nil {
 		return PanelShare{}, err
 	}
-	row, err := s.queries.InsertLivePanelShare(ctx, store.InsertLivePanelShareParams{
-		ID:                   ids.New("lpshare"),
-		TenantID:             tenantID,
-		WidgetID:             w.ID,
-		OwnerActorID:         ownerActorID,
-		TokenHash:            tokenHash,
-		Title:                title,
-		Description:          desc,
-		SnapshotSpecJson:     specBytes,
-		SnapshotHtml:         snapshotHTML,
-		CompanionSlug:        truncateRunes(strings.TrimSpace(input.CompanionSlug), 160),
-		CompanionPublicUrl:   truncateRunes(strings.TrimSpace(input.CompanionPublicURL), 1024),
-		AllowTeamLiveRefresh: input.AllowTeamLiveRefresh,
+	var share PanelShare
+	err = s.inTx(ctx, func(q Queries) error {
+		if err := q.LockPinnedWidgetsOwner(ctx, store.LockPinnedWidgetsOwnerParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+		}); err != nil {
+			return err
+		}
+		existingShares, err := q.ListLivePanelSharesByWidget(ctx, store.ListLivePanelSharesByWidgetParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			WidgetID:     w.ID,
+		})
+		if err != nil {
+			return err
+		}
+		if len(existingShares) >= MaxActiveSharesPerWidget {
+			return ErrShareLimitReached
+		}
+		row, err := q.InsertLivePanelShare(ctx, store.InsertLivePanelShareParams{
+			ID:                   ids.New("lpshare"),
+			TenantID:             tenantID,
+			WidgetID:             w.ID,
+			OwnerActorID:         ownerActorID,
+			TokenHash:            tokenHash,
+			Title:                title,
+			Description:          desc,
+			SnapshotSpecJson:     specBytes,
+			SnapshotHtml:         snapshotHTML,
+			CompanionSlug:        truncateRunes(strings.TrimSpace(input.CompanionSlug), 160),
+			CompanionPublicUrl:   truncateRunes(strings.TrimSpace(input.CompanionPublicURL), 1024),
+			AllowTeamLiveRefresh: input.AllowTeamLiveRefresh,
+		})
+		if err != nil {
+			return err
+		}
+		share = shareFromRow(row)
+		share.ShareToken = token
+		return nil
 	})
 	if err != nil {
 		return PanelShare{}, err
 	}
-	share := shareFromRow(row)
-	share.ShareToken = token
 	return share, nil
 }
 
@@ -335,11 +380,16 @@ func (s *Service) ListShares(ctx context.Context, tenantID, ownerActorID, widget
 
 // RevokeShare revokes an active share link owned by ownerActorID.
 func (s *Service) RevokeShare(ctx context.Context, tenantID, ownerActorID, widgetID, shareID string) error {
+	widgetID = strings.TrimSpace(widgetID)
+	shareID = strings.TrimSpace(shareID)
+	if !isValidPinnedWidgetID(tenantID) || !isValidPinnedWidgetID(ownerActorID) || !isValidPinnedWidgetID(widgetID) || !isValidPinnedWidgetID(shareID) {
+		return fmt.Errorf("%w: invalid widget_id or share_id", ErrInvalidInput)
+	}
 	affected, err := s.queries.RevokeLivePanelShare(ctx, store.RevokeLivePanelShareParams{
-		ID:           strings.TrimSpace(shareID),
+		ID:           shareID,
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
-		WidgetID:     strings.TrimSpace(widgetID),
+		WidgetID:     widgetID,
 	})
 	if err != nil {
 		return err
@@ -348,6 +398,11 @@ func (s *Service) RevokeShare(ctx context.Context, tenantID, ownerActorID, widge
 		return ErrShareNotFound
 	}
 	return nil
+}
+
+func isValidPinnedWidgetID(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return trimmed != "" && len(trimmed) <= 128 && utf8.ValidString(trimmed) && !hasControlRune(trimmed)
 }
 
 // ReadShareByToken looks up an active Public Garden share by opaque token and returns both frozen snapshot and live source.

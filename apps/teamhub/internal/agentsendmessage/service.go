@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"net/http"
 	"regexp"
@@ -306,26 +307,13 @@ func (s *Service) Send(
 	}
 	if s.publicChannelGuard != nil {
 		if _, directErr := queries.GetDirectRoom(ctx, resolved.documentRoomID()); errors.Is(directErr, pgx.ErrNoRows) {
-			sanitized, modified, blocked, guardErr := s.publicChannelGuard(
-				ctx, resolved.tenantID, resolved.author.ID, resolved.documentRoomID(), content.RawMessage,
+			guardedContent, guardErr := applyPublicChannelGuard(
+				ctx, s.publicChannelGuard, resolved.tenantID, resolved.author.ID, resolved.documentRoomID(), content,
 			)
 			if guardErr != nil {
 				return Result{}, guardErr
 			}
-			if blocked {
-				return Result{}, ErrPublicChannelLeakBlocked
-			}
-			if modified {
-				content.RawMessage = sanitized
-				rewritten := make([]messagecreation.Segment, 0, len(content.Segments)+1)
-				rewritten = append(rewritten, messagecreation.Segment{Type: "text", Content: sanitized})
-				for _, seg := range content.Segments {
-					if seg.Type != "text" {
-						rewritten = append(rewritten, seg)
-					}
-				}
-				content.Segments = rewritten
-			}
+			content = guardedContent
 		} else if directErr != nil {
 			return Result{}, directErr
 		}
@@ -666,4 +654,150 @@ func resultFromPersisted(stored persistedResult, replay bool) Result {
 		Accepted: stored.Accepted, InboxID: stored.InboxID, MessageID: stored.MessageID,
 		Replay: replay, Resources: append([]Resource{}, stored.Resources...),
 	}
+}
+
+const (
+	publicChannelGuardChunkRunes   = 40000
+	publicChannelGuardOverlapRunes = 512
+)
+
+var (
+	htmlBlockTagPattern = regexp.MustCompile(`(?i)</?(?:p|div|br|li|tr|td|th|h[1-6]|section|article|header|footer|pre|blockquote)\b[^>]*>`)
+	htmlAnyTagPattern   = regexp.MustCompile(`<[^>]*>`)
+)
+
+func stripHTMLForGuard(raw string) string {
+	noBlock := htmlBlockTagPattern.ReplaceAllString(raw, "\n")
+	noTags := htmlAnyTagPattern.ReplaceAllString(noBlock, "")
+	return html.UnescapeString(noTags)
+}
+
+func scanTextWithPublicChannelGuard(
+	ctx context.Context,
+	guard PublicChannelGuard,
+	tenantID, authorID, roomID, text string,
+) (string, bool, error) {
+	if strings.TrimSpace(text) == "" {
+		return text, false, nil
+	}
+	runes := []rune(text)
+	if len(runes) <= publicChannelGuardChunkRunes {
+		sanitized, modified, blocked, err := guard(ctx, tenantID, authorID, roomID, text)
+		if err != nil {
+			return "", false, err
+		}
+		if blocked {
+			return "", false, ErrPublicChannelLeakBlocked
+		}
+		return sanitized, modified, nil
+	}
+
+	var out strings.Builder
+	out.Grow(len(text))
+	anyModified := false
+	for start := 0; start < len(runes); start += publicChannelGuardChunkRunes {
+		end := start + publicChannelGuardChunkRunes
+		if end > len(runes) {
+			end = len(runes)
+		}
+		chunk := string(runes[start:end])
+		sanitized, modified, blocked, err := guard(ctx, tenantID, authorID, roomID, chunk)
+		if err != nil {
+			return "", false, err
+		}
+		if blocked {
+			return "", false, ErrPublicChannelLeakBlocked
+		}
+		if modified {
+			anyModified = true
+			out.WriteString(sanitized)
+		} else {
+			out.WriteString(chunk)
+		}
+		if end < len(runes) {
+			seamStart := end - publicChannelGuardOverlapRunes
+			if seamStart < start {
+				seamStart = start
+			}
+			seamEnd := end + publicChannelGuardOverlapRunes
+			if seamEnd > len(runes) {
+				seamEnd = len(runes)
+			}
+			seam := string(runes[seamStart:seamEnd])
+			_, seamMod, seamBlocked, seamErr := guard(ctx, tenantID, authorID, roomID, seam)
+			if seamErr != nil {
+				return "", false, seamErr
+			}
+			if seamBlocked {
+				return "", false, ErrPublicChannelLeakBlocked
+			}
+			if seamMod {
+				return "", false, ErrPublicChannelLeakBlocked
+			}
+		}
+	}
+	if !anyModified {
+		return text, false, nil
+	}
+	return out.String(), true, nil
+}
+
+func applyPublicChannelGuard(
+	ctx context.Context,
+	guard PublicChannelGuard,
+	tenantID, authorID, roomID string,
+	content messagecreation.Content,
+) (messagecreation.Content, error) {
+	if guard == nil {
+		return content, nil
+	}
+	sanitized, modified, err := scanTextWithPublicChannelGuard(ctx, guard, tenantID, authorID, roomID, content.RawMessage)
+	if err != nil {
+		return messagecreation.Content{}, err
+	}
+	segments := append([]messagecreation.Segment(nil), content.Segments...)
+	if modified {
+		content.RawMessage = sanitized
+		rewritten := make([]messagecreation.Segment, 0, len(segments)+1)
+		rewritten = append(rewritten, messagecreation.Segment{Type: "text", Content: sanitized})
+		for _, seg := range segments {
+			if seg.Type != "text" {
+				rewritten = append(rewritten, seg)
+			}
+		}
+		segments = rewritten
+	}
+	for i := range segments {
+		seg := &segments[i]
+		if strings.TrimSpace(seg.Html) != "" {
+			sanitizedHTML, htmlMod, htmlErr := scanTextWithPublicChannelGuard(ctx, guard, tenantID, authorID, roomID, seg.Html)
+			if htmlErr != nil {
+				return messagecreation.Content{}, htmlErr
+			}
+			if htmlMod {
+				seg.Html = sanitizedHTML
+			}
+			plain := strings.TrimSpace(stripHTMLForGuard(seg.Html))
+			if plain != "" && plain != strings.TrimSpace(seg.Html) {
+				sanitizedPlain, plainMod, plainErr := scanTextWithPublicChannelGuard(ctx, guard, tenantID, authorID, roomID, plain)
+				if plainErr != nil {
+					return messagecreation.Content{}, plainErr
+				}
+				if plainMod {
+					seg.Html = "<p>" + html.EscapeString(sanitizedPlain) + "</p>"
+				}
+			}
+		}
+		if strings.TrimSpace(seg.Filename) != "" && !strings.Contains(content.RawMessage, seg.Filename) {
+			sanitizedName, nameMod, nameErr := scanTextWithPublicChannelGuard(ctx, guard, tenantID, authorID, roomID, seg.Filename)
+			if nameErr != nil {
+				return messagecreation.Content{}, nameErr
+			}
+			if nameMod {
+				seg.Filename = sanitizedName
+			}
+		}
+	}
+	content.Segments = segments
+	return content, nil
 }
