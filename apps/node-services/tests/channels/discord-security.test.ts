@@ -794,10 +794,11 @@ describe("Discord ActionRow / Button interactive cards and cold-start deferral",
     await runPromise;
   });
 
-  it("handles checkbox toggle (type 7 UPDATE_MESSAGE), checkbox submit, and stale card button cleanup", async () => {
+  it("handles checkbox toggle (immediate type 6 ACK + target message PATCH), checkbox submit, and stale card button cleanup with ephemeral follow-up", async () => {
     const sockets: ControlledSocket[] = [];
     const callbacks: Array<Record<string, unknown>> = [];
-    const patches: Array<Record<string, unknown>> = [];
+    const followups: Array<Record<string, unknown>> = [];
+    const patches: Array<{ url: string; body: Record<string, unknown> }> = [];
     const actions: InboundCardAction[] = [];
 
     const questionCard: PendingCardState = {
@@ -839,8 +840,12 @@ describe("Discord ActionRow / Button interactive cards and cold-start deferral",
         callbacks.push(body);
         return new Response(null, { status: 204 });
       }
+      if (url.includes("/webhooks/")) {
+        followups.push(body);
+        return Response.json({ id: "760000000000000500" });
+      }
       if (init?.method === "PATCH" && url.includes("/messages/")) {
-        patches.push(body);
+        patches.push({ url, body });
         return Response.json({ id: cardMsgId });
       }
       return Response.json({});
@@ -883,7 +888,7 @@ describe("Discord ActionRow / Button interactive cards and cold-start deferral",
     const ws = sockets[0]!;
     ws.bootReady();
 
-    // 1. Toggle option 1 (index 1 -> "Prod") -> responds with type 7 UPDATE_MESSAGE showing checkmark.
+    // 1. Toggle option 1 (index 1 -> "Prod") -> immediate type 6 ACK, then PATCH target message with checkmark.
     ws.dispatch("INTERACTION_CREATE", {
       id: "ix_toggle_1",
       token: "tok_toggle_1",
@@ -894,7 +899,10 @@ describe("Discord ActionRow / Button interactive cards and cold-start deferral",
       data: { custom_id: `qt:${tag}:1:0:1`, component_type: 2 },
     });
     await new Promise((r) => setTimeout(r, 20));
-    expect(callbacks[0]?.type).toBe(7);
+    expect(callbacks[0]).toEqual({ type: 6 });
+    expect(patches[0]?.url).toContain(`/messages/${cardMsgId}`);
+    expect(JSON.stringify(patches[0]?.body)).toContain("✓ 2. Prod");
+    expect(JSON.stringify(patches[0]?.body)).toContain("Submit (1 selected)");
 
     // 2. Submit checkbox -> sends type 6 ACK, calls onCardAction("2"), clears buttons!
     ws.dispatch("INTERACTION_CREATE", {
@@ -910,9 +918,9 @@ describe("Discord ActionRow / Button interactive cards and cold-start deferral",
     expect(callbacks[1]).toEqual({ type: 6 });
     expect(actions).toHaveLength(1);
     expect(actions[0]?.answerText).toBe("2");
-    expect(patches[0]).toEqual({ components: [] });
+    expect(patches[1]?.body).toEqual({ components: [] });
 
-    // 3. Clicking a stale button after completion returns ephemeral notice + clears components.
+    // 3. Clicking a stale button after completion returns type 6 ACK, clears components, and sends ephemeral follow-up.
     ws.dispatch("INTERACTION_CREATE", {
       id: "ix_stale_1",
       token: "tok_stale_1",
@@ -923,14 +931,13 @@ describe("Discord ActionRow / Button interactive cards and cold-start deferral",
       data: { custom_id: `ap:${tag}:1:1`, component_type: 2 },
     });
     await new Promise((r) => setTimeout(r, 20));
-    expect(callbacks[2]).toMatchObject({
-      type: 4,
-      data: {
-        content: "This prompt is no longer active.",
-        flags: 64,
-      },
+    expect(callbacks[2]).toEqual({ type: 6 });
+    expect(patches[2]?.url).toContain("/messages/760000000000000099");
+    expect(patches[2]?.body).toEqual({ components: [] });
+    expect(followups[0]).toEqual({
+      content: "This prompt is no longer active.",
+      flags: 64,
     });
-    expect(patches[1]).toEqual({ components: [] });
 
     controller.abort();
     await runPromise;

@@ -101,11 +101,13 @@ export interface ChannelsTeamHubClient {
   checkDecisionOpen?(
     bindingId: string,
     decisionId: string,
+    signal?: AbortSignal,
   ): Promise<DecisionOpenState>;
   decideCard?(
     bindingId: string,
     decisionId: string,
     request: InternalIMChannelDecisionRequest,
+    signal?: AbortSignal,
   ): Promise<DecisionSubmitOutcome>;
   listRecentMessages?(
     bindingId: string,
@@ -570,10 +572,13 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
   async checkDecisionOpen(
     bindingId: string,
     decisionId: string,
+    signal?: AbortSignal,
   ): Promise<DecisionOpenState> {
     const res = await this.#request(
       `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/decisions/${encodeURIComponent(decisionId)}`,
       { method: "GET" },
+      REQUEST_TIMEOUT_MS,
+      signal,
     );
     if (!res) return "error";
     if (res.status === 404) {
@@ -596,6 +601,7 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     bindingId: string,
     decisionId: string,
     request: InternalIMChannelDecisionRequest,
+    signal?: AbortSignal,
   ): Promise<DecisionSubmitOutcome> {
     const res = await this.#request(
       `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/decisions/${encodeURIComponent(decisionId)}`,
@@ -604,6 +610,8 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(request),
       },
+      REQUEST_TIMEOUT_MS,
+      signal,
     );
     if (!res) return "error";
     await res.body?.cancel().catch(() => undefined);

@@ -587,6 +587,13 @@ export interface PendingQuestionDeliveryProgress {
   readonly sendPatch?: Record<string, unknown>;
   readonly sentAtMs?: number;
   /**
+   * Authoritative next question step state (including the prior step's answer
+   * and handled external IDs) pre-written into the WAL so crash/write-failure
+   * recovery commits the exact step even when the triggering event is never
+   * replayed (e.g. Discord Gateway interactions).
+   */
+  readonly nextState?: PendingQuestionCardState;
+  /**
    * In-memory only (never persisted): true when a `dispatching_question`
    * marker was hydrated on cold start/restart, meaning a prior process may
    * have sent the question before crashing without persisting a receipt.
@@ -614,6 +621,7 @@ export function serializePendingQuestionDeliveryProgress(
       : {}),
     ...(progress.sendPatch ? { sendPatch: progress.sendPatch } : {}),
     ...(progress.sentAtMs !== undefined ? { sentAtMs: progress.sentAtMs } : {}),
+    ...(progress.nextState ? { nextState: progress.nextState } : {}),
   };
 }
 
@@ -670,6 +678,17 @@ export function parsePendingQuestionDeliveryProgress(
     raw.sentAtMs > 0
       ? raw.sentAtMs
       : undefined;
+  const parsedNextCard = isRecord(raw.nextState)
+    ? parsePendingCardState(raw.nextState)
+    : undefined;
+  const nextState =
+    parsedNextCard &&
+    parsedNextCard.kind === "question" &&
+    parsedNextCard.decisionId === decisionId &&
+    parsedNextCard.version === version &&
+    parsedNextCard.currentIndex === stepIndex
+      ? parsedNextCard
+      : undefined;
   if (
     !decisionId ||
     !sourceExternalId ||
@@ -697,5 +716,6 @@ export function parsePendingQuestionDeliveryProgress(
     ...(sentMessageId !== undefined ? { sentMessageId } : {}),
     ...(sendPatch ? { sendPatch } : {}),
     ...(sentAtMs !== undefined ? { sentAtMs } : {}),
+    ...(nextState ? { nextState } : {}),
   };
 }

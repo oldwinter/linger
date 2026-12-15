@@ -14,7 +14,9 @@ import {
   computeDiscordBackoffMs,
   DISCORD_GATEWAY_HOST,
   DISCORD_GATEWAY_OP,
+  DISCORD_HELLO_TIMEOUT_MS,
   DISCORD_NON_RESUMABLE_CLOSE_CODES,
+  DISCORD_READY_TIMEOUT_MS,
   DISCORD_REQUIRED_INTENTS,
   DiscordApiError,
   redactDiscordToken,
@@ -74,6 +76,8 @@ export interface DiscordGatewayClientOptions {
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly randomImpl?: () => number;
   readonly invalidSessionDelayMs?: number;
+  readonly helloTimeoutMs?: number;
+  readonly readyTimeoutMs?: number;
 }
 
 function defaultWebSocketFactory(url: string): DiscordWebSocketLike {
@@ -141,6 +145,8 @@ export class DiscordGatewayClient {
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #randomImpl: () => number;
   readonly #invalidSessionDelayMs: number | undefined;
+  readonly #helloTimeoutMs: number;
+  readonly #readyTimeoutMs: number;
 
   #sessionId: string | undefined;
   #resumeGatewayUrl: string | undefined;
@@ -160,6 +166,14 @@ export class DiscordGatewayClient {
     this.#sleepImpl = options.sleepImpl ?? sleep;
     this.#randomImpl = options.randomImpl ?? Math.random;
     this.#invalidSessionDelayMs = options.invalidSessionDelayMs;
+    this.#helloTimeoutMs = Math.max(
+      10,
+      options.helloTimeoutMs ?? DISCORD_HELLO_TIMEOUT_MS,
+    );
+    this.#readyTimeoutMs = Math.max(
+      10,
+      options.readyTimeoutMs ?? DISCORD_READY_TIMEOUT_MS,
+    );
   }
 
   get lastHeartbeatAckAt(): number {
@@ -219,6 +233,16 @@ export class DiscordGatewayClient {
             runtimeStatus: "auth_expired",
             diagnostic:
               "Discord rejected the bot token during gateway discovery (HTTP 401).",
+          });
+          await waitForAbort(signal);
+          return;
+        }
+        if (err instanceof DiscordApiError && err.httpStatus === 403) {
+          await callbacks.onFatalError({
+            errorCode: "DISCORD_FORBIDDEN",
+            runtimeStatus: "error",
+            diagnostic:
+              "Discord denied access during gateway discovery (HTTP 403). Check your bot configuration in Discord Developer Portal.",
           });
           await waitForAbort(signal);
           return;
@@ -361,14 +385,29 @@ export class DiscordGatewayClient {
 
     return new Promise((resolve) => {
       let settled = false;
+      let helloReceived = false;
+      let handshakeCompleted = false;
       let awaitingHeartbeatAck = false;
+      let helloTimer: ReturnType<typeof setTimeout> | undefined;
+      let readyTimer: ReturnType<typeof setTimeout> | undefined;
       let initialHeartbeatTimer: ReturnType<typeof setTimeout> | undefined;
       let periodicHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
       let plannedReconnect:
         | { readonly kind: "reconnect_now"; readonly delayMs?: number }
         | undefined;
 
-      const clearTimers = () => {
+      const clearHandshakeTimers = () => {
+        if (helloTimer !== undefined) {
+          clearTimeout(helloTimer);
+          helloTimer = undefined;
+        }
+        if (readyTimer !== undefined) {
+          clearTimeout(readyTimer);
+          readyTimer = undefined;
+        }
+      };
+
+      const clearHeartbeatTimers = () => {
         if (initialHeartbeatTimer !== undefined) {
           clearTimeout(initialHeartbeatTimer);
           initialHeartbeatTimer = undefined;
@@ -377,6 +416,11 @@ export class DiscordGatewayClient {
           clearInterval(periodicHeartbeatTimer);
           periodicHeartbeatTimer = undefined;
         }
+      };
+
+      const clearTimers = () => {
+        clearHandshakeTimers();
+        clearHeartbeatTimers();
       };
 
       const sendFrame = (payload: Record<string, unknown>): boolean => {
@@ -466,6 +510,19 @@ export class DiscordGatewayClient {
       }
       params.signal.addEventListener("abort", onAbort, { once: true });
 
+      helloTimer = setTimeout(() => {
+        helloTimer = undefined;
+        if (settled || helloReceived || params.signal.aborted) return;
+        this.#logger.log("warn", "channels.discord_gateway_hello_timeout", {
+          binding_id: this.#bindingId,
+          timeout_ms: this.#helloTimeoutMs,
+        });
+        clearTimers();
+        safeClose(4000, "hello timeout");
+        finish({ kind: "backoff", closeCode: 4000 });
+      }, this.#helloTimeoutMs);
+      helloTimer.unref?.();
+
       const sendScheduledHeartbeat = () => {
         if (settled || params.signal.aborted) return;
         if (awaitingHeartbeatAck) {
@@ -484,7 +541,7 @@ export class DiscordGatewayClient {
       };
 
       const startHeartbeat = (intervalMs: number) => {
-        clearTimers();
+        clearHeartbeatTimers();
         const clamped = Math.max(MIN_HEARTBEAT_INTERVAL_MS, intervalMs);
         awaitingHeartbeatAck = false;
         this.#lastHeartbeatAckAt = Date.now();
@@ -543,6 +600,8 @@ export class DiscordGatewayClient {
 
         switch (payload.op) {
           case DISCORD_GATEWAY_OP.HELLO: {
+            helloReceived = true;
+            clearHandshakeTimers();
             const rawInterval = isRecord(payload.d)
               ? payload.d.heartbeat_interval
               : undefined;
@@ -553,28 +612,54 @@ export class DiscordGatewayClient {
             ) {
               startHeartbeat(rawInterval);
             }
-            if (params.shouldResume && this.#sessionId && this.#seq !== null) {
-              sendFrame({
-                op: DISCORD_GATEWAY_OP.RESUME,
-                d: {
-                  token: this.#botToken,
-                  session_id: this.#sessionId,
-                  seq: this.#seq,
-                },
-              });
-            } else {
-              sendFrame({
-                op: DISCORD_GATEWAY_OP.IDENTIFY,
-                d: {
-                  token: this.#botToken,
-                  intents: DISCORD_REQUIRED_INTENTS,
-                  properties: {
-                    os: process.platform,
-                    browser: "lingerx",
-                    device: "lingerx",
+            const handshakeSent =
+              params.shouldResume && this.#sessionId && this.#seq !== null
+                ? sendFrame({
+                    op: DISCORD_GATEWAY_OP.RESUME,
+                    d: {
+                      token: this.#botToken,
+                      session_id: this.#sessionId,
+                      seq: this.#seq,
+                    },
+                  })
+                : sendFrame({
+                    op: DISCORD_GATEWAY_OP.IDENTIFY,
+                    d: {
+                      token: this.#botToken,
+                      intents: DISCORD_REQUIRED_INTENTS,
+                      properties: {
+                        os: process.platform,
+                        browser: "lingerx",
+                        device: "lingerx",
+                      },
+                    },
+                  });
+            if (!handshakeSent) {
+              clearTimers();
+              safeClose(4000, "handshake send failed");
+              finish({ kind: "backoff", closeCode: 4000 });
+              break;
+            }
+            if (!handshakeCompleted) {
+              readyTimer = setTimeout(() => {
+                readyTimer = undefined;
+                if (settled || handshakeCompleted || params.signal.aborted) {
+                  return;
+                }
+                this.#logger.log(
+                  "warn",
+                  "channels.discord_gateway_ready_timeout",
+                  {
+                    binding_id: this.#bindingId,
+                    should_resume: params.shouldResume,
+                    timeout_ms: this.#readyTimeoutMs,
                   },
-                },
-              });
+                );
+                clearTimers();
+                safeClose(4000, "ready timeout");
+                finish({ kind: "backoff", closeCode: 4000 });
+              }, this.#readyTimeoutMs);
+              readyTimer.unref?.();
             }
             break;
           }
@@ -611,6 +696,8 @@ export class DiscordGatewayClient {
           case DISCORD_GATEWAY_OP.DISPATCH: {
             const eventType = typeof payload.t === "string" ? payload.t : "";
             if (eventType === "READY" && isRecord(payload.d)) {
+              handshakeCompleted = true;
+              clearHandshakeTimers();
               const ready = payload.d as DiscordReadyDispatch;
               if (typeof ready.session_id === "string" && ready.session_id) {
                 this.#sessionId = ready.session_id.trim();
@@ -645,6 +732,8 @@ export class DiscordGatewayClient {
                 })
                 .catch(() => undefined);
             } else if (eventType === "RESUMED") {
+              handshakeCompleted = true;
+              clearHandshakeTimers();
               params.onConnectedResetFailures();
               void params.callbacks
                 .onReady({

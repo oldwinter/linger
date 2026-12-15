@@ -6,16 +6,22 @@ import {
 } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
-import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
+import {
+  isNodeAirgapBlockingOutbound,
+  onNodeAirgapChange,
+} from "../../../airgap-runtime.js";
 import type {
   AdapterRunContext,
   ChannelAdapter,
+  InboundChannelMessage,
+  OutboundBeforeAttemptCheck,
   OutboundChannelCard,
   OutboundChannelMedia,
   OutboundChannelMessage,
   SendOutcome,
   SendPreflight,
 } from "../../adapter.js";
+import { constantTimeStringEqual } from "../../reaction-approval-lingerx.js";
 import { buildDiscordCardComponents } from "./cards.js";
 import {
   DiscordGatewayClient,
@@ -34,7 +40,9 @@ import {
   DISCORD_ERR_CANNOT_DM_USER,
   DISCORD_MAX_QUOTE_CACHE_ENTRIES,
   DISCORD_MAX_TEXT_CHARS,
+  DiscordAmbiguousDeliveryError,
   DiscordApiError,
+  DiscordRequestAbortedError,
   discordSnowflakeToTimestampMs,
   extractDiscordBotIdFromToken,
   formatDiscordDisplayName,
@@ -70,8 +78,24 @@ export interface DiscordAdapterOptions {
   readonly allowedCdnOriginOverride?: string;
   readonly maxInlineRateLimitWaitMs?: number;
   readonly invalidSessionDelayMs?: number;
+  readonly helloTimeoutMs?: number;
+  readonly readyTimeoutMs?: number;
   readonly deferredInteractionRetryDelayMs?: number;
   readonly deferredInteractionMaxRetries?: number;
+  readonly inboundMaxRetries?: number;
+  readonly inboundRetryBaseDelayMs?: number;
+  readonly inboundRetryMaxDelayMs?: number;
+}
+
+const DEFAULT_INBOUND_MAX_RETRIES = 6;
+const DEFAULT_INBOUND_RETRY_BASE_DELAY_MS = 500;
+const DEFAULT_INBOUND_RETRY_MAX_DELAY_MS = 10_000;
+const MAX_INBOUND_QUEUE_SIZE = 200;
+const MAX_COMPLETED_INBOUND_IDS = 500;
+
+interface QueuedDiscordInboundMessage {
+  readonly msg: DiscordMessage;
+  readonly externalId: string;
 }
 
 /**
@@ -96,6 +120,11 @@ export class DiscordBotAdapter implements ChannelAdapter {
   readonly #randomImpl: () => number;
   readonly #maxInlineRateLimitWaitMs: number | undefined;
   readonly #invalidSessionDelayMs: number | undefined;
+  readonly #helloTimeoutMs: number | undefined;
+  readonly #readyTimeoutMs: number | undefined;
+  readonly #inboundMaxRetries: number;
+  readonly #inboundRetryBaseDelayMs: number;
+  readonly #inboundRetryMaxDelayMs: number;
   readonly #cards: DiscordCardInteractionController;
 
   #botId: string;
@@ -103,12 +132,19 @@ export class DiscordBotAdapter implements ChannelAdapter {
   #dmChannelId: string | undefined;
   #dmChannelOwnerId: string | undefined;
   #runSignal: AbortSignal | undefined;
+  #verifyBindingActive:
+    | ((signal?: AbortSignal) => Promise<boolean>)
+    | undefined;
   #cooldownUntilMs: number;
   #fatalErrorCode: string | undefined;
   #fatalRuntimeStatus: "auth_expired" | "error" | undefined;
 
   readonly #quoteCache = new Map<string, string>();
-  #messageQueue: Promise<void> = Promise.resolve();
+  readonly #inboundQueue: QueuedDiscordInboundMessage[] = [];
+  readonly #queuedInboundExternalIds = new Set<string>();
+  readonly #completedInboundExternalIds = new Set<string>();
+  readonly #inFlightInteractions = new Set<Promise<unknown>>();
+  #inboundWorkerPromise: Promise<void> | undefined;
   #interactionQueue: Promise<void> = Promise.resolve();
   #dmChannelPromise: Promise<string> | undefined;
 
@@ -133,6 +169,20 @@ export class DiscordBotAdapter implements ChannelAdapter {
     this.#randomImpl = options.randomImpl ?? Math.random;
     this.#maxInlineRateLimitWaitMs = options.maxInlineRateLimitWaitMs;
     this.#invalidSessionDelayMs = options.invalidSessionDelayMs;
+    this.#helloTimeoutMs = options.helloTimeoutMs;
+    this.#readyTimeoutMs = options.readyTimeoutMs;
+    this.#inboundMaxRetries = Math.max(
+      0,
+      options.inboundMaxRetries ?? DEFAULT_INBOUND_MAX_RETRIES,
+    );
+    this.#inboundRetryBaseDelayMs = Math.max(
+      1,
+      options.inboundRetryBaseDelayMs ?? DEFAULT_INBOUND_RETRY_BASE_DELAY_MS,
+    );
+    this.#inboundRetryMaxDelayMs = Math.max(
+      this.#inboundRetryBaseDelayMs,
+      options.inboundRetryMaxDelayMs ?? DEFAULT_INBOUND_RETRY_MAX_DELAY_MS,
+    );
 
     this.#remoteUserId = options.remoteUserId?.trim() || undefined;
     const savedDmChannel = options.initialState?.dm_channel_id;
@@ -239,7 +289,22 @@ export class DiscordBotAdapter implements ChannelAdapter {
   }
 
   async start(ctx: AdapterRunContext): Promise<void> {
-    this.#runSignal = ctx.signal;
+    const runController = new AbortController();
+    const abortRun = () => {
+      if (!runController.signal.aborted) {
+        runController.abort();
+      }
+    };
+    const offAirgap = onNodeAirgapChange((blocking) => {
+      if (blocking) abortRun();
+    });
+    if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) {
+      abortRun();
+    } else {
+      ctx.signal.addEventListener("abort", abortRun, { once: true });
+    }
+    this.#runSignal = runController.signal;
+    this.#verifyBindingActive = ctx.verifyBindingActive;
     const gateway = new DiscordGatewayClient({
       bindingId: this.#bindingId,
       botToken: this.#botToken,
@@ -258,10 +323,16 @@ export class DiscordBotAdapter implements ChannelAdapter {
       ...(this.#invalidSessionDelayMs !== undefined
         ? { invalidSessionDelayMs: this.#invalidSessionDelayMs }
         : {}),
+      ...(this.#helloTimeoutMs !== undefined
+        ? { helloTimeoutMs: this.#helloTimeoutMs }
+        : {}),
+      ...(this.#readyTimeoutMs !== undefined
+        ? { readyTimeoutMs: this.#readyTimeoutMs }
+        : {}),
     });
 
     try {
-      await gateway.run(ctx.signal, {
+      await gateway.run(runController.signal, {
         onReady: async ({ botUserId }) => {
           if (botUserId) this.#botId = botUserId;
           this.#fatalErrorCode = undefined;
@@ -275,38 +346,10 @@ export class DiscordBotAdapter implements ChannelAdapter {
         onDispatch: (eventType, data) => {
           if (eventType === "MESSAGE_CREATE" && isRecord(data)) {
             const msg = data as unknown as DiscordMessage;
-            this.#messageQueue = this.#messageQueue
-              .then(() => this.#handleMessage(msg, ctx))
-              .catch((err) => {
-                if (
-                  !ctx.signal.aborted &&
-                  !(err instanceof AirgapBlockedError)
-                ) {
-                  this.#logger.log("warn", "channels.discord_inbound_failed", {
-                    binding_id: this.#bindingId,
-                    error: redactDiscordToken(String(err), this.#botToken),
-                  });
-                }
-              });
+            this.#enqueueInboundMessage(msg, ctx, runController.signal);
           } else if (eventType === "INTERACTION_CREATE" && isRecord(data)) {
             const ix = data as unknown as DiscordInteraction;
-            this.#interactionQueue = this.#interactionQueue
-              .then(() => this.#cards.handleInteraction(ix, ctx))
-              .catch((err) => {
-                if (
-                  !ctx.signal.aborted &&
-                  !(err instanceof AirgapBlockedError)
-                ) {
-                  this.#logger.log(
-                    "warn",
-                    "channels.discord_interaction_failed",
-                    {
-                      binding_id: this.#bindingId,
-                      error: redactDiscordToken(String(err), this.#botToken),
-                    },
-                  );
-                }
-              });
+            this.#dispatchInteraction(ix, ctx, runController.signal);
           }
         },
         onFatalError: async ({ errorCode, runtimeStatus, diagnostic }) => {
@@ -336,11 +379,67 @@ export class DiscordBotAdapter implements ChannelAdapter {
         },
       });
     } finally {
-      await Promise.allSettled([this.#messageQueue, this.#interactionQueue]);
-      if (this.#runSignal === ctx.signal) {
+      offAirgap();
+      ctx.signal.removeEventListener("abort", abortRun);
+      abortRun();
+      this.#inboundQueue.length = 0;
+      this.#queuedInboundExternalIds.clear();
+      await Promise.allSettled([
+        this.#inboundWorkerPromise ?? Promise.resolve(),
+        this.#interactionQueue,
+        ...this.#inFlightInteractions,
+      ]);
+      if (this.#runSignal === runController.signal) {
         this.#runSignal = undefined;
       }
+      if (this.#verifyBindingActive === ctx.verifyBindingActive) {
+        this.#verifyBindingActive = undefined;
+      }
     }
+  }
+
+  #dispatchInteraction(
+    ix: DiscordInteraction,
+    ctx: AdapterRunContext,
+    runSignal: AbortSignal,
+  ): void {
+    // P1-3: Synchronously validate DM-only, exact owner, and liveness, then
+    // immediately fire an independent DEFERRED_UPDATE ACK outside the serial
+    // interaction queue while preserving arrival order for business work.
+    const prepared = this.#cards.prepareInteraction(ix, ctx, runSignal);
+    if (!prepared) return;
+    const ackPromise = this.#cards
+      .ackInteractionDeferred(prepared.ix, runSignal)
+      .catch(() => false);
+    this.#inFlightInteractions.add(ackPromise);
+    void ackPromise.finally(() => {
+      this.#inFlightInteractions.delete(ackPromise);
+    });
+    this.#interactionQueue = this.#interactionQueue
+      .then(async () => {
+        const acked = await ackPromise;
+        if (
+          !acked ||
+          runSignal.aborted ||
+          ctx.signal.aborted ||
+          isNodeAirgapBlockingOutbound()
+        ) {
+          return;
+        }
+        await this.#cards.processAckedInteraction(prepared, ctx, runSignal);
+      })
+      .catch((err) => {
+        if (
+          !runSignal.aborted &&
+          !ctx.signal.aborted &&
+          !(err instanceof AirgapBlockedError)
+        ) {
+          this.#logger.log("warn", "channels.discord_interaction_failed", {
+            binding_id: this.#bindingId,
+            error: redactDiscordToken(String(err), this.#botToken),
+          });
+        }
+      });
   }
 
   #resolveSignal(callSignal?: AbortSignal): AbortSignal | undefined {
@@ -370,7 +469,20 @@ export class DiscordBotAdapter implements ChannelAdapter {
       : `${channelId}:${messageId}`;
   }
 
-  async #ensureDmChannelId(signal?: AbortSignal): Promise<{
+  #resolveBeforeAttempt(
+    callBeforeAttempt?: OutboundBeforeAttemptCheck,
+  ): OutboundBeforeAttemptCheck | undefined {
+    const adapterCheck = this.#verifyBindingActive;
+    if (callBeforeAttempt) {
+      return callBeforeAttempt;
+    }
+    return adapterCheck;
+  }
+
+  async #ensureDmChannelId(
+    signal?: AbortSignal,
+    beforeAttempt?: OutboundBeforeAttemptCheck,
+  ): Promise<{
     readonly channelId: string;
     readonly changed: boolean;
   }> {
@@ -393,6 +505,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ...(this.#maxInlineRateLimitWaitMs !== undefined
           ? { maxInlineRateLimitWaitMs: this.#maxInlineRateLimitWaitMs }
           : {}),
+        ...(beforeAttempt ? { beforeAttempt } : {}),
       }).finally(() => {
         this.#dmChannelPromise = undefined;
       });
@@ -405,6 +518,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
 
   async sendText(message: OutboundChannelMessage): Promise<SendOutcome> {
     const signal = this.#resolveSignal(message.signal);
+    const beforeAttempt = this.#resolveBeforeAttempt(message.beforeAttempt);
     const blocked = this.#preflightSend(signal);
     if (blocked) return blocked;
     const chunks =
@@ -425,6 +539,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         message.teamHubMessageId,
         undefined,
         signal,
+        beforeAttempt,
       );
       if (!outcome.ok) return outcome;
       if (outcome.adapterStatePatch) {
@@ -447,6 +562,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
 
   async sendCard(card: OutboundChannelCard): Promise<SendOutcome> {
     const signal = this.#resolveSignal(card.signal);
+    const beforeAttempt = this.#resolveBeforeAttempt(card.beforeAttempt);
     const blocked = this.#preflightSend(signal);
     if (blocked) return blocked;
     const chunks =
@@ -471,6 +587,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         card.teamHubMessageId,
         isLast ? components : undefined,
         signal,
+        beforeAttempt,
       );
       if (!outcome.ok) {
         if (i > 0) this.#cards.recordSentChunkProgress(card.state, i);
@@ -507,10 +624,11 @@ export class DiscordBotAdapter implements ChannelAdapter {
 
   async sendMedia(media: OutboundChannelMedia): Promise<SendOutcome> {
     const signal = this.#resolveSignal(media.signal);
+    const beforeAttempt = this.#resolveBeforeAttempt(media.beforeAttempt);
     const blocked = this.#preflightSend(signal);
     if (blocked) return blocked;
     try {
-      const dm = await this.#ensureDmChannelId(signal);
+      const dm = await this.#ensureDmChannelId(signal, beforeAttempt);
       const afterDmBlocked = this.#preflightSend(signal);
       if (afterDmBlocked) return afterDmBlocked;
       const sent = await sendDiscordOutboundMedia({
@@ -521,14 +639,21 @@ export class DiscordBotAdapter implements ChannelAdapter {
         media,
         ...(signal ? { abortSignal: signal } : {}),
         fetchImpl: this.#fetchImpl,
+        ...(beforeAttempt ? { beforeAttempt } : {}),
       });
-      const quotePatch =
-        media.teamHubMessageId && typeof sent?.id === "string" && sent.id
-          ? this.recordInboundMessageId(
-              this.#scopedMessageId(dm.channelId, sent.id),
-              media.teamHubMessageId,
-            )
-          : undefined;
+      const sentMessageId = typeof sent?.id === "string" ? sent.id.trim() : "";
+      if (!sentMessageId) {
+        throw new DiscordAmbiguousDeliveryError(
+          "Discord media upload 2xx response omitted message id",
+        );
+      }
+      this.#cooldownUntilMs = 0;
+      const quotePatch = media.teamHubMessageId
+        ? this.recordInboundMessageId(
+            this.#scopedMessageId(dm.channelId, sentMessageId),
+            media.teamHubMessageId,
+          )
+        : undefined;
       const patch =
         dm.changed || quotePatch
           ? {
@@ -538,6 +663,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           : undefined;
       return {
         ok: true,
+        sentMessageId,
         ...(patch ? { adapterStatePatch: patch } : {}),
       };
     } catch (err) {
@@ -581,9 +707,10 @@ export class DiscordBotAdapter implements ChannelAdapter {
     teamHubMessageId: string | undefined,
     components?: readonly DiscordActionRowComponent[],
     signal?: AbortSignal,
+    beforeAttempt?: OutboundBeforeAttemptCheck,
   ): Promise<SendOutcome> {
     try {
-      const dm = await this.#ensureDmChannelId(signal);
+      const dm = await this.#ensureDmChannelId(signal, beforeAttempt);
       const sent = await postDiscordChannelMessage({
         baseOrigin: this.#baseOrigin,
         ...(this.#allowedOrigin ? { allowedOrigin: this.#allowedOrigin } : {}),
@@ -597,23 +724,26 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ...(this.#maxInlineRateLimitWaitMs !== undefined
           ? { maxInlineRateLimitWaitMs: this.#maxInlineRateLimitWaitMs }
           : {}),
+        ...(beforeAttempt ? { beforeAttempt } : {}),
       });
-      const sentMessageId =
-        typeof sent?.id === "string" && sent.id.trim()
-          ? sent.id.trim()
-          : undefined;
-      const parsedTs = sent?.timestamp ? Date.parse(sent.timestamp) : NaN;
+      const sentMessageId = typeof sent?.id === "string" ? sent.id.trim() : "";
+      if (!sentMessageId) {
+        throw new DiscordAmbiguousDeliveryError(
+          "Discord /channels/.../messages 2xx response omitted message id",
+        );
+      }
+      this.#cooldownUntilMs = 0;
+      const parsedTs = sent.timestamp ? Date.parse(sent.timestamp) : NaN;
       const sentAtMs =
         Number.isFinite(parsedTs) && parsedTs > 0
           ? parsedTs
           : discordSnowflakeToTimestampMs(sentMessageId);
-      const quotePatch =
-        teamHubMessageId && sentMessageId
-          ? this.recordInboundMessageId(
-              this.#scopedMessageId(dm.channelId, sentMessageId),
-              teamHubMessageId,
-            )
-          : undefined;
+      const quotePatch = teamHubMessageId
+        ? this.recordInboundMessageId(
+            this.#scopedMessageId(dm.channelId, sentMessageId),
+            teamHubMessageId,
+          )
+        : undefined;
       const patch =
         dm.changed || quotePatch
           ? {
@@ -623,7 +753,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           : undefined;
       return {
         ok: true,
-        ...(sentMessageId !== undefined ? { sentMessageId } : {}),
+        sentMessageId,
         ...(sentAtMs !== undefined ? { sentAtMs } : {}),
         ...(patch ? { adapterStatePatch: patch } : {}),
       };
@@ -646,8 +776,22 @@ export class DiscordBotAdapter implements ChannelAdapter {
     if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {
       return { ok: false, retryable: false, errorCode: "AIRGAP_BLOCKED" };
     }
-    if (signal?.aborted) {
+    if (err instanceof DiscordRequestAbortedError || signal?.aborted) {
       return { ok: false, retryable: false, errorCode: "CHANNEL_ABORTED" };
+    }
+    if (err instanceof DiscordAmbiguousDeliveryError) {
+      this.#logger.log("warn", logEvent, {
+        binding_id: this.#bindingId,
+        room_seq: roomSeq,
+        error: redactDiscordToken(String(err), this.#botToken),
+      });
+      return {
+        ok: false,
+        retryable: false,
+        permanentRejection: false,
+        errorCode: "DISCORD_AMBIGUOUS_DELIVERY",
+        runtimeStatus: "error",
+      };
     }
     if (err instanceof DiscordApiError) {
       if (err.httpStatus === 401) {
@@ -710,12 +854,20 @@ export class DiscordBotAdapter implements ChannelAdapter {
     };
   }
 
-  async #handleMessage(
+  #enqueueInboundMessage(
     msg: DiscordMessage,
     ctx: AdapterRunContext,
-  ): Promise<void> {
-    if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) return;
-    // Strictly private DM only: reject every guild message and non-DM channel.
+    runSignal: AbortSignal,
+  ): void {
+    if (
+      runSignal.aborted ||
+      ctx.signal.aborted ||
+      isNodeAirgapBlockingOutbound()
+    ) {
+      return;
+    }
+    // Permanently non-qualifying events (guild, bot, self, malformed) are
+    // dropped immediately before ever entering the FIFO retry queue.
     if (typeof msg.guild_id === "string" && msg.guild_id.trim() !== "") return;
     if (msg.member !== undefined) return;
     if (
@@ -729,11 +881,177 @@ export class DiscordBotAdapter implements ChannelAdapter {
     const senderId = typeof author?.id === "string" ? author.id.trim() : "";
     if (!senderId || author?.bot === true || author?.system === true) return;
     if (this.#botId && senderId === this.#botId) return;
+    if (
+      this.#remoteUserId &&
+      !constantTimeStringEqual(senderId, this.#remoteUserId)
+    ) {
+      return;
+    }
 
     const channelId =
       typeof msg.channel_id === "string" ? msg.channel_id.trim() : "";
     const messageId = typeof msg.id === "string" ? msg.id.trim() : "";
     if (!channelId || !messageId) return;
+
+    const externalId = this.#scopedMessageId(channelId, messageId);
+    if (
+      this.#completedInboundExternalIds.has(externalId) ||
+      this.#queuedInboundExternalIds.has(externalId)
+    ) {
+      return;
+    }
+    if (this.#inboundQueue.length >= MAX_INBOUND_QUEUE_SIZE) {
+      this.#logger.log("warn", "channels.discord_inbound_queue_full", {
+        binding_id: this.#bindingId,
+        external_id: externalId,
+        queue_size: this.#inboundQueue.length,
+      });
+      return;
+    }
+    this.#queuedInboundExternalIds.add(externalId);
+    this.#inboundQueue.push({ msg, externalId });
+    this.#ensureInboundWorkerRunning(ctx, runSignal);
+  }
+
+  #ensureInboundWorkerRunning(
+    ctx: AdapterRunContext,
+    runSignal: AbortSignal,
+  ): void {
+    if (this.#inboundWorkerPromise) return;
+    this.#inboundWorkerPromise = this.#drainInboundQueue(ctx, runSignal)
+      .catch((err) => {
+        if (
+          !runSignal.aborted &&
+          !ctx.signal.aborted &&
+          !(err instanceof AirgapBlockedError)
+        ) {
+          this.#logger.log("warn", "channels.discord_inbound_failed", {
+            binding_id: this.#bindingId,
+            error: redactDiscordToken(String(err), this.#botToken),
+          });
+        }
+      })
+      .finally(() => {
+        this.#inboundWorkerPromise = undefined;
+        if (
+          this.#inboundQueue.length > 0 &&
+          !runSignal.aborted &&
+          !ctx.signal.aborted &&
+          !isNodeAirgapBlockingOutbound()
+        ) {
+          this.#ensureInboundWorkerRunning(ctx, runSignal);
+        }
+      });
+  }
+
+  async #drainInboundQueue(
+    ctx: AdapterRunContext,
+    runSignal: AbortSignal,
+  ): Promise<void> {
+    while (
+      this.#inboundQueue.length > 0 &&
+      !runSignal.aborted &&
+      !ctx.signal.aborted &&
+      !isNodeAirgapBlockingOutbound()
+    ) {
+      const next = this.#inboundQueue.shift()!;
+      try {
+        await this.#handleMessageWithRetry(
+          next.msg,
+          next.externalId,
+          ctx,
+          runSignal,
+        );
+      } finally {
+        this.#queuedInboundExternalIds.delete(next.externalId);
+      }
+    }
+  }
+
+  #rememberCompletedInbound(externalId: string): void {
+    this.#completedInboundExternalIds.delete(externalId);
+    this.#completedInboundExternalIds.add(externalId);
+    while (this.#completedInboundExternalIds.size > MAX_COMPLETED_INBOUND_IDS) {
+      const oldest = this.#completedInboundExternalIds.values().next().value;
+      if (oldest === undefined) break;
+      this.#completedInboundExternalIds.delete(oldest);
+    }
+  }
+
+  async #retryTransientInboundStep(
+    externalId: string,
+    runSignal: AbortSignal,
+    ctx: AdapterRunContext,
+    fn: () => Promise<void>,
+  ): Promise<boolean> {
+    for (let attempt = 0; attempt <= this.#inboundMaxRetries; attempt += 1) {
+      if (
+        runSignal.aborted ||
+        ctx.signal.aborted ||
+        isNodeAirgapBlockingOutbound()
+      ) {
+        return false;
+      }
+      try {
+        await fn();
+        return true;
+      } catch (err) {
+        if (
+          runSignal.aborted ||
+          ctx.signal.aborted ||
+          err instanceof AirgapBlockedError ||
+          isNodeAirgapBlockingOutbound()
+        ) {
+          return false;
+        }
+        if (attempt >= this.#inboundMaxRetries) {
+          this.#logger.log("warn", "channels.discord_inbound_retry_exhausted", {
+            binding_id: this.#bindingId,
+            external_id: externalId,
+            attempts: attempt + 1,
+            error: redactDiscordToken(String(err), this.#botToken),
+          });
+          return false;
+        }
+        const delayMs = Math.min(
+          this.#inboundRetryBaseDelayMs * 2 ** attempt,
+          this.#inboundRetryMaxDelayMs,
+        );
+        this.#logger.log("warn", "channels.discord_inbound_retry_scheduled", {
+          binding_id: this.#bindingId,
+          external_id: externalId,
+          attempt: attempt + 1,
+          delay_ms: delayMs,
+          error: redactDiscordToken(String(err), this.#botToken),
+        });
+        await this.#sleepImpl(delayMs, runSignal).catch(() => undefined);
+      }
+    }
+    return false;
+  }
+
+  async #handleMessageWithRetry(
+    msg: DiscordMessage,
+    externalId: string,
+    ctx: AdapterRunContext,
+    runSignal: AbortSignal,
+  ): Promise<void> {
+    if (
+      runSignal.aborted ||
+      ctx.signal.aborted ||
+      isNodeAirgapBlockingOutbound()
+    ) {
+      return;
+    }
+    const author = msg.author;
+    const senderId = typeof author?.id === "string" ? author.id.trim() : "";
+    const channelId =
+      typeof msg.channel_id === "string" ? msg.channel_id.trim() : "";
+    const messageId = typeof msg.id === "string" ? msg.id.trim() : "";
+    if (!senderId || !channelId || !messageId) {
+      this.#rememberCompletedInbound(externalId);
+      return;
+    }
 
     const hasMedia = hasDiscordInboundMedia(msg);
     const text = typeof msg.content === "string" ? msg.content.trim() : "";
@@ -745,22 +1063,38 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ? extractDiscordPairingCode(msg.content)
         : undefined;
       if (!code || !ctx.onClaimPairing) {
+        this.#rememberCompletedInbound(externalId);
         return;
       }
-      const outcome = await ctx.onClaimPairing({
-        senderExternalId: senderId,
-        code,
-        remoteDisplayName: formatDiscordDisplayName(author),
-        adapterStatePatch: { dm_channel_id: channelId },
-      });
-      if (outcome.claimed) {
-        this.#remoteUserId = outcome.remoteUserId || senderId;
+      const onClaimPairing = ctx.onClaimPairing;
+      let claimOutcome: Awaited<ReturnType<typeof onClaimPairing>> | undefined;
+      const ok = await this.#retryTransientInboundStep(
+        externalId,
+        runSignal,
+        ctx,
+        async () => {
+          claimOutcome = await onClaimPairing({
+            senderExternalId: senderId,
+            code,
+            remoteDisplayName: formatDiscordDisplayName(author),
+            adapterStatePatch: { dm_channel_id: channelId },
+          });
+        },
+      );
+      if (!ok) return;
+      this.#rememberCompletedInbound(externalId);
+      if (claimOutcome?.claimed) {
+        this.#remoteUserId = claimOutcome.remoteUserId || senderId;
         this.#dmChannelId = channelId;
         this.#dmChannelOwnerId = this.#remoteUserId;
-        const greetingSignal = this.#resolveSignal(ctx.signal);
+        const greetingSignal = this.#resolveSignal(runSignal);
+        const verifyGreeting: OutboundBeforeAttemptCheck | undefined =
+          ctx.verifyBindingActive
+            ? (sig) => ctx.verifyBindingActive!(sig).catch(() => false)
+            : undefined;
         if (!this.#preflightSend(greetingSignal)) {
-          const authorized = ctx.verifyBindingActive
-            ? await ctx.verifyBindingActive(greetingSignal).catch(() => false)
+          const authorized = verifyGreeting
+            ? await verifyGreeting(greetingSignal)
             : true;
           if (authorized && !this.#preflightSend(greetingSignal)) {
             await this.#sendTextChunk(
@@ -769,6 +1103,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
               undefined,
               undefined,
               greetingSignal,
+              verifyGreeting,
             ).catch(() => undefined);
           }
         }
@@ -777,7 +1112,9 @@ export class DiscordBotAdapter implements ChannelAdapter {
     }
 
     // Bound state: strictly enforce single-owner isolation with zero leak.
-    if (senderId !== this.#remoteUserId) return;
+    if (!constantTimeStringEqual(senderId, this.#remoteUserId)) {
+      return;
+    }
     this.#dmChannelId = channelId;
     this.#dmChannelOwnerId = this.#remoteUserId;
 
@@ -786,12 +1123,22 @@ export class DiscordBotAdapter implements ChannelAdapter {
       message: msg,
       logger: this.#logger,
       fetchImpl: this.#fetchImpl,
-      abortSignal: ctx.signal,
+      abortSignal: runSignal,
       ...(this.#allowedCdnOrigin
         ? { allowedCdnOrigin: this.#allowedCdnOrigin }
         : {}),
     });
-    if (!text && attachments.length === 0) return;
+    if (
+      runSignal.aborted ||
+      ctx.signal.aborted ||
+      isNodeAirgapBlockingOutbound()
+    ) {
+      return;
+    }
+    if (!text && attachments.length === 0) {
+      this.#rememberCompletedInbound(externalId);
+      return;
+    }
 
     let contextMessageIds: string[] | undefined;
     let quotedText: string | undefined;
@@ -817,8 +1164,8 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ? parsedTs
         : discordSnowflakeToTimestampMs(messageId);
 
-    await ctx.onInbound({
-      externalId: this.#scopedMessageId(channelId, messageId),
+    const inboundPayload: InboundChannelMessage = {
+      externalId,
       senderExternalId: senderId,
       text,
       hasMedia,
@@ -829,7 +1176,19 @@ export class DiscordBotAdapter implements ChannelAdapter {
       receivedAtMs: providerTimestampMs ?? Date.now(),
       ...(providerTimestampMs !== undefined ? { providerTimestampMs } : {}),
       adapterStatePatch: { dm_channel_id: channelId },
-    });
+    };
+
+    const delivered = await this.#retryTransientInboundStep(
+      externalId,
+      runSignal,
+      ctx,
+      async () => {
+        await ctx.onInbound(inboundPayload);
+      },
+    );
+    if (delivered) {
+      this.#rememberCompletedInbound(externalId);
+    }
   }
 
   #rememberQuote(externalId: string, teamHubMessageId: string): boolean {

@@ -53,11 +53,20 @@ export interface InboundChannelMessage {
   readonly adapterStatePatch?: Record<string, unknown>;
 }
 
+export type OutboundBeforeAttemptCheck = (
+  signal?: AbortSignal,
+) => Promise<boolean>;
+
 export interface OutboundChannelMessage {
   readonly text: string;
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
   readonly signal?: AbortSignal;
+  /**
+   * Optional per-attempt authorization/liveness check enforced by adapters
+   * before every physical network attempt (including post-429 retries).
+   */
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
 }
 
 export interface OutboundChannelMedia {
@@ -67,6 +76,7 @@ export interface OutboundChannelMedia {
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
   readonly signal?: AbortSignal;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
 }
 
 export interface OutboundChannelCard {
@@ -75,6 +85,7 @@ export interface OutboundChannelCard {
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
   readonly signal?: AbortSignal;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   /**
    * When true, the adapter records the sent message reference without replacing
    * its active interactive card until the supervisor commits persistence and
@@ -111,6 +122,7 @@ export interface InboundCardAction {
   readonly stepIndex?: number;
   readonly answerText: string;
   readonly adapterStatePatch?: Record<string, unknown>;
+  readonly signal?: AbortSignal;
 }
 
 export type CardActionOutcome =

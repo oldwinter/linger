@@ -1072,10 +1072,52 @@ export function isRunnerOutboundCardSettled(
 }
 
 /**
+ * Returns true when a same-room `pendingQuestionDelivery` WAL exists whose
+ * target step has not yet been durably reflected in `runner.pendingCard`.
+ */
+export function hasUncommittedQuestionDelivery(
+  runner: OutboundRunnerState,
+): boolean {
+  const wal = runner.pendingQuestionDelivery;
+  if (!wal) return false;
+  if (wal.roomId && runner.roomId && wal.roomId !== runner.roomId) {
+    return false;
+  }
+  const card = runner.pendingCard;
+  if (
+    card?.kind === "question" &&
+    card.decisionId === wal.decisionId &&
+    card.version === wal.version &&
+    card.currentIndex >= wal.stepIndex
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Returns true when an uncommitted `sent_question` WAL carries its
+ * authoritative `nextState` and can be replayed/committed without waiting for
+ * the original triggering event to be redelivered.
+ */
+export function hasRecoverableSentQuestionWal(
+  runner: OutboundRunnerState,
+): boolean {
+  const wal = runner.pendingQuestionDelivery;
+  return Boolean(
+    wal &&
+    wal.phase === "sent_question" &&
+    wal.cardSent &&
+    wal.nextState !== undefined &&
+    hasUncommittedQuestionDelivery(runner),
+  );
+}
+
+/**
  * Reports whether an inbound card callback targeting `probe` MUST be deferred
  * (never marked stale, never deleting inline buttons, never advancing offset)
  * because cold-start outbound replay or an unsettled card transition/dispatch
- * has not finished hydrating yet.
+ * or uncommitted question-step WAL has not finished committing yet.
  */
 export function shouldDeferRunnerCardCallback(
   runner: OutboundRunnerState,
@@ -1083,7 +1125,8 @@ export function shouldDeferRunnerCardCallback(
 ): boolean {
   const coldStartPending = runner.initialOutboundSynced !== true;
   const cardUnsettled = !isRunnerOutboundCardSettled(runner);
-  if (!coldStartPending && !cardUnsettled) {
+  const questionDeliveryUnsettled = hasUncommittedQuestionDelivery(runner);
+  if (!coldStartPending && !cardUnsettled && !questionDeliveryUnsettled) {
     return false;
   }
 
@@ -1343,4 +1386,18 @@ export function isTipEventCardPersisted(
     runner.outboundProgress.cardSent &&
     runner.outboundProgress.cardPersisted,
   );
+}
+
+export function rememberBoundedSetEntry(
+  set: Set<string>,
+  entry: string,
+  maxEntries: number,
+): void {
+  set.delete(entry);
+  set.add(entry);
+  while (set.size > maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
 }

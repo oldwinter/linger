@@ -34,7 +34,9 @@ import {
 import {
   patchDiscordMessageComponents,
   postDiscordInteractionCallback,
+  postDiscordInteractionFollowup,
 } from "./rest.js";
+import { constantTimeStringEqual } from "../../reaction-approval-lingerx.js";
 
 interface TrackedDiscordCard {
   readonly state: PendingCardState;
@@ -42,11 +44,17 @@ interface TrackedDiscordCard {
   readonly selectedCheckboxes: Set<number>;
 }
 
+export interface PreparedDiscordInteraction {
+  readonly ix: DiscordInteraction;
+  readonly parsed: ParsedDiscordCustomId | undefined;
+  readonly senderId: string;
+  readonly channelId: string;
+  readonly ixMessageId: string | undefined;
+}
+
 const MAX_HANDLED_DISCORD_CARD_STEPS = 200;
 const INTERACTION_TYPE_MESSAGE_COMPONENT = 3;
-const INTERACTION_CALLBACK_CHANNEL_MESSAGE = 4;
 const INTERACTION_CALLBACK_DEFERRED_UPDATE = 6;
-const INTERACTION_CALLBACK_UPDATE_MESSAGE = 7;
 const DISCORD_FLAG_EPHEMERAL = 1 << 6;
 
 export interface DiscordCardControllerOptions {
@@ -272,26 +280,45 @@ export class DiscordCardInteractionController {
     return sentRef;
   }
 
-  async handleInteraction(
+  /**
+   * Synchronously validates DM-only, single-owner, and runner liveness gates
+   * with zero I/O so the caller can dispatch an immediate independent ACK
+   * outside any serial business/persistence queue.
+   */
+  prepareInteraction(
     ix: DiscordInteraction,
     ctx: AdapterRunContext,
-  ): Promise<void> {
-    if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) return;
-    if (ix.type !== INTERACTION_TYPE_MESSAGE_COMPONENT) return;
+    runSignal?: AbortSignal,
+  ): PreparedDiscordInteraction | undefined {
+    const signal = runSignal ?? ctx.signal;
+    if (
+      signal.aborted ||
+      ctx.signal.aborted ||
+      isNodeAirgapBlockingOutbound()
+    ) {
+      return undefined;
+    }
+    if (ix.type !== INTERACTION_TYPE_MESSAGE_COMPONENT) return undefined;
     // Strict DM-only & single-owner enforcement before any side effect.
-    if (typeof ix.guild_id === "string" && ix.guild_id.trim() !== "") return;
-    if (ix.member !== undefined) return;
+    if (typeof ix.guild_id === "string" && ix.guild_id.trim() !== "") {
+      return undefined;
+    }
+    if (ix.member !== undefined) return undefined;
     if (
       ix.channel?.type !== undefined &&
       ix.channel.type !== DISCORD_CHANNEL_TYPE_DM
     ) {
-      return;
+      return undefined;
     }
+    const ixId = typeof ix.id === "string" ? ix.id.trim() : "";
+    const ixToken = typeof ix.token === "string" ? ix.token.trim() : "";
+    if (!ixId || !ixToken) return undefined;
+
     const actor = ix.user;
     const senderId = typeof actor?.id === "string" ? actor.id.trim() : "";
     const remoteUserId = this.#getRemoteUserId();
-    if (!remoteUserId || !senderId || actor?.bot === true) return;
-    if (senderId !== remoteUserId) return;
+    if (!remoteUserId || !senderId || actor?.bot === true) return undefined;
+    if (!constantTimeStringEqual(senderId, remoteUserId)) return undefined;
 
     const channelId =
       ix.channel_id?.trim() ||
@@ -303,31 +330,82 @@ export class DiscordCardInteractionController {
       this.#onDmChannelObserved(channelId);
     }
 
-    const parsed = parseDiscordCustomId(ix.data?.custom_id);
+    return {
+      ix,
+      parsed: parseDiscordCustomId(ix.data?.custom_id),
+      senderId,
+      channelId,
+      ixMessageId,
+    };
+  }
+
+  /**
+   * Immediately sends a Discord DEFERRED_UPDATE (type 6) ACK outside the
+   * serial queue. Returns true ONLY when Discord confirmed the ACK while the
+   * runner remained active; any failure, timeout, abort, or airgap returns
+   * false so callers MUST NOT persist selections or submit decisions.
+   */
+  async ackInteractionDeferred(
+    ix: DiscordInteraction,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (
+      !ix.id ||
+      !ix.token ||
+      signal.aborted ||
+      isNodeAirgapBlockingOutbound()
+    ) {
+      return false;
+    }
+    try {
+      await postDiscordInteractionCallback({
+        baseOrigin: this.#baseOrigin,
+        ...(this.#allowedOrigin ? { allowedOrigin: this.#allowedOrigin } : {}),
+        botToken: this.#botToken,
+        interactionId: ix.id,
+        interactionToken: ix.token,
+        payload: { type: INTERACTION_CALLBACK_DEFERRED_UPDATE },
+        abortSignal: signal,
+        fetchImpl: this.#fetchImpl,
+      });
+    } catch {
+      return false;
+    }
+    return !signal.aborted && !isNodeAirgapBlockingOutbound();
+  }
+
+  async handleInteraction(
+    ix: DiscordInteraction,
+    ctx: AdapterRunContext,
+    runSignal?: AbortSignal,
+  ): Promise<void> {
+    const signal = runSignal ?? ctx.signal;
+    const prepared = this.prepareInteraction(ix, ctx, signal);
+    if (!prepared) return;
+    const acked = await this.ackInteractionDeferred(prepared.ix, signal);
+    if (!acked) return;
+    await this.processAckedInteraction(prepared, ctx, signal);
+  }
+
+  async processAckedInteraction(
+    prepared: PreparedDiscordInteraction,
+    ctx: AdapterRunContext,
+    runSignal?: AbortSignal,
+  ): Promise<void> {
+    const signal = runSignal ?? ctx.signal;
+    const isAborted = (): boolean =>
+      signal.aborted || ctx.signal.aborted || isNodeAirgapBlockingOutbound();
+    if (isAborted()) return;
+
+    const { ix, parsed, senderId, channelId, ixMessageId } = prepared;
     if (!parsed) {
-      await this.#respondInteractionBestEffort(
-        ix,
-        { type: INTERACTION_CALLBACK_DEFERRED_UPDATE },
-        ctx.signal,
-      );
       return;
     }
 
-    let acked = false;
-    const ackDeferred = async () => {
-      if (acked) return;
-      acked = true;
-      await this.#respondInteractionBestEffort(
-        ix,
-        { type: INTERACTION_CALLBACK_DEFERRED_UPDATE },
-        ctx.signal,
-      );
-    };
-
-    // Wait out cold-start outbound replay hydration without deleting buttons or
-    // failing Discord's 3-second interaction acknowledgment deadline.
+    // Wait out cold-start outbound replay or uncommitted question WAL hydration
+    // without deleting buttons (ACK already completed independently above).
     for (let attempt = 0; attempt <= this.#deferredMaxRetries; attempt += 1) {
-      if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) return;
+      if (isAborted()) return;
       const tracked = this.#activeCards.get(parsed.tag);
       const ref =
         this.#persistedCardRef?.tag === parsed.tag
@@ -345,16 +423,15 @@ export class DiscordCardInteractionController {
       if (!this.#shouldDeferInteraction(parsed, ixMessageId, ctx)) {
         break;
       }
-      await ackDeferred();
       if (attempt === this.#deferredMaxRetries) {
         return;
       }
-      await this.#sleepImpl(this.#deferredRetryDelayMs, ctx.signal).catch(
+      await this.#sleepImpl(this.#deferredRetryDelayMs, signal).catch(
         () => undefined,
       );
     }
 
-    if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) return;
+    if (isAborted()) return;
 
     const tracked = this.#activeCards.get(parsed.tag);
     const ref =
@@ -369,31 +446,21 @@ export class DiscordCardInteractionController {
     );
     if (!match.matched) {
       if (this.#shouldDeferInteraction(parsed, ixMessageId, ctx)) {
-        await ackDeferred();
         return;
-      }
-      if (!acked) {
-        acked = true;
-        await this.#respondInteractionBestEffort(
-          ix,
-          {
-            type: INTERACTION_CALLBACK_CHANNEL_MESSAGE,
-            data: {
-              content: "This prompt is no longer active.",
-              flags: DISCORD_FLAG_EPHEMERAL,
-            },
-          },
-          ctx.signal,
-        );
       }
       if (channelId && ixMessageId) {
         await this.#patchComponentsBestEffort(
           channelId,
           ixMessageId,
           [],
-          ctx.signal,
+          signal,
         );
       }
+      await this.#sendEphemeralFollowupBestEffort(
+        ix,
+        "This prompt is no longer active.",
+        signal,
+      );
       return;
     }
 
@@ -406,7 +473,6 @@ export class DiscordCardInteractionController {
         tracked.state.version !== parsed.version ||
         tracked.state.currentIndex !== parsed.stepIndex
       ) {
-        await ackDeferred();
         return;
       }
       const currentQuestion = tracked.state.questions[parsed.stepIndex];
@@ -414,8 +480,14 @@ export class DiscordCardInteractionController {
         !currentQuestion ||
         parsed.optionIndex >= currentQuestion.options.length
       ) {
-        await ackDeferred();
         return;
+      }
+      if (isAborted()) return;
+      if (ctx.verifyBindingActive) {
+        const authorized = await ctx
+          .verifyBindingActive(signal)
+          .catch(() => false);
+        if (!authorized || isAborted()) return;
       }
       const nextSelections = new Set(tracked.selectedCheckboxes);
       if (nextSelections.has(parsed.optionIndex)) {
@@ -442,8 +514,17 @@ export class DiscordCardInteractionController {
           active_card_ref: nextRef,
         },
       });
-      if (saved === false) {
-        await ackDeferred();
+      if (saved === false || isAborted()) {
+        return;
+      }
+      const liveTracked = this.#activeCards.get(parsed.tag);
+      if (
+        liveTracked !== tracked ||
+        liveTracked.state.kind !== "question" ||
+        liveTracked.state.version !== parsed.version ||
+        liveTracked.state.currentIndex !== parsed.stepIndex ||
+        liveTracked.messageId !== matchedMessageId
+      ) {
         return;
       }
       tracked.selectedCheckboxes.clear();
@@ -454,33 +535,18 @@ export class DiscordCardInteractionController {
         tracked.state,
         tracked.selectedCheckboxes,
       );
-      if (updatedComponents) {
-        if (!acked) {
-          acked = true;
-          await this.#respondInteractionBestEffort(
-            ix,
-            {
-              type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
-              data: { components: updatedComponents },
-            },
-            ctx.signal,
-          );
-        } else if (channelId) {
-          await this.#patchComponentsBestEffort(
-            channelId,
-            matchedMessageId,
-            updatedComponents,
-            ctx.signal,
-          );
-        }
-      } else {
-        await ackDeferred();
+      if (updatedComponents && channelId) {
+        await this.#patchComponentsBestEffort(
+          channelId,
+          matchedMessageId,
+          updatedComponents,
+          signal,
+        );
       }
       return;
     }
 
     if (!ctx.onCardAction) {
-      await ackDeferred();
       return;
     }
 
@@ -491,48 +557,28 @@ export class DiscordCardInteractionController {
       ref?.selectedCheckboxes,
     );
     if (!submission.ok) {
-      if (!acked) {
-        acked = true;
-        await this.#respondInteractionBestEffort(
-          ix,
-          {
-            type: INTERACTION_CALLBACK_CHANNEL_MESSAGE,
-            data: {
-              content: submission.emptySelectionNotice,
-              flags: DISCORD_FLAG_EPHEMERAL,
-            },
-          },
-          ctx.signal,
-        );
-      }
+      await this.#sendEphemeralFollowupBestEffort(
+        ix,
+        submission.emptySelectionNotice,
+        signal,
+      );
       return;
     }
 
     const { answerText, casKey } = submission;
     if (this.#handledCardSteps.has(casKey)) {
-      if (!acked) {
-        acked = true;
-        await this.#respondInteractionBestEffort(
-          ix,
-          {
-            type: INTERACTION_CALLBACK_CHANNEL_MESSAGE,
-            data: {
-              content: "Already submitted.",
-              flags: DISCORD_FLAG_EPHEMERAL,
-            },
-          },
-          ctx.signal,
-        );
-      }
+      await this.#sendEphemeralFollowupBestEffort(
+        ix,
+        "Already submitted.",
+        signal,
+      );
       return;
     }
+    if (isAborted()) return;
     this.#rememberHandledCardStep(casKey);
 
-    // Immediately acknowledge within Discord's 3-second interaction deadline.
-    await ackDeferred();
-
     const botId = this.#getBotId();
-    let outcome = await ctx.onCardAction({
+    const actionPayload = {
       externalId: `ix:${botId || "discord"}:${ix.id}`,
       senderExternalId: senderId,
       decisionId,
@@ -540,34 +586,25 @@ export class DiscordCardInteractionController {
       ...(parsed.kind !== "approval" ? { stepIndex: parsed.stepIndex } : {}),
       answerText,
       ...(channelId ? { adapterStatePatch: { dm_channel_id: channelId } } : {}),
-    });
+      signal,
+    };
+    let outcome = await ctx.onCardAction(actionPayload);
 
     for (
       let retry = 0;
       outcome === "deferred" &&
       retry < this.#deferredMaxRetries &&
-      !ctx.signal.aborted &&
-      !isNodeAirgapBlockingOutbound();
+      !isAborted();
       retry += 1
     ) {
-      await this.#sleepImpl(this.#deferredRetryDelayMs, ctx.signal).catch(
+      await this.#sleepImpl(this.#deferredRetryDelayMs, signal).catch(
         () => undefined,
       );
-      if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) break;
-      outcome = await ctx.onCardAction({
-        externalId: `ix:${botId || "discord"}:${ix.id}`,
-        senderExternalId: senderId,
-        decisionId,
-        expectedVersion: parsed.version,
-        ...(parsed.kind !== "approval" ? { stepIndex: parsed.stepIndex } : {}),
-        answerText,
-        ...(channelId
-          ? { adapterStatePatch: { dm_channel_id: channelId } }
-          : {}),
-      });
+      if (isAborted()) break;
+      outcome = await ctx.onCardAction(actionPayload);
     }
 
-    if (outcome === "deferred" || outcome === "error") {
+    if (outcome === "deferred" || outcome === "error" || isAborted()) {
       this.#handledCardSteps.delete(casKey);
       return;
     }
@@ -583,7 +620,7 @@ export class DiscordCardInteractionController {
         channelId,
         matchedMessageId,
         [],
-        ctx.signal,
+        signal,
       );
     }
     if (
@@ -629,13 +666,14 @@ export class DiscordCardInteractionController {
     );
   }
 
-  async #respondInteractionBestEffort(
+  async #sendEphemeralFollowupBestEffort(
     ix: DiscordInteraction,
-    payload: Record<string, unknown>,
+    content: string,
     signal?: AbortSignal,
   ): Promise<void> {
+    const appId = ix.application_id?.trim() || this.#getBotId().trim();
     if (
-      !ix.id ||
+      !appId ||
       !ix.token ||
       signal?.aborted ||
       isNodeAirgapBlockingOutbound()
@@ -643,18 +681,18 @@ export class DiscordCardInteractionController {
       return;
     }
     try {
-      await postDiscordInteractionCallback({
+      await postDiscordInteractionFollowup({
         baseOrigin: this.#baseOrigin,
         ...(this.#allowedOrigin ? { allowedOrigin: this.#allowedOrigin } : {}),
         botToken: this.#botToken,
-        interactionId: ix.id,
+        applicationId: appId,
         interactionToken: ix.token,
-        payload,
+        payload: { content, flags: DISCORD_FLAG_EPHEMERAL },
         ...(signal ? { abortSignal: signal } : {}),
         fetchImpl: this.#fetchImpl,
       });
     } catch {
-      // Best-effort interaction acknowledgement.
+      // Best-effort ephemeral notice after DEFERRED_UPDATE ACK.
     }
   }
 

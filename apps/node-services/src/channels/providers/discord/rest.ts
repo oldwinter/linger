@@ -19,7 +19,9 @@ import {
   DISCORD_MAX_API_RESPONSE_BYTES,
   DISCORD_MEDIA_TIMEOUT_MS,
   DISCORD_USER_AGENT,
+  DiscordAmbiguousDeliveryError,
   DiscordApiError,
+  DiscordRequestAbortedError,
   isValidDiscordBotToken,
   redactDiscordToken,
   type DiscordActionRowComponent,
@@ -48,6 +50,11 @@ export interface DiscordRestCallOptions {
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly maxRateLimitRetries?: number;
   readonly maxInlineRateLimitWaitMs?: number;
+  /**
+   * Optional per-attempt authorization hook enforced before EVERY physical
+   * request (including attempt 0 and every wake-up after an HTTP 429 wait).
+   */
+  readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
 }
 
 function buildDiscordGuardedSignal(
@@ -110,6 +117,35 @@ function parseDiscordRetryAfterSec(
   return maxSec > 0 ? maxSec : undefined;
 }
 
+async function assertBeforeDiscordAttempt(
+  activityKind: DiscordActivityKind,
+  abortSignal: AbortSignal | undefined,
+  beforeAttempt: ((signal?: AbortSignal) => Promise<boolean>) | undefined,
+): Promise<void> {
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", activityKind, DISCORD_API_HOST);
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: Discord API requests are blocked.",
+    );
+  }
+  if (abortSignal?.aborted) {
+    throw new DiscordRequestAbortedError("Discord request aborted");
+  }
+  if (!beforeAttempt) return;
+  const authorized = await beforeAttempt(abortSignal).catch(() => false);
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", activityKind, DISCORD_API_HOST);
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: Discord API requests are blocked.",
+    );
+  }
+  if (!authorized || abortSignal?.aborted) {
+    throw new DiscordRequestAbortedError(
+      "Discord channel binding is no longer authorized",
+    );
+  }
+}
+
 async function discordRestCallOnce<T>(
   options: DiscordRestCallOptions,
 ): Promise<T> {
@@ -132,142 +168,146 @@ async function discordRestCallOnce<T>(
     options.abortSignal,
     options.activityKind,
   );
-
-  let res: Response;
-  try {
-    res = await options.fetchImpl(url, {
-      method: options.method,
-      headers: {
-        authorization: `Bot ${options.botToken}`,
-        "user-agent": DISCORD_USER_AGENT,
-        ...(serialized !== undefined
-          ? { "content-type": "application/json" }
-          : {}),
-      },
-      ...(serialized !== undefined ? { body: serialized } : {}),
-      redirect: "error",
-      signal: guarded.signal,
-    });
-  } catch (err) {
+  let activityReported = false;
+  const reportActivity = (
+    state: "complete" | "failed" | "cancelled",
+    received: number,
+    estimated?: boolean,
+  ): void => {
+    if (activityReported) return;
+    activityReported = true;
     recordNodeNetworkActivity({
       source: "channel",
       kind: options.activityKind,
       targetUrlOrHost: DISCORD_API_HOST,
       boundary: "internet",
       sent: sentBytes,
-      received: 0,
-      state:
+      received,
+      ...(estimated ? { estimated: true } : {}),
+      state,
+    });
+  };
+
+  try {
+    let res: Response;
+    try {
+      res = await options.fetchImpl(url, {
+        method: options.method,
+        headers: {
+          authorization: `Bot ${options.botToken}`,
+          "user-agent": DISCORD_USER_AGENT,
+          ...(serialized !== undefined
+            ? { "content-type": "application/json" }
+            : {}),
+        },
+        ...(serialized !== undefined ? { body: serialized } : {}),
+        redirect: "error",
+        signal: guarded.signal,
+      });
+    } catch (err) {
+      reportActivity(
         options.abortSignal?.aborted || guarded.isAirgapAborted()
           ? "cancelled"
           : "failed",
-    });
-    guarded.cleanup();
-    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
-      throw new AirgapBlockedError(
-        "Air-Gapped Mode is active: Discord API requests are blocked.",
+        0,
       );
+      if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+        throw new AirgapBlockedError(
+          "Air-Gapped Mode is active: Discord API requests are blocked.",
+        );
+      }
+      if (options.abortSignal?.aborted) {
+        throw new DiscordRequestAbortedError("Discord request aborted");
+      }
+      // eslint-disable-next-line preserve-caught-error -- Raw fetch errors may embed sensitive headers.
+      throw new Error(redactDiscordToken(String(err), options.botToken));
     }
-    // eslint-disable-next-line preserve-caught-error -- Raw fetch errors may embed sensitive headers.
-    throw new Error(redactDiscordToken(String(err), options.botToken));
-  }
 
-  let rawBytes: Uint8Array | undefined;
-  try {
-    rawBytes = await readBoundedBytes(res, DISCORD_MAX_API_RESPONSE_BYTES);
-  } catch (err) {
-    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
-      throw new AirgapBlockedError(
-        "Air-Gapped Mode is active: Discord API requests are blocked.",
-      );
-    }
-    // eslint-disable-next-line preserve-caught-error -- Raw body errors may embed metadata.
-    throw new Error(redactDiscordToken(String(err), options.botToken));
-  } finally {
-    guarded.cleanup();
-  }
-
-  if (!rawBytes) {
-    recordNodeNetworkActivity({
-      source: "channel",
-      kind: options.activityKind,
-      targetUrlOrHost: DISCORD_API_HOST,
-      boundary: "internet",
-      sent: sentBytes,
-      received: DISCORD_MAX_API_RESPONSE_BYTES,
-      estimated: true,
-      state: "failed",
-    });
-    throw new Error(
-      `Discord ${options.path} response exceeded ${String(DISCORD_MAX_API_RESPONSE_BYTES)} bytes`,
-    );
-  }
-
-  const receivedBytes = rawBytes.byteLength;
-  if (res.status === 204 || (res.ok && receivedBytes === 0)) {
-    recordNodeNetworkActivity({
-      source: "channel",
-      kind: options.activityKind,
-      targetUrlOrHost: DISCORD_API_HOST,
-      boundary: "internet",
-      sent: sentBytes,
-      received: receivedBytes,
-      state: "complete",
-    });
-    return undefined as T;
-  }
-
-  let parsed: unknown;
-  if (receivedBytes > 0) {
+    let rawBytes: Uint8Array | undefined;
     try {
-      parsed = JSON.parse(textDecoder.decode(rawBytes));
-    } catch {
-      parsed = undefined;
+      rawBytes = await readBoundedBytes(res, DISCORD_MAX_API_RESPONSE_BYTES);
+    } catch (err) {
+      reportActivity(
+        options.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+        0,
+        true,
+      );
+      if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+        throw new AirgapBlockedError(
+          "Air-Gapped Mode is active: Discord API requests are blocked.",
+        );
+      }
+      if (options.abortSignal?.aborted) {
+        throw new DiscordRequestAbortedError("Discord response read aborted");
+      }
+      // eslint-disable-next-line preserve-caught-error -- Raw body errors may embed metadata.
+      throw new Error(redactDiscordToken(String(err), options.botToken));
     }
-  }
 
-  if (!res.ok) {
-    recordNodeNetworkActivity({
-      source: "channel",
-      kind: options.activityKind,
-      targetUrlOrHost: DISCORD_API_HOST,
-      boundary: "internet",
-      sent: sentBytes,
-      received: receivedBytes,
-      state: "failed",
-    });
-    const retryAfterSec = parseDiscordRetryAfterSec(res.headers, parsed);
-    const discordCode =
-      isRecord(parsed) && typeof parsed.code === "number"
-        ? parsed.code
-        : undefined;
-    const rawMsg =
-      isRecord(parsed) && typeof parsed.message === "string"
-        ? parsed.message.trim()
-        : `HTTP ${String(res.status)}`;
-    throw new DiscordApiError({
-      endpoint: options.path,
-      httpStatus: res.status,
-      ...(discordCode !== undefined ? { discordCode } : {}),
-      description: redactDiscordToken(rawMsg, options.botToken),
-      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
-    });
-  }
+    if (!rawBytes) {
+      reportActivity("failed", DISCORD_MAX_API_RESPONSE_BYTES, true);
+      throw new Error(
+        `Discord ${options.path} response exceeded ${String(DISCORD_MAX_API_RESPONSE_BYTES)} bytes`,
+      );
+    }
 
-  recordNodeNetworkActivity({
-    source: "channel",
-    kind: options.activityKind,
-    targetUrlOrHost: DISCORD_API_HOST,
-    boundary: "internet",
-    sent: sentBytes,
-    received: receivedBytes,
-    state: "complete",
-  });
-  return parsed as T;
+    const receivedBytes = rawBytes.byteLength;
+    if (res.status === 204 || (res.ok && receivedBytes === 0)) {
+      reportActivity("complete", receivedBytes);
+      return undefined as T;
+    }
+
+    let parsed: unknown;
+    if (receivedBytes > 0) {
+      try {
+        parsed = JSON.parse(textDecoder.decode(rawBytes));
+      } catch {
+        parsed = undefined;
+      }
+    }
+
+    if (!res.ok) {
+      reportActivity("failed", receivedBytes);
+      const retryAfterSec = parseDiscordRetryAfterSec(res.headers, parsed);
+      const discordCode =
+        isRecord(parsed) && typeof parsed.code === "number"
+          ? parsed.code
+          : undefined;
+      const rawMsg =
+        isRecord(parsed) && typeof parsed.message === "string"
+          ? parsed.message.trim()
+          : `HTTP ${String(res.status)}`;
+      throw new DiscordApiError({
+        endpoint: options.path,
+        httpStatus: res.status,
+        ...(discordCode !== undefined ? { discordCode } : {}),
+        description: redactDiscordToken(rawMsg, options.botToken),
+        ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+      });
+    }
+
+    reportActivity("complete", receivedBytes);
+    return parsed as T;
+  } finally {
+    if (!activityReported) {
+      reportActivity(
+        options.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+        0,
+        true,
+      );
+    }
+    guarded.cleanup();
+  }
 }
 
 /**
- * Executes a Discord REST API v10 request with airgap, redirect, size, and
- * bounded AbortSignal-interruptible HTTP 429 retry protection.
+ * Executes a Discord REST API v10 request with airgap, redirect, size,
+ * per-attempt binding authorization (`beforeAttempt`), and bounded
+ * AbortSignal-interruptible HTTP 429 retry protection.
  */
 export async function discordRestCall<T>(
   options: DiscordRestCallOptions,
@@ -279,6 +319,11 @@ export async function discordRestCall<T>(
   const sleepFn = options.sleepImpl ?? sleep;
 
   for (let attempt = 0; ; attempt += 1) {
+    await assertBeforeDiscordAttempt(
+      options.activityKind,
+      options.abortSignal,
+      options.beforeAttempt,
+    );
     try {
       return await discordRestCallOnce<T>(options);
     } catch (err) {
@@ -311,15 +356,15 @@ export async function discordRestCall<T>(
         );
       }
       if (options.abortSignal?.aborted) {
-        throw new Error("Discord request aborted during rate-limit wait", {
-          cause: err,
-        });
+        throw new DiscordRequestAbortedError(
+          "Discord request aborted during rate-limit wait",
+        );
       }
     }
   }
 }
 
-/** Uploads a Discord multipart/form-data attachment message with airgap and AbortSignal guards. */
+/** Uploads a Discord multipart/form-data attachment message with airgap, auth, and AbortSignal guards. */
 export async function discordUploadMultipart(options: {
   readonly baseOrigin: string;
   readonly allowedOrigin?: string;
@@ -330,13 +375,13 @@ export async function discordUploadMultipart(options: {
   readonly timeoutMs?: number;
   readonly abortSignal?: AbortSignal;
   readonly fetchImpl: typeof fetch;
+  readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
 }): Promise<DiscordMessage> {
-  if (isNodeAirgapBlockingOutbound()) {
-    recordNodeAirgapBlocked("channel", "media", DISCORD_API_HOST);
-    throw new AirgapBlockedError(
-      "Air-Gapped Mode is active: Discord media upload is blocked.",
-    );
-  }
+  await assertBeforeDiscordAttempt(
+    "media",
+    options.abortSignal,
+    options.beforeAttempt,
+  );
   const path = `/channels/${encodeURIComponent(options.channelId)}/messages`;
   const url = buildDiscordApiUrl(
     options.baseOrigin,
@@ -348,119 +393,133 @@ export async function discordUploadMultipart(options: {
     options.abortSignal,
     "media",
   );
-
-  let res: Response;
-  try {
-    res = await options.fetchImpl(url, {
-      method: "POST",
-      headers: {
-        authorization: `Bot ${options.botToken}`,
-        "user-agent": DISCORD_USER_AGENT,
-      },
-      body: options.form,
-      redirect: "error",
-      signal: guarded.signal,
-    });
-  } catch (err) {
+  let activityReported = false;
+  const reportActivity = (
+    state: "complete" | "failed" | "cancelled",
+    received: number,
+  ): void => {
+    if (activityReported) return;
+    activityReported = true;
     recordNodeNetworkActivity({
       source: "channel",
       kind: "media",
       targetUrlOrHost: DISCORD_API_HOST,
       boundary: "internet",
       sent: options.sentBytesEstimate,
-      received: 0,
+      received,
       estimated: true,
-      state:
+      state,
+    });
+  };
+
+  try {
+    let res: Response;
+    try {
+      res = await options.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bot ${options.botToken}`,
+          "user-agent": DISCORD_USER_AGENT,
+        },
+        body: options.form,
+        redirect: "error",
+        signal: guarded.signal,
+      });
+    } catch (err) {
+      reportActivity(
         options.abortSignal?.aborted || guarded.isAirgapAborted()
           ? "cancelled"
           : "failed",
-    });
-    guarded.cleanup();
-    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
-      throw new AirgapBlockedError(
-        "Air-Gapped Mode is active: Discord media upload is blocked.",
+        0,
       );
+      if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+        throw new AirgapBlockedError(
+          "Air-Gapped Mode is active: Discord media upload is blocked.",
+        );
+      }
+      if (options.abortSignal?.aborted) {
+        throw new DiscordRequestAbortedError("Discord media upload aborted");
+      }
+      // eslint-disable-next-line preserve-caught-error -- Raw fetch errors may embed request headers.
+      throw new Error(redactDiscordToken(String(err), options.botToken));
     }
-    // eslint-disable-next-line preserve-caught-error -- Raw fetch errors may embed request headers.
-    throw new Error(redactDiscordToken(String(err), options.botToken));
-  }
 
-  let rawBytes: Uint8Array | undefined;
-  try {
-    rawBytes = await readBoundedBytes(res, DISCORD_MAX_API_RESPONSE_BYTES);
-  } catch (err) {
-    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
-      throw new AirgapBlockedError(
-        "Air-Gapped Mode is active: Discord media upload is blocked.",
+    let rawBytes: Uint8Array | undefined;
+    try {
+      rawBytes = await readBoundedBytes(res, DISCORD_MAX_API_RESPONSE_BYTES);
+    } catch (err) {
+      reportActivity(
+        options.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+        0,
+      );
+      if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+        throw new AirgapBlockedError(
+          "Air-Gapped Mode is active: Discord media upload is blocked.",
+        );
+      }
+      if (options.abortSignal?.aborted) {
+        throw new DiscordRequestAbortedError(
+          "Discord media upload response read aborted",
+        );
+      }
+      // eslint-disable-next-line preserve-caught-error -- Raw body errors may embed metadata.
+      throw new Error(redactDiscordToken(String(err), options.botToken));
+    }
+
+    if (!rawBytes) {
+      reportActivity("failed", DISCORD_MAX_API_RESPONSE_BYTES);
+      throw new Error("Discord media upload response exceeded size limit");
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(textDecoder.decode(rawBytes));
+    } catch {
+      parsed = undefined;
+    }
+
+    if (!res.ok) {
+      reportActivity("failed", rawBytes.byteLength);
+      const retryAfterSec = parseDiscordRetryAfterSec(res.headers, parsed);
+      const discordCode =
+        isRecord(parsed) && typeof parsed.code === "number"
+          ? parsed.code
+          : undefined;
+      const rawMsg =
+        isRecord(parsed) && typeof parsed.message === "string"
+          ? parsed.message.trim()
+          : `HTTP ${String(res.status)}`;
+      throw new DiscordApiError({
+        endpoint: path,
+        httpStatus: res.status,
+        ...(discordCode !== undefined ? { discordCode } : {}),
+        description: redactDiscordToken(rawMsg, options.botToken),
+        ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+      });
+    }
+
+    reportActivity("complete", rawBytes.byteLength);
+    const id =
+      isRecord(parsed) && typeof parsed.id === "string" ? parsed.id.trim() : "";
+    if (!id) {
+      throw new DiscordAmbiguousDeliveryError(
+        "Discord media upload 2xx response omitted message id",
       );
     }
-    // eslint-disable-next-line preserve-caught-error -- Raw body errors may embed metadata.
-    throw new Error(redactDiscordToken(String(err), options.botToken));
+    return parsed as DiscordMessage;
   } finally {
+    if (!activityReported) {
+      reportActivity(
+        options.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+        0,
+      );
+    }
     guarded.cleanup();
   }
-
-  if (!rawBytes) {
-    recordNodeNetworkActivity({
-      source: "channel",
-      kind: "media",
-      targetUrlOrHost: DISCORD_API_HOST,
-      boundary: "internet",
-      sent: options.sentBytesEstimate,
-      received: DISCORD_MAX_API_RESPONSE_BYTES,
-      estimated: true,
-      state: "failed",
-    });
-    throw new Error("Discord media upload response exceeded size limit");
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(textDecoder.decode(rawBytes));
-  } catch {
-    parsed = undefined;
-  }
-
-  if (!res.ok) {
-    recordNodeNetworkActivity({
-      source: "channel",
-      kind: "media",
-      targetUrlOrHost: DISCORD_API_HOST,
-      boundary: "internet",
-      sent: options.sentBytesEstimate,
-      received: rawBytes.byteLength,
-      estimated: true,
-      state: "failed",
-    });
-    const retryAfterSec = parseDiscordRetryAfterSec(res.headers, parsed);
-    const discordCode =
-      isRecord(parsed) && typeof parsed.code === "number"
-        ? parsed.code
-        : undefined;
-    const rawMsg =
-      isRecord(parsed) && typeof parsed.message === "string"
-        ? parsed.message.trim()
-        : `HTTP ${String(res.status)}`;
-    throw new DiscordApiError({
-      endpoint: path,
-      httpStatus: res.status,
-      ...(discordCode !== undefined ? { discordCode } : {}),
-      description: redactDiscordToken(rawMsg, options.botToken),
-      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
-    });
-  }
-
-  recordNodeNetworkActivity({
-    source: "channel",
-    kind: "media",
-    targetUrlOrHost: DISCORD_API_HOST,
-    boundary: "internet",
-    sent: options.sentBytesEstimate,
-    received: rawBytes.byteLength,
-    estimated: true,
-    state: "complete",
-  });
-  return parsed as DiscordMessage;
 }
 
 export async function fetchDiscordGatewayBotUrl(params: {
@@ -499,6 +558,7 @@ export async function openDiscordDmChannel(params: {
   readonly fetchImpl: typeof fetch;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly maxInlineRateLimitWaitMs?: number;
+  readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
 }): Promise<string> {
   const res = await discordRestCall<DiscordDmChannel>({
     baseOrigin: params.baseOrigin,
@@ -514,8 +574,9 @@ export async function openDiscordDmChannel(params: {
     ...(params.maxInlineRateLimitWaitMs !== undefined
       ? { maxInlineRateLimitWaitMs: params.maxInlineRateLimitWaitMs }
       : {}),
+    ...(params.beforeAttempt ? { beforeAttempt: params.beforeAttempt } : {}),
   });
-  const id = typeof res?.id === "string" ? res.id.trim() : "";
+  const id = isRecord(res) && typeof res.id === "string" ? res.id.trim() : "";
   if (!id) {
     throw new Error("Discord /users/@me/channels response omitted channel id");
   }
@@ -533,8 +594,9 @@ export async function postDiscordChannelMessage(params: {
   readonly fetchImpl: typeof fetch;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly maxInlineRateLimitWaitMs?: number;
+  readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
 }): Promise<DiscordMessage> {
-  return discordRestCall<DiscordMessage>({
+  const res = await discordRestCall<DiscordMessage>({
     baseOrigin: params.baseOrigin,
     ...(params.allowedOrigin ? { allowedOrigin: params.allowedOrigin } : {}),
     botToken: params.botToken,
@@ -551,7 +613,15 @@ export async function postDiscordChannelMessage(params: {
     ...(params.maxInlineRateLimitWaitMs !== undefined
       ? { maxInlineRateLimitWaitMs: params.maxInlineRateLimitWaitMs }
       : {}),
+    ...(params.beforeAttempt ? { beforeAttempt: params.beforeAttempt } : {}),
   });
+  const id = isRecord(res) && typeof res.id === "string" ? res.id.trim() : "";
+  if (!id) {
+    throw new DiscordAmbiguousDeliveryError(
+      "Discord /channels/.../messages 2xx response omitted message id",
+    );
+  }
+  return res;
 }
 
 export async function patchDiscordMessageComponents(params: {
@@ -594,6 +664,31 @@ export async function postDiscordInteractionCallback(params: {
     botToken: params.botToken,
     method: "POST",
     path: `/interactions/${encodeURIComponent(params.interactionId)}/${encodeURIComponent(params.interactionToken)}/callback`,
+    body: params.payload,
+    activityKind: "sync",
+    timeoutMs: 8_000,
+    maxRateLimitRetries: 0,
+    ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export async function postDiscordInteractionFollowup(params: {
+  readonly baseOrigin: string;
+  readonly allowedOrigin?: string;
+  readonly botToken: string;
+  readonly applicationId: string;
+  readonly interactionToken: string;
+  readonly payload: Record<string, unknown>;
+  readonly abortSignal?: AbortSignal;
+  readonly fetchImpl: typeof fetch;
+}): Promise<void> {
+  await discordRestCall<void>({
+    baseOrigin: params.baseOrigin,
+    ...(params.allowedOrigin ? { allowedOrigin: params.allowedOrigin } : {}),
+    botToken: params.botToken,
+    method: "POST",
+    path: `/webhooks/${encodeURIComponent(params.applicationId)}/${encodeURIComponent(params.interactionToken)}`,
     body: params.payload,
     activityKind: "sync",
     timeoutMs: 8_000,
@@ -669,20 +764,28 @@ export async function testDiscordConnection(
       maxRateLimitRetries: 0,
       fetchImpl: options.fetchImpl ?? fetch,
     });
-    const botId = typeof me?.id === "string" ? me.id.trim() : "";
+    const botId = isRecord(me) && typeof me.id === "string" ? me.id.trim() : "";
+    if (!botId) {
+      return {
+        ok: false,
+        errorCode: "DISCORD_API_ERROR",
+        message:
+          "Discord returned an incomplete bot profile response without a bot ID. Check your network or proxy settings.",
+      };
+    }
     const rawUsername =
-      typeof me?.username === "string" ? me.username.trim() : "";
+      typeof me.username === "string" ? me.username.trim() : "";
     const discrim =
-      typeof me?.discriminator === "string" ? me.discriminator.trim() : "";
+      typeof me.discriminator === "string" ? me.discriminator.trim() : "";
     const botUsername =
       rawUsername && discrim && discrim !== "0"
         ? `${rawUsername}#${discrim}`
         : rawUsername;
     const displayLabel =
-      me?.global_name?.trim() || (botUsername ? `@${botUsername}` : "Discord");
+      me.global_name?.trim() || (botUsername ? `@${botUsername}` : "Discord");
     return {
       ok: true,
-      ...(botId ? { botId } : {}),
+      botId,
       ...(botUsername ? { botUsername } : {}),
       displayLabel,
     };

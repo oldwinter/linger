@@ -4,8 +4,10 @@ import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
 import type {
+  AdapterStatusUpdate,
   ChannelAdapter,
   ChannelRuntimeStatus,
+  OutboundBeforeAttemptCheck,
   OutboundChannelCard,
   OutboundChannelMedia,
   SendOutcome,
@@ -105,6 +107,88 @@ export interface OutboundRunnerState {
   initialActiveCardRef?: Record<string, unknown> | undefined;
   inFlightRoomSwitchTarget?: string | undefined;
   initialOutboundSynced?: boolean | undefined;
+  /**
+   * Tracks the error code when this runner's persisted runtime state is
+   * currently in an outbound rate-limit cooldown so a later successful retry
+   * clears it conditionally without clobbering newer errors/airgap/pause.
+   */
+  activeOutboundRateLimitErrorCode?: string | undefined;
+}
+
+export function isRateLimitErrorCode(
+  errorCode: string | null | undefined,
+): errorCode is string {
+  return (
+    errorCode === "DISCORD_RATE_LIMITED" ||
+    errorCode === "TELEGRAM_RATE_LIMITED" ||
+    errorCode === "WECHAT_SESSION_COOLDOWN"
+  );
+}
+
+export function syncRunnerRateLimitFromAdapterStatus(
+  runner: OutboundRunnerState,
+  update: AdapterStatusUpdate,
+): void {
+  if (
+    update.runtimeStatus === "cooldown" &&
+    isRateLimitErrorCode(update.errorCode)
+  ) {
+    runner.activeOutboundRateLimitErrorCode = update.errorCode;
+    return;
+  }
+  if (
+    update.runtimeStatus !== "cooldown" ||
+    (update.errorCode !== undefined && !isRateLimitErrorCode(update.errorCode))
+  ) {
+    runner.activeOutboundRateLimitErrorCode = undefined;
+  }
+}
+
+export function recordRunnerSendFailureRateLimitState(
+  runner: OutboundRunnerState,
+  failure: Pick<OutboundSendFailure, "runtimeStatus" | "errorCode">,
+): void {
+  if (
+    failure.runtimeStatus === "cooldown" &&
+    isRateLimitErrorCode(failure.errorCode)
+  ) {
+    runner.activeOutboundRateLimitErrorCode = failure.errorCode;
+  } else if (failure.runtimeStatus !== undefined) {
+    runner.activeOutboundRateLimitErrorCode = undefined;
+  }
+}
+
+export function resolveConditionalRateLimitClearFields(
+  runner: OutboundRunnerState,
+  eventRoomId: string | undefined,
+  sentAnyOutbound: boolean,
+): {
+  readonly shouldClear: boolean;
+  readonly capturedCode: string | undefined;
+  readonly fields: {
+    readonly runtime_status?: "connected";
+    readonly clear_error_code?: true;
+    readonly clear_cooldown?: true;
+  };
+} {
+  const capturedCode = runner.activeOutboundRateLimitErrorCode;
+  if (
+    !sentAnyOutbound ||
+    !capturedCode ||
+    !isRunnerActive(runner, eventRoomId) ||
+    (runner.adapter.canSend && !runner.adapter.canSend().ok)
+  ) {
+    return { shouldClear: false, capturedCode: undefined, fields: {} };
+  }
+  return {
+    shouldClear: true,
+    capturedCode,
+    fields: {
+      runtime_status: "connected",
+      clear_error_code: true,
+      clear_cooldown: true,
+    },
+  };
 }
 
 export function sameRoomCasFields(
@@ -226,7 +310,9 @@ export function isPermanentSendRejection(
     outcome.errorCode === "TELEGRAM_CONFLICT" ||
     outcome.errorCode === "DISCORD_NOT_PAIRED" ||
     outcome.errorCode === "DISCORD_UNAUTHORIZED" ||
+    outcome.errorCode === "DISCORD_FORBIDDEN" ||
     outcome.errorCode === "DISCORD_RATE_LIMITED" ||
+    outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
     outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
     outcome.errorCode === "DISCORD_GATEWAY_FATAL"
@@ -315,7 +401,9 @@ export function shouldPauseOnSendFailure(
     outcome.errorCode === "TELEGRAM_CONFLICT" ||
     outcome.errorCode === "DISCORD_NOT_PAIRED" ||
     outcome.errorCode === "DISCORD_UNAUTHORIZED" ||
+    outcome.errorCode === "DISCORD_FORBIDDEN" ||
     outcome.errorCode === "DISCORD_RATE_LIMITED" ||
+    outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
     outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
     outcome.errorCode === "DISCORD_GATEWAY_FATAL"
@@ -578,11 +666,30 @@ export async function deliverCardChanged(
 async function verifyBeforePhysicalAttempt(
   runner: OutboundRunnerState,
   auth?: OutboundSendAuth,
+  callSignal?: AbortSignal,
 ): Promise<boolean> {
+  if (callSignal?.aborted) return false;
+  const effectiveRunner: OutboundRunnerState =
+    callSignal && callSignal !== runner.signal
+      ? {
+          ...runner,
+          signal: runner.signal
+            ? AbortSignal.any([runner.signal, callSignal])
+            : callSignal,
+        }
+      : runner;
   if (auth) {
-    return verifyRunnerAuthorized(runner, auth.ctx, auth.eventRoomId);
+    return verifyRunnerAuthorized(effectiveRunner, auth.ctx, auth.eventRoomId);
   }
-  return isRunnerActive(runner);
+  return isRunnerActive(effectiveRunner);
+}
+
+function makeBeforeAttemptCheck(
+  runner: OutboundRunnerState,
+  auth?: OutboundSendAuth,
+): OutboundBeforeAttemptCheck {
+  return (callSignal?: AbortSignal) =>
+    verifyBeforePhysicalAttempt(runner, auth, callSignal);
 }
 
 export async function sendTextWithRetry(
@@ -592,11 +699,13 @@ export async function sendTextWithRetry(
   teamHubMessageId?: string,
   auth?: OutboundSendAuth,
 ): Promise<SendOutcome> {
+  const beforeAttempt = makeBeforeAttemptCheck(runner, auth);
   const payload = {
     text,
     roomSeq,
     ...(teamHubMessageId ? { teamHubMessageId } : {}),
     ...(runner.signal ? { signal: runner.signal } : {}),
+    beforeAttempt,
   };
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
@@ -625,6 +734,8 @@ export async function sendCardWithRetry(
       auth,
     );
   }
+  const beforeAttempt =
+    card.beforeAttempt ?? makeBeforeAttemptCheck(runner, auth);
   const payload: OutboundChannelCard = {
     ...card,
     ...(card.signal
@@ -632,10 +743,11 @@ export async function sendCardWithRetry(
       : runner.signal
         ? { signal: runner.signal }
         : {}),
+    beforeAttempt,
   };
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
-    if (!(await verifyBeforePhysicalAttempt(runner, auth))) {
+    if (!(await verifyBeforePhysicalAttempt(runner, auth, payload.signal))) {
       return abortedSendOutcome();
     }
     last = await runner.adapter.sendCard(payload);
@@ -658,6 +770,8 @@ export async function sendMediaWithRetry(
       errorCode: "MEDIA_UNSUPPORTED",
     };
   }
+  const beforeAttempt =
+    media.beforeAttempt ?? makeBeforeAttemptCheck(runner, auth);
   const payload: OutboundChannelMedia = {
     ...media,
     ...(media.signal
@@ -665,10 +779,11 @@ export async function sendMediaWithRetry(
       : runner.signal
         ? { signal: runner.signal }
         : {}),
+    beforeAttempt,
   };
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
-    if (!(await verifyBeforePhysicalAttempt(runner, auth))) {
+    if (!(await verifyBeforePhysicalAttempt(runner, auth, payload.signal))) {
       return abortedSendOutcome();
     }
     last = await runner.adapter.sendMedia(payload);

@@ -17,6 +17,8 @@ export const DISCORD_MAX_ACTION_ROWS = 5;
 
 export const DISCORD_API_TIMEOUT_MS = 15_000;
 export const DISCORD_MEDIA_TIMEOUT_MS = 60_000;
+export const DISCORD_HELLO_TIMEOUT_MS = 15_000;
+export const DISCORD_READY_TIMEOUT_MS = 20_000;
 export const DISCORD_MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const DISCORD_MAX_INBOUND_MEDIA_BYTES = 20 * 1024 * 1024;
 export const DISCORD_MAX_OUTBOUND_MEDIA_BYTES = 25 * 1024 * 1024;
@@ -156,6 +158,7 @@ export interface DiscordInteractionData {
 
 export interface DiscordInteraction {
   readonly id: string;
+  readonly application_id?: string;
   readonly token: string;
   readonly type: number;
   readonly guild_id?: string;
@@ -211,6 +214,20 @@ export class DiscordTransientError extends Error {
     super(message);
     this.name = "DiscordTransientError";
     this.retryAfterSec = retryAfterSec;
+  }
+}
+
+export class DiscordRequestAbortedError extends Error {
+  constructor(message = "Discord request aborted or unauthorized") {
+    super(message);
+    this.name = "DiscordRequestAbortedError";
+  }
+}
+
+export class DiscordAmbiguousDeliveryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DiscordAmbiguousDeliveryError";
   }
 }
 

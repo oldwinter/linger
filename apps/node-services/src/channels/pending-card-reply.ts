@@ -3,24 +3,22 @@ import {
   channelText,
   parseNumberedAnswer,
   type PendingCardState,
+  type PendingQuestionCardState,
 } from "@linger/service-kit/channel-bridge";
-import type { JsonLogger } from "@linger/service-kit/node";
 
 import type { CardActionOutcome } from "./adapter.js";
 import {
-  applyCommittedRoomTransition,
-  cardRefMatchesPendingCard,
-  extractActiveCardRef,
   isAbortedSendOutcome,
   isPermanentSendRejection,
   sendCardWithRetry,
   sendTextWithRetry,
+  verifyRunnerAuthorized,
   type OutboundEventProgress,
   type OutboundRunnerState,
   type OutboundSendAuth,
 } from "./outbound-delivery.js";
 import {
-  findSupersedingQuestionDeliveryWal,
+  attachPendingCardOriginMeta,
   matchesPendingCardTarget,
   readPendingCardOriginMeta,
   serializePendingQuestionDeliveryProgress,
@@ -28,6 +26,22 @@ import {
   type PendingQuestionDeliveryProgress,
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
+import {
+  recordRunnerSendFailureRateLimitState,
+  resolveConditionalRateLimitClearFields,
+} from "./outbound-delivery-helpers.js";
+import {
+  buildRoomCasFields,
+  canMutateOwnQuestionWal,
+  isQuestionWalBlocked,
+  reconcilePendingQuestionDeliveryCommit,
+  recordRoomCasSuccess,
+  resolveCurrentCardRefPatch,
+  resolveEffectiveSignal,
+  resolveMatchingOutboundProgressForCard,
+  type PendingCardReplyContext,
+  type PendingCardReplyRunner,
+} from "./pending-question-wal.js";
 import {
   constantTimeStringEqual,
   readPendingApprovalReactionMeta,
@@ -37,159 +51,18 @@ import {
   isPendingCardSuperseded,
   resolveQuestionDeliveryTargetForRunner,
 } from "./supervisor-room-state.js";
-import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
-export interface PendingCardReplyRunner extends OutboundRunnerState {
-  ownerExternalId?: string | undefined;
-  pendingQuestionDelivery: PendingQuestionDeliveryProgress | undefined;
-}
-
-export interface PendingCardReplyContext {
-  readonly teamHub: ChannelsTeamHubClient;
-  readonly logger: JsonLogger;
-  readonly enforceOwnerMatch?: boolean;
-  readonly rememberHandledCard: (externalId: string) => void;
-  readonly sendNotice: (text: string) => Promise<void>;
-  readonly setTypingBestEffort: (active: boolean) => void;
-  readonly onBindingRevoked: (bindingId: string) => void;
-}
+export {
+  reconcilePendingQuestionDeliveryCommit,
+  type PendingCardReplyContext,
+  type PendingCardReplyRunner,
+  type QuestionWalRecoveryResult,
+} from "./pending-question-wal.js";
 
 export interface PendingCardReplyResult {
   readonly handled: boolean;
   readonly patchPersisted: boolean;
   readonly outcomeKind?: CardActionOutcome;
-}
-
-function resolveMatchingOutboundProgressForCard(
-  runner: PendingCardReplyRunner,
-  card: PendingCardState,
-): OutboundEventProgress | undefined {
-  const progress = runner.outboundProgress;
-  if (!progress) return undefined;
-  const transitionMatches =
-    runner.pendingCardTransition !== undefined &&
-    runner.pendingCardTransition.decisionId === card.decisionId &&
-    runner.pendingCardTransition.version === card.version &&
-    runner.pendingCardTransition.roomId === progress.roomId &&
-    runner.pendingCardTransition.roomSeq === progress.roomSeq;
-  const armedKey = `${progress.roomId}:${String(progress.roomSeq)}:${card.decisionId}:${String(card.version)}`;
-  if (transitionMatches || runner.armedCardProgressKey === armedKey) {
-    return progress;
-  }
-  return undefined;
-}
-
-function resolveCurrentCardRefPatch(
-  runner: PendingCardReplyRunner,
-  card: PendingCardState,
-): Record<string, unknown> | undefined {
-  const livePatch = runner.adapter.getPendingCardStatePatch?.(card);
-  if (
-    livePatch &&
-    cardRefMatchesPendingCard(extractActiveCardRef(livePatch), card)
-  ) {
-    return livePatch;
-  }
-  const progressRef = extractActiveCardRef(
-    runner.outboundProgress?.cardStatePatch,
-  );
-  if (progressRef && cardRefMatchesPendingCard(progressRef, card)) {
-    return { active_card_ref: progressRef };
-  }
-  return undefined;
-}
-
-function buildRoomCasFields(
-  runner: OutboundRunnerState,
-  targetRoomId: string | undefined,
-): {
-  readonly fields: {
-    readonly outbound_room_id?: string;
-    readonly expected_outbound_room_id?: string;
-    readonly expected_outbound_room_epoch?: number;
-  };
-  readonly switchingRoom: boolean;
-  readonly committedEpoch: number | undefined;
-} {
-  const expectedEpoch = runner.outboundRoomEpoch;
-  if (!targetRoomId) {
-    return {
-      fields:
-        expectedEpoch !== undefined
-          ? { expected_outbound_room_epoch: expectedEpoch }
-          : {},
-      switchingRoom: false,
-      committedEpoch: expectedEpoch,
-    };
-  }
-  const currentPersisted = runner.persistedOutboundRoomId ?? "";
-  const switchingRoom =
-    currentPersisted !== targetRoomId &&
-    (!runner.roomId || runner.roomId === targetRoomId);
-  const casEpoch = switchingRoom ? (expectedEpoch ?? 0) : expectedEpoch;
-  const committedEpoch =
-    casEpoch !== undefined
-      ? switchingRoom
-        ? casEpoch + 1
-        : casEpoch
-      : undefined;
-  return {
-    fields: {
-      outbound_room_id: targetRoomId,
-      expected_outbound_room_id: switchingRoom
-        ? currentPersisted
-        : targetRoomId,
-      ...(casEpoch !== undefined
-        ? { expected_outbound_room_epoch: casEpoch }
-        : {}),
-    },
-    switchingRoom,
-    committedEpoch,
-  };
-}
-
-function isQuestionWalBlocked(
-  runner: PendingCardReplyRunner,
-  target: QuestionDeliveryWalTarget,
-): boolean {
-  return (
-    findSupersedingQuestionDeliveryWal(runner.pendingQuestionDelivery, target, {
-      initialOutboundSynced: runner.initialOutboundSynced,
-    }) !== undefined
-  );
-}
-
-function canMutateOwnQuestionWal(
-  runner: PendingCardReplyRunner,
-  target: QuestionDeliveryWalTarget,
-  allowUnset = false,
-): boolean {
-  if (isQuestionWalBlocked(runner, target)) return false;
-  if (!runner.pendingQuestionDelivery) return allowUnset;
-  return runner.pendingQuestionDelivery.decisionId === target.decisionId;
-}
-
-function recordRoomCasSuccess(
-  runner: OutboundRunnerState,
-  targetRoomId: string | undefined,
-  cas: {
-    readonly switchingRoom: boolean;
-    readonly committedEpoch: number | undefined;
-  },
-): void {
-  if (!targetRoomId) return;
-  if (cas.switchingRoom) {
-    if (
-      !applyCommittedRoomTransition(runner, targetRoomId, cas.committedEpoch)
-    ) {
-      return;
-    }
-  } else if (runner.persistedOutboundRoomId === undefined) {
-    runner.persistedOutboundRoomId = targetRoomId;
-  }
-  if (cas.switchingRoom || !runner.roomId) {
-    runner.roomId = targetRoomId;
-  }
 }
 
 export async function handlePendingCardReply(
@@ -201,8 +74,41 @@ export async function handlePendingCardReply(
   adapterStatePatch: Record<string, unknown> | undefined,
   allowTextDecisionReply: boolean,
   expectedTarget?: ExpectedPendingCardTarget,
+  callSignal?: AbortSignal,
 ): Promise<PendingCardReplyResult> {
-  const card: PendingCardState | undefined = runner.pendingCard;
+  const effectiveSignal = resolveEffectiveSignal(runner.signal, callSignal);
+  let card: PendingCardState | undefined = runner.pendingCard;
+  if (
+    card?.kind === "question" &&
+    runner.pendingQuestionDelivery?.phase === "sent_question" &&
+    runner.pendingQuestionDelivery.cardSent &&
+    runner.pendingQuestionDelivery.nextState &&
+    runner.pendingQuestionDelivery.decisionId === card.decisionId &&
+    runner.pendingQuestionDelivery.version === card.version &&
+    runner.pendingQuestionDelivery.stepIndex > card.currentIndex
+  ) {
+    const walSourceExternalId = runner.pendingQuestionDelivery.sourceExternalId;
+    const isSameSourceReplay = walSourceExternalId === externalId;
+    const walRecovery = await reconcilePendingQuestionDeliveryCommit(
+      runner,
+      ctx,
+      isSameSourceReplay ? adapterStatePatch : undefined,
+      effectiveSignal,
+    );
+    if (walRecovery === "error") {
+      throw new Error(
+        "Could not commit pending question step before processing reply",
+      );
+    }
+    if (walRecovery === "committed" && isSameSourceReplay) {
+      return {
+        handled: true,
+        patchPersisted: true,
+        outcomeKind: "next_question",
+      };
+    }
+    card = runner.pendingCard;
+  }
   if (!card) {
     return expectedTarget
       ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
@@ -281,6 +187,7 @@ export async function handlePendingCardReply(
       const openState = await ctx.teamHub.checkDecisionOpen(
         runner.bindingId,
         card.decisionId,
+        effectiveSignal,
       );
       if (openState === "error") {
         throw new Error("Could not check pending decision state");
@@ -439,6 +346,18 @@ export async function handlePendingCardReply(
       return { handled: true, patchPersisted: true, outcomeKind: "invalid" };
     }
 
+    const priorHandled =
+      card.handledExternalIds ??
+      (card.lastExternalId ? [card.lastExternalId] : []);
+    const handledExternalIds = priorHandled.includes(externalId)
+      ? priorHandled
+      : [...priorHandled, externalId];
+    const computedNextState: PendingQuestionCardState = {
+      ...step.nextState,
+      lastExternalId: externalId,
+      handledExternalIds,
+    };
+
     let qProgress: PendingQuestionDeliveryProgress;
     if (existingDelivery) {
       qProgress = existingDelivery;
@@ -487,6 +406,10 @@ export async function handlePendingCardReply(
           ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
           : { handled: false, patchPersisted: false };
       }
+      const walNextState = attachPendingCardOriginMeta(computedNextState, {
+        ...(walRoomId ? { roomId: walRoomId } : {}),
+        ...(walRoomSeq !== undefined ? { roomSeq: walRoomSeq } : {}),
+      }) as PendingQuestionCardState;
       const dispatchingProgress: PendingQuestionDeliveryProgress = {
         phase: "dispatching_question",
         decisionId: card.decisionId,
@@ -496,6 +419,7 @@ export async function handlePendingCardReply(
         sourceExternalId: externalId,
         sentChunks: 0,
         cardSent: false,
+        nextState: walNextState,
         ...(walRoomId ? { roomId: walRoomId } : {}),
         ...(walRoomSeq !== undefined ? { roomSeq: walRoomSeq } : {}),
         ...(card.messageId ? { messageId: card.messageId } : {}),
@@ -663,6 +587,7 @@ export async function handlePendingCardReply(
       });
       if (saved) {
         recordRoomCasSuccess(runner, questionRoomId, termCas);
+        recordRunnerSendFailureRateLimitState(runner, outcome);
       }
       if (
         outcome.errorCode !== "TELEGRAM_BOT_BLOCKED" &&
@@ -715,6 +640,7 @@ export async function handlePendingCardReply(
       if (partialSaved) {
         recordRoomCasSuccess(runner, questionRoomId, partialCas);
       }
+      recordRunnerSendFailureRateLimitState(runner, outcome);
       throw new Error(
         `Failed to deliver next question prompt (${outcome.errorCode})`,
       );
@@ -750,6 +676,7 @@ export async function handlePendingCardReply(
       }
     };
 
+    let sentNextQuestionThisCall = false;
     if (!qProgress.cardSent) {
       if (runner.adapter.sendCard) {
         const allPromptChunks = runner.adapter.splitPlainText
@@ -816,11 +743,19 @@ export async function handlePendingCardReply(
           }
           return persistPartialQuestionDeliveryAndThrow(outcome);
         }
+        sentNextQuestionThisCall = true;
         mergeSendPatch(outcome.adapterStatePatch);
+        const sentCardNextState: PendingQuestionCardState = {
+          ...(qProgress.nextState ?? computedNextState),
+          ...(outcome.sentAtMs !== undefined
+            ? { promptedAtMs: outcome.sentAtMs }
+            : {}),
+        };
         qProgress = {
           ...qProgress,
           phase: "sent_question",
           cardSent: true,
+          nextState: sentCardNextState,
           ...(outcome.sentMessageId !== undefined
             ? { sentMessageId: outcome.sentMessageId }
             : {}),
@@ -875,10 +810,16 @@ export async function handlePendingCardReply(
             runner.pendingQuestionDelivery = qProgress;
           }
         }
+        sentNextQuestionThisCall = true;
+        const sentTextNextState: PendingQuestionCardState = {
+          ...(qProgress.nextState ?? computedNextState),
+          ...(lastSentAtMs !== undefined ? { promptedAtMs: lastSentAtMs } : {}),
+        };
         qProgress = {
           ...qProgress,
           phase: "sent_question",
           cardSent: true,
+          nextState: sentTextNextState,
           ...(lastSentMessageId !== undefined
             ? { sentMessageId: lastSentMessageId }
             : {}),
@@ -919,16 +860,9 @@ export async function handlePendingCardReply(
       return { handled: true, patchPersisted: false };
     }
 
-    const priorHandled =
-      card.handledExternalIds ??
-      (card.lastExternalId ? [card.lastExternalId] : []);
-    const handledExternalIds = priorHandled.includes(externalId)
-      ? priorHandled
-      : [...priorHandled, externalId];
-    const nextState = {
-      ...step.nextState,
-      lastExternalId: externalId,
-      handledExternalIds,
+    const authoritativeNextBase = qProgress.nextState ?? computedNextState;
+    const nextState: PendingQuestionCardState = {
+      ...authoritativeNextBase,
       ...(qProgress.sentAtMs !== undefined
         ? { promptedAtMs: qProgress.sentAtMs }
         : {}),
@@ -944,12 +878,18 @@ export async function handlePendingCardReply(
       ...(clearOwnWalOnCommit ? { pending_question_delivery: null } : {}),
     };
     const commitCas = buildRoomCasFields(runner, questionRoomId);
+    const rateLimitClear = resolveConditionalRateLimitClearFields(
+      runner,
+      runner.roomId ? questionRoomId : undefined,
+      sentNextQuestionThisCall,
+    );
     const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
       ...commitCas.fields,
+      ...rateLimitClear.fields,
       ...(commitCas.switchingRoom
         ? { outbound_room_seq: qProgress.roomSeq ?? runner.outboundSeq }
         : {}),
-      pending_card: nextState,
+      pending_card: nextState as unknown as Record<string, unknown>,
       touch_inbound: true,
       adapter_state_patch: mergedPatch,
     });
@@ -959,6 +899,12 @@ export async function handlePendingCardReply(
       throw new Error("Could not persist pending question card progress");
     }
     recordRoomCasSuccess(runner, questionRoomId, commitCas);
+    if (
+      rateLimitClear.capturedCode &&
+      runner.activeOutboundRateLimitErrorCode === rateLimitClear.capturedCode
+    ) {
+      runner.activeOutboundRateLimitErrorCode = undefined;
+    }
     if (canMutateOwnQuestionWal(runner, questionWalTarget)) {
       runner.pendingQuestionDelivery = undefined;
     }
@@ -1013,27 +959,65 @@ export async function handlePendingCardReply(
   ) {
     return { handled: false, patchPersisted: false, outcomeKind: "stale" };
   }
+  // P1-4 final pre-submit checkpoint: verify runner liveness, AbortSignal,
+  // airgap state, and TeamHub binding authorization right before submitting.
+  const submitRoomGuard = runner.roomId ? cardRoomId : undefined;
+  const runnerForSubmitAuth: OutboundRunnerState =
+    effectiveSignal && effectiveSignal !== runner.signal
+      ? { ...runner, signal: effectiveSignal }
+      : runner;
+  if (
+    effectiveSignal?.aborted ||
+    !(await verifyRunnerAuthorized(
+      runnerForSubmitAuth,
+      {
+        teamHub: ctx.teamHub,
+        onBindingRevoked: ctx.onBindingRevoked,
+      },
+      submitRoomGuard,
+    ))
+  ) {
+    throw new Error(
+      "Channel binding is no longer authorized to submit decision",
+    );
+  }
+  if (
+    !matchesPendingCardTarget(runner.pendingCard, targetForSubmit) ||
+    isPendingCardSuperseded(runner, runner.pendingCard)
+  ) {
+    return { handled: false, patchPersisted: false, outcomeKind: "stale" };
+  }
   const approvalMeta = readPendingApprovalReactionMeta(card);
   const outcome =
     step.action === "submit_question"
-      ? await ctx.teamHub.decideCard(runner.bindingId, step.decisionId, {
-          expected_version: step.version,
-          decision: "submit",
-          answers: step.answers,
-          sender_external_id: cleanSender,
-          source: "text_reply",
-        })
-      : await ctx.teamHub.decideCard(runner.bindingId, step.decisionId, {
-          expected_version: step.version,
-          decision: step.decision,
-          sender_external_id: cleanSender,
-          source: "text_reply",
-          ...(approvalMeta.payloadDigest
-            ? {
-                expected_payload_digest: approvalMeta.payloadDigest,
-              }
-            : {}),
-        });
+      ? await ctx.teamHub.decideCard(
+          runner.bindingId,
+          step.decisionId,
+          {
+            expected_version: step.version,
+            decision: "submit",
+            answers: step.answers,
+            sender_external_id: cleanSender,
+            source: "text_reply",
+          },
+          effectiveSignal,
+        )
+      : await ctx.teamHub.decideCard(
+          runner.bindingId,
+          step.decisionId,
+          {
+            expected_version: step.version,
+            decision: step.decision,
+            sender_external_id: cleanSender,
+            source: "text_reply",
+            ...(approvalMeta.payloadDigest
+              ? {
+                  expected_payload_digest: approvalMeta.payloadDigest,
+                }
+              : {}),
+          },
+          effectiveSignal,
+        );
 
   if (outcome === "error") {
     throw new Error("Could not submit pending card decision");

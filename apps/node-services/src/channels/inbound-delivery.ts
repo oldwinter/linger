@@ -13,9 +13,16 @@ import {
   type BoundInboundIntent,
   type ExpectedPendingCardTarget,
 } from "./pending-card-codec.js";
-import type { PendingCardReplyResult } from "./pending-card-reply.js";
+import type {
+  PendingCardReplyResult,
+  QuestionWalRecoveryResult,
+} from "./pending-card-reply.js";
 import { parseApprovalReactionEmoji } from "./reaction-approval-lingerx.js";
-import { isPendingCardSuperseded } from "./supervisor-room-state.js";
+import {
+  hasRecoverableSentQuestionWal,
+  hasUncommittedQuestionDelivery,
+  isPendingCardSuperseded,
+} from "./supervisor-room-state.js";
 import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 const MAX_INBOUND_ATTACHMENTS = 5;
@@ -46,6 +53,7 @@ export interface InboundDeliveryContext {
     readonly patchPersisted: boolean;
     readonly stopProcessing: boolean;
   }>;
+  readonly reconcilePendingQuestionDelivery?: () => Promise<QuestionWalRecoveryResult>;
   readonly tryHandlePendingCardReply: (
     externalId: string,
     senderExternalId: string,
@@ -161,6 +169,23 @@ export async function handleInboundChannelMessage(
   if (runner.handledCardExternalIds.has(msg.externalId)) {
     return false;
   }
+  // P1-1: Commit any already-sent next question step from WAL BEFORE evaluating
+  // new plain-text input so a failed final write on Q1 -> Q2 can never mis-bind
+  // Q2's text reply as an overwrite of Q1's answer.
+  if (
+    ctx.reconcilePendingQuestionDelivery &&
+    hasRecoverableSentQuestionWal(runner)
+  ) {
+    const walRecovery = await ctx.reconcilePendingQuestionDelivery();
+    if (walRecovery === "error") {
+      throw new Error(
+        "Deferring inbound message until pending question step commits",
+      );
+    }
+    if (runner.handledCardExternalIds.has(msg.externalId)) {
+      return false;
+    }
+  }
   const trimmedText = msg.text.trim();
   const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
   const hasQuote = Boolean(
@@ -172,6 +197,18 @@ export async function handleInboundChannelMessage(
     !msg.hasMedia &&
     !hasAttachments &&
     !hasQuote;
+
+  if (
+    trimmedText.length > 0 &&
+    allowTextDecision &&
+    hasUncommittedQuestionDelivery(runner) &&
+    runner.pendingQuestionDelivery?.phase === "sent_question" &&
+    runner.pendingQuestionDelivery.sourceExternalId !== msg.externalId
+  ) {
+    throw new Error(
+      "Deferring plain-text reply while prior question step commit is pending",
+    );
+  }
 
   // Cold-start & WAL transition guard: never evaluate untargeted plain-text
   // replies (e.g. "1") as decision approvals before the first outbound catch-up
