@@ -6,6 +6,7 @@ package peerrelay
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -15,11 +16,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/httpx"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
+	"golang.org/x/crypto/curve25519"
 )
 
 const (
@@ -39,6 +43,14 @@ const (
 	MaxListEnvelopesLimit = 100
 	// DefaultListEnvelopesLimit is the default page size for pending fetches.
 	DefaultListEnvelopesLimit = 50
+	// PeerHostBindProofLabel domain-separates X25519 host Proof-of-Possession MACs.
+	PeerHostBindProofLabel = "linger-peer-host-bind/v1"
+	// HostBindChallengeTTL bounds single-use PoP challenge lifetime.
+	HostBindChallengeTTL = 2 * time.Minute
+	// MaxPendingHostChallenges bounds in-memory pending PoP challenges.
+	MaxPendingHostChallenges = 4096
+	// MaxPendingEnvelopesPerPair caps unacknowledged pending envelopes per (sender, recipient).
+	MaxPendingEnvelopesPerPair = 20
 )
 
 const (
@@ -55,24 +67,43 @@ const (
 )
 
 var (
-	ErrInvalidInput      = errors.New("invalid peer relay request")
-	ErrHostOwnedByOther  = errors.New("host identity is already bound to another account")
-	ErrHostNotOwned      = errors.New("host identity does not belong to this account")
-	ErrInviteExists      = errors.New("invite code hash already exists")
-	ErrInviteNotFound    = errors.New("invite not found")
-	ErrInviteExpired     = errors.New("invite expired")
-	ErrInviteUsed        = errors.New("invite already claimed")
-	ErrInviteRevoked     = errors.New("invite revoked")
-	ErrPeerRevoked       = errors.New("peer relationship has been revoked by recipient")
-	ErrEnvelopeNotFound  = errors.New("envelope not found")
-	ErrEnvelopeForbidden = errors.New("envelope belongs to another host")
+	ErrInvalidInput         = errors.New("invalid peer relay request")
+	ErrInvalidProof         = errors.New("invalid host key proof of possession")
+	ErrHostOwnedByOther     = errors.New("host identity is already bound to another account")
+	ErrHostNotOwned         = errors.New("host identity does not belong to this account")
+	ErrInviteExists         = errors.New("invite code hash already exists")
+	ErrInviteNotFound       = errors.New("invite not found")
+	ErrInviteExpired        = errors.New("invite expired")
+	ErrInviteUsed           = errors.New("invite already claimed")
+	ErrInviteRevoked        = errors.New("invite revoked")
+	ErrPeerRevoked          = errors.New("peer relationship has been revoked by recipient")
+	ErrEnvelopeNotFound     = errors.New("envelope not found")
+	ErrEnvelopeForbidden    = errors.New("envelope belongs to another host")
+	ErrEnvelopeExists       = errors.New("envelope id already exists")
+	ErrMailboxQuotaExceeded = errors.New("pending envelope quota exceeded for sender and recipient")
 )
 
-// RegisterHostRequest binds a 32-byte X25519 static public key and derived host_id
-// to the authenticated Companion Cloud user account.
-type RegisterHostRequest struct {
+// HostChallengeRequest starts a cryptographic Proof-of-Possession handshake to bind host_id.
+type HostChallengeRequest struct {
 	HostID    string `json:"host_id"`
 	PublicKey string `json:"public_key"`
+}
+
+// HostChallengeResponse carries the single-use X25519 challenge parameters.
+type HostChallengeResponse struct {
+	ChallengeID     string `json:"challenge_id"`
+	Nonce           string `json:"nonce"`
+	ServerPublicKey string `json:"server_public_key"`
+	ExpiresAt       string `json:"expires_at"`
+}
+
+// RegisterHostRequest binds a 32-byte X25519 static public key and derived host_id
+// to the authenticated Companion Cloud user account after proving private-key possession.
+type RegisterHostRequest struct {
+	HostID      string `json:"host_id"`
+	PublicKey   string `json:"public_key"`
+	ChallengeID string `json:"challenge_id"`
+	ProofB64    string `json:"proof_b64"`
 }
 
 // CreateInviteRequest registers a hashed one-time invite with client-encrypted metadata.
@@ -82,6 +113,8 @@ type CreateInviteRequest struct {
 	CreatorPublicKey  string `json:"creator_public_key"`
 	OpaqueMetadataB64 string `json:"opaque_metadata_b64"`
 	TTLSeconds        int64  `json:"ttl_seconds,omitempty"`
+	ChallengeID       string `json:"challenge_id,omitempty"`
+	ProofB64          string `json:"proof_b64,omitempty"`
 }
 
 // ClaimInviteRequest atomically claims a pending one-time invite with an opaque
@@ -91,6 +124,8 @@ type ClaimInviteRequest struct {
 	ClaimerHostID    string `json:"claimer_host_id"`
 	ClaimerPublicKey string `json:"claimer_public_key"`
 	ClaimEnvelopeB64 string `json:"claim_envelope_b64"`
+	ChallengeID      string `json:"challenge_id,omitempty"`
+	ProofB64         string `json:"proof_b64,omitempty"`
 }
 
 // InviteRecord is the zero-knowledge invite rendezvous view returned by the server.
@@ -117,6 +152,8 @@ type DepositEnvelopeRequest struct {
 	CipherKind      string `json:"cipher_kind"`
 	CiphertextB64   string `json:"ciphertext_b64"`
 	TTLSeconds      int64  `json:"ttl_seconds,omitempty"`
+	ChallengeID     string `json:"challenge_id,omitempty"`
+	ProofB64        string `json:"proof_b64,omitempty"`
 }
 
 // EnvelopeRecord is one opaque ciphertext packet stored in the blind mailbox.
@@ -137,6 +174,8 @@ type RevokePeerRequest struct {
 	OwnerHostID     string `json:"owner_host_id"`
 	OwnerPublicKey  string `json:"owner_public_key,omitempty"`
 	RevokedPeerHost string `json:"revoked_peer_host_id"`
+	ChallengeID     string `json:"challenge_id,omitempty"`
+	ProofB64        string `json:"proof_b64,omitempty"`
 }
 
 // RevokePeerResponse reports revocation completion and dropped mailbox packets.
@@ -148,17 +187,29 @@ type RevokePeerResponse struct {
 	RevokedAt       string `json:"revoked_at"`
 }
 
+type hostBindChallenge struct {
+	userID       string
+	hostID       string
+	publicKeyB64 string
+	nonceB64     string
+	serverPriv   []byte
+	expiresAt    time.Time
+}
+
 // Service manages blind peer invite rendezvous, ciphertext envelopes, and peer revocations.
 type Service struct {
-	db  *storage.DB
-	now func() time.Time
+	db         *storage.DB
+	now        func() time.Time
+	mu         sync.Mutex
+	challenges map[string]hostBindChallenge
 }
 
 // NewService constructs a clean-room peerrelay Service backed by db.
 func NewService(db *storage.DB) *Service {
 	return &Service{
-		db:  db,
-		now: func() time.Time { return time.Now().UTC() },
+		db:         db,
+		now:        func() time.Time { return time.Now().UTC() },
+		challenges: map[string]hostBindChallenge{},
 	}
 }
 
@@ -177,6 +228,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
 		}
 		return h
 	}
+	mux.HandleFunc("POST /v1/peers/hosts/challenge", wrap(s.handleHostChallenge))
 	mux.HandleFunc("POST /v1/peers/hosts", wrap(s.handleRegisterHost))
 	mux.HandleFunc("POST /v1/peers/invites", wrap(s.handleCreateInvite))
 	mux.HandleFunc("POST /v1/peers/invites/claim", wrap(s.handleClaimInvite))
@@ -190,11 +242,25 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
 }
 
 // IsPeerBlocked reports whether ownerHostID has revoked peerHostID.
+// When peerHostID is empty, it reports whether ownerHostID has any active peer revocation
+// (used to require authenticated peer identification on /v1/connect/{host_id}).
 func (s *Service) IsPeerBlocked(ctx context.Context, ownerHostID, peerHostID string) bool {
-	if !isValidHostID(ownerHostID) || !isValidHostID(peerHostID) {
+	ownerHostID = strings.ToLower(strings.TrimSpace(ownerHostID))
+	peerHostID = strings.ToLower(strings.TrimSpace(peerHostID))
+	if !isValidHostID(ownerHostID) {
 		return false
 	}
 	var count int
+	if peerHostID == "" {
+		err := s.db.QueryRow(ctx,
+			`SELECT COUNT(*) FROM peer_trust_blocks WHERE owner_host_id = ?`,
+			ownerHostID,
+		).Scan(&count)
+		return err == nil && count > 0
+	}
+	if !isValidHostID(peerHostID) {
+		return false
+	}
 	err := s.db.QueryRow(ctx,
 		`SELECT COUNT(*) FROM peer_trust_blocks WHERE owner_host_id = ? AND revoked_peer_host_id = ?`,
 		ownerHostID, peerHostID,
@@ -202,12 +268,178 @@ func (s *Service) IsPeerBlocked(ctx context.Context, ownerHostID, peerHostID str
 	return err == nil && count > 0
 }
 
-// BindHost verifies host_id == sha256(public_key)[:16] and binds ownership to userID.
-func (s *Service) BindHost(ctx context.Context, userID, hostID, publicKeyB64 string) error {
+// IsHostOwnedBy reports whether hostID is bound to userID via cryptographic PoP.
+func (s *Service) IsHostOwnedBy(ctx context.Context, userID, hostID string) bool {
+	userID = strings.TrimSpace(userID)
+	hostID = strings.ToLower(strings.TrimSpace(hostID))
+	if userID == "" || !isValidHostID(hostID) {
+		return false
+	}
+	return s.ensureHostOwnedBy(ctx, userID, hostID) == nil
+}
+
+// BoundHostIDsForUser returns every verified peer host_id bound to userID.
+func (s *Service) BoundHostIDsForUser(ctx context.Context, userID string) ([]string, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT host_id FROM peer_hosts WHERE owner_user_id = ?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hosts []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, h)
+	}
+	return hosts, rows.Err()
+}
+
+// ComputeHostBindProof computes the X25519 + HMAC-SHA256 Proof-of-Possession MAC
+// binding (challengeID, nonceB64, hostID, publicKeyB64) to hostPriv.
+func ComputeHostBindProof(hostPriv, serverPub []byte, challengeID, nonceB64, hostID, publicKeyB64 string) (string, error) {
+	if len(hostPriv) != 32 || len(serverPub) != 32 {
+		return "", ErrInvalidInput
+	}
+	shared, err := curve25519.X25519(hostPriv, serverPub)
+	if err != nil {
+		return "", err
+	}
+	defer clear(shared)
+	mac := hmac.New(sha256.New, shared)
+	_, _ = mac.Write([]byte(PeerHostBindProofLabel + "|" + challengeID + "|" + nonceB64 + "|" + strings.ToLower(strings.TrimSpace(hostID)) + "|" + strings.TrimSpace(publicKeyB64)))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+// IssueHostChallenge creates a single-use X25519 challenge bound to (userID, hostID, publicKeyB64).
+func (s *Service) IssueHostChallenge(_ context.Context, userID, hostID, publicKeyB64 string) (*HostChallengeResponse, error) {
+	userID = strings.TrimSpace(userID)
 	hostID = strings.ToLower(strings.TrimSpace(hostID))
 	publicKeyB64 = strings.TrimSpace(publicKeyB64)
-	if strings.TrimSpace(userID) == "" || !verifyHostKeyBinding(hostID, publicKeyB64) {
+	if userID == "" || !verifyHostKeyBinding(hostID, publicKeyB64) {
+		return nil, ErrInvalidInput
+	}
+	serverPriv := make([]byte, 32)
+	if _, err := rand.Read(serverPriv); err != nil {
+		return nil, err
+	}
+	serverPub, err := curve25519.X25519(serverPriv, curve25519.Basepoint)
+	if err != nil {
+		clear(serverPriv)
+		return nil, err
+	}
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		clear(serverPriv)
+		return nil, err
+	}
+	chID, err := randomID("pch_")
+	if err != nil {
+		clear(serverPriv)
+		return nil, err
+	}
+	now := s.now().UTC()
+	exp := now.Add(HostBindChallengeTTL)
+	nonceB64 := base64.RawURLEncoding.EncodeToString(nonce)
+
+	s.mu.Lock()
+	for id, existing := range s.challenges {
+		if !existing.expiresAt.After(now) {
+			clear(existing.serverPriv)
+			delete(s.challenges, id)
+		}
+	}
+	if len(s.challenges) >= MaxPendingHostChallenges {
+		var oldestID string
+		var oldestTime time.Time
+		for id, existing := range s.challenges {
+			if oldestID == "" || existing.expiresAt.Before(oldestTime) {
+				oldestID = id
+				oldestTime = existing.expiresAt
+			}
+		}
+		if oldestID != "" {
+			clear(s.challenges[oldestID].serverPriv)
+			delete(s.challenges, oldestID)
+		}
+	}
+	s.challenges[chID] = hostBindChallenge{
+		userID:       userID,
+		hostID:       hostID,
+		publicKeyB64: publicKeyB64,
+		nonceB64:     nonceB64,
+		serverPriv:   serverPriv,
+		expiresAt:    exp,
+	}
+	s.mu.Unlock()
+
+	return &HostChallengeResponse{
+		ChallengeID:     chID,
+		Nonce:           nonceB64,
+		ServerPublicKey: base64.RawURLEncoding.EncodeToString(serverPub),
+		ExpiresAt:       exp.Format(time.RFC3339Nano),
+	}, nil
+}
+
+func (s *Service) verifyBindProof(userID, hostID string, hostPub []byte, publicKeyB64, challengeID, proofB64 string) error {
+	challengeID = strings.TrimSpace(challengeID)
+	proofB64 = strings.TrimSpace(proofB64)
+	if challengeID == "" || proofB64 == "" || len(hostPub) != 32 {
+		return ErrInvalidProof
+	}
+	providedProof, err := decodeStrictBase64(proofB64, sha256.Size)
+	if err != nil || len(providedProof) != sha256.Size {
+		return ErrInvalidProof
+	}
+
+	s.mu.Lock()
+	ch, ok := s.challenges[challengeID]
+	if ok {
+		delete(s.challenges, challengeID)
+	}
+	s.mu.Unlock()
+	if !ok {
+		return ErrInvalidProof
+	}
+	defer clear(ch.serverPriv)
+
+	if s.now().UTC().After(ch.expiresAt) ||
+		ch.userID != userID ||
+		ch.hostID != hostID ||
+		ch.publicKeyB64 != publicKeyB64 {
+		return ErrInvalidProof
+	}
+	shared, err := curve25519.X25519(ch.serverPriv, hostPub)
+	if err != nil {
+		return ErrInvalidProof
+	}
+	defer clear(shared)
+
+	mac := hmac.New(sha256.New, shared)
+	_, _ = mac.Write([]byte(PeerHostBindProofLabel + "|" + challengeID + "|" + ch.nonceB64 + "|" + hostID + "|" + publicKeyB64))
+	if !hmac.Equal(mac.Sum(nil), providedProof) {
+		return ErrInvalidProof
+	}
+	return nil
+}
+
+// BindHost verifies host_id == sha256(public_key)[:16] AND cryptographic X25519
+// Proof-of-Possession of the host's private key before binding ownership to userID.
+func (s *Service) BindHost(ctx context.Context, userID, hostID, publicKeyB64, challengeID, proofB64 string) error {
+	userID = strings.TrimSpace(userID)
+	hostID = strings.ToLower(strings.TrimSpace(hostID))
+	publicKeyB64 = strings.TrimSpace(publicKeyB64)
+	hostPub, ok := decodeAndVerifyHostKeyBinding(hostID, publicKeyB64)
+	if userID == "" || !ok {
 		return ErrInvalidInput
+	}
+	if err := s.verifyBindProof(userID, hostID, hostPub, publicKeyB64, challengeID, proofB64); err != nil {
+		return err
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	return s.db.WithTx(ctx, func(tx *storage.Tx) error {
@@ -238,6 +470,13 @@ func (s *Service) BindHost(ctx context.Context, userID, hostID, publicKeyB64 str
 	})
 }
 
+func (s *Service) ensureOrBindHost(ctx context.Context, userID, hostID, publicKeyB64, challengeID, proofB64 string) error {
+	if strings.TrimSpace(challengeID) != "" || strings.TrimSpace(proofB64) != "" {
+		return s.BindHost(ctx, userID, hostID, publicKeyB64, challengeID, proofB64)
+	}
+	return s.ensureHostOwnedBy(ctx, userID, hostID)
+}
+
 // CreateInvite registers a single-use hashed invite with opaque encrypted metadata.
 func (s *Service) CreateInvite(ctx context.Context, userID string, req CreateInviteRequest) (*InviteRecord, error) {
 	codeHash := strings.ToLower(strings.TrimSpace(req.InviteCodeHash))
@@ -252,7 +491,7 @@ func (s *Service) CreateInvite(ctx context.Context, userID string, req CreateInv
 	if err != nil || len(metaBytes) == 0 {
 		return nil, ErrInvalidInput
 	}
-	if err := s.BindHost(ctx, userID, hostID, pubKey); err != nil {
+	if err := s.ensureOrBindHost(ctx, userID, hostID, pubKey, req.ChallengeID, req.ProofB64); err != nil {
 		return nil, err
 	}
 
@@ -306,7 +545,7 @@ func (s *Service) ClaimInvite(ctx context.Context, userID string, req ClaimInvit
 	if rawEnv, err := decodeStrictBase64(claimEnv, MaxOpaqueMetadataBytes); err != nil || len(rawEnv) == 0 {
 		return nil, ErrInvalidInput
 	}
-	if err := s.BindHost(ctx, userID, claimerHost, claimerPub); err != nil {
+	if err := s.ensureOrBindHost(ctx, userID, claimerHost, claimerPub, req.ChallengeID, req.ProofB64); err != nil {
 		return nil, err
 	}
 
@@ -475,11 +714,7 @@ func (s *Service) DepositEnvelope(ctx context.Context, userID string, req Deposi
 		return nil, ErrInvalidInput
 	}
 
-	if strings.TrimSpace(req.SenderPublicKey) != "" {
-		if err := s.BindHost(ctx, userID, senderHost, req.SenderPublicKey); err != nil {
-			return nil, err
-		}
-	} else if err := s.ensureHostOwnedBy(ctx, userID, senderHost); err != nil {
+	if err := s.ensureOrBindHost(ctx, userID, senderHost, req.SenderPublicKey, req.ChallengeID, req.ProofB64); err != nil {
 		return nil, err
 	}
 
@@ -494,7 +729,7 @@ func (s *Service) DepositEnvelope(ctx context.Context, userID string, req Deposi
 		if idErr != nil {
 			return nil, idErr
 		}
-	} else if len(envID) > 96 || strings.ContainsAny(envID, " /?#") {
+	} else if !isValidEnvelopeID(envID) {
 		return nil, ErrInvalidInput
 	}
 
@@ -509,14 +744,37 @@ func (s *Service) DepositEnvelope(ctx context.Context, userID string, req Deposi
 	nowStr := now.Format(time.RFC3339Nano)
 	expStr := now.Add(ttl).Format(time.RFC3339Nano)
 
-	_, err = s.db.Exec(ctx,
-		`INSERT INTO peer_envelopes (
-			envelope_id, sender_user_id, sender_host_id, recipient_host_id,
-			cipher_kind, ciphertext_b64, size_bytes, expires_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		envID, userID, senderHost, recipientHost,
-		cipherKind, cipherB64, int64(len(rawCipher)), expStr, nowStr,
-	)
+	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		var pendingCount int
+		if qErr := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM peer_envelopes
+			 WHERE sender_host_id = ?
+			   AND recipient_host_id = ?
+			   AND acked_at IS NULL
+			   AND expires_at > ?`,
+			senderHost, recipientHost, nowStr,
+		).Scan(&pendingCount); qErr != nil {
+			return qErr
+		}
+		if pendingCount >= MaxPendingEnvelopesPerPair {
+			return ErrMailboxQuotaExceeded
+		}
+		_, insErr := tx.Exec(ctx,
+			`INSERT INTO peer_envelopes (
+				envelope_id, sender_user_id, sender_host_id, recipient_host_id,
+				cipher_kind, ciphertext_b64, size_bytes, expires_at, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			envID, userID, senderHost, recipientHost,
+			cipherKind, cipherB64, int64(len(rawCipher)), expStr, nowStr,
+		)
+		if insErr != nil {
+			if storage.IsUniqueViolation(insErr) {
+				return ErrEnvelopeExists
+			}
+			return insErr
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -549,17 +807,22 @@ func (s *Service) ListEnvelopes(ctx context.Context, userID, hostID string, limi
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	rows, err := s.db.Query(ctx,
-		`SELECT e.envelope_id, e.sender_host_id, e.recipient_host_id, e.cipher_kind,
-		        e.ciphertext_b64, e.size_bytes, e.created_at, e.expires_at
-		 FROM peer_envelopes e
-		 LEFT JOIN peer_trust_blocks b
-		   ON b.owner_host_id = e.recipient_host_id
-		  AND b.revoked_peer_host_id = e.sender_host_id
-		 WHERE e.recipient_host_id = ?
-		   AND e.acked_at IS NULL
-		   AND e.expires_at > ?
-		   AND b.owner_host_id IS NULL
-		 ORDER BY e.created_at ASC
+		`SELECT envelope_id, sender_host_id, recipient_host_id, cipher_kind,
+		        ciphertext_b64, size_bytes, created_at, expires_at
+		 FROM (
+		     SELECT e.envelope_id, e.sender_host_id, e.recipient_host_id, e.cipher_kind,
+		            e.ciphertext_b64, e.size_bytes, e.created_at, e.expires_at,
+		            ROW_NUMBER() OVER (PARTITION BY e.sender_host_id ORDER BY e.created_at ASC, e.envelope_id ASC) AS sender_rank
+		     FROM peer_envelopes e
+		     LEFT JOIN peer_trust_blocks b
+		       ON b.owner_host_id = e.recipient_host_id
+		      AND b.revoked_peer_host_id = e.sender_host_id
+		     WHERE e.recipient_host_id = ?
+		       AND e.acked_at IS NULL
+		       AND e.expires_at > ?
+		       AND b.owner_host_id IS NULL
+		 ) ranked
+		 ORDER BY sender_rank ASC, created_at ASC, envelope_id ASC
 		 LIMIT ?`,
 		hostID, nowStr, limit,
 	)
@@ -584,7 +847,7 @@ func (s *Service) ListEnvelopes(ctx context.Context, userID, hostID string, limi
 // AckEnvelope marks a delivered envelope as acknowledged and purges its ciphertext.
 func (s *Service) AckEnvelope(ctx context.Context, userID, envelopeID string) error {
 	envelopeID = strings.TrimSpace(envelopeID)
-	if envelopeID == "" {
+	if !isValidEnvelopeID(envelopeID) {
 		return ErrInvalidInput
 	}
 	var recipientHost string
@@ -617,11 +880,7 @@ func (s *Service) RevokePeer(ctx context.Context, userID string, req RevokePeerR
 	if !isValidHostID(ownerHost) || !isValidHostID(peerHost) || ownerHost == peerHost {
 		return nil, ErrInvalidInput
 	}
-	if strings.TrimSpace(req.OwnerPublicKey) != "" {
-		if err := s.BindHost(ctx, userID, ownerHost, req.OwnerPublicKey); err != nil {
-			return nil, err
-		}
-	} else if err := s.ensureHostOwnedBy(ctx, userID, ownerHost); err != nil {
+	if err := s.ensureOrBindHost(ctx, userID, ownerHost, req.OwnerPublicKey, req.ChallengeID, req.ProofB64); err != nil {
 		return nil, err
 	}
 
@@ -692,6 +951,24 @@ func (s *Service) ensureHostOwnedBy(ctx context.Context, userID, hostID string) 
 	return nil
 }
 
+func (s *Service) handleHostChallenge(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var req HostChallengeRequest
+	if err := httpx.DecodeJSON(r, 8*1024, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	ch, err := s.IssueHostChallenge(r.Context(), p.UserID, req.HostID, req.PublicKey)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, ch)
+}
+
 func (s *Service) handleRegisterHost(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.RequirePrincipal(w, r)
 	if !ok {
@@ -702,7 +979,7 @@ func (s *Service) handleRegisterHost(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	if err := s.BindHost(r.Context(), p.UserID, req.HostID, req.PublicKey); err != nil {
+	if err := s.BindHost(r.Context(), p.UserID, req.HostID, req.PublicKey, req.ChallengeID, req.ProofB64); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -864,6 +1141,8 @@ func (s *Service) writeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrInvalidInput):
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+	case errors.Is(err, ErrInvalidProof):
+		httpx.WriteError(w, http.StatusForbidden, "INVALID_HOST_PROOF", err.Error())
 	case errors.Is(err, ErrHostOwnedByOther):
 		httpx.WriteError(w, http.StatusForbidden, "HOST_OWNED_BY_OTHER", err.Error())
 	case errors.Is(err, ErrHostNotOwned), errors.Is(err, ErrEnvelopeForbidden):
@@ -874,6 +1153,10 @@ func (s *Service) writeError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
 	case errors.Is(err, ErrInviteExists):
 		httpx.WriteError(w, http.StatusConflict, "INVITE_EXISTS", err.Error())
+	case errors.Is(err, ErrEnvelopeExists):
+		httpx.WriteError(w, http.StatusConflict, "ENVELOPE_EXISTS", err.Error())
+	case errors.Is(err, ErrMailboxQuotaExceeded):
+		httpx.WriteError(w, http.StatusTooManyRequests, "MAILBOX_QUOTA_EXCEEDED", err.Error())
 	case errors.Is(err, ErrInviteUsed):
 		httpx.WriteError(w, http.StatusConflict, "INVITE_ALREADY_USED", err.Error())
 	case errors.Is(err, ErrInviteRevoked):
@@ -922,19 +1205,41 @@ func isValidCipherKind(kind string) bool {
 	}
 }
 
-func verifyHostKeyBinding(hostID, publicKeyB64 string) bool {
-	if !isValidHostID(hostID) || publicKeyB64 == "" {
+func isValidEnvelopeID(id string) bool {
+	if id == "" || len(id) > 96 || !utf8.ValidString(id) {
 		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == '.' || c == ':' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func verifyHostKeyBinding(hostID, publicKeyB64 string) bool {
+	_, ok := decodeAndVerifyHostKeyBinding(hostID, publicKeyB64)
+	return ok
+}
+
+func decodeAndVerifyHostKeyBinding(hostID, publicKeyB64 string) ([]byte, bool) {
+	if !isValidHostID(hostID) || publicKeyB64 == "" {
+		return nil, false
 	}
 	pub, err := base64.RawURLEncoding.DecodeString(publicKeyB64)
 	if err != nil || len(pub) != 32 {
 		pub, err = base64.StdEncoding.DecodeString(publicKeyB64)
 		if err != nil || len(pub) != 32 {
-			return false
+			return nil, false
 		}
 	}
 	sum := sha256.Sum256(pub)
-	return hex.EncodeToString(sum[:16]) == hostID
+	if hex.EncodeToString(sum[:16]) != hostID {
+		return nil, false
+	}
+	return pub, true
 }
 
 func decodeStrictBase64(raw string, maxDecodedBytes int) ([]byte, error) {

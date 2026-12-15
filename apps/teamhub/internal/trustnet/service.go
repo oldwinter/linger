@@ -283,6 +283,9 @@ func (s *Service) CreateInvite(ctx context.Context, tenantID, accountID string, 
 	}
 
 	if !link.AirGapped && strings.TrimSpace(link.EndpointURL) != "" && strings.TrimSpace(link.AuthToken) != "" && s.cloud != nil {
+		if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil && !errors.Is(regErr, ErrAirGapped) {
+			return InviteRecord{}, regErr
+		}
 		metaB64, sealErr := SealInviteMetadata(code, InviteMetadata{
 			DisplayName: id.DisplayName,
 			Label:       label,
@@ -447,6 +450,9 @@ func (s *Service) RedeemInvite(ctx context.Context, tenantID, accountID string, 
 				return PeerRecord{}, ErrAirGapped
 			}
 		} else {
+			if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil {
+				return PeerRecord{}, regErr
+			}
 			if claimEnvelopeB64 == "" {
 				// Encrypt claim envelope under invite code key if inviter pubkey wasn't embedded.
 				claimMetaB64, sealErr := SealInviteMetadata(parsed.Code, InviteMetadata{
@@ -603,39 +609,70 @@ func (s *Service) RespondPeerConsent(ctx context.Context, tenantID, accountID, p
 		return PeerRecord{}, err
 	}
 
-	// If the counterpart peer lives in the same repository, mirror mutual consent status
-	// when inviter approves so both sides reach active cleanly.
-	if peer.Status == PeerStatusActive {
-		s.mirrorMutualConsentLocal(ctx, tenantID, accountID, peer, now)
+	// Mirror mutual consent locally across both Memory and PostgreSQL repositories,
+	// and deliver a mutually-authenticated E2EE consent receipt over Companion Cloud
+	// so cross-instance invitees exit pending_remote_consent on their next sync.
+	decisionTrimmed := strings.TrimSpace(decision)
+	if err := s.mirrorMutualConsentLocal(ctx, tenantID, accountID, decisionTrimmed, now); err != nil {
+		return PeerRecord{}, err
 	}
+	s.deliverConsentReceiptToCloud(ctx, tenantID, accountID, peer, decisionTrimmed, now)
 	return peer, nil
 }
 
-func (s *Service) mirrorMutualConsentLocal(ctx context.Context, tenantID, accountID string, peer PeerRecord, now time.Time) {
+func (s *Service) mirrorMutualConsentLocal(ctx context.Context, tenantID, accountID, decision string, now time.Time) error {
 	localID, found, err := s.repo.GetIdentity(ctx, tenantID, accountID)
 	if err != nil || !found {
+		return err
+	}
+	return s.repo.MirrorMutualConsentLocal(ctx, tenantID, accountID, localID.HostID, decision, now)
+}
+
+func (s *Service) deliverConsentReceiptToCloud(ctx context.Context, tenantID, accountID string, peer PeerRecord, decision string, now time.Time) {
+	link := s.resolveCompanionLink(ctx, tenantID, accountID)
+	if link.AirGapped || strings.TrimSpace(link.EndpointURL) == "" || strings.TrimSpace(link.AuthToken) == "" || s.cloud == nil {
 		return
 	}
-	if peer.InviteID == "" {
+	var protocol string
+	switch decision {
+	case "approve":
+		protocol = ProtocolTrustConsentAck
+	case "reject":
+		protocol = ProtocolTrustConsentReject
+	default:
 		return
 	}
-	// If the peer's account is in the same deployment (memory/postgres), check
-	// if they have a pending_remote_consent record pointing at localID.HostID.
-	if mem, ok := s.repo.(*MemoryRepository); ok {
-		mem.mu.Lock()
-		for id, other := range mem.peers {
-			if other.TenantID == tenantID && other.AccountID != accountID &&
-				other.PeerHostID == localID.HostID && other.Status == PeerStatusPendingRemoteConsent &&
-				other.LocalConsent == ConsentApproved {
-				other.RemoteConsent = ConsentApproved
-				other.Status = PeerStatusActive
-				other.EstablishedAt = &now
-				other.UpdatedAt = now
-				mem.peers[id] = other
-			}
-		}
-		mem.mu.Unlock()
+	id, kp, err := s.EnsureIdentity(ctx, tenantID, accountID, "")
+	if err != nil {
+		return
 	}
+	defer kp.Zeroize()
+	peerPub, err := DecodePublicKey(peer.PeerPublicKeyB64)
+	if err != nil {
+		return
+	}
+	payloadBytes, err := json.Marshal(TrustConsentReceiptPayload{
+		Decision:    decision,
+		PeerHostID:  id.HostID,
+		RespondedAt: now.Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return
+	}
+	sealed, err := SealA2APacket(kp, peerPub, protocol, payloadBytes)
+	if err != nil {
+		return
+	}
+	if err := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); err != nil {
+		return
+	}
+	_, _ = s.cloud.DepositEnvelope(ctx, link.EndpointURL, link.AuthToken, CloudDepositEnvelopeRequest{
+		SenderHostID:    id.HostID,
+		SenderPublicKey: id.PublicKeyB64,
+		RecipientHostID: peer.PeerHostID,
+		CipherKind:      "trust_control",
+		CiphertextB64:   base64.RawURLEncoding.EncodeToString(sealed),
+	})
 }
 
 // RevokePeer immediately revokes trust for a peer in one click: cancels pending
@@ -661,12 +698,15 @@ func (s *Service) RevokePeer(ctx context.Context, tenantID, accountID, peerID st
 
 	link := s.resolveCompanionLink(ctx, tenantID, accountID)
 	if !link.AirGapped && strings.TrimSpace(link.EndpointURL) != "" && strings.TrimSpace(link.AuthToken) != "" && s.cloud != nil {
-		if id, ok, idErr := s.repo.GetIdentity(ctx, tenantID, accountID); idErr == nil && ok {
-			_ = s.cloud.RevokePeer(ctx, link.EndpointURL, link.AuthToken, CloudRevokePeerRequest{
-				OwnerHostID:     id.HostID,
-				OwnerPublicKey:  id.PublicKeyB64,
-				RevokedPeerHost: peer.PeerHostID,
-			})
+		if id, kp, idErr := s.EnsureIdentity(ctx, tenantID, accountID, ""); idErr == nil {
+			defer kp.Zeroize()
+			if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr == nil {
+				_ = s.cloud.RevokePeer(ctx, link.EndpointURL, link.AuthToken, CloudRevokePeerRequest{
+					OwnerHostID:     id.HostID,
+					OwnerPublicKey:  id.PublicKeyB64,
+					RevokedPeerHost: peer.PeerHostID,
+				})
+			}
 		}
 	}
 	return peer, nil
@@ -893,6 +933,14 @@ func (s *Service) ApproveExchange(ctx context.Context, tenantID, accountID, exch
 
 	remoteEnvID := ""
 	if strings.TrimSpace(link.EndpointURL) != "" && strings.TrimSpace(link.AuthToken) != "" && s.cloud != nil {
+		if regErr := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); regErr != nil {
+			if errors.Is(regErr, ErrAirGapped) {
+				ex.Status = ExchangeStatusBlockedAirgap
+				ex.UpdatedAt = now
+				_ = s.repo.UpdateExchange(ctx, ex)
+			}
+			return ExchangeRecord{}, regErr
+		}
 		cipherKind := "sealed_a2a"
 		if ex.Protocol == ProtocolFileTransfer {
 			cipherKind = "sealed_file_chunk"
@@ -1141,7 +1189,7 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 	}
 	defer kp.Zeroize()
 
-	if err := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64); err != nil {
+	if err := s.cloud.RegisterHost(ctx, link.EndpointURL, link.AuthToken, id.HostID, id.PublicKeyB64, kp.Private); err != nil {
 		return SyncResult{}, err
 	}
 
@@ -1199,15 +1247,59 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 		}
 	}
 
-	envelopes, err := s.cloud.ListEnvelopes(ctx, link.EndpointURL, link.AuthToken, id.HostID, 50)
-	if err != nil {
-		return SyncResult{}, err
-	}
+	const maxSyncPages = 10
 	receivedCount := 0
-	for _, env := range envelopes {
-		if _, recvErr := s.ReceiveInboundEnvelope(ctx, tenantID, accountID, env.SenderHostID, env.CiphertextB64, env.EnvelopeID); recvErr == nil {
-			_ = s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID)
-			receivedCount++
+	for page := 0; page < maxSyncPages; page++ {
+		envelopes, err := s.cloud.ListEnvelopes(ctx, link.EndpointURL, link.AuthToken, id.HostID, 50)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		if len(envelopes) == 0 {
+			break
+		}
+		ackedInPage := 0
+		for _, env := range envelopes {
+			if env.CipherKind == "trust_control" {
+				shouldAck, applied := s.processTrustControlEnvelope(ctx, tenantID, accountID, kp, env, now)
+				if shouldAck {
+					if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
+						ackedInPage++
+					}
+				}
+				if applied {
+					receivedCount++
+				}
+				continue
+			}
+
+			senderHost := strings.ToLower(strings.TrimSpace(env.SenderHostID))
+			peer, found, peerErr := s.repo.GetPeerByHostID(ctx, tenantID, accountID, senderHost)
+			if peerErr != nil {
+				continue
+			}
+			// Explicitly discard and acknowledge packets from unknown or revoked senders
+			// so unauthenticated/spam envelopes can never head-of-line starve valid peers.
+			if !found || peer.Status == PeerStatusRevoked {
+				if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
+					ackedInPage++
+				}
+				continue
+			}
+			_, recvErr := s.ReceiveInboundEnvelope(ctx, tenantID, accountID, env.SenderHostID, env.CiphertextB64, env.EnvelopeID)
+			switch {
+			case recvErr == nil:
+				if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
+					ackedInPage++
+				}
+				receivedCount++
+			case errors.Is(recvErr, ErrDecryptFailed), errors.Is(recvErr, ErrInvalidInput), errors.Is(recvErr, ErrPeerRevoked):
+				if ackErr := s.cloud.AckEnvelope(ctx, link.EndpointURL, link.AuthToken, env.EnvelopeID); ackErr == nil {
+					ackedInPage++
+				}
+			}
+		}
+		if len(envelopes) < 50 || ackedInPage == 0 {
+			break
 		}
 	}
 	return SyncResult{
@@ -1215,6 +1307,74 @@ func (s *Service) SyncWithCloud(ctx context.Context, tenantID, accountID string)
 		ReceivedEnvelopes: receivedCount,
 		SyncedAt:          now,
 	}, nil
+}
+
+func (s *Service) processTrustControlEnvelope(
+	ctx context.Context,
+	tenantID, accountID string,
+	kp StaticKeypair,
+	env CloudEnvelopeRecord,
+	now time.Time,
+) (shouldAck bool, applied bool) {
+	senderHost := strings.ToLower(strings.TrimSpace(env.SenderHostID))
+	peer, found, err := s.repo.GetPeerByHostID(ctx, tenantID, accountID, senderHost)
+	if err != nil {
+		return false, false
+	}
+	if !found || peer.Status == PeerStatusRevoked {
+		return true, false
+	}
+	peerPub, err := DecodePublicKey(peer.PeerPublicKeyB64)
+	if err != nil || HostIDFromPublicKey(peerPub) != senderHost {
+		return true, false
+	}
+	rawCipher, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(env.CiphertextB64))
+	if err != nil {
+		rawCipher, err = base64.StdEncoding.DecodeString(strings.TrimSpace(env.CiphertextB64))
+		if err != nil {
+			return true, false
+		}
+	}
+
+	if plain, openErr := OpenA2APacket(kp, peerPub, ProtocolTrustConsentAck, rawCipher); openErr == nil {
+		var receipt TrustConsentReceiptPayload
+		if json.Unmarshal(plain, &receipt) != nil || receipt.Decision != "approve" {
+			return true, false
+		}
+		if peer.Status == PeerStatusPendingRemoteConsent && peer.LocalConsent == ConsentApproved {
+			ts := now
+			peer.RemoteConsent = ConsentApproved
+			peer.Status = PeerStatusActive
+			peer.EstablishedAt = &ts
+			peer.UpdatedAt = now
+			if upErr := s.repo.UpsertPeer(ctx, peer); upErr != nil {
+				return false, false
+			}
+			return true, true
+		}
+		return true, peer.Status == PeerStatusActive
+	}
+
+	if plain, openErr := OpenA2APacket(kp, peerPub, ProtocolTrustConsentReject, rawCipher); openErr == nil {
+		var receipt TrustConsentReceiptPayload
+		if json.Unmarshal(plain, &receipt) != nil || receipt.Decision != "reject" {
+			return true, false
+		}
+		if peer.Status == PeerStatusPendingRemoteConsent {
+			ts := now
+			peer.RemoteConsent = ConsentRejected
+			peer.Status = PeerStatusRevoked
+			peer.RevokedAt = &ts
+			peer.UpdatedAt = now
+			if upErr := s.repo.UpsertPeer(ctx, peer); upErr != nil {
+				return false, false
+			}
+			return true, true
+		}
+		return true, false
+	}
+
+	return true, false
 }
 
 // CreateGroupInput configures a strictly isolated ephemeral multi-person group assistant context.

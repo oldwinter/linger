@@ -3,6 +3,9 @@ package trustnet
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,12 +18,38 @@ import (
 
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+	"golang.org/x/crypto/curve25519"
 )
 
 const (
 	defaultPeerHTTPTimeout = 20 * time.Second
 	maxPeerResponseBytes   = 20 << 20
+	peerHostBindProofLabel = "linger-peer-host-bind/v1"
 )
+
+// CloudHostBindChallenge mirrors Companion Cloud POST /v1/peers/hosts/challenge response.
+type CloudHostBindChallenge struct {
+	ChallengeID     string `json:"challenge_id"`
+	Nonce           string `json:"nonce"`
+	ServerPublicKey string `json:"server_public_key"`
+	ExpiresAt       string `json:"expires_at"`
+}
+
+// ComputeHostBindProof computes the X25519 + HMAC-SHA256 Proof-of-Possession binding
+// (challengeID, nonce, hostID, publicKey) to the caller's X25519 private key.
+func ComputeHostBindProof(hostPriv, serverPub []byte, challengeID, nonceB64, hostID, publicKeyB64 string) (string, error) {
+	if len(hostPriv) != x25519KeyBytes || len(serverPub) != x25519KeyBytes {
+		return "", ErrInvalidInput
+	}
+	shared, err := curve25519.X25519(hostPriv, serverPub)
+	if err != nil {
+		return "", err
+	}
+	defer clear(shared)
+	mac := hmac.New(sha256.New, shared)
+	_, _ = mac.Write([]byte(peerHostBindProofLabel + "|" + challengeID + "|" + nonceB64 + "|" + strings.ToLower(strings.TrimSpace(hostID)) + "|" + strings.TrimSpace(publicKeyB64)))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
 
 // CloudInviteRequest mirrors Companion Cloud POST /v1/peers/invites.
 type CloudInviteRequest struct {
@@ -85,7 +114,7 @@ type CloudRevokePeerRequest struct {
 // PeerRelayClient abstracts outbound blind peer relay calls so tests can inject
 // either real Companion Cloud servers or deterministic fakes.
 type PeerRelayClient interface {
-	RegisterHost(ctx context.Context, endpoint, bearer, hostID, publicKey string) error
+	RegisterHost(ctx context.Context, endpoint, bearer, hostID, publicKey string, hostPriv []byte) error
 	CreateInvite(ctx context.Context, endpoint, bearer string, req CloudInviteRequest) (CloudInviteRecord, error)
 	ClaimInvite(ctx context.Context, endpoint, bearer string, req CloudClaimInviteRequest) (CloudInviteRecord, error)
 	GetInvite(ctx context.Context, endpoint, bearer, codeHash string) (CloudInviteRecord, error)
@@ -117,11 +146,29 @@ func NewHTTPPeerRelayClient(
 	}
 }
 
-// RegisterHost binds the local X25519 public key to its derived host ID on Companion Cloud.
-func (c *HTTPPeerRelayClient) RegisterHost(ctx context.Context, endpoint, bearer, hostID, publicKey string) error {
-	return c.doJSON(ctx, http.MethodPost, trimEndpoint(endpoint)+"/v1/peers/hosts", bearer, map[string]string{
+// RegisterHost binds the local X25519 public key to its derived host ID on Companion Cloud
+// using a challenge-response X25519 Proof-of-Possession handshake.
+func (c *HTTPPeerRelayClient) RegisterHost(ctx context.Context, endpoint, bearer, hostID, publicKey string, hostPriv []byte) error {
+	var challenge CloudHostBindChallenge
+	if err := c.doJSON(ctx, http.MethodPost, trimEndpoint(endpoint)+"/v1/peers/hosts/challenge", bearer, map[string]string{
 		"host_id":    hostID,
 		"public_key": publicKey,
+	}, &challenge); err != nil {
+		return err
+	}
+	serverPub, err := DecodePublicKey(challenge.ServerPublicKey)
+	if err != nil || strings.TrimSpace(challenge.ChallengeID) == "" || strings.TrimSpace(challenge.Nonce) == "" {
+		return fmt.Errorf("%w: invalid host bind challenge", ErrCloudUpstream)
+	}
+	proofB64, err := ComputeHostBindProof(hostPriv, serverPub, challenge.ChallengeID, challenge.Nonce, hostID, publicKey)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodPost, trimEndpoint(endpoint)+"/v1/peers/hosts", bearer, map[string]string{
+		"host_id":      hostID,
+		"public_key":   publicKey,
+		"challenge_id": challenge.ChallengeID,
+		"proof_b64":    proofB64,
 	}, nil)
 }
 

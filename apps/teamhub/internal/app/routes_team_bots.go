@@ -28,7 +28,7 @@ func (a *App) teamBotRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/tenants/:tenantId/team-bots/:botId/private/memories/:memoryId", nil, session, notAuditor, a.deleteTeamBotPrivateMemory),
 		route(http.MethodPost, "/v0/tenants/:tenantId/team-bots/:botId/private/connectors", nil, session, notAuditor, a.upsertTeamBotPrivateConnector),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/team-bots/:botId/private/connectors/:connectorId", nil, session, notAuditor, a.deleteTeamBotPrivateConnector),
-		route(http.MethodPost, "/v0/tenants/:tenantId/team-bots/:botId/public-channel-check", nil, session, notAuditor, a.checkTeamBotPublicChannelMessage),
+		route(http.MethodPost, "/v0/tenants/:tenantId/team-bots/:botId/public-channel-check", nil, session, adminOnly, a.checkTeamBotPublicChannelMessage),
 		route(http.MethodGet, "/v0/tenants/:tenantId/team-bots/:botId/knowledge", nil, session, a.listTeamBotKnowledge),
 		route(http.MethodPost, "/v0/tenants/:tenantId/team-bots/:botId/knowledge/contributions", nil, session, notAuditor, a.submitTeamBotKnowledgeContribution),
 		route(http.MethodPost, "/v0/tenants/:tenantId/team-bots/:botId/knowledge/contributions/:contributionId/review", nil, session, adminOnly, adminWrite, a.reviewTeamBotKnowledgeContribution),

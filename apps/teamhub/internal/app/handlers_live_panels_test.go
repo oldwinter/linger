@@ -431,3 +431,110 @@ func TestLivePanelsHandlersEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("expected live mode for signed-in teammate, got %+v", teamRead)
 	}
 }
+
+func TestLivePanelRunRoutineRequiresApprovalAndApprovedPromptNormalizesSegments(t *testing.T) {
+	t.Parallel()
+
+	fq := newInMemLivePanelQueries()
+	svc := pinnedwidget.NewServiceWithRunner(fq, func(_ context.Context, fn func(pinnedwidget.Queries) error) error {
+		return fn(fq)
+	}, nil, nil)
+	app := &App{pinnedWidgets: svc}
+
+	panelKind := pinnedwidget.PanelKindLivePanel
+	created, err := svc.Create(context.Background(), "ten_1", "actor_1", pinnedwidget.CreateInput{
+		Title:     "Ops Control",
+		PanelKind: &panelKind,
+		PanelSpec: &pinnedwidget.LivePanelSpec{
+			Version:      1,
+			TemplateKind: pinnedwidget.TemplateKindQuickActions,
+			Blocks: []pinnedwidget.LivePanelBlock{
+				{
+					ID:    "blk_actions",
+					Kind:  pinnedwidget.BlockKindActionBar,
+					Title: "Actions",
+					Actions: []pinnedwidget.LivePanelAction{
+						{
+							ID:          "act_routine",
+							Label:       "Run Automation",
+							ActionKind:  pinnedwidget.ActionKindRunRoutine,
+							SafetyLevel: pinnedwidget.ActionSafetyReadOnly,
+							RoutineID:   "rt_ops_1",
+						},
+						{
+							ID:          "act_prompt",
+							Label:       "Send Prompt",
+							ActionKind:  pinnedwidget.ActionKindSendPrompt,
+							SafetyLevel: pinnedwidget.ActionSafetyRequiresApproval,
+							RoomID:      "room_ops_1",
+							Prompt:      "Summarize production alerts",
+						},
+						{
+							ID:          "act_skill",
+							Label:       "Invoke Skill",
+							ActionKind:  pinnedwidget.ActionKindInvokeSkill,
+							SafetyLevel: pinnedwidget.ActionSafetyRequiresApproval,
+							RoomID:      "room_ops_1",
+							SkillID:     "triage-alerts",
+							Prompt:      "last 24h",
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create panel: %v", err)
+	}
+	if created.PanelSpec.Blocks[0].Actions[0].SafetyLevel != pinnedwidget.ActionSafetyRequiresApproval {
+		t.Fatalf("expected run_routine safety coerced to requires_approval, got %q", created.PanelSpec.Blocks[0].Actions[0].SafetyLevel)
+	}
+
+	// Simulate a legacy stored panel spec whose run_routine action still carries safety_level="read_only".
+	fq.mu.Lock()
+	storedRow := fq.rows[created.ID]
+	var legacySpec pinnedwidget.LivePanelSpec
+	_ = json.Unmarshal(storedRow.PanelSpecJson, &legacySpec)
+	legacySpec.Blocks[0].Actions[0].SafetyLevel = pinnedwidget.ActionSafetyReadOnly
+	storedRow.PanelSpecJson, _ = json.Marshal(legacySpec)
+	fq.rows[created.ID] = storedRow
+	fq.mu.Unlock()
+
+	// Unapproved run_routine must be gated with approval_required and never execute RunNow.
+	cRun, recRun := newPinnedWidgetTestContext(
+		http.MethodPost,
+		"/v0/tenants/ten_1/pinned-widgets/"+created.ID+"/actions/act_routine/execute",
+		`{"approved":false}`,
+		"ten_1", created.ID, "ten_1", "actor_1",
+	)
+	cRun.Params = append(cRun.Params, gin.Param{Key: "actionId", Value: "act_routine"})
+	app.executeLivePanelAction(cRun)
+	if recRun.Code != http.StatusOK {
+		t.Fatalf("unapproved run_routine status = %d body=%s", recRun.Code, recRun.Body.String())
+	}
+	var runResp httpapi.LivePanelActionExecuteResponse
+	_ = json.Unmarshal(recRun.Body.Bytes(), &runResp)
+	if runResp.Status != httpapi.LivePanelActionExecApprovalRequired || runResp.Preview == nil {
+		t.Fatalf("expected approval_required for run_routine even with legacy read_only safety, got %+v", runResp)
+	}
+
+	// Approved send_prompt and invoke_skill must pass NormalizeMessageCreateRequest with populated Segments.
+	for _, actionID := range []string{"act_prompt", "act_skill"} {
+		cExec, recExec := newPinnedWidgetTestContext(
+			http.MethodPost,
+			"/v0/tenants/ten_1/pinned-widgets/"+created.ID+"/actions/"+actionID+"/execute",
+			`{"approved":true}`,
+			"ten_1", created.ID, "ten_1", "actor_1",
+		)
+		cExec.Params = append(cExec.Params, gin.Param{Key: "actionId", Value: actionID})
+		app.executeLivePanelAction(cExec)
+		if recExec.Code != http.StatusOK {
+			t.Fatalf("approved %s status = %d body=%s", actionID, recExec.Code, recExec.Body.String())
+		}
+		var execResp httpapi.LivePanelActionExecuteResponse
+		_ = json.Unmarshal(recExec.Body.Bytes(), &execResp)
+		if execResp.Status != httpapi.LivePanelActionExecSucceeded {
+			t.Fatalf("expected succeeded for approved %s, got %+v", actionID, execResp)
+		}
+	}
+}

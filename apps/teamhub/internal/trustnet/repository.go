@@ -1,6 +1,9 @@
 package trustnet
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Repository persists Trusted Person A2A identities, invites, peers, exchanges,
 // and strictly isolated ephemeral group assistant contexts.
@@ -18,6 +21,7 @@ type Repository interface {
 	GetPeer(ctx context.Context, tenantID, accountID, peerID string) (PeerRecord, bool, error)
 	GetPeerByHostID(ctx context.Context, tenantID, accountID, peerHostID string) (PeerRecord, bool, error)
 	ListPeers(ctx context.Context, tenantID, accountID string) ([]PeerRecord, error)
+	MirrorMutualConsentLocal(ctx context.Context, tenantID, approvingAccountID, localHostID, decision string, now time.Time) error
 
 	CreateExchange(ctx context.Context, ex ExchangeRecord) error
 	GetExchange(ctx context.Context, tenantID, accountID, exchangeID string) (ExchangeRecord, bool, error)

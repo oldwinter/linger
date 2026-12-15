@@ -300,6 +300,46 @@ func (r *PostgresRepository) ListPeers(ctx context.Context, tenantID, accountID 
 	return out, rows.Err()
 }
 
+// MirrorMutualConsentLocal mirrors an inviter's consent decision onto any local
+// counterpart peer record in the same PostgreSQL deployment waiting on remote consent.
+func (r *PostgresRepository) MirrorMutualConsentLocal(ctx context.Context, tenantID, approvingAccountID, localHostID, decision string, now time.Time) error {
+	switch decision {
+	case "approve":
+		_, err := r.pool.Exec(ctx,
+			`UPDATE public.trust_peers
+			 SET remote_consent = $1,
+			     status = $2,
+			     established_at = $3,
+			     updated_at = $3
+			 WHERE tenant_id = $4
+			   AND account_id <> $5
+			   AND peer_host_id = $6
+			   AND status = $7
+			   AND local_consent = $8`,
+			ConsentApproved, PeerStatusActive, now,
+			tenantID, approvingAccountID, localHostID, PeerStatusPendingRemoteConsent, ConsentApproved,
+		)
+		return err
+	case "reject":
+		_, err := r.pool.Exec(ctx,
+			`UPDATE public.trust_peers
+			 SET remote_consent = $1,
+			     status = $2,
+			     revoked_at = $3,
+			     updated_at = $3
+			 WHERE tenant_id = $4
+			   AND account_id <> $5
+			   AND peer_host_id = $6
+			   AND status = $7`,
+			ConsentRejected, PeerStatusRevoked, now,
+			tenantID, approvingAccountID, localHostID, PeerStatusPendingRemoteConsent,
+		)
+		return err
+	default:
+		return nil
+	}
+}
+
 // CreateExchange executes CreateExchange against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) CreateExchange(ctx context.Context, ex ExchangeRecord) error {
 	_, err := r.pool.Exec(ctx,

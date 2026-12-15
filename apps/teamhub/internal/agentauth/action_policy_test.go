@@ -40,7 +40,7 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		"room_get", "message_pins_list",
 		"wiki_status", "wiki_related",
 		"studio_snapshot", "studio_timelapse", "alchemy_status", "widgets_list",
-		"briefing_asr_status", "briefing_tts_status", "briefing_context", "briefing_latest", "briefing_audio",
+		"briefing_asr_status", "briefing_tts_status",
 	} {
 		if policy, ok := LookupActionPolicy(readAction); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier A policy for %q: ok=%v policy=%+v", readAction, ok, policy)
@@ -57,6 +57,14 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	} {
 		if policy, ok := LookupActionPolicy(anotherMeOnlyRead); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected AnotherMe-only Tier A policy for %q: ok=%v policy=%+v", anotherMeOnlyRead, ok, policy)
+		}
+	}
+	for _, briefingPrivateRead := range []string{"briefing_context", "briefing_latest", "briefing_audio"} {
+		if policy, ok := LookupActionPolicy(briefingPrivateRead); !ok || policy.Tier != ActionTierA || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
+			t.Fatalf("unexpected AnotherMe-only non-sweep Tier A policy for %q: ok=%v policy=%+v", briefingPrivateRead, ok, policy)
+		}
+		if !userArtifactOwnerAction(briefingPrivateRead) {
+			t.Fatalf("expected %q to require userArtifactOwnerAction", briefingPrivateRead)
 		}
 	}
 	for _, fileRead := range []string{"list_agent_files", "download_agent_file", "download_agent_document_asset", "read_agent_messages", "search_agent_messages"} {

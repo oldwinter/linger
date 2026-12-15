@@ -3,7 +3,9 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentsendmessage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
@@ -34,6 +37,42 @@ const (
 )
 
 var agentBriefingIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+type agentBriefingBargeInSender func(
+	ctx context.Context,
+	token string,
+	input agentsendmessage.Input,
+) (agentsendmessage.Result, error)
+
+var sendAgentBriefingBargeInMessage = func(a *App) agentBriefingBargeInSender {
+	if a.agentSendMessages == nil {
+		return nil
+	}
+	return a.agentSendMessages.Send
+}
+
+func (a *App) requireAnotherMeBriefingOwner(
+	c *gin.Context,
+	auth agentauth.Authorization,
+	domainLabel string,
+) (string, string, bool) {
+	if auth.Principal == nil || strings.TrimSpace(auth.TenantID) == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, domainLabel+" requires a bound Human owner")
+		return "", "", false
+	}
+	if auth.AgentType != "anotherme" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, domainLabel+" is restricted to Another Me")
+		return "", "", false
+	}
+	ownerActorID := strings.TrimSpace(auth.UserArtifactOwnerActorID)
+	sponsorActorID := strings.TrimSpace(auth.SponsorActorID)
+	ownerAccountID := strings.TrimSpace(auth.UserArtifactOwnerAccountID)
+	if ownerActorID == "" || (sponsorActorID != "" && ownerActorID != sponsorActorID) || ownerAccountID == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, domainLabel+" requires a bound Human owner")
+		return "", "", false
+	}
+	return ownerActorID, ownerAccountID, true
+}
 
 func (a *App) requireAgentBriefingHostOwner(c *gin.Context, auth agentauth.Authorization) bool {
 	if _, err := a.resolveAgentOwnedComputer(
@@ -68,15 +107,19 @@ func (a *App) getAgentBriefingContext(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if strings.TrimSpace(auth.SponsorAccountID) == "" || strings.TrimSpace(auth.SponsorActorID) == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Sponsor account context is required to read briefing context")
+	if strings.TrimSpace(auth.SponsorActorID) == "" || strings.TrimSpace(auth.SponsorAccountID) == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Voice Briefing context requires a bound Sponsor")
+		return
+	}
+	ownerActorID, ownerAccountID, ok := a.requireAnotherMeBriefingOwner(c, auth, "Voice Briefing context")
+	if !ok {
 		return
 	}
 	now := voiceCompanionNow().UTC()
-	sources := loadVoiceCompanionBriefingSources(c.Request.Context(), a, auth.SponsorAccountID, auth.TenantID, auth.SponsorActorID)
-	awayRecap := buildBriefingAwayRecap(sources, auth.SponsorActorID, now)
+	sources := loadVoiceCompanionBriefingSources(c.Request.Context(), a, ownerAccountID, auth.TenantID, ownerActorID)
+	awayRecap := buildBriefingAwayRecap(sources, ownerActorID, now)
 	calendarEvents := buildBriefingCalendarEvents(sources.TrackingItems, now)
-	meetingFollowUps := buildBriefingFollowUps(sources.NeedsYou, sources.WorkItems, auth.SponsorActorID)
+	meetingFollowUps := buildBriefingFollowUps(sources.NeedsYou, sources.WorkItems, ownerActorID)
 	pocketNotes := buildBriefingPocketNotes(sources.PocketNotes, now)
 	highlights := buildBriefingHighlights(sources.LookAroundItems)
 
@@ -99,12 +142,17 @@ func (a *App) getAgentBriefingContext(c *gin.Context) {
 }
 
 func (a *App) submitAgentBriefingBargeIn(c *gin.Context) {
+	token, _ := strictAgentBearer(c)
 	auth, ok := a.authorizeCliFacadeAction(c, "briefing_barge_in")
 	if !ok {
 		return
 	}
-	if strings.TrimSpace(auth.SponsorAccountID) == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Sponsor account context is required for briefing barge-in")
+	if strings.TrimSpace(auth.SponsorActorID) == "" || strings.TrimSpace(auth.SponsorAccountID) == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Voice Briefing barge-in requires a bound Sponsor")
+		return
+	}
+	_, ownerAccountID, ok := a.requireAnotherMeBriefingOwner(c, auth, "Voice Briefing barge-in")
+	if !ok {
 		return
 	}
 	var req teamhubagentapi.AgentBriefingBargeInRequest
@@ -133,11 +181,21 @@ func (a *App) submitAgentBriefingBargeIn(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "target_actor_id must not be empty when provided")
 			return
 		}
+		// Never allow an Agent to open or message a Sponsor direct room with another actor.
+		if targetActorID != auth.AgentActorID {
+			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Agent briefing barge-in cannot impersonate Sponsor to message another actor")
+			return
+		}
 	}
 	ctx := c.Request.Context()
-	roomID, err := resolveVoiceCompanionBargeInRoom(ctx, a, auth.SponsorAccountID, auth.TenantID, targetActorID)
+	roomID, err := resolveVoiceCompanionBargeInRoom(ctx, a, ownerAccountID, auth.TenantID, "")
 	if err != nil {
 		a.writeAgentBargeInResolveError(c, err)
+		return
+	}
+	sender := sendAgentBriefingBargeInMessage(a)
+	if sender == nil {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Agent message delivery service is unavailable")
 		return
 	}
 	rawMessage := "[Voice Briefing \u00b7 " + chapterTitle + "] " + utterance
@@ -145,7 +203,19 @@ func (a *App) submitAgentBriefingBargeIn(c *gin.Context) {
 	if !idempotencyKeyPattern.MatchString(idemKey) {
 		idemKey = idgen.New("barge_in")
 	}
-	commit, err := commitVoiceCompanionBargeInMsg(ctx, a, auth.SponsorAccountID, roomID, rawMessage, idemKey)
+	digest := sha256.Sum256([]byte("agent_briefing_barge_in:" + roomID + "\x00" + idemKey))
+	invocationID := "agent-invocation-sha256:" + hex.EncodeToString(digest[:])
+	sendResult, err := sender(ctx, token, agentsendmessage.Input{
+		SourceInboxIDs: []string{},
+		InvocationID:   invocationID,
+		InboxID:        "room:" + roomID,
+		Atomic: &agentsendmessage.AtomicInput{
+			Segments: []agentsendmessage.PreparedSegment{
+				{Type: "text", Content: rawMessage},
+			},
+			Uploads: []agentsendmessage.PreparedUpload{},
+		},
+	})
 	if err != nil {
 		a.writeAgentBargeInCommitError(c, err)
 		return
@@ -154,15 +224,20 @@ func (a *App) submitAgentBriefingBargeIn(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubagentapi.AgentBriefingBargeInResponse{
 		RoomId:              roomID,
-		MessageId:           commit.MessageID,
-		RunId:               commit.RunID,
+		MessageId:           sendResult.MessageID,
 		AcknowledgementText: ackText,
 	})
 }
 
 func (a *App) getAgentBriefingLatest(c *gin.Context) {
 	auth, ok := a.authorizeCliFacadeAction(c, "briefing_latest")
-	if !ok || !a.requireAgentBriefingHostOwner(c, auth) {
+	if !ok {
+		return
+	}
+	if _, _, ok := a.requireAnotherMeBriefingOwner(c, auth, "Voice Briefing latest"); !ok {
+		return
+	}
+	if !a.requireAgentBriefingHostOwner(c, auth) {
 		return
 	}
 	status, raw, _, err := a.callNodeServicesVoiceCompanion(
@@ -213,7 +288,14 @@ func (a *App) getAgentBriefingLatest(c *gin.Context) {
 
 func (a *App) generateAgentBriefing(c *gin.Context) {
 	auth, ok := a.authorizeCliFacadeAction(c, "briefing_generate")
-	if !ok || !a.requireAgentBriefingHostOwner(c, auth) {
+	if !ok {
+		return
+	}
+	ownerActorID, ownerAccountID, ok := a.requireAnotherMeBriefingOwner(c, auth, "Voice Briefing generate")
+	if !ok {
+		return
+	}
+	if !a.requireAgentBriefingHostOwner(c, auth) {
 		return
 	}
 	var req teamhubagentapi.AgentBriefingGenerateRequest
@@ -235,7 +317,7 @@ func (a *App) generateAgentBriefing(c *gin.Context) {
 		return
 	}
 
-	upstreamInput := a.buildUpstreamBriefingGenerateInput(c.Request.Context(), auth.SponsorAccountID, auth.TenantID, auth.SponsorActorID, req.Input, req.Locale)
+	upstreamInput := a.buildUpstreamBriefingGenerateInput(c.Request.Context(), ownerAccountID, auth.TenantID, ownerActorID, req.Input, req.Locale)
 	payload := map[string]any{
 		"style": style,
 		"input": upstreamInput,
@@ -274,7 +356,13 @@ func (a *App) generateAgentBriefing(c *gin.Context) {
 
 func (a *App) getAgentBriefingChapterAudio(c *gin.Context) {
 	auth, ok := a.authorizeCliFacadeAction(c, "briefing_audio")
-	if !ok || !a.requireAgentBriefingHostOwner(c, auth) {
+	if !ok {
+		return
+	}
+	if _, _, ok := a.requireAnotherMeBriefingOwner(c, auth, "Voice Briefing audio"); !ok {
+		return
+	}
+	if !a.requireAgentBriefingHostOwner(c, auth) {
 		return
 	}
 	briefingID := strings.TrimSpace(c.Query("briefing_id"))
@@ -566,13 +654,17 @@ func (a *App) writeAgentBargeInResolveError(c *gin.Context, err error) {
 
 func (a *App) writeAgentBargeInCommitError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, collaboration.ErrRoomParticipationLeft):
-		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Room participation is closed for barge-in delivery")
+	case errors.Is(err, agentsendmessage.ErrInvalid), errors.Is(err, agentauth.ErrInvalid):
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Barge-in message request is invalid")
+	case errors.Is(err, agentauth.ErrCredentialInvalid):
+		a.writeAgentAPIError(c, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeAgentCredentialInvalid, "Agent credential is invalid or expired")
+	case errors.Is(err, agentsendmessage.ErrForbidden), errors.Is(err, agentauth.ErrForbidden), errors.Is(err, collaboration.ErrRoomParticipationLeft):
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, agentForbiddenMessage(err, "Room participation is closed for barge-in delivery"))
 	case errors.Is(err, collaboration.ErrRoomArchived):
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Target room is archived")
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, agentsendmessage.ErrInboxUnavailable), errors.Is(err, pgx.ErrNoRows):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Target room was not found")
-	case errors.Is(err, idempotency.ErrConflict):
+	case errors.Is(err, agentsendmessage.ErrIdempotencyConflict), errors.Is(err, idempotency.ErrConflict):
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "Operation ID was reused with different barge-in input")
 	default:
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Could not commit barge-in message")

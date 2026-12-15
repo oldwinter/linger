@@ -52,22 +52,24 @@ const (
 
 // Options configures the clean-room blind WebSocket Relay.
 type Options struct {
-	Identity           *Identity
-	DB                 *storage.DB
-	Auth               *auth.Service
-	PeerBlockChecker   func(ctx context.Context, ownerHostID, peerHostID string) bool
-	PublicURL          string
-	PublicHost         string
-	SPKIPins           []string
-	TrustProxyHeaders  bool
-	RequireEntitlement bool
-	Entitlements       *entitlement.Service
-	HandshakeTimeout   time.Duration
-	SilenceTimeout     time.Duration
-	PingInterval       time.Duration
-	DataDialTimeout    time.Duration
-	WriteTimeout       time.Duration
-	MaxSplicesPerHost  int
+	Identity             *Identity
+	DB                   *storage.DB
+	Auth                 *auth.Service
+	PeerBlockChecker     func(ctx context.Context, ownerHostID, peerHostID string) bool
+	PeerHostOwnerChecker func(ctx context.Context, userID, hostID string) bool
+	PeerUserHostsLookup  func(ctx context.Context, userID string) ([]string, error)
+	PublicURL            string
+	PublicHost           string
+	SPKIPins             []string
+	TrustProxyHeaders    bool
+	RequireEntitlement   bool
+	Entitlements         *entitlement.Service
+	HandshakeTimeout     time.Duration
+	SilenceTimeout       time.Duration
+	PingInterval         time.Duration
+	DataDialTimeout      time.Duration
+	WriteTimeout         time.Duration
+	MaxSplicesPerHost    int
 }
 
 type controlMessage struct {
@@ -936,24 +938,75 @@ func (r *Relay) handleHostData(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+func (r *Relay) isHostOwnedByCaller(ctx context.Context, callerUserID, hostID string) bool {
+	if callerUserID == "" {
+		return false
+	}
+	if r.opts.PeerHostOwnerChecker != nil && r.opts.PeerHostOwnerChecker(ctx, callerUserID, hostID) {
+		return true
+	}
+	r.mu.RLock()
+	owner := r.hostOwners[hostID]
+	if owner == "" {
+		if session := r.hosts[hostID]; session != nil {
+			owner = session.ownerUserID
+		}
+	}
+	r.mu.RUnlock()
+	if owner != "" {
+		return owner == callerUserID
+	}
+	_, persistedOwner, _, err := r.lookupHostRecord(ctx, hostID)
+	return err == nil && persistedOwner != "" && persistedOwner == callerUserID
+}
+
 func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 	hostID := strings.TrimSpace(req.PathValue("host_id"))
 	if !isValidHostID(hostID) {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_HOST_ID", "host_id must be 32 lowercase hex characters")
 		return
 	}
-	if _, status, code, msg := r.authorizeEntitlement(req); status != 0 {
+	callerUserID, status, code, msg := r.authorizeHostConnection(req)
+	if status != 0 {
 		httpx.WriteError(w, status, code, msg)
 		return
 	}
-	if peerHostID := strings.ToLower(strings.TrimSpace(req.Header.Get(PeerHostHeader))); peerHostID != "" {
-		if !isValidHostID(peerHostID) {
-			httpx.WriteError(w, http.StatusBadRequest, "INVALID_PEER_HOST_ID", "X-Peer-Host-Id must be 32 lowercase hex characters")
-			return
-		}
-		if r.opts.PeerBlockChecker != nil && r.opts.PeerBlockChecker(req.Context(), hostID, peerHostID) {
-			httpx.WriteError(w, http.StatusForbidden, "PEER_REVOKED", "peer relationship has been revoked by host")
-			return
+	if r.opts.PeerBlockChecker != nil {
+		peerHostID := strings.ToLower(strings.TrimSpace(req.Header.Get(PeerHostHeader)))
+		if peerHostID != "" {
+			if !isValidHostID(peerHostID) {
+				httpx.WriteError(w, http.StatusBadRequest, "INVALID_PEER_HOST_ID", "X-Peer-Host-Id must be 32 lowercase hex characters")
+				return
+			}
+			if r.opts.PeerBlockChecker(req.Context(), hostID, peerHostID) {
+				httpx.WriteError(w, http.StatusForbidden, "PEER_REVOKED", "peer relationship has been revoked by host")
+				return
+			}
+			// Never trust an unauthenticated or spoofed X-Peer-Host-Id header.
+			if r.opts.PeerHostOwnerChecker != nil {
+				if callerUserID == "" || !r.opts.PeerHostOwnerChecker(req.Context(), callerUserID, peerHostID) {
+					httpx.WriteError(w, http.StatusForbidden, "PEER_HOST_FORBIDDEN", "caller does not own the supplied X-Peer-Host-Id")
+					return
+				}
+			}
+		} else if !r.isHostOwnedByCaller(req.Context(), callerUserID, hostID) {
+			if callerUserID != "" && r.opts.PeerUserHostsLookup != nil {
+				callerHosts, lookupErr := r.opts.PeerUserHostsLookup(req.Context(), callerUserID)
+				if lookupErr != nil {
+					httpx.WriteError(w, http.StatusForbidden, "PEER_CHECK_FAILED", "could not verify caller peer identity")
+					return
+				}
+				for _, ownedPeerHost := range callerHosts {
+					if r.opts.PeerBlockChecker(req.Context(), hostID, ownedPeerHost) {
+						httpx.WriteError(w, http.StatusForbidden, "PEER_REVOKED", "peer relationship has been revoked by host")
+						return
+					}
+				}
+			}
+			if r.opts.PeerBlockChecker(req.Context(), hostID, "") {
+				httpx.WriteError(w, http.StatusForbidden, "PEER_REVOKED", "verified non-revoked peer identity is required for this host")
+				return
+			}
 		}
 	}
 

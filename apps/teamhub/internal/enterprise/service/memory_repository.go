@@ -531,6 +531,20 @@ func (m *MemoryRepository) UpdateMembershipTx(_ context.Context, params UpdateMe
 	}
 	cur.UpdatedAt = now
 	m.members[cur.ID] = cur
+	if params.Status == MemberStatusSuspended {
+		var suspendedHashes [][]byte
+		for _, sess := range m.sessions {
+			if sess.AccountID == cur.AccountID && sess.RevokedAt == nil {
+				revokedAt := now
+				sess.RevokedAt = &revokedAt
+				sess.RevokedReason = "suspended"
+				suspendedHashes = append(suspendedHashes, bytes.Clone(sess.TokenHash))
+			}
+		}
+		if params.RevokedSessionTokenHashes != nil {
+			*params.RevokedSessionTokenHashes = suspendedHashes
+		}
+	}
 	if params.Audit != nil {
 		if _, err := m.appendAuditLocked(*params.Audit); err != nil {
 			return Member{}, err
@@ -602,12 +616,28 @@ func (m *MemoryRepository) OffboardMemberTx(_ context.Context, params OffboardMe
 		}
 	}
 
+	// Revoke all pending invitations matching the offboarded member's email.
+	var revokedInvitations int64
+	normTargetEmail := normalizeEmail(target.Email)
+	if normTargetEmail != "" {
+		for id, inv := range m.invitations {
+			if inv.OrgID == params.OrgID && inv.Status == InvitationStatusPending && normalizeEmail(inv.Email) == normTargetEmail {
+				revokedAt := now
+				inv.Status = InvitationStatusRevoked
+				inv.RevokedAt = &revokedAt
+				m.invitations[id] = inv
+				revokedInvitations++
+			}
+		}
+	}
+
 	auditIn := params.Audit
 	if auditIn.Metadata == nil {
 		auditIn.Metadata = map[string]any{}
 	}
 	auditIn.Metadata["revoked_sessions_count"] = len(tokenHashes)
 	auditIn.Metadata["revoked_inference_tokens_count"] = revokedTokens
+	auditIn.Metadata["revoked_pending_invitations_count"] = revokedInvitations
 	auditIn.Metadata["revoked_paired_phones_count"] = revokedPhones
 	auditIn.Metadata["invalidated_computers_count"] = invalidatedComputers
 	if _, err := m.appendAuditLocked(auditIn); err != nil {
@@ -722,6 +752,12 @@ func (m *MemoryRepository) AcceptInvitationTx(_ context.Context, params AcceptIn
 	var existingID string
 	for id, mem := range m.members {
 		if mem.OrgID == inv.OrgID && mem.AccountID == accountID {
+			if mem.Status == MemberStatusOffboarded {
+				return AcceptInvitationTxResult{}, ErrMemberOffboarded
+			}
+			if mem.Status == MemberStatusSuspended {
+				return AcceptInvitationTxResult{}, ErrMemberSuspended
+			}
 			alreadyOccupied = mem.SeatOccupied
 			existingID = id
 			break

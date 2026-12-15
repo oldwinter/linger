@@ -391,7 +391,246 @@ func TestTrustNetworkAirGapHardBlockAndNetworkActivityLedger(t *testing.T) {
 	defer func() { _, _ = airgap.SetEnabled(false, "test", false) }()
 
 	httpClient := trustnet.NewHTTPPeerRelayClient(http.DefaultTransport, ledger, nil)
-	if err := httpClient.RegisterHost(ctx, "https://companion.example.invalid", "tok", strings.Repeat("a", 32), base64.RawURLEncoding.EncodeToString(make([]byte, 32))); !errors.Is(err, trustnet.ErrAirGapped) {
+	if err := httpClient.RegisterHost(ctx, "https://companion.example.invalid", "tok", strings.Repeat("a", 32), base64.RawURLEncoding.EncodeToString(make([]byte, 32)), make([]byte, 32)); !errors.Is(err, trustnet.ErrAirGapped) {
 		t.Fatalf("expected transport ErrAirGapped for public host under airgap.Enabled(), got %v", err)
+	}
+}
+
+type wrappedNonMemoryRepo struct {
+	trustnet.Repository
+	mirrorCalls int
+}
+
+func (w *wrappedNonMemoryRepo) MirrorMutualConsentLocal(ctx context.Context, tenantID, approvingAccountID, localHostID, decision string, now time.Time) error {
+	w.mirrorCalls++
+	return w.Repository.MirrorMutualConsentLocal(ctx, tenantID, approvingAccountID, localHostID, decision, now)
+}
+
+type fakeCloudPeerRelay struct {
+	invites   map[string]trustnet.CloudInviteRecord
+	envelopes []trustnet.CloudEnvelopeRecord
+	acked     map[string]bool
+	nextSeq   int
+}
+
+func newFakeCloudPeerRelay() *fakeCloudPeerRelay {
+	return &fakeCloudPeerRelay{
+		invites: map[string]trustnet.CloudInviteRecord{},
+		acked:   map[string]bool{},
+	}
+}
+
+func (f *fakeCloudPeerRelay) RegisterHost(context.Context, string, string, string, string, []byte) error {
+	return nil
+}
+
+func (f *fakeCloudPeerRelay) CreateInvite(_ context.Context, _, _ string, req trustnet.CloudInviteRequest) (trustnet.CloudInviteRecord, error) {
+	rec := trustnet.CloudInviteRecord{
+		InviteCodeHash:    req.InviteCodeHash,
+		CreatorHostID:     req.CreatorHostID,
+		CreatorPublicKey:  req.CreatorPublicKey,
+		OpaqueMetadataB64: req.OpaqueMetadataB64,
+		Status:            trustnet.InviteStatusPending,
+	}
+	f.invites[req.InviteCodeHash] = rec
+	return rec, nil
+}
+
+func (f *fakeCloudPeerRelay) ClaimInvite(_ context.Context, _, _ string, req trustnet.CloudClaimInviteRequest) (trustnet.CloudInviteRecord, error) {
+	rec, ok := f.invites[req.InviteCodeHash]
+	if !ok {
+		return trustnet.CloudInviteRecord{}, trustnet.ErrNotFound
+	}
+	rec.Status = trustnet.InviteStatusClaimed
+	rec.ClaimedByHostID = req.ClaimerHostID
+	rec.ClaimedPublicKey = req.ClaimerPublicKey
+	rec.ClaimEnvelopeB64 = req.ClaimEnvelopeB64
+	f.invites[req.InviteCodeHash] = rec
+	return rec, nil
+}
+
+func (f *fakeCloudPeerRelay) GetInvite(_ context.Context, _, _, codeHash string) (trustnet.CloudInviteRecord, error) {
+	rec, ok := f.invites[codeHash]
+	if !ok {
+		return trustnet.CloudInviteRecord{}, trustnet.ErrNotFound
+	}
+	return rec, nil
+}
+
+func (f *fakeCloudPeerRelay) RevokeInvite(_ context.Context, _, _, codeHash string) error {
+	if rec, ok := f.invites[codeHash]; ok {
+		rec.Status = trustnet.InviteStatusRevoked
+		f.invites[codeHash] = rec
+	}
+	return nil
+}
+
+func (f *fakeCloudPeerRelay) DepositEnvelope(_ context.Context, _, _ string, req trustnet.CloudDepositEnvelopeRequest) (trustnet.CloudEnvelopeRecord, error) {
+	f.nextSeq++
+	id := req.EnvelopeID
+	if id == "" {
+		id = "penv_" + strings.Repeat("0", 4) + string(rune('a'+(f.nextSeq%26))) + "_" + time.Now().UTC().Format("150405.000000000")
+	}
+	rec := trustnet.CloudEnvelopeRecord{
+		EnvelopeID:      id,
+		SenderHostID:    req.SenderHostID,
+		RecipientHostID: req.RecipientHostID,
+		CipherKind:      req.CipherKind,
+		CiphertextB64:   req.CiphertextB64,
+	}
+	f.envelopes = append(f.envelopes, rec)
+	return rec, nil
+}
+
+func (f *fakeCloudPeerRelay) ListEnvelopes(_ context.Context, _, _, hostID string, limit int) ([]trustnet.CloudEnvelopeRecord, error) {
+	out := []trustnet.CloudEnvelopeRecord{}
+	for _, env := range f.envelopes {
+		if env.RecipientHostID == hostID && !f.acked[env.EnvelopeID] {
+			out = append(out, env)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeCloudPeerRelay) AckEnvelope(_ context.Context, _, _, envelopeID string) error {
+	f.acked[envelopeID] = true
+	return nil
+}
+
+func (f *fakeCloudPeerRelay) RevokePeer(context.Context, string, string, trustnet.CloudRevokePeerRequest) error {
+	return nil
+}
+
+func TestMutualConsentLocalMirrorWorksOnNonMemoryRepository(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	wrapped := &wrappedNonMemoryRepo{Repository: trustnet.NewMemoryRepository()}
+	svc := trustnet.NewService(wrapped, testBox(t), trustnet.Options{})
+
+	inv, err := svc.CreateInvite(ctx, "ten_pg", "acc_alice", trustnet.CreateInviteInput{Label: "Partner"})
+	if err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+	bobPeer, err := svc.RedeemInvite(ctx, "ten_pg", "acc_bob", trustnet.RedeemInviteInput{
+		InviteInput:     inv.QRURI,
+		PeerDisplayName: "Alice",
+	})
+	if err != nil {
+		t.Fatalf("RedeemInvite: %v", err)
+	}
+	if bobPeer.Status != trustnet.PeerStatusPendingRemoteConsent {
+		t.Fatalf("bob initial status = %q, want pending_remote_consent", bobPeer.Status)
+	}
+	alicePeers, err := svc.ListPeers(ctx, "ten_pg", "acc_alice")
+	if err != nil || len(alicePeers) != 1 {
+		t.Fatalf("alice peers = %+v (err=%v)", alicePeers, err)
+	}
+	if _, err := svc.RespondPeerConsent(ctx, "ten_pg", "acc_alice", alicePeers[0].ID, "approve", "Bob"); err != nil {
+		t.Fatalf("RespondPeerConsent: %v", err)
+	}
+	if wrapped.mirrorCalls != 1 {
+		t.Fatalf("expected MirrorMutualConsentLocal called via Repository interface, got %d", wrapped.mirrorCalls)
+	}
+	bobPeers, err := svc.ListPeers(ctx, "ten_pg", "acc_bob")
+	if err != nil || len(bobPeers) != 1 || bobPeers[0].Status != trustnet.PeerStatusActive || bobPeers[0].RemoteConsent != trustnet.ConsentApproved {
+		t.Fatalf("bob peer must advance to active on non-memory repo, got %+v (err=%v)", bobPeers, err)
+	}
+}
+
+func TestCrossCloudMutualConsentReceiptSyncAndSpamResilience(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cloud := newFakeCloudPeerRelay()
+	linkFn := func(_ context.Context, _, _ string) trustnet.CompanionLink {
+		return trustnet.CompanionLink{
+			EndpointURL: "https://companion.example.test",
+			RelayURL:    "wss://companion.example.test/v1/connect",
+			AuthToken:   "tok_test",
+		}
+	}
+
+	// Alice and Bob live on completely separate TeamHub instances (separate repositories).
+	aliceSvc := trustnet.NewService(trustnet.NewMemoryRepository(), testBox(t), trustnet.Options{
+		CompanionLink: linkFn,
+		CloudClient:   cloud,
+	})
+	bobSvc := trustnet.NewService(trustnet.NewMemoryRepository(), testBox(t), trustnet.Options{
+		CompanionLink: linkFn,
+		CloudClient:   cloud,
+	})
+
+	inv, err := aliceSvc.CreateInvite(ctx, "ten_a", "acc_alice", trustnet.CreateInviteInput{Label: "Bob"})
+	if err != nil {
+		t.Fatalf("alice CreateInvite: %v", err)
+	}
+	bobPeer, err := bobSvc.RedeemInvite(ctx, "ten_b", "acc_bob", trustnet.RedeemInviteInput{
+		InviteInput:     inv.QRURI,
+		PeerDisplayName: "Alice",
+	})
+	if err != nil {
+		t.Fatalf("bob RedeemInvite: %v", err)
+	}
+	if bobPeer.Status != trustnet.PeerStatusPendingRemoteConsent {
+		t.Fatalf("bob status = %q, want pending_remote_consent", bobPeer.Status)
+	}
+
+	// Alice syncs claimed invite, then approves Bob -> sends E2EE trust_consent_ack to Companion Cloud.
+	syncA, err := aliceSvc.SyncWithCloud(ctx, "ten_a", "acc_alice")
+	if err != nil || syncA.ClaimedInvites != 1 {
+		t.Fatalf("alice SyncWithCloud = %+v, err=%v", syncA, err)
+	}
+	alicePeers, _ := aliceSvc.ListPeers(ctx, "ten_a", "acc_alice")
+	if len(alicePeers) != 1 {
+		t.Fatalf("expected 1 peer for alice, got %d", len(alicePeers))
+	}
+	approvedA, err := aliceSvc.RespondPeerConsent(ctx, "ten_a", "acc_alice", alicePeers[0].ID, "approve", "Bob")
+	if err != nil || approvedA.Status != trustnet.PeerStatusActive {
+		t.Fatalf("alice approve = %+v, err=%v", approvedA, err)
+	}
+
+	// Inject 60 junk spam envelopes ahead of Alice's consent receipt in Bob's mailbox to test anti-starvation.
+	bobID, _, err := bobSvc.EnsureIdentity(ctx, "ten_b", "acc_bob", "Bob")
+	if err != nil {
+		t.Fatalf("bob EnsureIdentity: %v", err)
+	}
+	spamEnvelopes := make([]trustnet.CloudEnvelopeRecord, 0, 60)
+	for i := 0; i < 60; i++ {
+		spamEnvelopes = append(spamEnvelopes, trustnet.CloudEnvelopeRecord{
+			EnvelopeID:      "penv_spam_" + string(rune('a'+(i/26))) + string(rune('a'+(i%26))),
+			SenderHostID:    strings.Repeat("f", 32),
+			RecipientHostID: bobID.HostID,
+			CipherKind:      "sealed_a2a",
+			CiphertextB64:   base64.RawURLEncoding.EncodeToString([]byte("junk-spam-payload")),
+		})
+	}
+	cloud.envelopes = append(spamEnvelopes, cloud.envelopes...)
+
+	// Bob syncs -> all 60 junk envelopes are acked/discarded AND Alice's consent receipt advances Bob to active!
+	syncB, err := bobSvc.SyncWithCloud(ctx, "ten_b", "acc_bob")
+	if err != nil {
+		t.Fatalf("bob SyncWithCloud: %v", err)
+	}
+	if syncB.ReceivedEnvelopes != 1 {
+		t.Fatalf("bob SyncWithCloud received_envelopes = %d, want 1 (consent receipt)", syncB.ReceivedEnvelopes)
+	}
+	bobPeers, err := bobSvc.ListPeers(ctx, "ten_b", "acc_bob")
+	if err != nil || len(bobPeers) != 1 || bobPeers[0].Status != trustnet.PeerStatusActive || bobPeers[0].RemoteConsent != trustnet.ConsentApproved {
+		t.Fatalf("bob peer should be active after cross-cloud consent receipt sync, got %+v (err=%v)", bobPeers, err)
+	}
+
+	// Bob can now propose a schedule exchange without 409 PEER_NOT_ACTIVE!
+	slotStart := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	slotEnd := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+	if _, err := bobSvc.ProposeScheduleAvailability(ctx, "ten_b", "acc_bob", bobPeers[0].ID, "", trustnet.ScheduleAvailabilityPayload{
+		Timezone:        "UTC",
+		DurationMinutes: 30,
+		FreeSlots: []trustnet.FreeTimeSlot{
+			{StartAt: slotStart, EndAt: slotEnd, Preference: "available"},
+		},
+	}); err != nil {
+		t.Fatalf("bob ProposeScheduleAvailability after mutual consent sync failed: %v", err)
 	}
 }

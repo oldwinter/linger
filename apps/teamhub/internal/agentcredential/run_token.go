@@ -658,6 +658,7 @@ func AuthenticateRunTokenInTx(ctx context.Context, tx pgx.Tx, token string, sign
    AND rt.assignment_revision = $6
    AND rt.revoked_at IS NULL
    AND rt.expires_at > $7
+   AND `+activeEnterpriseMembershipSQL("reg")+`
  FOR SHARE OF rt, reg`,
 		claims.JTI, claims.TenantID, claims.AgentActorID, claims.AgentID,
 		claims.RunID, claims.AssignmentRevision, now,
@@ -712,6 +713,7 @@ func revalidateRunTokenInTx(ctx context.Context, tx interface {
    AND rt.agent_management_id = $4
    AND rt.revoked_at IS NULL
    AND rt.expires_at > $5
+   AND `+activeEnterpriseMembershipSQL("reg")+`
  FOR SHARE OF rt, reg`,
 		principal.CredentialID, principal.TenantID, principal.AgentActorID, principal.AgentID, now,
 	).Scan(&runID, &contextKind, &storedRev, &regRev)

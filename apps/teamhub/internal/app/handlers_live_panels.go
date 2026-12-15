@@ -213,7 +213,8 @@ func (a *App) executeLivePanelAction(c *gin.Context) {
 	// Fail-closed approval guardrail for write/mutating or explicitly approval-gated actions.
 	requiresApproval := action.SafetyLevel == pinnedwidget.ActionSafetyRequiresApproval ||
 		action.ActionKind == pinnedwidget.ActionKindSendPrompt ||
-		action.ActionKind == pinnedwidget.ActionKindInvokeSkill
+		action.ActionKind == pinnedwidget.ActionKindInvokeSkill ||
+		action.ActionKind == pinnedwidget.ActionKindRunRoutine
 	if requiresApproval && !approved {
 		targetSummary := action.Label
 		if action.SkillID != "" {
@@ -297,13 +298,21 @@ func (a *App) executeLivePanelAction(c *gin.Context) {
 		if promptBody == "" {
 			promptBody = action.Label
 		}
+		var segment httpapi.MessageSegment
+		if segErr := segment.FromTextSegment(httpapi.TextSegment{Type: "text", Content: promptBody}); segErr != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Action prompt content is invalid")
+			return
+		}
+		msgReq := httpapi.MessageCreateRequest{
+			RawMessage: promptBody,
+			Segments:   []httpapi.MessageSegment{segment},
+		}
+		content, normErr := collaboration.NormalizeMessageCreateRequest(msgReq)
+		if normErr != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Action prompt content is invalid")
+			return
+		}
 		if a.collaboration != nil {
-			msgReq := httpapi.MessageCreateRequest{RawMessage: promptBody}
-			content, normErr := collaboration.NormalizeMessageCreateRequest(msgReq)
-			if normErr != nil {
-				a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Action prompt content is invalid")
-				return
-			}
 			if _, sendErr := a.collaboration.CreateMessage(c.Request.Context(), accountID, roomID, msgReq, content, idgen.New("lpact")); sendErr != nil {
 				a.writeError(c, http.StatusConflict, "ACTION_DISPATCH_FAILED", "Could not dispatch action into the target Room")
 				return

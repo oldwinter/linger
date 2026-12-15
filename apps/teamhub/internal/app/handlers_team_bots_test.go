@@ -184,8 +184,24 @@ func TestTeamBotsHTTPFiveRoleRBACPrivateIsolationLeakGuardAndKnowledgeApproval(t
 		t.Fatalf("auditor GET private session = %d (%s), want 403", rec.Code, rec.Body.String())
 	}
 
-	// 5. Public-Channel Anti-Leak Guard blocks leaking private 1:1 content without echoing it,
-	// and records zero-plaintext telemetry readable by Admin and Auditor (denied to Member).
+	// 5. Public-Channel Anti-Leak Guard blocks regular members & auditors (403), rejects overlong room_id (400),
+	// blocks leaking private 1:1 content without echoing it, and records zero-plaintext telemetry readable by Admin and Auditor.
+	for _, denied := range []string{"legal", "sales", "auditor"} {
+		rec = h.do(denied, http.MethodPost, base+"/"+bot.Id+"/public-channel-check", map[string]any{
+			"room_id":        "room_all_hands",
+			"candidate_body": "Probe NDA-88241",
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s POST public-channel-check = %d (%s), want 403", denied, rec.Code, rec.Body.String())
+		}
+	}
+	rec = h.do("admin", http.MethodPost, base+"/"+bot.Id+"/public-channel-check", map[string]any{
+		"room_id":        strings.Repeat("r", 135),
+		"candidate_body": "FYI NDA-88241",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("overlong room_id POST public-channel-check = %d (%s), want 400", rec.Code, rec.Body.String())
+	}
 	rec = h.do("admin", http.MethodPost, base+"/"+bot.Id+"/public-channel-check", map[string]any{
 		"room_id":        "room_all_hands",
 		"candidate_body": "FYI, check personal_gdrive_legal_5521 about contract NDA-88241 and the $190,000 escalation budget.",
@@ -259,5 +275,22 @@ func TestTeamBotsHTTPFiveRoleRBACPrivateIsolationLeakGuardAndKnowledgeApproval(t
 	mustDecodeJSON(t, rec.Body.Bytes(), &kb)
 	if len(kb.SharedKnowledge) != 1 || kb.SharedKnowledge[0].Title != contrib.Title {
 		t.Fatalf("expected 1 approved shared knowledge entry, got %+v", kb)
+	}
+
+	// 7. Precheck-failed contribution with embedded token must be redacted when read by Auditor.
+	rec = h.do("legal", http.MethodPost, base+"/"+bot.Id+"/knowledge/contributions", map[string]any{
+		"title":            "Secret Leak Draft",
+		"summary":          "Contains secret token",
+		"content_markdown": "Internal note containing token ghp_1234567890abcdefghij1234567890 and private deal PHOENIX-9942.",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("legal POST leaky contribution = %d (%s)", rec.Code, rec.Body.String())
+	}
+	rec = h.do("auditor", http.MethodGet, base+"/"+bot.Id+"/knowledge", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auditor GET knowledge = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "ghp_1234567890abcdefghij1234567890") || strings.Contains(rec.Body.String(), "PHOENIX-9942") {
+		t.Fatalf("auditor GET /knowledge leaked raw unredacted failed contribution: %s", rec.Body.String())
 	}
 }

@@ -8,10 +8,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -420,14 +423,23 @@ func (a *App) revokeAutoReviewAutonomy(c *gin.Context) {
 		return
 	}
 	category := strings.ToLower(strings.TrimSpace(req.Category))
-	if category == "" {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "category is required")
+	if category == "" || !isValidAutonomyCategoryParam(category) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "category must be valid UTF-8 of 1 to 128 non-control characters")
 		return
 	}
 
 	revoked := false
 	if a.typedCards != nil {
-		if count, err := a.typedCards.RevokeRuntimeCategoryAutonomy(c.Request.Context(), tenantID, human, category); err == nil && count > 0 {
+		count, err := a.typedCards.RevokeRuntimeCategoryAutonomy(c.Request.Context(), tenantID, human, category)
+		if err != nil {
+			if errors.Is(err, typedcard.ErrInvalid) {
+				a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "category is invalid")
+				return
+			}
+			a.internalError(c, "revoke auto-review autonomy", err)
+			return
+		}
+		if count > 0 {
 			revoked = true
 		}
 	}
@@ -526,4 +538,16 @@ func isUnsupportedAutoReviewDaemonError(err error) bool {
 		return isUnsupportedLocalGatewayDaemonError(upErr)
 	}
 	return strings.Contains(strings.ToLower(err.Error()), "unsupported local_ai_control action")
+}
+
+func isValidAutonomyCategoryParam(cat string) bool {
+	if cat == "" || utf8.RuneCountInString(cat) > 128 || !utf8.ValidString(cat) {
+		return false
+	}
+	for _, r := range cat {
+		if r == 0 || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
