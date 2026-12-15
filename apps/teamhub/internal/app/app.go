@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/account"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/actionhome"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcreationapproval"
@@ -208,6 +209,7 @@ type App struct {
 	presentationSequences          *agentsendmessage.PresentationSequenceService
 	typedCards                     *typedcard.Service
 	needsYouInbox                  *needsyouinbox.Service
+	actionHome                     *actionhome.Service
 	mcpContexts                    mcpContextService
 	mcpServers                     *mcpserver.Service
 	agentMCPServerMutator          agentMCPServerMutationService
@@ -772,6 +774,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	a.registerVaultMirror()
+	a.registerActionHome()
 	if err := a.registerEnterprise(cfg, deps); err != nil {
 		return err
 	}

@@ -19,6 +19,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Interface appearance preference (`linger.theme`), owned by Settings -> Profile and the account menu.",
   "components/ui/use-sidebar-width.ts":
     "Resized sidebar widths, per-Tenant layout state.",
+  "features/action-home/action-home-mute-store.ts":
+    "Per-Tenant local mirror of Action Desk muted proactive reminder types (`lingerx.action-home.mutes.v1:*`), managed inline under Settings -> General -> Action Desk muted reminders and cleared on logout.",
   "features/auth/desktop-local-account.ts":
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
   "features/core-modules/core-modules-store.ts":

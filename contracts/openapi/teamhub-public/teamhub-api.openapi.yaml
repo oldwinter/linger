@@ -7642,6 +7642,14 @@ paths:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionBriefingContext'
   /v0/tenants/{tenantId}/voice-companion/barge-in:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionBargeIn'
+  /v0/tenants/{tenantId}/action-home:
+    $ref: '../paths/teamhub-public-action-home.yaml#/actionHomeFeed'
+  /v0/tenants/{tenantId}/action-home/mutes:
+    $ref: '../paths/teamhub-public-action-home.yaml#/actionHomeMutes'
+  /v0/tenants/{tenantId}/action-home/mutes/{ruleKey}:
+    $ref: '../paths/teamhub-public-action-home.yaml#/actionHomeMuteByKey'
+  /v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act:
+    $ref: '../paths/teamhub-public-action-home.yaml#/actionHomeTrackingItemAct'
   /v0/tenants/{tenantId}/studio/snapshot:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/liveStudioSnapshot'
   /v0/tenants/{tenantId}/studio/timelapse:

@@ -1907,6 +1907,62 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       max_desktop_pinned: 3,
       desktop_pinned_count: 0,
     }))
+    .on("GET", "/v0/tenants/{tenantId}/action-home", () => ({
+      counts: {
+        connector_alert: 0,
+        due_followup: 0,
+        look_around: 0,
+        muted: 0,
+        needs_you: 0,
+        total: 0,
+      },
+      generated_at: new Date().toISOString(),
+      items: [],
+      muted_rules: [],
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/action-home/mutes", () => ({
+      items: [],
+    }))
+    .on("POST", "/v0/tenants/{tenantId}/action-home/mutes", ({ body }) => {
+      const payload = (body ?? {}) as {
+        category?: string;
+        label?: string;
+        rule_key?: string;
+        source?:
+          | "connector_alert"
+          | "due_followup"
+          | "look_around"
+          | "needs_you";
+      };
+      const rule = {
+        category: payload.category ?? "general",
+        label: payload.label ?? "Proactive suggestions",
+        muted_at: new Date().toISOString(),
+        rule_key: payload.rule_key ?? "look_around.general",
+        source: payload.source ?? ("look_around" as const),
+      };
+      return { items: [rule], rule };
+    })
+    .on("DELETE", "/v0/tenants/{tenantId}/action-home/mutes/{ruleKey}", () => ({
+      items: [],
+    }))
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+      ({ body, params }) => {
+        const payload = (body ?? {}) as {
+          action?: "complete" | "reopen" | "reschedule";
+          due_at?: string;
+          expected_revision?: number;
+        };
+        return {
+          due_at: payload.due_at,
+          revision: (payload.expected_revision ?? 1) + 1,
+          status: payload.action === "complete" ? "done" : "open",
+          tracking_item_id: params.trackingItemId,
+        };
+      },
+    )
     .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>
       notImplemented("Briefing context endpoint is not implemented yet"),
     )

@@ -17,6 +17,114 @@ const (
 	SessionCookieScopes sessionCookieContextKey = "sessionCookie.Scopes"
 )
 
+// Defines values for ActionHomePriority.
+const (
+	ActionHomePriorityHigh   ActionHomePriority = "high"
+	ActionHomePriorityNormal ActionHomePriority = "normal"
+	ActionHomePriorityUrgent ActionHomePriority = "urgent"
+)
+
+// Valid indicates whether the value is a known member of the ActionHomePriority enum.
+func (e ActionHomePriority) Valid() bool {
+	switch e {
+	case ActionHomePriorityHigh:
+		return true
+	case ActionHomePriorityNormal:
+		return true
+	case ActionHomePriorityUrgent:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ActionHomeSource.
+const (
+	ActionHomeSourceConnectorAlert ActionHomeSource = "connector_alert"
+	ActionHomeSourceDueFollowup    ActionHomeSource = "due_followup"
+	ActionHomeSourceLookAround     ActionHomeSource = "look_around"
+	ActionHomeSourceNeedsYou       ActionHomeSource = "needs_you"
+)
+
+// Valid indicates whether the value is a known member of the ActionHomeSource enum.
+func (e ActionHomeSource) Valid() bool {
+	switch e {
+	case ActionHomeSourceConnectorAlert:
+		return true
+	case ActionHomeSourceDueFollowup:
+		return true
+	case ActionHomeSourceLookAround:
+		return true
+	case ActionHomeSourceNeedsYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ActionHomeTrackingActionKind.
+const (
+	ActionHomeTrackingActionKindComplete   ActionHomeTrackingActionKind = "complete"
+	ActionHomeTrackingActionKindReopen     ActionHomeTrackingActionKind = "reopen"
+	ActionHomeTrackingActionKindReschedule ActionHomeTrackingActionKind = "reschedule"
+)
+
+// Valid indicates whether the value is a known member of the ActionHomeTrackingActionKind enum.
+func (e ActionHomeTrackingActionKind) Valid() bool {
+	switch e {
+	case ActionHomeTrackingActionKindComplete:
+		return true
+	case ActionHomeTrackingActionKindReopen:
+		return true
+	case ActionHomeTrackingActionKindReschedule:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ActionHomeVerbKind.
+const (
+	ActionHomeVerbKindApprove        ActionHomeVerbKind = "approve"
+	ActionHomeVerbKindArchiveDone    ActionHomeVerbKind = "archive_done"
+	ActionHomeVerbKindFollowUp       ActionHomeVerbKind = "follow_up"
+	ActionHomeVerbKindNewAutomation  ActionHomeVerbKind = "new_automation"
+	ActionHomeVerbKindOrganize       ActionHomeVerbKind = "organize"
+	ActionHomeVerbKindReconnect      ActionHomeVerbKind = "reconnect"
+	ActionHomeVerbKindResume         ActionHomeVerbKind = "resume"
+	ActionHomeVerbKindReview         ActionHomeVerbKind = "review"
+	ActionHomeVerbKindSendDraft      ActionHomeVerbKind = "send_draft"
+	ActionHomeVerbKindUpdateSchedule ActionHomeVerbKind = "update_schedule"
+)
+
+// Valid indicates whether the value is a known member of the ActionHomeVerbKind enum.
+func (e ActionHomeVerbKind) Valid() bool {
+	switch e {
+	case ActionHomeVerbKindApprove:
+		return true
+	case ActionHomeVerbKindArchiveDone:
+		return true
+	case ActionHomeVerbKindFollowUp:
+		return true
+	case ActionHomeVerbKindNewAutomation:
+		return true
+	case ActionHomeVerbKindOrganize:
+		return true
+	case ActionHomeVerbKindReconnect:
+		return true
+	case ActionHomeVerbKindResume:
+		return true
+	case ActionHomeVerbKindReview:
+		return true
+	case ActionHomeVerbKindSendDraft:
+		return true
+	case ActionHomeVerbKindUpdateSchedule:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ActorKind.
 const (
 	ActorKindAgent ActorKind = "agent"
@@ -15192,6 +15300,193 @@ type ActionAutonomyView struct {
 	ReviewEngine         *AutoReviewEngine               `json:"review_engine,omitempty"`
 	RiskTier             AutoReviewRiskTier              `json:"risk_tier"`
 	SuggestAutoAllow     bool                            `json:"suggest_auto_allow"`
+}
+
+// ActionHomeConnectorTarget defines model for ActionHomeConnectorTarget.
+type ActionHomeConnectorTarget struct {
+	AccountLabel *string `json:"account_label,omitempty"`
+
+	// ConnectionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ConnectionId            Id     `json:"connection_id"`
+	DisplayName             string `json:"display_name"`
+	Provider                string `json:"provider"`
+	Revision                int64  `json:"revision"`
+	Status                  string `json:"status"`
+	SupportsReauthorization bool   `json:"supports_reauthorization"`
+}
+
+// ActionHomeCounts defines model for ActionHomeCounts.
+type ActionHomeCounts struct {
+	ConnectorAlert int `json:"connector_alert"`
+	DueFollowup    int `json:"due_followup"`
+	LookAround     int `json:"look_around"`
+	Muted          int `json:"muted"`
+	NeedsYou       int `json:"needs_you"`
+	Total          int `json:"total"`
+}
+
+// ActionHomeDecisionTarget defines model for ActionHomeDecisionTarget.
+type ActionHomeDecisionTarget struct {
+	CanQuickApprove bool `json:"can_quick_approve"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId      Id     `json:"decision_id"`
+	ExpectedVersion int64  `json:"expected_version"`
+	Kind            string `json:"kind"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   Id     `json:"room_id"`
+	RoomName string `json:"room_name"`
+}
+
+// ActionHomeFeedResponse defines model for ActionHomeFeedResponse.
+type ActionHomeFeedResponse struct {
+	Counts ActionHomeCounts `json:"counts"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt Timestamp            `json:"generated_at"`
+	Items       []ActionHomeItem     `json:"items"`
+	MutedRules  []ActionHomeMuteRule `json:"muted_rules"`
+}
+
+// ActionHomeItem defines model for ActionHomeItem.
+type ActionHomeItem struct {
+	CanMute      bool                       `json:"can_mute"`
+	Category     string                     `json:"category"`
+	Connector    *ActionHomeConnectorTarget `json:"connector,omitempty"`
+	ContextLabel *string                    `json:"context_label,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp                 `json:"created_at"`
+	Decision  *ActionHomeDecisionTarget `json:"decision,omitempty"`
+
+	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DueAt      *Timestamp                  `json:"due_at,omitempty"`
+	Fact       string                      `json:"fact"`
+	Id         string                      `json:"id"`
+	LookAround *ActionHomeLookAroundTarget `json:"look_around,omitempty"`
+	MuteKey    *string                     `json:"mute_key,omitempty"`
+	MuteLabel  *string                     `json:"mute_label,omitempty"`
+	Overdue    *bool                       `json:"overdue,omitempty"`
+	Priority   ActionHomePriority          `json:"priority"`
+
+	// SecondaryVerbKind Structured one-click action verb rendered on an Action Home card.
+	SecondaryVerbKind *ActionHomeVerbKind `json:"secondary_verb_kind,omitempty"`
+
+	// Source Structured origin of an Action Home card so clients localize source badges and apply mute preferences without prose matching.
+	Source       ActionHomeSource              `json:"source"`
+	TrackingItem *ActionHomeTrackingItemTarget `json:"tracking_item,omitempty"`
+
+	// VerbKind Structured one-click action verb rendered on an Action Home card.
+	VerbKind ActionHomeVerbKind        `json:"verb_kind"`
+	WorkItem *ActionHomeWorkItemTarget `json:"work_item,omitempty"`
+}
+
+// ActionHomeLookAroundTarget defines model for ActionHomeLookAroundTarget.
+type ActionHomeLookAroundTarget struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId     Id      `json:"agent_actor_id"`
+	AgentDisplayName string  `json:"agent_display_name"`
+	Category         string  `json:"category"`
+	SourceUrl        *string `json:"source_url,omitempty"`
+
+	// SuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SuggestionId Id `json:"suggestion_id"`
+}
+
+// ActionHomeMuteCreateRequest defines model for ActionHomeMuteCreateRequest.
+type ActionHomeMuteCreateRequest struct {
+	Category string  `json:"category"`
+	Label    *string `json:"label,omitempty"`
+	RuleKey  string  `json:"rule_key"`
+
+	// Source Structured origin of an Action Home card so clients localize source badges and apply mute preferences without prose matching.
+	Source ActionHomeSource `json:"source"`
+}
+
+// ActionHomeMuteCreateResponse defines model for ActionHomeMuteCreateResponse.
+type ActionHomeMuteCreateResponse struct {
+	Items []ActionHomeMuteRule `json:"items"`
+	Rule  ActionHomeMuteRule   `json:"rule"`
+}
+
+// ActionHomeMuteListResponse defines model for ActionHomeMuteListResponse.
+type ActionHomeMuteListResponse struct {
+	Items []ActionHomeMuteRule `json:"items"`
+}
+
+// ActionHomeMuteRule defines model for ActionHomeMuteRule.
+type ActionHomeMuteRule struct {
+	Category string `json:"category"`
+	Label    string `json:"label"`
+
+	// MutedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	MutedAt Timestamp `json:"muted_at"`
+	RuleKey string    `json:"rule_key"`
+
+	// Source Structured origin of an Action Home card so clients localize source badges and apply mute preferences without prose matching.
+	Source ActionHomeSource `json:"source"`
+}
+
+// ActionHomePriority defines model for ActionHomePriority.
+type ActionHomePriority string
+
+// ActionHomeSource Structured origin of an Action Home card so clients localize source badges and apply mute preferences without prose matching.
+type ActionHomeSource string
+
+// ActionHomeTrackingActionKind defines model for ActionHomeTrackingActionKind.
+type ActionHomeTrackingActionKind string
+
+// ActionHomeTrackingActionRequest defines model for ActionHomeTrackingActionRequest.
+type ActionHomeTrackingActionRequest struct {
+	Action ActionHomeTrackingActionKind `json:"action"`
+
+	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DueAt            *Timestamp `json:"due_at,omitempty"`
+	ExpectedRevision int64      `json:"expected_revision"`
+}
+
+// ActionHomeTrackingActionResponse defines model for ActionHomeTrackingActionResponse.
+type ActionHomeTrackingActionResponse struct {
+	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DueAt    *Timestamp `json:"due_at,omitempty"`
+	Revision int64      `json:"revision"`
+	Status   string     `json:"status"`
+
+	// TrackingItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TrackingItemId Id `json:"tracking_item_id"`
+}
+
+// ActionHomeTrackingItemTarget defines model for ActionHomeTrackingItemTarget.
+type ActionHomeTrackingItemTarget struct {
+	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DueAt     *Timestamp `json:"due_at,omitempty"`
+	Kind      string     `json:"kind"`
+	Revision  int64      `json:"revision"`
+	SourceRef *string    `json:"source_ref,omitempty"`
+
+	// TrackingItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TrackingItemId Id `json:"tracking_item_id"`
+}
+
+// ActionHomeVerbKind Structured one-click action verb rendered on an Action Home card.
+type ActionHomeVerbKind string
+
+// ActionHomeWorkItemTarget defines model for ActionHomeWorkItemTarget.
+type ActionHomeWorkItemTarget struct {
+	Number *int `json:"number,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   *Id     `json:"room_id,omitempty"`
+	RoomName *string `json:"room_name,omitempty"`
+	State    string  `json:"state"`
+	Version  int64   `json:"version"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId Id `json:"work_item_id"`
 }
 
 // Actor defines model for Actor.
@@ -34058,6 +34353,11 @@ type ListTaskRuntimePresentationRunsParams struct {
 	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// GetActionHomeFeedParams defines parameters for GetActionHomeFeed.
+type GetActionHomeFeedParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // ListActorsParams defines parameters for ListActors.
 type ListActorsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -34966,6 +35266,12 @@ type ReadSharedWikiGardenJSONRequestBody = ReadSharedWikiGardenRequest
 
 // PatchAccountProfileJSONRequestBody defines body for PatchAccountProfile for application/json ContentType.
 type PatchAccountProfileJSONRequestBody = AccountProfileUpdateRequest
+
+// CreateActionHomeMuteJSONRequestBody defines body for CreateActionHomeMute for application/json ContentType.
+type CreateActionHomeMuteJSONRequestBody = ActionHomeMuteCreateRequest
+
+// ActOnActionHomeTrackingItemJSONRequestBody defines body for ActOnActionHomeTrackingItem for application/json ContentType.
+type ActOnActionHomeTrackingItemJSONRequestBody = ActionHomeTrackingActionRequest
 
 // ExportTenantAgentBundleJSONRequestBody defines body for ExportTenantAgentBundle for application/json ContentType.
 type ExportTenantAgentBundleJSONRequestBody = AgentPackageBundleExportRequest
