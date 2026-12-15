@@ -451,7 +451,16 @@ WHERE tenant_id = $4::text
     run_session_id = $5::text
     OR (
       cardinality($6::text[]) > 0
-      AND message_id = ANY($6::text[])
+      AND (
+        message_id = ANY($6::text[])
+        OR EXISTS (
+          SELECT 1
+          FROM routine_run_messages rrm
+          WHERE rrm.routine_run_id = routine_runs.id
+            AND rrm.tenant_id = routine_runs.tenant_id
+            AND rrm.message_id = ANY($6::text[])
+        )
+      )
     )
   )
 `
@@ -2365,7 +2374,16 @@ SET run_session_id = $1::text,
     updated_at = clock_timestamp()
 WHERE tenant_id = $2::text
   AND status = 'running'
-  AND message_id = ANY($3::text[])
+  AND (
+    message_id = ANY($3::text[])
+    OR EXISTS (
+      SELECT 1
+      FROM routine_run_messages rrm
+      WHERE rrm.routine_run_id = routine_runs.id
+        AND rrm.tenant_id = routine_runs.tenant_id
+        AND rrm.message_id = ANY($3::text[])
+    )
+  )
   AND (run_session_id IS NULL OR run_session_id = $1::text)
 `
 

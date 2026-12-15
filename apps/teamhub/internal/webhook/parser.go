@@ -91,7 +91,7 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 		idStringAt(doc, "deployment_status.id"),
 		idStringAt(doc, "alert.number"),
 	), maxMetadataRunes)
-	state := sanitizeLine(firstNonEmptyString(providerDelivery, commentID, action, deliveryID), maxDeliveryIDRunes)
+	state := sanitizeLine(firstNonEmptyString(providerDelivery, commentID, dedupeKey, action, deliveryID), maxDeliveryIDRunes)
 	actor := classifyGitHubWebhookActor(ghEvent, doc)
 	isWorkflowRun := ghEvent == "workflow_run"
 	sanitizeUntrusted := func(raw string, limit int) string {
@@ -243,7 +243,7 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 		}
 	}
 
-	return buildFallbackWebhookEvent(endpoint, eventType, firstNonEmptyString(providerDelivery, deliveryID), dedupeKey, subjectOverride, fenced, false, actor)
+	return buildFallbackWebhookEvent(endpoint, eventType, providerDelivery, deliveryID, dedupeKey, subjectOverride, fenced, false, actor)
 }
 
 func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
@@ -261,7 +261,7 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	if strings.EqualFold(linearType, "Comment") {
 		commentID = sanitizeLine(stringAt(doc, "data.id"), maxMetadataRunes)
 	}
-	state := sanitizeLine(firstNonEmptyString(strings.TrimSpace(headers.Get("Linear-Delivery")), commentID, stringAt(doc, "createdAt"), action, deliveryID), maxDeliveryIDRunes)
+	state := sanitizeLine(firstNonEmptyString(strings.TrimSpace(headers.Get("Linear-Delivery")), commentID, dedupeKey, stringAt(doc, "createdAt"), action, deliveryID), maxDeliveryIDRunes)
 	actor := classifyLinearWebhookActor(doc)
 
 	headerLines := []string{
@@ -288,6 +288,17 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	}
 	fenced := formatFencedWebhookSummary(headerLines, redactUntrustedLines(untrustedLines, endpoint.ID), RedactSensitiveTokenInMap(RedactPreviewMap(summaryMap), endpoint.ID))
 
+	projectName := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.project.name"),
+		stringAt(doc, "data.issue.project.name"),
+	), maxMetadataRunes)
+	projectID := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "data.project.id"),
+		stringAt(doc, "data.projectId"),
+		stringAt(doc, "data.issue.project.id"),
+		stringAt(doc, "data.issue.projectId"),
+	), maxMetadataRunes)
+
 	if teamKey != "" && number > 0 {
 		event, err := proactive.LinearEvent(proactive.LinearEventInput{
 			WebhookEndpointID: endpoint.ID,
@@ -297,6 +308,8 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 			Number:            number,
 			EventType:         eventType,
 			CommentID:         commentID,
+			ProjectName:       projectName,
+			ProjectID:         projectID,
 			State:             state,
 			Summary:           fenced,
 			Actor:             actor,
@@ -316,7 +329,7 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 		}
 	}
 
-	return buildFallbackWebhookEvent(endpoint, eventType, firstNonEmptyString(providerDelivery, deliveryID), dedupeKey, subjectOverride, fenced, false, actor)
+	return buildFallbackWebhookEvent(endpoint, eventType, providerDelivery, deliveryID, dedupeKey, subjectOverride, fenced, false, actor)
 }
 
 func parseGenericWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
@@ -378,10 +391,14 @@ func parseGenericWebhook(endpoint Endpoint, headers http.Header, rawBody []byte,
 		Kind:        proactive.EventActorAutomated,
 		DisplayName: string(endpoint.Adapter) + " webhook",
 	}
-	return buildFallbackWebhookEvent(endpoint, eventType, firstNonEmptyString(providerDelivery, deliveryID), dedupeKey, subjectOverride, fenced, urgent, actor)
+	return buildFallbackWebhookEvent(endpoint, eventType, providerDelivery, deliveryID, dedupeKey, subjectOverride, fenced, urgent, actor)
 }
 
-func buildFallbackWebhookEvent(endpoint Endpoint, eventType, deliveryID, dedupeKey, subjectOverride, fenced string, urgent bool, actor *proactive.EventActor) (parsedWebhook, error) {
+func buildFallbackWebhookEvent(endpoint Endpoint, eventType, providerDelivery, fallbackDeliveryID, dedupeKey, subjectOverride, fenced string, urgent bool, actor *proactive.EventActor) (parsedWebhook, error) {
+	// Prefer an explicit provider delivery ID or the deterministic signed
+	// dedupe key over the per-request fallback delivery ID so retries after
+	// partial listener failure hit the same idempotency receipt.
+	stableDelivery := firstNonEmptyString(providerDelivery, dedupeKey, fallbackDeliveryID)
 	event, err := proactive.WebhookEvent(proactive.WebhookEventInput{
 		WebhookEndpointID: endpoint.ID,
 		TenantID:          endpoint.TenantID,
@@ -389,8 +406,9 @@ func buildFallbackWebhookEvent(endpoint Endpoint, eventType, deliveryID, dedupeK
 		Adapter:           string(endpoint.Adapter),
 		EventType:         eventType,
 		SubjectKey:        subjectOverride,
-		DeliveryID:        deliveryID,
-		State:             deliveryID,
+		DeliveryID:        stableDelivery,
+		DedupeKey:         dedupeKey,
+		State:             stableDelivery,
 		Summary:           fenced,
 		Urgent:            urgent,
 		Actor:             actor,
@@ -404,7 +422,7 @@ func buildFallbackWebhookEvent(endpoint Endpoint, eventType, deliveryID, dedupeK
 	}
 	return parsedWebhook{
 		EventType:  eventType,
-		DeliveryID: deliveryID,
+		DeliveryID: firstNonEmptyString(providerDelivery, fallbackDeliveryID),
 		SubjectKey: subjectKey,
 		DedupeKey:  dedupeKey,
 		Event:      event,
@@ -704,7 +722,10 @@ func escapeBracketTokensInValue(v any) any {
 
 func isRepoScopedGitHubEvent(ghEvent string) bool {
 	switch ghEvent {
-	case "deployment_status",
+	case "status",
+		"check_suite",
+		"check_run",
+		"deployment_status",
 		"dependabot_alert",
 		"code_scanning_alert",
 		"secret_scanning_alert",

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	netmail "net/mail"
 	"testing"
 	"time"
 )
@@ -35,7 +36,8 @@ func TestOutlookDeltaReadsHeadersAndKeepsProviderCursor(t *testing.T) {
 			 "from":{"emailAddress":{"name":"AWS Billing","address":"no-reply@aws.amazon.com"}},
 			 "toRecipients":[{"emailAddress":{"name":"Tony","address":"tony@example.com"}},{"emailAddress":{"name":"","address":"ops@example.com"}}],
 			 "createdDateTime":"2026-10-26T08:00:00Z","receivedDateTime":"2026-10-26T08:00:00Z"},
-			{"id":"o2","subject":"hi","from":{"emailAddress":{"name":"bob@example.com","address":"bob@example.com"}}}
+			{"id":"o2","subject":"hi","from":{"emailAddress":{"name":"bob@example.com","address":"bob@example.com"}}},
+			{"id":"o3","subject":"Urgent wire","from":{"emailAddress":{"name":"ceo@acme.com","address":""}}}
 		],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1"}}`))
 	}))
 	defer server.Close()
@@ -47,16 +49,23 @@ func TestOutlookDeltaReadsHeadersAndKeepsProviderCursor(t *testing.T) {
 		return ConnectionBinding{UserID: client.UserIDForAccount("account_1"), ToolkitSlug: "outlook", AuthConfigID: "ac_1"}, nil
 	})
 	messages, _, deltaLink, err := client.ListOutlookMessageDelta(context.Background(), "ca_1", "")
-	if err != nil || deltaLink == "" || len(messages) != 2 {
+	if err != nil || deltaLink == "" || len(messages) != 3 {
 		t.Fatalf("messages=%+v deltaLink=%q err=%v", messages, deltaLink, err)
 	}
 	mail := messages[0]
-	if mail.From != "AWS Billing <no-reply@aws.amazon.com>" || mail.To != "Tony <tony@example.com>, ops@example.com" ||
-		mail.Subject != "Your payment failed" {
+	if mail.From != "AWS Billing <no-reply@aws.amazon.com>" || mail.FromAddress != "no-reply@aws.amazon.com" || mail.FromName != "AWS Billing" ||
+		mail.To != "Tony <tony@example.com>, ops@example.com" || mail.Subject != "Your payment failed" {
 		t.Fatalf("mail=%+v", mail)
 	}
-	if messages[1].From != "bob@example.com" {
+	if messages[1].From != "bob@example.com" || messages[1].FromAddress != "bob@example.com" || messages[1].FromName != "bob@example.com" {
 		t.Fatalf("a sender named by its address must not repeat it: %+v", messages[1])
+	}
+	nameOnly := messages[2]
+	if nameOnly.FromAddress != "" || nameOnly.FromName != "ceo@acme.com" {
+		t.Fatalf("name-only Outlook message must preserve empty FromAddress and separate FromName: %+v", nameOnly)
+	}
+	if parsed, err := netmail.ParseAddress(nameOnly.From); err == nil {
+		t.Fatalf("name-only Outlook From header %q must not parse as a real email address, got %+v", nameOnly.From, parsed)
 	}
 	// The chain continues from the deltaLink, which carries the selection itself.
 	if _, _, _, err := client.ListOutlookMessageDelta(context.Background(), "ca_1", deltaLink); err != nil {

@@ -26,9 +26,11 @@ import { formatFireStatus } from "@/features/rooms/task-sidebar/reminders-panel"
 import {
   cadenceLabel,
   describeCronExpression,
+  formatEventRuleChip,
   formatWhen,
   isEditableRoutine,
   isScheduled,
+  routineEventRules,
   waitEventSourceLabel,
 } from "@/features/rooms/task-sidebar/routine-cadence";
 import type {
@@ -243,9 +245,12 @@ export function RoutineListRow({
   const toggleDisabled = archived || done || toggling || deleting;
   const isCron = scheduled && routine.cadence.kind === "cron";
   const isEventWait = scheduled && routine.cadence.kind === "once_wait";
+  const isEventListener =
+    scheduled && routine.cadence.kind === "event_listener";
+  const eventRules = isEventListener ? routineEventRules(routine.cadence) : [];
   const isOnce = scheduled && routine.cadence.kind === "once";
   const isListener = isListenerRoutine(routine);
-  const watchPr = routine.watch_pr;
+  const watchPr = isEventListener ? undefined : routine.watch_pr;
 
   const scheduleSummary = scheduled
     ? cadenceLabel(routine.cadence, t)
@@ -298,7 +303,7 @@ export function RoutineListRow({
     ? "bg-(--app-status-warning-text)"
     : !routine.enabled || done
       ? "bg-muted-foreground/50"
-      : isEventWait
+      : isEventWait || isEventListener
         ? "bg-(--app-info)"
         : "bg-(--app-status-success-text)";
 
@@ -363,6 +368,8 @@ export function RoutineListRow({
                 <StatusPill tone={watchPr.paused_reason ? "neutral" : "info"}>
                   {t(m.badgePrWatch)}
                 </StatusPill>
+              ) : isEventListener ? (
+                <StatusPill tone="info">{t(rm.badgeEventListener)}</StatusPill>
               ) : isEventWait ? (
                 <StatusPill tone="info">{t(rm.badgeEventWait)}</StatusPill>
               ) : isCron ? (
@@ -454,6 +461,27 @@ export function RoutineListRow({
               ) : null}
             </div>
 
+            {isEventListener && eventRules.length > 0 ? (
+              <div
+                className="mt-1 flex min-w-0 flex-wrap items-center gap-1"
+                data-testid={`global-routine-event-rules-${routine.id}`}
+              >
+                {eventRules.slice(0, 2).map((rule, index) => (
+                  <RoutineMonoChip
+                    as="span"
+                    key={`${rule.source}.${rule.event}-${index}`}
+                  >
+                    {formatEventRuleChip(rule)}
+                  </RoutineMonoChip>
+                ))}
+                {eventRules.length > 2 ? (
+                  <span className="rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+                    +{eventRules.length - 2}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+
             {showInstructionPreview ? (
               <p className="mt-0.5 truncate text-xs leading-5 text-muted-foreground">
                 {instructionFirstLine}
@@ -486,7 +514,7 @@ export function RoutineListRow({
             <span className="shrink-0 text-[11px] text-muted-foreground">
               {t(m.nextRunLabel)}
             </span>
-            {isListener && routine.enabled && !archived ? (
+            {(isListener || isEventListener) && routine.enabled && !archived ? (
               <span className="text-xs text-muted-foreground">
                 {t(m.nextRunListening)}
               </span>
@@ -727,6 +755,24 @@ export function RoutineListRow({
                     </dd>
                   </>
                 ) : null}
+              </>
+            ) : null}
+
+            {isEventListener && eventRules.length > 0 ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailEventRules)}
+                </dt>
+                <dd className="flex min-w-0 flex-wrap gap-1">
+                  {eventRules.map((rule, index) => (
+                    <RoutineMonoChip
+                      as="span"
+                      key={`${rule.source}.${rule.event}-${index}`}
+                    >
+                      {formatEventRuleChip(rule)}
+                    </RoutineMonoChip>
+                  ))}
+                </dd>
               </>
             ) : null}
 

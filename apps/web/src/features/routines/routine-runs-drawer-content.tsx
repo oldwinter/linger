@@ -104,6 +104,7 @@ const TRIGGER_LABELS: Record<TeamHubRoutineRunTriggerKind, Message<string>> = {
   watch_pr: m.triggerWatchPr,
   webhook: m.triggerWebhook,
   app_listener: m.triggerAppListener,
+  event_listener: m.triggerEventListener,
 };
 
 function runStatusPresentation(run: TeamHubRoutineRun): {
@@ -462,6 +463,13 @@ export default function RoutineRunsDrawerContent({
                         <span className="rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
                           {t(triggerMsg)}
                         </span>
+                        {(run.folded_event_count ?? 0) > 0 ? (
+                          <StatusPill tone="info">
+                            {t(m.foldedEventsBadge, {
+                              count: run.folded_event_count ?? 0,
+                            })}
+                          </StatusPill>
+                        ) : null}
                         <time
                           className="tabular-nums text-[11px] text-muted-foreground"
                           dateTime={run.started_at}

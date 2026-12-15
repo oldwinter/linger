@@ -24,7 +24,8 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 	}
 	value := Reminder{
 		ID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,
-		Name: record.Name, Instruction: record.Instruction, Cadence: cadenceFromRecord(record), Enabled: record.Enabled,
+		EventOwnerActorID: record.EventOwnerActorID.String,
+		Name:              record.Name, Instruction: record.Instruction, Cadence: cadenceFromRecord(record), Enabled: record.Enabled,
 		RunsInMode:     runsInMode,
 		ResultsToMode:  resultsToMode,
 		LastFireDetail: record.LastFireDetail,
@@ -117,6 +118,9 @@ func cadenceFromRecord(record store.RoomReminder) Cadence {
 	if record.WaitEventKey.Valid {
 		cadence.WaitEventKey = record.WaitEventKey.String
 	}
+	if len(record.EventRules) > 0 {
+		cadence.EventRules = unmarshalEventRules(record.EventRules)
+	}
 	return cadence
 }
 
@@ -151,6 +155,10 @@ func routineRunFromRecord(record store.RoutineRun) RoutineRun {
 	if record.MessageID.Valid {
 		msgID := record.MessageID.String
 		run.MessageID = &msgID
+	}
+	run.FoldedEventCount = int(record.FoldedEventCount)
+	if record.FoldKey.Valid {
+		run.FoldKey = record.FoldKey.String
 	}
 	return run
 }

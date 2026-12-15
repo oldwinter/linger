@@ -290,7 +290,25 @@ func hasExtraCadenceFields(cadence Cadence) bool {
 	return strings.TrimSpace(cadence.CronExpression) != "" ||
 		strings.TrimSpace(cadence.WaitEventSource) != "" ||
 		strings.TrimSpace(cadence.WaitEventKey) != "" ||
-		len(cadence.WaitEventKinds) > 0
+		len(cadence.WaitEventKinds) > 0 ||
+		len(cadence.EventRules) > 0
+}
+
+// IsCanonicalCadenceKind reports whether kind exactly matches one of the
+// persisted Routine cadence kinds without leading/trailing whitespace.
+func IsCanonicalCadenceKind(kind string) bool {
+	switch kind {
+	case "daily", "weekly", "every_n_minutes", "once", "cron", "once_wait", "event_listener":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsCanonicalScheduleKind reports whether kind exactly matches one of the
+// Agent-facing Routine schedule kinds without leading/trailing whitespace.
+func IsCanonicalScheduleKind(kind string) bool {
+	return IsCanonicalCadenceKind(kind) || kind == "every_n_hours"
 }
 
 func validateCadence(cadence Cadence) (Cadence, error) {
@@ -305,7 +323,7 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 	if _, err := time.LoadLocation(timezone); err != nil {
 		return Cadence{}, fmt.Errorf("%w: timezone", ErrInvalid)
 	}
-	kind := strings.TrimSpace(cadence.Kind)
+	kind := cadence.Kind
 	switch kind {
 	case "daily":
 		hour, minute, err := requireClock(cadence.Hour, cadence.Minute)
@@ -347,7 +365,8 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 			cadence.IntervalMinutes != nil || cadence.RunAt != nil ||
 			strings.TrimSpace(cadence.WaitEventSource) != "" ||
 			strings.TrimSpace(cadence.WaitEventKey) != "" ||
-			len(cadence.WaitEventKinds) > 0 {
+			len(cadence.WaitEventKinds) > 0 ||
+			len(cadence.EventRules) > 0 {
 			return Cadence{}, ErrInvalid
 		}
 		parsed, err := ParseCron(cadence.CronExpression)
@@ -365,7 +384,8 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 	case "once_wait":
 		if cadence.RunAt == nil || cadence.Hour != nil || cadence.Minute != nil ||
 			cadence.Weekdays != nil || cadence.IntervalMinutes != nil ||
-			strings.TrimSpace(cadence.CronExpression) != "" {
+			strings.TrimSpace(cadence.CronExpression) != "" ||
+			len(cadence.EventRules) > 0 {
 			return Cadence{}, ErrInvalid
 		}
 		source, err := normalizeWaitEventSource(cadence.WaitEventSource, allowInternalSources)
@@ -389,6 +409,24 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 			WaitEventKey:    key,
 			WaitEventKinds:  kinds,
 		}, nil
+	case "event_listener":
+		if cadence.Hour != nil || cadence.Minute != nil || cadence.Weekdays != nil ||
+			cadence.IntervalMinutes != nil || cadence.RunAt != nil ||
+			strings.TrimSpace(cadence.CronExpression) != "" ||
+			strings.TrimSpace(cadence.WaitEventSource) != "" ||
+			strings.TrimSpace(cadence.WaitEventKey) != "" ||
+			len(cadence.WaitEventKinds) > 0 {
+			return Cadence{}, ErrInvalid
+		}
+		rules, err := NormalizeEventRules(cadence.EventRules)
+		if err != nil {
+			return Cadence{}, err
+		}
+		return Cadence{
+			Kind:       kind,
+			Timezone:   timezone,
+			EventRules: rules,
+		}, nil
 	default:
 		return Cadence{}, ErrInvalid
 	}
@@ -396,11 +434,12 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 
 // ParseSchedule validates an Agent-facing Schedule and returns a Cadence.
 func ParseSchedule(schedule Schedule) (Cadence, error) {
-	kind := strings.TrimSpace(schedule.Kind)
+	kind := schedule.Kind
 	extraPresent := strings.TrimSpace(schedule.CronExpression) != "" ||
 		strings.TrimSpace(schedule.WaitEventSource) != "" ||
 		strings.TrimSpace(schedule.WaitEventKey) != "" ||
-		len(schedule.WaitEventKinds) > 0
+		len(schedule.WaitEventKinds) > 0 ||
+		len(schedule.EventRules) > 0
 	switch kind {
 	case "daily", "weekly":
 		if schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt != nil || (kind == "daily" && schedule.Weekdays != nil) || extraPresent {
@@ -450,7 +489,8 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt != nil ||
 			strings.TrimSpace(schedule.WaitEventSource) != "" ||
 			strings.TrimSpace(schedule.WaitEventKey) != "" ||
-			len(schedule.WaitEventKinds) > 0 {
+			len(schedule.WaitEventKinds) > 0 ||
+			len(schedule.EventRules) > 0 {
 			return Cadence{}, ErrInvalid
 		}
 		timezone := strings.TrimSpace(schedule.Timezone)
@@ -465,7 +505,8 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 	case "once_wait":
 		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
 			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil ||
-			strings.TrimSpace(schedule.CronExpression) != "" {
+			strings.TrimSpace(schedule.CronExpression) != "" ||
+			len(schedule.EventRules) > 0 {
 			return Cadence{}, ErrInvalid
 		}
 		timezone := strings.TrimSpace(schedule.Timezone)
@@ -484,6 +525,25 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 			WaitEventSource: schedule.WaitEventSource,
 			WaitEventKey:    schedule.WaitEventKey,
 			WaitEventKinds:  schedule.WaitEventKinds,
+		})
+	case "event_listener":
+		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
+			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil ||
+			schedule.RunAt != nil ||
+			strings.TrimSpace(schedule.CronExpression) != "" ||
+			strings.TrimSpace(schedule.WaitEventSource) != "" ||
+			strings.TrimSpace(schedule.WaitEventKey) != "" ||
+			len(schedule.WaitEventKinds) > 0 {
+			return Cadence{}, ErrInvalid
+		}
+		timezone := strings.TrimSpace(schedule.Timezone)
+		if timezone == "" {
+			timezone = "UTC"
+		}
+		return validateCadence(Cadence{
+			Kind:       kind,
+			Timezone:   timezone,
+			EventRules: schedule.EventRules,
 		})
 	default:
 		return Cadence{}, ErrInvalid
@@ -509,6 +569,13 @@ func ScheduleFromCadence(cadence Cadence) Schedule {
 			WaitEventSource: cadence.WaitEventSource,
 			WaitEventKey:    cadence.WaitEventKey,
 			WaitEventKinds:  cadence.WaitEventKinds,
+		}
+	}
+	if cadence.Kind == "event_listener" {
+		return Schedule{
+			Kind:       cadence.Kind,
+			Timezone:   cadence.Timezone,
+			EventRules: append([]EventRule(nil), cadence.EventRules...),
 		}
 	}
 	schedule := Schedule{Kind: cadence.Kind, Timezone: cadence.Timezone, Weekdays: cadence.Weekdays}

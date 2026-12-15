@@ -202,8 +202,15 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 	if resp.RoomId != "room_1" {
 		t.Fatalf("room_id=%q", resp.RoomId)
 	}
-	if len(resp.Cadences) != 7 {
-		t.Fatalf("expected 7 cadences, got %d", len(resp.Cadences))
+	if len(resp.Cadences) != 8 {
+		t.Fatalf("expected 8 cadences (including event_listener), got %d", len(resp.Cadences))
+	}
+	if resp.Limits.MaxEventRulesPerRoutine == nil || *resp.Limits.MaxEventRulesPerRoutine != reminder.MaxEventRulesPerRoutine ||
+		resp.Limits.MaxFoldedEventsPerRun == nil || *resp.Limits.MaxFoldedEventsPerRun != reminder.MaxFoldedEventsPerRun {
+		t.Fatalf("unexpected event_listener limits: %+v", resp.Limits)
+	}
+	if resp.EventListenerSources == nil || len(*resp.EventListenerSources) != 8 {
+		t.Fatalf("expected 8 event_listener_sources, got %+v", resp.EventListenerSources)
 	}
 	if resp.Limits.MinIntervalMinutes != 10 || resp.Limits.OnceWaitDefaultTtlSeconds != int(reminder.DefaultOnceWaitTTL.Seconds()) {
 		t.Fatalf("unexpected limits: %+v", resp.Limits)

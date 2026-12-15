@@ -7,6 +7,7 @@ import type {
 } from "./command-definition.js";
 import {
   assertPositionals,
+  hasBareFlag,
   jsonSource,
   markdownBodySource,
   option,
@@ -25,6 +26,14 @@ import {
 } from "./input-issues.js";
 import { renderBusinessResult } from "./business-render.js";
 import { buildAutomationRunCommands } from "./automation-run-commands.js";
+import {
+  renderTriggerOptions,
+  triggerOptionsOutputSchema,
+} from "./automation-trigger-options.js";
+import {
+  looksLikeEventRuleDsl,
+  parseEventRulesDsl,
+} from "./event-rule-parser.js";
 import { resolveRelativeRfc3339 } from "./relative-time.js";
 
 type Json = Record<string, unknown>;
@@ -71,6 +80,7 @@ const scheduleFlags = [
   "--cron",
   "--wait-source",
   "--wait-run",
+  "--on",
   "--timezone",
   "--weekday",
   "--wait-key",
@@ -133,160 +143,6 @@ function parseEnumFlag<T extends string>(
   return normalized as T;
 }
 
-const triggerOptionsOutputSchema = {
-  type: "object",
-  additionalProperties: false,
-  required: [
-    "room_id",
-    "cadences",
-    "limits",
-    "app_listeners",
-    "once_wait_sources",
-    "watch_pr_event_kinds",
-    "webhooks",
-    "availability",
-  ],
-  properties: {
-    room_id: { type: "string" },
-    cadences: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["kind", "description", "cli_flags", "requires_timezone"],
-        properties: {
-          kind: { type: "string" },
-          description: { type: "string" },
-          cli_flags: { type: "array", items: { type: "string" } },
-          requires_timezone: { type: "boolean" },
-        },
-      },
-    },
-    limits: {
-      type: "object",
-      additionalProperties: false,
-      required: [
-        "min_interval_minutes",
-        "max_interval_minutes",
-        "interval_step_minutes",
-        "max_routines_per_room",
-        "once_wait_default_ttl_seconds",
-        "watch_pr_default_ttl_seconds",
-        "watch_pr_max_ttl_seconds",
-        "watch_pr_default_max_attempts",
-        "watch_pr_max_attempts",
-      ],
-      properties: {
-        min_interval_minutes: { type: "integer" },
-        max_interval_minutes: { type: "integer" },
-        interval_step_minutes: { type: "integer" },
-        max_routines_per_room: { type: "integer" },
-        once_wait_default_ttl_seconds: { type: "integer" },
-        watch_pr_default_ttl_seconds: { type: "integer" },
-        watch_pr_max_ttl_seconds: { type: "integer" },
-        watch_pr_default_max_attempts: { type: "integer" },
-        watch_pr_max_attempts: { type: "integer" },
-      },
-    },
-    app_listeners: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: [
-          "app",
-          "connected",
-          "active_listener_count",
-          "listener_enabled",
-        ],
-        properties: {
-          app: { type: "string" },
-          connected: { type: "boolean" },
-          active_listener_count: { type: "integer" },
-          listener_enabled: { type: "boolean" },
-        },
-      },
-    },
-    once_wait_sources: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: [
-          "source",
-          "description",
-          "key_format",
-          "watch_pr_supported",
-          "event_kinds",
-        ],
-        properties: {
-          source: { type: "string" },
-          description: { type: "string" },
-          key_format: { type: "string" },
-          watch_pr_supported: { type: "boolean" },
-          event_kinds: {
-            type: "array",
-            items: {
-              type: "object",
-              additionalProperties: false,
-              required: ["kind", "description"],
-              properties: {
-                kind: { type: "string" },
-                description: { type: "string" },
-              },
-            },
-          },
-        },
-      },
-    },
-    watch_pr_event_kinds: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["kind", "description"],
-        properties: {
-          kind: { type: "string" },
-          description: { type: "string" },
-        },
-      },
-    },
-    webhooks: {
-      type: "object",
-      additionalProperties: false,
-      required: ["supported_adapters", "endpoints"],
-      properties: {
-        supported_adapters: { type: "array", items: { type: "string" } },
-        endpoints: {
-          type: "array",
-          items: {
-            type: "object",
-            additionalProperties: false,
-            required: ["id", "name", "adapter", "enabled"],
-            properties: {
-              id: { type: "string" },
-              name: { type: "string" },
-              adapter: { type: "string" },
-              enabled: { type: "boolean" },
-            },
-          },
-        },
-      },
-    },
-    availability: {
-      type: "object",
-      additionalProperties: false,
-      required: ["connected_apps", "room_routines", "webhooks"],
-      properties: {
-        connected_apps: { enum: ["available", "unavailable", "unconfigured"] },
-        room_routines: { enum: ["available", "unavailable", "unconfigured"] },
-        webhooks: { enum: ["available", "unavailable", "unconfigured"] },
-        warnings: { type: "array", items: { type: "string" } },
-      },
-    },
-  },
-} as const;
-
 export function createAutomationCommandDefinitions(
   helpers: AutomationCommandHelpers,
 ): {
@@ -325,9 +181,11 @@ export function createAutomationCommandDefinitions(
       waitConclusion = option(args, "--wait-conclusion"),
       by = option(args, "--by"),
       forDuration = option(args, "--for"),
+      onRules = values(args, "--on"),
       timezone = option(args, "--timezone"),
       weekdays = values(args, "--weekday");
     const primaryWait = waitSource !== undefined || waitRun !== undefined;
+    const primaryEventListener = onRules.length > 0;
     const simple = [
       daily,
       weekly,
@@ -337,6 +195,7 @@ export function createAutomationCommandDefinitions(
       inDuration,
       cron,
       primaryWait ? "wait" : undefined,
+      primaryEventListener ? "event_listener" : undefined,
     ].filter((value) => value !== undefined).length;
     if (jsonProvided) {
       if (
@@ -361,12 +220,15 @@ export function createAutomationCommandDefinitions(
       return jsonSource(args, reader, "--schedule", "--schedule-file");
     }
     if (!simple)
-      throw missingFlag([...scheduleFlags.slice(0, 9), "--schedule"]);
+      throw missingFlag([...scheduleFlags.slice(0, 10), "--schedule"]);
     if (simple > 1)
       throw conflictingFlags(
         scheduleFlags
-          .slice(0, 9)
-          .filter((name) => option(args, name) !== undefined),
+          .slice(0, 10)
+          .filter(
+            (name) =>
+              option(args, name) !== undefined || values(args, name).length > 0,
+          ),
       );
     const hasWaitExtras =
       waitKey !== undefined ||
@@ -374,6 +236,27 @@ export function createAutomationCommandDefinitions(
       waitConclusion !== undefined ||
       by !== undefined ||
       forDuration !== undefined;
+    if (primaryEventListener) {
+      if (weekdays.length) throw conflictingFlags(["--on", "--weekday"]);
+      if (hasWaitExtras) {
+        const extraFlag = [
+          "--wait-key",
+          "--wait-kind",
+          "--wait-conclusion",
+          "--by",
+          "--for",
+        ].find(
+          (name) =>
+            option(args, name) !== undefined || values(args, name).length > 0,
+        )!;
+        throw conflictingFlags(["--on", extraFlag]);
+      }
+      return {
+        kind: "event_listener",
+        event_rules: parseEventRulesDsl(onRules),
+        ...optional("timezone", timezone),
+      };
+    }
     if (primaryWait) {
       if (weekdays.length)
         throw conflictingFlags([
@@ -566,89 +449,9 @@ export function createAutomationCommandDefinitions(
         "--timezone",
       ].some((name) => option(args, name) !== undefined) ||
       values(args, "--weekday").length > 0 ||
-      values(args, "--wait-kind").length > 0;
+      values(args, "--wait-kind").length > 0 ||
+      values(args, "--on").length > 0;
     return provided ? schedule(args, reader) : undefined;
-  }
-
-  function renderTriggerOptions(result: Json): string {
-    const cadences = (result.cadences as Json[] | undefined) ?? [];
-    const limits = (result.limits as Json | undefined) ?? {};
-    const listeners = (result.app_listeners as Json[] | undefined) ?? [];
-    const sources = (result.once_wait_sources as Json[] | undefined) ?? [];
-    const watchPrKinds =
-      (result.watch_pr_event_kinds as Json[] | undefined) ?? [];
-    const webhooks = (result.webhooks as Json | undefined) ?? {};
-    const adapters =
-      (webhooks.supported_adapters as string[] | undefined) ?? [];
-    const endpoints = (webhooks.endpoints as Json[] | undefined) ?? [];
-    const availability = (result.availability as Json | undefined) ?? {};
-    const warnings = (availability.warnings as string[] | undefined) ?? [];
-    const listenersStatusNotes = [
-      typeof availability.connected_apps === "string" &&
-      availability.connected_apps !== "available"
-        ? `connected_apps=${availability.connected_apps}`
-        : "",
-      typeof availability.room_routines === "string" &&
-      availability.room_routines !== "available"
-        ? `room_routines=${availability.room_routines}`
-        : "",
-    ].filter(Boolean);
-    const webhookStatus =
-      typeof availability.webhooks === "string"
-        ? availability.webhooks
-        : "available";
-
-    const lines: string[] = [
-      `Automation trigger options for Room ${singleLineText(result.room_id)}`,
-      ...(warnings.length
-        ? ["", "Warnings:", ...warnings.map((w) => `  ! ${singleLineText(w)}`)]
-        : []),
-      "",
-      "Schedules:",
-      ...cadences.map(
-        (c) =>
-          `  ${singleLineText(c.kind)}  [${Array.isArray(c.cli_flags) ? (c.cli_flags as string[]).join(", ") : ""}]  ${singleLineText(c.description)}`,
-      ),
-      "",
-      `Limits: min_interval=${String(limits.min_interval_minutes)}m, max_interval=${String(limits.max_interval_minutes)}m, max_per_room=${String(limits.max_routines_per_room)}, once_wait_default_ttl=${Math.round(Number(limits.once_wait_default_ttl_seconds ?? 0) / 86_400)}d, watch_pr_default=${Math.round(Number(limits.watch_pr_default_ttl_seconds ?? 0) / 3600)}h (max ${Math.round(Number(limits.watch_pr_max_ttl_seconds ?? 0) / 86_400)}d)`,
-      "",
-      `App listeners${listenersStatusNotes.length ? ` (${listenersStatusNotes.join(", ")})` : ""}:`,
-      ...listeners.map(
-        (l) =>
-          `  ${singleLineText(l.app)}  connected=${String(l.connected)}  active_listeners=${String(l.active_listener_count)}  enabled=${String(l.listener_enabled)}`,
-      ),
-      "",
-      "Once-wait event sources (plain --wait-source / --wait-kind):",
-      ...sources.flatMap((s) => {
-        const kinds = (s.event_kinds as Json[] | undefined) ?? [];
-        const header = `  ${singleLineText(s.source)}  key=${singleLineText(s.key_format)}${s.watch_pr_supported ? "  [watch-pr]" : ""}  — ${singleLineText(s.description)}`;
-        if (!kinds.length) return [header];
-        return [
-          header,
-          `    once_wait kinds: ${kinds.map((k) => singleLineText(k.kind)).join(", ")}`,
-        ];
-      }),
-      ...(watchPrKinds.length
-        ? [
-            "",
-            "Watch-PR normalized event kinds (automation watch-pr only):",
-            `  ${watchPrKinds.map((k) => singleLineText(k.kind)).join(", ")}`,
-          ]
-        : []),
-      "",
-      `Inbound webhooks (adapters: ${adapters.join(", ")}${webhookStatus !== "available" ? `; status=${webhookStatus}` : ""}):`,
-      ...(endpoints.length
-        ? endpoints.map(
-            (ep) =>
-              `  ${singleLineText(ep.id)}  [${singleLineText(ep.adapter)} | enabled=${String(ep.enabled)}]  ${singleLineText(ep.name)}`,
-          )
-        : webhookStatus === "unavailable"
-          ? ["  (unavailable — webhook lookup failed)"]
-          : webhookStatus === "unconfigured"
-            ? ["  (unconfigured)"]
-            : ["  (none configured)"]),
-    ];
-    return lines.join("\n");
   }
 
   function buildAutomationCoreCommands(
@@ -709,7 +512,7 @@ export function createAutomationCommandDefinitions(
         await teamHubData(
           context.client.api.GET("/api/agent/v1/routines/trigger-options", {}),
         ),
-      render: renderTriggerOptions,
+      render: (result) => renderTriggerOptions(result, singleLineText),
     };
 
     const showCmd: CommandDefinition = {
@@ -862,7 +665,11 @@ export function createAutomationCommandDefinitions(
                 ),
                 ...jsonOptions(
                   "schedule",
-                  "Complete daily, weekly, every_n_minutes, once, cron, or once_wait schedule JSON.",
+                  "Complete daily, weekly, every_n_minutes, once, cron, once_wait, or event_listener schedule JSON.",
+                ),
+                "--on": flag(
+                  'Persistent event listener rule: "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]"; repeat up to 8 rules (OR).',
+                  true,
                 ),
                 "--daily": flag("Daily local time as HH:MM."),
                 "--weekly": flag("Weekly local time as HH:MM."),
@@ -949,98 +756,118 @@ export function createAutomationCommandDefinitions(
             args,
             action === "create" || action === "list" ? 0 : 1,
           );
+          if (action === "create") {
+            const resolvedSchedule = await schedule(args, reader);
+            const precheckCommand = option(args, "--precheck");
+            if (
+              resolvedSchedule &&
+              typeof resolvedSchedule === "object" &&
+              (resolvedSchedule as { kind?: unknown }).kind ===
+                "event_listener" &&
+              precheckCommand !== undefined
+            ) {
+              const scheduleFlag =
+                option(args, "--schedule") !== undefined
+                  ? "--schedule"
+                  : option(args, "--schedule-file") !== undefined
+                    ? "--schedule-file"
+                    : "--on";
+              throw conflictingFlags([scheduleFlag, "--precheck"]);
+            }
+            const input: Json = {
+              name: requiredOption(args, "--name"),
+              instruction: await markdownBodySource(args, reader),
+              schedule: resolvedSchedule,
+              ...optional(
+                "mention_actor_id",
+                option(args, "--mention-actor-id"),
+              ),
+              ...optional("target_agent_id", option(args, "--target-agent-id")),
+              ...optional("work_item_id", option(args, "--work-item")),
+              ...optional("model_override", option(args, "--model")),
+              ...optional(
+                "reasoning_effort_override",
+                parseEnumFlag(
+                  option(args, "--effort"),
+                  "--effort",
+                  REASONING_EFFORT_VALUES,
+                ),
+              ),
+              ...optional(
+                "missed_run_grace_minutes",
+                integer(
+                  option(args, "--missed-run-grace"),
+                  "--missed-run-grace",
+                  1,
+                  10_080,
+                ),
+              ),
+              ...optional(
+                "runs_in_mode",
+                parseEnumFlag(
+                  option(args, "--runs-in"),
+                  "--runs-in",
+                  RUNS_IN_MODE_VALUES,
+                ),
+              ),
+              ...optional(
+                "results_to_mode",
+                parseEnumFlag(
+                  option(args, "--results-to"),
+                  "--results-to",
+                  RESULTS_TO_MODE_VALUES,
+                ),
+              ),
+              ...optional("precheck_command", precheckCommand),
+              ...optional("tracking_item_id", option(args, "--tracking-item")),
+              ...optional("tracking_purpose", option(args, "--purpose")),
+            };
+            if (
+              !(input.name as string).trim() ||
+              !(input.instruction as string).trim()
+            )
+              throw invalidInput(
+                `${noun} name and instruction must not be blank.`,
+                [
+                  ...(!(input.name as string).trim()
+                    ? [
+                        inputIssue(
+                          "--name",
+                          "out_of_range",
+                          "must not be blank.",
+                        ),
+                      ]
+                    : []),
+                  ...(!(input.instruction as string).trim()
+                    ? [
+                        inputIssue(
+                          "--content",
+                          "out_of_range",
+                          "must not be blank.",
+                        ),
+                      ]
+                    : []),
+                ],
+              );
+            return {
+              input: await validate("create_routine", input),
+            };
+          }
           const input: Json =
-            action === "create"
+            action === "list"
               ? {
-                  name: requiredOption(args, "--name"),
-                  instruction: await markdownBodySource(args, reader),
-                  schedule: await schedule(args, reader),
-                  ...optional(
-                    "mention_actor_id",
-                    option(args, "--mention-actor-id"),
-                  ),
                   ...optional(
                     "target_agent_id",
                     option(args, "--target-agent-id"),
                   ),
-                  ...optional("work_item_id", option(args, "--work-item")),
-                  ...optional("model_override", option(args, "--model")),
-                  ...optional(
-                    "reasoning_effort_override",
-                    parseEnumFlag(
-                      option(args, "--effort"),
-                      "--effort",
-                      REASONING_EFFORT_VALUES,
-                    ),
-                  ),
-                  ...optional(
-                    "missed_run_grace_minutes",
-                    integer(
-                      option(args, "--missed-run-grace"),
-                      "--missed-run-grace",
-                      1,
-                      10_080,
-                    ),
-                  ),
-                  ...optional(
-                    "runs_in_mode",
-                    parseEnumFlag(
-                      option(args, "--runs-in"),
-                      "--runs-in",
-                      RUNS_IN_MODE_VALUES,
-                    ),
-                  ),
-                  ...optional(
-                    "results_to_mode",
-                    parseEnumFlag(
-                      option(args, "--results-to"),
-                      "--results-to",
-                      RESULTS_TO_MODE_VALUES,
-                    ),
-                  ),
-                  ...optional("precheck_command", option(args, "--precheck")),
-                  ...optional(
-                    "tracking_item_id",
-                    option(args, "--tracking-item"),
-                  ),
-                  ...optional("tracking_purpose", option(args, "--purpose")),
                 }
-              : action === "list"
-                ? {
-                    ...optional(
-                      "target_agent_id",
-                      option(args, "--target-agent-id"),
-                    ),
-                  }
-                : {
-                    routine_id: args.positionals[0],
-                    ...optional(
-                      "target_agent_id",
-                      option(args, "--target-agent-id"),
-                    ),
-                  };
-          if (
-            action === "create" &&
-            (!(input.name as string).trim() ||
-              !(input.instruction as string).trim())
-          )
-            throw invalidInput(
-              `${noun} name and instruction must not be blank.`,
-              [
-                ...(!(input.name as string).trim()
-                  ? [inputIssue("--name", "out_of_range", "must not be blank.")]
-                  : []),
-                ...(!(input.instruction as string).trim()
-                  ? [
-                      inputIssue(
-                        "--content",
-                        "out_of_range",
-                        "must not be blank.",
-                      ),
-                    ]
-                  : []),
-              ],
-            );
+              : {
+                  routine_id: args.positionals[0],
+                  ...optional(
+                    "target_agent_id",
+                    option(args, "--target-agent-id"),
+                  ),
+                };
           return {
             input: await validate(
               `${action}_routine${action === "list" ? "s" : ""}`,
@@ -1080,8 +907,17 @@ export function createAutomationCommandDefinitions(
         },
         ...jsonOptions(
           "schedule",
-          "Complete daily, weekly, every_n_minutes, once, cron, or once_wait schedule JSON.",
+          "Complete daily, weekly, every_n_minutes, once, cron, once_wait, or event_listener schedule JSON.",
         ),
+        "--on": {
+          description:
+            'Replace schedule with persistent event listener rule(s): "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]"; repeat up to 8 rules (OR). Bare --on without a rule is a deprecated alias for --enable.',
+          repeatable: true,
+          optionalValue: true,
+          optionalValueMatches: (value) =>
+            looksLikeEventRuleDsl(value) ||
+            !/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(value),
+        },
         "--daily": flag("Daily local time as HH:MM."),
         "--weekly": flag("Weekly local time as HH:MM."),
         "--weekday": flag("Selected weekday; repeat unique days.", true),
@@ -1160,7 +996,7 @@ export function createAutomationCommandDefinitions(
           description: "Clear the precheck command.",
           boolean: true,
         },
-        "--on": { description: `Enable the ${noun}.`, boolean: true },
+        "--enable": { description: `Enable the ${noun}.`, boolean: true },
         "--off": { description: `Pause the ${noun}.`, boolean: true },
         "--expected-revision": flag(
           `Revision from teamhub ${group} show or list; resolved automatically when omitted.`,
@@ -1184,12 +1020,31 @@ export function createAutomationCommandDefinitions(
               ),
             ],
           );
-        const on = option(args, "--on") !== undefined,
+        const bareOn = hasBareFlag(args, "--on");
+        const onRuleValues = values(args, "--on");
+        if (bareOn && onRuleValues.length > 0)
+          throw invalidInput(
+            "Cannot combine bare --on (deprecated alias for --enable) with --on <rule>.",
+            [
+              inputIssue(
+                "--on",
+                "conflict",
+                "use --enable to enable the automation and --on <rule> for event listener rules.",
+              ),
+            ],
+          );
+        const enableFlag = option(args, "--enable") !== undefined,
           off = option(args, "--off") !== undefined;
-        if (on && off)
-          throw invalidInput("Choose --on or --off, not both.", [
-            inputIssue("--on", "conflict", "give only one of --on, --off."),
+        if (bareOn && enableFlag) throw conflictingFlags(["--on", "--enable"]);
+        if ((enableFlag || bareOn) && off)
+          throw invalidInput("Choose --enable or --off, not both.", [
+            inputIssue(
+              bareOn ? "--on" : "--enable",
+              "conflict",
+              "give only one of --enable (or deprecated bare --on), --off.",
+            ),
           ]);
+        const effectiveEnable = enableFlag || bareOn;
         const model = option(args, "--model"),
           clearModel = option(args, "--no-model") !== undefined;
         if (model !== undefined && clearModel)
@@ -1232,13 +1087,28 @@ export function createAutomationCommandDefinitions(
           clearPrecheck = option(args, "--no-precheck") !== undefined;
         if (precheck !== undefined && clearPrecheck)
           throw conflictingFlags(["--precheck", "--no-precheck"]);
+        const nextSchedule = await schedulePatch(args, reader);
+        if (
+          nextSchedule &&
+          typeof nextSchedule === "object" &&
+          (nextSchedule as { kind?: unknown }).kind === "event_listener" &&
+          precheck !== undefined
+        ) {
+          const scheduleFlag =
+            option(args, "--schedule") !== undefined
+              ? "--schedule"
+              : option(args, "--schedule-file") !== undefined
+                ? "--schedule-file"
+                : "--on";
+          throw conflictingFlags([scheduleFlag, "--precheck"]);
+        }
         const patch: Json = {
           ...optional("name", option(args, "--name")),
           ...optional(
             "instruction",
             await markdownBodySource(args, reader, false),
           ),
-          ...optional("schedule", await schedulePatch(args, reader)),
+          ...optional("schedule", nextSchedule),
           ...(clearMention
             ? { mention_actor_id: null }
             : optional("mention_actor_id", mention)),
@@ -1259,11 +1129,14 @@ export function createAutomationCommandDefinitions(
           ...(clearPrecheck
             ? { precheck_command: null }
             : optional("precheck_command", precheck)),
-          ...optional("enabled", on !== off ? on : undefined),
+          ...optional(
+            "enabled",
+            effectiveEnable !== off ? effectiveEnable : undefined,
+          ),
         };
         if (Object.keys(patch).length === 0)
           throw invalidInput(
-            "Provide --name, --content, a schedule flag, a mention flag, --work-item, --model, --effort, --missed-run-grace, --runs-in, --results-to, --precheck, --on or --off.",
+            "Provide --name, --content, a schedule or --on flag, a mention flag, --work-item, --model, --effort, --missed-run-grace, --runs-in, --results-to, --precheck, --enable or --off.",
             [
               inputIssue(
                 "input",
@@ -1285,7 +1158,16 @@ export function createAutomationCommandDefinitions(
           ),
           ...optional("target_agent_id", option(args, "--target-agent-id")),
         };
-        return { input: await validate("update_routine", input) };
+        return {
+          input: await validate("update_routine", input),
+          ...(bareOn
+            ? {
+                warnings: [
+                  `Bare --on on "${group} update" is deprecated; use --enable instead.`,
+                ],
+              }
+            : {}),
+        };
       },
       {
         defaultTarget: "room-or-task",

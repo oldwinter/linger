@@ -42,6 +42,7 @@ import {
   describeCronExpression,
   draftFromRoutine,
   emptyRoutineDraft,
+  formatEventRuleChip,
   formatWhen,
   hasCadenceDraftChanged,
   KNOWN_RESULTS_TO_MODES,
@@ -128,7 +129,10 @@ type PrimaryModeTab = "recurring" | "once" | "once_wait";
 
 function countConfiguredAdvanced(
   draft: RoutineDraft,
-  options: { readonly isCreatingWatchPr: boolean },
+  options: {
+    readonly isCreatingWatchPr: boolean;
+    readonly isEventListener: boolean;
+  },
 ): number {
   let count = 0;
   if (draft.timezone && draft.timezone !== browserTimeZone()) count += 1;
@@ -136,7 +140,7 @@ function countConfiguredAdvanced(
   if (draft.reasoningEffortOverride) count += 1;
   if (draft.workItemId.trim()) count += 1;
   if (!options.isCreatingWatchPr) {
-    if (draft.precheckCommand.trim()) count += 1;
+    if (!options.isEventListener && draft.precheckCommand.trim()) count += 1;
     if (draft.missedRunGraceMinutes.trim()) count += 1;
     if (draft.runsInMode !== "room") count += 1;
     if (draft.resultsToMode !== "room") count += 1;
@@ -231,9 +235,19 @@ export default function RoutineDialogContent({
     setError(cause instanceof Error ? cause.message : translate(fallback));
 
   const effectiveHasMention = Boolean(mention.trim());
-  const isEditingWatchPr = Boolean(routine?.watch_pr);
+  const isEditingEventListener = Boolean(
+    routine && routine.cadence.kind === "event_listener",
+  );
+  const isEditingWatchPr = Boolean(
+    routine && routine.cadence.kind === "once_wait" && routine.watch_pr,
+  );
+  const isEventListenerMode =
+    isEditingEventListener || draft.mode === "event_listener";
   const isCreatingWatchPr = !routine && draft.mode === "watch_pr";
-  const advancedCount = countConfiguredAdvanced(draft, { isCreatingWatchPr });
+  const advancedCount = countConfiguredAdvanced(draft, {
+    isCreatingWatchPr,
+    isEventListener: isEventListenerMode,
+  });
 
   const workItemsQuery = useQuery({
     enabled: Boolean(tenantId) && (advancedOpen || Boolean(draft.workItemId)),
@@ -385,7 +399,8 @@ export default function RoutineDialogContent({
                     draft.reasoningEffortOverride || null,
                 }
               : {}),
-            ...(trimmedPrecheck !== (routine.precheck_command ?? "")
+            ...(!isEventListenerMode &&
+            trimmedPrecheck !== (routine.precheck_command ?? "")
               ? { precheck_command: trimmedPrecheck || null }
               : {}),
             ...(graceMinutes !== (routine.missed_run_grace_minutes ?? null)
@@ -403,7 +418,9 @@ export default function RoutineDialogContent({
                 }
               : {}),
             ...(trimmedWorkItem !==
-            (routine.work_item_id ?? routine.watch_pr?.work_item_id ?? "")
+            (routine.work_item_id ??
+              (isEditingWatchPr ? routine.watch_pr?.work_item_id : "") ??
+              "")
               ? { work_item_id: trimmedWorkItem || null }
               : {}),
           }
@@ -521,7 +538,9 @@ export default function RoutineDialogContent({
             ...(draft.reasoningEffortOverride
               ? { reasoning_effort_override: draft.reasoningEffortOverride }
               : {}),
-            ...(trimmedPrecheck ? { precheck_command: trimmedPrecheck } : {}),
+            ...(!isEventListenerMode && trimmedPrecheck
+              ? { precheck_command: trimmedPrecheck }
+              : {}),
             ...(graceMinutes !== null
               ? { missed_run_grace_minutes: graceMinutes }
               : {}),
@@ -588,9 +607,11 @@ export default function RoutineDialogContent({
 
   function handleModeChange(nextMode: AutomationEditorMode) {
     if (busy || nextMode === draft.mode) return;
-    // Existing routines cannot convert between regular automations and watch-pr.
-    if (isEditingWatchPr) return;
-    if (routine && nextMode === "watch_pr") return;
+    // Existing routines cannot convert between regular automations, watch-pr, or event listeners.
+    if (isEditingWatchPr || isEditingEventListener) return;
+    if (routine && (nextMode === "watch_pr" || nextMode === "event_listener")) {
+      return;
+    }
     setConfirmingDelete(false);
     setError(null);
     if (nextMode === "recurring") {
@@ -697,7 +718,9 @@ export default function RoutineDialogContent({
     [t],
   );
   const activePrimaryModeTab: PrimaryModeTab =
-    draft.mode === "watch_pr" ? "once_wait" : draft.mode;
+    draft.mode === "watch_pr" || draft.mode === "event_listener"
+      ? "once_wait"
+      : draft.mode;
 
   return (
     <ModalDialog
@@ -831,6 +854,20 @@ export default function RoutineDialogContent({
                   {routine?.watch_pr?.pr_subject}
                 </span>
               </div>
+            ) : isEditingEventListener ? (
+              <div
+                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs"
+                data-testid="routine-event-listener-mode-locked"
+              >
+                <span className="font-medium text-foreground">
+                  {t(m.modeEventListener)}
+                </span>
+                <span className="tabular-nums text-[11px] text-muted-foreground">
+                  {t(m.eventListenerRulesCount, {
+                    count: draft.eventRules.length,
+                  })}
+                </span>
+              </div>
             ) : (
               <SegmentedTabs
                 className="w-full"
@@ -906,6 +943,25 @@ export default function RoutineDialogContent({
                 normalizedRunKeyHint={normalizedRunKeyHint}
                 update={update}
               />
+            ) : draft.mode === "event_listener" ? (
+              <div
+                className="flex flex-col gap-2 rounded-lg border border-border bg-app-surface-soft/60 p-3"
+                data-testid="routine-event-listener-rules-readonly"
+              >
+                <div className="flex flex-wrap gap-1.5">
+                  {draft.eventRules.map((rule, index) => (
+                    <code
+                      className="inline-flex max-w-full items-center break-all rounded-md border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-foreground"
+                      key={`${rule.source}.${rule.event}-${index}`}
+                    >
+                      {formatEventRuleChip(rule)}
+                    </code>
+                  ))}
+                </div>
+                <p className="text-[11px] leading-4 text-muted-foreground">
+                  {t(m.eventListenerEditHint)}
+                </p>
+              </div>
             ) : (
               <WatchPrEditor
                 disabled={busy}
@@ -1128,29 +1184,31 @@ export default function RoutineDialogContent({
                 ) : (
                   <>
                     {/* Precheck command */}
-                    <label className="flex flex-col gap-1 text-xs">
-                      <span className="inline-flex items-center gap-1 font-medium text-foreground">
-                        <Icon
-                          className="text-muted-foreground"
-                          icon={CommandLineIcon}
-                          size={12}
+                    {!isEventListenerMode ? (
+                      <label className="flex flex-col gap-1 text-xs">
+                        <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                          <Icon
+                            className="text-muted-foreground"
+                            icon={CommandLineIcon}
+                            size={12}
+                          />
+                          <span>{t(m.precheckCommandLabel)}</span>
+                        </span>
+                        <input
+                          className={`${SMALL_FIELD} h-8 w-full font-mono`}
+                          maxLength={1000}
+                          onChange={(event) =>
+                            update({ precheckCommand: event.target.value })
+                          }
+                          placeholder={t(m.precheckCommandPlaceholder)}
+                          type="text"
+                          value={draft.precheckCommand}
                         />
-                        <span>{t(m.precheckCommandLabel)}</span>
-                      </span>
-                      <input
-                        className={`${SMALL_FIELD} h-8 w-full font-mono`}
-                        maxLength={1000}
-                        onChange={(event) =>
-                          update({ precheckCommand: event.target.value })
-                        }
-                        placeholder={t(m.precheckCommandPlaceholder)}
-                        type="text"
-                        value={draft.precheckCommand}
-                      />
-                      <span className="text-[11px] font-normal leading-4 text-muted-foreground">
-                        {t(m.precheckSecurityHint)}
-                      </span>
-                    </label>
+                        <span className="text-[11px] font-normal leading-4 text-muted-foreground">
+                          {t(m.precheckSecurityHint)}
+                        </span>
+                      </label>
+                    ) : null}
 
                     {/* Missed-run grace window */}
                     <div className="flex flex-col gap-1.5 text-xs">

@@ -30,6 +30,7 @@ function cadenceMergeSignature(cadence: TeamHubRoutineCadence): string | null {
     case "every_n_minutes":
     case "cron":
     case "once_wait":
+    case "event_listener":
       return null;
   }
 }

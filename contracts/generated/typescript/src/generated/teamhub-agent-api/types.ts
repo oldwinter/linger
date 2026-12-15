@@ -5094,6 +5094,38 @@ export interface components {
       | "friday"
       | "saturday"
       | "sunday";
+    /** @enum {string} */
+    RoutineEventRuleSource:
+      | "github"
+      | "linear"
+      | "webhook"
+      | "slack"
+      | "gmail"
+      | "outlook"
+      | "feishu_mail"
+      | "calendar";
+    /** @description Structured persistent event listener rule matching `<source>.<event>` with optional AND filter conditions. */
+    RoutineEventRule: {
+      source: components["schemas"]["RoutineEventRuleSource"];
+      /** @description Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated). */
+      event: string;
+      /** @description Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams). */
+      in?: string[];
+      /** @description Optional single subject filter (PR, Issue, Thread, or webhook subject_key). */
+      subject?: string;
+      /** @description Optional case-insensitive substring match against event title, summary, or body. */
+      contains?: string;
+      /** @description Optional trigger actor allowlist; `me` is explicitly permitted on github.pr_opened to match the owner's own PRs. */
+      from?: string[];
+      /** @description Optional actor denylist (for example bots or service accounts). */
+      except?: string[];
+      /** @description Optional case-insensitive label filter for github.labeled. */
+      label?: string;
+      /** @description Optional Linear project name or identifier filter. */
+      project?: string;
+      /** @description Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers). */
+      webhook_id?: string;
+    };
     /** @description Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset). */
     AgentRoutineScheduleInput: {
       /** @enum {string} */
@@ -5104,7 +5136,8 @@ export interface components {
         | "every_n_hours"
         | "once"
         | "cron"
-        | "once_wait";
+        | "once_wait"
+        | "event_listener";
       /** @description Local 24-hour clock as HH:MM. Required for daily and weekly. */
       time?: string;
       /** @description IANA timezone. Required for daily and weekly. */
@@ -5131,6 +5164,8 @@ export interface components {
       wait_event_key?: string;
       /** @description Optional list of event kinds that satisfy a once_wait Routine. */
       wait_event_kinds?: string[];
+      /** @description Persistent event listener rules (1-8 rules, OR across rules, AND across filters within a rule). Required for event_listener. */
+      event_rules?: components["schemas"]["RoutineEventRule"][];
     };
     /** @enum {string} */
     RoutineReasoningEffort: "low" | "medium" | "high" | "xhigh";
@@ -5156,7 +5191,7 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener schedules. */
       precheck_command?: string;
       /** @description Tracking Item of the represented Human this Routine serves. Deleting the item deletes the Routine. */
       tracking_item_id?: string;
@@ -5172,7 +5207,8 @@ export interface components {
         | "every_n_hours"
         | "once"
         | "cron"
-        | "once_wait";
+        | "once_wait"
+        | "event_listener";
       /** @description Local 24-hour clock as HH:MM. Required for daily and weekly. */
       time?: string;
       /** @description IANA timezone. Required for daily and weekly. */
@@ -5199,6 +5235,8 @@ export interface components {
       wait_event_key?: string;
       /** @description Optional list of event kinds that satisfy a once_wait Routine. */
       wait_event_kinds?: string[];
+      /** @description Persistent event listener rules (1-8 rules, OR across rules, AND across filters within a rule). Required for event_listener. */
+      event_rules?: components["schemas"]["RoutineEventRule"][];
     };
     AgentRoutineListener: {
       /**
@@ -5252,7 +5290,7 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. */
+      /** @description Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. Not supported for event_listener schedules. */
       precheck_command?: string;
       /** @enum {string} */
       last_fire_status?:
@@ -5308,7 +5346,7 @@ export interface components {
       missed_run_grace_minutes?: number | null;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Omit to keep, set a precheck command, or null to clear. */
+      /** @description Omit to keep, set a precheck command, or null to clear. Not supported for event_listener schedules. */
       precheck_command?: string | null;
       enabled?: boolean;
     };
@@ -5340,7 +5378,8 @@ export interface components {
       | "once_wait"
       | "watch_pr"
       | "webhook"
-      | "app_listener";
+      | "app_listener"
+      | "event_listener";
     /** @enum {string} */
     RoutineRunStatus:
       | "running"
@@ -5368,6 +5407,8 @@ export interface components {
       trigger_payload_summary?: string;
       run_session_id?: string;
       message_id?: components["schemas"]["Id"];
+      /** @description Number of subsequent matching events folded into this running execution (0 when no events were folded). */
+      folded_event_count?: number;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -5444,7 +5485,8 @@ export interface components {
         | "cron"
         | "once"
         | "once_wait"
-        | "watch_pr";
+        | "watch_pr"
+        | "event_listener";
       description: string;
       cli_flags: string[];
       requires_timezone: boolean;
@@ -5459,6 +5501,10 @@ export interface components {
       watch_pr_max_ttl_seconds: number;
       watch_pr_default_max_attempts: number;
       watch_pr_max_attempts: number;
+      /** @description Maximum number of `--on` rules allowed on one persistent event_listener Automation. */
+      max_event_rules_per_routine?: number;
+      /** @description Maximum number of subsequent matching events folded into one running execution sharing the same business key. */
+      max_folded_events_per_run?: number;
     };
     AgentRoutineAppListenerOption: {
       /** @enum {string} */
@@ -5486,6 +5532,18 @@ export interface components {
       watch_pr_supported: boolean;
       /** @description Real parsed event kinds matched by plain once_wait (--wait-source / --wait-kind). */
       event_kinds: components["schemas"]["AgentRoutineOnceWaitEventKindOption"][];
+    };
+    AgentRoutineEventListenerSourceOption: {
+      source: components["schemas"]["RoutineEventRuleSource"];
+      description: string;
+      /** @description Whether the backing connector or webhook endpoint is currently connected or configured for this owner. */
+      connected: boolean;
+      /** @description Actionable setup hint when connected is false. */
+      connection_hint?: string;
+      /** @description Canonical `<event>` names supported under `<source>.<event>` for persistent `--on` listeners. */
+      events: components["schemas"]["AgentRoutineOnceWaitEventKindOption"][];
+      /** @description Supported `--on` filter keys for this source (for example in, subject, contains, from, except, label, project, on, webhook_id). */
+      filter_keys: string[];
     };
     /**
      * @description Signature verification and payload adapter for an inbound webhook endpoint.
@@ -5531,6 +5589,8 @@ export interface components {
       once_wait_sources: components["schemas"]["AgentRoutineOnceWaitSourceOption"][];
       /** @description Normalized GitHub PR/CI lifecycle event kinds used exclusively by the composite automation watch-pr state machine (not matched by plain once_wait). */
       watch_pr_event_kinds: components["schemas"]["AgentRoutineOnceWaitEventKindOption"][];
+      /** @description Wired persistent `--on` event listener sources, their canonical events, supported filter keys, and current connection state. */
+      event_listener_sources?: components["schemas"]["AgentRoutineEventListenerSourceOption"][];
       webhooks: components["schemas"]["AgentRoutineWebhookOptions"];
       availability: components["schemas"]["AgentRoutineTriggerAvailability"];
     };
@@ -6120,6 +6180,7 @@ export interface components {
       | "routed_proactive"
       | "routed_room"
       | "routed_once_wait"
+      | "routed_event_listener"
       | "filtered_out"
       | "signature_failed"
       | "rate_limited"
@@ -7809,7 +7870,8 @@ export interface components {
         | "every_n_minutes"
         | "once"
         | "cron"
-        | "once_wait";
+        | "once_wait"
+        | "event_listener";
       enabled: boolean;
       next_run_at?: components["schemas"]["Timestamp"];
       /** @enum {string} */

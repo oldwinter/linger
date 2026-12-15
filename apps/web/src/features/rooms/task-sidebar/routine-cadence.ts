@@ -1,6 +1,7 @@
 import type {
   TeamHubRoutine,
   TeamHubRoutineCadence,
+  TeamHubRoutineEventRule,
   TeamHubRoutineReasoningEffort,
   TeamHubRoutineResultsToMode,
   TeamHubRoutineRunsInMode,
@@ -37,7 +38,8 @@ export type AutomationEditorMode =
   | "recurring"
   | "once"
   | "once_wait"
-  | "watch_pr";
+  | "watch_pr"
+  | "event_listener";
 export type WaitDeadlinePreset = "default" | "2h" | "24h" | "7d" | "custom";
 export type WatchPrDurationPreset = "2h" | "6h" | "24h" | "7d" | "custom";
 
@@ -68,6 +70,7 @@ const EDITABLE_CADENCE_KINDS = new Set<string>([
   "once",
   "cron",
   "once_wait",
+  "event_listener",
 ]);
 
 const DEFAULT_ONCE_WAIT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -105,6 +108,8 @@ export interface RoutineDraft {
   watchPr: string;
   watchPrDurationPreset: WatchPrDurationPreset;
   watchPrMaxAttempts: 1 | 2 | 3;
+  /** Preserved verbatim when editing an `event_listener` Automation. */
+  eventRules: TeamHubRoutineEventRule[];
   // Advanced options (all lossless on round-trip)
   modelOverride: string;
   reasoningEffortOverride: "" | TeamHubRoutineReasoningEffort;
@@ -138,6 +143,7 @@ export const emptyRoutineDraft = (): RoutineDraft => ({
   watchPr: "",
   watchPrDurationPreset: "2h",
   watchPrMaxAttempts: 2,
+  eventRules: [],
   modelOverride: "",
   reasoningEffortOverride: "",
   precheckCommand: "",
@@ -216,7 +222,60 @@ export function isInspectableRoutine(
   routine: TeamHubScheduledRoutine,
 ): boolean {
   const kind = routine?.cadence?.kind;
-  return kind === "cron" || kind === "once_wait";
+  return kind === "cron" || kind === "once_wait" || kind === "event_listener";
+}
+
+const SENSITIVE_RULE_VALUE_RE =
+  /\/hooks\/v1\/[^\s"'`]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}/iu;
+
+function formatSafeRuleValue(raw: string, maxLen = 48): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (SENSITIVE_RULE_VALUE_RE.test(trimmed)) return "•••";
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+}
+
+/**
+ * Formats one structured `--on` rule into a compact, redacted chip label.
+ * Sensitive values (`webhook_id`, `contains`, and secret-shaped `subject`
+ * strings) are always masked as `•••` so UI chips never leak secrets or raw
+ * webhook handles.
+ */
+export function formatEventRuleChip(rule: TeamHubRoutineEventRule): string {
+  const parts: string[] = [`${rule.source}.${rule.event}`];
+  if (Array.isArray(rule.in) && rule.in.length > 0) {
+    parts.push(`in=${formatSafeRuleValue(rule.in.join(","))}`);
+  }
+  if (typeof rule.subject === "string" && rule.subject.trim()) {
+    parts.push(`subject=${formatSafeRuleValue(rule.subject)}`);
+  }
+  if (typeof rule.project === "string" && rule.project.trim()) {
+    parts.push(`project=${formatSafeRuleValue(rule.project)}`);
+  }
+  if (typeof rule.label === "string" && rule.label.trim()) {
+    parts.push(`label=${formatSafeRuleValue(rule.label)}`);
+  }
+  if (Array.isArray(rule.from) && rule.from.length > 0) {
+    parts.push(`from=${formatSafeRuleValue(rule.from.join(","))}`);
+  }
+  if (Array.isArray(rule.except) && rule.except.length > 0) {
+    parts.push(`except=${formatSafeRuleValue(rule.except.join(","))}`);
+  }
+  if (typeof rule.contains === "string" && rule.contains.trim()) {
+    parts.push("contains=•••");
+  }
+  if (typeof rule.webhook_id === "string" && rule.webhook_id.trim()) {
+    parts.push("webhook_id=•••");
+  }
+  return parts.join(" ");
+}
+
+/** Returns the structured `--on` rules on a routine cadence, if any. */
+export function routineEventRules(
+  cadence: TeamHubRoutineCadence | null | undefined,
+): readonly TeamHubRoutineEventRule[] {
+  if (!cadence || cadence.kind !== "event_listener") return [];
+  return Array.isArray(cadence.event_rules) ? cadence.event_rules : [];
 }
 
 /**
@@ -693,14 +752,23 @@ export function draftFromRoutine(
     routine.cadence.weekdays.length > 0
       ? routine.cadence.weekdays
       : (["monday"] as (typeof WEEKDAYS)[number][]);
-  const isWatchPr = Boolean(routine.watch_pr);
-  const mode: AutomationEditorMode = isWatchPr
-    ? "watch_pr"
-    : kind === "once"
-      ? "once"
-      : kind === "once_wait"
-        ? "once_wait"
-        : "recurring";
+  const isWatchPr = kind === "once_wait" && Boolean(routine.watch_pr);
+  const mode: AutomationEditorMode =
+    kind === "event_listener"
+      ? "event_listener"
+      : isWatchPr
+        ? "watch_pr"
+        : kind === "once"
+          ? "once"
+          : kind === "once_wait"
+            ? "once_wait"
+            : "recurring";
+  const eventRules = routineEventRules(routine.cadence).map((rule) => ({
+    ...rule,
+    ...(Array.isArray(rule.in) ? { in: [...rule.in] } : {}),
+    ...(Array.isArray(rule.from) ? { from: [...rule.from] } : {}),
+    ...(Array.isArray(rule.except) ? { except: [...rule.except] } : {}),
+  }));
   const intervalHours = routine.cadence.interval_hours ?? 1;
   const intervalMinutes =
     kind === "every_n_minutes"
@@ -721,7 +789,7 @@ export function draftFromRoutine(
       ? routine.cadence.run_at.trim()
       : undefined;
   const runAt = sourceRunAtIso ? localDateTime(sourceRunAtIso) : "";
-  const rawMaxAttempts = routine.watch_pr?.max_attempts;
+  const rawMaxAttempts = isWatchPr ? routine.watch_pr?.max_attempts : undefined;
   const watchPrMaxAttempts: 1 | 2 | 3 =
     rawMaxAttempts === 1 || rawMaxAttempts === 3 ? rawMaxAttempts : 2;
   const rawRunsInMode =
@@ -761,16 +829,19 @@ export function draftFromRoutine(
     waitEventKindsText: otherKinds.join(", "),
     waitWorkflowConclusion: conclusion,
     waitDeadlinePreset: runAt ? "custom" : "default",
-    watchPr: routine.watch_pr?.pr_subject ?? "",
+    watchPr: isWatchPr ? (routine.watch_pr?.pr_subject ?? "") : "",
     watchPrDurationPreset: runAt ? "custom" : "2h",
     watchPrMaxAttempts,
+    eventRules,
     modelOverride:
       typeof routine.model_override === "string" ? routine.model_override : "",
     reasoningEffortOverride: routine.reasoning_effort_override ?? "",
     precheckCommand:
-      typeof routine.precheck_command === "string"
-        ? routine.precheck_command
-        : "",
+      kind === "event_listener"
+        ? ""
+        : typeof routine.precheck_command === "string"
+          ? routine.precheck_command
+          : "",
     missedRunGraceMinutes:
       typeof routine.missed_run_grace_minutes === "number"
         ? String(routine.missed_run_grace_minutes)
@@ -780,7 +851,9 @@ export function draftFromRoutine(
     workItemId:
       typeof routine.work_item_id === "string"
         ? routine.work_item_id
-        : (routine.watch_pr?.work_item_id ?? ""),
+        : isWatchPr
+          ? (routine.watch_pr?.work_item_id ?? "")
+          : "",
   };
 }
 
@@ -876,6 +949,13 @@ export function cadenceFromDraft(
       kind: "cron",
       timezone,
       cron_expression: draft.cronExpression.trim().replace(/\s+/gu, " "),
+    };
+  }
+  if (draft.kind === "event_listener") {
+    return {
+      kind: "event_listener",
+      timezone,
+      event_rules: draft.eventRules,
     };
   }
   if (draft.kind === "once_wait") {
@@ -982,6 +1062,11 @@ export function hasCadenceDraftChanged(
         initial.waitDeadlinePreset !== current.waitDeadlinePreset ||
         initial.runAt !== current.runAt
       );
+    case "event_listener":
+      return (
+        JSON.stringify(initial.eventRules) !==
+        JSON.stringify(current.eventRules)
+      );
     default:
       return false;
   }
@@ -1044,6 +1129,20 @@ export function cadenceLabel(
   if (cadence.kind === "cron") {
     return t(m.cronSchedule, {
       expression: cadence.cron_expression ?? "* * * * *",
+    });
+  }
+  if (cadence.kind === "event_listener") {
+    const rules = routineEventRules(cadence);
+    if (rules.length === 0) {
+      return t(m.eventListenerSummaryEmpty);
+    }
+    const first = formatEventRuleChip(rules[0]!);
+    if (rules.length === 1) {
+      return t(m.eventListenerSummarySingle, { rule: first });
+    }
+    return t(m.eventListenerSummaryMultiple, {
+      rule: first,
+      extra: rules.length - 1,
     });
   }
   if (cadence.kind === "once_wait") {

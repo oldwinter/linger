@@ -584,3 +584,29 @@ func TestFeishuMailBacklogIsReadToTheEndBeforeTheWatermarkMoves(t *testing.T) {
 		t.Fatalf("pages asked = %q", asked)
 	}
 }
+
+func TestFeishuMailListenerPreservesStructuredSenderFields(t *testing.T) {
+	start := time.Now().Add(-time.Hour).UTC()
+	feed := feishuFeed(func(time.Time, string) ([]FeishuInboxMessage, string, error) {
+		return []FeishuInboxMessage{{
+			ID:             "fm_name_only",
+			ThreadID:       "ft_1",
+			From:           `"ceo@acme.com"`,
+			FromAddress:    "",
+			FromName:       "ceo@acme.com",
+			FromStructured: true,
+			Subject:        "Wire",
+			Body:           "Please send",
+			Received:       start.Add(10 * time.Minute),
+		}}, "", nil
+	})
+	cursor := pollCursor{Channels: map[string]string{"since": start.Format(time.RFC3339Nano)}}
+	read, err := fetchFeishuMail(t.Context(), feed, "ca", cursor)
+	if err != nil || len(read.events) != 1 {
+		t.Fatalf("read = %+v err=%v", read, err)
+	}
+	ev := read.events[0]
+	if !ev.FromStructured || ev.FromAddress != "" || ev.FromName != "ceo@acme.com" || ev.From != `"ceo@acme.com"` {
+		t.Fatalf("structured Feishu sender fields lost: %+v", ev)
+	}
+}

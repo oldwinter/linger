@@ -11054,7 +11054,8 @@ export interface components {
         | "every_n_minutes"
         | "once"
         | "cron"
-        | "once_wait";
+        | "once_wait"
+        | "event_listener";
       enabled: boolean;
       next_run_at?: components["schemas"]["Timestamp"];
       /** @enum {string} */
@@ -11270,7 +11271,8 @@ export interface components {
       | "every_n_minutes"
       | "once"
       | "cron"
-      | "once_wait";
+      | "once_wait"
+      | "event_listener";
     /** @enum {string} */
     RoutineWeekday:
       | "monday"
@@ -11282,6 +11284,38 @@ export interface components {
       | "sunday";
     /** @enum {string} */
     RoutineWaitEventSource: "github" | "linear" | "webhook" | "quota_reset";
+    /** @enum {string} */
+    RoutineEventRuleSource:
+      | "github"
+      | "linear"
+      | "webhook"
+      | "slack"
+      | "gmail"
+      | "outlook"
+      | "feishu_mail"
+      | "calendar";
+    /** @description Structured persistent event listener rule matching `<source>.<event>` with optional AND filter conditions. */
+    RoutineEventRule: {
+      source: components["schemas"]["RoutineEventRuleSource"];
+      /** @description Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated). */
+      event: string;
+      /** @description Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams). */
+      in?: string[];
+      /** @description Optional single subject filter (PR, Issue, Thread, or webhook subject_key). */
+      subject?: string;
+      /** @description Optional case-insensitive substring match against event title, summary, or body. */
+      contains?: string;
+      /** @description Optional trigger actor allowlist; `me` is explicitly permitted on github.pr_opened to match the owner's own PRs. */
+      from?: string[];
+      /** @description Optional actor denylist (for example bots or service accounts). */
+      except?: string[];
+      /** @description Optional case-insensitive label filter for github.labeled. */
+      label?: string;
+      /** @description Optional Linear project name or identifier filter. */
+      project?: string;
+      /** @description Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers). */
+      webhook_id?: string;
+    };
     RoutineCadence: {
       kind: components["schemas"]["RoutineCadenceKind"];
       /** @description IANA timezone used to evaluate the cadence. */
@@ -11308,6 +11342,8 @@ export interface components {
       wait_event_key?: string;
       /** @description Optional event kind allowlist for a once_wait Routine. */
       wait_event_kinds?: string[];
+      /** @description Persistent event listener rules (1-8 rules, OR across rules, AND across filters within a rule). Required for event_listener cadences. */
+      event_rules?: components["schemas"]["RoutineEventRule"][];
     };
     RoutineListener: {
       /**
@@ -11376,7 +11412,7 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences. */
       precheck_command?: string;
       last_fire_status?: components["schemas"]["RoutineFireStatus"];
       last_fire_at?: components["schemas"]["Timestamp"];
@@ -16384,7 +16420,7 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences. */
       precheck_command?: string;
       /** @description Defaults to true when omitted. */
       enabled?: boolean;
@@ -16442,7 +16478,7 @@ export interface components {
       missed_run_grace_minutes?: number | null;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
-      /** @description Set a precheck command, or null to clear it. */
+      /** @description Set a precheck command, or null to clear it. Not supported for event_listener cadences. */
       precheck_command?: string | null;
       enabled?: boolean;
     };
@@ -16453,7 +16489,8 @@ export interface components {
       | "once_wait"
       | "watch_pr"
       | "webhook"
-      | "app_listener";
+      | "app_listener"
+      | "event_listener";
     /** @enum {string} */
     RoutineRunStatus:
       | "running"
@@ -16481,6 +16518,8 @@ export interface components {
       trigger_payload_summary?: string;
       run_session_id?: string;
       message_id?: components["schemas"]["Id"];
+      /** @description Number of subsequent matching events folded into this running execution (0 when no events were folded). */
+      folded_event_count?: number;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -18875,6 +18914,7 @@ export interface components {
       | "routed_proactive"
       | "routed_room"
       | "routed_once_wait"
+      | "routed_event_listener"
       | "filtered_out"
       | "signature_failed"
       | "rate_limited"

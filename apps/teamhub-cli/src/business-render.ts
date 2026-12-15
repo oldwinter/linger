@@ -1,4 +1,5 @@
 import { accountIdentityText, displayText } from "./display-text.js";
+import { formatEventRuleDsl } from "./event-rule-parser.js";
 
 type Json = Record<string, unknown>;
 const singleLine = (value: unknown): string =>
@@ -50,6 +51,12 @@ function schedule(routine: Json): string {
     return `cron ${displayText(item.cron_expression)}${item.timezone ? ` (${displayText(item.timezone)})` : ""}`;
   if (item.kind === "once_wait")
     return `once_wait ${displayText(item.wait_event_source)} ${displayText(item.wait_event_key)} by ${displayText(item.run_at)}`;
+  if (item.kind === "event_listener") {
+    const rules = Array.isArray(item.event_rules)
+      ? (item.event_rules as Json[]).map((r) => formatEventRuleDsl(r))
+      : [];
+    return rules.length > 0 ? `on ${rules.join(" | ")}` : "event_listener";
+  }
   return `${String(item.kind)} ${Array.isArray(item.weekdays) ? `${item.weekdays.join(", ")} ` : ""}${String(item.time)} ${String(item.timezone)}`;
 }
 function knowledge(command: string, result: Json): string {
@@ -510,6 +517,11 @@ export function renderBusinessResult(command: string, result: Json): string {
             ...optionalLine("Cron", sched.cron_expression),
             ...optionalLine("Timezone", sched.timezone),
           ]
+        : []),
+      ...(sched?.kind === "event_listener" && Array.isArray(sched.event_rules)
+        ? (sched.event_rules as Json[]).map(
+            (r) => `Event rule: ${formatEventRuleDsl(r)}`,
+          )
         : []),
       ...optionalLine("Next run", routine.next_run_at),
       ...(watchPr

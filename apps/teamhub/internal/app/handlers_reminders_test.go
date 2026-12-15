@@ -127,3 +127,71 @@ func TestRoutineAndRunReadModelsRedactSecretsAndHostPaths1299(t *testing.T) {
 		}
 	}
 }
+
+func TestEventListenerViewerRedactionAndSecretScrubbingP103(t *testing.T) {
+	t.Parallel()
+
+	ownerActorID := "actor_owner_1"
+	otherActorID := "actor_member_2"
+	rawHookID := "wh_0123456789abcdef0123456789abcdef"
+	rem := reminder.Reminder{
+		ID:                "rem_evt_redaction",
+		TenantID:          "tenant_1",
+		RoomID:            "room_1",
+		CreatedByActorID:  ownerActorID,
+		EventOwnerActorID: ownerActorID,
+		Name:              "Webhook Listener",
+		Instruction:       "Handle deploys",
+		Cadence: reminder.Cadence{
+			Kind:     "event_listener",
+			Timezone: "UTC",
+			EventRules: []reminder.EventRule{
+				{
+					Source:    "webhook",
+					Event:     "call",
+					WebhookID: rawHookID,
+					Subject:   "https://teamhub.local/hooks/v1/wh_0123456789abcdef",
+					Contains:  "whsec_SECRET987654 sk_live_51SECRETTOKEN999 xoxb-12345678-SECRET lin_api_SECRET999",
+				},
+			},
+		},
+	}
+
+	// Owner sees own raw webhook_id on public model, while free-text secrets are still redacted.
+	ownerView := reminderModelForViewer(rem, ownerActorID)
+	if ownerView.Cadence.EventRules == nil || len(*ownerView.Cadence.EventRules) != 1 {
+		t.Fatalf("expected 1 event rule in owner view: %+v", ownerView.Cadence.EventRules)
+	}
+	ownerRule := (*ownerView.Cadence.EventRules)[0]
+	if ownerRule.WebhookId == nil || *ownerRule.WebhookId != rawHookID {
+		t.Fatalf("owner view should retain own webhook_id, got %+v", ownerRule.WebhookId)
+	}
+	for _, leaked := range []string{"/hooks/v1/", "wh_0123456789abcdef", "whsec_SECRET987654", "sk_live_51SECRETTOKEN999", "xoxb-12345678-SECRET", "lin_api_SECRET999"} {
+		if ownerRule.Subject != nil && strings.Contains(*ownerRule.Subject, leaked) {
+			t.Fatalf("owner view subject leaked %q: %q", leaked, *ownerRule.Subject)
+		}
+		if ownerRule.Contains != nil && strings.Contains(*ownerRule.Contains, leaked) {
+			t.Fatalf("owner view contains leaked %q: %q", leaked, *ownerRule.Contains)
+		}
+	}
+
+	// Non-owner room member MUST NOT see raw webhook_id.
+	otherView := reminderModelForViewer(rem, otherActorID)
+	otherRule := (*otherView.Cadence.EventRules)[0]
+	if otherRule.WebhookId == nil || *otherRule.WebhookId != "[redacted]" {
+		t.Fatalf("non-owner view must redact webhook_id, got %+v", otherRule.WebhookId)
+	}
+
+	// Agent model with no matching owner must redact webhook_id and scrub free-text secrets.
+	agentView := agentRoutineModelWithWebhookEncoder(rem, nil)
+	if agentView.Schedule.EventRules == nil || len(*agentView.Schedule.EventRules) != 1 {
+		t.Fatalf("expected 1 rule in agent view")
+	}
+	agentRule := (*agentView.Schedule.EventRules)[0]
+	if agentRule.WebhookId == nil || *agentRule.WebhookId != "[redacted]" {
+		t.Fatalf("non-owner agent view must redact webhook_id, got %+v", agentRule.WebhookId)
+	}
+	if agentRule.Contains != nil && (strings.Contains(*agentRule.Contains, "sk_live_") || strings.Contains(*agentRule.Contains, "whsec_")) {
+		t.Fatalf("agent view contains leaked secrets: %q", *agentRule.Contains)
+	}
+}

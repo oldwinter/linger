@@ -26,7 +26,7 @@ INSERT INTO room_reminders (
     id, tenant_id, room_id, created_by_actor_id, name, instruction, mention_actor_id,
     cadence_kind, timezone, hour, minute, weekdays, interval_minutes, run_at,
     cron_expression, model_override, precheck_command,
-    wait_event_source, wait_event_key, wait_event_kinds,
+    wait_event_source, wait_event_key, wait_event_kinds, event_rules, event_owner_actor_id,
     enabled, next_run_at, template_agent_actor_id, template_routine_key, "trigger",
     tracking_item_id, tracking_purpose,
     work_item_id, reasoning_effort_override, missed_run_grace_minutes,
@@ -36,7 +36,7 @@ INSERT INTO room_reminders (
     sqlc.arg(name), sqlc.arg(instruction), sqlc.narg(mention_actor_id), sqlc.narg(cadence_kind), sqlc.arg(timezone),
     sqlc.narg(hour), sqlc.narg(minute), sqlc.narg(weekdays)::text[], sqlc.narg(interval_minutes),
     sqlc.narg(run_at), sqlc.narg(cron_expression), sqlc.narg(model_override), sqlc.narg(precheck_command),
-    sqlc.narg(wait_event_source), sqlc.narg(wait_event_key), sqlc.narg(wait_event_kinds)::text[],
+    sqlc.narg(wait_event_source), sqlc.narg(wait_event_key), sqlc.narg(wait_event_kinds)::text[], sqlc.narg(event_rules)::jsonb, sqlc.narg(event_owner_actor_id),
     sqlc.arg(enabled), sqlc.narg(next_run_at), sqlc.narg(template_agent_actor_id),
     sqlc.narg(template_routine_key), sqlc.narg(trigger_spec)::jsonb,
     sqlc.narg(tracking_item_id), sqlc.narg(tracking_purpose),
@@ -155,6 +155,8 @@ SET name=sqlc.arg(name),
     wait_event_source=sqlc.narg(wait_event_source),
     wait_event_key=sqlc.narg(wait_event_key),
     wait_event_kinds=sqlc.narg(wait_event_kinds)::text[],
+    event_rules=sqlc.narg(event_rules)::jsonb,
+    event_owner_actor_id=sqlc.narg(event_owner_actor_id),
     work_item_id=sqlc.narg(work_item_id),
     reasoning_effort_override=sqlc.narg(reasoning_effort_override),
     missed_run_grace_minutes=sqlc.narg(missed_run_grace_minutes),
@@ -206,6 +208,14 @@ WHERE id=sqlc.arg(id)::text
   AND revision=sqlc.arg(expected_revision)::bigint
 RETURNING *;
 
+-- name: LockTrackingItemRoomRemindersForDelete :many
+SELECT id, tenant_id, room_id
+FROM room_reminders
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND tracking_item_id=ANY(sqlc.arg(tracking_item_ids)::text[])
+ORDER BY room_id ASC, id ASC
+FOR UPDATE;
+
 -- name: DeleteTrackingItemRoomReminders :many
 -- The Routines serving Tracking Items about to be deleted go first, so each
 -- deletion is recorded in its Room instead of cascading silently.
@@ -213,6 +223,13 @@ DELETE FROM room_reminders
 WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND tracking_item_id=ANY(sqlc.arg(tracking_item_ids)::text[])
 RETURNING *;
+
+-- name: LockTemplateRoomRemindersForDelete :many
+SELECT id, tenant_id, room_id
+FROM room_reminders
+WHERE template_routine_key=sqlc.arg(template_routine_key)::text
+ORDER BY room_id ASC, id ASC
+FOR UPDATE;
 
 -- name: DeleteTemplateRoomReminders :many
 DELETE FROM room_reminders
@@ -362,6 +379,41 @@ SELECT EXISTS (
 
 -- name: GetHumanActorTenantID :one
 SELECT tenant_id FROM actors WHERE id=sqlc.arg(id)::text AND kind='human';
+
+-- name: GetHumanActorIDByAccountInTenant :one
+SELECT id
+FROM actors
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND account_id=sqlc.arg(account_id)::text
+  AND kind='human';
+
+-- name: GetOwnerAccountIDByActor :one
+SELECT coalesce(account_id, '')::text AS account_id
+FROM actors
+WHERE id=sqlc.arg(actor_id)::text
+  AND tenant_id=sqlc.arg(tenant_id)::text
+  AND kind='human';
+
+-- name: ResolveReminderAgentSponsor :one
+-- Resolves the active Human Sponsor for an active Agent so event_listener
+-- ownership binds strictly to that Human.
+SELECT reg.agent_type,
+       coalesce(
+           CASE WHEN reg.agent_type = 'anotherme' THEN reg.represented_human_actor_id ELSE reg.created_by_actor_id END,
+           ''
+       )::text AS sponsor_human_actor_id
+FROM agent_registrations reg
+WHERE reg.actor_id = sqlc.arg(agent_actor_id)::text
+  AND reg.tenant_id = sqlc.arg(tenant_id)::text
+  AND reg.status = 'active';
+
+-- name: RoomReminderExists :one
+SELECT EXISTS (
+    SELECT 1
+    FROM room_reminders
+    WHERE id = sqlc.arg(id)::text
+      AND tenant_id = sqlc.arg(tenant_id)::text
+)::boolean;
 
 -- name: GetRoutineLatestOccurrenceState :one
 -- Reports the Routine's newest undelivered quiet wake and newest trigger
@@ -768,6 +820,66 @@ WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
   AND lower(conn.provider) = 'github'
   AND conn.status = 'active';
 
+-- name: ListOwnerExternalIdentitiesForSource :many
+-- Read-only lookup of verified Owner and Bot external identities for one
+-- Human Actor across active external_connections and enabled
+-- external_channel_bindings so event_listener anti-self-trigger and from=me
+-- checks cover every wired source.
+SELECT 'connection'::text AS origin,
+       lower(conn.provider)::text AS provider,
+       coalesce(conn.remote_user_id, '')::text AS external_user_id,
+       coalesce(conn.identity_label, '')::text AS identity_label,
+       coalesce(conn.remote_principal_key, '')::text AS principal_key,
+       ''::text AS bot_id,
+       ''::text AS bot_handle
+FROM actors owner_actor
+JOIN external_connections conn
+  ON conn.account_id = owner_actor.account_id
+WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
+  AND owner_actor.tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor.kind = 'human'
+  AND lower(conn.provider) = ANY(sqlc.arg(providers)::text[])
+  AND conn.status = 'active'
+UNION ALL
+SELECT 'channel_binding'::text AS origin,
+       lower(binding.provider)::text AS provider,
+       CASE
+           WHEN binding.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+             OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
+             OR (reg.agent_type <> 'anotherme' AND reg.created_by_actor_id = sqlc.arg(owner_actor_id)::text)
+           THEN coalesce(binding.owner_external_user_id, '')::text
+           ELSE ''::text
+       END AS external_user_id,
+       ''::text AS identity_label,
+       ''::text AS principal_key,
+       coalesce(binding.external_bot_id, '')::text AS bot_id,
+       coalesce(binding.external_bot_handle, '')::text AS bot_handle
+FROM external_channel_bindings binding
+JOIN agent_registrations reg
+  ON reg.actor_id = binding.agent_actor_id
+ AND reg.tenant_id = binding.tenant_id
+ AND reg.status = 'active'
+WHERE binding.tenant_id = sqlc.arg(tenant_id)::text
+  AND binding.enabled = true
+  AND lower(binding.provider) = ANY(sqlc.arg(providers)::text[])
+  AND (
+      binding.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
+      OR (reg.agent_type <> 'anotherme' AND reg.created_by_actor_id = sqlc.arg(owner_actor_id)::text)
+      OR EXISTS (
+          SELECT 1
+          FROM room_reminders rr
+          JOIN active_room_members arm
+            ON arm.room_id = rr.room_id
+           AND arm.tenant_id = rr.tenant_id
+           AND arm.actor_id = binding.agent_actor_id
+          WHERE rr.tenant_id = binding.tenant_id
+            AND rr.event_owner_actor_id = sqlc.arg(owner_actor_id)::text
+            AND rr.cadence_kind = 'event_listener'
+            AND rr.enabled
+      )
+  );
+
 -- name: FinishMatchingOnceWaitReminder :one
 -- Atomically finishes an active once_wait Routine only when its tenant,
 -- cadence_kind, normalized wait_event_source, normalized wait_event_key,
@@ -850,7 +962,7 @@ FOR KEY SHARE OF wi;
 INSERT INTO routine_runs (
     id, tenant_id, room_id, routine_id, trigger_kind, status,
     started_at, finished_at, summary, error_message,
-    trigger_payload_summary, run_session_id, message_id
+    trigger_payload_summary, run_session_id, message_id, fold_key, routine_revision
 ) VALUES (
     sqlc.arg(id)::text,
     sqlc.arg(tenant_id)::text,
@@ -864,7 +976,9 @@ INSERT INTO routine_runs (
     sqlc.arg(error_message)::text,
     sqlc.arg(trigger_payload_summary)::text,
     sqlc.narg(run_session_id)::text,
-    sqlc.narg(message_id)::text
+    sqlc.narg(message_id)::text,
+    sqlc.narg(fold_key)::text,
+    sqlc.narg(routine_revision)::bigint
 )
 RETURNING *;
 
@@ -960,7 +1074,7 @@ WHERE context_key = sqlc.arg(context_key)::text
 
 -- name: GetRoutineRunActiveLocalRun :one
 -- Finds the underlying agent_local_runs record (if any) associated with a
--- running routine_runs row via run_session_id or message_id.
+-- running routine_runs row via run_session_id, message_id, or routine_run_messages.
 SELECT run.run_id,
        run.context_key,
        run.status,
@@ -993,13 +1107,35 @@ WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
           )
       )
     )
+    OR (
+      sqlc.narg(routine_run_id)::text IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+        FROM routine_run_messages rrm
+        JOIN agent_local_run_inputs rel
+          ON rel.run_id = run.run_id
+        JOIN agent_runtime_inputs inp
+          ON inp.context_key = rel.context_key
+         AND inp.input_id = rel.input_id
+        WHERE rrm.routine_run_id = sqlc.narg(routine_run_id)::text
+          AND rrm.tenant_id = sqlc.arg(tenant_id)::text
+          AND (
+            inp.source_message_id = rrm.message_id
+            OR (
+              jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+              AND (inp.payload->'invocationMessageIds') ? rrm.message_id
+            )
+          )
+      )
+    )
   )
 ORDER BY run.created_at DESC, run.run_id DESC
 LIMIT 1;
 
 -- name: ListMetaContextKeysForRoutineCancel :many
 -- Returns every Meta execution context key that holds or may ingest a routine
--- run's trigger message or local run, sorted ascending for deadlock-free locking.
+-- run's trigger or folded messages or local run, sorted ascending for
+-- deadlock-free locking.
 SELECT DISTINCT context_key
 FROM (
     SELECT run.context_key
@@ -1024,6 +1160,21 @@ FROM (
         )
       )
     UNION
+    SELECT inp.context_key
+    FROM routine_run_messages rrm
+    JOIN agent_runtime_inputs inp
+      ON inp.source_message_id = rrm.message_id
+      OR (
+        jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+        AND (inp.payload->'invocationMessageIds') ? rrm.message_id
+      )
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = inp.context_key
+     AND ctx.tenant_id = rrm.tenant_id
+    WHERE rrm.tenant_id = sqlc.arg(tenant_id)::text
+      AND sqlc.narg(routine_run_id)::text IS NOT NULL
+      AND rrm.routine_run_id = sqlc.narg(routine_run_id)::text
+    UNION
     SELECT ctx.context_key
     FROM messages msg
     JOIN rooms r
@@ -1037,6 +1188,23 @@ FROM (
     WHERE msg.tenant_id = sqlc.arg(tenant_id)::text
       AND sqlc.narg(message_id)::text IS NOT NULL
       AND msg.id = sqlc.narg(message_id)::text
+    UNION
+    SELECT ctx.context_key
+    FROM routine_run_messages rrm
+    JOIN messages msg
+      ON msg.id = rrm.message_id
+     AND msg.tenant_id = rrm.tenant_id
+    JOIN rooms r
+      ON r.id = msg.room_id
+     AND r.tenant_id = msg.tenant_id
+    JOIN agent_execution_contexts ctx
+      ON ctx.tenant_id = msg.tenant_id
+     AND ctx.context_kind = 'meta'
+     AND ctx.terminal_reason IS NULL
+     AND ctx.room_id = coalesce(r.parent_room_id, r.id)
+    WHERE rrm.tenant_id = sqlc.arg(tenant_id)::text
+      AND sqlc.narg(routine_run_id)::text IS NOT NULL
+      AND rrm.routine_run_id = sqlc.narg(routine_run_id)::text
 ) candidates
 ORDER BY context_key ASC;
 
@@ -1133,3 +1301,275 @@ WHERE rr.tenant_id = sqlc.arg(tenant_id)::text
   AND rr.work_item_id = ANY(sqlc.arg(work_item_ids)::text[])
   AND room_actor_participating(rr.room_id, sqlc.arg(viewer_actor_id)::text)
 ORDER BY rr.created_at DESC, rr.id DESC;
+
+-- name: ListActiveEventListenerReminders :many
+-- Active persistent event_listener Routines in tenant_id strictly owned by
+-- owner_actor_id (never another member in a shared group Room), belonging to
+-- an unarchived Room where owner_actor_id is an active member and creator/target
+-- agents remain active and sponsored by owner_actor_id.
+SELECT reminder.*
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id = reminder.room_id
+ AND room.tenant_id = reminder.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
+  AND reminder.cadence_kind = 'event_listener'
+  AND reminder.enabled
+  AND reminder.event_rules IS NOT NULL
+  AND reminder.event_owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND (
+      room.direct_human_actor_id IS NULL
+      OR room.direct_human_actor_id = sqlc.arg(owner_actor_id)::text
+  )
+  AND (
+      reminder.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR EXISTS (
+          SELECT 1
+          FROM agent_registrations creator_reg
+          WHERE creator_reg.actor_id = reminder.created_by_actor_id
+            AND creator_reg.tenant_id = reminder.tenant_id
+            AND creator_reg.status = 'active'
+            AND (
+                (creator_reg.agent_type = 'anotherme' AND creator_reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
+                OR (creator_reg.agent_type <> 'anotherme' AND creator_reg.created_by_actor_id = sqlc.arg(owner_actor_id)::text)
+            )
+      )
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM active_room_members member
+      WHERE member.room_id = reminder.room_id
+        AND member.tenant_id = reminder.tenant_id
+        AND member.actor_id = sqlc.arg(owner_actor_id)::text
+  )
+  AND (
+      room.direct_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room.direct_agent_actor_id
+            AND reg.tenant_id = room.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.template_agent_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.mention_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status <> 'active'
+      )
+  )
+ORDER BY reminder.created_at ASC, reminder.id ASC;
+
+-- name: LockEventListenerFoldKey :exec
+-- Serializes concurrent event triggers sharing one (routine_id, fold_key)
+-- before locking room_reminders so two simultaneous events fold cleanly
+-- without racing to spawn duplicate running executions.
+SELECT pg_advisory_xact_lock(
+    hashtextextended('routine-fold|' || sqlc.arg(routine_id)::text || '|' || sqlc.arg(fold_key)::text, 0)
+);
+
+-- name: LockActiveEventListenerReminder :one
+-- Locks one enabled event_listener Routine with FOR NO KEY UPDATE while
+-- confirming its owner binding, Room, creator sponsorship, and owner
+-- membership are still active.
+SELECT reminder.*
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id = reminder.room_id
+ AND room.tenant_id = reminder.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE reminder.id = sqlc.arg(id)::text
+  AND reminder.tenant_id = sqlc.arg(tenant_id)::text
+  AND reminder.cadence_kind = 'event_listener'
+  AND reminder.enabled
+  AND reminder.event_rules IS NOT NULL
+  AND reminder.event_owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND (
+      room.direct_human_actor_id IS NULL
+      OR room.direct_human_actor_id = sqlc.arg(owner_actor_id)::text
+  )
+  AND (
+      reminder.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR EXISTS (
+          SELECT 1
+          FROM agent_registrations creator_reg
+          WHERE creator_reg.actor_id = reminder.created_by_actor_id
+            AND creator_reg.tenant_id = reminder.tenant_id
+            AND creator_reg.status = 'active'
+            AND (
+                (creator_reg.agent_type = 'anotherme' AND creator_reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
+                OR (creator_reg.agent_type <> 'anotherme' AND creator_reg.created_by_actor_id = sqlc.arg(owner_actor_id)::text)
+            )
+      )
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM active_room_members member
+      WHERE member.room_id = reminder.room_id
+        AND member.tenant_id = reminder.tenant_id
+        AND member.actor_id = sqlc.arg(owner_actor_id)::text
+  )
+  AND (
+      room.direct_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room.direct_agent_actor_id
+            AND reg.tenant_id = room.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.template_agent_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.mention_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status <> 'active'
+      )
+  )
+FOR NO KEY UPDATE OF reminder;
+
+-- name: ListRunningRoutineRunsByFoldKey :many
+-- Lists newest running routine_runs rows for one (routine_id, fold_key,
+-- routine_revision) without locking so the caller can acquire canonical locks
+-- (wakes, contexts, local runs, then routine_runs FOR NO KEY UPDATE) in strict
+-- deadlock-free order.
+SELECT *
+FROM routine_runs
+WHERE routine_id = sqlc.arg(routine_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND fold_key = sqlc.arg(fold_key)::text
+  AND routine_revision = sqlc.arg(routine_revision)::bigint
+  AND status = 'running'
+ORDER BY started_at DESC, id DESC
+LIMIT 10;
+
+-- name: InsertRoutineRunMessage :exec
+INSERT INTO routine_run_messages (routine_run_id, tenant_id, message_id, fold_key)
+VALUES (
+    sqlc.arg(routine_run_id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(message_id)::text,
+    sqlc.narg(fold_key)::text
+)
+ON CONFLICT (message_id) DO NOTHING;
+
+-- name: ListRoutineRunMessageIDs :many
+SELECT message_id
+FROM routine_run_messages
+WHERE routine_run_id = sqlc.arg(routine_run_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+ORDER BY created_at ASC, message_id ASC;
+
+-- name: ListLocalRunsForRoutineMessages :many
+SELECT DISTINCT
+       run.run_id,
+       run.context_key,
+       run.status,
+       run.cancellation_requested,
+       run.terminal,
+       ctx.agent_actor_id,
+       ctx.agent_management_id,
+       coalesce(ctx.room_id, '')::text AS context_room_id
+FROM agent_local_runs run
+JOIN agent_execution_contexts ctx
+  ON ctx.context_key = run.context_key
+JOIN agent_local_run_inputs rel
+  ON rel.run_id = run.run_id
+ AND rel.context_key = run.context_key
+JOIN agent_runtime_inputs inp
+  ON inp.context_key = rel.context_key
+ AND inp.input_id = rel.input_id
+WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
+  AND (
+    inp.source_message_id = ANY(sqlc.arg(message_ids)::text[])
+    OR (
+      jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+      AND EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements_text(inp.payload->'invocationMessageIds') AS elem(val)
+        WHERE elem.val = ANY(sqlc.arg(message_ids)::text[])
+      )
+    )
+  )
+ORDER BY run.context_key ASC, run.run_id ASC;
+
+-- name: InsertRoutineEventListenerReceipt :one
+INSERT INTO routine_event_listener_receipts (
+    tenant_id, routine_id, source_scope, stable_event_id
+) VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(routine_id)::text,
+    sqlc.arg(source_scope)::text,
+    sqlc.arg(stable_event_id)::text
+)
+ON CONFLICT (routine_id, source_scope, stable_event_id) DO NOTHING
+RETURNING routine_id;
+
+-- name: GetRoutineEventListenerReceipt :one
+SELECT routine_run_id, folded, disposition
+FROM routine_event_listener_receipts
+WHERE routine_id = sqlc.arg(routine_id)::text
+  AND source_scope = sqlc.arg(source_scope)::text
+  AND stable_event_id = sqlc.arg(stable_event_id)::text;
+
+-- name: UpdateRoutineEventListenerReceipt :exec
+UPDATE routine_event_listener_receipts
+SET routine_run_id = sqlc.narg(routine_run_id)::text,
+    folded = sqlc.arg(folded)::boolean,
+    disposition = sqlc.arg(disposition)::text
+WHERE routine_id = sqlc.arg(routine_id)::text
+  AND source_scope = sqlc.arg(source_scope)::text
+  AND stable_event_id = sqlc.arg(stable_event_id)::text;
+
+-- name: HasFoldCapSkipForActiveRun :one
+SELECT EXISTS (
+    SELECT 1
+    FROM routine_runs
+    WHERE routine_id = sqlc.arg(routine_id)::text
+      AND tenant_id = sqlc.arg(tenant_id)::text
+      AND fold_key = sqlc.arg(fold_key)::text
+      AND routine_revision = sqlc.arg(routine_revision)::bigint
+      AND status = 'skipped_overlap'
+      AND started_at >= sqlc.arg(active_run_started_at)::timestamptz
+)::boolean;
+
+-- name: IncrementRoutineRunFoldedEventCount :one
+-- Atomically increments folded_event_count on an active, non-canceling running
+-- routine_runs row matching routine_revision while enforcing the hard cap of
+-- 20 folded follow-up events.
+UPDATE routine_runs
+SET folded_event_count = folded_event_count + 1,
+    summary = CASE WHEN sqlc.arg(summary)::text <> '' THEN sqlc.arg(summary)::text ELSE summary END,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND routine_id = sqlc.arg(routine_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND routine_revision = sqlc.arg(routine_revision)::bigint
+  AND status = 'running'
+  AND cancellation_requested_at IS NULL
+  AND folded_event_count < 20
+RETURNING *;
+
+-- name: GetMessageRoomIDByID :one
+SELECT room_id
+FROM messages
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;

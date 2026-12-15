@@ -201,7 +201,7 @@ SELECT EXISTS (
     WHERE webhook_id = $1::text
       AND dedupe_key = $2::text
       AND received_at >= $3::timestamptz
-      AND status IN ('accepted', 'routed_subscription', 'routed_proactive', 'routed_room', 'routed_once_wait')
+      AND status IN ('accepted', 'routed_subscription', 'routed_proactive', 'routed_room', 'routed_once_wait', 'routed_event_listener')
 )::boolean
 `
 

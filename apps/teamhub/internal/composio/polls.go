@@ -271,6 +271,8 @@ type OutlookMessage struct {
 	ConversationID string
 	Subject        string
 	From           string
+	FromAddress    string
+	FromName       string
 	To             string
 	CreatedAt      time.Time
 	ReceivedAt     time.Time
@@ -334,7 +336,10 @@ func (c *Client) ListOutlookMessageDelta(ctx context.Context, connectedAccountID
 		out = append(out, OutlookMessage{
 			ID: m.ID, ConversationID: m.ConversationID, Subject: m.Subject, WebLink: m.WebLink, IsRead: m.IsRead,
 			ParentFolderID: m.ParentFolderID, CreatedAt: created, ReceivedAt: received,
-			From: m.From.String(), To: strings.Join(to, ", "),
+			From:        m.From.String(),
+			FromAddress: strings.TrimSpace(m.From.EmailAddress.Address),
+			FromName:    singleLine(m.From.EmailAddress.Name),
+			To:          strings.Join(to, ", "),
 		})
 	}
 	return out, wire.NextLink, wire.DeltaLink, nil

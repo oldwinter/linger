@@ -171,6 +171,42 @@ func (q *Queries) DeleteUndeliveredWakeForRoutineRun(ctx context.Context, arg De
 	return result.RowsAffected(), nil
 }
 
+const deleteUndeliveredWakesForRoutine = `-- name: DeleteUndeliveredWakesForRoutine :execrows
+DELETE FROM proactive_pending_wakes
+WHERE tenant_id=$1::text
+  AND room_id=$2::text
+  AND fired_routine_id=$3::text
+  AND delivered_at IS NULL
+`
+
+type DeleteUndeliveredWakesForRoutineParams struct {
+	TenantID  string `json:"tenant_id"`
+	RoomID    string `json:"room_id"`
+	RoutineID string `json:"routine_id"`
+}
+
+func (q *Queries) DeleteUndeliveredWakesForRoutine(ctx context.Context, arg DeleteUndeliveredWakesForRoutineParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteUndeliveredWakesForRoutine, arg.TenantID, arg.RoomID, arg.RoutineID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteUndeliveredWakesForRoutines = `-- name: DeleteUndeliveredWakesForRoutines :execrows
+DELETE FROM proactive_pending_wakes
+WHERE fired_routine_id=ANY($1::text[])
+  AND delivered_at IS NULL
+`
+
+func (q *Queries) DeleteUndeliveredWakesForRoutines(ctx context.Context, routineIds []string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteUndeliveredWakesForRoutines, routineIds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getAnotherMeDirectRoomAgent = `-- name: GetAnotherMeDirectRoomAgent :one
 SELECT direct.direct_agent_actor_id::text AS agent_actor_id, direct.direct_human_actor_id::text AS human_actor_id
 FROM rooms direct
@@ -310,6 +346,57 @@ func (q *Queries) GetRoomLastConversationAt(ctx context.Context, roomID string) 
 	var column_1 pgtype.Timestamptz
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const getUndeliveredWakeForRoutineRun = `-- name: GetUndeliveredWakeForRoutineRun :one
+SELECT id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, created_at, delivered_at, source, message_id, connection_grant, fired_routine_id, fired_routine_instruction, local_computer_id, deliver_at, urgent, webhook_endpoint_id, external_trigger, routine_run_id
+FROM proactive_pending_wakes
+WHERE tenant_id=$1::text
+  AND room_id=$2::text
+  AND fired_routine_id=$3::text
+  AND routine_run_id=$4::text
+  AND delivered_at IS NULL
+FOR NO KEY UPDATE
+`
+
+type GetUndeliveredWakeForRoutineRunParams struct {
+	TenantID     string `json:"tenant_id"`
+	RoomID       string `json:"room_id"`
+	RoutineID    string `json:"routine_id"`
+	RoutineRunID string `json:"routine_run_id"`
+}
+
+func (q *Queries) GetUndeliveredWakeForRoutineRun(ctx context.Context, arg GetUndeliveredWakeForRoutineRunParams) (ProactivePendingWake, error) {
+	row := q.db.QueryRow(ctx, getUndeliveredWakeForRoutineRun,
+		arg.TenantID,
+		arg.RoomID,
+		arg.RoutineID,
+		arg.RoutineRunID,
+	)
+	var i ProactivePendingWake
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.AuthorActorID,
+		&i.AgentActorID,
+		&i.Body,
+		&i.TrackingItemID,
+		&i.CreatedAt,
+		&i.DeliveredAt,
+		&i.Source,
+		&i.MessageID,
+		&i.ConnectionGrant,
+		&i.FiredRoutineID,
+		&i.FiredRoutineInstruction,
+		&i.LocalComputerID,
+		&i.DeliverAt,
+		&i.Urgent,
+		&i.WebhookEndpointID,
+		&i.ExternalTrigger,
+		&i.RoutineRunID,
+	)
+	return i, err
 }
 
 const insertPendingWake = `-- name: InsertPendingWake :exec
@@ -459,6 +546,34 @@ func (q *Queries) ListRoomConversationWindow(ctx context.Context, arg ListRoomCo
 	return items, nil
 }
 
+const listUndeliveredWakeRoomIDsForRoutines = `-- name: ListUndeliveredWakeRoomIDsForRoutines :many
+SELECT DISTINCT room_id
+FROM proactive_pending_wakes
+WHERE fired_routine_id=ANY($1::text[])
+  AND delivered_at IS NULL
+ORDER BY room_id ASC
+`
+
+func (q *Queries) ListUndeliveredWakeRoomIDsForRoutines(ctx context.Context, routineIds []string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listUndeliveredWakeRoomIDsForRoutines, routineIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var room_id string
+		if err := rows.Scan(&room_id); err != nil {
+			return nil, err
+		}
+		items = append(items, room_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUndeliveredWakeRoomIDsForWebhookEndpoint = `-- name: ListUndeliveredWakeRoomIDsForWebhookEndpoint :many
 SELECT DISTINCT room_id
 FROM proactive_pending_wakes
@@ -589,4 +704,24 @@ type StartConversationWindowProgressParams struct {
 func (q *Queries) StartConversationWindowProgress(ctx context.Context, arg StartConversationWindowProgressParams) error {
 	_, err := q.db.Exec(ctx, startConversationWindowProgress, arg.RoomID, arg.TenantID, arg.JudgedCount)
 	return err
+}
+
+const updateUndeliveredWakeBody = `-- name: UpdateUndeliveredWakeBody :execrows
+UPDATE proactive_pending_wakes
+SET body=$1::text
+WHERE id=$2::text
+  AND delivered_at IS NULL
+`
+
+type UpdateUndeliveredWakeBodyParams struct {
+	Body string `json:"body"`
+	ID   string `json:"id"`
+}
+
+func (q *Queries) UpdateUndeliveredWakeBody(ctx context.Context, arg UpdateUndeliveredWakeBodyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateUndeliveredWakeBody, arg.Body, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

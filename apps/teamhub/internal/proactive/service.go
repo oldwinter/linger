@@ -191,17 +191,18 @@ func (s *Service) WithClock(now func() time.Time) *Service {
 
 // Outcome is what one candidate came to.
 type Outcome struct {
-	Candidate          Candidate                        `json:"candidate"`
-	MessageID          string                           `json:"message_id,omitempty"`
-	Skipped            string                           `json:"skipped,omitempty"`
-	TriageAction       TriageAction                     `json:"triage_action,omitempty"`
-	TriageReason       string                           `json:"triage_reason,omitempty"`
-	TriageFallback     bool                             `json:"triage_fallback,omitempty"`
-	TrackedItemID      string                           `json:"tracked_item_id,omitempty"`
-	CoalescedCount     int                              `json:"coalesced_count,omitempty"`
-	RoutedTasks        []SubscriptionDeliveryOutcome    `json:"routed_tasks,omitempty"`
-	TriggeredOnceWaits []reminder.OnceWaitTriggerResult `json:"triggered_once_waits,omitempty"`
-	WatchPRSwallowed   int                              `json:"watch_pr_swallowed,omitempty"`
+	Candidate               Candidate                             `json:"candidate"`
+	MessageID               string                                `json:"message_id,omitempty"`
+	Skipped                 string                                `json:"skipped,omitempty"`
+	TriageAction            TriageAction                          `json:"triage_action,omitempty"`
+	TriageReason            string                                `json:"triage_reason,omitempty"`
+	TriageFallback          bool                                  `json:"triage_fallback,omitempty"`
+	TrackedItemID           string                                `json:"tracked_item_id,omitempty"`
+	CoalescedCount          int                                   `json:"coalesced_count,omitempty"`
+	RoutedTasks             []SubscriptionDeliveryOutcome         `json:"routed_tasks,omitempty"`
+	TriggeredOnceWaits      []reminder.OnceWaitTriggerResult      `json:"triggered_once_waits,omitempty"`
+	TriggeredEventListeners []reminder.EventListenerTriggerResult `json:"triggered_event_listeners,omitempty"`
+	WatchPRSwallowed        int                                   `json:"watch_pr_swallowed,omitempty"`
 }
 
 // ErrNoDirectRoom means the Human has no ready AnotherMe direct Room.

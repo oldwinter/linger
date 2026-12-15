@@ -43,12 +43,14 @@ import {
   cadenceLabel,
   dayHeading,
   describeCronExpression,
+  formatEventRuleChip,
   formatTimeOfDay,
   formatWhen,
   isCompletedOneShotRoutine,
   isEditableRoutine,
   isInspectableRoutine,
   isScheduled,
+  routineEventRules,
   waitEventSourceLabel,
 } from "./routine-cadence";
 import { laterTodayRunAt } from "./later-today";
@@ -338,12 +340,16 @@ function RoutineAgenda({
         Date.parse(a.cadence.run_at ?? a.next_run_at ?? "9999") -
         Date.parse(b.cadence.run_at ?? b.next_run_at ?? "9999"),
     );
+  const eventListeners = scheduled.filter(
+    (routine) => routine.enabled && routine.cadence.kind === "event_listener",
+  );
   const recurring = scheduled
     .filter(
       (routine) =>
         routine.enabled &&
         routine.cadence.kind !== "once" &&
-        routine.cadence.kind !== "once_wait",
+        routine.cadence.kind !== "once_wait" &&
+        routine.cadence.kind !== "event_listener",
     )
     .sort(
       (a, b) =>
@@ -492,6 +498,21 @@ function RoutineAgenda({
                 />
               );
             })}
+          </ul>
+        </SettingsGroup>
+      ) : null}
+      {eventListeners.length > 0 ? (
+        <SettingsGroup label={t(m.eventListeners)} meta={eventListeners.length}>
+          <ul>
+            {eventListeners.map((routine) => (
+              <RoutineRow
+                {...rowProps}
+                detail={cadenceLabel(routine.cadence, t)}
+                key={routine.id}
+                routine={routine}
+                onOpen={() => onOpen(routine.id)}
+              />
+            ))}
           </ul>
         </SettingsGroup>
       ) : null}
@@ -856,6 +877,8 @@ function InspectableRoutineRow({
   }, [copyState]);
 
   const isCron = routine.cadence.kind === "cron";
+  const isEventListener = routine.cadence.kind === "event_listener";
+  const eventRules = isEventListener ? routineEventRules(routine.cadence) : [];
   const cronExpression = routine.cadence.cron_expression ?? "* * * * *";
   const readableCron = isCron
     ? describeCronExpression(routine.cadence.cron_expression, t)
@@ -904,7 +927,13 @@ function InspectableRoutineRow({
                 {routine.name}
               </span>
               <StatusPill tone={isCron ? "neutral" : "info"}>
-                {t(isCron ? m.badgeCron : m.badgeEventWait)}
+                {t(
+                  isCron
+                    ? m.badgeCron
+                    : isEventListener
+                      ? m.badgeEventListener
+                      : m.badgeEventWait,
+                )}
               </StatusPill>
             </span>
             <span className="mt-0.5 block truncate text-xs leading-[17px] text-muted-foreground">
@@ -988,6 +1017,22 @@ function InspectableRoutineRow({
                     </dd>
                   </>
                 ) : null}
+              </>
+            ) : isEventListener ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(m.detailEventRules)}
+                </dt>
+                <dd className="flex flex-wrap gap-1">
+                  {eventRules.map((rule, index) => (
+                    <span
+                      className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground ring-1 ring-border [overflow-wrap:anywhere]"
+                      key={`${rule.source}.${rule.event}-${index}`}
+                    >
+                      {formatEventRuleChip(rule)}
+                    </span>
+                  ))}
+                </dd>
               </>
             ) : (
               <>

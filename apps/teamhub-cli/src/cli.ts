@@ -215,6 +215,9 @@ export async function runCli(
       );
       return 0;
     }
+    for (const warning of command.warnings ?? []) {
+      dependencies.stderr(`Warning: ${warning}\n`);
+    }
     if (selected.offline) {
       if (!selected.offlineExecute) {
         throw new CliError(

@@ -256,6 +256,21 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 		return wait, nil
 	}
 	deliver, snooze, err := planWakeDelivery(pending, wakeID, now, func(item store.ProactivePendingWake) (bool, error) {
+		if item.FiredRoutineID.Valid && strings.TrimSpace(item.FiredRoutineID.String) != "" {
+			exists, existErr := queries.RoomReminderExists(ctx, store.RoomReminderExistsParams{
+				ID:       item.FiredRoutineID.String,
+				TenantID: item.TenantID,
+			})
+			if existErr != nil {
+				return false, existErr
+			}
+			if !exists {
+				if delErr := queries.DeletePendingWake(ctx, item.ID); delErr != nil {
+					return false, delErr
+				}
+				return false, nil
+			}
+		}
 		authorized, err := CheckPendingWakeAuthorized(ctx, queries, item)
 		if err != nil {
 			return false, err
@@ -406,6 +421,22 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 		}
 		if attached != 1 {
 			return fmt.Errorf("quiet wake %s failed to attach message %s to routine run %s (updated %d rows)", wake.ID, created.Message.ID, wake.RoutineRunID.String, attached)
+		}
+		var foldKey pgtype.Text
+		if wake.FiredRoutineID.Valid && strings.TrimSpace(wake.FiredRoutineID.String) != "" {
+			if runRow, runErr := queries.GetRoutineRun(ctx, store.GetRoutineRunParams{
+				ID:        wake.RoutineRunID.String,
+				RoutineID: wake.FiredRoutineID.String,
+				TenantID:  wake.TenantID,
+				RoomID:    wake.RoomID,
+			}); runErr == nil {
+				foldKey = runRow.FoldKey
+			} else if !errors.Is(runErr, pgx.ErrNoRows) {
+				return runErr
+			}
+		}
+		if err := recordRoutineRunMessageTx(ctx, queries, wake.RoutineRunID.String, wake.TenantID, created.Message.ID, foldKey); err != nil {
+			return err
 		}
 	}
 	return queries.MarkWakeDelivered(ctx, store.MarkWakeDeliveredParams{ID: wake.ID, MessageID: created.Message.ID})

@@ -80,6 +80,9 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 
 	allowedCases := []string{
 		`teamhub automation create --name "Standup" --daily 09:00 --timezone UTC --content "Summarize"`,
+		`teamhub automation create --name "PR Watcher" --on 'github.ci_failed in=oldwinter/linger' --on 'github.pr_opened in=oldwinter/linger from=me' --content "Triage"`,
+		`teamhub automation update routine_1 --on "github.comment in=oldwinter/linger contains='help me'"`,
+		`teamhub routine create --name "Webhook Listener" --on 'webhook.call webhook_id=wh_opaque_1234' --content "Handle"`,
 		`teamhub automation create --name "Deploy wait" --content "Check" --work-item wi_1 --effort high --missed-run-grace 30 --runs-in fresh_session --results-to none --wait-run https://github.com/oldwinter/linger/actions/runs/123 --wait-conclusion failure`,
 		`teamhub routine create --name "Standup" --in 30m --content "Ping team"`,
 		`teamhub automation update routine_1 --name "New" --no-precheck --no-work-item --no-effort`,
@@ -126,6 +129,9 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		`teamhub routine update routine_1 --precheck "whoami"`,
 		`teamhub routine update --precheck="id" routine_1`,
 		`teamhub automation create --name "Check" --work-item wi_1 --effort high --runs-in fresh_session --results-to none --in 10m --content "Go" --precheck "git status"`,
+		`teamhub automation create --name "PR Watcher" --on 'github.ci_failed in=oldwinter/linger' --content "Triage" --precheck "git status"`,
+		`teamhub automation create --precheck="id" --name "PR Watcher" --on 'webhook.call webhook_id=wh_opaque_1234' --content "Handle"`,
+		`teamhub routine update routine_1 --on 'github.labeled label=bug' --precheck "whoami"`,
 		`teamhub automation update routine_1 --effort xhigh --precheck="git status"`,
 		// P2-11: Global precheck guard MUST judge --precheck on EVERY automation/routine/memory/look-around subcommand.
 		`teamhub automation cancel-run routine_1 --run rrun_1 --precheck=sample`,

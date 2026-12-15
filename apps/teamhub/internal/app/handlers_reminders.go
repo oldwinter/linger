@@ -2,10 +2,12 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
@@ -35,9 +37,13 @@ func (a *App) listTenantRoutines(c *gin.Context) {
 	if a.writeReminderError(c, "list tenant Routines", err) {
 		return
 	}
+	viewerActorID, err := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, tenantID)
+	if a.writeReminderError(c, "resolve Routine viewer", err) {
+		return
+	}
 	items := make([]httpapi.Routine, 0, len(page.Items))
 	for _, item := range page.Items {
-		items = append(items, reminderModel(item))
+		items = append(items, reminderModelForViewer(item, viewerActorID))
 	}
 	c.JSON(http.StatusOK, httpapi.RoutinePage{Items: items, Page: pageMeta(page.HasMore, page.NextCursor)})
 }
@@ -61,7 +67,7 @@ func (a *App) listRoomRoutines(c *gin.Context) {
 	}
 	items := make([]httpapi.Routine, 0, len(page.Items))
 	for _, item := range page.Items {
-		items = append(items, reminderModel(item))
+		items = append(items, reminderModelForViewer(item, authority.ActorID))
 	}
 	c.JSON(http.StatusOK, httpapi.RoutinePage{Items: items, Page: pageMeta(page.HasMore, page.NextCursor)})
 }
@@ -76,13 +82,18 @@ func (a *App) createRoomRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "create Reminder", err) {
 		return
 	}
+	if err := a.verifyHumanEventRuleWebhooks(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"), "", input.Cadence); err != nil {
+		a.writeReminderError(c, "create Reminder", err)
+		return
+	}
 	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
 	result, err := a.reminders.Create(c, caller, c.Param("roomId"), "", nil, input)
 	if a.writeReminderError(c, "create Reminder", err) {
 		return
 	}
+	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
 	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
-	writeReminderResult(c, result)
+	writeReminderResultForViewer(c, result, viewerActorID)
 }
 
 func (a *App) updateRoutine(c *gin.Context) {
@@ -100,14 +111,21 @@ func (a *App) updateRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "update Reminder", err) {
 		return
 	}
+	if input.Cadence != nil {
+		if err := a.verifyHumanEventRuleWebhooks(c.Request.Context(), currentPrincipal(c).Session.AccountID, "", c.Param("routineId"), *input.Cadence); err != nil {
+			a.writeReminderError(c, "update Reminder", err)
+			return
+		}
+	}
 	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
 	a.captureVaultPreMutationByRoutineID(c, c.Param("routineId"), vaultmirror.TriggerPreRoutinesEdit, "")
 	result, err := a.reminders.Update(c, caller, c.Param("routineId"), "", nil, input)
 	if a.writeReminderError(c, "update Reminder", err) {
 		return
 	}
+	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
 	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
-	writeReminderResult(c, result)
+	writeReminderResultForViewer(c, result, viewerActorID)
 }
 
 func (a *App) deleteRoutine(c *gin.Context) {
@@ -132,7 +150,8 @@ func (a *App) runRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "run Routine", err) {
 		return
 	}
-	writeReminderResult(c, result)
+	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
+	writeReminderResultForViewer(c, result, viewerActorID)
 }
 
 func (a *App) listRoutineRuns(c *gin.Context) {
@@ -301,6 +320,9 @@ func mentionPatch(payload []byte) (*string, bool) {
 }
 
 func reminderCadence(value httpapi.RoutineCadence) (reminder.Cadence, error) {
+	if !reminder.IsCanonicalScheduleKind(string(value.Kind)) {
+		return reminder.Cadence{}, reminder.ErrInvalid
+	}
 	cadence := reminder.Cadence{
 		Kind: string(value.Kind), Timezone: value.Timezone, Hour: value.Hour,
 		Minute: value.Minute, RunAt: value.RunAt,
@@ -316,6 +338,9 @@ func reminderCadence(value httpapi.RoutineCadence) (reminder.Cadence, error) {
 	}
 	if value.WaitEventKinds != nil {
 		cadence.WaitEventKinds = append([]string(nil), (*value.WaitEventKinds)...)
+	}
+	if value.EventRules != nil {
+		cadence.EventRules = publicEventRulesFromAPI(*value.EventRules)
 	}
 	if value.Weekdays != nil {
 		cadence.Weekdays = make([]string, 0, len(*value.Weekdays))
@@ -347,7 +372,24 @@ func reminderCadence(value httpapi.RoutineCadence) (reminder.Cadence, error) {
 	return cadence, nil
 }
 
+func effectiveEventListenerOwnerID(value reminder.Reminder) string {
+	if owner := strings.TrimSpace(value.EventOwnerActorID); owner != "" {
+		return owner
+	}
+	return strings.TrimSpace(value.CreatedByActorID)
+}
+
+func canViewEventRuleWebhookID(value reminder.Reminder, viewerActorID string) bool {
+	viewer := strings.TrimSpace(viewerActorID)
+	owner := effectiveEventListenerOwnerID(value)
+	return viewer != "" && owner != "" && viewer == owner
+}
+
 func reminderModel(value reminder.Reminder) httpapi.Routine {
+	return reminderModelForViewer(value, "")
+}
+
+func reminderModelForViewer(value reminder.Reminder, viewerActorID string) httpapi.Routine {
 	model := httpapi.Routine{
 		Id: value.ID, RoomId: value.RoomID,
 		CreatedByActorId: value.CreatedByActorID, Name: value.Name, Instruction: reminder.StripWatchPRState(value.Instruction),
@@ -356,7 +398,7 @@ func reminderModel(value reminder.Reminder) httpapi.Routine {
 	if value.Listener != nil {
 		model.Listener = &httpapi.RoutineListener{App: httpapi.RoutineListenerApp(value.Listener.App)}
 	} else {
-		cadence := reminderCadenceModel(value.Cadence)
+		cadence := reminderCadenceModel(value.Cadence, canViewEventRuleWebhookID(value, viewerActorID))
 		model.Cadence = &cadence
 	}
 	if value.MentionActorID != nil {
@@ -414,7 +456,7 @@ func reminderModel(value reminder.Reminder) httpapi.Routine {
 	return model
 }
 
-func reminderCadenceModel(value reminder.Cadence) httpapi.RoutineCadence {
+func reminderCadenceModel(value reminder.Cadence, includeWebhookID bool) httpapi.RoutineCadence {
 	model := httpapi.RoutineCadence{
 		Kind: httpapi.RoutineCadenceKind(value.Kind), Timezone: value.Timezone,
 		Hour: value.Hour, Minute: value.Minute, RunAt: value.RunAt,
@@ -453,13 +495,153 @@ func reminderCadenceModel(value reminder.Cadence) httpapi.RoutineCadence {
 		kinds := append([]string(nil), value.WaitEventKinds...)
 		model.WaitEventKinds = &kinds
 	}
+	if len(value.EventRules) > 0 {
+		rules := publicEventRulesToAPI(value.EventRules, includeWebhookID)
+		model.EventRules = &rules
+	}
 	return model
 }
 
-// writeReminderResult renders a replay from its stored Routine like the first
-// response, so an app listener replays without a cadence.
-func writeReminderResult(c *gin.Context, result reminder.Result) {
-	c.JSON(result.Status, reminderModel(result.Value))
+func publicEventRulesFromAPI(items []httpapi.RoutineEventRule) []reminder.EventRule {
+	out := make([]reminder.EventRule, 0, len(items))
+	for _, item := range items {
+		rule := reminder.EventRule{
+			Source: string(item.Source),
+			Event:  item.Event,
+		}
+		if item.In != nil {
+			rule.In = append([]string(nil), (*item.In)...)
+		}
+		if item.Subject != nil {
+			rule.Subject = *item.Subject
+		}
+		if item.Contains != nil {
+			rule.Contains = *item.Contains
+		}
+		if item.From != nil {
+			rule.From = append([]string(nil), (*item.From)...)
+		}
+		if item.Except != nil {
+			rule.Except = append([]string(nil), (*item.Except)...)
+		}
+		if item.Label != nil {
+			rule.Label = *item.Label
+		}
+		if item.Project != nil {
+			rule.Project = *item.Project
+		}
+		if item.WebhookId != nil {
+			rule.WebhookID = *item.WebhookId
+		}
+		out = append(out, rule)
+	}
+	return out
+}
+
+func redactEventRuleStringSlice(values []string, extraSecret string) []string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = reminder.RedactEventRuleText(v, extraSecret)
+	}
+	return out
+}
+
+func publicEventRulesToAPI(items []reminder.EventRule, includeWebhookID bool) []httpapi.RoutineEventRule {
+	out := make([]httpapi.RoutineEventRule, 0, len(items))
+	for _, item := range items {
+		model := httpapi.RoutineEventRule{
+			Source: httpapi.RoutineEventRuleSource(item.Source),
+			Event:  item.Event,
+		}
+		if len(item.In) > 0 {
+			in := redactEventRuleStringSlice(item.In, item.WebhookID)
+			model.In = &in
+		}
+		if item.Subject != "" {
+			s := reminder.RedactEventRuleText(item.Subject, item.WebhookID)
+			model.Subject = &s
+		}
+		if item.Contains != "" {
+			c := reminder.RedactEventRuleText(item.Contains, item.WebhookID)
+			model.Contains = &c
+		}
+		if len(item.From) > 0 {
+			from := redactEventRuleStringSlice(item.From, item.WebhookID)
+			model.From = &from
+		}
+		if len(item.Except) > 0 {
+			except := redactEventRuleStringSlice(item.Except, item.WebhookID)
+			model.Except = &except
+		}
+		if item.Label != "" {
+			l := reminder.RedactEventRuleText(item.Label, item.WebhookID)
+			model.Label = &l
+		}
+		if item.Project != "" {
+			p := reminder.RedactEventRuleText(item.Project, item.WebhookID)
+			model.Project = &p
+		}
+		if item.WebhookID != "" {
+			w := "[redacted]"
+			if includeWebhookID {
+				w = item.WebhookID
+			}
+			model.WebhookId = &w
+		}
+		out = append(out, model)
+	}
+	return out
+}
+
+func (a *App) verifyHumanEventRuleWebhooks(
+	ctx context.Context,
+	accountID, roomID, routineID string,
+	cadence reminder.Cadence,
+) error {
+	if cadence.Kind != "event_listener" || a.webhooks == nil {
+		return nil
+	}
+	hasWebhook := false
+	for _, r := range cadence.EventRules {
+		if strings.TrimSpace(r.WebhookID) != "" {
+			hasWebhook = true
+			break
+		}
+	}
+	if !hasWebhook {
+		return nil
+	}
+	if roomID == "" && routineID != "" {
+		resolvedRoomID, err := a.reminders.RoomIDForHumanRoutine(ctx, accountID, routineID)
+		if err != nil {
+			return err
+		}
+		roomID = resolvedRoomID
+	}
+	authority, err := a.reminders.HumanRoomAuthority(ctx, accountID, roomID)
+	if err != nil {
+		return err
+	}
+	whAuth, err := a.webhooks.HumanAuthority(ctx, accountID, authority.TenantID)
+	if err != nil {
+		return reminder.ErrEventRuleInvalid
+	}
+	for _, r := range cadence.EventRules {
+		whID := strings.TrimSpace(r.WebhookID)
+		if whID == "" {
+			continue
+		}
+		if _, err := a.webhooks.Get(ctx, whAuth, whID); err != nil {
+			return reminder.ErrEventRuleInvalid
+		}
+	}
+	return nil
+}
+
+// writeReminderResultForViewer renders a replay from its stored Routine like
+// the first response, applying viewer-scoped event rule redaction.
+func writeReminderResultForViewer(c *gin.Context, result reminder.Result, viewerActorID string) {
+	c.JSON(result.Status, reminderModelForViewer(result.Value, viewerActorID))
 }
 
 type sanitizedRoutineRunFields struct {
@@ -520,7 +702,16 @@ func publicRoutineRunModel(run reminder.RoutineRun) httpapi.RoutineRun {
 	model.TriggerPayloadSummary = sanitized.TriggerPayloadSummary
 	model.RunSessionId = run.RunSessionID
 	model.MessageId = run.MessageID
+	model.FoldedEventCount = routineRunFoldedEventCountPtr(run)
 	return model
+}
+
+func routineRunFoldedEventCountPtr(run reminder.RoutineRun) *int {
+	if run.FoldedEventCount > 0 || run.TriggerKind == reminder.RunTriggerEventListener {
+		count := run.FoldedEventCount
+		return &count
+	}
+	return nil
 }
 
 func (a *App) writeReminderError(c *gin.Context, action string, err error) bool {
@@ -534,6 +725,8 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine cron expression must be a valid 5-field cron expression")
 	case errors.Is(err, reminder.ErrWaitEventInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine once_wait schedule requires a valid event source, event key, and future deadline")
+	case errors.Is(err, reminder.ErrEventRuleInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine event_listener requires 1-8 valid event rules with supported sources, events, and filters")
 	case errors.Is(err, reminder.ErrWatchPRInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Watch-PR requires a valid GitHub PR reference (owner/repo#n or URL), max_attempts 1-3, and a future horizon up to 7 days")
 	case errors.Is(err, reminder.ErrModelOverrideInvalid):

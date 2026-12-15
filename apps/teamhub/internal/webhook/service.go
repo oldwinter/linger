@@ -968,6 +968,8 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		}
 		if len(fast.TriggeredOnceWaits) > 0 {
 			result.TriggeredRoutineID = fast.TriggeredOnceWaits[0].RoutineID
+		} else if len(fast.TriggeredEventListeners) > 0 {
+			result.TriggeredRoutineID = fast.TriggeredEventListeners[0].RoutineID
 		}
 		return result, nil
 	}
@@ -986,6 +988,20 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		}, nil
 	}
 
+	if len(fast.TriggeredEventListeners) > 0 {
+		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "routed_event_listener", http.StatusAccepted, ""); err != nil {
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{
+			DeliveryID:         deliveryID,
+			Status:             "routed_event_listener",
+			EventType:          parsed.EventType,
+			SubjectKey:         parsed.SubjectKey,
+			TriggeredRoutineID: fast.TriggeredEventListeners[0].RoutineID,
+			MessageID:          fast.TriggeredEventListeners[0].MessageID,
+		}, nil
+	}
+
 	if fast.WatchPRSwallowed > 0 {
 		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "filtered_out", http.StatusAccepted, "watch_pr_swallowed"); err != nil {
 			return ReceiveResult{}, err
@@ -1000,6 +1016,18 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 
 	if fast.SkippedNonHumanEnded > 0 {
 		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "filtered_out", http.StatusAccepted, "subscription_skipped_non_human_ended"); err != nil {
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{
+			DeliveryID: deliveryID,
+			Status:     "filtered_out",
+			EventType:  parsed.EventType,
+			SubjectKey: parsed.SubjectKey,
+		}, nil
+	}
+
+	if fast.SkippedEventListeners > 0 {
+		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "filtered_out", http.StatusAccepted, "event_listener_skipped_overlap"); err != nil {
 			return ReceiveResult{}, err
 		}
 		return ReceiveResult{

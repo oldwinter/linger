@@ -73,20 +73,59 @@ type GitHubRef struct {
 
 // LinearRef identifies one Linear issue carried on a proactive Event.
 type LinearRef struct {
-	TeamKey   string `json:"team_key"`
-	Number    int64  `json:"number"`
-	EventType string `json:"event_type,omitempty"`
-	CommentID string `json:"comment_id,omitempty"`
+	TeamKey     string `json:"team_key"`
+	Number      int64  `json:"number"`
+	EventType   string `json:"event_type,omitempty"`
+	CommentID   string `json:"comment_id,omitempty"`
+	ProjectName string `json:"project_name,omitempty"`
+	ProjectID   string `json:"project_id,omitempty"`
+}
+
+// SlackRef carries structured Slack metadata for persistent event listener matching.
+type SlackRef struct {
+	Channel   string `json:"channel,omitempty"`
+	ChannelID string `json:"channel_id,omitempty"`
+	ThreadID  string `json:"thread_id,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
+	Sender    string `json:"sender,omitempty"`
+	EventKind string `json:"event_kind,omitempty"`
+	IsMention bool   `json:"is_mention,omitempty"`
+	Reaction  string `json:"reaction,omitempty"`
+	IsOnMine  bool   `json:"is_on_mine,omitempty"`
+}
+
+// MailRef carries structured mail metadata for persistent event listener matching.
+type MailRef struct {
+	ThreadID       string   `json:"thread_id,omitempty"`
+	MessageID      string   `json:"message_id,omitempty"`
+	From           string   `json:"from,omitempty"`
+	FromAddress    string   `json:"from_address,omitempty"`
+	FromName       string   `json:"from_name,omitempty"`
+	FromStructured bool     `json:"from_structured,omitempty"`
+	To             string   `json:"to,omitempty"`
+	Subject        string   `json:"subject,omitempty"`
+	LabelIDs       []string `json:"label_ids,omitempty"`
+}
+
+// CalendarRef carries structured calendar metadata for persistent event listener matching.
+type CalendarRef struct {
+	EventID   string `json:"event_id,omitempty"`
+	Change    string `json:"change,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	Organizer string `json:"organizer,omitempty"`
+	Location  string `json:"location,omitempty"`
 }
 
 // WebhookRef identifies one inbound Webhook delivery and optional subject
 // folding key carried on a proactive Event.
 type WebhookRef struct {
-	WebhookID  string `json:"webhook_id"`
-	Adapter    string `json:"adapter"`
-	EventType  string `json:"event_type,omitempty"`
-	SubjectKey string `json:"subject_key,omitempty"`
-	DeliveryID string `json:"delivery_id,omitempty"`
+	WebhookID   string `json:"webhook_id"`
+	Adapter     string `json:"adapter"`
+	EventType   string `json:"event_type,omitempty"`
+	SubjectKey  string `json:"subject_key,omitempty"`
+	BareSubject string `json:"bare_subject,omitempty"`
+	DeliveryID  string `json:"delivery_id,omitempty"`
+	DedupeKey   string `json:"dedupe_key,omitempty"`
 }
 
 // EventActorKind classifies who or what produced an outside proactive event.
@@ -113,6 +152,7 @@ type EventActor struct {
 	DisplayName   string         `json:"display_name,omitempty"`
 	Email         string         `json:"email,omitempty"`
 	AutoSubmitted bool           `json:"auto_submitted,omitempty"`
+	IsSelf        bool           `json:"is_self,omitempty"`
 }
 
 const (
@@ -759,6 +799,8 @@ type LinearEventInput struct {
 	Number            int64
 	EventType         string
 	CommentID         string
+	ProjectName       string
+	ProjectID         string
 	State             string
 	Summary           string
 	Urgent            bool
@@ -793,10 +835,12 @@ func LinearEvent(input LinearEventInput) (Event, error) {
 		Urgent:            input.Urgent,
 		Actor:             input.Actor,
 		Linear: &LinearRef{
-			TeamKey:   strings.ToLower(strings.TrimSpace(input.TeamKey)),
-			Number:    input.Number,
-			EventType: kind,
-			CommentID: strings.TrimSpace(input.CommentID),
+			TeamKey:     strings.ToLower(strings.TrimSpace(input.TeamKey)),
+			Number:      input.Number,
+			EventType:   kind,
+			CommentID:   strings.TrimSpace(input.CommentID),
+			ProjectName: strings.TrimSpace(input.ProjectName),
+			ProjectID:   strings.TrimSpace(input.ProjectID),
 		},
 	}, nil
 }
@@ -810,6 +854,7 @@ type WebhookEventInput struct {
 	EventType         string
 	SubjectKey        string
 	DeliveryID        string
+	DedupeKey         string
 	State             string
 	Summary           string
 	Urgent            bool
@@ -822,10 +867,13 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 	if hookID == "" {
 		return Event{}, ErrInvalidEvent
 	}
-	externalID := strings.TrimSpace(input.DeliveryID)
+	deliveryID := strings.TrimSpace(input.DeliveryID)
+	dedupeKey := strings.TrimSpace(input.DedupeKey)
+	externalID := firstNonEmpty(deliveryID, dedupeKey)
+	bareSubject := strings.TrimSpace(input.SubjectKey)
 	var subjectNorm string
-	if strings.TrimSpace(input.SubjectKey) != "" {
-		key, err := NormalizeWebhookSubscriptionKey(hookID, input.SubjectKey)
+	if bareSubject != "" {
+		key, err := NormalizeWebhookSubscriptionKey(hookID, bareSubject)
 		if err != nil {
 			return Event{}, err
 		}
@@ -842,7 +890,7 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 	}
 	state := strings.TrimSpace(input.State)
 	if state == "" {
-		state = strings.TrimSpace(input.DeliveryID)
+		state = firstNonEmpty(dedupeKey, deliveryID)
 	}
 	return Event{
 		WebhookEndpointID: hookID,
@@ -856,11 +904,13 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 		Urgent:            input.Urgent,
 		Actor:             input.Actor,
 		Webhook: &WebhookRef{
-			WebhookID:  hookID,
-			Adapter:    strings.ToLower(strings.TrimSpace(input.Adapter)),
-			EventType:  kind,
-			SubjectKey: subjectNorm,
-			DeliveryID: strings.TrimSpace(input.DeliveryID),
+			WebhookID:   hookID,
+			Adapter:     strings.ToLower(strings.TrimSpace(input.Adapter)),
+			EventType:   kind,
+			SubjectKey:  subjectNorm,
+			BareSubject: bareSubject,
+			DeliveryID:  deliveryID,
+			DedupeKey:   dedupeKey,
 		},
 	}, nil
 }
@@ -909,10 +959,45 @@ func ClassifyEventActor(event Event) EventActorKind {
 			return EventActorAutomated
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(event.Source), reminder.ListenerSlack) && event.Actor != nil {
+		if isSlackBotActor(event.Actor) {
+			return EventActorBot
+		}
+	}
 	if event.Actor != nil && event.Actor.Kind == EventActorHuman {
 		return EventActorHuman
 	}
 	return EventActorUnknown
+}
+
+func isSlackBotActor(actor *EventActor) bool {
+	if actor == nil {
+		return false
+	}
+	for _, raw := range []string{actor.ID, actor.Handle, actor.DisplayName} {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		if norm == "" {
+			continue
+		}
+		if norm == "uslackbot" || norm == "slackbot" || strings.HasPrefix(norm, "bot:") || strings.HasSuffix(norm, "[bot]") || strings.HasPrefix(norm, "b0") && len(norm) >= 9 {
+			return true
+		}
+	}
+	return false
+}
+
+func slackActorFromSender(sender string) *EventActor {
+	trimmed := strings.TrimSpace(sender)
+	if trimmed == "" {
+		return nil
+	}
+	actor := &EventActor{ID: trimmed, Handle: trimmed}
+	if isSlackBotActor(actor) {
+		actor.Kind = EventActorBot
+		return actor
+	}
+	actor.Kind = EventActorHuman
+	return actor
 }
 
 // IsHumanAuthoredEvent reports whether an outside event is verified to be
@@ -929,10 +1014,10 @@ func mailActorFromHeader(fromHeader string, autoSubmitted bool) *EventActor {
 	actor := &EventActor{AutoSubmitted: autoSubmitted}
 	if fromHeader != "" {
 		if parsed, err := mail.ParseAddress(fromHeader); err == nil {
-			actor.Email = strings.ToLower(strings.TrimSpace(parsed.Address))
+			actor.Email = normalizeStructuredEmailAddress(parsed.Address)
 			actor.DisplayName = strings.TrimSpace(parsed.Name)
-		} else if strings.Contains(fromHeader, "@") && !strings.ContainsAny(fromHeader, " \t\r\n<>") {
-			actor.Email = strings.ToLower(fromHeader)
+		} else {
+			actor.Email = normalizeStructuredEmailAddress(fromHeader)
 		}
 	}
 	switch {

@@ -29,13 +29,19 @@ const (
 // CoalescedFollowUp is one secondary event folded into a primary Event sharing
 // the same (tenant, owner, source, external_id, authority) thread key.
 type CoalescedFollowUp struct {
-	State    string      `json:"state,omitempty"`
-	Kind     string      `json:"kind,omitempty"`
-	Summary  string      `json:"summary"`
-	OccursAt *time.Time  `json:"occurs_at,omitempty"`
-	AllDay   bool        `json:"all_day,omitempty"`
-	Urgent   bool        `json:"urgent,omitempty"`
-	Actor    *EventActor `json:"actor,omitempty"`
+	State    string       `json:"state,omitempty"`
+	Kind     string       `json:"kind,omitempty"`
+	Summary  string       `json:"summary"`
+	OccursAt *time.Time   `json:"occurs_at,omitempty"`
+	AllDay   bool         `json:"all_day,omitempty"`
+	Urgent   bool         `json:"urgent,omitempty"`
+	Actor    *EventActor  `json:"actor,omitempty"`
+	Slack    *SlackRef    `json:"slack,omitempty"`
+	Mail     *MailRef     `json:"mail,omitempty"`
+	Calendar *CalendarRef `json:"calendar,omitempty"`
+	GitHub   *GitHubRef   `json:"github,omitempty"`
+	Linear   *LinearRef   `json:"linear,omitempty"`
+	Webhook  *WebhookRef  `json:"webhook,omitempty"`
 }
 
 func eventCoalesceKey(event Event) string {
@@ -64,101 +70,232 @@ func eventAuthorityKey(event Event) string {
 }
 
 // CoalesceEvents deterministically folds multiple events sharing the same
-// (tenant, owner, source, external_id, authority) into one combined Event with
-// secondary items attached in FollowUps. Distinct threads preserve arrival order.
+// (tenant, owner, source, external_id, authority) into combined Event chunks
+// with up to maxCoalescedFollowUps secondary items attached in FollowUps.
+// Bursts exceeding one chunk are split losslessly into subsequent chunks rather
+// than dropping trailing events. Distinct threads preserve arrival order.
 func CoalesceEvents(events []Event) []Event {
-	if len(events) <= 1 {
+	if len(events) == 0 {
 		return events
 	}
-	type group struct {
+	if len(events) == 1 && len(events[0].FollowUps) <= maxCoalescedFollowUps {
+		return events
+	}
+	type chunk struct {
 		primary      Event
-		seenPairs    map[string]struct{}
 		states       []string
-		overflow     int
 		coalescedAny bool
 	}
-	order := make([]string, 0, len(events))
-	groups := make(map[string]*group, len(events))
+	chunks := make([]*chunk, 0, len(events))
+	activeByKey := make(map[string]*chunk, len(events))
+	seenByKey := make(map[string]map[string]struct{}, len(events))
 
-	appendFollowUp := func(g *group, state, kind, summary string, occursAt *time.Time, allDay, urgent bool, actor *EventActor) {
-		trimmed := strings.TrimSpace(summary)
-		if trimmed == "" {
-			return
+	startChunk := func(key string, ev Event) *chunk {
+		primary := ev
+		primary.FollowUps = nil
+		if !primary.PrimaryActorCaptured {
+			primary.PrimaryActor = ev.Actor
+			primary.PrimaryActorCaptured = true
+			primary.PrimaryState = strings.TrimSpace(ev.State)
 		}
-		pairKey := strings.TrimSpace(state) + "\x00" + trimmed
-		if _, dup := g.seenPairs[pairKey]; dup {
-			return
+		primaryState := primary.PrimaryState
+		if primaryState == "" {
+			primaryState = strings.TrimSpace(ev.State)
 		}
-		g.seenPairs[pairKey] = struct{}{}
-		g.coalescedAny = true
-		if trimmedState := strings.TrimSpace(state); trimmedState != "" {
-			g.states = append(g.states, trimmedState)
+		c := &chunk{primary: primary}
+		if primaryState != "" {
+			c.states = append(c.states, primaryState)
 		}
-		if urgent {
-			g.primary.Urgent = true
-		}
-		if actor != nil && actor.Kind == EventActorHuman {
-			g.primary.Actor = actor
-		}
-		if len(g.primary.FollowUps) >= maxCoalescedFollowUps {
-			g.overflow++
-			return
-		}
-		g.primary.FollowUps = append(g.primary.FollowUps, CoalescedFollowUp{
-			State:    strings.TrimSpace(state),
-			Kind:     strings.TrimSpace(kind),
-			Summary:  truncateRunes(trimmed, maxEventSummaryRunes),
-			OccursAt: occursAt,
-			AllDay:   allDay,
-			Urgent:   urgent,
-			Actor:    actor,
-		})
+		activeByKey[key] = c
+		chunks = append(chunks, c)
+		return c
 	}
 
-	for _, ev := range events {
-		key := eventCoalesceKey(ev)
-		g, exists := groups[key]
-		if !exists {
-			primary := ev
-			primary.FollowUps = nil
-			g = &group{
-				primary:   primary,
-				seenPairs: make(map[string]struct{}),
+	for _, inputEv := range events {
+		for idx, raw := range ExpandCoalescedEvents(inputEv) {
+			key := eventCoalesceKey(raw)
+			trimmedSummary := strings.TrimSpace(raw.Summary)
+			if idx > 0 && trimmedSummary == "" {
+				continue
 			}
-			primaryPair := strings.TrimSpace(ev.State) + "\x00" + strings.TrimSpace(ev.Summary)
-			g.seenPairs[primaryPair] = struct{}{}
-			if trimmedState := strings.TrimSpace(ev.State); trimmedState != "" {
-				g.states = append(g.states, trimmedState)
+			evState := strings.TrimSpace(raw.State)
+			if raw.PrimaryState != "" {
+				evState = raw.PrimaryState
 			}
-			for _, fu := range ev.FollowUps {
-				appendFollowUp(g, fu.State, fu.Kind, fu.Summary, fu.OccursAt, fu.AllDay, fu.Urgent, fu.Actor)
+			pairKey := evState + "\x00" + trimmedSummary
+			seen := seenByKey[key]
+			if seen == nil {
+				seen = make(map[string]struct{})
+				seenByKey[key] = seen
 			}
-			groups[key] = g
-			order = append(order, key)
-			continue
-		}
-		appendFollowUp(g, ev.State, ev.Kind, ev.Summary, ev.OccursAt, ev.AllDay, ev.Urgent, ev.Actor)
-		for _, fu := range ev.FollowUps {
-			appendFollowUp(g, fu.State, fu.Kind, fu.Summary, fu.OccursAt, fu.AllDay, fu.Urgent, fu.Actor)
-		}
-	}
+			if _, dup := seen[pairKey]; dup {
+				continue
+			}
+			seen[pairKey] = struct{}{}
 
-	result := make([]Event, 0, len(order))
-	for _, key := range order {
-		g := groups[key]
-		if g.overflow > 0 {
-			g.primary.FollowUps = append(g.primary.FollowUps, CoalescedFollowUp{
-				Kind:    "coalesced_overflow",
-				Summary: fmt.Sprintf("(%d additional burst event(s) omitted)", g.overflow),
+			c, exists := activeByKey[key]
+			if !exists {
+				startChunk(key, raw)
+				continue
+			}
+			if trimmedSummary == "" {
+				continue
+			}
+			if len(c.primary.FollowUps) >= maxCoalescedFollowUps {
+				startChunk(key, raw)
+				continue
+			}
+
+			evActor := raw.Actor
+			if raw.PrimaryActorCaptured {
+				evActor = raw.PrimaryActor
+			}
+			c.coalescedAny = true
+			if evState != "" {
+				c.states = append(c.states, evState)
+			}
+			if raw.Urgent {
+				c.primary.Urgent = true
+			}
+			// Promote a human follow-up actor onto primary only when primary is not
+			// already attributed to a human (so triage/subscription keeps human-ness
+			// while never overwriting human A with human B).
+			if evActor != nil && evActor.Kind == EventActorHuman && (c.primary.Actor == nil || c.primary.Actor.Kind != EventActorHuman) {
+				c.primary.Actor = evActor
+			}
+			c.primary.FollowUps = append(c.primary.FollowUps, CoalescedFollowUp{
+				State:    evState,
+				Kind:     strings.TrimSpace(raw.Kind),
+				Summary:  truncateRunes(trimmedSummary, maxEventSummaryRunes),
+				OccursAt: raw.OccursAt,
+				AllDay:   raw.AllDay,
+				Urgent:   raw.Urgent,
+				Actor:    evActor,
+				Slack:    raw.Slack,
+				Mail:     raw.Mail,
+				Calendar: raw.Calendar,
+				GitHub:   raw.GitHub,
+				Linear:   raw.Linear,
+				Webhook:  raw.Webhook,
 			})
 		}
-		if g.coalescedAny && len(g.states) > 1 {
-			sum := sha256.Sum256([]byte(strings.Join(g.states, "\x00")))
-			g.primary.State = "coalesced:" + hex.EncodeToString(sum[:12])
+	}
+
+	result := make([]Event, 0, len(chunks))
+	for _, c := range chunks {
+		if c.coalescedAny && len(c.states) > 1 {
+			sum := sha256.Sum256([]byte(strings.Join(c.states, "\x00")))
+			c.primary.State = "coalesced:" + hex.EncodeToString(sum[:12])
 		}
-		result = append(result, g.primary)
+		result = append(result, c.primary)
 	}
 	return result
+}
+
+// ExpandCoalescedEvents splits a burst-coalesced Event back into its individual
+// raw events (preserving each item's own Actor, Summary, State, and connector
+// refs) so `--on` event listener rules match each raw event accurately before
+// per-listener folding runs.
+func ExpandCoalescedEvents(event Event) []Event {
+	if len(event.FollowUps) == 0 {
+		return []Event{event}
+	}
+	out := make([]Event, 0, 1+len(event.FollowUps))
+	primary := event
+	primary.FollowUps = nil
+	if event.PrimaryActorCaptured {
+		primary.Actor = event.PrimaryActor
+	}
+	if strings.TrimSpace(event.PrimaryState) != "" {
+		primary.State = strings.TrimSpace(event.PrimaryState)
+	}
+	primary.PrimaryActor = nil
+	primary.PrimaryActorCaptured = false
+	primary.PrimaryState = ""
+	out = append(out, primary)
+
+	for _, fu := range event.FollowUps {
+		if strings.EqualFold(strings.TrimSpace(fu.Kind), "coalesced_overflow") {
+			continue
+		}
+		child := event
+		child.FollowUps = nil
+		child.PrimaryActor = nil
+		child.PrimaryActorCaptured = false
+		child.PrimaryState = ""
+		child.Summary = fu.Summary
+		child.Actor = fu.Actor
+		if strings.TrimSpace(fu.State) != "" {
+			child.State = strings.TrimSpace(fu.State)
+		} else if strings.HasPrefix(child.State, "coalesced:") {
+			child.State = ""
+		}
+		if strings.TrimSpace(fu.Kind) != "" {
+			child.Kind = strings.TrimSpace(fu.Kind)
+		}
+		if fu.OccursAt != nil {
+			child.OccursAt = fu.OccursAt
+		}
+		child.AllDay = fu.AllDay
+		child.Urgent = fu.Urgent
+
+		if fu.Slack != nil {
+			child.Slack = fu.Slack
+		} else if child.Slack != nil {
+			copied := *child.Slack
+			copied.MessageID = strings.TrimSpace(fu.State)
+			copied.Sender = ""
+			if fu.Actor != nil {
+				copied.Sender = firstNonEmpty(fu.Actor.ID, fu.Actor.Handle)
+			}
+			child.Slack = &copied
+		}
+		if fu.Mail != nil {
+			child.Mail = fu.Mail
+		} else if child.Mail != nil {
+			copied := *child.Mail
+			copied.MessageID = strings.TrimSpace(fu.State)
+			copied.Subject = ""
+			copied.From = ""
+			copied.FromAddress = ""
+			copied.FromName = ""
+			copied.FromStructured = false
+			if fu.Actor != nil {
+				copied.From = firstNonEmpty(fu.Actor.Email, fu.Actor.Handle)
+				copied.FromAddress = normalizeStructuredEmailAddress(fu.Actor.Email)
+				copied.FromName = strings.TrimSpace(fu.Actor.DisplayName)
+				copied.FromStructured = copied.FromAddress != "" || copied.FromName != ""
+			}
+			child.Mail = &copied
+		}
+		if fu.Calendar != nil {
+			child.Calendar = fu.Calendar
+		} else if child.Calendar != nil {
+			copied := *child.Calendar
+			copied.Summary = ""
+			child.Calendar = &copied
+		}
+		if fu.GitHub != nil {
+			child.GitHub = fu.GitHub
+		} else if child.GitHub != nil {
+			copied := *child.GitHub
+			copied.CommentBody = ""
+			copied.LabelName = ""
+			child.GitHub = &copied
+		}
+		if fu.Linear != nil {
+			child.Linear = fu.Linear
+		} else if child.Linear != nil {
+			copied := *child.Linear
+			copied.CommentID = strings.TrimSpace(fu.State)
+			child.Linear = &copied
+		}
+		if fu.Webhook != nil {
+			child.Webhook = fu.Webhook
+		}
+		out = append(out, child)
+	}
+	return out
 }
 
 // mergeIntoPendingProactiveEventJobTx coalesces an incoming external event
@@ -194,7 +331,13 @@ func mergeIntoPendingProactiveEventJobTx(ctx context.Context, tx pgx.Tx, event E
 		if eventAuthorityKey(existing.Event) != targetAuth {
 			continue
 		}
-		merged := CoalesceEvents([]Event{existing.Event, event})[0]
+		chunks := CoalesceEvents([]Event{existing.Event, event})
+		if len(chunks) != 1 {
+			// Existing pending job cannot absorb this event losslessly within
+			// maxCoalescedFollowUps; inspect later pending jobs or enqueue a new chunk.
+			continue
+		}
+		merged := chunks[0]
 		encodedArgs, err := json.Marshal(EventArgs{Event: merged})
 		if err != nil {
 			return false, err
@@ -242,8 +385,7 @@ func claimAndCoalesceSiblingEventJobs(
 	}
 
 	primaryAuth := eventAuthorityKey(primary)
-	batch := make([]Event, 0, len(rows)+1)
-	batch = append(batch, primary)
+	merged := primary
 	absorbedIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
 		var args EventArgs
@@ -253,15 +395,19 @@ func claimAndCoalesceSiblingEventJobs(
 		if eventAuthorityKey(args.Event) != primaryAuth {
 			continue
 		}
-		batch = append(batch, args.Event)
+		chunks := CoalesceEvents([]Event{merged, args.Event})
+		if len(chunks) != 1 {
+			// Stop absorbing at the lossless chunk boundary so overflow bursts
+			// stay queued in River for subsequent claims rather than dropping items.
+			break
+		}
+		merged = chunks[0]
 		absorbedIDs = append(absorbedIDs, row.ID)
 	}
 	if len(absorbedIDs) == 0 {
 		return primary, 0, nil
 	}
 
-	coalesced := CoalesceEvents(batch)
-	merged := coalesced[0]
 	encodedArgs, err := json.Marshal(EventArgs{Event: merged})
 	if err != nil {
 		return primary, 0, err

@@ -21,11 +21,11 @@ var (
 // filteredSender reports a no-reply address, or a notification one by its
 // local part, in a From header.
 func filteredSender(from string) bool {
-	address := strings.TrimSpace(from)
-	if parsed, err := mail.ParseAddress(from); err == nil {
-		address = parsed.Address
+	parsed, err := mail.ParseAddress(strings.TrimSpace(from))
+	if err != nil {
+		return false
 	}
-	address = strings.ToLower(address)
+	address := strings.ToLower(strings.TrimSpace(parsed.Address))
 	local, _, _ := strings.Cut(address, "@")
 	return noReplySender.MatchString(address) || notificationSender.MatchString(local)
 }

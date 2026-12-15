@@ -259,7 +259,7 @@ func (c *Client) fetchOutlookImportPage(ctx context.Context, accountID string, o
 			!owner && !strings.EqualFold(item.InferenceClassification, "focused") {
 			continue
 		}
-		if !owner && filteredSender(item.From.String()) {
+		if !owner && filteredSender(item.From.EmailAddress.Address) {
 			continue
 		}
 		message := gmailMessage{ID: item.ID, ThreadID: item.ConversationID, InternalDate: strconv.FormatInt(received.UnixMilli(), 10)}
@@ -308,9 +308,13 @@ func (c *Client) fetchOutlookImportPage(ctx context.Context, accountID string, o
 
 // ImportedMail is one message of a mailbox TeamHub reads without Composio,
 // in the parts the Wiki rendering uses. From, To and Cc are header values.
+// FromName and FromAddress preserve structured provider fields when available
+// so display names are never mistaken for real sender email addresses.
 type ImportedMail struct {
 	ID, ThreadID          string
 	Subject, From, To, Cc string
+	FromName, FromAddress string
+	FromStructured        bool
 	Received              time.Time
 	Body                  string
 	HTML                  bool
@@ -322,13 +326,21 @@ var mailQuotedReplacer = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 // FormatMailAddress formats a provider's separate name and address as one
 // mailbox header value, keeping plain or UTF-8 quoted display names readable
-// when they round-trip through net/mail.
+// when they round-trip through net/mail. When address is missing, a display
+// name that looks like an email address is quoted so no downstream RFC 5322
+// parser can mistake it for a real sender address.
 func FormatMailAddress(name, address string) string {
 	name, address = singleLine(name), strings.TrimSpace(address)
 	switch {
 	case name == "" || name == address:
 		return address
 	case address == "":
+		if strings.ContainsAny(name, "@<>") {
+			return `"` + mailQuotedReplacer.Replace(name) + `"`
+		}
+		if _, err := mail.ParseAddress(name); err == nil {
+			return `"` + mailQuotedReplacer.Replace(name) + `"`
+		}
 		return name
 	}
 	value := name + " <" + address + ">"
@@ -350,8 +362,16 @@ func FormatMailAddress(name, address string) string {
 // the Wiki. Mail a person did not write to the owner, such as no-reply
 // notifications, is left out: ok is false and there is no error.
 func (c *Client) RenderImportedMail(provider string, mail ImportedMail) (document AppDocument, ok bool, err error) {
-	if !mail.Outbound && filteredSender(mail.From) {
+	senderForFilter := mail.From
+	if mail.FromStructured || strings.TrimSpace(mail.FromAddress) != "" || strings.TrimSpace(mail.FromName) != "" {
+		senderForFilter = mail.FromAddress
+	}
+	if !mail.Outbound && filteredSender(senderForFilter) {
 		return AppDocument{}, false, nil
+	}
+	fromHeader := mail.From
+	if strings.TrimSpace(fromHeader) == "" && (strings.TrimSpace(mail.FromName) != "" || strings.TrimSpace(mail.FromAddress) != "") {
+		fromHeader = FormatMailAddress(mail.FromName, mail.FromAddress)
 	}
 	message := gmailMessage{ID: mail.ID, ThreadID: mail.ThreadID, InternalDate: strconv.FormatInt(mail.Received.UnixMilli(), 10)}
 	message.Payload.MimeType = "text/plain"
@@ -359,7 +379,7 @@ func (c *Client) RenderImportedMail(provider string, mail ImportedMail) (documen
 		message.Payload.MimeType = "text/html"
 	}
 	message.Payload.Body.Data = base64.RawURLEncoding.EncodeToString([]byte(mail.Body))
-	for _, header := range [][2]string{{"Subject", mail.Subject}, {"From", mail.From}, {"To", mail.To}, {"Cc", mail.Cc}} {
+	for _, header := range [][2]string{{"Subject", mail.Subject}, {"From", fromHeader}, {"To", mail.To}, {"Cc", mail.Cc}} {
 		message.Payload.Headers = append(message.Payload.Headers, struct {
 			Name  string `json:"name"`
 			Value string `json:"value"`

@@ -4570,7 +4570,8 @@ export interface components {
         | "every_n_minutes"
         | "once"
         | "cron"
-        | "once_wait";
+        | "once_wait"
+        | "event_listener";
       enabled: boolean;
       next_run_at?: components["schemas"]["Timestamp"];
       /** @enum {string} */

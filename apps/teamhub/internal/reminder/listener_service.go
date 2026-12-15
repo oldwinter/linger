@@ -85,9 +85,21 @@ func InstallListenerInTx(ctx context.Context, tx pgx.Tx, queries *store.Queries,
 }
 
 // DeleteTemplateRoutinesTx deletes every Routine installed under one template
-// key, with its listener bindings, in the caller's transaction. Each deletion
-// is recorded in its Room as made by the Routine's creator.
+// key, with its listener bindings and undelivered pending wakes, in the
+// caller's transaction. Each deletion is recorded in its Room as made by the
+// Routine's creator.
 func DeleteTemplateRoutinesTx(ctx context.Context, queries *store.Queries, key string) error {
+	locked, err := queries.LockTemplateRoomRemindersForDelete(ctx, key)
+	if err != nil || len(locked) == 0 {
+		return err
+	}
+	routineIDs := make([]string, 0, len(locked))
+	for _, row := range locked {
+		routineIDs = append(routineIDs, row.ID)
+	}
+	if err := cancelRoutineWakesTx(ctx, queries, routineIDs); err != nil {
+		return err
+	}
 	deleted, err := queries.DeleteTemplateRoomReminders(ctx, key)
 	if err != nil {
 		return err
@@ -166,6 +178,9 @@ func resumeListenerBindingsTx(ctx context.Context, tx pgx.Tx, queries *store.Que
 func deleteInvalidListenersTx(ctx context.Context, queries *store.Queries) error {
 	invalid, err := queries.LockInvalidRoutineListeners(ctx)
 	if err != nil || len(invalid) == 0 {
+		return err
+	}
+	if err := cancelRoutineWakesTx(ctx, queries, invalid); err != nil {
 		return err
 	}
 	deleted, err := queries.DeleteRoomRemindersByID(ctx, invalid)

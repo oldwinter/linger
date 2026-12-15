@@ -321,7 +321,10 @@ describe("Phase 1A cloud prompt efficiency and prefix cache invariants", () => {
     expect(minimal).not.toContain("quota_reset");
     expect(minimal).toContain("automation (routine), webhook");
     expect(minimal).toContain('teamhub capabilities search "<query>"');
-    expect(minimal).toContain("automation trigger-options/update");
+    expect(minimal).toContain(
+      "automation create/update (--on), trigger-options",
+    );
+    expect(minimal).not.toContain("/--on");
     expect(minimal).toContain("webhook check");
   });
 });

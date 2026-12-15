@@ -21,6 +21,7 @@ export const routineRunsMessages = defineMessages("routineRuns", {
   triggerWatchPr: "PR watch",
   triggerWebhook: "Webhook",
   triggerAppListener: "App listener",
+  triggerEventListener: "Event listener",
   triggerUnknown: "Triggered",
   // Run statuses
   statusRunning: "Running",
@@ -39,6 +40,10 @@ export const routineRunsMessages = defineMessages("routineRuns", {
   durationMinutes: "{minutes}m {seconds}s",
   durationHours: "{hours}h {minutes}m",
   inProgressDuration: "Running ({elapsed})",
+  foldedEventsBadge: {
+    one: "Folded {count} follow-up event",
+    other: "Folded {count} follow-up events",
+  },
   triggerPayloadLabel: "Trigger",
   summaryLabel: "Summary",
   errorLabel: "Error",

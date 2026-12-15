@@ -625,7 +625,9 @@ func (s *Service) fireWatchPRByEvent(
 			return OnceWaitTriggerResult{}, false, false, runErr
 		}
 		extra := FormatWatchPRWakeContext(watchEv, transition, now)
-		delivery, delErr := deliverReminderDetailed(ctx, tx, queries, updated, true, extra, true, watchEv.WebhookEndpoint, runRecord.ID)
+		delivery, delErr := deliverReminderDetailed(ctx, tx, queries, updated, true, extra, true, deliveryAuthority{
+			WebhookEndpointID: watchEv.WebhookEndpoint,
+		}, runRecord.ID)
 		if delErr != nil {
 			return OnceWaitTriggerResult{}, false, false, delErr
 		}
@@ -821,10 +823,12 @@ func matchesGitHubIdentity(candidate, handle, actorID string) bool {
 	if norm == "" {
 		return false
 	}
-	if handle != "" && subtle.ConstantTimeCompare([]byte(norm), []byte(handle)) == 1 {
+	normHandle := normalizeGitHubIdentityToken(handle)
+	if normHandle != "" && subtle.ConstantTimeCompare([]byte(norm), []byte(normHandle)) == 1 {
 		return true
 	}
-	if actorID != "" && subtle.ConstantTimeCompare([]byte(norm), []byte(actorID)) == 1 {
+	normActorID := normalizeGitHubIdentityToken(actorID)
+	if normActorID != "" && subtle.ConstantTimeCompare([]byte(norm), []byte(normActorID)) == 1 {
 		return true
 	}
 	return false

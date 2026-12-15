@@ -411,7 +411,13 @@ function extractPromptTeamHubCommands(
 
       if (rawToken.startsWith("-")) {
         baseParts.push(rawToken);
-        expectingFlagValue = !BOOLEAN_FLAGS.has(rawToken);
+        const isBoolean =
+          BOOLEAN_FLAGS.has(rawToken) &&
+          !(
+            rawToken === "--on" &&
+            (domain === "automation" || domain === "routine")
+          );
+        expectingFlagValue = !isBoolean;
         if (hitTrailingStop) break;
         continue;
       }

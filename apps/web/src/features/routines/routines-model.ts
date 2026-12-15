@@ -7,6 +7,7 @@ import type {
 import {
   isCompletedOneShotRoutine,
   isScheduled,
+  routineEventRules,
 } from "@/features/rooms/task-sidebar/routine-cadence";
 
 export type RoutineFilterStatus =
@@ -69,6 +70,10 @@ export function isEventWaitRoutine(routine: TeamHubRoutine): boolean {
   return isScheduled(routine) && routine.cadence.kind === "once_wait";
 }
 
+export function isEventListenerRoutine(routine: TeamHubRoutine): boolean {
+  return isScheduled(routine) && routine.cadence.kind === "event_listener";
+}
+
 export function isListenerRoutine(routine: TeamHubRoutine): boolean {
   return (
     !isScheduled(routine) &&
@@ -105,7 +110,7 @@ export function computeRoutineStats(
     if (isEventWaitRoutine(routine)) {
       eventWait += 1;
     }
-    if (isListenerRoutine(routine)) {
+    if (isListenerRoutine(routine) || isEventListenerRoutine(routine)) {
       listeners += 1;
     }
   }
@@ -198,7 +203,7 @@ export function matchesStatusFilter(
     case "event_wait":
       return isEventWaitRoutine(routine);
     case "listener":
-      return isListenerRoutine(routine);
+      return isListenerRoutine(routine) || isEventListenerRoutine(routine);
     case "done":
       return isRoutineDone(routine, nowMs);
   }
@@ -223,6 +228,18 @@ export function matchesSearchQuery(
     routine.cadence?.wait_event_source,
     routine.watch_pr?.pr_subject,
   ];
+  for (const rule of routineEventRules(routine.cadence)) {
+    fields.push(
+      rule.source,
+      rule.event,
+      `${rule.source}.${rule.event}`,
+      rule.label,
+      rule.project,
+    );
+    if (Array.isArray(rule.in)) fields.push(...rule.in);
+    if (Array.isArray(rule.from)) fields.push(...rule.from);
+    if (Array.isArray(rule.except)) fields.push(...rule.except);
+  }
   return fields.some(
     (value) =>
       typeof value === "string" &&

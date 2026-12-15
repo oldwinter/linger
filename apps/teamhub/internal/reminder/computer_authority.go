@@ -77,7 +77,7 @@ func WakeAuthorized(ctx context.Context, queries *store.Queries, source, tenantI
 	if source != SourceEvent && grant == nil {
 		return true, nil
 	}
-	err := grant.Check(ctx, queries)
+	err := grant.CheckForOwner(ctx, queries, authorID)
 	if errors.Is(err, ErrGrantRevoked) {
 		return false, nil
 	}

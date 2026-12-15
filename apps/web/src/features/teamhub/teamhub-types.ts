@@ -378,6 +378,7 @@ export type TeamHubTaskActivityPage = Omit<
 };
 export type TeamHubRoutine = components["schemas"]["Routine"];
 export type TeamHubRoutineCadence = components["schemas"]["RoutineCadence"];
+export type TeamHubRoutineEventRule = components["schemas"]["RoutineEventRule"];
 export type TeamHubRoutineRun = components["schemas"]["RoutineRun"];
 export type TeamHubRoutineRunPage = components["schemas"]["RoutineRunPage"];
 export type TeamHubRoutineRunStatus = components["schemas"]["RoutineRunStatus"];

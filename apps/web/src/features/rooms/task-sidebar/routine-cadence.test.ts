@@ -9,10 +9,12 @@ import {
   draftFromRoutine,
   emptyRoutineDraft,
   extractWorkflowConclusionFromKinds,
+  formatEventRuleChip,
   formatWhen,
   hasCadenceDraftChanged,
   isCompletedOneShotRoutine,
   isEditableRoutine,
+  isInspectableRoutine,
   isScheduled,
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
@@ -458,5 +460,158 @@ describe("null-safety and unknown enum fallbacks", () => {
 
     expect(describeCronExpression(null)).toBeNull();
     expect(formatWhen(null as unknown as string)).toBe("");
+  });
+});
+
+describe("persistent event_listener cadence compatibility and redaction", () => {
+  it("formats redacted rule chips without leaking webhook_id, contains, or token-like subjects", () => {
+    expect(
+      formatEventRuleChip({
+        source: "github",
+        event: "pr_opened",
+        in: ["oldwinter/linger"],
+        from: ["me"],
+        except: ["dependabot[bot]"],
+        contains: "top-secret-phrase",
+      }),
+    ).toBe(
+      "github.pr_opened in=oldwinter/linger from=me except=dependabot[bot] contains=•••",
+    );
+
+    expect(
+      formatEventRuleChip({
+        source: "webhook",
+        event: "call",
+        webhook_id: "wh_0123456789abcdef0123456789abcdef",
+        subject: "deploy/prod",
+      }),
+    ).toBe("webhook.call subject=deploy/prod webhook_id=•••");
+
+    expect(
+      formatEventRuleChip({
+        source: "webhook",
+        event: "call",
+        subject: "ghp_secretTokenValue1234567890",
+      }),
+    ).toBe("webhook.call subject=•••");
+
+    for (const secret of [
+      "https://api.example.com/hooks/v1/wh_secret_path_12345678",
+      "whsec_abcdef1234567890",
+      "sk_live_51Abcdef1234567890",
+      "xoxb-1234567890-secret",
+      "lin_api_secretTokenValue123",
+      "wh_0123456789abcdef",
+    ]) {
+      expect(
+        formatEventRuleChip({
+          source: "webhook",
+          event: "call",
+          subject: secret,
+        }),
+        secret,
+      ).toBe("webhook.call subject=•••");
+      expect(
+        formatEventRuleChip({
+          source: "slack",
+          event: "mention",
+          in: [secret],
+        }),
+        secret,
+      ).toBe("slack.mention in=•••");
+    }
+
+    expect(
+      formatEventRuleChip({
+        source: "slack",
+        event: "mention",
+        in: ["#ops"],
+      }),
+    ).toBe("slack.mention in=#ops");
+  });
+
+  it("never routes an event_listener into watch_pr mode even if stale watch_pr metadata is present", () => {
+    const staleWatchEventListener = {
+      id: "rt-evt-stale-watch",
+      room_id: "room-1",
+      created_by_actor_id: "actor-1",
+      name: "Converted Listener",
+      instruction: "Inspect CI failures.",
+      cadence: {
+        kind: "event_listener" as const,
+        timezone: "UTC",
+        event_rules: [
+          {
+            source: "github" as const,
+            event: "ci_failed",
+            in: ["oldwinter/linger"],
+          },
+        ],
+      },
+      watch_pr: {
+        pr_subject: "oldwinter/linger#42",
+        max_attempts: 2,
+      },
+      precheck_command: "echo legacy",
+      enabled: true,
+      revision: 4,
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    } as unknown as TeamHubScheduledRoutine;
+
+    const draft = draftFromRoutine(staleWatchEventListener);
+    expect(draft.mode).toBe("event_listener");
+    expect(draft.kind).toBe("event_listener");
+    expect(draft.watchPr).toBe("");
+    expect(draft.precheckCommand).toBe("");
+  });
+
+  it("round-trips event_listener rules losslessly and never classifies paused listeners as completed one-shots", () => {
+    const eventListenerRoutine = {
+      id: "rt-evt-1",
+      room_id: "room-1",
+      created_by_actor_id: "actor-1",
+      name: "CI Failure Listener",
+      instruction: "Inspect failing CI runs.",
+      cadence: {
+        kind: "event_listener" as const,
+        timezone: "UTC",
+        event_rules: [
+          {
+            source: "github" as const,
+            event: "ci_failed",
+            in: ["oldwinter/linger"],
+          },
+          {
+            source: "webhook" as const,
+            event: "call",
+            webhook_id: "wh_opaque_secret_handle",
+          },
+        ],
+      },
+      enabled: false,
+      revision: 2,
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    } as TeamHubScheduledRoutine;
+
+    expect(isEditableRoutine(eventListenerRoutine)).toBe(true);
+    expect(isInspectableRoutine(eventListenerRoutine)).toBe(true);
+    expect(isCompletedOneShotRoutine(eventListenerRoutine)).toBe(false);
+    expect(cadenceLabel(eventListenerRoutine.cadence)).toBe(
+      "On github.ci_failed in=oldwinter/linger +1",
+    );
+
+    const draft = draftFromRoutine(eventListenerRoutine);
+    expect(draft.mode).toBe("event_listener");
+    expect(draft.eventRules).toEqual(eventListenerRoutine.cadence.event_rules);
+    expect(
+      hasCadenceDraftChanged(draft, { ...draft, instruction: "Updated" }),
+    ).toBe(false);
+    expect(cadenceFromDraft({ ...draft, timezone: "Asia/Shanghai" })).toEqual({
+      kind: "event_listener",
+      timezone: "Asia/Shanghai",
+      event_rules: eventListenerRoutine.cadence.event_rules,
+    });
   });
 });
