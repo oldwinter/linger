@@ -41,6 +41,7 @@ func IsSubscriptionRuntime(runtime string) bool {
 type QuotaLimitEvent struct {
 	Runtime           string    `json:"runtime"`
 	ProfileID         string    `json:"profile_id,omitempty"`
+	AccountEmail      string    `json:"account_email,omitempty"`
 	ModelBucket       string    `json:"model_bucket,omitempty"`
 	ResetsAt          time.Time `json:"resets_at"`
 	ParsedResetTime   bool      `json:"parsed_reset_time"`

@@ -4,7 +4,10 @@ import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
+  formatQuotaResetRemaining,
   formatRuntimeFailureDiagnostics,
+  runtimeExecutableOverrideEnvVar,
+  runtimeExecutableOverrideHint,
   runtimeFailureDiagnostic,
   runtimeFailureLineReason,
   runtimeFailureMessage,
@@ -298,5 +301,81 @@ describe("runtimeRunTriggerLabel & formatRuntimeFailureDiagnostics", () => {
       runId: "run-min",
     });
     expect(minimal).toBe("Run ID: run-min");
+  });
+
+  it("includes account email and executable override source in copyable diagnostics", () => {
+    const report = formatRuntimeFailureDiagnostics({
+      agentDisplayName: "Mission Control",
+      failedAt: "2026-12-15T04:09:15Z",
+      failure: {
+        account_email: "oldwinter9@gmail.com",
+        code: "rate_limited",
+        detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
+        executable_override: "~/.lingerx/tools/agy-locked",
+        executable_override_source: "env",
+        quota_resets_at: "2026-12-20T01:10:23Z",
+        runtime_type: "antigravity",
+        runtime_version: "1.5.16",
+      },
+      runId: "run-agy-429",
+    });
+
+    expect(report).toContain("Account: oldwinter9@gmail.com");
+    expect(report).toContain("Quota resets at: 2026-12-20T01:10:23Z");
+    expect(report).toContain(
+      "Executable override: ~/.lingerx/tools/agy-locked (env: LINGER_ANTIGRAVITY_PATH)",
+    );
+  });
+
+  it("formats friendly quota reset remaining durations and override hints in en-US and zh-CN", async () => {
+    const now = Date.parse("2026-12-15T04:09:15Z");
+    expect(
+      formatQuotaResetRemaining("2026-12-20T01:10:23Z", translate, now),
+    ).toBe("4d 21h");
+    expect(
+      formatQuotaResetRemaining("2026-12-15T06:24:15Z", translate, now),
+    ).toBe("2h 15m");
+    expect(
+      formatQuotaResetRemaining("2026-12-15T04:27:15Z", translate, now),
+    ).toBe("18m");
+    expect(
+      formatQuotaResetRemaining("2026-12-15T04:09:45Z", translate, now),
+    ).toBe("< 1m");
+    expect(
+      formatQuotaResetRemaining("2026-12-15T04:00:00Z", translate, now),
+    ).toBeUndefined();
+
+    expect(runtimeExecutableOverrideEnvVar("antigravity")).toBe(
+      "LINGER_ANTIGRAVITY_PATH",
+    );
+    expect(
+      runtimeExecutableOverrideHint(translate, {
+        executable_override: "~/.lingerx/tools/agy-locked",
+        executable_override_source: "env",
+        runtime_type: "antigravity",
+      }),
+    ).toContain("LINGER_ANTIGRAVITY_PATH");
+    expect(
+      runtimeExecutableOverrideHint(translate, {
+        executable_override: "~/.lingerx/tools/agy-locked",
+        executable_override_source: "config",
+        runtime_type: "antigravity",
+      }),
+    ).toContain("LingerX runtime config");
+
+    await setLanguage("zh-CN");
+    expect(
+      formatQuotaResetRemaining("2026-12-20T01:10:23Z", translate, now),
+    ).toBe("4 \u5929 21 \u5c0f\u65f6");
+    expect(
+      formatQuotaResetRemaining("2026-12-15T04:09:45Z", translate, now),
+    ).toBe(zhCN.runtimeStatus.failureQuotaResetLessThanMinute);
+    expect(
+      runtimeExecutableOverrideHint(translate, {
+        executable_override: "~/.lingerx/tools/agy-locked",
+        executable_override_source: "env",
+        runtime_type: "antigravity",
+      }),
+    ).toContain("LINGER_ANTIGRAVITY_PATH");
   });
 });

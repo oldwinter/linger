@@ -775,7 +775,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           body?.terminal.type === "failed" &&
           (body.terminal.failure?.detail !== undefined ||
             body.terminal.failure?.quota_resets_at !== undefined ||
-            body.terminal.failure?.profile_id !== undefined) &&
+            body.terminal.failure?.profile_id !== undefined ||
+            body.terminal.failure?.account_email !== undefined ||
+            body.terminal.failure?.executable_override !== undefined ||
+            body.terminal.failure?.executable_override_source !== undefined) &&
           error instanceof TeamHubRuntimeStateError &&
           error.status === 400
         ) {
@@ -788,6 +791,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
             detail: _rejectedDetail,
             quota_resets_at: _rejectedQuotaResetsAt,
             profile_id: _rejectedProfileId,
+            account_email: _rejectedAccountEmail,
+            executable_override: _rejectedExecutableOverride,
+            executable_override_source: _rejectedExecutableOverrideSource,
             ...failureWithoutOptionalFields
           } = body.terminal.failure;
           body = {

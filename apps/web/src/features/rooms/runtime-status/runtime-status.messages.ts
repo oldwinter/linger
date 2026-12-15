@@ -288,6 +288,22 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
     other: "{count} attempts",
   },
   failureQuotaResetsAt: "Quota resets at {time}",
+  failureQuotaResetsAtWithRemaining: "Quota resets at {time} (in {remaining})",
+  failureQuotaResetDaysHours: "{days}d {hours}h",
+  failureQuotaResetDays: "{days}d",
+  failureQuotaResetHoursMinutes: "{hours}h {minutes}m",
+  failureQuotaResetHours: "{hours}h",
+  failureQuotaResetMinutes: "{minutes}m",
+  failureQuotaResetLessThanMinute: "< 1m",
+  failureAccountLabel: "Account",
+  failureRateLimitAccountLabel: "Account",
+  failureExecutableOverrideLabel: "Custom CLI",
+  failureExecutableOverrideHint:
+    "Using a custom CLI executable instead of the default one, so it may use a different account.",
+  failureExecutableOverrideEnvHint:
+    "Set via {envVar} instead of the default CLI, so it may use a different account.",
+  failureExecutableOverrideConfigHint:
+    "Set in LingerX runtime config instead of the default CLI, so it may use a different account.",
   failureProfileId: "Account profile",
   failureLastStep: "Last step",
   failureInThread: "Thread: {name}",

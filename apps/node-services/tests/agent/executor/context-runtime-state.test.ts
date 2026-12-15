@@ -2008,4 +2008,57 @@ describe("earliestInputReceivedAtMs", () => {
       await state.close();
     }
   });
+
+  it("retries finishLocalRun without additive identity/override failure fields when older TeamHub rejects them with 400", async () => {
+    const finishCalls: unknown[] = [];
+    const fixture = await terminalFixture({
+      finishRun: async (input) => {
+        finishCalls.push(structuredClone(input.terminal));
+        if (finishCalls.length === 1) {
+          throw new TeamHubRuntimeStateError(
+            400,
+            'json: unknown field "account_email"',
+          );
+        }
+        return { run: terminalRun("failed") };
+      },
+    });
+    try {
+      await fixture.state.finishLocalRun("run-older-teamhub", {
+        type: "failed",
+        error: "quota exceeded",
+        failure: {
+          code: "rate_limited",
+          runtime_type: "antigravity",
+          runtime_version: "1.5.16",
+          detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
+          quota_resets_at: "2026-12-20T01:10:23Z",
+          account_email: "oldwinter9@gmail.com",
+          executable_override: "~/.lingerx/tools/agy-locked",
+          executable_override_source: "env",
+        },
+      });
+      expect(finishCalls).toHaveLength(2);
+      expect(finishCalls[0]).toMatchObject({
+        type: "failed",
+        failure: {
+          code: "rate_limited",
+          account_email: "oldwinter9@gmail.com",
+          executable_override: "~/.lingerx/tools/agy-locked",
+          executable_override_source: "env",
+        },
+      });
+      expect(finishCalls[1]).toEqual({
+        type: "failed",
+        error: "quota exceeded",
+        failure: {
+          code: "rate_limited",
+          runtime_type: "antigravity",
+          runtime_version: "1.5.16",
+        },
+      });
+    } finally {
+      await fixture.state.close();
+    }
+  });
 });

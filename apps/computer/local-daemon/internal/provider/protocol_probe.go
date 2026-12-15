@@ -32,6 +32,9 @@ type runtimeProbeOutcome struct {
 	Message          string
 	protocolVerified bool
 	timedOut         bool
+	// accountEmail holds strictly non-secret active login email observed during
+	// the probe (for example Antigravity's effective id_token_email).
+	accountEmail string
 	// catalog is the model list an authentication probe already read, so
 	// discovery does not start the Runtime a second time for it.
 	catalog *native.ModelList

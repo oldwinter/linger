@@ -1738,6 +1738,106 @@ describe("ThreadPanel", () => {
     fireEvent.click(screen.getByRole("option", { name: /\/review-changes/i }));
     expect(composer).toHaveValue("@Codex /review-changes ");
   });
+
+  it("anchors an earlier failed Thread run pill above newer Thread replies", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const root = await fixtureRoot(runtime);
+    const threadRoomId = "room-thread-anchored";
+    const threadRoot: TeamHubMessage = {
+      ...root,
+      thread: {
+        latest_reply_at: "2026-07-23T10:05:00Z",
+        reply_count: 2,
+        room_id: threadRoomId,
+      },
+    };
+    const earlierReply = authorReply(
+      maya,
+      threadRoomId,
+      "reply-earlier",
+      "Earlier thread question",
+      1,
+    );
+    const newerReply = authorReply(
+      maya,
+      threadRoomId,
+      "reply-newer",
+      "Later thread comment without mention",
+      5,
+    );
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", ({ params }) => ({
+      items: params.roomId === threadRoomId ? [earlierReply, newerReply] : [],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/run-statuses",
+      ({ params }) => ({
+        items:
+          params.roomId === threadRoomId
+            ? [
+                {
+                  agent: {
+                    display_name: codex.display_name,
+                    id: codex.id,
+                    kind: "agent" as const,
+                  },
+                  created_at: "2026-07-23T10:01:05Z",
+                  event_ordinal: 1,
+                  failure: {
+                    account_email: "oldwinter9@gmail.com",
+                    code: "rate_limited" as const,
+                    runtime_type: "antigravity" as const,
+                  },
+                  finished_at: "2026-07-23T10:01:15Z",
+                  replied: false,
+                  room_id: threadRoomId,
+                  run_id: "run-thread-old-fail",
+                  status: "aborted" as const,
+                  updated_at: "2026-07-23T10:01:15Z",
+                },
+              ]
+            : [],
+      }),
+    );
+
+    const { container } = render(
+      wrap(
+        runtime,
+        <ThreadPanel
+          accountId="account-jenny"
+          mentionOptions={[codex]}
+          rootMessage={threadRoot}
+          tenantId="tenant-northstar"
+        />,
+      ),
+    );
+
+    const earlierEl = await screen.findByText("Earlier thread question");
+    const newerEl = await screen.findByText(
+      "Later thread comment without mention",
+    );
+    const pillWrapper = await waitFor(() => {
+      const el = container.querySelector(
+        '[data-run-status-id="run-thread-old-fail"]',
+      );
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+
+    expect(pillWrapper).toHaveAttribute(
+      "data-terminal-run-anchored",
+      "history",
+    );
+    expect(
+      earlierEl.compareDocumentPosition(pillWrapper) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      pillWrapper.compareDocumentPosition(newerEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
 });
 
 const codex: TeamHubActorRef = {

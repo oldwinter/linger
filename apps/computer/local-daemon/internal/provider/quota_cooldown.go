@@ -19,6 +19,7 @@ const quotaCooldownLogThrottle = 1 * time.Minute
 type QuotaCooldown struct {
 	Runtime         string
 	ModelBucket     string
+	AccountEmail    string
 	ResetsAt        time.Time
 	ParsedResetTime bool
 	BlockedCount    int
@@ -27,6 +28,7 @@ type QuotaCooldown struct {
 type quotaCooldownEntry struct {
 	runtime         string
 	modelBucket     string
+	accountEmail    string
 	resetsAt        time.Time
 	parsedResetTime bool
 	blockedCount    int
@@ -82,6 +84,7 @@ func (t *QuotaCooldownTracker) Active(scopeKey string) (QuotaCooldown, bool) {
 	return QuotaCooldown{
 		Runtime:         entry.runtime,
 		ModelBucket:     entry.modelBucket,
+		AccountEmail:    entry.accountEmail,
 		ResetsAt:        entry.resetsAt,
 		ParsedResetTime: entry.parsedResetTime,
 		BlockedCount:    entry.blockedCount,
@@ -102,6 +105,7 @@ func (t *QuotaCooldownTracker) Record(scopeKey string, event QuotaLimitEvent) (e
 	resetsAt := clampQuotaReset(event.ResetsAt, now)
 	runtime := strings.ToLower(strings.TrimSpace(event.Runtime))
 	modelBucket := strings.ToLower(strings.TrimSpace(event.ModelBucket))
+	accountEmail := SanitizePublicAccountEmail(event.AccountEmail)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -110,6 +114,7 @@ func (t *QuotaCooldownTracker) Record(scopeKey string, event QuotaLimitEvent) (e
 		entry := &quotaCooldownEntry{
 			runtime:         runtime,
 			modelBucket:     modelBucket,
+			accountEmail:    accountEmail,
 			resetsAt:        resetsAt,
 			parsedResetTime: event.ParsedResetTime,
 		}
@@ -117,6 +122,7 @@ func (t *QuotaCooldownTracker) Record(scopeKey string, event QuotaLimitEvent) (e
 		return true, QuotaCooldown{
 			Runtime:         entry.runtime,
 			ModelBucket:     entry.modelBucket,
+			AccountEmail:    entry.accountEmail,
 			ResetsAt:        entry.resetsAt,
 			ParsedResetTime: entry.parsedResetTime,
 		}
@@ -129,9 +135,13 @@ func (t *QuotaCooldownTracker) Record(scopeKey string, event QuotaLimitEvent) (e
 	if existing.modelBucket == "" && modelBucket != "" {
 		existing.modelBucket = modelBucket
 	}
+	if accountEmail != "" {
+		existing.accountEmail = accountEmail
+	}
 	return entered, QuotaCooldown{
 		Runtime:         existing.runtime,
 		ModelBucket:     existing.modelBucket,
+		AccountEmail:    existing.accountEmail,
 		ResetsAt:        existing.resetsAt,
 		ParsedResetTime: existing.parsedResetTime,
 		BlockedCount:    existing.blockedCount,

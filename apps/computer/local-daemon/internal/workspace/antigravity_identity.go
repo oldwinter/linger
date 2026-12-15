@@ -74,6 +74,50 @@ func ParseAntigravityPublicIdentity(raw []byte) (AntigravityPublicIdentity, bool
 	}, true
 }
 
+// ReadAntigravityPublicIdentityInAppDataDir performs a symlink-safe,
+// zero-prompt read of strictly non-secret account metadata from
+// `<appDataDir>/antigravity-oauth-token` when present. Raw OAuth tokens are
+// never returned or retained, and OS Keychain is never accessed.
+func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPublicIdentity, bool) {
+	trimmed := strings.TrimSpace(appDataDir)
+	if trimmed == "" {
+		return AntigravityPublicIdentity{}, false
+	}
+	root, err := openRealDirRoot(trimmed)
+	if err != nil || root == nil {
+		return AntigravityPublicIdentity{}, false
+	}
+	defer root.Close()
+	data, err := readAntigravitySeedFileFromRoot(root, antigravityOAuthTokenFile)
+	if err != nil || len(data) == 0 {
+		return AntigravityPublicIdentity{}, false
+	}
+	return ParseAntigravityPublicIdentity(data)
+}
+
+// ReadAntigravityRuntimeHomePublicIdentity reads strictly non-secret account
+// metadata from an isolated Antigravity Runtime home (`<runtimeHome>/gemini/antigravity-cli`).
+func ReadAntigravityRuntimeHomePublicIdentity(runtimeHome string) (AntigravityPublicIdentity, bool) {
+	trimmed := strings.TrimSpace(runtimeHome)
+	if trimmed == "" {
+		return AntigravityPublicIdentity{}, false
+	}
+	return ReadAntigravityPublicIdentityInAppDataDir(AntigravityAppDataDir(trimmed))
+}
+
+// ReadAntigravityEffectivePublicIdentity prefers the active token actually
+// present inside runtimeHome (which captures accounts rewritten by wrapper
+// scripts such as agy-locked with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1) and
+// falls back to the host user app data store when absent or without an email.
+func ReadAntigravityEffectivePublicIdentity(runtimeHome string, environment map[string]string) (AntigravityPublicIdentity, bool) {
+	if runtimeHome != "" {
+		if identity, ok := ReadAntigravityRuntimeHomePublicIdentity(runtimeHome); ok && strings.TrimSpace(identity.Email) != "" {
+			return identity, true
+		}
+	}
+	return ReadAntigravityLocalPublicIdentity(environment)
+}
+
 // ReadAntigravityLocalPublicIdentity performs a zero-prompt read of non-secret
 // account metadata from the user's local antigravity-oauth-token file when
 // present. It never accesses OS Keychain secrets and never retains tokens.

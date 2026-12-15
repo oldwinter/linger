@@ -48,7 +48,9 @@ import {
 } from "./runtime-activity-path";
 import {
   formatFailureTimestamp,
+  formatQuotaResetRemaining,
   formatRuntimeFailureDiagnostics,
+  runtimeExecutableOverrideHint,
   runtimeFailureDiagnostic,
   runtimeFailureMessage,
   runtimeRunTriggerLabel,
@@ -885,10 +887,29 @@ function OutcomeRow({
     effectiveFailure?.quota_resets_at,
     locale,
   );
+  const quotaResetRemaining = formatQuotaResetRemaining(
+    effectiveFailure?.quota_resets_at,
+    t,
+  );
+  const quotaResetLine = formattedQuotaReset
+    ? quotaResetRemaining
+      ? t(m.failureQuotaResetsAtWithRemaining, {
+          remaining: quotaResetRemaining,
+          time: formattedQuotaReset,
+        })
+      : t(m.failureQuotaResetsAt, { time: formattedQuotaReset })
+    : undefined;
   const triggerLabel = runtimeRunTriggerLabel(
     t,
     runMetadata?.visibilityKind,
     runMetadata?.visibilityTitle,
+  );
+  const trimmedAccountEmail = effectiveFailure?.account_email?.trim();
+  const trimmedExecutableOverride =
+    effectiveFailure?.executable_override?.trim();
+  const executableOverrideHint = runtimeExecutableOverrideHint(
+    t,
+    effectiveFailure,
   );
   const trimmedProfile = effectiveFailure?.profile_id?.trim();
   const diagnosticsText = isFailureOutcome
@@ -908,7 +929,9 @@ function OutcomeRow({
   const hasMetadata = Boolean(
     formattedFailedAt ||
     (runMetadata?.attemptCount !== undefined && runMetadata.attemptCount > 1) ||
-    formattedQuotaReset ||
+    trimmedAccountEmail ||
+    quotaResetLine ||
+    trimmedExecutableOverride ||
     trimmedProfile ||
     triggerLabel ||
     runMetadata?.runId,
@@ -986,9 +1009,53 @@ function OutcomeRow({
                   {t(m.failureAttempts, { count: runMetadata.attemptCount })}
                 </div>
               ) : null}
-              {formattedQuotaReset ? (
-                <div className="text-(--app-status-warning-text)">
-                  {t(m.failureQuotaResetsAt, { time: formattedQuotaReset })}
+              {trimmedAccountEmail ? (
+                <div className="flex items-baseline justify-between gap-2">
+                  <dt className="shrink-0 text-app-subtle">
+                    {t(
+                      effectiveFailure?.code === "rate_limited"
+                        ? m.failureRateLimitAccountLabel
+                        : m.failureAccountLabel,
+                    )}
+                  </dt>
+                  <dd
+                    className="min-w-0 truncate text-right font-mono font-medium text-foreground select-text"
+                    data-runtime-failure-account=""
+                    title={trimmedAccountEmail}
+                  >
+                    {trimmedAccountEmail}
+                  </dd>
+                </div>
+              ) : null}
+              {quotaResetLine ? (
+                <div
+                  className="text-(--app-status-warning-text)"
+                  data-runtime-failure-quota-reset=""
+                >
+                  {quotaResetLine}
+                </div>
+              ) : null}
+              {trimmedExecutableOverride ? (
+                <div
+                  className="space-y-0.5 pt-0.5"
+                  data-runtime-failure-executable-override=""
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="shrink-0 text-app-subtle">
+                      {t(m.failureExecutableOverrideLabel)}
+                    </dt>
+                    <dd
+                      className="min-w-0 truncate text-right font-mono text-foreground select-text"
+                      title={trimmedExecutableOverride}
+                    >
+                      {trimmedExecutableOverride}
+                    </dd>
+                  </div>
+                  {executableOverrideHint ? (
+                    <p className="text-[10.5px] leading-4 text-app-subtle">
+                      {executableOverrideHint}
+                    </p>
+                  ) : null}
                 </div>
               ) : null}
               {trimmedProfile ? (

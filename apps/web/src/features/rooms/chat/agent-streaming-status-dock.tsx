@@ -24,10 +24,11 @@ import { Icon } from "@/components/ui/icon";
 import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
 import { useRoomRenderTiming } from "../room-render-timing";
 import { cn } from "@/lib/cn";
-import { type Translate } from "@/i18n/language";
+import { formatDateTime, formatShortTime } from "@/lib/date-format";
+import { formatLocale, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { LazyRoomOpenKitchenDockSlot } from "./lazy-room-open-kitchen-dock-slot";
-import { useT } from "@/i18n/use-translation";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -99,6 +100,7 @@ import {
   type AgentStatusLineItem,
   type AgentStatusLineShown,
 } from "./agent-status-line";
+import type { AnchoredTerminalRunNotice } from "./terminal-run-anchoring";
 
 const LiveRunDetailsPanel = lazy(async () => ({
   default: (await import("./live-run-capsule")).LiveRunDetailsPanel,
@@ -261,7 +263,7 @@ interface AgentRuntimeStatusSegment {
   unconfirmedFollowUps?: true;
 }
 
-type AgentRunStatusView = AgentRuntimeStatusSegment & {
+export type AgentRunStatusView = AgentRuntimeStatusSegment & {
   runStatus: TeamHubRunStatus;
   highlightedSegmentKey: string;
   history: readonly AgentRuntimeStatusSegment[];
@@ -934,31 +936,78 @@ export function AgentTerminalRunNotices({
   );
 }
 
+function formatHistoricalTerminalRunTime(
+  anchorIso: string | undefined,
+  followingMessageMs: number | undefined,
+  locale: string,
+): string | undefined {
+  if (!anchorIso) return undefined;
+  const anchorMs = Date.parse(anchorIso);
+  if (!Number.isFinite(anchorMs)) return undefined;
+  if (
+    followingMessageMs !== undefined &&
+    Number.isFinite(followingMessageMs) &&
+    new Date(anchorMs).toDateString() !==
+      new Date(followingMessageMs).toDateString()
+  ) {
+    return formatDateTime(
+      anchorMs,
+      {
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        month: "short",
+      },
+      locale,
+    );
+  }
+  return formatShortTime(anchorMs, locale);
+}
+
 export function TerminalRunNoticeRows({
+  anchoredRows,
+  expandedRunIds: controlledExpandedRunIds,
   onOpenAgentActivity,
+  onToggleExpanded,
   redeliverRoomRun,
   resumeRoomRun,
   rows,
   scopeKey,
   t,
 }: {
+  anchoredRows?: readonly AnchoredTerminalRunNotice<AgentRunStatusView>[];
+  expandedRunIds?: ReadonlySet<string>;
   onOpenAgentActivity?: (
     actorId: string,
     runStatusId?: string,
     runId?: string,
   ) => void;
+  onToggleExpanded?: (runId: string) => void;
   redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
   resumeRoomRun?: ResumeRoomRunFn;
-  rows: readonly AgentRunStatusView[];
+  rows?: readonly AgentRunStatusView[];
   scopeKey: readonly string[];
   t: Translate;
 }) {
-  const [expandedRunIds, setExpandedRunIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  if (rows.length === 0) return null;
+  const { language } = useTranslation();
+  const locale = formatLocale(language);
+  const [uncontrolledExpandedRunIds, setUncontrolledExpandedRunIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const expandedRunIds = controlledExpandedRunIds ?? uncontrolledExpandedRunIds;
+  const items: readonly AnchoredTerminalRunNotice<AgentRunStatusView>[] =
+    anchoredRows ??
+    (rows ?? []).map((row) => ({
+      isHistorical: false,
+      row,
+    }));
+  if (items.length === 0) return null;
   const toggleExpanded = (runId: string) => {
-    setExpandedRunIds((current) => {
+    if (onToggleExpanded) {
+      onToggleExpanded(runId);
+      return;
+    }
+    setUncontrolledExpandedRunIds((current) => {
       const next = new Set(current);
       if (next.has(runId)) next.delete(runId);
       else next.add(runId);
@@ -967,7 +1016,8 @@ export function TerminalRunNoticeRows({
   };
   return (
     <>
-      {rows.map((row) => {
+      {items.map((item) => {
+        const { anchorIso, followingMessageMs, isHistorical, row } = item;
         const line = row.line;
         const isResumable = Boolean(row.runStatus.resume_available);
         const isDanger = !isResumable && line.tone === "danger";
@@ -978,6 +1028,13 @@ export function TerminalRunNoticeRows({
         const failure = row.failure ?? row.runStatus.failure;
         const canExpandDiagnostics = row.state === "Failed" && !isResumable;
         const expanded = canExpandDiagnostics && expandedRunIds.has(runId);
+        const historicalTimeLabel = isHistorical
+          ? formatHistoricalTerminalRunTime(
+              anchorIso,
+              followingMessageMs,
+              locale,
+            )
+          : undefined;
         const openActivity = onOpenAgentActivity
           ? () =>
               onOpenAgentActivity(
@@ -1038,7 +1095,11 @@ export function TerminalRunNoticeRows({
             </span>
           ) : undefined;
         return (
-          <div key={row.runStatus.id}>
+          <div
+            data-run-status-id={row.runStatus.id}
+            data-terminal-run-anchored={isHistorical ? "history" : "latest"}
+            key={row.runStatus.id}
+          >
             <ChatTimelineNotice
               action={action}
               onClick={openActivity}
@@ -1053,6 +1114,15 @@ export function TerminalRunNoticeRows({
                 label: row.runStatus.agent.display_name,
                 value: text,
               })}
+              {historicalTimeLabel && anchorIso ? (
+                <time
+                  className="ml-1.5 text-[11px] tabular-nums text-app-subtle"
+                  data-testid="terminal-run-timestamp"
+                  dateTime={anchorIso}
+                >
+                  · {historicalTimeLabel}
+                </time>
+              ) : null}
               {isDanger ? (
                 <span className="ml-1.5 underline decoration-app-border-strong underline-offset-2">
                   {t(m.details)}

@@ -23,11 +23,14 @@ import (
 )
 
 type ProviderInstallation struct {
-	Type           string
-	ExecutablePath string
-	EntryPath      string
-	Environment    map[string]string
-	Version        string
+	Type                     string
+	ExecutablePath           string
+	EntryPath                string
+	AccountEmail             string
+	ExecutableOverride       string
+	ExecutableOverrideSource string
+	Environment              map[string]string
+	Version                  string
 	// ContextWindows maps a model ID to its discovered context length in
 	// tokens.
 	ContextWindows map[string]int
@@ -385,7 +388,11 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	}
 	spec := provider.OperationSpec{
 		OperationKind: request.Kind, Provider: command.RuntimeType,
-		ExecutablePath: installation.ExecutablePath, WorkingDirectory: workingDirectory,
+		ExecutablePath:           installation.ExecutablePath,
+		AccountEmail:             installation.AccountEmail,
+		ExecutableOverride:       installation.ExecutableOverride,
+		ExecutableOverrideSource: installation.ExecutableOverrideSource,
+		WorkingDirectory:         workingDirectory,
 		CLIWorkspaceDirectory: view.WorkspacePath,
 		WorktreeIsolation:     worktreeBinding,
 		Model:                 request.Runtime.Model, DefaultModel: installation.DefaultModel,

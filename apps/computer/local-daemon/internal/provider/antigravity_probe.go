@@ -60,7 +60,11 @@ func probeAntigravityAuthentication(ctx context.Context, executable string, envi
 			Message: "Antigravity returned no selectable models",
 		}
 	}
-	return runtimeProbeOutcome{Status: "ready", catalog: &probe.Models}
+	return runtimeProbeOutcome{
+		Status:       "ready",
+		accountEmail: probe.AccountEmail,
+		catalog:      &probe.Models,
+	}
 }
 
 // antigravityLiveReply runs the live-check prompt as one ACP turn in HOME.

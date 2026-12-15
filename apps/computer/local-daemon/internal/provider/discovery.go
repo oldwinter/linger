@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
@@ -24,9 +25,12 @@ type RuntimeDiagnostic struct {
 	Status            string         `json:"status"`
 	Protocol          string         `json:"protocol"`
 	CheckedAt         time.Time      `json:"checked_at"`
-	Version           string         `json:"version,omitempty"`
-	AvailableVersion  string         `json:"available_version,omitempty"`
-	Models            []RuntimeModel `json:"models"`
+	Version                  string         `json:"version,omitempty"`
+	AvailableVersion         string         `json:"available_version,omitempty"`
+	AccountEmail             string         `json:"account_email,omitempty"`
+	ExecutableOverride       string         `json:"executable_override,omitempty"`
+	ExecutableOverrideSource string         `json:"executable_override_source,omitempty"`
+	Models                   []RuntimeModel `json:"models"`
 	ModelCatalogError string         `json:"model_catalog_error,omitempty"`
 	// Preferred marks the Runtime the person chose at installation.
 	Preferred      bool             `json:"preferred,omitempty"`
@@ -96,6 +100,9 @@ type DiscoveryOptions struct {
 	// private state directory; empty falls back to the OS temporary directory.
 	TempBase        string
 	ConfiguredPaths map[string]string
+	// ConfiguredPathSources optionally records where each ConfiguredPaths entry
+	// originated ("env" for LINGER_<TYPE>_PATH or "config" for runtime_paths).
+	ConfiguredPathSources map[string]string
 	// ManagedPaths holds installer- or harness-managed Runtime executables
 	// checked after user PATH and macOS app bundles, and before BundledPaths.
 	ManagedPaths map[string]string
@@ -434,6 +441,105 @@ func StripAvailableVersions(observations []RuntimeDiagnostic) ([]RuntimeDiagnost
 	return filtered, true
 }
 
+// StripRuntimeIdentityDiagnostics returns a copy of observations with
+// AccountEmail, ExecutableOverride, and ExecutableOverrideSource cleared,
+// along with whether any entry changed. Used before runner.welcome reveals
+// service_features and when talking to an Agent Service that has not
+// advertised runtime_identity_diagnostics.
+func StripRuntimeIdentityDiagnostics(observations []RuntimeDiagnostic) ([]RuntimeDiagnostic, bool) {
+	changed := false
+	for _, observation := range observations {
+		if observation.AccountEmail != "" || observation.ExecutableOverride != "" || observation.ExecutableOverrideSource != "" {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return observations, false
+	}
+	filtered := slices.Clone(observations)
+	for i := range filtered {
+		filtered[i].AccountEmail = ""
+		filtered[i].ExecutableOverride = ""
+		filtered[i].ExecutableOverrideSource = ""
+	}
+	return filtered, true
+}
+
+// SanitizePublicAccountEmail validates and returns a strictly non-secret
+// account email string suitable for logs and wire diagnostics, or "" when
+// invalid or redacted.
+func SanitizePublicAccountEmail(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 254 {
+		return ""
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	at := strings.IndexByte(trimmed, '@')
+	if at <= 0 || at >= len(trimmed)-1 || strings.LastIndexByte(trimmed, '@') != at {
+		return ""
+	}
+	redacted := redact.Text(trimmed)
+	if redacted != trimmed || strings.Contains(redacted, "[REDACTED") {
+		return ""
+	}
+	return trimmed
+}
+
+// SanitizeExecutableOverride returns a home-redacted, control-character-free,
+// wire-bounded path for an explicit custom executable override.
+func SanitizeExecutableOverride(path string, environment map[string]string) string {
+	redacted := redactCandidatePath(path, environment)
+	if redacted == "" {
+		return ""
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(redacted))
+	for _, r := range redacted {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	trimmed := strings.TrimSpace(cleaned.String())
+	if trimmed == "" {
+		return ""
+	}
+	return truncateRunes(trimmed, 240)
+}
+
+// NormalizeExecutableOverrideSource constrains override origin labels to the
+// wire enum ("env" or "config").
+func NormalizeExecutableOverrideSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "env":
+		return "env"
+	case "config":
+		return "config"
+	default:
+		return ""
+	}
+}
+
+func configuredPathMatchesCandidate(configured string, candidate executableCandidate) bool {
+	trimmed := strings.TrimSpace(configured)
+	if trimmed == "" {
+		return false
+	}
+	if candidateKey(trimmed) == candidateKey(candidate.entry) {
+		return true
+	}
+	canonical, err := canonicalExecutable(trimmed)
+	if err != nil {
+		return false
+	}
+	return candidateKey(canonical) == candidateKey(candidate.canonical)
+}
+
 // candidateWalkStages is one candidate's worst case in stage budgets: two
 // version attempts, the protocol phase, and the catalog phase.
 const candidateWalkStages = 4
@@ -450,6 +556,17 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		EntryPath:      candidate.entry,
 		ExecutablePath: candidate.canonical,
 		ExecutionPath:  options.Environment["PATH"],
+	}
+	overrideSource := NormalizeExecutableOverrideSource(options.ConfiguredPathSources[kind])
+	if candidate.source == "configured" || (overrideSource == "env" && configuredPathMatchesCandidate(options.ConfiguredPaths[kind], candidate)) {
+		if sanitizedPath := SanitizeExecutableOverride(candidate.entry, options.Environment); sanitizedPath != "" {
+			observation.ExecutableOverride = sanitizedPath
+			if overrideSource != "" {
+				observation.ExecutableOverrideSource = overrideSource
+			} else {
+				observation.ExecutableOverrideSource = "config"
+			}
+		}
 	}
 	observation.executable, _ = os.Stat(candidate.canonical)
 	reject := func(status, code, message string) RuntimeDiagnostic {
@@ -516,7 +633,15 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	observation.Status = outcome.Status
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
-	if outcome.Status != "ready" {
+	if outcome.Status == "ready" {
+		accountEmail := SanitizePublicAccountEmail(outcome.accountEmail)
+		if accountEmail == "" && kind == "antigravity" {
+			if identity, ok := localworkspace.ReadAntigravityLocalPublicIdentity(environment); ok {
+				accountEmail = SanitizePublicAccountEmail(identity.Email)
+			}
+		}
+		observation.AccountEmail = accountEmail
+	} else {
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}
 	// Catalogs use live protocol exchanges. Preserve a failed protocol/auth
@@ -1146,6 +1271,12 @@ func DiagnosticsJSON(observations []RuntimeDiagnostic) (json.RawMessage, error) 
 		line, _, _ := strings.Cut(strings.TrimSpace(wire[i].Version), "\n")
 		line, _, _ = strings.Cut(line, "\r")
 		wire[i].Version = truncateRunes(redact.Text(strings.TrimSpace(line)), 120)
+		wire[i].AccountEmail = SanitizePublicAccountEmail(wire[i].AccountEmail)
+		wire[i].ExecutableOverride = SanitizeExecutableOverride(wire[i].ExecutableOverride, nil)
+		wire[i].ExecutableOverrideSource = NormalizeExecutableOverrideSource(wire[i].ExecutableOverrideSource)
+		if wire[i].ExecutableOverride == "" {
+			wire[i].ExecutableOverrideSource = ""
+		}
 	}
 	return json.Marshal(wire)
 }

@@ -34,10 +34,12 @@ func wrapAntigravityProbePrepareError(err error) error {
 }
 
 // AntigravityProbe is what one ACP session/new tells about the signed-in
-// account: whether a session opens and which models it offers.
+// account: whether a session opens, which models it offers, and the non-secret
+// active account email when observable from the effective token file.
 type AntigravityProbe struct {
 	AuthenticationRequired bool
 	Models                 ModelList
+	AccountEmail           string
 }
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
@@ -68,23 +70,28 @@ func prepareAntigravityIsolatedDir(baseDir string, env map[string]string, seedCr
 }
 
 func prepareAntigravityProbe(tempBase string, env map[string]string, seedCredentials bool) ([]string, string, func(), error) {
+	args, workDir, _, release, err := prepareAntigravityProbeWithAppData(tempBase, env, seedCredentials)
+	return args, workDir, release, err
+}
+
+func prepareAntigravityProbeWithAppData(tempBase string, env map[string]string, seedCredentials bool) ([]string, string, string, func(), error) {
 	root, removeRoot, err := localworkspace.PrivateTempRoot(tempBase, "linger-antigravity-probe-")
 	if err != nil {
-		return nil, "", nil, wrapAntigravityProbePrepareError(err)
+		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	release := func() { _ = removeRoot() }
 	geminiDir, logFile, err := prepareAntigravityIsolatedDir(root, env, seedCredentials)
 	if err != nil {
 		release()
-		return nil, "", nil, wrapAntigravityProbePrepareError(err)
+		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	workDir := filepath.Join(root, "workspace")
 	if err := privatefs.EnsureDir(workDir); err != nil {
 		release()
-		return nil, "", nil, wrapAntigravityProbePrepareError(err)
+		return nil, "", "", nil, wrapAntigravityProbePrepareError(err)
 	}
 	args := []string{"--gemini-dir", geminiDir, "--log-file", logFile}
-	return args, workDir, release, nil
+	return args, workDir, localworkspace.AntigravityAppDataDir(root), release, nil
 }
 
 // AntigravityProbeOptions controls how ProbeAntigravityWithOptions probes
@@ -118,7 +125,7 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 	if localworkspace.AntigravityUserAppDataDir(env) == "" {
 		return AntigravityProbe{}, errors.New("Antigravity probe requires HOME")
 	}
-	probeArgs, workDir, release, err := prepareAntigravityProbe(opts.TempBase, env, true)
+	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase, env, true)
 	if err != nil {
 		return AntigravityProbe{}, err
 	}
@@ -186,6 +193,13 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		result.Models = antigravityCatalog(session, windows)
 		return nil
 	})
+	if err == nil && !result.AuthenticationRequired {
+		if identity, ok := localworkspace.ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok && strings.TrimSpace(identity.Email) != "" {
+			result.AccountEmail = strings.TrimSpace(identity.Email)
+		} else if identity, ok := localworkspace.ReadAntigravityLocalPublicIdentity(env); ok && strings.TrimSpace(identity.Email) != "" {
+			result.AccountEmail = strings.TrimSpace(identity.Email)
+		}
+	}
 	return result, err
 }
 

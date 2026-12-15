@@ -17,7 +17,9 @@ import { openPanelTab } from "../task-sidebar/panel-tab-store";
 import type { TenantFailedRoomRun } from "../use-room-activity";
 import {
   formatFailureTimestamp,
+  formatQuotaResetRemaining,
   formatRuntimeFailureDiagnostics,
+  runtimeExecutableOverrideHint,
   runtimeFailureDiagnostic,
   runtimeFailureMessage,
   runtimeRunTriggerLabel,
@@ -156,6 +158,18 @@ export function RuntimeFailureDiagnosticsDetails({
     failure?.quota_resets_at,
     locale,
   );
+  const quotaResetRemaining = formatQuotaResetRemaining(
+    failure?.quota_resets_at,
+    t,
+  );
+  const quotaResetLine = formattedQuotaReset
+    ? quotaResetRemaining
+      ? t(m.failureQuotaResetsAtWithRemaining, {
+          remaining: quotaResetRemaining,
+          time: formattedQuotaReset,
+        })
+      : t(m.failureQuotaResetsAt, { time: formattedQuotaReset })
+    : undefined;
   const triggerLabel = runtimeRunTriggerLabel(
     t,
     visibilityKind,
@@ -168,6 +182,9 @@ export function RuntimeFailureDiagnosticsDetails({
       : t(m.failureInThreadUnnamed)
     : undefined;
   const trimmedActivity = latestActivity?.trim();
+  const trimmedAccountEmail = failure?.account_email?.trim();
+  const trimmedExecutableOverride = failure?.executable_override?.trim();
+  const executableOverrideHint = runtimeExecutableOverrideHint(t, failure);
   const trimmedProfile = failure?.profile_id?.trim();
 
   const diagnosticsText = formatRuntimeFailureDiagnostics({
@@ -198,7 +215,9 @@ export function RuntimeFailureDiagnosticsDetails({
     triggerLabel ||
     formattedFailedAt ||
     (attemptCount !== undefined && attemptCount > 1) ||
-    formattedQuotaReset ||
+    trimmedAccountEmail ||
+    quotaResetLine ||
+    trimmedExecutableOverride ||
     trimmedProfile ||
     trimmedActivity ||
     runId,
@@ -291,10 +310,54 @@ export function RuntimeFailureDiagnosticsDetails({
               {t(m.failureAttempts, { count: attemptCount })}
             </div>
           ) : null}
-          {formattedQuotaReset ? (
-            <div className="col-span-2 text-(--app-status-warning-text)">
-              {t(m.failureQuotaResetsAt, { time: formattedQuotaReset })}
+          {trimmedAccountEmail ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(
+                  failure?.code === "rate_limited"
+                    ? m.failureRateLimitAccountLabel
+                    : m.failureAccountLabel,
+                )}
+              </dt>
+              <dd
+                className="min-w-0 truncate font-mono font-medium text-foreground select-text"
+                data-runtime-failure-account=""
+                title={trimmedAccountEmail}
+              >
+                {trimmedAccountEmail}
+              </dd>
+            </>
+          ) : null}
+          {quotaResetLine ? (
+            <div
+              className="col-span-2 text-(--app-status-warning-text)"
+              data-runtime-failure-quota-reset=""
+            >
+              {quotaResetLine}
             </div>
+          ) : null}
+          {trimmedExecutableOverride ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureExecutableOverrideLabel)}
+              </dt>
+              <dd
+                className="min-w-0 space-y-0.5"
+                data-runtime-failure-executable-override=""
+              >
+                <div
+                  className="truncate font-mono text-foreground select-text"
+                  title={trimmedExecutableOverride}
+                >
+                  {trimmedExecutableOverride}
+                </div>
+                {executableOverrideHint ? (
+                  <p className="text-[10.5px] leading-4 text-app-subtle">
+                    {executableOverrideHint}
+                  </p>
+                ) : null}
+              </dd>
+            </>
           ) : null}
           {trimmedProfile ? (
             <>

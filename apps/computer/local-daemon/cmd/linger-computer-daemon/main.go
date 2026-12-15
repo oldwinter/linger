@@ -421,20 +421,22 @@ func run(args []string) (resultErr error) {
 	}
 	currentDiscoveryOptions := func() provider.DiscoveryOptions {
 		configuredPaths, managedPaths, bundledPaths := daemonDiscoveryPaths(computer.RuntimePaths, localModelsStateDir, toolInstallation)
+		configuredPathSources := daemonConfiguredPathSources(configuredPaths, environment)
 		var pinnedVersions map[string]string
 		if activeTool := localModelsToolHandle.Current(); activeTool != nil {
 			pinnedVersions = activeTool.PinnedRuntimeVersions()
 		}
 		return provider.DiscoveryOptions{
-			ConfiguredPaths:  configuredPaths,
-			ManagedPaths:     managedPaths,
-			BundledPaths:     bundledPaths,
-			PinnedVersions:   pinnedVersions,
-			Runtimes:         computer.EnabledRuntimes,
-			PreferredRuntime: computer.PreferredRuntime,
-			RuntimeHomeRoot:  filepath.Join(computer.StateDirectory, "runtime-homes"),
-			TempBase:         operationTempBase,
-			Environment:      currentProviderEnvironment(),
+			ConfiguredPaths:       configuredPaths,
+			ConfiguredPathSources: configuredPathSources,
+			ManagedPaths:          managedPaths,
+			BundledPaths:          bundledPaths,
+			PinnedVersions:        pinnedVersions,
+			Runtimes:              computer.EnabledRuntimes,
+			PreferredRuntime:      computer.PreferredRuntime,
+			RuntimeHomeRoot:       filepath.Join(computer.StateDirectory, "runtime-homes"),
+			TempBase:              operationTempBase,
+			Environment:           currentProviderEnvironment(),
 		}
 	}
 	shapeDiscovered := func(result provider.DiscoveryResult) provider.DiscoveryResult {
@@ -1897,7 +1899,9 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 		gateway := localmodels.GatewayRuntime(environment, localModelsStateDir, runtimeType)
 		providers[runtimeType] = lingercontext.ProviderInstallation{
 			Type: runtimeType, ExecutablePath: diagnostic.ExecutablePath, EntryPath: diagnostic.EntryPath,
-			Environment: runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
+			AccountEmail: diagnostic.AccountEmail, ExecutableOverride: diagnostic.ExecutableOverride,
+			ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
+			Environment:              runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,
 			APILink: gateway || slices.ContainsFunc(diagnostic.Models, provider.RuntimeModel.OnAPILink),
 		}
@@ -1985,6 +1989,25 @@ func daemonDiscoveryPaths(configured map[string]string, stateDir string, toolIns
 	}
 	layers := localmodels.ResolveRuntimePathsWithBundled(configured, stateDir, bundledPiVersion, bundledPiEntry)
 	return layers.Configured, layers.Managed, bundledRuntimePaths(toolInstallation)
+}
+
+func daemonConfiguredPathSources(configured map[string]string, sourceEnvironment map[string]string) map[string]string {
+	if len(configured) == 0 {
+		return nil
+	}
+	sources := make(map[string]string, len(configured))
+	for runtimeType, configuredPath := range configured {
+		trimmed := strings.TrimSpace(configuredPath)
+		if trimmed == "" {
+			continue
+		}
+		if envPath := strings.TrimSpace(computerconfig.SelectedRuntimePath(sourceEnvironment, runtimeType)); envPath != "" && filepath.Clean(envPath) == filepath.Clean(trimmed) {
+			sources[runtimeType] = "env"
+		} else {
+			sources[runtimeType] = "config"
+		}
+	}
+	return sources
 }
 
 // startupDiscoverySplit splits startup Runtime discovery into an immediate
@@ -2120,6 +2143,15 @@ func regularFile(path string) bool {
 func runtimeDiagnosticLogAttrs(diagnostic provider.RuntimeDiagnostic) []any {
 	attributes := []any{"type", diagnostic.Type, "status", diagnostic.Status, "version", diagnostic.Version,
 		"executable", diagnostic.ExecutablePath, "models", len(diagnostic.Models)}
+	if diagnostic.AccountEmail != "" {
+		attributes = append(attributes, "account_email", diagnostic.AccountEmail)
+	}
+	if diagnostic.ExecutableOverride != "" {
+		attributes = append(attributes, "executable_override", diagnostic.ExecutableOverride)
+		if diagnostic.ExecutableOverrideSource != "" {
+			attributes = append(attributes, "executable_override_source", diagnostic.ExecutableOverrideSource)
+		}
+	}
 	if diagnostic.Error != nil {
 		attributes = append(attributes, "code", diagnostic.Error.Code, "error", redact.Text(diagnostic.Error.Message))
 	}

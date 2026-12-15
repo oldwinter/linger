@@ -8,7 +8,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -19,11 +21,16 @@ import type { AntigravityNativeVaultView } from "./antigravity-accounts-queries"
 const tenantId = "tenant-northstar";
 const computerId = "comp-studio";
 
+type InventoryRuntime =
+  TeamHubLocalComputerPage["items"][number]["runtimes"][number];
+
 function renderCard(options?: {
   offline?: boolean;
   response?:
     | AntigravityNativeVaultView
     | (() => AntigravityNativeVaultView | Response);
+  runtime?: InventoryRuntime;
+  simple?: boolean;
 }) {
   const runtime = createTestTeamHubRuntime();
   let calls = 0;
@@ -42,14 +49,32 @@ function renderCard(options?: {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  const card = (
+    <AntigravityAccountsCard
+      computerId={computerId}
+      offline={options?.offline ?? false}
+      runtime={options?.runtime}
+      tenantId={tenantId}
+    />
+  );
+  const content = options?.simple ? (
+    <InterfaceContext.Provider
+      value={
+        {
+          mode: "simple",
+          simple: true,
+        } as unknown as Parameters<typeof InterfaceContext.Provider>[0]["value"]
+      }
+    >
+      {card}
+    </InterfaceContext.Provider>
+  ) : (
+    card
+  );
   const view = render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        <AntigravityAccountsCard
-          computerId={computerId}
-          offline={options?.offline ?? false}
-          tenantId={tenantId}
-        />
+        {content}
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
@@ -245,5 +270,67 @@ describe("AntigravityAccountsCard", () => {
     expect(text).toContain(zhCN.localModels.antigravityCurrentLabel);
     expect(text).not.toContain("\u667a\u80fd\u4f53");
     expect(text).not.toMatch(/[!！]/u);
+  });
+
+  it("highlights custom CLI override account even when host Orca shows another active account", async () => {
+    const overrideRuntime: InventoryRuntime = {
+      account_email: "oldwinter9@gmail.com",
+      executable_override: "~/.lingerx/tools/agy-locked",
+      executable_override_source: "env",
+      models: [],
+      status: "ready",
+      type: "antigravity",
+      version: "1.5.16",
+    };
+    const response: AntigravityNativeVaultView = {
+      accounts: [
+        {
+          display_name: "Host Orca Account",
+          email: "oldwinter102@gmail.com",
+          id: "orca-host",
+          is_active: true,
+          is_selected: true,
+          quota_buckets: [],
+        },
+      ],
+      computer_id: computerId,
+      current_account: {
+        account_id: "orca-host",
+        display_name: "Host Orca Account",
+        email: "oldwinter102@gmail.com",
+        present: true,
+        storage_mode: "orca",
+      },
+      orca_installed: true,
+      source: "orca",
+      storage_mode: "orca",
+      viewer_is_owner: true,
+    };
+
+    const standard = renderCard({ response, runtime: overrideRuntime });
+    expect(await screen.findByText("oldwinter102@gmail.com")).toBeVisible();
+    const callout = standard.container.querySelector(
+      "[data-antigravity-runtime-override]",
+    );
+    expect(callout).not.toBeNull();
+    expect(callout).toHaveTextContent("oldwinter9@gmail.com");
+    expect(callout).toHaveTextContent("~/.lingerx/tools/agy-locked");
+    expect(callout).toHaveTextContent("LINGER_ANTIGRAVITY_PATH");
+    standard.unmount();
+
+    await setLanguage("zh-CN");
+    const simpleZh = renderCard({
+      response,
+      runtime: overrideRuntime,
+      simple: true,
+    });
+    expect(await screen.findByText("oldwinter102@gmail.com")).toBeVisible();
+    const zhCallout = simpleZh.container.querySelector(
+      "[data-antigravity-runtime-override]",
+    );
+    expect(zhCallout).toHaveTextContent("oldwinter9@gmail.com");
+    expect(zhCallout).toHaveTextContent("~/.lingerx/tools/agy-locked");
+    // Simple mode omits the technical env-var note paragraph.
+    expect(zhCallout).not.toHaveTextContent("LINGER_ANTIGRAVITY_PATH");
   });
 });

@@ -15,6 +15,7 @@ import {
 } from "@/features/local-computer/computer-readiness";
 import { LocalRuntimeAuthenticationGuidance } from "@/features/local-computer/local-runtime-authentication-guidance";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type {
   TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
@@ -25,7 +26,10 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { modelSourceRuntimeLabels } from "./local-models-copy";
+import {
+  modelSourceRuntimeLabels,
+  runtimeOverrideEnvVarNames,
+} from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 import { joinList } from "./local-models-rules";
 import type { ModelSourceSwitcher } from "./model-source-panel";
@@ -178,6 +182,8 @@ export function SubscriptionPanel({
   tenantId: string;
 }) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const simpleMode = interfaceMode?.simple === true;
   const modelSelectId = useId();
   const busyGroupName = useId();
   const batchOptionsId = useId();
@@ -369,11 +375,12 @@ export function SubscriptionPanel({
   const selectedRuntimeIsMagpie = Boolean(
     magpieActive && selectedRuntime && takenOverSet.has(selectedRuntime),
   );
+  const antigravityRuntime = runtimes.find(
+    (item) => item.type === "antigravity",
+  );
   const antigravityAvailable = Boolean(
     resolved.activeRuntime === "antigravity" ||
-    runtimes.some(
-      (item) => item.type === "antigravity" && item.status !== "not_installed",
-    ),
+    (antigravityRuntime && antigravityRuntime.status !== "not_installed"),
   );
 
   const isSwitching = switcher.pending?.mode === "subscription";
@@ -465,6 +472,23 @@ export function SubscriptionPanel({
     const isCurrent = isReady && resolved.activeRuntime === runtimeType;
     const isSelected = isReady && selectedRuntime === runtimeType;
     const isMagpieRouted = magpieActive && takenOverSet.has(runtimeType);
+    const accountEmail = entry?.account_email?.trim();
+    const executableOverride = entry?.executable_override?.trim();
+    const overrideSource = entry?.executable_override_source;
+    const overrideCaption = executableOverride
+      ? overrideSource === "env"
+        ? t(m.subscriptionRuntimeOverrideEnvPath, {
+            envVar: runtimeOverrideEnvVarNames[runtimeType],
+            path: executableOverride,
+          })
+        : overrideSource === "config"
+          ? t(m.subscriptionRuntimeOverrideConfigPath, {
+              path: executableOverride,
+            })
+          : t(m.subscriptionRuntimeOverridePath, {
+              path: executableOverride,
+            })
+      : undefined;
 
     return (
       <div
@@ -473,13 +497,14 @@ export function SubscriptionPanel({
           "flex flex-col gap-2.5 px-4 py-3 transition-colors",
           isSelected ? "bg-muted/45" : "bg-transparent",
         )}
+        data-runtime-row={runtimeType}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65">
+          <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+            <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65 sm:mt-0">
               <RuntimeLogo size={18} type={runtimeType} />
             </span>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-medium text-foreground">
                   {appNames[runtimeType]}
@@ -498,6 +523,17 @@ export function SubscriptionPanel({
                     )}
                   </StatusPill>
                 ) : null}
+                {executableOverride ? (
+                  <span
+                    className="inline-flex"
+                    data-runtime-custom-cli=""
+                    title={overrideCaption}
+                  >
+                    <StatusPill tone="warning">
+                      {t(m.subscriptionRuntimeCustomCliBadge)}
+                    </StatusPill>
+                  </span>
+                ) : null}
                 <StatusPill tone={statusBadgeTone(runtimeStatus)}>
                   {Object.hasOwn(runtimeStatusLabels, runtimeStatus)
                     ? t(runtimeStatusLabels[runtimeStatus])
@@ -507,6 +543,30 @@ export function SubscriptionPanel({
                   <StatusPill tone="success">{t(m.inUse)}</StatusPill>
                 ) : null}
               </div>
+              {accountEmail || (!simpleMode && overrideCaption) ? (
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground">
+                  {accountEmail ? (
+                    <span
+                      className="min-w-0 truncate select-text"
+                      data-runtime-account-email=""
+                      title={accountEmail}
+                    >
+                      {t(m.subscriptionRuntimeAccount, {
+                        email: accountEmail,
+                      })}
+                    </span>
+                  ) : null}
+                  {!simpleMode && overrideCaption ? (
+                    <span
+                      className="min-w-0 truncate font-mono text-[11px] text-muted-foreground/90 select-text"
+                      data-runtime-executable-override=""
+                      title={overrideCaption}
+                    >
+                      {overrideCaption}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
 
@@ -1108,6 +1168,7 @@ export function SubscriptionPanel({
         <AntigravityAccountsCard
           computerId={computer.computer_id}
           offline={offline}
+          runtime={antigravityRuntime}
           tenantId={tenantId}
         />
       ) : null}

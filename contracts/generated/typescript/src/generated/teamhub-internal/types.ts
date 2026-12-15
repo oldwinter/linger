@@ -2835,6 +2835,15 @@ export interface components {
       quota_resets_at?: string;
       /** @description Optional subscription account profile identifier associated with the failure. */
       profile_id?: string;
+      /** @description Optional non-secret active login email associated with the Runtime failure. */
+      account_email?: string;
+      /** @description Optional home-redacted executable path when the failing Runtime used an explicit custom override. */
+      executable_override?: string;
+      /**
+       * @description Where an explicit custom executable override originated (environment variable or Computer config).
+       * @enum {string}
+       */
+      executable_override_source?: "env" | "config";
     };
     AgentRuntimeSessionCheckpoint: {
       expected_revision: components["schemas"]["AgentRuntimeInt64"];

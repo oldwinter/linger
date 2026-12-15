@@ -55,6 +55,9 @@ type OperationSpec struct {
 	OperationKind                           string
 	Provider                                string
 	ExecutablePath                          string
+	AccountEmail                            string
+	ExecutableOverride                      string
+	ExecutableOverrideSource                string
 	WorkingDirectory, CLIWorkspaceDirectory string
 	WorktreeIsolation                       *WorktreeBinding
 	Model                                   string
@@ -284,6 +287,13 @@ type Result struct {
 	// CooldownBlocked reports that the operation failed fast against an active
 	// provider quota cooldown without spawning a provider subprocess.
 	CooldownBlocked bool
+	// AccountEmail holds strictly non-secret active account email observed for
+	// the operation when relevant to diagnostics (e.g. Antigravity quota/auth).
+	AccountEmail string
+	// ExecutableOverride and ExecutableOverrideSource carry sanitized metadata
+	// when the operation ran through an explicit custom executable override.
+	ExecutableOverride       string
+	ExecutableOverrideSource string
 }
 
 type Execution struct {
@@ -469,6 +479,12 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
 		scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint())
 		if cooling {
+			accountEmail := resolveEffectiveOperationAccountEmail(spec, "", active.AccountEmail)
+			overridePath := SanitizeExecutableOverride(spec.ExecutableOverride, spec.Environment)
+			overrideSource := NormalizeExecutableOverrideSource(spec.ExecutableOverrideSource)
+			if overridePath == "" {
+				overrideSource = ""
+			}
 			blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey)
 			if shouldLog {
 				logger := e.Logger
@@ -476,26 +492,37 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 					logger = slog.Default()
 				}
 				retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
-				logger.Warn("runner.quota_cooldown.active",
+				logArgs := []any{
 					"provider", spec.Provider,
 					"model_bucket", active.ModelBucket,
 					"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
 					"retry_after_seconds", retryAfterSec,
 					"blocked_count", blockedCount,
-				)
+				}
+				if accountEmail != "" {
+					logArgs = append(logArgs, "account_email", accountEmail)
+				}
+				if overridePath != "" {
+					logArgs = append(logArgs, "executable_override", overridePath)
+				}
+				logger.Warn("runner.quota_cooldown.active", logArgs...)
 			}
 			reason := FormatQuotaWaitReason(spec.Provider, active.ResetsAt)
 			resultCh := make(chan Result, 1)
 			execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
 			execution.markReady()
 			resultCh <- Result{
-				Status:          "failed",
-				FailureCode:     "rate_limited",
-				Error:           reason,
-				PublicDetail:    reason,
-				CooldownBlocked: true,
+				Status:                   "failed",
+				FailureCode:              "rate_limited",
+				Error:                    reason,
+				PublicDetail:             reason,
+				CooldownBlocked:          true,
+				AccountEmail:             accountEmail,
+				ExecutableOverride:       overridePath,
+				ExecutableOverrideSource: overrideSource,
 				QuotaLimit: &QuotaLimitEvent{
 					Runtime:           spec.Provider,
+					AccountEmail:      accountEmail,
 					ModelBucket:       active.ModelBucket,
 					ResetsAt:          active.ResetsAt,
 					ParsedResetTime:   active.ParsedResetTime,
@@ -1260,6 +1287,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			TurnID:             providerResult.TurnID,
 			PreparedParked:     providerResult.Parked,
 		}
+		if result.Status != "completed" {
+			result.AccountEmail = resolveEffectiveOperationAccountEmail(spec, runtimeHomePath, "")
+			result.ExecutableOverride = SanitizeExecutableOverride(spec.ExecutableOverride, environment)
+			if result.ExecutableOverride != "" {
+				result.ExecutableOverrideSource = NormalizeExecutableOverrideSource(spec.ExecutableOverrideSource)
+			}
+		}
 		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
 			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
 			if result.Status == "completed" {
@@ -1274,6 +1308,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			} else if event, isQuota := classifyQuotaFailure(spec.Provider, "", result, e.currentTime()); isQuota {
 				bucket := quotaCooldownBucketForFailure(spec, result)
 				event.ModelBucket = bucket
+				event.AccountEmail = result.AccountEmail
 				result.FailureCode = "rate_limited"
 				result.QuotaLimit = &event
 				if strings.TrimSpace(result.PublicDetail) == "" {
@@ -1287,13 +1322,20 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 							logger = slog.Default()
 						}
 						retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
-						logger.Warn("runner.quota_cooldown.entered",
+						logArgs := []any{
 							"provider", spec.Provider,
 							"model_bucket", active.ModelBucket,
 							"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
 							"retry_after_seconds", retryAfterSec,
 							"parsed_reset_time", active.ParsedResetTime,
-						)
+						}
+						if result.AccountEmail != "" {
+							logArgs = append(logArgs, "account_email", result.AccountEmail)
+						}
+						if result.ExecutableOverride != "" {
+							logArgs = append(logArgs, "executable_override", result.ExecutableOverride)
+						}
+						logger.Warn("runner.quota_cooldown.entered", logArgs...)
 					}
 				}
 			}
@@ -1665,6 +1707,34 @@ func applyBYORExternalGatewayEnv(providerType string, env map[string]string, gw 
 		// Tier 2 / direct-only runtimes (hermes, cursor) are never mutated.
 		return env
 	}
+}
+
+func resolveEffectiveOperationAccountEmail(spec OperationSpec, runtimeHomePath, cachedEmail string) string {
+	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
+		if runtimeHomePath != "" {
+			if identity, ok := localworkspace.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
+				if email := SanitizePublicAccountEmail(identity.Email); email != "" {
+					return email
+				}
+			}
+		}
+		if email := SanitizePublicAccountEmail(cachedEmail); email != "" {
+			return email
+		}
+		if email := SanitizePublicAccountEmail(spec.AccountEmail); email != "" {
+			return email
+		}
+		if identity, ok := localworkspace.ReadAntigravityLocalPublicIdentity(spec.Environment); ok {
+			if email := SanitizePublicAccountEmail(identity.Email); email != "" {
+				return email
+			}
+		}
+		return ""
+	}
+	if email := SanitizePublicAccountEmail(cachedEmail); email != "" {
+		return email
+	}
+	return SanitizePublicAccountEmail(spec.AccountEmail)
 }
 
 func pathExists(path string) bool {

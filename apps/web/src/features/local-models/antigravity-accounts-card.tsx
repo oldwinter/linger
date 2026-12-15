@@ -4,8 +4,10 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -14,7 +16,11 @@ import {
   antigravityAccountsQueryOptions,
   type AntigravityQuotaBucket,
 } from "./antigravity-accounts-queries";
+import { runtimeOverrideEnvVarNames } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
+
+type InventoryRuntime =
+  TeamHubLocalComputerPage["items"][number]["runtimes"][number];
 
 function formatResetCountdown(
   resetsAt: string,
@@ -91,13 +97,17 @@ function inspectErrorMessage(error: unknown, fallback: string): string {
 export function AntigravityAccountsCard({
   computerId,
   offline,
+  runtime,
   tenantId,
 }: {
   computerId?: string;
   offline: boolean;
+  runtime?: InventoryRuntime;
   tenantId: string;
 }) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const simpleMode = interfaceMode?.simple === true;
   const { client } = useTeamHubRuntime();
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -139,9 +149,25 @@ export function AntigravityAccountsCard({
 
   const source = data?.source ?? "native_single";
   const currentAccount = data?.current_account;
+  const runtimeAccountEmail = runtime?.account_email?.trim();
+  const runtimeOverridePath = runtime?.executable_override?.trim();
+  const runtimeOverrideSource = runtime?.executable_override_source;
+  const displayedActiveEmail =
+    source === "orca"
+      ? accounts
+          .find((acct) => acct.is_active || Boolean(acct.is_selected))
+          ?.email?.trim()
+      : currentAccount?.email?.trim();
+  const hasRuntimeAccountMismatch = Boolean(
+    !runtimeOverridePath &&
+    runtimeAccountEmail &&
+    displayedActiveEmail &&
+    runtimeAccountEmail.toLowerCase() !== displayedActiveEmail.toLowerCase(),
+  );
   const currentPrimary =
     currentAccount?.email?.trim() ||
     currentAccount?.display_name?.trim() ||
+    runtimeAccountEmail ||
     (currentAccount?.present ? t(m.antigravityCurrentUnknown) : null);
 
   const description =
@@ -185,6 +211,44 @@ export function AntigravityAccountsCard({
           {t(m.antigravityAccountsRefresh)}
         </Button>
       </div>
+
+      {runtimeOverridePath ? (
+        <div
+          className="mt-4 rounded-xl border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface)/60 px-3.5 py-2.5 text-xs text-(--app-status-warning-text)"
+          data-antigravity-runtime-override=""
+        >
+          <p className="font-medium select-text">
+            {runtimeAccountEmail
+              ? t(m.antigravityRuntimeOverrideWithAccount, {
+                  email: runtimeAccountEmail,
+                  path: runtimeOverridePath,
+                })
+              : t(m.antigravityRuntimeOverrideOnly, {
+                  path: runtimeOverridePath,
+                })}
+          </p>
+          {!simpleMode &&
+          (runtimeOverrideSource === "env" ||
+            runtimeOverrideSource === "config") ? (
+            <p className="mt-1 text-[11px] opacity-90">
+              {runtimeOverrideSource === "env"
+                ? t(m.antigravityRuntimeOverrideEnvNote, {
+                    envVar: runtimeOverrideEnvVarNames.antigravity,
+                  })
+                : t(m.antigravityRuntimeOverrideConfigNote)}
+            </p>
+          ) : null}
+        </div>
+      ) : hasRuntimeAccountMismatch && runtimeAccountEmail ? (
+        <div
+          className="mt-4 rounded-xl border border-border/60 bg-muted/35 px-3.5 py-2.5 text-xs text-muted-foreground"
+          data-antigravity-runtime-mismatch=""
+        >
+          {t(m.antigravityRuntimeActiveMismatch, {
+            email: runtimeAccountEmail,
+          })}
+        </div>
+      ) : null}
 
       {offline ? (
         <div className="mt-4">
@@ -332,7 +396,8 @@ export function AntigravityAccountsCard({
           <p className="text-xs font-medium text-muted-foreground">
             {t(m.antigravityCurrentLabel)}
           </p>
-          {currentAccount?.present && currentPrimary ? (
+          {(currentAccount?.present || Boolean(runtimeAccountEmail)) &&
+          currentPrimary ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-2">
               <span className="text-sm font-medium text-foreground">
                 {currentPrimary}

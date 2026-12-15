@@ -666,6 +666,20 @@ export const modelSourceRuntimeLabels: Record<
   pi: "Pi",
 };
 
+export const runtimeOverrideEnvVarNames: Record<
+  Schemas["ModelSourceRuntime"],
+  string
+> = {
+  antigravity: "LINGER_ANTIGRAVITY_PATH",
+  claude: "LINGER_CLAUDE_PATH",
+  codex: "LINGER_CODEX_PATH",
+  cursor: "LINGER_CURSOR_PATH",
+  gemini: "LINGER_GEMINI_PATH",
+  hermes: "LINGER_HERMES_PATH",
+  opencode: "LINGER_OPENCODE_PATH",
+  pi: "LINGER_PI_PATH",
+};
+
 export const byokProtocolLabels: Record<Schemas["ByokProtocol"], string> = {
   anthropic: "Anthropic Messages",
   "openai-chat": "OpenAI Chat Completions",

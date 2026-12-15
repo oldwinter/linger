@@ -9,6 +9,7 @@ import {
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -145,6 +146,7 @@ function renderPanel(options?: {
   magpieActive?: boolean;
   magpieTakenOverRuntimes?: ReadonlySet<string>;
   requestSpy?: (body: ModelSourceSwitchRequest) => void;
+  simple?: boolean;
   status?: ModelSourceStatus;
 }) {
   const runtime = createTestTeamHubRuntime();
@@ -159,22 +161,39 @@ function renderPanel(options?: {
     request,
     saveRevision: 0,
   };
+  const panel = (
+    <SubscriptionPanel
+      agents={options?.agents ?? sampleAgents}
+      computer={options?.computer ?? createComputer()}
+      computerName="Studio Mac"
+      disabled={false}
+      magpieActive={options?.magpieActive}
+      magpieTakenOverRuntimes={options?.magpieTakenOverRuntimes}
+      offline={false}
+      status={options?.status ?? defaultStatus}
+      switcher={switcher}
+      tenantId={tenantId}
+    />
+  );
+  const wrapped = options?.simple ? (
+    <InterfaceContext.Provider
+      value={
+        {
+          mode: "simple",
+          simple: true,
+        } as unknown as Parameters<typeof InterfaceContext.Provider>[0]["value"]
+      }
+    >
+      {panel}
+    </InterfaceContext.Provider>
+  ) : (
+    panel
+  );
   const view = render(
     <MemoryRouter>
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
-          <SubscriptionPanel
-            agents={options?.agents ?? sampleAgents}
-            computer={options?.computer ?? createComputer()}
-            computerName="Studio Mac"
-            disabled={false}
-            magpieActive={options?.magpieActive}
-            magpieTakenOverRuntimes={options?.magpieTakenOverRuntimes}
-            offline={false}
-            status={options?.status ?? defaultStatus}
-            switcher={switcher}
-            tenantId={tenantId}
-          />
+          {wrapped}
         </TeamHubRuntimeProvider>
       </QueryClientProvider>
     </MemoryRouter>,
@@ -498,5 +517,53 @@ describe("SubscriptionPanel batch refactor", () => {
     expect(text).toContain(zhCN.localModels.antigravityAccountsHeading);
     expect(text).not.toContain("\u667a\u80fd\u4f53");
     expect(text).not.toMatch(/[!！]/u);
+  });
+
+  it("shows Antigravity active account email and custom CLI override caption in standard mode, keeping simple mode uncluttered", async () => {
+    const computer = createComputer();
+    computer.runtimes = computer.runtimes.map((item) =>
+      item.type === "antigravity"
+        ? {
+            ...item,
+            account_email: "oldwinter9@gmail.com",
+            executable_override: "~/.lingerx/tools/agy-locked",
+            executable_override_source: "env",
+          }
+        : item,
+    );
+
+    const standard = renderPanel({ computer });
+    const agyRow = standard.container.querySelector(
+      '[data-runtime-row="antigravity"]',
+    ) as HTMLElement;
+    expect(agyRow).not.toBeNull();
+    expect(
+      agyRow.querySelector("[data-runtime-account-email]"),
+    ).toHaveTextContent("Account: oldwinter9@gmail.com");
+    expect(agyRow.querySelector("[data-runtime-custom-cli]")).toHaveTextContent(
+      "Custom CLI",
+    );
+    expect(
+      agyRow.querySelector("[data-runtime-executable-override]"),
+    ).toHaveTextContent(
+      "Override via LINGER_ANTIGRAVITY_PATH: ~/.lingerx/tools/agy-locked",
+    );
+    standard.unmount();
+
+    await setLanguage("zh-CN");
+    const simpleZh = renderPanel({ computer, simple: true });
+    const agyRowSimple = simpleZh.container.querySelector(
+      '[data-runtime-row="antigravity"]',
+    ) as HTMLElement;
+    expect(
+      agyRowSimple.querySelector("[data-runtime-account-email]"),
+    ).toHaveTextContent("oldwinter9@gmail.com");
+    expect(
+      agyRowSimple.querySelector("[data-runtime-custom-cli]"),
+    ).toHaveTextContent(zhCN.localModels.subscriptionRuntimeCustomCliBadge);
+    // Simple mode keeps the row uncluttered by omitting the technical path line.
+    expect(
+      agyRowSimple.querySelector("[data-runtime-executable-override]"),
+    ).toBeNull();
   });
 });

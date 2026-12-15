@@ -103,7 +103,8 @@ export type ServiceFeature =
   | "agent_task_worktree"
   | "model_invoke_failure_code"
   | "local_health_tuning"
-  | "host_memory_pressure";
+  | "host_memory_pressure"
+  | "runtime_identity_diagnostics";
 export type JsonValue =
   | null
   | boolean
@@ -2530,6 +2531,9 @@ export interface RuntimeDiagnostic {
   checked_at: Timestamp;
   version?: string;
   available_version?: string;
+  account_email?: string;
+  executable_override?: string;
+  executable_override_source?: "env" | "config";
   /**
    * @maxItems 100
    */
@@ -5089,6 +5093,9 @@ export interface RuntimeExecutionFailure {
   detail?: string;
   quota_resets_at?: string;
   profile_id?: string;
+  account_email?: string;
+  executable_override?: string;
+  executable_override_source?: "env" | "config";
 }
 export interface RuntimeFailureDiagnostics {
   exitCode?: number;

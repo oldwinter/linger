@@ -430,3 +430,88 @@ it("preserves quota_resets_at and profile_id on rate_limited failures", async ()
     profile_id: "subacct_work_1",
   });
 });
+
+it("preserves account_email and executable_override metadata on Antigravity rate_limited failures", async () => {
+  const operation = new RunnerOperationState({
+    target: {
+      tenantId: fixture.tenant_id,
+      runnerId: fixture.runner_id,
+      agentId: fixture.agent_id,
+      executionContextKey: fixture.execution_context_key,
+      runtimeInstanceId: fixture.runtime_instance_id,
+      contextViewRef: fixture.context_view_ref,
+      workspaceGrantId: fixture.workspace_grant_id,
+      request: {
+        kind: "run.start",
+        runtime: { type: "antigravity" },
+        session: { threadId: "missing" },
+        session_options: { thread_name: "Test" },
+        input: { type: "text", text: "hello" },
+        run_context: {
+          execution_run_ref: "run-agy-quota",
+          source_inbox_ids: [],
+        },
+        run_resources: { mcp_servers: [] },
+      },
+    },
+    connectionEpoch: fixture.connection_epoch,
+    runnerRevision: fixture.runner_revision,
+    createId: () => randomUUID(),
+    runtimeAssignment: {
+      registrationId: fixture.registration_id,
+      assignmentRevision: fixture.assignment_revision,
+    },
+    send: async () => {},
+    cancelTimeoutMs: 1000,
+  });
+  const outcome = operation.handle().result.catch((error) => error);
+  const { error: _failure, stage: _stage, ...identity } = fixture;
+  const accepted = parseDaemonToAgentEnvelope({
+    ...identity,
+    runtime_type: "antigravity",
+    operation_id: operation.start.operation_id,
+    execution_lease_id: operation.start.execution_lease_id,
+    type: "operation.accepted",
+    command_id: operation.start.command_id,
+    seq: 1,
+    runner_pid: 456,
+  });
+  const failed = parseDaemonToAgentEnvelope({
+    ...fixture,
+    runtime_type: "antigravity",
+    operation_id: operation.start.operation_id,
+    execution_lease_id: operation.start.execution_lease_id,
+    error: {
+      ...fixture.error,
+      failure: {
+        code: "rate_limited",
+        runtime_type: "antigravity",
+        runtime_version: "1.5.16",
+        detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
+        quota_resets_at: "2026-12-20T01:10:23Z",
+        account_email: "oldwinter9@gmail.com",
+        executable_override: "~/.lingerx/tools/agy-locked",
+        executable_override_source: "env",
+      },
+    },
+  });
+  if (
+    accepted.type !== "operation.accepted" ||
+    failed.type !== "operation.failed"
+  )
+    throw new Error("Unexpected envelopes");
+  await operation.receive(accepted);
+  await operation.receive(failed);
+  const error = await outcome;
+  expect(error).toBeInstanceOf(RuntimeExecutionError);
+  expect(error.failure).toEqual({
+    code: "rate_limited",
+    runtime_type: "antigravity",
+    runtime_version: "1.5.16",
+    detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
+    quota_resets_at: "2026-12-20T01:10:23Z",
+    account_email: "oldwinter9@gmail.com",
+    executable_override: "~/.lingerx/tools/agy-locked",
+    executable_override_source: "env",
+  });
+});

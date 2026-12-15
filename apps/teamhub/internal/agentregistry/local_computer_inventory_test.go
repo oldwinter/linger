@@ -93,6 +93,34 @@ func TestProjectStoredLocalComputerSkipsAComputerWithoutAnOwnerGrant(t *testing.
 	}
 }
 
+func TestProjectStoredLocalComputerProjectsSafeRuntimeIdentityAndOverride(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	row := storedLocalComputer("online", now)
+	row.RuntimeDiagnostics = []byte(`[
+		{"type":"antigravity","status":"ready","protocol":"acp","checked_at":"2026-12-15T11:59:00Z","version":"1.5.16",
+		 "account_email":"oldwinter9@gmail.com","executable_override":"~/.lingerx/tools/agy-locked","executable_override_source":"env"},
+		{"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-12-15T11:59:00Z",
+		 "account_email":"not-an-email","executable_override":"bad\npath","executable_override_source":"invalid"}
+	]`)
+	item, listed, err := projectStoredLocalComputer(row, "tenant_1", now)
+	if err != nil || !listed || len(item.Runtimes) != 2 {
+		t.Fatalf("computer=%+v listed=%v err=%v", item, listed, err)
+	}
+	agy, codex := item.Runtimes[0], item.Runtimes[1]
+	if agy.Type != "antigravity" ||
+		agy.AccountEmail == nil || *agy.AccountEmail != "oldwinter9@gmail.com" ||
+		agy.ExecutableOverride == nil || *agy.ExecutableOverride != "~/.lingerx/tools/agy-locked" ||
+		agy.ExecutableOverrideSource == nil || string(*agy.ExecutableOverrideSource) != "env" {
+		t.Fatalf("unexpected antigravity projection: %+v", agy)
+	}
+	if codex.Type != "codex" ||
+		codex.AccountEmail != nil ||
+		codex.ExecutableOverride != nil ||
+		codex.ExecutableOverrideSource != nil {
+		t.Fatalf("invalid runtime identity fields should be omitted, got: %+v", codex)
+	}
+}
+
 func TestStoredRuntimeModelsResolvesFallbackDefaultReasoningEffort(t *testing.T) {
 	now := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
 	row := storedLocalComputer("online", now)

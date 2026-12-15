@@ -116,6 +116,11 @@ const serviceFeatureDynamicReasoningEfforts = "dynamic_reasoning_efforts"
 // Older services enforce additionalProperties: false and close the connection.
 const serviceFeatureRuntimeAvailableVersion = "runtime_available_version"
 
+// serviceFeatureRuntimeIdentityDiagnostics in runner.welcome's service_features
+// says the Agent Service accepts non-secret account_email, executable_override,
+// and executable_override_source on RuntimeDiagnostic and RuntimeExecutionFailure.
+const serviceFeatureRuntimeIdentityDiagnostics = "runtime_identity_diagnostics"
+
 // serviceFeatureLocalModelsAdmissionV2 in runner.welcome's service_features
 // says the Agent Service accepts elastic admission metadata on LocalModel,
 // LocalModelError, and LocalModelActionRefusal rows. Older services close the

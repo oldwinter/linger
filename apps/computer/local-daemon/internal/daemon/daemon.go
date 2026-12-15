@@ -373,6 +373,9 @@ type Daemon struct {
 	// runtimeAvailableVersion holds whether the current Agent Service declared
 	// serviceFeatureRuntimeAvailableVersion in its welcome.
 	runtimeAvailableVersion atomic.Bool
+	// runtimeIdentityDiagnostics holds whether the current Agent Service declared
+	// serviceFeatureRuntimeIdentityDiagnostics in its welcome.
+	runtimeIdentityDiagnostics atomic.Bool
 	// antigravityHistory holds whether the current Agent Service declared
 	// serviceFeatureAntigravityHistory in its welcome.
 	antigravityHistory atomic.Bool

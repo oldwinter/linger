@@ -596,6 +596,12 @@ export interface RuntimeExecutionFailure {
   quota_resets_at?: string;
   /** Identifier of the subscription account profile that exhausted its quota. */
   profile_id?: string;
+  /** Non-secret active login email associated with the failing Runtime. */
+  account_email?: string;
+  /** Home-redacted path when the failing Runtime used an explicit custom executable override. */
+  executable_override?: string;
+  /** Origin of the custom executable override ("env" or "config"). */
+  executable_override_source?: "env" | "config";
 }
 
 const MAX_RUNTIME_FAILURE_DETAIL_CHARS = 500;
