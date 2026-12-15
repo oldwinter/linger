@@ -75,6 +75,10 @@ import {
   checkAutoReviewAndOutboundGuardSecurityBoundary,
   checkOpenKitchenAirgapAndTeachTaskIsolationBoundary,
 } from "./wave4-autoreview-airgap-teachtask-ratchet.mjs";
+import {
+  checkOpenKitchenConcurrencyAndTeachTaskPrivacyBoundary,
+  checkWave4WebNullHydrationAndEnumCrashBoundary,
+} from "./wave4-openkitchen-privacy-web-crash-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -1011,6 +1015,8 @@ export function runAllAntiRegressionRatchets(
     checkImApprovalPayloadLockPeerRelayAndTeamBotBoundary(repoRoot, baseline),
     checkAutoReviewAndOutboundGuardSecurityBoundary(repoRoot, baseline),
     checkOpenKitchenAirgapAndTeachTaskIsolationBoundary(repoRoot, baseline),
+    checkOpenKitchenConcurrencyAndTeachTaskPrivacyBoundary(repoRoot, baseline),
+    checkWave4WebNullHydrationAndEnumCrashBoundary(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
