@@ -2,13 +2,59 @@ package daemon
 
 import (
 	"log/slog"
+	"sync"
+	"time"
 
 	opproc "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	opprov "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	opnative "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
+var (
+	recentlyFinishedOpsMu sync.Mutex
+	recentlyFinishedOps   = map[string]time.Time{}
+)
+
+// RecordRecentlyFinishedOperation remembers when opID finished so Resource
+// Manager orphan attribution respects the 5-second settlement grace window.
+func RecordRecentlyFinishedOperation(opID string, finishedAt time.Time) {
+	if opID == "" {
+		return
+	}
+	if finishedAt.IsZero() {
+		finishedAt = time.Now()
+	}
+	cutoff := finishedAt.Add(-60 * time.Second)
+	recentlyFinishedOpsMu.Lock()
+	recentlyFinishedOps[opID] = finishedAt
+	for id, ts := range recentlyFinishedOps {
+		if ts.Before(cutoff) {
+			delete(recentlyFinishedOps, id)
+		}
+	}
+	recentlyFinishedOpsMu.Unlock()
+}
+
+// IsRecentlyFinishedOperation reports whether opID finished within the grace
+// duration prior to now.
+func IsRecentlyFinishedOperation(opID string, now time.Time, grace time.Duration) bool {
+	if opID == "" || grace <= 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	recentlyFinishedOpsMu.Lock()
+	ts, ok := recentlyFinishedOps[opID]
+	recentlyFinishedOpsMu.Unlock()
+	if !ok {
+		return false
+	}
+	return now.Sub(ts) <= grace
+}
+
 func reapFinishedOperationLineage(operationID string, spec opprov.OperationSpec) {
+	RecordRecentlyFinishedOperation(operationID, time.Now())
 	if operationID == "" || opnative.HasLiveResidentWithLineageOpID(operationID) {
 		return
 	}

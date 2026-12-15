@@ -40,7 +40,7 @@ export interface DaemonControlHttpResult {
 }
 
 export type DaemonControlRequester = (
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PUT",
   requestPath: string,
   payload?: unknown,
 ) => Promise<DaemonControlHttpResult>;

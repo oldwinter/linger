@@ -525,3 +525,28 @@ func TestTerminalConversationControlIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestControlResourceManagerRoutes(t *testing.T) {
+	dir := controlTestDirectory(t)
+	server, err := New(dir, &fakeController{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.SetResourceManagerHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"path":"` + r.URL.Path + `","method":"` + r.Method + `"}`))
+	}))
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+
+	resp, err := Call(context.Background(), dir, http.MethodGet, "/v1/resources/health", nil)
+	if err != nil {
+		t.Fatalf("GET /v1/resources/health: %v", err)
+	}
+	if resp.Status != http.StatusOK || !bytes.Contains(resp.Body, []byte(`"/v1/resources/health"`)) {
+		t.Fatalf("unexpected response: status=%d body=%s", resp.Status, string(resp.Body))
+	}
+}

@@ -214,6 +214,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       "Quick Ask Linger",
       "New Note",
       "Privacy & Network",
+      "Memory & Tasks",
       "Air-Gapped Mode",
       "Devices & Tools",
       "About LingerX",

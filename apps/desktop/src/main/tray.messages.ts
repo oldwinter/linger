@@ -71,6 +71,16 @@ export const trayMessages = defineMessages("tray", {
     other: "{count} outbound requests awaiting approval",
   },
   privacyNetworkSublabelActive: "Off-device traffic observed recently",
+  resourcesMenu: "Memory & Tasks",
+  resourcesMenuNormal: "Memory & Tasks · {used} (Normal)",
+  resourcesMenuHigh: "Memory High · {used}",
+  resourcesSublabelOrphans: {
+    one: "{count} background leftover detected",
+    other: "{count} background leftovers detected",
+  },
+  resourcesSublabelPressure: "High memory pressure · Relief available",
+  resourcesOpenManager: "Open Resource Manager…",
+  resourcesQuickRelief: "Free Background Memory",
   localModelCheckup: "Local Model Checkup",
   localModelCheckupAdvisory: {
     one: "Local Model Checkup · {count} Suggestion",

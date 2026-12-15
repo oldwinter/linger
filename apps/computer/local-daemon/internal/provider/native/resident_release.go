@@ -7,7 +7,19 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
+
+// ParkedResidentSnapshot describes one currently parked idle resident process
+// for lightweight Resource Manager observability without inspecting process handles.
+type ParkedResidentSnapshot struct {
+	Provider    string
+	AgentID     string
+	ContextKey  string
+	LineageOpID string
+	RuntimeHome string
+	Prestart    bool
+}
 
 type idleResidentCandidate struct {
 	store         residentStore
@@ -44,6 +56,10 @@ type residentStore interface {
 	// prestartIdleSeqFor returns the idle timer generation of a live,
 	// non-retiring parked prestart for a Context without mutating any timer.
 	prestartIdleSeqFor(contextKey string) uint64
+	// setParkedIdle updates the run-parked idle TTL for future and re-armed parks.
+	setParkedIdle(idle time.Duration) time.Duration
+	// parkedSnapshots returns metadata for currently parked non-retiring residents.
+	parkedSnapshots() []ParkedResidentSnapshot
 }
 
 func cleanRuntimeHome(home string) string {
@@ -365,6 +381,36 @@ func EvictIdleResidents(reason string) (int, error) {
 	}
 	slog.Info("runner.resident.idle_evicted", "reason", reason, "evicted", total)
 	return total, errors.Join(errs...)
+}
+
+// SetResidentIdleTTL updates the idle reclamation TTL across all resident
+// provider tables and future tables created in this daemon process.
+func SetResidentIdleTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = DefaultResidentIdleTTL
+	}
+	sharedResidentIdleTTL.Store(int64(ttl))
+	for _, store := range residentStores() {
+		store.setParkedIdle(ttl)
+	}
+}
+
+// ResidentIdleTTL returns the active daemon-wide parked resident idle TTL.
+func ResidentIdleTTL() time.Duration {
+	if ttl := time.Duration(sharedResidentIdleTTL.Load()); ttl > 0 {
+		return ttl
+	}
+	return DefaultResidentIdleTTL
+}
+
+// ParkedResidentSnapshots returns metadata for all currently parked residents
+// across every provider table without signaling or inspecting OS processes.
+func ParkedResidentSnapshots() []ParkedResidentSnapshot {
+	var out []ParkedResidentSnapshot
+	for _, store := range residentStores() {
+		out = append(out, store.parkedSnapshots()...)
+	}
+	return out
 }
 
 // StopAllParkedResidents stops every parked process of every provider. The

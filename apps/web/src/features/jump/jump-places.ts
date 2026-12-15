@@ -349,6 +349,26 @@ export function buildCoreProductPlaces(
       title: t(m.placeComputersTitle),
     },
     {
+      detail: t(m.placeResourcesDetail),
+      id: "resources",
+      keywords: [
+        "resources",
+        "resource manager",
+        "memory",
+        "ram",
+        "processes",
+        "cleanup",
+        "orphans",
+        "\u8d44\u6e90",
+        "\u5185\u5b58",
+        "\u8fdb\u7a0b",
+        "\u6e05\u7406",
+        "\u51cf\u538b",
+      ],
+      path: tenantPath(tenantId, "/settings/system?tab=resources"),
+      title: t(m.placeResourcesTitle),
+    },
+    {
       detail: t(m.placeSettingsTitle),
       id: "models",
       keywords: [

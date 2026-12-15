@@ -980,6 +980,15 @@
       "other": "隐私与网络 · {count} 项外网待批"
     },
     "privacyNetworkSublabelActive": "近期存在外发流量 · 点击查看",
+    "resourcesMenu": "内存与任务",
+    "resourcesMenuHigh": "内存偏高 · {used}",
+    "resourcesMenuNormal": "内存与任务 · {used}（正常）",
+    "resourcesOpenManager": "打开资源与进程管理…",
+    "resourcesQuickRelief": "一键释放后台残余",
+    "resourcesSublabelOrphans": {
+      "other": "检测到 {count} 个后台残余进程"
+    },
+    "resourcesSublabelPressure": "当前内存压力较高 · 可一键减压",
     "privacyNetworkSublabelLocal": "本机护航 · 当前无外发",
     "privacyNetworkSublabelPending": {
       "other": "{count} 项外网请求待审批"

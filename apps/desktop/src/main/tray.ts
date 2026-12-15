@@ -51,6 +51,7 @@ import type { PowerGuardModule } from "./power-guard.js";
 import type { PointChatController } from "./point-chat/controller.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
+import type { ResourceManagerBridge } from "./resource-manager.js";
 import type { SetupWindowModule } from "./setup-window.js";
 import type { StatusModule, StatusTone } from "./status.js";
 import {
@@ -66,6 +67,7 @@ import {
   ACTION_CENTER_RUNNING_NAVIGATE_PATH,
   LOCAL_MODEL_CHECKUP_NAVIGATE_PATH,
   NETWORK_ACTIVITY_NAVIGATE_PATH,
+  RESOURCES_NAVIGATE_PATH,
   PINNED_CARDS_NAVIGATE_PATH,
   SETTINGS_NAVIGATE_PATH,
   TERMINAL_WORKSPACE_NAVIGATE_PATH,
@@ -135,6 +137,8 @@ const SF_SYMBOL_BY_ICON: Readonly<
   "quick-dispatch": "paperplane",
   privacy: "lock.shield",
   "privacy-alert": "exclamationmark.shield",
+  resources: "memorychip",
+  "resources-alert": "exclamationmark.triangle",
   "local-model-checkup": "cpu",
   "local-model-checkup-alert": "exclamationmark.triangle",
   airgap: "airplane",
@@ -236,10 +240,19 @@ export class TrayModule implements Module, DesktopTrayHost {
   readonly #icons = new Map<string, NativeImage>();
   readonly #menuIcons = new Map<string, NativeImage | null>();
   #computerUseBadge: NativeImage | undefined;
+  #resourceManager: ResourceManagerBridge | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: TrayOptions) {
     this.#options = options;
+  }
+
+  setResourceManager(bridge: ResourceManagerBridge): void {
+    this.#resourceManager = bridge;
+  }
+
+  refreshResourceHealth(): void {
+    if (this.#started) this.#refresh();
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -673,6 +686,9 @@ export class TrayModule implements Module, DesktopTrayHost {
         airgapEnabled: airgapState?.enabled ?? false,
         airgapBlockedCount: airgapState?.blockedCount ?? 0,
         disabledCoreModules: coreModules?.getDisabledIds() ?? [],
+        ...(this.#resourceManager?.getCachedHealth()
+          ? { resourceHealth: this.#resourceManager.getCachedHealth() }
+          : {}),
       },
       this.#t,
     );
@@ -691,6 +707,7 @@ export class TrayModule implements Module, DesktopTrayHost {
         void this.#optional<PocketHandoffModule>("PocketHandoff")
           ?.refreshIfStale?.(MENU_SHOW_STALE_MS)
           .catch(() => undefined);
+        void this.#resourceManager?.getHealth().catch(() => undefined);
       });
     }
     tray.setContextMenu(menu);
@@ -898,6 +915,14 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       case "open-network-activity":
         this.#navigateMain(NETWORK_ACTIVITY_NAVIGATE_PATH);
+        break;
+      case "open-resource-manager":
+        this.#navigateMain(RESOURCES_NAVIGATE_PATH);
+        break;
+      case "run-resource-relief":
+        void this.#resourceManager
+          ?.runAction({ action: "one_click_relief" })
+          .finally(() => this.#refresh());
         break;
       case "open-local-model-checkup":
         this.#navigateMain(

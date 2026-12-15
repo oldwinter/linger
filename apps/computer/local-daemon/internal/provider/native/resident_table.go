@@ -65,10 +65,12 @@ const DefaultResidentIdleTTL = 15 * time.Minute
 var (
 	globalResidentParkSeq atomic.Uint64
 	sharedResidentIdleCap atomic.Int64
+	sharedResidentIdleTTL atomic.Int64
 )
 
 func init() {
 	sharedResidentIdleCap.Store(DefaultSharedResidentIdleCap)
+	sharedResidentIdleTTL.Store(int64(DefaultResidentIdleTTL))
 }
 
 // SetSharedResidentIdleCap updates the daemon-wide idle parked resident soft
@@ -76,6 +78,11 @@ func init() {
 // disables the shared cap.
 func SetSharedResidentIdleCap(limit int) int {
 	return int(sharedResidentIdleCap.Swap(int64(limit)))
+}
+
+// SharedResidentIdleCap returns the active daemon-wide idle parked resident cap.
+func SharedResidentIdleCap() int {
+	return int(sharedResidentIdleCap.Load())
 }
 
 // errResidentRecycleUnconfirmed is shared by every provider: a parked or
@@ -348,11 +355,15 @@ type residentTable[P residentProcess] struct {
 }
 
 func newResidentTable[P residentProcess](provider string) *residentTable[P] {
+	idleTTL := time.Duration(sharedResidentIdleTTL.Load())
+	if idleTTL <= 0 {
+		idleTTL = DefaultResidentIdleTTL
+	}
 	return &residentTable[P]{
 		provider:   provider,
 		limit:      DefaultResidentCap,
 		idle:       DefaultPrestartIdle,
-		parkedIdle: DefaultResidentIdleTTL,
+		parkedIdle: idleTTL,
 		entries:    map[string]*residentEntry[P]{},
 	}
 }
@@ -981,4 +992,29 @@ func (t *residentTable[P]) touchParkedFor(contextKey string) bool {
 		t.armIdleTimerLocked(entry)
 	}
 	return found
+}
+
+// parkedSnapshots implements residentStore.
+func (t *residentTable[P]) parkedSnapshots() []ParkedResidentSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.entries) == 0 {
+		return nil
+	}
+	out := make([]ParkedResidentSnapshot, 0, len(t.entries))
+	for _, entry := range t.entries {
+		if entry.retiring {
+			continue
+		}
+		r := entry.proc.residency()
+		out = append(out, ParkedResidentSnapshot{
+			Provider:    t.provider,
+			AgentID:     r.agentID,
+			ContextKey:  r.contextKey,
+			LineageOpID: r.lineageOpID,
+			RuntimeHome: r.runtimeHome,
+			Prestart:    r.isPrestart(),
+		})
+	}
+	return out
 }

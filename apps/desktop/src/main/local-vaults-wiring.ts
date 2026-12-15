@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -11,6 +12,7 @@ import {
   extractDeepLinkFromArgv,
 } from "./deep-link.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
+import type { DesktopCoreServiceRestartId } from "../shared/resource-manager-api.js";
 import type { DesktopAboutHost } from "./desktop-ipc.js";
 import type { DesktopLocalVaultsIpcHost } from "./desktop-ipc-local-vaults.js";
 import {
@@ -20,6 +22,10 @@ import {
 } from "./local-vaults.js";
 import type { Logger } from "./log.js";
 import { OpenKitchenBridge } from "./open-kitchen.js";
+import {
+  ResourceManagerBridge,
+  type ElectronProcessMetricLike,
+} from "./resource-manager.js";
 
 export interface DeepLinkAppLike {
   readonly isPackaged: boolean;
@@ -36,13 +42,18 @@ export interface DeepLinkAppLike {
     path?: string,
     args?: string[],
   ): boolean;
-  getPath(name: "home"): string;
+  getPath(name: "home" | "downloads"): string;
+  getAppMetrics?(): readonly ElectronProcessMetricLike[];
 }
 
 export interface DialogLike {
   showOpenDialog(options: {
     properties: Array<"openDirectory">;
   }): Promise<{ canceled: boolean; filePaths: string[] }>;
+  showSaveDialog?(options: {
+    defaultPath?: string;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }): Promise<{ canceled: boolean; filePath?: string }>;
 }
 
 export interface ShellLike {
@@ -157,6 +168,20 @@ export function createDesktopLocalVaultsHost(options: {
       packs: ReadonlyArray<{ id: string; state: OptionalPackState }>;
     }>;
   };
+  readonly resourceDeps?: {
+    readonly daemon?: { rotateToExpectedBinaryNow: () => Promise<void> };
+    readonly localServer?: {
+      readonly home: string;
+      stopServices: (
+        services: readonly ("teamhub" | "node-services" | "web")[],
+      ) => Promise<void>;
+      switchToLocalServer: () => Promise<string>;
+    };
+    readonly tray?: {
+      setResourceManager?: (bridge: ResourceManagerBridge) => void;
+      refreshResourceHealth?: () => void;
+    };
+  };
   readonly log: Logger;
 }): DesktopLocalVaultsIpcHost {
   const { app: electronApp, dialog, shell } = options.electron;
@@ -220,15 +245,70 @@ export function createDesktopLocalVaultsHost(options: {
       : {}),
   });
 
+  const resourceManager = new ResourceManagerBridge({
+    requestDaemon,
+    getAppMetrics: () => electronApp.getAppMetrics?.() ?? [],
+    resolveLocalServerHome: () => options.resourceDeps?.localServer?.home,
+    restartCoreService: async (serviceId: DesktopCoreServiceRestartId) => {
+      if (serviceId === "computer-daemon") {
+        await options.resourceDeps?.daemon?.rotateToExpectedBinaryNow();
+        return;
+      }
+      const localServer = options.resourceDeps?.localServer;
+      if (!localServer) {
+        throw new Error("Local server manager is unavailable");
+      }
+      await localServer.stopServices([serviceId]);
+      await localServer.switchToLocalServer();
+    },
+    saveExportFile: async (defaultFilename, content) => {
+      const defaultDir = electronApp.getPath("downloads");
+      const defaultPath = path.join(defaultDir, defaultFilename);
+      if (dialog.showSaveDialog) {
+        const picked = await dialog.showSaveDialog({
+          defaultPath,
+          filters: [{ name: "JSON", extensions: ["json"] }],
+        });
+        if (picked.canceled || !picked.filePath) {
+          return { ok: false, code: "CANCELLED" };
+        }
+        await writeFile(picked.filePath, content, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+        return {
+          ok: true,
+          path: picked.filePath,
+          filename: path.basename(picked.filePath),
+          sizeBytes: Buffer.byteLength(content, "utf8"),
+        };
+      }
+      await writeFile(defaultPath, content, { encoding: "utf8", mode: 0o600 });
+      return {
+        ok: true,
+        path: defaultPath,
+        filename: defaultFilename,
+        sizeBytes: Buffer.byteLength(content, "utf8"),
+      };
+    },
+    homeDir: electronApp.getPath("home"),
+    onHealthUpdated: () => {
+      options.resourceDeps?.tray?.refreshResourceHealth?.();
+    },
+  });
+  options.resourceDeps?.tray?.setResourceManager?.(resourceManager);
+
   return {
     localVaults,
     deepLinkRouter,
     openKitchen,
+    resourceManager,
     setDeepLinkDeliverer: (fn) => {
       deliverDeepLink = fn;
     },
     markDaemonReady: () => {
       deepLinkRouter.markDaemonReady();
+      void resourceManager.getHealth().catch(() => undefined);
     },
     createCredentialVault: (safeStorage) =>
       new CredentialVaultBridge({
