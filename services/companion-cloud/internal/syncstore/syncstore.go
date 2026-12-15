@@ -347,6 +347,22 @@ func (s *Service) ListVaults(ctx context.Context, userID string) ([]VaultSummary
 	return out, rows.Err()
 }
 
+const missingBlobsChunkSize = 500
+
+func buildMissingBlobsQuery(count int) string {
+	var b strings.Builder
+	b.Grow(68 + count*2)
+	b.WriteString(`SELECT blob_id FROM sync_blobs WHERE vault_id = ? AND blob_id IN (`)
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
 // MissingBlobs reports which blob IDs are not yet stored in vaultID.
 func (s *Service) MissingBlobs(ctx context.Context, userID, vaultID string, blobIDs []string) (*MissingBlobsResponse, error) {
 	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
@@ -356,8 +372,7 @@ func (s *Service) MissingBlobs(ctx context.Context, userID, vaultID string, blob
 		return nil, errors.New("blob_ids batch exceeds maximum of 2000")
 	}
 
-	missing := []string{}
-	present := []string{}
+	uniqueIDs := make([]string, 0, len(blobIDs))
 	seen := make(map[string]struct{}, len(blobIDs))
 	for _, raw := range blobIDs {
 		id := strings.TrimSpace(raw)
@@ -368,15 +383,52 @@ func (s *Service) MissingBlobs(ctx context.Context, userID, vaultID string, blob
 			continue
 		}
 		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
 
-		var count int
-		if err := s.db.QueryRow(ctx,
-			`SELECT COUNT(*) FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
-			vaultID, id,
-		).Scan(&count); err != nil {
+	missing := make([]string, 0, len(uniqueIDs))
+	present := make([]string, 0, len(uniqueIDs))
+	if len(uniqueIDs) == 0 {
+		return &MissingBlobsResponse{Missing: missing, Present: present}, nil
+	}
+
+	presentSet := make(map[string]struct{}, len(uniqueIDs))
+	args := make([]any, 0, missingBlobsChunkSize+1)
+	for start := 0; start < len(uniqueIDs); start += missingBlobsChunkSize {
+		end := start + missingBlobsChunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[start:end]
+		args = args[:0]
+		args = append(args, vaultID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+
+		rows, err := s.db.Query(ctx, buildMissingBlobsQuery(len(chunk)), args...)
+		if err != nil {
 			return nil, err
 		}
-		if count > 0 {
+		for rows.Next() {
+			var blobID string
+			if scanErr := rows.Scan(&blobID); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			presentSet[blobID] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, id := range uniqueIDs {
+		if _, ok := presentSet[id]; ok {
 			present = append(present, id)
 		} else {
 			missing = append(missing, id)

@@ -19,13 +19,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
-	minRSAModulusBits      = 2048
-	p256CoordBytes         = 32
-	maxJWKSResponseBytes   = 2 << 20
-	defaultMinRefreshDelay = 5 * time.Second
+	minRSAModulusBits       = 2048
+	p256CoordBytes          = 32
+	maxJWKSResponseBytes    = 2 << 20
+	maxJWKSErrorDrainBytes  = 4096
+	maxJWKSCacheEntries     = 256
+	defaultMinRefreshDelay  = 5 * time.Second
+	defaultJWKSFetchTimeout = 30 * time.Second
 )
 
 // JWK represents an RFC 7517 JSON Web Key for asymmetric signature verification.
@@ -315,13 +320,14 @@ type cachedJWKS struct {
 	expiresAt time.Time
 }
 
-// JWKSCache fetches and caches remote JWKS documents with TTL expiration and
-// bounded refresh throttling when an unknown kid is encountered.
+// JWKSCache fetches and caches remote JWKS documents with TTL expiration,
+// bounded entry eviction, and singleflight deduplication across refresh stampedes.
 type JWKSCache struct {
 	httpClient         *http.Client
 	ttl                time.Duration
 	minRefreshInterval time.Duration
 	now                func() time.Time
+	fetchGroup         singleflight.Group
 
 	mu      sync.RWMutex
 	entries map[string]cachedJWKS
@@ -370,20 +376,83 @@ func (c *JWKSCache) Get(ctx context.Context, jwksURI string, forceRefresh bool) 
 			return entry.keySet, nil
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrJWKSFetchFailed, err)
+	}
 
-	ks, err := c.fetch(ctx, jwksURI)
-	if err != nil {
-		return nil, err
+	ch := c.fetchGroup.DoChan(jwksURI, func() (any, error) {
+		// Re-check cache inside singleflight in case a preceding flight just
+		// populated or refreshed this URI.
+		checkNow := c.now()
+		c.mu.RLock()
+		cur, exists := c.entries[jwksURI]
+		cooldown := c.minRefreshInterval
+		c.mu.RUnlock()
+		if exists && checkNow.Before(cur.expiresAt) {
+			if !forceRefresh {
+				return cur.keySet, nil
+			}
+			if cooldown > 0 && checkNow.Sub(cur.fetchedAt) < cooldown {
+				return cur.keySet, nil
+			}
+		}
+
+		// Detach from the first caller's cancellation so one aborted waiter does
+		// not fail all coalesced callers sharing this fetch.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultJWKSFetchTimeout)
+		defer cancel()
+
+		ks, err := c.fetch(fetchCtx, jwksURI)
+		if err != nil {
+			return nil, err
+		}
+		fetchedAt := c.now()
+		c.mu.Lock()
+		c.evictExpiredLocked(fetchedAt, jwksURI)
+		c.entries[jwksURI] = cachedJWKS{
+			keySet:    ks,
+			fetchedAt: fetchedAt,
+			expiresAt: fetchedAt.Add(c.ttl),
+		}
+		c.mu.Unlock()
+		return ks, nil
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*KeySet), nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %w", ErrJWKSFetchFailed, ctx.Err())
 	}
-	fetchedAt := c.now()
-	c.mu.Lock()
-	c.entries[jwksURI] = cachedJWKS{
-		keySet:    ks,
-		fetchedAt: fetchedAt,
-		expiresAt: fetchedAt.Add(c.ttl),
+}
+
+func (c *JWKSCache) evictExpiredLocked(now time.Time, incomingURI string) {
+	for uri, entry := range c.entries {
+		if !now.Before(entry.expiresAt) {
+			delete(c.entries, uri)
+		}
 	}
-	c.mu.Unlock()
-	return ks, nil
+	if _, exists := c.entries[incomingURI]; exists {
+		return
+	}
+	for len(c.entries) >= maxJWKSCacheEntries {
+		var oldestURI string
+		var oldestTime time.Time
+		first := true
+		for uri, entry := range c.entries {
+			if first || entry.fetchedAt.Before(oldestTime) {
+				oldestURI = uri
+				oldestTime = entry.fetchedAt
+				first = false
+			}
+		}
+		if oldestURI == "" {
+			break
+		}
+		delete(c.entries, oldestURI)
+	}
 }
 
 func (c *JWKSCache) fetch(ctx context.Context, jwksURI string) (*KeySet, error) {
@@ -399,6 +468,7 @@ func (c *JWKSCache) fetch(ctx context.Context, jwksURI string) (*KeySet, error) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxJWKSErrorDrainBytes))
 		return nil, fmt.Errorf("%w: HTTP %d", ErrJWKSFetchFailed, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSResponseBytes+1))

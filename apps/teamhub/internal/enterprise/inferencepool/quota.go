@@ -179,8 +179,10 @@ type accountQuotaCounters struct {
 type MemoryQuotaStore struct {
 	now func() time.Time
 
-	mu       sync.Mutex
-	accounts map[string]*accountQuotaCounters
+	mu             sync.Mutex
+	accounts       map[string]*accountQuotaCounters
+	lastPruneDay   string
+	lastPruneMonth string
 }
 
 // NewMemoryQuotaStore creates an atomic in-memory QuotaStore using now as its
@@ -210,21 +212,36 @@ func (s *MemoryQuotaStore) CheckAndReserve(_ context.Context, accountID string, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	c := s.getOrResetLocked(accountID, dayKey, monthKey)
+	if s.lastPruneDay != dayKey || s.lastPruneMonth != monthKey {
+		s.pruneStaleLocked(dayKey, monthKey)
+	}
 
-	if quota.DailyRequestLimit > 0 && c.dailyRequests+1 > quota.DailyRequestLimit {
+	var dailyReq, dailyTok, monthlyReq, monthlyTok int64
+	if existing, ok := s.accounts[accountID]; ok {
+		if existing.dayKey == dayKey {
+			dailyReq = existing.dailyRequests
+			dailyTok = existing.dailyTokens
+		}
+		if existing.monthKey == monthKey {
+			monthlyReq = existing.monthlyRequests
+			monthlyTok = existing.monthlyTokens
+		}
+	}
+
+	if quota.DailyRequestLimit > 0 && dailyReq+1 > quota.DailyRequestLimit {
 		return QuotaReservation{}, quotaExceededError("daily_requests", durationUntilNextUTCDay(now))
 	}
-	if quota.MonthlyRequestLimit > 0 && c.monthlyRequests+1 > quota.MonthlyRequestLimit {
+	if quota.MonthlyRequestLimit > 0 && monthlyReq+1 > quota.MonthlyRequestLimit {
 		return QuotaReservation{}, quotaExceededError("monthly_requests", durationUntilNextUTCMonth(now))
 	}
-	if quota.DailyTokenLimit > 0 && (c.dailyTokens >= quota.DailyTokenLimit || (estimatedTokens > 0 && c.dailyTokens+estimatedTokens > quota.DailyTokenLimit)) {
+	if quota.DailyTokenLimit > 0 && (dailyTok >= quota.DailyTokenLimit || (estimatedTokens > 0 && dailyTok+estimatedTokens > quota.DailyTokenLimit)) {
 		return QuotaReservation{}, quotaExceededError("daily_tokens", durationUntilNextUTCDay(now))
 	}
-	if quota.MonthlyTokenLimit > 0 && (c.monthlyTokens >= quota.MonthlyTokenLimit || (estimatedTokens > 0 && c.monthlyTokens+estimatedTokens > quota.MonthlyTokenLimit)) {
+	if quota.MonthlyTokenLimit > 0 && (monthlyTok >= quota.MonthlyTokenLimit || (estimatedTokens > 0 && monthlyTok+estimatedTokens > quota.MonthlyTokenLimit)) {
 		return QuotaReservation{}, quotaExceededError("monthly_tokens", durationUntilNextUTCMonth(now))
 	}
 
+	c := s.getOrResetLocked(accountID, dayKey, monthKey)
 	c.dailyRequests++
 	c.monthlyRequests++
 	c.dailyTokens += estimatedTokens
@@ -284,7 +301,8 @@ func (s *MemoryQuotaStore) ReleaseReservation(_ context.Context, res QuotaReserv
 	return nil
 }
 
-// GetUsage returns the current UTC daily and monthly counters for accountID.
+// GetUsage returns the current UTC daily and monthly counters for accountID
+// without mutating internal map state.
 func (s *MemoryQuotaStore) GetUsage(_ context.Context, accountID string) UsageSnapshot {
 	now := s.now().UTC()
 	dayKey := now.Format("2006-01-02")
@@ -293,16 +311,38 @@ func (s *MemoryQuotaStore) GetUsage(_ context.Context, accountID string) UsageSn
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	c := s.getOrResetLocked(accountID, dayKey, monthKey)
-	return UsageSnapshot{
-		AccountID:       accountID,
-		DayKey:          c.dayKey,
-		MonthKey:        c.monthKey,
-		DailyRequests:   c.dailyRequests,
-		MonthlyRequests: c.monthlyRequests,
-		DailyTokens:     c.dailyTokens,
-		MonthlyTokens:   c.monthlyTokens,
+	snap := UsageSnapshot{
+		AccountID: accountID,
+		DayKey:    dayKey,
+		MonthKey:  monthKey,
 	}
+	c, ok := s.accounts[accountID]
+	if !ok {
+		return snap
+	}
+	if c.dayKey == dayKey {
+		snap.DailyRequests = c.dailyRequests
+		snap.DailyTokens = c.dailyTokens
+	}
+	if c.monthKey == monthKey {
+		snap.MonthlyRequests = c.monthlyRequests
+		snap.MonthlyTokens = c.monthlyTokens
+	}
+	return snap
+}
+
+func (s *MemoryQuotaStore) pruneStaleLocked(dayKey, monthKey string) {
+	for id, c := range s.accounts {
+		if c.monthKey != monthKey {
+			delete(s.accounts, id)
+			continue
+		}
+		if c.dayKey != dayKey && c.monthlyRequests == 0 && c.monthlyTokens == 0 {
+			delete(s.accounts, id)
+		}
+	}
+	s.lastPruneDay = dayKey
+	s.lastPruneMonth = monthKey
 }
 
 func (s *MemoryQuotaStore) getOrResetLocked(accountID, dayKey, monthKey string) *accountQuotaCounters {

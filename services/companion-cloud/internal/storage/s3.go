@@ -19,6 +19,11 @@ import (
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
 )
 
+const (
+	defaultS3MaxBlobBytes int64 = 64 << 20
+	s3ResponseDrainBytes  int64 = 4096
+)
+
 // S3BlobStore implements BlobStore against S3, Cloudflare R2, and MinIO
 // endpoints using AWS Signature Version 4 over net/http.
 type S3BlobStore struct {
@@ -40,6 +45,9 @@ func NewS3BlobStore(cfg config.S3Config, client *http.Client) (*S3BlobStore, err
 	}
 	if strings.TrimSpace(cfg.Region) == "" {
 		cfg.Region = "auto"
+	}
+	if cfg.MaxBlobBytes <= 0 {
+		cfg.MaxBlobBytes = defaultS3MaxBlobBytes
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
@@ -173,6 +181,7 @@ func (s *S3BlobStore) Put(ctx context.Context, key string, data []byte) error {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("s3 put %s failed (%d): %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3ResponseDrainBytes))
 	return nil
 }
 
@@ -188,13 +197,25 @@ func (s *S3BlobStore) Get(ctx context.Context, key string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3ResponseDrainBytes))
 		return nil, ErrBlobNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return nil, fmt.Errorf("s3 get %s failed (%d): %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	return io.ReadAll(resp.Body)
+	maxBytes := s.cfg.MaxBlobBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultS3MaxBlobBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("s3 get %s read body: %w", key, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("s3 get %s: %w (%d bytes)", key, ErrBlobTooLarge, maxBytes)
+	}
+	return data, nil
 }
 
 // Stat returns object byte length using HTTP HEAD.
@@ -209,9 +230,11 @@ func (s *S3BlobStore) Stat(ctx context.Context, key string) (int64, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3ResponseDrainBytes))
 		return 0, ErrBlobNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3ResponseDrainBytes))
 		return 0, fmt.Errorf("s3 head %s failed (%d)", key, resp.StatusCode)
 	}
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
@@ -246,11 +269,14 @@ func (s *S3BlobStore) Delete(ctx context.Context, key string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3ResponseDrainBytes))
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3ResponseDrainBytes))
 		return fmt.Errorf("s3 delete %s failed (%d)", key, resp.StatusCode)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3ResponseDrainBytes))
 	return nil
 }
 

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/audit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
@@ -26,6 +28,7 @@ const (
 	defaultNodeMaxConcurrency   = 16
 	defaultQuotaMaxConcurrency  = 4
 	maxInferenceTokenExpiryDays = 3650
+	defaultQuotaHydrateTimeout  = 10 * time.Second
 )
 
 // PoolConfigCustomizer customizes newly created per-org inference pools
@@ -53,34 +56,58 @@ type orgInferenceRuntime struct {
 	quotaRecords []InferenceQuota
 }
 
+type persistedQuotaEntry struct {
+	dayKey         string
+	monthKey       string
+	baseDailyReq   int64
+	baseDailyTok   int64
+	baseMonthlyTok int64
+}
+
 // persistedQuotaStore synchronizes in-memory atomic reservations with
 // persisted enterprise_inference_usage_daily counters per UTC day and month.
 type persistedQuotaStore struct {
-	repo  Repository
-	orgID string
-	now   func() time.Time
-	mem   *inferencepool.MemoryQuotaStore
+	repo         Repository
+	orgID        string
+	now          func() time.Time
+	mem          *inferencepool.MemoryQuotaStore
+	hydrateGroup singleflight.Group
 
 	mu             sync.Mutex
-	syncedDay      map[string]string
-	syncedMonth    map[string]string
-	baseDailyReq   map[string]int64
-	baseDailyTok   map[string]int64
-	baseMonthlyTok map[string]int64
+	entries        map[string]persistedQuotaEntry
+	lastPruneDay   string
+	lastPruneMonth string
 }
 
 func newPersistedQuotaStore(repo Repository, orgID string, nowFn func() time.Time) *persistedQuotaStore {
 	return &persistedQuotaStore{
-		repo:           repo,
-		orgID:          orgID,
-		now:            nowFn,
-		mem:            inferencepool.NewMemoryQuotaStore(nowFn),
-		syncedDay:      make(map[string]string),
-		syncedMonth:    make(map[string]string),
-		baseDailyReq:   make(map[string]int64),
-		baseDailyTok:   make(map[string]int64),
-		baseMonthlyTok: make(map[string]int64),
+		repo:    repo,
+		orgID:   orgID,
+		now:     nowFn,
+		mem:     inferencepool.NewMemoryQuotaStore(nowFn),
+		entries: make(map[string]persistedQuotaEntry),
 	}
+}
+
+func (q *persistedQuotaStore) pruneStaleLocked(dayKey, monthKey string) {
+	for id, entry := range q.entries {
+		if entry.monthKey != monthKey {
+			delete(q.entries, id)
+			continue
+		}
+		if entry.dayKey != dayKey {
+			if entry.baseMonthlyTok == 0 {
+				delete(q.entries, id)
+				continue
+			}
+			entry.dayKey = ""
+			entry.baseDailyReq = 0
+			entry.baseDailyTok = 0
+			q.entries[id] = entry
+		}
+	}
+	q.lastPruneDay = dayKey
+	q.lastPruneMonth = monthKey
 }
 
 func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID string, quota inferencepool.EffectiveQuota, estimatedTokens int64) (inferencepool.QuotaReservation, error) {
@@ -89,46 +116,85 @@ func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID str
 	monthKey := now.Format("2006-01")
 
 	q.mu.Lock()
-	needsHydrate := q.syncedDay[accountID] != dayKey || q.syncedMonth[accountID] != monthKey
+	if q.lastPruneDay != dayKey || q.lastPruneMonth != monthKey {
+		q.pruneStaleLocked(dayKey, monthKey)
+	}
+	entry := q.entries[accountID]
+	needsHydrate := entry.dayKey != dayKey || entry.monthKey != monthKey
 	q.mu.Unlock()
 
 	if needsHydrate && q.repo != nil {
-		monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-		dailyTotals, dErr := q.repo.GetInferenceUsageDailyForAccount(ctx, q.orgID, accountID, now)
-		monthlyTotals, mErr := q.repo.GetInferenceUsageRangeForAccount(ctx, q.orgID, accountID, monthStart, now)
-		if dErr == nil && mErr == nil {
+		if err := ctx.Err(); err != nil {
+			return inferencepool.QuotaReservation{}, err
+		}
+		flightKey := accountID + "\x00" + dayKey + "\x00" + monthKey
+		ch := q.hydrateGroup.DoChan(flightKey, func() (any, error) {
+			// Detach from the first caller's cancellation so one aborted request
+			// does not abort hydration for other coalesced callers.
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultQuotaHydrateTimeout)
+			defer cancel()
+
 			q.mu.Lock()
-			if q.syncedDay[accountID] != dayKey {
-				snap := q.mem.GetUsage(ctx, accountID)
-				baseReq := dailyTotals.RequestCount - snap.DailyRequests
-				if baseReq < 0 {
-					baseReq = 0
-				}
-				baseTok := dailyTotals.TotalTokens - snap.DailyTokens
-				if baseTok < 0 {
-					baseTok = 0
-				}
-				q.baseDailyReq[accountID] = baseReq
-				q.baseDailyTok[accountID] = baseTok
-				q.syncedDay[accountID] = dayKey
-			}
-			if q.syncedMonth[accountID] != monthKey {
-				snap := q.mem.GetUsage(ctx, accountID)
-				baseMonTok := monthlyTotals.TotalTokens - snap.MonthlyTokens
-				if baseMonTok < 0 {
-					baseMonTok = 0
-				}
-				q.baseMonthlyTok[accountID] = baseMonTok
-				q.syncedMonth[accountID] = monthKey
-			}
+			cur := q.entries[accountID]
+			needDay := cur.dayKey != dayKey
+			needMonth := cur.monthKey != monthKey
 			q.mu.Unlock()
+			if !needDay && !needMonth {
+				return nil, nil
+			}
+
+			var (
+				dailyTotals   InferenceUsageTotals
+				monthlyTotals InferenceUsageTotals
+				dErr, mErr    error
+			)
+			if needDay {
+				dailyTotals, dErr = q.repo.GetInferenceUsageDailyForAccount(fetchCtx, q.orgID, accountID, now)
+			}
+			if needMonth {
+				monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+				monthlyTotals, mErr = q.repo.GetInferenceUsageRangeForAccount(fetchCtx, q.orgID, accountID, monthStart, now)
+			}
+			if dErr != nil || mErr != nil {
+				return nil, errors.Join(dErr, mErr)
+			}
+
+			q.mu.Lock()
+			if q.lastPruneDay != dayKey || q.lastPruneMonth != monthKey {
+				q.pruneStaleLocked(dayKey, monthKey)
+			}
+			updated := q.entries[accountID]
+			snap := q.mem.GetUsage(fetchCtx, accountID)
+			if needDay && updated.dayKey != dayKey {
+				updated.baseDailyReq = max(dailyTotals.RequestCount-snap.DailyRequests, 0)
+				updated.baseDailyTok = max(dailyTotals.TotalTokens-snap.DailyTokens, 0)
+				updated.dayKey = dayKey
+			}
+			if needMonth && updated.monthKey != monthKey {
+				updated.baseMonthlyTok = max(monthlyTotals.TotalTokens-snap.MonthlyTokens, 0)
+				updated.monthKey = monthKey
+			}
+			q.entries[accountID] = updated
+			q.mu.Unlock()
+			return nil, nil
+		})
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return inferencepool.QuotaReservation{}, ctx.Err()
 		}
 	}
 
 	q.mu.Lock()
-	baseReq := q.baseDailyReq[accountID]
-	baseTok := q.baseDailyTok[accountID]
-	baseMonTok := q.baseMonthlyTok[accountID]
+	cur := q.entries[accountID]
+	var baseReq, baseTok, baseMonTok int64
+	if cur.dayKey == dayKey {
+		baseReq = cur.baseDailyReq
+		baseTok = cur.baseDailyTok
+	}
+	if cur.monthKey == monthKey {
+		baseMonTok = cur.baseMonthlyTok
+	}
 	q.mu.Unlock()
 
 	adj := quota

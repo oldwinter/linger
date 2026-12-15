@@ -4,18 +4,21 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
 )
 
 const (
-	redactedPlaceholder    = "[REDACTED_PRIVATE_CONTEXT]"
-	minPrivateClauseLen    = 14
-	minPrivateCJKClauseLen = 6
-	cjkShingleLen          = 6
-	minIdentifierLen       = 6
-	minConnectorLabelLen   = 4
+	redactedPlaceholder     = "[REDACTED_PRIVATE_CONTEXT]"
+	minPrivateClauseLen     = 14
+	minPrivateCJKClauseLen  = 6
+	cjkShingleLen           = 6
+	minIdentifierLen        = 6
+	minConnectorLabelLen    = 4
+	maxOrgRegexCacheEntries = 1024
 )
 
 var (
@@ -25,8 +28,123 @@ var (
 		regexp.MustCompile(`(?i)\b(?:api_key|secret_key|private_key|access_token|password|ssn|tax_id)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?`),
 	}
 	distinctiveIdentifierPattern = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b[A-Z]{2,}[_-][0-9]{2,}[A-Za-z0-9_-]*\b|\b[A-Za-z]+[0-9]{3,}[A-Za-z0-9_-]*\b|\$[0-9]{2,}(?:,[0-9]{3})*(?:\.[0-9]+)?\b`)
-	clauseSplitter               = regexp.MustCompile("[\n\r.!?;:\u3002\uff01\uff1f\uff1b\uff1a\uff0c\u3001\uff08\uff09()\u3010\u3011\\[\\]\u300c\u300d\u300e\u300f\u300a\u300b\u201c\u201d\u2018\u2019]+")
+	defaultOrgRegexCache         = newOrgRegexRuleCache(maxOrgRegexCacheEntries)
 )
+
+type orgRegexRuleKey struct {
+	id          string
+	name        string
+	pattern     string
+	category    string
+	replacement string
+}
+
+type cachedOrgRegexRule struct {
+	re    *regexp.Regexp
+	valid bool
+}
+
+// orgRegexRuleCache caches validated/compiled org DLP regexes with a bounded cap
+// so hot-path public messages avoid re-running policy.ValidateRegexRule per call.
+type orgRegexRuleCache struct {
+	maxEntries int
+	mu         sync.RWMutex
+	entries    map[orgRegexRuleKey]cachedOrgRegexRule
+}
+
+func newOrgRegexRuleCache(maxEntries int) *orgRegexRuleCache {
+	return &orgRegexRuleCache{
+		maxEntries: maxEntries,
+		entries:    make(map[orgRegexRuleKey]cachedOrgRegexRule),
+	}
+}
+
+func (c *orgRegexRuleCache) compileRules(rules []policy.RegexRule, dst []*regexp.Regexp) []*regexp.Regexp {
+	if len(rules) == 0 {
+		return dst[:0]
+	}
+	out := dst[:0]
+	var missedIdx []int
+
+	c.mu.RLock()
+	for i, rule := range rules {
+		if rule.Disabled {
+			continue
+		}
+		key := orgRegexRuleKey{
+			id:          rule.ID,
+			name:        rule.Name,
+			pattern:     rule.Pattern,
+			category:    rule.Category,
+			replacement: rule.Replacement,
+		}
+		entry, ok := c.entries[key]
+		if !ok {
+			missedIdx = append(missedIdx, i)
+			continue
+		}
+		if entry.valid && entry.re != nil {
+			out = append(out, entry.re)
+		}
+	}
+	c.mu.RUnlock()
+
+	if len(missedIdx) == 0 {
+		return out
+	}
+
+	// Validate/compile cache misses outside the lock, then populate cache and
+	// rebuild output in original rule declaration order.
+	type compiledMiss struct {
+		key   orgRegexRuleKey
+		entry cachedOrgRegexRule
+	}
+	misses := make([]compiledMiss, 0, len(missedIdx))
+	for _, idx := range missedIdx {
+		rule := rules[idx]
+		key := orgRegexRuleKey{
+			id:          rule.ID,
+			name:        rule.Name,
+			pattern:     rule.Pattern,
+			category:    rule.Category,
+			replacement: rule.Replacement,
+		}
+		re, err := policy.ValidateRegexRule(rule)
+		misses = append(misses, compiledMiss{
+			key: key,
+			entry: cachedOrgRegexRule{
+				re:    re,
+				valid: err == nil && re != nil,
+			},
+		})
+	}
+
+	c.mu.Lock()
+	if len(c.entries)+len(misses) > c.maxEntries {
+		clear(c.entries)
+	}
+	for _, m := range misses {
+		c.entries[m.key] = m.entry
+	}
+	out = out[:0]
+	for _, rule := range rules {
+		if rule.Disabled {
+			continue
+		}
+		key := orgRegexRuleKey{
+			id:          rule.ID,
+			name:        rule.Name,
+			pattern:     rule.Pattern,
+			category:    rule.Category,
+			replacement: rule.Replacement,
+		}
+		if entry, ok := c.entries[key]; ok && entry.valid && entry.re != nil {
+			out = append(out, entry.re)
+		}
+	}
+	c.mu.Unlock()
+	return out
+}
 
 // MemberPrivateCorpus holds decrypted private 1:1 context for ONE member inside
 // the leak guard evaluation ONLY; it never leaves the guard or appears in responses/logs.
@@ -48,6 +166,68 @@ type LeakGuardInput struct {
 	OrgRegexRules      []policy.RegexRule
 }
 
+type candidateIndex struct {
+	candidateLower  string
+	runeCount       int
+	hasCJK          bool
+	interiorBigrams map[[2]string]struct{}
+}
+
+func buildCandidateIndex(candidateLower string) candidateIndex {
+	idx := candidateIndex{
+		candidateLower: candidateLower,
+		runeCount:      utf8.RuneCountInString(candidateLower),
+		hasCJK:         hasCJK(candidateLower),
+	}
+	if candidateLower == "" {
+		return idx
+	}
+	words := splitSingleSpace(candidateLower, nil)
+	if len(words) >= 4 {
+		// Any 4-word shingle (w0 w1 w2 w3) that is a substring of candidateLower
+		// must have its two interior words (w1, w2) appear as exact adjacent
+		// space-delimited tokens at positions [j, j+1] with 1 <= j <= len(words)-3.
+		bigrams := make(map[[2]string]struct{}, len(words)-3)
+		for j := 1; j <= len(words)-3; j++ {
+			bigrams[[2]string{words[j], words[j+1]}] = struct{}{}
+		}
+		idx.interiorBigrams = bigrams
+	}
+	return idx
+}
+
+func buildExemptedBaseline(roomContextBodies, approvedSharedText []string) string {
+	total := len(roomContextBodies) + len(approvedSharedText)
+	if total == 0 {
+		return ""
+	}
+	size := total
+	for _, s := range roomContextBodies {
+		size += len(s)
+	}
+	for _, s := range approvedSharedText {
+		size += len(s)
+	}
+	var b strings.Builder
+	b.Grow(size)
+	first := true
+	for _, s := range roomContextBodies {
+		if !first {
+			b.WriteByte('\n')
+		}
+		b.WriteString(s)
+		first = false
+	}
+	for _, s := range approvedSharedText {
+		if !first {
+			b.WriteByte('\n')
+		}
+		b.WriteString(s)
+		first = false
+	}
+	return strings.ToLower(collapseSpaces(b.String()))
+}
+
 // EvaluatePublicChannelLeak runs deterministic multi-layer anti-leak checks on
 // candidateBody before a Team Bot can speak in a multi-user Room/channel.
 // Private member snippets and identities are NEVER echoed in the result.
@@ -61,40 +241,44 @@ func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
 	if mode != LeakGuardRedactAndAudit {
 		mode = LeakGuardStrictBlock
 	}
+	needSanitized := mode == LeakGuardRedactAndAudit
 
 	// Build normalized public/shared baseline so facts already present in the
 	// public room or officially approved shared team knowledge are exempted.
-	exemptedBaseline := strings.ToLower(collapseSpaces(strings.Join(append(slices.Clone(in.RoomContextBodies), in.ApprovedSharedText...), "\n")))
+	exemptedBaseline := buildExemptedBaseline(in.RoomContextBodies, in.ApprovedSharedText)
 	candidateLower := strings.ToLower(collapseSpaces(candidate))
+	candIdx := buildCandidateIndex(candidateLower)
 	sanitized := candidate
 
-	detectors := map[string]bool{}
-	protectedMembers := map[string]bool{}
+	detectors := make(map[string]bool, 4)
+	protectedMembers := make(map[string]bool, 4)
 	matchCount := 0
 
 	// 1. Built-in credential / secret detection + Enterprise DLP RE2 regex rules.
 	for _, pat := range secretDetectorPatterns {
-		locs := pat.FindAllString(candidate, -1)
+		locs := pat.FindAllStringIndex(candidate, -1)
 		if len(locs) > 0 {
 			detectors["secret_or_dlp"] = true
 			matchCount += len(locs)
-			sanitized = pat.ReplaceAllString(sanitized, redactedPlaceholder)
+			if needSanitized {
+				sanitized = pat.ReplaceAllString(sanitized, redactedPlaceholder)
+			}
 		}
 	}
-	for _, rule := range in.OrgRegexRules {
-		if rule.Disabled {
-			continue
-		}
-		compiled, err := policy.ValidateRegexRule(rule)
-		if err != nil {
-			continue
-		}
+	var stackRules [16]*regexp.Regexp
+	compiledOrgRules := defaultOrgRegexCache.compileRules(in.OrgRegexRules, stackRules[:0])
+	for _, compiled := range compiledOrgRules {
 		if compiled.MatchString(candidate) {
 			detectors["secret_or_dlp"] = true
 			matchCount++
-			sanitized = compiled.ReplaceAllString(sanitized, redactedPlaceholder)
+			if needSanitized {
+				sanitized = compiled.ReplaceAllString(sanitized, redactedPlaceholder)
+			}
 		}
 	}
+
+	// Reusable scratch buffers across all member corpora to avoid per-clause churn.
+	var scratch privateMatchScratch
 
 	// 2. Per-member private 1:1 chats, personal preference memories, and personal connectors.
 	for _, corpus := range in.PrivateCorpora {
@@ -103,17 +287,20 @@ func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
 		// 2a. Personal authorized connector IDs and labels must never appear in public utterances.
 		checkConnectorToken := func(raw string, minRunes int) {
 			c := collapseSpaces(raw)
-			if len([]rune(c)) < minRunes {
+			if utf8.RuneCountInString(c) < minRunes {
 				return
 			}
 			cl := strings.ToLower(c)
-			if strings.Contains(exemptedBaseline, cl) {
+			if len(cl) > len(candidateLower) || !strings.Contains(candidateLower, cl) {
 				return
 			}
-			if strings.Contains(candidateLower, cl) {
-				detectors["private_connector_leak"] = true
-				memberMatched = true
-				matchCount++
+			if exemptedBaseline != "" && strings.Contains(exemptedBaseline, cl) {
+				return
+			}
+			detectors["private_connector_leak"] = true
+			memberMatched = true
+			matchCount++
+			if needSanitized {
 				sanitized = replaceCaseInsensitive(sanitized, c, redactedPlaceholder)
 			}
 		}
@@ -125,7 +312,7 @@ func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
 		}
 
 		// 2b. Private preference memories (high sensitivity: check clauses, identifiers, and 4-word shingles).
-		if n, updated := matchPrivateTexts(candidate, candidateLower, sanitized, exemptedBaseline, corpus.Memories, true); n > 0 {
+		if n, updated := matchPrivateTexts(candIdx, sanitized, exemptedBaseline, corpus.Memories, true, needSanitized, &scratch); n > 0 {
 			detectors["private_memory_overlap"] = true
 			memberMatched = true
 			matchCount += n
@@ -133,7 +320,7 @@ func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
 		}
 
 		// 2c. Private 1:1 chat history.
-		if n, updated := matchPrivateTexts(candidate, candidateLower, sanitized, exemptedBaseline, corpus.ChatBodies, false); n > 0 {
+		if n, updated := matchPrivateTexts(candIdx, sanitized, exemptedBaseline, corpus.ChatBodies, false, needSanitized, &scratch); n > 0 {
 			detectors["private_chat_overlap"] = true
 			memberMatched = true
 			matchCount += n
@@ -213,31 +400,67 @@ func PrecheckKnowledgeContribution(contentMarkdown string, privateCorpora []Memb
 	return false, warnings
 }
 
+type wordSpan struct {
+	start int
+	end   int
+}
+
+type privateMatchScratch struct {
+	wordsLower []string
+	wordSpans  []wordSpan
+}
+
 func matchPrivateTexts(
-	candidate, candidateLower, sanitized, exemptedBaseline string,
+	candIdx candidateIndex,
+	sanitized, exemptedBaseline string,
 	privateTexts []string,
 	isMemory bool,
+	needSanitized bool,
+	scratch *privateMatchScratch,
 ) (int, string) {
+	if len(privateTexts) == 0 {
+		return 0, sanitized
+	}
+	candidateLower := candIdx.candidateLower
 	matches := 0
-	seenSpans := map[string]bool{}
+	var seenSpans map[string]struct{}
 	minClause := minPrivateClauseLen
 	if isMemory {
 		minClause = 10
 	}
 
-	recordMatch := func(span string) bool {
-		norm := collapseSpaces(span)
-		key := strings.ToLower(norm)
-		if key == "" || seenSpans[key] || strings.Contains(exemptedBaseline, key) {
+	recordMatchNormalized := func(norm, key string) bool {
+		if key == "" || len(key) > len(candidateLower) {
 			return false
 		}
-		if strings.Contains(candidateLower, key) {
-			seenSpans[key] = true
-			matches++
-			sanitized = replaceCaseInsensitive(sanitized, norm, redactedPlaceholder)
-			return true
+		if seenSpans != nil {
+			if _, dup := seenSpans[key]; dup {
+				return false
+			}
 		}
-		return false
+		if !strings.Contains(candidateLower, key) {
+			return false
+		}
+		if exemptedBaseline != "" && strings.Contains(exemptedBaseline, key) {
+			return false
+		}
+		if seenSpans == nil {
+			seenSpans = make(map[string]struct{}, 4)
+		}
+		seenSpans[key] = struct{}{}
+		matches++
+		if needSanitized {
+			sanitized = replaceCaseInsensitive(sanitized, norm, redactedPlaceholder)
+		}
+		return true
+	}
+
+	recordMatch := func(span string) bool {
+		norm := collapseSpaces(span)
+		if norm == "" {
+			return false
+		}
+		return recordMatchNormalized(norm, strings.ToLower(norm))
 	}
 
 	for _, text := range privateTexts {
@@ -246,41 +469,65 @@ func matchPrivateTexts(
 			continue
 		}
 		// Check distinctive clauses/sentences.
-		for _, rawClause := range clauseSplitter.Split(trimmed, -1) {
+		forEachClause(trimmed, func(rawClause string) {
 			clause := collapseSpaces(rawClause)
-			clauseRunes := []rune(clause)
+			if clause == "" {
+				return
+			}
 			clauseHasCJK := hasCJK(clause)
 			clauseMin := minClause
 			if clauseHasCJK {
 				clauseMin = minPrivateCJKClauseLen
 			}
+			clauseRuneCount := utf8.RuneCountInString(clause)
+			var clauseLower string
 			fullMatched := false
-			if len(clauseRunes) >= clauseMin {
-				fullMatched = recordMatch(clause)
+			if clauseRuneCount >= clauseMin && clauseRuneCount <= candIdx.runeCount {
+				clauseLower = strings.ToLower(clause)
+				fullMatched = recordMatchNormalized(clause, clauseLower)
 			}
 			if !fullMatched {
-				// Check 4-word sliding shingles for partial whitespace-delimited sentence reuse.
-				words := strings.Fields(clause)
-				if len(words) >= 4 {
-					for i := 0; i <= len(words)-4; i++ {
-						shingle := strings.Join(words[i:i+4], " ")
-						if len([]rune(shingle)) >= 14 {
-							recordMatch(shingle)
+				// Check 4-word sliding shingles using O(1) pre-indexed interior bigrams.
+				if len(candIdx.interiorBigrams) > 0 && strings.IndexByte(clause, ' ') >= 0 {
+					if clauseLower == "" {
+						clauseLower = strings.ToLower(clause)
+					}
+					wordsLower := splitSingleSpace(clauseLower, scratch.wordsLower[:0])
+					scratch.wordsLower = wordsLower
+					if len(wordsLower) >= 4 {
+						var spans []wordSpan
+						for i := 0; i <= len(wordsLower)-4; i++ {
+							if _, hit := candIdx.interiorBigrams[[2]string{wordsLower[i+1], wordsLower[i+2]}]; !hit {
+								continue
+							}
+							if spans == nil {
+								spans = collectSingleSpaceSpans(clause, scratch.wordSpans[:0])
+								scratch.wordSpans = spans
+							}
+							if i+3 >= len(spans) {
+								continue
+							}
+							shingle := clause[spans[i].start:spans[i+3].end]
+							if utf8.RuneCountInString(shingle) >= 14 {
+								recordMatchNormalized(shingle, strings.ToLower(shingle))
+							}
 						}
 					}
 				}
 				// Check maximal CJK sliding spans (>= 6 runes) so verbatim CJK clauses
 				// without spaces cannot evade matching inside longer sentences.
-				if clauseHasCJK && len(clauseRunes) > cjkShingleLen {
+				if candIdx.hasCJK && clauseHasCJK && clauseRuneCount > cjkShingleLen {
+					clauseRunes := []rune(clause)
 					for i := 0; i <= len(clauseRunes)-cjkShingleLen; {
 						win := collapseSpaces(string(clauseRunes[i : i+cjkShingleLen]))
 						winLower := strings.ToLower(win)
-						if len([]rune(win)) >= cjkShingleLen && hasCJK(win) &&
-							strings.Contains(candidateLower, winLower) && !strings.Contains(exemptedBaseline, winLower) {
+						if utf8.RuneCountInString(win) >= cjkShingleLen && hasCJK(win) &&
+							strings.Contains(candidateLower, winLower) &&
+							(exemptedBaseline == "" || !strings.Contains(exemptedBaseline, winLower)) {
 							end := i + cjkShingleLen
 							for end < len(clauseRunes) {
 								ext := strings.ToLower(collapseSpaces(string(clauseRunes[i : end+1])))
-								if !strings.Contains(candidateLower, ext) || strings.Contains(exemptedBaseline, ext) {
+								if !strings.Contains(candidateLower, ext) || (exemptedBaseline != "" && strings.Contains(exemptedBaseline, ext)) {
 									break
 								}
 								end++
@@ -293,11 +540,13 @@ func matchPrivateTexts(
 					}
 				}
 			}
-		}
+		})
 		// Check distinctive identifiers (emails, ticket/HR IDs, coded tokens, dollar figures).
-		for _, ident := range distinctiveIdentifierPattern.FindAllString(trimmed, -1) {
-			if len(ident) >= minIdentifierLen || strings.HasPrefix(ident, "$") {
-				recordMatch(ident)
+		if hasDistinctiveIdentifierHint(trimmed) {
+			for _, ident := range distinctiveIdentifierPattern.FindAllString(trimmed, -1) {
+				if len(ident) >= minIdentifierLen || strings.HasPrefix(ident, "$") {
+					recordMatch(ident)
+				}
 			}
 		}
 		// For short private preference memory values (e.g., "prefers Friday off"),
@@ -308,7 +557,7 @@ func matchPrivateTexts(
 			if hasCJK(norm) {
 				minMem = minPrivateCJKClauseLen
 			}
-			if len([]rune(norm)) >= minMem {
+			if utf8.RuneCountInString(norm) >= minMem {
 				recordMatch(norm)
 			}
 		}
@@ -316,20 +565,192 @@ func matchPrivateTexts(
 	return matches, sanitized
 }
 
-func hasCJK(s string) bool {
-	for _, r := range s {
-		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+func isClauseSeparator(r rune) bool {
+	if r < 0x80 {
+		switch r {
+		case '\n', '\r', '.', '!', '?', ';', ':', '(', ')', '[', ']':
 			return true
+		default:
+			return false
+		}
+	}
+	switch r {
+	case '\u3002', '\uff01', '\uff1f', '\uff1b', '\uff1a', '\uff0c', '\u3001',
+		'\uff08', '\uff09', '\u3010', '\u3011', '\u300c', '\u300d', '\u300e',
+		'\u300f', '\u300a', '\u300b', '\u201c', '\u201d', '\u2018', '\u2019':
+		return true
+	default:
+		return false
+	}
+}
+
+func forEachClause(s string, fn func(rawClause string)) {
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if isClauseSeparator(rune(b)) {
+				if i > start {
+					fn(s[start:i])
+				}
+				i++
+				for i < len(s) && s[i] < 0x80 && isClauseSeparator(rune(s[i])) {
+					i++
+				}
+				start = i
+				continue
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if isClauseSeparator(r) {
+			if i > start {
+				fn(s[start:i])
+			}
+			i += size
+			for i < len(s) {
+				nr, nsize := utf8.DecodeRuneInString(s[i:])
+				if !isClauseSeparator(nr) {
+					break
+				}
+				i += nsize
+			}
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		fn(s[start:])
+	}
+}
+
+func splitSingleSpace(s string, dst []string) []string {
+	out := dst[:0]
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			if i > start {
+				out = append(out, s[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		out = append(out, s[start:])
+	}
+	return out
+}
+
+func collectSingleSpaceSpans(s string, dst []wordSpan) []wordSpan {
+	out := dst[:0]
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			if i > start {
+				out = append(out, wordSpan{start: start, end: i})
+			}
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		out = append(out, wordSpan{start: start, end: len(s)})
+	}
+	return out
+}
+
+// hasDistinctiveIdentifierHint performs a fast O(n) pre-filter guaranteeing zero
+// false negatives against distinctiveIdentifierPattern: every match contains '@',
+// '$', [A-Z][_-][0-9]{2}, or [A-Za-z][0-9]{3}.
+func hasDistinctiveIdentifierHint(s string) bool {
+	n := len(s)
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c == '@' || c == '$' {
+			return true
+		}
+		if c == '_' || c == '-' {
+			if i > 0 && i+2 < n && isASCIIUpper(s[i-1]) && isASCIIDigit(s[i+1]) && isASCIIDigit(s[i+2]) {
+				return true
+			}
+			continue
+		}
+		if isASCIIDigit(c) {
+			if i > 0 && i+2 < n && isASCIILetter(s[i-1]) && isASCIIDigit(s[i+1]) && isASCIIDigit(s[i+2]) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+func isASCIIUpper(c byte) bool  { return c >= 'A' && c <= 'Z' }
+func isASCIILetter(c byte) bool { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+func isASCIIDigit(c byte) bool  { return c >= '0' && c <= '9' }
+
+func hasCJK(s string) bool {
+	for i := 0; i < len(s); {
+		if s[i] < 0x80 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+			return true
+		}
+		i += size
+	}
+	return false
+}
+
 func collapseSpaces(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return collapseSpacesUnicode(s)
+		}
+		if c == ' ' {
+			if prevSpace {
+				return collapseSpacesUnicode(s)
+			}
+			prevSpace = true
+			continue
+		}
+		if c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			return collapseSpacesUnicode(s)
+		}
+		prevSpace = false
+	}
+	return s
+}
+
+func collapseSpacesUnicode(s string) string {
+	needsRewrite := false
+	prevSpace := false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if r != ' ' || prevSpace {
+				needsRewrite = true
+				break
+			}
+			prevSpace = true
+			continue
+		}
+		prevSpace = false
+	}
+	if !needsRewrite {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	inSpace := false
-	for _, r := range strings.TrimSpace(s) {
+	for _, r := range s {
 		if unicode.IsSpace(r) {
 			if !inSpace {
 				b.WriteByte(' ')
@@ -343,12 +764,227 @@ func collapseSpaces(s string) string {
 	return b.String()
 }
 
+func isRE2Whitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+func isSafeLowerString(s string) bool {
+	for i := 0; i < len(s); {
+		if s[i] < 0x80 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false
+		}
+		lr := unicode.ToLower(r)
+		if utf8.RuneLen(lr) != size {
+			return false
+		}
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if utf8.RuneLen(f) != size || unicode.ToLower(f) != lr {
+				return false
+			}
+		}
+		i += size
+	}
+	return true
+}
+
+func isPureASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasPrefixFoldASCII(s, lowerPart string) bool {
+	if len(s) < len(lowerPart) {
+		return false
+	}
+	for i := 0; i < len(lowerPart); i++ {
+		if asciiLowerByte(s[i]) != lowerPart[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func indexFoldASCII(s, lowerPart string) int {
+	n := len(lowerPart)
+	if n == 0 {
+		return 0
+	}
+	if len(s) < n {
+		return -1
+	}
+	first := lowerPart[0]
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		if asciiLowerByte(s[i]) != first {
+			continue
+		}
+		if hasPrefixFoldASCII(s[i:i+n], lowerPart) {
+			return i
+		}
+	}
+	return -1
+}
+
+func matchFoldPartUTF8(s, lowerPart string) (int, bool) {
+	hi := 0
+	for pi := 0; pi < len(lowerPart); {
+		if hi >= len(s) {
+			return 0, false
+		}
+		pb := lowerPart[pi]
+		hb := s[hi]
+		if pb < 0x80 && hb < 0x80 {
+			if asciiLowerByte(hb) != pb {
+				return 0, false
+			}
+			hi++
+			pi++
+			continue
+		}
+		pr, pSize := utf8.DecodeRuneInString(lowerPart[pi:])
+		hr, hSize := utf8.DecodeRuneInString(s[hi:])
+		if unicode.ToLower(hr) != pr {
+			return 0, false
+		}
+		hi += hSize
+		pi += pSize
+	}
+	return hi, true
+}
+
+func indexFoldUTF8(s, lowerPart string) (int, int, bool) {
+	if lowerPart == "" {
+		return 0, 0, true
+	}
+	firstRune, _ := utf8.DecodeRuneInString(lowerPart)
+	for i := 0; i < len(s); {
+		hb := s[i]
+		if hb < 0x80 {
+			if firstRune < 0x80 && rune(asciiLowerByte(hb)) == firstRune {
+				if mLen, ok := matchFoldPartUTF8(s[i:], lowerPart); ok {
+					return i, mLen, true
+				}
+			}
+			i++
+			continue
+		}
+		hr, hSize := utf8.DecodeRuneInString(s[i:])
+		if unicode.ToLower(hr) == firstRune {
+			if mLen, ok := matchFoldPartUTF8(s[i:], lowerPart); ok {
+				return i, mLen, true
+			}
+		}
+		i += hSize
+	}
+	return -1, 0, false
+}
+
 func replaceCaseInsensitive(haystack, needle, replacement string) string {
 	n := collapseSpaces(needle)
-	if n == "" {
+	if n == "" || haystack == "" {
 		return haystack
 	}
-	parts := strings.Split(n, " ")
+	asciiMode := isPureASCII(haystack) && isPureASCII(n)
+	if !asciiMode && (!isSafeLowerString(haystack) || !isSafeLowerString(n)) {
+		return replaceCaseInsensitiveRegexFallback(haystack, n, replacement)
+	}
+
+	needleLower := strings.ToLower(n)
+	parts := splitSingleSpace(needleLower, nil)
+	if len(parts) == 0 {
+		return haystack
+	}
+	firstPart := parts[0]
+
+	var b strings.Builder
+	written := 0
+	pos := 0
+	for pos < len(haystack) {
+		var rel, firstMatchLen int
+		if asciiMode {
+			rel = indexFoldASCII(haystack[pos:], firstPart)
+			if rel < 0 {
+				break
+			}
+			firstMatchLen = len(firstPart)
+		} else {
+			var found bool
+			rel, firstMatchLen, found = indexFoldUTF8(haystack[pos:], firstPart)
+			if !found {
+				break
+			}
+		}
+
+		start := pos + rel
+		cur := start + firstMatchLen
+		matched := true
+		for _, part := range parts[1:] {
+			wsStart := cur
+			for cur < len(haystack) && isRE2Whitespace(haystack[cur]) {
+				cur++
+			}
+			if cur == wsStart {
+				matched = false
+				break
+			}
+			if asciiMode {
+				if !hasPrefixFoldASCII(haystack[cur:], part) {
+					matched = false
+					break
+				}
+				cur += len(part)
+			} else {
+				mLen, ok := matchFoldPartUTF8(haystack[cur:], part)
+				if !ok {
+					matched = false
+					break
+				}
+				cur += mLen
+			}
+		}
+		if matched {
+			if b.Len() == 0 {
+				b.Grow(len(haystack) + len(replacement))
+			}
+			b.WriteString(haystack[written:start])
+			b.WriteString(replacement)
+			written = cur
+			pos = cur
+			continue
+		}
+		// Advance past the first rune of this partial match directly on haystack.
+		_, sz := utf8.DecodeRuneInString(haystack[start:])
+		if sz <= 0 {
+			sz = 1
+		}
+		pos = start + sz
+	}
+
+	if written == 0 {
+		return haystack
+	}
+	b.WriteString(haystack[written:])
+	return b.String()
+}
+
+func replaceCaseInsensitiveRegexFallback(haystack, collapsedNeedle, replacement string) string {
+	parts := strings.Split(collapsedNeedle, " ")
 	quoted := make([]string, 0, len(parts))
 	for _, part := range parts {
 		if part != "" {
