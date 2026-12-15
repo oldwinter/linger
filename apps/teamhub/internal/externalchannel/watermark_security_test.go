@@ -284,6 +284,9 @@ func TestHTMLAttributionWatermarkDeepNestingAndHTML5ParserDifferentials(t *testi
 		t.Run(fmt.Sprintf("nested_divs_depth_%d", depth), func(t *testing.T) {
 			t.Parallel()
 			input := `<div style="display:none">` + strings.Repeat("<div>", depth-1) + "hidden"
+			if gotCloses := strings.Count(closeOpenHTMLContexts(input), "</div>"); gotCloses != depth {
+				t.Fatalf("closeOpenHTMLContexts(depth=%d): got %d closing </div>, want %d", depth, gotCloses, depth)
+			}
 			out := AppendHTMLAttributionWatermark(input, "Alice", "Assistant")
 
 			wmIdx := strings.Index(out, `data-linger-attribution="true"`)
@@ -291,8 +294,14 @@ func TestHTMLAttributionWatermarkDeepNestingAndHTML5ParserDifferentials(t *testi
 				t.Fatalf("watermark missing from output")
 			}
 			beforeWM := out[:wmIdx]
-			if gotCloses := strings.Count(beforeWM, "</div>"); gotCloses != depth {
-				t.Fatalf("depth=%d: got %d closing </div> before watermark, want %d", depth, gotCloses, depth)
+			if depth < 510 {
+				if gotCloses := strings.Count(beforeWM, "</div>"); gotCloses != depth {
+					t.Fatalf("depth=%d: got %d closing </div> before watermark, want %d", depth, gotCloses, depth)
+				}
+			} else {
+				if !strings.HasPrefix(out, "<pre>") || !strings.Contains(beforeWM, "</pre>") {
+					t.Fatalf("depth=%d: expected fail-closed <pre> escaped fallback, got:\n%s", depth, out)
+				}
 			}
 			assertTopLevelVisibleWatermark(t, out, "Alice", "Assistant")
 		})
@@ -794,4 +803,96 @@ func TestHTMLAttributionWatermarkRound37DualScriptingHardening1185(t *testing.T)
 			t.Fatalf("expected plain text attribution suffix, got:\n%s", got)
 		}
 	})
+}
+
+func TestHTMLAttributionWatermarkDepth512FailClosedAndScopeBarriers1185(t *testing.T) {
+	t.Parallel()
+
+	const asker = "Alice"
+	const agent = "OpsBot"
+	footer := FormatAttributionWatermark(asker, agent)
+	wm := AppendHTMLAttributionWatermark("", asker, agent)
+	deepDivs := strings.Repeat("<div>", 513)
+	deepCloseDivs := strings.Repeat("</div>", 513)
+
+	barriers := []string{"select", "object", "marquee", "applet"}
+	for _, tag := range barriers {
+		t.Run("scope_barrier_closer/"+tag, func(t *testing.T) {
+			t.Parallel()
+			frag := `<div style="display:none"><` + tag + `></div>`
+			for _, scripting := range []bool{false, true} {
+				res := closeOpenHTMLContextsForMode(frag, scripting)
+				if !res.neededClose {
+					t.Fatalf("tag=%s scripting=%v: expected neededClose=true, got false (closed=%q)", tag, scripting, res.closed)
+				}
+				wantSuffix := `</` + tag + `></div>`
+				if !strings.HasSuffix(res.closed, wantSuffix) {
+					t.Fatalf("tag=%s scripting=%v: closed=%q missing suffix %q", tag, scripting, res.closed, wantSuffix)
+				}
+			}
+		})
+
+		t.Run("shallow_barrier/"+tag, func(t *testing.T) {
+			t.Parallel()
+			payload := `<div style="display:none"><` + tag + `></div>`
+			out := AppendHTMLAttributionWatermark(payload, asker, agent)
+			assertStrictParsedTopLevelWatermark(t, out, asker, agent)
+		})
+
+		t.Run("depth513_barrier/"+tag, func(t *testing.T) {
+			t.Parallel()
+			payload := deepDivs + `<div style="display:none"><` + tag + `></div>`
+			out := AppendHTMLAttributionWatermark(payload, asker, agent)
+			if !strings.HasPrefix(out, "<pre>") {
+				t.Fatalf("tag=%s depth513: expected fail-closed <pre> fallback, got:\n%s", tag, out)
+			}
+			assertStrictParsedTopLevelWatermark(t, out, asker, agent)
+		})
+
+		t.Run("depth513_barrier_spoofed_tail/"+tag, func(t *testing.T) {
+			t.Parallel()
+			payload := deepDivs + `<div style="display:none"><` + tag + `></div>` + deepCloseDivs + wm
+			out := AppendHTMLAttributionWatermark(payload, asker, agent)
+			if out == payload {
+				t.Fatalf("tag=%s depth513 spoofed tail unexpectedly short-circuited", tag)
+			}
+			if !strings.HasPrefix(out, "<pre>") {
+				t.Fatalf("tag=%s depth513 spoofed tail: expected fail-closed <pre> fallback, got:\n%s", tag, out)
+			}
+			assertStrictParsedTopLevelWatermark(t, out, asker, agent)
+		})
+	}
+
+	t.Run("verifyTopLevelHTMLWatermark_fails_closed_at_depth_513", func(t *testing.T) {
+		t.Parallel()
+		deepCandidate := deepDivs + deepCloseDivs + "\n" + wm
+		if verifyTopLevelHTMLWatermark(deepCandidate, wm, footer) {
+			t.Fatal("verifyTopLevelHTMLWatermark failed open on >512-node nesting")
+		}
+		if hasVisibleTopLevelTailWatermark(deepCandidate, wm, footer) {
+			t.Fatal("hasVisibleTopLevelTailWatermark failed open on >512-node nesting")
+		}
+	})
+}
+
+func assertStrictParsedTopLevelWatermark(t *testing.T, out, asker, agent string) {
+	t.Helper()
+	expectedFooter := FormatAttributionWatermark(asker, agent)
+	for _, scripting := range []bool{false, true} {
+		doc, err := xnethtml.ParseWithOptions(strings.NewReader(out), xnethtml.ParseOptionEnableScripting(scripting))
+		if err != nil {
+			t.Fatalf("expected strict parse success (scripting=%v), got err=%v\noutput:\n%s", scripting, err, out)
+		}
+		bodyNode := findFirstElement(doc, "body")
+		if bodyNode == nil {
+			t.Fatalf("missing <body> (scripting=%v)\noutput:\n%s", scripting, out)
+		}
+		last := lastNonWhitespaceChild(bodyNode)
+		if !isMatchingAttributionParagraph(last, expectedFooter) {
+			t.Fatalf("last child of <body> (scripting=%v) is not attribution <p>: got=%+v\noutput:\n%s", scripting, last, out)
+		}
+	}
+	if again := AppendHTMLAttributionWatermark(out, asker, agent); again != out {
+		t.Fatalf("AppendHTMLAttributionWatermark not idempotent:\nfirst:\n%s\nsecond:\n%s", out, again)
+	}
 }

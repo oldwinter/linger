@@ -173,6 +173,9 @@ type candidateIndex struct {
 	runeCount       int
 	hasCJK          bool
 	interiorBigrams map[[2]string]struct{}
+	altAsSpace      *candidateIndex
+	compactLower    string
+	rawCandidate    string
 }
 
 func buildCandidateIndex(candidateLower string) candidateIndex {
@@ -196,6 +199,72 @@ func buildCandidateIndex(candidateLower string) candidateIndex {
 		idx.interiorBigrams = bigrams
 	}
 	return idx
+}
+
+func buildCandidateIndexForGuard(rawCandidate string) (candidateIndex, string, bool) {
+	decoded, decodedChanged := decodeSpaceAndFormatHTMLEntities(rawCandidate)
+	hasFormat := containsInvisibleFormatChar(decoded)
+	primaryLower := strings.ToLower(collapseSpaces(decoded))
+	idx := buildCandidateIndex(primaryLower)
+	idx.rawCandidate = rawCandidate
+	if hasFormat {
+		asSpaceLower := strings.ToLower(collapseSpacesCfAsSpace(decoded))
+		if asSpaceLower != primaryLower {
+			asSpaceIdx := buildCandidateIndex(asSpaceLower)
+			idx.altAsSpace = &asSpaceIdx
+		}
+		idx.compactLower = stripASCIIWhitespace(primaryLower)
+	}
+	return idx, decoded, hasFormat || decodedChanged
+}
+
+func (idx *candidateIndex) maxRuneCount() int {
+	n := idx.runeCount
+	if idx.altAsSpace != nil && idx.altAsSpace.runeCount > n {
+		n = idx.altAsSpace.runeCount
+	}
+	return n
+}
+
+func (idx *candidateIndex) hasInteriorBigram(w1, w2 string) bool {
+	pair := [2]string{w1, w2}
+	if _, hit := idx.interiorBigrams[pair]; hit {
+		return true
+	}
+	if idx.altAsSpace != nil {
+		if _, hit := idx.altAsSpace.interiorBigrams[pair]; hit {
+			return true
+		}
+	}
+	if idx.compactLower != "" && strings.Contains(idx.compactLower, w1+w2) {
+		return true
+	}
+	return false
+}
+
+func (idx *candidateIndex) canHaveShingles() bool {
+	return len(idx.interiorBigrams) > 0 ||
+		(idx.altAsSpace != nil && len(idx.altAsSpace.interiorBigrams) > 0) ||
+		idx.compactLower != ""
+}
+
+func (idx *candidateIndex) containsKey(norm, key string) bool {
+	if key == "" {
+		return false
+	}
+	if len(key) <= len(idx.candidateLower) && strings.Contains(idx.candidateLower, key) {
+		return true
+	}
+	if idx.altAsSpace != nil && len(key) <= len(idx.altAsSpace.candidateLower) && strings.Contains(idx.altAsSpace.candidateLower, key) {
+		return true
+	}
+	if idx.compactLower != "" {
+		compactKey := stripASCIIWhitespace(key)
+		if compactKey != "" && len(compactKey) <= len(idx.compactLower) && strings.Contains(idx.compactLower, compactKey) {
+			return hasCaseInsensitiveMatch(idx.rawCandidate, norm)
+		}
+	}
+	return false
 }
 
 func buildExemptedBaseline(roomContextBodies, approvedSharedText []string) string {
@@ -252,8 +321,7 @@ func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicCh
 	// Build normalized public/shared baseline so facts already present in the
 	// public room or officially approved shared team knowledge are exempted.
 	exemptedBaseline := buildExemptedBaseline(in.RoomContextBodies, in.ApprovedSharedText)
-	candidateLower := strings.ToLower(collapseSpaces(candidate))
-	candIdx := buildCandidateIndex(candidateLower)
+	candIdx, decodedCandidate, hasFormatOrEntity := buildCandidateIndexForGuard(candidate)
 	sanitized := candidate
 
 	detectors := make(map[string]bool, 4)
@@ -261,26 +329,87 @@ func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicCh
 	matchCount := 0
 
 	// 1. Built-in credential / secret detection + Enterprise DLP RE2 regex rules.
-	for _, pat := range secretDetectorPatterns {
-		locs := pat.FindAllStringIndex(candidate, -1)
-		if len(locs) > 0 {
+	var cfViews []string
+	if hasFormatOrEntity {
+		cfStripped := stripInvisibleFormatChars(decodedCandidate)
+		cfAsSpace := replaceInvisibleFormatCharsWithSpace(decodedCandidate)
+		if cfStripped != candidate {
+			cfViews = append(cfViews, cfStripped)
+		}
+		if cfAsSpace != candidate && cfAsSpace != cfStripped {
+			cfViews = append(cfViews, cfAsSpace)
+		}
+	}
+	checkRegexPattern := func(pat *regexp.Regexp, countAll bool) {
+		rawMatched := false
+		if countAll {
+			locs := pat.FindAllStringIndex(candidate, -1)
+			if len(locs) > 0 {
+				rawMatched = true
+				detectors["secret_or_dlp"] = true
+				matchCount += len(locs)
+				if needSanitized {
+					sanitized = pat.ReplaceAllString(sanitized, redactedPlaceholder)
+				}
+			}
+		} else if pat.MatchString(candidate) {
+			rawMatched = true
 			detectors["secret_or_dlp"] = true
-			matchCount += len(locs)
+			matchCount++
 			if needSanitized {
 				sanitized = pat.ReplaceAllString(sanitized, redactedPlaceholder)
 			}
 		}
+		if !hasFormatOrEntity {
+			return
+		}
+		if rawMatched && !needSanitized {
+			return
+		}
+		views := cfViews
+		if rawMatched && needSanitized {
+			// Re-derive normalized views from already-redacted sanitized text so
+			// we only catch remaining Cf/entity-obfuscated occurrences.
+			decSan, _ := decodeSpaceAndFormatHTMLEntities(sanitized)
+			v1 := stripInvisibleFormatChars(decSan)
+			v2 := replaceInvisibleFormatCharsWithSpace(decSan)
+			views = views[:0]
+			if v1 != sanitized {
+				views = append(views, v1)
+			}
+			if v2 != sanitized && v2 != v1 {
+				views = append(views, v2)
+			}
+		}
+		seenHits := false
+		for _, view := range views {
+			hits := pat.FindAllString(view, -1)
+			if len(hits) == 0 {
+				continue
+			}
+			if !seenHits {
+				detectors["secret_or_dlp"] = true
+				if countAll {
+					matchCount += len(hits)
+				} else {
+					matchCount++
+				}
+				seenHits = true
+			}
+			if needSanitized {
+				for _, hit := range hits {
+					sanitized = replaceCaseInsensitive(sanitized, hit, redactedPlaceholder)
+				}
+			}
+		}
+	}
+	for _, pat := range secretDetectorPatterns {
+		checkRegexPattern(pat, true)
 	}
 	var stackRules [16]*regexp.Regexp
 	compiledOrgRules := defaultOrgRegexCache.compileRules(in.OrgRegexRules, stackRules[:0])
 	for _, compiled := range compiledOrgRules {
-		if compiled.MatchString(candidate) {
-			detectors["secret_or_dlp"] = true
-			matchCount++
-			if needSanitized {
-				sanitized = compiled.ReplaceAllString(sanitized, redactedPlaceholder)
-			}
-		}
+		checkRegexPattern(compiled, false)
 	}
 
 	// Reusable scratch buffers across all member corpora to avoid per-clause churn.
@@ -297,7 +426,7 @@ func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicCh
 				return
 			}
 			cl := strings.ToLower(c)
-			if len(cl) > len(candidateLower) || !strings.Contains(candidateLower, cl) {
+			if !candIdx.containsKey(c, cl) {
 				return
 			}
 			if exemptedBaseline != "" && strings.Contains(exemptedBaseline, cl) {
@@ -438,7 +567,8 @@ func matchPrivateTexts(
 	if len(privateTexts) == 0 {
 		return 0, sanitized
 	}
-	candidateLower := candIdx.candidateLower
+	maxCandRunes := candIdx.maxRuneCount()
+	canHaveShingles := candIdx.canHaveShingles()
 	matches := 0
 	var seenSpans map[string]struct{}
 	minClause := minPrivateClauseLen
@@ -447,7 +577,7 @@ func matchPrivateTexts(
 	}
 
 	recordMatchNormalized := func(norm, key string) bool {
-		if key == "" || len(key) > len(candidateLower) {
+		if key == "" {
 			return false
 		}
 		if seenSpans != nil {
@@ -455,7 +585,7 @@ func matchPrivateTexts(
 				return false
 			}
 		}
-		if !strings.Contains(candidateLower, key) {
+		if !candIdx.containsKey(norm, key) {
 			return false
 		}
 		if exemptedBaseline != "" && strings.Contains(exemptedBaseline, key) {
@@ -499,13 +629,13 @@ func matchPrivateTexts(
 			clauseRuneCount := utf8.RuneCountInString(clause)
 			var clauseLower string
 			fullMatched := false
-			if clauseRuneCount >= clauseMin && clauseRuneCount <= candIdx.runeCount {
+			if clauseRuneCount >= clauseMin && clauseRuneCount <= maxCandRunes {
 				clauseLower = strings.ToLower(clause)
 				fullMatched = recordMatchNormalized(clause, clauseLower)
 			}
 			if !fullMatched {
 				// Check 4-word sliding shingles using O(1) pre-indexed interior bigrams.
-				if len(candIdx.interiorBigrams) > 0 && strings.IndexByte(clause, ' ') >= 0 {
+				if canHaveShingles && strings.IndexByte(clause, ' ') >= 0 {
 					if clauseLower == "" {
 						clauseLower = strings.ToLower(clause)
 					}
@@ -514,7 +644,7 @@ func matchPrivateTexts(
 					if len(wordsLower) >= 4 {
 						var spans []wordSpan
 						for i := 0; i <= len(wordsLower)-4; i++ {
-							if _, hit := candIdx.interiorBigrams[[2]string{wordsLower[i+1], wordsLower[i+2]}]; !hit {
+							if !candIdx.hasInteriorBigram(wordsLower[i+1], wordsLower[i+2]) {
 								continue
 							}
 							if spans == nil {
@@ -539,12 +669,13 @@ func matchPrivateTexts(
 						win := collapseSpaces(string(clauseRunes[i : i+cjkShingleLen]))
 						winLower := strings.ToLower(win)
 						if utf8.RuneCountInString(win) >= cjkShingleLen && hasCJK(win) &&
-							strings.Contains(candidateLower, winLower) &&
+							candIdx.containsKey(win, winLower) &&
 							(exemptedBaseline == "" || !strings.Contains(exemptedBaseline, winLower)) {
 							end := i + cjkShingleLen
 							for end < len(clauseRunes) {
-								ext := strings.ToLower(collapseSpaces(string(clauseRunes[i : end+1])))
-								if !strings.Contains(candidateLower, ext) || (exemptedBaseline != "" && strings.Contains(exemptedBaseline, ext)) {
+								extNorm := collapseSpaces(string(clauseRunes[i : end+1]))
+								ext := strings.ToLower(extNorm)
+								if !candIdx.containsKey(extNorm, ext) || (exemptedBaseline != "" && strings.Contains(exemptedBaseline, ext)) {
 									break
 								}
 								end++
@@ -730,27 +861,39 @@ func collapseSpaces(s string) string {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 0x80 {
-			return collapseSpacesUnicode(s)
+			return collapseSpacesUnicode(s, false)
 		}
 		if c == ' ' {
 			if prevSpace {
-				return collapseSpacesUnicode(s)
+				return collapseSpacesUnicode(s, false)
 			}
 			prevSpace = true
 			continue
 		}
 		if c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
-			return collapseSpacesUnicode(s)
+			return collapseSpacesUnicode(s, false)
 		}
 		prevSpace = false
 	}
 	return s
 }
 
-func collapseSpacesUnicode(s string) string {
+func collapseSpacesCfAsSpace(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	return collapseSpacesUnicode(s, true)
+}
+
+func collapseSpacesUnicode(s string, cfAsSpace bool) string {
 	needsRewrite := false
 	prevSpace := false
 	for _, r := range s {
+		if isInvisibleFormatChar(r) {
+			needsRewrite = true
+			break
+		}
 		if unicode.IsSpace(r) {
 			if r != ' ' || prevSpace {
 				needsRewrite = true
@@ -766,16 +909,24 @@ func collapseSpacesUnicode(s string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	inSpace := false
+	pendingSpace := false
 	for _, r := range s {
-		if unicode.IsSpace(r) {
-			if !inSpace {
-				b.WriteByte(' ')
-				inSpace = true
+		if isInvisibleFormatChar(r) {
+			if cfAsSpace && b.Len() > 0 {
+				pendingSpace = true
 			}
 			continue
 		}
-		inSpace = false
+		if unicode.IsSpace(r) {
+			if b.Len() > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
 		b.WriteRune(r)
 	}
 	return b.String()
@@ -793,9 +944,16 @@ func redactedBodyCleared(in LeakGuardInput, sanitized string) bool {
 		return false
 	}
 	if strings.ContainsAny(sanitized, "<&") {
-		plain := html.UnescapeString(guardHTMLTagPattern.ReplaceAllString(sanitized, " "))
-		if plain != sanitized {
-			verifyIn.CandidateBody = plain
+		plainSpaced := html.UnescapeString(guardHTMLTagPattern.ReplaceAllString(sanitized, " "))
+		if plainSpaced != sanitized {
+			verifyIn.CandidateBody = plainSpaced
+			if !evaluatePublicChannelLeak(verifyIn, false).Allowed {
+				return false
+			}
+		}
+		plainJoined := html.UnescapeString(guardHTMLTagPattern.ReplaceAllString(sanitized, ""))
+		if plainJoined != sanitized && plainJoined != plainSpaced {
+			verifyIn.CandidateBody = plainJoined
 			if !evaluatePublicChannelLeak(verifyIn, false).Allowed {
 				return false
 			}
@@ -880,6 +1038,9 @@ func indexFoldASCII(s, lowerPart string) int {
 func matchFoldPartUTF8(s, lowerPart string) (int, bool) {
 	hi := 0
 	for pi := 0; pi < len(lowerPart); {
+		if pi > 0 {
+			hi = skipInvisibleFormatRunesAndEntities(s, hi)
+		}
 		if hi >= len(s) {
 			return 0, false
 		}
@@ -931,12 +1092,16 @@ func indexFoldUTF8(s, lowerPart string) (int, int, bool) {
 	return -1, 0, false
 }
 
+func hasCaseInsensitiveMatch(haystack, needle string) bool {
+	return replaceCaseInsensitive(haystack, needle, "\x00__LINGER_MATCH__") != haystack
+}
+
 func replaceCaseInsensitive(haystack, needle, replacement string) string {
 	n := collapseSpaces(needle)
 	if n == "" || haystack == "" {
 		return haystack
 	}
-	asciiMode := isPureASCII(haystack) && isPureASCII(n)
+	asciiMode := strings.IndexByte(haystack, '&') < 0 && isPureASCII(haystack) && isPureASCII(n)
 	if !asciiMode && (!isSafeLowerString(haystack) || !isSafeLowerString(n)) {
 		return replaceCaseInsensitiveRegexFallback(haystack, n, replacement)
 	}
@@ -978,15 +1143,23 @@ func replaceCaseInsensitive(haystack, needle, replacement string) string {
 				}
 			} else {
 				for cur < len(haystack) {
-					if haystack[cur] < 0x80 {
-						if !isRE2Whitespace(haystack[cur]) {
+					hb := haystack[cur]
+					if hb == '&' {
+						if next, isSpace, isFormat := consumeHTMLSpaceOrFormatEntity(haystack, cur); isSpace || isFormat {
+							cur = next
+							continue
+						}
+						break
+					}
+					if hb < 0x80 {
+						if !isRE2Whitespace(hb) {
 							break
 						}
 						cur++
 						continue
 					}
 					r, sz := utf8.DecodeRuneInString(haystack[cur:])
-					if sz <= 0 || !unicode.IsSpace(r) {
+					if sz <= 0 || (!unicode.IsSpace(r) && !isInvisibleFormatChar(r)) {
 						break
 					}
 					cur += sz
@@ -1041,15 +1214,43 @@ func replaceCaseInsensitiveRegexFallback(haystack, collapsedNeedle, replacement 
 	quoted := make([]string, 0, len(parts))
 	for _, part := range parts {
 		if part != "" {
-			quoted = append(quoted, regexp.QuoteMeta(part))
+			quoted = append(quoted, quoteWordWithFormatInfix(part))
 		}
 	}
 	if len(quoted) == 0 {
 		return haystack
 	}
-	pat, err := regexp.Compile(`(?i)` + strings.Join(quoted, `[\s\v\x{0085}\p{Z}]+`))
+	pat, err := regexp.Compile(`(?i)` + strings.Join(quoted, `[\s\v\x{0085}\p{Z}\p{Cf}\x{180e}]+`))
 	if err != nil {
 		return haystack
 	}
-	return pat.ReplaceAllString(haystack, replacement)
+	decoded, origStart, origEnd, mapped := decodeSpaceAndFormatHTMLEntitiesWithMap(haystack)
+	if !mapped {
+		return pat.ReplaceAllString(haystack, replacement)
+	}
+	locs := pat.FindAllStringIndex(decoded, -1)
+	if len(locs) == 0 {
+		return haystack
+	}
+	var b strings.Builder
+	b.Grow(len(haystack) + len(locs)*len(replacement))
+	written := 0
+	for _, loc := range locs {
+		if loc[0] >= loc[1] || loc[0] < 0 || loc[1] > len(origStart) {
+			continue
+		}
+		oStart := origStart[loc[0]]
+		oEnd := origEnd[loc[1]-1]
+		if oStart < written || oEnd > len(haystack) {
+			continue
+		}
+		b.WriteString(haystack[written:oStart])
+		b.WriteString(replacement)
+		written = oEnd
+	}
+	if written == 0 {
+		return haystack
+	}
+	b.WriteString(haystack[written:])
+	return b.String()
 }

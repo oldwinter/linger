@@ -95,25 +95,14 @@ func parseHTMLWithScripting(raw string, scripting bool) (*xnethtml.Node, error) 
 // verifyTopLevelHTMLWatermark verifies under BOTH scripting-disabled (email
 // client) and scripting-enabled WHATWG HTML5 parsers that candidate produces a
 // visible <body> element whose final non-whitespace direct child is the exact
-// attribution watermark paragraph.
-func verifyTopLevelHTMLWatermark(candidate, watermarkBlock, footer string) bool {
+// attribution watermark paragraph. Any parser error — including x/net/html's
+// 512-node nesting cap — fails closed so callers fall back to safe <pre>
+// escaping instead of trusting an unverified DOM.
+func verifyTopLevelHTMLWatermark(candidate, _ string, footer string) bool {
 	for _, scripting := range []bool{false, true} {
 		doc, err := parseHTMLWithScripting(candidate, scripting)
 		if err != nil {
-			if !strings.Contains(err.Error(), "exceeds 512 nodes") {
-				return false
-			}
-			insertAt := findSafeHTMLBodyInsertOffset(candidate)
-			prefix := strings.TrimRight(candidate[:insertAt], " \t\r\n")
-			if !strings.HasSuffix(prefix, watermarkBlock) {
-				return false
-			}
-			beforeWM := prefix[:len(prefix)-len(watermarkBlock)]
-			res := closeOpenHTMLContextsForMode(beforeWM, scripting)
-			if res.neededClose || res.openPlaintext || len(res.framesetTagSpans) > 0 {
-				return false
-			}
-			continue
+			return false
 		}
 		bodyNode := findFirstElement(doc, "body")
 		if bodyNode == nil {
