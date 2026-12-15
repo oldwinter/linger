@@ -203,7 +203,8 @@ func (a *App) applyRoutineEventUpgrade(c *gin.Context) {
 		return
 	}
 	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
-	writeReminderResult(c, result)
+	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
+	writeReminderResultForViewer(c, result, viewerActorID)
 }
 
 func (a *App) dismissRoutineEventUpgrade(c *gin.Context) {
@@ -217,7 +218,8 @@ func (a *App) dismissRoutineEventUpgrade(c *gin.Context) {
 	if a.writeReminderError(c, "dismiss Routine event upgrade", err) {
 		return
 	}
-	writeReminderResult(c, result)
+	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
+	writeReminderResultForViewer(c, result, viewerActorID)
 }
 
 func (a *App) rollbackRoutineEventUpgrade(c *gin.Context) {
@@ -233,7 +235,8 @@ func (a *App) rollbackRoutineEventUpgrade(c *gin.Context) {
 		return
 	}
 	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
-	writeReminderResult(c, result)
+	viewerActorID, _ := a.reminders.HumanActorIDForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
+	writeReminderResultForViewer(c, result, viewerActorID)
 }
 
 func reminderCreateInput(request httpapi.RoutineCreateRequest) (reminder.CreateInput, error) {
@@ -505,7 +508,7 @@ func reminderModelForViewer(value reminder.Reminder, viewerActorID string) httpa
 		model.EventUpgradeRollbackAvailable = &avail
 	}
 	if value.EventUpgradePreviousCadence != nil {
-		prev := reminderCadenceModel(*value.EventUpgradePreviousCadence)
+		prev := reminderCadenceModel(*value.EventUpgradePreviousCadence, canViewEventRuleWebhookID(value, viewerActorID))
 		model.EventUpgradePreviousCadence = &prev
 	}
 	if value.EventUpgradeSuggestion != nil {

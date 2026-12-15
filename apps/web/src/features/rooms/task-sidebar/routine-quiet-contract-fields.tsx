@@ -2,6 +2,12 @@ import { ShieldCheckIcon } from "@hugeicons/core-free-icons";
 import { useId } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import {
+  EventUpgradeAdvisorCard,
+  EventUpgradeRollbackStrip,
+} from "@/features/routines/event-upgrade-advisor-card";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -141,5 +147,57 @@ export function RoutineQuietContractFields({
         </p>
       ) : null}
     </section>
+  );
+}
+
+export interface RoutineQuietAndUpgradeSectionProps extends Omit<
+  RoutineQuietContractFieldsProps,
+  "lastQuietRunAt"
+> {
+  readonly client: TeamHubClient;
+  readonly onSaved: (saved: TeamHubRoutine) => void;
+  readonly routine?: TeamHubRoutine | null;
+  readonly tenantId?: string | null;
+}
+
+export function RoutineQuietAndUpgradeSection({
+  client,
+  disabled,
+  failLoudOnMissingSource,
+  onChangeFailLoud,
+  onChangeQuiet,
+  onSaved,
+  quietWhenUnchanged,
+  routine,
+  tenantId,
+}: RoutineQuietAndUpgradeSectionProps) {
+  return (
+    <>
+      <RoutineQuietContractFields
+        disabled={disabled}
+        failLoudOnMissingSource={failLoudOnMissingSource}
+        lastQuietRunAt={routine?.last_quiet_run_at}
+        onChangeFailLoud={onChangeFailLoud}
+        onChangeQuiet={onChangeQuiet}
+        quietWhenUnchanged={quietWhenUnchanged}
+      />
+      {routine && tenantId && routine.event_upgrade_suggestion ? (
+        <EventUpgradeAdvisorCard
+          client={client}
+          compact
+          onMutated={onSaved}
+          routine={routine}
+          tenantId={tenantId}
+        />
+      ) : null}
+      {routine && tenantId && routine.event_upgrade_rollback_available ? (
+        <EventUpgradeRollbackStrip
+          client={client}
+          onMutated={onSaved}
+          routine={routine}
+          tenantId={tenantId}
+        />
+      ) : null}
+    </>
   );
 }

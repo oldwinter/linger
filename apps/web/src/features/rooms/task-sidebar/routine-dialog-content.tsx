@@ -49,11 +49,11 @@ import {
   KNOWN_RUNS_IN_MODES,
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
+  resolveWatchPrDeadlineIso,
   type RoutineDraft,
   type RunsInModeValue,
   validateCronExpressionClient,
   validateOrchestrationModes,
-  type WatchPrDurationPreset,
 } from "./routine-cadence";
 import {
   DIALOG_FIELD_CLASS as FIELD,
@@ -65,12 +65,8 @@ import {
   RecurringEditor,
   WatchPrEditor,
 } from "./routine-dialog-editors";
-import {
-  EventUpgradeAdvisorCard,
-  EventUpgradeRollbackStrip,
-} from "@/features/routines/event-upgrade-advisor-card";
 import { deleteRoomRoutine } from "./routine-mutations";
-import { RoutineQuietContractFields } from "./routine-quiet-contract-fields";
+import { RoutineQuietAndUpgradeSection } from "./routine-quiet-contract-fields";
 import { routinesMessages as m } from "./routines.messages";
 
 export interface RoutineDialogPrefill {
@@ -1086,35 +1082,19 @@ export default function RoutineDialogContent({
             </div>
           ) : null}
 
-          <RoutineQuietContractFields
+          <RoutineQuietAndUpgradeSection
+            client={client}
             disabled={busy}
             failLoudOnMissingSource={draft.failLoudOnMissingSource}
-            lastQuietRunAt={routine?.last_quiet_run_at}
             onChangeFailLoud={(next) =>
               update({ failLoudOnMissingSource: next })
             }
             onChangeQuiet={(next) => update({ quietWhenUnchanged: next })}
+            onSaved={(saved) => void onSaved(saved)}
             quietWhenUnchanged={draft.quietWhenUnchanged}
+            routine={routine}
+            tenantId={tenantId}
           />
-
-          {routine && tenantId && routine.event_upgrade_suggestion ? (
-            <EventUpgradeAdvisorCard
-              client={client}
-              compact
-              onMutated={(saved) => void onSaved(saved)}
-              routine={routine}
-              tenantId={tenantId}
-            />
-          ) : null}
-
-          {routine && tenantId && routine.event_upgrade_rollback_available ? (
-            <EventUpgradeRollbackStrip
-              client={client}
-              onMutated={(saved) => void onSaved(saved)}
-              routine={routine}
-              tenantId={tenantId}
-            />
-          ) : null}
 
           {/* Collapsible Advanced options disclosure */}
           <div className="rounded-lg border border-border/80 bg-app-surface-soft/50">
@@ -1486,39 +1466,4 @@ export default function RoutineDialogContent({
       </form>
     </ModalDialog>
   );
-}
-
-function resolveWatchPrDeadlineIso(
-  preset: WatchPrDurationPreset,
-  runAt: string,
-  nowMs = Date.now(),
-  preserved?: { sourceRunAtIso?: string; sourceRunAtLocal?: string },
-): string {
-  const hoursByPreset: Record<
-    Exclude<WatchPrDurationPreset, "custom">,
-    number
-  > = {
-    "2h": 2,
-    "6h": 6,
-    "24h": 24,
-    "7d": 24 * 7,
-  };
-  if (preset === "custom") {
-    if (
-      preserved?.sourceRunAtIso &&
-      preserved.sourceRunAtLocal &&
-      runAt === preserved.sourceRunAtLocal
-    ) {
-      const parsedPreserved = Date.parse(preserved.sourceRunAtIso);
-      if (!Number.isNaN(parsedPreserved) && parsedPreserved > nowMs) {
-        return preserved.sourceRunAtIso;
-      }
-    }
-    const parsed = new Date(runAt);
-    if (!runAt || Number.isNaN(parsed.getTime()) || parsed.getTime() <= nowMs) {
-      throw new Error(translate(m.waitTimeoutPastError));
-    }
-    return parsed.toISOString();
-  }
-  return new Date(nowMs + hoursByPreset[preset] * 60 * 60 * 1000).toISOString();
 }

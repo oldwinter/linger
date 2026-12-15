@@ -913,6 +913,41 @@ export function resolveWaitDeadlineIso(
   return new Date(nowMs + DEFAULT_ONCE_WAIT_TTL_MS).toISOString();
 }
 
+export function resolveWatchPrDeadlineIso(
+  preset: WatchPrDurationPreset,
+  runAt: string,
+  nowMs = Date.now(),
+  preserved?: { sourceRunAtIso?: string; sourceRunAtLocal?: string },
+): string {
+  const hoursByPreset: Record<
+    Exclude<WatchPrDurationPreset, "custom">,
+    number
+  > = {
+    "2h": 2,
+    "6h": 6,
+    "24h": 24,
+    "7d": 24 * 7,
+  };
+  if (preset === "custom") {
+    if (
+      preserved?.sourceRunAtIso &&
+      preserved.sourceRunAtLocal &&
+      runAt === preserved.sourceRunAtLocal
+    ) {
+      const parsedPreserved = Date.parse(preserved.sourceRunAtIso);
+      if (!Number.isNaN(parsedPreserved) && parsedPreserved > nowMs) {
+        return preserved.sourceRunAtIso;
+      }
+    }
+    const parsed = new Date(runAt);
+    if (!runAt || Number.isNaN(parsed.getTime()) || parsed.getTime() <= nowMs) {
+      throw new Error(translate(m.waitTimeoutPastError));
+    }
+    return parsed.toISOString();
+  }
+  return new Date(nowMs + hoursByPreset[preset] * 60 * 60 * 1000).toISOString();
+}
+
 export function cadenceFromDraft(
   draft: RoutineDraft,
   nowMs = Date.now(),
