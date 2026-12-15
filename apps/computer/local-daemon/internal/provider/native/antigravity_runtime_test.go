@@ -2798,6 +2798,13 @@ func TestAntigravityReadOnlySweepPreToolUseHardDeniesMutationsAndUsesWildcardMat
 				Args: map[string]any{"Task": "click"},
 			},
 		},
+		{
+			name: "read_file_outside_workspace",
+			call: &AntigravityHookToolCall{
+				Name: "read_file",
+				Args: map[string]any{"Path": `C:\Users\alice\repo\README.md`},
+			},
+		},
 	}
 
 	for _, tc := range deniedCases {
@@ -2821,7 +2828,7 @@ func TestAntigravityReadOnlySweepPreToolUseHardDeniesMutationsAndUsesWildcardMat
 			name: "read_file",
 			call: &AntigravityHookToolCall{
 				Name: "read_file",
-				Args: map[string]any{"Path": `C:\Users\alice\repo\README.md`},
+				Args: map[string]any{"Path": filepath.Join(workDir, "README.md")},
 			},
 		},
 		{

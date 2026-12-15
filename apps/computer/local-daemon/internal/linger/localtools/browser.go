@@ -486,64 +486,6 @@ func (op *operation) resolveUserChrome(ctx context.Context) (*browserConnection,
 	return connection, nil
 }
 
-func (op *operation) getAgentBrowserSession() *agentBrowserSession {
-	op.mu.Lock()
-	s := op.agentBrowserSession
-	op.mu.Unlock()
-	return s
-}
-
-func (op *operation) setAgentBrowserSession(s *agentBrowserSession) {
-	op.mu.Lock()
-	op.agentBrowserSession = s
-	op.mu.Unlock()
-}
-
-func (op *operation) takeAgentBrowserSession() *agentBrowserSession {
-	op.mu.Lock()
-	s := op.agentBrowserSession
-	op.agentBrowserSession = nil
-	op.mu.Unlock()
-	return s
-}
-
-func (op *operation) restoreAgentBrowserSessionIfNil(s *agentBrowserSession) {
-	if s == nil {
-		return
-	}
-	op.mu.Lock()
-	if op.agentBrowserSession == nil {
-		op.agentBrowserSession = s
-	}
-	op.mu.Unlock()
-}
-
-func (op *operation) getNativeBrowser() *nativeBrowser {
-	op.mu.Lock()
-	nb := op.nativeBrowser
-	op.mu.Unlock()
-	return nb
-}
-
-func (op *operation) setNativeBrowser(nb *nativeBrowser) {
-	op.mu.Lock()
-	op.nativeBrowser = nb
-	op.mu.Unlock()
-}
-
-func (op *operation) getUserChrome() *browserConnection {
-	op.mu.Lock()
-	c := op.userChrome
-	op.mu.Unlock()
-	return c
-}
-
-func (op *operation) setUserChrome(c *browserConnection) {
-	op.mu.Lock()
-	op.userChrome = c
-	op.mu.Unlock()
-}
-
 // dropBrowserSession ends this Operation's Playwright child and frees the
 // everyday Chrome profile, so the owner can reconnect while the task waits.
 // An everyday Chrome session leaves the shared table and stops; this task
@@ -1703,37 +1645,6 @@ func (c *cuaSession) inspectAgentBrowserBotWall(pid, window any, result json.Raw
 	}
 	hint := fmt.Sprintf("COMPUTER_BOT_WALL: detected %s challenge or risk-control wall in the Computer's own browser (%s). Further inputs in this task have been halted. Call ui.computer.report_blocker({kind: %q, url: %q}) now, tell the user what the page asks for, and end the task without sending more clicks.", family, addrURL, kind, addrURL)
 	return signal, hint
-}
-
-// attachBotWallResult merges _meta.bot_wall and its COMPUTER_BOT_WALL hint
-// onto result idempotently (skipping if _meta.bot_wall is already attached).
-// It also attaches to isError:true replies (e.g. a run_script whose waitFor
-// failed after redirecting to a challenge page) when the caller observed a
-// bot wall from a separate successful read.
-func attachBotWallResult(result json.RawMessage, signal *botWallSignal, hint string) json.RawMessage {
-	if signal == nil || len(result) == 0 {
-		return result
-	}
-	var reply map[string]any
-	if json.Unmarshal(result, &reply) != nil {
-		return result
-	}
-	meta, _ := reply["_meta"].(map[string]any)
-	if meta == nil {
-		meta = map[string]any{}
-	}
-	if _, exists := meta["bot_wall"]; exists {
-		return result
-	}
-	meta["bot_wall"] = signal
-	reply["_meta"] = meta
-	content, _ := reply["content"].([]any)
-	reply["content"] = append(content, map[string]any{"type": "text", "text": hint})
-	encoded, err := json.Marshal(reply)
-	if err != nil {
-		return result
-	}
-	return encoded
 }
 
 // annotateAgentBrowserBotWall inspects the browser address bar in an

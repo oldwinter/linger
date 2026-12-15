@@ -386,10 +386,18 @@ func isSweepWithinRel(rel string) bool {
 	if rel == "." {
 		return true
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if filepath.IsAbs(rel) || rel == ".." {
+		return false
+	}
+	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return false
 	}
 	return !slices.Contains(strings.Split(filepath.ToSlash(rel), "/"), "..")
+}
+
+func isSweepSymlinkPath(target string) bool {
+	info, err := os.Lstat(target)
+	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
 func evalSweepSymlinksWithMissingTail(target string) (string, error) {
@@ -409,7 +417,7 @@ func evalSweepSymlinksWithMissingTail(target string) (string, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		if isSweepSymlinkPath(cur) {
 			return "", errors.New("dangling symlink cannot be resolved safely")
 		}
 		parent := filepath.Dir(cur)

@@ -249,7 +249,10 @@ func (h *openKitchenHub) handleAirgapChanged(enabled bool) {
 	now := h.now()
 	if enabled {
 		for _, rec := range h.sessions {
-			if isActiveOpenKitchenState(rec.state) && !isLoopbackOrLocalBrowserURL(rec.displayURL) {
+			if !isActiveOpenKitchenState(rec.state) {
+				continue
+			}
+			if !isLoopbackOrLocalBrowserURL(rec.displayURL) {
 				rec.state = OpenKitchenStateAirgapBlocked
 				rec.blocker = nil
 				rec.watching = false
@@ -302,6 +305,64 @@ func isActiveOpenKitchenState(state OpenKitchenState) bool {
 	default:
 		return false
 	}
+}
+
+func (op *operation) getAgentBrowserSession() *agentBrowserSession {
+	op.mu.Lock()
+	s := op.agentBrowserSession
+	op.mu.Unlock()
+	return s
+}
+
+func (op *operation) setAgentBrowserSession(s *agentBrowserSession) {
+	op.mu.Lock()
+	op.agentBrowserSession = s
+	op.mu.Unlock()
+}
+
+func (op *operation) takeAgentBrowserSession() *agentBrowserSession {
+	op.mu.Lock()
+	s := op.agentBrowserSession
+	op.agentBrowserSession = nil
+	op.mu.Unlock()
+	return s
+}
+
+func (op *operation) restoreAgentBrowserSessionIfNil(s *agentBrowserSession) {
+	if s == nil {
+		return
+	}
+	op.mu.Lock()
+	if op.agentBrowserSession == nil {
+		op.agentBrowserSession = s
+	}
+	op.mu.Unlock()
+}
+
+func (op *operation) getNativeBrowser() *nativeBrowser {
+	op.mu.Lock()
+	nb := op.nativeBrowser
+	op.mu.Unlock()
+	return nb
+}
+
+func (op *operation) setNativeBrowser(nb *nativeBrowser) {
+	op.mu.Lock()
+	op.nativeBrowser = nb
+	op.mu.Unlock()
+}
+
+func (op *operation) getUserChrome() *browserConnection {
+	op.mu.Lock()
+	c := op.userChrome
+	op.mu.Unlock()
+	return c
+}
+
+func (op *operation) setUserChrome(c *browserConnection) {
+	op.mu.Lock()
+	op.userChrome = c
+	op.mu.Unlock()
 }
 
 func sessionIDForOp(op *operation) string {
