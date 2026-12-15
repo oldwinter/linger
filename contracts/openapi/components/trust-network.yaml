@@ -1,0 +1,621 @@
+components:
+  schemas:
+    TrustPeerStatus:
+      type: string
+      enum:
+        - pending_local_consent
+        - pending_remote_consent
+        - active
+        - revoked
+      x-enum-varnames:
+        - TrustPeerStatusPendingLocalConsent
+        - TrustPeerStatusPendingRemoteConsent
+        - TrustPeerStatusActive
+        - TrustPeerStatusRevoked
+    TrustConsentState:
+      type: string
+      enum: [pending, approved, rejected]
+      x-enum-varnames:
+        [TrustConsentPending, TrustConsentApproved, TrustConsentRejected]
+    TrustInviteStatus:
+      type: string
+      enum: [pending, claimed, revoked, expired]
+      x-enum-varnames:
+        [
+          TrustInvitePending,
+          TrustInviteClaimed,
+          TrustInviteRevoked,
+          TrustInviteExpired,
+        ]
+    TrustProtocolKind:
+      type: string
+      enum: [schedule_availability, file_transfer, task_sync]
+      x-enum-varnames:
+        [
+          TrustProtocolScheduleAvailability,
+          TrustProtocolFileTransfer,
+          TrustProtocolTaskSync,
+        ]
+    TrustExchangeDirection:
+      type: string
+      enum: [outbound, inbound]
+      x-enum-varnames: [TrustExchangeOutbound, TrustExchangeInbound]
+    TrustExchangeStatus:
+      type: string
+      enum:
+        - pending_owner_approval
+        - approved_and_sent
+        - rejected_by_owner
+        - blocked_airgap
+        - received_pending_accept
+        - accepted
+        - rejected
+      x-enum-varnames:
+        - TrustExchangeStatusPendingOwnerApproval
+        - TrustExchangeStatusApprovedAndSent
+        - TrustExchangeStatusRejectedByOwner
+        - TrustExchangeStatusBlockedAirgap
+        - TrustExchangeStatusReceivedPendingAccept
+        - TrustExchangeStatusAccepted
+        - TrustExchangeStatusRejected
+    TrustSlotPreference:
+      type: string
+      enum: [preferred, available, tentative]
+      x-enum-varnames:
+        [TrustSlotPreferred, TrustSlotAvailable, TrustSlotTentative]
+    TrustScheduleDecision:
+      type: string
+      enum: [propose, counter, accept, decline]
+      x-enum-varnames:
+        [
+          TrustSchedulePropose,
+          TrustScheduleCounter,
+          TrustScheduleAccept,
+          TrustScheduleDecline,
+        ]
+    TrustTaskSyncStatus:
+      type: string
+      enum: [todo, in_progress, waiting, blocked, done, cancelled]
+      x-enum-varnames:
+        - TrustTaskSyncTodo
+        - TrustTaskSyncInProgress
+        - TrustTaskSyncWaiting
+        - TrustTaskSyncBlocked
+        - TrustTaskSyncDone
+        - TrustTaskSyncCancelled
+    TrustTaskOwnerSide:
+      type: string
+      enum: [local, peer, shared]
+      x-enum-varnames:
+        [TrustTaskOwnerLocal, TrustTaskOwnerPeer, TrustTaskOwnerShared]
+    TrustGroupStatus:
+      type: string
+      enum: [active, closed]
+      x-enum-varnames: [TrustGroupStatusActive, TrustGroupStatusClosed]
+
+    TrustLocalIdentity:
+      type: object
+      additionalProperties: false
+      required:
+        - host_id
+        - public_key
+        - safety_fingerprint
+        - display_name
+        - require_owner_approval
+      properties:
+        host_id:
+          type: string
+        public_key:
+          type: string
+        safety_fingerprint:
+          type: string
+        display_name:
+          type: string
+        require_owner_approval:
+          type: boolean
+
+    TrustNetworkStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - identity
+        - air_gapped
+        - companion_configured
+        - relay_url
+        - active_peer_count
+        - pending_consent_count
+        - pending_approval_count
+        - active_group_count
+      properties:
+        identity:
+          $ref: "#/components/schemas/TrustLocalIdentity"
+        air_gapped:
+          type: boolean
+        companion_configured:
+          type: boolean
+        relay_url:
+          type: string
+        active_peer_count:
+          type: integer
+        pending_consent_count:
+          type: integer
+        pending_approval_count:
+          type: integer
+        active_group_count:
+          type: integer
+
+    CreateTrustInviteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        label:
+          type: string
+          maxLength: 120
+        ttl_minutes:
+          type: integer
+          minimum: 1
+          maximum: 1440
+
+    TrustInviteRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - invite_code_hash
+        - label
+        - relay_url
+        - status
+        - expires_at
+        - created_at
+      properties:
+        id:
+          type: string
+        invite_code_hash:
+          type: string
+        label:
+          type: string
+        relay_url:
+          type: string
+        status:
+          $ref: "#/components/schemas/TrustInviteStatus"
+        invite_code:
+          type: string
+          description: One-time invite code returned only at creation time.
+        qr_uri:
+          type: string
+          description: Scannable lingerx://trust-pair URI returned only at creation time.
+        claimed_by_peer_id:
+          type: string
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TrustInviteListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrustInviteRecord"
+
+    RedeemTrustInviteRequest:
+      type: object
+      additionalProperties: false
+      required: [invite_input]
+      properties:
+        invite_input:
+          type: string
+          minLength: 8
+          maxLength: 4096
+          description: One-time LXTP1 invite code or scanned lingerx://trust-pair QR URI.
+        display_name:
+          type: string
+          maxLength: 120
+
+    TrustPeerRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - peer_host_id
+        - peer_public_key
+        - display_name
+        - safety_fingerprint
+        - relay_url
+        - status
+        - local_consent
+        - remote_consent
+        - require_owner_approval
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        peer_host_id:
+          type: string
+        peer_public_key:
+          type: string
+        display_name:
+          type: string
+        safety_fingerprint:
+          type: string
+        relay_url:
+          type: string
+        status:
+          $ref: "#/components/schemas/TrustPeerStatus"
+        local_consent:
+          $ref: "#/components/schemas/TrustConsentState"
+        remote_consent:
+          $ref: "#/components/schemas/TrustConsentState"
+        require_owner_approval:
+          type: boolean
+        claim_envelope_b64:
+          type: string
+          description: Optional encrypted mutual-consent acceptance blob for offline handoff.
+        established_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        revoked_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TrustPeerListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrustPeerRecord"
+
+    RespondTrustPeerConsentRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [approve, reject]
+          x-enum-varnames: [TrustPeerConsentApprove, TrustPeerConsentReject]
+        display_name:
+          type: string
+          maxLength: 120
+
+    TrustSyncResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - claimed_invites
+        - received_envelopes
+        - synced_at
+      properties:
+        claimed_invites:
+          type: integer
+        received_envelopes:
+          type: integer
+        synced_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TrustFreeTimeSlot:
+      type: object
+      additionalProperties: false
+      required: [start_at, end_at, preference]
+      properties:
+        start_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        end_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        preference:
+          $ref: "#/components/schemas/TrustSlotPreference"
+
+    ProposeTrustScheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [peer_id, timezone, duration_minutes, free_slots]
+      properties:
+        peer_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        group_context_id:
+          type: string
+          maxLength: 128
+        request_id:
+          type: string
+          maxLength: 128
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 64
+        duration_minutes:
+          type: integer
+          minimum: 5
+          maximum: 480
+        decision:
+          $ref: "#/components/schemas/TrustScheduleDecision"
+        free_slots:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/TrustFreeTimeSlot"
+
+    ProposeTrustFileTransferRequest:
+      type: object
+      additionalProperties: false
+      required: [peer_id, file_name, media_type, content_base64]
+      properties:
+        peer_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        group_context_id:
+          type: string
+          maxLength: 128
+        file_name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        media_type:
+          type: string
+          minLength: 1
+          maxLength: 128
+        content_base64:
+          type: string
+          minLength: 1
+        note:
+          type: string
+          maxLength: 240
+
+    ProposeTrustTaskSyncRequest:
+      type: object
+      additionalProperties: false
+      required: [peer_id, collab_item_id, title, status, owner_side, revision]
+      properties:
+        peer_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        group_context_id:
+          type: string
+          maxLength: 128
+        collab_item_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        status:
+          $ref: "#/components/schemas/TrustTaskSyncStatus"
+        owner_side:
+          $ref: "#/components/schemas/TrustTaskOwnerSide"
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        due_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        checkpoint_note:
+          type: string
+          maxLength: 500
+
+    ApproveTrustExchangeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        expected_payload_sha256:
+          type: string
+          maxLength: 64
+
+    ReceiveTrustInboundEnvelopeRequest:
+      type: object
+      additionalProperties: false
+      required: [sender_host_id, ciphertext_b64]
+      properties:
+        sender_host_id:
+          type: string
+          minLength: 32
+          maxLength: 32
+        ciphertext_b64:
+          type: string
+          minLength: 1
+        remote_envelope_id:
+          type: string
+          maxLength: 128
+
+    TrustExchangeRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - peer_id
+        - direction
+        - protocol
+        - status
+        - disclosure_summary
+        - payload_sha256
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        peer_id:
+          type: string
+        group_context_id:
+          type: string
+        direction:
+          $ref: "#/components/schemas/TrustExchangeDirection"
+        protocol:
+          $ref: "#/components/schemas/TrustProtocolKind"
+        status:
+          $ref: "#/components/schemas/TrustExchangeStatus"
+        disclosure_summary:
+          type: string
+        payload_sha256:
+          type: string
+        wire_envelope_b64:
+          type: string
+        file_name:
+          type: string
+        file_size_bytes:
+          type: integer
+          format: int64
+        file_sha256:
+          type: string
+        payload_preview:
+          type: object
+          additionalProperties: true
+        approved_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        decided_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TrustExchangeListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrustExchangeRecord"
+
+    CreateTrustGroupRequest:
+      type: object
+      additionalProperties: false
+      required: [title, member_peer_ids]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        purpose:
+          type: string
+          maxLength: 500
+        member_peer_ids:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            type: string
+        ttl_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+
+    TrustGroupRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - purpose
+        - member_peer_ids
+        - isolation_mode
+        - allow_personal_memory
+        - allow_local_vault
+        - allow_personal_connectors
+        - status
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        purpose:
+          type: string
+        member_peer_ids:
+          type: array
+          items:
+            type: string
+        isolation_mode:
+          type: string
+          enum: [strict_ephemeral]
+          x-enum-varnames: [TrustGroupIsolationStrictEphemeral]
+        allow_personal_memory:
+          type: boolean
+        allow_local_vault:
+          type: boolean
+        allow_personal_connectors:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/TrustGroupStatus"
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        closed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TrustGroupListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrustGroupRecord"
+
+    PostTrustGroupMessageRequest:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 16000
+        sender_label:
+          type: string
+          maxLength: 120
+
+    TrustGroupMessageRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - group_context_id
+        - sender_label
+        - body
+        - created_at
+      properties:
+        id:
+          type: string
+        group_context_id:
+          type: string
+        sender_label:
+          type: string
+        sender_peer_id:
+          type: string
+        body:
+          type: string
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TrustGroupMessageListResponse:
+      type: object
+      additionalProperties: false
+      required: [group, items]
+      properties:
+        group:
+          $ref: "#/components/schemas/TrustGroupRecord"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrustGroupMessageRecord"

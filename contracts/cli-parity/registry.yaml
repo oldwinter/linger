@@ -4851,3 +4851,255 @@ operations:
     status: exempt
     exemption_reason: desktop_ipc_only
     notes: Desktop Shell shutdown lifecycle hint reported before local host teardown.
+  - method: GET
+    path: /v0/tenants/{tenantId}/trust-network/status
+    operation_id: getTrustNetworkStatus
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Trusted Person A2A Network status, safety fingerprint, and Air-Gap overview in Settings UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/trust-network/invites
+    operation_id: listTrustInvites
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human one-time trust invitation list in Trusted Network Settings UI.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/invites
+    operation_id: createTrustInvite
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human-initiated single-use trust invite and QR pairing code generation.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/trust-network/invites/{inviteId}
+    operation_id: revokeTrustInvite
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human owner revocation of an unused trust invitation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/invites/redeem
+    operation_id: redeemTrustInvite
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human owner redemption of a scanned QR URI or one-time trust invite code.
+  - method: GET
+    path: /v0/tenants/{tenantId}/trust-network/peers
+    operation_id: listTrustPeers
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human trusted contact list with mutual consent state and safety fingerprints.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/peers/{peerId}/consent
+    operation_id: respondTrustPeerConsent
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Explicit human owner approval or rejection of bidirectional trust consent.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/peers/{peerId}/revoke
+    operation_id: revokeTrustPeer
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: One-click human owner revocation of peer trust and relay cutoff.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/sync
+    operation_id: syncTrustNetwork
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human manual poll of Companion Cloud blind peer mailbox and invite claims.
+  - method: GET
+    path: /v0/tenants/{tenantId}/trust-network/exchanges
+    operation_id: listTrustExchanges
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human inspection of staged, sent, and inbound E2EE A2A exchanges.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/exchanges/schedule
+    operation_id: proposeTrustScheduleAvailability
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Stages title-free free time windows into the local owner approval gate.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/exchanges/file
+    operation_id: proposeTrustFileTransfer
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Stages a secret-scanned controlled E2EE file transfer into the local owner approval gate.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/exchanges/task-sync
+    operation_id: proposeTrustTaskSync
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Stages a collaborative task status update into the local owner approval gate.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/exchanges/{exchangeId}/approve
+    operation_id: approveTrustExchange
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Hard privacy gate requiring explicit human owner SHA-256 payload approval before E2EE egress.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/exchanges/{exchangeId}/reject
+    operation_id: rejectTrustExchange
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Explicit human owner rejection of a staged outbound disclosure or inbound exchange.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/exchanges/inbound
+    operation_id: receiveTrustInboundEnvelope
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local decryption and staging of an authenticated peer E2EE envelope.
+  - method: GET
+    path: /v0/tenants/{tenantId}/trust-network/groups
+    operation_id: listTrustGroups
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lists strictly isolated ephemeral multi-person group assistant contexts.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/groups
+    operation_id: createTrustGroup
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Creates a strictly isolated ephemeral group context with personal memory and local vault locked off.
+  - method: GET
+    path: /v0/tenants/{tenantId}/trust-network/groups/{groupId}/messages
+    operation_id: listTrustGroupMessages
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Reads messages scoped strictly to one isolated ephemeral group context.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/groups/{groupId}/messages
+    operation_id: postTrustGroupMessage
+    domain: trust-network
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Posts a message scoped strictly to one isolated ephemeral group context.
+  - method: POST
+    path: /v0/tenants/{tenantId}/trust-network/groups/{groupId}/close
+    operation_id: closeTrustGroup
+    domain: trust-network
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Closes and archives an isolated temporary group context.
+  - method: GET
+    path: /v0/tenants/{tenantId}/team-bots
+    operation_id: listTeamBots
+    domain: team-bots
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lists Enterprise Shared Team Bots visible to the authenticated member or auditor under RBAC.
+  - method: POST
+    path: /v0/tenants/{tenantId}/team-bots
+    operation_id: publishTeamBot
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Enterprise admin publication of a specialist role assistant as a shared Team Bot.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/team-bots/{botId}
+    operation_id: updateTeamBot
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Enterprise admin update of shared Team Bot visibility, instructions, or leak guard mode.
+  - method: GET
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/private/session
+    operation_id: getTeamBotPrivateSession
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Strictly member-isolated 1:1 Team Bot private history, preference memory, and personal connectors.
+  - method: GET
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/private/sessions/{sessionId}
+    operation_id: getTeamBotPrivateSessionById
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Ownership-verified lookup of a member's strictly isolated 1:1 Team Bot session.
+  - method: POST
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/private/messages
+    operation_id: sendTeamBotPrivateMessage
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Encrypted 1:1 private chat turn between the signed-in member and a Team Bot.
+  - method: POST
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/private/memories
+    operation_id: upsertTeamBotPrivateMemory
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Member-scoped encrypted personal preference memory for a Team Bot.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/private/memories/{memoryId}
+    operation_id: deleteTeamBotPrivateMemory
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Removes a member-owned encrypted personal preference memory from a Team Bot.
+  - method: POST
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/private/connectors
+    operation_id: upsertTeamBotPrivateConnector
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Binds a member's personal authorized connector strictly to their private 1:1 Team Bot session.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/private/connectors/{connectorId}
+    operation_id: deleteTeamBotPrivateConnector
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Unbinds a member's personal connector from their private 1:1 Team Bot session.
+  - method: POST
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/public-channel-check
+    operation_id: checkTeamBotPublicChannelMessage
+    domain: team-bots
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Pre-delivery Public-Channel Anti-Leak Guard verification preventing 1:1 private leakage.
+  - method: GET
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/knowledge
+    operation_id: listTeamBotKnowledge
+    domain: team-bots
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lists admin-approved shared Team Bot knowledge and member contribution queue.
+  - method: POST
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/knowledge/contributions
+    operation_id: submitTeamBotKnowledgeContribution
+    domain: team-bots
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Submits reusable workflow knowledge into pending_approval with privacy precheck.
+  - method: POST
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/knowledge/contributions/{contributionId}/review
+    operation_id: reviewTeamBotKnowledgeContribution
+    domain: team-bots
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Enterprise admin approval or rejection gate before promoting member experience into shared knowledge.
+  - method: GET
+    path: /v0/tenants/{tenantId}/team-bots/{botId}/leak-audit
+    operation_id: listTeamBotLeakAudit
+    domain: team-bots
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Zero-plaintext public-channel anti-leak audit telemetry for enterprise admins and auditors.

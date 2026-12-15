@@ -27,6 +27,7 @@ import { EnterpriseInferenceTab } from "./enterprise-inference-tab";
 import { EnterpriseLicenseTab } from "./enterprise-license-tab";
 import { enterpriseMessages as m } from "./enterprise.messages";
 import { EnterprisePolicyTab } from "./enterprise-policy-tab";
+import { TeamBotsPanel } from "@/features/team-bots/team-bots-page";
 import {
   canEditEnterpriseOrganization,
   canInstallEnterpriseLicense,
@@ -41,7 +42,8 @@ type EnterpriseConsoleTab =
   | "identity"
   | "policy"
   | "audit"
-  | "inference";
+  | "inference"
+  | "team-bots";
 
 function parseTab(raw: string | null): EnterpriseConsoleTab {
   if (
@@ -49,7 +51,8 @@ function parseTab(raw: string | null): EnterpriseConsoleTab {
     raw === "identity" ||
     raw === "policy" ||
     raw === "audit" ||
-    raw === "inference"
+    raw === "inference" ||
+    raw === "team-bots"
   ) {
     return raw;
   }
@@ -87,6 +90,7 @@ export function EnterpriseSettingsPage() {
     { id: "policy", label: t(m.tabPolicy) },
     { id: "audit", label: t(m.tabAudit) },
     { id: "inference", label: t(m.tabInference) },
+    { id: "team-bots", label: t(m.tabTeamBots) },
   ];
 
   function handleSelectTab(nextTab: EnterpriseConsoleTab) {
@@ -313,6 +317,10 @@ export function EnterpriseSettingsPage() {
           client={client}
           tenantId={tenantId}
         />
+      ) : null}
+
+      {activeTab === "team-bots" ? (
+        <TeamBotsPanel client={client} tenantId={tenantId} />
       ) : null}
     </div>
   );

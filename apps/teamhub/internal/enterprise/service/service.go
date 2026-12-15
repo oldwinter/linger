@@ -166,6 +166,7 @@ func (s *Service) ResolvePrincipalMembership(ctx context.Context, tenantID, acco
 		AccountID:    member.AccountID,
 		ActorID:      member.ActorID,
 		Role:         member.Role,
+		Department:   member.Department,
 		Status:       member.Status,
 		SeatOccupied: member.SeatOccupied,
 	}

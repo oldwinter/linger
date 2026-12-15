@@ -17,6 +17,7 @@ import {
   Shield01Icon,
   SmartPhone01Icon,
   SparklesIcon,
+  UserGroupIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
@@ -84,6 +85,8 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "general",
   "data",
   "companion",
+  "trust-network",
+  "team-bots",
   "computers",
   "phones",
   "channels",
@@ -272,6 +275,16 @@ export function SettingsLayout() {
       icon: <Icon icon={CloudIcon} size={14} />,
       label: t(settingsMessages.companion),
       to: "companion",
+    },
+    {
+      icon: <Icon icon={UserGroupIcon} size={14} />,
+      label: t(settingsMessages.trustNetwork),
+      to: "trust-network",
+    },
+    {
+      icon: <Icon icon={Building03Icon} size={14} />,
+      label: t(settingsMessages.teamBots),
+      to: "team-bots",
     },
   ];
 

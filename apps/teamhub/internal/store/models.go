@@ -3168,10 +3168,221 @@ type TaskSubscriptionDelivery struct {
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 }
 
+type TeamBot struct {
+	ID                     string             `json:"id"`
+	TenantID               string             `json:"tenant_id"`
+	OrgID                  string             `json:"org_id"`
+	SourceAgentActorID     pgtype.Text        `json:"source_agent_actor_id"`
+	Slug                   string             `json:"slug"`
+	DisplayName            string             `json:"display_name"`
+	Description            string             `json:"description"`
+	VisibilityScope        string             `json:"visibility_scope"`
+	AllowedGroups          []string           `json:"allowed_groups"`
+	SharedInstructions     string             `json:"shared_instructions"`
+	SharedSkillIds         []string           `json:"shared_skill_ids"`
+	SharedDocumentIds      []string           `json:"shared_document_ids"`
+	EnterpriseConnectorIds []string           `json:"enterprise_connector_ids"`
+	LeakGuardMode          string             `json:"leak_guard_mode"`
+	KnowledgeRevision      int64              `json:"knowledge_revision"`
+	Status                 string             `json:"status"`
+	CreatedByAccountID     string             `json:"created_by_account_id"`
+	UpdatedByAccountID     pgtype.Text        `json:"updated_by_account_id"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TeamBotKnowledgeContribution struct {
+	ID                      string             `json:"id"`
+	TeamBotID               string             `json:"team_bot_id"`
+	TenantID                string             `json:"tenant_id"`
+	ContributorAccountID    string             `json:"contributor_account_id"`
+	Title                   string             `json:"title"`
+	Summary                 string             `json:"summary"`
+	ContentMarkdown         string             `json:"content_markdown"`
+	Tags                    []string           `json:"tags"`
+	Status                  string             `json:"status"`
+	PrivacyPrecheckPassed   bool               `json:"privacy_precheck_passed"`
+	PrivacyPrecheckWarnings []string           `json:"privacy_precheck_warnings"`
+	ReviewedByAccountID     pgtype.Text        `json:"reviewed_by_account_id"`
+	ReviewNote              string             `json:"review_note"`
+	ReviewedAt              pgtype.Timestamptz `json:"reviewed_at"`
+	CreatedAt               pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TeamBotLeakAuditEvent struct {
+	ID                   string             `json:"id"`
+	TeamBotID            string             `json:"team_bot_id"`
+	TenantID             string             `json:"tenant_id"`
+	RoomID               string             `json:"room_id"`
+	Action               string             `json:"action"`
+	DetectorKinds        []string           `json:"detector_kinds"`
+	MatchCount           int32              `json:"match_count"`
+	ProtectedMemberCount int32              `json:"protected_member_count"`
+	OccurredAt           pgtype.Timestamptz `json:"occurred_at"`
+}
+
+type TeamBotPrivateConnector struct {
+	ID              string             `json:"id"`
+	TeamBotID       string             `json:"team_bot_id"`
+	TenantID        string             `json:"tenant_id"`
+	MemberAccountID string             `json:"member_account_id"`
+	ConnectorID     string             `json:"connector_id"`
+	ConnectorLabel  string             `json:"connector_label"`
+	Scopes          []string           `json:"scopes"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TeamBotPrivateMemory struct {
+	ID              string             `json:"id"`
+	TeamBotID       string             `json:"team_bot_id"`
+	TenantID        string             `json:"tenant_id"`
+	MemberAccountID string             `json:"member_account_id"`
+	MemoryKey       string             `json:"memory_key"`
+	ContentSealed   []byte             `json:"content_sealed"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TeamBotPrivateMessage struct {
+	ID              string             `json:"id"`
+	SessionID       string             `json:"session_id"`
+	TeamBotID       string             `json:"team_bot_id"`
+	TenantID        string             `json:"tenant_id"`
+	MemberAccountID string             `json:"member_account_id"`
+	SenderRole      string             `json:"sender_role"`
+	BodySealed      []byte             `json:"body_sealed"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+}
+
+type TeamBotPrivateSession struct {
+	ID              string             `json:"id"`
+	TeamBotID       string             `json:"team_bot_id"`
+	TenantID        string             `json:"tenant_id"`
+	MemberAccountID string             `json:"member_account_id"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TeamBotSharedKnowledge struct {
+	ID                   string             `json:"id"`
+	TeamBotID            string             `json:"team_bot_id"`
+	TenantID             string             `json:"tenant_id"`
+	SourceContributionID pgtype.Text        `json:"source_contribution_id"`
+	Title                string             `json:"title"`
+	Summary              string             `json:"summary"`
+	ContentMarkdown      string             `json:"content_markdown"`
+	Tags                 []string           `json:"tags"`
+	ApprovedByAccountID  string             `json:"approved_by_account_id"`
+	ApprovedAt           pgtype.Timestamptz `json:"approved_at"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+}
+
 type ThreadRoomListActor struct {
 	ThreadRoomID string `json:"thread_room_id"`
 	ActorID      string `json:"actor_id"`
 	TenantID     string `json:"tenant_id"`
+}
+
+type TrustA2aExchange struct {
+	ID                string             `json:"id"`
+	TenantID          string             `json:"tenant_id"`
+	AccountID         string             `json:"account_id"`
+	PeerID            string             `json:"peer_id"`
+	GroupContextID    pgtype.Text        `json:"group_context_id"`
+	Direction         string             `json:"direction"`
+	Protocol          string             `json:"protocol"`
+	Status            string             `json:"status"`
+	DisclosureSummary string             `json:"disclosure_summary"`
+	PayloadSha256     string             `json:"payload_sha256"`
+	PayloadSealed     []byte             `json:"payload_sealed"`
+	WireEnvelopeB64   string             `json:"wire_envelope_b64"`
+	RemoteEnvelopeID  string             `json:"remote_envelope_id"`
+	FileName          string             `json:"file_name"`
+	FileSizeBytes     int64              `json:"file_size_bytes"`
+	FileSha256        string             `json:"file_sha256"`
+	ApprovedAt        pgtype.Timestamptz `json:"approved_at"`
+	DecidedAt         pgtype.Timestamptz `json:"decided_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TrustGroupContext struct {
+	ID                      string             `json:"id"`
+	TenantID                string             `json:"tenant_id"`
+	AccountID               string             `json:"account_id"`
+	Title                   string             `json:"title"`
+	Purpose                 string             `json:"purpose"`
+	MemberPeerIds           []string           `json:"member_peer_ids"`
+	IsolationMode           string             `json:"isolation_mode"`
+	AllowPersonalMemory     bool               `json:"allow_personal_memory"`
+	AllowLocalVault         bool               `json:"allow_local_vault"`
+	AllowPersonalConnectors bool               `json:"allow_personal_connectors"`
+	Status                  string             `json:"status"`
+	ExpiresAt               pgtype.Timestamptz `json:"expires_at"`
+	ClosedAt                pgtype.Timestamptz `json:"closed_at"`
+	CreatedAt               pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TrustGroupMessage struct {
+	ID             string             `json:"id"`
+	GroupContextID string             `json:"group_context_id"`
+	TenantID       string             `json:"tenant_id"`
+	AccountID      string             `json:"account_id"`
+	SenderLabel    string             `json:"sender_label"`
+	SenderPeerID   pgtype.Text        `json:"sender_peer_id"`
+	Body           string             `json:"body"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+type TrustLocalIdentity struct {
+	TenantID             string             `json:"tenant_id"`
+	AccountID            string             `json:"account_id"`
+	HostID               string             `json:"host_id"`
+	PublicKeyB64         string             `json:"public_key_b64"`
+	PrivateKeySealed     []byte             `json:"private_key_sealed"`
+	DisplayName          string             `json:"display_name"`
+	RequireOwnerApproval bool               `json:"require_owner_approval"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TrustPeer struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	AccountID            string             `json:"account_id"`
+	PeerHostID           string             `json:"peer_host_id"`
+	PeerPublicKeyB64     string             `json:"peer_public_key_b64"`
+	DisplayName          string             `json:"display_name"`
+	SafetyFingerprint    string             `json:"safety_fingerprint"`
+	RelayUrl             string             `json:"relay_url"`
+	Status               string             `json:"status"`
+	LocalConsent         string             `json:"local_consent"`
+	RemoteConsent        string             `json:"remote_consent"`
+	RequireOwnerApproval bool               `json:"require_owner_approval"`
+	InviteID             pgtype.Text        `json:"invite_id"`
+	EstablishedAt        pgtype.Timestamptz `json:"established_at"`
+	RevokedAt            pgtype.Timestamptz `json:"revoked_at"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TrustPeerInvite struct {
+	ID                  string             `json:"id"`
+	TenantID            string             `json:"tenant_id"`
+	AccountID           string             `json:"account_id"`
+	InviteCodeHash      string             `json:"invite_code_hash"`
+	Label               string             `json:"label"`
+	RelayUrl            string             `json:"relay_url"`
+	CreatorHostID       string             `json:"creator_host_id"`
+	CreatorPublicKeyB64 string             `json:"creator_public_key_b64"`
+	Status              string             `json:"status"`
+	ClaimedByPeerID     pgtype.Text        `json:"claimed_by_peer_id"`
+	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
 }
 
 type UserMemoryRevision struct {

@@ -221,6 +221,8 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/recovery",
       "/t/tenant-northstar/settings/modules",
       "/t/tenant-northstar/settings/companion",
+      "/t/tenant-northstar/settings/trust-network",
+      "/t/tenant-northstar/settings/team-bots",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
@@ -463,6 +465,8 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/recovery",
       "/t/tenant-northstar/settings/modules",
       "/t/tenant-northstar/settings/companion",
+      "/t/tenant-northstar/settings/trust-network",
+      "/t/tenant-northstar/settings/team-bots",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
@@ -753,6 +757,8 @@ describe("Browser preferences", () => {
       "Local Mirror & Recovery",
       "Core Modules",
       "Companion",
+      "Trusted Network",
+      "Team Bots",
     ]);
 
     const devices = within(settingsNav).getByText("Devices").parentElement!;

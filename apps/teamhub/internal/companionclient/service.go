@@ -160,6 +160,32 @@ func (s *Service) IsAirGapped(ctx context.Context, tenantID, accountID string) b
 	return err == nil && anyAirGapped
 }
 
+// PeerRelayLink returns the authenticated user's Companion Cloud endpoint,
+// WebSocket relay URL, unsealed bearer token (if authenticated), and effective
+// Air-Gapped status for the Trusted Person A2A network.
+func (s *Service) PeerRelayLink(ctx context.Context, tenantID, accountID string) (endpointURL, relayURL, bearerToken string, airGapped bool) {
+	if s == nil {
+		return "", "", "", false
+	}
+	airGapped = s.IsAirGapped(ctx, tenantID, accountID)
+	if airGapped || s.repo == nil {
+		return "", "", "", airGapped
+	}
+	state, found, err := s.repo.GetClientState(ctx, tenantID, accountID)
+	if err != nil || !found {
+		return strings.TrimRight(strings.TrimSpace(s.defaultEndpoint), "/"), "", "", false
+	}
+	endpointURL = strings.TrimRight(strings.TrimSpace(state.EndpointURL), "/")
+	if endpointURL == "" {
+		endpointURL = strings.TrimRight(strings.TrimSpace(s.defaultEndpoint), "/")
+	}
+	relayURL = strings.TrimSpace(state.RelayURL)
+	if tok, err := s.openBearerToken(state); err == nil {
+		bearerToken = tok
+	}
+	return endpointURL, relayURL, bearerToken, false
+}
+
 // Status returns the complete Companion status view for tenantID and accountID.
 func (s *Service) Status(ctx context.Context, tenantID, accountID string) (StatusView, error) {
 	state, err := s.loadOrInitState(ctx, tenantID, accountID)

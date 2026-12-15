@@ -10136,6 +10136,24 @@ func (e ResolveCompanionSyncConflictRequestResolution) Valid() bool {
 	}
 }
 
+// Defines values for RespondTrustPeerConsentRequestDecision.
+const (
+	TrustPeerConsentApprove RespondTrustPeerConsentRequestDecision = "approve"
+	TrustPeerConsentReject  RespondTrustPeerConsentRequestDecision = "reject"
+)
+
+// Valid indicates whether the value is a known member of the RespondTrustPeerConsentRequestDecision enum.
+func (e RespondTrustPeerConsentRequestDecision) Valid() bool {
+	switch e {
+	case TrustPeerConsentApprove:
+		return true
+	case TrustPeerConsentReject:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RestartResumeShutdownHintCause.
 const (
 	CleanRestartUpdate RestartResumeShutdownHintCause = "clean_restart_update"
@@ -10151,6 +10169,24 @@ func (e RestartResumeShutdownHintCause) Valid() bool {
 	case ForceSwitchUpdate:
 		return true
 	case ManualQuit:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ReviewTeamBotKnowledgeContributionRequestDecision.
+const (
+	TeamBotKnowledgeReviewApprove ReviewTeamBotKnowledgeContributionRequestDecision = "approve"
+	TeamBotKnowledgeReviewReject  ReviewTeamBotKnowledgeContributionRequestDecision = "reject"
+)
+
+// Valid indicates whether the value is a known member of the ReviewTeamBotKnowledgeContributionRequestDecision enum.
+func (e ReviewTeamBotKnowledgeContributionRequestDecision) Valid() bool {
+	switch e {
+	case TeamBotKnowledgeReviewApprove:
+		return true
+	case TeamBotKnowledgeReviewReject:
 		return true
 	default:
 		return false
@@ -12128,6 +12164,138 @@ func (e TaskSubscriptionStatus) Valid() bool {
 	}
 }
 
+// Defines values for TeamBotKnowledgeContributionStatus.
+const (
+	TeamBotKnowledgeContributionApproved        TeamBotKnowledgeContributionStatus = "approved"
+	TeamBotKnowledgeContributionPendingApproval TeamBotKnowledgeContributionStatus = "pending_approval"
+	TeamBotKnowledgeContributionRejected        TeamBotKnowledgeContributionStatus = "rejected"
+)
+
+// Valid indicates whether the value is a known member of the TeamBotKnowledgeContributionStatus enum.
+func (e TeamBotKnowledgeContributionStatus) Valid() bool {
+	switch e {
+	case TeamBotKnowledgeContributionApproved:
+		return true
+	case TeamBotKnowledgeContributionPendingApproval:
+		return true
+	case TeamBotKnowledgeContributionRejected:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TeamBotLeakAuditEventRecordAction.
+const (
+	TeamBotLeakAuditBlocked  TeamBotLeakAuditEventRecordAction = "blocked"
+	TeamBotLeakAuditRedacted TeamBotLeakAuditEventRecordAction = "redacted"
+)
+
+// Valid indicates whether the value is a known member of the TeamBotLeakAuditEventRecordAction enum.
+func (e TeamBotLeakAuditEventRecordAction) Valid() bool {
+	switch e {
+	case TeamBotLeakAuditBlocked:
+		return true
+	case TeamBotLeakAuditRedacted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TeamBotLeakCheckAction.
+const (
+	TeamBotLeakCheckAllowed  TeamBotLeakCheckAction = "allowed"
+	TeamBotLeakCheckBlocked  TeamBotLeakCheckAction = "blocked"
+	TeamBotLeakCheckRedacted TeamBotLeakCheckAction = "redacted"
+)
+
+// Valid indicates whether the value is a known member of the TeamBotLeakCheckAction enum.
+func (e TeamBotLeakCheckAction) Valid() bool {
+	switch e {
+	case TeamBotLeakCheckAllowed:
+		return true
+	case TeamBotLeakCheckBlocked:
+		return true
+	case TeamBotLeakCheckRedacted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TeamBotLeakGuardMode.
+const (
+	TeamBotLeakGuardRedactAndAudit TeamBotLeakGuardMode = "redact_and_audit"
+	TeamBotLeakGuardStrictBlock    TeamBotLeakGuardMode = "strict_block"
+)
+
+// Valid indicates whether the value is a known member of the TeamBotLeakGuardMode enum.
+func (e TeamBotLeakGuardMode) Valid() bool {
+	switch e {
+	case TeamBotLeakGuardRedactAndAudit:
+		return true
+	case TeamBotLeakGuardStrictBlock:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TeamBotPrivateMessageRecordSenderRole.
+const (
+	TeamBotPrivateSenderBot    TeamBotPrivateMessageRecordSenderRole = "bot"
+	TeamBotPrivateSenderMember TeamBotPrivateMessageRecordSenderRole = "member"
+)
+
+// Valid indicates whether the value is a known member of the TeamBotPrivateMessageRecordSenderRole enum.
+func (e TeamBotPrivateMessageRecordSenderRole) Valid() bool {
+	switch e {
+	case TeamBotPrivateSenderBot:
+		return true
+	case TeamBotPrivateSenderMember:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TeamBotStatus.
+const (
+	TeamBotStatusActive   TeamBotStatus = "active"
+	TeamBotStatusArchived TeamBotStatus = "archived"
+)
+
+// Valid indicates whether the value is a known member of the TeamBotStatus enum.
+func (e TeamBotStatus) Valid() bool {
+	switch e {
+	case TeamBotStatusActive:
+		return true
+	case TeamBotStatusArchived:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TeamBotVisibilityScope.
+const (
+	TeamBotVisibilityGroups       TeamBotVisibilityScope = "groups"
+	TeamBotVisibilityOrganization TeamBotVisibilityScope = "organization"
+)
+
+// Valid indicates whether the value is a known member of the TeamBotVisibilityScope enum.
+func (e TeamBotVisibilityScope) Valid() bool {
+	switch e {
+	case TeamBotVisibilityGroups:
+		return true
+	case TeamBotVisibilityOrganization:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TeamMdPattern.
 const (
 	AdversarialVerification TeamMdPattern = "adversarial-verification"
@@ -12314,6 +12482,276 @@ func (e TenantUsageSummaryRange) Valid() bool {
 	case TenantUsageSummaryRange7d:
 		return true
 	case TenantUsageSummaryRange90d:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustConsentState.
+const (
+	TrustConsentApproved TrustConsentState = "approved"
+	TrustConsentPending  TrustConsentState = "pending"
+	TrustConsentRejected TrustConsentState = "rejected"
+)
+
+// Valid indicates whether the value is a known member of the TrustConsentState enum.
+func (e TrustConsentState) Valid() bool {
+	switch e {
+	case TrustConsentApproved:
+		return true
+	case TrustConsentPending:
+		return true
+	case TrustConsentRejected:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustExchangeDirection.
+const (
+	TrustExchangeInbound  TrustExchangeDirection = "inbound"
+	TrustExchangeOutbound TrustExchangeDirection = "outbound"
+)
+
+// Valid indicates whether the value is a known member of the TrustExchangeDirection enum.
+func (e TrustExchangeDirection) Valid() bool {
+	switch e {
+	case TrustExchangeInbound:
+		return true
+	case TrustExchangeOutbound:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustExchangeStatus.
+const (
+	TrustExchangeStatusAccepted              TrustExchangeStatus = "accepted"
+	TrustExchangeStatusApprovedAndSent       TrustExchangeStatus = "approved_and_sent"
+	TrustExchangeStatusBlockedAirgap         TrustExchangeStatus = "blocked_airgap"
+	TrustExchangeStatusPendingOwnerApproval  TrustExchangeStatus = "pending_owner_approval"
+	TrustExchangeStatusReceivedPendingAccept TrustExchangeStatus = "received_pending_accept"
+	TrustExchangeStatusRejected              TrustExchangeStatus = "rejected"
+	TrustExchangeStatusRejectedByOwner       TrustExchangeStatus = "rejected_by_owner"
+)
+
+// Valid indicates whether the value is a known member of the TrustExchangeStatus enum.
+func (e TrustExchangeStatus) Valid() bool {
+	switch e {
+	case TrustExchangeStatusAccepted:
+		return true
+	case TrustExchangeStatusApprovedAndSent:
+		return true
+	case TrustExchangeStatusBlockedAirgap:
+		return true
+	case TrustExchangeStatusPendingOwnerApproval:
+		return true
+	case TrustExchangeStatusReceivedPendingAccept:
+		return true
+	case TrustExchangeStatusRejected:
+		return true
+	case TrustExchangeStatusRejectedByOwner:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustGroupRecordIsolationMode.
+const (
+	TrustGroupIsolationStrictEphemeral TrustGroupRecordIsolationMode = "strict_ephemeral"
+)
+
+// Valid indicates whether the value is a known member of the TrustGroupRecordIsolationMode enum.
+func (e TrustGroupRecordIsolationMode) Valid() bool {
+	switch e {
+	case TrustGroupIsolationStrictEphemeral:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustGroupStatus.
+const (
+	TrustGroupStatusActive TrustGroupStatus = "active"
+	TrustGroupStatusClosed TrustGroupStatus = "closed"
+)
+
+// Valid indicates whether the value is a known member of the TrustGroupStatus enum.
+func (e TrustGroupStatus) Valid() bool {
+	switch e {
+	case TrustGroupStatusActive:
+		return true
+	case TrustGroupStatusClosed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustInviteStatus.
+const (
+	TrustInviteClaimed TrustInviteStatus = "claimed"
+	TrustInviteExpired TrustInviteStatus = "expired"
+	TrustInvitePending TrustInviteStatus = "pending"
+	TrustInviteRevoked TrustInviteStatus = "revoked"
+)
+
+// Valid indicates whether the value is a known member of the TrustInviteStatus enum.
+func (e TrustInviteStatus) Valid() bool {
+	switch e {
+	case TrustInviteClaimed:
+		return true
+	case TrustInviteExpired:
+		return true
+	case TrustInvitePending:
+		return true
+	case TrustInviteRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustPeerStatus.
+const (
+	TrustPeerStatusActive               TrustPeerStatus = "active"
+	TrustPeerStatusPendingLocalConsent  TrustPeerStatus = "pending_local_consent"
+	TrustPeerStatusPendingRemoteConsent TrustPeerStatus = "pending_remote_consent"
+	TrustPeerStatusRevoked              TrustPeerStatus = "revoked"
+)
+
+// Valid indicates whether the value is a known member of the TrustPeerStatus enum.
+func (e TrustPeerStatus) Valid() bool {
+	switch e {
+	case TrustPeerStatusActive:
+		return true
+	case TrustPeerStatusPendingLocalConsent:
+		return true
+	case TrustPeerStatusPendingRemoteConsent:
+		return true
+	case TrustPeerStatusRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustProtocolKind.
+const (
+	TrustProtocolFileTransfer         TrustProtocolKind = "file_transfer"
+	TrustProtocolScheduleAvailability TrustProtocolKind = "schedule_availability"
+	TrustProtocolTaskSync             TrustProtocolKind = "task_sync"
+)
+
+// Valid indicates whether the value is a known member of the TrustProtocolKind enum.
+func (e TrustProtocolKind) Valid() bool {
+	switch e {
+	case TrustProtocolFileTransfer:
+		return true
+	case TrustProtocolScheduleAvailability:
+		return true
+	case TrustProtocolTaskSync:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustScheduleDecision.
+const (
+	TrustScheduleAccept  TrustScheduleDecision = "accept"
+	TrustScheduleCounter TrustScheduleDecision = "counter"
+	TrustScheduleDecline TrustScheduleDecision = "decline"
+	TrustSchedulePropose TrustScheduleDecision = "propose"
+)
+
+// Valid indicates whether the value is a known member of the TrustScheduleDecision enum.
+func (e TrustScheduleDecision) Valid() bool {
+	switch e {
+	case TrustScheduleAccept:
+		return true
+	case TrustScheduleCounter:
+		return true
+	case TrustScheduleDecline:
+		return true
+	case TrustSchedulePropose:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustSlotPreference.
+const (
+	TrustSlotAvailable TrustSlotPreference = "available"
+	TrustSlotPreferred TrustSlotPreference = "preferred"
+	TrustSlotTentative TrustSlotPreference = "tentative"
+)
+
+// Valid indicates whether the value is a known member of the TrustSlotPreference enum.
+func (e TrustSlotPreference) Valid() bool {
+	switch e {
+	case TrustSlotAvailable:
+		return true
+	case TrustSlotPreferred:
+		return true
+	case TrustSlotTentative:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustTaskOwnerSide.
+const (
+	TrustTaskOwnerLocal  TrustTaskOwnerSide = "local"
+	TrustTaskOwnerPeer   TrustTaskOwnerSide = "peer"
+	TrustTaskOwnerShared TrustTaskOwnerSide = "shared"
+)
+
+// Valid indicates whether the value is a known member of the TrustTaskOwnerSide enum.
+func (e TrustTaskOwnerSide) Valid() bool {
+	switch e {
+	case TrustTaskOwnerLocal:
+		return true
+	case TrustTaskOwnerPeer:
+		return true
+	case TrustTaskOwnerShared:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TrustTaskSyncStatus.
+const (
+	TrustTaskSyncBlocked    TrustTaskSyncStatus = "blocked"
+	TrustTaskSyncCancelled  TrustTaskSyncStatus = "cancelled"
+	TrustTaskSyncDone       TrustTaskSyncStatus = "done"
+	TrustTaskSyncInProgress TrustTaskSyncStatus = "in_progress"
+	TrustTaskSyncTodo       TrustTaskSyncStatus = "todo"
+	TrustTaskSyncWaiting    TrustTaskSyncStatus = "waiting"
+)
+
+// Valid indicates whether the value is a known member of the TrustTaskSyncStatus enum.
+func (e TrustTaskSyncStatus) Valid() bool {
+	switch e {
+	case TrustTaskSyncBlocked:
+		return true
+	case TrustTaskSyncCancelled:
+		return true
+	case TrustTaskSyncDone:
+		return true
+	case TrustTaskSyncInProgress:
+		return true
+	case TrustTaskSyncTodo:
+		return true
+	case TrustTaskSyncWaiting:
 		return true
 	default:
 		return false
@@ -15709,6 +16147,11 @@ type ApplySystemModelRoutePresetResponse struct {
 	UpdatedWorkloads []SystemWorkloadKind       `json:"updated_workloads"`
 }
 
+// ApproveTrustExchangeRequest defines model for ApproveTrustExchangeRequest.
+type ApproveTrustExchangeRequest struct {
+	ExpectedPayloadSha256 *string `json:"expected_payload_sha256,omitempty"`
+}
+
 // ArtifactTreePreviewItem defines model for ArtifactTreePreviewItem.
 type ArtifactTreePreviewItem struct {
 	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -16151,6 +16594,26 @@ type CardChangedPayload struct {
 	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	MessageId Id    `json:"message_id"`
 	Version   int64 `json:"version"`
+}
+
+// CheckTeamBotPublicChannelRequest defines model for CheckTeamBotPublicChannelRequest.
+type CheckTeamBotPublicChannelRequest struct {
+	CandidateBody string `json:"candidate_body"`
+
+	// RoomContextBodies Existing messages already public in this Room, exempted from private-leak matching.
+	RoomContextBodies *[]string `json:"room_context_bodies,omitempty"`
+	RoomId            string    `json:"room_id"`
+}
+
+// CheckTeamBotPublicChannelResponse defines model for CheckTeamBotPublicChannelResponse.
+type CheckTeamBotPublicChannelResponse struct {
+	Action               TeamBotLeakCheckAction `json:"action"`
+	Allowed              bool                   `json:"allowed"`
+	DetectorKinds        []string               `json:"detector_kinds"`
+	Guidance             *string                `json:"guidance,omitempty"`
+	MatchCount           int                    `json:"match_count"`
+	ProtectedMemberCount int                    `json:"protected_member_count"`
+	SanitizedBody        *string                `json:"sanitized_body,omitempty"`
 }
 
 // CliActionConfirmationDecisionView Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text.
@@ -16804,6 +17267,20 @@ type CreatePinnedWidgetRequest struct {
 // CreateRoomHistoryShare defines model for CreateRoomHistoryShare.
 type CreateRoomHistoryShare struct {
 	WebVersion *string `json:"web_version,omitempty"`
+}
+
+// CreateTrustGroupRequest defines model for CreateTrustGroupRequest.
+type CreateTrustGroupRequest struct {
+	MemberPeerIds []string `json:"member_peer_ids"`
+	Purpose       *string  `json:"purpose,omitempty"`
+	Title         string   `json:"title"`
+	TtlHours      *int     `json:"ttl_hours,omitempty"`
+}
+
+// CreateTrustInviteRequest defines model for CreateTrustInviteRequest.
+type CreateTrustInviteRequest struct {
+	Label      *string `json:"label,omitempty"`
+	TtlMinutes *int    `json:"ttl_minutes,omitempty"`
 }
 
 // CreateWikiGardenSnapshotRequest defines model for CreateWikiGardenSnapshotRequest.
@@ -25722,6 +26199,12 @@ type PostRoomJuryVerdictResponse struct {
 	VerdictCard JuryVerdictCard `json:"verdict_card"`
 }
 
+// PostTrustGroupMessageRequest defines model for PostTrustGroupMessageRequest.
+type PostTrustGroupMessageRequest struct {
+	Body        string  `json:"body"`
+	SenderLabel *string `json:"sender_label,omitempty"`
+}
+
 // PrivacyClassifierCompareDiff defines model for PrivacyClassifierCompareDiff.
 type PrivacyClassifierCompareDiff struct {
 	HotLlmCount          int                    `json:"hot_llm_count"`
@@ -25994,6 +26477,42 @@ type PromotePersonalIdeaResponse struct {
 	Idea PersonalIdea `json:"idea"`
 }
 
+// ProposeTrustFileTransferRequest defines model for ProposeTrustFileTransferRequest.
+type ProposeTrustFileTransferRequest struct {
+	ContentBase64  string  `json:"content_base64"`
+	FileName       string  `json:"file_name"`
+	GroupContextId *string `json:"group_context_id,omitempty"`
+	MediaType      string  `json:"media_type"`
+	Note           *string `json:"note,omitempty"`
+	PeerId         string  `json:"peer_id"`
+}
+
+// ProposeTrustScheduleRequest defines model for ProposeTrustScheduleRequest.
+type ProposeTrustScheduleRequest struct {
+	Decision        *TrustScheduleDecision `json:"decision,omitempty"`
+	DurationMinutes int                    `json:"duration_minutes"`
+	FreeSlots       []TrustFreeTimeSlot    `json:"free_slots"`
+	GroupContextId  *string                `json:"group_context_id,omitempty"`
+	PeerId          string                 `json:"peer_id"`
+	RequestId       *string                `json:"request_id,omitempty"`
+	Timezone        string                 `json:"timezone"`
+}
+
+// ProposeTrustTaskSyncRequest defines model for ProposeTrustTaskSyncRequest.
+type ProposeTrustTaskSyncRequest struct {
+	CheckpointNote *string `json:"checkpoint_note,omitempty"`
+	CollabItemId   string  `json:"collab_item_id"`
+
+	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DueAt          *Timestamp          `json:"due_at,omitempty"`
+	GroupContextId *string             `json:"group_context_id,omitempty"`
+	OwnerSide      TrustTaskOwnerSide  `json:"owner_side"`
+	PeerId         string              `json:"peer_id"`
+	Revision       int64               `json:"revision"`
+	Status         TrustTaskSyncStatus `json:"status"`
+	Title          string              `json:"title"`
+}
+
 // ProviderKeyDecisionView The view of a provider_key decision: the deployment has no Composio API key, which every Connected App needs. app_key names the app the Agent wanted, when its command said. Saving a key answers it configured.
 type ProviderKeyDecisionView struct {
 	AppKey *string `json:"app_key,omitempty"`
@@ -26042,6 +26561,21 @@ type PublishCompanionGardenResponse struct {
 	Title       string    `json:"title"`
 }
 
+// PublishTeamBotRequest defines model for PublishTeamBotRequest.
+type PublishTeamBotRequest struct {
+	AllowedGroups          *[]string              `json:"allowed_groups,omitempty"`
+	Description            *string                `json:"description,omitempty"`
+	DisplayName            string                 `json:"display_name"`
+	EnterpriseConnectorIds *[]string              `json:"enterprise_connector_ids,omitempty"`
+	LeakGuardMode          *TeamBotLeakGuardMode  `json:"leak_guard_mode,omitempty"`
+	SharedDocumentIds      *[]string              `json:"shared_document_ids,omitempty"`
+	SharedInstructions     string                 `json:"shared_instructions"`
+	SharedSkillIds         *[]string              `json:"shared_skill_ids,omitempty"`
+	Slug                   string                 `json:"slug"`
+	SourceAgentActorId     *string                `json:"source_agent_actor_id,omitempty"`
+	VisibilityScope        TeamBotVisibilityScope `json:"visibility_scope"`
+}
+
 // PutWikiGardenPublishApprovalsRequest defines model for PutWikiGardenPublishApprovalsRequest.
 type PutWikiGardenPublishApprovalsRequest struct {
 	Updates []WikiGardenPublishApprovalUpdate `json:"updates"`
@@ -26082,6 +26616,13 @@ type ReadSharedWikiGardenResponse struct {
 	Graph      SharedWikiGardenGraph         `json:"graph"`
 	Pages      []SharedWikiGardenPageSummary `json:"pages"`
 	Snapshot   SharedWikiGardenSnapshotMeta  `json:"snapshot"`
+}
+
+// ReceiveTrustInboundEnvelopeRequest defines model for ReceiveTrustInboundEnvelopeRequest.
+type ReceiveTrustInboundEnvelopeRequest struct {
+	CiphertextB64    string  `json:"ciphertext_b64"`
+	RemoteEnvelopeId *string `json:"remote_envelope_id,omitempty"`
+	SenderHostId     string  `json:"sender_host_id"`
 }
 
 // RecoveryFileDiff defines model for RecoveryFileDiff.
@@ -26226,6 +26767,14 @@ type RedeemCompanionEntitlementRequest struct {
 	Token *string `json:"token,omitempty"`
 }
 
+// RedeemTrustInviteRequest defines model for RedeemTrustInviteRequest.
+type RedeemTrustInviteRequest struct {
+	DisplayName *string `json:"display_name,omitempty"`
+
+	// InviteInput One-time LXTP1 invite code or scanned lingerx://trust-pair QR URI.
+	InviteInput string `json:"invite_input"`
+}
+
 // ReferenceSegment defines model for ReferenceSegment.
 type ReferenceSegment struct {
 	Content string `json:"content"`
@@ -26249,6 +26798,15 @@ type ResolveCompanionSyncConflictRequest struct {
 
 // ResolveCompanionSyncConflictRequestResolution defines model for ResolveCompanionSyncConflictRequest.Resolution.
 type ResolveCompanionSyncConflictRequestResolution string
+
+// RespondTrustPeerConsentRequest defines model for RespondTrustPeerConsentRequest.
+type RespondTrustPeerConsentRequest struct {
+	Decision    RespondTrustPeerConsentRequestDecision `json:"decision"`
+	DisplayName *string                                `json:"display_name,omitempty"`
+}
+
+// RespondTrustPeerConsentRequestDecision defines model for RespondTrustPeerConsentRequest.Decision.
+type RespondTrustPeerConsentRequestDecision string
 
 // RestartResumeSettings defines model for RestartResumeSettings.
 type RestartResumeSettings struct {
@@ -26293,6 +26851,16 @@ type RestartResumeShutdownHintResult struct {
 	// ReportedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ReportedAt Timestamp `json:"reported_at"`
 }
+
+// ReviewTeamBotKnowledgeContributionRequest defines model for ReviewTeamBotKnowledgeContributionRequest.
+type ReviewTeamBotKnowledgeContributionRequest struct {
+	Decision              ReviewTeamBotKnowledgeContributionRequestDecision `json:"decision"`
+	EditedContentMarkdown *string                                           `json:"edited_content_markdown,omitempty"`
+	ReviewNote            *string                                           `json:"review_note,omitempty"`
+}
+
+// ReviewTeamBotKnowledgeContributionRequestDecision defines model for ReviewTeamBotKnowledgeContributionRequest.Decision.
+type ReviewTeamBotKnowledgeContributionRequestDecision string
 
 // RollbackLocalHealthTuningRequest defines model for RollbackLocalHealthTuningRequest.
 type RollbackLocalHealthTuningRequest struct {
@@ -27677,6 +28245,18 @@ type SendMailCanvasRequest struct {
 	SourceDigest string `json:"source_digest"`
 }
 
+// SendTeamBotPrivateMessageRequest defines model for SendTeamBotPrivateMessageRequest.
+type SendTeamBotPrivateMessageRequest struct {
+	Body string `json:"body"`
+}
+
+// SendTeamBotPrivateMessageResponse defines model for SendTeamBotPrivateMessageResponse.
+type SendTeamBotPrivateMessageResponse struct {
+	BotReply      TeamBotPrivateMessageRecord `json:"bot_reply"`
+	MemberMessage TeamBotPrivateMessageRecord `json:"member_message"`
+	SessionId     string                      `json:"session_id"`
+}
+
 // Session defines model for Session.
 type Session struct {
 	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -28135,6 +28715,14 @@ type StudioAgentState string
 
 // StudioLighting defines model for StudioLighting.
 type StudioLighting string
+
+// SubmitTeamBotKnowledgeContributionRequest defines model for SubmitTeamBotKnowledgeContributionRequest.
+type SubmitTeamBotKnowledgeContributionRequest struct {
+	ContentMarkdown string    `json:"content_markdown"`
+	Summary         *string   `json:"summary,omitempty"`
+	Tags            *[]string `json:"tags,omitempty"`
+	Title           string    `json:"title"`
+}
 
 // SystemModelReasoningEffort defines model for SystemModelReasoningEffort.
 type SystemModelReasoningEffort string
@@ -28784,6 +29372,176 @@ type TaskWorktreeSpecV1 struct {
 	Enabled    bool    `json:"enabled"`
 }
 
+// TeamBotKnowledgeContributionRecord defines model for TeamBotKnowledgeContributionRecord.
+type TeamBotKnowledgeContributionRecord struct {
+	ContentMarkdown      string `json:"content_markdown"`
+	ContributorAccountId string `json:"contributor_account_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt               Timestamp `json:"created_at"`
+	Id                      string    `json:"id"`
+	PrivacyPrecheckPassed   bool      `json:"privacy_precheck_passed"`
+	PrivacyPrecheckWarnings []string  `json:"privacy_precheck_warnings"`
+	ReviewNote              *string   `json:"review_note,omitempty"`
+
+	// ReviewedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ReviewedAt          *Timestamp                         `json:"reviewed_at,omitempty"`
+	ReviewedByAccountId *string                            `json:"reviewed_by_account_id,omitempty"`
+	Status              TeamBotKnowledgeContributionStatus `json:"status"`
+	Summary             string                             `json:"summary"`
+	Tags                []string                           `json:"tags"`
+	TeamBotId           string                             `json:"team_bot_id"`
+	Title               string                             `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// TeamBotKnowledgeContributionStatus defines model for TeamBotKnowledgeContributionStatus.
+type TeamBotKnowledgeContributionStatus string
+
+// TeamBotKnowledgeListResponse defines model for TeamBotKnowledgeListResponse.
+type TeamBotKnowledgeListResponse struct {
+	Contributions   []TeamBotKnowledgeContributionRecord `json:"contributions"`
+	SharedKnowledge []TeamBotSharedKnowledgeRecord       `json:"shared_knowledge"`
+}
+
+// TeamBotLeakAuditEventRecord defines model for TeamBotLeakAuditEventRecord.
+type TeamBotLeakAuditEventRecord struct {
+	Action        TeamBotLeakAuditEventRecordAction `json:"action"`
+	DetectorKinds []string                          `json:"detector_kinds"`
+	Id            string                            `json:"id"`
+	MatchCount    int                               `json:"match_count"`
+
+	// OccurredAt UTC timestamp in RFC 3339 format with an explicit offset.
+	OccurredAt           Timestamp `json:"occurred_at"`
+	ProtectedMemberCount int       `json:"protected_member_count"`
+	RoomId               string    `json:"room_id"`
+	TeamBotId            string    `json:"team_bot_id"`
+}
+
+// TeamBotLeakAuditEventRecordAction defines model for TeamBotLeakAuditEventRecord.Action.
+type TeamBotLeakAuditEventRecordAction string
+
+// TeamBotLeakAuditListResponse defines model for TeamBotLeakAuditListResponse.
+type TeamBotLeakAuditListResponse struct {
+	Items []TeamBotLeakAuditEventRecord `json:"items"`
+}
+
+// TeamBotLeakCheckAction defines model for TeamBotLeakCheckAction.
+type TeamBotLeakCheckAction string
+
+// TeamBotLeakGuardMode defines model for TeamBotLeakGuardMode.
+type TeamBotLeakGuardMode string
+
+// TeamBotListResponse defines model for TeamBotListResponse.
+type TeamBotListResponse struct {
+	CallerRole string          `json:"caller_role"`
+	CanManage  bool            `json:"can_manage"`
+	Items      []TeamBotRecord `json:"items"`
+}
+
+// TeamBotPrivateConnectorRecord defines model for TeamBotPrivateConnectorRecord.
+type TeamBotPrivateConnectorRecord struct {
+	ConnectorId    string `json:"connector_id"`
+	ConnectorLabel string `json:"connector_label"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+	Id        string    `json:"id"`
+	Scopes    []string  `json:"scopes"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// TeamBotPrivateMemoryRecord defines model for TeamBotPrivateMemoryRecord.
+type TeamBotPrivateMemoryRecord struct {
+	Content string `json:"content"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+	Id        string    `json:"id"`
+	MemoryKey string    `json:"memory_key"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// TeamBotPrivateMessageRecord defines model for TeamBotPrivateMessageRecord.
+type TeamBotPrivateMessageRecord struct {
+	Body string `json:"body"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt  Timestamp                             `json:"created_at"`
+	Id         string                                `json:"id"`
+	SenderRole TeamBotPrivateMessageRecordSenderRole `json:"sender_role"`
+	SessionId  string                                `json:"session_id"`
+}
+
+// TeamBotPrivateMessageRecordSenderRole defines model for TeamBotPrivateMessageRecord.SenderRole.
+type TeamBotPrivateMessageRecordSenderRole string
+
+// TeamBotPrivateSessionResponse defines model for TeamBotPrivateSessionResponse.
+type TeamBotPrivateSessionResponse struct {
+	AdminAccessBlocked bool                            `json:"admin_access_blocked"`
+	Connectors         []TeamBotPrivateConnectorRecord `json:"connectors"`
+	EncryptedAtRest    bool                            `json:"encrypted_at_rest"`
+	Memories           []TeamBotPrivateMemoryRecord    `json:"memories"`
+	Messages           []TeamBotPrivateMessageRecord   `json:"messages"`
+	SessionId          string                          `json:"session_id"`
+	TeamBotId          string                          `json:"team_bot_id"`
+}
+
+// TeamBotRecord defines model for TeamBotRecord.
+type TeamBotRecord struct {
+	AllowedGroups          []string `json:"allowed_groups"`
+	ApprovedKnowledgeCount int      `json:"approved_knowledge_count"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt                Timestamp            `json:"created_at"`
+	CreatedByAccountId       string               `json:"created_by_account_id"`
+	Description              string               `json:"description"`
+	DisplayName              string               `json:"display_name"`
+	EnterpriseConnectorIds   []string             `json:"enterprise_connector_ids"`
+	Id                       string               `json:"id"`
+	KnowledgeRevision        int64                `json:"knowledge_revision"`
+	LeakGuardMode            TeamBotLeakGuardMode `json:"leak_guard_mode"`
+	OrgId                    *string              `json:"org_id,omitempty"`
+	PendingContributionCount int                  `json:"pending_contribution_count"`
+	SharedDocumentIds        []string             `json:"shared_document_ids"`
+	SharedInstructions       string               `json:"shared_instructions"`
+	SharedSkillIds           []string             `json:"shared_skill_ids"`
+	Slug                     string               `json:"slug"`
+	SourceAgentActorId       *string              `json:"source_agent_actor_id,omitempty"`
+	Status                   TeamBotStatus        `json:"status"`
+	TenantId                 string               `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt       Timestamp              `json:"updated_at"`
+	VisibilityScope TeamBotVisibilityScope `json:"visibility_scope"`
+}
+
+// TeamBotSharedKnowledgeRecord defines model for TeamBotSharedKnowledgeRecord.
+type TeamBotSharedKnowledgeRecord struct {
+	// ApprovedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ApprovedAt           Timestamp `json:"approved_at"`
+	ApprovedByAccountId  string    `json:"approved_by_account_id"`
+	ContentMarkdown      string    `json:"content_markdown"`
+	Id                   string    `json:"id"`
+	SourceContributionId *string   `json:"source_contribution_id,omitempty"`
+	Summary              string    `json:"summary"`
+	Tags                 []string  `json:"tags"`
+	TeamBotId            string    `json:"team_bot_id"`
+	Title                string    `json:"title"`
+}
+
+// TeamBotStatus defines model for TeamBotStatus.
+type TeamBotStatus string
+
+// TeamBotVisibilityScope defines model for TeamBotVisibilityScope.
+type TeamBotVisibilityScope string
+
 // TeamMdDocument One Room's parsed collaboration protocol document. TeamHub owns parsing so every consumer reads the same structure; raw_markdown is the verbatim submitted content.
 type TeamMdDocument struct {
 	// CollaboratePattern Collaboration pattern declared in the team.md frontmatter. TeamHub matches this value exactly; it does not normalize spelling, spacing, or case.
@@ -29282,6 +30040,223 @@ type ThreadRoom struct {
 // Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
 type Timestamp = time.Time
 
+// TrustConsentState defines model for TrustConsentState.
+type TrustConsentState string
+
+// TrustExchangeDirection defines model for TrustExchangeDirection.
+type TrustExchangeDirection string
+
+// TrustExchangeListResponse defines model for TrustExchangeListResponse.
+type TrustExchangeListResponse struct {
+	Items []TrustExchangeRecord `json:"items"`
+}
+
+// TrustExchangeRecord defines model for TrustExchangeRecord.
+type TrustExchangeRecord struct {
+	// ApprovedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ApprovedAt *Timestamp `json:"approved_at,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DecidedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DecidedAt         *Timestamp              `json:"decided_at,omitempty"`
+	Direction         TrustExchangeDirection  `json:"direction"`
+	DisclosureSummary string                  `json:"disclosure_summary"`
+	FileName          *string                 `json:"file_name,omitempty"`
+	FileSha256        *string                 `json:"file_sha256,omitempty"`
+	FileSizeBytes     *int64                  `json:"file_size_bytes,omitempty"`
+	GroupContextId    *string                 `json:"group_context_id,omitempty"`
+	Id                string                  `json:"id"`
+	PayloadPreview    *map[string]interface{} `json:"payload_preview,omitempty"`
+	PayloadSha256     string                  `json:"payload_sha256"`
+	PeerId            string                  `json:"peer_id"`
+	Protocol          TrustProtocolKind       `json:"protocol"`
+	Status            TrustExchangeStatus     `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt       Timestamp `json:"updated_at"`
+	WireEnvelopeB64 *string   `json:"wire_envelope_b64,omitempty"`
+}
+
+// TrustExchangeStatus defines model for TrustExchangeStatus.
+type TrustExchangeStatus string
+
+// TrustFreeTimeSlot defines model for TrustFreeTimeSlot.
+type TrustFreeTimeSlot struct {
+	// EndAt UTC timestamp in RFC 3339 format with an explicit offset.
+	EndAt      Timestamp           `json:"end_at"`
+	Preference TrustSlotPreference `json:"preference"`
+
+	// StartAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartAt Timestamp `json:"start_at"`
+}
+
+// TrustGroupListResponse defines model for TrustGroupListResponse.
+type TrustGroupListResponse struct {
+	Items []TrustGroupRecord `json:"items"`
+}
+
+// TrustGroupMessageListResponse defines model for TrustGroupMessageListResponse.
+type TrustGroupMessageListResponse struct {
+	Group TrustGroupRecord          `json:"group"`
+	Items []TrustGroupMessageRecord `json:"items"`
+}
+
+// TrustGroupMessageRecord defines model for TrustGroupMessageRecord.
+type TrustGroupMessageRecord struct {
+	Body string `json:"body"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt      Timestamp `json:"created_at"`
+	GroupContextId string    `json:"group_context_id"`
+	Id             string    `json:"id"`
+	SenderLabel    string    `json:"sender_label"`
+	SenderPeerId   *string   `json:"sender_peer_id,omitempty"`
+}
+
+// TrustGroupRecord defines model for TrustGroupRecord.
+type TrustGroupRecord struct {
+	AllowLocalVault         bool `json:"allow_local_vault"`
+	AllowPersonalConnectors bool `json:"allow_personal_connectors"`
+	AllowPersonalMemory     bool `json:"allow_personal_memory"`
+
+	// ClosedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ClosedAt *Timestamp `json:"closed_at,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt     *Timestamp                    `json:"expires_at,omitempty"`
+	Id            string                        `json:"id"`
+	IsolationMode TrustGroupRecordIsolationMode `json:"isolation_mode"`
+	MemberPeerIds []string                      `json:"member_peer_ids"`
+	Purpose       string                        `json:"purpose"`
+	Status        TrustGroupStatus              `json:"status"`
+	Title         string                        `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// TrustGroupRecordIsolationMode defines model for TrustGroupRecord.IsolationMode.
+type TrustGroupRecordIsolationMode string
+
+// TrustGroupStatus defines model for TrustGroupStatus.
+type TrustGroupStatus string
+
+// TrustInviteListResponse defines model for TrustInviteListResponse.
+type TrustInviteListResponse struct {
+	Items []TrustInviteRecord `json:"items"`
+}
+
+// TrustInviteRecord defines model for TrustInviteRecord.
+type TrustInviteRecord struct {
+	ClaimedByPeerId *string `json:"claimed_by_peer_id,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt Timestamp `json:"expires_at"`
+	Id        string    `json:"id"`
+
+	// InviteCode One-time invite code returned only at creation time.
+	InviteCode     *string `json:"invite_code,omitempty"`
+	InviteCodeHash string  `json:"invite_code_hash"`
+	Label          string  `json:"label"`
+
+	// QrUri Scannable lingerx://trust-pair URI returned only at creation time.
+	QrUri    *string           `json:"qr_uri,omitempty"`
+	RelayUrl string            `json:"relay_url"`
+	Status   TrustInviteStatus `json:"status"`
+}
+
+// TrustInviteStatus defines model for TrustInviteStatus.
+type TrustInviteStatus string
+
+// TrustLocalIdentity defines model for TrustLocalIdentity.
+type TrustLocalIdentity struct {
+	DisplayName          string `json:"display_name"`
+	HostId               string `json:"host_id"`
+	PublicKey            string `json:"public_key"`
+	RequireOwnerApproval bool   `json:"require_owner_approval"`
+	SafetyFingerprint    string `json:"safety_fingerprint"`
+}
+
+// TrustNetworkStatusResponse defines model for TrustNetworkStatusResponse.
+type TrustNetworkStatusResponse struct {
+	ActiveGroupCount     int                `json:"active_group_count"`
+	ActivePeerCount      int                `json:"active_peer_count"`
+	AirGapped            bool               `json:"air_gapped"`
+	CompanionConfigured  bool               `json:"companion_configured"`
+	Identity             TrustLocalIdentity `json:"identity"`
+	PendingApprovalCount int                `json:"pending_approval_count"`
+	PendingConsentCount  int                `json:"pending_consent_count"`
+	RelayUrl             string             `json:"relay_url"`
+}
+
+// TrustPeerListResponse defines model for TrustPeerListResponse.
+type TrustPeerListResponse struct {
+	Items []TrustPeerRecord `json:"items"`
+}
+
+// TrustPeerRecord defines model for TrustPeerRecord.
+type TrustPeerRecord struct {
+	// ClaimEnvelopeB64 Optional encrypted mutual-consent acceptance blob for offline handoff.
+	ClaimEnvelopeB64 *string `json:"claim_envelope_b64,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt   Timestamp `json:"created_at"`
+	DisplayName string    `json:"display_name"`
+
+	// EstablishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	EstablishedAt        *Timestamp        `json:"established_at,omitempty"`
+	Id                   string            `json:"id"`
+	LocalConsent         TrustConsentState `json:"local_consent"`
+	PeerHostId           string            `json:"peer_host_id"`
+	PeerPublicKey        string            `json:"peer_public_key"`
+	RelayUrl             string            `json:"relay_url"`
+	RemoteConsent        TrustConsentState `json:"remote_consent"`
+	RequireOwnerApproval bool              `json:"require_owner_approval"`
+
+	// RevokedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RevokedAt         *Timestamp      `json:"revoked_at,omitempty"`
+	SafetyFingerprint string          `json:"safety_fingerprint"`
+	Status            TrustPeerStatus `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// TrustPeerStatus defines model for TrustPeerStatus.
+type TrustPeerStatus string
+
+// TrustProtocolKind defines model for TrustProtocolKind.
+type TrustProtocolKind string
+
+// TrustScheduleDecision defines model for TrustScheduleDecision.
+type TrustScheduleDecision string
+
+// TrustSlotPreference defines model for TrustSlotPreference.
+type TrustSlotPreference string
+
+// TrustSyncResponse defines model for TrustSyncResponse.
+type TrustSyncResponse struct {
+	ClaimedInvites    int `json:"claimed_invites"`
+	ReceivedEnvelopes int `json:"received_envelopes"`
+
+	// SyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	SyncedAt Timestamp `json:"synced_at"`
+}
+
+// TrustTaskOwnerSide defines model for TrustTaskOwnerSide.
+type TrustTaskOwnerSide string
+
+// TrustTaskSyncStatus defines model for TrustTaskSyncStatus.
+type TrustTaskSyncStatus string
+
 // UnifiedDocumentActor defines model for UnifiedDocumentActor.
 type UnifiedDocumentActor = ActorRef
 
@@ -29500,6 +30475,20 @@ type UpdateSystemModelRouteRequest struct {
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
 }
 
+// UpdateTeamBotRequest defines model for UpdateTeamBotRequest.
+type UpdateTeamBotRequest struct {
+	AllowedGroups          *[]string               `json:"allowed_groups,omitempty"`
+	Description            *string                 `json:"description,omitempty"`
+	DisplayName            *string                 `json:"display_name,omitempty"`
+	EnterpriseConnectorIds *[]string               `json:"enterprise_connector_ids,omitempty"`
+	LeakGuardMode          *TeamBotLeakGuardMode   `json:"leak_guard_mode,omitempty"`
+	SharedDocumentIds      *[]string               `json:"shared_document_ids,omitempty"`
+	SharedInstructions     *string                 `json:"shared_instructions,omitempty"`
+	SharedSkillIds         *[]string               `json:"shared_skill_ids,omitempty"`
+	Status                 *TeamBotStatus          `json:"status,omitempty"`
+	VisibilityScope        *TeamBotVisibilityScope `json:"visibility_scope,omitempty"`
+}
+
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
 type UpdateVoiceSettingsRequest struct {
 	KeepLoadedSeconds *int `json:"keep_loaded_seconds,omitempty"`
@@ -29559,6 +30548,19 @@ type UpsertEnterpriseInferenceQuotaRequest struct {
 	MonthlyTokenLimit     *int64                        `json:"monthly_token_limit,omitempty"`
 	ScopeId               string                        `json:"scope_id"`
 	ScopeType             EnterpriseInferenceQuotaScope `json:"scope_type"`
+}
+
+// UpsertTeamBotPrivateConnectorRequest defines model for UpsertTeamBotPrivateConnectorRequest.
+type UpsertTeamBotPrivateConnectorRequest struct {
+	ConnectorId    string    `json:"connector_id"`
+	ConnectorLabel string    `json:"connector_label"`
+	Scopes         *[]string `json:"scopes,omitempty"`
+}
+
+// UpsertTeamBotPrivateMemoryRequest defines model for UpsertTeamBotPrivateMemoryRequest.
+type UpsertTeamBotPrivateMemoryRequest struct {
+	Content   string `json:"content"`
+	MemoryKey string `json:"memory_key"`
 }
 
 // UrlPreviewFraming defines model for UrlPreviewFraming.
@@ -32252,6 +33254,12 @@ type GetLiveStudioTimelapseParams struct {
 	Redact *bool `form:"redact,omitempty" json:"redact,omitempty"`
 }
 
+// ListTrustExchangesParams defines parameters for ListTrustExchanges.
+type ListTrustExchangesParams struct {
+	PeerId *string `form:"peer_id,omitempty" json:"peer_id,omitempty"`
+	Status *string `form:"status,omitempty" json:"status,omitempty"`
+}
+
 // GetTenantUsageSummaryParams defines parameters for GetTenantUsageSummary.
 type GetTenantUsageSummaryParams struct {
 	// Range Time window to aggregate (7d, 30d, or 90d; defaults to 7d).
@@ -33141,6 +34149,60 @@ type ApplySystemModelRoutePresetJSONRequestBody = ApplySystemModelRoutePresetReq
 
 // PutSystemModelRouteJSONRequestBody defines body for PutSystemModelRoute for application/json ContentType.
 type PutSystemModelRouteJSONRequestBody = UpdateSystemModelRouteRequest
+
+// PublishTeamBotJSONRequestBody defines body for PublishTeamBot for application/json ContentType.
+type PublishTeamBotJSONRequestBody = PublishTeamBotRequest
+
+// UpdateTeamBotJSONRequestBody defines body for UpdateTeamBot for application/json ContentType.
+type UpdateTeamBotJSONRequestBody = UpdateTeamBotRequest
+
+// SubmitTeamBotKnowledgeContributionJSONRequestBody defines body for SubmitTeamBotKnowledgeContribution for application/json ContentType.
+type SubmitTeamBotKnowledgeContributionJSONRequestBody = SubmitTeamBotKnowledgeContributionRequest
+
+// ReviewTeamBotKnowledgeContributionJSONRequestBody defines body for ReviewTeamBotKnowledgeContribution for application/json ContentType.
+type ReviewTeamBotKnowledgeContributionJSONRequestBody = ReviewTeamBotKnowledgeContributionRequest
+
+// UpsertTeamBotPrivateConnectorJSONRequestBody defines body for UpsertTeamBotPrivateConnector for application/json ContentType.
+type UpsertTeamBotPrivateConnectorJSONRequestBody = UpsertTeamBotPrivateConnectorRequest
+
+// UpsertTeamBotPrivateMemoryJSONRequestBody defines body for UpsertTeamBotPrivateMemory for application/json ContentType.
+type UpsertTeamBotPrivateMemoryJSONRequestBody = UpsertTeamBotPrivateMemoryRequest
+
+// SendTeamBotPrivateMessageJSONRequestBody defines body for SendTeamBotPrivateMessage for application/json ContentType.
+type SendTeamBotPrivateMessageJSONRequestBody = SendTeamBotPrivateMessageRequest
+
+// CheckTeamBotPublicChannelMessageJSONRequestBody defines body for CheckTeamBotPublicChannelMessage for application/json ContentType.
+type CheckTeamBotPublicChannelMessageJSONRequestBody = CheckTeamBotPublicChannelRequest
+
+// ProposeTrustFileTransferJSONRequestBody defines body for ProposeTrustFileTransfer for application/json ContentType.
+type ProposeTrustFileTransferJSONRequestBody = ProposeTrustFileTransferRequest
+
+// ReceiveTrustInboundEnvelopeJSONRequestBody defines body for ReceiveTrustInboundEnvelope for application/json ContentType.
+type ReceiveTrustInboundEnvelopeJSONRequestBody = ReceiveTrustInboundEnvelopeRequest
+
+// ProposeTrustScheduleAvailabilityJSONRequestBody defines body for ProposeTrustScheduleAvailability for application/json ContentType.
+type ProposeTrustScheduleAvailabilityJSONRequestBody = ProposeTrustScheduleRequest
+
+// ProposeTrustTaskSyncJSONRequestBody defines body for ProposeTrustTaskSync for application/json ContentType.
+type ProposeTrustTaskSyncJSONRequestBody = ProposeTrustTaskSyncRequest
+
+// ApproveTrustExchangeJSONRequestBody defines body for ApproveTrustExchange for application/json ContentType.
+type ApproveTrustExchangeJSONRequestBody = ApproveTrustExchangeRequest
+
+// CreateTrustGroupJSONRequestBody defines body for CreateTrustGroup for application/json ContentType.
+type CreateTrustGroupJSONRequestBody = CreateTrustGroupRequest
+
+// PostTrustGroupMessageJSONRequestBody defines body for PostTrustGroupMessage for application/json ContentType.
+type PostTrustGroupMessageJSONRequestBody = PostTrustGroupMessageRequest
+
+// CreateTrustInviteJSONRequestBody defines body for CreateTrustInvite for application/json ContentType.
+type CreateTrustInviteJSONRequestBody = CreateTrustInviteRequest
+
+// RedeemTrustInviteJSONRequestBody defines body for RedeemTrustInvite for application/json ContentType.
+type RedeemTrustInviteJSONRequestBody = RedeemTrustInviteRequest
+
+// RespondTrustPeerConsentJSONRequestBody defines body for RespondTrustPeerConsent for application/json ContentType.
+type RespondTrustPeerConsentJSONRequestBody = RespondTrustPeerConsentRequest
 
 // ApplyVaultMirrorEditsJSONRequestBody defines body for ApplyVaultMirrorEdits for application/json ContentType.
 type ApplyVaultMirrorEditsJSONRequestBody = VaultMirrorApplyRequest

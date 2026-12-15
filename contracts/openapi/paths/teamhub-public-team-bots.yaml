@@ -1,0 +1,455 @@
+bots:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Team Bots]
+    operationId: listTeamBots
+    summary: List shared Enterprise Team Bots visible to the authenticated member's RBAC role and groups.
+    responses:
+      "200":
+        description: Visible Team Bots list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Team Bots]
+    operationId: publishTeamBot
+    summary: Publish a specialist assistant as a shared Enterprise Team Bot for the organization or selected groups.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/team-bots.yaml#/components/schemas/PublishTeamBotRequest"
+    responses:
+      "201":
+        description: Published Team Bot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+botById:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Team Bots]
+    operationId: updateTeamBot
+    summary: Update a shared Team Bot's instructions, skills, team documents, enterprise connectors, visibility, or leak guard mode.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/team-bots.yaml#/components/schemas/UpdateTeamBotRequest"
+    responses:
+      "200":
+        description: Updated Team Bot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privateSession:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Team Bots]
+    operationId: getTeamBotPrivateSession
+    summary: Read the authenticated member's strictly private 1:1 chat history, preference memories, and personal connectors with a Team Bot.
+    responses:
+      "200":
+        description: Caller's private 1:1 Team Bot session.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotPrivateSessionResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privateSessionById:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: sessionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Team Bots]
+    operationId: getTeamBotPrivateSessionById
+    summary: Read a specific private 1:1 Team Bot session (strictly enforces owner-only isolation; admins, creators, and auditors are denied).
+    responses:
+      "200":
+        description: Caller's own private session.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotPrivateSessionResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privateMessages:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Team Bots]
+    operationId: sendTeamBotPrivateMessage
+    summary: Send a strictly private 1:1 message to a Team Bot (encrypted at rest under the caller's per-member HKDF key).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/team-bots.yaml#/components/schemas/SendTeamBotPrivateMessageRequest"
+    responses:
+      "201":
+        description: Private message and reply persisted.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/SendTeamBotPrivateMessageResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privateMemories:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Team Bots]
+    operationId: upsertTeamBotPrivateMemory
+    summary: Save or update a personal preference memory private to the caller for this Team Bot.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/team-bots.yaml#/components/schemas/UpsertTeamBotPrivateMemoryRequest"
+    responses:
+      "200":
+        description: Saved private preference memory.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotPrivateMemoryRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privateMemoryById:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: memoryId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Team Bots]
+    operationId: deleteTeamBotPrivateMemory
+    summary: Delete one of the caller's own private preference memories for this Team Bot.
+    responses:
+      "204":
+        description: Private memory deleted.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privateConnectors:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Team Bots]
+    operationId: upsertTeamBotPrivateConnector
+    summary: Authorize a personal connector strictly scoped to the caller's private 1:1 sessions with this Team Bot.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/team-bots.yaml#/components/schemas/UpsertTeamBotPrivateConnectorRequest"
+    responses:
+      "200":
+        description: Saved personal connector binding.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotPrivateConnectorRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privateConnectorById:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: connectorId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Team Bots]
+    operationId: deleteTeamBotPrivateConnector
+    summary: Revoke a personal connector binding from the caller's private Team Bot context.
+    responses:
+      "204":
+        description: Personal connector removed.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+publicChannelCheck:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Team Bots]
+    operationId: checkTeamBotPublicChannelMessage
+    summary: Run the automatic Public-Channel Anti-Leak Guard on a candidate multi-user Room utterance before posting.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/team-bots.yaml#/components/schemas/CheckTeamBotPublicChannelRequest"
+    responses:
+      "200":
+        description: Anti-leak check verdict (zero private text echoed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/CheckTeamBotPublicChannelResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+knowledge:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Team Bots]
+    operationId: listTeamBotKnowledge
+    summary: List approved shared team knowledge and visible knowledge contribution proposals.
+    responses:
+      "200":
+        description: Shared knowledge and contribution queue.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotKnowledgeListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+knowledgeContributions:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Team Bots]
+    operationId: submitTeamBotKnowledgeContribution
+    summary: Submit a reusable workflow/process experience for admin review before promotion into shared Team Bot knowledge.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/team-bots.yaml#/components/schemas/SubmitTeamBotKnowledgeContributionRequest"
+    responses:
+      "201":
+        description: Knowledge contribution queued in pending_approval state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotKnowledgeContributionRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+knowledgeContributionReview:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: contributionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Team Bots]
+    operationId: reviewTeamBotKnowledgeContribution
+    summary: Approve (promoting into shared team knowledge) or reject a member knowledge contribution (admins only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/team-bots.yaml#/components/schemas/ReviewTeamBotKnowledgeContributionRequest"
+    responses:
+      "200":
+        description: Reviewed knowledge contribution record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotKnowledgeContributionRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+leakAudit:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: botId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Team Bots]
+    operationId: listTeamBotLeakAudit
+    summary: Read zero-plaintext public-channel anti-leak enforcement telemetry for a Team Bot.
+    responses:
+      "200":
+        description: Zero-plaintext anti-leak audit records.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/team-bots.yaml#/components/schemas/TeamBotLeakAuditListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

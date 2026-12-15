@@ -38,8 +38,14 @@ func TestSQLiteOpenAndMigrateIdempotent(t *testing.T) {
 	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("applied migrations = %d, want 2", count)
+	if count != 3 {
+		t.Fatalf("applied migrations = %d, want 3", count)
+	}
+	for _, table := range []string{"peer_hosts", "peer_invites", "peer_envelopes", "peer_trust_blocks"} {
+		var name string
+		if err := db.QueryRow(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name); err != nil {
+			t.Fatalf("expected table %s after migrate: %v", table, err)
+		}
 	}
 }
 

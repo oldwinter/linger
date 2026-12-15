@@ -31,6 +31,7 @@ const (
 	SourceGarden     = "garden"
 	SourceGateway    = "gateway"
 	SourceWorldRadio = "world_radio"
+	SourceTrustA2A   = "trust_a2a"
 )
 
 // ReasonBlockedByAirgap tags network activity events stopped before dialing by

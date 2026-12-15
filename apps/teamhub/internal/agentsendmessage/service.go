@@ -29,13 +29,15 @@ const (
 	idempotencyOperation = "send_message"
 )
 
+// Sentinel errors returned by Agent Send Message validation and delivery.
 var (
-	ErrInvalid                = errors.New("Agent Send Message input is invalid")
-	ErrForbidden              = errors.New("Agent Send Message is forbidden")
-	ErrInboxUnavailable       = errors.New("Agent Send Message Inbox is unavailable")
-	ErrReplySourceUnavailable = errors.New("Agent reply source is unavailable")
-	ErrIdempotencyConflict    = errors.New("Agent Send Message invocation was reused with different input")
-	ErrUnavailable            = errors.New("Agent Send Message service is unavailable")
+	ErrInvalid                  = errors.New("Agent Send Message input is invalid")
+	ErrForbidden                = errors.New("Agent Send Message is forbidden")
+	ErrInboxUnavailable         = errors.New("Agent Send Message Inbox is unavailable")
+	ErrReplySourceUnavailable   = errors.New("Agent reply source is unavailable")
+	ErrIdempotencyConflict      = errors.New("Agent Send Message invocation was reused with different input")
+	ErrPublicChannelLeakBlocked = errors.New("Agent Send Message blocked by Team Bot public-channel anti-leak guard")
+	ErrUnavailable              = errors.New("Agent Send Message service is unavailable")
 
 	invocationPattern = regexp.MustCompile(`^agent-invocation-sha256:[a-f0-9]{64}$`)
 	roomIDPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -123,11 +125,17 @@ type normalizedInput struct {
 	canonicalRequestHash [sha256.Size]byte
 }
 
+// PublicChannelGuard inspects candidate multi-user Room messages sent by an
+// Agent (such as a published Team Bot) before delivery so private 1:1 context
+// can never leak into public channels.
+type PublicChannelGuard func(ctx context.Context, tenantID, agentActorID, roomID, candidateBody string) (sanitizedBody string, modified bool, blocked bool, err error)
+
 type Service struct {
-	pool       *pgxpool.Pool
-	authorizer *agentauth.Service
-	documents  *document.Service
-	objects    artifactstore.ObjectStore
+	pool               *pgxpool.Pool
+	authorizer         *agentauth.Service
+	documents          *document.Service
+	objects            artifactstore.ObjectStore
+	publicChannelGuard PublicChannelGuard
 }
 
 func New(
@@ -137,6 +145,15 @@ func New(
 	objects artifactstore.ObjectStore,
 ) *Service {
 	return &Service{pool: pool, authorizer: authorizer, documents: documents, objects: objects}
+}
+
+// SetPublicChannelGuard configures an optional anti-leak guard evaluated before
+// delivering an Agent message to a multi-user Room.
+func (s *Service) SetPublicChannelGuard(guard PublicChannelGuard) {
+	if s == nil {
+		return
+	}
+	s.publicChannelGuard = guard
 }
 
 func (s *Service) Send(
@@ -286,6 +303,32 @@ func (s *Service) Send(
 	}
 	if err != nil {
 		return Result{}, err
+	}
+	if s.publicChannelGuard != nil {
+		if _, directErr := queries.GetDirectRoom(ctx, resolved.documentRoomID()); errors.Is(directErr, pgx.ErrNoRows) {
+			sanitized, modified, blocked, guardErr := s.publicChannelGuard(
+				ctx, resolved.tenantID, resolved.author.ID, resolved.documentRoomID(), content.RawMessage,
+			)
+			if guardErr != nil {
+				return Result{}, guardErr
+			}
+			if blocked {
+				return Result{}, ErrPublicChannelLeakBlocked
+			}
+			if modified {
+				content.RawMessage = sanitized
+				rewritten := make([]messagecreation.Segment, 0, len(content.Segments)+1)
+				rewritten = append(rewritten, messagecreation.Segment{Type: "text", Content: sanitized})
+				for _, seg := range content.Segments {
+					if seg.Type != "text" {
+						rewritten = append(rewritten, seg)
+					}
+				}
+				content.Segments = rewritten
+			}
+		} else if directErr != nil {
+			return Result{}, directErr
+		}
 	}
 	created, err := messagecreation.Create(ctx, queries, messagecreation.Draft{
 		TenantID: resolved.tenantID, RoomID: resolved.roomID, Author: resolved.author, Content: content,

@@ -1,0 +1,387 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+import {
+  queryOptions,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
+
+import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+
+export type TrustNetworkStatusResponse =
+  components["schemas"]["TrustNetworkStatusResponse"];
+export type TrustInviteRecord = components["schemas"]["TrustInviteRecord"];
+export type TrustInviteListResponse =
+  components["schemas"]["TrustInviteListResponse"];
+export type TrustPeerRecord = components["schemas"]["TrustPeerRecord"];
+export type TrustPeerListResponse =
+  components["schemas"]["TrustPeerListResponse"];
+export type TrustExchangeRecord = components["schemas"]["TrustExchangeRecord"];
+export type TrustExchangeListResponse =
+  components["schemas"]["TrustExchangeListResponse"];
+export type TrustGroupRecord = components["schemas"]["TrustGroupRecord"];
+export type TrustGroupListResponse =
+  components["schemas"]["TrustGroupListResponse"];
+export type TrustGroupMessageRecord =
+  components["schemas"]["TrustGroupMessageRecord"];
+export type TrustGroupMessageListResponse =
+  components["schemas"]["TrustGroupMessageListResponse"];
+export type TrustSyncResponse = components["schemas"]["TrustSyncResponse"];
+
+export type CreateTrustInviteRequest =
+  components["schemas"]["CreateTrustInviteRequest"];
+export type RedeemTrustInviteRequest =
+  components["schemas"]["RedeemTrustInviteRequest"];
+export type RespondTrustPeerConsentRequest =
+  components["schemas"]["RespondTrustPeerConsentRequest"];
+export type ProposeTrustScheduleRequest =
+  components["schemas"]["ProposeTrustScheduleRequest"];
+export type ProposeTrustFileTransferRequest =
+  components["schemas"]["ProposeTrustFileTransferRequest"];
+export type ProposeTrustTaskSyncRequest =
+  components["schemas"]["ProposeTrustTaskSyncRequest"];
+export type ApproveTrustExchangeRequest =
+  components["schemas"]["ApproveTrustExchangeRequest"];
+export type CreateTrustGroupRequest =
+  components["schemas"]["CreateTrustGroupRequest"];
+export type PostTrustGroupMessageRequest =
+  components["schemas"]["PostTrustGroupMessageRequest"];
+
+export const trustNetworkQueryKeys = {
+  all: (tenantId: string) => ["trust-network", tenantId] as const,
+  status: (tenantId: string) => ["trust-network", tenantId, "status"] as const,
+  invites: (tenantId: string) =>
+    ["trust-network", tenantId, "invites"] as const,
+  peers: (tenantId: string) => ["trust-network", tenantId, "peers"] as const,
+  exchanges: (tenantId: string) =>
+    ["trust-network", tenantId, "exchanges"] as const,
+  groups: (tenantId: string) => ["trust-network", tenantId, "groups"] as const,
+  groupMessages: (tenantId: string, groupId: string) =>
+    ["trust-network", tenantId, "groups", groupId, "messages"] as const,
+};
+
+export function trustStatusQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return queryOptions({
+    queryKey: trustNetworkQueryKeys.status(tenantId),
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/trust-network/status", {
+          params: { path: { tenantId } },
+          signal,
+        }),
+      ),
+  });
+}
+
+export function trustInvitesQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return queryOptions({
+    queryKey: trustNetworkQueryKeys.invites(tenantId),
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/trust-network/invites", {
+          params: { path: { tenantId } },
+          signal,
+        }),
+      ),
+  });
+}
+
+export function trustPeersQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return queryOptions({
+    queryKey: trustNetworkQueryKeys.peers(tenantId),
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/trust-network/peers", {
+          params: { path: { tenantId } },
+          signal,
+        }),
+      ),
+  });
+}
+
+export function trustExchangesQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return queryOptions({
+    queryKey: trustNetworkQueryKeys.exchanges(tenantId),
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/trust-network/exchanges", {
+          params: { path: { tenantId } },
+          signal,
+        }),
+      ),
+  });
+}
+
+export function trustGroupsQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return queryOptions({
+    queryKey: trustNetworkQueryKeys.groups(tenantId),
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/trust-network/groups", {
+          params: { path: { tenantId } },
+          signal,
+        }),
+      ),
+  });
+}
+
+export function trustGroupMessagesQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  groupId: string,
+) {
+  return queryOptions({
+    queryKey: trustNetworkQueryKeys.groupMessages(tenantId, groupId),
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET(
+          "/v0/tenants/{tenantId}/trust-network/groups/{groupId}/messages",
+          {
+            params: { path: { tenantId, groupId } },
+            signal,
+          },
+        ),
+      ),
+  });
+}
+
+export function useTrustNetworkMutations(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  const queryClient = useQueryClient();
+  const invalidateAll = () =>
+    queryClient.invalidateQueries({
+      queryKey: trustNetworkQueryKeys.all(tenantId),
+    });
+
+  const createInvite = useMutation({
+    mutationFn: (body: CreateTrustInviteRequest) =>
+      teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/trust-network/invites", {
+          params: { path: { tenantId } },
+          body,
+        }),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const revokeInvite = useMutation({
+    mutationFn: (inviteId: string) =>
+      teamHubDone(
+        client.api.DELETE(
+          "/v0/tenants/{tenantId}/trust-network/invites/{inviteId}",
+          {
+            params: { path: { tenantId, inviteId } },
+          },
+        ),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const redeemInvite = useMutation({
+    mutationFn: (body: RedeemTrustInviteRequest) =>
+      teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/trust-network/invites/redeem", {
+          params: { path: { tenantId } },
+          body,
+        }),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const respondConsent = useMutation({
+    mutationFn: ({
+      peerId,
+      body,
+    }: {
+      peerId: string;
+      body: RespondTrustPeerConsentRequest;
+    }) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/trust-network/peers/{peerId}/consent",
+          {
+            params: { path: { tenantId, peerId } },
+            body,
+          },
+        ),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const revokePeer = useMutation({
+    mutationFn: (peerId: string) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/trust-network/peers/{peerId}/revoke",
+          {
+            params: { path: { tenantId, peerId } },
+          },
+        ),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const syncRelay = useMutation({
+    mutationFn: () =>
+      teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/trust-network/sync", {
+          params: { path: { tenantId } },
+        }),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const proposeSchedule = useMutation({
+    mutationFn: (body: ProposeTrustScheduleRequest) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/trust-network/exchanges/schedule",
+          {
+            params: { path: { tenantId } },
+            body,
+          },
+        ),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const proposeFile = useMutation({
+    mutationFn: (body: ProposeTrustFileTransferRequest) =>
+      teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/trust-network/exchanges/file", {
+          params: { path: { tenantId } },
+          body,
+        }),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const proposeTaskSync = useMutation({
+    mutationFn: (body: ProposeTrustTaskSyncRequest) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/trust-network/exchanges/task-sync",
+          {
+            params: { path: { tenantId } },
+            body,
+          },
+        ),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const approveExchange = useMutation({
+    mutationFn: ({
+      exchangeId,
+      body,
+    }: {
+      exchangeId: string;
+      body: ApproveTrustExchangeRequest;
+    }) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/trust-network/exchanges/{exchangeId}/approve",
+          {
+            params: { path: { tenantId, exchangeId } },
+            body,
+          },
+        ),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const rejectExchange = useMutation({
+    mutationFn: (exchangeId: string) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/trust-network/exchanges/{exchangeId}/reject",
+          {
+            params: { path: { tenantId, exchangeId } },
+          },
+        ),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const createGroup = useMutation({
+    mutationFn: (body: CreateTrustGroupRequest) =>
+      teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/trust-network/groups", {
+          params: { path: { tenantId } },
+          body,
+        }),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  const postGroupMessage = useMutation({
+    mutationFn: ({
+      groupId,
+      body,
+    }: {
+      groupId: string;
+      body: PostTrustGroupMessageRequest;
+    }) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/trust-network/groups/{groupId}/messages",
+          {
+            params: { path: { tenantId, groupId } },
+            body,
+          },
+        ),
+      ),
+    onSuccess: (_data, vars) => {
+      void queryClient.invalidateQueries({
+        queryKey: trustNetworkQueryKeys.groupMessages(tenantId, vars.groupId),
+      });
+    },
+  });
+
+  const closeGroup = useMutation({
+    mutationFn: (groupId: string) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/trust-network/groups/{groupId}/close",
+          {
+            params: { path: { tenantId, groupId } },
+          },
+        ),
+      ),
+    onSuccess: () => void invalidateAll(),
+  });
+
+  return {
+    createInvite,
+    revokeInvite,
+    redeemInvite,
+    respondConsent,
+    revokePeer,
+    syncRelay,
+    proposeSchedule,
+    proposeFile,
+    proposeTaskSync,
+    approveExchange,
+    rejectExchange,
+    createGroup,
+    postGroupMessage,
+    closeGroup,
+  };
+}

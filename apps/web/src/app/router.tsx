@@ -1080,6 +1080,8 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("general"), path: "general" },
       { lazy: lazySettingsRoute("data"), path: "data" },
       { lazy: lazySettingsRoute("companion"), path: "companion" },
+      { lazy: lazySettingsRoute("trust-network"), path: "trust-network" },
+      { lazy: lazySettingsRoute("team-bots"), path: "team-bots" },
       { lazy: lazySettingsRoute("my-rules-review"), path: "my-rules/review" },
       { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
       { lazy: lazySettingsRoute("skills"), path: "skills" },

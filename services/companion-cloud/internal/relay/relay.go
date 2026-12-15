@@ -45,6 +45,9 @@ const (
 
 	// EntitlementHeader carries an optional offline-verifiable LGRENT1 token.
 	EntitlementHeader = "X-Companion-Entitlement"
+	// PeerHostHeader optionally identifies a peer host dialing /v1/connect/{host_id}
+	// for peer-to-peer Noise_XK splicing so revoked peers are rejected before splice.
+	PeerHostHeader = "X-Peer-Host-Id"
 )
 
 // Options configures the clean-room blind WebSocket Relay.
@@ -52,6 +55,7 @@ type Options struct {
 	Identity           *Identity
 	DB                 *storage.DB
 	Auth               *auth.Service
+	PeerBlockChecker   func(ctx context.Context, ownerHostID, peerHostID string) bool
 	PublicURL          string
 	PublicHost         string
 	SPKIPins           []string
@@ -941,6 +945,16 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 	if _, status, code, msg := r.authorizeEntitlement(req); status != 0 {
 		httpx.WriteError(w, status, code, msg)
 		return
+	}
+	if peerHostID := strings.ToLower(strings.TrimSpace(req.Header.Get(PeerHostHeader))); peerHostID != "" {
+		if !isValidHostID(peerHostID) {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_PEER_HOST_ID", "X-Peer-Host-Id must be 32 lowercase hex characters")
+			return
+		}
+		if r.opts.PeerBlockChecker != nil && r.opts.PeerBlockChecker(req.Context(), hostID, peerHostID) {
+			httpx.WriteError(w, http.StatusForbidden, "PEER_REVOKED", "peer relationship has been revoked by host")
+			return
+		}
 	}
 
 	phoneConn, err := r.upgrader.Upgrade(w, req, nil)

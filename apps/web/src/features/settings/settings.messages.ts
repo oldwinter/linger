@@ -13,6 +13,8 @@ export const settingsMessages = defineMessages("settings", {
   enterprise: "Enterprise",
   dataMigration: "Data & Migration",
   companion: "Companion",
+  trustNetwork: "Trusted Network",
+  teamBots: "Team Bots",
   myRules: "My Rules",
   skills: "Skills",
   shortcuts: "Shortcuts",

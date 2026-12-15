@@ -1,0 +1,571 @@
+components:
+  schemas:
+    TeamBotVisibilityScope:
+      type: string
+      enum: [organization, groups]
+      x-enum-varnames: [TeamBotVisibilityOrganization, TeamBotVisibilityGroups]
+    TeamBotLeakGuardMode:
+      type: string
+      enum: [strict_block, redact_and_audit]
+      x-enum-varnames:
+        [TeamBotLeakGuardStrictBlock, TeamBotLeakGuardRedactAndAudit]
+    TeamBotStatus:
+      type: string
+      enum: [active, archived]
+      x-enum-varnames: [TeamBotStatusActive, TeamBotStatusArchived]
+    TeamBotKnowledgeContributionStatus:
+      type: string
+      enum: [pending_approval, approved, rejected]
+      x-enum-varnames:
+        - TeamBotKnowledgeContributionPendingApproval
+        - TeamBotKnowledgeContributionApproved
+        - TeamBotKnowledgeContributionRejected
+    TeamBotLeakCheckAction:
+      type: string
+      enum: [allowed, blocked, redacted]
+      x-enum-varnames:
+        - TeamBotLeakCheckAllowed
+        - TeamBotLeakCheckBlocked
+        - TeamBotLeakCheckRedacted
+
+    TeamBotRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - slug
+        - display_name
+        - description
+        - visibility_scope
+        - allowed_groups
+        - shared_instructions
+        - shared_skill_ids
+        - shared_document_ids
+        - enterprise_connector_ids
+        - leak_guard_mode
+        - knowledge_revision
+        - approved_knowledge_count
+        - pending_contribution_count
+        - status
+        - created_by_account_id
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+        org_id:
+          type: string
+        source_agent_actor_id:
+          type: string
+        slug:
+          type: string
+        display_name:
+          type: string
+        description:
+          type: string
+        visibility_scope:
+          $ref: "#/components/schemas/TeamBotVisibilityScope"
+        allowed_groups:
+          type: array
+          items:
+            type: string
+        shared_instructions:
+          type: string
+        shared_skill_ids:
+          type: array
+          items:
+            type: string
+        shared_document_ids:
+          type: array
+          items:
+            type: string
+        enterprise_connector_ids:
+          type: array
+          items:
+            type: string
+        leak_guard_mode:
+          $ref: "#/components/schemas/TeamBotLeakGuardMode"
+        knowledge_revision:
+          type: integer
+          format: int64
+        approved_knowledge_count:
+          type: integer
+        pending_contribution_count:
+          type: integer
+        status:
+          $ref: "#/components/schemas/TeamBotStatus"
+        created_by_account_id:
+          type: string
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TeamBotListResponse:
+      type: object
+      additionalProperties: false
+      required: [caller_role, can_manage, items]
+      properties:
+        caller_role:
+          type: string
+        can_manage:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamBotRecord"
+
+    PublishTeamBotRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, display_name, visibility_scope, shared_instructions]
+      properties:
+        source_agent_actor_id:
+          type: string
+          maxLength: 128
+        slug:
+          type: string
+          minLength: 2
+          maxLength: 63
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 1000
+        visibility_scope:
+          $ref: "#/components/schemas/TeamBotVisibilityScope"
+        allowed_groups:
+          type: array
+          items:
+            type: string
+        shared_instructions:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        shared_skill_ids:
+          type: array
+          items:
+            type: string
+        shared_document_ids:
+          type: array
+          items:
+            type: string
+        enterprise_connector_ids:
+          type: array
+          items:
+            type: string
+        leak_guard_mode:
+          $ref: "#/components/schemas/TeamBotLeakGuardMode"
+
+    UpdateTeamBotRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 1000
+        visibility_scope:
+          $ref: "#/components/schemas/TeamBotVisibilityScope"
+        allowed_groups:
+          type: array
+          items:
+            type: string
+        shared_instructions:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        shared_skill_ids:
+          type: array
+          items:
+            type: string
+        shared_document_ids:
+          type: array
+          items:
+            type: string
+        enterprise_connector_ids:
+          type: array
+          items:
+            type: string
+        leak_guard_mode:
+          $ref: "#/components/schemas/TeamBotLeakGuardMode"
+        status:
+          $ref: "#/components/schemas/TeamBotStatus"
+
+    TeamBotPrivateMessageRecord:
+      type: object
+      additionalProperties: false
+      required: [id, session_id, sender_role, body, created_at]
+      properties:
+        id:
+          type: string
+        session_id:
+          type: string
+        sender_role:
+          type: string
+          enum: [member, bot]
+          x-enum-varnames: [TeamBotPrivateSenderMember, TeamBotPrivateSenderBot]
+        body:
+          type: string
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TeamBotPrivateMemoryRecord:
+      type: object
+      additionalProperties: false
+      required: [id, memory_key, content, created_at, updated_at]
+      properties:
+        id:
+          type: string
+        memory_key:
+          type: string
+        content:
+          type: string
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TeamBotPrivateConnectorRecord:
+      type: object
+      additionalProperties: false
+      required:
+        [id, connector_id, connector_label, scopes, created_at, updated_at]
+      properties:
+        id:
+          type: string
+        connector_id:
+          type: string
+        connector_label:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TeamBotPrivateSessionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - team_bot_id
+        - encrypted_at_rest
+        - admin_access_blocked
+        - messages
+        - memories
+        - connectors
+      properties:
+        session_id:
+          type: string
+        team_bot_id:
+          type: string
+        encrypted_at_rest:
+          type: boolean
+        admin_access_blocked:
+          type: boolean
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamBotPrivateMessageRecord"
+        memories:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamBotPrivateMemoryRecord"
+        connectors:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamBotPrivateConnectorRecord"
+
+    SendTeamBotPrivateMessageRequest:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 32000
+
+    SendTeamBotPrivateMessageResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id, member_message, bot_reply]
+      properties:
+        session_id:
+          type: string
+        member_message:
+          $ref: "#/components/schemas/TeamBotPrivateMessageRecord"
+        bot_reply:
+          $ref: "#/components/schemas/TeamBotPrivateMessageRecord"
+
+    UpsertTeamBotPrivateMemoryRequest:
+      type: object
+      additionalProperties: false
+      required: [memory_key, content]
+      properties:
+        memory_key:
+          type: string
+          minLength: 1
+          maxLength: 120
+        content:
+          type: string
+          minLength: 1
+          maxLength: 8000
+
+    UpsertTeamBotPrivateConnectorRequest:
+      type: object
+      additionalProperties: false
+      required: [connector_id, connector_label]
+      properties:
+        connector_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        connector_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        scopes:
+          type: array
+          items:
+            type: string
+
+    CheckTeamBotPublicChannelRequest:
+      type: object
+      additionalProperties: false
+      required: [room_id, candidate_body]
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        candidate_body:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        room_context_bodies:
+          type: array
+          items:
+            type: string
+          description: Existing messages already public in this Room, exempted from private-leak matching.
+
+    CheckTeamBotPublicChannelResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - allowed
+        - action
+        - detector_kinds
+        - match_count
+        - protected_member_count
+      properties:
+        allowed:
+          type: boolean
+        action:
+          $ref: "#/components/schemas/TeamBotLeakCheckAction"
+        sanitized_body:
+          type: string
+        detector_kinds:
+          type: array
+          items:
+            type: string
+        match_count:
+          type: integer
+        protected_member_count:
+          type: integer
+        guidance:
+          type: string
+
+    TeamBotSharedKnowledgeRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - team_bot_id
+        - title
+        - summary
+        - content_markdown
+        - tags
+        - approved_by_account_id
+        - approved_at
+      properties:
+        id:
+          type: string
+        team_bot_id:
+          type: string
+        source_contribution_id:
+          type: string
+        title:
+          type: string
+        summary:
+          type: string
+        content_markdown:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        approved_by_account_id:
+          type: string
+        approved_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TeamBotKnowledgeContributionRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - team_bot_id
+        - contributor_account_id
+        - title
+        - summary
+        - content_markdown
+        - tags
+        - status
+        - privacy_precheck_passed
+        - privacy_precheck_warnings
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        team_bot_id:
+          type: string
+        contributor_account_id:
+          type: string
+        title:
+          type: string
+        summary:
+          type: string
+        content_markdown:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        status:
+          $ref: "#/components/schemas/TeamBotKnowledgeContributionStatus"
+        privacy_precheck_passed:
+          type: boolean
+        privacy_precheck_warnings:
+          type: array
+          items:
+            type: string
+        reviewed_by_account_id:
+          type: string
+        review_note:
+          type: string
+        reviewed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TeamBotKnowledgeListResponse:
+      type: object
+      additionalProperties: false
+      required: [shared_knowledge, contributions]
+      properties:
+        shared_knowledge:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamBotSharedKnowledgeRecord"
+        contributions:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamBotKnowledgeContributionRecord"
+
+    SubmitTeamBotKnowledgeContributionRequest:
+      type: object
+      additionalProperties: false
+      required: [title, content_markdown]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        summary:
+          type: string
+          maxLength: 500
+        content_markdown:
+          type: string
+          minLength: 1
+          maxLength: 32000
+        tags:
+          type: array
+          items:
+            type: string
+
+    ReviewTeamBotKnowledgeContributionRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [approve, reject]
+          x-enum-varnames:
+            [TeamBotKnowledgeReviewApprove, TeamBotKnowledgeReviewReject]
+        edited_content_markdown:
+          type: string
+          maxLength: 32000
+        review_note:
+          type: string
+          maxLength: 500
+
+    TeamBotLeakAuditEventRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - team_bot_id
+        - room_id
+        - action
+        - detector_kinds
+        - match_count
+        - protected_member_count
+        - occurred_at
+      properties:
+        id:
+          type: string
+        team_bot_id:
+          type: string
+        room_id:
+          type: string
+        action:
+          type: string
+          enum: [blocked, redacted]
+          x-enum-varnames: [TeamBotLeakAuditBlocked, TeamBotLeakAuditRedacted]
+        detector_kinds:
+          type: array
+          items:
+            type: string
+        match_count:
+          type: integer
+        protected_member_count:
+          type: integer
+        occurred_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    TeamBotLeakAuditListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamBotLeakAuditEventRecord"

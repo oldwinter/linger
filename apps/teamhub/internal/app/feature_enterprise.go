@@ -308,6 +308,13 @@ func isAuditorPermittedPath(path, method string) bool {
 	if strings.HasPrefix(path, "/v0/tenants/") && strings.Contains(path, "/enterprise/") {
 		return true
 	}
+	if method == http.MethodGet && strings.HasPrefix(path, "/v0/tenants/") && !strings.Contains(path, "/private") {
+		if strings.HasSuffix(path, "/team-bots") ||
+			strings.HasSuffix(path, "/leak-audit") ||
+			(strings.Contains(path, "/team-bots/") && strings.HasSuffix(path, "/knowledge")) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -420,10 +427,14 @@ func (a *App) writeEnterpriseError(c *gin.Context, action string, err error) {
 	case errors.Is(err, ent.ErrInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 	case errors.Is(err, ent.ErrSecretBoxUnavailable):
-		a.writeError(c, http.StatusServiceUnavailable, "SECRET_ENCRYPTION_UNAVAILABLE", err.Error())
+		a.writeSecretEncryptionUnavailable(c, err)
 	default:
 		a.internalError(c, action, err)
 	}
+}
+
+func (a *App) writeSecretEncryptionUnavailable(c *gin.Context, err error) {
+	a.writeError(c, http.StatusServiceUnavailable, "SECRET_ENCRYPTION_UNAVAILABLE", err.Error())
 }
 
 func (a *App) writeEnterpriseLicenseInvalid(c *gin.Context, err error) {
