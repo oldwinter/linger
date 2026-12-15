@@ -58,7 +58,7 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND computer_id <> ''
   AND sqlc.arg(computer_id)::text <> ''
   AND computer_id = sqlc.arg(computer_id)::text
-  AND sqlc.arg(run_started_at)::timestamptz <= reported_at + interval '5 seconds'
+  AND reported_at >= sqlc.arg(run_started_at)::timestamptz - interval '5 seconds'
   AND reported_at >= sqlc.arg(run_started_at)::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
 LIMIT 1;
@@ -73,7 +73,7 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND computer_id <> ''
   AND sqlc.arg(computer_id)::text <> ''
   AND computer_id = sqlc.arg(computer_id)::text
-  AND sqlc.arg(last_activity_at)::timestamptz <= reported_at + interval '5 seconds'
+  AND reported_at >= sqlc.arg(last_activity_at)::timestamptz - interval '5 seconds'
   AND reported_at >= sqlc.arg(last_activity_at)::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
 LIMIT 1;

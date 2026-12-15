@@ -1673,61 +1673,108 @@ func (q *Queries) GetRoutineRun(ctx context.Context, arg GetRoutineRunParams) (R
 }
 
 const getRoutineRunActiveLocalRun = `-- name: GetRoutineRunActiveLocalRun :one
-SELECT run.run_id,
-       run.context_key,
-       run.status,
-       run.cancellation_requested,
-       run.terminal,
-       ctx.agent_actor_id,
-       ctx.agent_management_id,
-       coalesce(ctx.room_id, '')::text AS context_room_id
-FROM agent_local_runs run
-JOIN agent_execution_contexts ctx
-  ON ctx.context_key = run.context_key
-WHERE ctx.tenant_id = $1::text
-  AND (
-    ($2::text IS NOT NULL AND run.run_id = $2::text)
-    OR (
-      $3::text IS NOT NULL
-      AND EXISTS (
-        SELECT 1
-        FROM agent_local_run_inputs rel
-        JOIN agent_runtime_inputs inp
-          ON inp.context_key = rel.context_key
-         AND inp.input_id = rel.input_id
-        WHERE rel.run_id = run.run_id
-          AND (
-            inp.source_message_id = $3::text
-            OR (
-              jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
-              AND (inp.payload->'invocationMessageIds') ? $3::text
-            )
-          )
+SELECT matched.run_id,
+       matched.context_key,
+       matched.status,
+       matched.cancellation_requested,
+       matched.terminal,
+       matched.agent_actor_id,
+       matched.agent_management_id,
+       matched.context_room_id
+FROM (
+    SELECT run.run_id,
+           run.context_key,
+           run.status,
+           run.cancellation_requested,
+           run.terminal,
+           run.created_at,
+           ctx.agent_actor_id,
+           ctx.agent_management_id,
+           coalesce(ctx.room_id, '')::text AS context_room_id
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = run.context_key
+    WHERE ctx.tenant_id = $1::text
+      AND $2::text IS NOT NULL
+      AND run.run_id = $2::text
+    UNION ALL
+    SELECT run.run_id,
+           run.context_key,
+           run.status,
+           run.cancellation_requested,
+           run.terminal,
+           run.created_at,
+           ctx.agent_actor_id,
+           ctx.agent_management_id,
+           coalesce(ctx.room_id, '')::text AS context_room_id
+    FROM agent_runtime_inputs inp
+    JOIN agent_local_run_inputs rel
+      ON rel.context_key = inp.context_key
+     AND rel.input_id = inp.input_id
+    JOIN agent_local_runs run
+      ON run.run_id = rel.run_id
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = run.context_key
+    WHERE ctx.tenant_id = $1::text
+      AND $3::text IS NOT NULL
+      AND (
+        inp.source_message_id = $3::text
+        OR (
+          jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+          AND (inp.payload->'invocationMessageIds') ? $3::text
+        )
       )
-    )
-    OR (
-      $4::text IS NOT NULL
-      AND EXISTS (
-        SELECT 1
-        FROM routine_run_messages rrm
-        JOIN agent_local_run_inputs rel
-          ON rel.run_id = run.run_id
-        JOIN agent_runtime_inputs inp
-          ON inp.context_key = rel.context_key
-         AND inp.input_id = rel.input_id
-        WHERE rrm.routine_run_id = $4::text
-          AND rrm.tenant_id = $1::text
-          AND (
-            inp.source_message_id = rrm.message_id
-            OR (
-              jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
-              AND (inp.payload->'invocationMessageIds') ? rrm.message_id
-            )
-          )
-      )
-    )
-  )
-ORDER BY run.created_at DESC, run.run_id DESC
+    UNION ALL
+    SELECT run.run_id,
+           run.context_key,
+           run.status,
+           run.cancellation_requested,
+           run.terminal,
+           run.created_at,
+           ctx.agent_actor_id,
+           ctx.agent_management_id,
+           coalesce(ctx.room_id, '')::text AS context_room_id
+    FROM routine_run_messages rrm
+    JOIN agent_runtime_inputs inp
+      ON inp.source_message_id = rrm.message_id
+    JOIN agent_local_run_inputs rel
+      ON rel.context_key = inp.context_key
+     AND rel.input_id = inp.input_id
+    JOIN agent_local_runs run
+      ON run.run_id = rel.run_id
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = run.context_key
+    WHERE rrm.routine_run_id = $4::text
+      AND rrm.tenant_id = $1::text
+      AND ctx.tenant_id = $1::text
+      AND $4::text IS NOT NULL
+    UNION ALL
+    SELECT run.run_id,
+           run.context_key,
+           run.status,
+           run.cancellation_requested,
+           run.terminal,
+           run.created_at,
+           ctx.agent_actor_id,
+           ctx.agent_management_id,
+           coalesce(ctx.room_id, '')::text AS context_room_id
+    FROM routine_run_messages rrm
+    JOIN agent_runtime_inputs inp
+      ON jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+     AND (inp.payload->'invocationMessageIds') ? rrm.message_id
+    JOIN agent_local_run_inputs rel
+      ON rel.context_key = inp.context_key
+     AND rel.input_id = inp.input_id
+    JOIN agent_local_runs run
+      ON run.run_id = rel.run_id
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = run.context_key
+    WHERE rrm.routine_run_id = $4::text
+      AND rrm.tenant_id = $1::text
+      AND ctx.tenant_id = $1::text
+      AND $4::text IS NOT NULL
+) matched
+ORDER BY matched.created_at DESC, matched.run_id DESC
 LIMIT 1
 `
 
@@ -2651,14 +2698,13 @@ JOIN agent_runtime_inputs inp
  AND inp.input_id = rel.input_id
 WHERE ctx.tenant_id = $1::text
   AND (
-    inp.source_message_id = ANY($2::text[])
+    (
+      inp.source_message_id IS NOT NULL
+      AND inp.source_message_id = ANY($2::text[])
+    )
     OR (
       jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
-      AND EXISTS (
-        SELECT 1
-        FROM jsonb_array_elements_text(inp.payload->'invocationMessageIds') AS elem(val)
-        WHERE elem.val = ANY($2::text[])
-      )
+      AND (inp.payload->'invocationMessageIds') ?| $2::text[]
     )
   )
 ORDER BY run.context_key ASC, run.run_id ASC
@@ -2865,10 +2911,18 @@ FROM (
     FROM routine_run_messages rrm
     JOIN agent_runtime_inputs inp
       ON inp.source_message_id = rrm.message_id
-      OR (
-        jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
-        AND (inp.payload->'invocationMessageIds') ? rrm.message_id
-      )
+    JOIN agent_execution_contexts ctx
+      ON ctx.context_key = inp.context_key
+     AND ctx.tenant_id = rrm.tenant_id
+    WHERE rrm.tenant_id = $1::text
+      AND $4::text IS NOT NULL
+      AND rrm.routine_run_id = $4::text
+    UNION
+    SELECT inp.context_key
+    FROM routine_run_messages rrm
+    JOIN agent_runtime_inputs inp
+      ON jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+     AND (inp.payload->'invocationMessageIds') ? rrm.message_id
     JOIN agent_execution_contexts ctx
       ON ctx.context_key = inp.context_key
      AND ctx.tenant_id = rrm.tenant_id
