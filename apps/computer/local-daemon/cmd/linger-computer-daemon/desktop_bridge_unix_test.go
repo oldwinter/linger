@@ -11,10 +11,13 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1028,5 +1031,350 @@ func TestDesktopBridgeWorldRadioSetAirGapped(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for world_radio.set_air_gapped false")
+	}
+}
+
+func TestDesktopBridgeBackpressureLogsAndKeepsLiveClientAliveUntilEOF(t *testing.T) {
+	logs := captureBridgeLogs(t)
+	dir := shortTempSocketDir(t)
+	socketPath := filepath.Join(dir, "state", "desktop-bridge.sock")
+
+	source := &fakeStatusSource{state: "connected", active: 1}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	shutdownReasons := make(chan string, 1)
+	bridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:               socketPath,
+		StatusInterval:           5 * time.Millisecond,
+		OrphanTimeout:            100 * time.Millisecond,
+		WriteTimeout:             30 * time.Millisecond,
+		BackpressureWriteTimeout: 20 * time.Millisecond,
+		BackpressureLogInterval:  60 * time.Millisecond,
+	})
+	if err := bridge.Start(ctx, source, func(reason string) {
+		shutdownReasons <- reason
+		cancel()
+	}); err != nil {
+		t.Fatalf("bridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	client := dialBridgeClient(t, socketPath)
+	_ = client.nextStatus(t, 2*time.Second)
+
+	// Shrink client receive buffer and stop reading to simulate a frozen Electron
+	// main thread holding its socket open while the Daemon keeps pushing status.
+	if uc, ok := client.conn.(*net.UnixConn); ok {
+		_ = uc.SetReadBuffer(4096)
+	}
+
+	// Rapidly mutate status with a ~2 KiB computer_use_apps payload until the
+	// kernel Unix socket buffer fills and triggers real i/o timeout backpressure.
+	pad := strings.Repeat("a", 2048)
+	stopPump := make(chan struct{})
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		for i := 2; ; i++ {
+			select {
+			case <-stopPump:
+				return
+			default:
+			}
+			source.setComputerUseApps([]localtools.ComputerUseApp{{
+				BundleID: "com.example.backpressure",
+				AppName:  pad + "-" + strconv.Itoa(i),
+				PID:      i,
+			}})
+			source.set("connected", i)
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		recs := logs.find("desktop_bridge.write_failed")
+		if len(recs) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(stopPump)
+	<-pumpDone
+
+	writeFails := logs.find("desktop_bridge.write_failed")
+	if len(writeFails) == 0 {
+		t.Fatal("expected desktop_bridge.write_failed warning when Unix socket buffer filled")
+	}
+	if writeFails[0].Attrs["timeout"] != true || writeFails[0].Attrs["disconnect"] != false || writeFails[0].Attrs["op"] != "status" {
+		t.Fatalf("unexpected first write_failed attrs = %+v", writeFails[0].Attrs)
+	}
+
+	// Become completely idle while the client is STILL blocked (not reading) for > 2.5x OrphanTimeout.
+	// Daemon must NOT drop the live client or trigger desktop_orphan_timeout.
+	source.setComputerUseApps(nil)
+	source.set("connected", 0)
+	select {
+	case reason := <-shutdownReasons:
+		t.Fatalf("daemon shut down during live-client backpressure (reason=%q)", reason)
+	case <-time.After(280 * time.Millisecond):
+	}
+
+	bridge.mu.Lock()
+	activeWhileFrozen := bridge.active != nil
+	bridge.mu.Unlock()
+	if !activeWhileFrozen {
+		t.Fatal("active client was dropped during status write backpressure")
+	}
+
+	// Simulate Desktop unfreezing and resuming reads: every line must remain valid
+	// NDJSON and the client must receive the latest status update + recovery log.
+	source.set("connected", 9)
+	gotLatest := false
+	readDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(readDeadline) {
+		st := client.nextStatus(t, time.Until(readDeadline))
+		if st.ActiveOperations == 9 {
+			gotLatest = true
+			break
+		}
+	}
+	if !gotLatest {
+		t.Fatal("did not receive latest status after resuming client reads")
+	}
+
+	recoverDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(recoverDeadline) && len(logs.find("desktop_bridge.write_recovered")) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(logs.find("desktop_bridge.write_recovered")) == 0 {
+		t.Fatal("expected desktop_bridge.write_recovered log after client resumed reading")
+	}
+
+	// Now simulate real Desktop exit (socket EOF) while idle: orphan timeout must reclaim daemon.
+	source.set("connected", 0)
+	_ = client.conn.Close()
+	select {
+	case reason := <-shutdownReasons:
+		if reason != "desktop_orphan_timeout" {
+			t.Fatalf("shutdown reason after client EOF = %q, want desktop_orphan_timeout", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not reclaim after real client EOF and idle orphan timeout")
+	}
+	if len(logs.find("desktop_bridge.orphan_idle_timeout")) == 0 {
+		t.Fatal("expected desktop_bridge.orphan_idle_timeout log on orphan exit")
+	}
+}
+
+func TestDesktopBridgeOrphanTimeoutDefersWhilePeerAliveAndHonorsExplicitDetach(t *testing.T) {
+	t.Run("defers while non-detached peer is alive and exits once peer dies", func(t *testing.T) {
+		logs := captureBridgeLogs(t)
+		dir := shortTempSocketDir(t)
+		socketPath := filepath.Join(dir, "state", "desktop-bridge.sock")
+
+		var peerAlive atomic.Bool
+		peerAlive.Store(true)
+
+		source := &fakeStatusSource{state: "connected", active: 0}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		shutdownReasons := make(chan string, 1)
+		bridge := newDesktopBridge(desktopBridgeOptions{
+			SocketPath:     socketPath,
+			StatusInterval: 10 * time.Millisecond,
+			OrphanTimeout:  60 * time.Millisecond,
+			InspectPeer: func(net.Conn) desktopPeerIdentity {
+				return desktopPeerIdentity{PID: 424242, StartTime: "fake-start-1"}
+			},
+			IsPeerAlive: func(peer desktopPeerIdentity) bool {
+				return peer.PID == 424242 && peerAlive.Load()
+			},
+		})
+		if err := bridge.Start(ctx, source, func(reason string) {
+			shutdownReasons <- reason
+			cancel()
+		}); err != nil {
+			t.Fatalf("bridge.Start: %v", err)
+		}
+		t.Cleanup(func() { _ = bridge.Close() })
+
+		client := dialBridgeClient(t, socketPath)
+		_ = client.nextStatus(t, 2*time.Second)
+
+		// Close client unexpectedly (no explicit detach) while peer process is still alive.
+		_ = client.conn.Close()
+
+		select {
+		case reason := <-shutdownReasons:
+			t.Fatalf("daemon exited while Desktop peer was still alive (reason=%q)", reason)
+		case <-time.After(180 * time.Millisecond):
+		}
+
+		deferred := logs.find("desktop_bridge.orphan_idle_deferred")
+		if len(deferred) == 0 {
+			t.Fatal("expected desktop_bridge.orphan_idle_deferred log while peer is alive")
+		}
+		if deferred[0].Attrs["peer_pid"] != int64(424242) {
+			t.Fatalf("orphan_idle_deferred attrs = %+v", deferred[0].Attrs)
+		}
+
+		// Once Desktop process actually exits, orphan timeout fires cleanly.
+		peerAlive.Store(false)
+		select {
+		case reason := <-shutdownReasons:
+			if reason != "desktop_orphan_timeout" {
+				t.Fatalf("shutdown reason = %q, want desktop_orphan_timeout", reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("daemon did not exit after Desktop peer died")
+		}
+	})
+
+	t.Run("explicit detach still honors orphan timeout even when peer remains alive", func(t *testing.T) {
+		dir := shortTempSocketDir(t)
+		socketPath := filepath.Join(dir, "state", "desktop-bridge.sock")
+
+		source := &fakeStatusSource{state: "connected", active: 0}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		shutdownReasons := make(chan string, 1)
+		bridge := newDesktopBridge(desktopBridgeOptions{
+			SocketPath:     socketPath,
+			StatusInterval: 10 * time.Millisecond,
+			OrphanTimeout:  60 * time.Millisecond,
+			InspectPeer: func(net.Conn) desktopPeerIdentity {
+				return desktopPeerIdentity{PID: 424243, StartTime: "fake-start-2"}
+			},
+			IsPeerAlive: func(desktopPeerIdentity) bool { return true },
+		})
+		if err := bridge.Start(ctx, source, func(reason string) {
+			shutdownReasons <- reason
+			cancel()
+		}); err != nil {
+			t.Fatalf("bridge.Start: %v", err)
+		}
+		t.Cleanup(func() { _ = bridge.Close() })
+
+		client := dialBridgeClient(t, socketPath)
+		_ = client.nextStatus(t, 2*time.Second)
+
+		// Explicit hot-update / incompatible-daemon detach must still allow orphan exit.
+		client.send(t, `{"type":"detach"}`)
+		_ = client.conn.Close()
+
+		select {
+		case reason := <-shutdownReasons:
+			if reason != "desktop_orphan_timeout" {
+				t.Fatalf("shutdown reason after explicit detach = %q, want desktop_orphan_timeout", reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("daemon did not honor orphan timeout after explicit detach")
+		}
+	})
+}
+
+func TestDesktopBridgePeerLivenessHelperProcess(t *testing.T) {
+	if os.Getenv("LINGER_TEST_BRIDGE_PEER_HELPER") != "1" {
+		return
+	}
+	socketPath := os.Getenv("LINGER_TEST_BRIDGE_SOCKET")
+	token := os.Getenv("LINGER_TEST_BRIDGE_TOKEN")
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "unix", socketPath)
+	if err != nil {
+		os.Exit(2)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = conn.Write([]byte(`{"type":"hello","auth_token":"` + token + `"}` + "\n"))
+	// Block until stdin closes or killed by parent test.
+	buf := make([]byte, 16)
+	_, _ = os.Stdin.Read(buf)
+	os.Exit(0)
+}
+
+func TestDesktopBridgePeerLivenessInspectsRealSubprocess(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("kernel peer PID inspection test requires darwin or linux")
+	}
+	if isDesktopPeerAlive(desktopPeerIdentity{PID: os.Getpid()}) {
+		t.Fatal("isDesktopPeerAlive(self) = true, want false")
+	}
+
+	dir := shortTempSocketDir(t)
+	socketPath := filepath.Join(dir, "state", "desktop-bridge.sock")
+
+	observedPeer := make(chan desktopPeerIdentity, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	bridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:     socketPath,
+		StatusInterval: 20 * time.Millisecond,
+		OrphanTimeout:  time.Hour,
+		InspectPeer: func(conn net.Conn) desktopPeerIdentity {
+			peer := inspectDesktopPeer(conn)
+			select {
+			case observedPeer <- peer:
+			default:
+			}
+			return peer
+		},
+	})
+	if err := bridge.Start(ctx, &fakeStatusSource{state: "connected"}, func(string) { cancel() }); err != nil {
+		t.Fatalf("bridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestDesktopBridgePeerLivenessHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"LINGER_TEST_BRIDGE_PEER_HELPER=1",
+		"LINGER_TEST_BRIDGE_SOCKET="+socketPath,
+		"LINGER_TEST_BRIDGE_TOKEN="+readBridgeToken(t, socketPath),
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("StdinPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper subprocess: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+
+	var peer desktopPeerIdentity
+	select {
+	case peer = <-observedPeer:
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not observe helper subprocess connection")
+	}
+	if peer.PID != cmd.Process.Pid {
+		t.Fatalf("observed peer PID = %d, want %d", peer.PID, cmd.Process.Pid)
+	}
+	if peer.StartTime == "" {
+		t.Fatalf("observed peer StartTime is empty: %+v", peer)
+	}
+	if !isDesktopPeerAlive(peer) {
+		t.Fatalf("isDesktopPeerAlive(%+v) = false while helper is running", peer)
+	}
+
+	// Terminate helper subprocess and verify liveness immediately reports false.
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper wait: %v", err)
+	}
+	if isDesktopPeerAlive(peer) {
+		t.Fatalf("isDesktopPeerAlive(%+v) = true after helper exited", peer)
 	}
 }

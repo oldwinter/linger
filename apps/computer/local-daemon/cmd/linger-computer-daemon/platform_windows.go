@@ -281,3 +281,17 @@ func removeWindowsBridgeToken(filePath string) error {
 	}
 	return nil
 }
+
+func inspectWindowsPeerProcess(pid int) (desktopPeerIdentity, bool) {
+	if pid <= 1 {
+		return desktopPeerIdentity{}, false
+	}
+	ident, err := winprocess.Inspect(pid)
+	if err != nil || ident == nil || ident.PID != pid {
+		return desktopPeerIdentity{}, false
+	}
+	return desktopPeerIdentity{
+		PID:       ident.PID,
+		StartTime: ident.StartTime,
+	}, true
+}

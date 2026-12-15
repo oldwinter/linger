@@ -24,10 +24,20 @@ const (
 	desktopBridgeFallbackDirPrefix  = "lx-db-"
 	desktopBridgeHomeDirPrefix      = ".lx-db-"
 	desktopBridgeDigestHexLen       = 16
+	desktopBridgeUnixSendBufBytes   = 64 * 1024
 )
 
 func desktopBridgeSupported() bool {
 	return true
+}
+
+func configureDesktopBridgeConn(conn net.Conn) {
+	// macOS defaults net.local.stream.sendspace to 8192 bytes (~23 status frames).
+	// Raising SO_SNDBUF best-effort to 64 KiB (matching Windows Named Pipe output
+	// buffer sizing) absorbs transient Desktop event-loop stalls before backpressure.
+	if unixConn, ok := conn.(*net.UnixConn); ok {
+		_ = unixConn.SetWriteBuffer(desktopBridgeUnixSendBufBytes)
+	}
 }
 
 func desktopBridgeDefaultTokenPath(_ string, _ string) string {

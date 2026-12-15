@@ -9,11 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,56 +35,249 @@ const defaultDesktopOrphanTimeout = 10 * time.Minute
 // control-bridge client so a stalled client cannot block Daemon status reporting.
 const desktopBridgeWriteTimeout = 5 * time.Second
 
+// desktopBridgeBackpressureWriteTimeout caps subsequent status write probes
+// while a Desktop client is already backpressured, keeping writeMu contention
+// bounded while still waking immediately as soon as the peer drains its socket.
+const desktopBridgeBackpressureWriteTimeout = 500 * time.Millisecond
+
+// desktopBridgeBackpressureLogInterval rate-limits repeated write-timeout
+// warnings while a live Desktop client remains blocked from reading status frames.
+const desktopBridgeBackpressureLogInterval = time.Minute
+
 // desktopBridgeProbeTimeout bounds the liveness dial probe used to distinguish
 // an active Daemon bridge from a stale socket left after a crash.
 const desktopBridgeProbeTimeout = 200 * time.Millisecond
 
 var errDesktopBridgeInUse = errors.New("desktop bridge socket is already served by a live process")
 
+// desktopPeerIdentity records kernel-verified peer process details captured on
+// accept/attach so orphan cleanup can verify whether the owning Desktop process
+// is still alive without trusting client-supplied PIDs.
+type desktopPeerIdentity struct {
+	PID       int
+	UID       int
+	HasUID    bool
+	StartTime string
+}
+
 type desktopBridgeOptions struct {
-	SocketPath        string
-	TokenPath         string
-	Identity          desktopIdentity
-	StatusInterval    time.Duration
-	OrphanTimeout     time.Duration
-	PermissionTimeout time.Duration
-	HandshakeTimeout  time.Duration
-	Now               func() time.Time
+	SocketPath               string
+	TokenPath                string
+	Identity                 desktopIdentity
+	StatusInterval           time.Duration
+	OrphanTimeout            time.Duration
+	PermissionTimeout        time.Duration
+	HandshakeTimeout         time.Duration
+	WriteTimeout             time.Duration
+	BackpressureWriteTimeout time.Duration
+	BackpressureLogInterval  time.Duration
+	Now                      func() time.Time
+	InspectPeer              func(net.Conn) desktopPeerIdentity
+	IsPeerAlive              func(desktopPeerIdentity) bool
+}
+
+type desktopBridgeBackpressureEvent struct {
+	shouldLog        bool
+	backpressuredFor time.Duration
+	timeoutCount     int
+	suppressedCount  int
+	pendingBytes     int
 }
 
 type desktopBridgeClient struct {
-	id       uint64
-	conn     net.Conn
-	writeMu  sync.Mutex
-	encoder  *json.Encoder
-	lastSent *desktopStatus
+	id                       uint64
+	conn                     net.Conn
+	peer                     desktopPeerIdentity
+	writeTimeout             time.Duration
+	backpressureWriteTimeout time.Duration
+	backpressureLogInterval  time.Duration
+	now                      func() time.Time
+	detached                 atomic.Bool
+
+	writeMu                sync.Mutex
+	pending                []byte
+	lastSent               *desktopStatus
+	backpressuredSince     time.Time
+	lastBackpressureLog    time.Time
+	backpressureTimeouts   int
+	suppressedBackpressure int
 }
 
-func (c *desktopBridgeClient) writeJSON(value any) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(desktopBridgeWriteTimeout))
-	err := c.encoder.Encode(value)
-	_ = c.conn.SetWriteDeadline(time.Time{})
-	return err
+func isDesktopBridgeWriteTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func (c *desktopBridgeClient) sendStatus(current desktopStatus) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.lastSent != nil && desktopStatusEqual(current, *c.lastSent) {
-		return nil
+func (c *desktopBridgeClient) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
 	}
-	_ = c.conn.SetWriteDeadline(time.Now().Add(desktopBridgeWriteTimeout))
-	if err := c.encoder.Encode(current); err != nil {
-		_ = c.conn.SetWriteDeadline(time.Time{})
-		return err
+	return time.Now()
+}
+
+func (c *desktopBridgeClient) effectiveWriteTimeoutLocked() time.Duration {
+	timeout := c.writeTimeout
+	if timeout <= 0 {
+		timeout = desktopBridgeWriteTimeout
+	}
+	if !c.backpressuredSince.IsZero() {
+		bpTimeout := c.backpressureWriteTimeout
+		if bpTimeout <= 0 {
+			bpTimeout = desktopBridgeBackpressureWriteTimeout
+		}
+		if bpTimeout < timeout {
+			return bpTimeout
+		}
+	}
+	return timeout
+}
+
+func (c *desktopBridgeClient) flushPendingLocked(deadline time.Time) error {
+	for len(c.pending) > 0 {
+		_ = c.conn.SetWriteDeadline(deadline)
+		n, err := c.conn.Write(c.pending)
+		if n > 0 {
+			c.pending = c.pending[n:]
+			if len(c.pending) == 0 {
+				c.pending = nil
+			}
+		}
+		if err != nil {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			return err
+		}
+		if n == 0 {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			return io.ErrShortWrite
+		}
 	}
 	_ = c.conn.SetWriteDeadline(time.Time{})
+	return nil
+}
+
+func (c *desktopBridgeClient) writeFrameLocked(frame []byte) (time.Duration, int, error) {
+	deadline := time.Now().Add(c.effectiveWriteTimeoutLocked())
+	if err := c.flushPendingLocked(deadline); err != nil {
+		return 0, 0, err
+	}
+	remaining := frame
+	for len(remaining) > 0 {
+		_ = c.conn.SetWriteDeadline(deadline)
+		n, err := c.conn.Write(remaining)
+		if n > 0 {
+			remaining = remaining[n:]
+		}
+		if err != nil {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			if len(remaining) > 0 && len(remaining) < len(frame) && isDesktopBridgeWriteTimeout(err) {
+				// Preserve the unwritten tail of this line so subsequent writes
+				// complete the NDJSON record cleanly instead of splicing frames.
+				c.pending = append([]byte(nil), remaining...)
+			}
+			return 0, 0, err
+		}
+		if n == 0 {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			return 0, 0, io.ErrShortWrite
+		}
+	}
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	if !c.backpressuredSince.IsZero() {
+		now := c.nowTime()
+		recoveredFor := now.Sub(c.backpressuredSince)
+		if recoveredFor < 0 {
+			recoveredFor = 0
+		}
+		recoveredTimeouts := c.backpressureTimeouts
+		c.backpressuredSince = time.Time{}
+		c.lastBackpressureLog = time.Time{}
+		c.backpressureTimeouts = 0
+		c.suppressedBackpressure = 0
+		return recoveredFor, recoveredTimeouts, nil
+	}
+	return 0, 0, nil
+}
+
+func (c *desktopBridgeClient) recordWriteTimeout(alwaysLog bool) desktopBridgeBackpressureEvent {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	now := c.nowTime()
+	if c.backpressuredSince.IsZero() {
+		c.backpressuredSince = now
+		c.lastBackpressureLog = now
+		c.backpressureTimeouts = 1
+		c.suppressedBackpressure = 0
+		return desktopBridgeBackpressureEvent{
+			shouldLog:    true,
+			timeoutCount: 1,
+			pendingBytes: len(c.pending),
+		}
+	}
+	c.backpressureTimeouts++
+	logInterval := c.backpressureLogInterval
+	if logInterval <= 0 {
+		logInterval = desktopBridgeBackpressureLogInterval
+	}
+	if alwaysLog || now.Sub(c.lastBackpressureLog) >= logInterval {
+		suppressed := c.suppressedBackpressure
+		c.lastBackpressureLog = now
+		c.suppressedBackpressure = 0
+		bpFor := now.Sub(c.backpressuredSince)
+		if bpFor < 0 {
+			bpFor = 0
+		}
+		return desktopBridgeBackpressureEvent{
+			shouldLog:        true,
+			backpressuredFor: bpFor,
+			timeoutCount:     c.backpressureTimeouts,
+			suppressedCount:  suppressed,
+			pendingBytes:     len(c.pending),
+		}
+	}
+	c.suppressedBackpressure++
+	return desktopBridgeBackpressureEvent{
+		shouldLog:    false,
+		timeoutCount: c.backpressureTimeouts,
+		pendingBytes: len(c.pending),
+	}
+}
+
+func (c *desktopBridgeClient) writeJSON(value any) (time.Duration, int, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return 0, 0, err
+	}
+	raw = append(raw, '\n')
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeFrameLocked(raw)
+}
+
+func (c *desktopBridgeClient) sendStatus(current desktopStatus) (time.Duration, int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if len(c.pending) == 0 && c.lastSent != nil && desktopStatusEqual(current, *c.lastSent) {
+		return 0, 0, nil
+	}
+	raw, err := json.Marshal(current)
+	if err != nil {
+		return 0, 0, err
+	}
+	raw = append(raw, '\n')
+	recoveredFor, recoveredTimeouts, err := c.writeFrameLocked(raw)
+	if err != nil {
+		return 0, 0, err
+	}
 	snapshot := current
 	snapshot.ComputerUseApps = cloneComputerUseApps(current.ComputerUseApps)
 	c.lastSent = &snapshot
-	return nil
+	return recoveredFor, recoveredTimeouts, nil
 }
 
 // desktopBridge serves the local control plane (Unix domain socket on macOS/Linux,
@@ -89,16 +285,21 @@ func (c *desktopBridgeClient) sendStatus(current desktopStatus) error {
 // shells may detach and reconnect across app updates without terminating the
 // Daemon or its running Operations.
 type desktopBridge struct {
-	socketPath        string
-	tokenPath         string
-	identity          desktopIdentity
-	statusInterval    time.Duration
-	orphanTimeout     time.Duration
-	permissionTimeout time.Duration
-	handshakeTimeout  time.Duration
-	now               func() time.Time
-	verifyPeer        func(net.Conn) error
-	authSem           chan struct{}
+	socketPath               string
+	tokenPath                string
+	identity                 desktopIdentity
+	statusInterval           time.Duration
+	orphanTimeout            time.Duration
+	permissionTimeout        time.Duration
+	handshakeTimeout         time.Duration
+	writeTimeout             time.Duration
+	backpressureWriteTimeout time.Duration
+	backpressureLogInterval  time.Duration
+	now                      func() time.Time
+	verifyPeer               func(net.Conn) error
+	inspectPeer              func(net.Conn) desktopPeerIdentity
+	isPeerAlive              func(desktopPeerIdentity) bool
+	authSem                  chan struct{}
 
 	mu                       sync.Mutex
 	listener                 net.Listener
@@ -106,8 +307,11 @@ type desktopBridge struct {
 	authToken                string
 	started                  bool
 	closed                   bool
+	loopCtx                  context.Context
 	loopCancel               context.CancelFunc
 	active                   *desktopBridgeClient
+	lastClientPeer           desktopPeerIdentity
+	lastClientExplicitDetach bool
 	handshaking              map[net.Conn]struct{}
 	clientEpoch              uint64
 	permissions              bool
@@ -149,23 +353,48 @@ func newDesktopBridge(opts desktopBridgeOptions) *desktopBridge {
 	if handshakeTimeout <= 0 {
 		handshakeTimeout = desktopBridgeHandshakeTimeout
 	}
+	writeTimeout := opts.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = desktopBridgeWriteTimeout
+	}
+	backpressureWriteTimeout := opts.BackpressureWriteTimeout
+	if backpressureWriteTimeout <= 0 {
+		backpressureWriteTimeout = desktopBridgeBackpressureWriteTimeout
+	}
+	backpressureLogInterval := opts.BackpressureLogInterval
+	if backpressureLogInterval <= 0 {
+		backpressureLogInterval = desktopBridgeBackpressureLogInterval
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	inspectPeerFn := opts.InspectPeer
+	if inspectPeerFn == nil {
+		inspectPeerFn = inspectDesktopPeer
+	}
+	isPeerAliveFn := opts.IsPeerAlive
+	if isPeerAliveFn == nil {
+		isPeerAliveFn = isDesktopPeerAlive
+	}
 	return &desktopBridge{
-		socketPath:        strings.TrimSpace(opts.SocketPath),
-		tokenPath:         strings.TrimSpace(opts.TokenPath),
-		identity:          opts.Identity,
-		statusInterval:    interval,
-		orphanTimeout:     orphan,
-		permissionTimeout: permTimeout,
-		handshakeTimeout:  handshakeTimeout,
-		now:               nowFn,
-		verifyPeer:        verifyDesktopPeer,
-		authSem:           make(chan struct{}, desktopBridgeMaxPendingAuth),
-		handshaking:       map[net.Conn]struct{}{},
-		pending:           map[string]chan desktopLine{},
+		socketPath:               strings.TrimSpace(opts.SocketPath),
+		tokenPath:                strings.TrimSpace(opts.TokenPath),
+		identity:                 opts.Identity,
+		statusInterval:           interval,
+		orphanTimeout:            orphan,
+		permissionTimeout:        permTimeout,
+		handshakeTimeout:         handshakeTimeout,
+		writeTimeout:             writeTimeout,
+		backpressureWriteTimeout: backpressureWriteTimeout,
+		backpressureLogInterval:  backpressureLogInterval,
+		now:                      nowFn,
+		verifyPeer:               verifyDesktopPeer,
+		inspectPeer:              inspectPeerFn,
+		isPeerAlive:              isPeerAliveFn,
+		authSem:                  make(chan struct{}, desktopBridgeMaxPendingAuth),
+		handshaking:              map[net.Conn]struct{}{},
+		pending:                  map[string]chan desktopLine{},
 	}
 }
 
@@ -241,6 +470,7 @@ func (b *desktopBridge) Start(ctx context.Context, source desktopStatusSource, s
 	b.listener = tr.listener
 	b.ownedSocket = true
 	b.started = true
+	b.loopCtx = loopCtx
 	b.loopCancel = loopCancel
 	b.statusSource = source
 	b.shutdown = shutdown
@@ -385,21 +615,37 @@ func (b *desktopBridge) handleConnection(ctx context.Context, conn net.Conn, sou
 	hello, ok := b.authenticateHandshake(conn, lines, b.currentAuthToken())
 	<-b.authSem
 
+	if !ok {
+		b.mu.Lock()
+		delete(b.handshaking, conn)
+		b.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	configureDesktopBridgeConn(conn)
+	peer := b.inspectPeer(conn)
+
 	b.mu.Lock()
 	delete(b.handshaking, conn)
-	if !ok || b.closed {
+	if b.closed {
 		b.mu.Unlock()
 		_ = conn.Close()
 		return
 	}
 	b.clientEpoch++
 	client := &desktopBridgeClient{
-		id:      b.clientEpoch,
-		conn:    conn,
-		encoder: json.NewEncoder(conn),
+		id:                       b.clientEpoch,
+		conn:                     conn,
+		peer:                     peer,
+		writeTimeout:             b.writeTimeout,
+		backpressureWriteTimeout: b.backpressureWriteTimeout,
+		backpressureLogInterval:  b.backpressureLogInterval,
+		now:                      b.now,
 	}
 	prev := b.active
 	b.active = client
+	b.lastClientPeer = peer
+	b.lastClientExplicitDetach = false
 	b.permissions = slices.Contains(hello.Features, desktopPermissionsFeature)
 	b.failPendingLocked()
 	b.mu.Unlock()
@@ -442,14 +688,110 @@ func (b *desktopBridge) authenticateHandshake(conn net.Conn, lines *bufio.Scanne
 	return line, true
 }
 
+func (b *desktopBridge) isClientLiveForLogging(client *desktopBridgeClient) bool {
+	if client.detached.Load() {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.active != client {
+		return false
+	}
+	return b.loopCtx == nil || b.loopCtx.Err() == nil
+}
+
+func (b *desktopBridge) logWriteRecovered(client *desktopBridgeClient, op string, recoveredFor time.Duration, timeoutCount int) {
+	if timeoutCount <= 0 {
+		return
+	}
+	slog.Info("desktop_bridge.write_recovered",
+		"op", op,
+		"client_id", client.id,
+		"peer_pid", client.peer.PID,
+		"backpressured_for", recoveredFor.String(),
+		"timeout_count", timeoutCount,
+	)
+}
+
+func (b *desktopBridge) handleWriteError(client *desktopBridgeClient, op string, err error) {
+	if err == nil {
+		return
+	}
+	if isDesktopBridgeWriteTimeout(err) {
+		if b.isClientLiveForLogging(client) {
+			ev := client.recordWriteTimeout(op != "status")
+			if ev.shouldLog {
+				attrs := []any{
+					"op", op,
+					"client_id", client.id,
+					"peer_pid", client.peer.PID,
+					"timeout", true,
+					"disconnect", false,
+					"pending_bytes", ev.pendingBytes,
+					"timeout_count", ev.timeoutCount,
+					"error", err,
+				}
+				if ev.timeoutCount > 1 {
+					attrs = append(attrs,
+						"backpressured_for", ev.backpressuredFor.String(),
+						"suppressed_count", ev.suppressedCount,
+					)
+				}
+				slog.Warn("desktop_bridge.write_failed", attrs...)
+			}
+		}
+		return
+	}
+	if b.isClientLiveForLogging(client) {
+		slog.Warn("desktop_bridge.write_failed",
+			"op", op,
+			"client_id", client.id,
+			"peer_pid", client.peer.PID,
+			"timeout", false,
+			"disconnect", true,
+			"error", err,
+		)
+	}
+	_ = client.conn.Close()
+	b.dropClient(client)
+}
+
+func (b *desktopBridge) sendClientStatus(client *desktopBridgeClient, current desktopStatus, op string) error {
+	recoveredFor, recoveredTimeouts, err := client.sendStatus(current)
+	if err != nil {
+		b.handleWriteError(client, op, err)
+		return err
+	}
+	b.logWriteRecovered(client, op, recoveredFor, recoveredTimeouts)
+	return nil
+}
+
+func (b *desktopBridge) writeClientJSON(client *desktopBridgeClient, op string, value any) error {
+	recoveredFor, recoveredTimeouts, err := client.writeJSON(value)
+	if err != nil {
+		b.handleWriteError(client, op, err)
+		return err
+	}
+	b.logWriteRecovered(client, op, recoveredFor, recoveredTimeouts)
+	return nil
+}
+
 func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeClient, lines *bufio.Scanner, source desktopStatusSource) {
+	disconnectReason := "eof"
 	defer func() {
 		_ = client.conn.Close()
-		b.dropClient(client)
+		if b.dropClient(client) && ctx.Err() == nil && disconnectReason != "detached" && disconnectReason != "write_error" {
+			slog.Info("desktop_bridge.client_disconnected",
+				"client_id", client.id,
+				"peer_pid", client.peer.PID,
+				"reason", disconnectReason,
+			)
+		}
 	}()
 
 	if source != nil {
-		if err := client.sendStatus(buildDesktopStatus(source, b.identity)); err != nil {
+		if err := b.sendClientStatus(client, buildDesktopStatus(source, b.identity), "initial_status"); err != nil && !isDesktopBridgeWriteTimeout(err) {
+			disconnectReason = "write_error"
 			return
 		}
 	}
@@ -461,7 +803,11 @@ func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeCl
 			continue
 		}
 		if detached := b.receive(client, line); detached {
-			slog.Info("desktop_bridge.client_detached")
+			disconnectReason = "detached"
+			slog.Info("desktop_bridge.client_detached",
+				"client_id", client.id,
+				"peer_pid", client.peer.PID,
+			)
 			return
 		}
 		if ctx.Err() != nil {
@@ -469,18 +815,25 @@ func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeCl
 		}
 	}
 	if err := lines.Err(); err != nil && !isDesktopBridgeClosedErr(err) && ctx.Err() == nil {
-		slog.Warn("desktop_bridge.read_failed", "error", err)
+		disconnectReason = "read_error"
+		slog.Warn("desktop_bridge.read_failed",
+			"client_id", client.id,
+			"peer_pid", client.peer.PID,
+			"error", err,
+		)
 	}
 }
 
-func (b *desktopBridge) dropClient(client *desktopBridgeClient) {
+func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 	var onDrainExit func()
+	var dropped bool
 	b.mu.Lock()
 	if b.active == client {
 		b.active = nil
 		b.permissions = false
 		b.failPendingLocked()
 		onDrainExit = b.onDrainExit
+		dropped = true
 	}
 	b.mu.Unlock()
 	// If the attached Desktop exits or detaches while holding a reversible
@@ -489,6 +842,7 @@ func (b *desktopBridge) dropClient(client *desktopBridgeClient) {
 	if onDrainExit != nil {
 		onDrainExit()
 	}
+	return dropped
 }
 
 func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (detached bool) {
@@ -500,13 +854,15 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 	switch line.Type {
 	case "network.snapshot", "network.clear":
 		b.mu.Unlock()
-		_ = client.writeJSON(networkSnapshot(line))
+		_ = b.writeClientJSON(client, line.Type, networkSnapshot(line))
 		return false
 	case "hello":
 		b.permissions = slices.Contains(line.Features, desktopPermissionsFeature)
 		b.mu.Unlock()
 		return false
 	case "detach":
+		client.detached.Store(true)
+		b.lastClientExplicitDetach = true
 		b.mu.Unlock()
 		return true
 	case "prepare_shutdown":
@@ -567,7 +923,7 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 			}
 		}
 		if reqID != "" {
-			_ = client.writeJSON(desktopDrainAck{
+			_ = b.writeClientJSON(client, "drain_ack", desktopDrainAck{
 				Type:               "drain_ack",
 				ID:                 reqID,
 				Draining:           draining,
@@ -600,7 +956,7 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 			cb(enabled)
 		}
 		if reqID != "" {
-			_ = client.writeJSON(struct {
+			_ = b.writeClientJSON(client, "world_radio.air_gap_ack", struct {
 				Type    string `json:"type"`
 				ID      string `json:"id"`
 				Enabled bool   `json:"enabled"`
@@ -629,6 +985,7 @@ func (b *desktopBridge) runStatusAndOrphanLoop(ctx context.Context, source deskt
 	defer ticker.Stop()
 
 	var idleDetachedSince time.Time
+	var lastOrphanDeferredLog time.Time
 	var lastObservedEpoch uint64
 
 	for {
@@ -646,6 +1003,8 @@ func (b *desktopBridge) runStatusAndOrphanLoop(ctx context.Context, source deskt
 		client := b.active
 		epoch := b.clientEpoch
 		closed := b.closed
+		lastPeer := b.lastClientPeer
+		explicitDetach := b.lastClientExplicitDetach
 		b.mu.Unlock()
 		if closed {
 			return
@@ -654,19 +1013,19 @@ func (b *desktopBridge) runStatusAndOrphanLoop(ctx context.Context, source deskt
 		if epoch != lastObservedEpoch {
 			lastObservedEpoch = epoch
 			idleDetachedSince = time.Time{}
+			lastOrphanDeferredLog = time.Time{}
 		}
 
 		if client != nil {
 			idleDetachedSince = time.Time{}
-			if err := client.sendStatus(current); err != nil {
-				_ = client.conn.Close()
-				b.dropClient(client)
-			}
+			lastOrphanDeferredLog = time.Time{}
+			_ = b.sendClientStatus(client, current, "status")
 			continue
 		}
 
 		if current.ActiveOperations > 0 || current.ActiveModelInvokes > 0 {
 			idleDetachedSince = time.Time{}
+			lastOrphanDeferredLog = time.Time{}
 			continue
 		}
 		if b.orphanTimeout <= 0 {
@@ -677,8 +1036,24 @@ func (b *desktopBridge) runStatusAndOrphanLoop(ctx context.Context, source deskt
 			idleDetachedSince = now
 			continue
 		}
-		if now.Sub(idleDetachedSince) >= b.orphanTimeout {
-			slog.Info("desktop_bridge.orphan_idle_timeout", "idle_for", now.Sub(idleDetachedSince).String())
+		idleFor := now.Sub(idleDetachedSince)
+		if idleFor >= b.orphanTimeout {
+			if !explicitDetach && lastPeer.PID > 1 && b.isPeerAlive(lastPeer) {
+				if lastOrphanDeferredLog.IsZero() || now.Sub(lastOrphanDeferredLog) >= b.orphanTimeout {
+					slog.Info("desktop_bridge.orphan_idle_deferred",
+						"idle_for", idleFor.String(),
+						"peer_pid", lastPeer.PID,
+						"reason", "desktop_peer_alive",
+					)
+					lastOrphanDeferredLog = now
+				}
+				continue
+			}
+			slog.Info("desktop_bridge.orphan_idle_timeout",
+				"idle_for", idleFor.String(),
+				"explicit_detach", explicitDetach,
+				"peer_pid", lastPeer.PID,
+			)
 			b.requestShutdown("desktop_orphan_timeout")
 			return
 		}
