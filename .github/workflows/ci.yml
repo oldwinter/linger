@@ -108,6 +108,10 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # Give @linger/web ESLint + TypeScript enough V8 heap headroom under
+      # concurrent static checks to avoid 4 GB default heap OOM flakes.
+      NODE_OPTIONS: --max-old-space-size=6144
     steps:
       - uses: actions/checkout@v7
         with:
