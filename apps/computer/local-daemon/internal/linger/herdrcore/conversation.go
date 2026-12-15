@@ -23,6 +23,8 @@ type Conversation struct {
 	Entries []ConversationEntry `json:"entries"`
 }
 
+// ConversationEntry is a visible message, tool invocation, code snippet or
+// patch. ID is stable across reads while the session file is append-only.
 type ConversationEntry struct {
 	ID     string `json:"id"`
 	Kind   string `json:"kind"`
@@ -39,6 +41,7 @@ type BlockedPrompt struct {
 	StatusMS  uint64 `json:"status_ms"`
 }
 
+// Matches reports whether the terminal is still waiting on this exact prompt.
 func (prompt BlockedPrompt) Matches(term Terminal) bool {
 	return term.State == TerminalStateLive && term.Status != nil && term.Status.State == StatusBlocked &&
 		term.CreatedMS == prompt.CreatedMS && term.Turn == prompt.Turn &&
