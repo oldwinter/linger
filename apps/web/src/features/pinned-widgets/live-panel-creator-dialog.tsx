@@ -218,7 +218,7 @@ export function LivePanelCreatorDialog({
                   className={cn(
                     LIVE_PANEL_TEMPLATE_CARD_CLASS,
                     selected
-                      ? "border-primary bg-primary/8"
+                      ? "border-primary bg-primary/10"
                       : "border-border bg-card hover:bg-app-hover",
                   )}
                   data-testid={`live-panel-template-${option.kind}`}
@@ -256,7 +256,7 @@ export function LivePanelCreatorDialog({
               {t(m.creatorPromptLabel)}
             </span>
             <textarea
-              className="min-h-18 w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-h-20 w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-autofocus=""
               data-testid="live-panel-creator-prompt"
               maxLength={600}

@@ -153,7 +153,7 @@ export function LivePanelBlockReplyPopover({
         <div className="flex flex-wrap gap-1.5">
           {presets.map((preset) => (
             <button
-              className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-app-border-interactive hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
               data-voice-risk={preset.voiceRisk}
               disabled={busy}
               key={preset.id}

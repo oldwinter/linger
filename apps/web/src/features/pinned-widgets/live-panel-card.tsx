@@ -691,7 +691,7 @@ export function LivePanelCard({
               <h2 className="truncate text-sm font-semibold text-foreground">
                 {widget.title}
               </h2>
-              <span className="inline-flex shrink-0 items-center rounded-full border border-primary/25 bg-primary/8 px-1.5 py-0.25 text-[10px] font-medium text-primary">
+              <span className="inline-flex shrink-0 items-center rounded-full border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
                 {t(m.livePanelBadge)}
               </span>
             </div>
@@ -713,7 +713,7 @@ export function LivePanelCard({
                 {freshnessText}
               </span>
               {boundRoutine ? (
-                <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.25 text-[10px] font-medium text-foreground">
+                <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
                   {t(m.automationBoundPrefix, { name: boundRoutine.name })}
                 </span>
               ) : null}

@@ -368,4 +368,18 @@ expect_rejected 'missing published migration: apps/teamhub/migrations/00965_btw_
 rm "$fixture_repository/apps/teamhub/migrations/00966_btw_stealth_side_chats.sql"
 expect_rejected 'missing published migration: apps/teamhub/migrations/00965_btw_stealth_side_chats.sql'
 
+new_repository renumbered_collision_01007
+printf '%s\n' '-- +goose Up' 'SELECT 1007;' >"$fixture_repository/apps/teamhub/migrations/01007_trust_a2a_and_team_bots.sql"
+cp "$script_dir/../migrations/01008_live_panels_and_shares.sql" "$fixture_repository/apps/teamhub/migrations/01007_live_panels_and_shares.sql"
+git -C "$fixture_repository" add .
+git -C "$fixture_repository" commit -qm "colliding-01007"
+git -C "$fixture_repository" branch -f target HEAD
+mv "$fixture_repository/apps/teamhub/migrations/01007_live_panels_and_shares.sql" \
+  "$fixture_repository/apps/teamhub/migrations/01008_live_panels_and_shares.sql"
+(cd "$fixture_repository" && bash "$checker" target) >/dev/null
+printf 'SELECT 1;\n' >>"$fixture_repository/apps/teamhub/migrations/01008_live_panels_and_shares.sql"
+expect_rejected 'missing published migration: apps/teamhub/migrations/01007_live_panels_and_shares.sql'
+rm "$fixture_repository/apps/teamhub/migrations/01008_live_panels_and_shares.sql"
+expect_rejected 'missing published migration: apps/teamhub/migrations/01007_live_panels_and_shares.sql'
+
 printf 'PASS: migration history preserves target SQL and rejects stale or colliding versions\n'

@@ -409,7 +409,7 @@ export function PinnedWidgetsPage() {
               ] as const
             ).map((tpl) => (
               <button
-                className="flex items-center gap-2 rounded-xl border border-border bg-app-surface px-3 py-2 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-app-hover"
+                className="flex items-center gap-2 rounded-xl border border-border bg-app-surface px-3 py-2 text-xs font-medium text-foreground transition-colors hover:border-app-border-interactive hover:bg-app-hover"
                 key={tpl.kind}
                 onClick={() => {
                   setCreatorTemplate(tpl.kind);

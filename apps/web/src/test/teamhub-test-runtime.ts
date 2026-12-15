@@ -675,6 +675,10 @@ function notFound(code: string) {
   return teamHubErrorResponse(404, code);
 }
 
+function notImplemented(message: string) {
+  return teamHubErrorResponse(501, "NOT_IMPLEMENTED", message);
+}
+
 function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
   installLocalAiTestSeedRoutes(server);
   const findRoom = (roomId: string) =>
@@ -1904,16 +1908,10 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       desktop_pinned_count: 0,
     }))
     .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>
-      teamHubErrorResponse(
-        501,
-        "NOT_IMPLEMENTED",
-        "Briefing context endpoint is not implemented yet",
-      ),
+      notImplemented("Briefing context endpoint is not implemented yet"),
     )
     .on("POST", "/v0/tenants/{tenantId}/voice-companion/barge-in", () =>
-      teamHubErrorResponse(
-        501,
-        "NOT_IMPLEMENTED",
+      notImplemented(
         "Voice companion barge-in endpoint is not implemented yet",
       ),
     )
@@ -2496,22 +2494,17 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         seed.workItems.find((item) => item.id === params.workItemId) ??
         notFound("WORK_ITEM_NOT_FOUND"),
     )
-    .on("GET", "/v0/work-items/{workItemId}/comments", ({ params }) => {
-      const exists = seed.workItems.some(
-        (item) => item.id === params.workItemId,
-      );
-      return exists ? page([]) : notFound("WORK_ITEM_NOT_FOUND");
-    })
-    .on("GET", "/v0/work-items/{workItemId}/subscriptions", ({ params }) => {
-      const exists = seed.workItems.some(
-        (item) => item.id === params.workItemId,
-      );
-      return exists ? { items: [] } : notFound("WORK_ITEM_NOT_FOUND");
-    })
-    .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
-      items: [],
-      page: { has_more: false },
-    }))
+    .on("GET", "/v0/work-items/{workItemId}/comments", ({ params }) =>
+      seed.workItems.some((item) => item.id === params.workItemId)
+        ? page([])
+        : notFound("WORK_ITEM_NOT_FOUND"),
+    )
+    .on("GET", "/v0/work-items/{workItemId}/subscriptions", ({ params }) =>
+      seed.workItems.some((item) => item.id === params.workItemId)
+        ? { items: [] }
+        : notFound("WORK_ITEM_NOT_FOUND"),
+    )
+    .on("GET", "/v0/work-items/{workItemId}/timeline", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/team-md", ({ params }) =>
       params.roomId === "room-all" ? seedTeamMd : notFound("NOT_FOUND"),
     )

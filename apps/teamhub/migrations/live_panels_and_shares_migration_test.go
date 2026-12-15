@@ -9,17 +9,17 @@ import (
 func TestLivePanelsAndSharesMigration(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("01007_live_panels_and_shares.sql")
+	raw, err := os.ReadFile("01008_live_panels_and_shares.sql")
 	if err != nil {
-		t.Fatalf("read 01005_live_panels_and_shares.sql: %v", err)
+		t.Fatalf("read 01008_live_panels_and_shares.sql: %v", err)
 	}
 	content := string(raw)
 	upPart, downPart, ok := strings.Cut(content, "-- +goose Down")
 	if !ok {
-		t.Fatal("01005_live_panels_and_shares.sql missing -- +goose Down section")
+		t.Fatal("01008_live_panels_and_shares.sql missing -- +goose Down section")
 	}
 	if !strings.Contains(upPart, "-- +goose Up") {
-		t.Fatal("01005_live_panels_and_shares.sql missing -- +goose Up header")
+		t.Fatal("01008_live_panels_and_shares.sql missing -- +goose Up header")
 	}
 
 	for _, needle := range []string{

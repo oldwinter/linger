@@ -409,7 +409,7 @@ export function LivePanelShareDialog({
                       <span className="truncate font-medium text-foreground">
                         {share.title}
                       </span>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.25 text-[10px] text-muted-foreground">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
                         <Icon
                           icon={
                             share.allow_team_live_refresh
