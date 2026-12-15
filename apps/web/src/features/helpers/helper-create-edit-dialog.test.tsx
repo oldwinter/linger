@@ -859,7 +859,7 @@ describe("HelperCreateEditDialog", () => {
         new_helper?: { instructions?: string };
       }> = [];
 
-      runtime.server.on("GET", "/v0/tenants/{tenantId}/computers", () =>
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
         makeReadyComputerResponse(),
       );
       runtime.server.on(
