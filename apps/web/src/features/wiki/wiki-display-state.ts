@@ -16,6 +16,7 @@ import type {
   TeamHubWikiPageDisplayStatesResponse,
 } from "@/features/teamhub/teamhub-types";
 import type { WikiGraphData } from "@/features/memory/wiki-graph-model";
+import type { Translate } from "@/i18n/language";
 
 import {
   clearAllWikiDisplayState,
@@ -80,6 +81,19 @@ export const wikiCollections = {
 export type WikiCollection = keyof typeof wikiCollections;
 export function isWikiCollection(value: string): value is WikiCollection {
   return Object.hasOwn(wikiCollections, value);
+}
+
+export function formatWikiCollectionLabel(
+  collection: string,
+  t: Translate,
+): string {
+  const normalized = collection.trim().toLowerCase();
+  if (isWikiCollection(normalized)) {
+    return t(wikiCollections[normalized].label);
+  }
+  if (normalized === "people") return t(wikiCollections.contacts.label);
+  if (normalized === "companies") return t(wikiCollections.clients.label);
+  return collection;
 }
 export function wikiPagePath(document: TeamHubDocument) {
   return (

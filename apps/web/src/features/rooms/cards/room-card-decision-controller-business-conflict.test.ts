@@ -149,6 +149,40 @@ describe("Room card decision business conflicts", () => {
     ).rejects.toMatchObject(conflict);
     expect(onResolved).toHaveBeenCalledWith(authoritative);
   });
+
+  it("refetches the latest message on 409 PAYLOAD_DIGEST_MISMATCH before throwing so retry uses the fresh digest (#1496)", async () => {
+    const updated = pendingRoomCreationMessage();
+    updated.card!.version = 6;
+    const getMessage = vi.fn<TestRouteHandler>(() => updated);
+    const onResolved = vi.fn();
+    const controller = createRoomCardDecisionController({
+      client: decisionClient({
+        decide: () =>
+          teamHubErrorResponse(
+            409,
+            "PAYLOAD_DIGEST_MISMATCH",
+            "Draft payload changed.",
+          ),
+        getMessage,
+      }),
+      onResolved,
+      roomId: "room-1",
+      tenantId: "tenant-1",
+    });
+
+    await expect(
+      controller.decide({
+        decision: "approve",
+        expectedPayloadDigest: "sha256:stale",
+        expectedVersion: 5,
+        messageId: "message-card-1",
+        requestId: "decision-room-1",
+      }),
+    ).rejects.toThrow("The action content changed");
+
+    expect(getMessage).toHaveBeenCalledTimes(1);
+    expect(onResolved).toHaveBeenCalledWith(updated);
+  });
 });
 
 function pendingRoomCreationMessage(): TeamHubMessage {

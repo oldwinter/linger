@@ -652,6 +652,36 @@ describe("RoomMembersSection", () => {
       screen.queryByText(starterAgentMessages.researchName.source),
     ).not.toBeInTheDocument();
   });
+
+  it("deduplicates same-tick double clicks on adding and removing Room members (#1444)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomMembers(runtime);
+    let resolvePut!: (value: unknown) => void;
+    const putSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+    runtime.server.on("PUT", "/v0/rooms/{roomId}/members/{actorId}", putSpy);
+
+    await renderPanel(runtime, { roomId: "room-dm-codex" });
+    await screen.findByRole("region", { name: "Room members" });
+    fireEvent.click(screen.getByRole("button", { name: "Add member" }));
+    const dialog = screen.getByRole("dialog", { name: "Add Room member" });
+    const mayaButton = within(dialog).getByRole("button", {
+      name: /Maya Chen/,
+    });
+
+    fireEvent.click(mayaButton);
+    fireEvent.click(mayaButton);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    resolvePut({
+      actor: runtime.seed.actors.find((actor) => actor.id === "actor-maya")!,
+      joined_at: "2026-12-15T00:00:00Z",
+      role: "member",
+    });
+  });
 });
 
 async function runtimeWithOnlyCurrentMember(

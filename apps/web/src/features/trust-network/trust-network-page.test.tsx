@@ -14,6 +14,7 @@ import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { TrustNetworkPage } from "./trust-network-page";
 import type {
@@ -296,5 +297,90 @@ describe("TrustNetworkPage", () => {
         )
       ).length,
     ).toBeGreaterThan(0);
+  });
+
+  it("deduplicates same-tick invite/consent writes, surfaces 500 errors, and neutralizes unknown peer status (#1493)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    seedTrustEndpoints(runtime);
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/trust-network/peers",
+      () => ({
+        items: [
+          {
+            id: "peer_pending",
+            tenant_id: "tenant_trust",
+            peer_host_id: "host_pending",
+            display_name: "Pending Peer",
+            safety_fingerprint: "FP-PEND",
+            status: "pending_local_consent" as const,
+            created_at: NOW,
+            updated_at: NOW,
+          },
+          {
+            id: "peer_future",
+            tenant_id: "tenant_trust",
+            peer_host_id: "host_future",
+            display_name: "Future Peer",
+            safety_fingerprint: "FP-FUT",
+            status: "suspended_v2" as never,
+            created_at: NOW,
+            updated_at: NOW,
+          },
+        ],
+      }),
+    );
+    let resolveInvite!: (val: unknown) => void;
+    const createInviteSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveInvite = resolve;
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/trust-network/invites",
+      createInviteSpy,
+    );
+    const consentSpy = vi.fn(() =>
+      teamHubErrorResponse(500, "INTERNAL", "consent boom"),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/trust-network/peers/{peerId}/consent",
+      consentSpy,
+    );
+
+    renderTrustPage(runtime);
+    const createBtn = await screen.findByRole("button", {
+      name: "Generate invite & QR",
+    });
+    fireEvent.click(createBtn);
+    fireEvent.click(createBtn);
+    await waitFor(() => expect(createInviteSpy).toHaveBeenCalledTimes(1));
+    resolveInvite({
+      id: "inv_new",
+      tenant_id: "tenant_trust",
+      label: "New",
+      status: "pending",
+      invite_code: "LXTP1-NEW",
+      qr_uri: "lingerx://trust-pair?code=LXTP1-NEW",
+      created_at: NOW,
+      expires_at: NOW,
+    });
+
+    // Unknown forward peer status must NOT be mislabeled Revoked.
+    expect(await screen.findByText("Future Peer")).toBeVisible();
+    expect(screen.getByText("Unknown status")).toBeVisible();
+    expect(screen.queryByText("Revoked")).toBeNull();
+
+    // Consent 500 must surface in error banner instead of throwing unhandledrejection.
+    const approveConsentBtn = screen.getByRole("button", {
+      name: "Approve trust",
+    });
+    fireEvent.click(approveConsentBtn);
+    fireEvent.click(approveConsentBtn);
+    await waitFor(() => expect(consentSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/consent boom/i)).toBeVisible();
   });
 });

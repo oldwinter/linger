@@ -55,7 +55,7 @@ export function RoomHeaderIdentityPill({
   return (
     <div className="flex min-w-0 max-w-full items-center gap-1.5">
       <div
-        className="relative flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full bg-app-surface pl-1 pr-3 shadow-outline transition-colors duration-150 hover:bg-app-hover"
+        className="relative flex h-8 min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-full bg-app-surface pl-1 pr-3 shadow-outline transition-colors duration-150 hover:bg-app-hover"
         title={roomName}
       >
         <button
@@ -105,7 +105,7 @@ export function RoomHeaderIdentityPill({
         </h1>
         {headerPeer && directAgentComputer ? (
           <AgentHostTag
-            className="pointer-events-none"
+            className="pointer-events-none hidden sm:inline-flex"
             identity={directAgentComputer}
           />
         ) : null}

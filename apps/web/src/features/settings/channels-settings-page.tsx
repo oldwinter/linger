@@ -71,7 +71,7 @@ function weChatStatusMeta(
     case "error":
       return { label: t(channelsMessages.statusError), tone: "danger" };
     default:
-      return { tone: "neutral" };
+      return { label: t(channelsMessages.statusUnknown), tone: "neutral" };
   }
 }
 
@@ -660,6 +660,7 @@ export function ChannelsSettingsPage() {
   const [searchParams] = useSearchParams();
   const [pairingOpen, setPairingOpen] = useState(false);
   const [actionError, setActionError] = useState(false);
+  const actionInFlightRef = useRef(false);
   const imessage = useDesktopIMessage();
   const imessageStatus = imessage?.status;
 
@@ -696,6 +697,9 @@ export function ChannelsSettingsPage() {
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY }),
     onError: () => setActionError(true),
+    onSettled: () => {
+      actionInFlightRef.current = false;
+    },
   });
 
   const disconnectMutation = useMutation({
@@ -709,6 +713,9 @@ export function ChannelsSettingsPage() {
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY }),
     onError: () => setActionError(true),
+    onSettled: () => {
+      actionInFlightRef.current = false;
+    },
   });
 
   const handleWeChatConnected = useCallback(() => {
@@ -763,8 +770,16 @@ export function ChannelsSettingsPage() {
             disconnecting={disconnectMutation.isPending}
             loading={channelsQuery.isPending}
             onConnect={() => setPairingOpen(true)}
-            onDisconnect={() => disconnectMutation.mutate()}
-            onToggle={(enabled) => toggleMutation.mutate(enabled)}
+            onDisconnect={() => {
+              if (actionInFlightRef.current) return;
+              actionInFlightRef.current = true;
+              disconnectMutation.mutate();
+            }}
+            onToggle={(enabled) => {
+              if (actionInFlightRef.current) return;
+              actionInFlightRef.current = true;
+              toggleMutation.mutate(enabled);
+            }}
             status={wechatStatus}
             statusError={wechatError}
           />

@@ -4,7 +4,7 @@ import {
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -247,6 +247,7 @@ function KeySection({
   const queryClient = useQueryClient();
   const saved = backend.key_state !== "none";
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+  const removeInFlightRef = useRef(false);
   const remove = useMutation({
     mutationFn: () =>
       teamHubDone(
@@ -257,6 +258,9 @@ function KeySection({
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: webSearchQueryKey });
       setConfirmRemoveOpen(false);
+    },
+    onSettled: () => {
+      removeInFlightRef.current = false;
     },
   });
   return (
@@ -308,7 +312,11 @@ function KeySection({
               <Button
                 data-voice-risk="never"
                 loading={remove.isPending}
-                onClick={() => remove.mutate()}
+                onClick={() => {
+                  if (removeInFlightRef.current) return;
+                  removeInFlightRef.current = true;
+                  remove.mutate();
+                }}
                 tone="danger"
               >
                 {t(m.removeKey)}
@@ -343,6 +351,7 @@ function DefaultSection({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const chosen = list.chosen_default_search === backend.id;
+  const changeInFlightRef = useRef(false);
   const change = useMutation({
     mutationFn: (makeDefault: boolean) =>
       teamHubData(
@@ -354,6 +363,9 @@ function DefaultSection({
       ),
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: webSearchQueryKey }),
+    onSettled: () => {
+      changeInFlightRef.current = false;
+    },
   });
   const text = t(
     chosen
@@ -371,7 +383,11 @@ function DefaultSection({
       {chosen ? (
         <Button
           loading={change.isPending}
-          onClick={() => change.mutate(false)}
+          onClick={() => {
+            if (changeInFlightRef.current) return;
+            changeInFlightRef.current = true;
+            change.mutate(false);
+          }}
           tone="secondary"
         >
           {t(m.clearDefault)}
@@ -379,7 +395,11 @@ function DefaultSection({
       ) : backend.status === "ready" ? (
         <Button
           loading={change.isPending}
-          onClick={() => change.mutate(true)}
+          onClick={() => {
+            if (changeInFlightRef.current) return;
+            changeInFlightRef.current = true;
+            change.mutate(true);
+          }}
           tone="secondary"
         >
           {t(m.makeDefault)}

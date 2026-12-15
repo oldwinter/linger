@@ -399,12 +399,24 @@ describe("Room card decision controller payload digest lock", () => {
     expect(onResolved).toHaveBeenCalledTimes(1);
   });
 
-  it("refuses PAYLOAD_DIGEST_MISMATCH without treating 409 as an idempotent replay", async () => {
-    const getMessage = vi.fn<TestRouteHandler>(() => {
-      throw new Error(
-        "should not fetch authoritative replay on digest mismatch",
-      );
-    });
+  it("refuses PAYLOAD_DIGEST_MISMATCH after refreshing the latest card without treating 409 as an idempotent replay", async () => {
+    const refreshed: TeamHubMessage = {
+      attachments: [],
+      author: { ...agent, tenant_id: "tenant_1" },
+      card: editableEmailCard({
+        payload_digest:
+          "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        version: 2,
+      }),
+      created_at: "2026-12-15T10:00:00Z",
+      id: "message_1",
+      message_kind: "conversation",
+      raw_message: "Send email",
+      room_id: "room_1",
+      segments: [{ content: "Send email", type: "text" }],
+      tenant_id: "tenant_1",
+    };
+    const getMessage = vi.fn<TestRouteHandler>(() => refreshed);
     const server = new TeamHubTestServer();
     server.on("POST", "/v0/decisions/{decisionId}", () =>
       teamHubErrorResponse(
@@ -439,7 +451,7 @@ describe("Room card decision controller payload digest lock", () => {
       "The action content changed after this approval card was shown.",
     );
 
-    expect(getMessage).not.toHaveBeenCalled();
-    expect(onResolved).not.toHaveBeenCalled();
+    expect(getMessage).toHaveBeenCalledTimes(1);
+    expect(onResolved).toHaveBeenCalledExactlyOnceWith(refreshed);
   });
 });

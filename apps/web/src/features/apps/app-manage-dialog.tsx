@@ -6,7 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -199,6 +199,7 @@ function ConnectionRow({
   const queryClient = useQueryClient();
   const t = useT();
   const needsReconnecting = externalConnectionNeedsAttention(connection);
+  const statusCheckInFlightRef = useRef(false);
   const statusCheck = useMutation({
     mutationFn: () =>
       client.createExternalConnectionStatusCheck(
@@ -209,6 +210,9 @@ function ConnectionRow({
       queryClient.invalidateQueries({
         queryKey: externalConnectionsQueryKey(),
       }),
+    onSettled: () => {
+      statusCheckInFlightRef.current = false;
+    },
   });
   // TeamHub clears the request once the check writes its result.
   const checking = Boolean(connection.status_check_requested_at);
@@ -261,7 +265,11 @@ function ConnectionRow({
               account,
             })}
             disabled={statusCheck.isPending || checking}
-            onClick={() => statusCheck.mutate()}
+            onClick={() => {
+              if (statusCheckInFlightRef.current) return;
+              statusCheckInFlightRef.current = true;
+              statusCheck.mutate();
+            }}
             size="compactIcon"
             title={t(unconfirmed ? m.checkAgain : m.checkConnection)}
             tone="ghost"
@@ -381,6 +389,8 @@ function ConnectionWritePolicies({
     ...externalConnectionAgentAccessQueryOptions(client, connection.id),
     enabled: expanded,
   });
+  const updateDefaultInFlightRef = useRef(false);
+  const updateAgentInFlightRef = useRef<Set<string>>(new Set());
   const updateDefault = useMutation({
     mutationFn: ({
       applyToExisting,
@@ -420,6 +430,9 @@ function ConnectionWritePolicies({
           : []),
       ]);
     },
+    onSettled: () => {
+      updateDefaultInFlightRef.current = false;
+    },
   });
   const update = useMutation({
     mutationFn: ({
@@ -439,7 +452,8 @@ function ConnectionWritePolicies({
     onMutate: () => {
       setAppliedToAll(false);
     },
-    onSettled: async () => {
+    onSettled: async (_data, _error, variables) => {
+      updateAgentInFlightRef.current.delete(variables.agentActorId);
       await queryClient.invalidateQueries({
         queryKey: externalConnectionAgentAccessQueryKey(connection.id),
       });
@@ -490,7 +504,12 @@ function ConnectionWritePolicies({
                 className="min-h-0 h-7 shrink-0 rounded-md border border-input bg-background px-2 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
                 disabled={isMutating}
                 onValueChange={(next) => {
-                  if (!isKnownWritePolicy(next)) return;
+                  if (
+                    !isKnownWritePolicy(next) ||
+                    updateDefaultInFlightRef.current
+                  )
+                    return;
+                  updateDefaultInFlightRef.current = true;
                   setPendingApplyAllPolicy(null);
                   setApplyConfirmError(null);
                   updateDefault.mutate({
@@ -592,7 +611,17 @@ function ConnectionWritePolicies({
                         className="min-h-0 h-7 shrink-0 rounded-md border border-input bg-background px-2 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
                         disabled={isMutating}
                         onValueChange={(next) => {
-                          if (!isKnownWritePolicy(next)) return;
+                          if (
+                            !isKnownWritePolicy(next) ||
+                            updateAgentInFlightRef.current.has(
+                              agent.agent_actor_id,
+                            )
+                          ) {
+                            return;
+                          }
+                          updateAgentInFlightRef.current.add(
+                            agent.agent_actor_id,
+                          );
                           update.mutate({
                             agentActorId: agent.agent_actor_id,
                             writePolicy: next,
@@ -653,6 +682,8 @@ function ConnectionWritePolicies({
             setPendingApplyAllPolicy(null);
           }}
           onConfirm={() => {
+            if (updateDefaultInFlightRef.current) return;
+            updateDefaultInFlightRef.current = true;
             setApplyConfirmError(null);
             updateDefault.mutate({
               applyToExisting: true,
@@ -675,6 +706,7 @@ function AutoReminders({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const t = useT();
+  const updateInFlightRef = useRef(false);
   const update = useMutation({
     mutationFn: (enabled: boolean) =>
       client.setExternalConnectionAutoReminders(connection.id, enabled),
@@ -682,6 +714,9 @@ function AutoReminders({
       await queryClient.invalidateQueries({
         queryKey: externalConnectionsQueryKey(),
       });
+    },
+    onSettled: () => {
+      updateInFlightRef.current = false;
     },
   });
   const enabled = update.isPending
@@ -706,7 +741,11 @@ function AutoReminders({
           checked={enabled}
           className="agent-connector-switch"
           disabled={update.isPending}
-          onChange={(event) => update.mutate(event.target.checked)}
+          onChange={(event) => {
+            if (updateInFlightRef.current) return;
+            updateInFlightRef.current = true;
+            update.mutate(event.target.checked);
+          }}
           role="switch"
           type="checkbox"
         />
@@ -731,6 +770,7 @@ export function DisconnectConnectionDialog({
   const queryClient = useQueryClient();
   const t = useT();
   const [disconnected, setDisconnected] = useState(false);
+  const disconnectInFlightRef = useRef(false);
   const disconnect = useMutation({
     mutationFn: () =>
       client.disconnectExternalConnection(connection.id, {
@@ -741,6 +781,9 @@ export function DisconnectConnectionDialog({
       await queryClient.invalidateQueries({
         queryKey: externalConnectionsQueryKey(),
       });
+    },
+    onSettled: () => {
+      disconnectInFlightRef.current = false;
     },
   });
   // The connection is disconnecting until TeamHub revokes the provider
@@ -787,7 +830,11 @@ export function DisconnectConnectionDialog({
           {!disconnected ? (
             <Button
               loading={disconnect.isPending}
-              onClick={() => disconnect.mutate()}
+              onClick={() => {
+                if (disconnectInFlightRef.current) return;
+                disconnectInFlightRef.current = true;
+                disconnect.mutate();
+              }}
               tone="danger"
             >
               {t(m.disconnect)}

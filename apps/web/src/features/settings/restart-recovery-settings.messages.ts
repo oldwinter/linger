@@ -8,6 +8,8 @@ export const restartRecoverySettingsMessages = defineMessages(
     loadFailed: "Could not load restart recovery settings.",
     retry: "Retry",
     saveFailed: "Could not save restart recovery settings. Try again.",
+    adminManagedNotice:
+      "Managed by your organization administrator. Only owners, admins, or security admins can modify restart recovery settings.",
     autoResumeLabel: "Auto-resume interrupted work after restart",
     autoResumeCaption:
       "Automatically continues recently interrupted chats and tasks after an update or unexpected restart.",

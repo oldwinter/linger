@@ -14,7 +14,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -41,7 +41,6 @@ import {
   trustStatusQueryOptions,
   useTrustNetworkMutations,
   type TrustInviteRecord,
-  type TrustPeerRecord,
 } from "./trust-network-queries";
 import { trustNetworkMessages as m } from "./trust-network.messages";
 
@@ -73,7 +72,7 @@ function defaultSlotRange(): { start: string; end: string } {
 }
 
 function peerStatusTone(
-  status: TrustPeerRecord["status"],
+  status: string,
 ): "danger" | "info" | "neutral" | "success" | "warning" {
   switch (status) {
     case "active":
@@ -84,6 +83,79 @@ function peerStatusTone(
       return "info";
     case "revoked":
       return "danger";
+    default:
+      return "neutral";
+  }
+}
+
+function peerStatusMessage(status: string) {
+  switch (status) {
+    case "active":
+      return m.peerStatusActive;
+    case "pending_local_consent":
+      return m.peerStatusPendingLocal;
+    case "pending_remote_consent":
+      return m.peerStatusPendingRemote;
+    case "revoked":
+      return m.peerStatusRevoked;
+    default:
+      return m.peerStatusUnknown;
+  }
+}
+
+function inviteStatusMessage(status: string) {
+  switch (status) {
+    case "pending":
+      return m.inviteStatusPending;
+    case "claimed":
+      return m.inviteStatusClaimed;
+    case "revoked":
+      return m.inviteStatusRevoked;
+    case "expired":
+      return m.inviteStatusExpired;
+    default:
+      return m.statusUnknown;
+  }
+}
+
+function protocolShortMessage(protocol: string) {
+  switch (protocol) {
+    case "schedule_availability":
+      return m.protocolScheduleShort;
+    case "file_transfer":
+      return m.protocolFileShort;
+    case "task_sync":
+      return m.protocolTaskShort;
+    default:
+      return m.protocolUnknown;
+  }
+}
+
+function directionMessage(direction: string) {
+  switch (direction) {
+    case "outbound":
+      return m.directionOutbound;
+    case "inbound":
+      return m.directionInbound;
+    default:
+      return m.statusUnknown;
+  }
+}
+
+function exchangeStatusMessage(status: string) {
+  switch (status) {
+    case "pending_owner_approval":
+      return m.exchangeStatusPendingApproval;
+    case "approved_and_sent":
+      return m.exchangeStatusApprovedSent;
+    case "accepted":
+      return m.exchangeStatusAccepted;
+    case "rejected":
+      return m.exchangeStatusRejected;
+    case "expired":
+      return m.exchangeStatusExpired;
+    default:
+      return m.statusUnknown;
   }
 }
 
@@ -125,6 +197,7 @@ export function TrustNetworkPage() {
     tone: "danger" | "info" | "success";
     text: string;
   } | null>(null);
+  const pendingActionsRef = useRef<Set<string>>(new Set());
   const [inviteLabel, setInviteLabel] = useState("");
   const [inviteTtl, setInviteTtl] = useState("15");
   const [latestInvite, setLatestInvite] = useState<TrustInviteRecord | null>(
@@ -237,59 +310,117 @@ export function TrustNetworkPage() {
   );
   const effectivePeerId = selectedPeerId || activePeers[0]?.id || "";
 
-  async function handleSync() {
+  async function runLockedAction<T>(
+    lockKey: string,
+    fn: () => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    if (pendingActionsRef.current.has(lockKey)) return { ok: false };
+    pendingActionsRef.current.add(lockKey);
     setFeedback(null);
     try {
-      const res = await mutations.syncRelay.mutateAsync();
-      setFeedback({
-        tone: "success",
-        text: t(m.syncedNotice, {
-          claimed: res.claimed_invites,
-          received: res.received_envelopes,
-        }),
-      });
+      const value = await fn();
+      return { ok: true, value };
     } catch (err) {
       setFeedback({ tone: "danger", text: errorMessage(err) });
+      return { ok: false };
+    } finally {
+      pendingActionsRef.current.delete(lockKey);
     }
+  }
+
+  async function handleSync() {
+    const res = await runLockedAction("sync", () =>
+      mutations.syncRelay.mutateAsync(),
+    );
+    if (!res.ok) return;
+    setFeedback({
+      tone: "success",
+      text: t(m.syncedNotice, {
+        claimed: res.value.claimed_invites,
+        received: res.value.received_envelopes,
+      }),
+    });
   }
 
   async function handleCreateInvite(e: FormEvent) {
     e.preventDefault();
-    setFeedback(null);
-    try {
-      const created = await mutations.createInvite.mutateAsync({
+    const res = await runLockedAction("createInvite", () =>
+      mutations.createInvite.mutateAsync({
         label: inviteLabel.trim() || undefined,
         ttl_minutes: Number(inviteTtl) || 15,
-      });
-      setLatestInvite(created);
-      setInviteLabel("");
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setLatestInvite(res.value);
+    setInviteLabel("");
+  }
+
+  async function handleRevokeInvite(inviteId: string) {
+    await runLockedAction(`revokeInvite:${inviteId}`, () =>
+      mutations.revokeInvite.mutateAsync(inviteId),
+    );
   }
 
   async function handleRedeemInvite(e: FormEvent) {
     e.preventDefault();
     if (!redeemInput.trim()) return;
-    setFeedback(null);
-    try {
-      await mutations.redeemInvite.mutateAsync({
+    const res = await runLockedAction("redeemInvite", () =>
+      mutations.redeemInvite.mutateAsync({
         invite_input: redeemInput.trim(),
         display_name: redeemName.trim() || undefined,
-      });
-      setRedeemInput("");
-      setRedeemName("");
-      setFeedback({ tone: "success", text: t(m.redeemedNotice) });
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setRedeemInput("");
+    setRedeemName("");
+    setFeedback({ tone: "success", text: t(m.redeemedNotice) });
+  }
+
+  async function handleRespondConsent(
+    peerId: string,
+    decision: "approve" | "reject",
+  ) {
+    await runLockedAction(`consent:${peerId}`, () =>
+      mutations.respondConsent.mutateAsync({
+        peerId,
+        body: { decision },
+      }),
+    );
+  }
+
+  async function handleRevokePeer(peerId: string) {
+    await runLockedAction(`revokePeer:${peerId}`, () =>
+      mutations.revokePeer.mutateAsync(peerId),
+    );
+  }
+
+  async function handleApproveExchange(
+    exchangeId: string,
+    payloadSha256: string,
+  ) {
+    const res = await runLockedAction(`exchange:${exchangeId}`, () =>
+      mutations.approveExchange.mutateAsync({
+        exchangeId,
+        body: { expected_payload_sha256: payloadSha256 },
+      }),
+    );
+    if (!res.ok) return;
+    setFeedback({
+      tone: "success",
+      text: t(m.approveSuccessNotice),
+    });
+  }
+
+  async function handleRejectExchange(exchangeId: string) {
+    await runLockedAction(`exchange:${exchangeId}`, () =>
+      mutations.rejectExchange.mutateAsync(exchangeId),
+    );
   }
 
   async function handleStageExchange(e: FormEvent) {
     e.preventDefault();
     if (!effectivePeerId) return;
-    setFeedback(null);
-    try {
+    const res = await runLockedAction("stageExchange", async () => {
       if (protocol === "schedule_availability") {
         await mutations.proposeSchedule.mutateAsync({
           peer_id: effectivePeerId,
@@ -324,48 +455,49 @@ export function TrustNetworkPage() {
         setTaskTitle("");
         setTaskNote("");
       }
-      setFeedback({ tone: "success", text: t(m.stagedNotice) });
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+    });
+    if (!res.ok) return;
+    setFeedback({ tone: "success", text: t(m.stagedNotice) });
   }
 
   async function handleCreateGroup(e: FormEvent) {
     e.preventDefault();
     if (!groupTitle.trim()) return;
-    setFeedback(null);
-    try {
+    const res = await runLockedAction("createGroup", () => {
       const memberIds =
         groupMemberIds.length > 0
           ? groupMemberIds
           : activePeers.map((p) => p.id);
-      const created = await mutations.createGroup.mutateAsync({
+      return mutations.createGroup.mutateAsync({
         title: groupTitle.trim(),
         purpose: groupPurpose.trim() || undefined,
         member_peer_ids: memberIds,
         ttl_hours: Number(groupTtlHours) || 48,
       });
-      setSelectedGroupId(created.id);
-      setGroupTitle("");
-      setGroupPurpose("");
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+    });
+    if (!res.ok) return;
+    setSelectedGroupId(res.value.id);
+    setGroupTitle("");
+    setGroupPurpose("");
+  }
+
+  async function handleCloseGroup(groupId: string) {
+    await runLockedAction(`closeGroup:${groupId}`, () =>
+      mutations.closeGroup.mutateAsync(groupId),
+    );
   }
 
   async function handleSendGroupMessage(e: FormEvent) {
     e.preventDefault();
     if (!effectiveGroupId || !groupMsgBody.trim()) return;
-    setFeedback(null);
-    try {
-      await mutations.postGroupMessage.mutateAsync({
+    const res = await runLockedAction("sendGroupMessage", () =>
+      mutations.postGroupMessage.mutateAsync({
         groupId: effectiveGroupId,
         body: { body: groupMsgBody.trim() },
-      });
-      setGroupMsgBody("");
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setGroupMsgBody("");
   }
 
   return (
@@ -593,16 +725,15 @@ export function TrustNetworkPage() {
                         <p className="truncate font-medium text-foreground">
                           {inv.label || inv.id}
                         </p>
-                        <p className="font-mono text-[11px] text-muted-foreground">
-                          {inv.status}
+                        <p className="text-[11px] text-muted-foreground">
+                          {t(inviteStatusMessage(inv.status))}
                         </p>
                       </div>
                       {inv.status === "pending" ? (
                         <Button
                           data-voice-risk="confirm"
-                          onClick={() =>
-                            void mutations.revokeInvite.mutateAsync(inv.id)
-                          }
+                          disabled={mutations.revokeInvite.isPending}
+                          onClick={() => void handleRevokeInvite(inv.id)}
                           size="compact"
                           tone="danger"
                         >
@@ -682,13 +813,7 @@ export function TrustNetworkPage() {
                             {peer.display_name}
                           </span>
                           <StatusPill tone={peerStatusTone(peer.status)}>
-                            {peer.status === "active"
-                              ? t(m.peerStatusActive)
-                              : peer.status === "pending_local_consent"
-                                ? t(m.peerStatusPendingLocal)
-                                : peer.status === "pending_remote_consent"
-                                  ? t(m.peerStatusPendingRemote)
-                                  : t(m.peerStatusRevoked)}
+                            {t(peerStatusMessage(peer.status))}
                           </StatusPill>
                         </div>
                         <p className="font-mono text-[11px] text-muted-foreground">
@@ -700,11 +825,9 @@ export function TrustNetworkPage() {
                           <>
                             <Button
                               data-voice-risk="confirm"
+                              disabled={mutations.respondConsent.isPending}
                               onClick={() =>
-                                void mutations.respondConsent.mutateAsync({
-                                  peerId: peer.id,
-                                  body: { decision: "approve" },
-                                })
+                                void handleRespondConsent(peer.id, "approve")
                               }
                               size="compact"
                               tone="primary"
@@ -714,11 +837,9 @@ export function TrustNetworkPage() {
                             </Button>
                             <Button
                               data-voice-risk="confirm"
+                              disabled={mutations.respondConsent.isPending}
                               onClick={() =>
-                                void mutations.respondConsent.mutateAsync({
-                                  peerId: peer.id,
-                                  body: { decision: "reject" },
-                                })
+                                void handleRespondConsent(peer.id, "reject")
                               }
                               size="compact"
                               tone="secondary"
@@ -730,9 +851,8 @@ export function TrustNetworkPage() {
                         {peer.status !== "revoked" ? (
                           <Button
                             data-voice-risk="confirm"
-                            onClick={() =>
-                              void mutations.revokePeer.mutateAsync(peer.id)
-                            }
+                            disabled={mutations.revokePeer.isPending}
+                            onClick={() => void handleRevokePeer(peer.id)}
                             size="compact"
                             tone="danger"
                           >
@@ -777,7 +897,9 @@ export function TrustNetworkPage() {
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <StatusPill tone="warning">{ex.protocol}</StatusPill>
+                        <StatusPill tone="warning">
+                          {t(protocolShortMessage(ex.protocol))}
+                        </StatusPill>
                         <span className="text-sm font-medium text-foreground">
                           {ex.disclosure_summary}
                         </span>
@@ -790,28 +912,9 @@ export function TrustNetworkPage() {
                       <Button
                         data-voice-risk="never"
                         disabled={mutations.approveExchange.isPending}
-                        onClick={() => {
-                          void (async () => {
-                            setFeedback(null);
-                            try {
-                              await mutations.approveExchange.mutateAsync({
-                                exchangeId: ex.id,
-                                body: {
-                                  expected_payload_sha256: ex.payload_sha256,
-                                },
-                              });
-                              setFeedback({
-                                tone: "success",
-                                text: t(m.approveSuccessNotice),
-                              });
-                            } catch (err) {
-                              setFeedback({
-                                tone: "danger",
-                                text: errorMessage(err),
-                              });
-                            }
-                          })();
-                        }}
+                        onClick={() =>
+                          void handleApproveExchange(ex.id, ex.payload_sha256)
+                        }
                         size="compact"
                         tone="primary"
                       >
@@ -820,9 +923,8 @@ export function TrustNetworkPage() {
                       </Button>
                       <Button
                         data-voice-risk="confirm"
-                        onClick={() =>
-                          void mutations.rejectExchange.mutateAsync(ex.id)
-                        }
+                        disabled={mutations.rejectExchange.isPending}
+                        onClick={() => void handleRejectExchange(ex.id)}
                         size="compact"
                         tone="danger"
                       >
@@ -1032,12 +1134,24 @@ export function TrustNetworkPage() {
                         }
                         value={taskStatus}
                       >
-                        <SelectItem value="todo">todo</SelectItem>
-                        <SelectItem value="in_progress">in_progress</SelectItem>
-                        <SelectItem value="waiting">waiting</SelectItem>
-                        <SelectItem value="blocked">blocked</SelectItem>
-                        <SelectItem value="done">done</SelectItem>
-                        <SelectItem value="cancelled">cancelled</SelectItem>
+                        <SelectItem value="todo">
+                          {t(m.taskStatusTodo)}
+                        </SelectItem>
+                        <SelectItem value="in_progress">
+                          {t(m.taskStatusInProgress)}
+                        </SelectItem>
+                        <SelectItem value="waiting">
+                          {t(m.taskStatusWaiting)}
+                        </SelectItem>
+                        <SelectItem data-voice-risk="confirm" value="blocked">
+                          {t(m.taskStatusBlocked)}
+                        </SelectItem>
+                        <SelectItem value="done">
+                          {t(m.taskStatusDone)}
+                        </SelectItem>
+                        <SelectItem value="cancelled">
+                          {t(m.taskStatusCancelled)}
+                        </SelectItem>
                       </Select>
                     </div>
                     <label className="space-y-1">
@@ -1053,7 +1167,16 @@ export function TrustNetworkPage() {
                   </div>
                 ) : null}
 
-                <Button size="compact" tone="primary" type="submit">
+                <Button
+                  disabled={
+                    mutations.proposeSchedule.isPending ||
+                    mutations.proposeFile.isPending ||
+                    mutations.proposeTaskSync.isPending
+                  }
+                  size="compact"
+                  tone="primary"
+                  type="submit"
+                >
                   {t(m.stageExchangeAction)}
                 </Button>
               </form>
@@ -1079,12 +1202,15 @@ export function TrustNetworkPage() {
                       <p className="font-medium text-foreground">
                         {ex.disclosure_summary}
                       </p>
-                      <p className="font-mono text-[11px] text-muted-foreground">
-                        {ex.direction} · {ex.protocol} ·{" "}
-                        {typeof ex.payload_sha256 === "string" &&
-                        ex.payload_sha256
-                          ? `${ex.payload_sha256.slice(0, 16)}…`
-                          : "—"}
+                      <p className="text-[11px] text-muted-foreground">
+                        {t(directionMessage(ex.direction))} ·{" "}
+                        {t(protocolShortMessage(ex.protocol))} ·{" "}
+                        <span className="font-mono">
+                          {typeof ex.payload_sha256 === "string" &&
+                          ex.payload_sha256
+                            ? `${ex.payload_sha256.slice(0, 16)}…`
+                            : "—"}
+                        </span>
                       </p>
                     </div>
                     <StatusPill
@@ -1097,7 +1223,7 @@ export function TrustNetworkPage() {
                             : "neutral"
                       }
                     >
-                      {ex.status}
+                      {t(exchangeStatusMessage(ex.status))}
                     </StatusPill>
                   </li>
                 ))}
@@ -1234,7 +1360,9 @@ export function TrustNetworkPage() {
                         >
                           {grp.status === "active"
                             ? t(m.groupStatusActive)
-                            : t(m.groupStatusClosed)}
+                            : grp.status === "closed"
+                              ? t(m.groupStatusClosed)
+                              : t(m.statusUnknown)}
                         </StatusPill>
                       </div>
                       <p className="text-xs text-muted-foreground">
@@ -1261,9 +1389,8 @@ export function TrustNetworkPage() {
                     {grp.status === "active" ? (
                       <Button
                         data-voice-close="true"
-                        onClick={() =>
-                          void mutations.closeGroup.mutateAsync(grp.id)
-                        }
+                        disabled={mutations.closeGroup.isPending}
+                        onClick={() => void handleCloseGroup(grp.id)}
                         size="compact"
                         tone="danger"
                       >
@@ -1310,7 +1437,12 @@ export function TrustNetworkPage() {
                     placeholder={t(m.groupMessagePlaceholder)}
                     value={groupMsgBody}
                   />
-                  <Button size="compact" tone="primary" type="submit">
+                  <Button
+                    disabled={mutations.postGroupMessage.isPending}
+                    size="compact"
+                    tone="primary"
+                    type="submit"
+                  >
                     {t(m.sendGroupMessageAction)}
                   </Button>
                 </form>

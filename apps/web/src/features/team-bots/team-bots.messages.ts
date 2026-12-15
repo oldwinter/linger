@@ -104,6 +104,7 @@ export const teamBotsMessages = defineMessages("teamBots", {
   statusPending: "Pending approval",
   statusApproved: "Approved",
   statusRejected: "Rejected",
+  statusUnknown: "Unknown status",
   approveContribAction: "Approve & promote",
   rejectContribAction: "Reject",
 
@@ -119,6 +120,9 @@ export const teamBotsMessages = defineMessages("teamBots", {
   leakResultAllowed: "Allowed · Safe for public channel",
   leakResultBlocked: "Blocked · Private 1:1 overlap prevented",
   leakResultRedacted: "Redacted · Private spans removed",
+  leakAuditActionAllowed: "Allowed",
+  leakAuditActionBlocked: "Blocked",
+  leakAuditActionRedacted: "Redacted",
   protectedMembersMeta: "Protected members: {count} · Matches: {matches}",
   sanitizedPreviewLabel: "Sanitized output",
 

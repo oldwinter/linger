@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -33,6 +33,7 @@ export function RoomAddMembersDialog({
   // members can be added later instead of losing the step silently.
   const [confirmSkip, setConfirmSkip] = useState(false);
   const members = useQuery(roomMembersQueryOptions(client, tenantId, roomId));
+  const submitInFlightRef = useRef(false);
   const submit = useMutation({
     // Each member is independent: whatever succeeds stays applied and only the
     // failures remain queued for a retry.
@@ -65,6 +66,9 @@ export function RoomAddMembersDialog({
       setSelected(selected.filter((actor) => failedActorIds.has(actor.id)));
       if (failedActors.length === 0) onClose();
     },
+    onSettled: () => {
+      submitInFlightRef.current = false;
+    },
   });
   const nothingQueued = selected.length === 0;
 
@@ -91,7 +95,11 @@ export function RoomAddMembersDialog({
         ) : (
           <Button
             tone="primary"
-            onClick={() => submit.mutate()}
+            onClick={() => {
+              if (submitInFlightRef.current) return;
+              submitInFlightRef.current = true;
+              submit.mutate();
+            }}
             disabled={nothingQueued}
             loading={submit.isPending}
           >

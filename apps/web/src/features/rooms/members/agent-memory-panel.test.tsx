@@ -473,4 +473,101 @@ describe("AgentMemoryPanel", () => {
     expect(journalTab).toHaveAttribute("aria-selected", "true");
     expect(journalTab).toHaveFocus();
   });
+
+  it("blocks same-tick double clicks on Save and Undo so stale expected_revision cannot trigger 409 (#1445)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      () => ({
+        agent_actor_id: "actor-codex",
+        revision: 4,
+        summary: "Summary",
+        memory: "# Initial",
+        updated_at: "2026-12-06T10:00:00Z",
+        journal_months: [],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+      () => ({
+        items: [
+          {
+            id: "rev-4",
+            revision: 4,
+            source: "manual",
+            note: "Edited",
+            before_memory: "# Old",
+            after_memory: "# Initial",
+            added_lines: 1,
+            removed_lines: 1,
+            created_at: "2026-12-06T10:00:00Z",
+          },
+        ],
+        has_more: false,
+      }),
+    );
+    let resolveSave!: (value: unknown) => void;
+    const putSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      putSpy,
+    );
+    let resolveUndo!: (value: unknown) => void;
+    const undoSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveUndo = resolve;
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory/undo",
+      undoSpy,
+    );
+
+    renderPanel(runtime);
+    const editor = await screen.findByLabelText("Memory Markdown");
+    fireEvent.change(editor, { target: { value: "# Updated" } });
+
+    const saveBtn = screen.getByRole("button", { name: "Save memory" });
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    resolveSave({
+      state: {
+        agent_actor_id: "actor-codex",
+        revision: 5,
+        summary: "Summary",
+        memory: "# Updated",
+        updated_at: "2026-12-06T10:05:00Z",
+        journal_months: [],
+      },
+    });
+    await screen.findByText(/Saved revision v5\./i);
+
+    fireEvent.click(screen.getByRole("tab", { name: "History (90d)" }));
+    const undoBtn = await screen.findByRole("button", { name: "Undo" });
+    fireEvent.click(undoBtn);
+    fireEvent.click(undoBtn);
+    await waitFor(() => expect(undoSpy).toHaveBeenCalledTimes(1));
+    resolveUndo({
+      skipped_conflicts: [],
+      state: {
+        agent_actor_id: "actor-codex",
+        revision: 6,
+        summary: "Summary",
+        memory: "# Old",
+        updated_at: "2026-12-06T10:06:00Z",
+        journal_months: [],
+      },
+    });
+  });
 });

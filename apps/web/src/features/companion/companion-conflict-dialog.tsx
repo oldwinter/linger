@@ -1,6 +1,6 @@
 import { GitMergeIcon } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -46,6 +46,7 @@ export function CompanionConflictDialog({
   const [diffMode, setDiffMode] = useState<WikiDiffViewMode>("split");
   const [mergeMode, setMergeMode] = useState(false);
   const [mergedText, setMergedText] = useState(conflict.local_content);
+  const resolveInFlightRef = useRef(false);
 
   const resolveMutation = useMutation({
     mutationFn: (body: ResolveCompanionSyncConflictRequest) =>
@@ -55,7 +56,16 @@ export function CompanionConflictDialog({
       onResolved?.();
       onClose();
     },
+    onSettled: () => {
+      resolveInFlightRef.current = false;
+    },
   });
+
+  const triggerResolve = (body: ResolveCompanionSyncConflictRequest) => {
+    if (resolveInFlightRef.current) return;
+    resolveInFlightRef.current = true;
+    resolveMutation.mutate(body);
+  };
 
   const busy = resolveMutation.isPending;
 
@@ -74,7 +84,7 @@ export function CompanionConflictDialog({
             <Button
               data-voice-close
               disabled={busy}
-              onClick={() => resolveMutation.mutate({ resolution: "dismiss" })}
+              onClick={() => triggerResolve({ resolution: "dismiss" })}
               size="compact"
               tone="ghost"
             >
@@ -86,7 +96,7 @@ export function CompanionConflictDialog({
               <Button
                 loading={busy}
                 onClick={() =>
-                  resolveMutation.mutate({
+                  triggerResolve({
                     merged_content: mergedText,
                     resolution: "keep_merged",
                   })
@@ -113,9 +123,7 @@ export function CompanionConflictDialog({
                 </Button>
                 <Button
                   disabled={busy}
-                  onClick={() =>
-                    resolveMutation.mutate({ resolution: "keep_remote" })
-                  }
+                  onClick={() => triggerResolve({ resolution: "keep_remote" })}
                   size="compact"
                   tone="secondary"
                 >
@@ -123,9 +131,7 @@ export function CompanionConflictDialog({
                 </Button>
                 <Button
                   loading={busy}
-                  onClick={() =>
-                    resolveMutation.mutate({ resolution: "keep_local" })
-                  }
+                  onClick={() => triggerResolve({ resolution: "keep_local" })}
                   size="compact"
                   tone="primary"
                 >

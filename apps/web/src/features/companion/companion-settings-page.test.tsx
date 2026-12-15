@@ -869,4 +869,68 @@ describe("CompanionSettingsPage", () => {
       screen.getByText("Offline LGRENT1 entitlement inspector"),
     ).toBeVisible();
   });
+
+  it("does not mislabel unknown conflict status as Resolved, localizes pre_rollback kind, and locks double-click writes (#1447)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, { status: baseStatus() });
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/companion/conflicts",
+      () => ({
+        items: [
+          {
+            ...sampleConflict(),
+            id: "conflict_future",
+            status: "needs_manual_review" as never,
+          },
+        ],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/companion/snapshots",
+      () => ({
+        items: [
+          {
+            commit_id: "c_pre",
+            created_at: "2026-12-13T08:00:00Z",
+            device_id: "dev_1",
+            file_count: 10,
+            id: "snap_pre_1",
+            kind: "pre_rollback",
+            server_seq: 42,
+            source: "cloud",
+            summary: "Pre-release backup",
+            total_bytes: 1024,
+          },
+        ],
+      }),
+    );
+    let resolveSync!: (value: unknown) => void;
+    const syncSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSync = resolve;
+        }),
+    );
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/companion/sync", syncSpy);
+
+    renderCompanionPage(runtime, { simple: false });
+
+    expect(await screen.findByText("Unknown status")).toBeVisible();
+    expect(screen.queryByText("Resolved")).toBeNull();
+    expect(screen.getByText("Pre-rollback snapshot")).toBeVisible();
+    expect(screen.queryByText("pre_rollback")).toBeNull();
+
+    const syncBtn = screen.getByRole("button", { name: "Sync now" });
+    fireEvent.click(syncBtn);
+    fireEvent.click(syncBtn);
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
+    resolveSync({
+      conflicts_created: 0,
+      reused_blobs: 0,
+      synced_files: 1,
+      uploaded_blobs: 1,
+    });
+  });
 });

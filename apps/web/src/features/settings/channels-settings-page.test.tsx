@@ -357,4 +357,49 @@ describe("ChannelsSettingsPage", () => {
     expect(weChatSwitch).not.toBeChecked();
     await waitFor(() => expect(weChatSwitch).toBeEnabled());
   });
+
+  it("renders a fallback status badge for unknown runtime_status and locks double-click disconnect (#1447)", async () => {
+    let resolveDelete!: () => void;
+    const deleteFn = vi.fn(
+      () =>
+        new Promise<{ response: Response }>((resolve) => {
+          resolveDelete = () =>
+            resolve({ response: new Response(null, { status: 204 }) });
+        }),
+    );
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          bindings: [
+            {
+              id: "imc_future",
+              provider: "wechat",
+              enabled: true,
+              runtime_status: "reconnecting_backoff",
+              remote_user_id: "u_future@im.wechat",
+            },
+          ],
+        },
+      })),
+      POST: vi.fn(),
+      PATCH: vi.fn(),
+      DELETE: deleteFn,
+    };
+
+    renderPage(api);
+    expect(await screen.findByText("Unknown status")).toBeVisible();
+
+    const expand = screen.getAllByRole("button", {
+      name: /WeChat/i,
+      expanded: false,
+    })[0]!;
+    fireEvent.click(expand);
+    const disconnectBtn = screen.getByRole("button", { name: "Disconnect" });
+    fireEvent.click(disconnectBtn);
+    fireEvent.click(disconnectBtn);
+    await waitFor(() => expect(deleteFn).toHaveBeenCalledTimes(1));
+    resolveDelete();
+  });
 });

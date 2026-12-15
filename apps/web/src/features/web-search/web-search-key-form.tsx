@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { fieldControlClassName } from "@/components/ui/field";
@@ -47,6 +47,7 @@ export function WebSearchKeyForm({
   const queryClient = useQueryClient();
   const [apiKey, setApiKey] = useState("");
   const inputId = useId();
+  const saveInFlightRef = useRef(false);
   const mutation = useMutation({
     mutationFn: (key: string) =>
       teamHubData(
@@ -61,6 +62,9 @@ export function WebSearchKeyForm({
       setApiKey("");
       await queryClient.invalidateQueries({ queryKey: webSearchQueryKey });
       onSaved?.();
+    },
+    onSettled: () => {
+      saveInFlightRef.current = false;
     },
   });
   const label = t(m.apiKey, { backend: backend.name });
@@ -79,7 +83,10 @@ export function WebSearchKeyForm({
       className="flex min-w-0 flex-col gap-1.5"
       onSubmit={(event) => {
         event.preventDefault();
-        if (apiKey.trim()) mutation.mutate(apiKey.trim());
+        const trimmed = apiKey.trim();
+        if (!trimmed || saveInFlightRef.current) return;
+        saveInFlightRef.current = true;
+        mutation.mutate(trimmed);
       }}
     >
       {compact ? null : (

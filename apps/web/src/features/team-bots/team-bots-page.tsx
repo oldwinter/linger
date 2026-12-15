@@ -12,7 +12,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -49,6 +49,32 @@ function splitCommaList(raw: string): string[] {
     .filter(Boolean);
 }
 
+function leakAuditActionMeta(action: string) {
+  switch (action) {
+    case "allowed":
+      return { message: m.leakAuditActionAllowed, tone: "success" as const };
+    case "redacted":
+      return { message: m.leakAuditActionRedacted, tone: "warning" as const };
+    case "blocked":
+      return { message: m.leakAuditActionBlocked, tone: "danger" as const };
+    default:
+      return { message: m.statusUnknown, tone: "neutral" as const };
+  }
+}
+
+function contributionStatusMeta(status: string) {
+  switch (status) {
+    case "approved":
+      return { message: m.statusApproved, tone: "success" as const };
+    case "rejected":
+      return { message: m.statusRejected, tone: "danger" as const };
+    case "pending_approval":
+      return { message: m.statusPending, tone: "warning" as const };
+    default:
+      return { message: m.statusUnknown, tone: "neutral" as const };
+  }
+}
+
 /**
  * Reusable Enterprise Shared Team Bots panel mounted inside both the Enterprise
  * Console (`tab=team-bots`) and the standalone Settings route
@@ -75,6 +101,7 @@ export function TeamBotsPanel({
     tone: "danger" | "info" | "success";
     text: string;
   } | null>(null);
+  const pendingActionsRef = useRef<Set<string>>(new Set());
 
   // Publish form state
   const [slug, setSlug] = useState("");
@@ -179,11 +206,28 @@ export function TeamBotsPanel({
     );
   }
 
-  async function handlePublishBot(e: FormEvent) {
-    e.preventDefault();
+  async function runLockedAction<T>(
+    lockKey: string,
+    fn: () => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    if (pendingActionsRef.current.has(lockKey)) return { ok: false };
+    pendingActionsRef.current.add(lockKey);
     setFeedback(null);
     try {
-      const created = await mutations.publishBot.mutateAsync({
+      const value = await fn();
+      return { ok: true, value };
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+      return { ok: false };
+    } finally {
+      pendingActionsRef.current.delete(lockKey);
+    }
+  }
+
+  async function handlePublishBot(e: FormEvent) {
+    e.preventDefault();
+    const res = await runLockedAction("publishBot", () =>
+      mutations.publishBot.mutateAsync({
         slug: slug.trim(),
         display_name: displayName.trim(),
         description: description.trim() || undefined,
@@ -195,76 +239,89 @@ export function TeamBotsPanel({
         shared_document_ids: splitCommaList(sharedDocs),
         enterprise_connector_ids: splitCommaList(enterpriseConnectors),
         leak_guard_mode: leakGuardMode,
-      });
-      setSelectedBotId(created.id);
-      setShowPublishForm(false);
-      setSlug("");
-      setDisplayName("");
-      setDescription("");
-      setSharedInstructions("");
-      setFeedback({
-        tone: "success",
-        text: t(m.publishedNotice, { name: created.display_name }),
-      });
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setSelectedBotId(res.value.id);
+    setShowPublishForm(false);
+    setSlug("");
+    setDisplayName("");
+    setDescription("");
+    setSharedInstructions("");
+    setFeedback({
+      tone: "success",
+      text: t(m.publishedNotice, { name: res.value.display_name }),
+    });
   }
 
   async function handleSendPrivate(e: FormEvent) {
     e.preventDefault();
     if (!effectiveBotId || !privateInput.trim()) return;
-    setFeedback(null);
-    try {
-      await mutations.sendPrivateMessage.mutateAsync({
+    const res = await runLockedAction("sendPrivate", () =>
+      mutations.sendPrivateMessage.mutateAsync({
         botId: effectiveBotId,
         body: { body: privateInput.trim() },
-      });
-      setPrivateInput("");
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setPrivateInput("");
   }
 
   async function handleSaveMemory(e: FormEvent) {
     e.preventDefault();
     if (!effectiveBotId || !memoryKey.trim() || !memoryContent.trim()) return;
-    setFeedback(null);
-    try {
-      await mutations.upsertPrivateMemory.mutateAsync({
+    const res = await runLockedAction("saveMemory", () =>
+      mutations.upsertPrivateMemory.mutateAsync({
         botId: effectiveBotId,
         body: {
           memory_key: memoryKey.trim(),
           content: memoryContent.trim(),
         },
-      });
-      setMemoryKey("");
-      setMemoryContent("");
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setMemoryKey("");
+    setMemoryContent("");
+  }
+
+  async function handleDeleteMemory(memoryId: string) {
+    if (!effectiveBotId) return;
+    await runLockedAction(`deleteMemory:${memoryId}`, () =>
+      mutations.deletePrivateMemory.mutateAsync({
+        botId: effectiveBotId,
+        memoryId,
+      }),
+    );
   }
 
   async function handleSaveConnector(e: FormEvent) {
     e.preventDefault();
     if (!effectiveBotId || !connectorId.trim() || !connectorLabel.trim())
       return;
-    setFeedback(null);
-    try {
-      await mutations.upsertPrivateConnector.mutateAsync({
+    const res = await runLockedAction("saveConnector", () =>
+      mutations.upsertPrivateConnector.mutateAsync({
         botId: effectiveBotId,
         body: {
           connector_id: connectorId.trim(),
           connector_label: connectorLabel.trim(),
           scopes: splitCommaList(connectorScopes),
         },
-      });
-      setConnectorId("");
-      setConnectorLabel("");
-      setConnectorScopes("");
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setConnectorId("");
+    setConnectorLabel("");
+    setConnectorScopes("");
+  }
+
+  async function handleDeleteConnector(connectorRecordId: string) {
+    if (!effectiveBotId) return;
+    await runLockedAction(`deleteConnector:${connectorRecordId}`, () =>
+      mutations.deletePrivateConnector.mutateAsync({
+        botId: effectiveBotId,
+        connectorId: connectorRecordId,
+      }),
+    );
   }
 
   async function handleSubmitContribution(e: FormEvent) {
@@ -272,9 +329,8 @@ export function TeamBotsPanel({
     if (!effectiveBotId || !contribTitle.trim() || !contribContent.trim()) {
       return;
     }
-    setFeedback(null);
-    try {
-      await mutations.submitContribution.mutateAsync({
+    const res = await runLockedAction("submitContribution", () =>
+      mutations.submitContribution.mutateAsync({
         botId: effectiveBotId,
         body: {
           title: contribTitle.trim(),
@@ -282,33 +338,44 @@ export function TeamBotsPanel({
           content_markdown: contribContent.trim(),
           tags: splitCommaList(contribTags),
         },
-      });
-      setContribTitle("");
-      setContribSummary("");
-      setContribContent("");
-      setContribTags("");
-      setFeedback({ tone: "success", text: t(m.submittedContribNotice) });
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setContribTitle("");
+    setContribSummary("");
+    setContribContent("");
+    setContribTags("");
+    setFeedback({ tone: "success", text: t(m.submittedContribNotice) });
+  }
+
+  async function handleReviewContribution(
+    contributionId: string,
+    decision: "approve" | "reject",
+  ) {
+    if (!effectiveBotId) return;
+    await runLockedAction(`reviewContribution:${contributionId}`, () =>
+      mutations.reviewContribution.mutateAsync({
+        botId: effectiveBotId,
+        contributionId,
+        body: { decision },
+      }),
+    );
   }
 
   async function handleRunLeakCheck(e: FormEvent) {
     e.preventDefault();
     if (!effectiveBotId || !candidateBody.trim()) return;
-    setFeedback(null);
-    try {
-      const res = await mutations.checkPublicChannel.mutateAsync({
+    const res = await runLockedAction("runLeakCheck", () =>
+      mutations.checkPublicChannel.mutateAsync({
         botId: effectiveBotId,
         body: {
           room_id: roomId.trim() || "room_team_general",
           candidate_body: candidateBody.trim(),
         },
-      });
-      setLeakCheckResult(res);
-    } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
-    }
+      }),
+    );
+    if (!res.ok) return;
+    setLeakCheckResult(res.value);
   }
 
   return (
@@ -686,13 +753,11 @@ export function TeamBotsPanel({
                                 </div>
                                 <Button
                                   data-voice-risk="never"
+                                  disabled={
+                                    mutations.deletePrivateMemory.isPending
+                                  }
                                   onClick={() =>
-                                    void mutations.deletePrivateMemory.mutateAsync(
-                                      {
-                                        botId: effectiveBotId,
-                                        memoryId: mem.id,
-                                      },
-                                    )
+                                    void handleDeleteMemory(mem.id)
                                   }
                                   size="compact"
                                   tone="danger"
@@ -723,7 +788,12 @@ export function TeamBotsPanel({
                           required
                           value={memoryContent}
                         />
-                        <Button size="compact" tone="secondary" type="submit">
+                        <Button
+                          disabled={mutations.upsertPrivateMemory.isPending}
+                          size="compact"
+                          tone="secondary"
+                          type="submit"
+                        >
                           {t(m.saveMemoryAction)}
                         </Button>
                       </form>
@@ -756,13 +826,11 @@ export function TeamBotsPanel({
                                 </div>
                                 <Button
                                   data-voice-risk="never"
+                                  disabled={
+                                    mutations.deletePrivateConnector.isPending
+                                  }
                                   onClick={() =>
-                                    void mutations.deletePrivateConnector.mutateAsync(
-                                      {
-                                        botId: effectiveBotId,
-                                        connectorId: conn.id,
-                                      },
-                                    )
+                                    void handleDeleteConnector(conn.id)
                                   }
                                   size="compact"
                                   tone="danger"
@@ -799,7 +867,14 @@ export function TeamBotsPanel({
                           value={connectorScopes}
                         />
                         <div>
-                          <Button size="compact" tone="secondary" type="submit">
+                          <Button
+                            disabled={
+                              mutations.upsertPrivateConnector.isPending
+                            }
+                            size="compact"
+                            tone="secondary"
+                            type="submit"
+                          >
                             {t(m.saveConnectorAction)}
                           </Button>
                         </div>
@@ -929,21 +1004,16 @@ export function TeamBotsPanel({
                                 ? t(m.precheckPassedBadge)
                                 : t(m.precheckWarnBadge)}
                             </StatusPill>
-                            <StatusPill
-                              tone={
-                                item.status === "approved"
-                                  ? "success"
-                                  : item.status === "rejected"
-                                    ? "danger"
-                                    : "warning"
-                              }
-                            >
-                              {item.status === "approved"
-                                ? t(m.statusApproved)
-                                : item.status === "rejected"
-                                  ? t(m.statusRejected)
-                                  : t(m.statusPending)}
-                            </StatusPill>
+                            {(() => {
+                              const statusMeta = contributionStatusMeta(
+                                item.status,
+                              );
+                              return (
+                                <StatusPill tone={statusMeta.tone}>
+                                  {t(statusMeta.message)}
+                                </StatusPill>
+                              );
+                            })()}
                           </div>
                         </div>
                         <p className="whitespace-pre-wrap text-muted-foreground">
@@ -961,12 +1031,12 @@ export function TeamBotsPanel({
                           <div className="flex items-center gap-2 pt-1">
                             <Button
                               data-voice-risk="confirm"
+                              disabled={mutations.reviewContribution.isPending}
                               onClick={() =>
-                                void mutations.reviewContribution.mutateAsync({
-                                  botId: effectiveBotId,
-                                  contributionId: item.id,
-                                  body: { decision: "approve" },
-                                })
+                                void handleReviewContribution(
+                                  item.id,
+                                  "approve",
+                                )
                               }
                               size="compact"
                               tone="primary"
@@ -976,12 +1046,9 @@ export function TeamBotsPanel({
                             </Button>
                             <Button
                               data-voice-risk="confirm"
+                              disabled={mutations.reviewContribution.isPending}
                               onClick={() =>
-                                void mutations.reviewContribution.mutateAsync({
-                                  botId: effectiveBotId,
-                                  contributionId: item.id,
-                                  body: { decision: "reject" },
-                                })
+                                void handleReviewContribution(item.id, "reject")
                               }
                               size="compact"
                               tone="danger"
@@ -1062,14 +1129,18 @@ export function TeamBotsPanel({
                           ? "success"
                           : leakCheckResult.action === "redacted"
                             ? "warning"
-                            : "danger"
+                            : leakCheckResult.action === "blocked"
+                              ? "danger"
+                              : "neutral"
                       }
                     >
                       {leakCheckResult.action === "allowed"
                         ? t(m.leakResultAllowed)
                         : leakCheckResult.action === "redacted"
                           ? t(m.leakResultRedacted)
-                          : t(m.leakResultBlocked)}
+                          : leakCheckResult.action === "blocked"
+                            ? t(m.leakResultBlocked)
+                            : t(m.statusUnknown)}
                     </StatusPill>
                     <p className="text-muted-foreground">
                       {t(m.protectedMembersMeta, {
@@ -1132,11 +1203,14 @@ export function TeamBotsPanel({
                             })}
                           </p>
                         </div>
-                        <StatusPill
-                          tone={ev.action === "blocked" ? "danger" : "warning"}
-                        >
-                          {ev.action}
-                        </StatusPill>
+                        {(() => {
+                          const actionMeta = leakAuditActionMeta(ev.action);
+                          return (
+                            <StatusPill tone={actionMeta.tone}>
+                              {t(actionMeta.message)}
+                            </StatusPill>
+                          );
+                        })()}
                       </li>
                     ))}
                   </ul>

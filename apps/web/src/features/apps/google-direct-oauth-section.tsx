@@ -222,6 +222,8 @@ export function GoogleDirectOAuthSection({
   const [disconnectError, setDisconnectError] = useState<string | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef(false);
+  const disconnectInFlightRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -296,6 +298,9 @@ export function GoogleDirectOAuthSection({
       setValidationError(null);
       setFeedbackNotice(t(m.savedNotice));
     },
+    onSettled: () => {
+      saveInFlightRef.current = false;
+    },
   });
 
   const disconnectMutation = useMutation({
@@ -321,10 +326,14 @@ export function GoogleDirectOAuthSection({
         queryKey: googleDirectOAuthQueryKey(tenantId),
       });
     },
+    onSettled: () => {
+      disconnectInFlightRef.current = false;
+    },
   });
 
   function handleSave(event: FormEvent) {
     event.preventDefault();
+    if (saveInFlightRef.current) return;
     const trimmedId = (currentForm.clientId ?? "").trim();
     if (!trimmedId) {
       setValidationError(t(m.validationClientIdRequired));
@@ -334,6 +343,7 @@ export function GoogleDirectOAuthSection({
       setValidationError(t(m.validationScopeRequired));
       return;
     }
+    saveInFlightRef.current = true;
     saveMutation.mutate({
       authMode: currentForm.authMode,
       clientId: trimmedId,
@@ -676,6 +686,8 @@ export function GoogleDirectOAuthSection({
             setConfirmDisconnectOpen(false);
           }}
           onConfirm={() => {
+            if (disconnectInFlightRef.current) return;
+            disconnectInFlightRef.current = true;
             setDisconnectError(null);
             disconnectMutation.mutate();
           }}

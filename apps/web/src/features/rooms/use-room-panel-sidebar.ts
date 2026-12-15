@@ -1,6 +1,7 @@
 import {
   type RefObject,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -8,7 +9,13 @@ import {
 import type { SetURLSearchParams } from "react-router";
 
 import type { OpenPanelTabInput } from "./room-connectivity";
-import { openPanelTab as persistOpenPanelTab } from "./task-sidebar/panel-tab-store";
+import {
+  consumePendingExternalPanelOpen,
+  openPanelTab as persistOpenPanelTab,
+  peekPendingExternalPanelOpen,
+  type PendingExternalPanelOpen,
+  subscribeExternalPanelOpen,
+} from "./task-sidebar/panel-tab-store";
 import { panelTabTitle } from "./task-sidebar/panel-tab-title";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import {
@@ -64,6 +71,60 @@ export function useRoomPanelSidebar({
   const [initialActiveMessageId, setInitialActiveMessageId] = useState<
     string | null
   >(null);
+  const externalOpenScopeRef = useRef<string | null>(null);
+  const handledExternalNonceRef = useRef<number | null>(null);
+  const searchParamsRef = useRef(searchParams);
+  const setSearchParamsRef = useRef(setSearchParams);
+  useLayoutEffect(() => {
+    searchParamsRef.current = searchParams;
+    setSearchParamsRef.current = setSearchParams;
+  }, [searchParams, setSearchParams]);
+  const scopeKey = `${scope.accountId}:${scope.tenantId}:${scope.roomId}`;
+
+  const applyExternalOpen = useCallback(
+    (pending: PendingExternalPanelOpen) => {
+      if (handledExternalNonceRef.current === pending.nonce) return;
+      handledExternalNonceRef.current = pending.nonce;
+      externalOpenScopeRef.current = scopeKey;
+      if (scope.temporary) {
+        scope.temporary.state = structuredClone(pending.state);
+      }
+      setPanelTabRevision((value) => value + 1);
+      setPanelOpen(true);
+      if (searchParamsRef.current.has("profile")) {
+        const next = new URLSearchParams(searchParamsRef.current);
+        next.delete("profile");
+        setSearchParamsRef.current(next);
+      }
+    },
+    [scope, scopeKey, setPanelOpen],
+  );
+
+  useLayoutEffect(() => {
+    const pending = peekPendingExternalPanelOpen(scope);
+    if (pending) {
+      applyExternalOpen(pending);
+    }
+    return subscribeExternalPanelOpen(scope, (next) => {
+      applyExternalOpen(next);
+      consumePendingExternalPanelOpen(scope, next.nonce);
+    });
+  }, [applyExternalOpen, scope]);
+
+  const hasExplicitPanelIntent = useCallback(
+    (targetScopeKey: string) =>
+      searchParamsRef.current.has("profile") ||
+      searchParamsRef.current.has("thread") ||
+      searchParamsRef.current.has("panel") ||
+      externalOpenScopeRef.current === targetScopeKey,
+    [],
+  );
+
+  useEffect(() => {
+    if (handledExternalNonceRef.current !== null) {
+      consumePendingExternalPanelOpen(scope, handledExternalNonceRef.current);
+    }
+  }, [scope, panelTabRevision]);
 
   const openPanelTab = useCallback(
     (input: OpenPanelTabInput) => {
@@ -156,7 +217,9 @@ export function useRoomPanelSidebar({
   return {
     clearThreadSearchParams,
     closePanel,
+    externalOpenScopeRef,
     focusMessageId,
+    hasExplicitPanelIntent,
     onActiveMessageChange,
     openPanelTab,
     panelOpen,

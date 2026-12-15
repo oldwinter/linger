@@ -401,4 +401,91 @@ describe("RestartRecoverySettings", () => {
     ]);
     thirdView.unmount();
   });
+
+  it("gates controls read-only for Enterprise member role, allows admin, and locks same-tick applyPatch (#1456)", async () => {
+    const memberRuntime = createTestTeamHubRuntime();
+    const memberPut = vi.fn();
+    memberRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/enterprise/status",
+      () => ({
+        caller_role: "member",
+        enterprise_mode: true,
+        license: {
+          edition: "enterprise",
+          state: "active",
+          valid: true,
+        },
+        occupied_seats: 5,
+        strict_airgap: false,
+      }),
+    );
+    memberRuntime.server.on(
+      "PUT",
+      "/v1/tenants/{tenantId}/restart-resume-settings",
+      memberPut,
+    );
+
+    const memberView = renderSettings({
+      mode: "expert",
+      runtime: memberRuntime,
+    });
+    const memberSwitch = await screen.findByRole("switch", {
+      name: "Auto-resume interrupted work after restart",
+    });
+    await waitFor(() => expect(memberSwitch).toBeDisabled());
+    expect(
+      screen.getByTestId("restart-recovery-admin-managed-notice"),
+    ).toBeVisible();
+    fireEvent.click(memberSwitch);
+    expect(memberPut).not.toHaveBeenCalled();
+    memberView.unmount();
+
+    // Admin can edit and rapid double-toggles only fire one PUT while in-flight.
+    const adminRuntime = createTestTeamHubRuntime();
+    let resolvePut!: (value: unknown) => void;
+    const adminPut = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+    adminRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/enterprise/status",
+      () => ({
+        caller_role: "admin",
+        enterprise_mode: true,
+        license: {
+          edition: "enterprise",
+          state: "active",
+          valid: true,
+        },
+        occupied_seats: 5,
+        strict_airgap: false,
+      }),
+    );
+    adminRuntime.server.on(
+      "PUT",
+      "/v1/tenants/{tenantId}/restart-resume-settings",
+      adminPut,
+    );
+
+    renderSettings({ mode: "simple", runtime: adminRuntime });
+    const adminSwitch = await screen.findByRole("switch", {
+      name: "Auto-resume interrupted work after restart",
+    });
+    expect(adminSwitch).toBeEnabled();
+    fireEvent.click(adminSwitch);
+    fireEvent.click(adminSwitch);
+    await waitFor(() => expect(adminPut).toHaveBeenCalledTimes(1));
+    resolvePut({
+      enabled: false,
+      max_auto_attempts: 2,
+      max_concurrent_resumes: 2,
+      resume_after_manual_quit: false,
+      staleness_window_minutes: 20,
+      updated_at: "2026-12-15T00:00:00Z",
+    });
+  });
 });
