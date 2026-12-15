@@ -18,7 +18,7 @@ type AntigravityPublicIdentity struct {
 	DisplayName    string
 	Subject        string
 	AuthMethod     string
-	AccountKeyHash string
+	AccountKeyHash string `json:"-"`
 }
 
 // ParseAntigravityPublicIdentity extracts strictly non-secret account metadata

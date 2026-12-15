@@ -27,8 +27,8 @@ type ProviderInstallation struct {
 	ExecutablePath           string
 	EntryPath                string
 	AccountEmail             string
-	AccountKeyHash           string
-	AccountIdentityKnown     bool
+	AccountKeyHash           string `json:"-"`
+	AccountIdentityKnown     bool   `json:"-"`
 	ExecutableOverride       string
 	ExecutableOverrideSource string
 	Environment              map[string]string

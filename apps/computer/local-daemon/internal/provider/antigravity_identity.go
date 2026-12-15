@@ -9,16 +9,21 @@ import (
 )
 
 type pinnedOperationIdentity struct {
-	credFingerprint       string
-	accountKeyHash        string
-	preRunRuntimeHomeHash string
-	quotaGeneration       uint64
-	accountEmail          string
-	accountIdentityKnown  bool
-	overridePath          string
-	overrideSource        string
-	hostIdentity          ws.AntigravityPublicIdentity
-	hasHostIdentity       bool
+	baseScope               string
+	credFingerprint         string
+	discoveryAccountKeyHash string
+	accountKeyHash          string
+	adoptedIdentity         bool
+	adoptedEmail            string
+	adoptedIdentityKnown    bool
+	preRunRuntimeHomeHash   string
+	quotaGeneration         uint64
+	accountEmail            string
+	accountIdentityKnown    bool
+	overridePath            string
+	overrideSource          string
+	hostIdentity            ws.AntigravityPublicIdentity
+	hasHostIdentity         bool
 }
 
 func resolveRuntimeAccountIdentity(
@@ -108,14 +113,17 @@ func resolveOperationFailureIdentity(
 }
 
 func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationIdentity {
-	pinned := pinnedOperationIdentity{
-		quotaGeneration: e.QuotaCooldown.Generation(spec.Provider),
-	}
+	pinned := pinnedOperationIdentity{}
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
 		pinned.credFingerprint = strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment))
-		pinned.accountKeyHash = strings.TrimSpace(spec.AccountKeyHash)
+		pinned.baseScope = quotaCooldownBaseScopeKey(spec, pinned.credFingerprint)
+		pinned.discoveryAccountKeyHash = strings.TrimSpace(spec.AccountKeyHash)
+		pinned.accountKeyHash, pinned.adoptedEmail, pinned.adoptedIdentityKnown, pinned.adoptedIdentity, pinned.quotaGeneration =
+			e.QuotaCooldown.resolveObservedIdentity(spec.Provider, pinned.baseScope, pinned.discoveryAccountKeyHash)
 		pinned.hostIdentity, pinned.hasHostIdentity = ws.ReadAntigravityLocalPublicIdentity(spec.Environment)
+		return pinned
 	}
+	pinned.quotaGeneration = e.QuotaCooldown.Generation(spec.Provider)
 	return pinned
 }
 
@@ -152,7 +160,7 @@ func pinOperationRuntimeHomeIdentity(
 		}
 	}
 	pinned.accountEmail, pinned.accountIdentityKnown, pinned.overridePath, pinned.overrideSource =
-		resolveOperationFailureIdentity(spec, effectiveHomePath, "", false, environment)
+		resolveOperationFailureIdentity(spec, effectiveHomePath, pinned.adoptedEmail, pinned.adoptedIdentityKnown, environment)
 }
 
 func resolveCompletedOperationFailureIdentity(
@@ -211,9 +219,13 @@ func applyCompletedOperationIdentityAndCooldown(
 			hasObserved = true
 		}
 	}
+	resolvedEmail, resolvedIdentityKnown, overridePath, overrideSource :=
+		resolveCompletedOperationFailureIdentityWithObserved(spec, observed, hasObserved, pinned)
 	if result.Status != "completed" {
-		result.AccountEmail, result.AccountIdentityKnown, result.ExecutableOverride, result.ExecutableOverrideSource =
-			resolveCompletedOperationFailureIdentityWithObserved(spec, observed, hasObserved, pinned)
+		result.AccountEmail = resolvedEmail
+		result.AccountIdentityKnown = resolvedIdentityKnown
+		result.ExecutableOverride = overridePath
+		result.ExecutableOverrideSource = overrideSource
 	}
 	if spec.OperationKind != "run.start" || !IsSubscriptionRuntime(spec.Provider) {
 		return
@@ -221,13 +233,34 @@ func applyCompletedOperationIdentityAndCooldown(
 	useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
 	credChanged := isAntigravity && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
 	effectiveAccountKeyHash := pinned.accountKeyHash
-	if isAntigravity && hasObserved && pinned.accountKeyHash != "" {
+	shouldAdoptObserved := false
+	if isAntigravity && hasObserved {
 		if observedHash := strings.TrimSpace(observed.AccountKeyHash); observedHash != "" {
-			effectiveAccountKeyHash = observedHash
+			if pinned.accountKeyHash != "" {
+				if observedHash != pinned.accountKeyHash {
+					effectiveAccountKeyHash = observedHash
+					shouldAdoptObserved = true
+				}
+			} else if !pinned.hasHostIdentity || !ws.AntigravitySameAccount(observed, pinned.hostIdentity) {
+				effectiveAccountKeyHash = observedHash
+				shouldAdoptObserved = true
+			}
 		}
 	}
 	if result.Status == "completed" {
 		if useSingleAccountCooldown && !credChanged {
+			if shouldAdoptObserved {
+				e.QuotaCooldown.adoptObservedIdentityIfGeneration(
+					spec.Provider,
+					pinned.baseScope,
+					pinned.discoveryAccountKeyHash,
+					effectiveAccountKeyHash,
+					resolvedEmail,
+					resolvedIdentityKnown,
+					pinned.quotaGeneration,
+				)
+				return
+			}
 			bucket := quotaCooldownBucketForSpec(spec)
 			e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket), spec.Provider, pinned.quotaGeneration)
 			if isAntigravity && bucket != AntigravityQuotaBucketAll {
@@ -238,6 +271,17 @@ func applyCompletedOperationIdentityAndCooldown(
 	}
 	event, isQuota := classifyQuotaFailure(spec.Provider, "", *result, e.currentTime())
 	if !isQuota {
+		if useSingleAccountCooldown && !credChanged && shouldAdoptObserved {
+			e.QuotaCooldown.adoptObservedIdentityIfGeneration(
+				spec.Provider,
+				pinned.baseScope,
+				pinned.discoveryAccountKeyHash,
+				effectiveAccountKeyHash,
+				resolvedEmail,
+				resolvedIdentityKnown,
+				pinned.quotaGeneration,
+			)
+		}
 		return
 	}
 	bucket := quotaCooldownBucketForFailure(spec, *result)
@@ -251,7 +295,27 @@ func applyCompletedOperationIdentityAndCooldown(
 	}
 	if useSingleAccountCooldown && !credChanged {
 		scopeKey := quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, effectiveAccountKeyHash, bucket)
-		if entered, active, applied := e.QuotaCooldown.RecordIfGeneration(scopeKey, event, spec.Provider, pinned.quotaGeneration); applied && entered {
+		var (
+			entered bool
+			active  QuotaCooldown
+			applied bool
+		)
+		if shouldAdoptObserved {
+			entered, active, applied = e.QuotaCooldown.adoptObservedAndRecordIfGeneration(
+				spec.Provider,
+				pinned.baseScope,
+				pinned.discoveryAccountKeyHash,
+				effectiveAccountKeyHash,
+				resolvedEmail,
+				resolvedIdentityKnown,
+				scopeKey,
+				event,
+				pinned.quotaGeneration,
+			)
+		} else {
+			entered, active, applied = e.QuotaCooldown.RecordIfGeneration(scopeKey, event, spec.Provider, pinned.quotaGeneration)
+		}
+		if applied && entered {
 			logger := e.Logger
 			if logger == nil {
 				logger = slog.Default()
@@ -298,13 +362,42 @@ func antigravityDiagnosticAccountChanged(previous, next []RuntimeDiagnostic) boo
 	return AntigravityAccountIdentityChanged(prev.AccountEmail, prev.AccountKeyHash, curr.AccountEmail, curr.AccountKeyHash)
 }
 
-func notifyAntigravityAccountSwitch(previous, next []RuntimeDiagnostic, alreadyNotified bool, onCredentialsChanged func(string)) {
+func antigravityObservedAccountConflicts(next []RuntimeDiagnostic, tracker *QuotaCooldownTracker) bool {
+	if tracker == nil {
+		return false
+	}
+	curr := findRuntimeDiagnostic(next, "antigravity")
+	if curr == nil || curr.Status != "ready" {
+		return false
+	}
+	return tracker.HasConflictingObservedAccount("antigravity", curr.AccountKeyHash)
+}
+
+func notifyAntigravityAccountSwitch(
+	previous, next []RuntimeDiagnostic,
+	alreadyNotified bool,
+	observedConflict bool,
+	tracker *QuotaCooldownTracker,
+	onCredentialsChanged func(string),
+) {
 	if alreadyNotified || onCredentialsChanged == nil {
 		return
 	}
-	if antigravityDiagnosticAccountChanged(previous, next) {
+	if observedConflict {
 		onCredentialsChanged("antigravity")
+		return
 	}
+	if !antigravityDiagnosticAccountChanged(previous, next) {
+		return
+	}
+	if tracker != nil {
+		if curr := findRuntimeDiagnostic(next, "antigravity"); curr != nil &&
+			curr.Status == "ready" &&
+			tracker.MatchesObservedAccount("antigravity", curr.AccountKeyHash) {
+			return
+		}
+	}
+	onCredentialsChanged("antigravity")
 }
 
 func appendOperationIdentityLogAttrs(attrs []any, accountEmail, overridePath string) []any {

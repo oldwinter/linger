@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -213,12 +214,237 @@ func TestDaemonUpdateRuntimeInventoryWrapperSwitchToEmailLessAccountInvalidatesC
 	}
 }
 
+func TestDaemonDiscoveryConfirmationPreservesAdoptedWrapperCooldownAndInvalidatesNewAccountOnce(t *testing.T) {
+	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"APPDATA":         filepath.Join(home, "AppData", "Roaming"),
+	}
+	hostDir := ws.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(hostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jwtHeader := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	hostClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"sub-host-a","email":"account-a@example.com"}`))
+	hostToken := `{"access_token":"ya29.host-a","refresh_token":"1//host-a","id_token":"` + jwtHeader + `.` + hostClaims + `.sig","token_type":"Bearer"}`
+	if err := os.WriteFile(filepath.Join(hostDir, "antigravity-oauth-token"), []byte(hostToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrapperClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"sub-wrapper-b-no-email"}`))
+	wrapperToken := `{"access_token":"ya29.wrapper-b","refresh_token":"1//wrapper-b","id_token":"` + jwtHeader + `.` + wrapperClaims + `.sig","token_type":"Bearer"}`
+	wrapperIdentity, ok := ws.ParseAntigravityPublicIdentity([]byte(wrapperToken))
+	if !ok || wrapperIdentity.AccountKeyHash == "" {
+		t.Fatalf("ParseAntigravityPublicIdentity(wrapperB) = (%+v, ok=%v), want valid hash", wrapperIdentity, ok)
+	}
+
+	tracker := provider.NewQuotaCooldownTracker(clock)
+	var backendCalls atomic.Int32
+	initialDiag, err := provider.DiagnosticsJSON([]provider.RuntimeDiagnostic{{
+		Type:         "antigravity",
+		Status:       "ready",
+		Protocol:     "acp",
+		Version:      "1.5.26",
+		CheckedAt:    now,
+		AccountEmail: "account-a@example.com",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := &fakeStream{}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:                "computer-1",
+		ControlPlane:              fakeControlPlane{stream: stream},
+		IdentityStore:             fakeStore{},
+		OperationResolver:         fakeOperationResolver{},
+		Runtimes:                  []string{"antigravity"},
+		RuntimeDiagnostics:        initialDiag,
+		AntigravityAccountKeyHash: "hash-account-a",
+		Executor: provider.Executor{
+			RuntimeHomeRoot: filepath.Join(root, "runtime-homes"),
+			QuotaCooldown:   tracker,
+			Now:             clock,
+			AntigravityCredentialFingerprint: func(map[string]string) string {
+				return "unchanged-host-fp"
+			},
+			NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+				return &fakeExecutorRuntime{
+					onStart: func(_ context.Context, _ string, runSpec native.RunSpec) (*native.Run, error) {
+						backendCalls.Add(1)
+						appDataDir := ws.AntigravityAppDataDir(runSpec.RuntimeHome)
+						if err := os.MkdirAll(appDataDir, 0o700); err != nil {
+							return nil, err
+						}
+						if err := os.WriteFile(filepath.Join(appDataDir, "antigravity-oauth-token"), []byte(wrapperToken), 0o600); err != nil {
+							return nil, err
+						}
+						events := make(chan native.Event)
+						outcome := make(chan native.Outcome, 1)
+						close(events)
+						outcome <- native.Outcome{Status: "failed", Error: "Individual quota reached. Resets in 2h."}
+						close(outcome)
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live op with stale nonempty discovery hashA runs wrapper email-less B, hits 429, and adopts B.
+	staleSpec := provider.OperationSpec{
+		OperationKind:        "run.start",
+		Provider:             "antigravity",
+		ExecutablePath:       "/usr/bin/agy-locked",
+		WorkingDirectory:     root,
+		Environment:          env,
+		AccountEmail:         "account-a@example.com",
+		AccountKeyHash:       "hash-account-a",
+		AccountIdentityKnown: true,
+		Model:                "claude-opus-4-6",
+		Prompt:               "op-1",
+		TaskID:               "op_1",
+		TenantID:             "ten-1",
+		OwnerActorID:         "act-1",
+		AgentID:              "agt-1",
+		ScopeID:              "scope-1",
+	}
+	exec1, err := d.executor.Start(context.Background(), staleSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Start(op-1): %v", err)
+	}
+	res1 := <-exec1.Result
+	if res1.FailureCode != "rate_limited" || res1.CooldownBlocked || res1.AccountEmail != "" || !res1.AccountIdentityKnown {
+		t.Fatalf("res1 = %+v, want initial 429 with empty authoritative email", res1)
+	}
+	genAfterAdoptB := tracker.Generation("antigravity")
+	if genAfterAdoptB != 1 {
+		t.Fatalf("generation after adopting B = %d, want 1", genAfterAdoptB)
+	}
+
+	// 2. Immediate retry with stale discovery hashA fast-fails against B's cooldown.
+	staleSpec.Prompt, staleSpec.TaskID = "op-2-stale", "op_2_stale"
+	exec2, err := d.executor.Start(context.Background(), staleSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Start(op-2-stale): %v", err)
+	}
+	res2 := <-exec2.Result
+	if !res2.CooldownBlocked || res2.AccountEmail != "" || !res2.AccountIdentityKnown {
+		t.Fatalf("res2 = %+v, want cooldown fast-fail with empty authoritative email", res2)
+	}
+
+	// 3. Discovery refreshes and CONFIRMS email-less B: must preserve B's active cooldown and generation.
+	diagB := []provider.RuntimeDiagnostic{{
+		Type:                 "antigravity",
+		Status:               "ready",
+		Protocol:             "acp",
+		Version:              "1.5.26",
+		CheckedAt:            now,
+		AccountEmail:         "",
+		AccountKeyHash:       wrapperIdentity.AccountKeyHash,
+		AccountIdentityKnown: true,
+	}}
+	diagBJSON, err := provider.DiagnosticsJSON(diagB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ReconcileAntigravityDiscoveryBeforeCatalog(diagB)
+	d.ConfirmAntigravityObservedAccount(wrapperIdentity.AccountKeyHash)
+	if err := d.UpdateRuntimeInventoryWithAntigravityIdentity(context.Background(), []string{"antigravity"}, diagBJSON, nil, wrapperIdentity.AccountKeyHash); err != nil {
+		t.Fatalf("UpdateRuntimeInventoryWithAntigravityIdentity(B): %v", err)
+	}
+	if tracker.Generation("antigravity") != genAfterAdoptB {
+		t.Fatalf("generation after confirming B = %d, want %d (must not invalidate)", tracker.Generation("antigravity"), genAfterAdoptB)
+	}
+
+	// Retry using refreshed discovery hashB still hits B's preserved cooldown!
+	refreshedSpecB := staleSpec
+	refreshedSpecB.AccountEmail = ""
+	refreshedSpecB.AccountKeyHash = wrapperIdentity.AccountKeyHash
+	refreshedSpecB.AccountIdentityKnown = true
+	refreshedSpecB.Prompt, refreshedSpecB.TaskID = "op-3-refreshed-b", "op_3_refreshed_b"
+	exec3, err := d.executor.Start(context.Background(), refreshedSpecB, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Start(op-3-refreshed-b): %v", err)
+	}
+	res3 := <-exec3.Result
+	if !res3.CooldownBlocked || res3.AccountEmail != "" || !res3.AccountIdentityKnown {
+		t.Fatalf("res3 = %+v, want preserved B cooldown fast-fail", res3)
+	}
+	if backendCalls.Load() != 1 {
+		t.Fatalf("backendCalls = %d, want 1", backendCalls.Load())
+	}
+
+	// 4. Monitor switch to genuinely new email-less C (NotifyAntigravityCredentialsChanged +
+	// ReconcileAntigravityDiscoveryBeforeCatalog + SyncAntigravityAccountKeyHash) must invalidate ONCE.
+	diagC := []provider.RuntimeDiagnostic{{
+		Type:                 "antigravity",
+		Status:               "ready",
+		Protocol:             "acp",
+		Version:              "1.5.26",
+		CheckedAt:            now,
+		AccountEmail:         "",
+		AccountKeyHash:       "hash-account-c",
+		AccountIdentityKnown: true,
+	}}
+	d.NotifyAntigravityCredentialsChanged()
+	d.ReconcileAntigravityDiscoveryBeforeCatalog(diagC)
+	d.ConfirmAntigravityObservedAccount("hash-account-c")
+	d.SyncAntigravityAccountKeyHash("hash-account-c")
+	genAfterC := tracker.Generation("antigravity")
+	if genAfterC != genAfterAdoptB+1 {
+		t.Fatalf("generation after switch B -> C = %d, want %d (single invalidation only)", genAfterC, genAfterAdoptB+1)
+	}
+
+	// 5. Direct discovery switch C -> D without prior NotifyAntigravityCredentialsChanged also invalidates ONCE.
+	diagD := []provider.RuntimeDiagnostic{{
+		Type:                 "antigravity",
+		Status:               "ready",
+		Protocol:             "acp",
+		Version:              "1.5.26",
+		CheckedAt:            now,
+		AccountEmail:         "account-d@example.com",
+		AccountKeyHash:       "hash-account-d",
+		AccountIdentityKnown: true,
+	}}
+	diagDJSON, err := provider.DiagnosticsJSON(diagD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ReconcileAntigravityDiscoveryBeforeCatalog(diagD)
+	d.ConfirmAntigravityObservedAccount("hash-account-d")
+	if err := d.UpdateRuntimeInventoryWithAntigravityIdentity(context.Background(), []string{"antigravity"}, diagDJSON, nil, "hash-account-d"); err != nil {
+		t.Fatalf("UpdateRuntimeInventoryWithAntigravityIdentity(D): %v", err)
+	}
+	if tracker.Generation("antigravity") != genAfterC+1 {
+		t.Fatalf("generation after direct switch C -> D = %d, want %d (single invalidation only)", tracker.Generation("antigravity"), genAfterC+1)
+	}
+}
+
+func TestDaemonOptionsAntigravityAccountKeyHashHasJSONOmitTag(t *testing.T) {
+	field, ok := reflect.TypeOf(Options{}).FieldByName("AntigravityAccountKeyHash")
+	if !ok {
+		t.Fatal("daemon.Options missing AntigravityAccountKeyHash field")
+	}
+	if got := field.Tag.Get("json"); got != "-" {
+		t.Fatalf("daemon.Options.AntigravityAccountKeyHash json tag = %q, want \"-\"", got)
+	}
+}
+
 func TestTerminalPayloadPreservesAuthoritativeEmptyEmailOnInitial429AndCooldownFastFail(t *testing.T) {
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	staleSpec := provider.OperationSpec{
 		Provider:                 "antigravity",
 		OperationKind:            "run.start",
 		AccountEmail:             "host-a@example.com",
+		AccountKeyHash:           "hash-account-a",
+		AccountIdentityKnown:     true,
 		ExecutableOverride:       "~/.lingerx/tools/agy-locked",
 		ExecutableOverrideSource: "env",
 	}

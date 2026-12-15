@@ -78,7 +78,7 @@ type Options struct {
 	// AntigravityAccountKeyHash holds the strictly local-only effective
 	// Antigravity account hash observed at startup discovery (never serialized
 	// on the wire or logged).
-	AntigravityAccountKeyHash string
+	AntigravityAccountKeyHash string `json:"-"`
 	RuntimeObservations       []transport.RegistrationObservation
 	// OnModelUnavailable learns that the Runtime login refused a model, so
 	// the Computer can stop offering it.
@@ -483,43 +483,46 @@ type Daemon struct {
 	ttsStreamsWG     sync.WaitGroup
 	// welcomeBootstrapMu serializes and cancels overlapping welcome capability
 	// refreshes so reconnects never launch a 3-way parallel Python startup burst.
-	welcomeBootstrapMu        sync.Mutex
-	welcomeBootstrapCancel    context.CancelFunc
-	welcomeBootstrapGen       uint64
-	welcomeRefreshStagger     time.Duration
-	operationWG               sync.WaitGroup
-	inputWG                   sync.WaitGroup
-	preparationWG             sync.WaitGroup
-	cleanupWG                 sync.WaitGroup
-	herdrCoreStreamsMu        sync.Mutex
-	herdrCoreStreams          map[string]*herdrCoreAttachBridge
-	herdrCoreStreamsCloseGen  uint64
-	herdrCoreStreamsWG        sync.WaitGroup
-	airlockReconcileMu        sync.Mutex
-	airlockReconcileCancel    context.CancelFunc
-	airlockReconcileWG        sync.WaitGroup
-	heartbeat                 connectionHeartbeat
-	heartbeatNotify           chan struct{}
-	draining                  bool
-	closing                   bool
-	selfUpdate                SelfUpdater
-	retryDelay                func(int) time.Duration
-	stableConnection          time.Duration
-	now                       func() time.Time
-	displayName               string
-	runtimes                  []string
-	runtimeDiagnostics        json.RawMessage
-	antigravityAccountKeyHash string
-	workspaceGrants           json.RawMessage
-	stateDirectory            string
-	runtimeHomeRoot           string
-	antigravityHome           string
-	runtimeObservations       []transport.RegistrationObservation
-	inventoryMu               sync.RWMutex
-	diagnosticsRevision       uint64
-	connectionMu              sync.Mutex
-	diagnosticsStream         transport.Stream
-	sentDiagnosticsRevision   uint64
+	welcomeBootstrapMu           sync.Mutex
+	welcomeBootstrapCancel       context.CancelFunc
+	welcomeBootstrapGen          uint64
+	welcomeRefreshStagger        time.Duration
+	operationWG                  sync.WaitGroup
+	inputWG                      sync.WaitGroup
+	preparationWG                sync.WaitGroup
+	cleanupWG                    sync.WaitGroup
+	herdrCoreStreamsMu           sync.Mutex
+	herdrCoreStreams             map[string]*herdrCoreAttachBridge
+	herdrCoreStreamsCloseGen     uint64
+	herdrCoreStreamsWG           sync.WaitGroup
+	airlockReconcileMu           sync.Mutex
+	airlockReconcileCancel       context.CancelFunc
+	airlockReconcileWG           sync.WaitGroup
+	heartbeat                    connectionHeartbeat
+	heartbeatNotify              chan struct{}
+	draining                     bool
+	closing                      bool
+	selfUpdate                   SelfUpdater
+	retryDelay                   func(int) time.Duration
+	stableConnection             time.Duration
+	now                          func() time.Time
+	displayName                  string
+	runtimes                     []string
+	runtimeDiagnostics           json.RawMessage
+	antigravityAccountKeyHash    string
+	antigravityState             antigravityIdentityState
+	hasAntigravityPendingCredGen bool
+	antigravityPendingCredGen    uint64
+	workspaceGrants              json.RawMessage
+	stateDirectory               string
+	runtimeHomeRoot              string
+	antigravityHome              string
+	runtimeObservations          []transport.RegistrationObservation
+	inventoryMu                  sync.RWMutex
+	diagnosticsRevision          uint64
+	connectionMu                 sync.Mutex
+	diagnosticsStream            transport.Stream
+	sentDiagnosticsRevision      uint64
 	// localModelsStream is the live connection when its Agent Service
 	// accepts runner.local_models; nil otherwise.
 	localModelsStream transport.Stream
@@ -644,6 +647,7 @@ func New(options Options) (*Daemon, error) {
 		runtimes:                  append([]string(nil), options.Runtimes...),
 		runtimeDiagnostics:        append(json.RawMessage(nil), options.RuntimeDiagnostics...),
 		antigravityAccountKeyHash: strings.TrimSpace(options.AntigravityAccountKeyHash),
+		antigravityState:          antigravityIdentityStateFromJSON(options.RuntimeDiagnostics, options.AntigravityAccountKeyHash),
 		workspaceGrants:           append(json.RawMessage(nil), options.WorkspaceGrants...),
 		workspaceGrantRoots:       cloneWorkspaceGrantRoots(options.WorkspaceGrantRoots),
 		stateDirectory:            options.StateDirectory,
@@ -744,6 +748,16 @@ func (d *Daemon) LocalAiControl() *LocalAiController {
 		return nil
 	}
 	return d.localAiControl
+}
+
+// QuotaCooldown exposes the Daemon's in-memory subscription quota cooldown
+// tracker so runtime monitoring can confirm or invalidate adopted wrapper
+// accounts cleanly without double invalidation.
+func (d *Daemon) QuotaCooldown() *provider.QuotaCooldownTracker {
+	if d == nil {
+		return nil
+	}
+	return d.executor.QuotaCooldown
 }
 
 func (d *Daemon) reconcileAirlockGateway() {

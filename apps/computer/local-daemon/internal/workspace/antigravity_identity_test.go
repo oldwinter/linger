@@ -76,15 +76,15 @@ func TestReadAntigravityEffectivePublicIdentityPrefersRuntimeHomeOverHost(t *tes
 		t.Fatalf("effective identity = %+v (ok=%v), want oldwinter9@gmail.com", effective, ok)
 	}
 
-	// Strict non-secret boundary: serialized public identity never carries raw OAuth tokens.
+	// Strict non-secret boundary: serialized public identity never carries raw OAuth tokens or local-only AccountKeyHash.
 	serialized, err := json.Marshal(effective)
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(serialized)
-	for _, secret := range []string{"ya29.wrapped-access-secret", "1//wrapped-refresh-secret", "signature-secret-xyz"} {
+	for _, secret := range []string{"ya29.wrapped-access-secret", "1//wrapped-refresh-secret", "signature-secret-xyz", effective.AccountKeyHash, "AccountKeyHash", "account_key_hash"} {
 		if strings.Contains(text, secret) {
-			t.Fatalf("serialized AntigravityPublicIdentity leaked secret %q: %s", secret, text)
+			t.Fatalf("serialized AntigravityPublicIdentity leaked secret/internal field %q: %s", secret, text)
 		}
 	}
 }

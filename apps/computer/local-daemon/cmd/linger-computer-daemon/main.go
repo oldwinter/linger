@@ -1178,6 +1178,7 @@ func run(args []string) (resultErr error) {
 				return localDaemon.ActiveOperationCount() > 0
 			},
 			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
+			QuotaCooldown:  localDaemon.QuotaCooldown(),
 			Refresh:        runtimeRefresh,
 			RefreshRuntime: runtimeRefreshTarget,
 			OnCredentialsChanged: func(runtimeType string) {
@@ -1185,7 +1186,7 @@ func run(args []string) (resultErr error) {
 					return
 				}
 				if localDaemon != nil {
-					localDaemon.InvalidateAntigravityResidents("credentials_changed")
+					localDaemon.NotifyAntigravityCredentialsChanged()
 				}
 				if inventory.rejected != nil && inventory.rejected.Expire() {
 					go inventory.republish()
@@ -1668,7 +1669,9 @@ func applyRuntimeDiscovery(
 	inventory *runtimeInventory,
 ) error {
 	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir)
+	inventory.reconcileAntigravityBeforeCatalog(next.Diagnostics)
 	providerCatalog.Replace(nextProviders)
+	inventory.confirmAntigravityAfterCatalog(next.Diagnostics)
 	if controller != nil {
 		controller.UpdateDiagnostics(next.Diagnostics)
 	}

@@ -94,6 +94,12 @@ type RuntimeMonitorOptions struct {
 	// "warning", or "critical"). When non-normal while RuntimeBusy() is true,
 	// routine cold-start CLI auth probes are skipped to avoid compounding swap.
 	MemoryPressure func() string
+	// QuotaCooldown optionally links the Daemon's active quota cooldown tracker
+	// so confirming an effective wrapper account already adopted by a live
+	// execution does not falsely fire OnCredentialsChanged and wipe its active
+	// cooldown, while a conflicting discovery refresh invalidates the stale
+	// adopted account.
+	QuotaCooldown *QuotaCooldownTracker
 }
 
 const transientRuntimeFailureThreshold = 3
@@ -503,9 +509,17 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			}
 			return err
 		}
-		notifyAntigravityAccountSwitch(current.Diagnostics, next.Diagnostics, antigravityCredChanged, options.OnCredentialsChanged)
+		observedConflict := antigravityObservedAccountConflicts(next.Diagnostics, options.QuotaCooldown)
+		notifyAntigravityAccountSwitch(
+			current.Diagnostics,
+			next.Diagnostics,
+			antigravityCredChanged,
+			observedConflict,
+			options.QuotaCooldown,
+			options.OnCredentialsChanged,
+		)
 		shaped := shape(next)
-		if !envChanged && !catalogReconciled && sameRuntimeDiagnostics(published.Diagnostics, shaped.Diagnostics) {
+		if !envChanged && !catalogReconciled && !antigravityCredChanged && !observedConflict && sameRuntimeDiagnostics(published.Diagnostics, shaped.Diagnostics) {
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next

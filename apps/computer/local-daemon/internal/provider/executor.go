@@ -56,8 +56,8 @@ type OperationSpec struct {
 	Provider                                string
 	ExecutablePath                          string
 	AccountEmail                            string
-	AccountKeyHash                          string
-	AccountIdentityKnown                    bool
+	AccountKeyHash                          string `json:"-"`
+	AccountIdentityKnown                    bool   `json:"-"`
 	ExecutableOverride                      string
 	ExecutableOverrideSource                string
 	WorkingDirectory, CLIWorkspaceDirectory string
@@ -295,7 +295,7 @@ type Result struct {
 	// AccountIdentityKnown reports that AccountEmail (even when empty) was
 	// authoritatively resolved for the operation's effective account, so callers
 	// must not backfill from stale discovery or host account metadata.
-	AccountIdentityKnown bool
+	AccountIdentityKnown bool `json:"-"`
 	// ExecutableOverride and ExecutableOverrideSource carry sanitized metadata
 	// when the operation ran through an explicit custom executable override.
 	ExecutableOverride       string

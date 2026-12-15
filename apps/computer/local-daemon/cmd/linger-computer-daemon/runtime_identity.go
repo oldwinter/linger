@@ -72,6 +72,34 @@ func antigravityAccountKeyHashFromDiagnostics(diagnostics []provider.RuntimeDiag
 	return ""
 }
 
+func (i *runtimeInventory) reconcileAntigravityBeforeCatalog(diagnostics []provider.RuntimeDiagnostic) {
+	if i == nil {
+		return
+	}
+	i.mu.Lock()
+	d := i.daemon
+	i.mu.Unlock()
+	if d != nil {
+		d.ReconcileAntigravityDiscoveryBeforeCatalog(diagnostics)
+	}
+}
+
+func (i *runtimeInventory) confirmAntigravityAfterCatalog(diagnostics []provider.RuntimeDiagnostic) {
+	if i == nil {
+		return
+	}
+	keyHash := antigravityAccountKeyHashFromDiagnostics(diagnostics)
+	if keyHash == "" {
+		return
+	}
+	i.mu.Lock()
+	d := i.daemon
+	i.mu.Unlock()
+	if d != nil {
+		d.ConfirmAntigravityObservedAccount(keyHash)
+	}
+}
+
 func (i *runtimeInventory) syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes []string, clonedDiagnostics []provider.RuntimeDiagnostic) {
 	nextKeyHash := antigravityAccountKeyHashFromDiagnostics(clonedDiagnostics)
 	changed := i.publishedAntigravityKeyHash != nextKeyHash
