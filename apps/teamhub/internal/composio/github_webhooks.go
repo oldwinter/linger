@@ -195,9 +195,10 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 				endpoint = parsedLink.nextEndpoint
 				continue
 			}
-			if len(rawItems) < perPage || parsedLink.hasPaginationRel {
+			if parsedLink.hasPaginationRel {
 				return out, nil
 			}
+			return nil, fmt.Errorf("%w: GitHub Link header had no pagination rel", ErrWebhookListTruncated)
 		} else if len(rawItems) < perPage {
 			return out, nil
 		}
@@ -219,15 +220,15 @@ type githubLinkParseResult struct {
 
 func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string) githubLinkParseResult {
 	var res githubLinkParseResult
-	parsedAny := false
-	rest := linkHeader
-	for len(rest) > 0 {
-		rest = strings.TrimLeft(rest, " \t,")
-		if len(rest) == 0 {
-			break
-		}
-		parsedAny = true
-		if rest[0] != '<' {
+	rest := strings.Trim(linkHeader, " \t")
+	if rest == "" {
+		res.malformed = true
+		return res
+	}
+	seenHeaderRels := make(map[string]bool, 4)
+	for {
+		rest = strings.TrimLeft(rest, " \t")
+		if rest == "" || rest[0] != '<' {
 			res.malformed = true
 			return res
 		}
@@ -237,28 +238,23 @@ func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string) githubLinkPar
 			return res
 		}
 		rawTarget := rest[1:closeIdx]
-		if rawTarget == "" || hasInvalidLinkTargetChars(rawTarget) {
+		parsedTarget, validURL := parseLinkTargetURL(rawTarget)
+		if !validURL {
 			res.malformed = true
 			return res
 		}
-		rest = rest[closeIdx+1:]
 
-		paramPart, remaining, ok := splitRFC8288LinkParams(rest)
+		paramPart, remaining, hasMore, ok := splitRFC8288LinkParams(rest[closeIdx+1:])
 		if !ok {
 			res.malformed = true
 			return res
 		}
-		rest = remaining
 
-		if paramPart == "" {
-			continue
-		}
 		// paramPart always begins with ';'. Every ';'-separated segment after
-		// it must be a single valid RFC 8288 key=value parameter so malformed
-		// parameters (such as `type="application/json" rel="next"` missing a
-		// semicolon) fail closed instead of dropping rel="next".
+		// it must be a single valid RFC 8288 key=value parameter, with no bare
+		// trailing semicolon, consecutive semicolons, or blank segments.
 		params, ok := splitUnquotedSemicolons(paramPart[1:])
-		if !ok {
+		if !ok || len(params) == 0 {
 			res.malformed = true
 			return res
 		}
@@ -288,48 +284,106 @@ func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string) githubLinkPar
 				return res
 			}
 			seenRel = true
-			relTokens := strings.Fields(val)
-			if len(relTokens) == 0 {
+			itemHasNext, validRels := applyGitHubLinkRelValue(val, seenHeaderRels)
+			if !validRels {
 				res.malformed = true
 				return res
 			}
-			for _, token := range relTokens {
-				switch strings.ToLower(token) {
-				case "prev", "first", "last":
-					res.hasPaginationRel = true
-				case "next":
-					res.hasPaginationRel = true
-					nextEndpoint, validTarget := validateGitHubNextLinkTarget(rawTarget, expectedPath)
-					if !validTarget {
-						res.malformed = true
-						return res
-					}
-					if res.hasNext && res.nextEndpoint != nextEndpoint {
-						res.malformed = true
-						return res
-					}
-					res.hasNext = true
-					res.nextEndpoint = nextEndpoint
+			res.hasPaginationRel = true
+			if itemHasNext {
+				nextEndpoint, validTarget := validateGitHubNextLinkTarget(parsedTarget, expectedPath)
+				if !validTarget {
+					res.malformed = true
+					return res
 				}
+				res.hasNext = true
+				res.nextEndpoint = nextEndpoint
 			}
 		}
-	}
-	if !parsedAny {
-		res.malformed = true
+		if !seenRel {
+			res.malformed = true
+			return res
+		}
+		if !hasMore {
+			break
+		}
+		rest = remaining
 	}
 	return res
 }
 
-func splitRFC8288LinkParams(afterTarget string) (paramPart string, rest string, ok bool) {
+func applyGitHubLinkRelValue(val string, seenHeaderRels map[string]bool) (itemHasNext bool, ok bool) {
+	relTokens := strings.FieldsFunc(val, func(r rune) bool { return r == ' ' })
+	if len(relTokens) == 0 {
+		return false, false
+	}
+	var itemHasFirst, itemHasPrev, itemHasLast bool
+	for _, token := range relTokens {
+		rel := strings.ToLower(token)
+		switch rel {
+		case "first":
+			if itemHasFirst {
+				return false, false
+			}
+			itemHasFirst = true
+		case "prev":
+			if itemHasPrev {
+				return false, false
+			}
+			itemHasPrev = true
+		case "next":
+			if itemHasNext {
+				return false, false
+			}
+			itemHasNext = true
+		case "last":
+			if itemHasLast {
+				return false, false
+			}
+			itemHasLast = true
+		default:
+			return false, false
+		}
+		if seenHeaderRels[rel] {
+			return false, false
+		}
+		seenHeaderRels[rel] = true
+	}
+	// A single pagination target cannot simultaneously point backward/start and forward/end.
+	if (itemHasFirst || itemHasPrev) && (itemHasNext || itemHasLast) {
+		return false, false
+	}
+	return itemHasNext, true
+}
+
+func parseLinkTargetURL(rawTarget string) (*url.URL, bool) {
+	if rawTarget == "" || hasInvalidLinkTargetChars(rawTarget) {
+		return nil, false
+	}
+	parsed, err := url.Parse(rawTarget)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil {
+		return nil, false
+	}
+	if parsed.Scheme != "" || parsed.Host != "" {
+		scheme := strings.ToLower(parsed.Scheme)
+		if (scheme != "https" && scheme != "http") || parsed.Host == "" || parsed.Hostname() == "" {
+			return nil, false
+		}
+	} else if !strings.HasPrefix(parsed.Path, "/") {
+		return nil, false
+	}
+	if parsed.RawQuery != "" {
+		if _, err := url.ParseQuery(parsed.RawQuery); err != nil {
+			return nil, false
+		}
+	}
+	return parsed, true
+}
+
+func splitRFC8288LinkParams(afterTarget string) (paramPart string, rest string, hasMore bool, ok bool) {
 	trimmed := strings.TrimLeft(afterTarget, " \t")
-	if trimmed == "" {
-		return "", "", true
-	}
-	if trimmed[0] == ',' {
-		return "", trimmed[1:], true
-	}
-	if trimmed[0] != ';' {
-		return "", "", false
+	if trimmed == "" || trimmed[0] != ';' {
+		return "", "", false, false
 	}
 	inQuote := false
 	escaped := false
@@ -350,18 +404,18 @@ func splitRFC8288LinkParams(afterTarget string) (paramPart string, rest string, 
 		if ch == '"' {
 			inQuote = true
 		} else if ch == ',' {
-			return trimmed[:i], trimmed[i+1:], true
+			return trimmed[:i], trimmed[i+1:], true, true
 		}
 	}
 	if inQuote || escaped {
-		return "", "", false
+		return "", "", false, false
 	}
-	return trimmed, "", true
+	return trimmed, "", false, true
 }
 
 func splitUnquotedSemicolons(paramPart string) ([]string, bool) {
-	if strings.TrimSpace(paramPart) == "" {
-		return nil, true
+	if strings.Trim(paramPart, " \t") == "" {
+		return nil, false
 	}
 	var out []string
 	start := 0
@@ -468,16 +522,9 @@ func parseLinkParamValue(raw string) (string, bool) {
 	return b.String(), true
 }
 
-func validateGitHubNextLinkTarget(rawTarget, expectedPath string) (string, bool) {
-	parsed, err := url.Parse(rawTarget)
-	if err != nil || parsed.RawQuery == "" {
+func validateGitHubNextLinkTarget(parsed *url.URL, expectedPath string) (string, bool) {
+	if parsed == nil || parsed.RawQuery == "" {
 		return "", false
-	}
-	if parsed.Scheme != "" || parsed.Host != "" {
-		scheme := strings.ToLower(parsed.Scheme)
-		if (scheme != "https" && scheme != "http") || parsed.Host == "" {
-			return "", false
-		}
 	}
 	if parsed.EscapedPath() != expectedPath && parsed.Path != expectedPath {
 		return "", false

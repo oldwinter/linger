@@ -1,13 +1,24 @@
 package externalsource
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -79,6 +90,48 @@ func TestCleanupListParsingFailClosedOnMalformedResponses(t *testing.T) {
 		data    any
 		wantOK  bool
 	}{
+		{
+			name:    "github short page bare trailing semicolon Link fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=2>;`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page missing rel Link fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=2>`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page double semicolon Link fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=2>;; rel="next"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page trailing comma Link fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=1>; rel="prev",`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page empty rel Link fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=2>; rel=""`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page duplicate rel=next Link fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=2>; rel="next", </repos/acme/repo/hooks?page=2>; rel="next"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page unclosed quote Link fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=2>; rel="next`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
 		{
 			name:    "github short page missing semicolon before rel=next fails closed",
 			headers: map[string]string{"Link": `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; type="application/json" rel="next"`},
@@ -224,4 +277,422 @@ func TestCleanupListParsingFailClosedOnMalformedResponses(t *testing.T) {
 			t.Fatalf("linear blank ID err = %v, want ErrWebhookListTruncated", err)
 		}
 	})
+}
+
+type fakeCleanupPGColumn struct {
+	name    string
+	typeOID uint32
+}
+
+type fakeCleanupPGState struct {
+	mu                 sync.Mutex
+	cleanupAttempts    int32
+	cleanupCompleted   bool
+	recordAttemptCalls int
+	lastRecordedSQL    string
+	markCompletedCalls int
+}
+
+func startFakeCleanupPGPool(t *testing.T, state *fakeCleanupPGState) *pgxpool.Pool {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake pg: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer func() { _ = c.Close() }()
+				serveFakeCleanupPGConn(c, state)
+			}(conn)
+		}
+	}()
+
+	cfg, err := pgxpool.ParseConfig("postgres://test@127.0.0.1:" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) + "/test?sslmode=disable")
+	if err != nil {
+		_ = ln.Close()
+		wg.Wait()
+		t.Fatalf("pgxpool.ParseConfig: %v", err)
+	}
+	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	cfg.MaxConns = 2
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		_ = ln.Close()
+		wg.Wait()
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return pool
+}
+
+func serveFakeCleanupPGConn(conn net.Conn, state *fakeCleanupPGState) {
+	// Handle optional SSLRequest followed by startup message.
+	for {
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			return
+		}
+		msgLen := int(binary.BigEndian.Uint32(lenBuf[:]))
+		if msgLen < 8 || msgLen > 1<<20 {
+			return
+		}
+		body := make([]byte, msgLen-4)
+		if _, err := io.ReadFull(conn, body); err != nil {
+			return
+		}
+		if binary.BigEndian.Uint32(body[:4]) == 80877103 {
+			if _, err := conn.Write([]byte{'N'}); err != nil {
+				return
+			}
+			continue
+		}
+		break
+	}
+
+	var resp bytes.Buffer
+	writePGMsg(&resp, 'R', []byte{0, 0, 0, 0})
+	writePGMsg(&resp, 'S', []byte("standard_conforming_strings\x00on\x00"))
+	writePGMsg(&resp, 'S', []byte("client_encoding\x00UTF8\x00"))
+	writePGMsg(&resp, 'Z', []byte{'I'})
+	if _, err := conn.Write(resp.Bytes()); err != nil {
+		return
+	}
+
+	for {
+		var hdr [5]byte
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return
+		}
+		msgType := hdr[0]
+		msgLen := int(binary.BigEndian.Uint32(hdr[1:]))
+		if msgLen < 4 || msgLen > 1<<20 {
+			return
+		}
+		payload := make([]byte, msgLen-4)
+		if _, err := io.ReadFull(conn, payload); err != nil {
+			return
+		}
+		if msgType == 'X' {
+			return
+		}
+		if msgType != 'Q' {
+			continue
+		}
+		sqlText := strings.TrimRight(string(payload), "\x00")
+		out := handleFakeCleanupPGQuery(sqlText, state)
+		if _, err := conn.Write(out); err != nil {
+			return
+		}
+	}
+}
+
+func handleFakeCleanupPGQuery(sqlText string, state *fakeCleanupPGState) []byte {
+	const (
+		oidBool        uint32 = 16
+		oidInt4        uint32 = 23
+		oidText        uint32 = 25
+		oidTimestamptz uint32 = 1184
+	)
+	var out bytes.Buffer
+	switch {
+	case strings.Contains(sqlText, "FROM external_connections"):
+		writePGRowDesc(&out, []fakeCleanupPGColumn{
+			{name: "account_id", typeOID: oidText},
+			{name: "provider", typeOID: oidText},
+		})
+		writePGCommandComplete(&out, "SELECT 0")
+	case strings.Contains(sqlText, "HasInflightManagedOAuthWebhookProvision"):
+		writePGRowDesc(&out, []fakeCleanupPGColumn{{name: "exists", typeOID: oidBool}})
+		f := "f"
+		writePGDataRow(&out, []*string{&f})
+		writePGCommandComplete(&out, "SELECT 1")
+	case strings.Contains(sqlText, "ListUnreconciledManagedOAuthWebhookProvisionsByUpstream"):
+		writePGRowDesc(&out, []fakeCleanupPGColumn{
+			{name: "id", typeOID: oidText},
+			{name: "tenant_id", typeOID: oidText},
+			{name: "owner_actor_id", typeOID: oidText},
+			{name: "external_connection_id", typeOID: oidText},
+			{name: "connection_revision", typeOID: oidInt4},
+			{name: "upstream_connection_id", typeOID: oidText},
+			{name: "webhook_endpoint_id", typeOID: oidText},
+			{name: "provider", typeOID: oidText},
+			{name: "target_scope", typeOID: oidText},
+			{name: "callback_url", typeOID: oidText},
+			{name: "status", typeOID: oidText},
+			{name: "created_at", typeOID: oidTimestamptz},
+			{name: "expires_at", typeOID: oidTimestamptz},
+			{name: "updated_at", typeOID: oidTimestamptz},
+		})
+		writePGCommandComplete(&out, "SELECT 0")
+	case strings.Contains(sqlText, "ListPendingManagedOAuthWebhookCleanupsByConnection"):
+		writePGRowDesc(&out, []fakeCleanupPGColumn{
+			{name: "id", typeOID: oidText},
+			{name: "tenant_id", typeOID: oidText},
+			{name: "owner_actor_id", typeOID: oidText},
+			{name: "external_connection_id", typeOID: oidText},
+			{name: "upstream_connection_id", typeOID: oidText},
+			{name: "provider", typeOID: oidText},
+			{name: "target_scope", typeOID: oidText},
+			{name: "remote_webhook_id", typeOID: oidText},
+			{name: "status", typeOID: oidText},
+			{name: "attempts", typeOID: oidInt4},
+			{name: "last_error_code", typeOID: oidText},
+			{name: "created_at", typeOID: oidTimestamptz},
+			{name: "updated_at", typeOID: oidTimestamptz},
+		})
+		state.mu.Lock()
+		completed := state.cleanupCompleted
+		attemptsStr := strconv.FormatInt(int64(state.cleanupAttempts), 10)
+		state.mu.Unlock()
+		if completed {
+			writePGCommandComplete(&out, "SELECT 0")
+		} else {
+			id := "mwhc_gh_r7"
+			tenant := "tenant_acme"
+			actor := "actor_alice"
+			upstream := "ca_gh_r7"
+			provider := "github"
+			scope := "acme/repo"
+			remoteID := "960101"
+			status := "pending"
+			errCode := ""
+			ts := "2026-12-16 00:00:00+00"
+			writePGDataRow(&out, []*string{
+				&id, &tenant, &actor, nil, &upstream, &provider, &scope, &remoteID,
+				&status, &attemptsStr, &errCode, &ts, &ts,
+			})
+			writePGCommandComplete(&out, "SELECT 1")
+		}
+	case strings.Contains(sqlText, "RecordManagedOAuthWebhookCleanupAttempt"):
+		state.mu.Lock()
+		state.recordAttemptCalls++
+		state.cleanupAttempts++
+		state.lastRecordedSQL = sqlText
+		state.mu.Unlock()
+		writePGCommandComplete(&out, "UPDATE 1")
+	case strings.Contains(sqlText, "MarkManagedOAuthWebhookCleanupCompleted"):
+		state.mu.Lock()
+		state.markCompletedCalls++
+		state.cleanupCompleted = true
+		state.mu.Unlock()
+		writePGCommandComplete(&out, "UPDATE 1")
+	default:
+		writePGCommandComplete(&out, "OK")
+	}
+	writePGMsg(&out, 'Z', []byte{'I'})
+	return out.Bytes()
+}
+
+func writePGMsg(buf *bytes.Buffer, msgType byte, body []byte) {
+	buf.WriteByte(msgType)
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(body)+4))
+	buf.Write(lenBuf[:])
+	buf.Write(body)
+}
+
+func writePGRowDesc(buf *bytes.Buffer, cols []fakeCleanupPGColumn) {
+	var body bytes.Buffer
+	var u16 [2]byte
+	var u32 [4]byte
+	binary.BigEndian.PutUint16(u16[:], uint16(len(cols)))
+	body.Write(u16[:])
+	for _, col := range cols {
+		body.WriteString(col.name)
+		body.WriteByte(0)
+		body.Write([]byte{0, 0, 0, 0}) // table OID
+		body.Write([]byte{0, 0})       // attr num
+		binary.BigEndian.PutUint32(u32[:], col.typeOID)
+		body.Write(u32[:])
+		body.Write([]byte{0xff, 0xff})             // type size (-1)
+		body.Write([]byte{0xff, 0xff, 0xff, 0xff}) // type mod (-1)
+		body.Write([]byte{0, 0})                   // text format
+	}
+	writePGMsg(buf, 'T', body.Bytes())
+}
+
+func writePGDataRow(buf *bytes.Buffer, vals []*string) {
+	var body bytes.Buffer
+	var u16 [2]byte
+	var u32 [4]byte
+	binary.BigEndian.PutUint16(u16[:], uint16(len(vals)))
+	body.Write(u16[:])
+	for _, v := range vals {
+		if v == nil {
+			body.Write([]byte{0xff, 0xff, 0xff, 0xff})
+			continue
+		}
+		binary.BigEndian.PutUint32(u32[:], uint32(len(*v)))
+		body.Write(u32[:])
+		body.WriteString(*v)
+	}
+	writePGMsg(buf, 'D', body.Bytes())
+}
+
+func writePGCommandComplete(buf *bytes.Buffer, tag string) {
+	writePGMsg(buf, 'C', append([]byte(tag), 0))
+}
+
+func TestRunCleanupJobBlocksRevokeOnShortPageBareSemicolonLinkAfterDelete403AndExhaustion(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name            string
+		deleteStatus    int
+		initialAttempts int32
+		wantErrCode     string
+	}{
+		{
+			name:            "delete 403 permission denied",
+			deleteStatus:    http.StatusForbidden,
+			initialAttempts: 0,
+			wantErrCode:     "provider_permission_denied",
+		},
+		{
+			name:            "delete 503 retry exhausted",
+			deleteStatus:    http.StatusServiceUnavailable,
+			initialAttempts: maxDisconnectRemoteWebhookCleanupAttempts - 1,
+			wantErrCode:     "remote_delete_exhausted",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				deleteCalls atomic.Int32
+				listCalls   atomic.Int32
+				revokeCalls atomic.Int32
+				listMu      sync.Mutex
+				listMode    = "bare_semicolon_short_page"
+			)
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/connected_accounts/") {
+					revokeCalls.Add(1)
+					_, _ = w.Write([]byte(`{"status":"deleted"}`))
+					return
+				}
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tools/execute/proxy") {
+					var req struct {
+						Endpoint string `json:"endpoint"`
+						Method   string `json:"method"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					if strings.EqualFold(req.Method, http.MethodDelete) && strings.Contains(req.Endpoint, "/hooks/") {
+						deleteCalls.Add(1)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"status": tc.deleteStatus,
+							"data":   map[string]any{"message": http.StatusText(tc.deleteStatus)},
+						})
+						return
+					}
+					if strings.EqualFold(req.Method, http.MethodGet) && strings.Contains(req.Endpoint, "/hooks?") {
+						listCalls.Add(1)
+						listMu.Lock()
+						mode := listMode
+						listMu.Unlock()
+						if mode == "bare_semicolon_short_page" {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"status":  http.StatusOK,
+								"headers": map[string]string{"Link": `</repos/acme/repo/hooks?page=2>;`},
+								"data": []map[string]any{{
+									"id":     969999,
+									"active": true,
+									"config": map[string]any{"url": "https://other.example/hooks/1"},
+								}},
+							})
+							return
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"status": http.StatusOK,
+							"data":   []any{},
+						})
+						return
+					}
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer server.Close()
+
+			pgState := &fakeCleanupPGState{cleanupAttempts: tc.initialAttempts}
+			pool := startFakeCleanupPGPool(t, pgState)
+			client := newCleanupListTestClient(t, server, "github")
+
+			svc := New(pool, client)
+			svc.managed = &managedCatalog{client: client}
+
+			// 1. Direct list verification: short page with bare semicolon Link must return ErrWebhookListTruncated.
+			if hooks, err := client.ListGitHubRepoWebhooks(context.Background(), "ca_gh_r7", "acme", "repo"); !errors.Is(err, composio.ErrWebhookListTruncated) || hooks != nil {
+				t.Fatalf("ListGitHubRepoWebhooks = (%+v, %v), want (nil, ErrWebhookListTruncated)", hooks, err)
+			}
+
+			// 2. Full runCleanupJob: DELETE 403 or exhausted retry hits confirmRemoteWebhookAbsentByID,
+			// which fails closed on ErrWebhookListTruncated, snoozes the job, and MUST NOT call adapter.Revoke.
+			err := svc.runCleanupJob(context.Background(), CleanupArgs{
+				ConnectionID: "extconn_r7",
+				UpstreamID:   "ca_gh_r7",
+				Provider:     "github",
+			})
+			var snooze *rivertype.JobSnoozeError
+			if !errors.As(err, &snooze) {
+				t.Fatalf("runCleanupJob err = %v, want JobSnoozeError", err)
+			}
+			if got := deleteCalls.Load(); got != 1 {
+				t.Fatalf("deleteCalls = %d, want 1", got)
+			}
+			if got := listCalls.Load(); got != 2 {
+				t.Fatalf("listCalls = %d, want 2 (1 direct + 1 from confirmRemoteWebhookAbsentByID)", got)
+			}
+			if got := revokeCalls.Load(); got != 0 {
+				t.Fatalf("adapter.Revoke called %d time(s) despite truncated short-page Link header", got)
+			}
+			pgState.mu.Lock()
+			recCalls := pgState.recordAttemptCalls
+			compCalls := pgState.markCompletedCalls
+			lastSQL := pgState.lastRecordedSQL
+			pgState.mu.Unlock()
+			if recCalls != 1 || compCalls != 0 {
+				t.Fatalf("pg state recordAttemptCalls=%d markCompletedCalls=%d, want 1 and 0", recCalls, compCalls)
+			}
+			if !strings.Contains(lastSQL, "'failed'") || !strings.Contains(lastSQL, "'"+tc.wantErrCode+"'") {
+				t.Fatalf("recorded cleanup attempt SQL = %q, want status 'failed' and code %q", lastSQL, tc.wantErrCode)
+			}
+
+			// 3. Positive control: once remote listing returns an explicit complete empty list,
+			// cleanup settles and adapter.Revoke proceeds exactly once.
+			listMu.Lock()
+			listMode = "complete_empty"
+			listMu.Unlock()
+			if err := svc.runCleanupJob(context.Background(), CleanupArgs{
+				ConnectionID: "extconn_r7",
+				UpstreamID:   "ca_gh_r7",
+				Provider:     "github",
+			}); err != nil {
+				t.Fatalf("runCleanupJob after complete empty recovery: %v", err)
+			}
+			if got := revokeCalls.Load(); got != 1 {
+				t.Fatalf("revokeCalls after complete empty recovery = %d, want 1", got)
+			}
+			pgState.mu.Lock()
+			compCalls = pgState.markCompletedCalls
+			pgState.mu.Unlock()
+			if compCalls != 1 {
+				t.Fatalf("markCompletedCalls after recovery = %d, want 1", compCalls)
+			}
+		})
+	}
 }

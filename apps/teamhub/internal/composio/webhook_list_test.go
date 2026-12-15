@@ -266,6 +266,192 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("accepts valid RFC 8288 pagination Link headers for prev, last, first, and next", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			page1Link   string
+			page2Link   string
+			wantHookIDs []string
+		}{
+			{
+				name:        "valid rel=prev full URL",
+				page1Link:   `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="prev"`,
+				wantHookIDs: []string{"101"},
+			},
+			{
+				name:        "valid rel=last relative URL",
+				page1Link:   `</repos/acme/repo/hooks?page=1>; rel="last"`,
+				wantHookIDs: []string{"101"},
+			},
+			{
+				name:        "valid rel=first and rel=prev",
+				page1Link:   `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="first", <https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="prev"`,
+				wantHookIDs: []string{"101"},
+			},
+			{
+				name:        "valid relative rel=next and rel=last then rel=prev",
+				page1Link:   `</repos/acme/repo/hooks?page=2>; rel="next", </repos/acme/repo/hooks?page=2>; rel="last"`,
+				page2Link:   `</repos/acme/repo/hooks?page=1>; rel="prev"`,
+				wantHookIDs: []string{"101", "202"},
+			},
+			{
+				name:        "valid unquoted rel=next with quoted delimiters in non-rel params",
+				page1Link:   `</repos/acme/repo/hooks?page=2>; title="a;b,c\"d"; REL=NEXT`,
+				page2Link:   `</repos/acme/repo/hooks?page=1>; rel=prev`,
+				wantHookIDs: []string{"101", "202"},
+			},
+			{
+				name:        "valid combined rel=next last then rel=prev first",
+				page1Link:   `</repos/acme/repo/hooks?page=2>; rel="next last"`,
+				page2Link:   `</repos/acme/repo/hooks?page=1>; rel="prev first"`,
+				wantHookIDs: []string{"101", "202"},
+			},
+			{
+				name:        "whitespace-only Link header treated as absent on short page",
+				page1Link:   "   \t  ",
+				wantHookIDs: []string{"101"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req struct {
+						Endpoint string `json:"endpoint"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					parsed, _ := url.Parse(req.Endpoint)
+					page, _ := strconv.Atoi(parsed.Query().Get("page"))
+					headers := map[string]string{}
+					var items []map[string]any
+					if page == 1 {
+						headers["Link"] = tc.page1Link
+						items = []map[string]any{{
+							"id": 101, "active": true, "events": []string{"pull_request"},
+							"config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_101"},
+						}}
+					} else {
+						if tc.page2Link != "" {
+							headers["Link"] = tc.page2Link
+						}
+						items = []map[string]any{{
+							"id": 202, "active": true, "events": []string{"pull_request"},
+							"config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_202"},
+						}}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": http.StatusOK, "headers": headers, "data": items})
+				}))
+				defer server.Close()
+
+				client := newWebhookListTestClient(t, server, "github")
+				hooks, err := client.ListGitHubRepoWebhooks(context.Background(), "ca_gh_1", "acme", "repo")
+				if err != nil {
+					t.Fatalf("ListGitHubRepoWebhooks(%s): %v", tc.name, err)
+				}
+				if len(hooks) != len(tc.wantHookIDs) {
+					t.Fatalf("got %d hooks (%+v), want %d", len(hooks), hooks, len(tc.wantHookIDs))
+				}
+				for i, wantID := range tc.wantHookIDs {
+					if hooks[i].ID != wantID {
+						t.Fatalf("hook[%d].ID = %q, want %q", i, hooks[i].ID, wantID)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("rejects all malformed RFC 8288 Link headers on both short and full pages", func(t *testing.T) {
+		t.Parallel()
+		malformedLinks := []struct {
+			name string
+			link string
+		}{
+			{name: "bare_trailing_semicolon", link: `</repos/acme/repo/hooks?page=2>;`},
+			{name: "bare_trailing_semicolon_spaces", link: `</repos/acme/repo/hooks?page=2>;   `},
+			{name: "missing_rel_no_params", link: `</repos/acme/repo/hooks?page=2>`},
+			{name: "missing_rel_non_rel_param_only", link: `</repos/acme/repo/hooks?page=2>; type="application/json"`},
+			{name: "second_item_missing_rel", link: `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=2>`},
+			{name: "second_item_bare_semicolon", link: `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=2>;`},
+			{name: "double_semicolon_before_rel", link: `</repos/acme/repo/hooks?page=2>;; rel="next"`},
+			{name: "double_semicolon_after_rel", link: `</repos/acme/repo/hooks?page=2>; rel="next";;`},
+			{name: "blank_param_between_semicolons", link: `</repos/acme/repo/hooks?page=2>; type="application/json"; ; rel="next"`},
+			{name: "trailing_semicolon_after_rel", link: `</repos/acme/repo/hooks?page=2>; rel="prev";`},
+			{name: "leading_comma", link: `, </repos/acme/repo/hooks?page=1>; rel="prev"`},
+			{name: "trailing_comma", link: `</repos/acme/repo/hooks?page=1>; rel="prev",`},
+			{name: "trailing_comma_spaces", link: `</repos/acme/repo/hooks?page=1>; rel="prev",   `},
+			{name: "consecutive_commas", link: `</repos/acme/repo/hooks?page=1>; rel="prev",, </repos/acme/repo/hooks?page=2>; rel="last"`},
+			{name: "comma_only", link: `,`},
+			{name: "empty_angle_brackets", link: `<>; rel="prev"`},
+			{name: "unclosed_angle_bracket", link: `</repos/acme/repo/hooks?page=2; rel="next"`},
+			{name: "stray_text_before_angle", link: `junk</repos/acme/repo/hooks?page=2>; rel="next"`},
+			{name: "stray_text_after_angle", link: `</repos/acme/repo/hooks?page=2>junk; rel="next"`},
+			{name: "invalid_url_target", link: `<not-a-url>; rel="prev"`},
+			{name: "invalid_scheme_target", link: `<javascript:alert(1)>; rel="prev"`},
+			{name: "empty_host_target", link: `<https://>; rel="prev"`},
+			{name: "empty_rel_quoted", link: `</repos/acme/repo/hooks?page=2>; rel=""`},
+			{name: "blank_rel_quoted", link: `</repos/acme/repo/hooks?page=2>; rel="   "`},
+			{name: "empty_rel_unquoted", link: `</repos/acme/repo/hooks?page=2>; rel=`},
+			{name: "valueless_rel_param", link: `</repos/acme/repo/hooks?page=2>; rel`},
+			{name: "unknown_rel_token", link: `</repos/acme/repo/hooks?page=2>; rel="nxt"`},
+			{name: "contradictory_rel_tokens", link: `</repos/acme/repo/hooks?page=2>; rel="prev next"`},
+			{name: "contradictory_first_last_tokens", link: `</repos/acme/repo/hooks?page=2>; rel="first last"`},
+			{name: "duplicate_rel_param_same_item", link: `</repos/acme/repo/hooks?page=2>; rel="prev"; rel="next"`},
+			{name: "duplicate_rel_token_same_item", link: `</repos/acme/repo/hooks?page=2>; rel="next next"`},
+			{name: "duplicate_rel_next_same_page", link: `</repos/acme/repo/hooks?page=2>; rel="next", </repos/acme/repo/hooks?page=2>; rel="next"`},
+			{name: "duplicate_rel_next_different_pages", link: `</repos/acme/repo/hooks?page=2>; rel="next", </repos/acme/repo/hooks?page=3>; rel="next"`},
+			{name: "duplicate_rel_prev", link: `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="prev"`},
+			{name: "missing_semicolon_between_params", link: `</repos/acme/repo/hooks?page=2>; type="application/json" rel="next"`},
+			{name: "unclosed_quote_rel", link: `</repos/acme/repo/hooks?page=2>; rel="next`},
+			{name: "unclosed_quote_other_param", link: `</repos/acme/repo/hooks?page=2>; title="unclosed; rel="prev"`},
+			{name: "truncated_escape_in_quote", link: `</repos/acme/repo/hooks?page=2>; title="abc\"`},
+			{name: "dangling_backslash_in_quote", link: `</repos/acme/repo/hooks?page=2>; title="abc\`},
+			{name: "control_char_only_header", link: "\r\n"},
+		}
+		for _, pageShape := range []struct {
+			name  string
+			items []map[string]any
+		}{
+			{
+				name: "short_page",
+				items: []map[string]any{
+					{"id": int64(11), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}},
+				},
+			},
+			{
+				name: "full_page",
+				items: []map[string]any{
+					{"id": int64(11), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}},
+					{"id": int64(12), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_b"}},
+				},
+			},
+		} {
+			for _, tc := range malformedLinks {
+				t.Run(pageShape.name+"/"+tc.name, func(t *testing.T) {
+					t.Parallel()
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"status":  http.StatusOK,
+							"headers": map[string]string{"Link": tc.link},
+							"data":    pageShape.items,
+						})
+					}))
+					defer server.Close()
+
+					client := newWebhookListTestClient(t, server, "github")
+					hooks, err := client.listGitHubRepoWebhooks(context.Background(), "ca_gh_1", "acme", "repo", 2, 3)
+					if !errors.Is(err, ErrWebhookListTruncated) {
+						t.Fatalf("%s/%s (%q): err=%v hooks=%+v, want ErrWebhookListTruncated", pageShape.name, tc.name, tc.link, err, hooks)
+					}
+					if hooks != nil {
+						t.Fatalf("%s/%s (%q): must not return partial hooks: %+v", pageShape.name, tc.name, tc.link, hooks)
+					}
+				})
+			}
+		}
+	})
 }
 
 func TestLinearWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
