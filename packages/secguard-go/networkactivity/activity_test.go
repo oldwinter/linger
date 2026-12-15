@@ -86,6 +86,30 @@ func TestPeerClassification(t *testing.T) {
 	if target("tenant-token.sensitive.example") != "…" {
 		t.Fatal("retained arbitrary host")
 	}
+	for _, allowed := range []string{
+		"discord.com",
+		"gateway.discord.gg",
+		"gateway-us-east1-b.discord.gg",
+		"us-east1-b.gateway.discord.gg",
+		"cdn.discordapp.com",
+		"media.discordapp.net",
+	} {
+		if got := target(allowed); got != allowed {
+			t.Errorf("target(%q) = %q, want %q", allowed, got, allowed)
+		}
+	}
+	for _, rejected := range []string{
+		"discord.gg",
+		"discord.gg.evil.com",
+		"a.b.discord.gg",
+		"-bad.discord.gg",
+		"evil-discord.com",
+		"cdn.discordapp.com.evil.com",
+	} {
+		if got := target(rejected); got != "…" {
+			t.Errorf("target(%q) = %q, want ellipsis", rejected, got)
+		}
+	}
 }
 
 func TestBoundedConcurrentCaptureAndClear(t *testing.T) {

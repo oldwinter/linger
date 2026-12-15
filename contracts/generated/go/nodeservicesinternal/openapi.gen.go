@@ -934,6 +934,7 @@ func (e IMChannelPairingStatus) Valid() bool {
 
 // Defines values for IMChannelProvider.
 const (
+	Discord  IMChannelProvider = "discord"
 	Telegram IMChannelProvider = "telegram"
 	Wechat   IMChannelProvider = "wechat"
 )
@@ -941,6 +942,8 @@ const (
 // Valid indicates whether the value is a known member of the IMChannelProvider enum.
 func (e IMChannelProvider) Valid() bool {
 	switch e {
+	case Discord:
+		return true
 	case Telegram:
 		return true
 	case Wechat:

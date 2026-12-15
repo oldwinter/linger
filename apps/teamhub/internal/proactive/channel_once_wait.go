@@ -103,7 +103,7 @@ func normalizeChannelOnceWaitTarget(event Event) (string, []string) {
 			kinds = append(kinds, rawKind)
 		}
 		return "outlook_calendar", kinds
-	case "wechat", "telegram":
+	case "wechat", "telegram", "discord":
 		kinds := []string{"message"}
 		if rawKind != "" {
 			kinds = append(kinds, rawKind)

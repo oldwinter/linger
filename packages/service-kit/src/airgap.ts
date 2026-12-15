@@ -70,10 +70,17 @@ const KNOWN_DISPLAY_HOSTS = new Set([
   "huggingface.co",
   "ilinkai.weixin.qq.com",
   "api.telegram.org",
+  "discord.com",
+  "gateway.discord.gg",
+  "cdn.discordapp.com",
+  "media.discordapp.net",
   "api.soniox.com",
   "stt-rt.soniox.com",
   "backend.composio.dev",
 ]);
+
+const DISCORD_GATEWAY_RESUME_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.gateway)?\.discord\.gg$/u;
 
 const IPV4_LITERAL_RE =
   /^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/u;
@@ -88,7 +95,12 @@ export function sanitizeAirgapTarget(rawUrlOrHost: string): string {
     host = trimmed;
   }
   const clean = host.replace(/^\[|\]$/gu, "").toLowerCase();
-  if (KNOWN_DISPLAY_HOSTS.has(clean)) return clean;
+  if (
+    KNOWN_DISPLAY_HOSTS.has(clean) ||
+    DISCORD_GATEWAY_RESUME_HOST_RE.test(clean)
+  ) {
+    return clean;
+  }
   if (IPV4_LITERAL_RE.test(clean) || clean === "::1") return clean;
   return "…";
 }

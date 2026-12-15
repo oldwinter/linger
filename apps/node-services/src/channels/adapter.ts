@@ -126,7 +126,7 @@ export interface CardCallbackDeferralProbe {
   readonly kind: "approval" | "question";
   readonly version: number;
   readonly stepIndex?: number;
-  readonly messageId?: number;
+  readonly messageId?: string | number;
   readonly decisionId?: string;
 }
 

@@ -832,6 +832,23 @@ describe("TeamHub Execution Context store", () => {
       await store.close();
     }
   });
+
+  it("preserves roomChannel for discord Channel Rooms", async () => {
+    const store = await startedStore({
+      getContext: async () => ({
+        ...runtimeContext("active", "room-discord"),
+        room_kind: "direct",
+        room_channel: "discord",
+      }),
+    });
+    try {
+      const discordRef = { ...roomRef, roomId: "room-discord" };
+      const fetched = await store.get(discordRef);
+      expect(fetched?.roomChannel).toBe("discord");
+    } finally {
+      await store.close();
+    }
+  });
 });
 
 const startedStore = async (

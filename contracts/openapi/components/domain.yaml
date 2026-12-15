@@ -949,7 +949,7 @@ components:
       enum: [room, direct, thread]
     RoomChannel:
       type: string
-      enum: [imessage, wechat, telegram]
+      enum: [imessage, wechat, telegram, discord]
       description: External messaging channel bridged to this Room.
     RoomParticipationStatus:
       type: string

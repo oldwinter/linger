@@ -1,0 +1,131 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+
+import { useT } from "@/i18n/use-translation";
+
+import type { ChannelSetupStep } from "../channel-setup-guide";
+import {
+  discordBindingErrorHint,
+  discordErrorMessage,
+} from "../channel-status";
+import {
+  TokenPairingChannelCard,
+  type TokenPairingCardCopy,
+} from "../token-pairing-channel-card";
+import { discordChannelMessages as dm } from "./discord.messages";
+
+type IMChannelBinding = components["schemas"]["IMChannelBinding"];
+
+const DISCORD_DEVELOPER_PORTAL_URL =
+  "https://discord.com/developers/applications";
+
+/**
+ * Settings › Channels › Discord card:
+ * 30-second beginner Developer Portal guide (with highlighted Message Content Intent step),
+ * connectivity test, encrypted Bot Token save, one-time 6-char owner pairing code with
+ * countdown, Air-Gapped Mode pause state, and 4014 diagnostic guidance.
+ */
+export function DiscordChannelCard({
+  available,
+  binding,
+  defaultOpen = false,
+  loading,
+}: {
+  readonly available: boolean;
+  readonly binding: IMChannelBinding | undefined;
+  readonly defaultOpen?: boolean;
+  readonly loading: boolean;
+}) {
+  const t = useT();
+
+  const setupSteps: readonly ChannelSetupStep[] = [
+    {
+      title: t(dm.guideStep1Title),
+      description: t(dm.guideStep1Description),
+      linkHref: DISCORD_DEVELOPER_PORTAL_URL,
+      linkLabel: t(dm.guideStep1Link),
+    },
+    {
+      title: t(dm.guideStep2Title),
+      description: t(dm.guideStep2Description),
+      highlight: true,
+      highlightBadge: t(dm.guideStep2Badge),
+    },
+    {
+      title: t(dm.guideStep3Title),
+      description: t(dm.guideStep3Description),
+    },
+  ];
+
+  const copy: TokenPairingCardCopy = {
+    name: t(dm.name),
+    switchLabel: t(dm.useDiscord),
+    unconfiguredSubtitle: t(dm.unconfiguredSubtitle),
+    guideTitle: t(dm.guideTitle),
+    guideDuration: t(dm.guideDuration),
+    tokenLabel: t(dm.tokenLabel),
+    tokenPlaceholder: t(dm.tokenPlaceholder),
+    tokenPrivacyHint: t(dm.tokenPrivacyHint),
+    showTokenLabel: t(dm.showToken),
+    hideTokenLabel: t(dm.hideToken),
+    testConnection: t(dm.testConnection),
+    testingConnection: t(dm.testingConnection),
+    formatTestSuccess: (res) =>
+      res.bot_username
+        ? t(dm.testSuccess, { username: res.bot_username })
+        : t(dm.testSuccessNoUsername, {
+            label: res.display_label || t(dm.name),
+          }),
+    saveAndGenerateCode: t(dm.saveAndGenerateCode),
+    savingConfig: t(dm.savingConfig),
+    cancelUpdateToken: t(dm.cancelUpdateToken),
+    pairingCodeHeading: t(dm.pairingCodeHeading),
+    formatPairingInstructions: (username) =>
+      username
+        ? t(dm.pairingCodeInstructions, { username })
+        : t(dm.pairingCodeInstructionsGeneric),
+    copyCode: t(dm.copyCode),
+    copied: t(dm.copied),
+    formatExpiresIn: (min, sec) => t(dm.expiresIn, { min, sec }),
+    codeExpired: t(dm.codeExpired),
+    codeActiveHidden: t(dm.codeActiveHidden),
+    codeNeeded: t(dm.codeNeeded),
+    codeLocked: t(dm.codeLocked),
+    formatAttemptsRemaining: (count) =>
+      t(dm.attemptsRemaining, { count: String(count) }),
+    generateNewCode: t(dm.generateNewCode),
+    generatingCode: t(dm.generatingCode),
+    botAccountLabel: t(dm.botAccountLabel),
+    ownerAccountLabel: t(dm.ownerAccountLabel),
+    copyOwnerId: t(dm.copyOwnerId),
+    repairTitle: t(dm.repairTitle),
+    repairDescription: t(dm.repairDescription),
+    repairAction: t(dm.repairAction),
+    updateTokenTitle: t(dm.updateTokenTitle),
+    updateTokenDescription: t(dm.updateTokenDescription),
+    updateTokenAction: t(dm.updateTokenAction),
+    disconnectTitle: t(dm.disconnectTitle),
+    disconnectDescription: t(dm.disconnectDescription),
+    disconnectAction: t(dm.disconnectAction),
+    disconnecting: t(dm.disconnecting),
+    errorAirgapBlocked: t(dm.errorAirgapBlocked),
+    actionFailed: t(dm.actionFailed),
+  };
+
+  return (
+    <TokenPairingChannelCard
+      available={available}
+      binding={binding}
+      bindingErrorHint={(b, airgap) => discordBindingErrorHint(b, t, airgap)}
+      copy={copy}
+      defaultOpen={defaultOpen}
+      externalBotLink={{
+        href: DISCORD_DEVELOPER_PORTAL_URL,
+        label: t(dm.openPortalLink),
+      }}
+      loading={loading}
+      mapErrorCode={(code) => discordErrorMessage(code, t)}
+      provider="discord"
+      setupSteps={setupSteps}
+    />
+  );
+}

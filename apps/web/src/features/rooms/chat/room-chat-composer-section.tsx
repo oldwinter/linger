@@ -1373,7 +1373,9 @@ export function ChannelViewOnlyBanner({
         ? t(composerMessages.channelWeChat)
         : channel === "telegram"
           ? t(composerMessages.channelTelegram)
-          : roomName;
+          : channel === "discord"
+            ? t(composerMessages.channelDiscord)
+            : roomName;
   return (
     <div className="px-4 pb-4 pt-2">
       <div

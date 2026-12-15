@@ -7,6 +7,7 @@ import type {
 } from "@linger/service-kit/channel-bridge";
 import { sha256Hex } from "@linger/service-kit/node";
 
+import { extractDiscordBotIdFromToken } from "./providers/discord/protocol.js";
 import { extractTelegramBotIdFromToken } from "./providers/telegram/protocol.js";
 import {
   attachPendingApprovalReactionMeta,
@@ -57,12 +58,15 @@ export function resolveBindingBotKey(
       ? binding.config.bot_id.trim()
       : "";
   if (cfgBotId) return `${binding.provider}:${cfgBotId}`;
-  if (binding.provider === "telegram") {
+  if (binding.provider === "telegram" || binding.provider === "discord") {
     const token =
       typeof binding.credentials.bot_token === "string"
         ? binding.credentials.bot_token.trim()
         : "";
-    const extracted = extractTelegramBotIdFromToken(token);
+    const extracted =
+      binding.provider === "telegram"
+        ? extractTelegramBotIdFromToken(token)
+        : extractDiscordBotIdFromToken(token);
     if (extracted) return `${binding.provider}:${extracted}`;
   }
   return undefined;

@@ -33,6 +33,11 @@ type ProviderDescriptor struct {
 
 var telegramBotTokenRe = regexp.MustCompile(`^\d{3,20}:[A-Za-z0-9_-]{10,256}$`)
 
+const (
+	discordBotTokenMinLen = 8
+	discordBotTokenMaxLen = 512
+)
+
 var registeredProviders = []ProviderDescriptor{
 	{
 		ID:                       "wechat",
@@ -50,7 +55,18 @@ var registeredProviders = []ProviderDescriptor{
 		InvalidCredentialsErrorCode: "INVALID_TOKEN_FORMAT",
 		InvalidCredentialsMessage:   "Bot token format is invalid. Copy the full token from @BotFather.",
 		NormalizeCredentials:        normalizeTelegramCredentials,
-		NormalizeConfig:             normalizeTelegramConfig,
+		NormalizeConfig:             normalizeDisplayLabelConfig,
+	},
+	{
+		ID:                          "discord",
+		DisplayName:                 "Discord",
+		AirgapTargetHost:            "discord.com",
+		AuthMode:                    AuthModeCredentialsPairingCode,
+		RequiresOwnerPairingCode:    true,
+		InvalidCredentialsErrorCode: "INVALID_TOKEN_FORMAT",
+		InvalidCredentialsMessage:   "Bot token is invalid. Copy the full Bot Token from the Discord Developer Portal.",
+		NormalizeCredentials:        normalizeDiscordCredentials,
+		NormalizeConfig:             normalizeDisplayLabelConfig,
 	},
 }
 
@@ -100,7 +116,37 @@ func normalizeTelegramCredentials(raw map[string]any) (map[string]any, error) {
 	}, nil
 }
 
-func normalizeTelegramConfig(raw map[string]any) (map[string]any, error) {
+func isValidDiscordBotToken(token string) bool {
+	if len(token) < discordBotTokenMinLen || len(token) > discordBotTokenMaxLen {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		b := token[i]
+		if b < 0x21 || b > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeDiscordCredentials(raw map[string]any) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: bot_token is required", ErrInvalid)
+	}
+	tokenVal, ok := raw["bot_token"].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: bot_token must be a string", ErrInvalid)
+	}
+	token := strings.TrimSpace(tokenVal)
+	if !isValidDiscordBotToken(token) {
+		return nil, fmt.Errorf("%w: invalid Discord bot token", ErrInvalid)
+	}
+	return map[string]any{
+		"bot_token": token,
+	}, nil
+}
+
+func normalizeDisplayLabelConfig(raw map[string]any) (map[string]any, error) {
 	out := map[string]any{}
 	if len(raw) == 0 {
 		return out, nil

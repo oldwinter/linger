@@ -34,6 +34,7 @@ export const roomDeckMessages = defineMessages("roomDeck", {
   kindChannelWeChat: "WeChat",
   kindChannelIMessage: "iMessage",
   kindChannelTelegram: "Telegram",
+  kindChannelDiscord: "Discord",
   kindChannelExternal: "External Channel",
   badgePinned: "Pinned",
   badgeWaitingApproval: "Waiting for approval",

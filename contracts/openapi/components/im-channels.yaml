@@ -5,6 +5,7 @@ components:
       enum:
         - wechat
         - telegram
+        - discord
       description: Network IM channel provider identifier.
     IMChannelRuntimeStatus:
       type: string

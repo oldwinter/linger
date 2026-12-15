@@ -438,6 +438,27 @@ describe("context-instructions feature", () => {
       features: [createContextInstructionsFeature()],
     }).contextInstructions({ ...facts, instructionTier: "minimal" })!;
     expect(minimalTelegram).toContain("External channel (Telegram)");
+
+    const discordFull = composeContextFeatures({
+      context: makeTestFeatureContext({
+        roomKind: "direct",
+        roomChannel: "discord",
+        agent: { name: "Research Partner", instructions: "be helpful" },
+      }).context,
+      features: [createContextInstructionsFeature()],
+    }).contextInstructions({ ...facts, instructionTier: "full" })!;
+    expect(discordFull).toContain("External messaging channel (Discord)");
+    expect(discordFull).toContain("html_fragment");
+
+    const minimalDiscord = composeContextFeatures({
+      context: makeTestFeatureContext({
+        roomKind: "direct",
+        roomChannel: "discord",
+        agent: { name: "Research Partner", instructions: "be helpful" },
+      }).context,
+      features: [createContextInstructionsFeature()],
+    }).contextInstructions({ ...facts, instructionTier: "minimal" })!;
+    expect(minimalDiscord).toContain("External channel (Discord)");
     expect(minimalTelegram).not.toContain("Document cards as PDF");
   });
 });

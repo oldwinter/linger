@@ -215,5 +215,22 @@ describe("@linger/service-kit/airgap & strict loopback parity", () => {
     expect(sanitizeAirgapTarget("https://api.openai.com/v1/models")).toBe(
       "api.openai.com",
     );
+    expect(sanitizeAirgapTarget("https://discord.com/api/v10/users/@me")).toBe(
+      "discord.com",
+    );
+    expect(
+      sanitizeAirgapTarget("wss://gateway-us-east1-b.discord.gg/?v=10"),
+    ).toBe("gateway-us-east1-b.discord.gg");
+    expect(
+      sanitizeAirgapTarget("wss://us-east1-b.gateway.discord.gg/?v=10"),
+    ).toBe("us-east1-b.gateway.discord.gg");
+    expect(sanitizeAirgapTarget("https://cdn.discordapp.com/a/b.png")).toBe(
+      "cdn.discordapp.com",
+    );
+    expect(sanitizeAirgapTarget("https://media.discordapp.net/a/b.png")).toBe(
+      "media.discordapp.net",
+    );
+    expect(sanitizeAirgapTarget("wss://discord.gg.evil.com/?v=10")).toBe("…");
+    expect(sanitizeAirgapTarget("wss://a.b.discord.gg/?v=10")).toBe("…");
   });
 });

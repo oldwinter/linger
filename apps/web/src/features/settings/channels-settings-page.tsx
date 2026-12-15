@@ -25,6 +25,7 @@ import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard, type ChannelStatusTone } from "./channel-card";
+import { DiscordChannelCard } from "./channels/providers/discord-channel-card";
 import { TelegramChannelCard } from "./channels/providers/telegram-channel-card";
 import { channelsMessages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
@@ -669,6 +670,7 @@ export function ChannelsSettingsPage() {
   const openIMessage = openParam === "imessage";
   const openWeChat = openParam === "wechat";
   const openTelegram = openParam === "telegram";
+  const openDiscord = openParam === "discord";
 
   const channelsQuery = useQuery<IMChannelListResponse>({
     queryFn: () => teamHubData(client.api.GET("/v0/channels")),
@@ -745,12 +747,19 @@ export function ChannelsSettingsPage() {
   const telegramBinding = bindings.find(
     (binding) => binding?.provider === "telegram",
   );
+  const discordBinding = bindings.find(
+    (binding) => binding?.provider === "discord",
+  );
   const showWeChat = supportedProviders
     ? supportedProviders.has("wechat")
     : channelsQuery.isPending;
   const showTelegram = Boolean(supportedProviders?.has("telegram"));
+  const showDiscord = Boolean(supportedProviders?.has("discord"));
   const hasVisibleChannelCard =
-    Boolean(imessage && imessageStatus) || showWeChat || showTelegram;
+    Boolean(imessage && imessageStatus) ||
+    showWeChat ||
+    showTelegram ||
+    showDiscord;
   const wechatStatus = weChatStatusMeta(wechatBinding, t);
   const wechatError = bindingErrorHint(wechatBinding, t);
   const busy = toggleMutation.isPending || disconnectMutation.isPending;
@@ -816,6 +825,15 @@ export function ChannelsSettingsPage() {
                 available={Boolean(data?.available)}
                 binding={telegramBinding}
                 defaultOpen={openTelegram}
+                loading={channelsQuery.isPending}
+              />
+            ) : null}
+
+            {showDiscord ? (
+              <DiscordChannelCard
+                available={Boolean(data?.available)}
+                binding={discordBinding}
+                defaultOpen={openDiscord}
                 loading={channelsQuery.isPending}
               />
             ) : null}

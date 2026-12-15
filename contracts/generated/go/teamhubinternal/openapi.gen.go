@@ -1231,6 +1231,7 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 
 // Defines values for IMChannelProvider.
 const (
+	IMChannelProviderDiscord  IMChannelProvider = "discord"
 	IMChannelProviderTelegram IMChannelProvider = "telegram"
 	IMChannelProviderWechat   IMChannelProvider = "wechat"
 )
@@ -1238,6 +1239,8 @@ const (
 // Valid indicates whether the value is a known member of the IMChannelProvider enum.
 func (e IMChannelProvider) Valid() bool {
 	switch e {
+	case IMChannelProviderDiscord:
+		return true
 	case IMChannelProviderTelegram:
 		return true
 	case IMChannelProviderWechat:
@@ -2824,6 +2827,7 @@ func (e RecordAnotherMeBackgroundCallRequestOutcome) Valid() bool {
 
 // Defines values for RoomChannel.
 const (
+	RoomChannelDiscord  RoomChannel = "discord"
 	RoomChannelImessage RoomChannel = "imessage"
 	RoomChannelTelegram RoomChannel = "telegram"
 	RoomChannelWechat   RoomChannel = "wechat"
@@ -2832,6 +2836,8 @@ const (
 // Valid indicates whether the value is a known member of the RoomChannel enum.
 func (e RoomChannel) Valid() bool {
 	switch e {
+	case RoomChannelDiscord:
+		return true
 	case RoomChannelImessage:
 		return true
 	case RoomChannelTelegram:

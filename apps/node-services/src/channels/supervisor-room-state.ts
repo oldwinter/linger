@@ -28,10 +28,12 @@ import {
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
 import {
-  matchesPersistedCardRefProbe,
-  parsePersistedCardRef,
-} from "./providers/telegram/card-state.js";
-import { telegramCardDecisionTag } from "./providers/telegram/formatting.js";
+  channelCardDecisionTag,
+  matchesChannelPersistedCardRefProbe,
+  parseAnyMessageId,
+  parseChannelPersistedCardRef,
+  sameChannelMessageId,
+} from "./card-ref.js";
 import type {
   InternalIMChannelBinding,
   InternalIMChannelStatusReport,
@@ -165,7 +167,10 @@ export function hydrateInitialRunnerRoomState(
 
   const hydratedInitialActiveCardRef =
     !switchedFromPersistedOutbound &&
-    parsePersistedCardRef(binding.adapter_state?.active_card_ref) !== undefined
+    parseChannelPersistedCardRef(
+      binding.adapter_state?.active_card_ref,
+      parseAnyMessageId,
+    ) !== undefined
       ? (binding.adapter_state?.active_card_ref as Record<string, unknown>)
       : undefined;
 
@@ -815,7 +820,10 @@ export function applyReconciledBindingRoomUpdate(
         : undefined;
     runner.initialActiveCardRef =
       hasMatchingPersistedWatermark &&
-      parsePersistedCardRef(next.adapter_state?.active_card_ref) !== undefined
+      parseChannelPersistedCardRef(
+        next.adapter_state?.active_card_ref,
+        parseAnyMessageId,
+      ) !== undefined
         ? (next.adapter_state?.active_card_ref as Record<string, unknown>)
         : undefined;
     runner.initialOutboundSynced = false;
@@ -1086,7 +1094,7 @@ export function shouldDeferRunnerCardCallback(
   let currentCardMatchesProbe = false;
   if (
     currentCard &&
-    telegramCardDecisionTag(currentCard.decisionId) === probe.tag
+    channelCardDecisionTag(currentCard.decisionId) === probe.tag
   ) {
     if (isPendingCardSuperseded(runner, currentCard)) {
       return false;
@@ -1111,10 +1119,14 @@ export function shouldDeferRunnerCardCallback(
 
   const progress = runner.outboundProgress;
   if (progress && progress.cardSent && !progress.cardPersisted) {
-    const progressRef = parsePersistedCardRef(
+    const progressRef = parseChannelPersistedCardRef(
       extractActiveCardRef(progress.cardStatePatch),
+      parseAnyMessageId,
     );
-    if (!progressRef || matchesPersistedCardRefProbe(progressRef, probe)) {
+    if (
+      !progressRef ||
+      matchesChannelPersistedCardRefProbe(progressRef, probe)
+    ) {
       return true;
     }
   }
@@ -1123,22 +1135,22 @@ export function shouldDeferRunnerCardCallback(
   if (
     wal &&
     probe.kind === "question" &&
-    telegramCardDecisionTag(wal.decisionId) === probe.tag &&
+    channelCardDecisionTag(wal.decisionId) === probe.tag &&
     probe.version === wal.version &&
     (probe.stepIndex === undefined || probe.stepIndex <= wal.stepIndex)
   ) {
-    const walReceipt = parsePersistedCardRef(
+    const walReceipt = parseChannelPersistedCardRef(
       extractActiveCardRef(wal.sendPatch),
+      parseAnyMessageId,
     );
     const walMessageId =
-      walReceipt?.messageId ??
-      (typeof wal.sentMessageId === "number" ? wal.sentMessageId : undefined);
+      walReceipt?.messageId ?? parseAnyMessageId(wal.sentMessageId);
     const matchesWalMessage =
       probe.stepIndex !== undefined && probe.stepIndex < wal.stepIndex
         ? true
         : walMessageId === undefined ||
           probe.messageId === undefined ||
-          walMessageId === probe.messageId;
+          sameChannelMessageId(walMessageId, probe.messageId);
     if (matchesWalMessage) {
       return true;
     }
@@ -1147,7 +1159,7 @@ export function shouldDeferRunnerCardCallback(
   const transition = runner.pendingCardTransition;
   if (
     transition &&
-    telegramCardDecisionTag(transition.decisionId) === probe.tag &&
+    channelCardDecisionTag(transition.decisionId) === probe.tag &&
     transition.cardKind === probe.kind &&
     transition.version === probe.version &&
     (transition.cardKind !== "question" ||
@@ -1158,16 +1170,22 @@ export function shouldDeferRunnerCardCallback(
     return true;
   }
 
-  const initialRef = parsePersistedCardRef(runner.initialActiveCardRef);
+  const initialRef = parseChannelPersistedCardRef(
+    runner.initialActiveCardRef,
+    parseAnyMessageId,
+  );
   if (
     coldStartPending &&
     !currentCardMatchesProbe &&
     initialRef &&
-    matchesPersistedCardRefProbe(initialRef, probe)
+    matchesChannelPersistedCardRefProbe(initialRef, probe)
   ) {
     const progressRef =
       progress && progress.cardSent
-        ? parsePersistedCardRef(extractActiveCardRef(progress.cardStatePatch))
+        ? parseChannelPersistedCardRef(
+            extractActiveCardRef(progress.cardStatePatch),
+            parseAnyMessageId,
+          )
         : undefined;
     const superseded = Boolean(
       (transition && transition.decisionId !== initialRef.decisionId) ||
@@ -1224,7 +1242,7 @@ export function checkCardActionTargetState(
           ? "question"
           : "approval";
   const probe: CardCallbackDeferralProbe = {
-    tag: telegramCardDecisionTag(action.decisionId),
+    tag: channelCardDecisionTag(action.decisionId),
     decisionId: action.decisionId,
     kind: inferredKind,
     version: action.expectedVersion ?? 1,

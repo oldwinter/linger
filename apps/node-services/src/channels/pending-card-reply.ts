@@ -664,7 +664,10 @@ export async function handlePendingCardReply(
       if (saved) {
         recordRoomCasSuccess(runner, questionRoomId, termCas);
       }
-      if (outcome.errorCode !== "TELEGRAM_BOT_BLOCKED") {
+      if (
+        outcome.errorCode !== "TELEGRAM_BOT_BLOCKED" &&
+        outcome.errorCode !== "DISCORD_DM_BLOCKED"
+      ) {
         await ctx.sendNotice("Please open Linger to complete this prompt.");
       }
       return { handled: true, patchPersisted: saved, outcomeKind: "invalid" };

@@ -223,13 +223,21 @@ export function isPermanentSendRejection(
     outcome.errorCode === "TELEGRAM_NOT_PAIRED" ||
     outcome.errorCode === "TELEGRAM_UNAUTHORIZED" ||
     outcome.errorCode === "TELEGRAM_RATE_LIMITED" ||
-    outcome.errorCode === "TELEGRAM_CONFLICT"
+    outcome.errorCode === "TELEGRAM_CONFLICT" ||
+    outcome.errorCode === "DISCORD_NOT_PAIRED" ||
+    outcome.errorCode === "DISCORD_UNAUTHORIZED" ||
+    outcome.errorCode === "DISCORD_RATE_LIMITED" ||
+    outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
+    outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
+    outcome.errorCode === "DISCORD_GATEWAY_FATAL"
   ) {
     return false;
   }
   return (
     outcome.errorCode === "TELEGRAM_SEND_REJECTED" ||
-    outcome.errorCode === "TELEGRAM_BOT_BLOCKED"
+    outcome.errorCode === "TELEGRAM_BOT_BLOCKED" ||
+    outcome.errorCode === "DISCORD_SEND_REJECTED" ||
+    outcome.errorCode === "DISCORD_DM_BLOCKED"
   );
 }
 
@@ -304,7 +312,13 @@ export function shouldPauseOnSendFailure(
     outcome.errorCode === "TELEGRAM_NOT_PAIRED" ||
     outcome.errorCode === "TELEGRAM_UNAUTHORIZED" ||
     outcome.errorCode === "TELEGRAM_RATE_LIMITED" ||
-    outcome.errorCode === "TELEGRAM_CONFLICT"
+    outcome.errorCode === "TELEGRAM_CONFLICT" ||
+    outcome.errorCode === "DISCORD_NOT_PAIRED" ||
+    outcome.errorCode === "DISCORD_UNAUTHORIZED" ||
+    outcome.errorCode === "DISCORD_RATE_LIMITED" ||
+    outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
+    outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
+    outcome.errorCode === "DISCORD_GATEWAY_FATAL"
   );
 }
 

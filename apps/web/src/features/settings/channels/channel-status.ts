@@ -4,6 +4,7 @@ import type { useT } from "@/i18n/use-translation";
 
 import type { ChannelStatusTone } from "../channel-card";
 import { channelsMessages } from "../channels.messages";
+import { discordChannelMessages as dm } from "./providers/discord.messages";
 import { telegramChannelMessages as tm } from "./providers/telegram.messages";
 
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
@@ -14,16 +15,26 @@ export interface ChannelStatusMeta {
   readonly tone: ChannelStatusTone;
 }
 
-/** Maps a binding's live runtime + pairing state to a shared ChannelStatusBadge config. */
+/** Maps a binding's live runtime + pairing + airgap state to a shared ChannelStatusBadge config. */
 export function channelBindingStatusMeta(
   binding: IMChannelBinding | undefined,
   t: ReturnType<typeof useT>,
+  airgapEnabled = false,
 ): ChannelStatusMeta {
   if (!binding) return { tone: "neutral" };
   if (!binding.enabled) {
     return { label: t(channelsMessages.statusDisconnected), tone: "neutral" };
   }
+  if (airgapEnabled || binding.runtime_error_code === "AIRGAP_BLOCKED") {
+    return { label: t(dm.statusAirgapPaused), tone: "warning" };
+  }
   if (binding.provider !== "wechat" && !binding.remote_user_id) {
+    if (binding.runtime_status === "auth_expired") {
+      return { label: t(channelsMessages.statusAuthExpired), tone: "danger" };
+    }
+    if (binding.runtime_status === "error") {
+      return { label: t(channelsMessages.statusError), tone: "danger" };
+    }
     if (binding.pairing_locked) {
       return { label: t(tm.statusPairingLocked), tone: "danger" };
     }
@@ -96,8 +107,10 @@ export function telegramErrorMessage(
 export function telegramBindingErrorHint(
   binding: IMChannelBinding | undefined,
   t: ReturnType<typeof useT>,
+  airgapEnabled = false,
 ): string | undefined {
   if (!binding || !binding.enabled) return undefined;
+  if (airgapEnabled) return t(tm.errorAirgapBlocked);
   if (binding.runtime_error_code) {
     return telegramErrorMessage(binding.runtime_error_code, t);
   }
@@ -107,6 +120,62 @@ export function telegramBindingErrorHint(
     binding.runtime_status === "conflict"
   ) {
     return t(tm.errorGeneric);
+  }
+  return undefined;
+}
+
+/** Maps Discord runtime or test error codes (including 4014 Message Content Intent) to beginner guidance. */
+export function discordErrorMessage(
+  errorCode: string | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (errorCode) {
+    case "INVALID_TOKEN_FORMAT":
+      return t(dm.errorInvalidTokenFormat);
+    case "DISCORD_UNAUTHORIZED":
+      return t(dm.errorUnauthorized);
+    case "DISCORD_FORBIDDEN":
+      return t(dm.errorForbidden);
+    case "DISCORD_DISALLOWED_INTENTS":
+      return t(dm.errorDisallowedIntents);
+    case "DISCORD_INVALID_INTENTS":
+      return t(dm.errorInvalidIntents);
+    case "DISCORD_GATEWAY_FATAL":
+      return t(dm.errorGatewayFatal);
+    case "CHANNEL_BOT_ALREADY_BOUND":
+      return t(dm.errorBotAlreadyBound);
+    case "DISCORD_RATE_LIMITED":
+      return t(dm.errorRateLimited);
+    case "DISCORD_DM_BLOCKED":
+      return t(dm.errorDmBlocked);
+    case "AIRGAP_BLOCKED":
+      return t(dm.errorAirgapBlocked);
+    case "NO_ANOTHER_ME":
+      return t(dm.errorNoAnotherMe);
+    case "DISCORD_NETWORK_ERROR":
+      return t(dm.errorNetwork);
+    default:
+      return t(dm.errorGeneric);
+  }
+}
+
+/** Returns a human-friendly status hint when a Discord binding is degraded or paused by Air-Gapped Mode. */
+export function discordBindingErrorHint(
+  binding: IMChannelBinding | undefined,
+  t: ReturnType<typeof useT>,
+  airgapEnabled = false,
+): string | undefined {
+  if (!binding || !binding.enabled) return undefined;
+  if (airgapEnabled) return t(dm.errorAirgapBlocked);
+  if (binding.runtime_error_code) {
+    return discordErrorMessage(binding.runtime_error_code, t);
+  }
+  if (
+    binding.runtime_status === "error" ||
+    binding.runtime_status === "auth_expired" ||
+    binding.runtime_status === "conflict"
+  ) {
+    return t(dm.errorGeneric);
   }
   return undefined;
 }
