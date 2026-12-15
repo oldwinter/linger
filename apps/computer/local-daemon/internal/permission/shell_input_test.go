@@ -1,11 +1,11 @@
-package shellinput
+package permission
 
 import (
 	"slices"
 	"testing"
 )
 
-func TestParse(t *testing.T) {
+func TestParseShellInput(t *testing.T) {
 	for _, tc := range []struct {
 		command, input, cwd string
 		want                []string
@@ -17,9 +17,9 @@ func TestParse(t *testing.T) {
 		{"pwd", `{"shell_command":7}`, "", []string{"pwd"}, false},
 		{"", "plain text", "", []string{"plain text"}, false},
 	} {
-		commands, cwd, valid := Parse(tc.command, tc.input)
+		commands, cwd, valid := ParseShellInput(tc.command, tc.input)
 		if !slices.Equal(commands, tc.want) || cwd != tc.cwd || valid != tc.valid {
-			t.Errorf("Parse(%q, %q) = %v, %q, %t", tc.command, tc.input, commands, cwd, valid)
+			t.Errorf("ParseShellInput(%q, %q) = %v, %q, %t", tc.command, tc.input, commands, cwd, valid)
 		}
 	}
 }

@@ -1,6 +1,4 @@
-// Package shellinput identifies the shell command sources shared by the
-// permission reviewer and the local risk classifier.
-package shellinput
+package permission
 
 import (
 	"encoding/json"
@@ -8,9 +6,9 @@ import (
 	"strings"
 )
 
-var keySeparators = strings.NewReplacer("_", "", "-", "", " ", "")
-
-func IsTool(canonical string) bool {
+// IsShellTool reports whether a tool supplies shell commands to the reviewer.
+func IsShellTool(tool string) bool {
+	canonical := canonicalAutoReviewToolName(tool)
 	switch canonical {
 	case "bash", "sh", "zsh", "shell", "powershell", "pwsh", "runcommand", "executecommand",
 		"execcommand", "shellcommand", "runshell", "runshellcommand", "executeshellcommand",
@@ -20,9 +18,9 @@ func IsTool(canonical string) bool {
 	return strings.HasSuffix(canonical, "runcommand")
 }
 
-// Parse keeps every command for privacy checks, even on malformed or
+// ParseShellInput keeps every command for privacy checks, even on malformed or
 // conflicting inputs. Only one unambiguous command can qualify for local allow.
-func Parse(command, input string) (commands []string, cwd string, valid bool) {
+func ParseShellInput(command, input string) (commands []string, cwd string, valid bool) {
 	add := func(s string) {
 		if s = strings.TrimSpace(s); s != "" && !slices.Contains(commands, s) {
 			commands = append(commands, s)
@@ -43,8 +41,7 @@ func Parse(command, input string) (commands []string, cwd string, valid bool) {
 			continue
 		}
 		s, ok := value.(string)
-		key = strings.ToLower(strings.TrimSpace(key))
-		switch keySeparators.Replace(key) {
+		switch normalizeSweepKey(key) {
 		case "command", "commandline", "cmd", "script", "shellcommand":
 			valid = valid && ok
 			add(s)

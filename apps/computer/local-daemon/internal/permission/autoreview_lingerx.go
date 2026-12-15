@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission/shellinput"
 )
 
 // AutoReviewDecision values returned by an attached local AutoReviewer.
@@ -153,7 +151,7 @@ func canHonorAutoReviewExplicitAllow(request Request, workspace string, outcome 
 		return true
 	}
 
-	if shellinput.IsTool(canonical) || surfaceLower == "shell" {
+	if IsShellTool(tool) || surfaceLower == "shell" {
 		return autoReviewShellCommandAllowed(canonical, request.Action.Command, request.Action.Input, workspace)
 	}
 
@@ -331,7 +329,7 @@ func autoReviewFileTargetAllowed(target, workspace string) bool {
 }
 
 func autoReviewShellCommandAllowed(canonicalTool, rawCommand, rawInput, workspace string) bool {
-	commands, cwd, valid := shellinput.Parse(rawCommand, rawInput)
+	commands, cwd, valid := ParseShellInput(rawCommand, rawInput)
 	if !valid || strings.ContainsRune(commands[0], '\x00') {
 		return false
 	}

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission/shellinput"
+	toolpermission "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -207,7 +207,7 @@ func ClassifyAction(req EvalRequest) ActionClassification {
 			DefaultDecision: DecisionAsk,
 		}
 	case "shell":
-		commands, _, _ := shellinput.Parse(req.Command, req.Input)
+		commands, _, _ := toolpermission.ParseShellInput(req.Command, req.Input)
 		return classifyShell(strings.Join(commands, "\n"), combinedInput, domain)
 	case "file_edit":
 		return classifyFileEdit(req.Tool, req.Input, combinedInput, domain)
@@ -263,7 +263,7 @@ func normalizeSurface(surface, tool, command string) string {
 	case strings.Contains(toolLower, "connector") || strings.Contains(toolLower, "connected_app") ||
 		isConnectedAppDispatcherTool(toolCanonical):
 		return "connected_app"
-	case shellinput.IsTool(toolCanonical) || connectedCLIRe.MatchString(cmdLower):
+	case toolpermission.IsShellTool(tool) || connectedCLIRe.MatchString(cmdLower):
 		return "shell"
 	case isFileEditToolCanonical(toolCanonical):
 		return "file_edit"

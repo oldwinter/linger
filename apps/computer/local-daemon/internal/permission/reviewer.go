@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission/shellinput"
 )
 
 // Requester carries one review to Agent Service and back. The Daemon's
@@ -188,8 +186,8 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 	var delegations []Delegation
 	var herdrUnread, hcUnread, shellInputValid bool
 	tool := canonicalAutoReviewToolName(request.Action.Tool)
-	if shellinput.IsTool(tool) || strings.EqualFold(strings.TrimSpace(request.Action.Surface), "shell") {
-		commands, _, valid := shellinput.Parse(request.Action.Command, request.Action.Input)
+	if IsShellTool(request.Action.Tool) || strings.EqualFold(strings.TrimSpace(request.Action.Surface), "shell") {
+		commands, _, valid := ParseShellInput(request.Action.Command, request.Action.Input)
 		shellInputValid = valid
 		herdr, core := HerdrDelegations, HerdrCoreDelegations
 		if tool == "powershell" || tool == "pwsh" {
