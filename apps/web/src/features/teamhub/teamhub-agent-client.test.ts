@@ -14,7 +14,11 @@ describe("createTeamHubAgentClient", () => {
       .mockResolvedValueOnce({
         data: {
           items: [
-            { id: "comp_no_runtimes", name: "Studio Mac" },
+            {
+              id: "comp_no_runtimes",
+              name: "Studio Mac",
+              workspace_grants: null,
+            },
             {
               id: "comp_with_runtimes",
               name: "Lab Mac",
@@ -39,11 +43,17 @@ describe("createTeamHubAgentClient", () => {
 
     const mixedPage = await client.listTenantLocalComputers("tenant-1");
     expect(mixedPage.items).toEqual([
-      { id: "comp_no_runtimes", name: "Studio Mac", runtimes: [] },
+      {
+        id: "comp_no_runtimes",
+        name: "Studio Mac",
+        runtimes: [],
+        workspace_grants: [],
+      },
       {
         id: "comp_with_runtimes",
         name: "Lab Mac",
         runtimes: [{ type: "codex" }, { type: "claude" }],
+        workspace_grants: [],
       },
     ]);
   });

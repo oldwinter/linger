@@ -49,8 +49,11 @@ export function filterLibraryDocuments(
     .filter((document): document is LibraryRowDocument => {
       if (!document || typeof document !== "object") return false;
       if (terms.length === 0) return true;
-      const sources = (Array.isArray(document.from) ? document.from : [])
-        .map((source) => source.label ?? source.binding_kind)
+      const fromList: readonly { binding_kind?: string; label?: string }[] =
+        Array.isArray(document.from) ? document.from : [];
+      const sources = fromList
+        .filter((source) => Boolean(source) && typeof source === "object")
+        .map((source) => source.label ?? source.binding_kind ?? "")
         .join(" ");
       return matchesSearchTerms(
         `${documentFileName(document)} ${document.title ?? ""} ${document.owner?.display_name ?? ""} ${sources}`,

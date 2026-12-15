@@ -95,7 +95,6 @@ describe("LibraryFolderListing controls", () => {
           use_as_context: true,
           write: true,
         },
-        created_at: "2026-12-01T00:00:00Z",
         format: "blocknote",
         from: [],
         id: "doc-null-updated",
@@ -116,7 +115,6 @@ describe("LibraryFolderListing controls", () => {
           use_as_context: true,
           write: true,
         },
-        created_at: "2026-12-02T00:00:00Z",
         format: "blocknote",
         from: [],
         id: "doc-valid-updated",
@@ -125,7 +123,7 @@ describe("LibraryFolderListing controls", () => {
         title: "Beta",
         updated_at: "2026-12-02T00:00:00Z",
       },
-    ] as Parameters<typeof filterLibraryDocuments>[0];
+    ] as unknown as Parameters<typeof filterLibraryDocuments>[0];
 
     expect(
       filterLibraryDocuments(docs, { sortBy: "updated" }).map((d) => d.id),

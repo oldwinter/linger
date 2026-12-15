@@ -231,12 +231,13 @@ describe("Room history share dialog", () => {
   });
 
   it("handles Go {items: null} and blocks same-tick duplicate create/revoke submits (#1435)", async () => {
+    type CreatedShare = typeof share & { revoked: boolean; token: string };
     const createGate: {
-      resolve?: (value: typeof share & { token: string }) => void;
+      resolve?: (value: CreatedShare) => void;
     } = {};
     const create = vi.fn(
       () =>
-        new Promise<typeof share & { token: string }>((resolve) => {
+        new Promise<CreatedShare>((resolve) => {
           createGate.resolve = resolve;
         }),
     );
@@ -252,7 +253,11 @@ describe("Room history share dialog", () => {
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
 
     await act(async () => {
-      createGate.resolve?.({ ...share, token: "room_share_once" });
+      createGate.resolve?.({
+        ...share,
+        revoked: false,
+        token: "room_share_once",
+      });
     });
     expect(create).toHaveBeenCalledTimes(1);
 
