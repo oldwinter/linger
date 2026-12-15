@@ -35,6 +35,10 @@ import {
   checkTeamHubCrossHumanAuthAndEnterpriseRbac,
 } from "./wave2-deeplink-auth-ratchet.mjs";
 import {
+  checkDesktopKeychainAndCompanionLiveKitProxyBoundary,
+  checkTeamHubCompanionSsrfDosAndEnterpriseDocIdorBoundary,
+} from "./wave2-desktop-companion-idor-ratchet.mjs";
+import {
   checkAgentPersonalArtifactOwnerAndRoomIsolation,
   checkTeamHubConnectedAppsWebOpenAndRestartResumeBoundary,
 } from "./wave2-isolation-hardening-ratchet.mjs";
@@ -973,6 +977,11 @@ export function runAllAntiRegressionRatchets(
     checkTeamHubWatermarkMcpRedactionAndRecoveryBoundary(repoRoot, baseline),
     checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(repoRoot, baseline),
     checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary(
+      repoRoot,
+      baseline,
+    ),
+    checkDesktopKeychainAndCompanionLiveKitProxyBoundary(repoRoot, baseline),
+    checkTeamHubCompanionSsrfDosAndEnterpriseDocIdorBoundary(
       repoRoot,
       baseline,
     ),

@@ -105,7 +105,7 @@ describe("evolution/guards live repository anti-regression ratchets", () => {
     });
     const parsed = JSON.parse(stdout);
     assert.equal(parsed.ok, true);
-    assert.equal(parsed.checks.length, 38);
+    assert.equal(parsed.checks.length, 40);
     assert.deepEqual(parsed.violations, []);
   });
 });
@@ -471,6 +471,6 @@ func closeInheritedFDs() {
   test("runAllAntiRegressionRatchets aggregates checks cleanly on live repo", () => {
     const summary = runAllAntiRegressionRatchets(REPO_ROOT);
     assert.equal(summary.ok, true, summary.violations.join("\n"));
-    assert.equal(summary.checks.length, 38);
+    assert.equal(summary.checks.length, 40);
   });
 });

@@ -110,6 +110,13 @@ func (r *Runtime) handleWorkRoutineDelete() { _ = deeplink.IsValidID(routineID) 
 func (r *Runtime) handleWorkRoutineRuns() { _ = deeplink.IsValidID(routineID) }
 func (r *Runtime) handleWorkRoutineRunCancel() { _ = deeplink.IsValidID(routineID); _ = deeplink.IsValidID(runID) }
 `,
+    "mobile/corebridge/room_admin.go": `package corebridge
+func (r *Runtime) handleRoomsRemoveMember() { _ = deeplink.IsValidID(roomID); _ = deeplink.IsValidID(actorID) }
+func (r *Runtime) handleRoomsRevokeShare() { _ = deeplink.IsValidID(roomID); _ = deeplink.IsValidID(shareID) }
+`,
+    "mobile/corebridge/docs_actions.go": `package corebridge
+func (r *Runtime) handleDocsDelete() { _ = deeplink.IsValidID(docID) }
+`,
     "mobile/internal/api/c2_ext.go": `package api
 func validateSafeSegment(s string) error {
 	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "/\\\x00") { return errBad }
@@ -123,7 +130,10 @@ func (c *Client) CancelRoutineRun(id, run string) error { _ = validateSafeSegmen
 func (c *Client) DeleteRoutineWithRevision(id string) error { return validateSafeSegment(id) }
 `,
     "mobile/internal/api/client.go": `package api
-func (c *Client) resolveRequestURL(p string) (string, error) { return p, nil }
+func (c *Client) resolveRequestURL(p string) (string, error) {
+	if strings.Contains(p, "..") || strings.Contains(strings.ToLower(p), "%00") { return "", errBad }
+	return p, nil
+}
 `,
     ...overrides,
   };
@@ -293,6 +303,13 @@ func (r *Runtime) handleWorkRoutineDelete() { if routineID == "" { return } }
 func (r *Runtime) handleWorkRoutineRuns() { if routineID == "" { return } }
 func (r *Runtime) handleWorkRoutineRunCancel() { if routineID == "" { return } }
 `,
+        "mobile/corebridge/room_admin.go": `package corebridge
+func (r *Runtime) handleRoomsRemoveMember() { _ = deeplink.IsValidID(roomID) }
+func (r *Runtime) handleRoomsRevokeShare() { if roomID == "" || shareID == "" { return } }
+`,
+        "mobile/corebridge/docs_actions.go": `package corebridge
+func (r *Runtime) handleDocsDelete() { if docID == "" { return } }
+`,
         "mobile/internal/api/c2_ext.go": `package api
 func (c *Client) CreateRoomRoutineTyped(id string) error { _ = url.PathEscape(id); return nil }
 func (c *Client) UpdateRoutineTyped(id string) error { _ = url.PathEscape(id); return nil }
@@ -300,6 +317,9 @@ func (c *Client) RunRoutineNowTyped(id string) error { _ = url.PathEscape(id); r
 func (c *Client) ListRoutineRuns(id string) error { _ = url.PathEscape(id); return nil }
 func (c *Client) CancelRoutineRun(id, run string) error { _ = url.PathEscape(id); return nil }
 func (c *Client) DeleteRoutineWithRevision(id string) error { _ = url.PathEscape(id); return nil }
+`,
+        "mobile/internal/api/client.go": `package api
+func (c *Client) resolveRequestURL(p string) (string, error) { return p, nil }
 `,
       }),
       (dir) => {
@@ -320,13 +340,52 @@ func (c *Client) DeleteRoutineWithRevision(id string) error { _ = url.PathEscape
           res.violations.join("\n"),
         );
         assert.deepEqual(res.measured.observedGaps, [
+          "corebridge:destructive-room-doc-id-validation",
           "corebridge:work-routine-id-validation",
+          "mobile-api:resolve-request-url-dot-nul-guard",
           "mobile-api:routine-path-segment-guard",
         ]);
       },
     );
 
-    // #1360 fixed via deeplink.IsValidID + resolveRequestURL central dot/NUL guard emits 2 ratchetDownCandidates.
+    // #1410 anti-cross-contamination proof: fixing ONLY mobile/internal/api/c2_ext.go
+    // while CoreBridge handlers call client.* without CoreBridge-side ID validation
+    // MUST NOT falsely clear corebridge:work-routine-id-validation.
+    withTempRepo(
+      makePushAndPathFixtures({
+        "mobile/corebridge/work_routine_actions.go": `package corebridge
+func (r *Runtime) handleWorkRoutineCreate() { _ = client.CreateRoomRoutineTyped(roomID) }
+func (r *Runtime) handleWorkRoutineUpdate() { _ = client.UpdateRoutineTyped(routineID) }
+func (r *Runtime) handleWorkRoutineRunNow() { _ = client.RunRoutineNowTyped(routineID) }
+func (r *Runtime) handleWorkRoutineDelete() { _ = client.DeleteRoutineWithRevision(routineID) }
+func (r *Runtime) handleWorkRoutineRuns() { _ = client.ListRoutineRuns(routineID) }
+func (r *Runtime) handleWorkRoutineRunCancel() { _ = client.CancelRoutineRun(routineID, runID) }
+`,
+        "mobile/internal/api/client.go": `package api
+func (c *Client) resolveRequestURL(p string) (string, error) { return p, nil }
+`,
+      }),
+      (dir) => {
+        const res = checkMobilePushIntentAndCoreBridgePathBoundary(dir, {
+          mobile_corebridge_path_traversal_legacy_gaps: [
+            "corebridge:work-routine-id-validation",
+            "mobile-api:resolve-request-url-dot-nul-guard",
+            "mobile-api:routine-path-segment-guard",
+          ],
+        });
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, [
+          "corebridge:work-routine-id-validation",
+          "mobile-api:resolve-request-url-dot-nul-guard",
+        ]);
+        assert.deepEqual(
+          res.ratchetDownCandidates.map((c) => c.baseline),
+          ["mobile-api:routine-path-segment-guard"],
+        );
+      },
+    );
+
+    // #1360/#1410 fixed via deeplink.IsValidID + resolveRequestURL central dot/NUL guard emits 4 ratchetDownCandidates.
     withTempRepo(
       makePushAndPathFixtures({
         "mobile/internal/api/c2_ext.go": `package api
@@ -347,13 +406,15 @@ func (c *Client) resolveRequestURL(p string) (string, error) {
       (dir) => {
         const res = checkMobilePushIntentAndCoreBridgePathBoundary(dir, {
           mobile_corebridge_path_traversal_legacy_gaps: [
+            "corebridge:destructive-room-doc-id-validation",
             "corebridge:work-routine-id-validation",
+            "mobile-api:resolve-request-url-dot-nul-guard",
             "mobile-api:routine-path-segment-guard",
           ],
         });
         assert.equal(res.ok, true, res.violations.join("\n"));
         assert.deepEqual(res.measured.observedGaps, []);
-        assert.equal(res.ratchetDownCandidates.length, 2);
+        assert.equal(res.ratchetDownCandidates.length, 4);
       },
     );
   });
