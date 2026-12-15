@@ -143,10 +143,76 @@ function isCrewOverview(value: unknown): value is CrewOverview {
   );
 }
 
+function parseIsoTimestampMs(value: string | undefined): number {
+  if (!value) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+function hasNewerSuggestionInOverview(
+  current: CrewOverview,
+  target: CrewSuggestion,
+): boolean {
+  const targetMs = parseIsoTimestampMs(target.created_at);
+  if (
+    current.active_suggestion &&
+    current.active_suggestion.id !== target.id &&
+    parseIsoTimestampMs(current.active_suggestion.created_at) > targetMs
+  ) {
+    return true;
+  }
+  return current.recent_suggestions.some(
+    (item) =>
+      item.id !== target.id && parseIsoTimestampMs(item.created_at) > targetMs,
+  );
+}
+
+function isPreferencesStrictlyNewer(
+  current: CrewOverview["preferences"],
+  incoming: CrewOverview["preferences"],
+): boolean {
+  const currentMs = parseIsoTimestampMs(current.updated_at);
+  const incomingMs = parseIsoTimestampMs(incoming.updated_at);
+  return (
+    currentMs !== Number.NEGATIVE_INFINITY &&
+    incomingMs !== Number.NEGATIVE_INFINITY &&
+    currentMs > incomingMs
+  );
+}
+
+function mergeRecentSuggestionInOrder(
+  recent: readonly CrewSuggestion[],
+  suggestion: CrewSuggestion,
+  preserveOrderForStaleTarget: boolean,
+): CrewSuggestion[] {
+  const existingIndex = recent.findIndex((item) => item.id === suggestion.id);
+  if (preserveOrderForStaleTarget) {
+    if (existingIndex >= 0) {
+      return recent.map((item, idx) =>
+        idx === existingIndex ? { ...item, ...suggestion } : item,
+      );
+    }
+    const targetMs = parseIsoTimestampMs(suggestion.created_at);
+    const insertIndex = recent.findIndex(
+      (item) => targetMs > parseIsoTimestampMs(item.created_at),
+    );
+    if (insertIndex === -1) {
+      return [...recent, suggestion];
+    }
+    return [
+      ...recent.slice(0, insertIndex),
+      suggestion,
+      ...recent.slice(insertIndex),
+    ];
+  }
+  return [suggestion, ...recent.filter((item) => item.id !== suggestion.id)];
+}
+
 /**
  * Applies a suggestion action (`snooze` / `dismiss` / `reopen`) response to
- * the cached `CrewOverview` without clobbering a newer `active_suggestion`
- * that replaced `targetSuggestionId` while the mutation was in flight (P2-4).
+ * the cached `CrewOverview` without clobbering a newer `active_suggestion`,
+ * overwriting fresher `preferences`, or prepending a stale suggestion ahead of
+ * newer `recent_suggestions` entries (P2-4).
  */
 export function applySuggestionActionToOverviewCache(
   current: CrewOverview | undefined,
@@ -160,9 +226,22 @@ export function applySuggestionActionToOverviewCache(
   if (!current) return current;
   const { action, preferences, suggestion, targetSuggestionId } = input;
   const matchesActive = current.active_suggestion?.id === targetSuggestionId;
+  const newerInCache = hasNewerSuggestionInOverview(current, suggestion);
   const canAdoptReopened =
     action === "reopen" &&
+    !newerInCache &&
     (matchesActive || current.active_suggestion === undefined);
+  const isStaleTarget =
+    action === "reopen"
+      ? !matchesActive && !canAdoptReopened
+      : !matchesActive || newerInCache;
+
+  const nextPreferences =
+    isStaleTarget ||
+    isPreferencesStrictlyNewer(current.preferences, preferences)
+      ? current.preferences
+      : preferences;
+
   return {
     ...current,
     active_suggestion: matchesActive
@@ -170,11 +249,12 @@ export function applySuggestionActionToOverviewCache(
       : canAdoptReopened
         ? suggestion
         : current.active_suggestion,
-    preferences,
-    recent_suggestions: [
+    preferences: nextPreferences,
+    recent_suggestions: mergeRecentSuggestionInOrder(
+      current.recent_suggestions,
       suggestion,
-      ...current.recent_suggestions.filter((item) => item.id !== suggestion.id),
-    ],
+      isStaleTarget,
+    ),
   };
 }
 

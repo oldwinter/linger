@@ -16,6 +16,7 @@ import {
   type CrewOverview,
 } from "./crew-model";
 import {
+  applySuggestionActionToOverviewCache,
   crewOverviewQueryKey,
   crewOverviewQueryOptions,
   useActiveCrewScope,
@@ -158,7 +159,12 @@ export function CrewProactiveCard({
             snooze_hours: DEFAULT_SNOOZE_HOURS,
           },
         );
-        return { captured, kind: input.kind, res };
+        return {
+          captured,
+          kind: input.kind,
+          res,
+          targetSuggestionId: input.suggestionId,
+        };
       }
       if (input.suggestionId) {
         const res = await adapter.actOnSuggestion(
@@ -169,7 +175,12 @@ export function CrewProactiveCard({
             suppress_scope: "all_proactive",
           },
         );
-        return { captured, kind: input.kind, res };
+        return {
+          captured,
+          kind: input.kind,
+          res,
+          targetSuggestionId: input.suggestionId,
+        };
       }
       const preferences = await adapter.updatePreferences(tenantId, {
         proactive_enabled: false,
@@ -178,6 +189,7 @@ export function CrewProactiveCard({
         captured,
         kind: input.kind,
         res: { preferences, suggestion: undefined },
+        targetSuggestionId: undefined,
       };
     },
     onMutate: () => {
@@ -185,23 +197,22 @@ export function CrewProactiveCard({
       setErrorScope(null);
       return { captured };
     },
-    onSuccess: ({ captured, res }) => {
+    onSuccess: ({ captured, kind, res, targetSuggestionId }) => {
       if (!isScopeCurrent(captured)) return;
       queryClient.setQueryData<CrewOverview | undefined>(
         crewOverviewQueryKey(tenantId, accountId),
-        (current) =>
-          current
-            ? {
-                ...current,
-                active_suggestion:
-                  res.suggestion &&
-                  (!current.active_suggestion ||
-                    current.active_suggestion.id === res.suggestion.id)
-                    ? res.suggestion
-                    : current.active_suggestion,
-                preferences: res.preferences,
-              }
-            : current,
+        (current) => {
+          if (!current) return current;
+          if (res.suggestion && targetSuggestionId) {
+            return applySuggestionActionToOverviewCache(current, {
+              action: kind === "opt_out" ? "dismiss" : "snooze",
+              preferences: res.preferences,
+              suggestion: res.suggestion,
+              targetSuggestionId,
+            });
+          }
+          return { ...current, preferences: res.preferences };
+        },
       );
     },
     onError: (_error, _input, context) => {

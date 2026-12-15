@@ -761,10 +761,10 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     expect(maxConcurrent).toBe(1);
     expect(getCount).toBe(2);
 
-    // Parts B1..B3: pendingCancel with 202 drop or 202 already-completed + follow-up GET failure MUST NOT silently turn idle.
+    // Parts B1..B3: pendingCancel with 202 drop or 202 already-completed + follow-up GET failure MUST NOT silently turn idle or guess-cancel.
     const pendingCancelCases = [
       {
-        expectedCode: "CREW_CANCEL_FAILED",
+        expectedCode: "CREW_CANCEL_UNCONFIRMED",
         expectedPhase: "failed" as const,
         makeCaseAdapter: (deferred: StartDeferred) =>
           makeAdapter({
@@ -777,13 +777,11 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
           deferred.reject(new TeamHubTransportError("202 dropped")),
       },
       {
-        expectedCode: "CREW_CANCEL_FAILED",
+        expectedCode: "CREW_CANCEL_UNCONFIRMED",
         expectedPhase: "running" as const,
         makeCaseAdapter: (deferred: StartDeferred) =>
           makeAdapter({
-            cancelDiagnosis: vi.fn(async () => {
-              throw new TeamHubTransportError("cancel 503");
-            }),
+            cancelDiagnosis: vi.fn(async () => ({ cancelled: true })),
             getOverview: vi.fn(async () =>
               makeOverview({ diagnosis_job: runningJob }),
             ),
@@ -832,9 +830,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       expect(snap.phase).toBe(tc.expectedPhase);
       expect(snap.error?.code).toBe(tc.expectedCode);
       if (tc.expectedPhase === "running") {
-        expect(caseAdapter.cancelDiagnosis).toHaveBeenCalledWith("tenant-1", {
-          job_id: runningJob.job_id,
-        });
+        expect(caseAdapter.cancelDiagnosis).not.toHaveBeenCalled();
         expect(snap.job?.job_id).toBe(runningJob.job_id);
       }
     }

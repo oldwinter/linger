@@ -2,19 +2,18 @@ import type { QueryClient } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 
 import {
-  canAdoptRunningJob,
   crewOverviewQueryKey,
   isIncomingOverviewStale,
-  isJobSettledOrSuperseded,
   isLocalJobId,
   isTerminalJobStatus,
-  markJobSuperseded,
   markTerminalJobConsumed,
   mergeOverviewWithFreshness,
-  patchOverviewDiagnosisJobIfFresh,
   writeOverviewCacheIfFresh,
 } from "./crew-diagnosis-freshness";
 import {
+  clearUnresolvedOverviewFlightsForTests,
+  getBlockingOverviewFlight,
+  invalidateOverviewFlight,
   runQueryOverviewSingleFlight,
   runReconcileOverviewSingleFlight,
   startOverviewFlight,
@@ -22,13 +21,12 @@ import {
 } from "./crew-diagnosis-overview-flight";
 import {
   applyOverviewJobUpdate,
-  buildDiagnosisStartSignature,
   cancelDetachedServerJob,
   clearPendingCancelIntent,
   executeServerCancel,
-  reconcileDetachedPendingCancelAfterStartError,
   reconcilePendingCancelAfterStartError,
-  settleTerminalServerJob,
+  settleAcceptedStartDiagnosis,
+  settleSyncCompletedStartDiagnosis,
   type DiagnosisCancelOptions,
   type DiagnosisReconcileOps,
   type DiagnosisScopeStateShape,
@@ -39,6 +37,7 @@ import {
 } from "./crew-diagnosis-reconcile";
 import {
   crewScopeKey,
+  normalizeSelectedLifeAreas,
   type CrewActionError,
   type CrewDiagnosisJob,
   type CrewLifeWheelArea,
@@ -75,12 +74,17 @@ interface QueuedPollRequest {
 }
 
 interface UnreconciledPendingStartMarker {
+  readonly attempt: PendingStartState;
+  readonly attemptId: number;
   readonly baselineJobId: string | null;
+  inFlightReconcile: boolean;
+  lastReconciledMountEpoch: number;
+  reconciledAfterSettle: boolean;
 }
 
 interface InternalScopeRecord extends ReconcileScopeRecord {
   pollEpoch: number;
-  nextStartAttemptId: number;
+  mountEpoch: number;
   nextOverviewReqSeq: number;
   lastAcceptedOverviewSeq: number;
   inFlightOverview: InFlightOverviewRequest | null;
@@ -137,6 +141,7 @@ function getOrCreateRecord(scopeKey: string): InternalScopeRecord {
       activeAdapter: null,
       activeQueryClient: null,
       activeTenantId: null,
+      cancelledStartAttemptIds: new Set<number>(),
       completedSyncJobId: null,
       completedSyncRetries: 0,
       consecutivePollErrors: 0,
@@ -146,6 +151,7 @@ function getOrCreateRecord(scopeKey: string): InternalScopeRecord {
       inFlightOverview: null,
       lastAcceptedOverviewSeq: 0,
       missingJobPolls: 0,
+      mountEpoch: 0,
       nextOverviewReqSeq: 0,
       nextStartAttemptId: 0,
       noticeTimer: null,
@@ -207,6 +213,15 @@ function clearPollTimer(rec: ReconcileScopeRecord): void {
   }
 }
 
+function clearUnreconciledPendingStartForAttempt(
+  rec: InternalScopeRecord,
+  attemptId: number,
+): void {
+  if (rec.unreconciledPendingStart?.attemptId === attemptId) {
+    rec.unreconciledPendingStart = null;
+  }
+}
+
 function clearNoticeTimer(rec: ReconcileScopeRecord): void {
   const internal = asInternalRecord(rec);
   if (internal.noticeTimer !== null) {
@@ -251,14 +266,7 @@ function invalidateActivePoll(
   internal.pollEpoch += 1;
   internal.queuedPollAfterInFlight = null;
   internal.rescheduleOnPollFinish = false;
-  const flight = internal.inFlightOverview;
-  if (flight) {
-    if (flight.isCancelReconcile && !options?.forceCancelReconcile) {
-      return;
-    }
-    flight.invalidated = true;
-    flight.controller.abort();
-  }
+  invalidateOverviewFlight(internal, options);
 }
 
 function settleToIdle(
@@ -311,9 +319,9 @@ function scheduleNextPoll(
   ) {
     return;
   }
-  if (rec.inFlightOverview !== null) {
+  if (getBlockingOverviewFlight(rec) !== null) {
     // True per-scope single-flight (F3 + P2-2): queue follow-up until the
-    // active GET settles.
+    // active or unwinding GET settles.
     const existing = rec.queuedPollAfterInFlight;
     if (
       !existing ||
@@ -339,6 +347,12 @@ function scheduleNextPoll(
   }, delay);
 }
 
+function onScopeFlightSettled(scopeKey: string): void {
+  const rec = records.get(scopeKey);
+  if (!rec) return;
+  onInFlightOverviewSettled(rec);
+}
+
 function onInFlightOverviewSettled(
   rec: InternalScopeRecord,
   options?: {
@@ -347,7 +361,7 @@ function onInFlightOverviewSettled(
     readonly shouldScheduleNext?: boolean;
   },
 ): void {
-  if (rec.inFlightOverview !== null) return;
+  if (getBlockingOverviewFlight(rec) !== null) return;
 
   const queued = rec.queuedPollAfterInFlight;
   rec.queuedPollAfterInFlight = null;
@@ -383,7 +397,9 @@ function onInFlightOverviewSettled(
     rec.pollTimer === null
   ) {
     scheduleNextPoll(rec.state.scopeKey, rec.runToken);
+    return;
   }
+  triggerUnreconciledPendingStartIfNeeded(rec);
 }
 
 function ensureRunningPollScheduled(
@@ -399,12 +415,13 @@ function ensureRunningPollScheduled(
   ) {
     return;
   }
-  if (rec.inFlightOverview !== null) {
+  const blocking = getBlockingOverviewFlight(rec);
+  if (blocking !== null) {
     rec.rescheduleOnPollFinish = true;
     scheduleNextPoll(
       rec.state.scopeKey,
       rec.runToken,
-      delayOverrideMs ?? (rec.inFlightOverview.invalidated ? 0 : undefined),
+      delayOverrideMs ?? (blocking.invalidated ? 0 : undefined),
     );
     return;
   }
@@ -432,7 +449,7 @@ async function fetchOverviewSingleFlight(
     invalidateActivePoll,
     isCancelReconcile,
     joinFreshInFlight: options?.joinFreshInFlight ?? false,
-    onFlightSettled: onInFlightOverviewSettled,
+    onFlightSettled: onScopeFlightSettled,
     tenantId,
     waitForInFlight: options?.waitForInFlight ?? isCancelReconcile,
   });
@@ -472,7 +489,7 @@ export async function fetchCrewOverviewForQuery(options: {
   return runQueryOverviewSingleFlight(rec, {
     accountId,
     adapter,
-    onFlightSettled: onInFlightOverviewSettled,
+    onFlightSettled: onScopeFlightSettled,
     queryClient,
     signal,
     tenantId,
@@ -531,27 +548,26 @@ async function pollDiagnosisOnce(
   const accountId = rec.activeAccountId;
 
   let flight: InFlightOverviewRequest;
-  if (rec.inFlightOverview !== null) {
-    if (
-      !rec.inFlightOverview.invalidated &&
-      rec.inFlightOverview.adapter === adapter &&
-      rec.inFlightOverview.runToken === expectedToken
-    ) {
-      clearPollTimer(rec);
-      rec.pollEpoch += 1;
-      flight = rec.inFlightOverview;
-      flight.waiters += 1;
-    } else {
-      scheduleNextPoll(scopeKey, expectedToken, 0);
-      return;
-    }
+  if (
+    rec.inFlightOverview !== null &&
+    !rec.inFlightOverview.invalidated &&
+    rec.inFlightOverview.adapter === adapter &&
+    rec.inFlightOverview.runToken === expectedToken
+  ) {
+    clearPollTimer(rec);
+    rec.pollEpoch += 1;
+    flight = rec.inFlightOverview;
+    flight.waiters += 1;
+  } else if (getBlockingOverviewFlight(rec) !== null) {
+    scheduleNextPoll(scopeKey, expectedToken, 0);
+    return;
   } else {
     clearPollTimer(rec);
     rec.pollEpoch += 1;
     flight = startOverviewFlight(rec, {
       adapter,
       isCancelReconcile: false,
-      onOrphanSettled: onInFlightOverviewSettled,
+      onOrphanSettled: onScopeFlightSettled,
       owner: "poll",
       tenantId,
     });
@@ -654,18 +670,18 @@ async function pollDiagnosisOnce(
 async function reconcileUnreconciledPendingStart(
   scopeKey: string,
   marker: UnreconciledPendingStartMarker,
+  startedMountEpoch: number,
 ): Promise<void> {
   const rec = records.get(scopeKey);
   if (
     !rec ||
+    rec.unreconciledPendingStart !== marker ||
     !hasActiveConsumers(rec) ||
     !rec.activeAdapter ||
     !rec.activeQueryClient ||
     !rec.activeTenantId
   ) {
-    if (rec && !rec.unreconciledPendingStart) {
-      rec.unreconciledPendingStart = marker;
-    }
+    marker.inFlightReconcile = false;
     return;
   }
 
@@ -674,63 +690,104 @@ async function reconcileUnreconciledPendingStart(
   const tenantId = rec.activeTenantId;
   const accountId = rec.activeAccountId;
   const expectedToken = rec.runToken;
+  // Snapshot whether the start attempt had ALREADY settled before this GET
+  // was dispatched (P2-5): only a post-settle GET may clear the marker on an
+  // empty overview, preventing rapid double/triple remounts from dropping it.
+  const attemptSettledBeforeGet = marker.attempt.settledFlag;
 
-  const fetched = await fetchOverviewSingleFlight(
-    rec,
-    adapter,
-    tenantId,
-    expectedToken,
-    {
-      isCancelReconcile: false,
-      joinFreshInFlight: true,
-      waitForInFlight: true,
-    },
-  );
-  if (rec.runToken !== expectedToken) return;
-  if (fetched.kind === "aborted") {
-    if (!hasActiveConsumers(rec)) {
-      rec.unreconciledPendingStart = marker;
-    }
-    return;
-  }
-  if (fetched.kind !== "ok") return;
-
-  const overview = fetched.overview;
-  const cached = queryClient.getQueryData<CrewOverview>(
-    crewOverviewQueryKey(tenantId, accountId),
-  );
-  if (isIncomingOverviewStale(rec, cached, overview)) return;
-
-  const applied = applyOverviewJobUpdate(
-    rec,
-    overview,
-    {
+  let shouldRetryOnReturn = false;
+  try {
+    const fetched = await fetchOverviewSingleFlight(
+      rec,
+      adapter,
+      tenantId,
       expectedToken,
-      onAcceptWriteCache: () => {
-        writeOverviewCacheIfFresh(
-          queryClient,
-          tenantId,
-          accountId,
-          overview,
-          rec,
-        );
+      {
+        isCancelReconcile: false,
+        joinFreshInFlight: true,
+        waitForInFlight: true,
       },
-      promoteFromUnreconciledStart: true,
-      source: "reconcile",
-      unreconciledStartBaselineJobId: marker.baselineJobId,
-    },
-    reconcileOps,
-  );
-  if (rec.runToken === expectedToken && rec.state.phase === "running") {
-    scheduleNextPoll(scopeKey, expectedToken, applied.retryDelayMs);
+    );
+    if (rec.unreconciledPendingStart !== marker) return;
+    if (rec.runToken !== expectedToken) return;
+    if (fetched.kind === "aborted") {
+      shouldRetryOnReturn = hasActiveConsumers(rec);
+      return;
+    }
+    if (fetched.kind !== "ok") return;
+
+    const overview = fetched.overview;
+    const cached = queryClient.getQueryData<CrewOverview>(
+      crewOverviewQueryKey(tenantId, accountId),
+    );
+    if (isIncomingOverviewStale(rec, cached, overview)) return;
+
+    marker.lastReconciledMountEpoch = startedMountEpoch;
+    if (attemptSettledBeforeGet) {
+      marker.reconciledAfterSettle = true;
+    }
+
+    const applied = applyOverviewJobUpdate(
+      rec,
+      overview,
+      {
+        expectedToken,
+        onAcceptWriteCache: () => {
+          writeOverviewCacheIfFresh(
+            queryClient,
+            tenantId,
+            accountId,
+            overview,
+            rec,
+          );
+        },
+        promoteFromUnreconciledStart: true,
+        source: "reconcile",
+        unreconciledStartBaselineJobId: marker.baselineJobId,
+      },
+      reconcileOps,
+    );
+
+    const foundRealNewJob = Boolean(
+      applied.accepted &&
+      overview.diagnosis_job &&
+      overview.diagnosis_job.job_id !== marker.baselineJobId,
+    );
+    if (foundRealNewJob) {
+      marker.attempt.detachedByForeignHydrate = true;
+      if (rec.unreconciledPendingStart === marker) {
+        rec.unreconciledPendingStart = null;
+      }
+    } else if (
+      attemptSettledBeforeGet &&
+      rec.unreconciledPendingStart === marker
+    ) {
+      rec.unreconciledPendingStart = null;
+    }
+
+    if (rec.runToken === expectedToken && rec.state.phase === "running") {
+      scheduleNextPoll(scopeKey, expectedToken, applied.retryDelayMs);
+    }
+  } finally {
+    marker.inFlightReconcile = false;
+    if (
+      rec.unreconciledPendingStart === marker &&
+      (shouldRetryOnReturn ||
+        rec.mountEpoch !== startedMountEpoch ||
+        (marker.attempt.settledFlag && !marker.reconciledAfterSettle))
+    ) {
+      triggerUnreconciledPendingStartIfNeeded(rec);
+    }
   }
 }
 
 function triggerUnreconciledPendingStartIfNeeded(
   rec: InternalScopeRecord,
 ): void {
+  const marker = rec.unreconciledPendingStart;
   if (
-    !rec.unreconciledPendingStart ||
+    !marker ||
+    marker.inFlightReconcile ||
     !hasActiveConsumers(rec) ||
     rec.pendingStart !== null ||
     rec.pendingCancelIntent !== null ||
@@ -740,9 +797,19 @@ function triggerUnreconciledPendingStartIfNeeded(
   ) {
     return;
   }
-  const marker = rec.unreconciledPendingStart;
-  rec.unreconciledPendingStart = null;
-  void reconcileUnreconciledPendingStart(rec.state.scopeKey, marker);
+  const needsMountReconcile =
+    marker.lastReconciledMountEpoch !== rec.mountEpoch;
+  const needsPostSettleReconcile =
+    marker.attempt.settledFlag && !marker.reconciledAfterSettle;
+  if (!needsMountReconcile && !needsPostSettleReconcile) {
+    return;
+  }
+  marker.inFlightReconcile = true;
+  void reconcileUnreconciledPendingStart(
+    rec.state.scopeKey,
+    marker,
+    rec.mountEpoch,
+  );
 }
 
 function cleanupWhenAllConsumersUnmounted(rec: InternalScopeRecord): void {
@@ -752,23 +819,31 @@ function cleanupWhenAllConsumersUnmounted(rec: InternalScopeRecord): void {
   rec.pollingStopped = true;
 
   // Invariant (F6 + P2-5): order-independent cleanup once all mounted
-  // consumers (both host and dialog) have unmounted. Clear any uncancelled
-  // local_* placeholder, detach its hanging pendingStart, and mark
-  // `unreconciledPendingStart` so remounting within React Query's staleTime
-  // still forces a real server reconciliation GET.
+  // consumers (both host and dialog) have unmounted. Clear the visible local_*
+  // placeholder, keep the in-flight startAttempt alive (do NOT bump runToken),
+  // and record `unreconciledPendingStart` so remounts reconcile without
+  // dropping a late-arriving 202 or losing the marker across double remounts.
   if (
     rec.state.phase === "running" &&
     isLocalJobId(rec.state.job?.job_id) &&
     rec.pendingCancelIntent === null &&
-    !rec.pendingStart?.cancelIntent
+    !(
+      rec.pendingStart &&
+      rec.cancelledStartAttemptIds.has(rec.pendingStart.attemptId)
+    )
   ) {
     if (rec.pendingStart) {
-      rec.unreconciledPendingStart = {
-        baselineJobId: rec.pendingStart.baselineJobId,
-      };
-      rec.runToken += 1;
-      rec.pendingStart.resolveSettled();
+      const pending = rec.pendingStart;
+      pending.unmountedWhilePending = true;
       rec.pendingStart = null;
+      rec.unreconciledPendingStart = {
+        attempt: pending,
+        attemptId: pending.attemptId,
+        baselineJobId: pending.baselineJobId,
+        inFlightReconcile: false,
+        lastReconciledMountEpoch: -1,
+        reconciledAfterSettle: false,
+      };
     }
     updateRecordState(rec, {
       cancelling: false,
@@ -814,6 +889,7 @@ export function retainCrewDiagnosisScopeHost(
   const rec = getOrCreateRecord(scopeKey);
   bindScopeRuntime(rec, runtime);
   rec.hostConsumers += 1;
+  rec.mountEpoch += 1;
   rec.pollingStopped = false;
   ensureRunningPollScheduled(rec);
   triggerUnreconciledPendingStartIfNeeded(rec);
@@ -835,6 +911,7 @@ export function setCrewDialogOpen(
   if (open) {
     bindScopeRuntime(rec, runtime);
     rec.dialogConsumers += 1;
+    rec.mountEpoch += 1;
     rec.pollingStopped = false;
     clearNoticeTimer(rec);
     const nextPhase = rec.state.phase === "ready" ? "idle" : rec.state.phase;
@@ -967,6 +1044,15 @@ export function hydrateCrewDiagnosisFromOverview(options: {
     { source: "hydrate" },
     reconcileOps,
   );
+  if (
+    applied.accepted &&
+    rec.unreconciledPendingStart &&
+    overview.diagnosis_job &&
+    overview.diagnosis_job.job_id !== rec.unreconciledPendingStart.baselineJobId
+  ) {
+    rec.unreconciledPendingStart.attempt.detachedByForeignHydrate = true;
+    rec.unreconciledPendingStart = null;
+  }
   if (applied.advanced) {
     invalidateActivePoll(rec);
   }
@@ -1023,9 +1109,11 @@ export async function startCrewDiagnosis(
   if (rec.pendingStart) {
     const oldPending = rec.pendingStart;
     rec.pendingStart = null;
-    if (oldPending.cancelIntent) {
-      clearPendingCancelIntent(rec, oldPending.cancelIntent);
-      oldPending.cancelIntent = null;
+    if (
+      oldPending.cancelIntent &&
+      rec.pendingCancelIntent === oldPending.cancelIntent
+    ) {
+      rec.pendingCancelIntent = null;
     }
     oldPending.resolveSettled();
   }
@@ -1041,12 +1129,9 @@ export async function startCrewDiagnosis(
   const attemptId = rec.nextStartAttemptId;
   bindScopeRuntime(rec, { accountId, adapter, queryClient, tenantId });
 
-  const signature = buildDiagnosisStartSignature({
-    focusAreas,
-    focusPrompt,
-    reopenSuggestionId,
-    templateLens,
-  });
+  const lens: CrewTemplateLens = templateLens ?? "auto";
+  const normalizedAreas =
+    lens === "life_wheel" ? normalizeSelectedLifeAreas(focusAreas) : [];
 
   let resolveSettled!: () => void;
   const settled = new Promise<void>((resolve) => {
@@ -1059,13 +1144,12 @@ export async function startCrewDiagnosis(
     detachedByForeignHydrate: false,
     resolveSettled,
     settled,
-    signature,
+    settledFlag: false,
     token: myToken,
+    unmountedWhilePending: false,
   };
   rec.pendingStart = pendingHandle;
 
-  const lens = signature.templateLens;
-  const normalizedAreas = signature.focusAreas;
   const nowIso = new Date().toISOString();
   const optimisticJob: CrewDiagnosisJob = {
     ...(normalizedAreas.length > 0
@@ -1114,37 +1198,73 @@ export async function startCrewDiagnosis(
             response: await adapter.diagnose(tenantId, payload),
           };
     } catch (error) {
-      if (pendingHandle.detachedByForeignHydrate) {
-        const detachedCancel = pendingHandle.cancelIntent;
-        if (detachedCancel) {
-          await reconcileDetachedPendingCancelAfterStartError(
+      pendingHandle.settledFlag = true;
+      const isCancelledAttempt = rec.cancelledStartAttemptIds.has(attemptId);
+      const isCurrentScopeRecord = records.get(scopeKey) === rec;
+      const isSupersededOrForeign =
+        !isCurrentScopeRecord ||
+        pendingHandle.detachedByForeignHydrate ||
+        attemptId !== rec.nextStartAttemptId ||
+        rec.runToken !== myToken;
+
+      if (isCancelledAttempt) {
+        if (isSupersededOrForeign) {
+          // Path B (R4-P1): superseded by a newer start (J3) or foreign J2;
+          // silently clean up this attempt without calling cancel or touching J2/J3.
+          rec.cancelledStartAttemptIds.delete(attemptId);
+          clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
+          return;
+        }
+        if (rec.pendingStart === pendingHandle) rec.pendingStart = null;
+        const classified = classifyCrewError(error);
+        if (classified.kind === "diagnosis_cancelled") {
+          rec.cancelledStartAttemptIds.delete(attemptId);
+          clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
+          settleToIdle(rec, null);
+          return;
+        }
+        if (pendingHandle.cancelIntent !== null) {
+          await reconcilePendingCancelAfterStartError(
             rec,
-            detachedCancel,
+            pendingHandle.cancelIntent,
+            myToken,
             reconcileOps,
           );
+          return;
         }
+        rec.cancelledStartAttemptIds.delete(attemptId);
+        settleToFailed(rec, null, {
+          code: "CREW_CANCEL_UNCONFIRMED",
+          kind: "network",
+          retryable: true,
+        });
         return;
       }
-      if (rec.runToken !== myToken) {
-        if (pendingHandle.cancelIntent) {
-          clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
+
+      // Uncancelled attempt failed after unmount (P2-5): keep marker until a
+      // post-settle reconcile GET verifies server state.
+      if (
+        pendingHandle.unmountedWhilePending &&
+        isCurrentScopeRecord &&
+        !pendingHandle.detachedByForeignHydrate &&
+        attemptId === rec.nextStartAttemptId
+      ) {
+        const classified = classifyCrewError(error);
+        if (classified.kind === "diagnosis_cancelled") {
+          clearUnreconciledPendingStartForAttempt(rec, attemptId);
+          return;
         }
+        triggerUnreconciledPendingStartIfNeeded(rec);
+        return;
+      }
+
+      if (isSupersededOrForeign) {
         return;
       }
       if (rec.pendingStart === pendingHandle) rec.pendingStart = null;
       const classified = classifyCrewError(error);
       if (classified.kind === "diagnosis_cancelled") {
-        clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
         settleToIdle(rec, null);
-        return;
-      }
-      if (pendingHandle.cancelIntent !== null) {
-        await reconcilePendingCancelAfterStartError(
-          rec,
-          pendingHandle.cancelIntent,
-          myToken,
-          reconcileOps,
-        );
         return;
       }
       const failedJob: CrewDiagnosisJob = {
@@ -1158,159 +1278,108 @@ export async function startCrewDiagnosis(
       return;
     }
 
-    // Invariant (P1): even if a foreign different-parameter job J2 hydrated
-    // before our 202 returned, NEVER drop our own J1 202 response when the
-    // user requested cancel for J1 -- send targeted cancel({ job_id: J1 }).
-    if (pendingHandle.detachedByForeignHydrate) {
-      const detachedCancel = pendingHandle.cancelIntent;
-      if (detachedCancel) {
-        if (started.kind === "accepted") {
-          await cancelDetachedServerJob(
-            rec,
-            detachedCancel,
-            started.response.diagnosis_job,
-            reconcileOps,
-          );
-        } else {
-          clearPendingCancelIntent(rec, detachedCancel);
-        }
-      }
-      return;
-    }
+    pendingHandle.settledFlag = true;
+    const isCancelledAttempt = rec.cancelledStartAttemptIds.has(attemptId);
+    const isCurrentScopeRecord = records.get(scopeKey) === rec;
+    const isActiveUnreplacedAttempt =
+      isCurrentScopeRecord &&
+      !pendingHandle.detachedByForeignHydrate &&
+      attemptId === rec.nextStartAttemptId &&
+      rec.runToken === myToken;
 
-    if (rec.runToken !== myToken) {
-      const residualCancel = pendingHandle.cancelIntent;
+    // Path A (R4-P1): even if a foreign job J2 hydrated or a newer start J3
+    // superseded this attempt before 202 returned, target ONLY our exact
+    // confirmed `job_id` (J1) without ever touching J2 or J3.
+    if (isCancelledAttempt && !isActiveUnreplacedAttempt) {
+      const detachedCancel = pendingHandle.cancelIntent;
       if (
-        residualCancel &&
+        isCurrentScopeRecord &&
         started.kind === "accepted" &&
-        started.response.diagnosis_job.job_id !==
-          residualCancel.confirmedJobId &&
-        !isJobSettledOrSuperseded(rec, started.response.diagnosis_job.job_id)
+        detachedCancel
       ) {
         await cancelDetachedServerJob(
           rec,
-          residualCancel,
+          detachedCancel,
           started.response.diagnosis_job,
           reconcileOps,
         );
+      } else {
+        rec.cancelledStartAttemptIds.delete(attemptId);
+        clearPendingCancelIntent(rec, detachedCancel);
       }
       return;
     }
+
+    // Invariant (P2-5): fast unmount/remount while uncancelled POST /diagnose
+    // was still in flight must NOT drop the late-arriving 202 response.
+    const isRecoverableUnmountedStart =
+      !isCancelledAttempt &&
+      pendingHandle.unmountedWhilePending &&
+      isCurrentScopeRecord &&
+      !pendingHandle.detachedByForeignHydrate &&
+      attemptId === rec.nextStartAttemptId;
+
+    if (!isActiveUnreplacedAttempt && !isRecoverableUnmountedStart) {
+      return;
+    }
     if (rec.pendingStart === pendingHandle) rec.pendingStart = null;
+
+    let adoptToken = myToken;
+    if (isRecoverableUnmountedStart) {
+      invalidateActivePoll(rec);
+      rec.runToken += 1;
+      adoptToken = rec.runToken;
+    }
+
+    const clearUnreconciledIfAttempt = (targetAttemptId: number) => {
+      clearUnreconciledPendingStartForAttempt(rec, targetAttemptId);
+    };
 
     if (started.kind === "accepted") {
-      const serverJob = started.response.diagnosis_job;
-      if (previousServerJobId && previousServerJobId !== serverJob.job_id) {
-        markJobSuperseded(rec, previousServerJobId);
-      }
-      if (isJobSettledOrSuperseded(rec, serverJob.job_id, serverJob)) {
-        clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
-        return;
-      }
-
-      patchOverviewDiagnosisJobIfFresh(
-        queryClient,
-        tenantId,
-        accountId,
-        serverJob,
-        started.response.crew_state_version,
+      await settleAcceptedStartDiagnosis(
         rec,
+        {
+          accountId,
+          adapter,
+          adoptToken,
+          attemptId,
+          clearUnreconciledIfAttempt,
+          crewStateVersion: started.response.crew_state_version,
+          hasActiveConsumers: hasActiveConsumers(rec),
+          isCancelledAttempt,
+          isRecoverableUnmountedStart,
+          pendingHandle,
+          previousServerJobId,
+          queryClient,
+          serverJob: started.response.diagnosis_job,
+          tenantId,
+        },
+        reconcileOps,
       );
-
-      if (isTerminalJobStatus(serverJob.status)) {
-        try {
-          await settleTerminalServerJob(
-            rec,
-            adapter,
-            queryClient,
-            tenantId,
-            accountId,
-            serverJob,
-            myToken,
-            reconcileOps,
-          );
-        } finally {
-          clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
-        }
-        return;
-      }
-
-      if (!canAdoptRunningJob(rec, serverJob)) {
-        clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
-        return;
-      }
-      writeTrackedSessionJobId(scopeKey, serverJob.job_id);
-      if (pendingHandle.cancelIntent !== null) {
-        const cancelIntent = pendingHandle.cancelIntent;
-        cancelIntent.confirmedJobId = serverJob.job_id;
-        updateRecordState(rec, {
-          cancelling: true,
-          error: null,
-          job: serverJob,
-          phase: "running",
-        });
-        try {
-          await executeServerCancel(
-            rec,
-            cancelIntent.cancelOptions,
-            serverJob.job_id,
-            reconcileOps,
-            myToken,
-          );
-        } finally {
-          clearPendingCancelIntent(rec, cancelIntent);
-        }
-        return;
-      }
-
-      updateRecordState(rec, {
-        cancelling: false,
-        error: null,
-        job: serverJob,
-        phase: "running",
-      });
-      scheduleNextPoll(scopeKey, myToken);
       return;
     }
 
-    // Synchronous completion fallback (legacy TeamHub or test adapter).
-    clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
-    const res = started.response;
-    writeTrackedSessionJobId(scopeKey, null);
-    const completedJob: CrewDiagnosisJob = {
-      ...optimisticJob,
-      stage: "saving_suggestion",
-      status: "completed",
-      suggestion_id: res.suggestion.id,
-      updated_at: new Date().toISOString(),
-    };
-    queryClient.setQueryData<CrewOverview | undefined>(
-      crewOverviewQueryKey(tenantId, accountId),
-      (current) =>
-        current
-          ? {
-              ...current,
-              active_suggestion: res.suggestion,
-              crew_state_version: res.crew_state_version,
-              diagnosis_job: completedJob,
-            }
-          : current,
+    settleSyncCompletedStartDiagnosis(
+      rec,
+      {
+        accountId,
+        attemptId,
+        clearUnreconciledIfAttempt,
+        optimisticJob,
+        pendingHandle,
+        queryClient,
+        response: started.response,
+        tenantId,
+      },
+      reconcileOps,
     );
-    updateRecordState(rec, {
-      cancelling: false,
-      completedSeq: rec.state.completedSeq + 1,
-      completedSuggestionId: res.suggestion.id,
-      error: null,
-      job: completedJob,
-      minimizedNotice: false,
-      phase: rec.state.dialogOpen ? "idle" : "ready",
-    });
   } finally {
+    pendingHandle.settledFlag = true;
     if (rec.pendingStart === pendingHandle) rec.pendingStart = null;
+    rec.cancelledStartAttemptIds.delete(attemptId);
     if (
       pendingHandle.cancelIntent &&
-      !pendingHandle.cancelIntent.reconcilingAfterStartError &&
-      !pendingHandle.cancelIntent.executingServerCancel
+      !pendingHandle.cancelIntent.reconcilingAfterStartError
     ) {
       clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
     }
@@ -1339,14 +1408,12 @@ export async function cancelCrewDiagnosis(
     const cancelIntent: PendingCancelIntent = {
       baselineJobId: pending.baselineJobId,
       cancelOptions: options,
-      confirmedJobId: null,
-      executingServerCancel: false,
       reconcilingAfterStartError: false,
       resolveSettled: resolveCancelSettled,
       settled: cancelSettled,
-      signature: pending.signature,
       startAttemptId: pending.attemptId,
     };
+    rec.cancelledStartAttemptIds.add(pending.attemptId);
     pending.cancelIntent = cancelIntent;
     rec.pendingCancelIntent = cancelIntent;
     updateRecordState(rec, {
@@ -1375,14 +1442,13 @@ export async function cancelCrewDiagnosis(
   }
 }
 
-export function resetCrewDiagnosisScope(scopeKey: string): void {
-  const rec = records.get(scopeKey);
-  if (!rec) return;
+function teardownScopeRecord(rec: InternalScopeRecord): void {
   invalidateActivePoll(rec, { forceCancelReconcile: true });
   clearNoticeTimer(rec);
   rec.runToken += 1;
   rec.pollingStopped = true;
   rec.unreconciledPendingStart = null;
+  rec.cancelledStartAttemptIds.clear();
   clearPendingCancelIntent(rec);
   if (rec.pendingStart) {
     const pending = rec.pendingStart;
@@ -1394,6 +1460,12 @@ export function resetCrewDiagnosisScope(scopeKey: string): void {
     pending.detachedByForeignHydrate = false;
     pending.resolveSettled();
   }
+}
+
+export function resetCrewDiagnosisScope(scopeKey: string): void {
+  const rec = records.get(scopeKey);
+  if (!rec) return;
+  teardownScopeRecord(rec);
   rec.state = createEmptyState(scopeKey);
   records.delete(scopeKey);
   emit();
@@ -1405,23 +1477,10 @@ export function setCrewDiagnosisPollIntervalForTests(ms: number): void {
 
 export function resetCrewDiagnosisStoreForTests(): void {
   for (const rec of records.values()) {
-    invalidateActivePoll(rec, { forceCancelReconcile: true });
-    clearNoticeTimer(rec);
-    rec.runToken += 1;
-    rec.unreconciledPendingStart = null;
-    clearPendingCancelIntent(rec);
-    if (rec.pendingStart) {
-      const pending = rec.pendingStart;
-      rec.pendingStart = null;
-      if (pending.cancelIntent) {
-        clearPendingCancelIntent(rec, pending.cancelIntent);
-        pending.cancelIntent = null;
-      }
-      pending.detachedByForeignHydrate = false;
-      pending.resolveSettled();
-    }
+    teardownScopeRecord(rec);
   }
   records.clear();
+  clearUnresolvedOverviewFlightsForTests();
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
   emit();
 }

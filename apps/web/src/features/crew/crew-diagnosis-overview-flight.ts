@@ -27,6 +27,9 @@ export interface InFlightOverviewRequest {
 }
 
 export interface OverviewFlightScopeRecord extends DiagnosisFreshnessContext {
+  readonly state: DiagnosisFreshnessContext["state"] & {
+    readonly scopeKey: string;
+  };
   inFlightOverview: InFlightOverviewRequest | null;
   lastAcceptedOverviewSeq: number;
   nextOverviewReqSeq: number;
@@ -35,6 +38,44 @@ export interface OverviewFlightScopeRecord extends DiagnosisFreshnessContext {
 }
 
 const MAX_QUERY_INVALIDATION_RETRIES = 3;
+// Tracks the underlying unsettled HTTP GET per scope independently of scope
+// record deletion (`resetCrewDiagnosisScope`) so A -> B -> A bounces and
+// last-waiter aborts never overlap a second concurrent GET on the same scope.
+const unresolvedFlightsByScope = new Map<string, InFlightOverviewRequest>();
+
+export function getUnresolvedOverviewFlight(
+  scopeKey: string,
+): InFlightOverviewRequest | null {
+  return unresolvedFlightsByScope.get(scopeKey) ?? null;
+}
+
+export function getBlockingOverviewFlight(
+  rec: OverviewFlightScopeRecord,
+): InFlightOverviewRequest | null {
+  return (
+    rec.inFlightOverview ??
+    unresolvedFlightsByScope.get(rec.state.scopeKey) ??
+    null
+  );
+}
+
+export function invalidateOverviewFlight(
+  rec: OverviewFlightScopeRecord,
+  options?: { readonly forceCancelReconcile?: boolean },
+): void {
+  const flight = rec.inFlightOverview;
+  if (!flight) return;
+  if (flight.isCancelReconcile && !options?.forceCancelReconcile) {
+    return;
+  }
+  flight.invalidated = true;
+  rec.inFlightOverview = null;
+  flight.controller.abort();
+}
+
+export function clearUnresolvedOverviewFlightsForTests(): void {
+  unresolvedFlightsByScope.clear();
+}
 
 export function createAbortError(): Error {
   if (typeof DOMException !== "undefined") {
@@ -79,11 +120,12 @@ export function startOverviewFlight<TRec extends OverviewFlightScopeRecord>(
   options: {
     readonly adapter: CrewApiAdapter;
     readonly isCancelReconcile: boolean;
-    readonly onOrphanSettled: (record: TRec) => void;
+    readonly onOrphanSettled: (scopeKey: string) => void;
     readonly owner: "poll" | "query" | "reconcile";
     readonly tenantId: string;
   },
 ): InFlightOverviewRequest {
+  const scopeKey = rec.state.scopeKey;
   rec.nextOverviewReqSeq += 1;
   const seq = rec.nextOverviewReqSeq;
   const controller = new AbortController();
@@ -104,6 +146,7 @@ export function startOverviewFlight<TRec extends OverviewFlightScopeRecord>(
     waiters: 1,
   };
   rec.inFlightOverview = flight;
+  unresolvedFlightsByScope.set(scopeKey, flight);
 
   void (async () => {
     let outcome: OverviewFlightOutcome;
@@ -119,9 +162,12 @@ export function startOverviewFlight<TRec extends OverviewFlightScopeRecord>(
     if (rec.inFlightOverview === flight) {
       rec.inFlightOverview = null;
     }
+    if (unresolvedFlightsByScope.get(scopeKey) === flight) {
+      unresolvedFlightsByScope.delete(scopeKey);
+    }
     resolveSettled(outcome);
-    if (flight.waiters === 0) {
-      options.onOrphanSettled(rec);
+    if (flight.waiters === 0 || flight.invalidated) {
+      options.onOrphanSettled(scopeKey);
     }
   })();
 
@@ -153,7 +199,7 @@ export async function runQueryOverviewSingleFlight<
   options: {
     readonly accountId: string | undefined;
     readonly adapter: CrewApiAdapter;
-    readonly onFlightSettled: (record: TRec) => void;
+    readonly onFlightSettled: (scopeKey: string) => void;
     readonly queryClient: QueryClient;
     readonly signal?: AbortSignal;
     readonly tenantId: string;
@@ -161,6 +207,7 @@ export async function runQueryOverviewSingleFlight<
 ): Promise<CrewOverview> {
   const { accountId, adapter, onFlightSettled, queryClient, signal, tenantId } =
     options;
+  const scopeKey = rec.state.scopeKey;
   const queryKey = crewOverviewQueryKey(tenantId, accountId);
   let invalidationRetries = 0;
 
@@ -173,6 +220,13 @@ export async function runQueryOverviewSingleFlight<
     if (existing && (existing.invalidated || existing.adapter !== adapter)) {
       await raceWithAbortSignal(existing.settled, signal);
       continue;
+    }
+    if (!existing) {
+      const unresolved = unresolvedFlightsByScope.get(scopeKey);
+      if (unresolved) {
+        await raceWithAbortSignal(unresolved.settled, signal);
+        continue;
+      }
     }
 
     const flight =
@@ -195,6 +249,12 @@ export async function runQueryOverviewSingleFlight<
         callerAborted = true;
         flight.waiters = Math.max(0, flight.waiters - 1);
         if (flight.waiters === 0 && !flight.isCancelReconcile) {
+          // Immediately invalidate and detach from active slot BEFORE aborting
+          // so a back-to-back refetchQueries never joins an aborted flight.
+          flight.invalidated = true;
+          if (rec.inFlightOverview === flight) {
+            rec.inFlightOverview = null;
+          }
           flight.controller.abort();
         }
       });
@@ -202,8 +262,12 @@ export async function runQueryOverviewSingleFlight<
       if (!callerAborted) {
         flight.waiters = Math.max(0, flight.waiters - 1);
       }
-      if (flight.waiters === 0 && rec.inFlightOverview === null) {
-        onFlightSettled(rec);
+      if (
+        flight.waiters === 0 &&
+        rec.inFlightOverview === null &&
+        !unresolvedFlightsByScope.has(scopeKey)
+      ) {
+        onFlightSettled(scopeKey);
       }
     }
 
@@ -253,7 +317,7 @@ export async function runReconcileOverviewSingleFlight<
     ) => void;
     readonly isCancelReconcile: boolean;
     readonly joinFreshInFlight: boolean;
-    readonly onFlightSettled: (record: TRec) => void;
+    readonly onFlightSettled: (scopeKey: string) => void;
     readonly tenantId: string;
     readonly waitForInFlight: boolean;
   },
@@ -268,6 +332,7 @@ export async function runReconcileOverviewSingleFlight<
     tenantId,
     waitForInFlight,
   } = options;
+  const scopeKey = rec.state.scopeKey;
 
   if (
     joinFreshInFlight &&
@@ -281,33 +346,35 @@ export async function runReconcileOverviewSingleFlight<
     const outcome = await existing.settled;
     existing.waiters = Math.max(0, existing.waiters - 1);
     if (rec.runToken !== expectedToken || existing.invalidated) {
-      if (existing.waiters === 0) onFlightSettled(rec);
+      if (existing.waiters === 0) onFlightSettled(scopeKey);
       return { kind: "aborted" };
     }
     if (outcome.kind === "error") {
-      if (existing.waiters === 0) onFlightSettled(rec);
+      if (existing.waiters === 0) onFlightSettled(scopeKey);
       return { error: outcome.error, kind: "error" };
     }
     rec.lastAcceptedOverviewSeq = Math.max(
       rec.lastAcceptedOverviewSeq,
       existing.seq,
     );
-    if (existing.waiters === 0) onFlightSettled(rec);
+    if (existing.waiters === 0) onFlightSettled(scopeKey);
     return { kind: "ok", overview: outcome.overview };
   }
 
   invalidateActivePoll(rec, { forceCancelReconcile: isCancelReconcile });
 
-  if (rec.inFlightOverview !== null) {
+  if (getBlockingOverviewFlight(rec) !== null) {
     if (waitForInFlight) {
-      while (rec.inFlightOverview !== null) {
-        await rec.inFlightOverview.settled;
+      while (true) {
+        const blocking = getBlockingOverviewFlight(rec);
+        if (!blocking) break;
+        await blocking.settled;
         if (rec.runToken !== expectedToken) return { kind: "aborted" };
       }
     } else {
       await Promise.resolve();
       if (rec.runToken !== expectedToken) return { kind: "aborted" };
-      if (rec.inFlightOverview !== null) return { kind: "busy" };
+      if (getBlockingOverviewFlight(rec) !== null) return { kind: "busy" };
     }
   }
   if (rec.runToken !== expectedToken) return { kind: "aborted" };
@@ -344,7 +411,7 @@ export async function runReconcileOverviewSingleFlight<
   }
 
   if (flight.waiters === 0) {
-    onFlightSettled(rec);
+    onFlightSettled(scopeKey);
   }
   return result;
 }

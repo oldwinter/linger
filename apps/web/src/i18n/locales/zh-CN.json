@@ -4222,6 +4222,7 @@
     "diagnosisTimeoutNotice": "分析耗时超出预期，未改动任何助手或分组，可以点下方重新分析。",
     "diagnosisSyncMismatchNotice": "分析已完成，但最新建议暂未同步回来，请点击刷新加载。",
     "diagnosisCancelUnsupportedNotice": "当前服务暂不支持取消进行中的分析，将继续为你同步进度直到完成。",
+    "diagnosisCancelUnconfirmedNotice": "未能确认取消状态（网络中断），正在同步最新状态；若分析仍在运行，请再点一次取消。",
     "diagnosisCancelFailedNotice": "暂时无法取消分析，请检查网络连接后重试。",
     "reanalyzeAction": "重新分析",
     "analysisProgressHeading": "Another Me 正在梳理你的班底",

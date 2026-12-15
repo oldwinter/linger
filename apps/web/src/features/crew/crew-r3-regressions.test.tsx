@@ -382,7 +382,7 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
 
     // Part B: 202 drop during cancel when server runs a DIFFERENT-parameter job
     // J2 (life_wheel vs expert_panel) -> 0 cancel calls, syncs J2 honestly, and
-    // surfaces CREW_CANCEL_FAILED.
+    // surfaces CREW_CANCEL_UNCONFIRMED.
     resetCrewDiagnosisStoreForTests();
     setCrewDiagnosisPollIntervalForTests(50);
     const qcB = new QueryClient();
@@ -417,11 +417,10 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
     expect(snapB.cancelling).toBe(false);
     expect(snapB.job?.job_id).toBe(j2Running.job_id);
     expect(snapB.activeLens).toBe("life_wheel");
-    expect(snapB.error?.code).toBe("CREW_CANCEL_FAILED");
+    expect(snapB.error?.code).toBe("CREW_CANCEL_UNCONFIRMED");
 
-    // Part C: 202 drop during cancel when start carried reopenSuggestionId ->
-    // cannot confirm reopenSuggestionId from overview.diagnosis_job alone ->
-    // MUST NOT cancel blindly, adopts server job + surfaces CREW_CANCEL_FAILED.
+    // Part C: 202 drop during cancel with reopenSuggestionId -> NEVER cancels
+    // blindly from overview, adopts server job + surfaces CREW_CANCEL_UNCONFIRMED.
     resetCrewDiagnosisStoreForTests();
     setCrewDiagnosisPollIntervalForTests(50);
     const qcC = new QueryClient();
@@ -456,11 +455,11 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
     expect(snapC.phase).toBe("running");
     expect(snapC.cancelling).toBe(false);
     expect(snapC.job?.job_id).toBe(j1Running.job_id);
-    expect(snapC.error?.code).toBe("CREW_CANCEL_FAILED");
+    expect(snapC.error?.code).toBe("CREW_CANCEL_UNCONFIRMED");
 
-    // Part D: 202 drop during cancel when normalized life_wheel focusAreas
-    // match (order-independent) -> DOES send targeted cancel({ job_id: J2 })
-    // and settles cleanly to idle.
+    // Part D: Even when normalized life_wheel focusAreas look identical on
+    // overview after a 202 drop, NEVER guess-cancel via overview (R4-P1):
+    // surface CREW_CANCEL_UNCONFIRMED with real job_id so user can cancel explicitly.
     resetCrewDiagnosisStoreForTests();
     setCrewDiagnosisPollIntervalForTests(50);
     const qcD = new QueryClient();
@@ -493,6 +492,21 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
     dropDeferredD.reject(new TeamHubTransportError("202 dropped"));
     await Promise.all([startPD, cancelPD]);
 
+    expect(adapterD.cancelDiagnosis).not.toHaveBeenCalled();
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("running");
+    expect(getCrewDiagnosisSnapshot(scopeKey).job?.job_id).toBe(
+      j2Running.job_id,
+    );
+    expect(getCrewDiagnosisSnapshot(scopeKey).error?.code).toBe(
+      "CREW_CANCEL_UNCONFIRMED",
+    );
+    // Explicit user follow-up cancel now carries the real job_id and settles to idle.
+    await cancelCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterD,
+      queryClient: qcD,
+      tenantId: "tenant-1",
+    });
     expect(adapterD.cancelDiagnosis).toHaveBeenCalledTimes(1);
     expect(adapterD.cancelDiagnosis).toHaveBeenCalledWith("tenant-1", {
       job_id: j2Running.job_id,
@@ -683,7 +697,7 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
     viewB.unmount();
   });
 
-  it("R3-P2-3: preserves pendingCancelIntent across stale focus hydrations (empty or running) while 202-drop reconcile GET is in flight and still cancels matching J1", async () => {
+  it("R3-P2-3: preserves pendingCancelIntent across stale focus hydrations (empty or running) while 202-drop reconcile GET is in flight, never guess-cancels, and enables exact job_id retry", async () => {
     const scopeKey = crewScopeKey("acct-1", "tenant-1");
     const j1Running = makeJob("cjob_p23_j1", {
       started_at: "2026-12-16T06:20:00Z",
@@ -753,10 +767,28 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
     expect(getCrewDiagnosisSnapshot(scopeKey).cancelling).toBe(true);
     expect(observedReconcileSignals[0]?.aborted).toBe(false);
 
-    // Now the live reconcile GET resolves with matching running J1 -> MUST cancel J1!
+    // Live reconcile GET resolves with running J1 -> NEVER auto-guesses cancel;
+    // adopts real J1 honestly with CREW_CANCEL_UNCONFIRMED so user can retry cleanly.
     reconcileGate.resolve(makeOverview({ diagnosis_job: j1Running }));
     await Promise.all([startP, cancelP]);
 
+    expect(adapter.cancelDiagnosis).not.toHaveBeenCalled();
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("running");
+    expect(getCrewDiagnosisSnapshot(scopeKey).cancelling).toBe(false);
+    expect(getCrewDiagnosisSnapshot(scopeKey).job?.job_id).toBe(
+      j1Running.job_id,
+    );
+    expect(getCrewDiagnosisSnapshot(scopeKey).error?.code).toBe(
+      "CREW_CANCEL_UNCONFIRMED",
+    );
+
+    // Explicit second cancel uses the confirmed server job_id and settles to idle.
+    await cancelCrewDiagnosis({
+      accountId: "acct-1",
+      adapter,
+      queryClient: qc,
+      tenantId: "tenant-1",
+    });
     expect(adapter.cancelDiagnosis).toHaveBeenCalledTimes(1);
     expect(adapter.cancelDiagnosis).toHaveBeenCalledWith("tenant-1", {
       job_id: j1Running.job_id,

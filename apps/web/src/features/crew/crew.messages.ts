@@ -36,6 +36,8 @@ export const crewMessages = defineMessages("crew", {
     "Analysis finished, but the latest preview has not synced yet. Click refresh to load it.",
   diagnosisCancelUnsupportedNotice:
     "This server does not support cancelling analysis yet. Progress will keep updating until it finishes.",
+  diagnosisCancelUnconfirmedNotice:
+    "Could not confirm cancellation due to a network interruption. Syncing the latest status — if analysis is still running, click Cancel again.",
   diagnosisCancelFailedNotice:
     "Could not cancel analysis right now. Check your connection and try again.",
   reanalyzeAction: "Re-analyze",

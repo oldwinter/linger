@@ -88,6 +88,9 @@ export function resolveCrewActionErrorText(
   if (error.code === "CREW_CANCEL_UNSUPPORTED") {
     return t(m.diagnosisCancelUnsupportedNotice);
   }
+  if (error.code === "CREW_CANCEL_UNCONFIRMED") {
+    return t(m.diagnosisCancelUnconfirmedNotice);
+  }
   if (error.code === "CREW_CANCEL_FAILED") {
     return t(m.diagnosisCancelFailedNotice);
   }

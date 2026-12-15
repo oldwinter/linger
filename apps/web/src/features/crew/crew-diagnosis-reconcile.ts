@@ -18,13 +18,12 @@ import {
   type DiagnosisFreshnessContext,
 } from "./crew-diagnosis-freshness";
 import {
-  CREW_TEMPLATE_KINDS,
   normalizeSelectedLifeAreas,
   type CrewActionError,
+  type CrewDiagnoseResponse,
   type CrewDiagnosisJob,
   type CrewLifeWheelArea,
   type CrewOverview,
-  type CrewTemplateKind,
   type CrewTemplateLens,
 } from "./crew-model";
 import {
@@ -54,22 +53,11 @@ export interface DiagnosisCancelOptions {
   readonly tenantId: string;
 }
 
-export interface DiagnosisStartSignature {
-  readonly focusAreas: readonly CrewLifeWheelArea[];
-  readonly focusPrompt: string | null;
-  readonly reopenSuggestionId: string | null;
-  readonly templateIds: readonly CrewTemplateKind[];
-  readonly templateLens: CrewTemplateLens;
-}
-
 export interface PendingCancelIntent {
   readonly baselineJobId: string | null;
   readonly cancelOptions: DiagnosisCancelOptions;
-  confirmedJobId: string | null;
-  executingServerCancel: boolean;
   reconcilingAfterStartError: boolean;
-  readonly signature: DiagnosisStartSignature | null;
-  readonly startAttemptId: number | null;
+  readonly startAttemptId: number;
   readonly settled: Promise<void>;
   resolveSettled: () => void;
 }
@@ -79,87 +67,11 @@ export interface PendingStartState {
   readonly baselineJobId: string | null;
   cancelIntent: PendingCancelIntent | null;
   detachedByForeignHydrate: boolean;
-  readonly signature: DiagnosisStartSignature;
+  settledFlag: boolean;
+  unmountedWhilePending: boolean;
   readonly token: number;
   readonly settled: Promise<void>;
   resolveSettled: () => void;
-}
-
-const TEMPLATE_KIND_ORDER_MAP = new Map<CrewTemplateKind, number>(
-  CREW_TEMPLATE_KINDS.map((kind, index) => [kind, index]),
-);
-
-function normalizeTemplateIds(
-  templateIds: readonly CrewTemplateKind[] | undefined,
-  templateLens: CrewTemplateLens,
-): readonly CrewTemplateKind[] {
-  if (templateIds && templateIds.length > 0) {
-    const unique = new Set<CrewTemplateKind>();
-    for (const id of templateIds) {
-      if (TEMPLATE_KIND_ORDER_MAP.has(id)) unique.add(id);
-    }
-    return [...unique].sort(
-      (a, b) =>
-        (TEMPLATE_KIND_ORDER_MAP.get(a) ?? 0) -
-        (TEMPLATE_KIND_ORDER_MAP.get(b) ?? 0),
-    );
-  }
-  return templateLens !== "auto" ? [templateLens] : [];
-}
-
-export function buildDiagnosisStartSignature(input: {
-  readonly focusAreas?: readonly CrewLifeWheelArea[];
-  readonly focusPrompt?: string;
-  readonly reopenSuggestionId?: string;
-  readonly templateLens?: CrewTemplateLens;
-}): DiagnosisStartSignature {
-  const templateLens: CrewTemplateLens = input.templateLens ?? "auto";
-  const focusAreas =
-    templateLens === "life_wheel"
-      ? normalizeSelectedLifeAreas(input.focusAreas)
-      : [];
-  return {
-    focusAreas,
-    focusPrompt: input.focusPrompt?.trim() || null,
-    reopenSuggestionId: input.reopenSuggestionId?.trim() || null,
-    templateIds: normalizeTemplateIds(undefined, templateLens),
-    templateLens,
-  };
-}
-
-/**
- * Verifies whether a server `CrewDiagnosisJob` snapshot can be proven to match
- * the exact normalized start parameters of an unconfirmed cancel intent.
- * Because `CrewDiagnosisJob` does not expose `reopen_suggestion_id` or
- * `focus_prompt` on the wire, requests carrying either cannot be matched by
- * overview polling alone and must never trigger a blind cancel.
- */
-export function doesServerJobMatchStartSignature(
-  job: CrewDiagnosisJob,
-  signature: DiagnosisStartSignature,
-): boolean {
-  if (signature.reopenSuggestionId !== null || signature.focusPrompt !== null) {
-    return false;
-  }
-  if (job.template_lens !== signature.templateLens) return false;
-  const jobTemplateIds = normalizeTemplateIds(
-    job.template_ids,
-    job.template_lens,
-  );
-  if (
-    jobTemplateIds.length !== signature.templateIds.length ||
-    !jobTemplateIds.every((id, index) => id === signature.templateIds[index])
-  ) {
-    return false;
-  }
-  const jobFocusAreas = normalizeSelectedLifeAreas(job.focus_areas);
-  if (
-    jobFocusAreas.length !== signature.focusAreas.length ||
-    !jobFocusAreas.every((area, index) => area === signature.focusAreas[index])
-  ) {
-    return false;
-  }
-  return true;
 }
 
 export interface DiagnosisScopeStateShape {
@@ -182,11 +94,13 @@ export interface DiagnosisScopeStateShape {
 export interface ReconcileScopeRecord extends DiagnosisFreshnessContext {
   state: DiagnosisScopeStateShape;
   runToken: number;
+  nextStartAttemptId: number;
   missingJobPolls: number;
   completedSyncJobId: string | null;
   completedSyncRetries: number;
   pendingStart: PendingStartState | null;
   pendingCancelIntent: PendingCancelIntent | null;
+  readonly cancelledStartAttemptIds: Set<number>;
 }
 
 export interface DiagnosisReconcileOps {
@@ -242,7 +156,7 @@ const SYNC_MISMATCH_ERROR: CrewActionError = {
 };
 
 const CANCEL_UNCONFIRMED_ERROR: CrewActionError = {
-  code: "CREW_CANCEL_FAILED",
+  code: "CREW_CANCEL_UNCONFIRMED",
   kind: "network",
   retryable: true,
 };
@@ -368,13 +282,12 @@ export function applyOverviewJobUpdate(
     return { accepted: false, advanced: false, retryDelayMs: undefined };
   }
 
-  // Invariant (F6 + P1): a real server diagnosis_job supersedes a hanging
+  // Invariant (F6 + R4-P1): a real server diagnosis_job supersedes a hanging
   // local_* placeholder (unless it is the exact pre-start baseline job).
-  // When a cancel intent is bound to the pending start, ONLY a running job
-  // whose normalized parameter signature matches may receive cancel({ job_id });
-  // a different-parameter job J2 is adopted WITHOUT cancelling J2, and J1's
-  // in-flight 202 remains attached to its cancel intent so J1 is still cancelled
-  // if/when its 202 arrives.
+  // NEVER guess-cancel a hydrated server job from overview parameters: detach
+  // the pendingStart and scope-level cancel lock so the real server job J2 runs
+  // cleanly, while keeping `pending.attemptId` in `cancelledStartAttemptIds`
+  // so a delayed J1 202 still cancels ONLY its own confirmed job_id.
   if (
     source === "hydrate" &&
     rec.pendingStart !== null &&
@@ -388,53 +301,11 @@ export function applyOverviewJobUpdate(
     const cancelIntent = pending.cancelIntent;
     rec.pendingStart = null;
     rec.runToken += 1;
-    const adoptedToken = rec.runToken;
-
-    if (cancelIntent !== null) {
-      if (
-        job.status === "running" &&
-        doesServerJobMatchStartSignature(job, pending.signature)
-      ) {
-        cancelIntent.confirmedJobId = job.job_id;
-        cancelIntent.executingServerCancel = true;
-        rec.missingJobPolls = 0;
-        ops.writeTrackedSessionJobId(current.scopeKey, job.job_id);
-        const lens = job.template_lens;
-        ops.updateRecordState(rec, {
-          activeFocusAreas: normalizeSelectedLifeAreas(job.focus_areas),
-          activeLens: lens,
-          cancelling: true,
-          completedSuggestionId: null,
-          error: null,
-          explicitTemplateSelected: lens !== "auto",
-          job,
-          phase: "running",
-        });
-        void executeServerCancel(
-          rec,
-          cancelIntent.cancelOptions,
-          job.job_id,
-          ops,
-          adoptedToken,
-        ).finally(() => {
-          cancelIntent.executingServerCancel = false;
-          clearPendingCancelIntent(rec, cancelIntent);
-          pending.resolveSettled();
-        });
-        return { accepted: true, advanced: true, retryDelayMs: undefined };
-      }
-
-      // Foreign/different-parameter job J2 hydrated while J1's 202 is still in
-      // flight: detach pendingStart so J2 is tracked cleanly, NEVER cancel J2,
-      // and keep cancelIntent on `pending` so J1's 202 is not dropped.
-      pending.detachedByForeignHydrate = true;
-      if (rec.pendingCancelIntent === cancelIntent) {
-        rec.pendingCancelIntent = null;
-      }
-      pending.resolveSettled();
-    } else {
-      pending.resolveSettled();
+    pending.detachedByForeignHydrate = true;
+    if (cancelIntent !== null && rec.pendingCancelIntent === cancelIntent) {
+      rec.pendingCancelIntent = null;
     }
+    pending.resolveSettled();
   }
 
   const currentServerJob =
@@ -781,11 +652,11 @@ export async function settleTerminalServerJob(
 
 /**
  * Reconciles with live server overview when a 202 Accepted response fails or
- * drops while the user already requested cancel (F3 + P1 + P2-3).
- * Never silently settles to idle without server confirmation, never lets stale
- * hydrations clear `pendingCancelIntent`, and only sends `cancel({ job_id })`
- * when the live running server job matches the cancel intent's identity or
- * normalized start parameter signature.
+ * drops while the user already requested cancel (F3 + R4-P1 + P2-3).
+ * Never guesses or auto-cancels any server job from overview, never silently
+ * settles to idle without server confirmation, surfaces an explicit
+ * unconfirmed-cancel error immediately, and clears cancel guards BEFORE
+ * scheduling follow-up polls so polling can never stall.
  */
 export async function reconcilePendingCancelAfterStartError(
   rec: ReconcileScopeRecord,
@@ -798,6 +669,20 @@ export async function reconcilePendingCancelAfterStartError(
   const scopeKey = rec.state.scopeKey;
   cancelIntent.reconcilingAfterStartError = true;
 
+  ops.updateRecordState(rec, {
+    cancelling: true,
+    error: CANCEL_UNCONFIRMED_ERROR,
+    phase: "running",
+  });
+
+  const releaseCancelGuard = () => {
+    cancelIntent.reconcilingAfterStartError = false;
+    rec.cancelledStartAttemptIds.delete(cancelIntent.startAttemptId);
+    if (rec.pendingCancelIntent === cancelIntent) {
+      rec.pendingCancelIntent = null;
+    }
+  };
+
   try {
     const fetched = await ops.fetchOverviewSingleFlight(
       rec,
@@ -809,13 +694,8 @@ export async function reconcilePendingCancelAfterStartError(
     if (rec.runToken !== expectedToken || fetched.kind === "aborted") return;
 
     if (fetched.kind === "busy" || fetched.kind === "error") {
-      ops.settleToFailed(
-        rec,
-        null,
-        fetched.kind === "error"
-          ? classifyCancelRequestError(fetched.error)
-          : CANCEL_UNCONFIRMED_ERROR,
-      );
+      releaseCancelGuard();
+      ops.settleToFailed(rec, null, CANCEL_UNCONFIRMED_ERROR);
       return;
     }
 
@@ -826,6 +706,7 @@ export async function reconcilePendingCancelAfterStartError(
     const serverJob = overview.diagnosis_job;
     if (
       !serverJob ||
+      serverJob.job_id === cancelIntent.baselineJobId ||
       rec.consumedTerminalJobIds.has(serverJob.job_id) ||
       rec.supersededJobIds.has(serverJob.job_id)
     ) {
@@ -838,27 +719,42 @@ export async function reconcilePendingCancelAfterStartError(
           rec,
         );
       }
-      ops.settleToIdle(rec, null);
+      releaseCancelGuard();
+      ops.settleToFailed(rec, null, CANCEL_UNCONFIRMED_ERROR);
       return;
     }
 
     if (isIncomingOverviewStale(rec, cached, overview)) {
+      releaseCancelGuard();
       if (cached) {
-        applyOverviewJobUpdate(
+        const applied = applyOverviewJobUpdate(
           rec,
           cached,
           { expectedToken, source: "reconcile" },
           ops,
         );
+        if (rec.runToken === expectedToken && rec.state.phase === "running") {
+          ops.updateRecordState(rec, {
+            cancelling: false,
+            error: CANCEL_UNCONFIRMED_ERROR,
+          });
+          ops.scheduleNextPoll(scopeKey, expectedToken, applied.retryDelayMs);
+        } else if (
+          rec.runToken === expectedToken &&
+          rec.state.phase === "idle"
+        ) {
+          ops.settleToFailed(rec, null, CANCEL_UNCONFIRMED_ERROR);
+        }
       } else {
-        clearCancellingFlagIfSet(rec, ops);
+        ops.settleToFailed(rec, null, CANCEL_UNCONFIRMED_ERROR);
       }
       return;
     }
 
     if (serverJob.status === "running") {
       if (!canAdoptRunningJob(rec, serverJob)) {
-        clearCancellingFlagIfSet(rec, ops);
+        releaseCancelGuard();
+        ops.settleToFailed(rec, null, CANCEL_UNCONFIRMED_ERROR);
         return;
       }
       writeOverviewCacheIfFresh(
@@ -871,55 +767,23 @@ export async function reconcilePendingCancelAfterStartError(
       ops.writeTrackedSessionJobId(scopeKey, serverJob.job_id);
       const lens = serverJob.template_lens;
       const focusAreas = normalizeSelectedLifeAreas(serverJob.focus_areas);
-
-      const matchesCancelTarget =
-        serverJob.job_id !== cancelIntent.baselineJobId &&
-        (cancelIntent.confirmedJobId !== null
-          ? serverJob.job_id === cancelIntent.confirmedJobId
-          : cancelIntent.signature !== null &&
-            doesServerJobMatchStartSignature(
-              serverJob,
-              cancelIntent.signature,
-            ));
-
-      if (!matchesCancelTarget) {
-        // Different-parameter or unconfirmable running job: NEVER cancel it;
-        // adopt the truthful server job and surface an honest cancel failure.
-        ops.updateRecordState(rec, {
-          activeFocusAreas: focusAreas,
-          activeLens: lens,
-          cancelling: false,
-          completedSuggestionId: null,
-          error: CANCEL_UNCONFIRMED_ERROR,
-          explicitTemplateSelected: lens !== "auto",
-          job: serverJob,
-          phase: "running",
-        });
-        ops.scheduleNextPoll(scopeKey, expectedToken);
-        return;
-      }
-
-      cancelIntent.confirmedJobId = serverJob.job_id;
+      // Clear cancel guards & cancelling flag BEFORE scheduling next poll.
+      releaseCancelGuard();
       ops.updateRecordState(rec, {
         activeFocusAreas: focusAreas,
         activeLens: lens,
-        cancelling: true,
+        cancelling: false,
         completedSuggestionId: null,
-        error: null,
+        error: CANCEL_UNCONFIRMED_ERROR,
         explicitTemplateSelected: lens !== "auto",
         job: serverJob,
         phase: "running",
       });
-      await executeServerCancel(
-        rec,
-        cancelIntent.cancelOptions,
-        serverJob.job_id,
-        ops,
-        expectedToken,
-      );
+      ops.scheduleNextPoll(scopeKey, expectedToken);
       return;
     }
 
+    releaseCancelGuard();
     const applied = applyOverviewJobUpdate(
       rec,
       overview,
@@ -942,15 +806,15 @@ export async function reconcilePendingCancelAfterStartError(
       ops.scheduleNextPoll(scopeKey, expectedToken, applied.retryDelayMs);
     }
   } finally {
-    cancelIntent.reconcilingAfterStartError = false;
-    clearPendingCancelIntent(rec, cancelIntent);
+    releaseCancelGuard();
+    cancelIntent.resolveSettled();
   }
 }
 
 /**
- * Cancels a delayed 202 job J1 whose start attempt was detached because a
- * different-parameter job J2 hydrated first (P1). Never cancels J2 and never
- * corrupts J2's active polling if J2 has already superseded J1.
+ * Cancels a delayed 202 job J1 whose start attempt was detached or superseded
+ * (by foreign hydration J2 or a newer start J3). Strictly targets ONLY J1's
+ * confirmed `job_id` and never mutates or cancels J2/J3.
  */
 export async function cancelDetachedServerJob(
   rec: ReconcileScopeRecord,
@@ -961,9 +825,11 @@ export async function cancelDetachedServerJob(
   const { accountId, adapter, queryClient, tenantId } =
     cancelIntent.cancelOptions;
   const scopeKey = rec.state.scopeKey;
-  cancelIntent.confirmedJobId = serverJob.job_id;
 
   try {
+    const isLatestStartAttempt =
+      cancelIntent.startAttemptId === rec.nextStartAttemptId &&
+      rec.pendingStart === null;
     const currentServerJob =
       rec.state.job && !isLocalJobId(rec.state.job.job_id)
         ? rec.state.job
@@ -971,9 +837,16 @@ export async function cancelDetachedServerJob(
 
     if (isTerminalJobStatus(serverJob.status)) {
       markTerminalJobConsumed(rec, serverJob);
-      if (currentServerJob && isOlderJobStart(currentServerJob, serverJob)) {
+      if (
+        isLatestStartAttempt &&
+        currentServerJob &&
+        isOlderJobStart(currentServerJob, serverJob)
+      ) {
         markJobSuperseded(rec, currentServerJob.job_id);
         rec.runToken += 1;
+        if (rec.pendingCancelIntent === cancelIntent) {
+          rec.pendingCancelIntent = null;
+        }
         await settleTerminalServerJob(
           rec,
           adapter,
@@ -988,17 +861,22 @@ export async function cancelDetachedServerJob(
       return;
     }
 
-    // If J1 actually started strictly AFTER J2 on the server, J1 superseded J2.
+    // Only adopt J1 into active UI if NO newer start attempt (J3) exists AND
+    // J1 actually started strictly AFTER the currently tracked server job.
     if (
-      !currentServerJob ||
-      currentServerJob.job_id === serverJob.job_id ||
-      isOlderJobStart(currentServerJob, serverJob)
+      isLatestStartAttempt &&
+      (!currentServerJob ||
+        currentServerJob.job_id === serverJob.job_id ||
+        isOlderJobStart(currentServerJob, serverJob))
     ) {
       if (currentServerJob && currentServerJob.job_id !== serverJob.job_id) {
         markJobSuperseded(rec, currentServerJob.job_id);
       }
       rec.runToken += 1;
       const adoptedToken = rec.runToken;
+      if (rec.pendingCancelIntent === cancelIntent) {
+        rec.pendingCancelIntent = null;
+      }
       ops.writeTrackedSessionJobId(scopeKey, serverJob.job_id);
       ops.updateRecordState(rec, {
         cancelling: true,
@@ -1016,8 +894,8 @@ export async function cancelDetachedServerJob(
       return;
     }
 
-    // J2 is active and at least as new as J1: send a targeted cancel for J1
-    // ONLY without disrupting J2's state or polling.
+    // Another job (J2) or newer start attempt (J3) owns the scope: send a
+    // targeted cancel for J1 ONLY without touching J2/J3 state or polling.
     if (!adapter.cancelDiagnosis) return;
     try {
       const res = await adapter.cancelDiagnosis(tenantId, {
@@ -1067,6 +945,12 @@ export async function cancelDetachedServerJob(
           markTerminalJobConsumed(rec, latestJob);
           return;
         }
+        if (
+          cancelIntent.startAttemptId !== rec.nextStartAttemptId ||
+          rec.pendingStart !== null
+        ) {
+          return;
+        }
         // Server confirms J1 is actually the active running job despite timestamps.
         if (
           rec.state.job &&
@@ -1077,6 +961,9 @@ export async function cancelDetachedServerJob(
         }
         rec.runToken += 1;
         const adoptToken = rec.runToken;
+        if (rec.pendingCancelIntent === cancelIntent) {
+          rec.pendingCancelIntent = null;
+        }
         ops.writeTrackedSessionJobId(scopeKey, latestJob.job_id);
         ops.updateRecordState(rec, {
           cancelling: false,
@@ -1087,124 +974,11 @@ export async function cancelDetachedServerJob(
         ops.scheduleNextPoll(scopeKey, adoptToken);
       }
     } catch {
-      // J2 is already active and newer; do not corrupt J2's state on a late J1
+      // J2/J3 already owns the scope; do not corrupt active state on a late J1
       // cancel transport error.
     }
   } finally {
-    clearPendingCancelIntent(rec, cancelIntent);
-  }
-}
-
-/**
- * Handles a dropped 202 for J1 when a different-parameter job J2 had already
- * detached J1's pendingStart (P1): checks live overview, cancels ONLY if a
- * signature-matching running job is on the server, otherwise preserves J2 and
- * surfaces an explicit unconfirmed-cancel error.
- */
-export async function reconcileDetachedPendingCancelAfterStartError(
-  rec: ReconcileScopeRecord,
-  cancelIntent: PendingCancelIntent,
-  ops: DiagnosisReconcileOps,
-): Promise<void> {
-  const { accountId, adapter, queryClient, tenantId } =
-    cancelIntent.cancelOptions;
-  const scopeKey = rec.state.scopeKey;
-  const observedToken = rec.runToken;
-
-  try {
-    const fetched = await ops.fetchOverviewSingleFlight(
-      rec,
-      adapter,
-      tenantId,
-      observedToken,
-      { isCancelReconcile: false, waitForInFlight: true },
-    );
-    if (fetched.kind !== "ok") {
-      if (rec.state.phase === "running") {
-        ops.updateRecordState(rec, {
-          cancelling: false,
-          error:
-            fetched.kind === "error"
-              ? classifyCancelRequestError(fetched.error)
-              : CANCEL_UNCONFIRMED_ERROR,
-        });
-      }
-      return;
-    }
-
-    const overview = fetched.overview;
-    const serverJob = overview.diagnosis_job;
-    if (!serverJob || serverJob.status !== "running") {
-      if (serverJob) {
-        const applied = applyOverviewJobUpdate(
-          rec,
-          overview,
-          {
-            expectedToken: rec.runToken,
-            onAcceptWriteCache: () => {
-              writeOverviewCacheIfFresh(
-                queryClient,
-                tenantId,
-                accountId,
-                overview,
-                rec,
-              );
-            },
-            source: "reconcile",
-          },
-          ops,
-        );
-        if (rec.state.phase === "running") {
-          ops.scheduleNextPoll(scopeKey, rec.runToken, applied.retryDelayMs);
-        }
-      }
-      return;
-    }
-
-    const matchesCancelTarget =
-      serverJob.job_id !== cancelIntent.baselineJobId &&
-      cancelIntent.signature !== null &&
-      doesServerJobMatchStartSignature(serverJob, cancelIntent.signature);
-
-    if (matchesCancelTarget) {
-      cancelIntent.confirmedJobId = serverJob.job_id;
-      writeOverviewCacheIfFresh(
-        queryClient,
-        tenantId,
-        accountId,
-        overview,
-        rec,
-      );
-      ops.writeTrackedSessionJobId(scopeKey, serverJob.job_id);
-      rec.runToken += 1;
-      const cancelToken = rec.runToken;
-      ops.updateRecordState(rec, {
-        cancelling: true,
-        error: null,
-        job: serverJob,
-        phase: "running",
-      });
-      await executeServerCancel(
-        rec,
-        cancelIntent.cancelOptions,
-        serverJob.job_id,
-        ops,
-        cancelToken,
-      );
-      return;
-    }
-
-    // Server is running a different-parameter job: NEVER cancel it; keep its
-    // real state and surface an explicit cancel-unconfirmed notice.
-    writeOverviewCacheIfFresh(queryClient, tenantId, accountId, overview, rec);
-    if (rec.state.phase === "running") {
-      ops.updateRecordState(rec, {
-        cancelling: false,
-        error: CANCEL_UNCONFIRMED_ERROR,
-      });
-      ops.scheduleNextPoll(scopeKey, rec.runToken);
-    }
-  } finally {
+    rec.cancelledStartAttemptIds.delete(cancelIntent.startAttemptId);
     clearPendingCancelIntent(rec, cancelIntent);
   }
 }
@@ -1219,7 +993,17 @@ export async function executeServerCancel(
   const { accountId, adapter, queryClient, tenantId } = options;
   const scopeKey = rec.state.scopeKey;
 
-  if (isJobSettledOrSuperseded(rec, serverJobId)) return;
+  if (isJobSettledOrSuperseded(rec, serverJobId)) {
+    clearCancellingFlagIfSet(rec, ops);
+    return;
+  }
+
+  // Ensure any pre-202 local cancel lock is cleared before we run server cancel
+  // so follow-up scheduleNextPoll calls on cancelled=false or errors are never
+  // blocked by stale pendingCancelIntent (R4-P2).
+  if (rec.pendingCancelIntent !== null) {
+    rec.pendingCancelIntent = null;
+  }
 
   ops.invalidateActivePoll(rec);
   ops.clearNoticeTimer(rec);
@@ -1235,7 +1019,10 @@ export async function executeServerCancel(
   });
 
   if (!adapter.cancelDiagnosis) {
-    if (isJobSettledOrSuperseded(rec, serverJobId)) return;
+    if (isJobSettledOrSuperseded(rec, serverJobId)) {
+      clearCancellingFlagIfSet(rec, ops);
+      return;
+    }
     ops.updateRecordState(rec, {
       cancelling: false,
       error: {
@@ -1256,6 +1043,9 @@ export async function executeServerCancel(
     if (rec.runToken !== cancelToken) return;
     if (isJobSettledOrSuperseded(rec, serverJobId)) {
       clearCancellingFlagIfSet(rec, ops);
+      if (rec.state.phase === "running") {
+        ops.scheduleNextPoll(scopeKey, cancelToken);
+      }
       return;
     }
 
@@ -1286,6 +1076,9 @@ export async function executeServerCancel(
       }
       if (isJobSettledOrSuperseded(rec, latestJob.job_id, latestJob)) {
         clearCancellingFlagIfSet(rec, ops);
+        if (rec.state.phase === "running") {
+          ops.scheduleNextPoll(scopeKey, cancelToken);
+        }
         return;
       }
       if (isTerminalJobStatus(latestJob.status)) {
@@ -1303,6 +1096,9 @@ export async function executeServerCancel(
       }
       if (!canAdoptRunningJob(rec, latestJob)) {
         clearCancellingFlagIfSet(rec, ops);
+        if (rec.state.phase === "running") {
+          ops.scheduleNextPoll(scopeKey, cancelToken);
+        }
         return;
       }
       ops.writeTrackedSessionJobId(scopeKey, latestJob.job_id);
@@ -1325,9 +1121,18 @@ export async function executeServerCancel(
     if (rec.runToken !== cancelToken) return;
     if (isJobSettledOrSuperseded(rec, serverJobId)) {
       clearCancellingFlagIfSet(rec, ops);
+      if (rec.state.phase === "running") {
+        ops.scheduleNextPoll(scopeKey, cancelToken);
+      }
       return;
     }
-    if (fetched.kind === "aborted") return;
+    if (fetched.kind === "aborted") {
+      clearCancellingFlagIfSet(rec, ops);
+      if (rec.state.phase === "running") {
+        ops.scheduleNextPoll(scopeKey, cancelToken);
+      }
+      return;
+    }
     if (fetched.kind === "busy") {
       ops.updateRecordState(rec, { cancelling: false });
       ops.scheduleNextPoll(scopeKey, cancelToken, 0);
@@ -1349,6 +1154,9 @@ export async function executeServerCancel(
     );
     if (isIncomingOverviewStale(rec, cached, freshOverview)) {
       clearCancellingFlagIfSet(rec, ops);
+      if (rec.state.phase === "running") {
+        ops.scheduleNextPoll(scopeKey, cancelToken);
+      }
       return;
     }
     if (!freshOverview.diagnosis_job) {
@@ -1365,6 +1173,9 @@ export async function executeServerCancel(
     if (freshOverview.diagnosis_job.status === "running") {
       if (!canAdoptRunningJob(rec, freshOverview.diagnosis_job)) {
         clearCancellingFlagIfSet(rec, ops);
+        if (rec.state.phase === "running") {
+          ops.scheduleNextPoll(scopeKey, cancelToken);
+        }
         return;
       }
       writeOverviewCacheIfFresh(
@@ -1412,6 +1223,9 @@ export async function executeServerCancel(
     if (rec.runToken !== cancelToken) return;
     if (isJobSettledOrSuperseded(rec, serverJobId)) {
       clearCancellingFlagIfSet(rec, ops);
+      if (rec.state.phase === "running") {
+        ops.scheduleNextPoll(scopeKey, cancelToken);
+      }
       return;
     }
     ops.updateRecordState(rec, {
@@ -1421,4 +1235,197 @@ export async function executeServerCancel(
     });
     ops.scheduleNextPoll(scopeKey, cancelToken);
   }
+}
+
+export async function settleAcceptedStartDiagnosis(
+  rec: ReconcileScopeRecord,
+  input: {
+    readonly accountId: string | undefined;
+    readonly adapter: CrewApiAdapter;
+    readonly adoptToken: number;
+    readonly attemptId: number;
+    readonly clearUnreconciledIfAttempt: (attemptId: number) => void;
+    readonly crewStateVersion: number | undefined;
+    readonly hasActiveConsumers: boolean;
+    readonly isCancelledAttempt: boolean;
+    readonly isRecoverableUnmountedStart: boolean;
+    readonly pendingHandle: PendingStartState;
+    readonly previousServerJobId: string | null;
+    readonly queryClient: QueryClient;
+    readonly serverJob: CrewDiagnosisJob;
+    readonly tenantId: string;
+  },
+  ops: DiagnosisReconcileOps,
+): Promise<void> {
+  const {
+    accountId,
+    adapter,
+    adoptToken,
+    attemptId,
+    clearUnreconciledIfAttempt,
+    crewStateVersion,
+    hasActiveConsumers,
+    isCancelledAttempt,
+    isRecoverableUnmountedStart,
+    pendingHandle,
+    previousServerJobId,
+    queryClient,
+    serverJob,
+    tenantId,
+  } = input;
+  const scopeKey = rec.state.scopeKey;
+
+  if (previousServerJobId && previousServerJobId !== serverJob.job_id) {
+    markJobSuperseded(rec, previousServerJobId);
+  }
+  if (isJobSettledOrSuperseded(rec, serverJob.job_id, serverJob)) {
+    clearUnreconciledIfAttempt(attemptId);
+    rec.cancelledStartAttemptIds.delete(attemptId);
+    clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
+    return;
+  }
+
+  patchOverviewDiagnosisJobIfFresh(
+    queryClient,
+    tenantId,
+    accountId,
+    serverJob,
+    crewStateVersion,
+    rec,
+  );
+
+  if (isTerminalJobStatus(serverJob.status)) {
+    if (isRecoverableUnmountedStart && !hasActiveConsumers) {
+      return;
+    }
+    clearUnreconciledIfAttempt(attemptId);
+    const cancelIntent = pendingHandle.cancelIntent;
+    if (cancelIntent && rec.pendingCancelIntent === cancelIntent) {
+      rec.pendingCancelIntent = null;
+    }
+    rec.cancelledStartAttemptIds.delete(attemptId);
+    try {
+      await settleTerminalServerJob(
+        rec,
+        adapter,
+        queryClient,
+        tenantId,
+        accountId,
+        serverJob,
+        adoptToken,
+        ops,
+      );
+    } finally {
+      cancelIntent?.resolveSettled();
+    }
+    return;
+  }
+
+  if (!canAdoptRunningJob(rec, serverJob)) {
+    clearUnreconciledIfAttempt(attemptId);
+    rec.cancelledStartAttemptIds.delete(attemptId);
+    clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
+    return;
+  }
+  clearUnreconciledIfAttempt(attemptId);
+  ops.writeTrackedSessionJobId(scopeKey, serverJob.job_id);
+  if (isCancelledAttempt) {
+    const cancelIntent = pendingHandle.cancelIntent;
+    // Clear scope-level pendingCancelIntent BEFORE executeServerCancel so
+    // cancelled=false or cancel errors immediately scheduleNextPoll (R4-P2).
+    if (cancelIntent && rec.pendingCancelIntent === cancelIntent) {
+      rec.pendingCancelIntent = null;
+    }
+    ops.updateRecordState(rec, {
+      cancelling: true,
+      error: null,
+      job: serverJob,
+      phase: "running",
+    });
+    try {
+      await executeServerCancel(
+        rec,
+        cancelIntent?.cancelOptions ?? {
+          accountId,
+          adapter,
+          queryClient,
+          tenantId,
+        },
+        serverJob.job_id,
+        ops,
+        adoptToken,
+      );
+    } finally {
+      rec.cancelledStartAttemptIds.delete(attemptId);
+      cancelIntent?.resolveSettled();
+    }
+    return;
+  }
+
+  ops.updateRecordState(rec, {
+    cancelling: false,
+    error: null,
+    job: serverJob,
+    phase: "running",
+  });
+  ops.scheduleNextPoll(scopeKey, adoptToken);
+}
+
+export function settleSyncCompletedStartDiagnosis(
+  rec: ReconcileScopeRecord,
+  input: {
+    readonly accountId: string | undefined;
+    readonly attemptId: number;
+    readonly clearUnreconciledIfAttempt: (attemptId: number) => void;
+    readonly optimisticJob: CrewDiagnosisJob;
+    readonly pendingHandle: PendingStartState;
+    readonly queryClient: QueryClient;
+    readonly response: CrewDiagnoseResponse;
+    readonly tenantId: string;
+  },
+  ops: DiagnosisReconcileOps,
+): void {
+  const {
+    accountId,
+    attemptId,
+    clearUnreconciledIfAttempt,
+    optimisticJob,
+    pendingHandle,
+    queryClient,
+    response,
+    tenantId,
+  } = input;
+  const scopeKey = rec.state.scopeKey;
+  clearUnreconciledIfAttempt(attemptId);
+  rec.cancelledStartAttemptIds.delete(attemptId);
+  clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
+  ops.writeTrackedSessionJobId(scopeKey, null);
+  const completedJob: CrewDiagnosisJob = {
+    ...optimisticJob,
+    stage: "saving_suggestion",
+    status: "completed",
+    suggestion_id: response.suggestion.id,
+    updated_at: new Date().toISOString(),
+  };
+  queryClient.setQueryData<CrewOverview | undefined>(
+    crewOverviewQueryKey(tenantId, accountId),
+    (current) =>
+      current
+        ? {
+            ...current,
+            active_suggestion: response.suggestion,
+            crew_state_version: response.crew_state_version,
+            diagnosis_job: completedJob,
+          }
+        : current,
+  );
+  ops.updateRecordState(rec, {
+    cancelling: false,
+    completedSeq: rec.state.completedSeq + 1,
+    completedSuggestionId: response.suggestion.id,
+    error: null,
+    job: completedJob,
+    minimizedNotice: false,
+    phase: rec.state.dialogOpen ? "idle" : "ready",
+  });
 }
