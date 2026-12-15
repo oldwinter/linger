@@ -126,7 +126,6 @@ func defaultBriefingAuth() agentauth.Authorization {
 
 func performBriefingAgentRequest(t *testing.T, application *App, method, target string, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	engine.Use(application.agentAPITarget)
 	for _, r := range application.agentAPIRoutes() {
