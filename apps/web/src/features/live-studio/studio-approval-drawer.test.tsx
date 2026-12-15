@@ -189,4 +189,33 @@ describe("StudioApprovalDrawer", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
     expect(postDecision).toHaveBeenCalledTimes(2);
   });
+
+  it("ignores Escape while IME composition is active and closes on regular Escape (#1402)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      decisions: [],
+      waiting_work_items: [],
+    }));
+    const { onClose } = renderDrawer(runtime);
+    await screen.findByTestId("live-studio-approval-drawer");
+
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        isComposing: true,
+        key: "Escape",
+      }),
+    );
+    expect(onClose).not.toHaveBeenCalled();
+
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Escape",
+      }),
+    );
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

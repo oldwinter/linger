@@ -86,5 +86,6 @@ export const actionHomeMessages = defineMessages("actionHome", {
   settingsRestoreAll: "Restore all",
   settingsRestoredToast: "Reminders restored for “{label}”.",
   settingsRestoredAllToast: "All muted reminder categories restored.",
+  settingsRestoreFailed: "Could not restore reminders. Please try again.",
   settingsMutedOn: "Muted {date}",
 });

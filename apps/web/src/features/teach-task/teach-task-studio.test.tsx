@@ -357,8 +357,18 @@ describe("Local Teach-a-Task Studio and all 3 entry points", () => {
     expect(mdPreview.textContent).not.toContain("UltraSecretPassword!88");
     expect(mdPreview.textContent).not.toContain("592014");
 
-    // Save as personal Skill + mirror to Agent Vault
-    fireEvent.click(screen.getByTestId("teach-task-save-skill-button"));
+    // IME Enter during Chinese composition must NOT submit raw pinyin into draft items (#1529).
+    const successInput = screen.getByPlaceholderText(
+      "Example: Confirmation banner appears and file is saved",
+    );
+    fireEvent.change(successInput, { target: { value: "dian ji bao cun" } });
+    fireEvent.keyDown(successInput, { isComposing: true, key: "Enter" });
+    expect(successInput).toHaveValue("dian ji bao cun");
+
+    // Save as personal Skill + mirror to Agent Vault (same-tick double-click locked by useRef, #1529)
+    const saveSkillBtn = screen.getByTestId("teach-task-save-skill-button");
+    fireEvent.click(saveSkillBtn);
+    fireEvent.click(saveSkillBtn);
     await waitFor(() => {
       expect(
         screen.getByTestId("teach-task-saved-skill-status"),
@@ -368,14 +378,16 @@ describe("Local Teach-a-Task Studio and all 3 entry points", () => {
     expect(uploadedSkillMarkdowns[0]).toContain('name="package"');
     expect(getVaultMirrorSyncCount()).toBe(1);
 
-    // Stage 3: Safe sample dry run -> promote to /automations
+    // Stage 3: Safe sample dry run -> promote to /automations (same-tick double-click locked, #1529)
     fireEvent.click(screen.getByTestId("teach-task-next-verify-button"));
     expect(await screen.findByTestId("teach-task-dry-run-panel")).toBeVisible();
 
     fireEvent.change(screen.getByTestId("teach-task-sample-input"), {
       target: { value: "Sample expense batch #DEMO-101" },
     });
-    fireEvent.click(screen.getByTestId("teach-task-dry-run-button"));
+    const dryRunBtn = screen.getByTestId("teach-task-dry-run-button");
+    fireEvent.click(dryRunBtn);
+    fireEvent.click(dryRunBtn);
 
     await waitFor(() => {
       expect(screen.getByTestId("teach-task-pass-count")).toHaveTextContent(

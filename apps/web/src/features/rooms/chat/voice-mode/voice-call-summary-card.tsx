@@ -6,7 +6,7 @@ import {
   Doc02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -52,6 +52,7 @@ export function VoiceCallSummaryCard({
   const [copied, setCopied] = useState(false);
   const [savingPage, setSavingPage] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const savingPageRef = useRef(false);
 
   const actionItems = Array.isArray(summary.actionItems)
     ? summary.actionItems.filter(
@@ -77,15 +78,19 @@ export function VoiceCallSummaryCard({
   }
 
   async function handleSaveLivePage() {
-    if (!runtime || savingPage) return;
+    if (!runtime || savingPageRef.current || savingPage) return;
+    savingPageRef.current = true;
     setSavingPage(true);
     setSaveError(null);
     try {
-      const html = buildVoiceCallLivePageHtml({
-        ...summary,
-        actionItems,
-        transcript,
-      });
+      const html = buildVoiceCallLivePageHtml(
+        {
+          ...summary,
+          actionItems,
+          transcript,
+        },
+        t,
+      );
       const stamp =
         typeof summary.endedAt === "string" ? summary.endedAt.slice(0, 10) : "";
       const doc = await uploadRecapLivePageDocument(
@@ -100,6 +105,7 @@ export function VoiceCallSummaryCard({
     } catch (cause) {
       setSaveError(cause instanceof Error ? cause.message : String(cause));
     } finally {
+      savingPageRef.current = false;
       setSavingPage(false);
     }
   }

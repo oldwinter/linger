@@ -5,6 +5,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -80,7 +81,7 @@ function gameModeActionLabel(
     case undefined:
       return null;
     default:
-      return action;
+      return t(m.gameModeActionOther);
   }
 }
 
@@ -128,6 +129,7 @@ export function ComputeMeshSection({
     refetchOnWindowFocus: false,
   });
 
+  const gameModePendingRef = useRef(false);
   const gameModeMutation = useMutation({
     mutationFn: (enabled: boolean) =>
       teamHubData(
@@ -151,10 +153,18 @@ export function ComputeMeshSection({
             : previous,
       );
     },
+    onSettled: () => {
+      gameModePendingRef.current = false;
+    },
   });
 
   const snapshot = meshQuery.data;
-  const peers = Array.isArray(snapshot?.peers) ? snapshot.peers : [];
+  const peers = Array.isArray(snapshot?.peers)
+    ? snapshot.peers.filter(
+        (peer): peer is ComputeMeshPeerStatus =>
+          Boolean(peer) && typeof peer === "object",
+      )
+    : [];
   const gameMode = snapshot?.game_mode;
   const meshOnline = snapshot?.online ?? online;
   const gameModeMeta = gameMode ? gameModeStateMeta(gameMode, t) : null;
@@ -329,7 +339,7 @@ export function ComputeMeshSection({
                 typeof gameMode.gpu_utilization_pct === "number" ? (
                   <div
                     className={cn(
-                      "mt-2 flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-xs tabular-nums",
+                      "mt-2 flex max-w-full min-w-0 flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-xs tabular-nums",
                       isGameModeEngaged
                         ? gameMode.state === "cooldown" ||
                           gameMode.state === "recovering"
@@ -352,19 +362,21 @@ export function ComputeMeshSection({
                       </StatusPill>
                     ) : null}
                     {gameMode.trigger_process ? (
-                      <span className="inline-flex items-center gap-1 rounded-md bg-card/80 px-2 py-0.5 font-medium text-foreground">
+                      <span className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md bg-card/80 px-2 py-0.5 font-medium break-all text-foreground">
                         <Icon
                           className="shrink-0 text-app-warning"
                           icon={Alert02Icon}
                           size={12}
                         />
-                        {t(m.gameModeTrigger, {
-                          process: gameMode.trigger_process,
-                        })}
+                        <span className="min-w-0 break-all">
+                          {t(m.gameModeTrigger, {
+                            process: gameMode.trigger_process,
+                          })}
+                        </span>
                       </span>
                     ) : null}
                     {reroutedPeerLabel ? (
-                      <span className="rounded-md bg-card/80 px-2 py-0.5 font-medium text-foreground">
+                      <span className="max-w-full min-w-0 rounded-md bg-card/80 px-2 py-0.5 font-medium break-all text-foreground">
                         {t(m.gameModeReroutedPeer, {
                           peer: reroutedPeerLabel,
                         })}
@@ -400,6 +412,13 @@ export function ComputeMeshSection({
                 )}
                 disabled={gameModeMutation.isPending}
                 onClick={() => {
+                  if (
+                    gameModePendingRef.current ||
+                    gameModeMutation.isPending
+                  ) {
+                    return;
+                  }
+                  gameModePendingRef.current = true;
                   gameModeMutation.mutate(!gameMode.enabled);
                 }}
                 role="switch"

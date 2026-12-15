@@ -27,6 +27,7 @@ export const autoreviewMessages = defineMessages("autoreview", {
   breakerReasonConsecutiveHttp:
     "Consecutive HTTP 429/403 responses ({count}, last status {status})",
   breakerReasonUpstreamRateLimit: "Upstream site reported rate limiting (429)",
+  breakerReasonUnknown: "Automated rate-limit protection triggered",
   breakerManualResetAction: "Restore access now",
   breakerResetAllAction: "Restore all paused sites",
   breakerResetNotice: "Restored outbound access for {target}.",

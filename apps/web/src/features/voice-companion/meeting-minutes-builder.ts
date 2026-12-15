@@ -1,5 +1,7 @@
 import type { MeetingAudioSourceMode } from "@/features/rooms/voice-control/local-meeting-audio-source";
+import { type Translate, translate } from "@/i18n/language";
 
+import { meetingCompanionMessages as m } from "./meeting-companion.messages";
 import type { CoachCard } from "./types";
 
 export interface MeetingTranscriptLine {
@@ -157,12 +159,14 @@ export function buildMeetingCompanionMinutes(input: {
   }
 
   // Fallback highlights from transcript when no coach cards were emitted yet.
+  const t: Translate = translate;
+  const fallbackSpeaker = t(m.livePageSpeakerFallback);
   if (keyPoints.length === 0 && cleanTranscript.length > 0) {
     for (const line of cleanTranscript.slice(0, 4)) {
       keyPoints.push({
         id: `hl-${line.id}`,
         category: "highlight",
-        title: line.speaker || "Speaker",
+        title: line.speaker || fallbackSpeaker,
         detail: line.text.trim(),
         speaker: line.speaker,
       });
@@ -178,50 +182,51 @@ export function buildMeetingCompanionMinutes(input: {
   }
 
   const stamp = endedAt.slice(0, 16).replace("T", " ");
-  const title = input.title?.trim() || `Meeting Minutes · ${stamp}`;
+  const title = input.title?.trim() || t(m.livePageTitleWithStamp, { stamp });
   const durationLabel = formatMeetingDuration(durationMs);
 
   const mdLines: string[] = [
     `# ${title}`,
     "",
-    `- **Date**: ${stamp}`,
-    `- **Duration**: ${durationLabel}`,
-    `- **Capture**: Local silent listen (${input.audioSourceMode}, no meeting bot)`,
+    `- **${t(m.livePageDateLabel)}**: ${stamp}`,
+    `- **${t(m.livePageDurationLabel)}**: ${durationLabel}`,
+    `- **${t(m.livePageCaptureLabel)}**: ${t(m.livePageCaptureDetail, { mode: input.audioSourceMode })}`,
     ...(participants.length > 0
-      ? [`- **Participants**: ${participants.join(", ")}`]
+      ? [`- **${t(m.livePageParticipantsLabel)}**: ${participants.join(", ")}`]
       : []),
     "",
-    "## Key Points",
+    `## ${t(m.livePageKeyPointsHeading)}`,
     ...(keyPoints.length > 0
       ? keyPoints.map(
           (point) =>
             `- **${point.title}**: ${point.detail}${point.speaker ? ` _(${point.speaker})_` : ""}`,
         )
-      : ["- No key points captured yet."]),
+      : [`- ${t(m.livePageNoKeyPoints)}`]),
     "",
-    "## Decisions & Risks",
+    `## ${t(m.livePageDecisionsRisksHeading)}`,
     ...(risksAndQuestions.length > 0
       ? risksAndQuestions.map(
           (risk) =>
-            `- **${risk.title}**: ${risk.summary}${risk.followUpQuestion ? ` — _Follow-up: ${risk.followUpQuestion}_` : ""}`,
+            `- **${risk.title}**: ${risk.summary}${risk.followUpQuestion ? ` — _${t(m.livePageFollowUpLabel, { question: risk.followUpQuestion })}_` : ""}`,
         )
-      : ["- None recorded."]),
+      : [`- ${t(m.livePageNoRisks)}`]),
     "",
-    "## Action Items",
+    `## ${t(m.livePageActionItemsHeading)}`,
     ...(actionItems.length > 0
       ? actionItems.map(
           (item) =>
             `- [ ] ${item.text}${item.speaker ? ` (${item.speaker})` : ""}`,
         )
-      : ["- [ ] Review transcript and assign follow-ups"]),
+      : [`- [ ] ${t(m.livePageReviewTranscriptAction)}`]),
   ];
 
   if (cleanTranscript.length > 0) {
     mdLines.push(
       "",
-      "## Transcript",
+      `## ${t(m.livePageTranscriptHeading)}`,
       ...cleanTranscript.map(
-        (line) => `- **${line.speaker || "Speaker"}**: ${line.text.trim()}`,
+        (line) =>
+          `- **${line.speaker || fallbackSpeaker}**: ${line.text.trim()}`,
       ),
     );
   }
@@ -251,15 +256,17 @@ export function buildMeetingCompanionMinutes(input: {
  */
 export function buildMeetingMinutesLivePageHtml(
   recap: MeetingCompanionRecapRecord,
+  t: Translate = translate,
 ): string {
   const duration = formatMeetingDuration(recap.durationMs);
   const stamp = recap.endedAt.slice(0, 16).replace("T", " ");
+  const fallbackSpeaker = t(m.livePageSpeakerFallback);
   const sourceBadge =
     recap.audioSourceMode === "mic-and-system"
-      ? "Mic + System Audio · No Bot"
+      ? t(m.livePageSourceMicAndSystem)
       : recap.audioSourceMode === "system-only"
-        ? "System Audio · No Bot"
-        : "Local Microphone · No Bot";
+        ? t(m.livePageSourceSystemOnly)
+        : t(m.livePageSourceMicOnly);
 
   const keyPointsHtml =
     recap.keyPoints.length > 0
@@ -269,17 +276,17 @@ export function buildMeetingMinutesLivePageHtml(
               `<li><strong>${escapeRecapHtml(point.title)}</strong>: ${escapeRecapHtml(point.detail)}${point.speaker ? ` <span class="muted">(${escapeRecapHtml(point.speaker)})</span>` : ""}</li>`,
           )
           .join("")
-      : `<li class="muted">No key points recorded.</li>`;
+      : `<li class="muted">${escapeRecapHtml(t(m.livePageNoKeyPoints))}</li>`;
 
   const risksHtml =
     recap.risksAndQuestions.length > 0
       ? recap.risksAndQuestions
           .map(
             (risk) =>
-              `<li class="risk-item"><strong>${escapeRecapHtml(risk.title)}</strong>: ${escapeRecapHtml(risk.summary)}${risk.followUpQuestion ? `<div class="followup">Follow-up: ${escapeRecapHtml(risk.followUpQuestion)}</div>` : ""}</li>`,
+              `<li class="risk-item"><strong>${escapeRecapHtml(risk.title)}</strong>: ${escapeRecapHtml(risk.summary)}${risk.followUpQuestion ? `<div class="followup">${escapeRecapHtml(t(m.livePageFollowUpLabel, { question: risk.followUpQuestion }))}</div>` : ""}</li>`,
           )
           .join("")
-      : `<li class="muted">No open risks or questions recorded.</li>`;
+      : `<li class="muted">${escapeRecapHtml(t(m.livePageNoRisks))}</li>`;
 
   const actionsHtml =
     recap.actionItems.length > 0
@@ -289,21 +296,21 @@ export function buildMeetingMinutesLivePageHtml(
               `<li class="action-item"><label><input type="checkbox"${item.checked ? " checked" : ""} /><span>${escapeRecapHtml(item.text)}${item.speaker ? ` <span class="muted">(${escapeRecapHtml(item.speaker)})</span>` : ""}</span></label></li>`,
           )
           .join("")
-      : `<li class="muted">No action items recorded.</li>`;
+      : `<li class="muted">${escapeRecapHtml(t(m.livePageNoActions))}</li>`;
 
   const transcriptHtml = recap.transcript
     .map(
       (line) =>
-        `<div class="turn"><div class="speaker">${escapeRecapHtml(line.speaker || "Speaker")}</div><div class="text">${escapeRecapHtml(line.text)}</div></div>`,
+        `<div class="turn"><div class="speaker">${escapeRecapHtml(line.speaker || fallbackSpeaker)}</div><div class="text">${escapeRecapHtml(line.text)}</div></div>`,
     )
     .join("");
 
   const headerHtml = `<h1>${escapeRecapHtml(recap.title)}</h1><div class="chips"><span class="chip">${escapeRecapHtml(stamp)}</span><span class="chip">${escapeRecapHtml(duration)}</span><span class="chip">${escapeRecapHtml(sourceBadge)}</span>${recap.participants.length > 0 ? `<span class="chip">${escapeRecapHtml(recap.participants.join(", "))}</span>` : ""}</div>`;
   const transcriptSection =
     recap.transcript.length > 0
-      ? `<details><summary>Full Transcript (${recap.transcript.length} lines)</summary><div>${transcriptHtml}</div></details>`
+      ? `<details><summary>${escapeRecapHtml(t(m.livePageFullTranscriptSummary, { count: String(recap.transcript.length) }))}</summary><div>${transcriptHtml}</div></details>`
       : "";
-  const bodyHtml = `<section><h2>Action Items</h2><ul class="actions">${actionsHtml}</ul></section><section><h2>Key Points</h2><ul>${keyPointsHtml}</ul></section><section><h2>Decisions &amp; Follow-Up Questions</h2><ul>${risksHtml}</ul></section>${transcriptSection}`;
+  const bodyHtml = `<section><h2>${escapeRecapHtml(t(m.livePageActionItemsHeading))}</h2><ul class="actions">${actionsHtml}</ul></section><section><h2>${escapeRecapHtml(t(m.livePageKeyPointsHeading))}</h2><ul>${keyPointsHtml}</ul></section><section><h2>${escapeRecapHtml(t(m.livePageDecisionsFollowUpsHeading))}</h2><ul>${risksHtml}</ul></section>${transcriptSection}`;
 
   return renderRecapLivePageShell({
     title: recap.title,

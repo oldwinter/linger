@@ -32,9 +32,15 @@ function tenantPath(tenantId: string, suffix: string) {
   return `/t/${encodeURIComponent(tenantId)}${suffix}`;
 }
 
-function roomTitle(room: TeamHubRoomListItem, anotherMeRoomId?: string) {
+function roomTitle(
+  room: TeamHubRoomListItem,
+  anotherMeRoomId?: string,
+): string {
   if (room.id === anotherMeRoomId) return "Another Me";
-  return room.direct_peer?.display_name ?? room.name;
+  if (typeof room.direct_peer?.display_name === "string") {
+    return room.direct_peer.display_name;
+  }
+  return typeof room.name === "string" ? room.name : "";
 }
 
 /** Recorded meetings formatted as navigable places, newest first. */
@@ -405,8 +411,11 @@ export function buildJumpPlaces({
   t?: Translate;
   tenantId: string;
 }): JumpPlace[] {
-  const roomPlaces = rooms
-    .filter((room) => room.kind !== "thread")
+  const roomPlaces = (Array.isArray(rooms) ? rooms : [])
+    .filter(
+      (room): room is TeamHubRoomListItem =>
+        Boolean(room) && typeof room === "object" && room.kind !== "thread",
+    )
     .map((room) => ({
       detail:
         room.id === anotherMeRoomId
@@ -419,7 +428,7 @@ export function buildJumpPlaces({
     .sort((left, right) => {
       if (left.title === "Another Me") return -1;
       if (right.title === "Another Me") return 1;
-      return left.title.localeCompare(right.title);
+      return (left.title ?? "").localeCompare(right.title ?? "");
     });
   return [
     ...roomPlaces,

@@ -60,7 +60,14 @@ export function ActionHomeFeed({
   const headingId = useId();
   const inRouter = useInRouterContext();
   const [expanded, setExpanded] = useState(false);
-  const [stripCollapsed, setStripCollapsed] = useState(false);
+  const [stripCollapsed, setStripCollapsed] = useState(
+    () =>
+      variant === "chat-strip" &&
+      typeof window !== "undefined" &&
+      typeof window.innerWidth === "number" &&
+      window.innerWidth > 0 &&
+      window.innerWidth < 640,
+  );
 
   const isCompact = variant === "live-center" || variant === "chat-strip";
   const visibleLimit = DEFAULT_VISIBLE_LIMIT[variant];

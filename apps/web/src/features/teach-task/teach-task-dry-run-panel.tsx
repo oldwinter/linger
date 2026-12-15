@@ -11,6 +11,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { containsSecretPattern } from "./privacy-mask";
@@ -207,7 +208,12 @@ export function TeachTaskDryRunPanel({
                     </StatusPill>
                   </div>
                   <span className="text-[11px] tabular-nums text-muted-foreground">
-                    {new Date(run.runAtIso).toLocaleTimeString()}
+                    {(() => {
+                      const runDate = new Date(run.runAtIso);
+                      return Number.isNaN(runDate.getTime())
+                        ? "—"
+                        : runDate.toLocaleTimeString(formatLocale());
+                    })()}
                   </span>
                 </div>
 

@@ -11,6 +11,7 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import { liveStudioMessages as m } from "./live-studio.messages";
 import { liveStudioSnapshotQueryKey } from "./queries";
@@ -265,7 +266,7 @@ export function useStudioWhip({
   useEffect(() => {
     if (!whipMode) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (isImeComposition(event) || event.key !== "Escape") return;
       if (
         event.defaultPrevented ||
         suspendEscape ||

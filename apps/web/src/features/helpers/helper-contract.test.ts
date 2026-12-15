@@ -9,12 +9,15 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
   archiveHelper,
+  composeHelperInstructions,
   deleteHelperKnowledgeSource,
   fromWireHelperPurpose,
   planHelperIntake,
   resolveHelperProfileFromAgent,
+  resolveUpdatedHelperInstructions,
   restoreHelper,
   toWireHelperPurpose,
+  updateHelperProfile,
 } from "./helper-contract";
 
 function makeAgent(
@@ -197,5 +200,81 @@ describe("helper-contract wire integration", () => {
       tenantId: "t-1",
     });
     expect(deletedIds).toEqual(["ks-99"]);
+  });
+
+  it("preserves custom instructions, confirmed reusable experience, Never redlines, and Permanent Rules on updateHelperProfile (#1508)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = createAppQueryClient();
+    const patchedBodies: Record<string, unknown>[] = [];
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      ({ body }) => {
+        patchedBodies.push(body as Record<string, unknown>);
+        return makeAgent();
+      },
+    );
+
+    // 1. Renaming a helper with custom user-authored instructions keeps prose + Never + Permanent Rules verbatim.
+    const customInstructions = [
+      "You are my senior architecture reviewer.",
+      "Always explain tradeoffs concisely.",
+      "",
+      "## Never",
+      "- Never push directly to main",
+      "",
+      "## Permanent Rules",
+      "- Keep PR diffs focused",
+    ].join("\n");
+    await updateHelperProfile(runtime.client, queryClient, {
+      agentId: "actor-1",
+      description: "Architecture reviewer",
+      existingInstructions: customInstructions,
+      expectation: "Clear review comments",
+      expectedConfigurationRevision: 4,
+      name: "Senior Reviewer v2",
+      neverRules: ["Never push directly to main"],
+      purpose: "goal",
+      tenantId: "t-1",
+    });
+    const rawCustom = patchedBodies[0]?.instructions;
+    const savedCustom = typeof rawCustom === "string" ? rawCustom : "";
+    expect(savedCustom).toContain("You are my senior architecture reviewer.");
+    expect(savedCustom).toContain("Always explain tradeoffs concisely.");
+    expect(savedCustom).toContain("- Never push directly to main");
+    expect(savedCustom).toContain(
+      "## Permanent Rules\n- Keep PR diffs focused",
+    );
+    expect(savedCustom).not.toContain(
+      "Focus on completing the user's goal cleanly and clearly.",
+    );
+
+    // 2. Switching purpose on a helper with Confirmed reusable experience updates only the managed header.
+    const generatedWithExperience = composeHelperInstructions({
+      confirmedExperiences: [
+        "Always cite file paths",
+        "Summarize blockers first",
+      ],
+      description: "Weekly release notes",
+      expectation: "Notes published",
+      neverRules: ["Never fabricate data"],
+      permanentRules: ["Use short paragraphs"],
+      purpose: "goal",
+    });
+    const switched = resolveUpdatedHelperInstructions({
+      description: "Weekly release check-ins",
+      existingInstructions: generatedWithExperience,
+      expectation: "Every Friday",
+      neverRules: ["Never fabricate data"],
+      purpose: "ongoing",
+    });
+    expect(switched).toContain("Provide ongoing follow-up help.");
+    expect(switched).toContain("Preferred cadence: Every Friday");
+    expect(switched).toContain("Scope: Weekly release check-ins");
+    expect(switched).toContain("Confirmed reusable experience:");
+    expect(switched).toContain("- Always cite file paths");
+    expect(switched).toContain("- Summarize blockers first");
+    expect(switched).toContain("## Never\n- Never fabricate data");
+    expect(switched).toContain("## Permanent Rules\n- Use short paragraphs");
   });
 });

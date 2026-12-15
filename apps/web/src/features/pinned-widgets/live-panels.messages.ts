@@ -105,6 +105,8 @@ export const livePanelsMessages = defineMessages("livePanels", {
   habitAddPlaceholder: "Add a habit or goal…",
   habitAddTargetPlaceholder: "Target",
   habitAddUnitPlaceholder: "Unit",
+  habitDefaultUnitSessions: "sessions",
+  habitDefaultUnitTimes: "times",
   habitAddButton: "Add habit",
   habitEmpty: "No habits tracked yet.",
 

@@ -59,6 +59,10 @@ export function OpenKitchenExpandedModal({
   const [sendingInput, setSendingInput] = useState(false);
   const [showLogins, setShowLogins] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const stoppingRef = useRef(false);
+  const takeoverPendingRef = useRef(false);
+  const resumePendingRef = useRef(false);
+  const sendingInputRef = useRef(false);
 
   const isActive =
     session.state === "browsing" ||
@@ -82,40 +86,55 @@ export function OpenKitchenExpandedModal({
   }, [isActive, session.sessionId]);
 
   async function handleStop() {
-    if (stopping) return;
+    if (stoppingRef.current || stopping) return;
+    stoppingRef.current = true;
     setStopping(true);
     setActionError(null);
-    const res = await stopOpenKitchenSession(session.sessionId);
     try {
-      await onEmergencyStop?.();
-    } catch {
-      // Room cancel is best-effort alongside direct browser stop.
-    }
-    setStopping(false);
-    if (!res.ok) {
-      setActionError(t(m.actionErrorGeneric));
+      const res = await stopOpenKitchenSession(session.sessionId);
+      try {
+        await onEmergencyStop?.();
+      } catch {
+        // Room cancel is best-effort alongside direct browser stop.
+      }
+      if (!res.ok) {
+        setActionError(t(m.actionErrorGeneric));
+      }
+    } finally {
+      stoppingRef.current = false;
+      setStopping(false);
     }
   }
 
   async function handleStartTakeover() {
-    if (takeoverPending) return;
+    if (takeoverPendingRef.current || takeoverPending) return;
+    takeoverPendingRef.current = true;
     setTakeoverPending(true);
     setActionError(null);
-    const res = await startOpenKitchenTakeover(session.sessionId);
-    setTakeoverPending(false);
-    if (!res.ok) {
-      setActionError(t(m.actionErrorGeneric));
+    try {
+      const res = await startOpenKitchenTakeover(session.sessionId);
+      if (!res.ok) {
+        setActionError(t(m.actionErrorGeneric));
+      }
+    } finally {
+      takeoverPendingRef.current = false;
+      setTakeoverPending(false);
     }
   }
 
   async function handleResumeTakeover() {
-    if (resumePending) return;
+    if (resumePendingRef.current || resumePending) return;
+    resumePendingRef.current = true;
     setResumePending(true);
     setActionError(null);
-    const res = await resumeOpenKitchenTakeover(session.sessionId);
-    setResumePending(false);
-    if (!res.ok) {
-      setActionError(t(m.actionErrorGeneric));
+    try {
+      const res = await resumeOpenKitchenTakeover(session.sessionId);
+      if (!res.ok) {
+        setActionError(t(m.actionErrorGeneric));
+      }
+    } finally {
+      resumePendingRef.current = false;
+      setResumePending(false);
     }
   }
 
@@ -145,20 +164,32 @@ export function OpenKitchenExpandedModal({
   }
 
   async function handleStageClick(event: MouseEvent<HTMLButtonElement>) {
-    if (!isTakingOver || !session.interactive || sendingInput) return;
+    if (
+      !isTakingOver ||
+      !session.interactive ||
+      sendingInputRef.current ||
+      sendingInput
+    ) {
+      return;
+    }
     const coords = computeViewportCoords(event);
     if (!coords) return;
+    sendingInputRef.current = true;
     setSendingInput(true);
     setActionError(null);
-    const res = await sendOpenKitchenTakeoverInput(session.sessionId, {
-      type: event.detail >= 2 ? "double_click" : "click",
-      x: coords.x,
-      y: coords.y,
-      button: "left",
-    });
-    setSendingInput(false);
-    if (!res.ok) {
-      setActionError(t(m.actionErrorGeneric));
+    try {
+      const res = await sendOpenKitchenTakeoverInput(session.sessionId, {
+        type: event.detail >= 2 ? "double_click" : "click",
+        x: coords.x,
+        y: coords.y,
+        button: "left",
+      });
+      if (!res.ok) {
+        setActionError(t(m.actionErrorGeneric));
+      }
+    } finally {
+      sendingInputRef.current = false;
+      setSendingInput(false);
     }
   }
 
@@ -178,32 +209,44 @@ export function OpenKitchenExpandedModal({
   async function handleQuickTypeSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = typeDraft;
-    if (!text || !isTakingOver || sendingInput) return;
+    if (!text || !isTakingOver || sendingInputRef.current || sendingInput) {
+      return;
+    }
+    sendingInputRef.current = true;
     setSendingInput(true);
     setActionError(null);
-    const res = await sendOpenKitchenTakeoverInput(session.sessionId, {
-      type: "type",
-      text,
-    });
-    setSendingInput(false);
-    if (res.ok) {
-      setTypeDraft("");
-    } else {
-      setActionError(t(m.actionErrorGeneric));
+    try {
+      const res = await sendOpenKitchenTakeoverInput(session.sessionId, {
+        type: "type",
+        text,
+      });
+      if (res.ok) {
+        setTypeDraft("");
+      } else {
+        setActionError(t(m.actionErrorGeneric));
+      }
+    } finally {
+      sendingInputRef.current = false;
+      setSendingInput(false);
     }
   }
 
   async function handleQuickKey(key: "Enter" | "Tab" | "Backspace") {
-    if (!isTakingOver || sendingInput) return;
+    if (!isTakingOver || sendingInputRef.current || sendingInput) return;
+    sendingInputRef.current = true;
     setSendingInput(true);
     setActionError(null);
-    const res = await sendOpenKitchenTakeoverInput(session.sessionId, {
-      type: "key",
-      key,
-    });
-    setSendingInput(false);
-    if (!res.ok) {
-      setActionError(t(m.actionErrorGeneric));
+    try {
+      const res = await sendOpenKitchenTakeoverInput(session.sessionId, {
+        type: "key",
+        key,
+      });
+      if (!res.ok) {
+        setActionError(t(m.actionErrorGeneric));
+      }
+    } finally {
+      sendingInputRef.current = false;
+      setSendingInput(false);
     }
   }
 

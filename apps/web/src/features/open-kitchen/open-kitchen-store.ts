@@ -344,11 +344,7 @@ export function stopOpenKitchenSession(
 export async function listOpenKitchenProfileSites(): Promise<OpenKitchenProfileSitesSnapshot> {
   const bridge = getOpenKitchenBridge();
   if (!bridge) return { profileIsolated: true, sites: [] };
-  try {
-    return normalizeOpenKitchenProfileSites(await bridge.listProfileSites());
-  } catch {
-    return { profileIsolated: true, sites: [] };
-  }
+  return normalizeOpenKitchenProfileSites(await bridge.listProfileSites());
 }
 
 export async function clearOpenKitchenSiteSession(

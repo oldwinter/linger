@@ -7,7 +7,7 @@ import {
   StopIcon,
   ViewIcon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -111,6 +111,10 @@ export function OpenKitchenViewportCard({
   const [installSize, setInstallSize] = useState<number | null>(null);
   const [installingPack, setInstallingPack] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const stoppingRef = useRef(false);
+  const takeoverPendingRef = useRef(false);
+  const resumePendingRef = useRef(false);
+  const installingPackRef = useRef(false);
 
   const isActive =
     session.state === "browsing" ||
@@ -128,42 +132,57 @@ export function OpenKitchenViewportCard({
       : undefined;
 
   async function handleStop() {
-    if (stopping) return;
+    if (stoppingRef.current || stopping) return;
+    stoppingRef.current = true;
     setStopping(true);
     setErrorText(null);
-    const res = await stopOpenKitchenSession(session.sessionId);
     try {
-      await onEmergencyStop?.();
-    } catch {
-      // Room cancellation is best-effort.
-    }
-    setStopping(false);
-    if (!res.ok) {
-      setErrorText(t(m.actionErrorGeneric));
+      const res = await stopOpenKitchenSession(session.sessionId);
+      try {
+        await onEmergencyStop?.();
+      } catch {
+        // Room cancellation is best-effort.
+      }
+      if (!res.ok) {
+        setErrorText(t(m.actionErrorGeneric));
+      }
+    } finally {
+      stoppingRef.current = false;
+      setStopping(false);
     }
   }
 
   async function handleStartTakeover() {
-    if (takeoverPending) return;
+    if (takeoverPendingRef.current || takeoverPending) return;
+    takeoverPendingRef.current = true;
     setTakeoverPending(true);
     setErrorText(null);
-    const res = await startOpenKitchenTakeover(session.sessionId);
-    setTakeoverPending(false);
-    if (res.ok) {
-      setExpanded(true);
-    } else {
-      setErrorText(t(m.actionErrorGeneric));
+    try {
+      const res = await startOpenKitchenTakeover(session.sessionId);
+      if (res.ok) {
+        setExpanded(true);
+      } else {
+        setErrorText(t(m.actionErrorGeneric));
+      }
+    } finally {
+      takeoverPendingRef.current = false;
+      setTakeoverPending(false);
     }
   }
 
   async function handleResumeTakeover() {
-    if (resumePending) return;
+    if (resumePendingRef.current || resumePending) return;
+    resumePendingRef.current = true;
     setResumePending(true);
     setErrorText(null);
-    const res = await resumeOpenKitchenTakeover(session.sessionId);
-    setResumePending(false);
-    if (!res.ok) {
-      setErrorText(t(m.actionErrorGeneric));
+    try {
+      const res = await resumeOpenKitchenTakeover(session.sessionId);
+      if (!res.ok) {
+        setErrorText(t(m.actionErrorGeneric));
+      }
+    } finally {
+      resumePendingRef.current = false;
+      setResumePending(false);
     }
   }
 
@@ -179,7 +198,14 @@ export function OpenKitchenViewportCard({
   }
 
   async function handleInstallPack() {
-    if (!optionalPacks?.install) return;
+    if (
+      !optionalPacks?.install ||
+      installingPackRef.current ||
+      installingPack
+    ) {
+      return;
+    }
+    installingPackRef.current = true;
     setInstallingPack(true);
     setErrorText(null);
     try {
@@ -193,6 +219,7 @@ export function OpenKitchenViewportCard({
     } catch {
       setErrorText(t(m.packInstallError));
     } finally {
+      installingPackRef.current = false;
       setInstallingPack(false);
     }
   }

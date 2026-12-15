@@ -6,7 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -121,6 +121,13 @@ export function AutoreviewConsoleSection({
     setConsecDraft(String(breaker?.consecutive_error_threshold ?? 3));
   }, [overview]);
 
+  const saveConfigPendingRef = useRef(false);
+  const upsertRulePendingRef = useRef(false);
+  const deleteRulePendingRef = useRef(false);
+  const resetBreakerPendingRef = useRef(false);
+  const revokeAutonomyPendingRef = useRef(false);
+  const dryRunPendingRef = useRef(false);
+
   const saveConfigMutation = useMutation({
     mutationFn: () => {
       const rpm = Math.max(1, Number.parseInt(rpmDraft, 10) || 15);
@@ -139,6 +146,9 @@ export function AutoreviewConsoleSection({
     onError: (err) => {
       setFeedbackNotice(null);
       setFeedbackError(errorMessage(err));
+    },
+    onSettled: () => {
+      saveConfigPendingRef.current = false;
     },
     onSuccess: (next) => {
       queryClient.setQueryData(queryKey, next);
@@ -160,6 +170,9 @@ export function AutoreviewConsoleSection({
       setFeedbackNotice(null);
       setFeedbackError(errorMessage(err));
     },
+    onSettled: () => {
+      upsertRulePendingRef.current = false;
+    },
     onSuccess: () => {
       setRuleInstruction("");
       setRuleDomain("");
@@ -174,6 +187,9 @@ export function AutoreviewConsoleSection({
       setFeedbackNotice(null);
       setFeedbackError(errorMessage(err));
     },
+    onSettled: () => {
+      deleteRulePendingRef.current = false;
+    },
     onSuccess: () => {
       setFeedbackError(null);
       void queryClient.invalidateQueries({ queryKey });
@@ -185,6 +201,9 @@ export function AutoreviewConsoleSection({
     onError: (err) => {
       setFeedbackNotice(null);
       setFeedbackError(errorMessage(err));
+    },
+    onSettled: () => {
+      resetBreakerPendingRef.current = false;
     },
     onSuccess: (_res, target) => {
       setFeedbackError(null);
@@ -198,6 +217,9 @@ export function AutoreviewConsoleSection({
     onError: (err) => {
       setFeedbackNotice(null);
       setFeedbackError(errorMessage(err));
+    },
+    onSettled: () => {
+      revokeAutonomyPendingRef.current = false;
     },
     onSuccess: () => {
       setFeedbackError(null);
@@ -225,6 +247,9 @@ export function AutoreviewConsoleSection({
     },
     onError: (err) => {
       setFeedbackError(errorMessage(err));
+    },
+    onSettled: () => {
+      dryRunPendingRef.current = false;
     },
     onSuccess: (res) => {
       setFeedbackError(null);
@@ -352,8 +377,26 @@ export function AutoreviewConsoleSection({
       <OutboundBreakerAlertBanner
         alerts={circuitBreakerAlerts}
         isResetting={resetBreakerMutation.isPending}
-        onResetAll={() => resetBreakerMutation.mutate("*")}
-        onResetTarget={(target) => resetBreakerMutation.mutate(target)}
+        onResetAll={() => {
+          if (
+            resetBreakerPendingRef.current ||
+            resetBreakerMutation.isPending
+          ) {
+            return;
+          }
+          resetBreakerPendingRef.current = true;
+          resetBreakerMutation.mutate("*");
+        }}
+        onResetTarget={(target) => {
+          if (
+            resetBreakerPendingRef.current ||
+            resetBreakerMutation.isPending
+          ) {
+            return;
+          }
+          resetBreakerPendingRef.current = true;
+          resetBreakerMutation.mutate(target);
+        }}
       />
 
       {feedbackError ? (
@@ -413,7 +456,16 @@ export function AutoreviewConsoleSection({
             data-testid="autoreview-save-config-button"
             data-voice-risk="confirm"
             disabled={saveConfigMutation.isPending}
-            onClick={() => saveConfigMutation.mutate()}
+            onClick={() => {
+              if (
+                saveConfigPendingRef.current ||
+                saveConfigMutation.isPending
+              ) {
+                return;
+              }
+              saveConfigPendingRef.current = true;
+              saveConfigMutation.mutate();
+            }}
             size="compact"
             tone="secondary"
           >
@@ -496,7 +548,18 @@ export function AutoreviewConsoleSection({
                 !ruleInstruction.trim() ||
                 upsertRuleMutation.isPending
               }
-              onClick={() => upsertRuleMutation.mutate()}
+              onClick={() => {
+                if (
+                  !overview.online ||
+                  !ruleInstruction.trim() ||
+                  upsertRulePendingRef.current ||
+                  upsertRuleMutation.isPending
+                ) {
+                  return;
+                }
+                upsertRulePendingRef.current = true;
+                upsertRuleMutation.mutate();
+              }}
               size="compact"
               tone="primary"
             >
@@ -546,7 +609,17 @@ export function AutoreviewConsoleSection({
                     data-testid={`autoreview-delete-rule-${rule.id}`}
                     data-voice-risk="never"
                     disabled={!overview.online || deleteRuleMutation.isPending}
-                    onClick={() => deleteRuleMutation.mutate(rule.id)}
+                    onClick={() => {
+                      if (
+                        !overview.online ||
+                        deleteRulePendingRef.current ||
+                        deleteRuleMutation.isPending
+                      ) {
+                        return;
+                      }
+                      deleteRulePendingRef.current = true;
+                      deleteRuleMutation.mutate(rule.id);
+                    }}
                     size="compact"
                     tone="ghost"
                   >
@@ -638,7 +711,16 @@ export function AutoreviewConsoleSection({
                     data-testid={`autonomy-revoke-${cat.category}`}
                     data-voice-risk="confirm"
                     disabled={revokeAutonomyMutation.isPending}
-                    onClick={() => revokeAutonomyMutation.mutate(cat.category)}
+                    onClick={() => {
+                      if (
+                        revokeAutonomyPendingRef.current ||
+                        revokeAutonomyMutation.isPending
+                      ) {
+                        return;
+                      }
+                      revokeAutonomyPendingRef.current = true;
+                      revokeAutonomyMutation.mutate(cat.category);
+                    }}
                     size="compact"
                     tone="secondary"
                   >
@@ -671,7 +753,18 @@ export function AutoreviewConsoleSection({
               !dryRunInput.trim() ||
               dryRunMutation.isPending
             }
-            onClick={() => dryRunMutation.mutate()}
+            onClick={() => {
+              if (
+                !overview.online ||
+                !dryRunInput.trim() ||
+                dryRunPendingRef.current ||
+                dryRunMutation.isPending
+              ) {
+                return;
+              }
+              dryRunPendingRef.current = true;
+              dryRunMutation.mutate();
+            }}
             size="compact"
             tone="secondary"
           >

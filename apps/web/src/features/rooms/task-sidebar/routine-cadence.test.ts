@@ -637,4 +637,11 @@ describe("persistent event_listener cadence compatibility and redaction", () => 
       }),
     ).toBe("opened");
   });
+
+  it("guards invalid Date values in dayHeading without throwing RangeError (#1352)", () => {
+    expect(dayHeading(new Date("not-a-valid-date"))).toEqual({
+      day: "—",
+      distance: "",
+    });
+  });
 });

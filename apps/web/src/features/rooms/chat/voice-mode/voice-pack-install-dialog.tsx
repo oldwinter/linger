@@ -5,7 +5,7 @@ import {
   Loading03Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -108,8 +108,11 @@ export function VoicePackInstallDialog({
   const isInstalled =
     status?.state === "installed" || status?.state === "bundled";
 
+  const installingRef = useRef(false);
+
   async function handleInstall() {
-    if (!bridge?.install || installing) return;
+    if (!bridge?.install || installingRef.current || installing) return;
+    installingRef.current = true;
     setError(null);
     setInstalling(true);
     try {
@@ -123,6 +126,7 @@ export function VoicePackInstallDialog({
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
+      installingRef.current = false;
       setInstalling(false);
     }
   }
@@ -130,6 +134,7 @@ export function VoicePackInstallDialog({
   async function handleCancelDownload() {
     if (!bridge?.cancel) return;
     await bridge.cancel("voice").catch(() => undefined);
+    installingRef.current = false;
     setInstalling(false);
   }
 

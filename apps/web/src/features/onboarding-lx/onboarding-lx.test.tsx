@@ -28,6 +28,7 @@ import { ACCOUNT_PREFERENCE_KEY_PREFIXES } from "@/lib/local-preference-keys";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { defineGlobalProperty } from "@/test/global-properties";
 
+import { OnboardingLxChecklistDrawer } from "./checklist-drawer";
 import { OnboardingLxChecklistPill } from "./checklist-pill";
 import { OnboardingLxProvider, useOnboardingLx } from "./context";
 import {
@@ -876,5 +877,30 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
     );
     expect(merged.milestones).toEqual({});
     expect(merged.checklistDismissed).toBe(false);
+  });
+
+  it("renders OnboardingLxChecklistDrawer cleanly when GET /v0/me/phones returns Go {items: null} (#1373)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/me/phones", () => ({
+      items: null as never,
+    }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-northstar/settings/general"]}
+          >
+            <OnboardingLxProvider accountId="acct-null-phones">
+              <OnboardingLxChecklistDrawer />
+            </OnboardingLxProvider>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("dialog")).toBeVisible();
   });
 });

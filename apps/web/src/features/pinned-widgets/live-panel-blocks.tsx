@@ -463,7 +463,9 @@ function HabitTrackerBlockBody({
   const t = useT();
   const [nameDraft, setNameDraft] = useState("");
   const [targetDraft, setTargetDraft] = useState("1");
-  const [unitDraft, setUnitDraft] = useState("sessions");
+  const [unitDraft, setUnitDraft] = useState(() =>
+    t(m.habitDefaultUnitSessions),
+  );
   const habits = block.habits ?? [];
 
   function handleCheckIn(habit: LivePanelHabitItem) {
@@ -521,7 +523,7 @@ function HabitTrackerBlockBody({
     const name = nameDraft.trim();
     if (!name || !onUpdateBlock) return;
     const target = Math.max(1, Number(targetDraft) || 1);
-    const unit = unitDraft.trim() || "times";
+    const unit = unitDraft.trim() || t(m.habitDefaultUnitTimes);
     const nextHabit: LivePanelHabitItem = {
       id: makeBlockItemId("habit"),
       name,

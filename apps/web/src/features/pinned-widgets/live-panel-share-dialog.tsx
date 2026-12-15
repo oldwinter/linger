@@ -8,7 +8,7 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -68,6 +68,8 @@ export function LivePanelShareDialog({
   const [publishToCompanion, setPublishToCompanion] = useState(false);
   const [busy, setBusy] = useState<"create" | "bundle" | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const publishPendingRef = useRef(false);
+  const revokePendingRef = useRef(false);
   const [freshShare, setFreshShare] = useState<LivePanelShare | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -81,7 +83,8 @@ export function LivePanelShareDialog({
   });
 
   async function handlePublish(localOnly: boolean) {
-    if (busy) return;
+    if (publishPendingRef.current || busy) return;
+    publishPendingRef.current = true;
     setBusy(localOnly ? "bundle" : "create");
     setErrorMessage(null);
     setStatusMessage(null);
@@ -136,12 +139,14 @@ export function LivePanelShareDialog({
         setErrorMessage(t(m.errorGeneric));
       }
     } finally {
+      publishPendingRef.current = false;
       setBusy(null);
     }
   }
 
   async function handleRevoke(shareId: string) {
-    if (revokingId) return;
+    if (revokePendingRef.current || revokingId) return;
+    revokePendingRef.current = true;
     setRevokingId(shareId);
     setErrorMessage(null);
     try {
@@ -155,6 +160,7 @@ export function LivePanelShareDialog({
     } catch {
       setErrorMessage(t(m.errorGeneric));
     } finally {
+      revokePendingRef.current = false;
       setRevokingId(null);
     }
   }

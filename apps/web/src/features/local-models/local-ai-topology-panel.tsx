@@ -367,7 +367,12 @@ export function LocalAiTopologyPanel({
 
   // 6. Compute Mesh summary
   const mesh: ComputeMeshSnapshot | undefined = meshQuery.data;
-  const meshPeers = Array.isArray(mesh?.peers) ? mesh.peers : [];
+  const meshPeers = Array.isArray(mesh?.peers)
+    ? mesh.peers.filter(
+        (peer): peer is NonNullable<typeof peer> =>
+          Boolean(peer) && typeof peer === "object",
+      )
+    : [];
   const onlineMeshPeers = meshPeers.filter((peer) => peer.healthy);
   const remoteOnlinePeers = onlineMeshPeers.filter((peer) => !peer.is_local);
   const meshTotalVramGb = onlineMeshPeers.reduce(

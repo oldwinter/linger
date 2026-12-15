@@ -13,7 +13,7 @@ import {
   Target01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { desktopPinnedCards } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
@@ -356,6 +356,11 @@ export function LivePanelCard({
   const [cardError, setCardError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const persistPendingRef = useRef(false);
+  const busyOpRef = useRef(false);
+  const actionBusyRef = useRef(false);
+  const replyBusyRef = useRef(false);
+  const syncingTodoRef = useRef(false);
 
   const isCompact = variant === "compact" || variant === "sidebar";
   const isWebFloating =
@@ -379,6 +384,8 @@ export function LivePanelCard({
   }
 
   async function persistSpec(nextSpec: LivePanelSpec) {
+    if (persistPendingRef.current) return;
+    persistPendingRef.current = true;
     setBusyOp("save");
     setCardError(null);
     // Optimistically update cache for crisp interactive feel.
@@ -406,6 +413,7 @@ export function LivePanelCard({
         });
       }
     } finally {
+      persistPendingRef.current = false;
       setBusyOp(null);
     }
   }
@@ -445,7 +453,8 @@ export function LivePanelCard({
     blockId: string,
     item: LivePanelTodoItem,
   ) {
-    if (syncingTodoId) return;
+    if (syncingTodoRef.current || syncingTodoId) return;
+    syncingTodoRef.current = true;
     setSyncingTodoId(item.id);
     setCardError(null);
     try {
@@ -472,6 +481,7 @@ export function LivePanelCard({
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
+      syncingTodoRef.current = false;
       setSyncingTodoId(null);
     }
   }
@@ -484,7 +494,8 @@ export function LivePanelCard({
       readonly prompt: string;
     },
   ) {
-    if (replyBusyBlockId) return;
+    if (replyBusyRef.current || replyBusyBlockId) return;
+    replyBusyRef.current = true;
     setReplyBusyBlockId(blockId);
     setReplyError(null);
     try {
@@ -507,12 +518,14 @@ export function LivePanelCard({
         setReplyError(t(m.errorGeneric));
       }
     } finally {
+      replyBusyRef.current = false;
       setReplyBusyBlockId(null);
     }
   }
 
   async function handleRefresh() {
-    if (busyOp) return;
+    if (busyOpRef.current || busyOp) return;
+    busyOpRef.current = true;
     setBusyOp("refresh");
     setCardError(null);
     try {
@@ -525,6 +538,7 @@ export function LivePanelCard({
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
+      busyOpRef.current = false;
       setBusyOp(null);
     }
   }
@@ -534,7 +548,8 @@ export function LivePanelCard({
     action: LivePanelAction,
     approved = false,
   ) {
-    if (actionBusyId) return;
+    if (actionBusyRef.current || actionBusyId) return;
+    actionBusyRef.current = true;
     setActionBusyId(action.id);
     setActionStatusMessage(null);
     setCardError(null);
@@ -566,12 +581,14 @@ export function LivePanelCard({
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
+      actionBusyRef.current = false;
       setActionBusyId(null);
     }
   }
 
   async function handleToggleDock(field: "dock_home" | "dock_sidebar") {
-    if (busyOp) return;
+    if (busyOpRef.current || busyOp) return;
+    busyOpRef.current = true;
     setBusyOp(field);
     setCardError(null);
     try {
@@ -582,12 +599,14 @@ export function LivePanelCard({
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
+      busyOpRef.current = false;
       setBusyOp(null);
     }
   }
 
   async function handleToggleFloat() {
-    if (busyOp) return;
+    if (busyOpRef.current || busyOp) return;
+    busyOpRef.current = true;
     setBusyOp("float");
     setCardError(null);
     try {
@@ -634,12 +653,14 @@ export function LivePanelCard({
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
+      busyOpRef.current = false;
       setBusyOp(null);
     }
   }
 
   async function handleBindRoutine(nextRoutineId: string) {
-    if (busyOp) return;
+    if (busyOpRef.current || busyOp) return;
+    busyOpRef.current = true;
     setBusyOp("routine");
     setCardError(null);
     try {
@@ -655,12 +676,14 @@ export function LivePanelCard({
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
+      busyOpRef.current = false;
       setBusyOp(null);
     }
   }
 
   async function handleDelete() {
-    if (busyOp) return;
+    if (busyOpRef.current || busyOp) return;
+    busyOpRef.current = true;
     setBusyOp("delete");
     setCardError(null);
     try {
@@ -677,6 +700,7 @@ export function LivePanelCard({
     } catch {
       setCardError(t(m.errorGeneric));
     } finally {
+      busyOpRef.current = false;
       setBusyOp(null);
       setConfirmDelete(false);
     }

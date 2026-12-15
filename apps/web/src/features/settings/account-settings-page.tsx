@@ -18,7 +18,10 @@ import { useParams } from "react-router";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
 import { useLiveAtmosphere, type AtmospherePhase } from "@/app/live-atmosphere";
-import { OFFLINE_ATMOSPHERE_CITIES } from "@/app/live-atmosphere-cities";
+import {
+  OFFLINE_ATMOSPHERE_CITIES,
+  offlineAtmosphereCityLabel,
+} from "@/app/live-atmosphere-cities";
 import { liveAtmosphereMessages } from "@/app/live-atmosphere.messages";
 import { useTheme, type ThemePreference } from "@/app/theme";
 import { themeMessages } from "@/app/theme.messages";
@@ -569,7 +572,7 @@ function LiveAtmosphereSettingRow() {
                 </SelectItem>
                 {OFFLINE_ATMOSPHERE_CITIES.map((city) => (
                   <SelectItem key={city.id} value={city.id}>
-                    {`${city.label} · ${city.region}`}
+                    {`${offlineAtmosphereCityLabel(city, t)} · ${city.region}`}
                   </SelectItem>
                 ))}
               </Select>

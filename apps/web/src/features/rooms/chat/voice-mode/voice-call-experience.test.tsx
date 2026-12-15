@@ -11,6 +11,8 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { DEFAULT_VOICE_SETTINGS } from "@/features/voice-settings/voice-settings-queries";
 
@@ -40,6 +42,7 @@ import { VoiceCallAudioPopover } from "./voice-call-audio-popover";
 afterEach(() => {
   cleanup();
   clearAllVoiceCallSummaries();
+  resetLanguageForTest();
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   vi.restoreAllMocks();
 });
@@ -321,5 +324,114 @@ describe("Hands-Free Local Voice Chat experience", () => {
     expect(screen.getByTestId("voice-call-summary-card")).toBeVisible();
     expect(screen.getByTestId("meeting-companion-recap-card")).toBeVisible();
     clearAllMeetingCompanionRecaps();
+  });
+
+  it("localizes generated voice recap HTML in zh-CN, locks duplicate Live Page/pack/speed writes, and guards audio popover IME Escape (#1528)", async () => {
+    await setLanguage("zh-CN");
+    const summary = buildVoiceCallSummaryRecord({
+      assistantName: "Assistant",
+      callId: "call-zh-1",
+      endedAt: "2026-12-15T10:10:00.000Z",
+      mode: "live",
+      roomId: "room-1",
+      roomName: "Another Me",
+      startedAt: "2026-12-15T10:00:00.000Z",
+      tenantId: "tenant-northstar",
+      transcript: [
+        {
+          id: "t1",
+          speaker: "user",
+          speakerName: "You",
+          text: "- [ ] Confirm release schedule",
+          timestampMs: 1_000,
+        },
+      ],
+    })!;
+    const zhHtml = buildVoiceCallLivePageHtml(summary);
+    expect(zhHtml).toContain(
+      zhCN.voiceCallExperience.livePageActionItemsHeading,
+    );
+    expect(zhHtml).toContain(
+      zhCN.voiceCallExperience.livePageFullTranscriptHeading,
+    );
+    expect(zhHtml).not.toContain("Action Items");
+    expect(zhHtml).not.toContain("Full Transcript");
+    resetLanguageForTest();
+
+    const runtime = createTestTeamHubRuntime();
+    let voiceSettingsPuts = 0;
+    const putGate: { resolve?: () => void } = {};
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/voice-settings", () => ({
+        ...DEFAULT_VOICE_SETTINGS,
+      }))
+      .on("PUT", "/v0/tenants/{tenantId}/voice-settings", async () => {
+        voiceSettingsPuts += 1;
+        await new Promise<void>((resolve) => {
+          putGate.resolve = resolve;
+        });
+        return { ...DEFAULT_VOICE_SETTINGS, tts_speed: 1.2 };
+      });
+    const uploadSpy = vi
+      .spyOn(runtime.client, "uploadPersonalWikiDocument")
+      .mockImplementation(
+        () =>
+          new Promise(() => {
+            // keep pending to test sync lock
+          }),
+      );
+    const installPack = vi.fn(() => new Promise(() => {}));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: async () => ({ packs: [] }),
+        install: installPack,
+        previewInstall: async () => ({ sizeBytes: 1024 }),
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <VoiceCallSummaryCard summary={summary} />
+            <VoicePackInstallDialog
+              onClose={vi.fn()}
+              tenantId="tenant-northstar"
+            />
+            <VoiceCallAudioPopover tenantId="tenant-northstar" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const savePageBtn = screen.getByTestId("voice-call-save-live-page");
+    fireEvent.click(savePageBtn);
+    fireEvent.click(savePageBtn);
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+
+    const installBtn = await screen.findByTestId("voice-pack-install-confirm");
+    fireEvent.click(installBtn);
+    fireEvent.click(installBtn);
+    expect(installPack).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("voice-call-audio-settings-trigger"));
+    expect(screen.getByTestId("voice-call-audio-popover")).toBeVisible();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        isComposing: true,
+        key: "Escape",
+      }),
+    );
+    expect(screen.getByTestId("voice-call-audio-popover")).toBeVisible();
+
+    const speedBtn = screen.getByTestId("voice-call-speed-1.2");
+    fireEvent.click(speedBtn);
+    fireEvent.click(speedBtn);
+    await waitFor(() => expect(voiceSettingsPuts).toBe(1));
+    putGate.resolve?.();
   });
 });

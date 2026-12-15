@@ -219,7 +219,7 @@ export function buildSkillDraftFromTrajectory(input: {
             id: createLocalId("step"),
             title: t(m.defaultStepGenericTitle, { target: title }),
             detail: t(m.defaultStepGenericDetail, {
-              app: "Isolated Browser",
+              app: t(m.captureModeBrowser),
               target: title,
             }),
             kind: "checkpoint",

@@ -353,8 +353,14 @@ export function TeachTaskStudioModal({
     [accountId, tenantId],
   );
 
+  const polishingRef = useRef(false);
+  const savingRef = useRef(false);
+  const runningDryRunRef = useRef(false);
+  const promotingRef = useRef(false);
+
   const handlePolishDraft = async () => {
-    if (!draft || !preferredRoomId || polishing) return;
+    if (!draft || !preferredRoomId || polishingRef.current || polishing) return;
+    polishingRef.current = true;
     setPolishing(true);
     try {
       const result = await refineDraftWithAssistant({
@@ -373,6 +379,7 @@ export function TeachTaskStudioModal({
         });
       }
     } finally {
+      polishingRef.current = false;
       setPolishing(false);
     }
   };
@@ -399,7 +406,8 @@ export function TeachTaskStudioModal({
   };
 
   const handleSaveSkill = async () => {
-    if (!draft || saving) return;
+    if (!draft || savingRef.current || saving) return;
+    savingRef.current = true;
     setSaving(true);
     setSaveError(null);
     try {
@@ -412,12 +420,14 @@ export function TeachTaskStudioModal({
           : t(m.draftSaveErrorFallback),
       );
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const handleRunDryRun = async (sampleInput: string) => {
-    if (!draft || runningDryRun) return;
+    if (!draft || runningDryRunRef.current || runningDryRun) return;
+    runningDryRunRef.current = true;
     setRunningDryRun(true);
     try {
       const record = await executeSafeSampleDryRun({
@@ -436,12 +446,14 @@ export function TeachTaskStudioModal({
       };
       handleDraftChange(updated);
     } finally {
+      runningDryRunRef.current = false;
       setRunningDryRun(false);
     }
   };
 
   const handlePromoteToAutomation = async () => {
-    if (!draft || promoting) return;
+    if (!draft || promotingRef.current || promoting) return;
+    promotingRef.current = true;
     setPromoting(true);
     setSaveError(null);
     try {
@@ -464,6 +476,7 @@ export function TeachTaskStudioModal({
         `/t/${encodeURIComponent(tenantId)}/automations?teachTaskPrefill=1`,
       );
     } finally {
+      promotingRef.current = false;
       setPromoting(false);
     }
   };

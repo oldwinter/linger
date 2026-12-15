@@ -574,7 +574,8 @@
     "verbResume": "继续推进",
     "verbReview": "查看详情",
     "verbSendDraft": "发送草稿",
-    "verbUpdateSchedule": "更新日程"
+    "verbUpdateSchedule": "更新日程",
+    "settingsRestoreFailed": "恢复提醒失败，请稍后重试。"
   },
   "actionReceipt": {
     "labelOutbound": "本次外发流量",
@@ -1866,7 +1867,8 @@
     "rulesPrecedenceHint": "「先问我」规则永远优先于「自动放行」规则。",
     "saveConfigAction": "保存防护设置",
     "sectionSubtitle": "在本地以 0 字节外发审查高风险工具调用，通过外部站点频控熔断防止账号被封，并在连续 3 次人工跑稳后温和建议自动放行。",
-    "sectionTitle": "本机 Auto-review 审查器与外部频控熔断"
+    "sectionTitle": "本机 Auto-review 审查器与外部频控熔断",
+    "breakerReasonUnknown": "已触发自动频率保护"
   },
   "botFm": {
     "brandTitle": "Bot FM",
@@ -3409,7 +3411,8 @@
     "statusFallback": "本地回退",
     "statusOffline": "电脑离线",
     "statusOnline": "网格在线",
-    "updateError": "无法更新游戏模式设置。"
+    "updateError": "无法更新游戏模式设置。",
+    "gameModeActionOther": "已触发自定义策略"
   },
   "computerSetup": {
     "antigravitySignIn": "也可以设置 GEMINI_API_KEY。",
@@ -7266,7 +7269,24 @@
     "title": "实时天色微光",
     "toggleLabel": "氛围天色微光",
     "worldRadioSyncOffPill": "天色联动已关",
-    "worldRadioSyncPill": "天色联动 · {phase}"
+    "worldRadioSyncPill": "天色联动 · {phase}",
+    "cityAuckland": "奥克兰",
+    "cityBerlin": "柏林",
+    "cityDubai": "迪拜",
+    "cityHongKong": "香港",
+    "cityLondon": "伦敦",
+    "cityMumbai": "孟买",
+    "cityNewYork": "纽约",
+    "cityParis": "巴黎",
+    "cityReykjavik": "雷克雅未克",
+    "citySanFrancisco": "旧金山",
+    "citySaoPaulo": "圣保罗",
+    "citySeoul": "首尔",
+    "cityShanghai": "上海",
+    "citySingapore": "新加坡",
+    "citySydney": "悉尼",
+    "cityTokyo": "东京",
+    "cityZurich": "苏黎世"
   },
   "livePanels": {
     "actionAddCancel": "取消",
@@ -7456,7 +7476,9 @@
     "todoSyncWorkItem": "同步至工作项",
     "todoSyncedBadge": "已同步",
     "todoSyncing": "同步中…",
-    "unfloatPanelToggle": "取消浮窗"
+    "unfloatPanelToggle": "取消浮窗",
+    "habitDefaultUnitSessions": "次",
+    "habitDefaultUnitTimes": "次"
   },
   "liveRunCapsule": {
     "collapseDetails": "收起实时运行详情",
@@ -7677,7 +7699,8 @@
     "whipPromptSteer": "请加紧推进当前核心任务，聚焦关键路径并做好完整验证后尽快交付。",
     "whipPromptWake": "请检查当前待办与进展，继续主动推进下一步工作。",
     "whipSoundOffAria": "开启鞭响音效",
-    "whipSoundOnAria": "静音鞭响音效"
+    "whipSoundOnAria": "静音鞭响音效",
+    "stateUnknown": "未知状态"
   },
   "livingUI": {
     "active": "布局 {variant}",
@@ -9485,7 +9508,28 @@
     "sourceSystemActive": "系统音轨采集中",
     "sourceSystemOnly": "仅系统音轨",
     "speakingPointsEmpty": "关键数字、术语释义与建议追问将在此实时提示。",
-    "speakingPointsHeading": "发言要点提示"
+    "speakingPointsHeading": "发言要点提示",
+    "livePageActionItemsHeading": "行动项",
+    "livePageCaptureDetail": "本地静默收音（{mode}，无会议机器人）",
+    "livePageCaptureLabel": "采集方式",
+    "livePageDateLabel": "日期",
+    "livePageDecisionsFollowUpsHeading": "决策与待确认问题",
+    "livePageDecisionsRisksHeading": "决策与风险",
+    "livePageDurationLabel": "时长",
+    "livePageFollowUpLabel": "跟进问题：{question}",
+    "livePageFullTranscriptSummary": "完整转写（共 {count} 条）",
+    "livePageKeyPointsHeading": "核心要点",
+    "livePageNoActions": "暂无行动项记录。",
+    "livePageNoKeyPoints": "暂无核心要点记录。",
+    "livePageNoRisks": "暂无风险或待确认问题。",
+    "livePageParticipantsLabel": "参会人",
+    "livePageReviewTranscriptAction": "回顾转写记录并指派后续行动",
+    "livePageSourceMicAndSystem": "麦克风 + 系统音频 · 无机器人",
+    "livePageSourceMicOnly": "本地麦克风 · 无机器人",
+    "livePageSourceSystemOnly": "系统音频 · 无机器人",
+    "livePageSpeakerFallback": "发言人",
+    "livePageTitleWithStamp": "会议纪要 · {stamp}",
+    "livePageTranscriptHeading": "完整转写"
   },
   "meetings": {
     "actionsFor": "{name} 的操作",
@@ -15118,7 +15162,12 @@
     "recapSubtitle": "{assistant} · {duration} · {turns} 轮对话",
     "recapTitle": "语音通话纪要",
     "recapTranscriptTitle": "完整转写（{count} 条）",
-    "slimWaveformHint": "安装本地语音包以开启全双工实时语音通话"
+    "slimWaveformHint": "安装本地语音包以开启全双工实时语音通话",
+    "livePageActionItemsHeading": "行动项",
+    "livePageFullTranscriptHeading": "完整转写",
+    "livePageMetaSummary": "{duration} · {turns} 轮对话 · {stamp}",
+    "livePageNoActionItems": "本次通话未识别到结构化行动项。",
+    "livePageTitleWithAssistant": "与 {assistant} 的语音通话"
   },
   "voiceChat": {
     "addFailed": "无法添加这段选中内容，请再试一次。",

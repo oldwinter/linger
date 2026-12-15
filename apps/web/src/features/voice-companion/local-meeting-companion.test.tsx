@@ -17,6 +17,8 @@ import {
 } from "@/features/rooms/voice-control/local-meeting-audio-source";
 import { RecordingMeetingCoach } from "@/features/rooms/voice-control/recording-meeting-coach";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import type { VoiceCompanionClient } from "./api";
@@ -288,7 +290,10 @@ describe("Local Non-Intrusive Meeting Companion", () => {
     ).toBeVisible();
     expect(getTenantMeetingCompanionRecaps("tenant-northstar")).toHaveLength(1);
 
-    fireEvent.click(screen.getByTestId("meeting-recap-create-live-page"));
+    const createBtn = screen.getByTestId("meeting-recap-create-live-page");
+    fireEvent.click(createBtn);
+    // Same-tick second click must be blocked by synchronous useRef lock (#1528).
+    fireEvent.click(createBtn);
     await waitFor(() => {
       expect(uploadSpy).toHaveBeenCalledWith(
         "tenant-northstar",
@@ -296,5 +301,36 @@ describe("Local Non-Intrusive Meeting Companion", () => {
         expect.any(String),
       );
     });
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("localizes generated meeting minutes HTML and Markdown in zh-CN (#1528)", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const recap = buildMeetingCompanionMinutes({
+        audioSourceMode: "mic-only",
+        captureId: "cap-zh-1",
+        coachCards: [],
+        endedAt: "2026-12-15T09:30:00.000Z",
+        startedAt: "2026-12-15T09:00:00.000Z",
+        tenantId: "tenant-northstar",
+        transcript: [
+          {
+            id: "l1",
+            speaker: "Jordan",
+            text: "- [ ] Ship release before Friday",
+            timestampMs: 1_000,
+          },
+        ],
+      });
+      const html = buildMeetingMinutesLivePageHtml(recap);
+      expect(html).toContain(zhCN.meetingCompanion.livePageActionItemsHeading);
+      expect(html).toContain(zhCN.meetingCompanion.livePageKeyPointsHeading);
+      expect(html).toContain(zhCN.meetingCompanion.livePageTranscriptHeading);
+      expect(html).not.toContain("Action Items");
+      expect(html).not.toContain("Full Transcript");
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });

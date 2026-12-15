@@ -25,6 +25,7 @@ import type {
   TeamHubNeedsYouWorkItemEntry,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import { liveStudioMessages as m } from "./live-studio.messages";
 import { liveStudioSnapshotQueryKey } from "./queries";
@@ -121,6 +122,7 @@ export function StudioApprovalDrawer({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposition(event)) return;
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         event.stopPropagation();

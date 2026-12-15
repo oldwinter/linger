@@ -97,7 +97,7 @@ function stateLabel(
     case "done":
       return t(m.stateDone);
     default:
-      return String(state ?? "");
+      return t(m.stateUnknown);
   }
 }
 
@@ -277,8 +277,8 @@ export function resolveStudioLocalTimeOfDay(
 }
 
 export function StudioMicroOffice({
-  agents,
-  handoffEdges,
+  agents: rawAgents,
+  handoffEdges: rawHandoffEdges,
   lighting,
   onSelectAgent,
   quotaResetAt,
@@ -297,6 +297,27 @@ export function StudioMicroOffice({
   const [activeLaneIndex, setActiveLaneIndex] = useState<number | null>(null);
   const [measuredStage, setMeasuredStage] =
     useState<MeasuredStageGeometry | null>(null);
+
+  const agents = useMemo(
+    () =>
+      Array.isArray(rawAgents)
+        ? rawAgents.filter(
+            (agent): agent is NonNullable<typeof agent> =>
+              Boolean(agent) && typeof agent === "object",
+          )
+        : [],
+    [rawAgents],
+  );
+  const handoffEdges = useMemo(
+    () =>
+      Array.isArray(rawHandoffEdges)
+        ? rawHandoffEdges.filter(
+            (edge): edge is NonNullable<typeof edge> =>
+              Boolean(edge) && typeof edge === "object",
+          )
+        : [],
+    [rawHandoffEdges],
+  );
 
   const hasWaitingQuotaAgent = agents.some(
     (agent) => agent.state === "waiting_quota",

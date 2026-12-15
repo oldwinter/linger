@@ -252,4 +252,14 @@ describe("Web Teach-a-Task privacy masking & Skill generation", () => {
     expect(readTeachTaskDrafts("acc-1", "tenant-1")).toEqual([]);
     expect(consumeTeachTaskAutomationPrefill("tenant-1")).toBeNull();
   });
+
+  it("localizes fallback browser app label in zh-CN drafts instead of raw Isolated Browser (#1529)", async () => {
+    await setLanguage("zh-CN");
+    const draft = buildSkillDraftFromTrajectory({
+      steps: [],
+      targetAgentActorId: "actor-am",
+      t: translate,
+    });
+    expect(draft.steps[0]?.detail).not.toContain("Isolated Browser");
+  });
 });

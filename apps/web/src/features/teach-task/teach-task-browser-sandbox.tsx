@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   attachIsolatedDomRecorder,
@@ -332,7 +333,7 @@ export function TeachTaskBrowserSandbox({
           disabled={!isRecording}
           onChange={(event) => setManualStepText(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
+            if (event.key === "Enter" && !isImeComposition(event)) {
               event.preventDefault();
               handleAddManualStep();
             }

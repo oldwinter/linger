@@ -19,7 +19,11 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { WebhookFormDialog } from "./webhook-form-dialog";
-import { webhooksQueryKey } from "./webhook-queries";
+import {
+  buildWebhookCallbackUrl,
+  formatRedactedWhereRuleSummary,
+  webhooksQueryKey,
+} from "./webhook-queries";
 import { WebhooksManagementSection } from "./webhooks-management-section";
 
 type WebhookEndpoint = components["schemas"]["WebhookEndpoint"];
@@ -1288,5 +1292,24 @@ describe("WebhooksManagementSection", () => {
     expect("filters" in (capturedPatchBody as Record<string, unknown>)).toBe(
       false,
     );
+  });
+
+  it("handles ingest_path: null safely and echoes unknown forward where operators instead of contains (#1403)", () => {
+    expect(buildWebhookCallbackUrl(null)).toBe("");
+    expect(buildWebhookCallbackUrl(undefined)).toBe("");
+    expect(
+      formatRedactedWhereRuleSummary({
+        op: "regex" as never,
+        path: "payload.branch",
+        value: "^release/",
+      }),
+    ).toBe("payload.branch regex •••");
+    expect(
+      formatRedactedWhereRuleSummary({
+        op: "contains",
+        path: "payload.title",
+        value: "urgent",
+      }),
+    ).toBe("payload.title contains •••");
   });
 });

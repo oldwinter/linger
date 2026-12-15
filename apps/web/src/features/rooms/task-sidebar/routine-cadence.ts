@@ -1279,9 +1279,14 @@ export function dayHeading(
   now = new Date(),
   t: Translate = translate,
 ) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    return { day: "—", distance: "" };
+  }
+  const safeNow =
+    now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
   const startOf = (value: Date) =>
     new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
-  const days = Math.round((startOf(date) - startOf(now)) / 86_400_000);
+  const days = Math.round((startOf(date) - startOf(safeNow)) / 86_400_000);
   if (days <= 0) return { day: t(m.today), distance: "" };
   if (days === 1) return { day: t(m.tomorrow), distance: "" };
   return {
