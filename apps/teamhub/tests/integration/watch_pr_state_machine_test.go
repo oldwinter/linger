@@ -66,8 +66,29 @@ func TestWatchPRCompositeLifecycleDedupeStopAndSecurityBarrier(t *testing.T) {
 	}, nil)
 	proactiveSvc.SetReminderService(remSvc)
 
-	// 1. Create watch-pr via public HTTP endpoint with full GitHub URL + deduplicate replacement.
+	// Seed the referenced Work Item so ValidateReminderWorkItemInTenant accepts the link.
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO work_items (
+			id, tenant_id, number, kind, title, created_by_actor_id, updated_by_actor_id
+		) VALUES ('wi_watch_42', $1, 42, 'task', 'Watch PR 42', 'actor_acme_alice', 'actor_acme_alice')
+	`, acmeTenant); err != nil {
+		t.Fatalf("seed watch-pr work item: %v", err)
+	}
+
+	// Negative check: an unseeded/non-existent work_item_id must be rejected with 404.
 	prURL := "https://github.com/OldWinter/Linger/pull/42/checks"
+	if missingStatus, _, missingBody := env.request(alice, http.MethodPost, "/v0/rooms/"+roomID+"/routines/watch-pr", map[string]any{
+		"pr":               prURL,
+		"mention_actor_id": agentID,
+		"for_duration":     "2h",
+		"max_attempts":     2,
+		"work_item_id":     "wi_watch_missing_999",
+		"head_sha":         "1111111",
+	}, ""); missingStatus != http.StatusNotFound {
+		t.Fatalf("unseeded work_item_id status=%d want=404 body=%s", missingStatus, missingBody)
+	}
+
+	// 1. Create watch-pr via public HTTP endpoint with full GitHub URL + deduplicate replacement.
 	status, _, rawCreate := env.request(alice, http.MethodPost, "/v0/rooms/"+roomID+"/routines/watch-pr", map[string]any{
 		"pr":               prURL,
 		"mention_actor_id": agentID,

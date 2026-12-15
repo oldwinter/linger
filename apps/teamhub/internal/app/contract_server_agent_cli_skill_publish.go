@@ -13,12 +13,8 @@ var agentCLIOperationPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0
 // The CLI packs local bytes; TeamHub keeps the same Sponsor-owned immutable
 // package publication and live Agent binding transaction as the Human API.
 func (a *App) publishAgentSkillPackage(c *gin.Context) {
-	p, ok := a.authenticatePublicAgentFile(c)
+	p, ok := a.authorizeAgentAction(c, "publish_agent_skill_package")
 	if !ok {
-		return
-	}
-	if p.IsReadOnlySweep() {
-		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Skill package publishing is forbidden under read_only_sweep policy")
 		return
 	}
 	if p.AgentType != "general" && p.AgentType != "anotherme" {

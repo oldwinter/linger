@@ -24,6 +24,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companioncrypto"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -65,7 +66,7 @@ func TestE2E_1_OfflineEd25519EntitlementAllStatesAndRedeemAntiDoubleSpend(t *tes
 
 	// Register 8 distinct accounts on the real cloud-mode companion-cloud process.
 	const racers = 8
-	cloudClient := companionclient.NewCloudClient(nil, nil, nil)
+	cloudClient := companionclient.NewCloudClientWithPolicy(nil, nil, nil, netaddr.PolicyAllowPrivate)
 	bearerTokens := make([]string, racers)
 	for i := range racers {
 		authResp, err := cloudClient.Auth(ctx, cloudProc.baseURL, "register", companionclient.CloudAuthRequest{
@@ -345,8 +346,9 @@ func TestE2E_2_DeviceAEncryptedSyncAndServerZeroPlaintextDiskScan(t *testing.T) 
 	diskA.writeFile(t, ".env", "OPENAI_API_KEY=sk-proj-envneverleaves1234567890\n")
 
 	svcA := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x22), companionclient.Options{
-		DefaultDeviceName: "MacBook-Device-A",
-		Adapters:          []companionclient.SyncSourceAdapter{diskA},
+		DefaultDeviceName:            "MacBook-Device-A",
+		Adapters:                     []companionclient.SyncSourceAdapter{diskA},
+		AllowPrivateEndpointsForTest: true,
 	})
 
 	if _, err := svcA.UpdateConfig(ctx, "ten_e2e", "acct_a", companionclient.UpdateConfigInput{
@@ -513,9 +515,10 @@ func TestE2E_3_DeviceB24WordRecoveryConcurrentConflictAndTimeMachineRollback(t *
 
 	repoA := companionclient.NewMemoryRepository()
 	svcA := companionclient.NewService(repoA, newTestSecretBox(t, 0x31), companionclient.Options{
-		DefaultDeviceName: "Device-Alpha",
-		Adapters:          []companionclient.SyncSourceAdapter{diskA},
-		Clock:             func() time.Time { return time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC) },
+		DefaultDeviceName:            "Device-Alpha",
+		Adapters:                     []companionclient.SyncSourceAdapter{diskA},
+		Clock:                        func() time.Time { return time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC) },
+		AllowPrivateEndpointsForTest: true,
 	})
 	if _, err := svcA.UpdateConfig(ctx, "ten_e2e", "acct_a", companionclient.UpdateConfigInput{
 		EndpointURL:                strPtr(proxy.URL()),
@@ -549,9 +552,10 @@ func TestE2E_3_DeviceB24WordRecoveryConcurrentConflictAndTimeMachineRollback(t *
 	}
 	repoB := companionclient.NewMemoryRepository()
 	svcB := companionclient.NewService(repoB, newTestSecretBox(t, 0x32), companionclient.Options{
-		DefaultDeviceName: "Device-Beta",
-		Adapters:          []companionclient.SyncSourceAdapter{diskB},
-		Clock:             func() time.Time { return time.Date(2026, 12, 13, 18, 10, 0, 0, time.UTC) },
+		DefaultDeviceName:            "Device-Beta",
+		Adapters:                     []companionclient.SyncSourceAdapter{diskB},
+		Clock:                        func() time.Time { return time.Date(2026, 12, 13, 18, 10, 0, 0, time.UTC) },
+		AllowPrivateEndpointsForTest: true,
 	})
 	if _, err := svcB.UpdateConfig(ctx, "ten_e2e", "acct_b", companionclient.UpdateConfigInput{
 		EndpointURL:                strPtr(proxy.URL()),
@@ -727,7 +731,9 @@ func TestE2E_4_ZeroConfigNoiseXKRelayAndInstantHostDeviceRevocation(t *testing.T
 	proxy := newObservingProxy(t, cloudProc.baseURL)
 	proxyWSURL := "ws" + strings.TrimPrefix(proxy.URL(), "http")
 
-	svc := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x41), companionclient.Options{})
+	svc := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x41), companionclient.Options{
+		AllowPrivateEndpointsForTest: true,
+	})
 	if _, err := svc.UpdateConfig(ctx, "ten_e2e", "acct_r", companionclient.UpdateConfigInput{
 		EndpointURL:  strPtr(cloudProc.baseURL),
 		Mode:         strPtr(companionclient.ModeSelfHosted),
@@ -966,7 +972,8 @@ func TestE2E_5_PublicGardenSecretScan422PublishCSPCustomDomainDNSTXTAndUnpublish
 	proCodes := cloudProc.runRedeemCreate(t, companioncrypto.PlanCompanionPro, 30, 1, 1)
 
 	svc := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x51), companionclient.Options{
-		EnvEntitlementPubKey: kid + ":" + pubB64,
+		EnvEntitlementPubKey:         kid + ":" + pubB64,
+		AllowPrivateEndpointsForTest: true,
 	})
 	if _, err := svc.UpdateConfig(ctx, "ten_e2e", "acct_g", companionclient.UpdateConfigInput{
 		EndpointURL: strPtr(proxy.URL()),
@@ -1189,8 +1196,9 @@ func TestE2E_6_AirGappedZeroByteHardBlockAndNetworkActivityAudit(t *testing.T) {
 	disk.writeFile(t, "wiki/topics/local-only.md", "# Local Note\nStays strictly on device.\n")
 
 	svc := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x61), companionclient.Options{
-		ActivityLedger: ledger,
-		Adapters:       []companionclient.SyncSourceAdapter{disk},
+		ActivityLedger:               ledger,
+		Adapters:                     []companionclient.SyncSourceAdapter{disk},
+		AllowPrivateEndpointsForTest: true,
 	})
 	scopedCtx := ledger.WithScope(ctx, networkactivity.Scope{Owner: "acct_airgap"}, nil)
 

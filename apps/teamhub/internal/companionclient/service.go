@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -36,6 +37,11 @@ type Options struct {
 	Adapters               []SyncSourceAdapter
 	ExtraEntitlementPubKey map[string][]byte
 	AutoSyncInterval       time.Duration
+	// AllowPrivateEndpointsForTest relaxes endpoint validation and dialing from
+	// netaddr.PolicyPublicOnly to netaddr.PolicyAllowPrivate for local test
+	// harnesses (such as httptest.NewServer on 127.0.0.1). Production callers
+	// must leave this false.
+	AllowPrivateEndpointsForTest bool
 }
 
 // Service owns TeamHub's local LingerX Companion workflows (config, E2EE vault
@@ -56,6 +62,7 @@ type Service struct {
 	logger                *slog.Logger
 	autoSyncInterval      time.Duration
 	autoSyncWake          chan struct{}
+	allowPrivateEndpoints bool
 
 	mu                   sync.RWMutex
 	adapters             []SyncSourceAdapter
@@ -105,14 +112,19 @@ func NewService(repo Repository, box *secretbox.Box, opts Options) *Service {
 		logger:                logger,
 		autoSyncInterval:      autoSyncInterval,
 		autoSyncWake:          make(chan struct{}, 1),
+		allowPrivateEndpoints: opts.AllowPrivateEndpointsForTest,
 		adapters:              append([]SyncSourceAdapter(nil), opts.Adapters...),
 		extraEntitlementKeys:  opts.ExtraEntitlementPubKey,
 		syncLocks:             map[string]*sync.Mutex{},
 		autoSyncDigests:       map[string]autoSyncDigest{},
 	}
-	s.cloud = NewCloudClient(opts.HTTPTransport, opts.ActivityLedger, func(ctx context.Context, _ networkactivity.Event) bool {
+	dialPolicy := netaddr.PolicyPublicOnly
+	if opts.AllowPrivateEndpointsForTest {
+		dialPolicy = netaddr.PolicyAllowPrivate
+	}
+	s.cloud = NewCloudClientWithPolicy(opts.HTTPTransport, opts.ActivityLedger, func(ctx context.Context, _ networkactivity.Event) bool {
 		return !s.IsAirGapped(ctx, "", "")
-	})
+	}, dialPolicy)
 	return s
 }
 
@@ -135,8 +147,8 @@ func (s *Service) SetAirGapChecker(checker AirGapChecker) {
 }
 
 // IsAirGapped returns true when Air-Gapped mode is active via environment
-// configuration, persisted companion_client_state.air_gapped, or an injected
-// external AirGapChecker.
+// configuration, an injected AirGapChecker, or the caller's own persisted
+// companion_client_state.air_gapped row scoped strictly to (tenantID, accountID).
 func (s *Service) IsAirGapped(ctx context.Context, tenantID, accountID string) bool {
 	if s.envAirGapped {
 		return true
@@ -147,17 +159,11 @@ func (s *Service) IsAirGapped(ctx context.Context, tenantID, accountID string) b
 	if ext != nil && ext(ctx, tenantID, accountID) {
 		return true
 	}
-	if s.repo == nil {
+	if s.repo == nil || tenantID == "" || accountID == "" {
 		return false
 	}
-	if tenantID != "" && accountID != "" {
-		state, found, err := s.repo.GetClientState(ctx, tenantID, accountID)
-		if err == nil && found && state.AirGapped {
-			return true
-		}
-	}
-	anyAirGapped, err := s.repo.HasAnyAirGapped(ctx)
-	return err == nil && anyAirGapped
+	state, found, err := s.repo.GetClientState(ctx, tenantID, accountID)
+	return err == nil && found && state.AirGapped
 }
 
 // PeerRelayLink returns the authenticated user's Companion Cloud endpoint,
@@ -255,7 +261,7 @@ func (s *Service) UpdateConfig(ctx context.Context, tenantID, accountID string, 
 			state.SyncEnabled = false
 			state.RelayEnabled = false
 		} else {
-			normalized, nErr := normalizeEndpointURL(raw)
+			normalized, nErr := s.normalizeEndpointURL(raw)
 			if nErr != nil {
 				return StatusView{}, nErr
 			}
@@ -1329,10 +1335,21 @@ func (s *Service) recordBlocked(_ context.Context, _, accountID, source, kind, h
 	s.activityLedger.RecordBlocked(networkactivity.Scope{Owner: accountID}, source, kind, host)
 }
 
+func (s *Service) normalizeEndpointURL(raw string) (string, error) {
+	if s != nil && s.allowPrivateEndpoints {
+		normalized, err := config.NormalizeCompanionEndpointWithPolicy(raw, netaddr.PolicyAllowPrivate)
+		if err != nil || normalized == "" {
+			return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
+		return normalized, nil
+	}
+	return normalizeEndpointURL(raw)
+}
+
 func normalizeEndpointURL(raw string) (string, error) {
 	normalized, err := config.NormalizeCompanionEndpoint(raw)
 	if err != nil || normalized == "" {
-		return "", fmt.Errorf("%w: endpoint_url must be an absolute http or https URL without credentials, query, or fragment", ErrInvalidConfig)
+		return "", fmt.Errorf("%w: endpoint_url must be a public absolute http or https URL without credentials, query, or fragment", ErrInvalidConfig)
 	}
 	return normalized, nil
 }

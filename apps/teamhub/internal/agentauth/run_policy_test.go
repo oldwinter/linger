@@ -147,6 +147,29 @@ func TestExternalNonOwnerBlockedActions(t *testing.T) {
 		"delete_webhook",
 		"create_agent",
 		"update_agent",
+		"send_direct_message",
+		"read_agent_messages",
+		"search_agent_messages",
+		"publish_agent_skill_package",
+		"create_routine",
+		"update_routine",
+		"delete_routine",
+		"enable_routine",
+		"pause_routine",
+		"run_routine",
+		"get_personal_profile",
+		"get_personal_goals",
+		"get_account_profile",
+		"list_mcp_servers",
+		"list_webhooks",
+		"get_webhook",
+		"list_webhook_deliveries",
+		"get_look_around_config",
+		"list_look_around_suggestions",
+		"create_look_around_suggestion",
+		"list_external_askers",
+		"list_external_channel_bindings",
+		"list_external_conversation_links",
 	} {
 		if !externalNonOwnerBlockedAction(blocked) {
 			t.Errorf("externalNonOwnerBlockedAction(%q) = false, want true", blocked)
@@ -413,6 +436,100 @@ func TestLegacyNonPlacementRunClaimCannotBypassActiveRestrictedRun(t *testing.T)
 			}
 			if gotAllowed := businessCapability(auth, tc.action); gotAllowed != tc.wantAllowed {
 				t.Fatalf("businessCapability(%q)=%v, want %v (auth=%+v)", tc.action, gotAllowed, tc.wantAllowed, auth)
+			}
+		})
+	}
+}
+
+func TestLegacyHeaderOmissionBlocksNonStage1ReadsDuringActiveTaintedRun(t *testing.T) {
+	t.Parallel()
+	taintedJSON := []byte(`{"tainted":true,"asker_display_name":"External Mallory","link_id":"link_mallory_1"}`)
+
+	for _, action := range []string{
+		"list_agent_files",
+		"download_agent_file",
+		"download_agent_document_asset",
+		"list_tracking_items",
+		"read_agent_messages",
+		"search_agent_messages",
+		"get_personal_profile",
+		"get_personal_goals",
+		"get_account_profile",
+		"list_mcp_servers",
+		"get_look_around_config",
+		"list_look_around_suggestions",
+		"list_external_askers",
+		"list_external_channel_bindings",
+		"list_external_conversation_links",
+	} {
+		t.Run(action+"_tainted_blocked", func(t *testing.T) {
+			t.Parallel()
+			policy, ok := LookupActionPolicy(action)
+			if !ok {
+				t.Fatalf("missing policy for %q", action)
+			}
+			tx := stubRunPolicyTx{
+				queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+					switch {
+					case strings.Contains(sql, "FROM agent_look_around_configs"):
+						return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+					case strings.Contains(sql, "FROM agent_local_runs run"):
+						return stubRunPolicyRow{scanFn: func(dest ...any) error {
+							*(dest[0].(*string)) = "local-run-tainted-1"
+							*(dest[1].(*[]byte)) = taintedJSON
+							return nil
+						}}
+					default:
+						t.Fatalf("unexpected SQL query: %s", sql)
+						return nil
+					}
+				},
+			}
+			auth := Authorization{
+				PolicyMode: agentcredential.PolicyModeDefault,
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentActorID:             "actor_agent_1",
+					AgentType:                "anotherme",
+					PlacementBound:           false,
+					UserArtifactOwnerActorID: "actor_owner_1",
+				},
+			}
+			err := enforceStage1LegacyRunBinding(context.Background(), tx, &auth, action, policy)
+			if err == nil {
+				t.Fatalf("expected ErrExternalNonOwnerForbidden for %q without context headers during active tainted run, got nil", action)
+			}
+			if !strings.Contains(err.Error(), "forbidden") {
+				t.Fatalf("unexpected err for %q: %v", action, err)
+			}
+			if !auth.ExternalAttribution.ExternalNonOwner {
+				t.Fatalf("expected ExternalAttribution.ExternalNonOwner=true for %q", action)
+			}
+		})
+
+		t.Run(action+"_clean_allowed", func(t *testing.T) {
+			t.Parallel()
+			policy, ok := LookupActionPolicy(action)
+			if !ok {
+				t.Fatalf("missing policy for %q", action)
+			}
+			tx := stubRunPolicyTx{
+				queryRowFn: func(_ context.Context, _ string, _ ...any) pgx.Row {
+					return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+				},
+			}
+			auth := Authorization{
+				PolicyMode: agentcredential.PolicyModeDefault,
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentActorID:             "actor_agent_1",
+					AgentType:                "anotherme",
+					PlacementBound:           false,
+					UserArtifactOwnerActorID: "actor_owner_1",
+				},
+			}
+			if err := enforceStage1LegacyRunBinding(context.Background(), tx, &auth, action, policy); err != nil {
+				t.Fatalf("expected clean legacy call for %q to succeed, got %v", action, err)
 			}
 		})
 	}

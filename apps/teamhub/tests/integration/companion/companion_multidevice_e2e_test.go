@@ -136,9 +136,10 @@ func TestE2E_7_CrossDeviceAutoDiscoverVaultWithoutVaultIDAndRealAgentBundleDelta
 	}
 	repoA := companionclient.NewMemoryRepository()
 	svcA := companionclient.NewService(repoA, newTestSecretBox(t, 0x71), companionclient.Options{
-		DefaultDeviceName: "MacBook-A",
-		Adapters:          []companionclient.SyncSourceAdapter{companionclient.NewAgentPackageSyncAdapter(bridgeA)},
-		AutoSyncInterval:  40 * time.Millisecond,
+		DefaultDeviceName:            "MacBook-A",
+		Adapters:                     []companionclient.SyncSourceAdapter{companionclient.NewAgentPackageSyncAdapter(bridgeA)},
+		AutoSyncInterval:             40 * time.Millisecond,
+		AllowPrivateEndpointsForTest: true,
 	})
 
 	// 1. Offline-first generate -> lock -> unlock round-trip (#1095) BEFORE cloud login.
@@ -180,9 +181,10 @@ func TestE2E_7_CrossDeviceAutoDiscoverVaultWithoutVaultIDAndRealAgentBundleDelta
 	// 3. Device B starts empty, logs in, and unlocks WITHOUT providing VaultID!
 	bridgeB := newE2ERealAgentPackageBridge()
 	svcB := companionclient.NewService(companionclient.NewMemoryRepository(), newTestSecretBox(t, 0x72), companionclient.Options{
-		DefaultDeviceName: "MacBook-B",
-		Adapters:          []companionclient.SyncSourceAdapter{companionclient.NewAgentPackageSyncAdapter(bridgeB)},
-		AutoSyncInterval:  40 * time.Millisecond,
+		DefaultDeviceName:            "MacBook-B",
+		Adapters:                     []companionclient.SyncSourceAdapter{companionclient.NewAgentPackageSyncAdapter(bridgeB)},
+		AutoSyncInterval:             40 * time.Millisecond,
+		AllowPrivateEndpointsForTest: true,
 	})
 	if _, err := svcB.UpdateConfig(ctx, "ten_e2e7", "acct_b", companionclient.UpdateConfigInput{
 		EndpointURL:                strPtr(cloudProc.baseURL),

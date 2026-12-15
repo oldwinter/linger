@@ -22,7 +22,8 @@ var allKnownBusinessActions = []string{
 	"send_task", "show_fragment", "stop_task", "update_routine", "update_task",
 	"upload_artifact_tree", "upload_artifacts",
 	"add_room_member", "create_agent", "dispatch_agent", "get_agent", "update_agent",
-	"export_agent_package", "import_agent_package", "list_connected_apps",
+	"export_agent_package", "import_agent_package", "publish_agent_skill_package", "list_connected_apps",
+	"read_agent_messages", "search_agent_messages",
 	"search_app_tools", "execute_app_tool", "manage_auto_reminders",
 	"get_personal_profile", "write_personal_profile", "start_personal_profile_build",
 	"get_account_profile", "update_account_profile",
@@ -87,6 +88,8 @@ var readOnlySweepAllowlist = map[string]bool{
 	"list_external_channel_bindings":   true,
 	"list_external_conversation_links": true,
 	"get_document_comment_thread":      true,
+	"read_agent_messages":              true,
+	"search_agent_messages":            true,
 }
 
 func isOracleValidReceiptComponent(value string, maxBytes int) bool {
@@ -243,6 +246,15 @@ func TestPropertyExternalNonOwnerAndStage1ActionPolicy(t *testing.T) {
 		"ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
 		"request_computer_permission", "request_browser_connection",
 		"add_room_member", "hand_off_to_room", "create_room", "create_team_md",
+		"send_direct_message", "read_agent_messages", "search_agent_messages",
+		"publish_agent_skill_package",
+		"create_routine", "update_routine", "delete_routine",
+		"enable_routine", "pause_routine", "run_routine",
+		"get_personal_profile", "get_personal_goals", "get_account_profile",
+		"list_mcp_servers",
+		"list_webhooks", "get_webhook", "list_webhook_deliveries",
+		"get_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion",
+		"list_external_askers", "list_external_channel_bindings", "list_external_conversation_links",
 	}
 
 	sensitiveStage1Actions := []string{

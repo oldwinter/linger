@@ -182,7 +182,7 @@ func TestUnlockRejectsFreshUninitializedVault(t *testing.T) {
 
 	// Case 2: Authenticated self-hosted device against cloud with 0 vaults.
 	cloud := newMockCompanionCloud(t)
-	onlineSvc := NewService(NewMemoryRepository(), box, Options{})
+	onlineSvc := NewService(NewMemoryRepository(), box, Options{AllowPrivateEndpointsForTest: true})
 	if _, err := onlineSvc.UpdateConfig(ctx, "ten_fresh", "acct_online", UpdateConfigInput{
 		EndpointURL: strPtr(cloud.server.URL),
 		Mode:        strPtr(ModeSelfHosted),
@@ -398,9 +398,10 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 		UpdatedAt: time.Now().UTC(),
 	})
 	svcA := NewService(NewMemoryRepository(), box, Options{
-		Adapters:               []SyncSourceAdapter{adapterA},
-		ExtraEntitlementPubKey: map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
-		AutoSyncInterval:       25 * time.Millisecond,
+		Adapters:                     []SyncSourceAdapter{adapterA},
+		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+		AutoSyncInterval:             25 * time.Millisecond,
+		AllowPrivateEndpointsForTest: true,
 	})
 	if _, err := svcA.UpdateConfig(ctx, "ten_auto", "acct_a", UpdateConfigInput{
 		EndpointURL: strPtr(cloud.server.URL),
@@ -423,9 +424,10 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 
 	adapterB := newMemorySyncAdapter("wiki")
 	svcB := NewService(NewMemoryRepository(), box, Options{
-		Adapters:               []SyncSourceAdapter{adapterB},
-		ExtraEntitlementPubKey: map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
-		AutoSyncInterval:       25 * time.Millisecond,
+		Adapters:                     []SyncSourceAdapter{adapterB},
+		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+		AutoSyncInterval:             25 * time.Millisecond,
+		AllowPrivateEndpointsForTest: true,
 	})
 	if _, err := svcB.UpdateConfig(ctx, "ten_auto", "acct_b", UpdateConfigInput{
 		EndpointURL: strPtr(cloud.server.URL),

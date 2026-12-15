@@ -66,6 +66,11 @@ func (a *App) updateCompanionConfig(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Companion config update is invalid")
 		return
 	}
+	if req.EndpointUrl != nil || req.CustomEntitlementPublicKey != nil {
+		if !a.requireEnterpriseOrgAdmin(c, "member_companion_endpoint_denied", "only organization administrators can configure a custom Companion endpoint") {
+			return
+		}
+	}
 	var modePtr *string
 	if req.Mode != nil {
 		m := string(*req.Mode)

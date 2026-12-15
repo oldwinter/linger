@@ -179,7 +179,8 @@ func TestCompanionSyncWave2Breakpoints(t *testing.T) {
 		repo := NewMemoryRepository()
 		box := testBox(t)
 		svc := NewService(repo, box, Options{
-			ExtraEntitlementPubKey: map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+			ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+			AllowPrivateEndpointsForTest: true,
 			Adapters: []SyncSourceAdapter{
 				NewAgentPackageSyncAdapter(bridge),
 				NewWikiSyncAdapter(wiki),

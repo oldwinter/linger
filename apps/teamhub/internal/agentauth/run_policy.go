@@ -125,7 +125,10 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 	}
 
 	if !policyStage1SensitiveWrite(ctx, action, policy) {
-		if !matchedActiveTarget && !policy.ExternalNonOwnerAllowed && auth.Target.Kind != "" {
+		if !matchedActiveTarget && !policy.ExternalNonOwnerAllowed {
+			if auth.Target.Kind == "" {
+				return checkLegacyActiveRestrictedRun(ctx, tx, auth)
+			}
 			return applyActiveRestrictedRunForTarget(ctx, tx, auth)
 		}
 		return nil
@@ -188,6 +191,36 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 		return applyActiveRestrictedRunForTarget(ctx, tx, auth)
 	}
 	return nil
+}
+
+func checkLegacyActiveRestrictedRun(ctx context.Context, tx pgx.Tx, auth *Authorization) error {
+	var (
+		runID    string
+		taintRaw []byte
+	)
+	err := tx.QueryRow(ctx, `SELECT run.run_id, run.external_taint
+ FROM agent_local_runs run
+ JOIN agent_execution_contexts exec ON exec.context_key = run.context_key
+ WHERE exec.tenant_id = $1
+   AND exec.agent_actor_id = $2
+   AND run.status = 'running'
+   AND run.external_taint IS NOT NULL
+   AND (run.external_taint->>'tainted')::boolean IS TRUE
+ ORDER BY run.started_at DESC NULLS LAST, run.run_id DESC
+ LIMIT 1`, auth.TenantID, auth.AgentActorID).Scan(&runID, &taintRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	auth.RunID = runID
+	if taint := agentcredential.ParseExternalTaintJSON(taintRaw); taint.Tainted {
+		auth.ExternalAttribution = externalAttributionFromTaint(taint)
+	} else {
+		auth.ExternalAttribution.ExternalNonOwner = true
+	}
+	return ErrExternalNonOwnerForbidden
 }
 
 func applyActiveRestrictedRunForTarget(ctx context.Context, tx pgx.Tx, auth *Authorization) error {

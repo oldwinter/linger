@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 200 {
-		t.Fatalf("expected 200 actions (199 prior + 1 quiet automation report_routine_source_failure) in policy table, got %d", len(all))
+	if len(all) != 203 {
+		t.Fatalf("expected 203 actions (200 prior + read_agent_messages, search_agent_messages, publish_agent_skill_package) in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("manage_event_listener_routine"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected manage_event_listener_routine policy: ok=%v policy=%+v", ok, policy)
@@ -56,9 +56,25 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 			t.Fatalf("unexpected AnotherMe-only Tier A policy for %q: ok=%v policy=%+v", anotherMeOnlyRead, ok, policy)
 		}
 	}
-	for _, fileRead := range []string{"list_agent_files", "download_agent_file", "download_agent_document_asset"} {
+	for _, fileRead := range []string{"list_agent_files", "download_agent_file", "download_agent_document_asset", "read_agent_messages", "search_agent_messages"} {
 		if policy, ok := LookupActionPolicy(fileRead); !ok || policy.Tier != ActionTierLegacy || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.Stage1SensitiveWrite {
-			t.Fatalf("unexpected file read policy for %q: ok=%v policy=%+v", fileRead, ok, policy)
+			t.Fatalf("unexpected read policy for %q: ok=%v policy=%+v", fileRead, ok, policy)
+		}
+	}
+	if policy, ok := LookupActionPolicy("publish_agent_skill_package"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+		t.Fatalf("unexpected publish_agent_skill_package policy: ok=%v policy=%+v", ok, policy)
+	}
+	for _, extBlocked := range []string{
+		"send_direct_message",
+		"create_routine", "update_routine", "delete_routine", "enable_routine", "pause_routine", "run_routine",
+		"get_personal_profile", "get_personal_goals", "get_account_profile",
+		"list_mcp_servers",
+		"list_webhooks", "get_webhook", "list_webhook_deliveries",
+		"get_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion",
+		"list_external_askers", "list_external_channel_bindings", "list_external_conversation_links",
+	} {
+		if policy, ok := LookupActionPolicy(extBlocked); !ok || policy.ExternalNonOwnerAllowed {
+			t.Fatalf("%s must forbid ExternalNonOwner: ok=%v policy=%+v", extBlocked, ok, policy)
 		}
 	}
 	for _, fileWrite := range []string{"replace_agent_document_body", "upload_agent_document_asset"} {

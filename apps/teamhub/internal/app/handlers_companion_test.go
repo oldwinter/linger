@@ -18,6 +18,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companioncrypto"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -204,7 +205,7 @@ func TestCompanionHandlersRelayInjectionAndAirGappedCutoff(t *testing.T) {
 	}))
 	defer cloudSrv.Close()
 
-	a, _ := newTestCompanionApp(t, companionclient.Options{})
+	a, _ := newTestCompanionApp(t, companionclient.Options{AllowPrivateEndpointsForTest: true})
 
 	// Configure Companion Cloud + enable Companion Relay.
 	cfgBody, _ := json.Marshal(map[string]any{
@@ -244,8 +245,30 @@ func TestCompanionHandlersRelayInjectionAndAirGappedCutoff(t *testing.T) {
 	if recAir.Code != http.StatusOK {
 		t.Fatalf("PATCH air_gapped=true = %d %s", recAir.Code, recAir.Body.String())
 	}
-	if len(a.mobileGateway.Relays()) != 0 || !a.mobileGateway.IsAirGapped() {
-		t.Fatalf("air_gapped=true did not clear mobileGateway relays: relays=%+v airGapped=%v", a.mobileGateway.Relays(), a.mobileGateway.IsAirGapped())
+	if len(a.mobileGateway.Relays()) != 0 {
+		t.Fatalf("air_gapped=true did not clear mobileGateway relays: relays=%+v", a.mobileGateway.Relays())
+	}
+	if a.mobileGateway.IsAirGapped() {
+		t.Fatal("personal air_gapped=true must not globally air-gap mobileGateway for other users")
+	}
+	// Another user in the same tenant remains unaffected by acct_1's personal air_gapped=true.
+	cOther, recOther := companionGinContext(http.MethodGet, "/v0/tenants/tenant_1/companion/status", "")
+	cOther.Set(principalKey, principal{
+		Session: store.GetActiveSessionRow{
+			AccountID:     "acct_2",
+			HumanTenantID: "tenant_1",
+		},
+	})
+	a.getCompanionStatus(cOther)
+	if recOther.Code != http.StatusOK {
+		t.Fatalf("GET status for acct_2 = %d %s", recOther.Code, recOther.Body.String())
+	}
+	var otherStatus httpapi.CompanionStatusResponse
+	if err := json.Unmarshal(recOther.Body.Bytes(), &otherStatus); err != nil {
+		t.Fatal(err)
+	}
+	if otherStatus.AirGapped {
+		t.Fatalf("acct_1 personal air_gapped leaked to acct_2: %+v", otherStatus)
 	}
 
 	cSync, recSync := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/sync", "")
@@ -333,5 +356,66 @@ func TestCompanionRecoveryPhraseHandlerVaultIDAndErrorMapping(t *testing.T) {
 	}
 	if !unlockResp.Unlocked || unlockResp.VaultId != genResp.VaultId || unlockResp.VerifyTag != genResp.VerifyTag {
 		t.Fatalf("unexpected unlock response: %+v (want vault=%s tag=%s)", unlockResp, genResp.VaultId, genResp.VerifyTag)
+	}
+}
+
+func TestCompanionUpdateConfigEnterpriseAdminOnlyEndpointAndSSRFReject(t *testing.T) {
+	t.Parallel()
+	a, _ := newTestCompanionApp(t, companionclient.Options{})
+	a.cfg.Enterprise.Mode = true
+	a.enterprise = ent.New(ent.NewMemoryRepository(), ent.Config{Enterprise: a.cfg.Enterprise}, ent.Options{})
+
+	// 1. Enterprise RoleMember cannot set a custom Companion endpoint_url (403 FORBIDDEN).
+	cMember, recMember := companionGinContext(http.MethodPatch, "/v0/tenants/tenant_1/companion/config",
+		`{"endpoint_url":"https://companion.example.com","mode":"self_hosted"}`)
+	cMember.Set(principalKey, principal{
+		Session: store.GetActiveSessionRow{AccountID: "acct_member", HumanTenantID: "tenant_1"},
+		OrgID:   "org_1",
+		OrgRole: ent.RoleMember,
+	})
+	a.updateCompanionConfig(cMember)
+	if recMember.Code != http.StatusForbidden {
+		t.Fatalf("enterprise RoleMember PATCH endpoint_url = %d %s, want 403", recMember.Code, recMember.Body.String())
+	}
+
+	// 2. Enterprise RoleMember CAN still toggle personal air_gapped=true without touching endpoint_url.
+	cMemberAir, recMemberAir := companionGinContext(http.MethodPatch, "/v0/tenants/tenant_1/companion/config",
+		`{"air_gapped":true}`)
+	cMemberAir.Set(principalKey, principal{
+		Session: store.GetActiveSessionRow{AccountID: "acct_member", HumanTenantID: "tenant_1"},
+		OrgID:   "org_1",
+		OrgRole: ent.RoleMember,
+	})
+	a.updateCompanionConfig(cMemberAir)
+	if recMemberAir.Code != http.StatusOK {
+		t.Fatalf("enterprise RoleMember PATCH air_gapped = %d %s, want 200", recMemberAir.Code, recMemberAir.Body.String())
+	}
+
+	// 3. Enterprise RoleOwner still cannot set an SSRF endpoint (IMDS or loopback -> 400).
+	for _, badEndpoint := range []string{"http://169.254.169.254", "http://127.0.0.1:8080"} {
+		body, _ := json.Marshal(map[string]any{"endpoint_url": badEndpoint, "mode": "self_hosted"})
+		cOwner, recOwner := companionGinContext(http.MethodPatch, "/v0/tenants/tenant_1/companion/config", string(body))
+		cOwner.Set(principalKey, principal{
+			Session: store.GetActiveSessionRow{AccountID: "acct_owner", HumanTenantID: "tenant_1"},
+			OrgID:   "org_1",
+			OrgRole: ent.RoleOwner,
+		})
+		a.updateCompanionConfig(cOwner)
+		if recOwner.Code != http.StatusBadRequest {
+			t.Fatalf("enterprise RoleOwner PATCH SSRF %q = %d %s, want 400", badEndpoint, recOwner.Code, recOwner.Body.String())
+		}
+	}
+
+	// 4. Enterprise RoleOwner can set a valid public HTTPS endpoint.
+	cOwnerOK, recOwnerOK := companionGinContext(http.MethodPatch, "/v0/tenants/tenant_1/companion/config",
+		`{"endpoint_url":"https://companion.example.com","mode":"self_hosted"}`)
+	cOwnerOK.Set(principalKey, principal{
+		Session: store.GetActiveSessionRow{AccountID: "acct_owner", HumanTenantID: "tenant_1"},
+		OrgID:   "org_1",
+		OrgRole: ent.RoleOwner,
+	})
+	a.updateCompanionConfig(cOwnerOK)
+	if recOwnerOK.Code != http.StatusOK {
+		t.Fatalf("enterprise RoleOwner PATCH public endpoint = %d %s, want 200", recOwnerOK.Code, recOwnerOK.Body.String())
 	}
 }

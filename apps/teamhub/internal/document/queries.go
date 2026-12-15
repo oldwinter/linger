@@ -312,6 +312,7 @@ func listIDs(ctx context.Context, tx pgx.Tx, input ListInput, cursor *cursorStat
 		FROM documents document
 		JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
 		                    AND principal.tenant_id=document.tenant_id
+		JOIN LATERAL resolve_human_document_access_v2($1,document.id) access ON access.can_read
 		LEFT JOIN document_recent_opens recent ON recent.document_id=document.id
 		WHERE document.status='active'
 		  AND ($2<>'recent' OR recent.document_id IS NOT NULL)
@@ -467,6 +468,7 @@ func searchHits(ctx context.Context, tx pgx.Tx, input SearchInput, cursor *curso
 		    FROM documents document
 		    JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
 		                        AND principal.tenant_id=document.tenant_id
+		    JOIN LATERAL resolve_human_document_access_v2($1,document.id) access ON access.can_read
 		    JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
 		    JOIN actors creator ON creator.id=document.creator_actor_id AND creator.tenant_id=document.tenant_id
 		    WHERE document.status='active'

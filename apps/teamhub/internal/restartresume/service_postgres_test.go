@@ -929,8 +929,10 @@ func TestManualResumeEnforcesAllSixSafetyInvariantsAndRejectsControlChars(t *tes
 
 	// 5. alter_ego Task execution context must block manual resume.
 	aeKey := "alter_ego:" + f.agentManagementID + ":task_rr_1"
-	f.mustExec(`INSERT INTO agent_execution_contexts (context_key, tenant_id, agent_actor_id, agent_management_id, context_kind, target_residency, room_id, membership_epoch_id, room_kind) VALUES ($1, $2, $3, $4, 'alter_ego', 'active', $5, 'ep_agent_1', 'collaboration')`,
-		aeKey, f.tenantID, f.agentActorID, f.agentManagementID, f.roomID)
+	f.mustExec(`INSERT INTO work_items (id, tenant_id, number, kind, title, created_by_actor_id, updated_by_actor_id) VALUES ('task_rr_1', $1, 1, 'task', 'Delegated task', $2, $2)`,
+		f.tenantID, f.humanActorID)
+	f.mustExec(`INSERT INTO agent_execution_contexts (context_key, tenant_id, agent_actor_id, agent_management_id, context_kind, target_residency, task_id) VALUES ($1, $2, $3, $4, 'alter_ego', 'active', 'task_rr_1')`,
+		aeKey, f.tenantID, f.agentActorID, f.agentManagementID)
 	f.seedRunInContext(aeKey, f.roomID, "run-alter-ego", "msg-alter-ego", "foreground", false, tRecent, tRecent)
 	assertNotResumable("alter_ego_context", f.roomID, "run-alter-ego")
 
