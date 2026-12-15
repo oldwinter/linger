@@ -36,6 +36,18 @@ function findLongestPrefix(key, prefixes) {
   return matched;
 }
 
+function parseNowMs(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return value.getTime();
+  }
+  if (typeof value === "string") {
+    const parsed = parseTimestamp(value);
+    if (parsed > 0) return parsed;
+  }
+  return Date.now();
+}
+
 /**
  * Computes which caches to keep and which to delete without performing I/O.
  */
@@ -47,6 +59,11 @@ export function planCachePrune(caches, options) {
     dropPrefixes = [],
     dropIfPresent = [],
     pruneTagCaches = false,
+    pruneOrphanedRefs = false,
+    activeBranchRefs = null,
+    openPullNumbers = null,
+    nonRefMaxAgeHours = null,
+    now = Date.now(),
     currentRef = "",
   } = options;
 
@@ -166,6 +183,67 @@ export function planCachePrune(caches, options) {
     }
   }
 
+  // 5. Optionally prune orphaned non-target refs (closed/merged PRs and deleted
+  // branches) and stale non-target ref caches past nonRefMaxAgeHours so PR and
+  // feature-branch caches cannot accumulate past GitHub's 10 GiB quota.
+  const activeBranchSet =
+    pruneOrphanedRefs && activeBranchRefs !== null
+      ? new Set(activeBranchRefs)
+      : null;
+  const openPullSet =
+    pruneOrphanedRefs && openPullNumbers !== null
+      ? new Set([...openPullNumbers].map((num) => String(num)))
+      : null;
+  const maxAgeMs =
+    typeof nonRefMaxAgeHours === "number" &&
+    Number.isFinite(nonRefMaxAgeHours) &&
+    nonRefMaxAgeHours > 0
+      ? nonRefMaxAgeHours * 60 * 60 * 1000
+      : null;
+  const nowMs = maxAgeMs !== null ? parseNowMs(now) : 0;
+
+  if (activeBranchSet !== null || openPullSet !== null || maxAgeMs !== null) {
+    for (const cache of caches) {
+      if (deleteById.has(cache.id)) continue;
+      const cacheRef = String(cache.ref ?? "");
+      if (!cacheRef || cacheRef === ref) continue;
+      if (currentRef && cacheRef === currentRef) continue;
+      if (cacheRef.startsWith("refs/tags/")) continue;
+
+      const pullMatch = /^refs\/pull\/(\d+)\//.exec(cacheRef);
+      if (pullMatch) {
+        if (openPullSet !== null && !openPullSet.has(pullMatch[1])) {
+          deleteById.set(cache.id, {
+            ...cache,
+            reason: `closed-pr:${cacheRef}`,
+          });
+          continue;
+        }
+      } else if (cacheRef.startsWith("refs/heads/")) {
+        if (activeBranchSet !== null && !activeBranchSet.has(cacheRef)) {
+          deleteById.set(cache.id, {
+            ...cache,
+            reason: `deleted-branch:${cacheRef}`,
+          });
+          continue;
+        }
+      }
+
+      if (maxAgeMs !== null) {
+        const lastActivityMs = Math.max(
+          parseTimestamp(cache.last_accessed_at),
+          parseTimestamp(cache.created_at),
+        );
+        if (lastActivityMs > 0 && nowMs - lastActivityMs >= maxAgeMs) {
+          deleteById.set(cache.id, {
+            ...cache,
+            reason: `stale-non-ref:${cacheRef}`,
+          });
+        }
+      }
+    }
+  }
+
   const toDelete = [...deleteById.values()].sort(
     (a, b) => Number(a.id ?? 0) - Number(b.id ?? 0),
   );
@@ -223,6 +301,86 @@ export async function listCaches({
   return caches;
 }
 
+async function listPaginatedArray({
+  apiUrl = DEFAULT_API_URL,
+  endpoint,
+  token,
+  fetchImpl = fetch,
+  label,
+}) {
+  const baseUrl = apiUrl.replace(/\/+$/, "");
+  const separator = endpoint.includes("?") ? "&" : "?";
+  const items = [];
+  let complete = false;
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const url = `${baseUrl}${endpoint}${separator}per_page=${DEFAULT_PER_PAGE}&page=${page}`;
+    const response = await fetchImpl(url, {
+      method: "GET",
+      headers: buildHeaders(token),
+    });
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new Error(
+        `Failed to list ${label} (HTTP ${response.status}): ${body.slice(0, 300)}`,
+      );
+    }
+    const pageItems = await response.json();
+    if (!Array.isArray(pageItems)) {
+      throw new Error(`Unexpected response listing ${label}`);
+    }
+    items.push(...pageItems);
+    if (pageItems.length < DEFAULT_PER_PAGE) {
+      complete = true;
+      break;
+    }
+  }
+  return { items, complete };
+}
+
+export async function listActiveBranchRefs({
+  apiUrl = DEFAULT_API_URL,
+  repository,
+  token,
+  fetchImpl = fetch,
+}) {
+  const { items, complete } = await listPaginatedArray({
+    apiUrl,
+    endpoint: `/repos/${repository}/branches`,
+    token,
+    fetchImpl,
+    label: "repository branches",
+  });
+  const refs = new Set();
+  for (const branch of items) {
+    if (typeof branch?.name === "string" && branch.name.length > 0) {
+      refs.add(`refs/heads/${branch.name}`);
+    }
+  }
+  return { refs, complete };
+}
+
+export async function listOpenPullNumbers({
+  apiUrl = DEFAULT_API_URL,
+  repository,
+  token,
+  fetchImpl = fetch,
+}) {
+  const { items, complete } = await listPaginatedArray({
+    apiUrl,
+    endpoint: `/repos/${repository}/pulls?state=open`,
+    token,
+    fetchImpl,
+    label: "open pull requests",
+  });
+  const pullNumbers = new Set();
+  for (const pull of items) {
+    if (typeof pull?.number === "number" && Number.isInteger(pull.number)) {
+      pullNumbers.add(String(pull.number));
+    }
+  }
+  return { pullNumbers, complete };
+}
+
 export async function deleteCache({
   apiUrl = DEFAULT_API_URL,
   repository,
@@ -258,6 +416,8 @@ export function parseArgs(argv) {
     dropPrefixes: [],
     dropIfPresent: [],
     pruneTagCaches: false,
+    pruneOrphanedRefs: false,
+    nonRefMaxAgeHours: null,
     currentRef: "",
     dryRun: false,
     strict: false,
@@ -311,6 +471,20 @@ export function parseArgs(argv) {
       case "--prune-tag-caches":
         options.pruneTagCaches = true;
         break;
+      case "--prune-orphaned-refs":
+        options.pruneOrphanedRefs = true;
+        break;
+      case "--prune-non-ref-max-age-hours": {
+        const raw = nextValue();
+        const hours = Number(raw);
+        if (!Number.isFinite(hours) || hours <= 0) {
+          throw new Error(
+            `--prune-non-ref-max-age-hours must be a positive number (got ${raw})`,
+          );
+        }
+        options.nonRefMaxAgeHours = hours;
+        break;
+      }
       case "--current-ref":
         options.currentRef = nextValue();
         break;
@@ -328,10 +502,12 @@ export function parseArgs(argv) {
   if (
     options.keepLatestPrefixes.length === 0 &&
     options.dropPrefixes.length === 0 &&
-    options.dropIfPresent.length === 0
+    options.dropIfPresent.length === 0 &&
+    !options.pruneOrphanedRefs &&
+    options.nonRefMaxAgeHours === null
   ) {
     throw new Error(
-      "At least one of --keep-latest, --drop-prefix, or --drop-if-present is required",
+      "At least one of --keep-latest, --drop-prefix, --drop-if-present, --prune-orphaned-refs, or --prune-non-ref-max-age-hours is required",
     );
   }
 
@@ -361,7 +537,61 @@ export async function runPrune(
   }
 
   const caches = await listCaches({ apiUrl, repository, token, fetchImpl });
-  const plan = planCachePrune(caches, options);
+
+  let activeBranchRefs = options.activeBranchRefs ?? null;
+  let openPullNumbers = options.openPullNumbers ?? null;
+  const targetRef = options.ref ?? "refs/heads/main";
+  if (options.pruneOrphanedRefs) {
+    if (activeBranchRefs === null) {
+      try {
+        const result = await listActiveBranchRefs({
+          apiUrl,
+          repository,
+          token,
+          fetchImpl,
+        });
+        if (
+          result.complete &&
+          (!targetRef.startsWith("refs/heads/") || result.refs.has(targetRef))
+        ) {
+          activeBranchRefs = result.refs;
+        } else {
+          warn(
+            "::warning::Skipping deleted-branch cache pruning because branch listing was incomplete.",
+          );
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        warn(`::warning::Skipping deleted-branch cache pruning: ${message}`);
+      }
+    }
+    if (openPullNumbers === null) {
+      try {
+        const result = await listOpenPullNumbers({
+          apiUrl,
+          repository,
+          token,
+          fetchImpl,
+        });
+        if (result.complete) {
+          openPullNumbers = result.pullNumbers;
+        } else {
+          warn(
+            "::warning::Skipping closed-PR cache pruning because open PR listing was incomplete.",
+          );
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        warn(`::warning::Skipping closed-PR cache pruning: ${message}`);
+      }
+    }
+  }
+
+  const plan = planCachePrune(caches, {
+    ...options,
+    activeBranchRefs,
+    openPullNumbers,
+  });
 
   log(
     `Actions cache inventory: ${caches.length} entries (${formatMiB(plan.totalBytesBefore)}), planned deletions: ${plan.toDelete.length} (${formatMiB(plan.bytesToFree)}).`,

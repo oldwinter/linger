@@ -19,9 +19,28 @@ export interface PruneOptions {
   readonly dropPrefixes?: readonly string[];
   readonly dropIfPresent?: readonly DropIfPresentRule[];
   readonly pruneTagCaches?: boolean;
+  readonly pruneOrphanedRefs?: boolean;
+  readonly activeBranchRefs?: Iterable<string> | null;
+  readonly openPullNumbers?: Iterable<number | string> | null;
+  readonly nonRefMaxAgeHours?: number | null;
+  readonly now?: number | string | Date;
   readonly currentRef?: string;
   readonly dryRun?: boolean;
   readonly strict?: boolean;
+}
+
+export interface ParsedPruneArgs {
+  readonly ref: string;
+  readonly keep: number;
+  readonly keepLatestPrefixes: string[];
+  readonly dropPrefixes: string[];
+  readonly dropIfPresent: DropIfPresentRule[];
+  readonly pruneTagCaches: boolean;
+  readonly pruneOrphanedRefs: boolean;
+  readonly nonRefMaxAgeHours: number | null;
+  readonly currentRef: string;
+  readonly dryRun: boolean;
+  readonly strict: boolean;
 }
 
 export interface PlannedCacheDeletion extends ActionsCacheEntry {
@@ -50,9 +69,7 @@ export declare function planCachePrune(
   options: PruneOptions,
 ): PrunePlan;
 
-export declare function parseArgs(
-  argv: readonly string[],
-): Required<PruneOptions>;
+export declare function parseArgs(argv: readonly string[]): ParsedPruneArgs;
 
 export declare function listCaches(params: {
   readonly apiUrl?: string;
@@ -60,6 +77,20 @@ export declare function listCaches(params: {
   readonly token: string;
   readonly fetchImpl?: typeof fetch;
 }): Promise<ActionsCacheEntry[]>;
+
+export declare function listActiveBranchRefs(params: {
+  readonly apiUrl?: string;
+  readonly repository: string;
+  readonly token: string;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<{ readonly refs: Set<string>; readonly complete: boolean }>;
+
+export declare function listOpenPullNumbers(params: {
+  readonly apiUrl?: string;
+  readonly repository: string;
+  readonly token: string;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<{ readonly pullNumbers: Set<string>; readonly complete: boolean }>;
 
 export declare function deleteCache(params: {
   readonly apiUrl?: string;

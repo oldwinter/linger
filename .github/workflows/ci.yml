@@ -260,8 +260,11 @@ jobs:
           create database memory_chunk_test;
           create database memory_source_test;
           SQL
-          (cd apps/teamhub && TEAMHUB_DATABASE_URL="$MEMORY_CHUNK_TEST_DATABASE_URL" go run ./cmd/migrate)
-          (cd apps/teamhub && TEAMHUB_DATABASE_URL="$MEMORY_SOURCE_TEST_DATABASE_URL" go run ./cmd/migrate)
+          migrate_bin="$(mktemp "$RUNNER_TEMP/teamhub-migrate.XXXXXX")"
+          trap 'rm -f "$migrate_bin"' EXIT
+          (cd apps/teamhub && CGO_ENABLED=0 go build -trimpath -o "$migrate_bin" ./cmd/migrate)
+          (cd apps/teamhub && TEAMHUB_DATABASE_URL="$MEMORY_CHUNK_TEST_DATABASE_URL" "$migrate_bin")
+          (cd apps/teamhub && TEAMHUB_DATABASE_URL="$MEMORY_SOURCE_TEST_DATABASE_URL" "$migrate_bin")
       - run: make check-node-services-postgres
 
   # Reports the required `check (node-services)` context from the split
@@ -591,7 +594,7 @@ jobs:
           LINGER_CLAUDE_COMPAT_EXECUTABLE: ${{ steps.runtimes.outputs.claude-executable }}
         run: |
           set -euo pipefail
-          (cd apps/computer/local-daemon && go test ./internal/provider -count=1 -v \
+          (cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./internal/provider -count=1 -v \
             -run '^(TestNativeCodexAuthenticationWithoutAuthFile|TestNativeClaudeAuthenticationDoesNotCallModel|TestNativeClaudeFirstRunResume)$')
           pnpm --filter @linger/computer check
 
@@ -664,7 +667,7 @@ jobs:
           SQL
       - name: Apply every migration to an empty database
         working-directory: apps/teamhub
-        run: ./scripts/with-test-database.sh go test -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run '^TestFreshPostgresMigration$'
+        run: CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run '^TestFreshPostgresMigration$'
 
   # The daemon ships on Windows, and its Windows-only files build and run only
   # there. The same paths as check (computer-go) select it.
@@ -864,6 +867,7 @@ jobs:
     permissions:
       actions: write
       contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
       - name: Prune superseded Actions caches on main
@@ -892,18 +896,27 @@ jobs:
             --keep-latest pnpm-verified-Windows- \
             --keep-latest teamhub-tools-Linux- \
             --keep-latest native-runtimes-Linux- \
-            --keep-latest localmodels-test-kit-Linux-X64- \
             --keep-latest toolcache-node-Linux-X64- \
             --keep-latest toolcache-node-Windows-X64- \
+            --keep-latest toolcache-node-macOS-X64- \
+            --keep-latest toolcache-node-macOS-ARM64- \
             --keep-latest toolcache-go-Linux-X64- \
             --keep-latest toolcache-go-Windows-X64- \
+            --keep-latest toolcache-go-macOS-X64- \
+            --keep-latest toolcache-go-macOS-ARM64- \
             --keep-latest desktop-gobuild-darwin-arm64- \
             --keep-latest desktop-gobuild-linux-x64- \
             --keep-latest desktop-gobuild-win32-x64- \
+            --keep-latest desktop-downloads-darwin-arm64- \
+            --keep-latest desktop-downloads-linux-x64- \
+            --keep-latest desktop-downloads-win32-x64- \
+            --drop-prefix localmodels-test-kit- \
             --drop-prefix setup-go-Linux-x64-ubuntu26- \
             --drop-prefix node-modules-Windows-X64- \
             --drop-if-present gomod-relay-Linux-:gomod-relay-v2-Linux- \
             --drop-if-present node-cache-Linux-x64-pnpm-:node-modules-Linux-X64- \
             --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64- \
             --drop-if-present setup-go-macOS-:mobile-go-macOS- \
-            --prune-tag-caches
+            --prune-tag-caches \
+            --prune-orphaned-refs \
+            --prune-non-ref-max-age-hours 24

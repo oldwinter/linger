@@ -13,7 +13,33 @@ const nodeFiles = [
   "apps/chrome-extension/src/extension-log.ts",
 ];
 
-const goPackages = ["apps/teamhub", "apps/relay", "mobile"];
+export const GO_SUITES = {
+  "go-teamhub": "apps/teamhub",
+  "go-relay": "apps/relay",
+  "go-mobile": "mobile",
+};
+
+export const VALID_SUITES = new Set(["all", "js", ...Object.keys(GO_SUITES)]);
+
+export function parseArgs(argv) {
+  let suite = "all";
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--suite") {
+      index += 1;
+      const value = argv[index];
+      if (!value || !VALID_SUITES.has(value)) {
+        throw new Error(
+          `--suite must be one of ${[...VALID_SUITES].join(", ")} (got ${value ?? "missing"})`,
+        );
+      }
+      suite = value;
+      continue;
+    }
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+  return { suite };
+}
 
 function run(command, args, cwd, env = process.env) {
   const result = spawnSync(command, args, {
@@ -57,47 +83,75 @@ function percent(output, pattern) {
   return match ? Number(match[1]) : undefined;
 }
 
-function main() {
-  const failures = [];
-  const nodeRun = run(
-    "node",
-    [
-      "--experimental-strip-types",
-      "--experimental-test-coverage",
-      "--test-reporter=lcov",
-      "--test",
-      "scripts/ci/coverage-smoke.test.mjs",
-    ],
-    root,
-  );
-  if (nodeRun.status !== 0) {
-    failures.push(`node coverage smoke failed\n${nodeRun.output}`);
+function main(argv = process.argv.slice(2)) {
+  let suite;
+  try {
+    ({ suite } = parseArgs(argv));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 2;
   }
-  const lcovCoverage = parseLcovLineCoverage(nodeRun.output);
-  for (const file of nodeFiles) {
-    const value = lookupLcovPercent(lcovCoverage, file);
-    if (value === undefined || value < MINIMUM_PERCENT) {
-      failures.push(
-        `${file} line coverage ${value ?? "missing"}% is below ${MINIMUM_PERCENT}%`,
-      );
+
+  const failures = [];
+  if (suite === "all" || suite === "js") {
+    const nodeRun = run(
+      "node",
+      [
+        "--experimental-strip-types",
+        "--experimental-test-coverage",
+        "--test-reporter=lcov",
+        "--test",
+        "scripts/ci/coverage-smoke.test.mjs",
+      ],
+      root,
+    );
+    if (nodeRun.status !== 0) {
+      failures.push(`node coverage smoke failed\n${nodeRun.output}`);
+    }
+    const lcovCoverage = parseLcovLineCoverage(nodeRun.output);
+    for (const file of nodeFiles) {
+      const value = lookupLcovPercent(lcovCoverage, file);
+      if (value === undefined || value < MINIMUM_PERCENT) {
+        failures.push(
+          `${file} line coverage ${value ?? "missing"}% is below ${MINIMUM_PERCENT}%`,
+        );
+      }
     }
   }
 
-  // Override any pinned GOTOOLCHAIN exported by Makefile so each Go module
-  // (Go 1.26 in teamhub/relay and Go 1.27 in mobile) uses its own toolchain.
-  const goEnv = { ...process.env, GOTOOLCHAIN: "auto", CGO_ENABLED: "0" };
-  for (const moduleDir of goPackages) {
-    const goRun = run(
-      "go",
-      ["test", "-cover", "./internal/platform/requestlog"],
-      path.join(root, moduleDir),
-      goEnv,
-    );
-    const value = percent(goRun.output, /coverage:\s+([0-9.]+)%/);
-    if (goRun.status !== 0 || value === undefined || value < MINIMUM_PERCENT) {
-      failures.push(
-        `${moduleDir} statement coverage ${value ?? "missing"}% is below ${MINIMUM_PERCENT}%\n${goRun.output.trim()}`,
+  const selectedGoModules =
+    suite === "all"
+      ? Object.values(GO_SUITES)
+      : suite in GO_SUITES
+        ? [GO_SUITES[suite]]
+        : [];
+  if (selectedGoModules.length > 0) {
+    // When running all Go modules together (Go 1.26 in teamhub/relay and Go 1.27
+    // in mobile), override any pinned GOTOOLCHAIN exported by Makefile. Single-
+    // module suites reuse the caller's warm Go toolchain (e.g. GOTOOLCHAIN=local
+    // in CI) and align on CGO_ENABLED=0 -trimpath to hit restored GOCACHE entries.
+    const goEnv = {
+      ...process.env,
+      GOTOOLCHAIN: suite === "all" ? "auto" : process.env.GOTOOLCHAIN || "auto",
+      CGO_ENABLED: "0",
+    };
+    for (const moduleDir of selectedGoModules) {
+      const goRun = run(
+        "go",
+        ["test", "-trimpath", "-cover", "./internal/platform/requestlog"],
+        path.join(root, moduleDir),
+        goEnv,
       );
+      const value = percent(goRun.output, /coverage:\s+([0-9.]+)%/);
+      if (
+        goRun.status !== 0 ||
+        value === undefined ||
+        value < MINIMUM_PERCENT
+      ) {
+        failures.push(
+          `${moduleDir} statement coverage ${value ?? "missing"}% is below ${MINIMUM_PERCENT}%\n${goRun.output.trim()}`,
+        );
+      }
     }
   }
 
@@ -105,7 +159,7 @@ function main() {
     for (const failure of failures) console.error(failure);
     return 1;
   }
-  console.log(`coverage threshold: ok (>= ${MINIMUM_PERCENT}%)`);
+  console.log(`coverage threshold (${suite}): ok (>= ${MINIMUM_PERCENT}%)`);
   return 0;
 }
 

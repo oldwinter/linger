@@ -21,7 +21,11 @@ import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -220,61 +224,17 @@ class VoicePackManagerTest {
         val expectedSha = VoicePackCatalog.sha256Hex(payload)
         val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val running = AtomicBoolean(true)
-        val serverThread = thread(isDaemon = true, name = "voice-pack-test-http") {
-            while (running.get()) {
-                val sock = try {
-                    server.accept()
-                } catch (_: Exception) {
-                    break
-                }
-                try {
-                    sock.use { s ->
-                        s.soTimeout = 5_000
-                        val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-                        val reqLine = reader.readLine().orEmpty()
-                        if (reqLine.isEmpty()) return@use
-                        while (true) {
-                            val hdr = reader.readLine()
-                            if (hdr.isNullOrEmpty()) break
-                        }
-                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
-                        val out = s.getOutputStream()
-                        when (path) {
-                            "/voice-pack.apk" -> {
-                                out.write(
-                                    (
-                                        "HTTP/1.1 200 OK\r\n" +
-                                            "Content-Length: ${payload.size}\r\n" +
-                                            "Connection: close\r\n\r\n"
-                                        ).toByteArray(Charsets.US_ASCII),
-                                )
-                                out.write(payload)
-                            }
+        val serverThread = startMockHttpServerWithHeaders(server, running, "voice-pack-test-http") { path ->
+            when (path) {
+                "/voice-pack.apk" -> Triple("200 OK", emptyList<String>(), payload)
+                "/missing.json" -> Triple("404 Not Found", emptyList<String>(), ByteArray(0))
+                "/bad-redirect" -> Triple(
+                    "302 Found",
+                    listOf("Location: http://evil.example.com/voice-pack.apk"),
+                    ByteArray(0),
+                )
 
-                            "/missing.json" -> {
-                                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                            }
-
-                            "/bad-redirect" -> {
-                                out.write(
-                                    (
-                                        "HTTP/1.1 302 Found\r\n" +
-                                            "Location: http://evil.example.com/voice-pack.apk\r\n" +
-                                            "Content-Length: 0\r\n" +
-                                            "Connection: close\r\n\r\n"
-                                        ).toByteArray(Charsets.US_ASCII),
-                                )
-                            }
-
-                            else -> {
-                                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                            }
-                        }
-                        out.flush()
-                    }
-                } catch (_: IOException) {
-                    // Client may disconnect mid-transfer (e.g. cancellation sub-case); keep server thread alive.
-                }
+                else -> Triple("404 Not Found", emptyList<String>(), ByteArray(0))
             }
         }
         val tmpDir = Files.createTempDirectory("voice-pack-dl-test").toFile()
@@ -536,38 +496,73 @@ class VoicePackManagerTest {
         running: AtomicBoolean,
         name: String,
         handler: (String) -> Pair<String, ByteArray>,
-    ): Thread = thread(isDaemon = true, name = name) {
-        while (running.get()) {
-            val sock = try {
-                srv.accept()
-            } catch (_: Exception) {
-                break
-            }
+    ): Thread = startMockHttpServerWithHeaders(srv, running, name) { path ->
+        val (statusLine, body) = handler(path)
+        Triple(statusLine, emptyList(), body)
+    }
+
+    private fun startMockHttpServerWithHeaders(
+        srv: ServerSocket,
+        running: AtomicBoolean,
+        name: String,
+        handler: (String) -> Triple<String, List<String>, ByteArray>,
+    ): Thread {
+        val workerIds = AtomicInteger(0)
+        val workers = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "$name-worker-${workerIds.incrementAndGet()}").apply { isDaemon = true }
+        }
+        val activeSockets = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+        return thread(isDaemon = true, name = name) {
             try {
-                sock.use { s ->
-                    s.soTimeout = 5_000
-                    val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-                    val reqLine = reader.readLine().orEmpty()
-                    if (reqLine.isEmpty()) return@use
-                    while (true) {
-                        val hdr = reader.readLine()
-                        if (hdr.isNullOrEmpty()) break
+                while (running.get()) {
+                    val sock = try {
+                        srv.accept()
+                    } catch (_: Exception) {
+                        break
                     }
-                    val path = reqLine.split(" ").getOrNull(1).orEmpty()
-                    val (statusLine, body) = handler(path)
-                    val out = s.getOutputStream()
-                    out.write(
-                        (
-                            "HTTP/1.1 $statusLine\r\n" +
-                                "Content-Length: ${body.size}\r\n" +
-                                "Connection: close\r\n\r\n"
-                            ).toByteArray(Charsets.US_ASCII),
-                    )
-                    if (body.isNotEmpty()) out.write(body)
-                    out.flush()
+                    activeSockets.add(sock)
+                    try {
+                        workers.execute {
+                            try {
+                                sock.use { s ->
+                                    s.soTimeout = 5_000
+                                    val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                                    val reqLine = reader.readLine().orEmpty()
+                                    if (reqLine.isEmpty()) return@use
+                                    while (true) {
+                                        val hdr = reader.readLine()
+                                        if (hdr.isNullOrEmpty()) break
+                                    }
+                                    val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                                    val (statusLine, extraHeaders, body) = handler(path)
+                                    val out = s.getOutputStream()
+                                    val headers = buildString {
+                                        append("HTTP/1.1 ").append(statusLine).append("\r\n")
+                                        for (header in extraHeaders) {
+                                            append(header).append("\r\n")
+                                        }
+                                        append("Content-Length: ").append(body.size).append("\r\n")
+                                        append("Connection: close\r\n\r\n")
+                                    }
+                                    out.write(headers.toByteArray(Charsets.US_ASCII))
+                                    if (body.isNotEmpty()) out.write(body)
+                                    out.flush()
+                                }
+                            } catch (_: IOException) {
+                                // Ignore per-connection peer reset/broken pipe so mock servers stay alive.
+                            } finally {
+                                activeSockets.remove(sock)
+                            }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        activeSockets.remove(sock)
+                        runCatching { sock.close() }
+                    }
                 }
-            } catch (_: IOException) {
-                // Ignore per-connection peer reset/broken pipe so mock mirror servers stay alive.
+            } finally {
+                workers.shutdownNow()
+                activeSockets.forEach { runCatching { it.close() } }
+                workers.awaitTermination(1_000L, TimeUnit.MILLISECONDS)
             }
         }
     }
