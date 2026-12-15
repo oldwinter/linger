@@ -183,26 +183,34 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 	// closed to TeamHub review rather than falling through to read-only allows.
 	var autoReviewOutcome AutoReviewOutcome
 	var hasAutoReview bool
-	if r.AutoReview != nil {
-		// Always preserve OS SystemPrivacyUI bans on Bash/PowerShell before Auto-review.
-		switch request.Action.Tool {
-		case "Bash":
-			herdrDels, _ := HerdrDelegations(request.Action.Command)
-			hcDels, _ := HerdrCoreDelegations(request.Action.Command)
-			if SystemPrivacyUI(request.Action.Command) || slices.ContainsFunc(slices.Concat(herdrDels, hcDels), func(d Delegation) bool {
-				return SystemPrivacyUI(d.Text)
-			}) {
-				return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
-			}
-		case "PowerShell":
-			herdrDels, _ := HerdrPowerShellDelegations(request.Action.Command)
-			hcDels, _ := HerdrCorePowerShellDelegations(request.Action.Command)
-			if SystemPrivacyUI(request.Action.Command) || slices.ContainsFunc(slices.Concat(herdrDels, hcDels), func(d Delegation) bool {
-				return SystemPrivacyUI(d.Text)
-			}) {
-				return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
-			}
+	var delegations []Delegation
+	var herdrUnread, hcUnread, shellInputValid bool
+	tool := canonicalAutoReviewToolName(request.Action.Tool)
+	if IsShellTool(request.Action.Tool) || strings.EqualFold(strings.TrimSpace(request.Action.Surface), "shell") {
+		commands, _, valid := ParseShellInput(request.Action.Command, request.Action.Input)
+		shellInputValid = valid
+		herdr, core := HerdrDelegations, HerdrCoreDelegations
+		if tool == "powershell" || tool == "pwsh" {
+			herdr, core = HerdrPowerShellDelegations, HerdrCorePowerShellDelegations
 		}
+		// Inspect every source before any local allow, including conflicting
+		// aliases and the text actually sent to a pane or remote machine.
+		for _, command := range commands {
+			if protectedPrivacyCommand(command) {
+				return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
+			}
+			h, unread := herdr(command)
+			hc, coreUnread := core(command)
+			delegations = append(delegations, h...)
+			delegations = append(delegations, hc...)
+			herdrUnread = herdrUnread || unread
+			hcUnread = hcUnread || coreUnread
+		}
+		if slices.ContainsFunc(delegations, func(d Delegation) bool { return protectedPrivacyCommand(d.Text) }) {
+			return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
+		}
+	}
+	if r.AutoReview != nil {
 		if r.LocalEvidence != nil && request.Evidence == nil && (LocalWriteTool(request.Action.Tool, request.Action.Input) || perAppComputerGate) {
 			request.Evidence = r.LocalEvidence(ctx, request.Action.Tool, request.Action.Input)
 		}
@@ -219,6 +227,8 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 		autoReviewOutcome.Hint != nil &&
 		(autoReviewOutcome.Hint.InjectionDetected ||
 			autoReviewOutcome.Hint.EnterpriseLocked ||
+			autoReviewOutcome.Hint.RiskTier == "high" ||
+			autoReviewOutcome.Hint.RiskTier == "irreversible" ||
 			autoReviewOutcome.Hint.IrreversibleBoundary != "" ||
 			autoReviewOutcome.Hint.ReasonCode == "personal_rule_ask_first" ||
 			autoReviewOutcome.Hint.ReasonCode == "local_model_rule_ask_first")
@@ -228,56 +238,31 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 			return Verdict{Decision: Allow}
 		}
 	}
+	// Claude runs commands in its workspace; Codex may run one in any
+	// workdir its hook does not report.
+	cwd := r.Environment.Workspace
+	if request.Action.Runtime == "codex" {
+		cwd = ""
+	}
+	var decision ShellDecision
+	var confirm string
 	switch request.Action.Tool {
 	case "Bash":
-		herdrDelegations, herdrUnread := HerdrDelegations(request.Action.Command)
-		hcDelegations, hcUnread := HerdrCoreDelegations(request.Action.Command)
-		delegations := slices.Concat(herdrDelegations, hcDelegations)
-		// Quoting can hide a program name from the raw command, but the pane
-		// or remote machine receives the delegated text whole.
-		if SystemPrivacyUI(request.Action.Command) || slices.ContainsFunc(delegations, func(delegation Delegation) bool {
-			return SystemPrivacyUI(delegation.Text)
-		}) {
-			return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
-		}
-		// Claude runs commands in its workspace; Codex may run one in any
-		// workdir its hook does not report.
-		cwd := r.Environment.Workspace
-		if request.Action.Runtime == "codex" {
-			cwd = ""
-		}
-		switch decision, confirm := Shell(request.Action.Command, cwd, r.Environment.Workspace, r.TeamHubCommands); decision {
-		case ShellAllow:
-			if !autoReviewForcesAsk {
-				return Verdict{Decision: Allow}
-			}
-		case ShellRunAlone:
-			return Verdict{Decision: Deny, Message: RunAloneMessage(confirm)}
-		}
-		request.Evidence = withDelegations(request.Evidence, delegations, herdrUnread, hcUnread)
+		decision, confirm = Shell(request.Action.Command, cwd, r.Environment.Workspace, r.TeamHubCommands)
 	case "PowerShell":
-		herdrDelegations, herdrUnread := HerdrPowerShellDelegations(request.Action.Command)
-		hcDelegations, hcUnread := HerdrCorePowerShellDelegations(request.Action.Command)
-		delegations := slices.Concat(herdrDelegations, hcDelegations)
-		if SystemPrivacyUI(request.Action.Command) || slices.ContainsFunc(delegations, func(delegation Delegation) bool {
-			return SystemPrivacyUI(delegation.Text)
-		}) {
-			return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
-		}
-		cwd := r.Environment.Workspace
-		if request.Action.Runtime == "codex" {
-			cwd = ""
-		}
-		switch decision, confirm := ShellPowerShell(request.Action.Command, cwd, r.Environment.Workspace, r.TeamHubCommands); decision {
-		case ShellAllow:
-			if !autoReviewForcesAsk {
-				return Verdict{Decision: Allow}
-			}
-		case ShellRunAlone:
-			return Verdict{Decision: Deny, Message: RunAloneMessage(confirm)}
-		}
-		request.Evidence = withDelegations(request.Evidence, delegations, herdrUnread, hcUnread)
+		decision, confirm = ShellPowerShell(request.Action.Command, cwd, r.Environment.Workspace, r.TeamHubCommands)
 	}
+	switch decision {
+	case ShellAllow:
+		// Explicit grants must pass the narrower command and path checks
+		// below, even when the general shell policy considers a read safe.
+		if shellInputValid && !autoReviewForcesAsk && !autoReviewOutcome.ExplicitAllow {
+			return Verdict{Decision: Allow}
+		}
+	case ShellRunAlone:
+		return Verdict{Decision: Deny, Message: RunAloneMessage(confirm)}
+	}
+	request.Evidence = withDelegations(request.Evidence, delegations, herdrUnread, hcUnread)
 	reuseKey, reusable := GUIReuseKey(request.Action.Tool, request.Action.Input)
 	if !perAppComputerGate && reusable && r.reused(reuseKey) {
 		return Verdict{Decision: Allow}
@@ -374,6 +359,11 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 	}
 	r.Requester.Forget(id)
 	return unavailable()
+}
+
+func protectedPrivacyCommand(command string) bool {
+	// macOS resolves program names case-insensitively on the default volume.
+	return SystemPrivacyUI(command) || tccutilCommand.MatchString(strings.ToLower(command))
 }
 
 // withDelegations adds what a herdr or herdr-core (hc) command hands to panes

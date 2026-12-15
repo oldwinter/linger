@@ -98,6 +98,32 @@ func TestSecretScrubberScrubsVariantsAndZeroesOnClear(t *testing.T) {
 	}
 }
 
+func TestSecretScrubberEncodedEchoes1544(t *testing.T) {
+	s := NewSecretScrubber(time.Minute, 128)
+	defer s.Clear()
+	for _, secret := range []string{"MyP@ss&word<2026>!", "correct horse battery", "abc<>&\"'", "space + slash/"} {
+		s.Register([]byte(secret))
+	}
+	for _, echo := range []string{
+		"MyP@ss&#x26;word&#x3c;2026&#x3e;!",
+		"MyP@ss&#X26;word&#X3C;2026&#X3E;!",
+		"MyP@ss&#x0026;word&#x003C;2026&#x003e;!",
+		"MyP@ss&#38;word&#60;2026&#62;!",
+		"abc&#60;&#62;&#38;&#34;&#39;", "abc&#x3C;&#x3E;&#x26;&#x22;&#x27;",
+		"correct%2520horse%2520battery", "correct%2Bhorse%2Bbattery",
+		"space%2B%252B%2Bslash%252F", "space%2b%252b%2bslash%252f", "space%2520%252B%2520slash%252f",
+		"MyP%2540ss&#00038;word%3c2026&#X03E;!",
+	} {
+		const prefix, suffix = "100% <p>", "</p> %20"
+		if got := s.ScrubString(prefix + echo + suffix); got != prefix+RedactedPlaceholder+suffix {
+			t.Errorf("incorrect redaction for %q: %q", echo, got)
+		}
+		if got := s.ScrubString(echo + "/" + echo); got != RedactedPlaceholder+"/"+RedactedPlaceholder {
+			t.Errorf("incorrect repeated redaction for %q: %q", echo, got)
+		}
+	}
+}
+
 func TestRFC6238TOTPVectorsAndOtpauthParsing(t *testing.T) {
 	t.Parallel()
 

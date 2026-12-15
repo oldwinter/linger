@@ -387,7 +387,7 @@ func confineSweepPath(candidate, workspace string) string {
 	if err != nil || !isSweepWithinRel(rel) {
 		return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
 	}
-	if rel != "." && IsProtectedWorkspacePath(rel) {
+	if isSensitiveHostPath(filepath.ToSlash(lexTarget)) || (rel != "." && IsProtectedWorkspacePath(rel)) {
 		return fmt.Sprintf("access to protected workspace path %q is forbidden in read_only_sweep mode", candidate)
 	}
 
@@ -408,7 +408,7 @@ func confineSweepPath(candidate, workspace string) string {
 		if relErr != nil || !isSweepWithinRel(realRel) {
 			return fmt.Sprintf("symlink path %q escapes workspace in read_only_sweep mode", candidate)
 		}
-		if realRel != "." && IsProtectedWorkspacePath(realRel) {
+		if isSensitiveHostPath(filepath.ToSlash(realPath)) || (realRel != "." && IsProtectedWorkspacePath(realRel)) {
 			return fmt.Sprintf("symlink target for %q points to protected workspace path in read_only_sweep mode", candidate)
 		}
 	}
@@ -462,13 +462,17 @@ func evalSweepSymlinksWithMissingTail(target string) (string, error) {
 	}
 }
 
+func isSensitiveHostPath(slashed string) bool {
+	cleaned := strings.ToLower(path.Clean(slashed)) + "/"
+	return strings.HasPrefix(cleaned, "/etc/") || strings.HasPrefix(cleaned, "/private/etc/") ||
+		strings.Contains("/"+cleaned, "/library/keychains/")
+}
+
 func isProtectedHostSystemPath(slashed string) bool {
-	cleaned := strings.ToLower(path.Clean(slashed))
-	if cleaned == "/etc" || strings.HasPrefix(cleaned, "/etc/") ||
-		cleaned == "/private/etc" || strings.HasPrefix(cleaned, "/private/etc/") ||
-		cleaned == "/library/keychains" || strings.HasPrefix(cleaned, "/library/keychains/") {
+	if isSensitiveHostPath(slashed) {
 		return true
 	}
+	cleaned := strings.ToLower(path.Clean(slashed))
 	// Block macOS user Library directories (/Users/<user>/Library/...).
 	if strings.HasPrefix(cleaned, "/users/") {
 		parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
@@ -520,7 +524,7 @@ func extractAndValidateSweepCommand(action Action, workspace string) (string, st
 	for k, v := range payload {
 		normKey := normalizeSweepKey(k)
 		switch normKey {
-		case "command", "commandline", "cmd":
+		case "command", "commandline", "cmd", "script", "shellcommand":
 			if v == nil {
 				continue
 			}

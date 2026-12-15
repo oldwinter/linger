@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -216,11 +217,15 @@ func collectScrubVariants(secret []byte) [][]byte {
 	queryEsc := url.QueryEscape(rawStr)
 	add(queryEsc)
 	add(strings.ReplaceAll(queryEsc, "+", "%20"))
+	add(url.QueryEscape(queryEsc))
+	add(url.QueryEscape(strings.ReplaceAll(queryEsc, "+", "%20")))
 	add(url.PathEscape(rawStr))
 	add(jsEncodeURIComponent(rawStr))
 	add(jsonStringInner(rawStr, true))
 	add(jsonStringInner(rawStr, false))
 	add(html.EscapeString(rawStr))
+	add(strings.NewReplacer("&", "&#38;", "<", "&#60;", ">", "&#62;", `"`, "&#34;", "'", "&#39;").Replace(rawStr))
+	add(strings.NewReplacer("&", "&#x26;", "<", "&#x3c;", ">", "&#x3e;", `"`, "&#x22;", "'", "&#x27;").Replace(rawStr))
 	add(strings.NewReplacer(
 		"&", "&amp;",
 		"<", "&lt;",
@@ -255,7 +260,92 @@ func (s *SecretScrubber) ScrubString(text string) string {
 			out = strings.ReplaceAll(out, tok, RedactedPlaceholder)
 		}
 	}
+	if !strings.ContainsAny(out, "%&") {
+		return out
+	}
+	out = scrubEncodedEchoes(out, tokens, encodedEcho)
+	// A plus is literal in a path but represents a space in a query.
+	if strings.Contains(out, "+") || strings.Contains(out, "%2B") || strings.Contains(out, "%2b") {
+		out = scrubEncodedEchoes(out, tokens, encodedQueryEcho)
+	}
 	return out
+}
+
+var encodedEcho = regexp.MustCompile(`%[0-9a-fA-F]{2}|&(?:#[xX][0-9a-fA-F]+|#[0-9]+|amp|quot|apos|lt|gt);`)
+
+var encodedQueryEcho = regexp.MustCompile(encodedEcho.String() + `|\+`)
+
+// Decode only for comparison. Map matches back to the original text so
+// surrounding JSON, URLs, markup and even malformed escapes stay byte-exact.
+func scrubEncodedEchoes(text string, tokens []string, escapes *regexp.Regexp) string {
+	if !escapes.MatchString(text) {
+		return text
+	}
+	type span struct{ start, end int }
+	var matches []span
+	buf := []byte(text)
+	defer ZeroBytes(buf)
+	offsets := make([]int, len(buf)+1)
+	for i := range offsets {
+		offsets[i] = i
+	}
+	// Bound work even for deeply nested encodings in untrusted snapshots.
+	for range 3 {
+		read, write := 0, 0
+		for {
+			loc := escapes.FindIndex(buf[read:])
+			if loc == nil {
+				break
+			}
+			start, end := read+loc[0], read+loc[1]
+			copy(offsets[write:], offsets[read:start])
+			write += copy(buf[write:], buf[read:start])
+			part := string(buf[start:end])
+			var decoded string
+			if part[0] == '&' {
+				decoded = html.UnescapeString(part)
+			} else {
+				decoded, _ = url.QueryUnescape(part)
+			}
+			for i := range len(decoded) {
+				offsets[write+i] = offsets[start]
+			}
+			write += copy(buf[write:], decoded)
+			read = end
+		}
+		if read == 0 {
+			break
+		}
+		copy(offsets[write:], offsets[read:len(buf)+1])
+		write += copy(buf[write:], buf[read:])
+		buf = buf[:write]
+		for _, token := range tokens {
+			for pos := 0; pos < len(buf); {
+				i := bytes.Index(buf[pos:], []byte(token))
+				if i < 0 {
+					break
+				}
+				start := pos + i
+				pos = start + len(token)
+				matches = append(matches, span{offsets[start], offsets[pos]})
+			}
+		}
+	}
+	if len(matches) == 0 {
+		return text
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].start < matches[j].start })
+	var out strings.Builder
+	pos := 0
+	for _, match := range matches {
+		if match.start >= pos {
+			out.WriteString(text[pos:match.start])
+			out.WriteString(RedactedPlaceholder)
+		}
+		pos = max(pos, match.end)
+	}
+	out.WriteString(text[pos:])
+	return out.String()
 }
 
 // ScrubBytes replaces every registered secret occurrence in raw bytes.

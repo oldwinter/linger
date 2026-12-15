@@ -435,7 +435,7 @@ func isPageStateBrowserTool(name string) bool {
 	}
 }
 
-// extractStructuredPageSection returns ONLY the body of the first unfenced
+// extractStructuredPageSection returns ONLY the body of the last unfenced
 // `### Page` markdown section emitted by Playwright MCP, stopping at the next
 // unfenced `### ` heading. Lines inside fenced code blocks (such as YAML
 // snapshots or Playwright code blocks) are ignored so untrusted page content
@@ -451,24 +451,24 @@ func extractStructuredPageSection(text string) string {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
 			inFence = !inFence
-			if collecting {
-				break
-			}
+			collecting = false
 			continue
 		}
 		if inFence {
 			continue
 		}
-		if !collecting {
-			if trimmed == "### Page" {
-				collecting = true
-			}
+		if trimmed == "### Page" {
+			// Playwright appends its own metadata after untrusted output.
+			section = section[:0]
+			collecting = true
 			continue
 		}
 		if strings.HasPrefix(trimmed, "### ") {
-			break
+			collecting = false
 		}
-		section = append(section, line)
+		if collecting {
+			section = append(section, line)
+		}
 	}
 	if len(section) == 0 {
 		return ""
