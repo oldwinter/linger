@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -722,12 +723,16 @@ func ValidateAndEncodePanelSpec(spec *LivePanelSpec) ([]byte, *LivePanelSpec, er
 
 // estimatePGJSONBTextBytes computes the serialized byte length produced by
 // PostgreSQL's jsonb::text cast, which inserts one space after every structural
-// ':' and ',' outside JSON string literals.
+// ':' and ',' outside JSON string literals AND formats JSON numbers using
+// PostgreSQL numeric fixed-point decimal notation (expanding scientific
+// notation like 9.99999993922529e-39 from 20 bytes to 55 bytes).
 func estimatePGJSONBTextBytes(compactJSON []byte) int {
 	extra := 0
 	inString := false
 	escaped := false
-	for _, b := range compactJSON {
+	n := len(compactJSON)
+	for i := 0; i < n; i++ {
+		b := compactJSON[i]
 		if inString {
 			if escaped {
 				escaped = false
@@ -742,14 +747,100 @@ func estimatePGJSONBTextBytes(compactJSON []byte) int {
 			}
 			continue
 		}
-		switch b {
-		case '"':
+		switch {
+		case b == '"':
 			inString = true
-		case ':', ',':
+		case b == ':' || b == ',':
 			extra++
+		case b == '-' || (b >= '0' && b <= '9'):
+			start := i
+			for i+1 < n && isJSONNumberChar(compactJSON[i+1]) {
+				i++
+			}
+			numToken := compactJSON[start : i+1]
+			pgLen := estimatePGNumericTextBytes(numToken)
+			if pgLen > len(numToken) {
+				extra += pgLen - len(numToken)
+			}
+		}
+		if len(compactJSON)+extra > MaxPanelSpecJSONBytes {
+			return MaxPanelSpecJSONBytes + 1
 		}
 	}
 	return len(compactJSON) + extra
+}
+
+func isJSONNumberChar(b byte) bool {
+	return (b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-'
+}
+
+// estimatePGNumericTextBytes returns an exact/conservative upper bound for the
+// byte length of PostgreSQL numeric_out(numToken) inside jsonb::text.
+func estimatePGNumericTextBytes(numToken []byte) int {
+	if len(numToken) == 0 {
+		return 0
+	}
+	eIdx := -1
+	for i, b := range numToken {
+		if b == 'e' || b == 'E' {
+			eIdx = i
+			break
+		}
+	}
+	if eIdx < 0 {
+		return len(numToken)
+	}
+	mantissa := numToken[:eIdx]
+	expPart := numToken[eIdx+1:]
+	exp, err := strconv.ParseInt(string(expPart), 10, 64)
+	if err != nil {
+		// Huge exponent overflow: guaranteed to exceed MaxPanelSpecJSONBytes.
+		return MaxPanelSpecJSONBytes + 1
+	}
+	if exp > int64(MaxPanelSpecJSONBytes) || exp < -int64(MaxPanelSpecJSONBytes) {
+		return MaxPanelSpecJSONBytes + 1
+	}
+
+	signLen := 0
+	if len(mantissa) > 0 && mantissa[0] == '-' {
+		signLen = 1
+		mantissa = mantissa[1:]
+	}
+	dotIdx := -1
+	for i, b := range mantissa {
+		if b == '.' {
+			dotIdx = i
+			break
+		}
+	}
+	var intLen, fracLen int
+	if dotIdx < 0 {
+		intLen = len(mantissa)
+	} else {
+		intLen = dotIdx
+		fracLen = len(mantissa) - dotIdx - 1
+	}
+
+	expInt := int(exp)
+	switch {
+	case expInt < 0:
+		scale := fracLen - expInt
+		before := 1
+		if intLen > -expInt {
+			before = intLen + expInt
+		}
+		return signLen + before + 1 + scale
+	case expInt > 0:
+		if expInt >= fracLen {
+			return signLen + intLen + expInt
+		}
+		return signLen + intLen + fracLen + 1
+	default:
+		if fracLen > 0 {
+			return signLen + intLen + 1 + fracLen
+		}
+		return signLen + intLen
+	}
 }
 
 func validatePanelBlock(raw LivePanelBlock) (LivePanelBlock, error) {

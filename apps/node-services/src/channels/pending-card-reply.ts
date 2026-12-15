@@ -999,21 +999,30 @@ export async function handlePendingCardReply(
           decision: "submit",
           answers: step.answers,
           sender_external_id: cleanSender,
+          source: "text_reply",
         })
       : await ctx.teamHub.decideCard(runner.bindingId, step.decisionId, {
           expected_version: step.version,
           decision: step.decision,
           sender_external_id: cleanSender,
+          source: "text_reply",
           ...(approvalMeta.payloadDigest
             ? {
                 expected_payload_digest: approvalMeta.payloadDigest,
-                source: "text_reply" as const,
               }
             : {}),
         });
 
   if (outcome === "error") {
     throw new Error("Could not submit pending card decision");
+  }
+
+  if (outcome === "forbidden") {
+    ctx.logger.log("warn", "channels.pending_card_decision_forbidden", {
+      binding_id: runner.bindingId,
+      decision_id: step.decisionId,
+    });
+    return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
   }
 
   if (runner.pendingCard?.decisionId === step.decisionId) {

@@ -337,7 +337,8 @@ func (s *Service) mapCreateMessageError(bindingID, key string, err error) error 
 
 // CheckDecisionOpen reports whether decisionID belongs to bindingID's Channel Room and is still open.
 func (s *Service) CheckDecisionOpen(ctx context.Context, bindingID, decisionID string) (bool, error) {
-	if strings.TrimSpace(decisionID) == "" {
+	if strings.TrimSpace(bindingID) == "" || strings.TrimSpace(decisionID) == "" ||
+		hasInvalidIMString(bindingID) || hasInvalidIMString(decisionID) {
 		return false, ErrInvalid
 	}
 	binding, err := s.loadEnabledBinding(ctx, bindingID)
@@ -365,7 +366,8 @@ func (s *Service) DecideCard(ctx context.Context, bindingID, decisionID, senderE
 	if s.decisions == nil {
 		return ErrUnavailable
 	}
-	if strings.TrimSpace(decisionID) == "" {
+	if strings.TrimSpace(bindingID) == "" || strings.TrimSpace(decisionID) == "" ||
+		hasInvalidIMString(bindingID) || hasInvalidIMString(decisionID) || hasInvalidIMString(senderExternalID) {
 		return ErrInvalid
 	}
 	sender := strings.TrimSpace(senderExternalID)
@@ -384,6 +386,7 @@ func (s *Service) DecideCard(ctx context.Context, bindingID, decisionID, senderE
 	if err != nil {
 		return err
 	}
+	cmd.ViaIMChannel = true
 	return s.submitGuardedDecision(ctx, binding, roomID, decisionID, expected, sender, true, cmd)
 }
 

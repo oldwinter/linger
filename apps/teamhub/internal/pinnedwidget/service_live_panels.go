@@ -167,7 +167,7 @@ func (s *Service) ReplyBlock(
 			RefreshErrorCode: existing.RefreshErrorCode,
 		})
 		if err != nil {
-			return err
+			return mapPinnedWidgetDBError(err)
 		}
 		updated = widgetFromRow(row)
 		return nil
@@ -253,7 +253,7 @@ func (s *Service) MarkRefreshed(
 			RefreshErrorCode: truncateRunes(errCode, 64),
 		})
 		if err != nil {
-			return err
+			return mapPinnedWidgetDBError(err)
 		}
 		updated = widgetFromRow(row)
 		return nil
@@ -346,7 +346,7 @@ func (s *Service) CreateShare(
 			AllowTeamLiveRefresh: input.AllowTeamLiveRefresh,
 		})
 		if err != nil {
-			return err
+			return mapPinnedWidgetDBError(err)
 		}
 		share = shareFromRow(row)
 		share.ShareToken = token

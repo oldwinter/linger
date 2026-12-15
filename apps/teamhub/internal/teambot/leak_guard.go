@@ -1,6 +1,7 @@
 package teambot
 
 import (
+	"html"
 	"regexp"
 	"slices"
 	"strings"
@@ -28,6 +29,7 @@ var (
 		regexp.MustCompile(`(?i)\b(?:api_key|secret_key|private_key|access_token|password|ssn|tax_id)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?`),
 	}
 	distinctiveIdentifierPattern = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b[A-Z]{2,}[_-][0-9]{2,}[A-Za-z0-9_-]*\b|\b[A-Za-z]+[0-9]{3,}[A-Za-z0-9_-]*\b|\$[0-9]{2,}(?:,[0-9]{3})*(?:\.[0-9]+)?\b`)
+	guardHTMLTagPattern          = regexp.MustCompile(`<[^>]*>`)
 	defaultOrgRegexCache         = newOrgRegexRuleCache(maxOrgRegexCacheEntries)
 )
 
@@ -232,6 +234,10 @@ func buildExemptedBaseline(roomContextBodies, approvedSharedText []string) strin
 // candidateBody before a Team Bot can speak in a multi-user Room/channel.
 // Private member snippets and identities are NEVER echoed in the result.
 func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
+	return evaluatePublicChannelLeak(in, true)
+}
+
+func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicChannelCheckResult {
 	candidate := in.CandidateBody
 	if strings.TrimSpace(candidate) == "" {
 		return PublicChannelCheckResult{Allowed: true, Action: LeakActionAllowed, SanitizedBody: candidate, DetectorKinds: []string{}}
@@ -348,6 +354,17 @@ func EvaluatePublicChannelLeak(in LeakGuardInput) PublicChannelCheckResult {
 	slices.Sort(kinds)
 
 	if mode == LeakGuardRedactAndAudit {
+		if verifyRedaction && !redactedBodyCleared(in, sanitized) {
+			return PublicChannelCheckResult{
+				Allowed:              false,
+				Action:               LeakActionBlocked,
+				SanitizedBody:        "",
+				DetectorKinds:        kinds,
+				MatchCount:           matchCount,
+				ProtectedMemberCount: len(protectedMembers),
+				Guidance:             "Blocked by Public-Channel Anti-Leak Guard: matched private context could not be safely redacted. Rephrase using only shared team knowledge or public Room facts.",
+			}
+		}
 		return PublicChannelCheckResult{
 			Allowed:              true,
 			Action:               LeakActionRedacted,
@@ -765,7 +782,26 @@ func collapseSpacesUnicode(s string) string {
 }
 
 func isRE2Whitespace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+	return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'
+}
+
+func redactedBodyCleared(in LeakGuardInput, sanitized string) bool {
+	verifyIn := in
+	verifyIn.Mode = LeakGuardStrictBlock
+	verifyIn.CandidateBody = sanitized
+	if !evaluatePublicChannelLeak(verifyIn, false).Allowed {
+		return false
+	}
+	if strings.ContainsAny(sanitized, "<&") {
+		plain := html.UnescapeString(guardHTMLTagPattern.ReplaceAllString(sanitized, " "))
+		if plain != sanitized {
+			verifyIn.CandidateBody = plain
+			if !evaluatePublicChannelLeak(verifyIn, false).Allowed {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isSafeLowerString(s string) bool {
@@ -936,8 +972,25 @@ func replaceCaseInsensitive(haystack, needle, replacement string) string {
 		matched := true
 		for _, part := range parts[1:] {
 			wsStart := cur
-			for cur < len(haystack) && isRE2Whitespace(haystack[cur]) {
-				cur++
+			if asciiMode {
+				for cur < len(haystack) && isRE2Whitespace(haystack[cur]) {
+					cur++
+				}
+			} else {
+				for cur < len(haystack) {
+					if haystack[cur] < 0x80 {
+						if !isRE2Whitespace(haystack[cur]) {
+							break
+						}
+						cur++
+						continue
+					}
+					r, sz := utf8.DecodeRuneInString(haystack[cur:])
+					if sz <= 0 || !unicode.IsSpace(r) {
+						break
+					}
+					cur += sz
+				}
 			}
 			if cur == wsStart {
 				matched = false
@@ -994,7 +1047,7 @@ func replaceCaseInsensitiveRegexFallback(haystack, collapsedNeedle, replacement 
 	if len(quoted) == 0 {
 		return haystack
 	}
-	pat, err := regexp.Compile("(?i)" + strings.Join(quoted, `\s+`))
+	pat, err := regexp.Compile(`(?i)` + strings.Join(quoted, `[\s\v\x{0085}\p{Z}]+`))
 	if err != nil {
 		return haystack
 	}

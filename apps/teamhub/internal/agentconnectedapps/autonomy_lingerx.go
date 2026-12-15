@@ -8,24 +8,15 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
-func (s *Service) attachConnectorAutonomy(
-	ctx context.Context,
-	connection externalsource.AgentToolConnection,
-	action confirmationAction,
-	card *typedcard.ConnectorWriteView,
-) {
-	if card == nil {
-		return
-	}
-	slugLower := strings.ToLower(strings.TrimSpace(action.ToolSlug))
-	appLower := strings.ToLower(strings.TrimSpace(connection.AppKey))
+func classifyConnectorAutonomy(appKey, toolSlug, cardKind string) (category, riskTier, boundary string) {
+	slugLower := strings.ToLower(strings.TrimSpace(toolSlug))
+	appLower := strings.ToLower(strings.TrimSpace(appKey))
 	if appLower == "" {
 		appLower = "app"
 	}
 
-	boundary := ""
-	riskTier := "medium"
-	category := "connected_app." + appLower + ".workspace_write"
+	riskTier = "medium"
+	category = "connected_app." + appLower + ".workspace_write"
 
 	switch {
 	case strings.Contains(slugLower, "pay") || strings.Contains(slugLower, "charge") || strings.Contains(slugLower, "purchase") || strings.Contains(slugLower, "billing") || strings.Contains(slugLower, "refund") || strings.Contains(slugLower, "transfer"):
@@ -36,7 +27,7 @@ func (s *Service) attachConnectorAutonomy(
 		boundary = "destructive_delete"
 		riskTier = "irreversible"
 		category = "connected_app." + appLower + ".destructive_delete"
-	case card.Kind == "message" || strings.Contains(slugLower, "send") || strings.Contains(slugLower, "reply") || strings.Contains(slugLower, "post_message") || strings.Contains(slugLower, "publish") || strings.Contains(slugLower, "broadcast") || strings.Contains(slugLower, "forward") || strings.Contains(slugLower, "invite"):
+	case cardKind == "message" || strings.Contains(slugLower, "send") || strings.Contains(slugLower, "reply") || strings.Contains(slugLower, "post_message") || strings.Contains(slugLower, "publish") || strings.Contains(slugLower, "broadcast") || strings.Contains(slugLower, "forward") || strings.Contains(slugLower, "invite"):
 		boundary = "outbound_send"
 		riskTier = "irreversible"
 		category = "connected_app." + appLower + ".outbound_send"
@@ -45,11 +36,24 @@ func (s *Service) attachConnectorAutonomy(
 		riskTier = "irreversible"
 		category = "connected_app." + appLower + ".security_policy_mutation"
 	}
+	return category, riskTier, boundary
+}
+
+func (s *Service) attachConnectorAutonomy(
+	ctx context.Context,
+	connection externalsource.AgentToolConnection,
+	action confirmationAction,
+	card *typedcard.ConnectorWriteView,
+) {
+	if card == nil {
+		return
+	}
+	category, riskTier, boundary := classifyConnectorAutonomy(connection.AppKey, action.ToolSlug, card.Kind)
 
 	tenantID := routeTenantID(ctx)
 	enterpriseLocked := false
 	disableAutonomy := false
-	if s != nil && s.enterpriseAutoReviewLock != nil && tenantID != "" {
+	if s != nil && s.enterpriseAutoReviewLock != nil {
 		enterpriseLocked, disableAutonomy = s.enterpriseAutoReviewLock(ctx, tenantID, category)
 	}
 	locked := enterpriseLocked || disableAutonomy

@@ -537,7 +537,7 @@ func (m *MemoryRepository) UpdateMembershipTx(_ context.Context, params UpdateMe
 			if sess.AccountID == cur.AccountID && sess.RevokedAt == nil {
 				revokedAt := now
 				sess.RevokedAt = &revokedAt
-				sess.RevokedReason = "suspended"
+				sess.RevokedReason = "admin_revoked"
 				suspendedHashes = append(suspendedHashes, bytes.Clone(sess.TokenHash))
 			}
 		}

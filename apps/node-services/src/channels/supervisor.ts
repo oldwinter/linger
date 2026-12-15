@@ -66,6 +66,7 @@ import {
 } from "./providers/registry.js";
 import {
   ChannelReactionApprovalHook,
+  constantTimeStringEqual,
   resolveBoundOwnerExternalId,
 } from "./reaction-approval-lingerx.js";
 import type {
@@ -1057,6 +1058,16 @@ export class ChannelSupervisor {
     allowTextDecisionReply: boolean,
     expectedTarget?: ExpectedPendingCardTarget,
   ): Promise<PendingCardReplyResult> {
+    const ownerId = runner.ownerExternalId?.trim() ?? "";
+    const senderId = senderExternalId.trim();
+    if (!ownerId || !senderId || !constantTimeStringEqual(ownerId, senderId)) {
+      this.#logger.log("warn", "channels.pending_card_reply_owner_mismatch", {
+        binding_id: runner.bindingId,
+        provider: runner.adapter.provider,
+        external_id: externalId,
+      });
+      return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
+    }
     const prevPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
     try {
       return await handlePendingCardReply(

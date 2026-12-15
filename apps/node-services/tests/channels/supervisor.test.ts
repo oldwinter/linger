@@ -249,6 +249,7 @@ describe("ChannelSupervisor", () => {
           decision: "submit",
           answers: { q1: "opt_tyo", q2: "7 days" },
           sender_external_id: "u@im.wechat",
+          source: "text_reply",
         },
       },
     ]);
@@ -1460,7 +1461,12 @@ describe("ChannelSupervisor", () => {
     };
     const teamHub: ChannelsTeamHubClient = {
       async listEnabledBindings() {
-        return [makeBinding({ pending_card: threeQuestionCard })];
+        return [
+          makeBinding({
+            config: { remote_user_id: "u1@im.wechat" },
+            pending_card: threeQuestionCard,
+          }),
+        ];
       },
       async reportStatus(_id, report) {
         reports.push(report);
@@ -1537,7 +1543,12 @@ describe("ChannelSupervisor", () => {
       teamHub: {
         ...teamHub,
         async listEnabledBindings() {
-          return [makeBinding({ pending_card: savedQ3Card })];
+          return [
+            makeBinding({
+              config: { remote_user_id: "u1@im.wechat" },
+              pending_card: savedQ3Card,
+            }),
+          ];
         },
       },
       logger: silentLogger(),

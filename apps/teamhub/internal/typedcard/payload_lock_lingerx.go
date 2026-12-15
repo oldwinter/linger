@@ -177,9 +177,12 @@ func ComputeDecisionPayloadDigest(kind string, viewJSON, requestJSON []byte) (st
 			Title        string                 `json:"title"`
 			Tool         string                 `json:"tool"`
 			Input        string                 `json:"input"`
+			CanRemember  bool                   `json:"can_remember"`
+			EditableBody bool                   `json:"editable_body"`
 			Message      *ConnectorWriteMessage `json:"message,omitempty"`
 			Fields       []ConnectorWriteField  `json:"fields,omitempty"`
 			ConnectionID string                 `json:"connection_id"`
+			ActionDigest string                 `json:"action_digest"`
 			Action       any                    `json:"action,omitempty"`
 		}{
 			V:            1,
@@ -190,9 +193,12 @@ func ComputeDecisionPayloadDigest(kind string, viewJSON, requestJSON []byte) (st
 			Title:        view.Title,
 			Tool:         view.Tool,
 			Input:        view.Input,
+			CanRemember:  view.CanRemember,
+			EditableBody: view.EditableBody,
 			Message:      view.Message,
 			Fields:       view.Fields,
 			ConnectionID: req.ConnectionID,
+			ActionDigest: req.ActionDigest,
 			Action:       canonAction,
 		}
 	case DecisionKindRuntimePermission:
@@ -208,6 +214,12 @@ func ComputeDecisionPayloadDigest(kind string, viewJSON, requestJSON []byte) (st
 				return "", err
 			}
 		}
+		var rt struct {
+			ExecutionRunRef string `json:"execution_run_ref"`
+		}
+		if len(bytes.TrimSpace(req.Runtime)) > 0 {
+			_ = json.Unmarshal(req.Runtime, &rt)
+		}
 		type stableScreenshot struct {
 			Width  int `json:"width"`
 			Height int `json:"height"`
@@ -217,35 +229,37 @@ func ComputeDecisionPayloadDigest(kind string, viewJSON, requestJSON []byte) (st
 			shot = &stableScreenshot{Width: view.Screenshot.Width, Height: view.Screenshot.Height}
 		}
 		canonical = struct {
-			V            int                           `json:"v"`
-			Kind         string                        `json:"kind"`
-			ViewKind     string                        `json:"view_kind"`
-			Title        string                        `json:"title"`
-			Rationale    string                        `json:"rationale"`
-			Tool         string                        `json:"tool"`
-			Input        string                        `json:"input"`
-			Script       *RuntimePermissionScript      `json:"script,omitempty"`
-			Patch        string                        `json:"patch,omitempty"`
-			Page         *RuntimePermissionPage        `json:"page,omitempty"`
-			Screenshot   *stableScreenshot             `json:"screenshot,omitempty"`
-			ComputerApp  *RuntimePermissionComputerApp `json:"computer_app,omitempty"`
-			ContextKey   string                        `json:"context_key"`
-			ActionDigest string                        `json:"action_digest"`
+			V               int                           `json:"v"`
+			Kind            string                        `json:"kind"`
+			ViewKind        string                        `json:"view_kind"`
+			Title           string                        `json:"title"`
+			Rationale       string                        `json:"rationale"`
+			Tool            string                        `json:"tool"`
+			Input           string                        `json:"input"`
+			Script          *RuntimePermissionScript      `json:"script,omitempty"`
+			Patch           string                        `json:"patch,omitempty"`
+			Page            *RuntimePermissionPage        `json:"page,omitempty"`
+			Screenshot      *stableScreenshot             `json:"screenshot,omitempty"`
+			ComputerApp     *RuntimePermissionComputerApp `json:"computer_app,omitempty"`
+			ContextKey      string                        `json:"context_key"`
+			ActionDigest    string                        `json:"action_digest"`
+			ExecutionRunRef string                        `json:"execution_run_ref,omitempty"`
 		}{
-			V:            1,
-			Kind:         DecisionKindRuntimePermission,
-			ViewKind:     view.Kind,
-			Title:        view.Title,
-			Rationale:    view.Rationale,
-			Tool:         view.Tool,
-			Input:        view.Input,
-			Script:       view.Script,
-			Patch:        view.Patch,
-			Page:         view.Page,
-			Screenshot:   shot,
-			ComputerApp:  view.ComputerApp,
-			ContextKey:   req.ContextKey,
-			ActionDigest: req.ActionDigest,
+			V:               1,
+			Kind:            DecisionKindRuntimePermission,
+			ViewKind:        view.Kind,
+			Title:           view.Title,
+			Rationale:       view.Rationale,
+			Tool:            view.Tool,
+			Input:           view.Input,
+			Script:          view.Script,
+			Patch:           view.Patch,
+			Page:            view.Page,
+			Screenshot:      shot,
+			ComputerApp:     view.ComputerApp,
+			ContextKey:      req.ContextKey,
+			ActionDigest:    req.ActionDigest,
+			ExecutionRunRef: strings.TrimSpace(rt.ExecutionRunRef),
 		}
 	case DecisionKindCliActionConfirmation:
 		var view CliActionConfirmationView
@@ -352,27 +366,30 @@ func ComputeDecisionPayloadDigest(kind string, viewJSON, requestJSON []byte) (st
 
 // VerifyDecisionPayloadLock recomputes the canonical SHA-256 payload_digest
 // over viewJSON and requestJSON and verifies it in constant time against both
-// the stored request payload_digest (if present) and answer's
-// approved_payload_digest (if present). Any mismatch returns
+// the stored request payload_digest (mandatory for payload-locked kinds) and
+// answer's approved_payload_digest (when present or on approved answers).
+// Missing, malformed, or mismatched digests fail closed with
 // ErrPayloadDigestMismatch.
 func VerifyDecisionPayloadLock(kind string, viewJSON, requestJSON, answerJSON []byte) error {
 	if !IsPayloadLockedKind(kind) {
 		return nil
 	}
-	storedDigest, _ := extractDecisionPayloadMeta(requestJSON)
-	approvedDigest := extractApprovedPayloadDigest(answerJSON)
-	if storedDigest == "" && approvedDigest == "" {
-		return nil
+	storedDigest, _, hasValidStored := extractDecisionPayloadMetaStrict(requestJSON)
+	if !hasValidStored {
+		return ErrPayloadDigestMismatch
 	}
 	actualDigest, err := ComputeDecisionPayloadDigest(kind, viewJSON, requestJSON)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPayloadDigestMismatch, err)
 	}
-	if storedDigest != "" && !PayloadDigestsEqual(storedDigest, actualDigest) {
+	if !PayloadDigestsEqual(storedDigest, actualDigest) {
 		return ErrPayloadDigestMismatch
 	}
-	if approvedDigest != "" && !PayloadDigestsEqual(approvedDigest, actualDigest) {
-		return ErrPayloadDigestMismatch
+	if len(bytes.TrimSpace(answerJSON)) > 0 {
+		approvedDigest, mustVerify := extractApprovedPayloadDigestStrict(answerJSON)
+		if mustVerify && !PayloadDigestsEqual(approvedDigest, actualDigest) {
+			return ErrPayloadDigestMismatch
+		}
 	}
 	return nil
 }
@@ -402,37 +419,53 @@ func sealDecisionRequestEnvelope(kind string, viewJSON, requestJSON []byte, trig
 	return sealed, digest, nil
 }
 
-func extractDecisionPayloadMeta(requestJSON []byte) (payloadDigest, triggerSource string) {
+func extractDecisionPayloadMetaStrict(requestJSON []byte) (payloadDigest, triggerSource string, hasValidDigest bool) {
 	if len(bytes.TrimSpace(requestJSON)) == 0 {
-		return "", ""
+		return "", "", false
 	}
-	var env struct {
-		PayloadDigest string `json:"payload_digest"`
-		TriggerSource string `json:"trigger_source"`
+	var env map[string]any
+	if json.Unmarshal(requestJSON, &env) != nil || env == nil {
+		return "", "", false
 	}
-	if json.Unmarshal(requestJSON, &env) != nil {
-		return "", ""
+	if rawTrigger, ok := env["trigger_source"].(string); ok {
+		if rawTrigger == TriggerSourceForeground || rawTrigger == TriggerSourceBackground {
+			triggerSource = rawTrigger
+		}
 	}
-	if IsValidPayloadDigest(env.PayloadDigest) {
-		payloadDigest = env.PayloadDigest
+	rawDigest, exists := env["payload_digest"]
+	if !exists {
+		return "", triggerSource, false
 	}
-	if env.TriggerSource == TriggerSourceForeground || env.TriggerSource == TriggerSourceBackground {
-		triggerSource = env.TriggerSource
+	digestStr, ok := rawDigest.(string)
+	if !ok || !IsValidPayloadDigest(digestStr) {
+		return "", triggerSource, false
 	}
+	return digestStr, triggerSource, true
+}
+
+func extractDecisionPayloadMeta(requestJSON []byte) (payloadDigest, triggerSource string) {
+	payloadDigest, triggerSource, _ = extractDecisionPayloadMetaStrict(requestJSON)
 	return payloadDigest, triggerSource
 }
 
-func extractApprovedPayloadDigest(answerJSON []byte) string {
+func extractApprovedPayloadDigestStrict(answerJSON []byte) (digest string, mustVerify bool) {
 	if len(bytes.TrimSpace(answerJSON)) == 0 {
-		return ""
+		return "", false
 	}
-	var env struct {
-		ApprovedPayloadDigest string `json:"approved_payload_digest"`
+	var env map[string]any
+	if json.Unmarshal(answerJSON, &env) != nil || env == nil {
+		return "", true
 	}
-	if json.Unmarshal(answerJSON, &env) != nil {
-		return ""
+	decision, _ := env["decision"].(string)
+	rawDigest, exists := env["approved_payload_digest"]
+	if !exists {
+		return "", decision == "approve"
 	}
-	return strings.TrimSpace(env.ApprovedPayloadDigest)
+	digestStr, ok := rawDigest.(string)
+	if !ok {
+		return "", true
+	}
+	return strings.TrimSpace(digestStr), true
 }
 
 func resolveDecisionTriggerAndLifetime(
@@ -709,11 +742,11 @@ func validatePayloadLockAnswerCommand(kind string, command DecisionAnswerCommand
 	if command.ExpectedPayloadDigest != "" && !IsValidPayloadDigest(command.ExpectedPayloadDigest) {
 		return ErrInvalid
 	}
-	if command.ViaEmojiReaction {
+	if command.ViaEmojiReaction || command.ViaIMChannel {
 		if kind == DecisionKindCliActionConfirmation {
 			return ErrForbidden
 		}
-		if command.Decision == "approve" && !IsValidPayloadDigest(command.ExpectedPayloadDigest) {
+		if command.Decision == "approve" && (command.ViaEmojiReaction || IsPayloadLockedKind(kind)) && !IsValidPayloadDigest(command.ExpectedPayloadDigest) {
 			return ErrInvalid
 		}
 	}
@@ -809,12 +842,9 @@ func populateDecisionCardPayloadMeta(card *decisionCard, decision decisionRecord
 	if !IsPayloadLockedKind(decision.Kind) {
 		return
 	}
-	payloadDigest, triggerSource := extractDecisionPayloadMeta(decision.Request)
-	if payloadDigest == "" {
-		if computed, compErr := ComputeDecisionPayloadDigest(decision.Kind, decision.View, decision.Request); compErr == nil {
-			payloadDigest = computed
-		}
+	payloadDigest, triggerSource, ok := extractDecisionPayloadMetaStrict(decision.Request)
+	if ok {
+		card.PayloadDigest = payloadDigest
 	}
-	card.PayloadDigest = payloadDigest
 	card.TriggerSource = triggerSource
 }

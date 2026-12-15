@@ -317,13 +317,20 @@ func (s *Service) BuildFeed(owner Owner, input SourcesInput, limit int) (httpapi
 			seenTrackingItems[entry.ID] = struct{}{}
 			revision := full.Revision
 			if revision < 1 {
+				revision = entry.Revision
+			}
+			if revision < 1 {
 				revision = 1
 			}
 			candidates = append(candidates, buildDueTrackingActionItem(entry, revision))
 			continue
 		}
 		seenTrackingItems[entry.ID] = struct{}{}
-		candidates = append(candidates, buildDueTrackingActionItem(entry, 1))
+		revision := entry.Revision
+		if revision < 1 {
+			revision = 1
+		}
+		candidates = append(candidates, buildDueTrackingActionItem(entry, revision))
 	}
 	for _, item := range input.TrackingItems {
 		if item.Status != "open" || item.DueAt == nil {
@@ -337,6 +344,10 @@ func (s *Service) BuildFeed(owner Owner, input SourcesInput, limit int) (httpapi
 			continue
 		}
 		seenTrackingItems[item.ID] = struct{}{}
+		rev := item.Revision
+		if rev < 1 {
+			rev = 1
+		}
 		entry := needsyouinbox.TrackingItemEntry{
 			ID:        item.ID,
 			Kind:      item.Kind,
@@ -344,13 +355,10 @@ func (s *Service) BuildFeed(owner Owner, input SourcesInput, limit int) (httpapi
 			DueAt:     dueAt,
 			DueText:   item.DueText,
 			SourceRef: item.SourceRef,
+			Revision:  rev,
 			Overdue:   !dueAt.After(now),
 			CreatedAt: item.CreatedAt.UTC(),
 			UpdatedAt: item.UpdatedAt.UTC(),
-		}
-		rev := item.Revision
-		if rev < 1 {
-			rev = 1
 		}
 		candidates = append(candidates, buildDueTrackingActionItem(entry, rev))
 	}

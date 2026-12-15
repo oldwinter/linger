@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
@@ -685,7 +686,7 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 			RefreshErrorCode: "",
 		})
 		if err != nil {
-			return err
+			return mapPinnedWidgetDBError(err)
 		}
 		created = widgetFromRow(row)
 		return nil
@@ -893,7 +894,7 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
-			return err
+			return mapPinnedWidgetDBError(err)
 		}
 		updated = widgetFromRow(row)
 		return nil
@@ -1134,4 +1135,22 @@ func widgetFromRow(row store.PinnedWidget) Widget {
 		CreatedAt:        row.CreatedAt.Time,
 		UpdatedAt:        row.UpdatedAt.Time,
 	}
+}
+
+func mapPinnedWidgetDBError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23514" {
+		switch pgErr.ConstraintName {
+		case "pinned_widgets_panel_spec_json_check",
+			"pinned_widgets_html_bytes_check",
+			"pinned_widgets_summary_json_check",
+			"live_panel_shares_snapshot_spec_check",
+			"live_panel_shares_snapshot_html_bytes_check":
+			return fmt.Errorf("%w: %s", ErrPayloadTooLarge, pgErr.ConstraintName)
+		}
+	}
+	return err
 }

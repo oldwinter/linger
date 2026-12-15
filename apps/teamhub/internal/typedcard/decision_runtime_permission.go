@@ -190,7 +190,8 @@ func (s *Service) ClaimRuntimeComputerTaskApproval(ctx context.Context, contextK
 	defer tx.Rollback(ctx)
 	findClaimed := func() (string, error) {
 		var id string
-		err := tx.QueryRow(ctx, `SELECT d.id FROM decisions d
+		var viewJSON, requestJSON, answerJSON []byte
+		err := tx.QueryRow(ctx, `SELECT d.id, d.view, d.request, d.answer FROM decisions d
  WHERE d.kind='runtime_permission'
    AND d.request->>'context_key'=$1
    AND lower(d.view->'computer_app'->>'bundle_id')=lower($2)
@@ -209,8 +210,14 @@ func (s *Service) ClaimRuntimeComputerTaskApproval(ctx context.Context, contextK
        AND newer.status='denied'
        AND newer.decided_at > d.decided_at
    )
- ORDER BY d.decided_at DESC LIMIT 1`, contextKey, bundleID, runID).Scan(&id)
-		return id, err
+ ORDER BY d.decided_at DESC LIMIT 1`, contextKey, bundleID, runID).Scan(&id, &viewJSON, &requestJSON, &answerJSON)
+		if err != nil {
+			return "", err
+		}
+		if lockErr := VerifyDecisionPayloadLock(DecisionKindRuntimePermission, viewJSON, requestJSON, answerJSON); lockErr != nil {
+			return "", lockErr
+		}
+		return id, nil
 	}
 	if decisionID, err := findClaimed(); err == nil {
 		return decisionID, nil
@@ -218,6 +225,7 @@ func (s *Service) ClaimRuntimeComputerTaskApproval(ctx context.Context, contextK
 		return "", err
 	}
 	var decisionID, tenantID, agentID, messageID string
+	var viewJSON, requestJSON, answerJSON []byte
 	err = tx.QueryRow(ctx, `UPDATE decisions
  SET status='consumed',
      finished_at=clock_timestamp(),
@@ -239,7 +247,7 @@ func (s *Service) ClaimRuntimeComputerTaskApproval(ctx context.Context, contextK
      )
    ORDER BY d.decided_at DESC LIMIT 1 FOR UPDATE)
    AND status='approved'
- RETURNING id, tenant_id, requested_by_actor_id, message_id`, contextKey, bundleID, runID).Scan(&decisionID, &tenantID, &agentID, &messageID)
+ RETURNING id, tenant_id, requested_by_actor_id, message_id, view, request, answer`, contextKey, bundleID, runID).Scan(&decisionID, &tenantID, &agentID, &messageID, &viewJSON, &requestJSON, &answerJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Another concurrent tool call in the same Run may have just claimed it.
 		if claimedID, findErr := findClaimed(); findErr == nil {
@@ -251,6 +259,9 @@ func (s *Service) ClaimRuntimeComputerTaskApproval(ctx context.Context, contextK
 	}
 	if err != nil {
 		return "", err
+	}
+	if lockErr := VerifyDecisionPayloadLock(DecisionKindRuntimePermission, viewJSON, requestJSON, answerJSON); lockErr != nil {
+		return "", lockErr
 	}
 	if err := messagecreation.AdvanceCards(ctx, store.New(tx), tenantID, agentID, []string{messageID}); err != nil {
 		return "", err

@@ -169,6 +169,8 @@ func applyEditedBodyToArguments(slug string, args map[string]any, body string) e
 		if _, exists := args["text"]; exists {
 			args["text"] = body
 		}
+		delete(args, "blocks")
+		delete(args, "attachments")
 		return nil
 	case "SLACK_UPLOAD_OR_CREATE_A_FILE_IN_SLACK":
 		args["initial_comment"] = body

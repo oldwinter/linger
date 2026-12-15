@@ -459,6 +459,7 @@ type DecisionAnswerCommand struct {
 	EditedBody            *string
 	EditedSubject         *string
 	ViaEmojiReaction      bool
+	ViaIMChannel          bool
 }
 
 // decisionAnswer is the stored answer. Backend is the web search backend
@@ -478,9 +479,69 @@ type decisionAnswer struct {
 	EditedBodyApplied     bool           `json:"edited_body_applied,omitempty"`
 }
 
+func hasInvalidNULOrUTF8(s string) bool {
+	return strings.IndexByte(s, 0) >= 0 || !utf8.ValidString(s)
+}
+
+func hasInvalidNULOrUTF8Value(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return hasInvalidNULOrUTF8(x)
+	case []string:
+		for _, item := range x {
+			if hasInvalidNULOrUTF8(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if hasInvalidNULOrUTF8Value(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, val := range x {
+			if hasInvalidNULOrUTF8(k) || hasInvalidNULOrUTF8Value(val) {
+				return true
+			}
+		}
+	case map[string]string:
+		for k, val := range x {
+			if hasInvalidNULOrUTF8(k) || hasInvalidNULOrUTF8(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasInvalidDecisionCommandStrings(decisionID string, cmd DecisionAnswerCommand) bool {
+	if hasInvalidNULOrUTF8(decisionID) ||
+		hasInvalidNULOrUTF8(cmd.Decision) ||
+		hasInvalidNULOrUTF8(cmd.Comment) ||
+		hasInvalidNULOrUTF8(cmd.ConnectionID) ||
+		hasInvalidNULOrUTF8(cmd.ApprovalScope) ||
+		hasInvalidNULOrUTF8(cmd.SavedVaultRef) ||
+		hasInvalidNULOrUTF8(cmd.ExpectedPayloadDigest) {
+		return true
+	}
+	if cmd.EditedBody != nil && hasInvalidNULOrUTF8(*cmd.EditedBody) {
+		return true
+	}
+	if cmd.EditedSubject != nil && hasInvalidNULOrUTF8(*cmd.EditedSubject) {
+		return true
+	}
+	return hasInvalidNULOrUTF8Value(cmd.Links) ||
+		hasInvalidNULOrUTF8Value(cmd.AttachmentUploadIDs) ||
+		hasInvalidNULOrUTF8Value(cmd.Answers)
+}
+
 // normalizeDecisionAnswer checks an answer against its kind and names the
 // status it records.
 func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCommand) (decisionAnswer, string, error) {
+	if hasInvalidDecisionCommandStrings("", command) {
+		return decisionAnswer{}, "", ErrInvalid
+	}
 	command.Comment = strings.TrimSpace(command.Comment)
 	if utf8.RuneCountInString(command.Comment) > 10000 ||
 		kind != DecisionKindQuestion && len(command.Answers) > 0 ||
@@ -640,7 +701,7 @@ func (s *Service) DecideDecisionWithTxGuard(
 	if strings.TrimSpace(accountID) == "" {
 		return CreateResult{}, ErrForbidden
 	}
-	if strings.TrimSpace(decisionID) == "" || command.ExpectedVersion < 1 {
+	if strings.TrimSpace(decisionID) == "" || command.ExpectedVersion < 1 || hasInvalidDecisionCommandStrings(decisionID, command) {
 		return CreateResult{}, ErrInvalid
 	}
 	if command.Decision == "skipped" && s.browserConnectionSkipper() != nil {

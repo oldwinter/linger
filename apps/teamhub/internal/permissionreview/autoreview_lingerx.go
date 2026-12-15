@@ -2,6 +2,7 @@ package permissionreview
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
@@ -41,7 +42,7 @@ type AutonomyCategoryInspector interface {
 // Enterprise Policy Lock forbids graduated autonomy or locks a category.
 type EnterpriseAutoReviewLockChecker func(ctx context.Context, tenantID, actionCategory string) (locked bool, disableGraduatedAutonomy bool)
 
-func classifyServerActionAutonomy(action Action, evidence Evidence, _ *AutoReviewHint) (category, riskTier, boundary string) {
+func classifyServerActionAutonomy(action Action, evidence Evidence, workspace string, _ *AutoReviewHint) (category, riskTier, boundary string) {
 	// Always classify strictly server-side from action/evidence; never trust client
 	// AutoReviewHint category, risk tier, or irreversible boundary overrides.
 	surface := strings.ToLower(strings.TrimSpace(action.Surface))
@@ -58,8 +59,7 @@ func classifyServerActionAutonomy(action Action, evidence Evidence, _ *AutoRevie
 			riskTier = "medium"
 		}
 	case "file_edit":
-		category = "file_edit.workspace"
-		riskTier = "low"
+		category, riskTier, boundary = classifyServerFileEditAction(action, evidence, workspace)
 	case "connected_app":
 		category = "connected_app.workspace_write"
 		riskTier = "medium"
@@ -121,29 +121,29 @@ func classifyServerShellAction(action Action) (category, riskTier, boundary stri
 	if b := detectIrreversibleBoundary(lower, raw); b != "" {
 		return "shell." + b, "irreversible", b
 	}
-	// Any compound shell syntax (pipes, chaining, redirects, subshells, newlines)
-	// cannot be bound to a low/medium remembered command prefix.
-	if strings.ContainsAny(raw, "|;&<>`$\n\r") {
+	// Any compound shell syntax (pipes, chaining, redirects, subshells, brace expansion,
+	// escapes, or newlines) cannot be bound to a low/medium remembered command prefix.
+	if strings.ContainsAny(raw, "|;&<>`$\n\r(){}\\") {
 		return "shell.compound_command", "high", ""
 	}
 	tokens := strings.Fields(raw)
 	if len(tokens) == 0 {
 		return "shell.arbitrary_command", "high", ""
 	}
-	// Reject sensitive/external paths or parent directory traversals in remembered shell rules.
+	exe := strings.ToLower(tokens[0])
+	// Reject sensitive/external paths, variable overrides, parent directory traversals,
+	// and RCE/execution/config override flags in remembered shell rules.
 	for _, tok := range tokens[1:] {
-		lt := strings.ToLower(tok)
-		if strings.HasPrefix(tok, "/") || strings.HasPrefix(tok, "~") || strings.Contains(tok, "..") ||
-			lt == "-exec" || strings.HasPrefix(lt, "-exec=") ||
-			strings.Contains(lt, ".ssh") || strings.Contains(lt, ".aws") || strings.Contains(lt, ".env") ||
-			strings.Contains(lt, "credentials") || strings.Contains(lt, "secret") || strings.Contains(lt, "token") {
+		if hasUnsafeShellToken(exe, tok) {
 			return "shell.arbitrary_command", "high", ""
 		}
 	}
-	exe := strings.ToLower(tokens[0])
 	sub := ""
-	if len(tokens) > 1 && !strings.HasPrefix(tokens[1], "-") {
-		sub = strings.ToLower(tokens[1])
+	switch exe {
+	case "pnpm", "npm", "yarn", "go", "cargo", "make", "git":
+		if len(tokens) > 1 && !strings.HasPrefix(tokens[1], "-") {
+			sub = strings.ToLower(tokens[1])
+		}
 	}
 	if isSafeRememberableShellPrefix(exe, sub) {
 		if sub != "" {
@@ -152,6 +152,241 @@ func classifyServerShellAction(action Action) (category, riskTier, boundary stri
 		return "shell.cmd." + exe, "medium", ""
 	}
 	return "shell.arbitrary_command", "high", ""
+}
+
+func hasUnsafeShellToken(exe, tok string) bool {
+	trimmed := strings.Trim(tok, `"'`)
+	lt := strings.ToLower(trimmed)
+	// Non-flag KEY=VALUE assignments (e.g. make test SHELL=sh, CC=..., MAKE=...)
+	// can hijack execution inside allowlisted command prefixes.
+	if !strings.HasPrefix(trimmed, "-") && strings.Contains(trimmed, "=") {
+		return true
+	}
+	if hasSensitivePathOrSecretMarker(trimmed, lt) {
+		return true
+	}
+	if !strings.HasPrefix(trimmed, "-") {
+		return false
+	}
+	flagPart, valPart, hasEq := strings.Cut(trimmed, "=")
+	if hasEq {
+		valClean := strings.Trim(valPart, `"'`)
+		if hasSensitivePathOrSecretMarker(valClean, strings.ToLower(valClean)) {
+			return true
+		}
+	}
+	return isDangerousShellFlag(exe, flagPart)
+}
+
+func hasPathTraversal(raw string) bool {
+	norm := strings.ReplaceAll(raw, `\`, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSensitivePathOrSecretMarker(raw, lower string) bool {
+	return strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "~") || hasPathTraversal(raw) ||
+		strings.Contains(lower, ".ssh") || strings.Contains(lower, ".aws") || strings.Contains(lower, ".gnupg") ||
+		strings.Contains(lower, ".kube") || strings.Contains(lower, ".env") ||
+		strings.Contains(lower, ".git/hooks") || strings.Contains(lower, ".git/config") ||
+		strings.Contains(lower, ".bashrc") || strings.Contains(lower, ".zshrc") ||
+		strings.Contains(lower, ".profile") || strings.Contains(lower, ".bash_profile") || strings.Contains(lower, ".zprofile") ||
+		strings.Contains(lower, "credentials") || strings.Contains(lower, "secret") || strings.Contains(lower, "token")
+}
+
+func isDangerousShellFlag(exe, flagPart string) bool {
+	lowerFlag := strings.ToLower(flagPart)
+	// Normalize leading double-dash to single-dash for long-flag matching (Go accepts both -flag and --flag).
+	normFlag := lowerFlag
+	if strings.HasPrefix(normFlag, "--") {
+		normFlag = "-" + normFlag[2:]
+	}
+	switch normFlag {
+	case "-exec", "-toolexec", "-eval", "-script-shell", "-overlay",
+		"-userconfig", "-globalconfig", "-config", "-config-env", "-registry",
+		"-prefix", "-store-dir", "-cache", "-dir", "-cwd", "-directory",
+		"-file", "-makefile", "-environment-overrides", "-include-dir",
+		"-override-ini", "-confcutdir", "-rootdir", "-basetemp", "-junitxml", "-log-file",
+		"-pyargs", "-doctest-modules", "-import-mode",
+		"-manifest-path", "-target-dir",
+		"-exec-path", "-git-dir", "-work-tree", "-ext-diff", "-textconv", "-output",
+		"-ldflags", "-gcflags", "-asmflags", "-gccgoflags", "-pkgdir",
+		"-modfile", "-workfile", "-buildmode", "-compiler",
+		"-shell", "-before", "-old-file", "-what-if", "-ignore-scripts":
+		return true
+	}
+	switch exe {
+	case "go":
+		switch normFlag {
+		case "-o", "-c":
+			return true
+		}
+	case "make":
+		if strings.HasPrefix(flagPart, "-") && !strings.HasPrefix(flagPart, "--") {
+			// Block -f, -e, -E, -C, -I, -o, -W both standalone and clustered/attached (-fMakefile, -ef).
+			if strings.ContainsAny(flagPart[1:], "feECIoW") {
+				return true
+			}
+		}
+	case "pytest":
+		if flagPart == "-o" || flagPart == "-c" || flagPart == "-p" ||
+			strings.HasPrefix(flagPart, "-o") || strings.HasPrefix(flagPart, "-c") || strings.HasPrefix(flagPart, "-p") {
+			return true
+		}
+	case "npm", "pnpm", "yarn":
+		if flagPart == "-C" || flagPart == "-c" || flagPart == "-f" || flagPart == "-e" ||
+			strings.HasPrefix(flagPart, "-C") {
+			return true
+		}
+	case "git":
+		if flagPart == "-c" || flagPart == "-C" || flagPart == "-o" ||
+			strings.HasPrefix(flagPart, "-c") || strings.HasPrefix(flagPart, "-C") {
+			return true
+		}
+	case "cargo":
+		if flagPart == "-Z" || flagPart == "-C" ||
+			strings.HasPrefix(flagPart, "-Z") || strings.HasPrefix(flagPart, "-C") {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyServerFileEditAction(action Action, evidence Evidence, workspace string) (category, riskTier, boundary string) {
+	paths := extractFileEditPaths(action, evidence)
+	if len(paths) == 0 {
+		return "file_edit.unknown", "high", ""
+	}
+	for _, p := range paths {
+		if isSensitiveOrEscapingFilePath(p, workspace) {
+			return "file_edit.sensitive_path", "irreversible", "security_policy_mutation"
+		}
+	}
+	return "file_edit.workspace", "low", ""
+}
+
+func extractFileEditPaths(action Action, evidence Evidence) []string {
+	var paths []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && p != "/dev/null" {
+			paths = append(paths, p)
+		}
+	}
+	for _, line := range strings.Split(evidence.Patch, "\n") {
+		trimmed := strings.TrimSpace(line)
+		for _, prefix := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "} {
+			if rest, ok := strings.CutPrefix(trimmed, prefix); ok {
+				add(rest)
+			}
+		}
+		for _, prefix := range []string{"+++ ", "--- "} {
+			if rest, ok := strings.CutPrefix(trimmed, prefix); ok {
+				rest = strings.TrimSpace(rest)
+				if cut, ok := strings.CutPrefix(rest, "a/"); ok {
+					rest = cut
+				} else if cut, ok := strings.CutPrefix(rest, "b/"); ok {
+					rest = cut
+				}
+				add(rest)
+			}
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "diff --git "); ok {
+			fields := strings.Fields(rest)
+			for _, f := range fields {
+				f = strings.TrimPrefix(strings.TrimPrefix(f, "a/"), "b/")
+				add(f)
+			}
+		}
+	}
+	if rawInput := strings.TrimSpace(action.Input); rawInput != "" {
+		var fields map[string]any
+		if json.Unmarshal([]byte(rawInput), &fields) == nil {
+			for _, key := range []string{
+				"file_path", "notebook_path", "path", "target_file", "file",
+				"filename", "filepath", "destination", "dest", "new_path", "old_path", "target",
+			} {
+				if val, ok := fields[key].(string); ok {
+					add(val)
+				}
+			}
+			for _, key := range []string{"files", "paths"} {
+				if list, ok := fields[key].([]any); ok {
+					for _, item := range list {
+						if s, ok := item.(string); ok {
+							add(s)
+						}
+					}
+				}
+			}
+		} else {
+			add(rawInput)
+		}
+	}
+	if cmd := strings.TrimSpace(action.Command); cmd != "" {
+		add(cmd)
+	}
+	return paths
+}
+
+func isSensitiveOrEscapingFilePath(rawPath, workspace string) bool {
+	norm := strings.ReplaceAll(strings.TrimSpace(rawPath), `\`, "/")
+	if norm == "" {
+		return true
+	}
+	if strings.HasPrefix(norm, "~") {
+		return true
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	checkPath := norm
+	if strings.HasPrefix(norm, "/") || isWindowsDrivePath(rawPath) {
+		if strings.TrimSpace(workspace) == "" {
+			return true
+		}
+		rel, inside := relativeDisplayPath(workspace, rawPath)
+		if !inside {
+			return true
+		}
+		checkPath = rel
+	}
+	lower := strings.ToLower(strings.TrimPrefix(checkPath, "./"))
+	lowerWrapped := "/" + lower + "/"
+	if strings.Contains(lowerWrapped, "/.git/hooks/") ||
+		strings.HasSuffix("/"+lower, "/.git/config") ||
+		strings.HasSuffix("/"+lower, "/.git/hooks") ||
+		strings.HasSuffix(lower, ".docker/config.json") ||
+		strings.HasSuffix(lower, ".ssh/config") {
+		return true
+	}
+	segs := strings.Split(lower, "/")
+	for _, seg := range segs {
+		switch seg {
+		case ".ssh", ".aws", ".gnupg", ".kube", ".git", "launchagents", "launchdaemons":
+			return true
+		}
+	}
+	base := segs[len(segs)-1]
+	if base == ".env" || strings.HasPrefix(base, ".env.") || base == ".envrc" {
+		return true
+	}
+	switch base {
+	case ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+		".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
+		".profile", ".cshrc", ".tcshrc", ".kshrc", "config.fish",
+		".gitconfig", ".netrc", ".npmrc", ".pypirc", ".dockercfg",
+		"authorized_keys", "known_hosts", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+		"credentials", "passwd", "shadow", "sudoers":
+		return true
+	}
+	return false
 }
 
 func isSafeRememberableShellPrefix(exe, sub string) bool {
@@ -207,6 +442,10 @@ func detectIrreversibleBoundary(lowerText, rawCommand string) string {
 		return "destructive_delete"
 	case strings.Contains(lowerText, "sudo ") || strings.Contains(lowerText, ".ssh/") ||
 		strings.Contains(lowerText, ".aws/") || strings.Contains(lowerText, ".gnupg/") || strings.Contains(lowerText, ".kube/") ||
+		strings.Contains(lowerText, ".bashrc") || strings.Contains(lowerText, ".bash_profile") ||
+		strings.Contains(lowerText, ".zshrc") || strings.Contains(lowerText, ".zprofile") ||
+		strings.Contains(lowerText, ".zshenv") || strings.Contains(lowerText, "/.profile") || strings.Contains(lowerText, "~/.profile") ||
+		strings.Contains(lowerText, ".git/hooks") || strings.Contains(lowerText, ".git/config") ||
 		strings.Contains(lowerText, "policy_lock") || strings.Contains(lowerText, "chmod ") ||
 		strings.Contains(lowerText, "chown ") || strings.Contains(lowerText, "/etc/passwd") ||
 		strings.Contains(lowerText, "/etc/shadow") || strings.Contains(lowerText, "visudo") ||
@@ -234,7 +473,7 @@ func (s *Service) buildActionAutonomy(
 	input ReviewInput,
 	a authority,
 ) (*typedcard.ActionAutonomyView, bool) {
-	category, riskTier, boundary := classifyServerActionAutonomy(input.Action, input.Evidence, input.AutoReview)
+	category, riskTier, boundary := classifyServerActionAutonomy(input.Action, input.Evidence, input.Environment.Workspace, input.AutoReview)
 	irreversible := typedcard.IsIrreversibleActionCategory(category, boundary)
 
 	enterpriseLocked := input.AutoReview != nil && input.AutoReview.EnterpriseLocked

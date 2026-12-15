@@ -948,6 +948,10 @@ func assignFakeVal(dest, val any) error {
 func TestDecideAndExpireCanonicalLockOrderAndConcurrency(t *testing.T) {
 	t.Parallel()
 	permView, _ := json.Marshal(RuntimePermissionCard{Kind: "code", Title: "Run tests", Tool: "Bash", Input: "{}"})
+	sealedPermReq, _, err := sealDecisionRequestEnvelope(DecisionKindRuntimePermission, permView, []byte(`{"context_key":"ctx","action_digest":"dig","runtime":{}}`), TriggerSourceForeground)
+	if err != nil {
+		t.Fatalf("seal perm request: %v", err)
+	}
 
 	for round := range 20 {
 		initial := &fakeDecisionState{
@@ -962,7 +966,7 @@ func TestDecideAndExpireCanonicalLockOrderAndConcurrency(t *testing.T) {
 			agentMgmtID:      "agent_nova",
 			status:           "pending",
 			cardVersion:      1,
-			request:          []byte(`{"context_key":"ctx","action_digest":"dig","runtime":{}}`),
+			request:          sealedPermReq,
 			view:             permView,
 			// Half the rounds are already past expiry so ExpireDecision races DecideDecision
 			// when DecideDecision observes expired/open boundary; all rounds test lock order.
@@ -1047,6 +1051,10 @@ func TestDoubleDecideSingleWinnerAndIdempotentSideEffects(t *testing.T) {
 		ExternalUserID: "u_1",
 		DisplayName:    "Alice",
 	})
+	extReq, _, err := sealDecisionRequestEnvelope(DecisionKindExternalAccessRequest, extView, extReq, TriggerSourceForeground)
+	if err != nil {
+		t.Fatalf("seal external access request: %v", err)
+	}
 
 	initial := &fakeDecisionState{
 		id:               "decision_ext_1",
@@ -1123,6 +1131,11 @@ func TestHandOffAndRunDecisionIdempotencyAndLockOrder(t *testing.T) {
 		Tool:  "GMAIL_SEND_EMAIL",
 		Input: "{}",
 	})
+	sealedConnReq, connDigest, err := sealDecisionRequestEnvelope(DecisionKindConnectorWrite, connView, []byte(`{"connection_id":"conn_1","action_digest":"dig","action":{}}`), TriggerSourceForeground)
+	if err != nil {
+		t.Fatalf("seal connector_write request: %v", err)
+	}
+	connAnswer, _ := json.Marshal(decisionAnswer{Decision: "approve", ApprovedPayloadDigest: connDigest})
 	initial := &fakeDecisionState{
 		id:               "decision_run_1",
 		tenantID:         "tenant_1",
@@ -1135,9 +1148,9 @@ func TestHandOffAndRunDecisionIdempotencyAndLockOrder(t *testing.T) {
 		agentMgmtID:      "agent_nova",
 		status:           "approved",
 		cardVersion:      2,
-		request:          []byte(`{"connection_id":"conn_1","action_digest":"dig","action":{}}`),
+		request:          sealedConnReq,
 		view:             connView,
-		answer:           []byte(`{"decision":"approve"}`),
+		answer:           connAnswer,
 		roomLive:         true,
 	}
 

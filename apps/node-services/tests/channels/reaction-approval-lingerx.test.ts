@@ -490,4 +490,269 @@ describe("ChannelSupervisor reaction approval integration", () => {
 
     await supervisor.stop();
   });
+
+  it("blocks non-owner text replies without wiping pendingCard, preserves pendingCard on 403 forbidden, and fails closed on missing outbound IDs while supporting multi-chunk cards (#1484)", async () => {
+    // 1. Reaction Gate 3 fail-closed when outboundExternalMessageId/Ids are missing.
+    const hookDecisions: string[] = [];
+    const hookReports: InternalIMChannelStatusReport[] = [];
+    let hookDecideOutcome: "ok" | "forbidden" = "ok";
+    const hook = new ChannelReactionApprovalHook({
+      teamHub: {
+        async listEnabledBindings() {
+          return [];
+        },
+        async reportStatus(_id, report) {
+          hookReports.push(report);
+          return true;
+        },
+        async ingestInbound() {
+          return { ok: true, value: { accepted: true, kind: "message" } };
+        },
+        async decideCard(_id, decisionId) {
+          hookDecisions.push(decisionId);
+          return hookDecideOutcome;
+        },
+        async listOutbound() {
+          return undefined;
+        },
+      },
+      logger: noopLogger(),
+      nowMs: () => Date.parse("2026-12-15T10:00:00Z"),
+    });
+
+    const untrackedCard = attachPendingApprovalReactionMeta(
+      {
+        kind: "approval",
+        decisionId: "dec_untracked",
+        version: 1,
+        title: "Dangerous write",
+        decisionKind: "connector_write",
+      },
+      { payloadDigest: VALID_DIGEST },
+    );
+    const untrackedRunner = {
+      bindingId: "bind_untracked",
+      provider: "telegram",
+      ownerExternalId: "owner_42",
+      pendingCard: untrackedCard,
+      sendNotice: async () => undefined,
+    };
+    const rUnrelated = await hook.handleReaction(untrackedRunner, {
+      reactionEventId: "rx_unrelated_1",
+      senderExternalId: "owner_42",
+      emoji: "👍",
+      targetExternalMessageId: "historical_msg_999",
+      receivedAtMs: Date.parse("2026-12-15T10:00:00Z"),
+    });
+    expect(rUnrelated.outcome).toBe("rejected_target_mismatch");
+    expect(hookDecisions).toHaveLength(0);
+    expect(untrackedRunner.pendingCard?.decisionId).toBe("dec_untracked");
+
+    // 2. Reaction forbidden (403) MUST NOT wipe runner.pendingCard or send clear_pending_card.
+    hookDecideOutcome = "forbidden";
+    const trackedCard = attachPendingApprovalReactionMeta(
+      {
+        kind: "approval",
+        decisionId: "dec_403_keep",
+        version: 1,
+        title: "Protected write",
+        decisionKind: "connector_write",
+      },
+      {
+        payloadDigest: VALID_DIGEST,
+        outboundExternalMessageIds: ["ext_chunk_1", "ext_chunk_2"],
+      },
+    );
+    const forbiddenRunner = {
+      bindingId: "bind_403",
+      provider: "telegram",
+      ownerExternalId: "owner_42",
+      pendingCard: trackedCard,
+      sendNotice: async () => undefined,
+    };
+    const rForbidden = await hook.handleReaction(forbiddenRunner, {
+      reactionEventId: "rx_403",
+      senderExternalId: "owner_42",
+      emoji: "👍",
+      targetExternalMessageId: "ext_chunk_1",
+      receivedAtMs: Date.parse("2026-12-15T10:00:00Z"),
+    });
+    expect(rForbidden.outcome).toBe("forbidden");
+    expect(forbiddenRunner.pendingCard?.decisionId).toBe("dec_403_keep");
+    expect(hookReports.some((r) => r.clear_pending_card)).toBe(false);
+
+    // 3. Multi-chunk outbound approval card accepts 👍 on chunk 1 (not just last chunk!).
+    class MultiChunkAdapter extends FakeChannelAdapter {
+      override readonly capabilities = {
+        maxTextChars: 60,
+        supportsTyping: true,
+      };
+      chunkCounter = 0;
+      override async sendText(
+        message: OutboundChannelMessage,
+      ): Promise<SendOutcome> {
+        this.sent.push(message);
+        this.chunkCounter += 1;
+        return {
+          ok: true,
+          externalMessageId: `ext_chunk_${String(this.chunkCounter)}`,
+        };
+      }
+    }
+
+    const multiAdapter = new MultiChunkAdapter();
+    const supDecisions: Array<{
+      decisionId: string;
+      req: InternalIMChannelDecisionRequest;
+    }> = [];
+    const supReports: InternalIMChannelStatusReport[] = [];
+    let supDecideOutcome: "ok" | "forbidden" = "ok";
+
+    const multiBinding: InternalIMChannelBinding = {
+      id: "bind_1484",
+      tenant_id: "ten_1",
+      account_id: "acc_1",
+      human_actor_id: "act_human",
+      provider: "wechat",
+      enabled: true,
+      credentials: { bot_token: "tok" },
+      config: { remote_user_id: "owner@im.wechat" },
+      adapter_state: {},
+      another_me_actor_id: "act_am",
+      another_me_room_id: "room_1484",
+      outbound_room_id: "room_1484",
+      outbound_room_seq: 1,
+      runtime_status: "connected",
+    };
+
+    const longBody =
+      "Please carefully review this multi-chunk approval card summary before approving execution on the connected service.";
+    const multiOutboundPages: InternalIMChannelOutboundPage[] = [
+      {
+        room_id: "room_1484",
+        another_me_actor_id: "act_am",
+        human_actor_id: "act_human",
+        latest_room_seq: 2,
+        has_more: false,
+        items: [
+          {
+            room_seq: 2,
+            event_type: "message_created",
+            message_id: "msg_multi_1",
+            author_actor_id: "act_am",
+            author_kind: "agent",
+            message_kind: "conversation",
+            raw_message: longBody,
+            card: {
+              kind: "connector_write",
+              status: "pending",
+              title: "Send production announcement to all customers",
+              decision_id: "dec_multi_chunk",
+              version: 1,
+              payload_digest: VALID_DIGEST,
+              decision_owner: { id: "act_human" },
+              connector_write: {
+                title: "Send production announcement to all customers",
+              },
+            },
+          },
+        ],
+      },
+    ];
+
+    const multiSupervisor = new ChannelSupervisor({
+      teamHub: {
+        async listEnabledBindings() {
+          return [multiBinding];
+        },
+        async reportStatus(_id, report) {
+          supReports.push(report);
+          return true;
+        },
+        async ingestInbound() {
+          return {
+            ok: true,
+            value: { accepted: true, kind: "message", room_id: "room_1484" },
+          };
+        },
+        async decideCard(_id, decisionId, req) {
+          supDecisions.push({ decisionId, req });
+          return supDecideOutcome;
+        },
+        async listOutbound() {
+          return (
+            multiOutboundPages.shift() ?? {
+              room_id: "room_1484",
+              another_me_actor_id: "act_am",
+              human_actor_id: "act_human",
+              latest_room_seq: 2,
+              has_more: false,
+              items: [],
+            }
+          );
+        },
+      },
+      logger: noopLogger(),
+      createAdapter: () => multiAdapter,
+    });
+
+    await multiSupervisor.reconcile();
+    await vi.waitFor(() =>
+      expect(supReports.some((r) => Boolean(r.pending_card))).toBe(true),
+    );
+    expect(multiAdapter.sent.length).toBeGreaterThan(1);
+    const reportsBeforeReplies = supReports.length;
+
+    // Non-owner text reply "1" MUST be ignored without calling decideCard or clearing pendingCard.
+    await multiAdapter.ctx!.onInbound({
+      externalId: "evt_stranger_text",
+      senderExternalId: "attacker@im.wechat",
+      text: "1",
+      receivedAtMs: Date.now(),
+    });
+    expect(supDecisions).toHaveLength(0);
+    expect(
+      supReports
+        .slice(reportsBeforeReplies)
+        .filter((r) => r.clear_pending_card),
+    ).toEqual([]);
+
+    // Even if TeamHub returns 403 forbidden for a text reply, pendingCard MUST NOT be wiped.
+    supDecideOutcome = "forbidden";
+    await multiAdapter.ctx!.onInbound({
+      externalId: "evt_owner_403",
+      senderExternalId: "owner@im.wechat",
+      text: "1",
+      receivedAtMs: Date.now(),
+    });
+    expect(supDecisions).toHaveLength(1);
+    expect(
+      supReports
+        .slice(reportsBeforeReplies)
+        .filter((r) => r.clear_pending_card),
+    ).toEqual([]);
+
+    // Owner reacts 👍 on CHUNK 1 (ext_chunk_1) — card is still intact and chunk 1 ID is accepted!
+    supDecideOutcome = "ok";
+    await multiAdapter.ctx!.onReaction!({
+      reactionEventId: "evt_chunk1_thumbsup",
+      senderExternalId: "owner@im.wechat",
+      emoji: "👍",
+      targetExternalMessageId: "ext_chunk_1",
+      receivedAtMs: Date.now(),
+    });
+    expect(supDecisions).toHaveLength(2);
+    expect(supDecisions[1]).toEqual({
+      decisionId: "dec_multi_chunk",
+      req: {
+        expected_version: 1,
+        decision: "approve",
+        sender_external_id: "owner@im.wechat",
+        source: "emoji_reaction",
+        expected_payload_digest: VALID_DIGEST,
+      },
+    });
+
+    await multiSupervisor.stop();
+  });
 });

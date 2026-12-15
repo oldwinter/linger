@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 )
 
@@ -372,5 +374,87 @@ func TestLivePanelPGHardeningAndConcurrencyInvariants(t *testing.T) {
 	}
 	if _, err := svc.CreateShare(ctx, "ten_1", "actor_a", created.ID, CreateShareInput{Title: "Share 21"}); !errors.Is(err, ErrShareLimitReached) {
 		t.Fatalf("21st CreateShare err=%v want ErrShareLimitReached", err)
+	}
+}
+
+func TestLivePanelScientificFloatJSONBExpansionAndConstraintMapping1498(t *testing.T) {
+	t.Parallel()
+
+	// 1. Exact PG17 numeric_out expansion lengths for scientific-notation floats.
+	if got := estimatePGNumericTextBytes([]byte("1e-38")); got != 40 {
+		t.Fatalf("estimatePGNumericTextBytes(1e-38) = %d, want 40", got)
+	}
+	if got := estimatePGNumericTextBytes([]byte("9.99999993922529e-39")); got != 55 {
+		t.Fatalf("estimatePGNumericTextBytes(float32(1e-38)) = %d, want 55", got)
+	}
+	if got := estimatePGNumericTextBytes([]byte("1e+38")); got != 39 {
+		t.Fatalf("estimatePGNumericTextBytes(1e+38) = %d, want 39", got)
+	}
+	if got := estimatePGNumericTextBytes([]byte("-1.5e-5")); got != 9 {
+		t.Fatalf("estimatePGNumericTextBytes(-1.5e-5) = %d, want 9", got)
+	}
+	// Numbers inside JSON string literals must not be expanded.
+	strPayload := []byte(`{"note":"9.99999993922529e-39"}`)
+	if got := estimatePGJSONBTextBytes(strPayload); got != len(strPayload)+1 {
+		t.Fatalf("string literal number expanded unexpectedly: got=%d want=%d", got, len(strPayload)+1)
+	}
+
+	// 2. Round-38 PoC: ~45 KiB compact habit_tracker spec with float32(1e-38) values
+	// expands past 65,536 bytes in PG17 jsonb::text and must be rejected with ErrPayloadTooLarge (413).
+	tinyFloat := float64(float32(1e-38))
+	makeHabitBlock := func(blockID string) LivePanelBlock {
+		habits := make([]LivePanelHabitItem, 0, MaxHabitsPerBlock)
+		for h := 0; h < MaxHabitsPerBlock; h++ {
+			hist := make([]LivePanelHabitDay, 0, 14)
+			for d := 0; d < 14; d++ {
+				hist = append(hist, LivePanelHabitDay{
+					Date:      fmt.Sprintf("2026-11-%02d", d+1),
+					Completed: true,
+					Value:     tinyFloat,
+				})
+			}
+			habits = append(habits, LivePanelHabitItem{
+				ID:           fmt.Sprintf("h_%s_%d", blockID, h),
+				Name:         fmt.Sprintf("Habit %d", h),
+				Unit:         "u",
+				TargetPerDay: 1,
+				CurrentToday: tinyFloat,
+				History:      hist,
+			})
+		}
+		return LivePanelBlock{
+			ID:     blockID,
+			Kind:   BlockKindHabitTracker,
+			Title:  "Habits",
+			Habits: habits,
+		}
+	}
+	spec := &LivePanelSpec{
+		Version:      1,
+		TemplateKind: TemplateKindHabitTracker,
+		Blocks:       []LivePanelBlock{makeHabitBlock("blk_a"), makeHabitBlock("blk_b")},
+	}
+	rawBytes, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal spec: %v", err)
+	}
+	if len(rawBytes) >= MaxPanelSpecJSONBytes {
+		t.Fatalf("test fixture compact size %d should be < %d to exercise PG expansion", len(rawBytes), MaxPanelSpecJSONBytes)
+	}
+	if _, _, err := ValidateAndEncodePanelSpec(spec); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("ValidateAndEncodePanelSpec(float32 1e-38 habit_tracker, compact=%dB) err=%v, want ErrPayloadTooLarge", len(rawBytes), err)
+	}
+
+	// 3. Defense-in-depth: PG 23514 on panel_spec / html size check constraints maps to ErrPayloadTooLarge (413, not 500).
+	for _, constraint := range []string{
+		"pinned_widgets_panel_spec_json_check",
+		"pinned_widgets_html_bytes_check",
+		"live_panel_shares_snapshot_spec_check",
+		"live_panel_shares_snapshot_html_bytes_check",
+	} {
+		mapped := mapPinnedWidgetDBError(&pgconn.PgError{Code: "23514", ConstraintName: constraint})
+		if !errors.Is(mapped, ErrPayloadTooLarge) {
+			t.Fatalf("mapPinnedWidgetDBError(%s) = %v, want ErrPayloadTooLarge", constraint, mapped)
+		}
 	}
 }

@@ -106,11 +106,13 @@ func TestResolvePrincipalSponsorActorID(t *testing.T) {
 
 func TestActiveEnterpriseMembershipSQLUsesLocalComputerPrimaryKey(t *testing.T) {
 	t.Parallel()
-	sql := activeEnterpriseMembershipSQL("registration")
-	if !strings.Contains(sql, "lc.computer_id=registration.computer_id") {
-		t.Fatalf("activeEnterpriseMembershipSQL must join local_computers via computer_id, got:\n%s", sql)
-	}
-	if strings.Contains(sql, "lc.id=") {
-		t.Fatalf("activeEnterpriseMembershipSQL must not reference non-existent local_computers.id column:\n%s", sql)
+	for _, alias := range []string{"registration", "reg"} {
+		sql := activeEnterpriseMembershipSQL(alias)
+		if !strings.Contains(sql, "lc.computer_id="+alias+".computer_id") {
+			t.Fatalf("activeEnterpriseMembershipSQL(%q) must join local_computers via computer_id, got:\n%s", alias, sql)
+		}
+		if strings.Contains(sql, "lc.id=") || strings.Contains(sql, "lc.id ") {
+			t.Fatalf("activeEnterpriseMembershipSQL(%q) must not reference non-existent local_computers.id column:\n%s", alias, sql)
+		}
 	}
 }
