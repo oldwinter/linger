@@ -73,14 +73,26 @@ function plainMarkdown(text: string): string {
     .replace(/^(\d+)([.)]\s)/, "$1\\$2");
 }
 
-function pointsMarkdown(points: TeamHubPersonalProfileModule["points"]) {
-  return points.flatMap((point) => {
-    const text = point.text.trim();
-    return [
-      `- **${plainMarkdown(point.title)}**${text ? `: ${plainMarkdown(text)}` : ""}`,
-      ...point.items.map((item) => `  - ${plainMarkdown(item)}`),
-    ];
-  });
+function pointsMarkdown(
+  points: TeamHubPersonalProfileModule["points"] | null | undefined,
+) {
+  if (!Array.isArray(points)) return [];
+  return points
+    .filter(
+      (point): point is NonNullable<typeof point> =>
+        Boolean(point) && typeof point === "object",
+    )
+    .flatMap((point) => {
+      const title = typeof point.title === "string" ? point.title : "";
+      const text = typeof point.text === "string" ? point.text.trim() : "";
+      const items = Array.isArray(point.items)
+        ? point.items.filter((item): item is string => typeof item === "string")
+        : [];
+      return [
+        `- **${plainMarkdown(title)}**${text ? `: ${plainMarkdown(text)}` : ""}`,
+        ...items.map((item) => `  - ${plainMarkdown(item)}`),
+      ];
+    });
 }
 
 // The infobox already titles the page with the account name, so the article
@@ -89,15 +101,29 @@ function pointsMarkdown(points: TeamHubPersonalProfileModule["points"]) {
 // its overview first, then its Timeline and points. Empty modules are omitted
 // so incremental chat-grown profiles stay clean without placeholder headings.
 function profileArticleParts(
-  profile: TeamHubPersonalProfileDocument,
+  profile: TeamHubPersonalProfileDocument | null | undefined,
   t: Translate,
 ): ProfilePart[] {
-  const { background } = profile;
+  const background = profile?.background;
   const parts: ProfilePart[] = [];
+  const backgroundOverview =
+    typeof background?.overview === "string" ? background.overview : "";
+  const backgroundTimeline = Array.isArray(background?.timeline)
+    ? background.timeline.filter(
+        (entry): entry is NonNullable<typeof entry> =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
+  const backgroundPoints = Array.isArray(background?.points)
+    ? background.points.filter(
+        (point): point is NonNullable<typeof point> =>
+          Boolean(point) && typeof point === "object",
+      )
+    : [];
   const hasBackground =
-    Boolean(background.overview.trim()) ||
-    background.timeline.length > 0 ||
-    background.points.length > 0;
+    Boolean(backgroundOverview.trim()) ||
+    backgroundTimeline.length > 0 ||
+    backgroundPoints.length > 0;
   if (hasBackground) {
     parts.push({
       key: "background-heading",
@@ -105,25 +131,25 @@ function profileArticleParts(
       markdown: `## ${plainMarkdown(t(m.background))}`,
       section: "Background",
     });
-    if (background.overview.trim())
+    if (backgroundOverview.trim())
       parts.push({
         key: "background-overview",
         kind: "markdown",
-        markdown: plainMarkdown(background.overview),
+        markdown: plainMarkdown(backgroundOverview),
         section: "Background",
       });
-    if (background.timeline.length)
+    if (backgroundTimeline.length > 0)
       parts.push({
         key: "background-timeline",
         kind: "timeline",
-        groups: timelineGroups(background.timeline, t),
+        groups: timelineGroups(backgroundTimeline, t),
         section: "Background",
       });
-    if (background.points.length)
+    if (backgroundPoints.length > 0)
       parts.push({
         key: "background-points",
         kind: "markdown",
-        markdown: pointsMarkdown(background.points).join("\n"),
+        markdown: pointsMarkdown(backgroundPoints).join("\n"),
         section: "Background",
       });
   }
@@ -132,31 +158,40 @@ function profileArticleParts(
       "communication-style",
       "Communication style",
       t(m.communicationStyle),
-      profile.communication_style,
+      profile?.communication_style,
     ],
     [
       "working-style",
       "Working style",
       t(m.workingStyle),
-      profile.working_style,
+      profile?.working_style,
     ],
-    ["preferences", "Preferences", t(m.preferences), profile.preferences],
+    ["preferences", "Preferences", t(m.preferences), profile?.preferences],
     [
       "writing-style",
       "Writing style",
       t(m.writingStyle),
-      profile.writing_style,
+      profile?.writing_style,
     ],
   ] as const) {
-    const overview = module.overview.trim();
-    if (!overview && module.points.length === 0) continue;
+    const overview =
+      typeof module?.overview === "string" ? module.overview.trim() : "";
+    const modulePoints = Array.isArray(module?.points)
+      ? module.points.filter(
+          (point): point is NonNullable<typeof point> =>
+            Boolean(point) && typeof point === "object",
+        )
+      : [];
+    if (!overview && modulePoints.length === 0) continue;
     parts.push({
       key,
       kind: "markdown",
       markdown: [
         `## ${plainMarkdown(label)}`,
         ...(overview ? ["", plainMarkdown(overview)] : []),
-        ...(module.points.length ? ["", ...pointsMarkdown(module.points)] : []),
+        ...(modulePoints.length > 0
+          ? ["", ...pointsMarkdown(modulePoints)]
+          : []),
       ].join("\n"),
       section,
     });
@@ -284,6 +319,7 @@ export function WikiProfilePage() {
   const editing = searchParams.get("edit") === "1";
   const setEditing = (next: boolean) =>
     setSearchParams(next ? { edit: "1" } : {});
+  const savePendingRef = useRef(false);
   const save = useMutation({
     mutationFn: (input: Parameters<typeof client.replacePersonalProfile>[1]) =>
       client.replacePersonalProfile(tenantId, input),
@@ -292,6 +328,9 @@ export function WikiProfilePage() {
         queryKey: personalProfileQueryKey(tenantId),
       });
       setEditing(false);
+    },
+    onSettled: () => {
+      savePendingRef.current = false;
     },
   });
   const buildingNow = Boolean(profile.data?.building_since);
@@ -370,7 +409,7 @@ export function WikiProfilePage() {
             <div className="wiki-profile-infobox-avatar shrink-0">
               {person.avatar_image ? (
                 <img
-                  alt={t(commonMessages.avatar, { name: person.name })}
+                  alt={t(commonMessages.avatar, { name: person.name ?? "" })}
                   className="size-10 rounded-lg object-cover"
                   src={person.avatar_image}
                 />
@@ -378,7 +417,7 @@ export function WikiProfilePage() {
                 <ActorAvatar
                   actorId={actorId}
                   kind="human"
-                  name={person.name}
+                  name={person.name ?? ""}
                   size="md"
                 />
               )}
@@ -416,7 +455,8 @@ export function WikiProfilePage() {
               >
                 {t(m.howAnotherMeIntroducesYou)}
               </Link>
-              {current.profile.background.timeline.length ? (
+              {Array.isArray(current.profile?.background?.timeline) &&
+              current.profile.background.timeline.length > 0 ? (
                 <Link
                   className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   to={lifePath(tenantId)}
@@ -447,9 +487,11 @@ export function WikiProfilePage() {
                 save.reset();
                 setEditing(false);
               }}
-              onSave={(markdown) =>
-                save.mutate({ base_revision_id: current.id, markdown })
-              }
+              onSave={(markdown) => {
+                if (savePendingRef.current || save.isPending) return;
+                savePendingRef.current = true;
+                save.mutate({ base_revision_id: current.id, markdown });
+              }}
               pending={save.isPending}
             />
           ) : parts.length ? (

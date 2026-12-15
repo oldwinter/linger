@@ -10,7 +10,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -150,8 +150,9 @@ function roleLabelMessage(role: string) {
     case "auditor":
       return m.roleAuditor;
     case "member":
-    default:
       return m.roleMember;
+    default:
+      return m.roleUnknown;
   }
 }
 
@@ -166,7 +167,22 @@ function memberStatusMessage(status: string) {
     case "offboarded":
       return m.memberStatusOffboarded;
     default:
-      return m.memberStatusActive;
+      return m.memberStatusUnknown;
+  }
+}
+
+function invitationStatusMessage(status: string) {
+  switch (status) {
+    case "pending":
+      return m.inviteStatusPending;
+    case "accepted":
+      return m.inviteStatusAccepted;
+    case "revoked":
+      return m.inviteStatusRevoked;
+    case "expired":
+      return m.inviteStatusExpired;
+    default:
+      return m.inviteStatusUnknown;
   }
 }
 
@@ -362,6 +378,14 @@ export function EnterpriseIdentityTab({
   const createInvite = useCreateEnterpriseInvitationMutation(client, tenantId);
   const revokeInvite = useRevokeEnterpriseInvitationMutation(client, tenantId);
 
+  const ssoSavePendingRef = useRef(false);
+  const ssoTogglePendingRef = useRef(new Set<string>());
+  const ssoDeletePendingRef = useRef(false);
+  const memberRolePendingRef = useRef(new Set<string>());
+  const offboardPendingRef = useRef(false);
+  const createInvitePendingRef = useRef(false);
+  const revokeInvitePendingRef = useRef(new Set<string>());
+
   const providers = Array.isArray(providersQuery.data?.providers)
     ? providersQuery.data.providers
     : [];
@@ -433,6 +457,13 @@ export function EnterpriseIdentityTab({
   }
 
   function handleSaveSSO() {
+    if (
+      ssoSavePendingRef.current ||
+      createSSO.isPending ||
+      updateSSO.isPending
+    ) {
+      return;
+    }
     setErrorBanner(null);
     setNotice(null);
     const domains = ssoForm.allowedEmailDomains
@@ -444,6 +475,11 @@ export function EnterpriseIdentityTab({
       ...(ssoForm.staticJwksJson.trim()
         ? { static_jwks_json: ssoForm.staticJwksJson.trim() }
         : {}),
+    };
+
+    ssoSavePendingRef.current = true;
+    const releaseSsoSave = () => {
+      ssoSavePendingRef.current = false;
     };
 
     if (ssoForm.editingId) {
@@ -475,6 +511,7 @@ export function EnterpriseIdentityTab({
             setNotice(t(m.ssoSavedNotice));
           },
           onError: (error) => setErrorBanner(errorMessage(error)),
+          onSettled: releaseSsoSave,
         },
       );
       return;
@@ -509,12 +546,20 @@ export function EnterpriseIdentityTab({
           setNotice(t(m.ssoSavedNotice));
         },
         onError: (error) => setErrorBanner(errorMessage(error)),
+        onSettled: releaseSsoSave,
       },
     );
   }
 
   function handleConfirmOffboard() {
-    if (!offboardingMember) return;
+    if (
+      !offboardingMember ||
+      offboardPendingRef.current ||
+      offboardMember.isPending
+    ) {
+      return;
+    }
+    offboardPendingRef.current = true;
     setErrorBanner(null);
     setNotice(null);
     const targetEmail = offboardingMember.email;
@@ -538,15 +583,20 @@ export function EnterpriseIdentityTab({
           );
         },
         onError: (error) => setErrorBanner(errorMessage(error)),
+        onSettled: () => {
+          offboardPendingRef.current = false;
+        },
       },
     );
   }
 
   function handleCreateInvitation() {
+    if (createInvitePendingRef.current || createInvite.isPending) return;
     setErrorBanner(null);
     setNotice(null);
     const trimmedEmail = inviteEmail.trim();
     if (!trimmedEmail) return;
+    createInvitePendingRef.current = true;
     const ttl = Math.max(1, Math.min(720, Number(inviteTtlHours) || 168));
     createInvite.mutate(
       {
@@ -562,6 +612,9 @@ export function EnterpriseIdentityTab({
           setInviteCopied(false);
         },
         onError: (error) => setErrorBanner(errorMessage(error)),
+        onSettled: () => {
+          createInvitePendingRef.current = false;
+        },
       },
     );
   }
@@ -687,7 +740,12 @@ export function EnterpriseIdentityTab({
                           <>
                             <Button
                               disabled={updateSSO.isPending}
-                              onClick={() =>
+                              onClick={() => {
+                                if (
+                                  ssoTogglePendingRef.current.has(provider.id)
+                                )
+                                  return;
+                                ssoTogglePendingRef.current.add(provider.id);
                                 updateSSO.mutate(
                                   {
                                     providerId: provider.id,
@@ -698,9 +756,14 @@ export function EnterpriseIdentityTab({
                                       setNotice(t(m.ssoSavedNotice)),
                                     onError: (err) =>
                                       setErrorBanner(errorMessage(err)),
+                                    onSettled: () => {
+                                      ssoTogglePendingRef.current.delete(
+                                        provider.id,
+                                      );
+                                    },
                                   },
-                                )
-                              }
+                                );
+                              }}
                               size="compact"
                               tone="secondary"
                             >
@@ -857,7 +920,13 @@ export function EnterpriseIdentityTab({
                               })}
                               disabled={updateMember.isPending}
                               onValueChange={(nextRole) => {
-                                if (!isEnterpriseRole(nextRole)) return;
+                                if (
+                                  !isEnterpriseRole(nextRole) ||
+                                  memberRolePendingRef.current.has(member.id)
+                                ) {
+                                  return;
+                                }
+                                memberRolePendingRef.current.add(member.id);
                                 updateMember.mutate(
                                   {
                                     memberId: member.id,
@@ -872,12 +941,28 @@ export function EnterpriseIdentityTab({
                                       ),
                                     onError: (err) =>
                                       setErrorBanner(errorMessage(err)),
+                                    onSettled: () => {
+                                      memberRolePendingRef.current.delete(
+                                        member.id,
+                                      );
+                                    },
                                   },
                                 );
                               }}
                               value={member.role}
                               variant="field"
                             >
+                              {!ASSIGNABLE_ROLES.includes(member.role) ? (
+                                <SelectItem
+                                  disabled
+                                  key={member.role}
+                                  value={member.role}
+                                >
+                                  {isEnterpriseRole(member.role)
+                                    ? t(roleLabelMessage(member.role))
+                                    : `${t(m.roleUnknown)} (${String(member.role)})`}
+                                </SelectItem>
+                              ) : null}
                               {ASSIGNABLE_ROLES.map((role) => (
                                 <SelectItem key={role} value={role}>
                                   {t(roleLabelMessage(role))}
@@ -964,7 +1049,7 @@ export function EnterpriseIdentityTab({
                       <StatusPill
                         tone={inv.status === "pending" ? "info" : "neutral"}
                       >
-                        {inv.status}
+                        {t(invitationStatusMessage(inv.status))}
                       </StatusPill>
                     </div>
                   </div>
@@ -972,12 +1057,17 @@ export function EnterpriseIdentityTab({
                     <Button
                       data-voice-risk="confirm"
                       disabled={revokeInvite.isPending}
-                      onClick={() =>
+                      onClick={() => {
+                        if (revokeInvitePendingRef.current.has(inv.id)) return;
+                        revokeInvitePendingRef.current.add(inv.id);
                         revokeInvite.mutate(inv.id, {
                           onSuccess: () => setNotice(t(m.inviteRevokedNotice)),
                           onError: (err) => setErrorBanner(errorMessage(err)),
-                        })
-                      }
+                          onSettled: () => {
+                            revokeInvitePendingRef.current.delete(inv.id);
+                          },
+                        });
+                      }}
                       size="compact"
                       tone="danger"
                     >
@@ -1207,6 +1297,8 @@ export function EnterpriseIdentityTab({
           })}
           onCancel={() => setDeletingProvider(null)}
           onConfirm={() => {
+            if (ssoDeletePendingRef.current || deleteSSO.isPending) return;
+            ssoDeletePendingRef.current = true;
             const targetId = deletingProvider.id;
             deleteSSO.mutate(targetId, {
               onSuccess: () => {
@@ -1214,6 +1306,9 @@ export function EnterpriseIdentityTab({
                 setNotice(t(m.ssoDeletedNotice));
               },
               onError: (err) => setErrorBanner(errorMessage(err)),
+              onSettled: () => {
+                ssoDeletePendingRef.current = false;
+              },
             });
           }}
           pending={deleteSSO.isPending}

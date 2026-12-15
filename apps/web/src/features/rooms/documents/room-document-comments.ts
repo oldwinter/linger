@@ -42,7 +42,10 @@ export function roomDocumentCommentThreadsQueryOptions(
           ),
         { pageSize: 100 },
       );
-      const threads = page.items;
+      const threads = (Array.isArray(page.items) ? page.items : []).filter(
+        (entry): entry is TeamHubDocumentCommentThread =>
+          Boolean(entry) && typeof entry === "object",
+      );
       if (threads.some((thread) => thread.document_id !== documentId)) {
         throw new Error(
           "TeamHub returned Comment Threads outside the Document",
@@ -481,8 +484,14 @@ function projectThread(
   thread: TeamHubDocumentCommentThread,
   attachmentError?: string,
 ): ThreadData {
+  const comments = Array.isArray(thread.comments)
+    ? thread.comments.filter(
+        (entry): entry is TeamHubDocumentComment =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
   return {
-    comments: thread.comments.map(projectComment),
+    comments: comments.map(projectComment),
     createdAt: new Date(thread.created_at),
     id: thread.id,
     metadata: {
@@ -507,6 +516,12 @@ function projectThread(
 }
 
 function projectComment(comment: TeamHubDocumentComment): CommentData {
+  const reactions = Array.isArray(comment.reactions)
+    ? comment.reactions.filter(
+        (entry): entry is NonNullable<typeof entry> =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
   const common = {
     createdAt: new Date(comment.created_at),
     id: comment.id,
@@ -515,14 +530,14 @@ function projectComment(comment: TeamHubDocumentComment): CommentData {
       parentCommentId: comment.parent_comment_id,
       versionNumber: comment.version_number,
     },
-    reactions: comment.reactions.map((reaction) => ({
+    reactions: reactions.map((reaction) => ({
       createdAt: new Date(reaction.created_at),
       emoji: reaction.emoji,
-      userIds: reaction.actor_ids,
+      userIds: Array.isArray(reaction.actor_ids) ? reaction.actor_ids : [],
     })),
     type: "comment" as const,
     updatedAt: new Date(comment.updated_at),
-    userId: comment.author.id,
+    userId: comment.author?.id ?? "",
   };
   return comment.deleted_at === undefined
     ? { ...common, body: segmentsToCommentBody(comment.segments) }
@@ -532,9 +547,15 @@ function projectComment(comment: TeamHubDocumentComment): CommentData {
 function segmentsToCommentBody(
   segments: TeamHubDocumentComment["segments"],
 ): CommentBody {
+  const validSegments = Array.isArray(segments)
+    ? segments.filter(
+        (entry): entry is NonNullable<typeof entry> =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
   return [
     {
-      content: segments.map((segment) =>
+      content: validSegments.map((segment) =>
         segment.type === "reference"
           ? {
               props: { actorId: segment.actor_id, label: segment.content },

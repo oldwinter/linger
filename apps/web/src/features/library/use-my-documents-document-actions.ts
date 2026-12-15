@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
@@ -48,6 +48,7 @@ export function useMyDocumentsDocumentActions({
   const [trashingDocument, setTrashingDocument] =
     useState<TeamHubDocumentTreeSummary | null>(null);
   const [trashPending, setTrashPending] = useState(false);
+  const trashPendingRef = useRef(false);
   const treeQueryKey = myDocumentTreeQueryKey(tenantId);
 
   function copyLink(document: TeamHubDocumentTreeSummary) {
@@ -114,7 +115,8 @@ export function useMyDocumentsDocumentActions({
   }
 
   async function trashDocument(document: TeamHubDocumentTreeSummary) {
-    if (trashPending) return;
+    if (trashPendingRef.current || trashPending) return;
+    trashPendingRef.current = true;
     setTrashPending(true);
     setError(null);
     // Deleting the open Document moves on to its neighbour in the tree instead
@@ -166,6 +168,7 @@ export function useMyDocumentsDocumentActions({
           : t(m.documentNotTrashed),
       );
     } finally {
+      trashPendingRef.current = false;
       setTrashPending(false);
     }
   }

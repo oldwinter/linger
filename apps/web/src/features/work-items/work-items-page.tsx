@@ -2676,15 +2676,21 @@ function WorkItemColumn({
                 </span>
                 <span className="mt-2 flex min-w-0 items-center justify-between gap-2">
                   <span className="work-item-creator inline-flex min-w-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] font-medium leading-4 text-app-accent-text">
-                    <ActorAvatar
-                      actorId={item.created_by.id}
-                      kind={item.created_by.kind}
-                      name={item.created_by.display_name}
-                      size="micro"
-                    />
-                    <span className="[overflow-wrap:anywhere]">
-                      {item.created_by.display_name}
-                    </span>
+                    {item.created_by ? (
+                      <>
+                        <ActorAvatar
+                          actorId={item.created_by.id}
+                          kind={item.created_by.kind}
+                          name={item.created_by.display_name}
+                          size="micro"
+                        />
+                        <span className="[overflow-wrap:anywhere]">
+                          {item.created_by.display_name}
+                        </span>
+                      </>
+                    ) : (
+                      <span>—</span>
+                    )}
                   </span>
                   {Array.isArray(item.assignees) && item.assignees.length ? (
                     <span

@@ -742,4 +742,80 @@ describe("LocalModelsKitDetailsSection", () => {
       screen.getByRole("button", { name: "Check for updates" }),
     ).toBeVisible();
   });
+
+  it("falls back safely when Go map[string][]string release_notes contains null entries (#1451)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      kitUpdatePath,
+      (): LocalModelsKitUpdateView => ({
+        computer_id: computerId,
+        online: true,
+        status: {
+          auto_check_enabled: true,
+          available_version: "0.2.1",
+          current_version: "0.2.0",
+          release_notes: {
+            "zh-CN": null as unknown as string[],
+            en: ["Fix MLX memory leak on macOS 15"],
+          },
+          state: "available",
+        },
+        supported: true,
+        viewer_is_owner: true,
+      }),
+    );
+
+    renderWithRuntime(
+      <LocalModelsKitUpdateBanner
+        computerId={computerId}
+        offline={false}
+        tenantId={tenantId}
+      />,
+      runtime,
+    );
+
+    expect(
+      await screen.findByText("Fix MLX memory leak on macOS 15"),
+    ).toBeInTheDocument();
+
+    cleanup();
+
+    const allNullRuntime = createTestTeamHubRuntime();
+    allNullRuntime.server.on(
+      "GET",
+      kitUpdatePath,
+      (): LocalModelsKitUpdateView => ({
+        computer_id: computerId,
+        online: true,
+        status: {
+          auto_check_enabled: true,
+          available_version: "0.2.2",
+          current_version: "0.2.0",
+          release_notes: {
+            "zh-CN": null as unknown as string[],
+            en: null as unknown as string[],
+          },
+          state: "available",
+        },
+        supported: true,
+        viewer_is_owner: true,
+      }),
+    );
+
+    renderWithRuntime(
+      <LocalModelsKitUpdateBanner
+        computerId={computerId}
+        offline={false}
+        tenantId={tenantId}
+      />,
+      allNullRuntime,
+    );
+
+    expect(
+      await screen.findByRole("region", {
+        name: "Local models engine update",
+      }),
+    ).toBeInTheDocument();
+  });
 });

@@ -469,7 +469,9 @@ export function ComputerCanDoPage() {
     if (computer && computer.status === "online") void appGrants.refetch();
   }
 
-  const folderCount = computer?.workspace_grants.length ?? 0;
+  const folderCount = Array.isArray(computer?.workspace_grants)
+    ? computer.workspace_grants.length
+    : 0;
   const desktopAppsCount = Array.isArray(appGrants.data?.items)
     ? appGrants.data.items.length
     : 0;

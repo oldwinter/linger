@@ -145,7 +145,12 @@ export function DocumentCommentsPanel({
 
   if (!open || portalTarget === null) return null;
 
-  const items = threads.data ?? [];
+  const items = Array.isArray(threads.data)
+    ? threads.data.filter(
+        (entry): entry is TeamHubDocumentCommentThread =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
 
   return createPortal(
     <aside
@@ -341,18 +346,29 @@ function DocumentCommentThread({
 }) {
   const { language, t } = useTranslation();
   const [replying, setReplying] = useState(false);
-  const comments = Array.isArray(thread.comments) ? thread.comments : [];
+  const comments = Array.isArray(thread.comments)
+    ? thread.comments.filter(
+        (comment): comment is NonNullable<typeof comment> =>
+          Boolean(comment) && typeof comment === "object",
+      )
+    : [];
   const firstComment = comments[0];
   const firstBody = Array.isArray(firstComment?.segments)
-    ? firstComment.segments.map((segment) => segment.content).join("")
+    ? firstComment.segments
+        .map((segment) =>
+          segment && typeof segment.content === "string" ? segment.content : "",
+        )
+        .join("")
     : "";
   // Version comments previously stored their selected excerpt as a quoted prefix.
   const reference = !firstComment?.deleted_at
     ? /^“([\s\S]+?)”\n\n([\s\S]*)$/.exec(firstBody)
     : null;
+  const threadCreatorName =
+    thread.created_by?.display_name || t(m.unknownAuthor);
   return (
     <article
-      aria-label={t(m.commentBy, { name: thread.created_by.display_name })}
+      aria-label={t(m.commentBy, { name: threadCreatorName })}
       className="rounded-xl border border-app-border bg-card p-2"
     >
       {reference ? (
@@ -362,50 +378,63 @@ function DocumentCommentThread({
         </div>
       ) : null}
       <div className="space-y-4">
-        {comments.map((comment) => (
-          <div className="flex gap-1" key={comment.id}>
-            <ActorAvatar
-              actorId={comment.author.id}
-              kind={comment.author.kind}
-              name={comment.author.display_name}
-              size="nav"
-            />
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium leading-5 text-app-ink">
-                {comment.author.display_name}
-              </p>
-              <time
-                className="block text-xs leading-4 text-app-subtle"
-                dateTime={comment.created_at}
-              >
-                {formatDateTime(
-                  comment.created_at,
-                  { day: "numeric", month: "short" },
-                  formatLocale(language),
-                )}
-              </time>
-              <div className="mt-2 min-w-0 text-sm leading-5 text-app-body">
-                {comment.deleted_at ? (
-                  t(m.commentDeleted)
-                ) : (
-                  <MessageMarkdown
-                    authorKind={comment.author.kind}
-                    body={
-                      comment === firstComment && reference
-                        ? reference[2]!
-                        : (Array.isArray(comment.segments)
-                            ? comment.segments
-                            : []
-                          )
-                            .map((segment) => segment.content)
-                            .join("")
-                    }
-                  />
-                )}
+        {comments.map((comment) => {
+          const authorName = comment.author?.display_name || t(m.unknownAuthor);
+          const authorKind = comment.author?.kind ?? "human";
+          const formattedCreatedAt = formatDateTime(
+            comment.created_at,
+            { day: "numeric", month: "short" },
+            formatLocale(language),
+          );
+          const validDateTime =
+            formattedCreatedAt && typeof comment.created_at === "string"
+              ? comment.created_at
+              : undefined;
+          return (
+            <div className="flex gap-1" key={comment.id}>
+              <ActorAvatar
+                actorId={comment.author?.id ?? comment.id}
+                kind={authorKind}
+                name={authorName}
+                size="nav"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium leading-5 text-app-ink">
+                  {authorName}
+                </p>
+                <time
+                  className="block text-xs leading-4 text-app-subtle"
+                  dateTime={validDateTime}
+                >
+                  {formattedCreatedAt || "—"}
+                </time>
+                <div className="mt-2 min-w-0 text-sm leading-5 text-app-body">
+                  {comment.deleted_at ? (
+                    t(m.commentDeleted)
+                  ) : (
+                    <MessageMarkdown
+                      authorKind={authorKind}
+                      body={
+                        comment === firstComment && reference
+                          ? reference[2]!
+                          : (Array.isArray(comment.segments)
+                              ? comment.segments
+                              : []
+                            )
+                              .map((segment) =>
+                                segment && typeof segment.content === "string"
+                                  ? segment.content
+                                  : "",
+                              )
+                              .join("")
+                      }
+                    />
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
       {!thread.resolved ? (
         <div className="mt-2">

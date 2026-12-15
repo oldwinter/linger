@@ -251,10 +251,19 @@ function formatSafeRuleValue(raw: string, maxLen = 48): string {
  * strings) are always masked as `•••` so UI chips never leak secrets or raw
  * webhook handles.
  */
-export function formatEventRuleChip(rule: TeamHubRoutineEventRule): string {
-  const parts: string[] = [`${rule.source}.${rule.event}`];
+export function formatEventRuleChip(
+  rule: TeamHubRoutineEventRule | null | undefined,
+): string {
+  if (!rule || typeof rule !== "object") return "";
+  const source = typeof rule.source === "string" ? rule.source.trim() : "";
+  const event = typeof rule.event === "string" ? rule.event.trim() : "";
+  const head = [source, event].filter(Boolean).join(".");
+  const parts: string[] = head ? [head] : [];
   if (Array.isArray(rule.in) && rule.in.length > 0) {
-    parts.push(`in=${formatSafeRuleValue(rule.in.join(","))}`);
+    const channels = rule.in.filter((v): v is string => typeof v === "string");
+    if (channels.length > 0) {
+      parts.push(`in=${formatSafeRuleValue(channels.join(","))}`);
+    }
   }
   if (typeof rule.subject === "string" && rule.subject.trim()) {
     parts.push(`subject=${formatSafeRuleValue(rule.subject)}`);
@@ -266,10 +275,18 @@ export function formatEventRuleChip(rule: TeamHubRoutineEventRule): string {
     parts.push(`label=${formatSafeRuleValue(rule.label)}`);
   }
   if (Array.isArray(rule.from) && rule.from.length > 0) {
-    parts.push(`from=${formatSafeRuleValue(rule.from.join(","))}`);
+    const senders = rule.from.filter((v): v is string => typeof v === "string");
+    if (senders.length > 0) {
+      parts.push(`from=${formatSafeRuleValue(senders.join(","))}`);
+    }
   }
   if (Array.isArray(rule.except) && rule.except.length > 0) {
-    parts.push(`except=${formatSafeRuleValue(rule.except.join(","))}`);
+    const excluded = rule.except.filter(
+      (v): v is string => typeof v === "string",
+    );
+    if (excluded.length > 0) {
+      parts.push(`except=${formatSafeRuleValue(excluded.join(","))}`);
+    }
   }
   if (typeof rule.contains === "string" && rule.contains.trim()) {
     parts.push("contains=•••");
@@ -285,7 +302,12 @@ export function routineEventRules(
   cadence: TeamHubRoutineCadence | null | undefined,
 ): readonly TeamHubRoutineEventRule[] {
   if (!cadence || cadence.kind !== "event_listener") return [];
-  return Array.isArray(cadence.event_rules) ? cadence.event_rules : [];
+  return Array.isArray(cadence.event_rules)
+    ? cadence.event_rules.filter(
+        (rule): rule is TeamHubRoutineEventRule =>
+          Boolean(rule) && typeof rule === "object",
+      )
+    : [];
 }
 
 /**
@@ -1185,7 +1207,7 @@ export function cadenceLabel(
     if (rules.length === 0) {
       return t(m.eventListenerSummaryEmpty);
     }
-    const first = formatEventRuleChip(rules[0]!);
+    const first = formatEventRuleChip(rules[0]);
     if (rules.length === 1) {
       return t(m.eventListenerSummarySingle, { rule: first });
     }

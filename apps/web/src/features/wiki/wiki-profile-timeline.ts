@@ -35,6 +35,7 @@ const PROSE_YEAR_UPPER_BOUND = /(?:[≤≦]|<=)\s*((?:19|20)\d{2})\b/g;
 // from non-period Profile prose while preserving legitimate non-date
 // quantities such as "≤ 3 bullets" or "SLA - <= 50ms".
 export function sanitizeProfileText(text: string): string {
+  if (typeof text !== "string") return "";
   if (!UPPER_BOUND_MARKER.test(text)) return text;
   return text
     .replace(PROSE_RANGE_UPPER_BOUND, "$1–$2")
@@ -44,6 +45,7 @@ export function sanitizeProfileText(text: string): string {
 // Strips legacy upper-bound qualifiers (≤ / <=) and collapses identical
 // start/end years (2018–2018 → 2018). Empty periods stay blank.
 export function formatTimelinePeriod(period: string): string {
+  if (typeof period !== "string") return "";
   let formatted = period.trim();
   if (UPPER_BOUND_MARKER.test(formatted)) {
     formatted = formatted.replace(RANGE_UPPER_BOUND, "$1–");
@@ -67,6 +69,11 @@ export function formatTimelinePeriod(period: string): string {
 export function newestFirst(
   entries: TeamHubPersonalProfileTimelineEntry[],
 ): TeamHubPersonalProfileTimelineEntry[] {
+  if (!Array.isArray(entries)) return [];
+  const validEntries = entries.filter(
+    (entry): entry is TeamHubPersonalProfileTimelineEntry =>
+      Boolean(entry) && typeof entry === "object",
+  );
   const rank = (period: string): TimelineSortKey => {
     const normalized = formatTimelinePeriod(period).trim();
     const years = [...normalized.matchAll(/\d{4}/g)].map((match) =>
@@ -94,7 +101,7 @@ export function newestFirst(
       secondary: firstYear * 10 + (endsHere ? 0 : 1),
     };
   };
-  return entries
+  return validEntries
     .map((entry, index) => ({ entry, index, key: rank(entry.period) }))
     .sort((left, right) => {
       if (left.key.tier !== right.key.tier)

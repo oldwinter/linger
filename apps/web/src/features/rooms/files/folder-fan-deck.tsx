@@ -181,7 +181,12 @@ export function FolderFanDeck({
 
   const groupId = segment.publication_group_id;
   const zipDownloaded = useDesktopArtifactZipDownloaded(groupId);
-  const embeddedPreviews = segment.preview_items ?? [];
+  const embeddedPreviews = Array.isArray(segment.preview_items)
+    ? segment.preview_items.filter(
+        (entry): entry is TeamHubArtifactTreePreviewItem =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
   const { data, isError, isPending, refetch } = useQuery({
     enabled: Boolean(client),
     queryFn: () => {
@@ -204,9 +209,15 @@ export function FolderFanDeck({
     staleTime: 60_000,
   });
 
+  const fetchedItems = Array.isArray(data?.items)
+    ? data.items.filter(
+        (entry): entry is TeamHubArtifactTreePreviewItem =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : null;
   const items: readonly TeamHubArtifactTreePreviewItem[] =
-    data?.items ?? embeddedPreviews;
-  const totalCount = data?.items.length ?? segment.file_count;
+    fetchedItems ?? embeddedPreviews;
+  const totalCount = fetchedItems ? fetchedItems.length : segment.file_count;
   const hasMixedTypes = folderHasMixedTypes(items);
   const showStepper = items.length > VISIBLE_CARD_COUNT;
   const desktopOpener = desktopArtifactFolders();

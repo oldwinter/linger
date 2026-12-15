@@ -1,5 +1,11 @@
 import type { TeamHubDocumentPlacementNode } from "@/features/teamhub/teamhub-types";
 
+function parseTreeTimestamp(raw: string | null | undefined): number {
+  if (typeof raw !== "string" || !raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 /** Sidebar order: folders first, newest folder on top, Documents oldest first. */
 export function compareTreeItems(
   left: TeamHubDocumentPlacementNode,
@@ -9,11 +15,13 @@ export function compareTreeItems(
     return left.node_kind === "folder" ? -1 : 1;
   }
   const createdOrder =
-    Date.parse(left.created_at) - Date.parse(right.created_at);
+    parseTreeTimestamp(left.created_at) - parseTreeTimestamp(right.created_at);
   if (createdOrder !== 0) {
     return left.node_kind === "folder" ? -createdOrder : createdOrder;
   }
-  const sortKeyOrder = left.sort_key.localeCompare(right.sort_key);
+  const sortKeyOrder = (left.sort_key ?? "").localeCompare(
+    right.sort_key ?? "",
+  );
   return left.node_kind === "folder" ? -sortKeyOrder : sortKeyOrder;
 }
 

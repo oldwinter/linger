@@ -124,4 +124,44 @@ describe("Document comment Markdown", () => {
         ?.querySelector('a[href^="javascript:"], img, script'),
     ).toBeNull();
   });
+
+  it("renders cleanly when comment.createdAt is an invalid Date (#1405)", () => {
+    const comment: CommentData = {
+      type: "comment",
+      id: "comment_invalid_date",
+      userId: author.id,
+      createdAt: new Date("not-a-valid-timestamp"),
+      updatedAt: new Date("not-a-valid-timestamp"),
+      reactions: [],
+      body: commentBodyFromComposition({
+        body: "Malformed timestamp comment",
+        files: [],
+        mentions: [],
+      }),
+      metadata: {},
+    };
+    const threadStore = {
+      auth: {
+        canDeleteReaction: () => false,
+        canAddReaction: () => false,
+        canUpdateComment: () => false,
+        canDeleteComment: () => false,
+      },
+    } as unknown as TeamHubDocumentThreadStore;
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RoomDocumentCommentRow
+          actors={new Map()}
+          comment={comment}
+          mentionOptions={[]}
+          threadId="thread_invalid_date"
+          threadStore={threadStore}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText("Unknown author")).toBeVisible();
+    expect(screen.getByText("Malformed timestamp comment")).toBeVisible();
+  });
 });

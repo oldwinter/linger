@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -24,8 +24,15 @@ export function WikiProfileEditor({
 }) {
   const [draft, setDraft] = useState(markdown);
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
+  const submitPendingRef = useRef(false);
   const t = useT();
   const dirty = draft !== markdown;
+
+  useEffect(() => {
+    if (!pending) {
+      submitPendingRef.current = false;
+    }
+  }, [pending]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -38,6 +45,8 @@ export function WikiProfileEditor({
   }, [dirty]);
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (pending || submitPendingRef.current || !dirty) return;
+    submitPendingRef.current = true;
     onSave(draft);
   };
   return (
@@ -74,7 +83,7 @@ export function WikiProfileEditor({
               {t(commonMessages.cancel)}
             </Button>
             <Button
-              disabled={!dirty}
+              disabled={!dirty || pending}
               loading={pending}
               tone="primary"
               type="submit"

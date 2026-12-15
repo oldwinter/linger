@@ -143,27 +143,34 @@ function kitActionErrorCopy(code: string | undefined, t: Translate): string {
   );
 }
 
+function validReleaseNoteBullets(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (entry): entry is string =>
+      typeof entry === "string" && entry.trim().length > 0,
+  );
+}
+
 function selectReleaseNotes(
-  notes: Record<string, string[]> | undefined,
+  notes: Record<string, string[] | null | undefined> | null | undefined,
   language: string,
 ): readonly string[] {
-  if (!notes) return [];
-  const exact = notes[language];
-  if (exact && exact.length > 0) return exact;
+  if (!notes || typeof notes !== "object") return [];
+  const exact = validReleaseNoteBullets(notes[language]);
+  if (exact.length > 0) return exact;
   const baseLang = language.split("-")[0];
   if (baseLang) {
-    for (const [locale, bullets] of Object.entries(notes)) {
-      if (
-        (locale === baseLang || locale.startsWith(`${baseLang}-`)) &&
-        bullets.length > 0
-      ) {
-        return bullets;
+    for (const [locale, rawBullets] of Object.entries(notes)) {
+      if (locale === baseLang || locale.startsWith(`${baseLang}-`)) {
+        const bullets = validReleaseNoteBullets(rawBullets);
+        if (bullets.length > 0) return bullets;
       }
     }
   }
-  const english = notes.en ?? notes["en-US"];
-  if (english && english.length > 0) return english;
-  for (const bullets of Object.values(notes)) {
+  const english = validReleaseNoteBullets(notes.en ?? notes["en-US"]);
+  if (english.length > 0) return english;
+  for (const rawBullets of Object.values(notes)) {
+    const bullets = validReleaseNoteBullets(rawBullets);
     if (bullets.length > 0) return bullets;
   }
   return [];

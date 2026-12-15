@@ -9,7 +9,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -137,7 +137,7 @@ function quotaScopeMessage(scope: string) {
     case "account":
       return m.inferenceQuotaScopeAccount;
     default:
-      return m.inferenceQuotaScopeOrg;
+      return m.inferenceQuotaScopeUnknown;
   }
 }
 
@@ -221,6 +221,14 @@ export function EnterpriseInferenceTab({
     tenantId,
   );
 
+  const createNodePendingRef = useRef(false);
+  const toggleNodePendingRef = useRef(new Set<string>());
+  const deleteNodePendingRef = useRef(false);
+  const saveQuotaPendingRef = useRef(false);
+  const deleteQuotaPendingRef = useRef(new Set<string>());
+  const createTokenPendingRef = useRef(false);
+  const revokeTokenPendingRef = useRef(false);
+
   const nodes = Array.isArray(nodesQuery.data?.nodes)
     ? nodesQuery.data.nodes
     : [];
@@ -237,9 +245,11 @@ export function EnterpriseInferenceTab({
       : "/v0/enterprise/inference-pool/v1";
 
   function handleCreateNode() {
+    if (createNodePendingRef.current || createNode.isPending) return;
     setErrorBanner(null);
     setNotice(null);
     if (!nodeName.trim() || !nodeUrl.trim()) return;
+    createNodePendingRef.current = true;
     createNode.mutate(
       {
         name: nodeName.trim(),
@@ -267,14 +277,19 @@ export function EnterpriseInferenceTab({
           setNotice(t(m.inferenceNodeSavedNotice));
         },
         onError: (err) => setErrorBanner(errorMessage(err)),
+        onSettled: () => {
+          createNodePendingRef.current = false;
+        },
       },
     );
   }
 
   function handleSaveQuota() {
+    if (saveQuotaPendingRef.current || upsertQuota.isPending) return;
     setErrorBanner(null);
     setNotice(null);
     if (!quotaScopeId.trim()) return;
+    saveQuotaPendingRef.current = true;
     upsertQuota.mutate(
       {
         scope_type: quotaScope,
@@ -294,14 +309,19 @@ export function EnterpriseInferenceTab({
           setNotice(t(m.inferenceQuotaSavedNotice));
         },
         onError: (err) => setErrorBanner(errorMessage(err)),
+        onSettled: () => {
+          saveQuotaPendingRef.current = false;
+        },
       },
     );
   }
 
   function handleIssueToken() {
+    if (createTokenPendingRef.current || createToken.isPending) return;
     setErrorBanner(null);
     setNotice(null);
     if (!tokenLabel.trim()) return;
+    createTokenPendingRef.current = true;
     const models = tokenModels
       .split(",")
       .map((item) => item.trim())
@@ -326,6 +346,9 @@ export function EnterpriseInferenceTab({
           setUrlCopied(false);
         },
         onError: (err) => setErrorBanner(errorMessage(err)),
+        onSettled: () => {
+          createTokenPendingRef.current = false;
+        },
       },
     );
   }
@@ -448,7 +471,10 @@ export function EnterpriseInferenceTab({
                           <>
                             <Button
                               disabled={updateNode.isPending}
-                              onClick={() =>
+                              onClick={() => {
+                                if (toggleNodePendingRef.current.has(node.id))
+                                  return;
+                                toggleNodePendingRef.current.add(node.id);
                                 updateNode.mutate(
                                   {
                                     nodeId: node.id,
@@ -464,9 +490,14 @@ export function EnterpriseInferenceTab({
                                       setNotice(t(m.inferenceNodeSavedNotice)),
                                     onError: (err) =>
                                       setErrorBanner(errorMessage(err)),
+                                    onSettled: () => {
+                                      toggleNodePendingRef.current.delete(
+                                        node.id,
+                                      );
+                                    },
                                   },
-                                )
-                              }
+                                );
+                              }}
                               size="compact"
                               tone="secondary"
                             >
@@ -562,13 +593,18 @@ export function EnterpriseInferenceTab({
                     <Button
                       data-voice-risk="never"
                       disabled={deleteQuota.isPending}
-                      onClick={() =>
+                      onClick={() => {
+                        if (deleteQuotaPendingRef.current.has(quota.id)) return;
+                        deleteQuotaPendingRef.current.add(quota.id);
                         deleteQuota.mutate(quota.id, {
                           onSuccess: () =>
                             setNotice(t(m.inferenceQuotaDeletedNotice)),
                           onError: (err) => setErrorBanner(errorMessage(err)),
-                        })
-                      }
+                          onSettled: () => {
+                            deleteQuotaPendingRef.current.delete(quota.id);
+                          },
+                        });
+                      }}
                       size="compact"
                       tone="danger"
                     >
@@ -612,14 +648,15 @@ export function EnterpriseInferenceTab({
               )}
             </Button>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-medium text-muted-foreground">
+          <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2">
+            <span className="shrink-0 text-xs font-medium text-muted-foreground">
               {t(m.inferenceTokenPoolUrlLabel)}:
             </span>
-            <code className="min-w-0 flex-1 truncate rounded-md bg-muted/60 px-2.5 py-1 font-mono text-xs text-foreground select-all">
+            <code className="min-w-0 w-full break-all rounded-md bg-muted/60 px-2.5 py-1 font-mono text-xs text-foreground select-all sm:flex-1">
               {poolBaseUrl}
             </code>
             <Button
+              className="self-start sm:self-auto"
               onClick={() => {
                 void writeClipboardText(poolBaseUrl).then(() =>
                   setUrlCopied(true),
@@ -804,6 +841,8 @@ export function EnterpriseInferenceTab({
           })}
           onCancel={() => setDeletingNode(null)}
           onConfirm={() => {
+            if (deleteNodePendingRef.current || deleteNode.isPending) return;
+            deleteNodePendingRef.current = true;
             const targetId = deletingNode.id;
             deleteNode.mutate(targetId, {
               onSuccess: () => {
@@ -811,6 +850,9 @@ export function EnterpriseInferenceTab({
                 setNotice(t(m.inferenceNodeRemovedNotice));
               },
               onError: (err) => setErrorBanner(errorMessage(err)),
+              onSettled: () => {
+                deleteNodePendingRef.current = false;
+              },
             });
           }}
           pending={deleteNode.isPending}
@@ -964,6 +1006,8 @@ export function EnterpriseInferenceTab({
           })}
           onCancel={() => setRevokingToken(null)}
           onConfirm={() => {
+            if (revokeTokenPendingRef.current || revokeToken.isPending) return;
+            revokeTokenPendingRef.current = true;
             const targetId = revokingToken.id;
             revokeToken.mutate(targetId, {
               onSuccess: () => {
@@ -971,6 +1015,9 @@ export function EnterpriseInferenceTab({
                 setNotice(t(m.inferenceTokenRevokedNotice));
               },
               onError: (err) => setErrorBanner(errorMessage(err)),
+              onSettled: () => {
+                revokeTokenPendingRef.current = false;
+              },
             });
           }}
           pending={revokeToken.isPending}

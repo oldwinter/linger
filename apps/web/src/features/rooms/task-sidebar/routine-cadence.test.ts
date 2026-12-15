@@ -18,6 +18,7 @@ import {
   isScheduled,
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
+  routineEventRules,
   validateCronExpressionClient,
   validateOrchestrationModes,
   waitEventSourceLabel,
@@ -613,5 +614,27 @@ describe("persistent event_listener cadence compatibility and redaction", () => 
       timezone: "Asia/Shanghai",
       event_rules: eventListenerRoutine.cadence.event_rules,
     });
+  });
+
+  it("filters null elements from event_rules and formats incomplete rules without throwing (#1462)", () => {
+    const cadence = {
+      kind: "event_listener" as const,
+      timezone: "UTC",
+      event_rules: [
+        null as never,
+        { source: "github" as const, event: "pr.opened" },
+      ],
+    };
+    expect(routineEventRules(cadence)).toEqual([
+      { source: "github", event: "pr.opened" },
+    ]);
+    expect(cadenceLabel(cadence)).toBe("On github.pr.opened");
+    expect(formatEventRuleChip(null)).toBe("");
+    expect(
+      formatEventRuleChip({
+        source: undefined as never,
+        event: "opened",
+      }),
+    ).toBe("opened");
   });
 });

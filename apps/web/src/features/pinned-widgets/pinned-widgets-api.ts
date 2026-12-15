@@ -50,17 +50,29 @@ export function pinnedWidgetsQueryKey(tenantId: string) {
   return ["teamhub", "pinned-widgets", tenantId] as const;
 }
 
-export function listPinnedWidgets(
+export async function listPinnedWidgets(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   signal?: AbortSignal,
 ): Promise<PinnedWidgetListResponse> {
-  return teamHubData(
+  const raw = await teamHubData(
     client.api.GET("/v0/tenants/{tenantId}/pinned-widgets", {
       params: { path: { tenantId } },
       signal,
     }),
   );
+  const items = Array.isArray(raw?.items)
+    ? raw.items.filter(
+        (entry): entry is PinnedWidget =>
+          Boolean(entry) &&
+          typeof entry === "object" &&
+          typeof entry.id === "string",
+      )
+    : [];
+  return {
+    ...raw,
+    items,
+  };
 }
 
 export function pinnedWidgetsQueryOptions(
@@ -170,7 +182,12 @@ export function upsertPinnedWidgetInCache(
   queryClient.setQueryData<PinnedWidgetListResponse>(
     pinnedWidgetsQueryKey(tenantId),
     (current) => {
-      const prevItems = current?.items ?? [];
+      const prevItems = Array.isArray(current?.items)
+        ? current.items.filter(
+            (entry): entry is PinnedWidget =>
+              Boolean(entry) && typeof entry === "object",
+          )
+        : [];
       const exists = prevItems.some((item) => item.id === widget.id);
       const nextItems = exists
         ? prevItems.map((item) => (item.id === widget.id ? widget : item))
@@ -198,7 +215,13 @@ export function removePinnedWidgetFromCache(
     pinnedWidgetsQueryKey(tenantId),
     (current) => {
       if (!current) return current;
-      const nextItems = current.items.filter((item) => item.id !== widgetId);
+      const prevItems = Array.isArray(current.items)
+        ? current.items.filter(
+            (entry): entry is PinnedWidget =>
+              Boolean(entry) && typeof entry === "object",
+          )
+        : [];
+      const nextItems = prevItems.filter((item) => item.id !== widgetId);
       return {
         ...current,
         items: nextItems,

@@ -271,4 +271,24 @@ describe("What this Mac can do", () => {
       (window as { lingerDesktop?: unknown }).lingerDesktop = previousDesktop;
     }
   });
+
+  it("renders cleanly when local-computers returns Go workspace_grants: null (#1437)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [
+          {
+            ...runtime.seed.localComputers[0]!,
+            workspace_grants: null as never,
+          },
+        ],
+      }))
+      .on("GET", permissionsPath, () => status("granted"));
+
+    renderPage(runtime);
+
+    expect(
+      await screen.findByRole("heading", { name: "What Jenny's Mac can do" }),
+    ).toBeVisible();
+  });
 });

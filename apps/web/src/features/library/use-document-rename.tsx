@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -36,6 +36,7 @@ export function useDocumentRename(tenantId: string) {
   );
   const [name, setName] = useState("");
   const [pending, setPending] = useState(false);
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const formId = useId();
 
@@ -53,11 +54,12 @@ export function useDocumentRename(tenantId: string) {
   }
 
   async function submit() {
-    if (!document || pending || !name.trim()) return;
+    if (!document || submittingRef.current || pending || !name.trim()) return;
     if (name.trim() === document.title) {
       setDocument(null);
       return;
     }
+    submittingRef.current = true;
     setPending(true);
     setError(null);
     try {
@@ -86,6 +88,7 @@ export function useDocumentRename(tenantId: string) {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t(m.fileNotRenamed));
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   }

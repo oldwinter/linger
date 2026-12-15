@@ -4,7 +4,7 @@ import {
   useQueryClient,
   useSuspenseQuery,
 } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 
 import { Add01Icon } from "@hugeicons/core-free-icons";
@@ -132,6 +132,7 @@ export function ComputersPage() {
           agent.runtime.placement.computer_id === removeComputer.computer_id,
       )
     : [];
+  const removePendingRef = useRef(false);
   const removeMutation = useMutation({
     mutationFn: (computerId: string) =>
       teamHubDone(
@@ -145,6 +146,9 @@ export function ComputersPage() {
       await queryClient.invalidateQueries({
         queryKey: localComputersQueryKey(tenantId),
       });
+    },
+    onSettled: () => {
+      removePendingRef.current = false;
     },
   });
   const setupConnected =
@@ -309,7 +313,11 @@ export function ComputersPage() {
           computers={inventory.items}
           error={removeMutation.error}
           onClose={() => setRemoveComputerId(null)}
-          onConfirm={() => removeMutation.mutate(removeComputer.computer_id)}
+          onConfirm={() => {
+            if (removePendingRef.current || removeMutation.isPending) return;
+            removePendingRef.current = true;
+            removeMutation.mutate(removeComputer.computer_id);
+          }}
           onConnect={
             canConnectComputer
               ? () => {

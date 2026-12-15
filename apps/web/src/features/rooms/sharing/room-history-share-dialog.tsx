@@ -12,9 +12,10 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Icon } from "@/components/ui/icon";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
@@ -63,6 +64,10 @@ export function RoomHistoryShareDialog({
       setCopyError(true);
     }
   }
+  const createPendingRef = useRef(false);
+  const revokePendingRef = useRef(false);
+  const issueLinkPendingRef = useRef(false);
+
   const create = useMutation({
     mutationFn: () => client.roomHistory.create(roomId),
     onSuccess: async (share) => {
@@ -75,12 +80,18 @@ export function RoomHistoryShareDialog({
       await copy(value);
       await queryClient.invalidateQueries({ queryKey });
     },
+    onSettled: () => {
+      createPendingRef.current = false;
+    },
   });
   const revoke = useMutation({
     mutationFn: (id: string) => client.roomHistory.revoke(roomId, id),
     onSuccess: () => {
       setConfirmingRevokeId(null);
       return queryClient.invalidateQueries({ queryKey });
+    },
+    onSettled: () => {
+      revokePendingRef.current = false;
     },
   });
   // Opening a snapshot whose token this session already holds must not issue a
@@ -100,7 +111,24 @@ export function RoomHistoryShareDialog({
       pendingOpen?.close();
       setPendingOpen(null);
     },
+    onSettled: () => {
+      issueLinkPendingRef.current = false;
+    },
   });
+  const shareItems = Array.isArray(history.data?.items)
+    ? history.data.items.filter(
+        (entry): entry is NonNullable<typeof entry> =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
+  const activeError = create.error ?? revoke.error ?? issueLink.error;
+  const activeErrorMessage = activeError
+    ? revoke.error &&
+      revoke.error instanceof TeamHubError &&
+      revoke.error.status === 409
+      ? t(m.shareAlreadyRevoked)
+      : t(m.shareActionFailed)
+    : null;
   return (
     <ModalDialog
       onClose={() => {
@@ -168,7 +196,13 @@ export function RoomHistoryShareDialog({
             className="mt-4 w-full"
             tone="primary"
             disabled={create.isPending || !canCreate}
-            onClick={() => create.mutate()}
+            onClick={() => {
+              if (!canCreate || createPendingRef.current || create.isPending) {
+                return;
+              }
+              createPendingRef.current = true;
+              create.mutate();
+            }}
           >
             {create.isPending ? (
               <Spinner size={16} />
@@ -178,12 +212,12 @@ export function RoomHistoryShareDialog({
             {t(create.isPending ? m.creatingSnapshot : m.createShareLink)}
           </Button>
         )}
-        {create.error || revoke.error || issueLink.error ? (
+        {activeErrorMessage ? (
           <p
             role="alert"
             className="mt-3 rounded-lg border border-app-danger/30 bg-app-danger/5 px-3 py-2 text-sm text-app-danger"
           >
-            {(create.error ?? revoke.error ?? issueLink.error)?.message}
+            {activeErrorMessage}
           </p>
         ) : null}
         <section className="mt-7 pt-5">
@@ -191,7 +225,7 @@ export function RoomHistoryShareDialog({
             <h3 className="text-sm font-semibold text-app-ink">
               {t(m.sharedSnapshots)}
               <span className="ml-1.5 text-xs font-normal text-app-muted">
-                {history.data?.items.length ?? 0}
+                {shareItems.length}
               </span>
             </h3>
             <p className="mt-1 text-xs leading-5 text-app-muted">
@@ -225,7 +259,7 @@ export function RoomHistoryShareDialog({
             </div>
           ) : null}
           <ul className="mt-4 max-h-72 space-y-2 overflow-y-auto">
-            {history.data?.items.map((item) => {
+            {shareItems.map((item) => {
               const createdAt = formatDateTime(
                 item.created_at,
                 undefined,
@@ -272,6 +306,13 @@ export function RoomHistoryShareDialog({
                               openShare(known);
                               return;
                             }
+                            if (
+                              issueLinkPendingRef.current ||
+                              issueLink.isPending
+                            ) {
+                              return;
+                            }
+                            issueLinkPendingRef.current = true;
                             // Reserve the tab inside the click so the browser does
                             // not treat the post-request open as a popup.
                             setPendingOpen(reserveShareTab());
@@ -317,7 +358,13 @@ export function RoomHistoryShareDialog({
                           data-voice-risk="confirm"
                           disabled={revoke.isPending && !isRevokingRow}
                           loading={isRevokingRow}
-                          onClick={() => revoke.mutate(item.id)}
+                          onClick={() => {
+                            if (revokePendingRef.current || revoke.isPending) {
+                              return;
+                            }
+                            revokePendingRef.current = true;
+                            revoke.mutate(item.id);
+                          }}
                           size="compact"
                           tone="danger"
                         >
