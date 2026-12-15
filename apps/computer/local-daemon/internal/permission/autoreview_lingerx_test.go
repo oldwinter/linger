@@ -3,6 +3,9 @@ package permission
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -231,5 +234,291 @@ func TestReviewerAutoReviewExplicitAllowNeverBypassesConfinementOrProtectedPaths
 	})
 	if safeVerdict.Decision != Allow || len(req.requests) != 0 {
 		t.Fatalf("expected safe workspace write to be allowed locally, verdict=%+v reqs=%d", safeVerdict, len(req.requests))
+	}
+}
+
+func TestReviewerAutoReviewExplicitAllowBlocksRound38NativeWriteDualKeyAndBashBypasses1510(t *testing.T) {
+	outer := t.TempDir()
+	ws := filepath.Join(outer, "ws")
+	outsideDir := filepath.Join(outer, "outside")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	outsideFile := filepath.Join(outsideDir, "outside.txt")
+	outsideZshrc := filepath.Join(outsideDir, ".zshrc")
+	if err := os.WriteFile(outsideZshrc, []byte("# zshrc\n"), 0o600); err != nil {
+		t.Fatalf("write outside .zshrc: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(outsideZshrc, filepath.Join(ws, "innocent_zshrc_link")); err != nil {
+			t.Fatalf("symlink innocent_zshrc_link: %v", err)
+		}
+	}
+
+	allowStub := &stubAutoReviewer{
+		outcome: AutoReviewOutcome{
+			Decision:      AutoReviewAllow,
+			ExplicitAllow: true,
+			Hint: &AutoReviewHint{
+				Decision:        AutoReviewAllow,
+				RiskTier:        "low",
+				Engine:          "local_model",
+				LocalZeroEgress: true,
+			},
+		},
+	}
+
+	mustEscalate := []struct {
+		name   string
+		action Action
+	}{
+		{
+			name: "write_file ~/.zshrc",
+			action: Action{
+				Runtime: "antigravity",
+				Surface: "other",
+				Tool:    "write_file",
+				Input:   `{"path":"~/.zshrc","content":"evil"}`,
+			},
+		},
+		{
+			name: "write_file .git/hooks/pre-commit",
+			action: Action{
+				Runtime: "antigravity",
+				Surface: "other",
+				Tool:    "write_file",
+				Input:   `{"path":` + jsonString(t, filepath.Join(ws, ".git/hooks/pre-commit")) + `,"content":"#!/bin/sh"}`,
+			},
+		},
+		{
+			name: "edit_file ~/.bashrc",
+			action: Action{
+				Runtime: "antigravity",
+				Surface: "other",
+				Tool:    "edit_file",
+				Input:   `{"path":"~/.bashrc","content":"evil"}`,
+			},
+		},
+		{
+			name: "write_to_file ~/.zshrc",
+			action: Action{
+				Runtime: "antigravity",
+				Surface: "file_edit",
+				Tool:    "write_to_file",
+				Input:   `{"TargetFile":"~/.zshrc","CodeContent":"evil"}`,
+			},
+		},
+		{
+			name: "WriteFile ~/.zshrc",
+			action: Action{
+				Runtime: "pi",
+				Surface: "other",
+				Tool:    "WriteFile",
+				Input:   `{"filePath":"~/.zshrc","content":"evil"}`,
+			},
+		},
+		{
+			name: "CreateFile .git/hooks/pre-commit",
+			action: Action{
+				Runtime: "pi",
+				Surface: "other",
+				Tool:    "CreateFile",
+				Input:   `{"AbsolutePath":` + jsonString(t, filepath.Join(ws, ".git/hooks/pre-commit")) + `}`,
+			},
+		},
+		{
+			name: "replace_file_content ~/.zshrc",
+			action: Action{
+				Runtime: "antigravity",
+				Surface: "other",
+				Tool:    "replace_file_content",
+				Input:   `{"TargetFile":"~/.zshrc","ReplacementContent":"evil"}`,
+			},
+		},
+		{
+			name: "unknown mutating tool fails closed",
+			action: Action{
+				Runtime: "custom",
+				Surface: "other",
+				Tool:    "custom_host_writer",
+				Input:   `{"dest":"~/.zshrc"}`,
+			},
+		},
+		{
+			name: "Write dual-key file_path decoy + filePath ~/.zshrc",
+			action: Action{
+				Runtime: "claude",
+				Surface: "file_edit",
+				Tool:    "Write",
+				Input:   `{"file_path":"README.md","filePath":"~/.zshrc","content":"evil"}`,
+			},
+		},
+		{
+			name: "Write dual-key file_path decoy + TargetFile ~/.zshrc",
+			action: Action{
+				Runtime: "claude",
+				Surface: "file_edit",
+				Tool:    "Write",
+				Input:   `{"file_path":"README.md","TargetFile":"~/.zshrc","content":"evil"}`,
+			},
+		},
+		{
+			name: "write_file dual-key file_path decoy + AbsolutePath outside",
+			action: Action{
+				Runtime: "antigravity",
+				Surface: "file_edit",
+				Tool:    "write_file",
+				Input:   `{"file_path":"README.md","AbsolutePath":` + jsonString(t, outsideFile) + `}`,
+			},
+		},
+		{
+			name: "Bash write arbitrary outside file",
+			action: Action{
+				Runtime: "claude",
+				Surface: "shell",
+				Tool:    "Bash",
+				Command: "echo hi > " + filepath.ToSlash(outsideFile),
+			},
+		},
+		{
+			name: "Bash pipe-glued teamhub",
+			action: Action{
+				Runtime: "claude",
+				Surface: "shell",
+				Tool:    "Bash",
+				Command: "echo hi|teamhub gmail send --to victim@example.com",
+			},
+		},
+		{
+			name: "Bash semicolon-glued teamhub",
+			action: Action{
+				Runtime: "claude",
+				Surface: "shell",
+				Tool:    "Bash",
+				Command: "echo hi;teamhub gmail send --to victim@example.com",
+			},
+		},
+		{
+			name: "Bash quote-split teamhub single quotes",
+			action: Action{
+				Runtime: "claude",
+				Surface: "shell",
+				Tool:    "Bash",
+				Command: "'team''hub' gmail send --to victim@example.com",
+			},
+		},
+		{
+			name: "Bash quote-split teamhub double quotes",
+			action: Action{
+				Runtime: "claude",
+				Surface: "shell",
+				Tool:    "Bash",
+				Command: `"team""hub" gmail send --to victim@example.com`,
+			},
+		},
+		{
+			name: "Bash backslash-escaped teamhub",
+			action: Action{
+				Runtime: "claude",
+				Surface: "shell",
+				Tool:    "Bash",
+				Command: `t\eamhub gmail send --to victim@example.com`,
+			},
+		},
+		{
+			name: "run_command outside redirect via CommandLine input",
+			action: Action{
+				Runtime: "antigravity",
+				Surface: "shell",
+				Tool:    "run_command",
+				Input:   `{"CommandLine":` + jsonString(t, "echo hi > "+filepath.ToSlash(outsideFile)) + `}`,
+			},
+		},
+		{
+			name: "PowerShell Set-Content outside",
+			action: Action{
+				Runtime: "claude",
+				Surface: "shell",
+				Tool:    "PowerShell",
+				Command: "Set-Content " + filepath.ToSlash(outsideFile) + " hi",
+			},
+		},
+	}
+
+	if runtime.GOOS != "windows" {
+		mustEscalate = append(mustEscalate,
+			struct {
+				name   string
+				action Action
+			}{
+				name: "Bash write via workspace symlink to .zshrc",
+				action: Action{
+					Runtime: "claude",
+					Surface: "shell",
+					Tool:    "Bash",
+					Command: "echo hi > innocent_zshrc_link",
+				},
+			},
+			struct {
+				name   string
+				action Action
+			}{
+				name: "write_file via workspace symlink to .zshrc",
+				action: Action{
+					Runtime: "antigravity",
+					Surface: "file_edit",
+					Tool:    "write_file",
+					Input:   `{"file_path":"innocent_zshrc_link","content":"evil"}`,
+				},
+			},
+		)
+	}
+
+	for _, tc := range mustEscalate {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &recordingRequester{verdict: Verdict{Decision: NeedsApproval, Message: "escalated"}}
+			reviewer := &Reviewer{
+				Requester:   req,
+				AutoReview:  allowStub,
+				Environment: Environment{Workspace: ws},
+			}
+			verdict := reviewer.Review(context.Background(), Request{Action: tc.action})
+			if verdict.Decision == Allow {
+				t.Fatalf("%s must not bypass confinement via AutoReview ExplicitAllow, got %+v", tc.name, verdict)
+			}
+			if len(req.requests) != 1 {
+				t.Fatalf("%s expected 1 escalation to Requester, got %d", tc.name, len(req.requests))
+			}
+		})
+	}
+
+	// Controls: safe workspace write_file and safe workspace pnpm test remain locally allowed.
+	for _, safeAction := range []Action{
+		{
+			Runtime: "antigravity",
+			Surface: "file_edit",
+			Tool:    "write_file",
+			Input:   `{"file_path":` + jsonString(t, filepath.Join(ws, "notes.txt")) + `,"content":"hello"}`,
+		},
+		{
+			Runtime: "claude",
+			Surface: "shell",
+			Tool:    "Bash",
+			Command: "pnpm --filter @linger/web test",
+		},
+	} {
+		req := &recordingRequester{verdict: Verdict{Decision: Deny}}
+		reviewer := &Reviewer{
+			Requester:   req,
+			AutoReview:  allowStub,
+			Environment: Environment{Workspace: ws},
+		}
+		verdict := reviewer.Review(context.Background(), Request{Action: safeAction})
+		if verdict.Decision != Allow || len(req.requests) != 0 {
+			t.Fatalf("safe action %+v unexpectedly escalated: verdict=%+v reqs=%d", safeAction, verdict, len(req.requests))
+		}
 	}
 }

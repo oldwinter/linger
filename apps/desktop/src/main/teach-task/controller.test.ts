@@ -453,13 +453,29 @@ describe("TeachTaskController integration", () => {
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect(preview.webContents.capturePage).not.toHaveBeenCalled();
 
-    // 3) Resume and navigate to login/2FA URL -> must NOT call capturePage.
+    // 3) Resume and navigate to login/2FA and camelCase auth URLs -> must NOT call capturePage.
     await controller.resumeSession();
-    now += 5_000;
-    preview.setUrl("https://portal.example.com/login");
-    preview.emit("did-navigate");
-    await new Promise((resolve) => setTimeout(resolve, 15));
-    expect(preview.webContents.capturePage).not.toHaveBeenCalled();
+    for (const authUrl of [
+      "https://portal.example.com/login",
+      "https://example.com/loginPage",
+      "https://example.com/userLogin",
+      "https://example.com/oauthCallback",
+      "https://example.com/#/loginPage",
+      "https://example.com/#/oauthCallback",
+      "https://example.com/ssoLogin",
+      "https://example.com/resetPassword",
+      "https://example.com/twoFactor",
+      "https://example.com/verifyOtp",
+    ]) {
+      now += 5_000;
+      preview.setUrl(authUrl);
+      preview.emit("did-navigate");
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(
+        preview.webContents.capturePage,
+        `capturePage must be suppressed on ${authUrl}`,
+      ).not.toHaveBeenCalled();
+    }
 
     // 4) Non-login URL containing a password input -> must NOT call capturePage.
     now += 5_000;

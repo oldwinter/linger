@@ -195,4 +195,138 @@ describe("teach-task-privacy shared core (#1518)", () => {
     });
     expect(navStep.allowScreenshotAnchor).toBe(false);
   });
+
+  it("blocks camelCase, PascalCase, and hash auth routes in isSensitiveAuthUrl (#1519)", () => {
+    const sensitiveAuthUrls = [
+      "https://example.com/loginPage",
+      "https://example.com/userLogin",
+      "https://example.com/oauthCallback",
+      "https://example.com/#/loginPage",
+      "https://example.com/#/oauthCallback",
+      "https://example.com/ssoLogin",
+      "https://example.com/signIn",
+      "https://example.com/signUp",
+      "https://example.com/resetPassword",
+      "https://example.com/twoFactor",
+      "https://example.com/verifyOtp",
+      "https://example.com/oauth2Callback",
+      "https://example.com/UserLogin",
+      "https://example.com/login_page",
+      "https://example.com/user-login",
+    ];
+    for (const url of sensitiveAuthUrls) {
+      expect(
+        isSensitiveAuthUrl(url),
+        `expected sensitive auth URL: ${url}`,
+      ).toBe(true);
+      const step = sanitizeTeachTaskStepShared({
+        kind: "navigate",
+        appName: "Isolated Browser",
+        url,
+        targetLabel: url,
+      });
+      expect(
+        step.allowScreenshotAnchor,
+        `expected allowScreenshotAnchor=false for ${url}`,
+      ).toBe(false);
+    }
+
+    for (const benignUrl of [
+      "https://example.com/dashboard",
+      "https://example.com/authors/42",
+      "https://example.com/reports",
+      "https://example.com/account",
+      "https://example.com/#/dashboard?tab=overview",
+    ]) {
+      expect(
+        isSensitiveAuthUrl(benignUrl),
+        `unexpected sensitive auth URL: ${benignUrl}`,
+      ).toBe(false);
+    }
+  });
+
+  it("scrubs bracket-nested params, leading-slash SPA hash params, numeric-suffixed fields, and mixed-separator cards (#1518)", () => {
+    const bracketUrl = scrubTeachTaskUrlShared(
+      "https://app.example.com/login?user[password]=BracketPass123&auth[token]=BracketTok999&a[b][secret]=DeepSecret77&filter[status]=open",
+    );
+    expect(bracketUrl).toBeDefined();
+    expect(bracketUrl).not.toContain("BracketPass123");
+    expect(bracketUrl).not.toContain("BracketTok999");
+    expect(bracketUrl).not.toContain("DeepSecret77");
+    expect(bracketUrl).toContain("filter%5Bstatus%5D=open");
+
+    const slashHashCode = scrubTeachTaskUrlShared(
+      "https://app.example.com/#/code=HASH_CODE_LEAK_999",
+    );
+    expect(slashHashCode).toBe("https://app.example.com/");
+    expect(slashHashCode).not.toContain("HASH_CODE_LEAK_999");
+
+    const slashHashToken = scrubTeachTaskUrlShared(
+      "https://app.example.com/#/access_token=HASH_TOK_LEAK_888&tab=home",
+    );
+    expect(slashHashToken).toBe("https://app.example.com/");
+    expect(slashHashToken).not.toContain("HASH_TOK_LEAK_888");
+
+    // Benign hash route without query/assignment remains intact.
+    expect(
+      scrubTeachTaskUrlShared("https://app.example.com/#/code-review"),
+    ).toBe("https://app.example.com/#/code-review");
+
+    for (const fieldName of [
+      "password2",
+      "apiKey2",
+      "secret1",
+      "passcode2",
+      "pin1",
+      "pin2",
+      "token2",
+      "cvv2",
+      "password2Confirm",
+    ]) {
+      expect(
+        classifyTeachTaskMaskReason({ fieldName }),
+        `expected password_field for ${fieldName}`,
+      ).toBe("password_field");
+    }
+
+    for (const fieldName of ["otp1", "otp6", "mfa2", "2fa1", "totp1"]) {
+      expect(
+        classifyTeachTaskMaskReason({ fieldName }),
+        `expected verification_code for ${fieldName}`,
+      ).toBe("verification_code");
+    }
+
+    for (const benignField of [
+      "spin",
+      "opinion",
+      "pineapple",
+      "tokenizer",
+      "searchQuery",
+    ]) {
+      expect(
+        classifyTeachTaskMaskReason({ fieldName: benignField }),
+        `unexpected maskReason for benign field ${benignField}`,
+      ).toBeUndefined();
+    }
+
+    for (const mixedCard of [
+      "4111 1111-1111 1111",
+      "4111-1111 1111-1111",
+      "5500 0000-0000 0004",
+    ]) {
+      expect(
+        containsTeachTaskSecretPattern(mixedCard),
+        `expected card secret match for ${mixedCard}`,
+      ).toBe(true);
+      const step = sanitizeTeachTaskStepShared({
+        kind: "input",
+        appName: "Isolated Browser",
+        targetLabel: "Notes",
+        rawValue: mixedCard,
+      });
+      expect(step.masked).toBe(true);
+      expect(step.valueSummary).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+      expect(JSON.stringify(step)).not.toContain(mixedCard);
+    }
+  });
 });

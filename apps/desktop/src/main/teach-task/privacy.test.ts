@@ -280,5 +280,49 @@ describe("Local Teach-a-Task hard privacy masking", () => {
       expect(rawMsg).not.toContain("SuperSecret");
       expect(rawMsg).not.toContain("eyJhbGciOiJIUzI1Ni");
     }
+
+    // 6) Mixed-separator card number in ordinary text input is pre-masked by DOM hook.
+    onChange!({
+      target: makeEl({
+        tagName: "input",
+        attrs: { type: "text", name: "notes" },
+        value: "4111 1111-1111 1111",
+      }),
+    });
+    expect(emitted).toHaveLength(6);
+    const mixedCardMsg = emitted[5]!;
+    const mixedCardParsed = parseBrowserDomHookMessage(mixedCardMsg, nonce);
+    expect(mixedCardParsed?.preMasked).toBe(true);
+    expect(mixedCardParsed?.value).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+    expect(mixedCardMsg).not.toContain("4111");
+  });
+
+  it("scrubs bracket-nested params, slash hash params, numeric-suffixed fields, and mixed cards via desktop adapter (#1518)", () => {
+    const scrubbedBracket = scrubTeachTaskUrl(
+      "https://app.example.com/login?user[password]=BracketPass123&auth[token]=BracketTok999",
+    );
+    expect(scrubbedBracket).toBeDefined();
+    expect(scrubbedBracket).not.toContain("BracketPass123");
+    expect(scrubbedBracket).not.toContain("BracketTok999");
+
+    const scrubbedHash = scrubTeachTaskUrl(
+      "https://app.example.com/#/code=HASH_CODE_LEAK_999",
+    );
+    expect(scrubbedHash).toBe("https://app.example.com/");
+    expect(scrubbedHash).not.toContain("HASH_CODE_LEAK_999");
+
+    expect(classifyFieldMaskReason({ fieldName: "password2" })).toBe(
+      "password_field",
+    );
+    expect(classifyFieldMaskReason({ fieldName: "otp1" })).toBe(
+      "verification_code",
+    );
+    expect(classifyFieldMaskReason({ fieldName: "apiKey2" })).toBe(
+      "password_field",
+    );
+    expect(classifyFieldMaskReason({ fieldName: "token2" })).toBe(
+      "password_field",
+    );
+    expect(containsSecretValuePattern("4111 1111-1111 1111")).toBe(true);
   });
 });

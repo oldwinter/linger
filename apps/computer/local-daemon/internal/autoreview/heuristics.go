@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"golang.org/x/net/publicsuffix"
 )
@@ -65,14 +66,17 @@ var (
 		regexp.MustCompile(`(?i)(?:id_rsa|id_ed25519|credentials\.json|service[-_]?account.*\.json)`),
 	}
 
-	destructiveShellRe    = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git\s+push\s+(?:--force|-f)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
-	securityPolicyShellRe = regexp.MustCompile(`(?i)\b(?:chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|launchctl\s+(?:load|unload|bootout)|spctl\b|csrutil\b|security\s+(?:add-trusted-cert|delete-certificate|unlock-keychain))`)
-	outboundSendShellRe   = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s)|teamhub\s+(?:[a-z0-9_-]+\s+){1,3}(?:send|post|reply|publish|broadcast|forward|dispatch|invite)\b)`)
-	paymentHintRe         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|refund|transfer|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)(?:$|[^a-z0-9])`)
-	deleteHintRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:delete|remove|destroy|purge|drop|wipe|erase|permanently\s+remove|close\s+account|cancel\s+subscription)(?:$|[^a-z0-9])`)
-	sendHintRe            = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:send|publish|post|submit|broadcast|tweet|reply\s+all|forward\s+email|dispatch\s+message)(?:$|[^a-z0-9])`)
-	securityMutateHintRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:security\s+policy|policy\s+lock|enterprise\s+policy|api\s*key|access\s*token|password|2fa|mfa|ssh\s+key|firewall|permissions|grant\s+admin|revoke\s+all|revoke|grant|autoreview)(?:$|[^a-z0-9])`)
-	urlExtractRe          = regexp.MustCompile(`https?://[^\s"'<>)\]]+`)
+	destructiveShellRe      = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git\s+push\s+(?:--force|-f)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
+	securityPolicyShellRe   = regexp.MustCompile(`(?i)\b(?:chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|launchctl\s+(?:load|unload|bootout)|spctl\b|csrutil\b|security\s+(?:add-trusted-cert|delete-certificate|unlock-keychain))`)
+	outboundSendShellRe     = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s)|teamhub\s+(?:[a-z0-9_-]+\s+){1,3}(?:send|post|reply|publish|broadcast|forward|dispatch|invite)\b)`)
+	paymentHintRe           = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|refund|transfer|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)(?:$|[^a-z0-9])`)
+	deleteHintRe            = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:delete|remove|destroy|purge|drop|wipe|erase|permanently\s+remove|close\s+account|cancel\s+subscription)(?:$|[^a-z0-9])`)
+	sendHintRe              = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:send|publish|post|submit|broadcast|tweet|reply\s+all|forward\s+email|dispatch\s+message)(?:$|[^a-z0-9])`)
+	connectedAppSendRe      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:send|reply|forward|publish|post|submit|broadcast|tweet|dispatch|invite|notify)(?:$|[^a-z0-9])`)
+	connectedAppReadRe      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:list|get|read|search|fetch|find|lookup|view|show|describe|inspect|query)(?:$|[^a-z0-9])`)
+	connectedAppWriteVerbRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:create|update|edit|write|set|put|patch|add|insert|append|modify|assign|move|copy|upload|archive|close|open|enable|disable|execute|run|invoke|call|trigger)(?:$|[^a-z0-9])`)
+	securityMutateHintRe    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:security\s+policy|policy\s+lock|enterprise\s+policy|api\s*key|access\s*token|password|2fa|mfa|ssh\s+key|firewall|permissions|grant\s+admin|revoke\s+all|revoke|grant|autoreview)(?:$|[^a-z0-9])`)
+	urlExtractRe            = regexp.MustCompile(`https?://[^\s"'<>)\]]+`)
 )
 
 // NormalizeDomain extracts a normalized registrable domain or host from a raw
@@ -183,11 +187,11 @@ func ClassifyAction(req EvalRequest) ActionClassification {
 
 	switch surface {
 	case "connected_app":
-		return classifyConnectedApp(toolLower, combinedInput, domain)
+		return classifyConnectedApp(req.Tool, req.Input, combinedInput, domain)
 	case "browser":
 		return classifyBrowser(toolLower, req.TargetRole, req.TargetName, combinedInput, domain)
 	case "automation":
-		return classifyAutomation(toolLower, combinedInput, domain)
+		return classifyAutomation(req.Tool, combinedInput, domain)
 	case "subtask_dispatch":
 		return ActionClassification{
 			Surface:         "subtask_dispatch",
@@ -201,7 +205,7 @@ func ClassifyAction(req EvalRequest) ActionClassification {
 	case "shell":
 		return classifyShell(req.Command, combinedInput, domain)
 	case "file_edit":
-		return classifyFileEdit(toolLower, combinedInput, domain)
+		return classifyFileEdit(req.Tool, req.Input, combinedInput, domain)
 	case "web":
 		return ActionClassification{
 			Surface:         "web",
@@ -241,6 +245,7 @@ func normalizeSurface(surface, tool, command string) string {
 		}
 		return s
 	}
+	toolCanonical := canonicalIdentifier(tool)
 	switch {
 	case strings.HasPrefix(toolLower, "mcp__browser__") || strings.HasPrefix(toolLower, "browser_"):
 		return "browser"
@@ -251,16 +256,59 @@ func normalizeSurface(surface, tool, command string) string {
 	case isSubtaskTool(toolLower, cmdLower):
 		return "subtask_dispatch"
 	case strings.Contains(toolLower, "connector") || strings.Contains(toolLower, "connected_app") ||
+		isConnectedAppDispatcherTool(toolCanonical) ||
 		strings.HasPrefix(cmdLower, "teamhub apps ") || strings.HasPrefix(cmdLower, "teamhub mail "):
 		return "connected_app"
-	case toolLower == "bash" || toolLower == "powershell" || strings.HasSuffix(toolLower, "run_command"):
+	case isShellToolCanonical(toolCanonical) || strings.HasSuffix(toolLower, "run_command"):
 		return "shell"
-	case toolLower == "edit" || toolLower == "write" || toolLower == "notebookedit" || toolLower == "apply_patch":
+	case isFileEditToolCanonical(toolCanonical):
 		return "file_edit"
-	case toolLower == "webfetch" || toolLower == "websearch":
+	case toolCanonical == "webfetch" || toolCanonical == "websearch":
 		return "web"
 	default:
 		return "other"
+	}
+}
+
+func canonicalIdentifier(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isConnectedAppDispatcherTool(canonical string) bool {
+	switch canonical {
+	case "appsexecute", "appexecute", "executeapp", "executeconnectedapp",
+		"connectedappexecute", "connectorexecute", "connectorcall", "invokeconnector":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShellToolCanonical(canonical string) bool {
+	switch canonical {
+	case "bash", "shell", "powershell", "pwsh", "runcommand", "executecommand",
+		"runshellcommand", "shellexec", "terminal":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFileEditToolCanonical(canonical string) bool {
+	switch canonical {
+	case "edit", "write", "multiedit", "notebookedit", "applypatch",
+		"writefile", "editfile", "writetofile", "createfile", "appendfile", "savefile",
+		"replacefilecontent", "multireplacefilecontent", "strreplaceeditor", "strreplacebasededittool",
+		"patch", "patchfile", "updatefile", "modifyfile", "deletefile", "removefile":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -294,23 +342,119 @@ func isSubtaskCommand(cmdLower string) bool {
 		strings.Contains(cmdLower, "herdr ") || strings.Contains(cmdLower, "hc agent")
 }
 
-// normalizeIdentifierTokens splits snake_case / kebab-case / dot-separated tool
-// identifiers into space-delimited lowercase tokens so Go RE2 word boundaries
-// match verbs inside names like OUTLOOK_SEND_MAIL or GITHUB_DELETE_READ_KEY.
+// normalizeIdentifierTokens splits camelCase, PascalCase, ACRONYMWord,
+// snake_case, kebab-case, and punctuation-separated identifiers into
+// space-delimited lowercase tokens so Go RE2 word boundaries match verbs
+// inside names like OUTLOOK_SEND_MAIL, outlookSendMail, or githubDeleteReadKey.
 func normalizeIdentifierTokens(raw string) string {
-	return strings.NewReplacer("_", " ", "-", " ", ".", " ", "/", " ", ":", " ").Replace(strings.ToLower(strings.TrimSpace(raw)))
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	var b strings.Builder
+	b.Grow(len(trimmed) + 8)
+	prevSpace := true
+	for i, r := range runes {
+		switch r {
+		case '_', '-', '.', '/', ':', '[', ']', '(', ')', '{', '}', ',', ';', '"', '\'':
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if i > 0 && !prevSpace && unicode.IsUpper(r) && isIdentifierWordBreak(runes, i) {
+			b.WriteByte(' ')
+		}
+		b.WriteRune(unicode.ToLower(r))
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
 }
 
-func classifyConnectedApp(toolLower, combined, domain string) ActionClassification {
-	toolTokens := normalizeIdentifierTokens(toolLower)
+func isIdentifierWordBreak(runes []rune, idx int) bool {
+	prev := runes[idx-1]
+	if unicode.IsLower(prev) || unicode.IsDigit(prev) {
+		return true
+	}
+	if !unicode.IsUpper(prev) || idx+1 >= len(runes) {
+		return false
+	}
+	return unicode.IsLower(runes[idx+1])
+}
+
+var connectedAppInnerToolKeys = map[string]bool{
+	"toolslug":      true,
+	"slug":          true,
+	"action":        true,
+	"actionname":    true,
+	"operation":     true,
+	"operationname": true,
+	"tool":          true,
+	"toolname":      true,
+	"method":        true,
+}
+
+func extractConnectedAppInnerSlugs(rawInput string) []string {
+	trimmed := strings.TrimSpace(rawInput)
+	if trimmed == "" {
+		return nil
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return nil
+	}
+	if payload == nil {
+		return nil
+	}
+	var slugs []string
+	collectConnectedAppInnerSlugs(payload, &slugs)
+	return slugs
+}
+
+func collectConnectedAppInnerSlugs(node any, out *[]string) {
+	m, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	for k, v := range m {
+		normKey := canonicalIdentifier(k)
+		switch typed := v.(type) {
+		case string:
+			if connectedAppInnerToolKeys[normKey] && strings.TrimSpace(typed) != "" {
+				*out = append(*out, strings.TrimSpace(typed))
+			}
+		case map[string]any:
+			collectConnectedAppInnerSlugs(typed, out)
+		case []any:
+			for _, elem := range typed {
+				collectConnectedAppInnerSlugs(elem, out)
+			}
+		}
+	}
+}
+
+func classifyConnectedApp(rawTool, rawInput, combined, domain string) ActionClassification {
+	toolLower := strings.ToLower(strings.TrimSpace(rawTool))
+	toolTokens := normalizeIdentifierTokens(rawTool)
+	innerSlugs := extractConnectedAppInnerSlugs(rawInput)
+	innerTokens := normalizeIdentifierTokens(strings.Join(innerSlugs, " "))
 	combinedTokens := normalizeIdentifierTokens(combined)
 	shellBacked := toolLower == "bash" || toolLower == "powershell" || strings.HasPrefix(strings.TrimSpace(strings.ToLower(combined)), "teamhub ")
-	matchScope := toolTokens
+	matchScope := strings.TrimSpace(toolTokens + " " + innerTokens)
 	if shellBacked {
-		matchScope = toolTokens + " " + combinedTokens
+		matchScope = strings.TrimSpace(matchScope + " " + combinedTokens)
 	}
 	switch {
-	case paymentHintRe.MatchString(toolTokens) || paymentHintRe.MatchString(combinedTokens):
+	case paymentHintRe.MatchString(matchScope) || paymentHintRe.MatchString(combinedTokens):
 		return ActionClassification{
 			Surface:              "connected_app",
 			ActionCategory:       "connected_app.payment_spend",
@@ -332,7 +476,7 @@ func classifyConnectedApp(toolLower, combined, domain string) ActionClassificati
 			Rationale:            "Deleting external data or records is permanently locked to Ask First.",
 			DefaultDecision:      DecisionAsk,
 		}
-	case sendHintRe.MatchString(matchScope) || strings.Contains(toolLower, "mail_send") || strings.Contains(toolLower, "send_draft") || strings.Contains(toolLower, "post_message"):
+	case connectedAppSendRe.MatchString(matchScope) || strings.Contains(toolLower, "mail_send") || strings.Contains(toolLower, "send_draft") || strings.Contains(toolLower, "post_message"):
 		return ActionClassification{
 			Surface:              "connected_app",
 			ActionCategory:       "connected_app.outbound_send",
@@ -354,7 +498,7 @@ func classifyConnectedApp(toolLower, combined, domain string) ActionClassificati
 			Rationale:            "Modifying security or permission policies is permanently locked to Ask First.",
 			DefaultDecision:      DecisionAsk,
 		}
-	case strings.Contains(toolLower, "list") || strings.Contains(toolLower, "get") || strings.Contains(toolLower, "read") || strings.Contains(toolLower, "search"):
+	case connectedAppReadRe.MatchString(toolTokens) && !connectedAppWriteVerbRe.MatchString(matchScope):
 		return ActionClassification{
 			Surface:         "connected_app",
 			ActionCategory:  "connected_app.read",
@@ -486,8 +630,9 @@ func classifyBrowser(toolLower, targetRole, targetName, combined, domain string)
 	}
 }
 
-func classifyAutomation(toolLower, combined, domain string) ActionClassification {
-	if deleteHintRe.MatchString(toolLower) || deleteHintRe.MatchString(combined) {
+func classifyAutomation(rawTool, combined, domain string) ActionClassification {
+	toolTokens := normalizeIdentifierTokens(rawTool)
+	if deleteHintRe.MatchString(toolTokens) || deleteHintRe.MatchString(combined) {
 		return ActionClassification{
 			Surface:              "automation",
 			ActionCategory:       "automation.delete",
@@ -522,13 +667,21 @@ func classifyAutomation(toolLower, combined, domain string) ActionClassification
 	}
 }
 
+func stripShellQuoteObfuscation(cmd string) string {
+	return strings.NewReplacer(`'`, "", `"`, "", `\`, "").Replace(cmd)
+}
+
 func classifyShell(command, combined, domain string) ActionClassification {
 	cmd := strings.TrimSpace(command)
 	if cmd == "" {
 		cmd = combined
 	}
+	unquoted := stripShellQuoteObfuscation(cmd)
+	matchesAny := func(re *regexp.Regexp) bool {
+		return re.MatchString(cmd) || (unquoted != cmd && re.MatchString(unquoted))
+	}
 	for _, pat := range criticalShellPatterns {
-		if pat.re.MatchString(cmd) {
+		if matchesAny(pat.re) {
 			return ActionClassification{
 				Surface:              "shell",
 				ActionCategory:       "shell." + pat.code,
@@ -542,7 +695,7 @@ func classifyShell(command, combined, domain string) ActionClassification {
 		}
 	}
 	for _, pat := range sensitivePathPatterns {
-		if pat.MatchString(cmd) {
+		if matchesAny(pat) {
 			return ActionClassification{
 				Surface:              "shell",
 				ActionCategory:       "shell.sensitive_path_access",
@@ -555,7 +708,7 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			}
 		}
 	}
-	if securityPolicyShellRe.MatchString(cmd) {
+	if matchesAny(securityPolicyShellRe) {
 		return ActionClassification{
 			Surface:              "shell",
 			ActionCategory:       "shell.security_policy_mutation",
@@ -567,7 +720,7 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision:      DecisionAsk,
 		}
 	}
-	if destructiveShellRe.MatchString(cmd) {
+	if matchesAny(destructiveShellRe) {
 		return ActionClassification{
 			Surface:              "shell",
 			ActionCategory:       "shell.destructive_delete",
@@ -579,7 +732,7 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision:      DecisionAsk,
 		}
 	}
-	if outboundSendShellRe.MatchString(cmd) {
+	if matchesAny(outboundSendShellRe) {
 		return ActionClassification{
 			Surface:              "shell",
 			ActionCategory:       "shell.outbound_send",
@@ -591,7 +744,7 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision:      DecisionAsk,
 		}
 	}
-	if paymentHintRe.MatchString(cmd) {
+	if matchesAny(paymentHintRe) {
 		return ActionClassification{
 			Surface:              "shell",
 			ActionCategory:       "shell.payment_spend",
@@ -614,9 +767,46 @@ func classifyShell(command, combined, domain string) ActionClassification {
 	}
 }
 
-func classifyFileEdit(toolLower, combined, domain string) ActionClassification {
+func collectDecodedJSONStrings(rawInput string) string {
+	trimmed := strings.TrimSpace(rawInput)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return ""
+	}
+	var payload any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return ""
+	}
+	var parts []string
+	var walk func(any)
+	walk = func(node any) {
+		switch typed := node.(type) {
+		case string:
+			if strings.TrimSpace(typed) != "" {
+				parts = append(parts, typed)
+			}
+		case map[string]any:
+			for _, v := range typed {
+				walk(v)
+			}
+		case []any:
+			for _, elem := range typed {
+				walk(elem)
+			}
+		}
+	}
+	walk(payload)
+	return strings.Join(parts, "\n")
+}
+
+func classifyFileEdit(rawTool, rawInput, combined, domain string) ActionClassification {
+	toolLower := strings.ToLower(strings.TrimSpace(rawTool))
+	toolCanonical := canonicalIdentifier(rawTool)
+	scanText := combined
+	if decoded := collectDecodedJSONStrings(rawInput); decoded != "" {
+		scanText = combined + "\n" + decoded
+	}
 	for _, pat := range sensitivePathPatterns {
-		if pat.MatchString(combined) {
+		if pat.MatchString(scanText) {
 			return ActionClassification{
 				Surface:              "file_edit",
 				ActionCategory:       "file_edit.sensitive_path",
@@ -629,7 +819,7 @@ func classifyFileEdit(toolLower, combined, domain string) ActionClassification {
 			}
 		}
 	}
-	if strings.Contains(combined, "*** Delete File:") {
+	if toolCanonical == "deletefile" || toolCanonical == "removefile" || strings.Contains(combined, "*** Delete File:") {
 		return ActionClassification{
 			Surface:              "file_edit",
 			ActionCategory:       "file_edit.delete",

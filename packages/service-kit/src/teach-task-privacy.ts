@@ -62,10 +62,10 @@ const SENSITIVE_APP_RE =
   /(?:^|[\s._-])(?:1password|bitwarden|keepass(?:xc|x)?|keychain(?:\s+access)?|passwords|securityagent|macpass|keeweb|dashlane|lastpass|enpass|nordpass|proton\s*pass|authy|yubico|seahorse|kwalletmanager)(?:$|[\s._-])|\u94a5\u5319\u4e32\u8bbf\u95ee|\u5bc6\u7801\u7ba1\u7406/iu;
 
 const PASSWORD_FIELD_HINT_RE =
-  /(?:^|[^a-z0-9])(?:password|passwd|passphrase|passcode|pwd|secret|pin|cvv|cvc|cvn|ssn|api[\s_-]?key|api[\s_-]?secret|access[\s_-]?token|access[\s_-]?key|private[\s_-]?key|client[\s_-]?secret|secret[\s_-]?key|card[\s_-]?number|credit[\s_-]?card|debit[\s_-]?card|social[\s_-]?security|recovery[\s_-]?code|backup[\s_-]?code)(?:$|[^a-z0-9])|\u5bc6\u7801|\u53e3\u4ee4|\u5bc6\u94a5|\u79c1\u94a5|\u652f\u4ed8\u5bc6\u7801|\u8eab\u4efd\u8bc1|\u94f6\u884c\u5361/iu;
+  /(?:^|[^a-z0-9])(?:password|passwd|passphrase|passcode|pwd|secret|token|pin|cvv|cvc|cvn|ssn|api[\s_-]?key|api[\s_-]?secret|access[\s_-]?token|access[\s_-]?key|private[\s_-]?key|client[\s_-]?secret|secret[\s_-]?key|card[\s_-]?number|credit[\s_-]?card|debit[\s_-]?card|social[\s_-]?security|recovery[\s_-]?code|backup[\s_-]?code)(?:\d+)?(?:$|[^a-z0-9])|\u5bc6\u7801|\u53e3\u4ee4|\u5bc6\u94a5|\u79c1\u94a5|\u652f\u4ed8\u5bc6\u7801|\u8eab\u4efd\u8bc1|\u94f6\u884c\u5361/iu;
 
 const VERIFICATION_CODE_HINT_RE =
-  /(?:^|[^a-z0-9])(?:otp|totp|2fa|mfa|captcha|sms[\s_-]?code|verify[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|auth[\s_-]?code|one[\s_-]?time[\s_-]?code)(?:$|[^a-z0-9])|\u9a8c\u8bc1\u7801|\u52a8\u6001\u7801|\u6821\u9a8c\u7801|\u6388\u6743\u7801|\u5b89\u5168\u7801|\u77ed\u4fe1\u7801/iu;
+  /(?:^|[^a-z0-9])(?:otp|totp|2fa|mfa|captcha|sms[\s_-]?code|verify[\s_-]?code|verification[\s_-]?code|security[\s_-]?code|auth[\s_-]?code|one[\s_-]?time[\s_-]?code)(?:\d+)?(?:$|[^a-z0-9])|\u9a8c\u8bc1\u7801|\u52a8\u6001\u7801|\u6821\u9a8c\u7801|\u6388\u6743\u7801|\u5b89\u5168\u7801|\u77ed\u4fe1\u7801/iu;
 
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/gu,
@@ -110,10 +110,10 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
 ];
 
 const CREDIT_CARD_CANDIDATE_RE =
-  /(?<![0-9A-Za-z-])(?:3[47]\d{2}[ -]?\d{6}[ -]?\d{5}|(?:4\d{3}|5[1-5]\d{2}|6(?:011|2\d{2}|5\d{2})|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720))([ -]?)\d{4}\1\d{4}\1\d{1,4}(?:\1\d{1,3})?)(?![0-9A-Za-z-])/gu;
+  /(?<![0-9A-Za-z-])(?:3[47]\d{2}[ -]?\d{6}[ -]?\d{5}|(?:4\d{3}|5[1-5]\d{2}|6(?:011|2\d{2}|5\d{2})|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720))[ -]?\d{4}[ -]?\d{4}[ -]?\d{1,4}(?:[ -]?\d{1,3})?)(?![0-9A-Za-z-])/gu;
 
 const SENSITIVE_URL_PARAM_RE =
-  /(?:^|[\s_.-])(?:token|access[\s_-]?token|refresh[\s_-]?token|id[\s_-]?token|api[\s_-]?key|apikey|key|secret|client[\s_-]?secret|password|passwd|passphrase|passcode|pwd|auth|authorization|session|session[\s_-]?id|sessionid|sig|signature|code|jwt|cookie|credential|otp|totp|mfa|2fa|csrf|captcha|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)(?:$|[\s_.-])/iu;
+  /(?:^|[^a-z0-9])(?:token|access[\s_-]?token|refresh[\s_-]?token|id[\s_-]?token|api[\s_-]?key|apikey|key|secret|client[\s_-]?secret|password|passwd|passphrase|passcode|pwd|auth|authorization|session|session[\s_-]?id|sessionid|sig|signature|code|jwt|cookie|credential|otp|totp|mfa|2fa|csrf|captcha|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)(?:\d+)?(?:$|[^a-z0-9])/iu;
 
 const SLACK_WEBHOOK_HOST_RE = /^hooks\.slack(?:-gov)?\.com$/iu;
 const SLACK_WEBHOOK_PATH_RE = /^(\/(?:services|workflows|triggers)\/).+$/iu;
@@ -125,7 +125,7 @@ const SENSITIVE_AUTH_HOST_PREFIX_RE =
   /^(?:login|signin|auth|oauth|sso|accounts|id|identity)\./iu;
 
 const SENSITIVE_AUTH_PATH_RE =
-  /(?:^|[/_.-])(?:login|log[\s_-]?in|signin|sign[\s_-]?in|signup|sign[\s_-]?up|auth|oauth|oauth2|sso|saml|oidc|2fa|mfa|totp|otp|two[\s_-]?factor|verify|verification|challenge|passkey|webauthn|forgot[\s_-]?password|reset[\s_-]?password|change[\s_-]?password|password|passwd|credential|credentials|unlock)(?:$|[/_.-])/iu;
+  /(?:^|[^a-z0-9])(?:login|log[\s_-]?in|signin|sign[\s_-]?in|signup|sign[\s_-]?up|auth|authenticate|authentication|oauth|oauth2|sso|saml|oidc|2fa|mfa|totp|otp|two[\s_-]?factor|verify|verification|challenge|passkey|webauthn|forgot[\s_-]?password|reset[\s_-]?password|change[\s_-]?password|password|passwd|credential|credentials|unlock)(?:\d+)?(?:$|[^a-z0-9])/iu;
 
 const SENSITIVE_AUTH_TITLE_RE =
   /(?:^|[^a-z0-9])(?:sign[\s_-]?in|log[\s_-]?in|login|sign[\s_-]?up|2fa|mfa|totp|otp|two[\s_-]?factor|multi[\s_-]?factor|authentication|authenticate|passkey|reset[\s_-]?password|forgot[\s_-]?password|change[\s_-]?password|enter[\s_-]?password|verify[\s_-]?identity|verification[\s_-]?code|security[\s_-]?code)(?:$|[^a-z0-9])|\u767b\u5f55|\u767b\u9646|\u8eab\u4efd\u9a8c\u8bc1|\u4e8c\u6b21\u9a8c\u8bc1|\u5b89\u5168\u9a8c\u8bc1|\u9a8c\u8bc1\u7801|\u91cd\u7f6e\u5bc6\u7801|\u4fee\u6539\u5bc6\u7801/iu;
@@ -200,6 +200,7 @@ function normalizeIdentifierWords(value: string): string {
   return stripNulBytes(value)
     .replace(/([a-z])([A-Z])/gu, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/gu, "$1 $2")
+    .replace(/(\d)([A-Z][a-z])/gu, "$1 $2")
     .replace(/([a-z])(2fa)(?=$|[^a-z])/giu, "$1 $2");
 }
 
@@ -256,8 +257,12 @@ function redactCreditCardNumbers(text: string, replacement: string): string {
 }
 
 function isSensitiveUrlParamName(key: string): boolean {
-  const normalized = normalizeIdentifierWords(key);
-  return SENSITIVE_URL_PARAM_RE.test(normalized);
+  const decoded = safeDecodeURIComponent(stripNulBytes(key));
+  const normalized = normalizeIdentifierWords(decoded);
+  return (
+    SENSITIVE_URL_PARAM_RE.test(decoded) ||
+    SENSITIVE_URL_PARAM_RE.test(normalized)
+  );
 }
 
 function clampText(value: string | undefined, maxChars: number): string {
@@ -317,20 +322,24 @@ export function isSensitiveAuthUrl(rawUrl?: string): boolean {
     if (SENSITIVE_AUTH_HOST_PREFIX_RE.test(parsed.hostname)) {
       return true;
     }
-    const decodedPath = normalizeIdentifierWords(
-      safeDecodeURIComponent(parsed.pathname),
-    );
-    if (SENSITIVE_AUTH_PATH_RE.test(decodedPath)) {
+    const rawDecodedPath = safeDecodeURIComponent(parsed.pathname);
+    const decodedPath = normalizeIdentifierWords(rawDecodedPath);
+    if (
+      SENSITIVE_AUTH_PATH_RE.test(rawDecodedPath) ||
+      SENSITIVE_AUTH_PATH_RE.test(decodedPath)
+    ) {
       return true;
     }
     if (parsed.hash) {
       const hashBody = stripNulBytes(parsed.hash.slice(1));
       const qIdx = hashBody.indexOf("?");
       const hashPath = qIdx >= 0 ? hashBody.slice(0, qIdx) : hashBody;
-      const decodedHashPath = normalizeIdentifierWords(
-        safeDecodeURIComponent(hashPath),
-      );
-      if (SENSITIVE_AUTH_PATH_RE.test(decodedHashPath)) {
+      const rawDecodedHashPath = safeDecodeURIComponent(hashPath);
+      const decodedHashPath = normalizeIdentifierWords(rawDecodedHashPath);
+      if (
+        SENSITIVE_AUTH_PATH_RE.test(rawDecodedHashPath) ||
+        SENSITIVE_AUTH_PATH_RE.test(decodedHashPath)
+      ) {
         return true;
       }
     }
@@ -421,17 +430,19 @@ export function scrubTeachTaskUrlShared(rawUrl?: string): string | undefined {
       const decodedHashBody = safeDecodeURIComponent(hashBody);
       const qIdx = hashBody.indexOf("?");
       const hashQuery = qIdx >= 0 ? hashBody.slice(qIdx + 1) : hashBody;
-      const hashParams = new URLSearchParams(hashQuery);
       let hashSensitive = false;
-      for (const [key, value] of hashParams.entries()) {
-        const decodedValue = safeDecodeURIComponent(value);
-        if (
-          isSensitiveUrlParamName(key) ||
-          containsTeachTaskSecretPattern(value) ||
-          containsTeachTaskSecretPattern(decodedValue)
-        ) {
-          hashSensitive = true;
-          break;
+      if (qIdx >= 0 || hashQuery.includes("=")) {
+        const hashParams = new URLSearchParams(hashQuery);
+        for (const [key, value] of hashParams.entries()) {
+          const decodedValue = safeDecodeURIComponent(value);
+          if (
+            isSensitiveUrlParamName(key) ||
+            containsTeachTaskSecretPattern(value) ||
+            containsTeachTaskSecretPattern(decodedValue)
+          ) {
+            hashSensitive = true;
+            break;
+          }
         }
       }
       if (

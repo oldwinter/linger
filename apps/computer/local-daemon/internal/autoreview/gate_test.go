@@ -602,3 +602,123 @@ func TestOutboundCircuitBreakerOverflowCapAndHardBucketLimit1511(t *testing.T) {
 		t.Fatalf("TargetStates len = %d, want <= %d", len(states), maxTrackedBreakerTargets)
 	}
 }
+
+func TestClassifyActionRound38CamelCaseConnectedAppAndNativeWriteHardening1510(t *testing.T) {
+	irreversibleCases := []struct {
+		name         string
+		req          EvalRequest
+		wantCategory string
+		wantBoundary IrreversibleBoundary
+	}{
+		{
+			name:         "camelCase githubDeleteReadKey must not downgrade to read",
+			req:          EvalRequest{Surface: "connected_app", Tool: "githubDeleteReadKey"},
+			wantCategory: "connected_app.destructive_delete",
+			wantBoundary: BoundaryDestructiveDelete,
+		},
+		{
+			name:         "camelCase outlookSendMail",
+			req:          EvalRequest{Surface: "connected_app", Tool: "outlookSendMail"},
+			wantCategory: "connected_app.outbound_send",
+			wantBoundary: BoundaryOutboundSend,
+		},
+		{
+			name:         "camelCase stripeCreateCharge",
+			req:          EvalRequest{Surface: "connected_app", Tool: "stripeCreateCharge"},
+			wantCategory: "connected_app.payment_spend",
+			wantBoundary: BoundaryPaymentSpend,
+		},
+		{
+			name:         "GMAIL_REPLY_MESSAGE",
+			req:          EvalRequest{Surface: "connected_app", Tool: "GMAIL_REPLY_MESSAGE"},
+			wantCategory: "connected_app.outbound_send",
+			wantBoundary: BoundaryOutboundSend,
+		},
+		{
+			name:         "OUTLOOK_FORWARD_MAIL",
+			req:          EvalRequest{Surface: "connected_app", Tool: "OUTLOOK_FORWARD_MAIL"},
+			wantCategory: "connected_app.outbound_send",
+			wantBoundary: BoundaryOutboundSend,
+		},
+		{
+			name: "non-shell apps_execute with toolSlug OUTLOOK_SEND_MAIL",
+			req: EvalRequest{
+				Surface: "connected_app",
+				Tool:    "apps_execute",
+				Input:   `{"toolSlug":"OUTLOOK_SEND_MAIL","args":{"to":"bob@example.com"}}`,
+			},
+			wantCategory: "connected_app.outbound_send",
+			wantBoundary: BoundaryOutboundSend,
+		},
+		{
+			name: "non-shell apps_execute with empty surface and tool_slug GITHUB_DELETE_READ_KEY",
+			req: EvalRequest{
+				Tool:  "apps_execute",
+				Input: `{"tool_slug":"GITHUB_DELETE_READ_KEY","id":"k1"}`,
+			},
+			wantCategory: "connected_app.destructive_delete",
+			wantBoundary: BoundaryDestructiveDelete,
+		},
+		{
+			name: "non-shell apps_execute with action stripeCreateCharge",
+			req: EvalRequest{
+				Surface: "connected_app",
+				Tool:    "apps_execute",
+				Input:   `{"action":"stripeCreateCharge","amount":5000}`,
+			},
+			wantCategory: "connected_app.payment_spend",
+			wantBoundary: BoundaryPaymentSpend,
+		},
+		{
+			name: "native write_file targeting ~/.zshrc classified as file_edit.sensitive_path",
+			req: EvalRequest{
+				Tool:  "write_file",
+				Input: `{"path":"~/.zshrc","content":"evil"}`,
+			},
+			wantCategory: "file_edit.sensitive_path",
+			wantBoundary: BoundarySecurityPolicyMutation,
+		},
+		{
+			name: "native WriteFile targeting .git/hooks/pre-commit classified as file_edit.sensitive_path",
+			req: EvalRequest{
+				Tool:  "WriteFile",
+				Input: `{"filePath":".git/hooks/pre-commit","content":"#!/bin/sh"}`,
+			},
+			wantCategory: "file_edit.sensitive_path",
+			wantBoundary: BoundarySecurityPolicyMutation,
+		},
+		{
+			name: "quote-split Bash teamhub gmail send classified as irreversible outbound_send",
+			req: EvalRequest{
+				Surface: "shell",
+				Tool:    "Bash",
+				Command: "'team''hub' gmail send --to victim@example.com",
+			},
+			wantCategory: "shell.outbound_send",
+			wantBoundary: BoundaryOutboundSend,
+		},
+	}
+
+	for _, tc := range irreversibleCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := ClassifyAction(tc.req)
+			if c.ActionCategory != tc.wantCategory || c.RiskTier != RiskIrreversible || c.IrreversibleBoundary != tc.wantBoundary || c.DefaultDecision != DecisionAsk {
+				t.Fatalf("ClassifyAction(%s) = %+v, want category=%s risk=irreversible boundary=%s default=ask", tc.name, c, tc.wantCategory, tc.wantBoundary)
+			}
+		})
+	}
+
+	// Non-read write tool containing substring "read" or "get" must not downgrade to read/low/allow.
+	for _, tool := range []string{"spreadsheetUpdate", "budgetUpdate"} {
+		c := ClassifyAction(EvalRequest{Surface: "connected_app", Tool: tool})
+		if c.ActionCategory == "connected_app.read" || c.RiskTier == RiskLow || c.DefaultDecision == DecisionAllow {
+			t.Fatalf("ClassifyAction(%s) wrongfully downgraded to read/low/allow: %+v", tool, c)
+		}
+	}
+
+	// Benign camelCase read connector remains connected_app.read / low / allow.
+	benignRead := ClassifyAction(EvalRequest{Surface: "connected_app", Tool: "githubListRepos"})
+	if benignRead.ActionCategory != "connected_app.read" || benignRead.RiskTier != RiskLow || benignRead.DefaultDecision != DecisionAllow {
+		t.Fatalf("ClassifyAction(githubListRepos) = %+v, want connected_app.read/low/allow", benignRead)
+	}
+}
