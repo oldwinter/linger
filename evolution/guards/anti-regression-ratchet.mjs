@@ -64,6 +64,10 @@ import {
   checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac,
 } from "./wave2-taint-rbac-confinement-ratchet.mjs";
 import {
+  checkBriefingAndLivePanelPrivilegeAndPathBoundary,
+  checkImApprovalPayloadLockPeerRelayAndTeamBotBoundary,
+} from "./wave2-wave3-p0-boundaries-ratchet.mjs";
+import {
   checkDaemonWorktreePrecheckAndSweepConfinementBoundary,
   checkTeamHubEnterpriseOffboardingSuspensionAndSsoRedirectBoundary,
 } from "./wave2-worktree-sweep-offboarding-ratchet.mjs";
@@ -999,6 +1003,8 @@ export function runAllAntiRegressionRatchets(
       repoRoot,
       baseline,
     ),
+    checkBriefingAndLivePanelPrivilegeAndPathBoundary(repoRoot, baseline),
+    checkImApprovalPayloadLockPeerRelayAndTeamBotBoundary(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(

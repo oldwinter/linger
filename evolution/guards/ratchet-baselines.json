@@ -129,5 +129,19 @@
     "event-listener:receipt-stable-event-id-utf8-nul-guard",
     "webhook-service:dedupe-lookup-insert-normalization-parity",
     "webhookverify:signed-dedupe-key-nul-utf8-length-normalization"
+  ],
+  "briefing_and_live_panel_legacy_gaps": [
+    "briefing-auth:anotherme-only-policy",
+    "briefing-cli:ancestor-symlink-and-wav-header-guard",
+    "briefing-daemon:no-unconditional-transcribe-or-bargein-allow",
+    "live-panel:approved-prompt-segments-populated",
+    "live-panel:run-routine-mandatory-approval"
+  ],
+  "im_approval_peerrelay_teambot_legacy_gaps": [
+    "im-approval:always-verified-non-empty-sender",
+    "im-approval:supervisor-owner-check-and-no-403-wipe",
+    "peerrelay:bind-host-pop-and-connect-block-check",
+    "teambot:public-channel-check-privilege-and-audit-fail-closed",
+    "typedcard:payload-lock-fail-closed-and-task-claim"
   ]
 }
