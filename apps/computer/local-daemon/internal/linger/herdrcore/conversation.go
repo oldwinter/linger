@@ -31,6 +31,20 @@ type ConversationEntry struct {
 	Result string `json:"result,omitempty"`
 }
 
+// BlockedPrompt identifies a single question, including when a second
+// dialog appears in the same turn on the same terminal.
+type BlockedPrompt struct {
+	CreatedMS uint64 `json:"created_ms"`
+	Turn      uint64 `json:"turn"`
+	StatusMS  uint64 `json:"status_ms"`
+}
+
+func (prompt BlockedPrompt) Matches(term Terminal) bool {
+	return term.State == TerminalStateLive && term.Status != nil && term.Status.State == StatusBlocked &&
+		term.CreatedMS == prompt.CreatedMS && term.Turn == prompt.Turn &&
+		term.StatusMS != nil && *term.StatusMS == prompt.StatusMS
+}
+
 const conversationTail = 512 << 10
 
 var claudeProjectUnsafe = regexp.MustCompile("[^a-zA-Z0-9]")
@@ -166,7 +180,7 @@ func openSession(dir, name string) *os.File {
 		return nil
 	}
 	if actual, err := f.Stat(); err != nil || !os.SameFile(info, actual) {
-		f.Close()
+		_ = f.Close()
 		return nil
 	}
 	return f

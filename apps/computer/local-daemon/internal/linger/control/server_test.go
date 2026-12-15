@@ -517,7 +517,9 @@ func TestTerminalConversationControlIdentity(t *testing.T) {
 			}
 		}
 		err = json.NewDecoder(response.Body).Decode(&envelope)
-		response.Body.Close()
+		if closeErr := response.Body.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
 		if err != nil || response.StatusCode != tc.status || (tc.status == 200 && (envelope.Data.Address != "t1" || envelope.Data.Created != 123)) {
 			t.Fatalf("query %s: got %d %+v %v", tc.query, response.StatusCode, envelope, err)
 		}

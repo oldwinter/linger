@@ -699,14 +699,10 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 
 func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) map[string]any {
 	var req struct {
-		Address  string   `json:"address"`
-		Terminal string   `json:"terminal"`
-		Keys     []string `json:"keys"`
-		Blocked  *struct {
-			CreatedMS uint64 `json:"created_ms"`
-			Turn      uint64 `json:"turn"`
-			StatusMS  uint64 `json:"status_ms"`
-		} `json:"blocked"`
+		Address  string                   `json:"address"`
+		Terminal string                   `json:"terminal"`
+		Keys     []string                 `json:"keys"`
+		Blocked  *herdrcore.BlockedPrompt `json:"blocked"`
 	}
 	if !decodes(arguments, &req) {
 		return map[string]any{"status": "invalid_arguments", "detail": "Invalid keys arguments"}
@@ -731,8 +727,7 @@ func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) m
 		if err != nil {
 			return herdrCoreBlockedCASReadError(err)
 		}
-		if term.State != herdrcore.TerminalStateLive || term.Status == nil || term.Status.State != herdrcore.StatusBlocked ||
-			term.CreatedMS != guard.CreatedMS || term.Turn != guard.Turn || term.StatusMS == nil || *term.StatusMS != guard.StatusMS {
+		if !guard.Matches(term) {
 			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "The blocked prompt changed"}
 		}
 	}
