@@ -650,3 +650,228 @@ func (op *operation) checkBrowserAirgap(tool string, raw json.RawMessage) error 
     );
   });
 });
+
+describe("Round 38 #1556 — each change must reopen exactly its own gap", () => {
+  function mutation(id, gap, file, from, replacements) {
+    const guard46 = id.startsWith("B46");
+    const fixtures = guard46
+      ? makeCleanGuard46Fixtures
+      : makeCleanGuard47Fixtures;
+    const check = guard46 ? checkGuard46 : checkGuard47;
+    test(id, () => {
+      for (const replacement of replacements) {
+        const files = fixtures();
+        const changed = files[file].replace(from, replacement);
+        assert.notEqual(changed, files[file], "fixture drift");
+        files[file] = changed;
+        runInWave4Sandbox(files, (dir) => {
+          const res = check(dir, LIVE_BASELINE);
+          assert.deepEqual(res.measured.observedGaps, [gap], replacement);
+          assert.equal(res.ok, false);
+          assert.equal(res.violations.length, 1);
+          assert.deepEqual(res.ratchetDownCandidates, []);
+        });
+      }
+    });
+  }
+
+  const preSwitch = "autoreview-daemon:no-pre-switch-explicit-allow-bypass";
+  const dispatch = "switch request.Action.Tool";
+  mutation("B46-1a", preSwitch, REVIEWER_REL, dispatch, [
+    "if outcome.ExplicitAllow { d := Allow; return Verdict{Decision: d} }\n$&",
+    "const d = Allow; v := Verdict{Decision: d}; if outcome.ExplicitAllow { return v }\n$&",
+  ]);
+  mutation("B46-1b", preSwitch, REVIEWER_REL, dispatch, [
+    "switch { case outcome.ExplicitAllow: return Verdict{Decision: Allow} }\n$&",
+    "switch outcome.ExplicitAllow { case true: d := Allow; return Verdict{Decision: d} }\n$&",
+  ]);
+  const gate = "autoreview-daemon:model-verdict-and-local-proxy-hardening";
+  mutation("B46-2", gate, GATE_REL, "verdict.Decision = DecisionAsk", [
+    'verdict.Decision = Decision("allow")',
+    "verdict.Decision = Decision(`allow`)",
+    'verdict.Decision = Decision(string("allow"))',
+  ]);
+  mutation(
+    "B46-2 dead proxy",
+    gate,
+    LOCAL_MODEL_REL,
+    "transport.Proxy = nil",
+    [
+      "1 == 2",
+      "0 != 0",
+      '"a" == "b"',
+      "2 < 1",
+      "!true",
+      "x && false",
+      "false && x",
+    ].map((cond) => `if ${cond} { $& }`),
+  );
+  const cooldown = "outboundguard:no-global-cross-tenant-leak-and-cooldown-cap";
+  mutation("B46-3", cooldown, TEAMHUB_BREAKER_REL, "return 0", [
+    "keys = append(keys, `_global`); return len(keys)",
+  ]);
+  mutation(
+    "B46-3 dead clamp",
+    cooldown,
+    TEAMHUB_BREAKER_REL,
+    "if c.MaxCooldownSeconds",
+    ["if 1 == 2 && c.MaxCooldownSeconds"],
+  );
+  mutation(
+    "B46-4",
+    "permissionreview:no-untrusted-client-hint-override",
+    PERM_REVIEW_AUTO_REL,
+    /_ \*AutoReviewHint([^{]+)\{/,
+    [
+      'hint *AutoReviewHint$1{ if h := hint; h != nil { return h.ActionCategory, h.RiskTier, "" }',
+      'hint *AutoReviewHint$1{ h := hint; if h != nil { return (*h).ActionCategory, "medium", "" }',
+      '_ *AutoReviewHint$1{ if act.Tool == "shell" { return `shell.workspace_command`, "medium", "" }',
+    ],
+  );
+  const lock = "connector-autonomy:enterprise-lock-and-irreversible-verbs";
+  mutation(
+    "B46-5",
+    lock,
+    CONNECTOR_AUTONOMY_REL,
+    "EnterpriseLocked: locked",
+    [
+      "locked && false",
+      "false && locked",
+      "locked && !true",
+      "locked && 1 == 2",
+    ].map((expr) => "EnterpriseLocked: " + expr),
+  );
+  mutation(
+    "B46-5 dead verbs",
+    lock,
+    CONNECTOR_AUTONOMY_REL,
+    /switch \{[\s\S]*?\n\t\}/,
+    [
+      'if 1 == 2 && (matches(slugLower, "refund", "transfer", "grant", "drop", "publish")) { riskTier = "irreversible" }',
+    ],
+  );
+
+  mutation(
+    "B47-1",
+    "openkitchen-airgap:no-data-blob-scheme-exemption",
+    OPEN_KITCHEN_CDP_REL,
+    'if scheme == "about"',
+    ['"data:"', "`data:`", "`data`", '"blob:"', '"file:"', '"javascript:"'].map(
+      (scheme) => `if strings.HasPrefix(u, ${scheme}) { return true }; $&`,
+    ),
+  );
+  const airgap =
+    "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser";
+  mutation("B47-2", airgap, OPEN_KITCHEN_REL, "if isActiveOpenKitchenState", [
+    'if u := rec.displayURL; u != "" && isActiveOpenKitchenState',
+    'switch rec.displayURL { case "": continue }; $&',
+  ]);
+  mutation(
+    "B47-2 dead teardown",
+    airgap,
+    OPEN_KITCHEN_REL,
+    "op.stopNativeBrowser()",
+    ["if 1 == 2 { $& }"],
+  );
+  mutation(
+    "B47-2 blank switch",
+    airgap,
+    OPEN_KITCHEN_REL,
+    'if targetURL == "" { return ErrBrowserAirgapBlocked }',
+    ['switch targetURL { case "": fallthrough; case "local": return nil }'],
+  );
+  const isolation =
+    "teachtask-desktop:isolated-world-dom-observer-no-window-nonce";
+  mutation("B47-3", isolation, DOM_HOOK_REL, "const installed = true;", [
+    "const key = ['__lingerTeachDomObserver', NONCE].join('_'); const installed = window[key];",
+  ]);
+  mutation("B47-3 dead world", isolation, CONTROLLER_REL, "await contents.", [
+    "if (1 === 2) $&",
+    "if (false) $&",
+    "if (0) $&",
+    "if (!true) $&",
+    "false && $&",
+  ]);
+  mutation(
+    "B47-3 bracket access",
+    isolation,
+    CONTROLLER_REL,
+    "return true;",
+    ['"', "'", "`"].map(
+      (q) =>
+        `await (contents as any)[${q}executeJavaScript${q}](buildBrowserDomObserverScript(nonce)); $&`,
+    ),
+  );
+  const fence = "teachtask-web:skill-markdown-and-dryrun-fence-sanitization";
+  mutation("B47-4", fence, SKILL_GEN_REL, "return safeTitle;", [
+    'const decoy = neutralizeFenceTags(""); return draft.title;',
+    'return neutralizeFenceTags("") + draft.title;',
+    "return safeTitle + draft.title;",
+    "return safeTitle.slice(0, 0) + draft.title;",
+  ]);
+  mutation(
+    "B47-4 raw prompt",
+    fence,
+    DRY_RUN_REL,
+    'const prompt = wrapUntrustedData("skill_draft", markdown);',
+    [
+      "safeMd.slice(0, 0) + raw",
+      "safeMd.substring(0, 0) + raw",
+      'safeMd.replace(/.*/, "") + raw',
+      "safeMd + raw",
+      "neutralizeFenceTags(raw) + raw",
+      "`${safeMd} ${raw}`",
+      'neutralizeFenceTags("") + raw',
+    ].map(
+      (expr) =>
+        `const raw = markdown; const safeMd = neutralizeFenceTags(raw); const prompt = ${expr};`,
+    ),
+  );
+});
+
+test("B47-3: an isolated teardown cannot substitute for observer injection", () => {
+  const files = makeCleanGuard47Fixtures();
+  files[CONTROLLER_REL] = files[CONTROLLER_REL].replace(
+    "buildBrowserDomObserverScript(nonce)",
+    "buildBrowserDomTeardownScript(nonce)",
+  );
+  runInWave4Sandbox(files, (dir) => {
+    assert.deepEqual(checkGuard47(dir).measured.observedGaps, [
+      "teachtask-desktop:isolated-world-dom-observer-no-window-nonce",
+    ]);
+  });
+});
+
+test("B47-4: production Markdown wrappers and Side Chat consume the protected values", () => {
+  const mask = "apps/web/src/features/teach-task/privacy-mask.ts";
+  const files = makeCleanGuard47Fixtures();
+  for (const file of [mask, SKILL_GEN_REL, DRY_RUN_REL]) {
+    files[file] = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+  }
+  runInWave4Sandbox(files, (dir) =>
+    assert.deepEqual(checkGuard47(dir).measured.observedGaps, []),
+  );
+  for (const [file, from, replacement] of [
+    [
+      mask,
+      "clean = neutralizeFenceTags(clean);",
+      "void neutralizeFenceTags(clean);",
+    ],
+    [
+      DRY_RUN_REL,
+      "      fencedDraft,",
+      "      fencedDraft.slice(0, 0) + markdown,",
+    ],
+    [DRY_RUN_REL, "      prompt,", "      prompt: markdown,"],
+  ]) {
+    const changed = files[file].replace(from, replacement);
+    assert.notEqual(changed, files[file], "production fixture drift");
+    runInWave4Sandbox({ ...files, [file]: changed }, (dir) => {
+      const res = checkGuard47(dir);
+      assert.equal(res.ok, false);
+      assert.deepEqual(res.measured.observedGaps, [
+        "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
+      ]);
+    });
+  }
+});

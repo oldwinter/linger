@@ -87,9 +87,7 @@
     "typedcard:payload-lock-fail-closed-and-task-claim"
   ],
   "autoreview_and_outbound_guard_legacy_gaps": [],
-  "openkitchen_airgap_and_teachtask_legacy_gaps": [
-    "teachtask-web:skill-markdown-and-dryrun-fence-sanitization"
-  ],
+  "openkitchen_airgap_and_teachtask_legacy_gaps": [],
   "openkitchen_concurrency_and_teachtask_privacy_legacy_gaps": [],
   "wave4_web_null_and_enum_crash_legacy_gaps": [],
   "protected_routines_and_herdr_null_legacy_gaps": [
