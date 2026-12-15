@@ -15,6 +15,12 @@ import {
   writeOverviewCacheIfFresh,
 } from "./crew-diagnosis-freshness";
 import {
+  runQueryOverviewSingleFlight,
+  runReconcileOverviewSingleFlight,
+  startOverviewFlight,
+  type InFlightOverviewRequest,
+} from "./crew-diagnosis-overview-flight";
+import {
   applyOverviewJobUpdate,
   buildDiagnosisStartSignature,
   cancelDetachedServerJob,
@@ -68,22 +74,6 @@ interface QueuedPollRequest {
   readonly token: number;
 }
 
-type OverviewFlightOutcome =
-  | { readonly kind: "ok"; readonly overview: CrewOverview }
-  | { readonly kind: "error"; readonly error: unknown };
-
-interface InFlightOverviewRequest {
-  readonly adapter: CrewApiAdapter;
-  readonly controller: AbortController;
-  readonly isCancelReconcile: boolean;
-  readonly owner: "poll" | "query" | "reconcile";
-  readonly runToken: number;
-  readonly seq: number;
-  invalidated: boolean;
-  waiters: number;
-  readonly settled: Promise<OverviewFlightOutcome>;
-}
-
 interface UnreconciledPendingStartMarker {
   readonly baselineJobId: string | null;
 }
@@ -113,7 +103,6 @@ const DEFAULT_POLL_INTERVAL_MS = 1_600;
 const MINIMIZED_NOTICE_DURATION_MS = 3_600;
 const COMPLETED_SYNC_RETRY_DELAY_MS = 250;
 const MAX_CONSECUTIVE_POLL_ERRORS = 5;
-const MAX_QUERY_INVALIDATION_RETRIES = 3;
 const SESSION_JOB_PREFIX = "linger.crew.activeJob.v1:";
 const EMPTY_JOB_ID_SET = new Set<string>();
 
@@ -251,97 +240,6 @@ function writeTrackedSessionJobId(
 
 function shortRetryDelayMs(): number {
   return Math.min(pollIntervalMs, COMPLETED_SYNC_RETRY_DELAY_MS);
-}
-
-function createAbortError(): Error {
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("Aborted", "AbortError");
-  }
-  const err = new Error("Aborted");
-  err.name = "AbortError";
-  return err;
-}
-
-function raceWithAbortSignal<T>(
-  promise: Promise<T>,
-  signal: AbortSignal | undefined,
-  onAbort?: () => void,
-): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    onAbort?.();
-    return Promise.reject(createAbortError());
-  }
-  return new Promise<T>((resolve, reject) => {
-    const handleAbort = () => {
-      onAbort?.();
-      reject(createAbortError());
-    };
-    signal.addEventListener("abort", handleAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", handleAbort);
-        resolve(value);
-      },
-      (reason) => {
-        signal.removeEventListener("abort", handleAbort);
-        reject(reason);
-      },
-    );
-  });
-}
-
-function startOverviewFlight(
-  rec: InternalScopeRecord,
-  options: {
-    readonly adapter: CrewApiAdapter;
-    readonly isCancelReconcile: boolean;
-    readonly owner: "poll" | "query" | "reconcile";
-    readonly tenantId: string;
-  },
-): InFlightOverviewRequest {
-  rec.nextOverviewReqSeq += 1;
-  const seq = rec.nextOverviewReqSeq;
-  const controller = new AbortController();
-  let resolveSettled!: (outcome: OverviewFlightOutcome) => void;
-  const settled = new Promise<OverviewFlightOutcome>((resolve) => {
-    resolveSettled = resolve;
-  });
-
-  const flight: InFlightOverviewRequest = {
-    adapter: options.adapter,
-    controller,
-    invalidated: false,
-    isCancelReconcile: options.isCancelReconcile,
-    owner: options.owner,
-    runToken: rec.runToken,
-    seq,
-    settled,
-    waiters: 1,
-  };
-  rec.inFlightOverview = flight;
-
-  void (async () => {
-    let outcome: OverviewFlightOutcome;
-    try {
-      const overview = await options.adapter.getOverview(
-        options.tenantId,
-        controller.signal,
-      );
-      outcome = { kind: "ok", overview };
-    } catch (error) {
-      outcome = { error, kind: "error" };
-    }
-    if (rec.inFlightOverview === flight) {
-      rec.inFlightOverview = null;
-    }
-    resolveSettled(outcome);
-    if (flight.waiters === 0) {
-      onInFlightOverviewSettled(rec);
-    }
-  })();
-
-  return flight;
 }
 
 function invalidateActivePoll(
@@ -528,86 +426,16 @@ async function fetchOverviewSingleFlight(
 ): Promise<SingleFlightOverviewResult> {
   const rec = asInternalRecord(rawRec);
   const isCancelReconcile = options?.isCancelReconcile ?? false;
-  const joinFreshInFlight = options?.joinFreshInFlight ?? false;
-  const waitForInFlight = options?.waitForInFlight ?? isCancelReconcile;
-
-  if (
-    joinFreshInFlight &&
-    rec.inFlightOverview !== null &&
-    !rec.inFlightOverview.invalidated &&
-    rec.inFlightOverview.adapter === adapter &&
-    rec.inFlightOverview.runToken === expectedToken
-  ) {
-    const existing = rec.inFlightOverview;
-    existing.waiters += 1;
-    const outcome = await existing.settled;
-    existing.waiters = Math.max(0, existing.waiters - 1);
-    if (rec.runToken !== expectedToken || existing.invalidated) {
-      if (existing.waiters === 0) onInFlightOverviewSettled(rec);
-      return { kind: "aborted" };
-    }
-    if (outcome.kind === "error") {
-      if (existing.waiters === 0) onInFlightOverviewSettled(rec);
-      return { error: outcome.error, kind: "error" };
-    }
-    rec.lastAcceptedOverviewSeq = Math.max(
-      rec.lastAcceptedOverviewSeq,
-      existing.seq,
-    );
-    if (existing.waiters === 0) onInFlightOverviewSettled(rec);
-    return { kind: "ok", overview: outcome.overview };
-  }
-
-  invalidateActivePoll(rec, { forceCancelReconcile: isCancelReconcile });
-
-  if (rec.inFlightOverview !== null) {
-    if (waitForInFlight) {
-      while (rec.inFlightOverview !== null) {
-        await rec.inFlightOverview.settled;
-        if (rec.runToken !== expectedToken) return { kind: "aborted" };
-      }
-    } else {
-      await Promise.resolve();
-      if (rec.runToken !== expectedToken) return { kind: "aborted" };
-      if (rec.inFlightOverview !== null) return { kind: "busy" };
-    }
-  }
-  if (rec.runToken !== expectedToken) return { kind: "aborted" };
-
-  rec.pollEpoch += 1;
-  const myEpoch = rec.pollEpoch;
-  const flight = startOverviewFlight(rec, {
+  return runReconcileOverviewSingleFlight(rec, {
     adapter,
+    expectedToken,
+    invalidateActivePoll,
     isCancelReconcile,
-    owner: "reconcile",
+    joinFreshInFlight: options?.joinFreshInFlight ?? false,
+    onFlightSettled: onInFlightOverviewSettled,
     tenantId,
+    waitForInFlight: options?.waitForInFlight ?? isCancelReconcile,
   });
-
-  const outcome = await flight.settled;
-  flight.waiters = Math.max(0, flight.waiters - 1);
-
-  let result: SingleFlightOverviewResult;
-  if (
-    rec.runToken !== expectedToken ||
-    (!isCancelReconcile && rec.pollEpoch !== myEpoch) ||
-    flight.invalidated ||
-    flight.controller.signal.aborted
-  ) {
-    result = { kind: "aborted" };
-  } else if (outcome.kind === "error") {
-    result = { error: outcome.error, kind: "error" };
-  } else {
-    rec.lastAcceptedOverviewSeq = Math.max(
-      rec.lastAcceptedOverviewSeq,
-      flight.seq,
-    );
-    result = { kind: "ok", overview: outcome.overview };
-  }
-
-  if (flight.waiters === 0) {
-    onInFlightOverviewSettled(rec);
-  }
-  return result;
 }
 
 const reconcileOps: DiagnosisReconcileOps = {
@@ -624,24 +452,6 @@ const reconcileOps: DiagnosisReconcileOps = {
   writeTrackedSessionJobId,
 };
 
-function acceptQueryOverview(
-  rec: InternalScopeRecord,
-  queryClient: QueryClient,
-  queryKey: ReturnType<typeof crewOverviewQueryKey>,
-  seq: number,
-  overview: CrewOverview,
-): CrewOverview {
-  const cached = queryClient.getQueryData<CrewOverview>(queryKey);
-  if (cached && seq < rec.lastAcceptedOverviewSeq) {
-    return cached;
-  }
-  const merged = mergeOverviewWithFreshness(rec, cached, overview);
-  if (merged === overview) {
-    rec.lastAcceptedOverviewSeq = Math.max(rec.lastAcceptedOverviewSeq, seq);
-  }
-  return merged;
-}
-
 /**
  * Shared per-scope single-flight `GET /overview` entry point for TanStack Query
  * (`crewOverviewQueryOptions`). Coalesces concurrent focus/dialog/host/poll
@@ -657,85 +467,16 @@ export async function fetchCrewOverviewForQuery(options: {
 }): Promise<CrewOverview> {
   const { accountId, adapter, queryClient, signal, tenantId } = options;
   const scopeKey = crewScopeKey(accountId, tenantId);
-  const queryKey = crewOverviewQueryKey(tenantId, accountId);
   const rec = getOrCreateRecord(scopeKey);
   bindScopeRuntime(rec, { accountId, adapter, queryClient, tenantId });
-
-  let invalidationRetries = 0;
-
-  while (true) {
-    if (signal?.aborted) {
-      throw createAbortError();
-    }
-
-    const existing = rec.inFlightOverview;
-    if (existing && (existing.invalidated || existing.adapter !== adapter)) {
-      await raceWithAbortSignal(existing.settled, signal);
-      continue;
-    }
-
-    const flight =
-      existing ??
-      startOverviewFlight(rec, {
-        adapter,
-        isCancelReconcile: false,
-        owner: "query",
-        tenantId,
-      });
-    if (existing) {
-      flight.waiters += 1;
-    }
-
-    let callerAborted = false;
-    let outcome: OverviewFlightOutcome;
-    try {
-      outcome = await raceWithAbortSignal(flight.settled, signal, () => {
-        callerAborted = true;
-        flight.waiters = Math.max(0, flight.waiters - 1);
-        if (flight.waiters === 0 && !flight.isCancelReconcile) {
-          flight.controller.abort();
-        }
-      });
-    } finally {
-      if (!callerAborted) {
-        flight.waiters = Math.max(0, flight.waiters - 1);
-      }
-      if (flight.waiters === 0 && rec.inFlightOverview === null) {
-        onInFlightOverviewSettled(rec);
-      }
-    }
-
-    if (signal?.aborted) throw createAbortError();
-
-    if (flight.invalidated) {
-      const cached = queryClient.getQueryData<CrewOverview>(queryKey);
-      if (
-        outcome.kind === "ok" &&
-        cached &&
-        isIncomingOverviewStale(rec, cached, outcome.overview)
-      ) {
-        return cached;
-      }
-      invalidationRetries += 1;
-      if (invalidationRetries <= MAX_QUERY_INVALIDATION_RETRIES) {
-        continue;
-      }
-      if (cached) return cached;
-      if (outcome.kind === "ok") return outcome.overview;
-      throw outcome.error;
-    }
-
-    if (outcome.kind === "error") {
-      throw outcome.error;
-    }
-    return acceptQueryOverview(
-      rec,
-      queryClient,
-      queryKey,
-      flight.seq,
-      outcome.overview,
-    );
-  }
+  return runQueryOverviewSingleFlight(rec, {
+    accountId,
+    adapter,
+    onFlightSettled: onInFlightOverviewSettled,
+    queryClient,
+    signal,
+    tenantId,
+  });
 }
 
 /**
@@ -810,6 +551,7 @@ async function pollDiagnosisOnce(
     flight = startOverviewFlight(rec, {
       adapter,
       isCancelReconcile: false,
+      onOrphanSettled: onInFlightOverviewSettled,
       owner: "poll",
       tenantId,
     });
