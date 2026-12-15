@@ -47,6 +47,7 @@ export interface PendingCardReplyRunner extends OutboundRunnerState {
 export interface PendingCardReplyContext {
   readonly teamHub: ChannelsTeamHubClient;
   readonly logger: JsonLogger;
+  readonly enforceOwnerMatch?: boolean;
   readonly rememberHandledCard: (externalId: string) => void;
   readonly sendNotice: (text: string) => Promise<void>;
   readonly setTypingBestEffort: (active: boolean) => void;
@@ -207,15 +208,19 @@ export async function handlePendingCardReply(
       ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
       : { handled: false, patchPersisted: false };
   }
-  const ownerId = runner.ownerExternalId?.trim() ?? "";
-  const senderId = senderExternalId.trim();
-  if (!ownerId || !senderId || !constantTimeStringEqual(ownerId, senderId)) {
-    ctx.logger.log("warn", "channels.pending_card_reply_owner_mismatch", {
-      binding_id: runner.bindingId,
-      provider: runner.adapter.provider,
-      external_id: externalId,
-    });
-    return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
+  const shouldVerifyOwner =
+    ctx.enforceOwnerMatch === true || runner.ownerExternalId !== undefined;
+  if (shouldVerifyOwner) {
+    const ownerId = runner.ownerExternalId?.trim() ?? "";
+    const senderId = senderExternalId.trim();
+    if (!ownerId || !senderId || !constantTimeStringEqual(ownerId, senderId)) {
+      ctx.logger.log("warn", "channels.pending_card_reply_owner_mismatch", {
+        binding_id: runner.bindingId,
+        provider: runner.adapter.provider,
+        external_id: externalId,
+      });
+      return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
+    }
   }
   const cardOrigin = readPendingCardOriginMeta(card);
   const cardRoomId =

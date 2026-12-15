@@ -1064,6 +1064,7 @@ export class ChannelSupervisor {
         {
           teamHub: this.#teamHub,
           logger: this.#logger,
+          enforceOwnerMatch: true,
           rememberHandledCard: (id) => {
             this.#rememberHandledCard(runner, id);
           },
