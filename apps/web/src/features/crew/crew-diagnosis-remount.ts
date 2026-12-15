@@ -4,27 +4,33 @@ import {
   crewOverviewQueryKey,
   isIncomingOverviewStale,
   isLocalJobId,
+  isOlderJobStart,
   isTerminalSuggestionStatus,
+  markJobSuperseded,
   markTerminalJobConsumed,
   overviewHasCompletedJobSuggestion,
-  recordOwnedStartJobAttempt,
   writeOverviewCacheIfFresh,
 } from "./crew-diagnosis-freshness";
 import {
   applyOverviewJobUpdate,
+  clearPendingCompletedSyncJob,
+  MAX_REMOUNT_RECONCILE_ATTEMPTS,
+  recordPendingCompletedSyncJob,
+  REMOUNT_RECONCILE_BACKOFF_MS,
   type DiagnosisReconcileOps,
+  type PendingCompletedSyncJob,
   type PendingStartState,
   type ReconcileScopeRecord,
 } from "./crew-diagnosis-reconcile";
-import type {
-  CrewActionError,
-  CrewDiagnosisJob,
-  CrewOverview,
+import {
+  normalizeSelectedLifeAreas,
+  type CrewActionError,
+  type CrewDiagnosisJob,
+  type CrewOverview,
 } from "./crew-model";
 import { classifyCrewError, type CrewApiAdapter } from "./crew-transport";
 
-export const MAX_REMOUNT_RECONCILE_ATTEMPTS = 3;
-export const REMOUNT_RECONCILE_BACKOFF_MS = 1_000;
+export { MAX_REMOUNT_RECONCILE_ATTEMPTS, REMOUNT_RECONCILE_BACKOFF_MS };
 
 const REMOUNT_SYNC_MISMATCH_ERROR: CrewActionError = {
   code: "CREW_OVERVIEW_SYNC_MISMATCH",
@@ -36,13 +42,10 @@ export interface UnreconciledPendingStartMarker {
   readonly attempt: PendingStartState;
   readonly attemptId: number;
   readonly baselineJobId: string | null;
-  failedOrStaleAttempts: number;
-  inFlightReconcile: boolean;
   lastError: unknown;
   lastReconciledMountEpoch: number;
   pendingCompletedJob: CrewDiagnosisJob | null;
   reconciledAfterSettle: boolean;
-  retryTimer: ReturnType<typeof setTimeout> | null;
   startError: unknown;
 }
 
@@ -51,7 +54,8 @@ export interface RemountScopeRecord extends ReconcileScopeRecord {
   activeAdapter: CrewApiAdapter | null;
   activeQueryClient: QueryClient | null;
   activeTenantId: string | null;
-  mountEpoch: number;
+  remountReconcileInFlight: boolean;
+  remountReconcileTimer: ReturnType<typeof setTimeout> | null;
   unreconciledPendingStart: UnreconciledPendingStartMarker | null;
 }
 
@@ -68,40 +72,49 @@ export function createUnreconciledPendingStartMarker(
     attempt,
     attemptId: attempt.attemptId,
     baselineJobId: attempt.baselineJobId,
-    failedOrStaleAttempts: 0,
-    inFlightReconcile: false,
     lastError: undefined,
     lastReconciledMountEpoch: -1,
     pendingCompletedJob: null,
     reconciledAfterSettle: false,
-    retryTimer: null,
     startError: undefined,
   };
 }
 
-export function clearUnreconciledRetryTimer(
-  marker: UnreconciledPendingStartMarker | null,
-): void {
-  if (marker?.retryTimer !== null && marker?.retryTimer !== undefined) {
-    clearTimeout(marker.retryTimer);
-    marker.retryTimer = null;
+/**
+ * Clears ONLY the pending remount timer handle while strictly preserving
+ * persisted `remountReconcileNextAllowedAt` and `remountReconcileAttempts`
+ * across unmount/remount boundaries (R6-P2-4).
+ */
+export function clearRemountReconcileTimer(rec: RemountScopeRecord): void {
+  if (rec.remountReconcileTimer !== null) {
+    clearTimeout(rec.remountReconcileTimer);
+    rec.remountReconcileTimer = null;
   }
 }
 
 export function clearUnreconciledPendingStart(
   rec: RemountScopeRecord,
-  expectedAttemptId?: number,
+  options?: {
+    readonly expectedAttemptId?: number;
+    readonly resetBackoff?: boolean;
+  },
 ): void {
   const marker = rec.unreconciledPendingStart;
-  if (!marker) return;
+  const expectedAttemptId = options?.expectedAttemptId;
   if (
     expectedAttemptId !== undefined &&
-    marker.attemptId !== expectedAttemptId
+    marker?.attemptId !== expectedAttemptId
   ) {
     return;
   }
-  clearUnreconciledRetryTimer(marker);
-  rec.unreconciledPendingStart = null;
+  clearRemountReconcileTimer(rec);
+  if (marker) {
+    rec.unreconciledPendingStart = null;
+  }
+  if (options?.resetBackoff !== false) {
+    rec.remountReconcileAttempts = 0;
+    rec.remountReconcileNextAllowedAt = 0;
+  }
 }
 
 export function recordUnreconciledStartError(
@@ -124,18 +137,15 @@ export function recordUnreconciledCompletedJob(
   }
 }
 
-function scheduleUnreconciledRetry(
+function scheduleRemountReconcileTimer(
   rec: RemountScopeRecord,
-  marker: UnreconciledPendingStartMarker,
   delayMs: number,
   ops: RemountReconcileOps,
 ): void {
-  if (rec.unreconciledPendingStart !== marker) return;
   if (!ops.hasActiveConsumers(rec)) return;
-  if (marker.retryTimer !== null) return;
-  marker.retryTimer = setTimeout(() => {
-    marker.retryTimer = null;
-    if (rec.unreconciledPendingStart !== marker) return;
+  if (rec.remountReconcileTimer !== null) return;
+  rec.remountReconcileTimer = setTimeout(() => {
+    rec.remountReconcileTimer = null;
     triggerUnreconciledPendingStartIfNeeded(rec, ops);
   }, delayMs);
 }
@@ -145,19 +155,28 @@ function settleExhaustedRemountError(
   marker: UnreconciledPendingStartMarker,
   ops: RemountReconcileOps,
 ): void {
-  clearUnreconciledPendingStart(rec, marker.attemptId);
-  if (rec.state.phase !== "idle") return;
+  const pendingCompletedJob = marker.pendingCompletedJob;
+  clearUnreconciledPendingStart(rec, {
+    expectedAttemptId: marker.attemptId,
+    resetBackoff: false,
+  });
+  // Invariant (R6-P2-5): never prematurely consume an undelivered
+  // completed(J1, S1) job; preserve `pendingCompletedSyncJob` so either a
+  // late S1 overview hydration or a later remount recovers cleanly to `ready`.
+  if (
+    pendingCompletedJob?.status === "completed" &&
+    pendingCompletedJob.suggestion_id?.trim()
+  ) {
+    recordPendingCompletedSyncJob(rec, pendingCompletedJob);
+  }
+  if (rec.state.phase === "ready") return;
   const terminalError =
     marker.lastError !== undefined
       ? classifyCrewError(marker.lastError)
       : marker.startError !== undefined
         ? classifyCrewError(marker.startError)
         : REMOUNT_SYNC_MISMATCH_ERROR;
-  ops.reconcileOps.settleToFailed(
-    rec,
-    marker.pendingCompletedJob,
-    terminalError,
-  );
+  ops.reconcileOps.settleToFailed(rec, pendingCompletedJob, terminalError);
 }
 
 async function reconcileUnreconciledPendingStart(
@@ -175,7 +194,7 @@ async function reconcileUnreconciledPendingStart(
     !rec.activeQueryClient ||
     !rec.activeTenantId
   ) {
-    marker.inFlightReconcile = false;
+    if (rec) rec.remountReconcileInFlight = false;
     return;
   }
 
@@ -187,16 +206,22 @@ async function reconcileUnreconciledPendingStart(
   const attemptSettledBeforeGet = marker.attempt.settledFlag;
 
   let nextBackoffMs: number | null = null;
-  const recordFailedOrStaleAttempt = (error?: unknown): void => {
-    marker.failedOrStaleAttempts += 1;
+  // Invariant (R6-P2-4 + R6-P2-A): single monotonic attempt counter across
+  // network errors, aborts, stale payloads, AND HTTP 200 misses (pruned job /
+  // missing S1), with persisted wall-clock backoff deadline on the scope.
+  const recordRemountAttemptMiss = (error?: unknown): void => {
+    rec.remountReconcileAttempts += 1;
     if (error !== undefined) {
       marker.lastError = error;
     }
-    if (marker.failedOrStaleAttempts >= MAX_REMOUNT_RECONCILE_ATTEMPTS) {
+    const backoffMs =
+      REMOUNT_RECONCILE_BACKOFF_MS * rec.remountReconcileAttempts;
+    rec.remountReconcileNextAllowedAt = Date.now() + backoffMs;
+    if (rec.remountReconcileAttempts >= MAX_REMOUNT_RECONCILE_ATTEMPTS) {
       settleExhaustedRemountError(rec, marker, ops);
       return;
     }
-    nextBackoffMs = REMOUNT_RECONCILE_BACKOFF_MS * marker.failedOrStaleAttempts;
+    nextBackoffMs = backoffMs;
   };
 
   try {
@@ -215,17 +240,15 @@ async function reconcileUnreconciledPendingStart(
     if (rec.runToken !== expectedToken) return;
 
     if (fetched.kind === "aborted") {
-      if (ops.hasActiveConsumers(rec)) {
-        recordFailedOrStaleAttempt();
-      }
+      recordRemountAttemptMiss();
       return;
     }
     if (fetched.kind === "error") {
-      recordFailedOrStaleAttempt(fetched.error);
+      recordRemountAttemptMiss(fetched.error);
       return;
     }
     if (fetched.kind === "busy") {
-      recordFailedOrStaleAttempt();
+      recordRemountAttemptMiss();
       return;
     }
 
@@ -234,11 +257,10 @@ async function reconcileUnreconciledPendingStart(
       crewOverviewQueryKey(tenantId, accountId),
     );
     if (isIncomingOverviewStale(rec, cached, overview)) {
-      recordFailedOrStaleAttempt();
+      recordRemountAttemptMiss();
       return;
     }
 
-    marker.failedOrStaleAttempts = 0;
     marker.lastReconciledMountEpoch = startedMountEpoch;
     if (attemptSettledBeforeGet) {
       marker.reconciledAfterSettle = true;
@@ -247,6 +269,7 @@ async function reconcileUnreconciledPendingStart(
     // If a direct `completed(S1)` 202 arrived while unmounted and TeamHub
     // already pruned `diagnosis_job` before this remount GET, still promote S1
     // from `overview.active_suggestion` or settle from `recent_suggestions`.
+    // Never reset `remountReconcileAttempts` until sync genuinely succeeds.
     if (
       !overview.diagnosis_job &&
       marker.pendingCompletedJob?.status === "completed"
@@ -267,12 +290,21 @@ async function reconcileUnreconciledPendingStart(
         ops.reconcileOps.clearPollTimer(rec);
         ops.reconcileOps.writeTrackedSessionJobId(scopeKey, null);
         markTerminalJobConsumed(rec, pendingJob);
-        clearUnreconciledPendingStart(rec, marker.attemptId);
+        clearPendingCompletedSyncJob(rec, pendingJob.job_id);
+        clearUnreconciledPendingStart(rec, {
+          expectedAttemptId: marker.attemptId,
+          resetBackoff: true,
+        });
+        const lens = pendingJob.template_lens;
+        const focusAreas = normalizeSelectedLifeAreas(pendingJob.focus_areas);
         ops.reconcileOps.updateRecordState(rec, {
+          activeFocusAreas: focusAreas,
+          activeLens: lens,
           cancelling: false,
           completedSeq: rec.state.completedSeq + 1,
           completedSuggestionId: expectedSuggestionId,
           error: null,
+          explicitTemplateSelected: lens !== "auto",
           job: pendingJob,
           minimizedNotice: false,
           phase: rec.state.dialogOpen ? "idle" : "ready",
@@ -288,16 +320,24 @@ async function reconcileUnreconciledPendingStart(
         )
       ) {
         markTerminalJobConsumed(rec, pendingJob);
-        clearUnreconciledPendingStart(rec, marker.attemptId);
+        clearPendingCompletedSyncJob(rec, pendingJob.job_id);
+        clearUnreconciledPendingStart(rec, {
+          expectedAttemptId: marker.attemptId,
+          resetBackoff: true,
+        });
         ops.reconcileOps.settleToIdle(rec, pendingJob);
         return;
       }
       if (expectedSuggestionId) {
-        recordFailedOrStaleAttempt();
+        recordRemountAttemptMiss();
         return;
       }
       markTerminalJobConsumed(rec, pendingJob);
-      clearUnreconciledPendingStart(rec, marker.attemptId);
+      clearPendingCompletedSyncJob(rec, pendingJob.job_id);
+      clearUnreconciledPendingStart(rec, {
+        expectedAttemptId: marker.attemptId,
+        resetBackoff: true,
+      });
       ops.reconcileOps.settleToIdle(rec, pendingJob);
       return;
     }
@@ -333,25 +373,29 @@ async function reconcileUnreconciledPendingStart(
       overviewHasCompletedJobSuggestion(overview, overview.diagnosis_job);
 
     if (foundRealNewJob && overview.diagnosis_job) {
-      if (!rec.cancelledStartAttemptIds.has(marker.attemptId)) {
-        recordOwnedStartJobAttempt(
-          rec.ownedStartJobAttempts,
-          overview.diagnosis_job.job_id,
-          marker.attemptId,
-        );
-      }
       if (completedSuggestionReady) {
         marker.attempt.detachedByForeignHydrate = true;
-        clearUnreconciledPendingStart(rec, marker.attemptId);
+        clearUnreconciledPendingStart(rec, {
+          expectedAttemptId: marker.attemptId,
+          resetBackoff: true,
+        });
+      } else if (
+        overview.diagnosis_job.status === "completed" &&
+        overview.diagnosis_job.suggestion_id?.trim()
+      ) {
+        marker.pendingCompletedJob = overview.diagnosis_job;
       }
     } else if (marker.pendingCompletedJob && !foundRealNewJob) {
-      recordFailedOrStaleAttempt();
+      recordRemountAttemptMiss();
     } else if (
       attemptSettledBeforeGet &&
       !marker.pendingCompletedJob &&
       rec.unreconciledPendingStart === marker
     ) {
-      clearUnreconciledPendingStart(rec, marker.attemptId);
+      clearUnreconciledPendingStart(rec, {
+        expectedAttemptId: marker.attemptId,
+        resetBackoff: true,
+      });
     }
 
     if (rec.runToken === expectedToken && rec.state.phase === "running") {
@@ -362,20 +406,227 @@ async function reconcileUnreconciledPendingStart(
       );
     }
   } finally {
-    marker.inFlightReconcile = false;
+    rec.remountReconcileInFlight = false;
     if (
       rec.unreconciledPendingStart === marker &&
       ops.hasActiveConsumers(rec)
     ) {
       if (nextBackoffMs !== null) {
-        scheduleUnreconciledRetry(rec, marker, nextBackoffMs, ops);
+        scheduleRemountReconcileTimer(rec, nextBackoffMs, ops);
       } else if (
         rec.mountEpoch !== startedMountEpoch ||
         (marker.attempt.settledFlag && !marker.reconciledAfterSettle)
       ) {
-        // Schedule follow-up via timer (never zero-delay synchronous recursion).
-        scheduleUnreconciledRetry(rec, marker, 0, ops);
+        const waitMs = Math.max(
+          0,
+          rec.remountReconcileNextAllowedAt - Date.now(),
+        );
+        scheduleRemountReconcileTimer(rec, waitMs, ops);
       }
+    }
+  }
+}
+
+async function reconcilePendingCompletedSyncJob(
+  scopeKey: string,
+  pending: PendingCompletedSyncJob,
+  ops: RemountReconcileOps,
+): Promise<void> {
+  const rec = ops.getRecord(scopeKey);
+  if (
+    !rec ||
+    rec.pendingCompletedSyncJob !== pending ||
+    rec.state.phase !== "failed" ||
+    !ops.hasActiveConsumers(rec) ||
+    !rec.activeAdapter ||
+    !rec.activeQueryClient ||
+    !rec.activeTenantId
+  ) {
+    if (rec) rec.remountReconcileInFlight = false;
+    return;
+  }
+
+  const adapter = rec.activeAdapter;
+  const queryClient = rec.activeQueryClient;
+  const tenantId = rec.activeTenantId;
+  const accountId = rec.activeAccountId;
+  const expectedToken = rec.runToken;
+  let nextBackoffMs: number | null = null;
+
+  const recordMiss = (error?: unknown): void => {
+    rec.remountReconcileAttempts += 1;
+    const backoffMs =
+      REMOUNT_RECONCILE_BACKOFF_MS * rec.remountReconcileAttempts;
+    rec.remountReconcileNextAllowedAt = Date.now() + backoffMs;
+    if (rec.remountReconcileAttempts >= MAX_REMOUNT_RECONCILE_ATTEMPTS) {
+      pending.lastReconciledMountEpoch = rec.mountEpoch;
+      if (rec.state.phase === "failed") {
+        const terminalError =
+          error !== undefined
+            ? classifyCrewError(error)
+            : REMOUNT_SYNC_MISMATCH_ERROR;
+        ops.reconcileOps.settleToFailed(rec, pending.job, terminalError);
+      }
+      return;
+    }
+    nextBackoffMs = backoffMs;
+  };
+
+  try {
+    const fetched = await ops.reconcileOps.fetchOverviewSingleFlight(
+      rec,
+      adapter,
+      tenantId,
+      expectedToken,
+      {
+        isCancelReconcile: false,
+        joinFreshInFlight: true,
+        waitForInFlight: true,
+      },
+    );
+    if (
+      rec.pendingCompletedSyncJob !== pending ||
+      rec.state.phase !== "failed" ||
+      rec.runToken !== expectedToken
+    ) {
+      return;
+    }
+
+    if (fetched.kind === "aborted") {
+      recordMiss();
+      return;
+    }
+    if (fetched.kind === "error") {
+      recordMiss(fetched.error);
+      return;
+    }
+    if (fetched.kind === "busy") {
+      recordMiss();
+      return;
+    }
+
+    const overview = fetched.overview;
+    const cached = queryClient.getQueryData<CrewOverview>(
+      crewOverviewQueryKey(tenantId, accountId),
+    );
+    if (isIncomingOverviewStale(rec, cached, overview)) {
+      recordMiss();
+      return;
+    }
+
+    if (overview.active_suggestion?.id === pending.suggestionId) {
+      const targetJob =
+        overview.diagnosis_job?.job_id === pending.jobId
+          ? overview.diagnosis_job
+          : pending.job;
+      const lens = targetJob.template_lens;
+      const focusAreas = normalizeSelectedLifeAreas(targetJob.focus_areas);
+      writeOverviewCacheIfFresh(
+        queryClient,
+        tenantId,
+        accountId,
+        overview,
+        rec,
+      );
+      ops.reconcileOps.clearPollTimer(rec);
+      ops.reconcileOps.writeTrackedSessionJobId(scopeKey, null);
+      markTerminalJobConsumed(rec, targetJob);
+      clearPendingCompletedSyncJob(rec, pending.jobId);
+      rec.remountReconcileAttempts = 0;
+      rec.remountReconcileNextAllowedAt = 0;
+      ops.reconcileOps.updateRecordState(rec, {
+        activeFocusAreas: focusAreas,
+        activeLens: lens,
+        cancelling: false,
+        completedSeq: rec.state.completedSeq + 1,
+        completedSuggestionId: pending.suggestionId,
+        error: null,
+        explicitTemplateSelected: lens !== "auto",
+        job: targetJob,
+        minimizedNotice: false,
+        phase: rec.state.dialogOpen ? "idle" : "ready",
+      });
+      return;
+    }
+
+    if (
+      overview.recent_suggestions.some(
+        (s) =>
+          s.id === pending.suggestionId && isTerminalSuggestionStatus(s.status),
+      )
+    ) {
+      const targetJob =
+        overview.diagnosis_job?.job_id === pending.jobId
+          ? overview.diagnosis_job
+          : pending.job;
+      writeOverviewCacheIfFresh(
+        queryClient,
+        tenantId,
+        accountId,
+        overview,
+        rec,
+      );
+      markTerminalJobConsumed(rec, targetJob);
+      clearPendingCompletedSyncJob(rec, pending.jobId);
+      rec.remountReconcileAttempts = 0;
+      rec.remountReconcileNextAllowedAt = 0;
+      ops.reconcileOps.settleToIdle(rec, targetJob);
+      return;
+    }
+
+    if (
+      overview.diagnosis_job &&
+      overview.diagnosis_job.job_id !== pending.jobId &&
+      !isOlderJobStart(overview.diagnosis_job, pending.job)
+    ) {
+      markJobSuperseded(rec, pending.jobId);
+      clearPendingCompletedSyncJob(rec, pending.jobId);
+      rec.remountReconcileAttempts = 0;
+      rec.remountReconcileNextAllowedAt = 0;
+      const applied = applyOverviewJobUpdate(
+        rec,
+        overview,
+        {
+          expectedToken,
+          onAcceptWriteCache: () => {
+            writeOverviewCacheIfFresh(
+              queryClient,
+              tenantId,
+              accountId,
+              overview,
+              rec,
+            );
+          },
+          source: "reconcile",
+        },
+        ops.reconcileOps,
+      );
+      const latestRec = ops.getRecord(scopeKey);
+      if (
+        latestRec === rec &&
+        latestRec.runToken === expectedToken &&
+        latestRec.state.phase === "running"
+      ) {
+        ops.reconcileOps.scheduleNextPoll(
+          scopeKey,
+          expectedToken,
+          applied.retryDelayMs,
+        );
+      }
+      return;
+    }
+
+    writeOverviewCacheIfFresh(queryClient, tenantId, accountId, overview, rec);
+    recordMiss();
+  } finally {
+    rec.remountReconcileInFlight = false;
+    if (
+      rec.pendingCompletedSyncJob === pending &&
+      rec.state.phase === "failed" &&
+      ops.hasActiveConsumers(rec) &&
+      nextBackoffMs !== null
+    ) {
+      scheduleRemountReconcileTimer(rec, nextBackoffMs, ops);
     }
   }
 }
@@ -384,11 +635,9 @@ export function triggerUnreconciledPendingStartIfNeeded(
   rec: RemountScopeRecord,
   ops: RemountReconcileOps,
 ): void {
-  const marker = rec.unreconciledPendingStart;
   if (
-    !marker ||
-    marker.inFlightReconcile ||
-    marker.retryTimer !== null ||
+    rec.remountReconcileInFlight ||
+    rec.remountReconcileTimer !== null ||
     !ops.hasActiveConsumers(rec) ||
     rec.pendingStart !== null ||
     rec.pendingCancelIntent !== null ||
@@ -401,27 +650,79 @@ export function triggerUnreconciledPendingStartIfNeeded(
   ) {
     return;
   }
-  if (marker.failedOrStaleAttempts >= MAX_REMOUNT_RECONCILE_ATTEMPTS) {
-    settleExhaustedRemountError(rec, marker, ops);
+
+  const marker = rec.unreconciledPendingStart;
+  if (marker) {
+    if (rec.remountReconcileAttempts >= MAX_REMOUNT_RECONCILE_ATTEMPTS) {
+      settleExhaustedRemountError(rec, marker, ops);
+      return;
+    }
+    const needsMountReconcile =
+      marker.lastReconciledMountEpoch !== rec.mountEpoch;
+    const needsPostSettleReconcile =
+      marker.attempt.settledFlag && !marker.reconciledAfterSettle;
+    const needsCompletedSuggestionSync = marker.pendingCompletedJob !== null;
+    if (
+      !needsMountReconcile &&
+      !needsPostSettleReconcile &&
+      !needsCompletedSuggestionSync
+    ) {
+      return;
+    }
+
+    const waitMs = Math.max(0, rec.remountReconcileNextAllowedAt - Date.now());
+    if (waitMs > 0) {
+      scheduleRemountReconcileTimer(rec, waitMs, ops);
+      return;
+    }
+
+    rec.remountReconcileInFlight = true;
+    void reconcileUnreconciledPendingStart(
+      rec.state.scopeKey,
+      marker,
+      rec.mountEpoch,
+      ops,
+    );
     return;
   }
-  const needsMountReconcile =
-    marker.lastReconciledMountEpoch !== rec.mountEpoch;
-  const needsPostSettleReconcile =
-    marker.attempt.settledFlag && !marker.reconciledAfterSettle;
-  const needsCompletedSuggestionSync = marker.pendingCompletedJob !== null;
+
+  const pendingCompleted = rec.pendingCompletedSyncJob;
   if (
-    !needsMountReconcile &&
-    !needsPostSettleReconcile &&
-    !needsCompletedSuggestionSync
+    !pendingCompleted ||
+    rec.state.phase !== "failed" ||
+    rec.consumedTerminalJobIds.has(pendingCompleted.jobId) ||
+    rec.supersededJobIds.has(pendingCompleted.jobId)
   ) {
     return;
   }
-  marker.inFlightReconcile = true;
-  void reconcileUnreconciledPendingStart(
+
+  const isNewMountRound =
+    pendingCompleted.lastReconciledMountEpoch !== rec.mountEpoch;
+  if (
+    !isNewMountRound &&
+    rec.remountReconcileAttempts >= MAX_REMOUNT_RECONCILE_ATTEMPTS
+  ) {
+    return;
+  }
+
+  const waitMs = Math.max(0, rec.remountReconcileNextAllowedAt - Date.now());
+  if (waitMs > 0) {
+    scheduleRemountReconcileTimer(rec, waitMs, ops);
+    return;
+  }
+
+  if (
+    isNewMountRound &&
+    rec.remountReconcileAttempts >= MAX_REMOUNT_RECONCILE_ATTEMPTS
+  ) {
+    rec.remountReconcileAttempts = 0;
+  }
+  pendingCompleted.lastReconciledMountEpoch = rec.mountEpoch;
+
+  rec.remountReconcileInFlight = true;
+  void reconcilePendingCompletedSyncJob(
     rec.state.scopeKey,
-    marker,
-    rec.mountEpoch,
+    pendingCompleted,
     ops,
   );
 }

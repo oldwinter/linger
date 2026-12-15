@@ -549,14 +549,10 @@ describe("PR #1392 R4 closure invariants (strict job_id cancel, poll recovery, f
       }
       await Promise.all([startJ1, cancelJ1]);
 
-      expect(
-        cancelCalls.filter((call) => call.job_id === j3Running.job_id),
-      ).toHaveLength(0);
-      if (j1Outcome === "drop") {
-        expect(cancelCalls).toEqual([]);
-      } else {
-        expect(cancelCalls).toEqual([{ job_id: j1Running.job_id }]);
-      }
+      // Monotonic latestStartAttemptId invariant (R6-P1): once local attempt3
+      // supersedes attempt1, any late 202 or drop from attempt1 is a 100%
+      // silent no-op (zero cancel calls, zero state mutation).
+      expect(cancelCalls).toEqual([]);
       expect(getCrewDiagnosisSnapshot(scopeKey).job?.job_id).toBe(
         j3Running.job_id,
       );

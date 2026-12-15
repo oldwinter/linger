@@ -8,7 +8,6 @@ import {
   isIncomingOverviewStale,
   isJobAlreadyTerminated,
   isJobSettledOrSuperseded,
-  isJobSharedWithNewerUncancelledStart,
   isLocalJobId,
   isOlderJobStart,
   isRunningJobRegressed,
@@ -16,7 +15,6 @@ import {
   markJobSuperseded,
   markTerminalJobConsumed,
   patchOverviewDiagnosisJobIfFresh,
-  recordOwnedStartJobAttempt,
   writeOverviewCacheIfFresh,
 } from "./crew-diagnosis-freshness";
 import {
@@ -24,6 +22,7 @@ import {
   CANCEL_UNCONFIRMED_ERROR,
   clearCancellingFlagIfSet,
   clearPendingCancelIntent,
+  clearPendingCompletedSyncJob,
   settleTerminalServerJob,
   type DiagnosisCancelOptions,
   type DiagnosisReconcileOps,
@@ -66,6 +65,11 @@ export async function reconcilePendingCancelAfterStartError(
   expectedToken: number,
   ops: DiagnosisReconcileOps,
 ): Promise<void> {
+  if (cancelIntent.startAttemptId < rec.latestStartAttemptId) {
+    rec.cancelledStartAttemptIds.delete(cancelIntent.startAttemptId);
+    clearPendingCancelIntent(rec, cancelIntent);
+    return;
+  }
   const { accountId, adapter, queryClient, tenantId } =
     cancelIntent.cancelOptions;
   const scopeKey = rec.state.scopeKey;
@@ -93,7 +97,13 @@ export async function reconcilePendingCancelAfterStartError(
       expectedToken,
       { isCancelReconcile: true, waitForInFlight: true },
     );
-    if (rec.runToken !== expectedToken || fetched.kind === "aborted") return;
+    if (
+      rec.runToken !== expectedToken ||
+      fetched.kind === "aborted" ||
+      cancelIntent.startAttemptId < rec.latestStartAttemptId
+    ) {
+      return;
+    }
 
     if (fetched.kind === "busy" || fetched.kind === "error") {
       releaseCancelGuard();
@@ -236,17 +246,10 @@ export async function cancelDetachedServerJob(
   const scopeKey = rec.state.scopeKey;
 
   try {
-    // Invariant (R5-P1): if TeamHub deduped this stale cancelled attempt onto
-    // a job owned by or potentially shared with a newer uncancelled start (J3),
-    // NEVER cancel it, NEVER mark it consumed, and NEVER mutate scope state.
-    if (
-      isJobSharedWithNewerUncancelledStart(
-        rec,
-        cancelIntent.startAttemptId,
-        cancelIntent.paramsKey,
-        serverJob.job_id,
-      )
-    ) {
+    // Invariant (R6-P1): once a newer local `startDiagnosis` attempt exists
+    // (`startAttemptId < latestStartAttemptId`), this superseded attempt MUST
+    // exit silently without calling cancel, consuming any job, or mutating state.
+    if (cancelIntent.startAttemptId < rec.latestStartAttemptId) {
       return;
     }
 
@@ -258,7 +261,7 @@ export async function cancelDetachedServerJob(
     }
 
     const isLatestStartAttempt =
-      cancelIntent.startAttemptId === rec.nextStartAttemptId &&
+      cancelIntent.startAttemptId === rec.latestStartAttemptId &&
       rec.pendingStart === null;
     const currentServerJob =
       rec.state.job && !isLocalJobId(rec.state.job.job_id)
@@ -347,6 +350,9 @@ export async function cancelDetachedServerJob(
       const res = await adapter.cancelDiagnosis(tenantId, {
         job_id: serverJob.job_id,
       });
+      if (cancelIntent.startAttemptId < rec.latestStartAttemptId) {
+        return;
+      }
       if (res.cancelled) {
         const consumedJob =
           res.diagnosis_job &&
@@ -399,7 +405,7 @@ export async function cancelDetachedServerJob(
           return;
         }
         if (
-          cancelIntent.startAttemptId !== rec.nextStartAttemptId ||
+          cancelIntent.startAttemptId !== rec.latestStartAttemptId ||
           rec.pendingStart !== null
         ) {
           return;
@@ -707,7 +713,10 @@ export async function settleAcceptedStartDiagnosis(
     readonly adapter: CrewApiAdapter;
     readonly adoptToken: number;
     readonly attemptId: number;
-    readonly clearUnreconciledIfAttempt: (attemptId: number) => void;
+    readonly clearUnreconciledIfAttempt: (
+      attemptId: number,
+      resetBackoff?: boolean,
+    ) => void;
     readonly crewStateVersion: number | undefined;
     readonly hasActiveConsumers: boolean;
     readonly isCancelledAttempt: boolean;
@@ -747,24 +756,25 @@ export async function settleAcceptedStartDiagnosis(
   // record state, superseded set, or QueryClient cache.
   if (
     isJobAlreadyTerminated(rec, serverJob.job_id) ||
-    isJobSettledOrSuperseded(rec, serverJob.job_id, serverJob)
+    isJobSettledOrSuperseded(rec, serverJob.job_id, serverJob) ||
+    (!isTerminalJobStatus(serverJob.status) &&
+      !canAdoptRunningJob(rec, serverJob))
   ) {
-    clearUnreconciledIfAttempt(attemptId);
+    clearUnreconciledIfAttempt(attemptId, rec.pendingCompletedSyncJob === null);
     rec.cancelledStartAttemptIds.delete(attemptId);
     clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
     return;
   }
 
-  if (!isCancelledAttempt) {
-    recordOwnedStartJobAttempt(
-      rec.ownedStartJobAttempts,
-      serverJob.job_id,
-      attemptId,
-    );
-  }
-
   if (previousServerJobId && previousServerJobId !== serverJob.job_id) {
     markJobSuperseded(rec, previousServerJobId);
+  }
+  const currentServerJobId =
+    rec.state.job && !isLocalJobId(rec.state.job.job_id)
+      ? rec.state.job.job_id
+      : null;
+  if (currentServerJobId && currentServerJobId !== serverJob.job_id) {
+    markJobSuperseded(rec, currentServerJobId);
   }
 
   patchOverviewDiagnosisJobIfFresh(
@@ -809,7 +819,10 @@ export async function settleAcceptedStartDiagnosis(
         rec.state.phase === "ready" ||
         rec.state.phase === "failed"
       ) {
-        clearUnreconciledIfAttempt(attemptId);
+        clearUnreconciledIfAttempt(
+          attemptId,
+          rec.pendingCompletedSyncJob === null,
+        );
       }
     } finally {
       cancelIntent?.resolveSettled();
@@ -817,13 +830,8 @@ export async function settleAcceptedStartDiagnosis(
     return;
   }
 
-  if (!canAdoptRunningJob(rec, serverJob)) {
-    clearUnreconciledIfAttempt(attemptId);
-    rec.cancelledStartAttemptIds.delete(attemptId);
-    clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
-    return;
-  }
   clearUnreconciledIfAttempt(attemptId);
+  clearPendingCompletedSyncJob(rec);
   ops.writeTrackedSessionJobId(scopeKey, serverJob.job_id);
   if (isCancelledAttempt) {
     const cancelIntent = pendingHandle.cancelIntent;
@@ -893,6 +901,7 @@ export function settleSyncCompletedStartDiagnosis(
   } = input;
   const scopeKey = rec.state.scopeKey;
   clearUnreconciledIfAttempt(attemptId);
+  clearPendingCompletedSyncJob(rec);
   rec.cancelledStartAttemptIds.delete(attemptId);
   clearPendingCancelIntent(rec, pendingHandle.cancelIntent);
   ops.writeTrackedSessionJobId(scopeKey, null);
