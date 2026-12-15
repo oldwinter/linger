@@ -2,7 +2,7 @@
 // Pure Node.js anti-regression ratchets for Mobile push intent/CoreBridge path
 // boundaries and TeamHub watermark/MCP/redaction + Node-Services recovery:
 // - Guard 35: Android push trampoline & biometric lock hardening (#1325) +
-//   Mobile CoreBridge/API path-traversal & NUL-byte guard (#1360)
+//   Mobile CoreBridge/API path-traversal & NUL-byte guard (#1360/#1410)
 // - Guard 36: TeamHub HTML watermark script double-escaped closer (#1185),
 //   Agent widgets include_html & unified StripHostPaths (#1258/#1236),
 //   Enterprise MCP partial-PATCH & web-search capability policies (#1321/#1320),
@@ -28,7 +28,7 @@ function loadGuardBaseline(baseline) {
   return JSON.parse(fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8"));
 }
 
-function stripCStyleComments(source) {
+export function stripCStyleComments(source) {
   let out = "";
   for (let i = 0; i < source.length; ) {
     const ch = source[i];
@@ -83,7 +83,7 @@ function stripXmlComments(xml) {
   return xml.replace(/<!--[\s\S]*?-->/g, "");
 }
 
-function readBalancedBraces(src, openBraceIdx) {
+export function readBalancedBraces(src, openBraceIdx) {
   if (openBraceIdx < 0 || src[openBraceIdx] !== "{") return null;
   let depth = 0;
   let quote = null;
@@ -145,28 +145,66 @@ function readKotlinFnBlocks(strippedKt, fnName) {
   return blocks;
 }
 
-function readTsMethodBlock(strippedTs, methodName) {
+export function findTsBodyOpenBrace(src, afterParenIdx) {
+  let i = afterParenIdx;
+  while (i < src.length && /\s/.test(src[i])) i += 1;
+  if (src[i] === "{") return i;
+  if (src[i] !== ":") return -1;
+  i += 1;
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "<") angle += 1;
+    else if (ch === ">" && angle > 0) angle -= 1;
+    else if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (angle === 0 && paren === 0 && bracket === 0) {
+      if (ch === ";") return -1;
+      if (ch === "{") {
+        const block = readBalancedBraces(src, i);
+        if (!block) return -1;
+        let look = i + block.length;
+        while (look < src.length && /\s/.test(src[look])) look += 1;
+        if (src[look] === ";" || src[look] === "|" || src[look] === "&") {
+          i = look;
+          continue;
+        }
+        return src[look] === "{" ? look : i;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+export function readTsMethodBlock(strippedTs, methodName) {
   const escaped = methodName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(
     `(?:^|\\n)[ \\t]*(?:(?:private|public|protected|async|static)\\s+)*${escaped}\\s*\\(`,
-    "m",
+    "gm",
   );
-  const m = re.exec(strippedTs);
-  if (!m) return null;
-  let i = m.index + m[0].length;
-  let parenDepth = 1;
-  while (i < strippedTs.length && parenDepth > 0) {
-    if (strippedTs[i] === "(") parenDepth += 1;
-    else if (strippedTs[i] === ")") parenDepth -= 1;
-    i += 1;
+  let m;
+  while ((m = re.exec(strippedTs)) !== null) {
+    let i = m.index + m[0].length;
+    let parenDepth = 1;
+    while (i < strippedTs.length && parenDepth > 0) {
+      if (strippedTs[i] === "(") parenDepth += 1;
+      else if (strippedTs[i] === ")") parenDepth -= 1;
+      i += 1;
+    }
+    const openIdx = findTsBodyOpenBrace(strippedTs, i);
+    if (openIdx < 0) continue;
+    const body = readBalancedBraces(strippedTs, openIdx);
+    if (body) return strippedTs.slice(m.index, openIdx) + body;
   }
-  const openIdx = strippedTs.indexOf("{", i);
-  if (openIdx < 0) return null;
-  const body = readBalancedBraces(strippedTs, openIdx);
-  return body ? strippedTs.slice(m.index, openIdx) + body : null;
+  return null;
 }
 
-function readAllNonTestGoInDir(absDir) {
+export function readAllNonTestGoInDir(absDir) {
   if (!fs.existsSync(absDir)) return "";
   const chunks = [];
   for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -186,7 +224,7 @@ function readAllNonTestGoInDir(absDir) {
   return chunks.join("\n");
 }
 
-function evaluateMonotonicGaps({
+export function evaluateMonotonicGaps({
   guardId,
   baselineKey,
   observedGaps,
@@ -221,9 +259,33 @@ function evaluateMonotonicGaps({
   return { violations, ratchetDownCandidates };
 }
 
-function goBodyValidatesPathSegment(fnBody, packageCombinedGo) {
+function collectCallArgs(fnBody, validatorName) {
+  const escaped = validatorName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const callRe = new RegExp(`\\b${escaped}\\s*\\(([^\\n)]*)\\)`, "g");
+  const args = [];
+  let m;
+  while ((m = callRe.exec(fnBody)) !== null) {
+    args.push(m[1]);
+  }
+  return args;
+}
+
+function argsCoverRequiredIds(validatedArgs, requiredIds) {
+  if (!requiredIds || requiredIds.length === 0) return validatedArgs.length > 0;
+  if (validatedArgs.length === 0) return false;
+  const joinedArgs = validatedArgs.join(" ");
+  if (/\bp\b/.test(joinedArgs)) return true;
+  return requiredIds.every((idName) =>
+    new RegExp(`\\b(?:p\\.)?${idName}\\b`, "i").test(joinedArgs),
+  );
+}
+
+function goBodyValidatesPathSegment(
+  fnBody,
+  packageCombinedGo,
+  requiredIds = [],
+) {
   if (!fnBody) return false;
-  if (/\bdeeplink\.IsValidID\s*\(/.test(fnBody)) return true;
 
   const hasInlineTraversalCheck =
     (fnBody.includes('".."') || fnBody.includes('"."')) &&
@@ -232,14 +294,37 @@ function goBodyValidatesPathSegment(fnBody, packageCombinedGo) {
       /<\s*0x20|unicode\.IsControl|strings\.ContainsAny/.test(fnBody));
   if (hasInlineTraversalCheck) return true;
 
-  // Accept calls to a safe-ID/path-segment validator helper defined in the package.
-  const callRe = /\b(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*\(/g;
+  const validatedArgs = [];
+  if (/\bdeeplink\.IsValidID\s*\(/.test(fnBody)) {
+    validatedArgs.push(...collectCallArgs(fnBody, "IsValidID"));
+  }
+
+  // Accept calls to safe-ID/path-segment validator helpers defined in the SAME package
+  // only (never cross-package API client calls such as client.CreateRoomRoutineTyped).
+  const seenCallees = new Set();
+  const callRe = /\b(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\s*\(/g;
   let cm;
   while ((cm = callRe.exec(fnBody)) !== null) {
-    const callee = cm[1];
-    if (!/(?:ID|Id|Segment|Path|Routine|Room|Run)/i.test(callee)) continue;
+    const receiver = cm[1] ?? "";
+    const callee = cm[2];
+    if (
+      seenCallees.has(callee) ||
+      receiver === "client" ||
+      receiver === "api" ||
+      receiver === "http"
+    ) {
+      continue;
+    }
+    if (
+      !/(?:Valid|Check|Safe|Sanitize|Require|Clean|ID|Id|Segment|Path)/i.test(
+        callee,
+      )
+    ) {
+      continue;
+    }
+    seenCallees.add(callee);
     const helperBody = readGoFnBlock(packageCombinedGo, callee);
-    if (!helperBody) continue;
+    if (!helperBody || helperBody === fnBody) continue;
     const helperBlocksDotAndControl =
       /\bdeeplink\.IsValidID\s*\(/.test(helperBody) ||
       ((helperBody.includes('".."') ||
@@ -251,6 +336,44 @@ function goBodyValidatesPathSegment(fnBody, packageCombinedGo) {
             helperBody,
           )));
     if (helperBlocksDotAndControl) {
+      validatedArgs.push(...collectCallArgs(fnBody, callee));
+    }
+  }
+  return argsCoverRequiredIds(validatedArgs, requiredIds);
+}
+
+function goResolveUrlBlocksDotAndEncodedControl(
+  fnBody,
+  packageCombinedGo,
+  depth = 0,
+) {
+  if (!fnBody || depth > 2) return false;
+  const hasDotCheck =
+    fnBody.includes('".."') || /path\.Clean\s*\([^)]*\)\s*!=/.test(fnBody);
+  const hasEncodedControlCheck =
+    /%00/i.test(fnBody) ||
+    /\burl\.PathUnescape\s*\(|\burl\.QueryUnescape\s*\(|unescape|decodeHex|hexByte/i.test(
+      fnBody,
+    );
+  if (hasDotCheck && hasEncodedControlCheck) return true;
+
+  const callRe = /\b(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*\(/g;
+  let cm;
+  while ((cm = callRe.exec(fnBody)) !== null) {
+    const callee = cm[1];
+    if (!/(?:Path|URL|Url|Segment|Request|Normalize|Validate)/i.test(callee)) {
+      continue;
+    }
+    const helperBody = readGoFnBlock(packageCombinedGo, callee);
+    if (
+      helperBody &&
+      helperBody !== fnBody &&
+      goResolveUrlBlocksDotAndEncodedControl(
+        helperBody,
+        packageCombinedGo,
+        depth + 1,
+      )
+    ) {
       return true;
     }
   }
@@ -258,16 +381,18 @@ function goBodyValidatesPathSegment(fnBody, packageCombinedGo) {
 }
 
 /**
- * Guard 35 (#1325 zero-debt + #1360 monotonic subset):
+ * Guard 35 (#1325 zero-debt + #1360/#1410 monotonic subset):
  * - Zero-debt (#1325 / PR #1357): Locks Android non-exported
  *   PushNotificationTrampolineActivity (`android:exported="false"`),
  *   SecureRandom per-process nonce + constant-time MessageDigest.isEqual
  *   verification, extra stripping/dropping on untrusted external Intents,
  *   and biometric-lock fail-closed enforcement across Kotlin ViewModel,
  *   Go corebridge `push.notificationOpened`, and Go `AppStore.HandlePushOpened`.
- * - Monotonic (#1360): Tracks dot-segment (`".."`) and `\x00` NUL-byte path
- *   segment validation across `work.routine.*` CoreBridge handlers and Mobile
- *   API routine client endpoints until fixed.
+ * - Monotonic (#1360/#1410): Independently tracks dot-segment (`".."`) and
+ *   NUL/encoded-control path validation across `mobile/corebridge` (`work.routine.*`
+ *   plus destructive `rooms.removeMember`/`rooms.revokeShare`/`docs.delete`) and
+ *   `mobile/internal/api` (`c2_ext.go` routine methods + centralized
+ *   `Client.resolveRequestURL`) without cross-package helper contamination.
  */
 export function checkMobilePushIntentAndCoreBridgePathBoundary(
   repoRoot = REPO_ROOT_DEFAULT,
@@ -285,6 +410,8 @@ export function checkMobilePushIntentAndCoreBridgePathBoundary(
     bridge: "mobile/corebridge/bridge.go",
     storeRelay: "mobile/internal/state/store_relay.go",
     routineActions: "mobile/corebridge/work_routine_actions.go",
+    roomAdmin: "mobile/corebridge/room_admin.go",
+    docsActions: "mobile/corebridge/docs_actions.go",
     apiC2Ext: "mobile/internal/api/c2_ext.go",
     apiClient: "mobile/internal/api/client.go",
   };
@@ -449,46 +576,64 @@ export function checkMobilePushIntentAndCoreBridgePathBoundary(
     );
   }
 
-  // 7. Monotonic #1360: CoreBridge work.routine.* & Mobile API routine path-segment validation.
+  // 7. Monotonic #1360/#1410: Independent CoreBridge and Mobile API path-segment validation.
+  // Keep corebridgeCombined strictly scoped to mobile/corebridge (never merge mobile/internal/api)
+  // so API-only fixes cannot falsely satisfy CoreBridge handler invariants (#1410).
   const observedGaps = [];
   const routineActionsGo = stripGoSourceComments(raw.routineActions);
-  const corebridgeCombined = [
-    routineActionsGo,
-    readAllNonTestGoInDir(path.join(repoRoot, "mobile/corebridge")),
-    readAllNonTestGoInDir(path.join(repoRoot, "mobile/internal/api")),
-  ].join("\n");
+  const roomAdminGo = stripGoSourceComments(raw.roomAdmin);
+  const docsActionsGo = stripGoSourceComments(raw.docsActions);
+  const corebridgeCombined = readAllNonTestGoInDir(
+    path.join(repoRoot, "mobile/corebridge"),
+  );
   const corebridgeRoutineHandlers = [
-    "handleWorkRoutineCreate",
-    "handleWorkRoutineUpdate",
-    "handleWorkRoutineRunNow",
-    "handleWorkRoutineDelete",
-    "handleWorkRoutineRuns",
-    "handleWorkRoutineRunCancel",
+    ["handleWorkRoutineCreate", ["roomID"]],
+    ["handleWorkRoutineUpdate", ["routineID"]],
+    ["handleWorkRoutineRunNow", ["routineID"]],
+    ["handleWorkRoutineDelete", ["routineID"]],
+    ["handleWorkRoutineRuns", ["routineID"]],
+    ["handleWorkRoutineRunCancel", ["routineID", "runID"]],
   ];
-  const corebridgeProtected = corebridgeRoutineHandlers.every((fnName) =>
-    goBodyValidatesPathSegment(
-      readGoFnBlock(routineActionsGo, fnName),
-      corebridgeCombined,
-    ),
+  const corebridgeProtected = corebridgeRoutineHandlers.every(
+    ([fnName, reqIds]) =>
+      goBodyValidatesPathSegment(
+        readGoFnBlock(routineActionsGo, fnName),
+        corebridgeCombined,
+        reqIds,
+      ),
   );
   if (!corebridgeProtected) {
     observedGaps.push("corebridge:work-routine-id-validation");
   }
 
+  const destructiveRoomDocProtected = [
+    [roomAdminGo, "handleRoomsRemoveMember", ["roomID", "actorID"]],
+    [roomAdminGo, "handleRoomsRevokeShare", ["roomID", "shareID"]],
+    [docsActionsGo, "handleDocsDelete", ["docID"]],
+  ].every(([src, fnName, reqIds]) =>
+    goBodyValidatesPathSegment(
+      readGoFnBlock(src, fnName),
+      corebridgeCombined,
+      reqIds,
+    ),
+  );
+  if (!destructiveRoomDocProtected) {
+    observedGaps.push("corebridge:destructive-room-doc-id-validation");
+  }
+
   const apiC2ExtGo = stripGoSourceComments(raw.apiC2Ext);
   const apiClientGo = stripGoSourceComments(raw.apiClient);
-  const apiCombined = [
-    apiC2ExtGo,
-    apiClientGo,
-    readAllNonTestGoInDir(path.join(repoRoot, "mobile/internal/api")),
-  ].join("\n");
-  const resolveUrlFn = readGoFnBlock(apiClientGo, "resolveRequestURL");
-  const resolveUrlBlocksDotAndNul = Boolean(
-    resolveUrlFn &&
-    resolveUrlFn.includes('".."') &&
-    (/%00/i.test(resolveUrlFn) ||
-      /url\.PathUnescape|unescape/i.test(resolveUrlFn)),
+  const apiCombined = readAllNonTestGoInDir(
+    path.join(repoRoot, "mobile/internal/api"),
   );
+  const resolveUrlFn = readGoFnBlock(apiClientGo, "resolveRequestURL");
+  const resolveUrlBlocksDotAndNul = goResolveUrlBlocksDotAndEncodedControl(
+    resolveUrlFn,
+    apiCombined,
+  );
+  if (!resolveUrlBlocksDotAndNul) {
+    observedGaps.push("mobile-api:resolve-request-url-dot-nul-guard");
+  }
   const apiRoutineMethods = [
     "CreateRoomRoutineTyped",
     "UpdateRoutineTyped",
@@ -518,11 +663,13 @@ export function checkMobilePushIntentAndCoreBridgePathBoundary(
     allowedLegacyGaps:
       effectiveBaseline.mobile_corebridge_path_traversal_legacy_gaps,
     violationMessages: {
-      "corebridge:work-routine-id-validation": `[${guardId}] All 6 work.routine.* handlers in ${rels.routineActions} must reject dot-segments ("..") and NUL/control characters in room_id/routine_id/run_id (#1360).`,
+      "corebridge:destructive-room-doc-id-validation": `[${guardId}] Destructive handlers handleRoomsRemoveMember/handleRoomsRevokeShare (${rels.roomAdmin}) and handleDocsDelete (${rels.docsActions}) must validate room_id/actor_id/share_id/doc_id against dot-segments and NUL/control bytes (#1410).`,
+      "corebridge:work-routine-id-validation": `[${guardId}] All 6 work.routine.* handlers in ${rels.routineActions} must reject dot-segments ("..") and NUL/control characters in room_id/routine_id/run_id (#1360/#1410).`,
+      "mobile-api:resolve-request-url-dot-nul-guard": `[${guardId}] Client.resolveRequestURL in ${rels.apiClient} must centrally reject dot-segments ("..") and percent-encoded control/NUL bytes (e.g. %00 via url.PathUnescape) (#1410).`,
       "mobile-api:routine-path-segment-guard": `[${guardId}] Routine API methods in ${rels.apiC2Ext} (or resolveRequestURL in ${rels.apiClient}) must reject dot-segments ("..") and NUL bytes before issuing HTTP requests (#1360).`,
     },
     ratchetReason: (gap) =>
-      `Mobile path-traversal/NUL guard gap "${gap}" is now fixed; tighten mobile_corebridge_path_traversal_legacy_gaps in ratchet-baselines.json (#1360).`,
+      `Mobile path-traversal/NUL guard gap "${gap}" is now fixed; tighten mobile_corebridge_path_traversal_legacy_gaps in ratchet-baselines.json (#1360/#1410).`,
   });
   violations.push(...monotonic.violations);
 
