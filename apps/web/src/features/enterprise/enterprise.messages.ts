@@ -21,6 +21,7 @@ export const enterpriseMessages = defineMessages("enterprise", {
   tabPolicy: "Security Policy Lock",
   tabAudit: "Compliance Audit",
   tabInference: "Inference Pool",
+  tabTeamBots: "Team Bots",
   auditorReadOnlyBadge: "Auditor · Read-only",
   auditorReadOnlyBanner:
     "You are signed in with the Auditor role. All governance settings are read-only, while audit log inspection, SHA-256 verification, and compliance exports remain fully available.",

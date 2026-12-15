@@ -1,0 +1,1297 @@
+import {
+  AirplaneModeIcon,
+  CheckmarkCircle02Icon,
+  Copy01Icon,
+  Delete02Icon,
+  LockIcon,
+  LockKeyIcon,
+  RefreshIcon,
+  Shield01Icon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  UserAdd01Icon,
+  UserGroupIcon,
+} from "@hugeicons/core-free-icons";
+import { errorMessage } from "@linger/service-kit";
+import { useQuery } from "@tanstack/react-query";
+import { useState, type FormEvent } from "react";
+import { useParams, useSearchParams } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { fieldControlClassName } from "@/components/ui/field";
+import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
+import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import { QrCodeGraphic } from "@/features/settings/qr-code-graphic";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
+
+import {
+  trustExchangesQueryOptions,
+  trustGroupMessagesQueryOptions,
+  trustGroupsQueryOptions,
+  trustInvitesQueryOptions,
+  trustPeersQueryOptions,
+  trustStatusQueryOptions,
+  useTrustNetworkMutations,
+  type TrustInviteRecord,
+  type TrustPeerRecord,
+} from "./trust-network-queries";
+import { trustNetworkMessages as m } from "./trust-network.messages";
+
+type TrustNetworkTab = "contacts" | "approvals" | "groups";
+type ProtocolChoice = "schedule_availability" | "file_transfer" | "task_sync";
+
+function parseTab(raw: string | null): TrustNetworkTab {
+  if (raw === "contacts" || raw === "approvals" || raw === "groups") {
+    return raw;
+  }
+  return "contacts";
+}
+
+function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const b of bytes) {
+    binary += String.fromCharCode(b);
+  }
+  return btoa(binary);
+}
+
+function defaultSlotRange(): { start: string; end: string } {
+  const now = new Date();
+  now.setUTCMinutes(0, 0, 0);
+  const start = new Date(now.getTime() + 2 * 60 * 60 * 1000);
+  const end = new Date(start.getTime() + 60 * 60 * 1000);
+  return { start: start.toISOString(), end: end.toISOString() };
+}
+
+function peerStatusTone(
+  status: TrustPeerRecord["status"],
+): "danger" | "info" | "neutral" | "success" | "warning" {
+  switch (status) {
+    case "active":
+      return "success";
+    case "pending_local_consent":
+      return "warning";
+    case "pending_remote_consent":
+      return "info";
+    case "revoked":
+      return "danger";
+  }
+}
+
+/**
+ * Lazy-loaded C-side E2EE Trusted Person A2A Network settings page mounted at
+ * `/t/:tenantId/settings/trust-network`.
+ */
+export function TrustNetworkPage() {
+  const t = useT();
+  const { tenantId = "" } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { client } = useTeamHubRuntime();
+  const activeTab = parseTab(searchParams.get("tab"));
+
+  const statusQuery = useQuery({
+    ...trustStatusQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId),
+  });
+  const invitesQuery = useQuery({
+    ...trustInvitesQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId),
+  });
+  const peersQuery = useQuery({
+    ...trustPeersQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId),
+  });
+  const exchangesQuery = useQuery({
+    ...trustExchangesQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId),
+  });
+  const groupsQuery = useQuery({
+    ...trustGroupsQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId),
+  });
+
+  const mutations = useTrustNetworkMutations(client, tenantId);
+
+  const [feedback, setFeedback] = useState<{
+    tone: "danger" | "info" | "success";
+    text: string;
+  } | null>(null);
+  const [inviteLabel, setInviteLabel] = useState("");
+  const [inviteTtl, setInviteTtl] = useState("15");
+  const [latestInvite, setLatestInvite] = useState<TrustInviteRecord | null>(
+    null,
+  );
+  const [redeemInput, setRedeemInput] = useState("");
+  const [redeemName, setRedeemName] = useState("");
+
+  // A2A Collaboration composer state
+  const defaults = defaultSlotRange();
+  const [selectedPeerId, setSelectedPeerId] = useState("");
+  const [protocol, setProtocol] = useState<ProtocolChoice>(
+    "schedule_availability",
+  );
+  const [slotStart, setSlotStart] = useState(defaults.start);
+  const [slotEnd, setSlotEnd] = useState(defaults.end);
+  const [durationMinutes, setDurationMinutes] = useState("30");
+  const [timezone, setTimezone] = useState("UTC");
+  const [fileName, setFileName] = useState("notes.md");
+  const [fileMediaType, setFileMediaType] = useState("text/markdown");
+  const [fileContent, setFileContent] = useState("");
+  const [taskItemId, setTaskItemId] = useState("collab-1");
+  const [taskTitle, setTaskTitle] = useState("");
+  const [taskStatus, setTaskStatus] = useState<
+    "todo" | "in_progress" | "waiting" | "blocked" | "done" | "cancelled"
+  >("in_progress");
+  const [taskNote, setTaskNote] = useState("");
+
+  // Isolated Group state
+  const [groupTitle, setGroupTitle] = useState("");
+  const [groupPurpose, setGroupPurpose] = useState("");
+  const [groupTtlHours, setGroupTtlHours] = useState("48");
+  const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState("");
+  const [groupMsgBody, setGroupMsgBody] = useState("");
+
+  const groups = groupsQuery.data?.items ?? [];
+  const effectiveGroupId = selectedGroupId || groups[0]?.id || "";
+  const groupMessagesQuery = useQuery({
+    ...trustGroupMessagesQueryOptions(client, tenantId, effectiveGroupId),
+    enabled: Boolean(tenantId && effectiveGroupId && activeTab === "groups"),
+  });
+
+  const tabs: readonly SegmentedTab<TrustNetworkTab>[] = [
+    { id: "contacts", label: t(m.tabContacts) },
+    { id: "approvals", label: t(m.tabApprovals) },
+    { id: "groups", label: t(m.tabGroups) },
+  ];
+
+  function handleSelectTab(nextTab: TrustNetworkTab) {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("tab", nextTab);
+        return next;
+      },
+      { replace: true },
+    );
+  }
+
+  if (statusQuery.isLoading) {
+    return (
+      <main
+        aria-busy="true"
+        aria-label={t(m.loading)}
+        className="mx-auto flex w-full max-w-5xl flex-col gap-4 pb-6"
+        role="status"
+      >
+        <Skeleton className="h-10 w-80 rounded-xl" />
+        <Skeleton className="h-32 w-full rounded-2xl" />
+        <Skeleton className="h-64 w-full rounded-2xl" />
+      </main>
+    );
+  }
+
+  if (statusQuery.isError || !statusQuery.data) {
+    return (
+      <main className="mx-auto flex w-full max-w-5xl flex-col gap-3 pb-6">
+        <FormFeedback tone="danger">
+          {errorMessage(statusQuery.error) || t(m.loadError)}
+        </FormFeedback>
+        <div>
+          <Button
+            onClick={() => void statusQuery.refetch()}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.retryAction)}
+          </Button>
+        </div>
+      </main>
+    );
+  }
+
+  const status = statusQuery.data;
+  const invites = invitesQuery.data?.items ?? [];
+  const peers = peersQuery.data?.items ?? [];
+  const activePeers = peers.filter((p) => p.status === "active");
+  const exchanges = exchangesQuery.data?.items ?? [];
+  const pendingApprovals = exchanges.filter(
+    (ex) => ex.status === "pending_owner_approval",
+  );
+  const effectivePeerId = selectedPeerId || activePeers[0]?.id || "";
+
+  async function handleSync() {
+    setFeedback(null);
+    try {
+      const res = await mutations.syncRelay.mutateAsync();
+      setFeedback({
+        tone: "success",
+        text: t(m.syncedNotice, {
+          claimed: res.claimed_invites,
+          received: res.received_envelopes,
+        }),
+      });
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleCreateInvite(e: FormEvent) {
+    e.preventDefault();
+    setFeedback(null);
+    try {
+      const created = await mutations.createInvite.mutateAsync({
+        label: inviteLabel.trim() || undefined,
+        ttl_minutes: Number(inviteTtl) || 15,
+      });
+      setLatestInvite(created);
+      setInviteLabel("");
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleRedeemInvite(e: FormEvent) {
+    e.preventDefault();
+    if (!redeemInput.trim()) return;
+    setFeedback(null);
+    try {
+      await mutations.redeemInvite.mutateAsync({
+        invite_input: redeemInput.trim(),
+        display_name: redeemName.trim() || undefined,
+      });
+      setRedeemInput("");
+      setRedeemName("");
+      setFeedback({ tone: "success", text: t(m.redeemedNotice) });
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleStageExchange(e: FormEvent) {
+    e.preventDefault();
+    if (!effectivePeerId) return;
+    setFeedback(null);
+    try {
+      if (protocol === "schedule_availability") {
+        await mutations.proposeSchedule.mutateAsync({
+          peer_id: effectivePeerId,
+          timezone: timezone.trim() || "UTC",
+          duration_minutes: Number(durationMinutes) || 30,
+          free_slots: [
+            {
+              start_at: slotStart.trim(),
+              end_at: slotEnd.trim(),
+              preference: "preferred",
+            },
+          ],
+        });
+      } else if (protocol === "file_transfer") {
+        await mutations.proposeFile.mutateAsync({
+          peer_id: effectivePeerId,
+          file_name: fileName.trim(),
+          media_type: fileMediaType.trim() || "text/plain",
+          content_base64: encodeUtf8Base64(fileContent),
+        });
+        setFileContent("");
+      } else {
+        await mutations.proposeTaskSync.mutateAsync({
+          peer_id: effectivePeerId,
+          collab_item_id: taskItemId.trim(),
+          title: taskTitle.trim(),
+          status: taskStatus,
+          owner_side: "local",
+          revision: 1,
+          checkpoint_note: taskNote.trim() || undefined,
+        });
+        setTaskTitle("");
+        setTaskNote("");
+      }
+      setFeedback({ tone: "success", text: t(m.stagedNotice) });
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleCreateGroup(e: FormEvent) {
+    e.preventDefault();
+    if (!groupTitle.trim()) return;
+    setFeedback(null);
+    try {
+      const memberIds =
+        groupMemberIds.length > 0
+          ? groupMemberIds
+          : activePeers.map((p) => p.id);
+      const created = await mutations.createGroup.mutateAsync({
+        title: groupTitle.trim(),
+        purpose: groupPurpose.trim() || undefined,
+        member_peer_ids: memberIds,
+        ttl_hours: Number(groupTtlHours) || 48,
+      });
+      setSelectedGroupId(created.id);
+      setGroupTitle("");
+      setGroupPurpose("");
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleSendGroupMessage(e: FormEvent) {
+    e.preventDefault();
+    if (!effectiveGroupId || !groupMsgBody.trim()) return;
+    setFeedback(null);
+    try {
+      await mutations.postGroupMessage.mutateAsync({
+        groupId: effectiveGroupId,
+        body: { body: groupMsgBody.trim() },
+      });
+      setGroupMsgBody("");
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  return (
+    <main
+      className="mx-auto flex w-full max-w-5xl flex-col gap-5 pb-8"
+      data-trust-network-page="true"
+    >
+      <header className="flex flex-wrap items-start justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-semibold text-foreground">
+              {t(m.pageTitle)}
+            </h1>
+            <StatusPill tone="info">
+              <span className="inline-flex items-center gap-1">
+                <Icon icon={LockIcon} size={12} />
+                {t(m.ownerGateBadge)}
+              </span>
+            </StatusPill>
+            <StatusPill tone={status.air_gapped ? "warning" : "success"}>
+              <span className="inline-flex items-center gap-1">
+                <Icon
+                  icon={status.air_gapped ? AirplaneModeIcon : ShieldCheckIcon}
+                  size={12}
+                />
+                {status.air_gapped ? t(m.airGappedBadge) : t(m.onlineBadge)}
+              </span>
+            </StatusPill>
+          </div>
+          <p className="max-w-3xl text-sm text-muted-foreground">
+            {t(m.pageDescription)}
+          </p>
+        </div>
+        <Button
+          disabled={status.air_gapped || mutations.syncRelay.isPending}
+          onClick={() => void handleSync()}
+          size="compact"
+          tone="secondary"
+        >
+          <Icon icon={RefreshIcon} size={14} />
+          {mutations.syncRelay.isPending ? t(m.syncingAction) : t(m.syncAction)}
+        </Button>
+      </header>
+
+      {status.air_gapped ? (
+        <div data-trust-airgap-banner="true">
+          <FormFeedback tone="info">{t(m.airGapBanner)}</FormFeedback>
+        </div>
+      ) : null}
+
+      {feedback ? (
+        <FormFeedback tone={feedback.tone}>{feedback.text}</FormFeedback>
+      ) : null}
+
+      <section className="grid gap-3 rounded-2xl border border-border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="space-y-0.5">
+          <p className="text-xs text-muted-foreground">{t(m.hostIdLabel)}</p>
+          <p className="font-mono text-xs text-foreground">
+            {status.identity.host_id}
+          </p>
+          <p className="text-[11px] text-muted-foreground">
+            {t(m.fingerprintLabel)}: {status.identity.safety_fingerprint}
+          </p>
+        </div>
+        <div className="space-y-0.5">
+          <p className="text-xs text-muted-foreground">{t(m.relayLabel)}</p>
+          <p className="truncate font-mono text-xs text-foreground">
+            {status.relay_url || t(m.relayLocalOnly)}
+          </p>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:col-span-2">
+          <div className="rounded-xl border border-border/70 bg-muted/30 px-3 py-2">
+            <p className="text-[11px] text-muted-foreground">
+              {t(m.statActivePeers)}
+            </p>
+            <p className="text-base font-semibold text-foreground">
+              {status.active_peer_count}
+            </p>
+          </div>
+          <div className="rounded-xl border border-border/70 bg-muted/30 px-3 py-2">
+            <p className="text-[11px] text-muted-foreground">
+              {t(m.statPendingApprovals)}
+            </p>
+            <p className="text-base font-semibold text-foreground">
+              {status.pending_approval_count}
+            </p>
+          </div>
+          <div className="rounded-xl border border-border/70 bg-muted/30 px-3 py-2">
+            <p className="text-[11px] text-muted-foreground">
+              {t(m.statPendingConsent)}
+            </p>
+            <p className="text-base font-semibold text-foreground">
+              {status.pending_consent_count}
+            </p>
+          </div>
+          <div className="rounded-xl border border-border/70 bg-muted/30 px-3 py-2">
+            <p className="text-[11px] text-muted-foreground">
+              {t(m.statIsolatedGroups)}
+            </p>
+            <p className="text-base font-semibold text-foreground">
+              {status.active_group_count}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <SegmentedTabs
+        items={tabs}
+        label={t(m.tabsAria)}
+        onChange={handleSelectTab}
+        value={activeTab}
+      />
+
+      {activeTab === "contacts" ? (
+        <div className="grid gap-5 lg:grid-cols-2">
+          <section className="space-y-4 rounded-2xl border border-border bg-card p-4">
+            <div className="space-y-1">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <Icon icon={UserAdd01Icon} size={15} />
+                {t(m.createInviteHeading)}
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                {t(m.createInviteHint)}
+              </p>
+            </div>
+            <form
+              className="space-y-3"
+              onSubmit={(e) => void handleCreateInvite(e)}
+            >
+              <div className="grid gap-3 sm:grid-cols-3">
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-xs font-medium text-foreground">
+                    {t(m.inviteLabelInput)}
+                  </span>
+                  <input
+                    className={fieldControlClassName}
+                    onChange={(e) => setInviteLabel(e.target.value)}
+                    placeholder={t(m.inviteLabelPlaceholder)}
+                    value={inviteLabel}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-foreground">
+                    {t(m.inviteTtlInput)}
+                  </span>
+                  <input
+                    className={fieldControlClassName}
+                    max={1440}
+                    min={1}
+                    onChange={(e) => setInviteTtl(e.target.value)}
+                    type="number"
+                    value={inviteTtl}
+                  />
+                </label>
+              </div>
+              <Button
+                disabled={mutations.createInvite.isPending}
+                size="compact"
+                tone="primary"
+                type="submit"
+              >
+                {t(m.createInviteAction)}
+              </Button>
+            </form>
+
+            {latestInvite?.qr_uri ? (
+              <div
+                className="flex flex-col items-center gap-3 rounded-xl border border-border bg-muted/30 p-4"
+                data-trust-invite-qr="true"
+              >
+                <QrCodeGraphic
+                  label={t(m.qrLabel)}
+                  sizePx={164}
+                  value={latestInvite.qr_uri}
+                />
+                {latestInvite.invite_code ? (
+                  <div className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
+                    <code className="truncate text-xs text-foreground">
+                      {latestInvite.invite_code}
+                    </code>
+                    <Button
+                      onClick={() => {
+                        if (
+                          latestInvite.invite_code &&
+                          typeof navigator !== "undefined" &&
+                          navigator.clipboard
+                        ) {
+                          void navigator.clipboard.writeText(
+                            latestInvite.invite_code,
+                          );
+                          setFeedback({
+                            tone: "info",
+                            text: t(m.copiedCodeNotice),
+                          });
+                        }
+                      }}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon icon={Copy01Icon} size={13} />
+                      {t(m.copyCodeAction)}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="space-y-2">
+              <h3 className="text-xs font-semibold text-muted-foreground">
+                {t(m.activeInvitesHeading)}
+              </h3>
+              {invites.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {t(m.emptyInvites)}
+                </p>
+              ) : (
+                <ul className="space-y-2">
+                  {invites.map((inv) => (
+                    <li
+                      className="flex items-center justify-between gap-2 rounded-xl border border-border/70 px-3 py-2 text-xs"
+                      key={inv.id}
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-foreground">
+                          {inv.label || inv.id}
+                        </p>
+                        <p className="font-mono text-[11px] text-muted-foreground">
+                          {inv.status}
+                        </p>
+                      </div>
+                      {inv.status === "pending" ? (
+                        <Button
+                          onClick={() =>
+                            void mutations.revokeInvite.mutateAsync(inv.id)
+                          }
+                          size="compact"
+                          tone="danger"
+                        >
+                          {t(m.revokeInviteAction)}
+                        </Button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </section>
+
+          <div className="space-y-5">
+            <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <Icon icon={LockKeyIcon} size={15} />
+                {t(m.redeemInviteHeading)}
+              </h2>
+              <form
+                className="space-y-3"
+                onSubmit={(e) => void handleRedeemInvite(e)}
+              >
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-foreground">
+                    {t(m.redeemInputLabel)}
+                  </span>
+                  <input
+                    className={fieldControlClassName}
+                    onChange={(e) => setRedeemInput(e.target.value)}
+                    placeholder={t(m.redeemInputPlaceholder)}
+                    required
+                    value={redeemInput}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-foreground">
+                    {t(m.redeemDisplayNameLabel)}
+                  </span>
+                  <input
+                    className={fieldControlClassName}
+                    onChange={(e) => setRedeemName(e.target.value)}
+                    placeholder={t(m.redeemDisplayNamePlaceholder)}
+                    value={redeemName}
+                  />
+                </label>
+                <Button
+                  disabled={mutations.redeemInvite.isPending}
+                  size="compact"
+                  tone="primary"
+                  type="submit"
+                >
+                  {t(m.redeemAction)}
+                </Button>
+              </form>
+            </section>
+
+            <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <Icon icon={Shield01Icon} size={15} />
+                {t(m.peersHeading)}
+              </h2>
+              {peers.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {t(m.emptyPeers)}
+                </p>
+              ) : (
+                <ul className="space-y-2.5">
+                  {peers.map((peer) => (
+                    <li
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/20 p-3"
+                      key={peer.id}
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium text-foreground">
+                            {peer.display_name}
+                          </span>
+                          <StatusPill tone={peerStatusTone(peer.status)}>
+                            {peer.status === "active"
+                              ? t(m.peerStatusActive)
+                              : peer.status === "pending_local_consent"
+                                ? t(m.peerStatusPendingLocal)
+                                : peer.status === "pending_remote_consent"
+                                  ? t(m.peerStatusPendingRemote)
+                                  : t(m.peerStatusRevoked)}
+                          </StatusPill>
+                        </div>
+                        <p className="font-mono text-[11px] text-muted-foreground">
+                          {peer.peer_host_id} · {peer.safety_fingerprint}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {peer.status === "pending_local_consent" ? (
+                          <>
+                            <Button
+                              onClick={() =>
+                                void mutations.respondConsent.mutateAsync({
+                                  peerId: peer.id,
+                                  body: { decision: "approve" },
+                                })
+                              }
+                              size="compact"
+                              tone="primary"
+                            >
+                              <Icon icon={CheckmarkCircle02Icon} size={13} />
+                              {t(m.approveConsentAction)}
+                            </Button>
+                            <Button
+                              onClick={() =>
+                                void mutations.respondConsent.mutateAsync({
+                                  peerId: peer.id,
+                                  body: { decision: "reject" },
+                                })
+                              }
+                              size="compact"
+                              tone="secondary"
+                            >
+                              {t(m.rejectConsentAction)}
+                            </Button>
+                          </>
+                        ) : null}
+                        {peer.status !== "revoked" ? (
+                          <Button
+                            onClick={() =>
+                              void mutations.revokePeer.mutateAsync(peer.id)
+                            }
+                            size="compact"
+                            tone="danger"
+                          >
+                            {t(m.revokePeerAction)}
+                          </Button>
+                        ) : null}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+        </div>
+      ) : null}
+
+      {activeTab === "approvals" ? (
+        <div className="space-y-5">
+          <section
+            className="space-y-3 rounded-2xl border border-border bg-card p-4"
+            data-trust-approval-gate="true"
+          >
+            <div className="space-y-1">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <Icon icon={ShieldAlertIcon} size={15} />
+                {t(m.pendingGateHeading)}
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                {t(m.pendingGateHint)}
+              </p>
+            </div>
+            {pendingApprovals.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {t(m.emptyPendingGate)}
+              </p>
+            ) : (
+              <ul className="space-y-3">
+                {pendingApprovals.map((ex) => (
+                  <li
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/30 p-3"
+                    key={ex.id}
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusPill tone="warning">{ex.protocol}</StatusPill>
+                        <span className="text-sm font-medium text-foreground">
+                          {ex.disclosure_summary}
+                        </span>
+                      </div>
+                      <p className="truncate font-mono text-[11px] text-muted-foreground">
+                        {t(m.payloadHashLabel)}: {ex.payload_sha256}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        disabled={mutations.approveExchange.isPending}
+                        onClick={() => {
+                          void (async () => {
+                            setFeedback(null);
+                            try {
+                              await mutations.approveExchange.mutateAsync({
+                                exchangeId: ex.id,
+                                body: {
+                                  expected_payload_sha256: ex.payload_sha256,
+                                },
+                              });
+                              setFeedback({
+                                tone: "success",
+                                text: t(m.approveSuccessNotice),
+                              });
+                            } catch (err) {
+                              setFeedback({
+                                tone: "danger",
+                                text: errorMessage(err),
+                              });
+                            }
+                          })();
+                        }}
+                        size="compact"
+                        tone="primary"
+                      >
+                        <Icon icon={CheckmarkCircle02Icon} size={13} />
+                        {t(m.approveAndSendAction)}
+                      </Button>
+                      <Button
+                        onClick={() =>
+                          void mutations.rejectExchange.mutateAsync(ex.id)
+                        }
+                        size="compact"
+                        tone="danger"
+                      >
+                        {t(m.rejectExchangeAction)}
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="space-y-4 rounded-2xl border border-border bg-card p-4">
+            <h2 className="text-sm font-semibold text-foreground">
+              {t(m.composerHeading)}
+            </h2>
+            {activePeers.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {t(m.composerNoActivePeers)}
+              </p>
+            ) : (
+              <form
+                className="space-y-3"
+                onSubmit={(e) => void handleStageExchange(e)}
+              >
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="space-y-1">
+                    <span className="text-xs font-medium text-foreground">
+                      {t(m.selectPeerLabel)}
+                    </span>
+                    <select
+                      className={fieldControlClassName}
+                      onChange={(e) => setSelectedPeerId(e.target.value)}
+                      value={effectivePeerId}
+                    >
+                      {activePeers.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.display_name} ({p.peer_host_id})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-xs font-medium text-foreground">
+                      {t(m.protocolLabel)}
+                    </span>
+                    <select
+                      className={fieldControlClassName}
+                      onChange={(e) =>
+                        setProtocol(e.target.value as ProtocolChoice)
+                      }
+                      value={protocol}
+                    >
+                      <option value="schedule_availability">
+                        {t(m.protocolSchedule)}
+                      </option>
+                      <option value="file_transfer">{t(m.protocolFile)}</option>
+                      <option value="task_sync">{t(m.protocolTask)}</option>
+                    </select>
+                  </label>
+                </div>
+
+                {protocol === "schedule_availability" ? (
+                  <div className="space-y-3">
+                    <StatusPill tone="success">
+                      {t(m.schedulePrivacyBadge)}
+                    </StatusPill>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="space-y-1">
+                        <span className="text-xs font-medium text-foreground">
+                          {t(m.slotStartLabel)}
+                        </span>
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setSlotStart(e.target.value)}
+                          required
+                          value={slotStart}
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-xs font-medium text-foreground">
+                          {t(m.slotEndLabel)}
+                        </span>
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setSlotEnd(e.target.value)}
+                          required
+                          value={slotEnd}
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-xs font-medium text-foreground">
+                          {t(m.durationMinutesLabel)}
+                        </span>
+                        <input
+                          className={fieldControlClassName}
+                          min={5}
+                          onChange={(e) => setDurationMinutes(e.target.value)}
+                          type="number"
+                          value={durationMinutes}
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-xs font-medium text-foreground">
+                          {t(m.timezoneLabel)}
+                        </span>
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setTimezone(e.target.value)}
+                          value={timezone}
+                        />
+                      </label>
+                    </div>
+                  </div>
+                ) : null}
+
+                {protocol === "file_transfer" ? (
+                  <div className="space-y-3">
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="space-y-1">
+                        <span className="text-xs font-medium text-foreground">
+                          {t(m.fileNameLabel)}
+                        </span>
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setFileName(e.target.value)}
+                          placeholder={t(m.fileNamePlaceholder)}
+                          required
+                          value={fileName}
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-xs font-medium text-foreground">
+                          {t(m.fileMediaTypeLabel)}
+                        </span>
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setFileMediaType(e.target.value)}
+                          value={fileMediaType}
+                        />
+                      </label>
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-foreground">
+                        {t(m.fileContentLabel)}
+                      </span>
+                      <textarea
+                        className={fieldControlClassName}
+                        onChange={(e) => setFileContent(e.target.value)}
+                        placeholder={t(m.fileContentPlaceholder)}
+                        required
+                        rows={3}
+                        value={fileContent}
+                      />
+                    </label>
+                  </div>
+                ) : null}
+
+                {protocol === "task_sync" ? (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="text-xs font-medium text-foreground">
+                        {t(m.taskItemIdLabel)}
+                      </span>
+                      <input
+                        className={fieldControlClassName}
+                        onChange={(e) => setTaskItemId(e.target.value)}
+                        required
+                        value={taskItemId}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs font-medium text-foreground">
+                        {t(m.taskTitleLabel)}
+                      </span>
+                      <input
+                        className={fieldControlClassName}
+                        onChange={(e) => setTaskTitle(e.target.value)}
+                        placeholder={t(m.taskTitlePlaceholder)}
+                        required
+                        value={taskTitle}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs font-medium text-foreground">
+                        {t(m.taskStatusLabel)}
+                      </span>
+                      <select
+                        className={fieldControlClassName}
+                        onChange={(e) =>
+                          setTaskStatus(
+                            e.target.value as
+                              | "todo"
+                              | "in_progress"
+                              | "waiting"
+                              | "blocked"
+                              | "done"
+                              | "cancelled",
+                          )
+                        }
+                        value={taskStatus}
+                      >
+                        <option value="todo">todo</option>
+                        <option value="in_progress">in_progress</option>
+                        <option value="waiting">waiting</option>
+                        <option value="blocked">blocked</option>
+                        <option value="done">done</option>
+                        <option value="cancelled">cancelled</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs font-medium text-foreground">
+                        {t(m.taskNoteLabel)}
+                      </span>
+                      <input
+                        className={fieldControlClassName}
+                        onChange={(e) => setTaskNote(e.target.value)}
+                        value={taskNote}
+                      />
+                    </label>
+                  </div>
+                ) : null}
+
+                <Button size="compact" tone="primary" type="submit">
+                  {t(m.stageExchangeAction)}
+                </Button>
+              </form>
+            )}
+          </section>
+
+          <section className="space-y-2 rounded-2xl border border-border bg-card p-4">
+            <h2 className="text-sm font-semibold text-foreground">
+              {t(m.historyHeading)}
+            </h2>
+            {exchanges.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {t(m.emptyHistory)}
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {exchanges.map((ex) => (
+                  <li
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 px-3 py-2 text-xs"
+                    key={ex.id}
+                  >
+                    <div className="min-w-0">
+                      <p className="font-medium text-foreground">
+                        {ex.disclosure_summary}
+                      </p>
+                      <p className="font-mono text-[11px] text-muted-foreground">
+                        {ex.direction} · {ex.protocol} ·{" "}
+                        {ex.payload_sha256.slice(0, 16)}…
+                      </p>
+                    </div>
+                    <StatusPill
+                      tone={
+                        ex.status === "approved_and_sent" ||
+                        ex.status === "accepted"
+                          ? "success"
+                          : ex.status === "pending_owner_approval"
+                            ? "warning"
+                            : "neutral"
+                      }
+                    >
+                      {ex.status}
+                    </StatusPill>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      ) : null}
+
+      {activeTab === "groups" ? (
+        <div className="grid gap-5 lg:grid-cols-2">
+          <section className="space-y-4 rounded-2xl border border-border bg-card p-4">
+            <div className="space-y-1">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <Icon icon={UserGroupIcon} size={15} />
+                {t(m.createGroupHeading)}
+              </h2>
+              <p className="text-xs text-muted-foreground">{t(m.groupsHint)}</p>
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                <StatusPill tone="info">{t(m.lockMemoryOff)}</StatusPill>
+                <StatusPill tone="info">{t(m.lockVaultOff)}</StatusPill>
+                <StatusPill tone="info">{t(m.lockConnectorsOff)}</StatusPill>
+              </div>
+            </div>
+            <form
+              className="space-y-3"
+              onSubmit={(e) => void handleCreateGroup(e)}
+            >
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.groupTitleLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  onChange={(e) => setGroupTitle(e.target.value)}
+                  placeholder={t(m.groupTitlePlaceholder)}
+                  required
+                  value={groupTitle}
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.groupPurposeLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  onChange={(e) => setGroupPurpose(e.target.value)}
+                  placeholder={t(m.groupPurposePlaceholder)}
+                  value={groupPurpose}
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.groupTtlLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  max={720}
+                  min={1}
+                  onChange={(e) => setGroupTtlHours(e.target.value)}
+                  type="number"
+                  value={groupTtlHours}
+                />
+              </label>
+              {activePeers.length > 0 ? (
+                <div className="space-y-1">
+                  <span className="text-xs font-medium text-foreground">
+                    {t(m.groupMembersLabel)}
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {activePeers.map((peer) => {
+                      const checked = groupMemberIds.includes(peer.id);
+                      return (
+                        <label
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1 text-xs"
+                          key={peer.id}
+                        >
+                          <input
+                            checked={checked}
+                            onChange={(e) =>
+                              setGroupMemberIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, peer.id]
+                                  : prev.filter((id) => id !== peer.id),
+                              )
+                            }
+                            type="checkbox"
+                          />
+                          <span>{peer.display_name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+              <Button
+                disabled={mutations.createGroup.isPending}
+                size="compact"
+                tone="primary"
+                type="submit"
+              >
+                {t(m.createGroupAction)}
+              </Button>
+            </form>
+          </section>
+
+          <section className="space-y-4 rounded-2xl border border-border bg-card p-4">
+            <h2 className="text-sm font-semibold text-foreground">
+              {t(m.groupsHeading)}
+            </h2>
+            {groups.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {t(m.emptyGroups)}
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {groups.map((grp) => (
+                  <li
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/20 p-3"
+                    data-trust-group-card={grp.id}
+                    key={grp.id}
+                  >
+                    <button
+                      className="min-w-0 flex-1 text-left"
+                      onClick={() => setSelectedGroupId(grp.id)}
+                      type="button"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium text-foreground">
+                          {grp.title}
+                        </span>
+                        <StatusPill
+                          tone={grp.status === "active" ? "success" : "neutral"}
+                        >
+                          {grp.status === "active"
+                            ? t(m.groupStatusActive)
+                            : t(m.groupStatusClosed)}
+                        </StatusPill>
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {grp.purpose}
+                      </p>
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {!grp.allow_personal_memory ? (
+                          <StatusPill tone="neutral">
+                            {t(m.lockMemoryOff)}
+                          </StatusPill>
+                        ) : null}
+                        {!grp.allow_local_vault ? (
+                          <StatusPill tone="neutral">
+                            {t(m.lockVaultOff)}
+                          </StatusPill>
+                        ) : null}
+                        {!grp.allow_personal_connectors ? (
+                          <StatusPill tone="neutral">
+                            {t(m.lockConnectorsOff)}
+                          </StatusPill>
+                        ) : null}
+                      </div>
+                    </button>
+                    {grp.status === "active" ? (
+                      <Button
+                        onClick={() =>
+                          void mutations.closeGroup.mutateAsync(grp.id)
+                        }
+                        size="compact"
+                        tone="danger"
+                      >
+                        <Icon icon={Delete02Icon} size={13} />
+                        {t(m.closeGroupAction)}
+                      </Button>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {effectiveGroupId ? (
+              <div className="space-y-2 border-t border-border pt-3">
+                <h3 className="text-xs font-semibold text-foreground">
+                  {t(m.groupMessagesHeading)}
+                </h3>
+                {(groupMessagesQuery.data?.items ?? []).length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.emptyGroupMessages)}
+                  </p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {(groupMessagesQuery.data?.items ?? []).map((msg) => (
+                      <li
+                        className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-xs"
+                        key={msg.id}
+                      >
+                        <span className="font-semibold text-foreground">
+                          {msg.sender_label}:{" "}
+                        </span>
+                        <span className="text-foreground">{msg.body}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <form
+                  className="flex gap-2"
+                  onSubmit={(e) => void handleSendGroupMessage(e)}
+                >
+                  <input
+                    className={fieldControlClassName}
+                    onChange={(e) => setGroupMsgBody(e.target.value)}
+                    placeholder={t(m.groupMessagePlaceholder)}
+                    value={groupMsgBody}
+                  />
+                  <Button size="compact" tone="primary" type="submit">
+                    {t(m.sendGroupMessageAction)}
+                  </Button>
+                </form>
+              </div>
+            ) : null}
+          </section>
+        </div>
+      ) : null}
+    </main>
+  );
+}

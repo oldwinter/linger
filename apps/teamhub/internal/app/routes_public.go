@@ -580,5 +580,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v1/tenants/:tenantId/restart-resume-settings", nil, session, a.updateRestartResumeSettings),
 		route(http.MethodPost, "/v1/tenants/:tenantId/restart-resume-shutdown-hint", nil, session, a.reportRestartResumeShutdownHint),
 	}
-	return append(routes, a.enterpriseRoutes()...)
+	routes = append(routes, a.enterpriseRoutes()...)
+	routes = append(routes, a.trustNetworkRoutes()...)
+	return append(routes, a.teamBotRoutes()...)
 }

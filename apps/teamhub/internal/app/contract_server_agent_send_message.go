@@ -35,6 +35,8 @@ func (a *App) writeAgentSendMessageError(c *gin.Context, err error) bool {
 		a.writeInvalidAgentSendMessage(c)
 	case errors.Is(err, agentauth.ErrCredentialInvalid):
 		a.writeAgentAPIError(c, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeAgentCredentialInvalid, "Agent credential is invalid or expired")
+	case errors.Is(err, agentsendmessage.ErrPublicChannelLeakBlocked):
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Public-channel message blocked by Team Bot anti-leak guard. Rephrase using only shared team knowledge or public Room facts.")
 	case errors.Is(err, agentsendmessage.ErrForbidden), errors.Is(err, agentauth.ErrForbidden):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, agentForbiddenMessage(err, "send_message is not allowed for this Context"))
 	case errors.Is(err, agentsendmessage.ErrReplySourceUnavailable):

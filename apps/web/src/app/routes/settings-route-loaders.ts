@@ -5,6 +5,8 @@ export type SettingsRouteKey =
   | "general"
   | "data"
   | "companion"
+  | "trust-network"
+  | "team-bots"
   | "my-rules-review"
   | "my-rules"
   | "skills"
@@ -51,6 +53,16 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/companion/companion-settings-page")
         ).CompanionSettingsPage,
+      };
+    case "trust-network":
+      return {
+        Component: (await import("@/features/trust-network/trust-network-page"))
+          .TrustNetworkPage,
+      };
+    case "team-bots":
+      return {
+        Component: (await import("@/features/team-bots/team-bots-page"))
+          .TeamBotsSettingsPage,
       };
     case "my-rules-review":
       return {

@@ -1,0 +1,1162 @@
+import {
+  AiBrain01Icon,
+  BookOpen01Icon,
+  BubbleChatIcon,
+  CheckmarkCircle02Icon,
+  Delete02Icon,
+  LockIcon,
+  RefreshIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
+import { errorMessage } from "@linger/service-kit";
+import { useQuery } from "@tanstack/react-query";
+import { useState, type FormEvent } from "react";
+import { useParams } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { fieldControlClassName } from "@/components/ui/field";
+import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
+import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
+
+import {
+  teamBotKnowledgeQueryOptions,
+  teamBotLeakAuditQueryOptions,
+  teamBotPrivateSessionQueryOptions,
+  teamBotsListQueryOptions,
+  useTeamBotMutations,
+  type CheckTeamBotPublicChannelResponse,
+} from "./team-bots-queries";
+import { teamBotsMessages as m } from "./team-bots.messages";
+
+type BotWorkspaceTab = "private" | "knowledge" | "anti-leak";
+
+function splitCommaList(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Reusable Enterprise Shared Team Bots panel mounted inside both the Enterprise
+ * Console (`tab=team-bots`) and the standalone Settings route
+ * `/t/:tenantId/settings/team-bots`.
+ */
+export function TeamBotsPanel({
+  client,
+  tenantId,
+}: {
+  client: TeamHubClient;
+  tenantId: string;
+}) {
+  const t = useT();
+  const listQuery = useQuery({
+    ...teamBotsListQueryOptions(client, tenantId),
+    enabled: Boolean(tenantId),
+  });
+  const mutations = useTeamBotMutations(client, tenantId);
+
+  const [selectedBotId, setSelectedBotId] = useState("");
+  const [activeTab, setActiveTab] = useState<BotWorkspaceTab>("private");
+  const [showPublishForm, setShowPublishForm] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    tone: "danger" | "info" | "success";
+    text: string;
+  } | null>(null);
+
+  // Publish form state
+  const [slug, setSlug] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [description, setDescription] = useState("");
+  const [visibilityScope, setVisibilityScope] = useState<
+    "organization" | "groups"
+  >("organization");
+  const [allowedGroups, setAllowedGroups] = useState("");
+  const [sharedInstructions, setSharedInstructions] = useState("");
+  const [sharedSkills, setSharedSkills] = useState("");
+  const [sharedDocs, setSharedDocs] = useState("");
+  const [enterpriseConnectors, setEnterpriseConnectors] = useState("");
+  const [leakGuardMode, setLeakGuardMode] = useState<
+    "strict_block" | "redact_and_audit"
+  >("strict_block");
+
+  // Private 1:1 layer state
+  const [privateInput, setPrivateInput] = useState("");
+  const [memoryKey, setMemoryKey] = useState("");
+  const [memoryContent, setMemoryContent] = useState("");
+  const [connectorId, setConnectorId] = useState("");
+  const [connectorLabel, setConnectorLabel] = useState("");
+  const [connectorScopes, setConnectorScopes] = useState("");
+
+  // Shared knowledge contribution state
+  const [contribTitle, setContribTitle] = useState("");
+  const [contribSummary, setContribSummary] = useState("");
+  const [contribContent, setContribContent] = useState("");
+  const [contribTags, setContribTags] = useState("");
+
+  // Anti-leak verifier state
+  const [roomId, setRoomId] = useState("room_team_general");
+  const [candidateBody, setCandidateBody] = useState("");
+  const [leakCheckResult, setLeakCheckResult] =
+    useState<CheckTeamBotPublicChannelResponse | null>(null);
+
+  const bots = listQuery.data?.items ?? [];
+  const callerRole = listQuery.data?.caller_role ?? "member";
+  const canManage = listQuery.data?.can_manage ?? false;
+  const isAuditor = callerRole === "auditor";
+  const effectiveBot =
+    bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
+  const effectiveBotId = effectiveBot?.id ?? "";
+
+  const privateSessionQuery = useQuery({
+    ...teamBotPrivateSessionQueryOptions(client, tenantId, effectiveBotId),
+    enabled: Boolean(
+      tenantId && effectiveBotId && activeTab === "private" && !isAuditor,
+    ),
+  });
+  const knowledgeQuery = useQuery({
+    ...teamBotKnowledgeQueryOptions(client, tenantId, effectiveBotId),
+    enabled: Boolean(tenantId && effectiveBotId && activeTab === "knowledge"),
+  });
+  const leakAuditQuery = useQuery({
+    ...teamBotLeakAuditQueryOptions(client, tenantId, effectiveBotId),
+    enabled: Boolean(
+      tenantId &&
+      effectiveBotId &&
+      activeTab === "anti-leak" &&
+      (canManage || isAuditor),
+    ),
+  });
+
+  const tabs: readonly SegmentedTab<BotWorkspaceTab>[] = [
+    { id: "private", label: t(m.tabPrivate) },
+    { id: "knowledge", label: t(m.tabKnowledge) },
+    { id: "anti-leak", label: t(m.tabAntiLeak) },
+  ];
+
+  if (listQuery.isLoading) {
+    return (
+      <div
+        aria-busy="true"
+        aria-label={t(m.loading)}
+        className="space-y-4"
+        role="status"
+      >
+        <Skeleton className="h-24 w-full rounded-2xl" />
+        <Skeleton className="h-56 w-full rounded-2xl" />
+      </div>
+    );
+  }
+
+  if (listQuery.isError) {
+    return (
+      <div className="space-y-3">
+        <FormFeedback tone="danger">
+          {errorMessage(listQuery.error) || t(m.loadError)}
+        </FormFeedback>
+        <Button
+          onClick={() => void listQuery.refetch()}
+          size="compact"
+          tone="secondary"
+        >
+          {t(m.retryAction)}
+        </Button>
+      </div>
+    );
+  }
+
+  async function handlePublishBot(e: FormEvent) {
+    e.preventDefault();
+    setFeedback(null);
+    try {
+      const created = await mutations.publishBot.mutateAsync({
+        slug: slug.trim(),
+        display_name: displayName.trim(),
+        description: description.trim() || undefined,
+        visibility_scope: visibilityScope,
+        allowed_groups:
+          visibilityScope === "groups" ? splitCommaList(allowedGroups) : [],
+        shared_instructions: sharedInstructions.trim(),
+        shared_skill_ids: splitCommaList(sharedSkills),
+        shared_document_ids: splitCommaList(sharedDocs),
+        enterprise_connector_ids: splitCommaList(enterpriseConnectors),
+        leak_guard_mode: leakGuardMode,
+      });
+      setSelectedBotId(created.id);
+      setShowPublishForm(false);
+      setSlug("");
+      setDisplayName("");
+      setDescription("");
+      setSharedInstructions("");
+      setFeedback({
+        tone: "success",
+        text: t(m.publishedNotice, { name: created.display_name }),
+      });
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleSendPrivate(e: FormEvent) {
+    e.preventDefault();
+    if (!effectiveBotId || !privateInput.trim()) return;
+    setFeedback(null);
+    try {
+      await mutations.sendPrivateMessage.mutateAsync({
+        botId: effectiveBotId,
+        body: { body: privateInput.trim() },
+      });
+      setPrivateInput("");
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleSaveMemory(e: FormEvent) {
+    e.preventDefault();
+    if (!effectiveBotId || !memoryKey.trim() || !memoryContent.trim()) return;
+    setFeedback(null);
+    try {
+      await mutations.upsertPrivateMemory.mutateAsync({
+        botId: effectiveBotId,
+        body: {
+          memory_key: memoryKey.trim(),
+          content: memoryContent.trim(),
+        },
+      });
+      setMemoryKey("");
+      setMemoryContent("");
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleSaveConnector(e: FormEvent) {
+    e.preventDefault();
+    if (!effectiveBotId || !connectorId.trim() || !connectorLabel.trim())
+      return;
+    setFeedback(null);
+    try {
+      await mutations.upsertPrivateConnector.mutateAsync({
+        botId: effectiveBotId,
+        body: {
+          connector_id: connectorId.trim(),
+          connector_label: connectorLabel.trim(),
+          scopes: splitCommaList(connectorScopes),
+        },
+      });
+      setConnectorId("");
+      setConnectorLabel("");
+      setConnectorScopes("");
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleSubmitContribution(e: FormEvent) {
+    e.preventDefault();
+    if (!effectiveBotId || !contribTitle.trim() || !contribContent.trim()) {
+      return;
+    }
+    setFeedback(null);
+    try {
+      await mutations.submitContribution.mutateAsync({
+        botId: effectiveBotId,
+        body: {
+          title: contribTitle.trim(),
+          summary: contribSummary.trim() || undefined,
+          content_markdown: contribContent.trim(),
+          tags: splitCommaList(contribTags),
+        },
+      });
+      setContribTitle("");
+      setContribSummary("");
+      setContribContent("");
+      setContribTags("");
+      setFeedback({ tone: "success", text: t(m.submittedContribNotice) });
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  async function handleRunLeakCheck(e: FormEvent) {
+    e.preventDefault();
+    if (!effectiveBotId || !candidateBody.trim()) return;
+    setFeedback(null);
+    try {
+      const res = await mutations.checkPublicChannel.mutateAsync({
+        botId: effectiveBotId,
+        body: {
+          room_id: roomId.trim() || "room_team_general",
+          candidate_body: candidateBody.trim(),
+        },
+      });
+      setLeakCheckResult(res);
+    } catch (err) {
+      setFeedback({ tone: "danger", text: errorMessage(err) });
+    }
+  }
+
+  return (
+    <div className="space-y-5" data-team-bots-panel="true">
+      {feedback ? (
+        <FormFeedback tone={feedback.tone}>{feedback.text}</FormFeedback>
+      ) : null}
+
+      <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <Icon icon={SparklesIcon} size={15} />
+            {t(m.directoryHeading)}
+          </h2>
+          <div className="flex items-center gap-2">
+            <Button
+              onClick={() => void listQuery.refetch()}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={RefreshIcon} size={13} />
+              {t(m.refreshAction)}
+            </Button>
+            {canManage ? (
+              <Button
+                onClick={() => setShowPublishForm((v) => !v)}
+                size="compact"
+                tone="primary"
+              >
+                {showPublishForm
+                  ? t(m.publishToggleClose)
+                  : t(m.publishToggleOpen)}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+
+        {showPublishForm && canManage ? (
+          <form
+            className="space-y-3 rounded-xl border border-border bg-muted/20 p-4"
+            data-team-bot-publish-form="true"
+            onSubmit={(e) => void handlePublishBot(e)}
+          >
+            <h3 className="text-xs font-semibold text-foreground">
+              {t(m.publishHeading)}
+            </h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.slugLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  onChange={(e) => setSlug(e.target.value)}
+                  placeholder={t(m.slugPlaceholder)}
+                  required
+                  value={slug}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.displayNameLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder={t(m.displayNamePlaceholder)}
+                  required
+                  value={displayName}
+                />
+              </label>
+              <label className="space-y-1 sm:col-span-2">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.descriptionLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder={t(m.descriptionPlaceholder)}
+                  value={description}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.visibilityLabel)}
+                </span>
+                <select
+                  className={fieldControlClassName}
+                  onChange={(e) =>
+                    setVisibilityScope(
+                      e.target.value as "organization" | "groups",
+                    )
+                  }
+                  value={visibilityScope}
+                >
+                  <option value="organization">
+                    {t(m.visibilityOrgOption)}
+                  </option>
+                  <option value="groups">{t(m.visibilityGroupsOption)}</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.leakGuardModeLabel)}
+                </span>
+                <select
+                  className={fieldControlClassName}
+                  onChange={(e) =>
+                    setLeakGuardMode(
+                      e.target.value as "strict_block" | "redact_and_audit",
+                    )
+                  }
+                  value={leakGuardMode}
+                >
+                  <option value="strict_block">
+                    {t(m.leakGuardStrictOption)}
+                  </option>
+                  <option value="redact_and_audit">
+                    {t(m.leakGuardRedactOption)}
+                  </option>
+                </select>
+              </label>
+              {visibilityScope === "groups" ? (
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-xs font-medium text-foreground">
+                    {t(m.allowedGroupsLabel)}
+                  </span>
+                  <input
+                    className={fieldControlClassName}
+                    onChange={(e) => setAllowedGroups(e.target.value)}
+                    placeholder={t(m.allowedGroupsPlaceholder)}
+                    required
+                    value={allowedGroups}
+                  />
+                </label>
+              ) : null}
+              <label className="space-y-1 sm:col-span-2">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.instructionsLabel)}
+                </span>
+                <textarea
+                  className={fieldControlClassName}
+                  onChange={(e) => setSharedInstructions(e.target.value)}
+                  placeholder={t(m.instructionsPlaceholder)}
+                  required
+                  rows={3}
+                  value={sharedInstructions}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.sharedSkillsLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  onChange={(e) => setSharedSkills(e.target.value)}
+                  value={sharedSkills}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.sharedDocsLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  onChange={(e) => setSharedDocs(e.target.value)}
+                  value={sharedDocs}
+                />
+              </label>
+              <label className="space-y-1 sm:col-span-2">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.enterpriseConnectorsLabel)}
+                </span>
+                <input
+                  className={fieldControlClassName}
+                  onChange={(e) => setEnterpriseConnectors(e.target.value)}
+                  value={enterpriseConnectors}
+                />
+              </label>
+            </div>
+            <Button
+              disabled={mutations.publishBot.isPending}
+              size="compact"
+              tone="primary"
+              type="submit"
+            >
+              {t(m.publishAction)}
+            </Button>
+          </form>
+        ) : null}
+
+        {bots.length === 0 ? (
+          <p className="text-xs text-muted-foreground">{t(m.emptyBots)}</p>
+        ) : (
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {bots.map((bot) => {
+              const selected = bot.id === effectiveBotId;
+              return (
+                <button
+                  className={`flex flex-col gap-2 rounded-xl border p-3 text-left transition-colors ${
+                    selected
+                      ? "border-primary bg-primary/5"
+                      : "border-border bg-muted/15 hover:bg-accent/50"
+                  }`}
+                  data-team-bot-card={bot.slug}
+                  key={bot.id}
+                  onClick={() => {
+                    setSelectedBotId(bot.id);
+                    setLeakCheckResult(null);
+                  }}
+                  type="button"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-foreground">
+                        {bot.display_name}
+                      </p>
+                      <p className="truncate font-mono text-[11px] text-muted-foreground">
+                        @{bot.slug}
+                      </p>
+                    </div>
+                    <StatusPill tone="info">
+                      {t(m.revisionBadge, { rev: bot.knowledge_revision })}
+                    </StatusPill>
+                  </div>
+                  {bot.description ? (
+                    <p className="line-clamp-2 text-xs text-muted-foreground">
+                      {bot.description}
+                    </p>
+                  ) : null}
+                  <div className="flex flex-wrap gap-1.5">
+                    <StatusPill tone="neutral">
+                      {bot.visibility_scope === "organization"
+                        ? t(m.visibilityOrgBadge)
+                        : t(m.visibilityGroupsBadge, {
+                            groups: bot.allowed_groups.join(", "),
+                          })}
+                    </StatusPill>
+                    <StatusPill
+                      tone={
+                        bot.leak_guard_mode === "strict_block"
+                          ? "success"
+                          : "warning"
+                      }
+                    >
+                      {bot.leak_guard_mode === "strict_block"
+                        ? t(m.leakGuardStrictBadge)
+                        : t(m.leakGuardRedactBadge)}
+                    </StatusPill>
+                    {bot.pending_contribution_count > 0 ? (
+                      <StatusPill tone="warning">
+                        {t(m.pendingCountBadge, {
+                          count: bot.pending_contribution_count,
+                        })}
+                      </StatusPill>
+                    ) : null}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {effectiveBot ? (
+        <div className="space-y-4">
+          <SegmentedTabs
+            items={tabs}
+            label={t(m.tabsAria)}
+            onChange={setActiveTab}
+            value={activeTab}
+          />
+
+          {activeTab === "private" ? (
+            isAuditor ? (
+              <FormFeedback tone="info">
+                {t(m.auditorPrivateBlocked)}
+              </FormFeedback>
+            ) : (
+              <div className="space-y-4" data-team-bot-private-layer="true">
+                <div
+                  className="flex items-center gap-2 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs text-foreground"
+                  role="status"
+                >
+                  <Icon icon={LockIcon} size={15} />
+                  <span>{t(m.privateIsolationBanner)}</span>
+                </div>
+
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                    <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                      <Icon icon={BubbleChatIcon} size={15} />
+                      {t(m.privateChatHeading)}
+                    </h3>
+                    <div className="max-h-72 space-y-2 overflow-y-auto">
+                      {(privateSessionQuery.data?.messages ?? []).length ===
+                      0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          {t(m.privateChatEmpty)}
+                        </p>
+                      ) : (
+                        (privateSessionQuery.data?.messages ?? []).map(
+                          (msg) => (
+                            <div
+                              className={`rounded-xl border p-2.5 text-xs ${
+                                msg.sender_role === "member"
+                                  ? "border-primary/30 bg-primary/5"
+                                  : "border-border bg-muted/30"
+                              }`}
+                              key={msg.id}
+                            >
+                              <p className="mb-0.5 font-semibold text-foreground">
+                                {msg.sender_role === "member"
+                                  ? t(m.senderMemberLabel)
+                                  : t(m.senderBotLabel)}
+                              </p>
+                              <p className="whitespace-pre-wrap text-foreground">
+                                {msg.body}
+                              </p>
+                            </div>
+                          ),
+                        )
+                      )}
+                    </div>
+                    <form
+                      className="flex gap-2"
+                      onSubmit={(e) => void handleSendPrivate(e)}
+                    >
+                      <input
+                        className={fieldControlClassName}
+                        onChange={(e) => setPrivateInput(e.target.value)}
+                        placeholder={t(m.privateMessagePlaceholder)}
+                        value={privateInput}
+                      />
+                      <Button
+                        disabled={mutations.sendPrivateMessage.isPending}
+                        size="compact"
+                        tone="primary"
+                        type="submit"
+                      >
+                        {t(m.sendPrivateAction)}
+                      </Button>
+                    </form>
+                  </section>
+
+                  <div className="space-y-4">
+                    <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                      <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                        <Icon icon={AiBrain01Icon} size={15} />
+                        {t(m.privateMemoriesHeading)}
+                      </h3>
+                      {(privateSessionQuery.data?.memories ?? []).length ===
+                      0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          {t(m.privateMemoriesEmpty)}
+                        </p>
+                      ) : (
+                        <ul className="space-y-2">
+                          {(privateSessionQuery.data?.memories ?? []).map(
+                            (mem) => (
+                              <li
+                                className="flex items-start justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                                key={mem.id}
+                              >
+                                <div className="min-w-0">
+                                  <p className="font-mono font-semibold text-foreground">
+                                    {mem.memory_key}
+                                  </p>
+                                  <p className="text-muted-foreground">
+                                    {mem.content}
+                                  </p>
+                                </div>
+                                <Button
+                                  onClick={() =>
+                                    void mutations.deletePrivateMemory.mutateAsync(
+                                      {
+                                        botId: effectiveBotId,
+                                        memoryId: mem.id,
+                                      },
+                                    )
+                                  }
+                                  size="compact"
+                                  tone="danger"
+                                >
+                                  <Icon icon={Delete02Icon} size={12} />
+                                  {t(m.deleteAction)}
+                                </Button>
+                              </li>
+                            ),
+                          )}
+                        </ul>
+                      )}
+                      <form
+                        className="space-y-2"
+                        onSubmit={(e) => void handleSaveMemory(e)}
+                      >
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setMemoryKey(e.target.value)}
+                          placeholder={t(m.memoryKeyPlaceholder)}
+                          required
+                          value={memoryKey}
+                        />
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setMemoryContent(e.target.value)}
+                          placeholder={t(m.memoryContentPlaceholder)}
+                          required
+                          value={memoryContent}
+                        />
+                        <Button size="compact" tone="secondary" type="submit">
+                          {t(m.saveMemoryAction)}
+                        </Button>
+                      </form>
+                    </section>
+
+                    <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                      <h3 className="text-sm font-semibold text-foreground">
+                        {t(m.privateConnectorsHeading)}
+                      </h3>
+                      {(privateSessionQuery.data?.connectors ?? []).length ===
+                      0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          {t(m.privateConnectorsEmpty)}
+                        </p>
+                      ) : (
+                        <ul className="space-y-2">
+                          {(privateSessionQuery.data?.connectors ?? []).map(
+                            (conn) => (
+                              <li
+                                className="flex items-center justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                                key={conn.id}
+                              >
+                                <div className="min-w-0">
+                                  <p className="font-medium text-foreground">
+                                    {conn.connector_label}
+                                  </p>
+                                  <p className="font-mono text-[11px] text-muted-foreground">
+                                    {conn.connector_id}
+                                  </p>
+                                </div>
+                                <Button
+                                  onClick={() =>
+                                    void mutations.deletePrivateConnector.mutateAsync(
+                                      {
+                                        botId: effectiveBotId,
+                                        connectorId: conn.id,
+                                      },
+                                    )
+                                  }
+                                  size="compact"
+                                  tone="danger"
+                                >
+                                  {t(m.deleteAction)}
+                                </Button>
+                              </li>
+                            ),
+                          )}
+                        </ul>
+                      )}
+                      <form
+                        className="grid gap-2 sm:grid-cols-2"
+                        onSubmit={(e) => void handleSaveConnector(e)}
+                      >
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setConnectorId(e.target.value)}
+                          placeholder={t(m.connectorIdPlaceholder)}
+                          required
+                          value={connectorId}
+                        />
+                        <input
+                          className={fieldControlClassName}
+                          onChange={(e) => setConnectorLabel(e.target.value)}
+                          placeholder={t(m.connectorLabelPlaceholder)}
+                          required
+                          value={connectorLabel}
+                        />
+                        <input
+                          className={`${fieldControlClassName} sm:col-span-2`}
+                          onChange={(e) => setConnectorScopes(e.target.value)}
+                          placeholder={t(m.connectorScopesLabel)}
+                          value={connectorScopes}
+                        />
+                        <div>
+                          <Button size="compact" tone="secondary" type="submit">
+                            {t(m.saveConnectorAction)}
+                          </Button>
+                        </div>
+                      </form>
+                    </section>
+                  </div>
+                </div>
+              </div>
+            )
+          ) : null}
+
+          {activeTab === "knowledge" ? (
+            <div className="grid gap-5 lg:grid-cols-2">
+              <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <Icon icon={BookOpen01Icon} size={15} />
+                  {t(m.sharedKnowledgeHeading)}
+                </h3>
+                {(knowledgeQuery.data?.shared_knowledge ?? []).length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.sharedKnowledgeEmpty)}
+                  </p>
+                ) : (
+                  <ul className="space-y-2.5">
+                    {(knowledgeQuery.data?.shared_knowledge ?? []).map(
+                      (entry) => (
+                        <li
+                          className="space-y-1 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
+                          key={entry.id}
+                        >
+                          <p className="font-semibold text-foreground">
+                            {entry.title}
+                          </p>
+                          {entry.summary ? (
+                            <p className="text-muted-foreground">
+                              {entry.summary}
+                            </p>
+                          ) : null}
+                          <p className="whitespace-pre-wrap text-foreground">
+                            {entry.content_markdown}
+                          </p>
+                        </li>
+                      ),
+                    )}
+                  </ul>
+                )}
+
+                {!isAuditor ? (
+                  <form
+                    className="space-y-2.5 border-t border-border pt-3"
+                    onSubmit={(e) => void handleSubmitContribution(e)}
+                  >
+                    <h4 className="text-xs font-semibold text-foreground">
+                      {t(m.contributeHeading)}
+                    </h4>
+                    <p className="text-[11px] text-muted-foreground">
+                      {t(m.contributeHint)}
+                    </p>
+                    <input
+                      className={fieldControlClassName}
+                      onChange={(e) => setContribTitle(e.target.value)}
+                      placeholder={t(m.contribTitlePlaceholder)}
+                      required
+                      value={contribTitle}
+                    />
+                    <input
+                      className={fieldControlClassName}
+                      onChange={(e) => setContribSummary(e.target.value)}
+                      placeholder={t(m.contribSummaryPlaceholder)}
+                      value={contribSummary}
+                    />
+                    <textarea
+                      className={fieldControlClassName}
+                      onChange={(e) => setContribContent(e.target.value)}
+                      placeholder={t(m.contribContentPlaceholder)}
+                      required
+                      rows={3}
+                      value={contribContent}
+                    />
+                    <input
+                      className={fieldControlClassName}
+                      onChange={(e) => setContribTags(e.target.value)}
+                      placeholder={t(m.contribTagsLabel)}
+                      value={contribTags}
+                    />
+                    <Button
+                      disabled={mutations.submitContribution.isPending}
+                      size="compact"
+                      tone="primary"
+                      type="submit"
+                    >
+                      {t(m.submitContribAction)}
+                    </Button>
+                  </form>
+                ) : null}
+              </section>
+
+              <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                <h3 className="text-sm font-semibold text-foreground">
+                  {t(m.reviewQueueHeading)}
+                </h3>
+                {(knowledgeQuery.data?.contributions ?? []).length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.reviewQueueEmpty)}
+                  </p>
+                ) : (
+                  <ul className="space-y-3">
+                    {(knowledgeQuery.data?.contributions ?? []).map((item) => (
+                      <li
+                        className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs"
+                        key={item.id}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-foreground">
+                            {item.title}
+                          </span>
+                          <div className="flex flex-wrap gap-1">
+                            <StatusPill
+                              tone={
+                                item.privacy_precheck_passed
+                                  ? "success"
+                                  : "warning"
+                              }
+                            >
+                              {item.privacy_precheck_passed
+                                ? t(m.precheckPassedBadge)
+                                : t(m.precheckWarnBadge)}
+                            </StatusPill>
+                            <StatusPill
+                              tone={
+                                item.status === "approved"
+                                  ? "success"
+                                  : item.status === "rejected"
+                                    ? "danger"
+                                    : "warning"
+                              }
+                            >
+                              {item.status === "approved"
+                                ? t(m.statusApproved)
+                                : item.status === "rejected"
+                                  ? t(m.statusRejected)
+                                  : t(m.statusPending)}
+                            </StatusPill>
+                          </div>
+                        </div>
+                        <p className="whitespace-pre-wrap text-muted-foreground">
+                          {item.content_markdown}
+                        </p>
+                        {item.privacy_precheck_warnings.length > 0 ? (
+                          <ul className="list-disc pl-4 text-[11px] text-app-warning">
+                            {item.privacy_precheck_warnings.map((w) => (
+                              <li key={w}>{w}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                        {canManage && item.status === "pending_approval" ? (
+                          <div className="flex items-center gap-2 pt-1">
+                            <Button
+                              onClick={() =>
+                                void mutations.reviewContribution.mutateAsync({
+                                  botId: effectiveBotId,
+                                  contributionId: item.id,
+                                  body: { decision: "approve" },
+                                })
+                              }
+                              size="compact"
+                              tone="primary"
+                            >
+                              <Icon icon={CheckmarkCircle02Icon} size={13} />
+                              {t(m.approveContribAction)}
+                            </Button>
+                            <Button
+                              onClick={() =>
+                                void mutations.reviewContribution.mutateAsync({
+                                  botId: effectiveBotId,
+                                  contributionId: item.id,
+                                  body: { decision: "reject" },
+                                })
+                              }
+                              size="compact"
+                              tone="danger"
+                            >
+                              {t(m.rejectContribAction)}
+                            </Button>
+                          </div>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </div>
+          ) : null}
+
+          {activeTab === "anti-leak" ? (
+            <div className="grid gap-5 lg:grid-cols-2">
+              <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                <div className="space-y-1">
+                  <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                    <Icon icon={ShieldCheckIcon} size={15} />
+                    {t(m.antiLeakHeading)}
+                  </h3>
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.antiLeakHint)}
+                  </p>
+                </div>
+                {!isAuditor ? (
+                  <form
+                    className="space-y-3"
+                    onSubmit={(e) => void handleRunLeakCheck(e)}
+                  >
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-foreground">
+                        {t(m.roomIdLabel)}
+                      </span>
+                      <input
+                        className={fieldControlClassName}
+                        onChange={(e) => setRoomId(e.target.value)}
+                        placeholder={t(m.roomIdPlaceholder)}
+                        required
+                        value={roomId}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-foreground">
+                        {t(m.candidateBodyLabel)}
+                      </span>
+                      <textarea
+                        className={fieldControlClassName}
+                        onChange={(e) => setCandidateBody(e.target.value)}
+                        placeholder={t(m.candidateBodyPlaceholder)}
+                        required
+                        rows={3}
+                        value={candidateBody}
+                      />
+                    </label>
+                    <Button
+                      disabled={mutations.checkPublicChannel.isPending}
+                      size="compact"
+                      tone="primary"
+                      type="submit"
+                    >
+                      {t(m.runLeakCheckAction)}
+                    </Button>
+                  </form>
+                ) : null}
+
+                {leakCheckResult ? (
+                  <div
+                    className="space-y-2 rounded-xl border border-border bg-muted/30 p-3 text-xs"
+                    data-team-bot-leak-result={leakCheckResult.action}
+                  >
+                    <StatusPill
+                      tone={
+                        leakCheckResult.action === "allowed"
+                          ? "success"
+                          : leakCheckResult.action === "redacted"
+                            ? "warning"
+                            : "danger"
+                      }
+                    >
+                      {leakCheckResult.action === "allowed"
+                        ? t(m.leakResultAllowed)
+                        : leakCheckResult.action === "redacted"
+                          ? t(m.leakResultRedacted)
+                          : t(m.leakResultBlocked)}
+                    </StatusPill>
+                    <p className="text-muted-foreground">
+                      {t(m.protectedMembersMeta, {
+                        count: leakCheckResult.protected_member_count,
+                        matches: leakCheckResult.match_count,
+                      })}
+                    </p>
+                    {leakCheckResult.guidance ? (
+                      <p className="text-foreground">
+                        {leakCheckResult.guidance}
+                      </p>
+                    ) : null}
+                    {leakCheckResult.sanitized_body &&
+                    leakCheckResult.action === "redacted" ? (
+                      <div className="rounded-lg border border-border bg-card p-2">
+                        <p className="text-[11px] font-semibold text-muted-foreground">
+                          {t(m.sanitizedPreviewLabel)}
+                        </p>
+                        <p className="text-foreground">
+                          {leakCheckResult.sanitized_body}
+                        </p>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+
+              <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <Icon icon={ShieldAlertIcon} size={15} />
+                  {t(m.leakAuditHeading)}
+                </h3>
+                {!canManage && !isAuditor ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.leakAuditAdminOnly)}
+                  </p>
+                ) : (leakAuditQuery.data?.items ?? []).length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.leakAuditEmpty)}
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {(leakAuditQuery.data?.items ?? []).map((ev) => (
+                      <li
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 px-3 py-2 text-xs"
+                        key={ev.id}
+                      >
+                        <div className="min-w-0">
+                          <p className="font-mono font-medium text-foreground">
+                            {ev.room_id || "public_room"} ·{" "}
+                            {ev.detector_kinds.join(", ")}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {t(m.protectedMembersMeta, {
+                              count: ev.protected_member_count,
+                              matches: ev.match_count,
+                            })}
+                          </p>
+                        </div>
+                        <StatusPill
+                          tone={ev.action === "blocked" ? "danger" : "warning"}
+                        >
+                          {ev.action}
+                        </StatusPill>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Standalone lazy-loaded Settings page mounted at `/t/:tenantId/settings/team-bots`.
+ */
+export function TeamBotsSettingsPage() {
+  const t = useT();
+  const { tenantId = "" } = useParams();
+  const { client } = useTeamHubRuntime();
+
+  return (
+    <main
+      className="mx-auto flex w-full max-w-5xl flex-col gap-5 pb-8"
+      data-team-bots-page="true"
+    >
+      <header className="space-y-1">
+        <h1 className="text-xl font-semibold text-foreground">
+          {t(m.pageTitle)}
+        </h1>
+        <p className="max-w-3xl text-sm text-muted-foreground">
+          {t(m.pageDescription)}
+        </p>
+      </header>
+      <TeamBotsPanel client={client} tenantId={tenantId} />
+    </main>
+  );
+}

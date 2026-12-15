@@ -9957,6 +9957,642 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/trust-network/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Read local E2EE peer identity, Air-Gap state, Relay binding, and Trusted Person A2A summary counts. */
+    get: operations["getTrustNetworkStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/invites": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List one-time trust invitations created by the authenticated Human. */
+    get: operations["listTrustInvites"];
+    put?: never;
+    /** Create a single-use trust invitation code and scannable QR pairing URI. */
+    post: operations["createTrustInvite"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/invites/{inviteId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        inviteId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke an unused one-time trust invitation. */
+    delete: operations["revokeTrustInvite"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/invites/redeem": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Redeem a peer's one-time invite code or QR URI with explicit local consent. */
+    post: operations["redeemTrustInvite"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/peers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List trusted contacts across pending-consent, active, and revoked states. */
+    get: operations["listTrustPeers"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/peers/{peerId}/consent": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        peerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Explicitly approve or reject a pending trusted peer relationship (mutual consent). */
+    post: operations["respondTrustPeerConsent"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/peers/{peerId}/revoke": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        peerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Immediately revoke trust for a peer, cancel pending disclosures, and block further relay envelopes. */
+    post: operations["revokeTrustPeer"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/sync": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Sync claimed invites and blind E2EE ciphertext packets from Companion Cloud (hard-blocked in Air-Gapped mode). */
+    post: operations["syncTrustNetwork"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/exchanges": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List outbound and inbound E2EE A2A exchanges including disclosures pending local owner approval. */
+    get: operations["listTrustExchanges"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/exchanges/schedule": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Stage a title-free schedule availability negotiation for local owner approval before E2EE dispatch. */
+    post: operations["proposeTrustScheduleAvailability"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/exchanges/file": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Stage a controlled E2EE file transfer with secret scan and SHA-256 hash lock pending local owner approval. */
+    post: operations["proposeTrustFileTransfer"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/exchanges/task-sync": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Stage a collaborative item status sync update pending local owner approval before E2EE dispatch. */
+    post: operations["proposeTrustTaskSync"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/exchanges/{exchangeId}/approve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        exchangeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Explicitly approve an outbound E2EE disclosure (verifying payload SHA-256 lock) or accept an inbound exchange. */
+    post: operations["approveTrustExchange"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/exchanges/{exchangeId}/reject": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        exchangeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Reject an outbound disclosure (0 bytes sent) or decline an incoming peer file/proposal. */
+    post: operations["rejectTrustExchange"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/exchanges/inbound": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Authenticate and decrypt an inbound E2EE A2A ciphertext envelope from an active trusted peer. */
+    post: operations["receiveTrustInboundEnvelope"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/groups": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List strictly isolated temporary multi-person group assistant contexts. */
+    get: operations["listTrustGroups"];
+    put?: never;
+    /** Create an ephemeral multi-person group assistant context strictly isolated from personal memory and local vaults. */
+    post: operations["createTrustGroup"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/groups/{groupId}/messages": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        groupId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read messages inside one strictly isolated temporary group assistant context. */
+    get: operations["listTrustGroupMessages"];
+    put?: never;
+    /** Append a message to an active isolated group assistant context. */
+    post: operations["postTrustGroupMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/trust-network/groups/{groupId}/close": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        groupId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Close and terminate an ephemeral isolated group assistant context. */
+    post: operations["closeTrustGroup"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List shared Enterprise Team Bots visible to the authenticated member's RBAC role and groups. */
+    get: operations["listTeamBots"];
+    put?: never;
+    /** Publish a specialist assistant as a shared Enterprise Team Bot for the organization or selected groups. */
+    post: operations["publishTeamBot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update a shared Team Bot's instructions, skills, team documents, enterprise connectors, visibility, or leak guard mode. */
+    patch: operations["updateTeamBot"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/private/session": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the authenticated member's strictly private 1:1 chat history, preference memories, and personal connectors with a Team Bot. */
+    get: operations["getTeamBotPrivateSession"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/private/sessions/{sessionId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+        sessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read a specific private 1:1 Team Bot session (strictly enforces owner-only isolation; admins, creators, and auditors are denied). */
+    get: operations["getTeamBotPrivateSessionById"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/private/messages": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Send a strictly private 1:1 message to a Team Bot (encrypted at rest under the caller's per-member HKDF key). */
+    post: operations["sendTeamBotPrivateMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/private/memories": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Save or update a personal preference memory private to the caller for this Team Bot. */
+    post: operations["upsertTeamBotPrivateMemory"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/private/memories/{memoryId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+        memoryId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete one of the caller's own private preference memories for this Team Bot. */
+    delete: operations["deleteTeamBotPrivateMemory"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/private/connectors": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Authorize a personal connector strictly scoped to the caller's private 1:1 sessions with this Team Bot. */
+    post: operations["upsertTeamBotPrivateConnector"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/private/connectors/{connectorId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+        connectorId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke a personal connector binding from the caller's private Team Bot context. */
+    delete: operations["deleteTeamBotPrivateConnector"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/public-channel-check": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run the automatic Public-Channel Anti-Leak Guard on a candidate multi-user Room utterance before posting. */
+    post: operations["checkTeamBotPublicChannelMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/knowledge": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List approved shared team knowledge and visible knowledge contribution proposals. */
+    get: operations["listTeamBotKnowledge"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/knowledge/contributions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Submit a reusable workflow/process experience for admin review before promotion into shared Team Bot knowledge. */
+    post: operations["submitTeamBotKnowledgeContribution"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/knowledge/contributions/{contributionId}/review": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+        contributionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Approve (promoting into shared team knowledge) or reject a member knowledge contribution (admins only). */
+    post: operations["reviewTeamBotKnowledgeContribution"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/team-bots/{botId}/leak-audit": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read zero-plaintext public-channel anti-leak enforcement telemetry for a Team Bot. */
+    get: operations["listTeamBotLeakAudit"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -24339,6 +24975,416 @@ export interface components {
       cause: components["schemas"]["RestartResumeShutdownHintCause"];
       reported_at: components["schemas"]["Timestamp"];
       expires_at: components["schemas"]["Timestamp"];
+    };
+    TrustLocalIdentity: {
+      host_id: string;
+      public_key: string;
+      safety_fingerprint: string;
+      display_name: string;
+      require_owner_approval: boolean;
+    };
+    TrustNetworkStatusResponse: {
+      identity: components["schemas"]["TrustLocalIdentity"];
+      air_gapped: boolean;
+      companion_configured: boolean;
+      relay_url: string;
+      active_peer_count: number;
+      pending_consent_count: number;
+      pending_approval_count: number;
+      active_group_count: number;
+    };
+    /** @enum {string} */
+    TrustInviteStatus: "pending" | "claimed" | "revoked" | "expired";
+    TrustInviteRecord: {
+      id: string;
+      invite_code_hash: string;
+      label: string;
+      relay_url: string;
+      status: components["schemas"]["TrustInviteStatus"];
+      /** @description One-time invite code returned only at creation time. */
+      invite_code?: string;
+      /** @description Scannable lingerx://trust-pair URI returned only at creation time. */
+      qr_uri?: string;
+      claimed_by_peer_id?: string;
+      expires_at: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    TrustInviteListResponse: {
+      items: components["schemas"]["TrustInviteRecord"][];
+    };
+    CreateTrustInviteRequest: {
+      label?: string;
+      ttl_minutes?: number;
+    };
+    RedeemTrustInviteRequest: {
+      /** @description One-time LXTP1 invite code or scanned lingerx://trust-pair QR URI. */
+      invite_input: string;
+      display_name?: string;
+    };
+    /** @enum {string} */
+    TrustPeerStatus:
+      | "pending_local_consent"
+      | "pending_remote_consent"
+      | "active"
+      | "revoked";
+    /** @enum {string} */
+    TrustConsentState: "pending" | "approved" | "rejected";
+    TrustPeerRecord: {
+      id: string;
+      peer_host_id: string;
+      peer_public_key: string;
+      display_name: string;
+      safety_fingerprint: string;
+      relay_url: string;
+      status: components["schemas"]["TrustPeerStatus"];
+      local_consent: components["schemas"]["TrustConsentState"];
+      remote_consent: components["schemas"]["TrustConsentState"];
+      require_owner_approval: boolean;
+      /** @description Optional encrypted mutual-consent acceptance blob for offline handoff. */
+      claim_envelope_b64?: string;
+      established_at?: components["schemas"]["Timestamp"];
+      revoked_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    TrustPeerListResponse: {
+      items: components["schemas"]["TrustPeerRecord"][];
+    };
+    RespondTrustPeerConsentRequest: {
+      /** @enum {string} */
+      decision: "approve" | "reject";
+      display_name?: string;
+    };
+    TrustSyncResponse: {
+      claimed_invites: number;
+      received_envelopes: number;
+      synced_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    TrustExchangeDirection: "outbound" | "inbound";
+    /** @enum {string} */
+    TrustProtocolKind: "schedule_availability" | "file_transfer" | "task_sync";
+    /** @enum {string} */
+    TrustExchangeStatus:
+      | "pending_owner_approval"
+      | "approved_and_sent"
+      | "rejected_by_owner"
+      | "blocked_airgap"
+      | "received_pending_accept"
+      | "accepted"
+      | "rejected";
+    TrustExchangeRecord: {
+      id: string;
+      peer_id: string;
+      group_context_id?: string;
+      direction: components["schemas"]["TrustExchangeDirection"];
+      protocol: components["schemas"]["TrustProtocolKind"];
+      status: components["schemas"]["TrustExchangeStatus"];
+      disclosure_summary: string;
+      payload_sha256: string;
+      wire_envelope_b64?: string;
+      file_name?: string;
+      /** Format: int64 */
+      file_size_bytes?: number;
+      file_sha256?: string;
+      payload_preview?: {
+        [key: string]: unknown;
+      };
+      approved_at?: components["schemas"]["Timestamp"];
+      decided_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    TrustExchangeListResponse: {
+      items: components["schemas"]["TrustExchangeRecord"][];
+    };
+    /** @enum {string} */
+    TrustScheduleDecision: "propose" | "counter" | "accept" | "decline";
+    /** @enum {string} */
+    TrustSlotPreference: "preferred" | "available" | "tentative";
+    TrustFreeTimeSlot: {
+      start_at: components["schemas"]["Timestamp"];
+      end_at: components["schemas"]["Timestamp"];
+      preference: components["schemas"]["TrustSlotPreference"];
+    };
+    ProposeTrustScheduleRequest: {
+      peer_id: string;
+      group_context_id?: string;
+      request_id?: string;
+      timezone: string;
+      duration_minutes: number;
+      decision?: components["schemas"]["TrustScheduleDecision"];
+      free_slots: components["schemas"]["TrustFreeTimeSlot"][];
+    };
+    ProposeTrustFileTransferRequest: {
+      peer_id: string;
+      group_context_id?: string;
+      file_name: string;
+      media_type: string;
+      content_base64: string;
+      note?: string;
+    };
+    /** @enum {string} */
+    TrustTaskSyncStatus:
+      | "todo"
+      | "in_progress"
+      | "waiting"
+      | "blocked"
+      | "done"
+      | "cancelled";
+    /** @enum {string} */
+    TrustTaskOwnerSide: "local" | "peer" | "shared";
+    ProposeTrustTaskSyncRequest: {
+      peer_id: string;
+      group_context_id?: string;
+      collab_item_id: string;
+      title: string;
+      status: components["schemas"]["TrustTaskSyncStatus"];
+      owner_side: components["schemas"]["TrustTaskOwnerSide"];
+      /** Format: int64 */
+      revision: number;
+      due_at?: components["schemas"]["Timestamp"];
+      checkpoint_note?: string;
+    };
+    ApproveTrustExchangeRequest: {
+      expected_payload_sha256?: string;
+    };
+    ReceiveTrustInboundEnvelopeRequest: {
+      sender_host_id: string;
+      ciphertext_b64: string;
+      remote_envelope_id?: string;
+    };
+    /** @enum {string} */
+    TrustGroupStatus: "active" | "closed";
+    TrustGroupRecord: {
+      id: string;
+      title: string;
+      purpose: string;
+      member_peer_ids: string[];
+      /** @enum {string} */
+      isolation_mode: "strict_ephemeral";
+      allow_personal_memory: boolean;
+      allow_local_vault: boolean;
+      allow_personal_connectors: boolean;
+      status: components["schemas"]["TrustGroupStatus"];
+      expires_at?: components["schemas"]["Timestamp"];
+      closed_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    TrustGroupListResponse: {
+      items: components["schemas"]["TrustGroupRecord"][];
+    };
+    CreateTrustGroupRequest: {
+      title: string;
+      purpose?: string;
+      member_peer_ids: string[];
+      ttl_hours?: number;
+    };
+    TrustGroupMessageRecord: {
+      id: string;
+      group_context_id: string;
+      sender_label: string;
+      sender_peer_id?: string;
+      body: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    TrustGroupMessageListResponse: {
+      group: components["schemas"]["TrustGroupRecord"];
+      items: components["schemas"]["TrustGroupMessageRecord"][];
+    };
+    PostTrustGroupMessageRequest: {
+      body: string;
+      sender_label?: string;
+    };
+    /** @enum {string} */
+    TeamBotVisibilityScope: "organization" | "groups";
+    /** @enum {string} */
+    TeamBotLeakGuardMode: "strict_block" | "redact_and_audit";
+    /** @enum {string} */
+    TeamBotStatus: "active" | "archived";
+    TeamBotRecord: {
+      id: string;
+      tenant_id: string;
+      org_id?: string;
+      source_agent_actor_id?: string;
+      slug: string;
+      display_name: string;
+      description: string;
+      visibility_scope: components["schemas"]["TeamBotVisibilityScope"];
+      allowed_groups: string[];
+      shared_instructions: string;
+      shared_skill_ids: string[];
+      shared_document_ids: string[];
+      enterprise_connector_ids: string[];
+      leak_guard_mode: components["schemas"]["TeamBotLeakGuardMode"];
+      /** Format: int64 */
+      knowledge_revision: number;
+      approved_knowledge_count: number;
+      pending_contribution_count: number;
+      status: components["schemas"]["TeamBotStatus"];
+      created_by_account_id: string;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    TeamBotListResponse: {
+      caller_role: string;
+      can_manage: boolean;
+      items: components["schemas"]["TeamBotRecord"][];
+    };
+    PublishTeamBotRequest: {
+      source_agent_actor_id?: string;
+      slug: string;
+      display_name: string;
+      description?: string;
+      visibility_scope: components["schemas"]["TeamBotVisibilityScope"];
+      allowed_groups?: string[];
+      shared_instructions: string;
+      shared_skill_ids?: string[];
+      shared_document_ids?: string[];
+      enterprise_connector_ids?: string[];
+      leak_guard_mode?: components["schemas"]["TeamBotLeakGuardMode"];
+    };
+    UpdateTeamBotRequest: {
+      display_name?: string;
+      description?: string;
+      visibility_scope?: components["schemas"]["TeamBotVisibilityScope"];
+      allowed_groups?: string[];
+      shared_instructions?: string;
+      shared_skill_ids?: string[];
+      shared_document_ids?: string[];
+      enterprise_connector_ids?: string[];
+      leak_guard_mode?: components["schemas"]["TeamBotLeakGuardMode"];
+      status?: components["schemas"]["TeamBotStatus"];
+    };
+    TeamBotPrivateMessageRecord: {
+      id: string;
+      session_id: string;
+      /** @enum {string} */
+      sender_role: "member" | "bot";
+      body: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    TeamBotPrivateMemoryRecord: {
+      id: string;
+      memory_key: string;
+      content: string;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    TeamBotPrivateConnectorRecord: {
+      id: string;
+      connector_id: string;
+      connector_label: string;
+      scopes: string[];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    TeamBotPrivateSessionResponse: {
+      session_id: string;
+      team_bot_id: string;
+      encrypted_at_rest: boolean;
+      admin_access_blocked: boolean;
+      messages: components["schemas"]["TeamBotPrivateMessageRecord"][];
+      memories: components["schemas"]["TeamBotPrivateMemoryRecord"][];
+      connectors: components["schemas"]["TeamBotPrivateConnectorRecord"][];
+    };
+    SendTeamBotPrivateMessageRequest: {
+      body: string;
+    };
+    SendTeamBotPrivateMessageResponse: {
+      session_id: string;
+      member_message: components["schemas"]["TeamBotPrivateMessageRecord"];
+      bot_reply: components["schemas"]["TeamBotPrivateMessageRecord"];
+    };
+    UpsertTeamBotPrivateMemoryRequest: {
+      memory_key: string;
+      content: string;
+    };
+    UpsertTeamBotPrivateConnectorRequest: {
+      connector_id: string;
+      connector_label: string;
+      scopes?: string[];
+    };
+    CheckTeamBotPublicChannelRequest: {
+      room_id: string;
+      candidate_body: string;
+      /** @description Existing messages already public in this Room, exempted from private-leak matching. */
+      room_context_bodies?: string[];
+    };
+    /** @enum {string} */
+    TeamBotLeakCheckAction: "allowed" | "blocked" | "redacted";
+    CheckTeamBotPublicChannelResponse: {
+      allowed: boolean;
+      action: components["schemas"]["TeamBotLeakCheckAction"];
+      sanitized_body?: string;
+      detector_kinds: string[];
+      match_count: number;
+      protected_member_count: number;
+      guidance?: string;
+    };
+    TeamBotSharedKnowledgeRecord: {
+      id: string;
+      team_bot_id: string;
+      source_contribution_id?: string;
+      title: string;
+      summary: string;
+      content_markdown: string;
+      tags: string[];
+      approved_by_account_id: string;
+      approved_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    TeamBotKnowledgeContributionStatus:
+      | "pending_approval"
+      | "approved"
+      | "rejected";
+    TeamBotKnowledgeContributionRecord: {
+      id: string;
+      team_bot_id: string;
+      contributor_account_id: string;
+      title: string;
+      summary: string;
+      content_markdown: string;
+      tags: string[];
+      status: components["schemas"]["TeamBotKnowledgeContributionStatus"];
+      privacy_precheck_passed: boolean;
+      privacy_precheck_warnings: string[];
+      reviewed_by_account_id?: string;
+      review_note?: string;
+      reviewed_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    TeamBotKnowledgeListResponse: {
+      shared_knowledge: components["schemas"]["TeamBotSharedKnowledgeRecord"][];
+      contributions: components["schemas"]["TeamBotKnowledgeContributionRecord"][];
+    };
+    SubmitTeamBotKnowledgeContributionRequest: {
+      title: string;
+      summary?: string;
+      content_markdown: string;
+      tags?: string[];
+    };
+    ReviewTeamBotKnowledgeContributionRequest: {
+      /** @enum {string} */
+      decision: "approve" | "reject";
+      edited_content_markdown?: string;
+      review_note?: string;
+    };
+    TeamBotLeakAuditEventRecord: {
+      id: string;
+      team_bot_id: string;
+      room_id: string;
+      /** @enum {string} */
+      action: "blocked" | "redacted";
+      detector_kinds: string[];
+      match_count: number;
+      protected_member_count: number;
+      occurred_at: components["schemas"]["Timestamp"];
+    };
+    TeamBotLeakAuditListResponse: {
+      items: components["schemas"]["TeamBotLeakAuditEventRecord"][];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -42259,6 +43305,1026 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getTrustNetworkStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Trust network status view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustNetworkStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listTrustInvites: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Trust invitation list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustInviteListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createTrustInvite: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["CreateTrustInviteRequest"];
+      };
+    };
+    responses: {
+      /** @description Created one-time trust invitation. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustInviteRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  revokeTrustInvite: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        inviteId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Invitation revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  redeemTrustInvite: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RedeemTrustInviteRequest"];
+      };
+    };
+    responses: {
+      /** @description Peer relationship created in pending mutual-consent state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustPeerRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      410: components["responses"]["Gone"];
+    };
+  };
+  listTrustPeers: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Trusted peers list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustPeerListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  respondTrustPeerConsent: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        peerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RespondTrustPeerConsentRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated peer record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustPeerRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  revokeTrustPeer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        peerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Revoked peer record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustPeerRecord"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  syncTrustNetwork: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sync result counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustSyncResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+    };
+  };
+  listTrustExchanges: {
+    parameters: {
+      query?: {
+        peer_id?: string;
+        status?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Trust A2A exchanges list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustExchangeListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  proposeTrustScheduleAvailability: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ProposeTrustScheduleRequest"];
+      };
+    };
+    responses: {
+      /** @description Exchange staged pending local owner approval. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustExchangeRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  proposeTrustFileTransfer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ProposeTrustFileTransferRequest"];
+      };
+    };
+    responses: {
+      /** @description File transfer staged pending local owner approval. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustExchangeRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  proposeTrustTaskSync: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ProposeTrustTaskSyncRequest"];
+      };
+    };
+    responses: {
+      /** @description Task sync staged pending local owner approval. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustExchangeRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  approveTrustExchange: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        exchangeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["ApproveTrustExchangeRequest"];
+      };
+    };
+    responses: {
+      /** @description Exchange approved and encrypted/dispatched. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustExchangeRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  rejectTrustExchange: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        exchangeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Exchange rejected. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustExchangeRecord"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  receiveTrustInboundEnvelope: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReceiveTrustInboundEnvelopeRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified and decrypted inbound exchange record. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustExchangeRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listTrustGroups: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Isolated group contexts list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustGroupListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createTrustGroup: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateTrustGroupRequest"];
+      };
+    };
+    responses: {
+      /** @description Created isolated group assistant context. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustGroupRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listTrustGroupMessages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        groupId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Group messages and isolation metadata. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustGroupMessageListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  postTrustGroupMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        groupId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PostTrustGroupMessageRequest"];
+      };
+    };
+    responses: {
+      /** @description Group message created. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustGroupMessageRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  closeTrustGroup: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        groupId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Closed group context. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TrustGroupRecord"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listTeamBots: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Visible Team Bots list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  publishTeamBot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PublishTeamBotRequest"];
+      };
+    };
+    responses: {
+      /** @description Published Team Bot. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  updateTeamBot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateTeamBotRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Team Bot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getTeamBotPrivateSession: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Caller's private 1:1 Team Bot session. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotPrivateSessionResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getTeamBotPrivateSessionById: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+        sessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Caller's own private session. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotPrivateSessionResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  sendTeamBotPrivateMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SendTeamBotPrivateMessageRequest"];
+      };
+    };
+    responses: {
+      /** @description Private message and reply persisted. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SendTeamBotPrivateMessageResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  upsertTeamBotPrivateMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpsertTeamBotPrivateMemoryRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved private preference memory. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotPrivateMemoryRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteTeamBotPrivateMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+        memoryId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Private memory deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  upsertTeamBotPrivateConnector: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpsertTeamBotPrivateConnectorRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved personal connector binding. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotPrivateConnectorRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteTeamBotPrivateConnector: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+        connectorId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Personal connector removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  checkTeamBotPublicChannelMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CheckTeamBotPublicChannelRequest"];
+      };
+    };
+    responses: {
+      /** @description Anti-leak check verdict (zero private text echoed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CheckTeamBotPublicChannelResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listTeamBotKnowledge: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Shared knowledge and contribution queue. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotKnowledgeListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  submitTeamBotKnowledgeContribution: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SubmitTeamBotKnowledgeContributionRequest"];
+      };
+    };
+    responses: {
+      /** @description Knowledge contribution queued in pending_approval state. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotKnowledgeContributionRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  reviewTeamBotKnowledgeContribution: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+        contributionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReviewTeamBotKnowledgeContributionRequest"];
+      };
+    };
+    responses: {
+      /** @description Reviewed knowledge contribution record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotKnowledgeContributionRecord"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  listTeamBotLeakAudit: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        botId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Zero-plaintext anti-leak audit records. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TeamBotLeakAuditListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
     };
   };

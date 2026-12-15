@@ -308,6 +308,13 @@ func isAuditorPermittedPath(path, method string) bool {
 	if strings.HasPrefix(path, "/v0/tenants/") && strings.Contains(path, "/enterprise/") {
 		return true
 	}
+	if method == http.MethodGet && strings.HasPrefix(path, "/v0/tenants/") && !strings.Contains(path, "/private") {
+		if strings.HasSuffix(path, "/team-bots") ||
+			strings.HasSuffix(path, "/leak-audit") ||
+			(strings.Contains(path, "/team-bots/") && strings.HasSuffix(path, "/knowledge")) {
+			return true
+		}
+	}
 	return false
 }
 

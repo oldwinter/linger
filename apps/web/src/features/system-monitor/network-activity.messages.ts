@@ -95,6 +95,7 @@ export const networkMessages = defineMessages("networkActivity", {
   catalog: "Search model catalog",
   sync: "Collaboration & sync",
   relay: "E2EE Relay",
+  trustA2A: "Trusted A2A",
   garden: "Public Garden",
   companion: "LingerX Companion",
   publish: "Garden publish",

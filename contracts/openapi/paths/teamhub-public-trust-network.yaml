@@ -1,0 +1,562 @@
+status:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Trusted Person Network]
+    operationId: getTrustNetworkStatus
+    summary: Read local E2EE peer identity, Air-Gap state, Relay binding, and Trusted Person A2A summary counts.
+    responses:
+      "200":
+        description: Trust network status view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustNetworkStatusResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+invites:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Trusted Person Network]
+    operationId: listTrustInvites
+    summary: List one-time trust invitations created by the authenticated Human.
+    responses:
+      "200":
+        description: Trust invitation list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustInviteListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Trusted Person Network]
+    operationId: createTrustInvite
+    summary: Create a single-use trust invitation code and scannable QR pairing URI.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/CreateTrustInviteRequest"
+    responses:
+      "201":
+        description: Created one-time trust invitation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustInviteRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+inviteById:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: inviteId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Trusted Person Network]
+    operationId: revokeTrustInvite
+    summary: Revoke an unused one-time trust invitation.
+    responses:
+      "204":
+        description: Invitation revoked.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+inviteRedeem:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Trusted Person Network]
+    operationId: redeemTrustInvite
+    summary: Redeem a peer's one-time invite code or QR URI with explicit local consent.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/RedeemTrustInviteRequest"
+    responses:
+      "200":
+        description: Peer relationship created in pending mutual-consent state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustPeerRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "410":
+        $ref: "../components/common.yaml#/components/responses/Gone"
+
+peers:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Trusted Person Network]
+    operationId: listTrustPeers
+    summary: List trusted contacts across pending-consent, active, and revoked states.
+    responses:
+      "200":
+        description: Trusted peers list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustPeerListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+peerConsent:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: peerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Trusted Person Network]
+    operationId: respondTrustPeerConsent
+    summary: Explicitly approve or reject a pending trusted peer relationship (mutual consent).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/RespondTrustPeerConsentRequest"
+    responses:
+      "200":
+        description: Updated peer record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustPeerRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+peerRevoke:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: peerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Trusted Person Network]
+    operationId: revokeTrustPeer
+    summary: Immediately revoke trust for a peer, cancel pending disclosures, and block further relay envelopes.
+    responses:
+      "200":
+        description: Revoked peer record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustPeerRecord"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+sync:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Trusted Person Network]
+    operationId: syncTrustNetwork
+    summary: Sync claimed invites and blind E2EE ciphertext packets from Companion Cloud (hard-blocked in Air-Gapped mode).
+    responses:
+      "200":
+        description: Sync result counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustSyncResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+
+exchanges:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Trusted Person Network]
+    operationId: listTrustExchanges
+    summary: List outbound and inbound E2EE A2A exchanges including disclosures pending local owner approval.
+    parameters:
+      - name: peer_id
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Trust A2A exchanges list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustExchangeListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+exchangeSchedule:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Trusted Person Network]
+    operationId: proposeTrustScheduleAvailability
+    summary: Stage a title-free schedule availability negotiation for local owner approval before E2EE dispatch.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/ProposeTrustScheduleRequest"
+    responses:
+      "201":
+        description: Exchange staged pending local owner approval.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustExchangeRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+exchangeFile:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Trusted Person Network]
+    operationId: proposeTrustFileTransfer
+    summary: Stage a controlled E2EE file transfer with secret scan and SHA-256 hash lock pending local owner approval.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/ProposeTrustFileTransferRequest"
+    responses:
+      "201":
+        description: File transfer staged pending local owner approval.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustExchangeRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+
+exchangeTaskSync:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Trusted Person Network]
+    operationId: proposeTrustTaskSync
+    summary: Stage a collaborative item status sync update pending local owner approval before E2EE dispatch.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/ProposeTrustTaskSyncRequest"
+    responses:
+      "201":
+        description: Task sync staged pending local owner approval.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustExchangeRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+exchangeApprove:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: exchangeId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Trusted Person Network]
+    operationId: approveTrustExchange
+    summary: Explicitly approve an outbound E2EE disclosure (verifying payload SHA-256 lock) or accept an inbound exchange.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/ApproveTrustExchangeRequest"
+    responses:
+      "200":
+        description: Exchange approved and encrypted/dispatched.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustExchangeRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+exchangeReject:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: exchangeId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Trusted Person Network]
+    operationId: rejectTrustExchange
+    summary: Reject an outbound disclosure (0 bytes sent) or decline an incoming peer file/proposal.
+    responses:
+      "200":
+        description: Exchange rejected.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustExchangeRecord"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+exchangeInbound:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Trusted Person Network]
+    operationId: receiveTrustInboundEnvelope
+    summary: Authenticate and decrypt an inbound E2EE A2A ciphertext envelope from an active trusted peer.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/ReceiveTrustInboundEnvelopeRequest"
+    responses:
+      "201":
+        description: Verified and decrypted inbound exchange record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustExchangeRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+groups:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Trusted Person Network]
+    operationId: listTrustGroups
+    summary: List strictly isolated temporary multi-person group assistant contexts.
+    responses:
+      "200":
+        description: Isolated group contexts list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustGroupListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Trusted Person Network]
+    operationId: createTrustGroup
+    summary: Create an ephemeral multi-person group assistant context strictly isolated from personal memory and local vaults.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/CreateTrustGroupRequest"
+    responses:
+      "201":
+        description: Created isolated group assistant context.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustGroupRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+groupMessages:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: groupId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Trusted Person Network]
+    operationId: listTrustGroupMessages
+    summary: Read messages inside one strictly isolated temporary group assistant context.
+    responses:
+      "200":
+        description: Group messages and isolation metadata.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustGroupMessageListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Trusted Person Network]
+    operationId: postTrustGroupMessage
+    summary: Append a message to an active isolated group assistant context.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/trust-network.yaml#/components/schemas/PostTrustGroupMessageRequest"
+    responses:
+      "201":
+        description: Group message created.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustGroupMessageRecord"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+groupClose:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: groupId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Trusted Person Network]
+    operationId: closeTrustGroup
+    summary: Close and terminate an ephemeral isolated group assistant context.
+    responses:
+      "200":
+        description: Closed group context.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/trust-network.yaml#/components/schemas/TrustGroupRecord"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

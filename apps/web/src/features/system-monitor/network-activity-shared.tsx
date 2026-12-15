@@ -18,6 +18,7 @@ const names = {
   stream: m.stream,
   sync: m.sync,
   relay: m.relay,
+  trust_a2a: m.trustA2A,
   garden: m.garden,
   companion: m.companion,
   publish: m.publish,

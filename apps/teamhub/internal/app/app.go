@@ -76,6 +76,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/teambot"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/trustnet"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/urlpreview"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicecaptureqa"
@@ -285,6 +287,8 @@ type App struct {
 	composioClient             *composio.Client
 	enterprise                 *ent.Service
 	enterpriseActivityUnreg    func()
+	trustNet                   *trustnet.Service
+	teamBots                   *teambot.Service
 	personalInsights           *personalinsight.Service
 	personalProfile            *personalprofile.Service
 	accountProfiles            *account.ProfileService
@@ -349,6 +353,10 @@ type Deps struct {
 	// Enterprise optionally supplies a pre-built enterprise Service (for
 	// example backed by MemoryRepository in fast unit tests).
 	Enterprise *ent.Service
+	// TrustNetwork optionally supplies a pre-built Trusted Person A2A Service.
+	TrustNetwork *trustnet.Service
+	// TeamBots optionally supplies a pre-built Enterprise Team Bots Service.
+	TeamBots *teambot.Service
 }
 
 // Worker names one part of the background work StartWorkers starts.
@@ -757,6 +765,12 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	}
 	a.registerVaultMirror()
 	if err := a.registerEnterprise(cfg, deps); err != nil {
+		return err
+	}
+	if err := a.registerTrustNetwork(cfg, deps); err != nil {
+		return err
+	}
+	if err := a.registerTeamBots(cfg, deps); err != nil {
 		return err
 	}
 	return nil

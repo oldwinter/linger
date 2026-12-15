@@ -13,6 +13,7 @@ import (
 	"github.com/oldwinter/lingerx-companion-cloud/internal/entitlement"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/gardenhost"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/httpx"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/peerrelay"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/relay"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/syncstore"
@@ -29,6 +30,7 @@ type App struct {
 	Billing      *billing.Service
 	Sync         *syncstore.Service
 	Relay        *relay.Relay
+	PeerRelay    *peerrelay.Service
 	Gardens      *gardenhost.Service
 	handler      http.Handler
 }
@@ -90,11 +92,13 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		txtResolver = gardenhost.NewUDPResolver(cfg.DNSResolverAddr)
 	}
 	gardenSvc := gardenhost.NewService(db, blobs, cfg, txtResolver)
+	peerRelaySvc := peerrelay.NewService(db)
 
 	relaySvc, err := relay.New(relay.Options{
 		Identity:           relayID,
 		DB:                 db,
 		Auth:               authSvc,
+		PeerBlockChecker:   peerRelaySvc.IsPeerBlocked,
 		PublicURL:          cfg.RelayPublicURL,
 		PublicHost:         cfg.RelayPublicHost,
 		SPKIPins:           cfg.RelaySPKIPins,
@@ -132,6 +136,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	billSvc.RegisterRoutes(mux, authSvc)
 	syncSvc.RegisterRoutes(mux, authSvc)
 	relaySvc.RegisterRoutes(mux, authSvc)
+	peerRelaySvc.RegisterRoutes(mux, authSvc)
 	gardenSvc.RegisterRoutes(mux, authSvc)
 
 	return &App{
@@ -144,6 +149,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		Billing:      billSvc,
 		Sync:         syncSvc,
 		Relay:        relaySvc,
+		PeerRelay:    peerRelaySvc,
 		Gardens:      gardenSvc,
 		handler:      gardenSvc.WrapCustomDomain(mux),
 	}, nil

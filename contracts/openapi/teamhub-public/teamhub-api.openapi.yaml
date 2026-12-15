@@ -73,6 +73,10 @@ tags:
     description: On-premises Team Edition organization governance, offline Ed25519 licensing, RBAC and offboarding, SSO/OIDC/LDAP providers, security policy locks, tamper-evident audit exports, and shared inference pool.
   - name: Companion
     description: Local-first LingerX Companion engine for E2EE cross-device sync, Cloud Time Machine snapshots, zero-config Relay, Public Garden publishing, offline Ed25519 entitlements, and Air-Gapped egress protection.
+  - name: Trusted Person Network
+    description: End-to-end encrypted Trusted Person A2A network for mutual-consent peer invites, title-free schedule availability negotiation, controlled E2EE file transfer, task status sync, local owner approval gates, and strictly isolated ephemeral group assistant contexts.
+  - name: Team Bots
+    description: Enterprise intranet shared specialist Team Bots with organization/group RBAC visibility, strictly isolated encrypted per-member 1:1 private contexts, automatic public-channel anti-leak enforcement, and admin-approved shared knowledge promotion.
 security:
   - sessionCookie: []
 paths:
@@ -7893,6 +7897,70 @@ paths:
     $ref: '../paths/teamhub-public-restart-resume.yaml#/tenantRestartResumeSettings'
   /v1/tenants/{tenantId}/restart-resume-shutdown-hint:
     $ref: '../paths/teamhub-public-restart-resume.yaml#/tenantRestartResumeShutdownHint'
+  /v0/tenants/{tenantId}/trust-network/status:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/status'
+  /v0/tenants/{tenantId}/trust-network/invites:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/invites'
+  /v0/tenants/{tenantId}/trust-network/invites/{inviteId}:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/inviteById'
+  /v0/tenants/{tenantId}/trust-network/invites/redeem:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/inviteRedeem'
+  /v0/tenants/{tenantId}/trust-network/peers:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/peers'
+  /v0/tenants/{tenantId}/trust-network/peers/{peerId}/consent:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/peerConsent'
+  /v0/tenants/{tenantId}/trust-network/peers/{peerId}/revoke:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/peerRevoke'
+  /v0/tenants/{tenantId}/trust-network/sync:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/sync'
+  /v0/tenants/{tenantId}/trust-network/exchanges:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/exchanges'
+  /v0/tenants/{tenantId}/trust-network/exchanges/schedule:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/exchangeSchedule'
+  /v0/tenants/{tenantId}/trust-network/exchanges/file:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/exchangeFile'
+  /v0/tenants/{tenantId}/trust-network/exchanges/task-sync:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/exchangeTaskSync'
+  /v0/tenants/{tenantId}/trust-network/exchanges/{exchangeId}/approve:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/exchangeApprove'
+  /v0/tenants/{tenantId}/trust-network/exchanges/{exchangeId}/reject:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/exchangeReject'
+  /v0/tenants/{tenantId}/trust-network/exchanges/inbound:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/exchangeInbound'
+  /v0/tenants/{tenantId}/trust-network/groups:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/groups'
+  /v0/tenants/{tenantId}/trust-network/groups/{groupId}/messages:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/groupMessages'
+  /v0/tenants/{tenantId}/trust-network/groups/{groupId}/close:
+    $ref: '../paths/teamhub-public-trust-network.yaml#/groupClose'
+  /v0/tenants/{tenantId}/team-bots:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/bots'
+  /v0/tenants/{tenantId}/team-bots/{botId}:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/botById'
+  /v0/tenants/{tenantId}/team-bots/{botId}/private/session:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/privateSession'
+  /v0/tenants/{tenantId}/team-bots/{botId}/private/sessions/{sessionId}:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/privateSessionById'
+  /v0/tenants/{tenantId}/team-bots/{botId}/private/messages:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/privateMessages'
+  /v0/tenants/{tenantId}/team-bots/{botId}/private/memories:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/privateMemories'
+  /v0/tenants/{tenantId}/team-bots/{botId}/private/memories/{memoryId}:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/privateMemoryById'
+  /v0/tenants/{tenantId}/team-bots/{botId}/private/connectors:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/privateConnectors'
+  /v0/tenants/{tenantId}/team-bots/{botId}/private/connectors/{connectorId}:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/privateConnectorById'
+  /v0/tenants/{tenantId}/team-bots/{botId}/public-channel-check:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/publicChannelCheck'
+  /v0/tenants/{tenantId}/team-bots/{botId}/knowledge:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/knowledge'
+  /v0/tenants/{tenantId}/team-bots/{botId}/knowledge/contributions:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/knowledgeContributions'
+  /v0/tenants/{tenantId}/team-bots/{botId}/knowledge/contributions/{contributionId}/review:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/knowledgeContributionReview'
+  /v0/tenants/{tenantId}/team-bots/{botId}/leak-audit:
+    $ref: '../paths/teamhub-public-team-bots.yaml#/leakAudit'
 components:
   schemas:
     EnterpriseErrorCode:

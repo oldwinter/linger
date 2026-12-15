@@ -33,10 +33,11 @@ type principal struct {
 	Session store.GetActiveSessionRow
 	// Token holds the digest of the session token so established SSE connections can revalidate the session; the server never persists the raw token.
 	Token []byte
-	// OrgID, OrgRole, and MemberStatus are populated in enterprise mode only.
-	OrgID        string
-	OrgRole      string
-	MemberStatus string
+	// OrgID, OrgRole, OrgDepartment, and MemberStatus are populated in enterprise mode only.
+	OrgID         string
+	OrgRole       string
+	OrgDepartment string
+	MemberStatus  string
 }
 
 // inSpace reports whether tenantID names the signed-in Human's Space. A valid
@@ -237,6 +238,7 @@ func (a *App) requireSession() gin.HandlerFunc {
 			}
 			resolved.OrgID = pm.OrgID
 			resolved.OrgRole = pm.Role
+			resolved.OrgDepartment = pm.Department
 			resolved.MemberStatus = pm.Status
 		}
 		c.Set(principalKey, resolved)

@@ -142,6 +142,7 @@ type PrincipalMembership struct {
 	AccountID    string
 	ActorID      string
 	Role         string
+	Department   string
 	Status       string
 	SeatOccupied bool
 }
