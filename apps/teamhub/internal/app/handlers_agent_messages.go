@@ -9,13 +9,13 @@ import (
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
-func (a *App) agentHistoryReader(c *gin.Context) (agentmessages.Reader, bool) {
-	principal, ok := a.authenticatePublicAgentFile(c)
+func (a *App) agentHistoryReader(c *gin.Context, action string) (agentmessages.Reader, bool) {
+	principal, ok := a.authorizeAgentAction(c, action)
 	return agentmessages.Reader{TenantID: principal.TenantID, ActorID: principal.AgentActorID}, ok
 }
 
 func (a *App) searchAgentHistoryMessages(c *gin.Context) {
-	reader, ok := a.agentHistoryReader(c)
+	reader, ok := a.agentHistoryReader(c, "search_agent_messages")
 	if !ok {
 		return
 	}
@@ -63,7 +63,7 @@ func (a *App) writeAgentHistoryError(c *gin.Context, err error) bool {
 
 // readAgentHistoryMessages is the single business read for all new CLI modes.
 func (a *App) readAgentHistoryMessages(c *gin.Context) {
-	reader, ok := a.agentHistoryReader(c)
+	reader, ok := a.agentHistoryReader(c, "read_agent_messages")
 	if !ok {
 		return
 	}

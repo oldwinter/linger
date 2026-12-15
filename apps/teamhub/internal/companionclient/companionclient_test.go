@@ -386,9 +386,10 @@ func TestE2EESyncChunkDedupRecoveryUnlockAndZeroKnowledge(t *testing.T) {
 	)
 
 	svc := NewService(repo, box, Options{
-		ActivityLedger:         ledger,
-		Adapters:               []SyncSourceAdapter{adapter},
-		ExtraEntitlementPubKey: map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+		ActivityLedger:               ledger,
+		Adapters:                     []SyncSourceAdapter{adapter},
+		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+		AllowPrivateEndpointsForTest: true,
 	})
 	ctx := ledger.WithScope(context.Background(), networkactivity.Scope{Owner: "acct_1"}, nil)
 
@@ -451,7 +452,7 @@ func TestE2EESyncChunkDedupRecoveryUnlockAndZeroKnowledge(t *testing.T) {
 
 	// Second device unlocks same vault from 24-word recovery phrase.
 	repo2 := NewMemoryRepository()
-	svc2 := NewService(repo2, box, Options{ActivityLedger: ledger})
+	svc2 := NewService(repo2, box, Options{ActivityLedger: ledger, AllowPrivateEndpointsForTest: true})
 	_, _ = svc2.UpdateConfig(ctx, "ten_1", "acct_2", UpdateConfigInput{
 		EndpointURL: strPtr(cloud.server.URL),
 		Mode:        strPtr(ModeSelfHosted),
@@ -490,9 +491,10 @@ func TestSyncCASConflictPreservesLosslessConflictCopyAndResolves(t *testing.T) {
 	repoA := NewMemoryRepository()
 	adapterA := newMemorySyncAdapter("wiki", SyncFile{Path: "wiki/notes/plan.md", Content: []byte("# Plan v1\n"), UpdatedAt: time.Now().UTC()})
 	svcA := NewService(repoA, box, Options{
-		Adapters:               []SyncSourceAdapter{adapterA},
-		ExtraEntitlementPubKey: map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
-		Clock:                  func() time.Time { return time.Date(2026, 12, 13, 10, 20, 30, 0, time.UTC) },
+		Adapters:                     []SyncSourceAdapter{adapterA},
+		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+		Clock:                        func() time.Time { return time.Date(2026, 12, 13, 10, 20, 30, 0, time.UTC) },
+		AllowPrivateEndpointsForTest: true,
 	})
 	ctx := context.Background()
 	_, _ = svcA.UpdateConfig(ctx, "ten_1", "acct_a", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
@@ -509,7 +511,7 @@ func TestSyncCASConflictPreservesLosslessConflictCopyAndResolves(t *testing.T) {
 	// Device B unlocks same vault, starts at baseRes, edits plan.md and pushes commit v2.
 	repoB := NewMemoryRepository()
 	adapterB := newMemorySyncAdapter("wiki", SyncFile{Path: "wiki/notes/plan.md", Content: []byte("# Plan from Device B\n"), UpdatedAt: time.Now().UTC()})
-	svcB := NewService(repoB, box, Options{Adapters: []SyncSourceAdapter{adapterB}})
+	svcB := NewService(repoB, box, Options{Adapters: []SyncSourceAdapter{adapterB}, AllowPrivateEndpointsForTest: true})
 	_, _ = svcB.UpdateConfig(ctx, "ten_1", "acct_b", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
 	_, _ = svcB.Authenticate(ctx, "ten_1", "acct_b", AuthInput{Action: "login", Email: "a@example.com", Password: "password1234"})
 	stB, _, _ := repoB.GetClientState(ctx, "ten_1", "acct_b")
@@ -576,7 +578,7 @@ func TestTimeMachineRollbackCreatesMandatoryPreRollbackSnapshot(t *testing.T) {
 	repo := NewMemoryRepository()
 	adapter := newMemorySyncAdapter("wiki", SyncFile{Path: "wiki/topics/note.md", Content: []byte("version-1"), UpdatedAt: time.Now().UTC()})
 
-	svc := NewService(repo, box, Options{Adapters: []SyncSourceAdapter{adapter}})
+	svc := NewService(repo, box, Options{Adapters: []SyncSourceAdapter{adapter}, AllowPrivateEndpointsForTest: true})
 	ctx := context.Background()
 	_, _ = svc.UpdateConfig(ctx, "ten_1", "acct_1", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
 	_, _ = svc.Authenticate(ctx, "ten_1", "acct_1", AuthInput{Action: "login", Email: "a@example.com", Password: "password1234"})
@@ -632,7 +634,7 @@ func TestGardenStaticBuilderSecurityCSPZeroCDNAndCloudPublish(t *testing.T) {
 	ledger := &networkactivity.Ledger{}
 	box := testBox(t)
 	repo := NewMemoryRepository()
-	svc := NewService(repo, box, Options{ActivityLedger: ledger})
+	svc := NewService(repo, box, Options{ActivityLedger: ledger, AllowPrivateEndpointsForTest: true})
 	ctx := ledger.WithScope(context.Background(), networkactivity.Scope{Owner: "acct_g"}, nil)
 
 	// 1. Secret in approved page MUST hard-block with ErrGardenBlocked and make 0 outbound calls.
@@ -752,8 +754,9 @@ func TestAirGappedHardBlocksAllOutboundWithZeroBytesAndBlockedLedgerEvents(t *te
 	adapter := newMemorySyncAdapter("wiki", SyncFile{Path: "wiki/topics/a.md", Content: []byte("hello"), UpdatedAt: time.Now().UTC()})
 
 	svc := NewService(repo, box, Options{
-		ActivityLedger: ledger,
-		Adapters:       []SyncSourceAdapter{adapter},
+		ActivityLedger:               ledger,
+		Adapters:                     []SyncSourceAdapter{adapter},
+		AllowPrivateEndpointsForTest: true,
 	})
 	ctx := ledger.WithScope(context.Background(), networkactivity.Scope{Owner: "acct_air"}, nil)
 
@@ -822,9 +825,10 @@ func TestSyncThreeWayConflictDetectionWithoutManualVectorClockBump(t *testing.T)
 	repoA := NewMemoryRepository()
 	adapterA := newMemorySyncAdapter("wiki", SyncFile{Path: "wiki/notes/shared.md", Content: []byte("# Shared v1\n"), UpdatedAt: time.Now().UTC()})
 	svcA := NewService(repoA, box, Options{
-		Adapters:               []SyncSourceAdapter{adapterA},
-		ExtraEntitlementPubKey: map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
-		Clock:                  func() time.Time { return time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC) },
+		Adapters:                     []SyncSourceAdapter{adapterA},
+		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+		Clock:                        func() time.Time { return time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC) },
+		AllowPrivateEndpointsForTest: true,
 	})
 	_, _ = svcA.UpdateConfig(ctx, "ten_1", "acct_a", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
 	_, _ = svcA.Authenticate(ctx, "ten_1", "acct_a", AuthInput{Action: "login", Email: "two@example.com", Password: "password1234"})
@@ -840,8 +844,9 @@ func TestSyncThreeWayConflictDetectionWithoutManualVectorClockBump(t *testing.T)
 	repoB := NewMemoryRepository()
 	adapterB := newMemorySyncAdapter("wiki")
 	svcB := NewService(repoB, box, Options{
-		Adapters: []SyncSourceAdapter{adapterB},
-		Clock:    func() time.Time { return time.Date(2026, 12, 13, 14, 5, 0, 0, time.UTC) },
+		Adapters:                     []SyncSourceAdapter{adapterB},
+		Clock:                        func() time.Time { return time.Date(2026, 12, 13, 14, 5, 0, 0, time.UTC) },
+		AllowPrivateEndpointsForTest: true,
 	})
 	_, _ = svcB.UpdateConfig(ctx, "ten_1", "acct_b", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
 	_, _ = svcB.Authenticate(ctx, "ten_1", "acct_b", AuthInput{Action: "login", Email: "two@example.com", Password: "password1234"})

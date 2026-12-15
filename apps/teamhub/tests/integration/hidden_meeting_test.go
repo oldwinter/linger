@@ -78,20 +78,41 @@ func TestHidingAMeetingIsPerHumanAndKeepsTheCapture(t *testing.T) {
 	const sharedRoomID = "room_shared_hidden_meeting"
 	const sharedCaptureID = "capture_shared_meeting"
 	if _, err := env.pool.Exec(t.Context(), `
-		INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'Shared Meeting Room',$3);
+		INSERT INTO rooms(id,tenant_id,name,created_by_actor_id)
+		VALUES($1,$2,'Shared Meeting Room',$3)
+	`, sharedRoomID, acmeTenant, aliceActorID); err != nil {
+		t.Fatalf("seed shared room: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
 		INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
 			($1,$2,$3,'owner',$3),
-			($1,$2,$4,'member',$3);
-		INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status) VALUES
-			('doc_shared_audio',$2,'Audio','markdown',$3,'human',$3,'human','active');
-		INSERT INTO document_versions(id,tenant_id,document_id,version_number,filename,representation_format,media_type,size_bytes,sha256,content_object_id,source,created_by_actor_id) VALUES
-			('ver_shared_audio',$2,'doc_shared_audio',1,'audio.m4a','markdown','text/markdown',1,repeat('a',64),'obj_shared_audio','ordinary_upload',$3);
-		INSERT INTO voice_sessions(id,tenant_id,room_id,created_by_actor_id,status,purpose,provider_room_name,participant_identity,closed_at) VALUES
-			('voice_shared_meeting',$2,$1,$3,'closed','hardware_control','shared-meeting-room','shared-participant',now());
-		INSERT INTO capture_sessions(id,tenant_id,room_id,created_by_actor_id,status,voice_session_id,document_id,document_version_id,requested_transcript_start_offset_ms,quick_notes_state,quick_notes) VALUES
-			($5,$2,$1,$3,'finalized','voice_shared_meeting','doc_shared_audio','ver_shared_audio',0,'ready','{"title":"Shared Sync"}'::jsonb);
-	`, sharedRoomID, acmeTenant, aliceActorID, bobActorID, sharedCaptureID); err != nil {
-		t.Fatalf("seed shared meeting: %v", err)
+			($1,$2,$4,'member',$3)
+	`, sharedRoomID, acmeTenant, aliceActorID, bobActorID); err != nil {
+		t.Fatalf("seed shared room members: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+		VALUES('doc_shared_audio',$1,'Audio','markdown',$2,'human',$2,'human','active')
+	`, acmeTenant, aliceActorID); err != nil {
+		t.Fatalf("seed shared audio document: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO document_versions(id,tenant_id,document_id,version_number,filename,representation_format,media_type,size_bytes,sha256,content_object_id,source,created_by_actor_id)
+		VALUES('ver_shared_audio',$1,'doc_shared_audio',1,'audio.m4a','markdown','text/markdown',1,repeat('a',64),'obj_shared_audio','ordinary_upload',$2)
+	`, acmeTenant, aliceActorID); err != nil {
+		t.Fatalf("seed shared audio document version: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO voice_sessions(id,tenant_id,room_id,created_by_actor_id,status,purpose,provider_room_name,participant_identity,closed_at)
+		VALUES('voice_shared_meeting',$1,$2,$3,'closed','hardware_control','shared-meeting-room','shared-participant',now())
+	`, acmeTenant, sharedRoomID, aliceActorID); err != nil {
+		t.Fatalf("seed shared voice session: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO capture_sessions(id,tenant_id,room_id,created_by_actor_id,status,voice_session_id,document_id,document_version_id,requested_transcript_start_offset_ms,quick_notes_state,quick_notes)
+		VALUES($1,$2,$3,$4,'finalized','voice_shared_meeting','doc_shared_audio','ver_shared_audio',0,'ready','{"title":"Shared Sync"}'::jsonb)
+	`, sharedCaptureID, acmeTenant, sharedRoomID, aliceActorID); err != nil {
+		t.Fatalf("seed shared capture session: %v", err)
 	}
 
 	if status, _, body := env.request(alice, http.MethodDelete, path+sharedCaptureID, nil, ""); status != http.StatusNoContent {

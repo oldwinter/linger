@@ -80,12 +80,6 @@
     "recovery-coordinator:resolve-activation-mode-try-boundary"
   ],
   "teamhub_taint_and_global_rbac_legacy_gaps": [
-    "action-policy:get_webhook",
-    "action-policy:list_webhook_deliveries",
-    "action-policy:list_webhooks",
-    "agent-messages:external-non-owner-guard",
-    "agent-skills:publish-external-non-owner-guard",
-    "agentauth:legacy-header-omission-non-stage1-taint",
     "enterprise-rbac:local-airgap-write",
     "enterprise-rbac:local-runtime-modules-write",
     "enterprise-rbac:mobile-relays-global-write"
@@ -101,15 +95,7 @@
     "livekit-proxy:arbitrary-access-token-bypass",
     "livekit-proxy:unrestricted-http-method-and-path"
   ],
-  "teamhub_companion_ssrf_and_doc_idor_legacy_gaps": [
-    "companion-dos:global-unscoped-airgap",
-    "companion-ssrf:cloud-http-netaddr-no-redirect",
-    "companion-ssrf:endpoint-netaddr-validation",
-    "teamhub-doc-idor:go-can-read-in-tx",
-    "teamhub-doc-idor:go-current-actor-access-agent-blanket",
-    "teamhub-doc-idor:go-current-actor-access-human-blanket",
-    "teamhub-doc-idor:sql-resolve-human-document-access-v2"
-  ],
+  "teamhub_companion_ssrf_and_doc_idor_legacy_gaps": [],
   "daemon_worktree_precheck_sweep_legacy_gaps": [
     "herdr-worktree:workspace-grant-and-symlink-confinement",
     "precheck-git:positional-arg-confine-path",

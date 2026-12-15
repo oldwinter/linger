@@ -16,6 +16,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companioncrypto"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -32,15 +33,40 @@ type CloudClient struct {
 	relayClient  *http.Client
 }
 
-// NewCloudClient builds a CloudClient whose outbound HTTP transports wrap base
-// with networkactivity.GuardedServerTransport tagged by source (sync, garden,
-// relay) and enforced by allow.
+// NewCloudClient builds a CloudClient whose outbound HTTP transports enforce
+// netaddr.PolicyPublicOnly SSRF protection, disable 3xx redirect following,
+// and wrap base with Air-Gapped + networkactivity.GuardedServerTransport.
 func NewCloudClient(base http.RoundTripper, ledger *networkactivity.Ledger, allow func(context.Context, networkactivity.Event) bool) *CloudClient {
+	return NewCloudClientWithPolicy(base, ledger, allow, netaddr.PolicyPublicOnly)
+}
+
+// NewCloudClientWithPolicy builds a CloudClient using the supplied netaddr
+// dial policy while unconditionally blocking 3xx redirects. Production callers
+// should use NewCloudClient (netaddr.PolicyPublicOnly).
+func NewCloudClientWithPolicy(
+	base http.RoundTripper,
+	ledger *networkactivity.Ledger,
+	allow func(context.Context, networkactivity.Event) bool,
+	policy netaddr.DialPolicy,
+) *CloudClient {
+	transport := base
+	if transport == nil {
+		transport = netaddr.NewHTTPClient(netaddr.ClientOptions{
+			Policy:  policy,
+			Timeout: defaultCloudHTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}).Transport
+	}
 	makeClient := func(source, kind string) *http.Client {
-		guarded := airgap.WrapTransport(base, ledger, source, kind)
+		guarded := airgap.WrapTransport(transport, ledger, source, kind)
 		return &http.Client{
 			Timeout:   defaultCloudHTTPTimeout,
 			Transport: networkactivity.GuardedServerTransport(guarded, ledger, source, kind, allow),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 	return &CloudClient{

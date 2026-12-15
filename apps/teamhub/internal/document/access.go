@@ -26,18 +26,16 @@ const humanVisibleBindingsSQL = `
    AND ((binding.binding_kind='room' AND room.deletion_started_at IS NULL)
      OR binding.binding_kind='task')`
 
-// CanReadInTx applies the read rule of Get without loading the Document: the
-// Space's Human reads every active Document of the Space.
+// CanReadInTx applies the read rule of Get without loading the Document by
+// delegating to resolve_human_document_access_v2.
 func CanReadInTx(ctx context.Context, tx pgx.Tx, accountID, documentID string) (bool, error) {
 	if tx == nil || accountID == "" || documentID == "" {
 		return false, ErrInvalidInput
 	}
 	var readable bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM documents document
-		JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
-		 AND principal.tenant_id=document.tenant_id
-		WHERE document.id=$2 AND document.status='active')`,
+		SELECT 1 FROM resolve_human_document_access_v2($1, $2) access
+		WHERE access.can_read)`,
 		accountID, documentID).Scan(&readable)
 	return readable, err
 }
@@ -428,6 +426,7 @@ func actorsWithoutWriteAccess(
 		SELECT document.id AS document_id,
 		       document.tenant_id,
 		       document.owner_actor_id,
+		       document.owner_actor_kind,
 		       EXISTS(SELECT 1 FROM document_context_bindings binding
 		         WHERE binding.document_id=document.id AND binding.tenant_id=document.tenant_id
 		           AND binding.binding_kind='wiki_page') AS is_wiki_page
@@ -437,6 +436,7 @@ func actorsWithoutWriteAccess(
 	), task_items AS (
 		SELECT doc.document_id,
 		       doc.is_wiki_page,
+		       binding.role AS binding_role,
 		       item.id AS work_item_id,
 		       item.tenant_id,
 		       item.created_by_actor_id,
@@ -456,9 +456,43 @@ func actorsWithoutWriteAccess(
 		SELECT doc.document_id,target.actor_id
 		FROM doc_state doc
 		JOIN target_actors target ON true
+		JOIN actors human
+		  ON human.id=target.actor_id AND human.tenant_id=doc.tenant_id AND human.kind='human'
+		JOIN agent_registrations owner_reg
+		  ON owner_reg.actor_id=doc.owner_actor_id AND owner_reg.tenant_id=doc.tenant_id
+		 AND (owner_reg.created_by_actor_id=human.id
+		      OR owner_reg.represented_human_actor_id=human.id
+		      OR owner_reg.user_artifact_owner_actor_id=human.id)
+		WHERE NOT doc.is_wiki_page AND doc.owner_actor_kind='agent'
+		UNION
+		SELECT doc.document_id,target.actor_id
+		FROM doc_state doc
+		JOIN target_actors target ON true
 		JOIN agent_registrations registration
 		  ON registration.actor_id=target.actor_id AND registration.tenant_id=doc.tenant_id
 		 AND registration.status='active'
+		WHERE NOT doc.is_wiki_page
+		  AND (
+		      doc.owner_actor_id IN (
+		          registration.created_by_actor_id,
+		          registration.represented_human_actor_id,
+		          registration.user_artifact_owner_actor_id
+		      )
+		      OR (doc.owner_actor_kind='agent' AND EXISTS (
+		          SELECT 1 FROM agent_registrations owner_reg
+		          WHERE owner_reg.actor_id=doc.owner_actor_id AND owner_reg.tenant_id=doc.tenant_id
+		            AND (owner_reg.created_by_actor_id=registration.created_by_actor_id
+		                 OR (owner_reg.user_artifact_owner_actor_id IS NOT NULL
+		                     AND owner_reg.user_artifact_owner_actor_id=registration.user_artifact_owner_actor_id))
+		      ))
+		  )
+		UNION
+		SELECT doc.document_id,target.actor_id
+		FROM doc_state doc
+		JOIN document_direct_collaborators collaborator
+		  ON collaborator.document_id=doc.document_id AND collaborator.tenant_id=doc.tenant_id
+		 AND collaborator.status='active' AND collaborator.role IN ('editor','manager')
+		JOIN target_actors target ON target.actor_id=collaborator.target_actor_id
 		WHERE NOT doc.is_wiki_page
 		UNION
 		SELECT doc.document_id,target.actor_id
@@ -477,17 +511,23 @@ func actorsWithoutWriteAccess(
 		UNION
 		SELECT doc.document_id,target.actor_id
 		FROM doc_state doc
-		JOIN target_actors target ON true
-		JOIN actors human
-		  ON human.id=target.actor_id AND human.tenant_id=doc.tenant_id AND human.kind='human'
+		JOIN document_context_bindings binding
+		  ON binding.document_id=doc.document_id AND binding.tenant_id=doc.tenant_id
+		 AND binding.status='active' AND binding.binding_kind='wiki_source'
+		JOIN personal_wikis wiki
+		  ON wiki.id=binding.wiki_id AND wiki.tenant_id=binding.tenant_id
+		 AND wiki.deleted_at IS NULL
+		JOIN target_actors target ON target.actor_id=wiki.owner_actor_id
 		WHERE NOT doc.is_wiki_page
 		UNION
 		SELECT item.document_id,target.actor_id
 		FROM task_items item
 		JOIN target_actors target ON true
-		JOIN actors agent
-		  ON agent.id=target.actor_id AND agent.tenant_id=item.tenant_id AND agent.kind='agent'
-		WHERE item.open AND NOT item.is_wiki_page
+		JOIN actors participant
+		  ON participant.id=target.actor_id AND participant.tenant_id=item.tenant_id
+		WHERE NOT item.is_wiki_page
+		  AND ((participant.kind='agent' AND item.open)
+		       OR (participant.kind='human' AND item.binding_role IN ('editor','manager')))
 		  AND (
 		      item.created_by_actor_id=target.actor_id
 		      OR EXISTS (SELECT 1 FROM work_item_assignments assignment
@@ -536,22 +576,24 @@ func incrementPermissionCount(ctx context.Context, tx pgx.Tx, documentID string)
 }
 
 // currentActorAccess derives the Actor's current Document capabilities from
-// every access source.
+// explicit ownership, sponsor-owned Agent ownership, direct shares, active
+// Room/Wiki Context Bindings, and Task participation.
 func currentActorAccess(
 	ctx context.Context,
 	tx pgx.Tx,
 	tenantID, documentID, actorID string,
 ) (actorAccess, error) {
-	// Only settlement writes a Wiki page: owning one, as its
-	// generator does, and a Wiki page binding both give read access only. The
-	// Space's Human and its Agents read and write every other active Document.
+	// Only settlement writes a Wiki page: owning one, as its generator does,
+	// and a Wiki page binding both give read access only. Other active
+	// Documents require explicit ownership, sponsor relationship, direct share,
+	// active Room/Wiki binding, or Work Item participation.
 	var access actorAccess
 	err := tx.QueryRow(ctx, `WITH wiki_page AS (
 		SELECT EXISTS(SELECT 1 FROM document_context_bindings binding
 		  WHERE binding.document_id=$1 AND binding.tenant_id=$2
 		    AND binding.binding_kind='wiki_page') AS value
 	), task_items AS (
-		SELECT item.id,item.tenant_id,item.created_by_actor_id,
+		SELECT item.id,item.tenant_id,item.created_by_actor_id,binding.role AS binding_role,
 		       item.archived_at IS NULL AND item.state<>'resolved' AS open
 		FROM document_context_bindings binding
 		JOIN documents document ON document.id=binding.document_id
@@ -567,9 +609,43 @@ func currentActorAccess(
 		UNION ALL
 		SELECT true,NOT wiki_page.value
 		FROM documents document CROSS JOIN wiki_page
+		JOIN actors human ON human.id=$3 AND human.tenant_id=document.tenant_id AND human.kind='human'
+		JOIN agent_registrations owner_reg
+		  ON owner_reg.actor_id=document.owner_actor_id
+		 AND owner_reg.tenant_id=document.tenant_id
+		 AND (owner_reg.created_by_actor_id=human.id
+		      OR owner_reg.represented_human_actor_id=human.id
+		      OR owner_reg.user_artifact_owner_actor_id=human.id)
+		WHERE document.id=$1 AND document.tenant_id=$2 AND document.status='active'
+		 AND document.owner_actor_kind='agent'
+		UNION ALL
+		SELECT true,NOT wiki_page.value
+		FROM documents document CROSS JOIN wiki_page
 		JOIN agent_registrations registration ON registration.actor_id=$3
 		 AND registration.tenant_id=document.tenant_id AND registration.status='active'
 		WHERE document.id=$1 AND document.tenant_id=$2 AND document.status='active'
+		 AND (
+		     document.owner_actor_id IN (
+		         registration.created_by_actor_id,
+		         registration.represented_human_actor_id,
+		         registration.user_artifact_owner_actor_id
+		     )
+		     OR (document.owner_actor_kind='agent' AND EXISTS (
+		         SELECT 1 FROM agent_registrations owner_reg
+		         WHERE owner_reg.actor_id=document.owner_actor_id
+		           AND owner_reg.tenant_id=document.tenant_id
+		           AND (owner_reg.created_by_actor_id=registration.created_by_actor_id
+		                OR (owner_reg.user_artifact_owner_actor_id IS NOT NULL
+		                    AND owner_reg.user_artifact_owner_actor_id=registration.user_artifact_owner_actor_id))
+		     ))
+		 )
+		UNION ALL
+		SELECT true,collaborator.role IN ('editor','manager') AND NOT wiki_page.value
+		FROM document_direct_collaborators collaborator CROSS JOIN wiki_page
+		JOIN documents document ON document.id=collaborator.document_id
+		 AND document.tenant_id=collaborator.tenant_id AND document.status='active'
+		WHERE collaborator.document_id=$1 AND collaborator.tenant_id=$2
+		 AND collaborator.target_actor_id=$3 AND collaborator.status='active'
 		UNION ALL
 		SELECT true,binding.role IN ('editor','manager') AND NOT wiki_page.value
 		FROM document_context_bindings binding CROSS JOIN wiki_page
@@ -581,14 +657,22 @@ func currentActorAccess(
 		WHERE binding.document_id=$1 AND binding.tenant_id=$2 AND binding.status='active'
 		 AND binding.binding_kind='room' AND room.deletion_started_at IS NULL
 		UNION ALL
-		SELECT true,NOT wiki_page.value
-		FROM documents document CROSS JOIN wiki_page
-		JOIN actors human ON human.id=$3 AND human.tenant_id=document.tenant_id AND human.kind='human'
-		WHERE document.id=$1 AND document.tenant_id=$2 AND document.status='active'
+		SELECT true,binding.binding_kind='wiki_source' AND NOT wiki_page.value
+		FROM document_context_bindings binding CROSS JOIN wiki_page
+		JOIN documents document ON document.id=binding.document_id
+		 AND document.tenant_id=binding.tenant_id AND document.status='active'
+		JOIN personal_wikis wiki ON wiki.id=binding.wiki_id
+		 AND wiki.tenant_id=binding.tenant_id AND wiki.deleted_at IS NULL
+		 AND wiki.owner_actor_id=$3
+		WHERE binding.document_id=$1 AND binding.tenant_id=$2 AND binding.status='active'
+		 AND binding.binding_kind IN ('wiki_source','wiki_page')
 		UNION ALL
-		SELECT true,item.open AND NOT wiki_page.value
+		SELECT true,
+		       ((participant.kind='agent' AND item.open)
+		        OR (participant.kind='human' AND item.binding_role IN ('editor','manager')))
+		       AND NOT wiki_page.value
 		FROM task_items item CROSS JOIN wiki_page
-		JOIN actors agent ON agent.id=$3 AND agent.tenant_id=item.tenant_id AND agent.kind='agent'
+		JOIN actors participant ON participant.id=$3 AND participant.tenant_id=item.tenant_id
 		WHERE item.created_by_actor_id=$3
 		 OR EXISTS (SELECT 1 FROM work_item_assignments assignment
 		   WHERE assignment.work_item_id=item.id AND assignment.tenant_id=item.tenant_id

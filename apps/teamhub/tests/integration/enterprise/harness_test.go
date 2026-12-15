@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -146,8 +147,21 @@ func newEnterprisePGEnv(t *testing.T, opts enterpriseEnvOptions) *enterprisePGEn
 		t.Fatalf("generate secretbox key: %v", err)
 	}
 
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen enterprise test server: %v", err)
+	}
+	serverURL := "http://" + listener.Addr().String()
+	serverStarted := false
+	defer func() {
+		if !serverStarted {
+			_ = listener.Close()
+		}
+	}()
+
 	cfg := config.ForTest(func(c *config.Config) {
 		c.DatabaseURL = pool.Config().ConnString()
+		c.PublicWebURL = serverURL
 		c.ArtifactStorageRoot = t.TempDir()
 		c.CookieName = "teamhub_session"
 		c.SessionTTL = 2 * time.Hour
@@ -183,7 +197,10 @@ func newEnterprisePGEnv(t *testing.T, opts enterpriseEnvOptions) *enterprisePGEn
 	}
 	t.Cleanup(application.Close)
 
-	server := httptest.NewServer(application.Handler())
+	server := httptest.NewUnstartedServer(application.Handler())
+	server.Listener = listener
+	server.Start()
+	serverStarted = true
 	t.Cleanup(server.Close)
 
 	ownerClient := newCookieClient(t)

@@ -553,8 +553,8 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 		return i.Target.Kind != "document"
 	}
 	switch action {
-	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "update_agent_avatar", "export_agent_package":
-		// Any meta Context; an alter_ego cannot manage Agents.
+	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "update_agent_avatar", "export_agent_package", "publish_agent_skill_package":
+		// Any meta Context; an alter_ego cannot manage Agents or publish Skill packages.
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
 	case "import_agent_package":
 		// Only AnotherMe in a meta Context may import Agent packages or workspace bundles.
@@ -605,7 +605,8 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 		return i.Target.Kind == "document"
 	case "apply_document_semantic_mutation",
 		"list_agent_files", "download_agent_file", "download_agent_document_asset",
-		"replace_agent_document_body", "upload_agent_document_asset":
+		"replace_agent_document_body", "upload_agent_document_asset",
+		"read_agent_messages", "search_agent_messages":
 		return true
 	case "send_direct_message":
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"

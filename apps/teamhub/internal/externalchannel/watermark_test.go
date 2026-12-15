@@ -260,10 +260,16 @@ func TestWatermarkP1BypassHardening(t *testing.T) {
 				mustClose: " -->",
 			},
 			{
-				name:      "unclosed comment before closing body tag",
+				name:      "unclosed comment containing closing body tag",
 				args:      map[string]any{"is_html": true, "body": "<html><body><p>Hello</p><!-- </body></html>"},
 				field:     "body",
 				mustClose: " -->",
+			},
+			{
+				name:      "closed comment before closing body tag",
+				args:      map[string]any{"is_html": true, "body": "<html><body><p>Hello</p><!-- comment --></body></html>"},
+				field:     "body",
+				mustClose: "-->",
 			},
 			{
 				name:      "unclosed hidden div container",
@@ -299,7 +305,7 @@ func TestWatermarkP1BypassHardening(t *testing.T) {
 				if !strings.Contains(got, "asked by Alice &lt;script&gt; via OpsBot") {
 					t.Fatalf("escaped attribution text missing: %s", got)
 				}
-				if tc.name == "unclosed comment before closing body tag" {
+				if tc.name == "closed comment before closing body tag" {
 					bodyEnd := strings.LastIndex(strings.ToLower(got), "</body>")
 					if bodyEnd < 0 || wmIdx > bodyEnd {
 						t.Fatalf("watermark must appear before </body>, got:\n%s", got)

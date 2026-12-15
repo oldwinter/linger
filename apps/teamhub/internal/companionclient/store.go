@@ -26,7 +26,6 @@ type Repository interface {
 	UpsertClientState(ctx context.Context, state ClientState) (ClientState, error)
 	ListEnabledRelays(ctx context.Context) ([]RelayNodeSpec, error)
 	ListAutoSyncTargets(ctx context.Context) ([]SyncTarget, error)
-	HasAnyAirGapped(ctx context.Context) (bool, error)
 
 	CreateConflict(ctx context.Context, record SyncConflictRecord) (SyncConflictRecord, error)
 	ListConflicts(ctx context.Context, tenantID, accountID string, openOnly bool) ([]SyncConflictRecord, error)
@@ -159,14 +158,6 @@ func (r *PostgresRepository) ListEnabledRelays(ctx context.Context) ([]RelayNode
 		})
 	}
 	return out, nil
-}
-
-// HasAnyAirGapped reports whether any persisted state has Air-Gapped enabled.
-func (r *PostgresRepository) HasAnyAirGapped(ctx context.Context) (bool, error) {
-	if err := r.ready(); err != nil {
-		return false, err
-	}
-	return r.queries.HasAnyCompanionAirGapped(ctx)
 }
 
 // ListAutoSyncTargets returns all tenant/account pairs eligible for background auto-sync.
@@ -707,18 +698,6 @@ func (m *MemoryRepository) ListEnabledRelays(_ context.Context) ([]RelayNodeSpec
 		}
 	}
 	return out, nil
-}
-
-// HasAnyAirGapped reports whether any in-memory state is Air-Gapped.
-func (m *MemoryRepository) HasAnyAirGapped(_ context.Context) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, s := range m.states {
-		if s.AirGapped {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // ListAutoSyncTargets returns all in-memory states eligible for background auto-sync.

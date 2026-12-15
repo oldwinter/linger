@@ -18,34 +18,36 @@ func assertTopLevelVisibleWatermark(t *testing.T, out, asker, agent string) {
 		t.Fatalf("escaped footer %q missing from output:\n%s", html.EscapeString(expectedFooter), out)
 	}
 
-	doc, err := xnethtml.Parse(strings.NewReader(out))
-	if err != nil {
-		if !strings.Contains(err.Error(), "exceeds 512 nodes") {
-			t.Fatalf("xnethtml.Parse failed: %v\noutput:\n%s", err, out)
-		}
-		// For documents intentionally exceeding golang.org/x/net/html's
-		// 512-node parser cap, verify the exact watermark block appears at top
-		// level after all open contexts have been closed.
-		wm := AppendHTMLAttributionWatermark("", asker, agent)
-		if !strings.HasSuffix(out, "\n"+wm) && out != wm {
-			t.Fatalf("deeply nested output did not end with top-level watermark block")
-		}
-		beforeWM := out[:len(out)-len(wm)]
-		if res := closeOpenHTMLContextsWithStatus(beforeWM); res.neededClose || res.openPlaintext {
-			t.Fatalf("deeply nested output still had unclosed HTML context before watermark")
-		}
-	} else {
-		bodyNode := findFirstElement(doc, "body")
-		if bodyNode == nil {
-			t.Fatalf("parsed HTML has no <body> node:\n%s", out)
-		}
-		last := lastNonWhitespaceChild(bodyNode)
-		if !isMatchingAttributionParagraph(last, expectedFooter) {
-			parentInfo := "<nil>"
-			if last != nil {
-				parentInfo = fmt.Sprintf("type=%v data=%q", last.Type, last.Data)
+	for _, scripting := range []bool{true, false} {
+		doc, err := xnethtml.ParseWithOptions(strings.NewReader(out), xnethtml.ParseOptionEnableScripting(scripting))
+		if err != nil {
+			if !strings.Contains(err.Error(), "exceeds 512 nodes") {
+				t.Fatalf("xnethtml.Parse(scripting=%v) failed: %v\noutput:\n%s", scripting, err, out)
 			}
-			t.Fatalf("expected last non-whitespace child of <body> to be visible attribution <p> with text %q, got %s\noutput:\n%s", expectedFooter, parentInfo, out)
+			// For documents intentionally exceeding golang.org/x/net/html's
+			// 512-node parser cap, verify the exact watermark block appears at top
+			// level after all open contexts have been closed in both modes.
+			wm := AppendHTMLAttributionWatermark("", asker, agent)
+			if !strings.HasSuffix(out, "\n"+wm) && out != wm {
+				t.Fatalf("deeply nested output did not end with top-level watermark block")
+			}
+			beforeWM := out[:len(out)-len(wm)]
+			if res := closeOpenHTMLContextsWithStatus(beforeWM); res.neededClose || res.openPlaintext {
+				t.Fatalf("deeply nested output still had unclosed HTML context before watermark")
+			}
+		} else {
+			bodyNode := findFirstElement(doc, "body")
+			if bodyNode == nil {
+				t.Fatalf("parsed HTML (scripting=%v) has no <body> node:\n%s", scripting, out)
+			}
+			last := lastNonWhitespaceChild(bodyNode)
+			if !isMatchingAttributionParagraph(last, expectedFooter) {
+				parentInfo := "<nil>"
+				if last != nil {
+					parentInfo = fmt.Sprintf("type=%v data=%q", last.Type, last.Data)
+				}
+				t.Fatalf("expected last non-whitespace child of <body> (scripting=%v) to be visible attribution <p> with text %q, got %s\noutput:\n%s", scripting, expectedFooter, parentInfo, out)
+			}
 		}
 	}
 
@@ -589,4 +591,112 @@ func TestHTMLAttributionWatermarkDeepNestingScriptDoubleEscaped1185(t *testing.T
 		t.Fatalf("closed <script> should not emit spurious comment terminator: %q", normalOut)
 	}
 	assertTopLevelVisibleWatermark(t, normalOut, asker, agent)
+}
+
+func TestHTMLAttributionWatermarkEightWHATWGBypassesDualScripting1185(t *testing.T) {
+	t.Parallel()
+
+	const asker = "Bob"
+	const agent = "Agent"
+	wm := AppendHTMLAttributionWatermark("", asker, agent)
+	deepDivs := strings.Repeat("<div>", 513)
+	deepCloseDivs := strings.Repeat("</div>", 513)
+
+	cases := []struct {
+		name               string
+		input              string
+		mustNotEqualInput  bool
+		checkDeepTokenizer bool
+	}{
+		// 1. Non-delimiter tag names.
+		{name: "1a_script_equals_tag_name_comment", input: `<script=1><!--</script>`},
+		{name: "1b_style_long_s_tag_name_comment", input: "<style\u017f><!--</style>"},
+		{name: "1c_513_divs_plus_div_equals_close_tag", input: deepDivs + `<div style="display:none"></div=foo>`, checkDeepTokenizer: true},
+
+		// 2. Foreign namespace raw-text mismatch (7 variants).
+		{name: "2a_svg_style_comment", input: `<svg><style><!--</style>`},
+		{name: "2b_svg_script_comment", input: `<svg><script><!--</script>`},
+		{name: "2c_svg_title_comment", input: `<svg><title><!--</title>`},
+		{name: "2d_svg_textarea_comment", input: `<svg><textarea><!--</textarea>`},
+		{name: "2e_svg_xmp_comment", input: `<svg><xmp><!--</xmp>`},
+		{name: "2f_math_style_comment", input: `<math><style><!--</style>`},
+		{name: "2g_math_script_comment", input: `<math><script><!--</script>`},
+
+		// 3. HTML integration points inside foreign content.
+		{name: "3a_svg_foreignObject_div_cdata_comment", input: `<svg><foreignObject><div><![CDATA[><!--`},
+		{name: "3b_svg_desc_div_cdata_comment", input: `<svg><desc><div><![CDATA[><!--`},
+		{name: "3c_svg_title_div_cdata_comment", input: `<svg><title><div><![CDATA[><!--`},
+		{name: "3d_svg_foreignObject_hidden_div_unclosed", input: `<svg><foreignObject><div style="display:none">hidden</foreignObject></svg>`},
+
+		// 4. Scripting-disabled <noscript> (email clients).
+		{name: "4a_noscript_comment", input: `<noscript><!--</noscript>`},
+		{name: "4b_noscript_hidden_div", input: `<noscript><div style="display:none"></noscript>`},
+		{name: "4c_513_divs_noscript_comment", input: deepDivs + `<noscript><!--</noscript>`, checkDeepTokenizer: true},
+		{name: "4d_513_divs_noscript_hidden_div", input: deepDivs + `<noscript><div style="display:none"></noscript>`, checkDeepTokenizer: true},
+
+		// 5. <frameset> dropping <body> and <p>.
+		{name: "5a_frameset_frame", input: `<html><head></head><frameset><frame>`},
+		{name: "5b_uppercase_frameset_closed", input: `<HTML><HEAD></HEAD><FRAMESET cols="50%,50%"><FRAME></FRAMESET></HTML>`},
+
+		// 6. <plaintext> inside hidden container.
+		{name: "6a_hidden_div_plaintext", input: `<div style="display:none"><plaintext>secret`},
+		{name: "6b_hidden_div_plaintext_with_html_payload", input: `<div style="display:none"><plaintext>secret</div><script>alert(1)</script>`},
+		{name: "6c_noscript_hidden_plaintext", input: `<noscript><div style="display:none"><plaintext>secret</noscript>`},
+
+		// 7. Context-blind </body> splitting inside comment/script/attribute.
+		{name: "7a_body_close_in_comment_before_hidden_div", input: `<!-- </body> --><div style="display:none">`},
+		{name: "7b_body_close_in_script_string", input: `<script>var s="</body>";</script>`},
+		{name: "7c_body_close_in_attribute", input: `<div title="</body>">hello</div>`},
+		{name: "7d_trailing_hidden_div_after_body_close", input: `<html><body><p>hi</p></body><div style="display:none">hidden`},
+
+		// 8. 513-layer spoofed tail dedup bypass inside foreign comment.
+		{
+			name:               "8a_513_layer_svg_style_comment_spoof_dedup",
+			input:              deepDivs + `<svg><style><!--</style></svg>` + deepCloseDivs + wm,
+			mustNotEqualInput:  true,
+			checkDeepTokenizer: true,
+		},
+		{
+			name:              "8b_shallow_svg_style_comment_spoof_dedup",
+			input:             `<svg><style><!--</style></svg>` + wm,
+			mustNotEqualInput: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := AppendHTMLAttributionWatermark(tc.input, asker, agent)
+			if tc.mustNotEqualInput && out == strings.TrimRight(tc.input, " \t\r\n") {
+				t.Fatalf("spoofed input short-circuited unchanged:\n%s", out)
+			}
+			assertTopLevelVisibleWatermark(t, out, asker, agent)
+			if tc.checkDeepTokenizer {
+				// For 513-layer payloads that exceed x/net/html's 512-node tree cap,
+				// also verify div balance and unswallowed watermark token.
+				assertDeepSVGOrDivBalancedWatermark(t, out, asker, agent)
+			}
+		})
+	}
+}
+
+func assertDeepSVGOrDivBalancedWatermark(t *testing.T, out, asker, agent string) {
+	t.Helper()
+	wm := AppendHTMLAttributionWatermark("", asker, agent)
+	if !strings.HasSuffix(out, "\n"+wm) {
+		t.Fatalf("expected output to end with top-level watermark block")
+	}
+	beforeWM := out[:len(out)-len(wm)]
+	for _, scripting := range []bool{false, true} {
+		res := closeOpenHTMLContextsForMode(beforeWM, scripting)
+		if res.neededClose || res.openPlaintext {
+			t.Fatalf("deep payload still has unclosed context (scripting=%v) before watermark", scripting)
+		}
+	}
+	// Verify every open <div> before watermark is matched by </div> (with real tag delimiters).
+	openDivs := strings.Count(beforeWM, "<div")
+	closeDivs := strings.Count(beforeWM, "</div>")
+	if closeDivs < openDivs {
+		t.Fatalf("unbalanced divs before watermark: open=%d close=%d", openDivs, closeDivs)
+	}
 }

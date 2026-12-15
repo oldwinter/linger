@@ -119,6 +119,27 @@ func TestPublicAgentFileAndAssetRoutesEnforceAgentAuthAndExternalNonOwner(t *tes
 				a.publicUploadAgentCLIDocumentAsset(c)
 			},
 		},
+		{
+			name:       "read_messages",
+			wantAction: "read_agent_messages",
+			invoke: func(a *App, c *gin.Context) {
+				a.readAgentHistoryMessages(c)
+			},
+		},
+		{
+			name:       "search_messages",
+			wantAction: "search_agent_messages",
+			invoke: func(a *App, c *gin.Context) {
+				a.searchAgentHistoryMessages(c)
+			},
+		},
+		{
+			name:       "publish_skill_package",
+			wantAction: "publish_agent_skill_package",
+			invoke: func(a *App, c *gin.Context) {
+				a.publishAgentSkillPackage(c)
+			},
+		},
 	}
 
 	errCases := []struct {

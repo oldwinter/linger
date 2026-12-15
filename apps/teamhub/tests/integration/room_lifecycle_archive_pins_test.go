@@ -16,6 +16,18 @@ func TestRoomLifecycleChannelArchiveArchivedPinsAndNULValidation(t *testing.T) {
 	env, alice, issued, roomID := newAgentCLIIdentity(t)
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
 
+	// Seed Alice's active AnotherMe so external Channel Room creation and Tier-B pin/room actions are enabled.
+	if _, err := env.pool.Exec(t.Context(), `
+		UPDATE agent_registrations
+		SET agent_type = 'anotherme',
+		    receives_all_messages = true,
+		    represented_human_actor_id = 'actor_acme_alice',
+		    user_artifact_owner_actor_id = 'actor_acme_alice'
+		WHERE actor_id = 'actor_acme_official' AND tenant_id = $1
+	`, acmeTenant); err != nil {
+		t.Fatalf("promote official agent to Alice anotherme: %v", err)
+	}
+
 	// 1. Open an active iMessage external Channel Room and confirm archive is rejected with 409.
 	chStatus, _, chBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/another-me/channels/imessage", nil, "")
 	if chStatus != http.StatusOK && chStatus != http.StatusCreated {
@@ -65,7 +77,14 @@ func TestRoomLifecycleChannelArchiveArchivedPinsAndNULValidation(t *testing.T) {
 	// Soft-deleted room (deleted_at IS NOT NULL) must also reject pin mutations.
 	softDeletedRoomID := createPrivateRoom(t, env, alice, "Soft Deleted Pin Room "+suffix, "soft-del-pin-room-"+suffix)
 	softMsgID := createArchiveTestMessage(t, env, alice, softDeletedRoomID, "Soft deleted msg "+suffix, "soft-del-pin-msg-"+suffix)
-	if _, err := env.pool.Exec(t.Context(), `UPDATE rooms SET deleted_at = now() WHERE id = $1`, softDeletedRoomID); err != nil {
+	if _, err := env.pool.Exec(t.Context(), `
+		UPDATE rooms
+		SET deletion_started_at = now(),
+		    deletion_started_by_actor_id = 'actor_acme_alice',
+		    deleted_at = now(),
+		    deleted_by_actor_id = 'actor_acme_alice'
+		WHERE id = $1
+	`, softDeletedRoomID); err != nil {
 		t.Fatalf("mark room soft-deleted: %v", err)
 	}
 	if status, _, body := env.request(alice, http.MethodPut, "/v0/rooms/"+softDeletedRoomID+"/messages/"+softMsgID+"/pin", nil, ""); status != http.StatusNotFound {

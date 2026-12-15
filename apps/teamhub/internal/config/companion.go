@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // CompanionConfig configures the optional LingerX Companion engine (E2EE sync,
@@ -47,8 +49,16 @@ func applyCompanion(cfg *Config) error {
 }
 
 // NormalizeCompanionEndpoint validates and trims a Companion Cloud HTTP(S)
-// origin URL, rejecting credentials, query strings, and fragments.
+// origin URL, rejecting credentials, query strings, fragments, non-public
+// hosts, loopback, RFC1918/CGNAT, and cloud IMDS endpoints.
 func NormalizeCompanionEndpoint(raw string) (string, error) {
+	return NormalizeCompanionEndpointWithPolicy(raw, netaddr.PolicyPublicOnly)
+}
+
+// NormalizeCompanionEndpointWithPolicy validates and trims a Companion Cloud
+// HTTP(S) origin URL under the provided SSRF dial policy. Production callers
+// use NormalizeCompanionEndpoint (netaddr.PolicyPublicOnly).
+func NormalizeCompanionEndpointWithPolicy(raw string, policy netaddr.DialPolicy) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
@@ -57,6 +67,17 @@ func NormalizeCompanionEndpoint(raw string) (string, error) {
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
 		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", errors.New("TEAMHUB_COMPANION_ENDPOINT must be an absolute http or https URL without credentials, query, or fragment")
+	}
+	host := parsed.Hostname()
+	switch policy {
+	case netaddr.PolicyPublicOnly:
+		if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
+			return "", errors.New("TEAMHUB_COMPANION_ENDPOINT must target a public host")
+		}
+	default:
+		if err := netaddr.ValidateHostSyntax(host); err != nil {
+			return "", errors.New("TEAMHUB_COMPANION_ENDPOINT host is not allowed")
+		}
 	}
 	return strings.TrimRight(parsed.String(), "/"), nil
 }

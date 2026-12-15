@@ -618,6 +618,16 @@ func TestEnterpriseOrgPolicyLockAndAuditLedger(t *testing.T) {
 	}
 
 	// Verify allowlist_only partial PATCH without name resolves persisted server Name from DB (#1321).
+	if _, err := env.pool.Exec(t.Context(), `
+		UPDATE agent_registrations
+		SET agent_type = 'anotherme',
+		    receives_all_messages = true,
+		    represented_human_actor_id = 'actor_acme_alice',
+		    user_artifact_owner_actor_id = 'actor_acme_alice'
+		WHERE tenant_id = $1 AND actor_id = 'actor_acme_official'
+	`, e2eTenantID); err != nil {
+		t.Fatalf("seed owner anotherme agent for MCP test: %v", err)
+	}
 	var ownerAnotherMeID string
 	if err := env.pool.QueryRow(t.Context(), `
 		SELECT actor_id
