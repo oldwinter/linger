@@ -1454,12 +1454,14 @@ export class DesktopIpcModule implements Module {
       return false;
     };
 
-    registerLocalVaultsIpcHandlers(
-      handleMainFrame,
-      sendToWindow,
-      rejectForbiddenKeys,
-      this.#localVaultsHost,
-      () => windows.webContents(),
+    this.#unsubscribe.push(
+      registerLocalVaultsIpcHandlers(
+        handleMainFrame,
+        sendToWindow,
+        rejectForbiddenKeys,
+        this.#localVaultsHost,
+        () => windows.webContents(),
+      ),
     );
 
     if (this.#imessage) {

@@ -57,6 +57,7 @@ func withoutEnvKey(env []string, key string) []string {
 type nativeBrowser struct {
 	endpoint          string
 	webSocketEndpoint string
+	profile           string
 	stop              context.CancelFunc
 	done              chan struct{}
 	err               error
@@ -143,7 +144,7 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 	}
 	// Stdio stays on /dev/null. A pipe would stay open in Chrome's detached
 	// crashpad handler and turn every clean stop into a WaitDelay error.
-	browser := &nativeBrowser{stop: stop, done: make(chan struct{})}
+	browser := &nativeBrowser{profile: profile, stop: stop, done: make(chan struct{})}
 	go func() { browser.err = process.RunWindowed(processCtx, cmd, time.Second); close(browser.done) }()
 	return m.awaitNativeBrowser(ctx, agentID, browser, portFile)
 }
@@ -292,4 +293,11 @@ func (b *nativeBrowser) cleanupError() error {
 		return nil
 	}
 	return errors.Join(mcpproxy.ErrCleanupUnconfirmed, b.err)
+}
+
+func writePrivateLocalToolsFile(path string, data []byte) error {
+	if err := privatefs.EnsureDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	return privatefs.WriteFile(path, data, false)
 }

@@ -1138,6 +1138,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     userData,
     home,
     lifecycle,
+    optionalPacks: optionalPacks.manager,
     log,
   });
   const modules: Module[] = [

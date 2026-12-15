@@ -160,6 +160,10 @@ type Manager struct {
 	// routeMu guards persisted per-owner Domain Route Memory.
 	routeMu      sync.Mutex
 	domainRoutes map[string]map[string]domainRouteRecord
+	// openKitchen coordinates live browser viewport frames, automatic takeover
+	// checkpoints, emergency stop, and isolated profile session management.
+	openKitchen        *openKitchenHub
+	openKitchenSitesMu sync.Mutex
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.
@@ -175,6 +179,7 @@ func New(options Options) (*Manager, error) {
 		features = *options.UIFeatures
 	}
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux"}
+	m.openKitchen = newOpenKitchenHub(m)
 	// In particular, do not inherit NODE_OPTIONS, Playwright MCP overrides,
 	// model keys, Gateway credentials, or ambient browser profiles.
 	m.env = childEnvironment(options.Environment)
@@ -307,11 +312,13 @@ type operation struct {
 	// holding cuaMu. cuaUnconfirmed means a failed open left a client whose
 	// cleanup is unconfirmed; it stays in cua for close and blocks any second
 	// client.
-	cuaMu          sync.Mutex
-	cuaUnconfirmed bool
-	pauseGate      *pauseGate
-	outputGuard    *toolOutputGuard
-	unknown        bool
+	cuaMu              sync.Mutex
+	cuaUnconfirmed     bool
+	pauseGate          *pauseGate
+	openKitchenGate    *pauseGate
+	openKitchenStopped atomic.Bool
+	outputGuard        *toolOutputGuard
+	unknown            bool
 	// chromeInputs counts the inputs this task sent the Computer's own
 	// Chrome, chromeBlocked names the check it reported there, and
 	// chromeSites are the sites it opened there; see paceAgentChrome.
@@ -353,7 +360,7 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	if m.pauseGateEnabled() {
 		gate = newPauseGate(defaultMaxPauseBudget)
 	}
-	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, outputGuard: newToolOutputGuard(spec, directory)}
+	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, openKitchenGate: newPauseGate(defaultMaxPauseBudget), outputGuard: newToolOutputGuard(spec, directory)}
 	var err error
 	// The owner's saved connection, read now, applies to this whole task.
 	// Capture the owner's disconnect generation under browserMu so a disconnect
@@ -405,7 +412,11 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	}
 	bindings = append(bindings, localToolBinding{"browser", browserTools, browserCall, op.browserEvidence, op.browserAllowed, nil})
 	for _, binding := range bindings {
-		server, err := openToolServerWithOptions(opCtx, identity, binding.tools, op.wrap(binding.call), mcpproxy.LocalToolTimeout, op.pauseGate, op.outputGuard)
+		bindingGate := op.pauseGate
+		if binding.name == "browser" && op.openKitchenGate != nil {
+			bindingGate = op.openKitchenGate
+		}
+		server, err := openToolServerWithOptions(opCtx, identity, binding.tools, op.wrap(binding.call), mcpproxy.LocalToolTimeout, bindingGate, op.outputGuard)
 		if err != nil {
 			return errors.Join(err, op.close())
 		}
@@ -669,7 +680,15 @@ func (op *operation) browserCall(ctx context.Context, name string, args json.Raw
 	if err := op.refuseBrowserOnChromeSite(name, args); err != nil {
 		return nil, err
 	}
-	return op.nativeBrowserCall(ctx, name, args)
+	return op.runOpenKitchenBrowserCall(ctx, name, args)
+}
+
+// EnableOpenKitchenAutoPause configures whether detected login/QR/2FA/CAPTCHA
+// blockers pause browser execution in place until the user hands control back.
+func (m *Manager) EnableOpenKitchenAutoPause(enabled bool) {
+	if m != nil && m.openKitchen != nil {
+		m.openKitchen.SetAutoPause(enabled)
+	}
 }
 
 func (op *operation) wrap(call func(context.Context, string, json.RawMessage) (json.RawMessage, error)) func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
@@ -915,6 +934,12 @@ func (op *operation) close() error {
 		if op.pauseGate != nil {
 			op.pauseGate.Close()
 		}
+		if op.openKitchenGate != nil {
+			op.openKitchenGate.Close()
+		}
+		if op.manager != nil && op.manager.openKitchen != nil {
+			op.manager.openKitchen.FinishOperation(op)
+		}
 		if op.outputGuard != nil {
 			op.outputGuard.Close()
 		}
@@ -1060,6 +1085,9 @@ func (m *Manager) Close() error {
 		}
 	}
 	m.mu.Unlock()
+	if m.openKitchen != nil {
+		m.openKitchen.Close()
+	}
 	closeMacQueryHelper()
 	return errors.Join(errs...)
 }

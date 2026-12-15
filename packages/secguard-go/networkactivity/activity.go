@@ -32,6 +32,7 @@ const (
 	SourceGateway    = "gateway"
 	SourceWorldRadio = "world_radio"
 	SourceTrustA2A   = "trust_a2a"
+	SourceBrowser    = "browser"
 )
 
 // ReasonBlockedByAirgap tags network activity events stopped before dialing by
@@ -162,7 +163,7 @@ func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, 
 		kind = "unknown"
 	}
 	cleanedHost := target(targetHost)
-	if source == SourceWorldRadio {
+	if source == SourceWorldRadio || source == SourceBrowser {
 		cleanedHost = sanitizeWorldRadioHost(targetHost)
 	}
 	l.record(Event{

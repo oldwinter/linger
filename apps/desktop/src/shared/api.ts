@@ -21,7 +21,12 @@ import type {
   MobileCompanionState,
 } from "./mobile-companion.js";
 import type { DesktopOptionalPacksApi } from "./optional-packs-api.js";
+import {
+  OPEN_KITCHEN_IPC,
+  type DesktopOpenKitchenApi,
+} from "./open-kitchen-api.js";
 export type * from "./local-vaults-api.js";
+export type * from "./open-kitchen-api.js";
 export type * from "./update-state-types.js";
 import type {
   DeferredBackgroundUpgradeState,
@@ -1019,6 +1024,7 @@ export interface LingerDesktopApi {
   readonly onboardingLx?: DesktopOnboardingLxApi;
   readonly worldRadio?: WorldRadioDesktopApi;
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
+  readonly openKitchen?: DesktopOpenKitchenApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1440,4 +1446,5 @@ export const IPC = {
   localVaultsCliInstall: "local-vaults.cli-install",
   deepLinkConsumePending: "deep-link.consume-pending",
   deepLinkEvent: "deep-link.event",
+  ...OPEN_KITCHEN_IPC,
 } as const;

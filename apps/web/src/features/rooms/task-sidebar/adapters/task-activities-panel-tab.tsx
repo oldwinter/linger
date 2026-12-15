@@ -23,6 +23,7 @@ import {
   useTaskActivities,
 } from "@/features/work-items/use-task-activities";
 import { roomMessagesInfiniteQueryOptions } from "../../room-queries";
+import { OpenKitchenInlineViewport } from "@/features/open-kitchen";
 import { ActorAvatar } from "../../members/actor-avatar";
 import { MessageMarkdown } from "../../chat/message-markdown";
 import { RuntimeActivityPath } from "../../runtime-status/runtime-activity-path-view";
@@ -372,16 +373,26 @@ function TaskActivityGroup({
         ) : !events.data ? (
           <State busy>{t(m.loadingActivityEllipsis)}</State>
         ) : (
-          <RuntimeActivityPath
-            records={events.data.items}
-            messages={messages}
-            onSelectMessage={onSelectMessage}
-            roomId={roomId}
-            lifecycle={lifecycle}
-            startedAt={runStatus.created_at}
-            updatedAt={runStatus.updated_at}
-            embedded
-          />
+          <>
+            {active || paused ? (
+              <OpenKitchenInlineViewport
+                agentId={runStatus.agent.id}
+                roomId={roomId}
+                runRef={runStatus.run_id}
+                variant="panel"
+              />
+            ) : null}
+            <RuntimeActivityPath
+              records={events.data.items}
+              messages={messages}
+              onSelectMessage={onSelectMessage}
+              roomId={roomId}
+              lifecycle={lifecycle}
+              startedAt={runStatus.created_at}
+              updatedAt={runStatus.updated_at}
+              embedded
+            />
+          </>
         )
       ) : null}
     </div>

@@ -1,0 +1,547 @@
+import http from "node:http";
+
+import type {
+  OpenKitchenActionResult,
+  OpenKitchenBlocker,
+  OpenKitchenBlockerKind,
+  OpenKitchenCursor,
+  OpenKitchenProfileActionResult,
+  OpenKitchenProfileSite,
+  OpenKitchenProfileSitesSnapshot,
+  OpenKitchenSessionState,
+  OpenKitchenSessionView,
+  OpenKitchenSnapshot,
+  OpenKitchenTakeoverInput,
+} from "../shared/open-kitchen-api.js";
+import type { OptionalPackState } from "../shared/optional-packs-api.js";
+import { isDesktopAirgapEnabled } from "./airgap-guard.js";
+import {
+  type DaemonControlHttpResult,
+  type DaemonControlRequester,
+  resolveDaemonControlSocketPath,
+} from "./local-vaults.js";
+
+const VALID_STATES = new Set<OpenKitchenSessionState>([
+  "idle",
+  "browsing",
+  "needs_takeover",
+  "user_taking_over",
+  "resuming",
+  "stopped",
+  "airgap_blocked",
+  "pack_required",
+  "error",
+]);
+
+const VALID_BLOCKERS = new Set<OpenKitchenBlockerKind>([
+  "login_form",
+  "qr_code",
+  "passkey_sso",
+  "two_factor",
+  "captcha",
+]);
+
+const SSE_RECONNECT_BASE_MS = 1_500;
+const SSE_RECONNECT_MAX_MS = 15_000;
+const SSE_MAX_BUFFER_BYTES = 1024 * 1024;
+
+export interface OpenKitchenBridgeOptions {
+  readonly requestDaemon: DaemonControlRequester;
+  readonly resolveStateDirectory?: () => string;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveComputerUsePackState?: () => Promise<
+    OptionalPackState | undefined
+  >;
+  readonly isAirgapEnabled?: () => boolean;
+}
+
+interface RawEnvelope {
+  readonly ok?: boolean;
+  readonly data?: unknown;
+  readonly error?: { readonly code?: unknown; readonly message?: unknown };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+function normalizeCursor(raw: unknown): OpenKitchenCursor | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const x = asNumber(obj.x);
+  const y = asNumber(obj.y);
+  const viewportWidth = asNumber(obj.viewport_width) ?? 1280;
+  const viewportHeight = asNumber(obj.viewport_height) ?? 800;
+  const action = asString(obj.action) ?? "click";
+  const seq = asNumber(obj.seq) ?? 0;
+  if (x === undefined || y === undefined) return undefined;
+  const label = asString(obj.label);
+  return {
+    x,
+    y,
+    viewportWidth,
+    viewportHeight,
+    action,
+    ...(label ? { label } : {}),
+    seq,
+  };
+}
+
+function normalizeBlocker(raw: unknown): OpenKitchenBlocker | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const kind = asString(obj.kind) as OpenKitchenBlockerKind | undefined;
+  if (!kind || !VALID_BLOCKERS.has(kind)) return undefined;
+  return {
+    kind,
+    domain: asString(obj.domain) ?? "",
+    displayUrl: asString(obj.display_url) ?? "",
+    reasonCode: asString(obj.reason_code) ?? kind,
+    detectedAt: asString(obj.detected_at) ?? new Date().toISOString(),
+  };
+}
+
+function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const sessionId = asString(obj.session_id);
+  if (!sessionId) return null;
+  const rawState = asString(obj.state) as OpenKitchenSessionState | undefined;
+  const state: OpenKitchenSessionState =
+    rawState && VALID_STATES.has(rawState) ? rawState : "idle";
+  const cursor = normalizeCursor(obj.cursor);
+  const blocker = normalizeBlocker(obj.blocker);
+  const agentId = asString(obj.agent_id);
+  const roomId = asString(obj.room_id);
+  const runRef = asString(obj.run_ref);
+  const taskId = asString(obj.task_id);
+  const pageTitle = asString(obj.page_title);
+  const displayUrl = asString(obj.display_url);
+  const domain = asString(obj.domain);
+  const stepKind = asString(obj.step_kind);
+  const stepSummary = asString(obj.step_summary);
+  const frameDataUrl = asString(obj.frame_data_url);
+  const frameWidth = asNumber(obj.frame_width);
+  const frameHeight = asNumber(obj.frame_height);
+  const errorMessage = asString(obj.error_message);
+  const takeoverCount = asNumber(obj.takeover_count);
+
+  return {
+    sessionId,
+    ...(agentId ? { agentId } : {}),
+    ...(roomId ? { roomId } : {}),
+    ...(runRef ? { runRef } : {}),
+    ...(taskId ? { taskId } : {}),
+    state,
+    ...(pageTitle ? { pageTitle } : {}),
+    ...(displayUrl ? { displayUrl } : {}),
+    ...(domain ? { domain } : {}),
+    ...(stepKind ? { stepKind } : {}),
+    ...(stepSummary ? { stepSummary } : {}),
+    ...(cursor ? { cursor } : {}),
+    ...(blocker ? { blocker } : {}),
+    frameSeq: asNumber(obj.frame_seq) ?? 0,
+    ...(frameDataUrl ? { frameDataUrl } : {}),
+    ...(frameWidth !== undefined ? { frameWidth } : {}),
+    ...(frameHeight !== undefined ? { frameHeight } : {}),
+    canTakeOver: Boolean(obj.can_take_over),
+    interactive: Boolean(obj.interactive),
+    isolated: obj.isolated !== false,
+    updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(takeoverCount !== undefined ? { takeoverCount } : {}),
+  };
+}
+
+export function normalizeOpenKitchenSnapshot(
+  raw: unknown,
+  enrichment?: {
+    readonly packState?: OptionalPackState;
+    readonly airgapEnabled?: boolean;
+  },
+): OpenKitchenSnapshot {
+  const obj = asRecord(raw);
+  const rawSessions = Array.isArray(obj?.sessions) ? obj.sessions : [];
+  const sessions: OpenKitchenSessionView[] = [];
+  for (const item of rawSessions) {
+    const normalized = normalizeSession(item);
+    if (normalized) sessions.push(normalized);
+  }
+  const activeSessionId = asString(obj?.active_session_id);
+  const daemonPackInstalled = Boolean(obj?.pack_installed);
+  const packState = enrichment?.packState;
+  const packInstalled =
+    daemonPackInstalled || packState === "installed" || packState === "bundled";
+  const airgapEnabled = Boolean(
+    obj?.airgap_enabled || enrichment?.airgapEnabled,
+  );
+
+  return {
+    available: obj ? obj.available !== false : false,
+    packInstalled,
+    ...(packState ? { packState } : {}),
+    airgapEnabled,
+    ...(activeSessionId ? { activeSessionId } : {}),
+    sessions,
+    updatedAt: asString(obj?.updated_at) ?? new Date().toISOString(),
+  };
+}
+
+export function normalizeProfileSitesSnapshot(
+  raw: unknown,
+): OpenKitchenProfileSitesSnapshot {
+  const obj = asRecord(raw);
+  const rawSites = Array.isArray(obj?.sites) ? obj.sites : [];
+  const sites: OpenKitchenProfileSite[] = [];
+  for (const item of rawSites) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const domain = asString(rec.domain);
+    if (!domain) continue;
+    const lastVisitedAt = asString(rec.last_visited_at);
+    sites.push({
+      domain,
+      origin: asString(rec.origin) ?? `https://${domain}`,
+      ...(lastVisitedAt ? { lastVisitedAt } : {}),
+      cookieCount: asNumber(rec.cookie_count) ?? 0,
+      activeSession: Boolean(rec.active_session),
+    });
+  }
+  return {
+    profileIsolated: obj?.profile_isolated !== false,
+    sites,
+  };
+}
+
+function extractError(res: DaemonControlHttpResult): {
+  readonly code: string;
+  readonly message: string;
+} {
+  const env = asRecord(res.body) as RawEnvelope | null;
+  const errObj = asRecord(env?.error);
+  return {
+    code: asString(errObj?.code) ?? "OPEN_KITCHEN_ERROR",
+    message:
+      asString(errObj?.message) ??
+      `Local Daemon returned HTTP ${String(res.status)}`,
+  };
+}
+
+/**
+ * Desktop main-process bridge forwarding Open Kitchen live viewport state,
+ * SSE frame updates, one-click Take Over actions, emergency Stop, and isolated
+ * browser session controls over the owner-only Local Daemon control socket.
+ */
+export class OpenKitchenBridge {
+  readonly #options: OpenKitchenBridgeOptions;
+  #sseRequest: http.ClientRequest | undefined;
+  #sseReconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  #sseDeliver: ((snapshot: OpenKitchenSnapshot) => boolean) | undefined;
+  #sseActive = false;
+  #sseAttempt = 0;
+
+  constructor(options: OpenKitchenBridgeOptions) {
+    this.#options = options;
+  }
+
+  async #enrichment(): Promise<{
+    readonly packState?: OptionalPackState;
+    readonly airgapEnabled: boolean;
+  }> {
+    const airgapEnabled =
+      this.#options.isAirgapEnabled?.() ?? isDesktopAirgapEnabled();
+    let packState: OptionalPackState | undefined;
+    try {
+      packState = await this.#options.resolveComputerUsePackState?.();
+    } catch {
+      packState = undefined;
+    }
+    return { ...(packState ? { packState } : {}), airgapEnabled };
+  }
+
+  async getState(options?: {
+    readonly includeFrame?: boolean;
+    readonly minSeq?: number;
+  }): Promise<OpenKitchenSnapshot> {
+    const enrichment = await this.#enrichment();
+    const params = new URLSearchParams();
+    if (options?.includeFrame === false) params.set("include_frame", "0");
+    if (options?.minSeq !== undefined && options.minSeq > 0) {
+      params.set("min_seq", String(Math.floor(options.minSeq)));
+    }
+    const qs = params.toString();
+    const path = qs ? `/open-kitchen/state?${qs}` : "/open-kitchen/state";
+    try {
+      const res = await this.#options.requestDaemon("GET", path);
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return normalizeOpenKitchenSnapshot(env.data, enrichment);
+      }
+    } catch {
+      // Daemon temporarily offline; return graceful unavailable snapshot with
+      // accurate pack/airgap state.
+    }
+    return {
+      available: false,
+      packInstalled:
+        enrichment.packState === "installed" ||
+        enrichment.packState === "bundled",
+      ...(enrichment.packState ? { packState: enrichment.packState } : {}),
+      airgapEnabled: enrichment.airgapEnabled,
+      sessions: [],
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async #postSessionAction(
+    sessionId: string,
+    actionPath: string,
+    payload?: unknown,
+  ): Promise<OpenKitchenActionResult> {
+    const enrichment = await this.#enrichment();
+    const encodedId = encodeURIComponent(sessionId);
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        `/open-kitchen/sessions/${encodedId}/${actionPath}`,
+        payload ?? {},
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return {
+          ok: true,
+          snapshot: normalizeOpenKitchenSnapshot(env.data, enrichment),
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  setWatching(
+    sessionId: string,
+    watching: boolean,
+  ): Promise<OpenKitchenActionResult> {
+    return this.#postSessionAction(sessionId, "watch", { watching });
+  }
+
+  startTakeover(sessionId: string): Promise<OpenKitchenActionResult> {
+    return this.#postSessionAction(sessionId, "takeover/start", {});
+  }
+
+  resumeTakeover(sessionId: string): Promise<OpenKitchenActionResult> {
+    return this.#postSessionAction(sessionId, "takeover/resume", {});
+  }
+
+  sendTakeoverInput(
+    sessionId: string,
+    input: OpenKitchenTakeoverInput,
+  ): Promise<OpenKitchenActionResult> {
+    const wire: Record<string, unknown> = { type: input.type };
+    if (input.x !== undefined) wire.x = input.x;
+    if (input.y !== undefined) wire.y = input.y;
+    if (input.deltaX !== undefined) wire.delta_x = input.deltaX;
+    if (input.deltaY !== undefined) wire.delta_y = input.deltaY;
+    if (input.button !== undefined) wire.button = input.button;
+    if (input.text !== undefined) wire.text = input.text;
+    if (input.key !== undefined) wire.key = input.key;
+    return this.#postSessionAction(sessionId, "takeover/input", wire);
+  }
+
+  stopSession(sessionId: string): Promise<OpenKitchenActionResult> {
+    return this.#postSessionAction(sessionId, "stop", {});
+  }
+
+  async listProfileSites(): Promise<OpenKitchenProfileSitesSnapshot> {
+    try {
+      const res = await this.#options.requestDaemon(
+        "GET",
+        "/open-kitchen/profiles/sites",
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return normalizeProfileSitesSnapshot(env.data);
+      }
+    } catch {
+      // Daemon offline -> empty list.
+    }
+    return { profileIsolated: true, sites: [] };
+  }
+
+  async clearSiteSession(
+    domain: string,
+  ): Promise<OpenKitchenProfileActionResult> {
+    return this.#postProfileClear({ domain });
+  }
+
+  async clearAllSessions(): Promise<OpenKitchenProfileActionResult> {
+    return this.#postProfileClear({ clear_all: true });
+  }
+
+  async #postProfileClear(
+    payload: Record<string, unknown>,
+  ): Promise<OpenKitchenProfileActionResult> {
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        "/open-kitchen/profiles/sites/clear",
+        payload,
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return {
+          ok: true,
+          profileSites: normalizeProfileSitesSnapshot(env.data),
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  /**
+   * Starts streaming SSE events from the Local Daemon control socket into the
+   * renderer while at least one viewer is subscribed.
+   */
+  startEventStream(deliver: (snapshot: OpenKitchenSnapshot) => boolean): void {
+    this.#sseDeliver = deliver;
+    if (this.#sseActive) return;
+    this.#sseActive = true;
+    this.#sseAttempt = 0;
+    this.#connectSSE();
+  }
+
+  stopEventStream(): void {
+    this.#sseActive = false;
+    this.#sseDeliver = undefined;
+    if (this.#sseReconnectTimer) {
+      clearTimeout(this.#sseReconnectTimer);
+      this.#sseReconnectTimer = undefined;
+    }
+    if (this.#sseRequest) {
+      this.#sseRequest.destroy();
+      this.#sseRequest = undefined;
+    }
+  }
+
+  #connectSSE(): void {
+    if (!this.#sseActive || !this.#options.resolveStateDirectory) return;
+    let socketPath: string;
+    try {
+      socketPath = resolveDaemonControlSocketPath(
+        this.#options.resolveStateDirectory(),
+        this.#options.platform ?? process.platform,
+      );
+    } catch {
+      this.#scheduleReconnect();
+      return;
+    }
+
+    const req = http.request(
+      {
+        socketPath,
+        path: "/open-kitchen/events",
+        method: "GET",
+        headers: { Accept: "text/event-stream" },
+      },
+      (res) => {
+        if ((res.statusCode ?? 500) !== 200) {
+          res.resume();
+          this.#scheduleReconnect();
+          return;
+        }
+        this.#sseAttempt = 0;
+        let buffer = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          buffer += chunk;
+          if (buffer.length > SSE_MAX_BUFFER_BYTES) {
+            buffer = "";
+            return;
+          }
+          let sepIdx = buffer.indexOf("\n\n");
+          while (sepIdx >= 0) {
+            const rawBlock = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            this.#handleSSEBlock(rawBlock);
+            sepIdx = buffer.indexOf("\n\n");
+          }
+        });
+        res.on("end", () => {
+          if (this.#sseRequest === req) this.#sseRequest = undefined;
+          this.#scheduleReconnect();
+        });
+        res.on("error", () => {
+          if (this.#sseRequest === req) this.#sseRequest = undefined;
+          this.#scheduleReconnect();
+        });
+      },
+    );
+    this.#sseRequest = req;
+    req.on("error", () => {
+      if (this.#sseRequest === req) this.#sseRequest = undefined;
+      this.#scheduleReconnect();
+    });
+    req.end();
+  }
+
+  #handleSSEBlock(block: string): void {
+    const dataLines: string[] = [];
+    for (const rawLine of block.split("\n")) {
+      const line = rawLine.replace(/\r$/u, "");
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+    void this.#enrichment().then((enrichment) => {
+      if (!this.#sseActive || !this.#sseDeliver) return;
+      const snapshot = normalizeOpenKitchenSnapshot(parsed, enrichment);
+      this.#sseDeliver(snapshot);
+    });
+  }
+
+  #scheduleReconnect(): void {
+    if (!this.#sseActive || this.#sseReconnectTimer) return;
+    const delay = Math.min(
+      SSE_RECONNECT_MAX_MS,
+      SSE_RECONNECT_BASE_MS * 2 ** Math.min(this.#sseAttempt, 4),
+    );
+    this.#sseAttempt += 1;
+    this.#sseReconnectTimer = setTimeout(() => {
+      this.#sseReconnectTimer = undefined;
+      this.#connectSSE();
+    }, delay);
+    this.#sseReconnectTimer.unref?.();
+  }
+}

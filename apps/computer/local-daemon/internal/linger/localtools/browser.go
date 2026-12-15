@@ -558,7 +558,7 @@ func BrowserCallNotRun(err error) string {
 	case errors.Is(err, errNoManagedBrowser):
 		return "browser_unavailable"
 	}
-	return managedBrowserPackNotRunStatus(err)
+	return openKitchenOrPackNotRunStatus(err)
 }
 
 // acquireChromeProfile admits a task to one seat in an everyday Chrome

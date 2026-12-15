@@ -17,6 +17,7 @@ import {
   type DesktopUpdateState,
   type IMessageStatus,
   type LingerDesktopApi,
+  type OpenKitchenSnapshot,
   type PreviewViewState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
@@ -522,6 +523,33 @@ const api: LingerDesktopApi = {
     updateSettings: (patch) =>
       ipcRenderer.invoke(POINT_CHAT_IPC.updateSettings, patch),
     startSession: () => ipcRenderer.invoke(POINT_CHAT_IPC.startSession),
+  },
+  openKitchen: {
+    getState: (options) => ipcRenderer.invoke(IPC.openKitchenGetState, options),
+    subscribe: (callback) => {
+      const listener = (_event: unknown, snapshot: OpenKitchenSnapshot): void =>
+        callback(snapshot);
+      ipcRenderer.on(IPC.openKitchenEvent, listener);
+      void ipcRenderer.invoke(IPC.openKitchenSubscribe);
+      return () => {
+        ipcRenderer.off(IPC.openKitchenEvent, listener);
+        void ipcRenderer.invoke(IPC.openKitchenUnsubscribe);
+      };
+    },
+    setWatching: (sessionId, watching) =>
+      ipcRenderer.invoke(IPC.openKitchenSetWatching, { sessionId, watching }),
+    startTakeover: (sessionId) =>
+      ipcRenderer.invoke(IPC.openKitchenStartTakeover, sessionId),
+    resumeTakeover: (sessionId) =>
+      ipcRenderer.invoke(IPC.openKitchenResumeTakeover, sessionId),
+    sendTakeoverInput: (sessionId, input) =>
+      ipcRenderer.invoke(IPC.openKitchenSendInput, { sessionId, input }),
+    stopSession: (sessionId) =>
+      ipcRenderer.invoke(IPC.openKitchenStopSession, sessionId),
+    listProfileSites: () => ipcRenderer.invoke(IPC.openKitchenListProfileSites),
+    clearSiteSession: (domain) =>
+      ipcRenderer.invoke(IPC.openKitchenClearSiteSession, domain),
+    clearAllSessions: () => ipcRenderer.invoke(IPC.openKitchenClearAllSessions),
   },
 };
 

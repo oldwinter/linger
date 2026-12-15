@@ -3,11 +3,14 @@ import { z } from "zod";
 import { IPC } from "../shared/api.js";
 import type { AgentPackagesHost } from "./agent-packages.js";
 import type { DeepLinkRouter } from "./deep-link.js";
+import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
 import type { LocalVaultsBridge } from "./local-vaults.js";
+import type { OpenKitchenBridge } from "./open-kitchen.js";
 
 export interface DesktopLocalVaultsIpcHost {
   readonly localVaults: LocalVaultsBridge;
   readonly deepLinkRouter: DeepLinkRouter;
+  readonly openKitchen?: OpenKitchenBridge;
   readonly setDeepLinkDeliverer: (deliver: (event: unknown) => boolean) => void;
   readonly markDaemonReady?: () => void;
 }
@@ -71,8 +74,8 @@ export function registerLocalVaultsIpcHandlers(
   rejectForbiddenKeys: (value: unknown) => unknown,
   host: DesktopLocalVaultsIpcHost | undefined,
   getWebContents?: () => unknown,
-): void {
-  if (!host) return;
+): () => void {
+  if (!host) return () => {};
   const { localVaults, deepLinkRouter, setDeepLinkDeliverer } = host;
 
   handleMainFrame(IPC.localVaultsList, () => localVaults.list());
@@ -155,6 +158,12 @@ export function registerLocalVaultsIpcHandlers(
   });
   setDeepLinkDeliverer(
     (event) => rendererReady && sendToWindow(IPC.deepLinkEvent, event),
+  );
+  return registerOpenKitchenIpcHandlers(
+    handleMainFrame,
+    sendToWindow,
+    rejectForbiddenKeys,
+    host.openKitchen,
   );
 }
 

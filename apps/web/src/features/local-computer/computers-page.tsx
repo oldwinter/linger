@@ -16,6 +16,7 @@ import {
 } from "@/features/local-models/model-source-queries";
 import { tenantAgentsQueryOptions } from "@/features/rooms/room-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { OpenKitchenSessionsSection } from "@/features/open-kitchen/open-kitchen-sessions-section";
 import { SettingsPage } from "@/features/settings/settings-ui";
 import { teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -281,6 +282,7 @@ export function ComputersPage() {
           {tailscaleMeshBridge ? (
             <DesktopTailscaleMeshSection bridge={tailscaleMeshBridge} />
           ) : null}
+          <OpenKitchenSessionsSection />
         </div>
       </SettingsPage>
 

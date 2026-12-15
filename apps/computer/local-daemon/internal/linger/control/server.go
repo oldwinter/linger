@@ -118,12 +118,13 @@ type ServiceStart struct {
 }
 
 type Server struct {
-	socketPath    string
-	controller    Controller
-	browserBridge http.Handler
-	vaultHandler  http.Handler
-	server        *http.Server
-	listener      net.Listener
+	socketPath         string
+	controller         Controller
+	browserBridge      http.Handler
+	vaultHandler       http.Handler
+	openKitchenHandler http.Handler
+	server             *http.Server
+	listener           net.Listener
 }
 
 // SetBrowserBridge mounts the local browser-extension bridge handler under
@@ -136,6 +137,13 @@ func (s *Server) SetBrowserBridge(handler http.Handler) {
 // handler under /vaults on the owner-only control server.
 func (s *Server) SetVaultHandler(handler http.Handler) {
 	s.vaultHandler = handler
+}
+
+// SetOpenKitchenHandler mounts the owner-only Open Kitchen live browser
+// viewport, takeover control, and isolated profile management handler under
+// /open-kitchen on the control server.
+func (s *Server) SetOpenKitchenHandler(handler http.Handler) {
+	s.openKitchenHandler = handler
 }
 
 func New(stateDirectory string, controller Controller) (*Server, error) {
@@ -156,6 +164,10 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	if s.vaultHandler != nil && (request.URL.Path == "/vaults" || strings.HasPrefix(request.URL.Path, "/vaults/")) {
 		s.vaultHandler.ServeHTTP(writer, request)
+		return
+	}
+	if s.openKitchenHandler != nil && (request.URL.Path == "/open-kitchen" || strings.HasPrefix(request.URL.Path, "/open-kitchen/")) {
+		s.openKitchenHandler.ServeHTTP(writer, request)
 		return
 	}
 	if request.ContentLength > 8192 {
