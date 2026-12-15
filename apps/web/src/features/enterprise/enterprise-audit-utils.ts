@@ -100,10 +100,16 @@ function readMetaBoolean(
  * across a slice of EnterpriseAuditEvent records sorted by chain_seq ascending.
  */
 export function verifyAuditEventChain(
-  events: readonly EnterpriseAuditEvent[],
+  events: readonly (EnterpriseAuditEvent | null | undefined)[],
   options: { requireGenesis?: boolean; expectedStartPrevHash?: string } = {},
 ): AuditChainVerification {
-  if (events.length === 0) {
+  const validEvents = Array.isArray(events)
+    ? events.filter(
+        (entry): entry is EnterpriseAuditEvent =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
+  if (validEvents.length === 0) {
     return {
       valid: true,
       checkedEvents: 0,
@@ -115,7 +121,7 @@ export function verifyAuditEventChain(
     };
   }
 
-  const ordered = [...events].sort((a, b) => a.chain_seq - b.chain_seq);
+  const ordered = [...validEvents].sort((a, b) => a.chain_seq - b.chain_seq);
   const first = ordered[0]!;
 
   if (options.requireGenesis) {
@@ -159,6 +165,8 @@ export function verifyAuditEventChain(
   for (let i = 0; i < ordered.length; i += 1) {
     const ev = ordered[i]!;
     if (
+      typeof ev.prev_hash !== "string" ||
+      typeof ev.event_hash !== "string" ||
       !SHA256_HEX_RE.test(ev.prev_hash) ||
       !SHA256_HEX_RE.test(ev.event_hash)
     ) {
@@ -216,10 +224,16 @@ export function verifyAuditEventChain(
  * events, mirroring TeamHub's audit.EvaluateCompliance rules.
  */
 export function evaluateAuditCompliance(
-  events: readonly EnterpriseAuditEvent[],
+  events: readonly (EnterpriseAuditEvent | null | undefined)[],
   chain: AuditChainVerification,
   airgapLockedBaseline: boolean,
 ): AuditComplianceSummary {
+  const validEvents = Array.isArray(events)
+    ? events.filter(
+        (entry): entry is EnterpriseAuditEvent =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
   let localTokens = 0;
   let poolTokens = 0;
   let cloudTokens = 0;
@@ -228,9 +242,10 @@ export function evaluateAuditCompliance(
   let privateLanBytesSent = 0;
   let blockedEgressCount = 0;
   let totalRedacted = 0;
-  let airgapLockContinuous = events.length === 0 ? airgapLockedBaseline : true;
+  let airgapLockContinuous =
+    validEvents.length === 0 ? airgapLockedBaseline : true;
 
-  for (const ev of events) {
+  for (const ev of validEvents) {
     const meta = ev.metadata;
     const airgapLocked = readMetaBoolean(
       meta,
@@ -240,7 +255,8 @@ export function evaluateAuditCompliance(
     if (!airgapLocked) {
       airgapLockContinuous = false;
     }
-    const lowerAction = ev.action.toLowerCase();
+    const lowerAction =
+      typeof ev.action === "string" ? ev.action.toLowerCase() : "";
     if (lowerAction === "airgap.disable" || lowerAction === "airgap.unlock") {
       airgapLockContinuous = false;
     }
@@ -272,7 +288,7 @@ export function evaluateAuditCompliance(
     return {
       verdict: "CHAIN_INTEGRITY_VIOLATION",
       chainVerified: false,
-      totalEvents: events.length,
+      totalEvents: validEvents.length,
       localTokens,
       poolTokens,
       cloudTokens,
@@ -303,7 +319,7 @@ export function evaluateAuditCompliance(
   return {
     verdict,
     chainVerified: true,
-    totalEvents: events.length,
+    totalEvents: validEvents.length,
     localTokens,
     poolTokens,
     cloudTokens,
@@ -357,7 +373,7 @@ function escapeCsvField(raw: string): string {
 }
 
 export function buildAuditExportCsv(
-  events: readonly EnterpriseAuditEvent[],
+  events: readonly (EnterpriseAuditEvent | null | undefined)[],
 ): string {
   const headers = [
     "chain_seq",
@@ -380,15 +396,16 @@ export function buildAuditExportCsv(
     "event_hash",
   ];
   const rows: string[] = [headers.join(",")];
-  for (const ev of events) {
+  for (const ev of Array.isArray(events) ? events : []) {
+    if (!ev || typeof ev !== "object") continue;
     const meta = ev.metadata;
     const cols = [
-      String(ev.chain_seq),
-      ev.occurred_at,
-      ev.category,
-      ev.action,
-      ev.outcome,
-      ev.severity,
+      String(ev.chain_seq ?? ""),
+      ev.occurred_at ?? "",
+      ev.category ?? "",
+      ev.action ?? "",
+      ev.outcome ?? "",
+      ev.severity ?? "",
       ev.actor_email ?? ev.actor_account_id ?? "",
       ev.actor_role ?? "",
       ev.target_type ?? "",
@@ -399,8 +416,8 @@ export function buildAuditExportCsv(
       String(readMetaNumber(meta, "pool_tokens")),
       String(readMetaNumber(meta, "cloud_tokens")),
       String(readMetaNumber(meta, "redacted_total")),
-      ev.prev_hash,
-      ev.event_hash,
+      ev.prev_hash ?? "",
+      ev.event_hash ?? "",
     ];
     rows.push(cols.map(escapeCsvField).join(","));
   }
@@ -434,16 +451,22 @@ export function buildComplianceHtmlCertificate(input: {
         ? "seal-warn"
         : "seal-bad";
   const verifyCmd = buildOfflineAuditVerifyCommand(jsonFilename);
-  const rowsHtml = report.events
+  const safeEvents = Array.isArray(report.events)
+    ? report.events.filter(
+        (entry): entry is EnterpriseAuditEvent =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
+  const rowsHtml = safeEvents
     .map(
       (ev) => `<tr>
-<td>${escapeHtml(String(ev.chain_seq))}</td>
-<td>${escapeHtml(ev.occurred_at)}</td>
-<td>${escapeHtml(ev.category)}</td>
-<td>${escapeHtml(ev.action)}</td>
-<td>${escapeHtml(ev.outcome)}</td>
+<td>${escapeHtml(String(ev.chain_seq ?? ""))}</td>
+<td>${escapeHtml(ev.occurred_at ?? "")}</td>
+<td>${escapeHtml(ev.category ?? "")}</td>
+<td>${escapeHtml(ev.action ?? "")}</td>
+<td>${escapeHtml(ev.outcome ?? "")}</td>
 <td>${escapeHtml(ev.actor_email ?? ev.actor_account_id ?? "-")}</td>
-<td><code>${escapeHtml(ev.event_hash.slice(0, 16))}</code></td>
+<td><code>${escapeHtml((ev.event_hash ?? "").slice(0, 16))}</code></td>
 </tr>`,
     )
     .join("\n");
@@ -496,8 +519,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wra
     <div class="kpi"><div class="kpi-label">Internet Egress Bytes</div><div class="kpi-val">${escapeHtml(String(summary.internetBytesSent))}</div></div>
     <div class="kpi"><div class="kpi-label">SHA-256 Chain</div><div class="kpi-val">${summary.chainVerified ? "VERIFIED" : "VIOLATION"}</div></div>
   </div>
-  <p><strong>Report SHA-256:</strong> <code>${escapeHtml(report.report_sha256)}</code><br>
-  <strong>Head Event Hash:</strong> <code>${escapeHtml(report.head_event_hash)}</code></p>
+  <p><strong>Report SHA-256:</strong> <code>${escapeHtml(report.report_sha256 ?? "")}</code><br>
+  <strong>Head Event Hash:</strong> <code>${escapeHtml(report.head_event_hash ?? "")}</code></p>
   <div class="table-wrap">
   <table>
     <thead><tr><th>Seq</th><th>Timestamp (UTC)</th><th>Category</th><th>Action</th><th>Outcome</th><th>Actor</th><th>Event Hash</th></tr></thead>

@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -227,5 +228,57 @@ describe("Room history share dialog", () => {
       expect(screen.getByRole("status")).toHaveTextContent("Copied"),
     );
     expect(execCommand).toHaveBeenCalledWith("copy");
+  });
+
+  it("handles Go {items: null} and blocks same-tick duplicate create/revoke submits (#1435)", async () => {
+    const createGate: {
+      resolve?: (value: typeof share & { token: string }) => void;
+    } = {};
+    const create = vi.fn(
+      () =>
+        new Promise<typeof share & { token: string }>((resolve) => {
+          createGate.resolve = resolve;
+        }),
+    );
+    renderDialog({
+      create,
+      list: vi.fn().mockResolvedValue({ items: null }),
+    });
+
+    expect(await screen.findByText("0")).toBeVisible();
+    const createBtn = screen.getByRole("button", { name: /Create/ });
+    fireEvent.click(createBtn);
+    fireEvent.click(createBtn);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      createGate.resolve?.({ ...share, token: "room_share_once" });
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+
+    cleanup();
+
+    const revokeGate: { resolve?: () => void } = {};
+    const revoke = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          revokeGate.resolve = resolve;
+        }),
+    );
+    renderDialog({
+      list: vi.fn().mockResolvedValue({ items: [share] }),
+      revoke,
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke" }));
+    const confirmBtn = screen.getByRole("button", { name: "Confirm revoke" });
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(revoke).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      revokeGate.resolve?.();
+    });
+    expect(revoke).toHaveBeenCalledTimes(1);
   });
 });

@@ -9,7 +9,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -91,8 +91,9 @@ function categoryMessage(category: string) {
     case "session":
       return m.auditCategorySession;
     case "system":
-    default:
       return m.auditCategorySystem;
+    default:
+      return m.auditCategoryUnknown;
   }
 }
 
@@ -105,8 +106,9 @@ function outcomeMessage(outcome: string) {
     case "failure":
       return m.auditOutcomeFailure;
     case "warning":
-    default:
       return m.auditOutcomeWarning;
+    default:
+      return m.auditOutcomeUnknown;
   }
 }
 
@@ -216,11 +218,15 @@ export function EnterpriseAuditTab({
     client,
     tenantId,
   );
+  const exportPendingRef = useRef(false);
 
   const fullChainEvents = useMemo(
     () =>
       Array.isArray(fullChainQuery.data?.events)
-        ? fullChainQuery.data.events
+        ? fullChainQuery.data.events.filter(
+            (ev): ev is NonNullable<typeof ev> =>
+              Boolean(ev) && typeof ev === "object",
+          )
         : [],
     [fullChainQuery.data],
   );
@@ -228,7 +234,10 @@ export function EnterpriseAuditTab({
   const rawEvents = useMemo(
     () =>
       Array.isArray(activeTableQuery.data?.events)
-        ? activeTableQuery.data.events
+        ? activeTableQuery.data.events.filter(
+            (ev): ev is NonNullable<typeof ev> =>
+              Boolean(ev) && typeof ev === "object",
+          )
         : [],
     [activeTableQuery.data],
   );
@@ -279,6 +288,8 @@ export function EnterpriseAuditTab({
   }
 
   function handleExport(format: "json" | "csv" | "html") {
+    if (exportPendingRef.current || exportMutation.isPending) return;
+    exportPendingRef.current = true;
     setExportError(null);
     setExportNotice(null);
     exportMutation.mutate(
@@ -286,7 +297,10 @@ export function EnterpriseAuditTab({
       {
         onSuccess: (report) => {
           const reportEvents = Array.isArray(report.events)
-            ? report.events
+            ? report.events.filter(
+                (ev): ev is NonNullable<typeof ev> =>
+                  Boolean(ev) && typeof ev === "object",
+              )
             : [];
           const reportChain = verifyAuditEventChain(reportEvents, {
             expectedStartPrevHash: report.start_prev_hash,
@@ -325,14 +339,21 @@ export function EnterpriseAuditTab({
               "text/html;charset=utf-8",
             );
           }
+          const digest =
+            typeof report.report_sha256 === "string" && report.report_sha256
+              ? report.report_sha256.slice(0, 16)
+              : "—";
           setExportNotice(
             t(m.auditExportReadyNotice, {
-              count: report.event_count,
-              digest: report.report_sha256.slice(0, 16),
+              count: report.event_count ?? reportEvents.length,
+              digest,
             }),
           );
         },
         onError: (err) => setExportError(errorMessage(err)),
+        onSettled: () => {
+          exportPendingRef.current = false;
+        },
       },
     );
   }
@@ -669,7 +690,7 @@ export function EnterpriseAuditTab({
                             </StatusPill>
                           </td>
                           <td className="px-3 py-2 font-mono text-foreground">
-                            {ev.action}
+                            {ev.action || "—"}
                           </td>
                           <td className="px-3 py-2 text-muted-foreground">
                             {ev.actor_email ?? ev.actor_account_id ?? "—"}

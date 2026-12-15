@@ -19,8 +19,9 @@ export function delegatedSpecialistAgent(
     return undefined;
   }
   const assignees = Array.isArray(item.assignees) ? item.assignees : [];
+  const creatorId = item.created_by?.id;
   return assignees.find(
-    ({ actor }) => actor.kind === "agent" && actor.id !== item.created_by.id,
+    ({ actor }) => actor.kind === "agent" && actor.id !== creatorId,
   )?.actor;
 }
 
@@ -48,7 +49,7 @@ export function WorkItemSpecialistBadge({
       )}
       data-delegated-specialist={specialist.id}
       title={t(m.delegatedSpecialistTitle, {
-        coordinator: item.created_by.display_name,
+        coordinator: item.created_by?.display_name ?? "",
         specialist: specialist.display_name,
       })}
     >

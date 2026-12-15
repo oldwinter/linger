@@ -48,7 +48,7 @@ function editionLabelMessage(edition: string) {
     case "airgap_enterprise":
       return m.editionAirgapEnterprise;
     default:
-      return m.editionCommunity;
+      return m.editionUnknown;
   }
 }
 
@@ -63,7 +63,7 @@ function licenseStateMessage(state: string) {
     case "expired_readonly":
       return m.stateExpiredReadOnly;
     default:
-      return m.stateUnlicensed;
+      return m.stateUnknown;
   }
 }
 
@@ -141,6 +141,8 @@ export function EnterpriseLicenseTab({
 
   const updateOrg = useUpdateEnterpriseOrganizationMutation(client, tenantId);
   const installLicense = useInstallEnterpriseLicenseMutation(client, tenantId);
+  const installPendingRef = useRef(false);
+  const updateOrgPendingRef = useRef(false);
   const isOwner = isEnterpriseOwner(status);
   const effectiveCanWriteOrg = canWriteOrg && isOwner;
   const effectiveCanInstallLicense = canInstallLicense && isOwner;
@@ -178,7 +180,13 @@ export function EnterpriseLicenseTab({
   }
 
   function handleInstallLicense() {
-    if (!effectiveCanInstallLicense) return;
+    if (
+      !effectiveCanInstallLicense ||
+      installPendingRef.current ||
+      installLicense.isPending
+    ) {
+      return;
+    }
     setLicenseError(null);
     setLicenseNotice(null);
     const parsed = parseLicenseEnvelopeText(rawEnvelope);
@@ -186,6 +194,7 @@ export function EnterpriseLicenseTab({
       setLicenseError(t(m.licenseInvalidEnvelope));
       return;
     }
+    installPendingRef.current = true;
     installLicense.mutate(parsed.envelope, {
       onSuccess: () => {
         setLicenseNotice(t(m.licenseInstalledNotice));
@@ -194,15 +203,25 @@ export function EnterpriseLicenseTab({
       onError: (error) => {
         setLicenseError(errorMessage(error));
       },
+      onSettled: () => {
+        installPendingRef.current = false;
+      },
     });
   }
 
   function handleSaveOrg() {
-    if (!effectiveCanWriteOrg) return;
+    if (
+      !effectiveCanWriteOrg ||
+      updateOrgPendingRef.current ||
+      updateOrg.isPending
+    ) {
+      return;
+    }
     setOrgError(null);
     setOrgNotice(null);
     const trimmedName = displayName.trim();
     if (!trimmedName) return;
+    updateOrgPendingRef.current = true;
     updateOrg.mutate(
       {
         display_name: trimmedName,
@@ -216,6 +235,9 @@ export function EnterpriseLicenseTab({
         },
         onError: (error) => {
           setOrgError(errorMessage(error));
+        },
+        onSettled: () => {
+          updateOrgPendingRef.current = false;
         },
       },
     );

@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -263,5 +269,60 @@ describe("work-items chaos resilience (#592)", () => {
     );
 
     expect(await screen.findByText("Story without fields")).toBeVisible();
+  });
+
+  it("renders WorkItemDetailDrawer when created_by is null and deduplicates same-tick archive double-clicks (#1466)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let archiveCalls = 0;
+    const archiveGate: { resolve?: () => void } = {};
+    const malformed = makeWorkItem({
+      created_by: null as never,
+      id: "wi-null-creator",
+      tenant_id: runtime.seed.tenant.id,
+      title: "Orphan creator work item",
+      version: 4,
+    });
+
+    runtime.server.on(
+      "POST",
+      "/v0/work-items/{workItemId}/archive",
+      async () => {
+        archiveCalls += 1;
+        await new Promise<void>((resolve) => {
+          archiveGate.resolve = resolve;
+        });
+        return {
+          ...malformed,
+          archived_at: "2026-12-15T10:00:00Z",
+          version: 5,
+        };
+      },
+    );
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={makeQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WorkItemDetailDrawer
+              currentActorId={ownerActor.id}
+              item={malformed}
+              onClose={vi.fn()}
+              originRoomLabel="General"
+              rooms={[]}
+              statusBadge={<span>Open</span>}
+              tenantId={runtime.seed.tenant.id}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("Orphan creator work item")).toBeVisible();
+    const archiveButton = screen.getByRole("button", { name: "Archive" });
+    fireEvent.click(archiveButton);
+    fireEvent.click(archiveButton);
+
+    await waitFor(() => expect(archiveCalls).toBe(1));
+    archiveGate.resolve?.();
   });
 });

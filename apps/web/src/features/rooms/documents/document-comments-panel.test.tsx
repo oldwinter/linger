@@ -262,6 +262,36 @@ describe("Version Document Comments panel", () => {
       await screen.findByRole("article", { name: /Comment by/ }),
     ).toBeVisible();
   });
+
+  it("renders cleanly on malformed created_at and null created_by/author fields (#1405)", async () => {
+    const base = threadFixture("thread_malformed_1405", "Safe body");
+    const malformed = {
+      ...base,
+      created_by: null,
+      comments: [
+        null,
+        {
+          ...base.comments[0]!,
+          author: null,
+          created_at: "not-a-valid-timestamp",
+        },
+      ],
+    };
+    const server = new TeamHubTestServer().on(
+      "GET",
+      "/v0/documents/{documentId}/comment-threads",
+      () => ({
+        items: [null as never, malformed as never],
+        page: { has_more: false },
+      }),
+    );
+    renderGuardedPanel({ client: testClient(server), onClose: vi.fn() });
+
+    expect(
+      await screen.findByRole("article", { name: "Comment by Unknown author" }),
+    ).toBeVisible();
+    expect(screen.getByText("Safe body")).toBeVisible();
+  });
 });
 
 function GuardedPanelHost({

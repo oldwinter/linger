@@ -39,12 +39,16 @@ export function useMyDocumentsFolderEdits({
   >(null);
   const [deletingFolderId, setDeletingFolderId] = useState<string | null>(null);
   const deletingFolderRef = useRef(false);
+  const movingPlacementRef = useRef(false);
+  const renamingFolderRef = useRef(false);
   const treeQueryKey = myDocumentTreeQueryKey(tenantId);
 
   async function movePlacement(
     placement: TeamHubDocumentPlacementNode,
     parentId: string,
   ) {
+    if (movingPlacementRef.current) return;
+    movingPlacementRef.current = true;
     setError(null);
     const rollback = updateMyDocumentTreeCache(
       queryClient,
@@ -79,14 +83,17 @@ export function useMyDocumentsFolderEdits({
       setError(
         moveError instanceof Error ? moveError.message : t(m.documentNotMoved),
       );
+    } finally {
+      movingPlacementRef.current = false;
     }
   }
 
   async function renameFolder() {
-    if (!renamingFolder) return;
+    if (!renamingFolder || renamingFolderRef.current) return;
     const renameState = renamingFolder;
     const trimmed = renamingFolder.name.trim();
     if (!trimmed) return;
+    renamingFolderRef.current = true;
     setError(null);
     const rollback = updateMyDocumentTreeCache(
       queryClient,
@@ -118,6 +125,8 @@ export function useMyDocumentsFolderEdits({
           ? renameError.message
           : t(m.folderNotRenamed),
       );
+    } finally {
+      renamingFolderRef.current = false;
     }
   }
 

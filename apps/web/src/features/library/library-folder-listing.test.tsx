@@ -4,7 +4,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { RoomDocumentMenuActions } from "@/features/rooms/documents/room-document-actions-menu";
 import { translate } from "@/i18n/language";
 
-import { LibraryFolderListing } from "./library-folder-listing";
+import {
+  filterLibraryDocuments,
+  LibraryFolderListing,
+} from "./library-folder-listing";
 import { libraryMessages as m } from "./library.messages";
 
 const noop = () => {};
@@ -76,5 +79,56 @@ describe("LibraryFolderListing controls", () => {
       expect(button).toHaveAttribute("data-voice-close", "");
       expect(button).not.toHaveClass("min-h-7");
     }
+  });
+
+  it("sorts documents and folders with null updated_at without throwing (#1406)", () => {
+    const docs = [
+      {
+        can_edit_native_content: true,
+        capabilities: {
+          comment: true,
+          delete: true,
+          duplicate: true,
+          export: true,
+          manage: true,
+          read: true,
+          use_as_context: true,
+          write: true,
+        },
+        created_at: "2026-12-01T00:00:00Z",
+        format: "blocknote",
+        from: [],
+        id: "doc-null-updated",
+        representation_format: "markdown",
+        status: "active",
+        title: "Alpha",
+        updated_at: null as unknown as string,
+      },
+      {
+        can_edit_native_content: true,
+        capabilities: {
+          comment: true,
+          delete: true,
+          duplicate: true,
+          export: true,
+          manage: true,
+          read: true,
+          use_as_context: true,
+          write: true,
+        },
+        created_at: "2026-12-02T00:00:00Z",
+        format: "blocknote",
+        from: [],
+        id: "doc-valid-updated",
+        representation_format: "markdown",
+        status: "active",
+        title: "Beta",
+        updated_at: "2026-12-02T00:00:00Z",
+      },
+    ] as Parameters<typeof filterLibraryDocuments>[0];
+
+    expect(
+      filterLibraryDocuments(docs, { sortBy: "updated" }).map((d) => d.id),
+    ).toEqual(["doc-valid-updated", "doc-null-updated"]);
   });
 });

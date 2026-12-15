@@ -293,6 +293,7 @@ export function WorkItemDetailDrawer({
   const editing = editingItemId === item.id;
   const archive = useArchiveWorkItem(tenantId, item.id);
   const unarchive = useUnarchiveWorkItem(tenantId, item.id);
+  const archivePendingRef = useRef(false);
   const archived = Boolean(item.archived_at);
   const archivePending = archive.isPending || unarchive.isPending;
   const archiveError = archive.error ?? unarchive.error;
@@ -308,13 +309,17 @@ export function WorkItemDetailDrawer({
       : undefined;
 
   function toggleArchive() {
-    if (archivePending) return;
+    if (archivePendingRef.current || archivePending) return;
+    archivePendingRef.current = true;
+    const onSettled = () => {
+      archivePendingRef.current = false;
+    };
     if (archived) {
       archive.reset();
-      unarchive.mutate(item.version);
+      unarchive.mutate(item.version, { onSettled });
     } else {
       unarchive.reset();
-      archive.mutate(item.version);
+      archive.mutate(item.version, { onSettled });
     }
   }
 
@@ -708,13 +713,21 @@ export function WorkItemDetailDrawer({
 
             <dt className="text-muted-foreground">{t(m.createdBy)}</dt>
             <dd className="flex min-w-0 items-center gap-1.5 text-foreground">
-              <ActorAvatar
-                actorId={item.created_by.id}
-                kind={item.created_by.kind}
-                name={item.created_by.display_name}
-                size="micro"
-              />
-              <span className="truncate">{item.created_by.display_name}</span>
+              {item.created_by ? (
+                <>
+                  <ActorAvatar
+                    actorId={item.created_by.id}
+                    kind={item.created_by.kind}
+                    name={item.created_by.display_name}
+                    size="micro"
+                  />
+                  <span className="truncate">
+                    {item.created_by.display_name}
+                  </span>
+                </>
+              ) : (
+                <span className="text-muted-foreground">—</span>
+              )}
             </dd>
 
             <dt className="text-muted-foreground">{t(m.created)}</dt>

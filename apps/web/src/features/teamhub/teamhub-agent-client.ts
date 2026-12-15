@@ -31,11 +31,19 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
           params: { path: { tenantId } },
         }),
       );
-      const items = Array.isArray(page?.items) ? page.items : [];
+      const items = Array.isArray(page?.items)
+        ? page.items.filter(
+            (entry): entry is NonNullable<typeof entry> =>
+              Boolean(entry) && typeof entry === "object",
+          )
+        : [];
       return {
         ...page,
         items: items.map((computer) => ({
           ...computer,
+          workspace_grants: Array.isArray(computer?.workspace_grants)
+            ? computer.workspace_grants
+            : [],
           runtimes: (Array.isArray(computer?.runtimes)
             ? computer.runtimes
             : []

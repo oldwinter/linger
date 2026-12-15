@@ -676,6 +676,62 @@ describe("Pinned Live Cards (#06-A)", () => {
     expect(screen.getByText(/Past 1 days · 45 sec/)).toBeVisible();
   });
 
+  it("filters null items and guards size/rename/remove against same-tick double submits (#1467)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const widget = makeWidget({
+      id: "pw_lock_1",
+      tenant_id: tenantId,
+      title: "Metrics Card",
+      size_preset: "medium",
+    });
+    let patchCount = 0;
+    const patchGate: { resolve?: () => void } = {};
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+        items: [null as unknown as PinnedWidget, widget],
+        max_widgets: 20,
+        max_desktop_pinned: 3,
+        desktop_pinned_count: 0,
+      }))
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}",
+        async ({ body }) => {
+          patchCount += 1;
+          await new Promise<void>((resolve) => {
+            patchGate.resolve = resolve;
+          });
+          return { ...widget, ...(body as Partial<PinnedWidget>) };
+        },
+      );
+
+    render(
+      <MemoryRouter initialEntries={[`/t/${tenantId}/library/pinned-cards`]}>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <Routes>
+              <Route
+                element={<PinnedWidgetsPage />}
+                path="/t/:tenantId/library/pinned-cards"
+              />
+            </Routes>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Metrics Card")).toBeVisible();
+    const compactBtn = screen.getByRole("button", { name: "Compact" });
+    fireEvent.click(compactBtn);
+    fireEvent.click(compactBtn);
+
+    await waitFor(() => expect(patchCount).toBe(1));
+    patchGate.resolve?.();
+    await waitFor(() => expect(compactBtn).not.toBeDisabled());
+  });
+
   it("keeps complete zh-CN translations with zero exclamation marks", () => {
     const zh = zhCN.pinnedWidgets as Record<string, string>;
     for (const key of Object.keys(pinnedWidgetsMessages)) {

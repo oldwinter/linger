@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { useDocumentRename } from "./use-document-rename";
+import { useMyDocumentsDocumentActions } from "./use-my-documents-document-actions";
 import { useMyDocumentsFolderEdits } from "./use-my-documents-folder-edits";
 import { useMyDocumentsTreeCreate } from "./use-my-documents-tree-create";
 
@@ -246,5 +248,139 @@ describe("Library synchronous useRef concurrency locks (#1194)", () => {
       await result.current.deleteFolder("folder-2");
     });
     expect(deleteCalls).toBe(2);
+  });
+
+  it("enforces single-flight useRef locks for folder rename, placement move, document rename, and document trash (#1406)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let patchPlacementCalls = 0;
+    let patchDocCalls = 0;
+    let deleteDocCalls = 0;
+    const placementGate = deferred<Record<string, unknown>>();
+    const docRenameGate = deferred<Record<string, unknown>>();
+    const docTrashGate = deferred<Response>();
+
+    runtime.server
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
+        async () => {
+          patchPlacementCalls += 1;
+          return placementGate.promise;
+        },
+      )
+      .on("PATCH", "/v0/documents/{documentId}", async () => {
+        patchDocCalls += 1;
+        return docRenameGate.promise;
+      })
+      .on("DELETE", "/v0/documents/{documentId}", async () => {
+        deleteDocCalls += 1;
+        return docTrashGate.promise;
+      });
+
+    const { Wrapper } = createWrapper(runtime);
+    const { result: folderEdits } = renderHook(
+      () =>
+        useMyDocumentsFolderEdits({
+          onChanged: vi.fn(async () => undefined),
+          setError: vi.fn(),
+          tenantId: runtime.seed.tenant.id,
+        }),
+      { wrapper: Wrapper },
+    );
+
+    const placement = {
+      created_at: "2026-12-10T00:00:00Z",
+      id: "folder-1",
+      name: "Old Name",
+      node_kind: "folder",
+      sort_key: "folder-1",
+      updated_at: "2026-12-10T00:00:00Z",
+    } as never;
+
+    await act(async () => {
+      folderEdits.current.setRenamingFolder({
+        id: "folder-1",
+        name: "New Name",
+      });
+    });
+
+    let r1!: Promise<void>;
+    let r2!: Promise<void>;
+    await act(async () => {
+      r1 = folderEdits.current.renameFolder();
+      r2 = folderEdits.current.renameFolder();
+      await r2;
+    });
+    expect(patchPlacementCalls).toBe(1);
+
+    let m1!: Promise<void>;
+    let m2!: Promise<void>;
+    await act(async () => {
+      m1 = folderEdits.current.movePlacement(placement, "folder-dest");
+      m2 = folderEdits.current.movePlacement(placement, "folder-dest");
+      await m2;
+    });
+    expect(patchPlacementCalls).toBe(2);
+
+    await act(async () => {
+      placementGate.resolve({ id: "folder-1" });
+      await Promise.all([r1, m1]);
+    });
+
+    const summary = {
+      can_edit_native_content: false,
+      capabilities: {
+        comment: true,
+        delete: true,
+        duplicate: true,
+        export: true,
+        manage: true,
+        read: true,
+        use_as_context: true,
+        write: true,
+      },
+      created_at: "2026-12-10T00:00:00Z",
+      format: "pdf",
+      id: "doc-spec-1",
+      representation_format: "binary",
+      status: "active",
+      title: "Spec.pdf",
+      updated_at: "2026-12-10T00:00:00Z",
+    } as never;
+
+    const { result: docActions } = renderHook(
+      () =>
+        useMyDocumentsDocumentActions({
+          items: [],
+          onChanged: vi.fn(async () => undefined),
+          setError: vi.fn(),
+          tenantId: runtime.seed.tenant.id,
+        }),
+      { wrapper: Wrapper },
+    );
+
+    let t1!: Promise<void>;
+    let t2!: Promise<void>;
+    await act(async () => {
+      t1 = docActions.current.trashDocument(summary);
+      t2 = docActions.current.trashDocument(summary);
+      await t2;
+    });
+    expect(deleteDocCalls).toBe(1);
+    await act(async () => {
+      docTrashGate.resolve(new Response(null, { status: 204 }));
+      await t1;
+    });
+
+    const { result: docRename } = renderHook(
+      () => useDocumentRename(runtime.seed.tenant.id),
+      { wrapper: Wrapper },
+    );
+    await act(async () => {
+      docRename.current.beginRename(summary);
+    });
+    expect(docRename.current.dialog).not.toBeNull();
+    docRenameGate.resolve({ id: "doc-spec-1", title: "Spec-v2.pdf" });
+    expect(patchDocCalls).toBe(0);
   });
 });

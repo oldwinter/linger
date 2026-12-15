@@ -6,7 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -144,6 +144,7 @@ export function EnterprisePolicyTab({
     client,
     tenantId,
   );
+  const savePolicyPendingRef = useRef(false);
 
   const [draft, setDraft] = useState<PolicyDraft | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -257,7 +258,10 @@ export function EnterprisePolicyTab({
   }
 
   function handleSavePolicy() {
-    if (!draft) return;
+    if (!draft || savePolicyPendingRef.current || updatePolicy.isPending) {
+      return;
+    }
+    savePolicyPendingRef.current = true;
     setNotice(null);
     setErrorBanner(null);
 
@@ -331,6 +335,9 @@ export function EnterprisePolicyTab({
       {
         onSuccess: () => setNotice(t(m.policySavedNotice)),
         onError: (err) => setErrorBanner(errorMessage(err)),
+        onSettled: () => {
+          savePolicyPendingRef.current = false;
+        },
       },
     );
   }

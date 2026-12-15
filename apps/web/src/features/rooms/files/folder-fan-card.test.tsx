@@ -559,4 +559,43 @@ describe("FolderFanCard", () => {
     expect(revealZip).toHaveBeenCalledTimes(2);
     resetDesktopArtifactZipStoreForTests();
   });
+
+  it("renders cleanly when publication group items endpoint returns Go {items: null} (#1464)", async () => {
+    const preview = makeItems(2);
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/document-publication-groups/{publicationGroupId}/items",
+      () => ({
+        file_count: 2,
+        items: null as never,
+        publication_group_id: "document_publication_group_null_items",
+        root_path: "reports",
+        total_bytes: 8 * 1024,
+      }),
+    );
+
+    renderCard(
+      {
+        content: "reports",
+        directory_count: 1,
+        file_count: 2,
+        preview_items: preview,
+        publication_group_id: "document_publication_group_null_items",
+        root_path: "reports",
+        total_bytes: 8 * 1024,
+        type: "artifact_tree",
+      },
+      { roomId: "room_null_items", runtime },
+    );
+
+    const trigger = screen.getByRole("button", {
+      name: "Expand folder reports",
+    });
+    expect(trigger).toBeVisible();
+    fireEvent.click(trigger);
+    expect(
+      await screen.findByRole("button", { name: "Open 01-section.md" }),
+    ).toBeVisible();
+  });
 });

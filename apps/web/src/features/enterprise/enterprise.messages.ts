@@ -31,6 +31,7 @@ export const enterpriseMessages = defineMessages("enterprise", {
   roleSecurityAdmin: "Security Admin",
   roleAuditor: "Auditor",
   roleMember: "Member",
+  roleUnknown: "Custom role",
 
   // License banners
   licenseGraceBanner:
@@ -74,10 +75,12 @@ export const enterpriseMessages = defineMessages("enterprise", {
   editionTeam: "Team",
   editionEnterprise: "Enterprise",
   editionAirgapEnterprise: "Airgap Enterprise",
+  editionUnknown: "Other edition",
   stateUnlicensed: "Unlicensed",
   stateActive: "Active",
   stateGrace: "Grace Period",
   stateExpiredReadOnly: "Expired (Read-Only)",
+  stateUnknown: "Unknown status",
   licenseUploadHeading: "Install Offline License (.lingerx-license)",
   licenseUploadDescription:
     "Verify and hot-activate a signed lingerx.license/v1 envelope completely offline with Ed25519 — zero internet access required.",
@@ -172,6 +175,7 @@ export const enterpriseMessages = defineMessages("enterprise", {
   memberStatusInvited: "Invited",
   memberStatusSuspended: "Suspended",
   memberStatusOffboarded: "Offboarded",
+  memberStatusUnknown: "Unknown status",
   membersEmpty: "No enterprise members match the current filter.",
   memberRoleAria: "Change RBAC role for {email}",
   memberSeatOccupied: "Seat active",
@@ -202,6 +206,11 @@ export const enterpriseMessages = defineMessages("enterprise", {
   inviteRevokeAction: "Revoke Invite",
   invitationsEmpty: "No pending invitations.",
   inviteRevokedNotice: "Invitation revoked.",
+  inviteStatusPending: "Pending",
+  inviteStatusAccepted: "Accepted",
+  inviteStatusRevoked: "Revoked",
+  inviteStatusExpired: "Expired",
+  inviteStatusUnknown: "Unknown status",
 
   // Tab 3 · Security Policy Lock
   policyHeading: "Organization Security Policy Lock",
@@ -341,6 +350,7 @@ export const enterpriseMessages = defineMessages("enterprise", {
   auditOutcomeDenied: "Denied",
   auditOutcomeFailure: "Failure",
   auditOutcomeWarning: "Warning",
+  auditOutcomeUnknown: "Unknown",
   auditCategoryAuth: "Auth",
   auditCategoryRbac: "RBAC",
   auditCategoryLicense: "License",
@@ -349,6 +359,7 @@ export const enterpriseMessages = defineMessages("enterprise", {
   auditCategoryAudit: "Audit",
   auditCategorySession: "Session",
   auditCategorySystem: "System",
+  auditCategoryUnknown: "Other",
   auditColSeq: "Seq",
   auditColTime: "Timestamp",
   auditColCategory: "Category",
@@ -415,6 +426,7 @@ export const enterpriseMessages = defineMessages("enterprise", {
   inferenceQuotaScopeOrg: "Organization",
   inferenceQuotaScopeRole: "Role",
   inferenceQuotaScopeAccount: "Member account",
+  inferenceQuotaScopeUnknown: "Other scope",
   inferenceQuotaScopeIdLabel: "Scope target ID",
   inferenceQuotaScopeIdPlaceholder: "org | security_admin | member account ID",
   inferenceQuotaDailyTokensLabel: "Daily token limit (0 = unlimited)",

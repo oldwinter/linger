@@ -42,6 +42,18 @@ export function RoomDocumentCommentRow({
     ?.author;
   const actor = author ?? actors.get(comment.userId);
   const authorName = actor?.display_name || t(m.unknownAuthor);
+  const validCreatedAt =
+    comment.createdAt instanceof Date &&
+    Number.isFinite(comment.createdAt.getTime())
+      ? comment.createdAt
+      : null;
+  const formattedCreatedAt = validCreatedAt
+    ? formatDateTime(
+        validCreatedAt,
+        { day: "numeric", month: "short" },
+        formatLocale(language),
+      )
+    : "";
   const composition = comment.body
     ? commentCompositionFromBody(comment.body, [
         ...actors.values(),
@@ -69,12 +81,8 @@ export function RoomDocumentCommentRow({
       <div className="room-document-comment-content">
         <div className="room-document-comment-meta">
           <strong title={authorName}>{authorName}</strong>
-          <time dateTime={comment.createdAt.toISOString()}>
-            {formatDateTime(
-              comment.createdAt,
-              { day: "numeric", month: "short" },
-              formatLocale(language),
-            )}
+          <time dateTime={validCreatedAt?.toISOString()}>
+            {formattedCreatedAt || "—"}
           </time>
         </div>
         {editing && composition ? (

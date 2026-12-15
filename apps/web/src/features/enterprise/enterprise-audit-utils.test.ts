@@ -236,6 +236,44 @@ describe("enterprise-audit-utils", () => {
     expect(parseLicenseEnvelopeText("not-json")).toBeNull();
   });
 
+  it("handles null audit entries, null action, and missing report_sha256 without throwing (#1465)", () => {
+    const evWithNullAction = makeAuditEvent({
+      chain_seq: 1,
+      action: null as unknown as string,
+    });
+    const events = [null as unknown as EnterpriseAuditEvent, evWithNullAction];
+    const chain = verifyAuditEventChain(events);
+    expect(chain.valid).toBe(true);
+    expect(chain.checkedEvents).toBe(1);
+
+    const summary = evaluateAuditCompliance(events, chain, true);
+    expect(summary.totalEvents).toBe(1);
+    expect(summary.verdict).toBe("ZERO_EXFILTRATION_VERIFIED");
+
+    const csv = buildAuditExportCsv(events);
+    expect(csv.split("\r\n").length).toBeGreaterThanOrEqual(2);
+
+    const html = buildComplianceHtmlCertificate({
+      organizationName: "Northstar",
+      report: {
+        schema: "lingerx.audit.export/v1",
+        org_id: "org-1",
+        tenant_id: "tenant-1",
+        exported_at: "2026-12-15T00:00:00Z",
+        from_seq: 1,
+        to_seq: 1,
+        event_count: 1,
+        start_prev_hash: GENESIS_PREV_HASH,
+        head_event_hash: evWithNullAction.event_hash,
+        report_sha256: undefined as unknown as string,
+        events,
+      },
+      summary,
+      jsonFilename: "audit.json",
+    });
+    expect(html).toContain("Northstar");
+  });
+
   it("evaluates role visibility, write permissions, and privacy policy lock floors", () => {
     const baseStatus: EnterpriseStatusResponse = {
       enterprise_mode: true,

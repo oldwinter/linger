@@ -60,4 +60,24 @@ describe("documentAfterRemoval", () => {
     );
     expect(documentAfterRemoval(items, "missing")).toBe(undefined);
   });
+
+  it("handles missing or null sort_key and malformed created_at without throwing (#1406)", () => {
+    const a = {
+      ...file("doc-a", "2026-09-01T00:00:00Z"),
+      sort_key: undefined as unknown as string,
+    };
+    const b = {
+      ...file("doc-b", "2026-09-01T00:00:00Z"),
+      sort_key: null as unknown as string,
+    };
+    expect(() => compareTreeItems(a, b)).not.toThrow();
+    expect(compareTreeItems(a, b)).toBe(0);
+
+    const invalidDate = {
+      ...file("doc-bad-date", "not-a-date"),
+      sort_key: "b",
+    };
+    const validDate = file("doc-good-date", "2026-09-01T00:00:00Z");
+    expect(compareTreeItems(invalidDate, validDate)).toBeLessThan(0);
+  });
 });

@@ -96,4 +96,6 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
   revoked: "Revoked",
   revokeWarning: "Revoking permanently disables this shared link.",
   confirmRevoke: "Confirm revoke",
+  shareAlreadyRevoked: "This shared link was already revoked.",
+  shareActionFailed: "Could not update the shared link. Please try again.",
 });

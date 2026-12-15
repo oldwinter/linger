@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { externalConnectionsQueryOptions } from "@/features/apps/connected-apps-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -84,11 +84,15 @@ export function useMailCanvasSend(
   // names no target and only has Gmail canvases.
   const target = mail.data?.target ?? "gmail";
   const app = mailCanvasAppName(target);
-  const accounts =
-    connections.data?.connections.filter(
-      (connection) =>
-        connection.provider === target && connection.status === "active",
-    ) ?? [];
+  const rawConnections = Array.isArray(connections.data?.connections)
+    ? connections.data.connections
+    : [];
+  const accounts = rawConnections.filter(
+    (connection) =>
+      Boolean(connection) &&
+      connection.provider === target &&
+      connection.status === "active",
+  );
   const [chosen, setChosen] = useState<string>();
   const account =
     accounts.find((connection) => connection.id === chosen) ?? accounts[0];
@@ -100,8 +104,13 @@ export function useMailCanvasSend(
       }),
     [documentId, queryClient],
   );
+  const sendPendingRef = useRef(false);
+  const declinePendingRef = useRef(false);
+  const sendIntentRequestIdRef = useRef<{ digest: string; id: string } | null>(
+    null,
+  );
   const mutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (requestId: string) => {
       if (!account)
         throw new Error(
           translate(canvasMessages.connectMailBeforeSending, { app }),
@@ -115,15 +124,25 @@ export function useMailCanvasSend(
           params: { path: { documentId } },
           body: {
             connection_id: account.id,
-            request_id: crypto.randomUUID(),
+            request_id: requestId,
             source_digest: mail.data.source_digest,
           },
         }),
       );
     },
-    onError: refresh,
-    onSuccess: (state) =>
-      queryClient.setQueryData(["mail-canvas", documentId], state),
+    onError: (error) => {
+      if (error instanceof TeamHubError && error.status === 409) {
+        sendIntentRequestIdRef.current = null;
+      }
+      refresh();
+    },
+    onSuccess: (state) => {
+      sendIntentRequestIdRef.current = null;
+      queryClient.setQueryData(["mail-canvas", documentId], state);
+    },
+    onSettled: () => {
+      sendPendingRef.current = false;
+    },
   });
   const decline = useMutation({
     mutationFn: () =>
@@ -133,8 +152,13 @@ export function useMailCanvasSend(
         }),
       ),
     onError: refresh,
-    onSuccess: (state) =>
-      queryClient.setQueryData(["mail-canvas", documentId], state),
+    onSuccess: (state) => {
+      sendIntentRequestIdRef.current = null;
+      queryClient.setQueryData(["mail-canvas", documentId], state);
+    },
+    onSettled: () => {
+      declinePendingRef.current = false;
+    },
   });
   const busy =
     mutation.isPending || (status !== undefined && inFlight.has(status));
@@ -172,14 +196,46 @@ export function useMailCanvasSend(
     canEdit,
     canSend,
     choose: setChosen,
-    decline: () => decline.mutate(),
+    decline: () => {
+      if (
+        declinePendingRef.current ||
+        decline.isPending ||
+        sendPendingRef.current ||
+        mutation.isPending
+      ) {
+        return;
+      }
+      declinePendingRef.current = true;
+      decline.mutate();
+    },
     declining: decline.isPending,
     mail: mail.data,
     note,
     problem: busy ? undefined : problem,
     /** Ask for the latest digest after the editor saved a change. */
     refresh,
-    send: () => mutation.mutate(),
+    send: () => {
+      if (
+        sendPendingRef.current ||
+        mutation.isPending ||
+        declinePendingRef.current ||
+        decline.isPending
+      ) {
+        return;
+      }
+      sendPendingRef.current = true;
+      const digest = mail.data?.source_digest ?? "";
+      if (
+        !sendIntentRequestIdRef.current ||
+        sendIntentRequestIdRef.current.digest !== digest
+      ) {
+        sendIntentRequestIdRef.current = {
+          digest,
+          id: crypto.randomUUID(),
+        };
+      }
+      mutation.mutate(sendIntentRequestIdRef.current.id);
+    },
     status,
   };
 }

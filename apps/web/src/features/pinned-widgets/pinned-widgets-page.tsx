@@ -214,7 +214,15 @@ export function PinnedWidgetsPage() {
     }
   }
 
-  const items = wallQuery.data?.items ?? [];
+  const items = Array.isArray(wallQuery.data?.items)
+    ? wallQuery.data.items.filter(
+        (entry): entry is PinnedWidget =>
+          Boolean(entry) &&
+          typeof entry === "object" &&
+          typeof entry.id === "string",
+      )
+    : [];
+  const closingAllRef = useRef(false);
   const maxWidgets = wallQuery.data?.max_widgets ?? MAX_PINNED_WIDGETS;
   const maxDesktop =
     wallQuery.data?.max_desktop_pinned ??
@@ -226,7 +234,8 @@ export function PinnedWidgetsPage() {
 
   async function handleCloseAllFloating() {
     const api = desktopPinnedCards();
-    if (!api || closingAll) return;
+    if (!api || closingAllRef.current || closingAll) return;
+    closingAllRef.current = true;
     setClosingAll(true);
     try {
       await api.closeAll();
@@ -245,6 +254,7 @@ export function PinnedWidgetsPage() {
     } catch {
       notify("error", t(m.errorDesktopFailed));
     } finally {
+      closingAllRef.current = false;
       if (mountedRef.current) setClosingAll(false);
     }
   }
@@ -543,6 +553,7 @@ function PinnedWidgetCardTile({
       : "light",
   );
   const mountedRef = useRef(true);
+  const busyRef = useRef<string | null>(null);
   const opacityRafRef = useRef<number | null>(null);
   const pendingOpacityRef = useRef<number | null>(null);
 
@@ -595,8 +606,13 @@ function PinnedWidgetCardTile({
     widget.source_message_id,
   );
 
-  const metrics = widget.summary_json?.metrics ?? [];
-  const headline = widget.summary_json?.headline?.trim() ?? "";
+  const metrics = Array.isArray(widget.summary_json?.metrics)
+    ? widget.summary_json.metrics.filter(Boolean)
+    : [];
+  const headline =
+    typeof widget.summary_json?.headline === "string"
+      ? widget.summary_json.headline.trim()
+      : "";
 
   function collectReplaceCandidates(): ReplaceableFloatingWindow[] {
     const out: ReplaceableFloatingWindow[] = [];
@@ -617,6 +633,7 @@ function PinnedWidgetCardTile({
   }
 
   async function handleSaveTitle() {
+    if (busyRef.current || busy) return;
     const nextTitle = normalizePinnedWidgetTitle(titleDraft, "");
     if (!nextTitle) {
       setCardError(t(m.errorTitleRequired));
@@ -627,6 +644,7 @@ function PinnedWidgetCardTile({
       setCardError(null);
       return;
     }
+    busyRef.current = "rename";
     setBusy("rename");
     setCardError(null);
     try {
@@ -644,12 +662,14 @@ function PinnedWidgetCardTile({
         setCardError(t(errorMessageForKey(describePinnedWidgetError(error))));
       }
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   }
 
   async function handleChangeSize(preset: PinnedWidgetSizePreset) {
-    if (preset === widget.size_preset || busy) return;
+    if (preset === widget.size_preset || busyRef.current || busy) return;
+    busyRef.current = "size";
     setBusy("size");
     setCardError(null);
     try {
@@ -666,13 +686,15 @@ function PinnedWidgetCardTile({
         setCardError(t(errorMessageForKey(describePinnedWidgetError(error))));
       }
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   }
 
   async function handleToggleFloat(replaceWidgetId?: string) {
     const api = desktopPinnedCards();
-    if (!api || busy) return;
+    if (!api || busyRef.current || busy) return;
+    busyRef.current = "float";
     setBusy("float");
     setCardError(null);
     setNeedsCloudSyncRetry(false);
@@ -753,12 +775,14 @@ function PinnedWidgetCardTile({
         setCardError(t(errorMessageForKey(describePinnedWidgetError(error))));
       }
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   }
 
   async function handleRetryCloudSync() {
-    if (busy) return;
+    if (busyRef.current || busy) return;
+    busyRef.current = "sync";
     setBusy("sync");
     setCardError(null);
     try {
@@ -786,6 +810,7 @@ function PinnedWidgetCardTile({
         setCardError(t(m.errorDesktopCloudSyncFailed));
       }
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   }
@@ -849,7 +874,8 @@ function PinnedWidgetCardTile({
   }
 
   async function handleRemove() {
-    if (busy) return;
+    if (busyRef.current || busy) return;
+    busyRef.current = "remove";
     setBusy("remove");
     setCardError(null);
     setNeedsCloudSyncRetry(false);
@@ -871,6 +897,7 @@ function PinnedWidgetCardTile({
         setCardError(t(errorMessageForKey(key)));
       }
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) {
         setBusy(null);
         setConfirmingRemove(false);
