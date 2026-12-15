@@ -228,9 +228,36 @@ interface NormalizedUrlResult {
   readonly search: string;
 }
 
+type PathRejection =
+  | "not_found"
+  | "invalid_path"
+  | "malformed_encoding"
+  | "path_traversal";
 type ParsePathResult =
   | NormalizedUrlResult
-  | { readonly ok: false; readonly reason: string };
+  | { readonly ok: false; readonly reason: PathRejection };
+
+function writePathError(
+  res: ServerResponse,
+  reason: PathRejection,
+  headers?: OutgoingHttpHeaders,
+): void {
+  if (reason === "not_found") {
+    writeError(res, 404, "NOT_FOUND", "Not found.", headers);
+    return;
+  }
+  writeError(res, 400, "INVALID_REQUEST", "Invalid request path.", headers);
+}
+
+// Match TeamHub's mobile gateway without rewriting paths into allowed routes.
+function hasNoncanonicalPath(path: string): boolean {
+  return (
+    (path !== "/" && path.endsWith("/")) ||
+    path.includes("//") ||
+    path.includes("%20") ||
+    path.includes(" ")
+  );
+}
 
 // Reject percent-encoded traversal/delimiter/control bytes before decoding.
 const FORBIDDEN_RAW_PATH_ENCODINGS =
@@ -238,9 +265,7 @@ const FORBIDDEN_RAW_PATH_ENCODINGS =
 
 // Reject ASCII control characters, whitespace, backslash, and query/fragment delimiters.
 // eslint-disable-next-line no-control-regex
-const FORBIDDEN_RAW_PATH_CHARS = /[\x00-\x20\x7f\\?#]/u;
-// eslint-disable-next-line no-control-regex
-const FORBIDDEN_DECODED_PATH_CHARS = /[\x00-\x1f\x7f\\?#]/u;
+const FORBIDDEN_PATH_CHARS = /[\x00-\x20\x7f\\?#]/u;
 // eslint-disable-next-line no-control-regex
 const FORBIDDEN_SEARCH_CHARS = /[\x00-\x20\x7f#]/u;
 
@@ -252,9 +277,12 @@ export function normalizeRequestPath(
   const rawPath = qIndex === -1 ? value : value.slice(0, qIndex);
   const search = qIndex === -1 ? "" : value.slice(qIndex);
 
+  if (hasNoncanonicalPath(rawPath) || search.includes("%00")) {
+    return { ok: false, reason: "not_found" };
+  }
   if (
     !rawPath.startsWith("/") ||
-    FORBIDDEN_RAW_PATH_CHARS.test(rawPath) ||
+    FORBIDDEN_PATH_CHARS.test(rawPath) ||
     FORBIDDEN_RAW_PATH_ENCODINGS.test(rawPath) ||
     FORBIDDEN_SEARCH_CHARS.test(search)
   ) {
@@ -268,7 +296,7 @@ export function normalizeRequestPath(
     return { ok: false, reason: "malformed_encoding" };
   }
 
-  if (FORBIDDEN_DECODED_PATH_CHARS.test(decoded)) {
+  if (FORBIDDEN_PATH_CHARS.test(decoded)) {
     return { ok: false, reason: "invalid_path" };
   }
 
@@ -279,16 +307,11 @@ export function normalizeRequestPath(
     }
   }
 
-  const collapsed = decoded.replace(/\/{2,}/gu, "/");
-  const encodedPath =
-    collapsed === "/"
-      ? "/"
-      : collapsed
-          .split("/")
-          .map((segment) => encodeURIComponent(segment))
-          .join("/");
+  const encodedPath = segments
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
 
-  return { ok: true, pathname: collapsed, encodedPath, search };
+  return { ok: true, pathname: decoded, encodedPath, search };
 }
 
 interface CompiledRouteTimeout extends AllowedV0Route {
@@ -376,15 +399,14 @@ export function resolveUpstreamHeaderTimeoutMs(
 export function isAllowedV0Route(method: string, pathname: string): boolean {
   if (
     (!pathname.startsWith("/v0/") && !pathname.startsWith("/v1/")) ||
+    hasNoncanonicalPath(pathname) ||
     FORBIDDEN_RAW_PATH_ENCODINGS.test(pathname) ||
-    FORBIDDEN_DECODED_PATH_CHARS.test(pathname)
+    FORBIDDEN_PATH_CHARS.test(pathname)
   ) {
     return false;
   }
   const normalizedMethod = method.trim().toUpperCase();
-  const trimmed = pathname.replace(/^\/+|\/+$/gu, "");
-  if (!trimmed) return false;
-  const segments = trimmed.split("/");
+  const segments = pathname.slice(1).split("/");
   for (const segment of segments) {
     if (
       !segment ||
@@ -788,7 +810,7 @@ export class CompanionGateway {
       }
       const parsedPath = normalizeRequestPath(req.url);
       if (!parsedPath.ok) {
-        writeError(res, 400, "INVALID_REQUEST", "Invalid request path.", {
+        writePathError(res, parsedPath.reason, {
           connection: "close",
         });
         return;
@@ -1153,7 +1175,7 @@ export class CompanionGateway {
 
     const parsedPath = normalizeRequestPath(req.url);
     if (!parsedPath.ok) {
-      writeError(res, 400, "INVALID_REQUEST", "Invalid request path.");
+      writePathError(res, parsedPath.reason);
       return;
     }
 
@@ -1840,7 +1862,9 @@ export class CompanionGateway {
 
     const parsedPath = normalizeRequestPath(req.url);
     if (!parsedPath.ok) {
-      rejectUpgrade(socket, 400, "Bad Request");
+      if (parsedPath.reason === "not_found")
+        rejectUpgrade(socket, 404, "Not Found");
+      else rejectUpgrade(socket, 400, "Bad Request");
       return;
     }
     const { pathname, encodedPath, search } = parsedPath;

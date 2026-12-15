@@ -848,18 +848,15 @@ describe("CompanionGateway end-to-end", () => {
     }
     expect(upstreamHits).toEqual([]);
 
-    // Valid percent-encoded spaces and UTF-8 emoji reactions proxy cleanly without ERR_UNESCAPED_CHARACTERS.
+    // Even an embedded space is forbidden inside a path segment.
     const spaced = await requestRaw({
       tls: false,
       port: h.port,
       path: "/v0/rooms/my%20room?limit=10",
       headers: { authorization: `Bearer ${paired.token}` },
     });
-    expect(spaced.status).toBe(200);
-    expect(JSON.parse(spaced.body)).toEqual({
-      ok: true,
-      received_url: "/v0/rooms/my%20room?limit=10",
-    });
+    expect(spaced.status).toBe(404);
+    expect(upstreamHits).toEqual([]);
 
     const emoji = await requestRaw({
       tls: false,
@@ -874,12 +871,12 @@ describe("CompanionGateway end-to-end", () => {
       received_url: "/v0/document-comments/c1/reactions/%F0%9F%91%8D",
     });
 
-    // Percent-encoded space on WebSocket upgrade must not throw an uncaught exception.
+    // Valid encoded UTF-8 and query spaces survive a WebSocket upgrade.
     const wsReceived = await new Promise<string>((resolve, reject) => {
       const req = http.request({
         hostname: "127.0.0.1",
         port: h.port,
-        path: "/document-collaboration/doc%20name?token=abc",
+        path: "/document-collaboration/doc%E2%9C%93?q=a%20b",
         agent: false,
         headers: {
           authorization: `Bearer ${paired.token}`,
@@ -900,7 +897,7 @@ describe("CompanionGateway end-to-end", () => {
       req.on("error", reject);
       req.end();
     });
-    expect(wsReceived).toBe("/document-collaboration/doc%20name?token=abc");
+    expect(wsReceived).toBe("/document-collaboration/doc%E2%9C%93?q=a%20b");
   });
 
   it("sweeps expired pairing rate-limit buckets", async () => {

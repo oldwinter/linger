@@ -516,7 +516,7 @@ describe("CompanionGateway route allowlist, path normalization, and header strip
       { numRuns: 100 },
     );
 
-    // Valid normalized paths have collapsed slashes, no dot segments, and invertible encodedPath.
+    // Reject repeated separators. Canonical paths must round-trip unchanged.
     fc.assert(
       fc.property(
         fc.array(safeSegmentArb, { minLength: 1, maxLength: 5 }),
@@ -534,6 +534,10 @@ describe("CompanionGateway route allowlist, path normalization, and header strip
               .map((s, i) => `${slashes[i % slashes.length] ?? "/"}${s}`)
               .join("") + query;
           const res = normalizeRequestPath(raw);
+          if (raw.includes("//")) {
+            expect(res.ok).toBe(false);
+            return;
+          }
           expect(res.ok).toBe(true);
           if (res.ok) {
             expect(res.pathname.startsWith("/")).toBe(true);
