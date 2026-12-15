@@ -22,6 +22,8 @@ func (s stubCompleter) Complete(context.Context, agentpackage.PreviewCompletionR
 
 func TestGenerateAllFourTemplatesAndDockingPersistence(t *testing.T) {
 	svc, fq := newTestService()
+	baseNow := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return baseNow }
 	fq.allowRoutine("ten_1", "actor_a", "rt_morning", "room_1", "Morning Digest")
 	ctx := context.Background()
 
@@ -59,7 +61,7 @@ func TestGenerateAllFourTemplatesAndDockingPersistence(t *testing.T) {
 	}
 
 	// Verify bound Automation background run hydrates freshness in List.
-	latestRunAt := time.Date(2026, 12, 15, 8, 30, 0, 0, time.UTC)
+	latestRunAt := baseNow.Add(30 * time.Minute)
 	fq.setLatestRoutineRun("rt_morning", "succeeded", latestRunAt, "Morning digest refreshed")
 	listed, err := svc.List(ctx, "ten_1", "actor_a")
 	if err != nil {
