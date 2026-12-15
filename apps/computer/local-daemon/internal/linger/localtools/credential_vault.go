@@ -24,7 +24,7 @@ const (
 // were injected into the current page.
 var ErrVaultScreenshotBlocked = errors.New("VAULT_SCREENSHOT_BLOCKED: screenshots are temporarily suppressed while credential vault secrets are injected on this page; submit or navigate away first")
 
-const vaultPasswordInputCheckJS = `(element) => {
+const vaultMaskedInputCheckJS = `(element) => {
   const tag = element && element.tagName ? String(element.tagName).toLowerCase() : "";
   const type = element && typeof element.type === "string" ? element.type.toLowerCase() : "";
   return {
@@ -428,7 +428,7 @@ func verifyPasswordInputViaCaller(
 		"element":  label,
 		"ref":      trimmedRef,
 		"target":   trimmedRef,
-		"function": vaultPasswordInputCheckJS,
+		"function": vaultMaskedInputCheckJS,
 	})
 	if err != nil {
 		return "", err
@@ -489,7 +489,7 @@ func (op *operation) vaultFillCall(ctx context.Context, args json.RawMessage) (j
 	if err != nil {
 		return nil, err
 	}
-	if err := op.checkBrowserAirgapForURL(liveURL); err != nil {
+	if err := op.checkBrowserAirgapTarget(liveURL, vaultFillToolName); err != nil {
 		return nil, err
 	}
 	if err := op.refuseBrowserOnURL(liveURL); err != nil {
@@ -694,7 +694,7 @@ func (op *operation) resolveVaultPlaceholders(ctx context.Context, name string, 
 	if urlErr != nil {
 		return nil, noop, false, urlErr
 	}
-	if err := op.checkBrowserAirgapForURL(liveURL); err != nil {
+	if err := op.checkBrowserAirgapTarget(liveURL, vaultFillToolName); err != nil {
 		return nil, noop, false, err
 	}
 	if err := op.refuseBrowserOnURL(liveURL); err != nil {

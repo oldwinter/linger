@@ -1282,28 +1282,17 @@ func (op *operation) checkBrowserAirgap(name string, args json.RawMessage) error
 	if targetURL == "" {
 		targetURL = op.getLastBrowserURL()
 	}
-	if strings.TrimSpace(targetURL) == "" {
-		return op.recordBrowserAirgapBlock(name)
-	}
-	if !isLoopbackOrLocalBrowserURL(targetURL) {
-		return op.recordBrowserAirgapBlock(targetURL)
-	}
-	if !strings.EqualFold(strings.TrimSpace(targetURL), "about:blank") {
-		if err := airgap.CheckURL(targetURL); err != nil {
-			return op.recordBrowserAirgapBlock(targetURL)
-		}
-	}
-	return nil
+	return op.checkBrowserAirgapTarget(targetURL, name)
 }
 
-// checkBrowserAirgapForURL enforces Flight Mode against a verified live page URL.
-func (op *operation) checkBrowserAirgapForURL(targetURL string) error {
+// checkBrowserAirgapTarget enforces Flight Mode against a resolved or live page URL.
+func (op *operation) checkBrowserAirgapTarget(targetURL, fallbackTarget string) error {
 	if !airgap.Enabled() {
 		return nil
 	}
 	trimmed := strings.TrimSpace(targetURL)
 	if trimmed == "" {
-		return op.recordBrowserAirgapBlock(vaultFillToolName)
+		return op.recordBrowserAirgapBlock(fallbackTarget)
 	}
 	if !isLoopbackOrLocalBrowserURL(trimmed) {
 		return op.recordBrowserAirgapBlock(trimmed)
