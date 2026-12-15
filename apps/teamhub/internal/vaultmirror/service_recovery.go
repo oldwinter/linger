@@ -493,6 +493,18 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 			appliedPaths = append(appliedPaths, entry.RelativePath)
 			forceMirror[entry.RelativePath] = true
 
+		case AssetKindStyleProfile:
+			md, parseErr := ParseStyleProfile(string(rawContent))
+			if parseErr != nil {
+				skippedItems = append(skippedItems, RestoreSkippedItem{RelativePath: entry.RelativePath, Reason: "invalid_style_profile_snapshot"})
+				continue
+			}
+			if err := s.saveStyleProfileLocked(owner, md); err != nil {
+				return RestoreResult{}, err
+			}
+			appliedPaths = append(appliedPaths, entry.RelativePath)
+			forceMirror[entry.RelativePath] = true
+
 		case AssetKindRules:
 			if len(rawStruct) > 0 {
 				var payload RulesSnapshotPayload

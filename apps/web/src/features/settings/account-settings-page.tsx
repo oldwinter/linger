@@ -74,6 +74,12 @@ const PrimaryNavCustomizerDialog = lazy(async () => ({
   ).PrimaryNavCustomizerDialog,
 }));
 
+const PersonalStyleProfileCard = lazy(() =>
+  import("@/features/style-profile/personal-style-profile-card").then(
+    (module) => ({ default: module.PersonalStyleProfileCard }),
+  ),
+);
+
 const THEME_OPTIONS = [
   { value: "system", label: themeMessages.system, icon: ComputerIcon },
   { value: "light", label: themeMessages.light, icon: Sun02Icon },
@@ -258,6 +264,10 @@ export function AccountSettingsPage() {
           {statusMessage}
         </p>
       ) : null}
+
+      <Suspense fallback={null}>
+        <PersonalStyleProfileCard tenantId={tenantId} />
+      </Suspense>
 
       <GeneralPreferencesSection accountId={accountId} />
 

@@ -6,6 +6,7 @@ components:
         - readme
         - manifest
         - user_profile
+        - style_profile
         - rules
         - agent_soul
         - agent_memory
@@ -21,6 +22,7 @@ components:
         - VaultMirrorAssetKindReadme
         - VaultMirrorAssetKindManifest
         - VaultMirrorAssetKindUserProfile
+        - VaultMirrorAssetKindStyleProfile
         - VaultMirrorAssetKindRules
         - VaultMirrorAssetKindAgentSoul
         - VaultMirrorAssetKindAgentMemory
@@ -61,6 +63,7 @@ components:
         - pre_soul_edit
         - pre_memory_edit
         - pre_profile_edit
+        - pre_style_edit
         - pre_rules_edit
         - pre_routines_edit
         - pre_mcp_edit
@@ -77,6 +80,7 @@ components:
         - RecoverySnapshotTriggerPreSoulEdit
         - RecoverySnapshotTriggerPreMemoryEdit
         - RecoverySnapshotTriggerPreProfileEdit
+        - RecoverySnapshotTriggerPreStyleEdit
         - RecoverySnapshotTriggerPreRulesEdit
         - RecoverySnapshotTriggerPreRoutinesEdit
         - RecoverySnapshotTriggerPreMcpEdit
@@ -737,3 +741,31 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         status:
           $ref: "#/components/schemas/VaultMirrorStatus"
+
+    PersonalStyleProfile:
+      type: object
+      additionalProperties: false
+      required:
+        - exists
+        - markdown
+        - mirror_path
+      properties:
+        exists:
+          type: boolean
+        markdown:
+          type: string
+          maxLength: 16000
+        mirror_path:
+          type: string
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    PersonalStyleProfilePutRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - markdown
+      properties:
+        markdown:
+          type: string
+          maxLength: 16000

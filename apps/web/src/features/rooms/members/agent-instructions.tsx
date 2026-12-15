@@ -1,4 +1,8 @@
-import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  Shield01Icon,
+} from "@hugeicons/core-free-icons";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
@@ -6,6 +10,11 @@ import {
   SettingsGroup,
   SettingsGroupAction,
 } from "@/components/ui/settings-group";
+import {
+  extractNeverRedlinesFromInstructions,
+  extractPermanentRulesFromInstructions,
+  stripStructuredRuleSections,
+} from "@/features/helpers/helper-brief";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -38,6 +47,16 @@ export function AgentInstructions({
   const t = useT();
   const builtInKey = builtInAgentInstructionsKey(instructions);
   const presented = displayAgentInstructions(instructions, t);
+  const neverRedlines = builtInKey
+    ? []
+    : extractNeverRedlinesFromInstructions(instructions);
+  const permanentRules = builtInKey
+    ? []
+    : extractPermanentRulesFromInstructions(instructions);
+  const primaryPresented =
+    !builtInKey && (neverRedlines.length > 0 || permanentRules.length > 0)
+      ? stripStructuredRuleSections(presented)
+      : presented;
   const text = useRef<HTMLParagraphElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [clipped, setClipped] = useState(false);
@@ -114,7 +133,7 @@ export function AgentInstructions({
           </>
         ) : (
           <>
-            {presented ? (
+            {primaryPresented ? (
               <p
                 aria-label={t(agentInfoMessages.instructionsContent)}
                 className={`whitespace-pre-wrap break-words text-[14px] leading-5 text-app-body [overflow-wrap:anywhere] ${
@@ -122,13 +141,13 @@ export function AgentInstructions({
                 }`}
                 ref={text}
               >
-                {presented}
+                {primaryPresented}
               </p>
-            ) : (
+            ) : neverRedlines.length === 0 && permanentRules.length === 0 ? (
               <p className="text-[14px] leading-5 text-muted-foreground">
                 {t(agentInfoMessages.instructionsUnset)}
               </p>
-            )}
+            ) : null}
             {clipped || expanded ? (
               <button
                 aria-expanded={expanded}
@@ -142,6 +161,53 @@ export function AgentInstructions({
                     : agentInfoMessages.showMore,
                 )}
               </button>
+            ) : null}
+            {neverRedlines.length > 0 ? (
+              <div
+                className="mt-3 rounded-lg border border-border bg-muted/40 px-3 py-2.5"
+                data-testid="agent-never-redlines-card"
+              >
+                <p className="flex items-center gap-1.5 text-xs font-medium text-app-ink">
+                  <Icon
+                    className="shrink-0 text-app-muted"
+                    icon={Shield01Icon}
+                    size={13}
+                  />
+                  <span>{t(agentInfoMessages.neverRedlinesHeading)}</span>
+                </p>
+                <ul className="mt-1.5 space-y-1 text-xs leading-5 text-app-body">
+                  {neverRedlines.map((rule) => (
+                    <li className="flex items-start gap-1.5" key={rule}>
+                      <span
+                        aria-hidden="true"
+                        className="mt-1.5 size-1 shrink-0 rounded-full bg-app-muted"
+                      />
+                      <span className="min-w-0 flex-1 break-words">{rule}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {permanentRules.length > 0 ? (
+              <div
+                className="mt-2.5 rounded-lg border border-border/70 bg-card px-3 py-2.5"
+                data-testid="agent-permanent-rules-card"
+              >
+                <p className="text-xs font-medium text-app-ink">
+                  {t(agentInfoMessages.permanentRulesHeading)}
+                </p>
+                <ul className="mt-1.5 space-y-1 text-xs leading-5 text-app-body">
+                  {permanentRules.map((rule) => (
+                    <li className="flex items-start gap-1.5" key={rule}>
+                      <span
+                        aria-hidden="true"
+                        className="mt-1.5 size-1 shrink-0 rounded-full bg-app-muted"
+                      />
+                      <span className="min-w-0 flex-1 break-words">{rule}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             ) : null}
           </>
         )}

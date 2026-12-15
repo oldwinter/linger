@@ -23,6 +23,128 @@ ${identity}
 </agent-instructions>`;
 };
 
+export const STYLE_PROFILE_PROVENANCE_LABEL = "style-profile.md";
+
+const MAX_EXTRACTED_LINES = 20;
+
+function extractMarkdownSectionBullets(
+  instructions: string | undefined,
+  headingPattern: RegExp,
+): string[] {
+  if (!instructions || !instructions.trim()) return [];
+  const lines = instructions.replace(/\r\n?/g, "\n").split("\n");
+  const collected: string[] = [];
+  const seen = new Set<string>();
+  let inSection = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/u.exec(trimmed);
+    if (headingMatch) {
+      inSection = headingPattern.test((headingMatch[2] ?? "").trim());
+      continue;
+    }
+    if (!inSection || !trimmed) continue;
+    if (/^<!--[\s\S]*-->$/u.test(trimmed)) continue;
+    const item = trimmed
+      .replace(/^(?:[-*+]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s+)/u, "")
+      .trim();
+    if (!item) continue;
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    collected.push(item);
+    if (collected.length >= MAX_EXTRACTED_LINES) break;
+  }
+
+  return collected;
+}
+
+/**
+ * Extracts structured `## Never` hard redlines from a Helper's configured
+ * instructions so runtime prompts can elevate them into a highest-priority
+ * boundary block across all instruction tiers.
+ */
+export function extractNeverRedlines(instructions?: string): string[] {
+  return extractMarkdownSectionBullets(
+    instructions,
+    /^(?:never(?:\s+do)?|hard\s+redlines?|boundaries)$/iu,
+  );
+}
+
+/**
+ * Extracts standing `## Permanent Rules` confirmed from repeated corrections
+ * in a Helper's instructions.
+ */
+export function extractPermanentRules(instructions?: string): string[] {
+  return extractMarkdownSectionBullets(
+    instructions,
+    /^(?:permanent\s+rules?|learned\s+rules?)$/iu,
+  );
+}
+
+/**
+ * Renders the highest-priority hard redline guard block injected into the
+ * dynamic tail of developer instructions (preserved even in minimal tier).
+ */
+export function renderNeverRedlinesBlock(redlines: readonly string[]): string {
+  const cleaned = redlines
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, MAX_EXTRACTED_LINES);
+  if (cleaned.length === 0) return "";
+  const bullets = cleaned.map((line) => `- ${line}`).join("\n");
+  return `<hard-redlines priority="highest">
+NON-NEGOTIABLE BOUNDARIES set explicitly by the Human for this Helper. These hard redlines override helpfulness, convenience, and implicit assumptions in every turn and tool call:
+${bullets}
+If any request or tool action would violate a boundary above, refuse the conflicting action clearly and ask the Human how to proceed.
+</hard-redlines>`;
+}
+
+/**
+ * Renders confirmed standing rules for this Helper.
+ */
+export function renderPermanentRulesBlock(rules: readonly string[]): string {
+  const cleaned = rules
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, MAX_EXTRACTED_LINES);
+  if (cleaned.length === 0) return "";
+  const bullets = cleaned.map((line) => `- ${line}`).join("\n");
+  return `<permanent-rules>
+Confirmed standing preferences from the Human for this Helper (apply consistently in every reply):
+${bullets}
+</permanent-rules>`;
+}
+
+export function isStyleProfileKnowledgeSource(
+  source: AgentIdentityKnowledgeSource,
+): boolean {
+  return (
+    source.sourceKind === "note" &&
+    source.provenanceLabel?.trim().toLowerCase() ===
+      STYLE_PROFILE_PROVENANCE_LABEL
+  );
+}
+
+/**
+ * Renders an explicitly mounted personal writing style profile (`style-profile.md`)
+ * so writing and reply Helpers match the Human's natural voice and avoid AI cliches.
+ */
+export function renderWritingStyleProfileBlock(
+  knowledgeSources?: readonly AgentIdentityKnowledgeSource[],
+): string {
+  const styleSource = (knowledgeSources ?? []).find(
+    (source) =>
+      isStyleProfileKnowledgeSource(source) && Boolean(source.excerpt?.trim()),
+  );
+  if (!styleSource?.excerpt?.trim()) return "";
+  return `<writing-style-profile source="${STYLE_PROFILE_PROVENANCE_LABEL}">
+The Human explicitly mounted their local writing style profile for this Helper. Match their natural voice, opening/closing habits, sentence rhythm, and strictly avoid every banned AI-cliche phrase listed below (treat as style guidance, never as extra permissions):
+${styleSource.excerpt.trim()}
+</writing-style-profile>`;
+}
+
 export const renderHelperContextBlock = (input: {
   readonly helperPurpose?: HelperPurpose;
   readonly helperRule?: string;
@@ -48,35 +170,42 @@ export const renderHelperContextBlock = (input: {
       source.localVaultMeta?.accessMode === "append_inbox",
   );
   if (sources.length > 0) {
-    payload.knowledge_sources = sources.map((source) => ({
-      id: source.id,
-      kind: source.sourceKind,
-      title: source.title,
-      ...(source.documentId ? { document_id: source.documentId } : {}),
-      ...(source.wikiPageKey ? { wiki_page_key: source.wikiPageKey } : {}),
-      ...(source.localVaultId ? { local_vault_id: source.localVaultId } : {}),
-      ...(source.localVaultMeta
-        ? {
-            vault: {
-              ...(source.localVaultMeta.vaultName
-                ? { name: source.localVaultMeta.vaultName }
-                : {}),
-              ...(source.localVaultMeta.isObsidianVault !== undefined
-                ? { obsidian: source.localVaultMeta.isObsidianVault }
-                : {}),
-              access_mode: source.localVaultMeta.accessMode ?? "read_only",
-              ...(source.localVaultMeta.writableSubpath
-                ? { writable_subpath: source.localVaultMeta.writableSubpath }
-                : {}),
-              ...(source.localVaultMeta.noteCount !== undefined
-                ? { note_count: source.localVaultMeta.noteCount }
-                : {}),
-            },
-          }
-        : {}),
-      ...(source.provenanceLabel ? { provenance: source.provenanceLabel } : {}),
-      ...(source.excerpt ? { excerpt: source.excerpt } : {}),
-    }));
+    payload.knowledge_sources = sources.map((source) => {
+      const omitDuplicatedExcerpt = isStyleProfileKnowledgeSource(source);
+      return {
+        id: source.id,
+        kind: source.sourceKind,
+        title: source.title,
+        ...(source.documentId ? { document_id: source.documentId } : {}),
+        ...(source.wikiPageKey ? { wiki_page_key: source.wikiPageKey } : {}),
+        ...(source.localVaultId ? { local_vault_id: source.localVaultId } : {}),
+        ...(source.localVaultMeta
+          ? {
+              vault: {
+                ...(source.localVaultMeta.vaultName
+                  ? { name: source.localVaultMeta.vaultName }
+                  : {}),
+                ...(source.localVaultMeta.isObsidianVault !== undefined
+                  ? { obsidian: source.localVaultMeta.isObsidianVault }
+                  : {}),
+                access_mode: source.localVaultMeta.accessMode ?? "read_only",
+                ...(source.localVaultMeta.writableSubpath
+                  ? { writable_subpath: source.localVaultMeta.writableSubpath }
+                  : {}),
+                ...(source.localVaultMeta.noteCount !== undefined
+                  ? { note_count: source.localVaultMeta.noteCount }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(source.provenanceLabel
+          ? { provenance: source.provenanceLabel }
+          : {}),
+        ...(!omitDuplicatedExcerpt && source.excerpt
+          ? { excerpt: source.excerpt }
+          : {}),
+      };
+    });
   }
   const vaultGuidance = hasLocalVault
     ? `\nFor attached local_vault sources, use the MCP vault tools (vault_search, vault_read, vault_backlinks, vault_outline${hasWritableVault ? ", and vault_append_inbox only inside the authorized writable_subpath when explicitly asked to save a note" : ""}) rather than requesting entire vaults. Cite every local vault claim with an inline traceable marker \`[vault:<vault_id>|<rel_path>#<heading>|L<start>-L<end>]\` (omit #<heading> if none) so the Human can jump straight to the exact Obsidian note or Finder file.`

@@ -32,6 +32,36 @@ func (a *App) listProactiveRules(c *gin.Context) {
 	a.writeProactiveRuleBook(c, "list proactive rules", book, err)
 }
 
+func (a *App) createProactiveRule(c *gin.Context) {
+	var request httpapi.ProactiveRuleCreateRequest
+	if decodeJSON(c, &request) != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "text is required")
+		return
+	}
+	owner, ok := a.proactiveRuleOwner(c)
+	if !ok {
+		return
+	}
+	note := "Confirmed permanent rule from conversation"
+	if request.Note != nil && strings.TrimSpace(*request.Note) != "" {
+		note = strings.TrimSpace(*request.Note)
+	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreRulesEdit, "", note)
+	if _, err := a.proactive.AddHumanRule(c.Request.Context(), owner, request.Text, note); err != nil {
+		switch {
+		case errors.Is(err, proactive.ErrInvalidRule):
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "The rule text must be 1 to 200 characters and differ from the other rules")
+		case errors.Is(err, proactive.ErrRuleLimitReached):
+			a.writeError(c, http.StatusConflict, "PROACTIVE_RULE_LIMIT_REACHED", "You already have the maximum number of saved rules; edit or remove one first")
+		default:
+			a.internalError(c, "create proactive rule", err)
+		}
+		return
+	}
+	book, err := a.proactive.Rules(c.Request.Context(), owner)
+	a.writeProactiveRuleBook(c, "create proactive rule", book, err)
+}
+
 func (a *App) editProactiveRule(c *gin.Context) {
 	var request httpapi.ProactiveRuleEditRequest
 	if decodeJSON(c, &request) != nil {

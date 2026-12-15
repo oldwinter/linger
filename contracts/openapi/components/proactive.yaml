@@ -170,6 +170,13 @@ components:
       required: [pinned]
       properties:
         pinned: { type: boolean }
+    ProactiveRuleCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 200 }
+        note: { type: string, maxLength: 200 }
     ProactiveRuleEditRequest:
       type: object
       additionalProperties: false

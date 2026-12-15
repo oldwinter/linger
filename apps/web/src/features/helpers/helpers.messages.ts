@@ -250,4 +250,34 @@ export const helpersMessages = defineMessages("helpers", {
 
   // Reusing an existing helper from Create dialog
   reusedHelperToast: "Opened {name} with your note ready to send.",
+
+  // 20-second 4-line dictate-to-helper onboarding & Never redlines
+  dictateButton: "Voice dictate",
+  dictateStop: "Stop listening",
+  dictateListening: "Listening… speak in one sentence",
+  dictateAirgapHint:
+    "Voice dictation is paused in Air-Gapped mode. Type your sentence instead.",
+  dictateUnsupportedHint: "Voice dictation is not supported in this browser.",
+  fourLinePreviewTitle: "4-line helper brief",
+  fourLinePreviewHint:
+    "Mirrored to your local Vault Mirror and enforced first on every turn.",
+  fourLineNameLabel: "Name",
+  fourLineNameEmpty: "Auto-named from your sentence",
+  fourLineJobLabel: "Job",
+  fourLineJobEmpty: "Describe what this helper handles",
+  fourLineScopeLabel: "Scope & deliverable",
+  fourLineScopeEmpty: "Optional — add what it checks or delivers",
+  fourLineNeverLabel: "Never (hard redlines)",
+  fourLineNeverRequiredBadge: "Required",
+  fourLineNeverRequiredHint:
+    "Pick at least one boundary or write your own so this helper knows where to stop.",
+  neverPresetNoExternalSend:
+    "Never send or publish externally without confirmation",
+  neverPresetNoFabricateData: "Never fabricate data, numbers, or sources",
+  neverPresetNoDeleteOriginal: "Never delete or overwrite original files",
+  neverPresetNoLeakPrivate:
+    "Never share private details outside this workspace",
+  neverCustomPlaceholder: "Add your own Never boundary…",
+  neverAddAction: "Add",
+  neverRemoveAction: "Remove boundary {rule}",
 });

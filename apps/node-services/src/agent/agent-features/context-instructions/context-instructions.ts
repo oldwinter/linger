@@ -12,8 +12,13 @@ import type {
   HelperPurpose,
 } from "../../executor/types.js";
 import {
+  extractNeverRedlines,
+  extractPermanentRules,
   renderAgentInstructions,
   renderHelperContextBlock,
+  renderNeverRedlinesBlock,
+  renderPermanentRulesBlock,
+  renderWritingStyleProfileBlock,
 } from "../../prompt/agent-instructions.js";
 import { renderCrewContext } from "../../prompt/crew-context.js";
 import { renderBehaviorPattern } from "../../prompt/behavior-pattern.js";
@@ -53,6 +58,7 @@ interface ExecutionContextDeveloperInstructionsCommonInput {
   readonly sponsor: AgentSponsorIdentity;
   readonly helperPurpose?: HelperPurpose;
   readonly helperRule?: string;
+  readonly agentInstructions?: string;
   readonly knowledgeSources?: readonly AgentIdentityKnowledgeSource[];
   /** TeamHub has a Composio API key, so the connected app commands work. */
   readonly connectedApps: boolean;
@@ -107,6 +113,15 @@ export function assembleExecutionContextDeveloperInstructions(
   const representedHuman = input.representedHuman ?? input.sponsor;
   const tier = input.instructionTier;
   const shellDialect = input.shellDialect ?? "posix";
+  const hardRedlinesBlock = renderNeverRedlinesBlock(
+    extractNeverRedlines(input.agentInstructions),
+  );
+  const permanentRulesBlock = renderPermanentRulesBlock(
+    extractPermanentRules(input.agentInstructions),
+  );
+  const writingStyleBlock = renderWritingStyleProfileBlock(
+    input.knowledgeSources,
+  );
   const helperBlock = renderHelperContextBlock({
     ...(input.helperPurpose !== undefined
       ? { helperPurpose: input.helperPurpose }
@@ -148,12 +163,21 @@ export function assembleExecutionContextDeveloperInstructions(
       agentType: input.agentType,
       crewContext: input.crewContext,
     });
-    const extraBlocks = [helperBlock, crewBlock].filter(Boolean);
-    if (extraBlocks.length === 0) return split;
-    const suffix = extraBlocks.join("\n\n");
+    const prefixBlocks = [hardRedlinesBlock, permanentRulesBlock].filter(
+      Boolean,
+    );
+    const suffixBlocks = [writingStyleBlock, helperBlock, crewBlock].filter(
+      Boolean,
+    );
+    if (prefixBlocks.length === 0 && suffixBlocks.length === 0) return split;
+    const dynamicSections = [
+      ...prefixBlocks,
+      ...(split.dynamic ? [split.dynamic] : []),
+      ...suffixBlocks,
+    ];
     return {
       ...split,
-      dynamic: split.dynamic ? `${split.dynamic}\n\n${suffix}` : suffix,
+      dynamic: dynamicSections.join("\n\n"),
     };
   }
   const compact = tier !== "full";
@@ -182,6 +206,8 @@ export function assembleExecutionContextDeveloperInstructions(
     renderBehaviorPattern({ contextKind: input.contextKind, tier }),
   );
   const dynamicParts: string[] = [
+    ...(hardRedlinesBlock ? [hardRedlinesBlock] : []),
+    ...(permanentRulesBlock ? [permanentRulesBlock] : []),
     renderAgentInstructions({
       agentName: input.agentName,
       agentActorId: input.agentActorId,
@@ -189,6 +215,9 @@ export function assembleExecutionContextDeveloperInstructions(
       representedHuman,
     }),
   ];
+  if (writingStyleBlock) {
+    dynamicParts.push(writingStyleBlock);
+  }
   if (helperBlock) {
     dynamicParts.push(helperBlock);
   }

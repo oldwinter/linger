@@ -758,7 +758,7 @@ func isRestorableAsset(file RenderedFile) bool {
 		return false
 	}
 	switch file.AssetKind {
-	case AssetKindUserProfile, AssetKindRules, AssetKindAgentMemory,
+	case AssetKindUserProfile, AssetKindStyleProfile, AssetKindRules, AssetKindAgentMemory,
 		AssetKindLookAround, AssetKindRoutines:
 		return true
 	case AssetKindAgentSoul:

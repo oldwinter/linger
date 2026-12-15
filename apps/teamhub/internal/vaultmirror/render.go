@@ -28,6 +28,9 @@ var (
 	}
 	ruleLinePattern = regexp.MustCompile(`^\s*-\s*\[([ xX])\]\s+(.+?)\s*(?:<!--\s*rule:([^>]+?)\s*-->)?\s*$`)
 	alnumOnly       = regexp.MustCompile(`[^a-zA-Z0-9]+`)
+	headingPattern  = regexp.MustCompile(`^#{1,6}\s+(.+?)\s*#*$`)
+	neverHeadingPat = regexp.MustCompile(`(?i)^(?:never(?:\s+do)?|hard\s+redlines?|boundaries)$`)
+	bulletPrefixPat = regexp.MustCompile(`^(?:[-*+]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s+)`)
 )
 
 // AgentMirrorInput supplies the authoritative identity fields for one Agent.
@@ -49,18 +52,19 @@ type AgentMirrorInput struct {
 
 // AgentSoulFrontmatter is the YAML header of agents/<dir>/SOUL.md.
 type AgentSoulFrontmatter struct {
-	ActorID               string `yaml:"actor_id"`
-	Name                  string `yaml:"name"`
-	Description           string `yaml:"description"`
-	AgentType             string `yaml:"agent_type"`
-	Status                string `yaml:"status"`
-	HelperPurpose         string `yaml:"helper_purpose,omitempty"`
-	HelperRule            string `yaml:"helper_rule"`
-	AvatarKey             string `yaml:"avatar_key,omitempty"`
-	ConfigurationRevision int64  `yaml:"configuration_revision"`
-	Editable              bool   `yaml:"editable"`
-	ReadOnlyReason        string `yaml:"readonly_reason,omitempty"`
-	UpdatedAt             string `yaml:"updated_at,omitempty"`
+	ActorID               string   `yaml:"actor_id"`
+	Name                  string   `yaml:"name"`
+	Description           string   `yaml:"description"`
+	AgentType             string   `yaml:"agent_type"`
+	Status                string   `yaml:"status"`
+	HelperPurpose         string   `yaml:"helper_purpose,omitempty"`
+	HelperRule            string   `yaml:"helper_rule"`
+	NeverRules            []string `yaml:"never_rules,omitempty"`
+	AvatarKey             string   `yaml:"avatar_key,omitempty"`
+	ConfigurationRevision int64    `yaml:"configuration_revision"`
+	Editable              bool     `yaml:"editable"`
+	ReadOnlyReason        string   `yaml:"readonly_reason,omitempty"`
+	UpdatedAt             string   `yaml:"updated_at,omitempty"`
 }
 
 // ParsedAgentSoul holds editable fields parsed from an externally edited SOUL.md.
@@ -98,6 +102,15 @@ type UserProfileFrontmatter struct {
 	RevisionID   string `yaml:"revision_id,omitempty"`
 	Editable     bool   `yaml:"editable"`
 	UpdatedAt    string `yaml:"updated_at,omitempty"`
+}
+
+// StyleProfileFrontmatter is the YAML header of profile/style-profile.md.
+type StyleProfileFrontmatter struct {
+	OwnerActorID   string `yaml:"owner_actor_id"`
+	ProfileKind    string `yaml:"profile_kind"`
+	ProcessingMode string `yaml:"processing_mode"`
+	Editable       bool   `yaml:"editable"`
+	UpdatedAt      string `yaml:"updated_at,omitempty"`
 }
 
 // RulesFrontmatter is the YAML header of profile/RULES.md.
@@ -289,6 +302,7 @@ func RenderAgentSoul(agent AgentMirrorInput) (string, bool, string, error) {
 		editable = false
 		readonlyReason = "agent_archived"
 	}
+	neverRules := ExtractNeverRedlines(agent.Instructions)
 	fm := AgentSoulFrontmatter{
 		ActorID:               agent.ActorID,
 		Name:                  agent.DisplayName,
@@ -297,6 +311,7 @@ func RenderAgentSoul(agent AgentMirrorInput) (string, bool, string, error) {
 		Status:                agent.Status,
 		HelperPurpose:         agent.HelperPurpose,
 		HelperRule:            agent.HelperRule,
+		NeverRules:            neverRules,
 		AvatarKey:             agent.AvatarKey,
 		ConfigurationRevision: agent.ConfigurationRevision,
 		Editable:              editable,
@@ -347,7 +362,79 @@ func ParseAgentSoul(raw string) (ParsedAgentSoul, error) {
 		parsed.HasHelperRule = true
 		parsed.HelperRule = strings.TrimSpace(fm.HelperRule)
 	}
+	if len(ExtractNeverRedlines(parsed.Instructions)) == 0 && len(fm.NeverRules) > 0 {
+		parsed.Instructions = AppendNeverRedlinesSection(parsed.Instructions, fm.NeverRules)
+	}
 	return parsed, nil
+}
+
+// ExtractNeverRedlines extracts structured hard redlines from a `## Never`
+// Markdown section inside Helper instructions so SOUL.md frontmatter and
+// runtime prompts stay aligned.
+func ExtractNeverRedlines(instructions string) []string {
+	normalized := strings.ReplaceAll(instructions, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	inNever := false
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if m := headingPattern.FindStringSubmatch(trimmed); m != nil {
+			inNever = neverHeadingPat.MatchString(strings.TrimSpace(m[1]))
+			continue
+		}
+		if !inNever || trimmed == "" {
+			continue
+		}
+		item := strings.TrimSpace(bulletPrefixPat.ReplaceAllString(trimmed, ""))
+		if item == "" {
+			continue
+		}
+		key := strings.ToLower(item)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, item)
+		if len(out) >= 20 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// AppendNeverRedlinesSection appends a canonical `## Never` section when
+// external frontmatter edits supply never_rules without a body section.
+func AppendNeverRedlinesSection(instructions string, neverRules []string) string {
+	clean := make([]string, 0, len(neverRules))
+	seen := make(map[string]struct{})
+	for _, raw := range neverRules {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		key := strings.ToLower(item)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		clean = append(clean, item)
+	}
+	if len(clean) == 0 {
+		return instructions
+	}
+	var b strings.Builder
+	b.WriteString(strings.TrimRight(instructions, "\n"))
+	b.WriteString("\n\n## Never\n")
+	for _, item := range clean {
+		b.WriteString("- ")
+		b.WriteString(item)
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // RenderAgentMemory renders agents/<dir>/MEMORY.md with YAML frontmatter.
@@ -423,6 +510,35 @@ func ParseUserProfile(raw string) (string, error) {
 		return "", fmt.Errorf("%w: USER_PROFILE.md must not be empty", ErrInvalid)
 	}
 	return trimmed, nil
+}
+
+// RenderStyleProfile renders profile/style-profile.md with Obsidian-compatible
+// YAML frontmatter while keeping the human-editable body clean.
+func RenderStyleProfile(ownerActorID, markdown string, updatedAt time.Time) (string, error) {
+	_, body, _ := SplitFrontmatter(markdown)
+	fm := StyleProfileFrontmatter{
+		OwnerActorID:   ownerActorID,
+		ProfileKind:    "writing_style",
+		ProcessingMode: "local_only",
+		Editable:       true,
+	}
+	if !updatedAt.IsZero() {
+		fm.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+	}
+	return RenderFrontmatterDocument(fm, strings.TrimSpace(body))
+}
+
+// ParseStyleProfile validates UTF-8 and strips managed YAML frontmatter from
+// profile/style-profile.md.
+func ParseStyleProfile(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%w: style-profile.md must be valid UTF-8", ErrInvalid)
+	}
+	if len(raw) > MaxStyleProfileBytes {
+		return "", fmt.Errorf("%w: style-profile.md exceeds %d bytes", ErrInvalid, MaxStyleProfileBytes)
+	}
+	_, body, _ := SplitFrontmatter(raw)
+	return strings.TrimSpace(body), nil
 }
 
 // RenderRulesMarkdown renders profile/RULES.md as a clean, Obsidian-friendly
@@ -686,6 +802,7 @@ This folder is a human-readable Markdown and YAML mirror of your LingerX Helpers
 ## Editable Files
 You can safely edit these files in any external editor, then review the diff and click **Apply Local Changes** inside LingerX (**Settings -> Local Mirror & Recovery**):
 - `+"`profile/USER_PROFILE.md`"+` — Your personal L1 profile
+- `+"`profile/style-profile.md`"+` — Your local personal writing style profile
 - `+"`profile/RULES.md`"+` — Your proactive rules
 - `+"`agents/<helper>/SOUL.md`"+` — Active Helper identity and instructions (Another Me and archived Helpers are read-only)
 - `+"`agents/<helper>/MEMORY.md`"+` — Active Helper working memory

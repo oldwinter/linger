@@ -3,7 +3,7 @@ import {
   WikiProfileSourcesRow,
 } from "./wiki-profile-sources";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { ReadOnlyBlockNoteDocument } from "@/components/read-only-blocknote-document";
 import { Button } from "@/components/ui/button";
@@ -46,6 +46,12 @@ import {
 } from "./wiki-profile-timeline";
 import { wikiMessages as m } from "./wiki.messages";
 import "./wiki-profile-page.css";
+
+const PersonalStyleProfileCard = lazy(() =>
+  import("@/features/style-profile/personal-style-profile-card").then(
+    (module) => ({ default: module.PersonalStyleProfileCard }),
+  ),
+);
 
 type ProfilePart =
   | { key: string; kind: "markdown"; markdown: string; section: string }
@@ -479,6 +485,11 @@ export function WikiProfilePage() {
               </p>
             </div>
           )}
+          <div className="mt-6">
+            <Suspense fallback={null}>
+              <PersonalStyleProfileCard tenantId={tenantId} />
+            </Suspense>
+          </div>
         </div>
       </div>
     </div>

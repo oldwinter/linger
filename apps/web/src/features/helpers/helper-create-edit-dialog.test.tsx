@@ -615,4 +615,106 @@ describe("HelperCreateEditDialog", () => {
       ),
     ).toBeNull();
   });
+
+  it("renders live 4-line brief preview, enforces required Never redlines, and persists structured ## Never in helper instructions", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+      makeReadyComputerResponse(),
+    );
+    const createdBodies: Array<Record<string, unknown>> = [];
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/agents", ({ body }) => {
+      createdBodies.push(body as Record<string, unknown>);
+      return {
+        actor: {
+          created_at: "2026-12-15T06:00:00Z",
+          display_name: "Weekly Brief",
+          id: "actor-never-1",
+          kind: "agent",
+          tenant_id: "t-1",
+        },
+        agent_management_id: "mgmt-never-1",
+        agent_type: "general",
+        configuration_revision: 1,
+        direct_room_id: "room-never-1",
+      };
+    });
+
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms"]}>
+            <Routes>
+              <Route
+                path="/t/:tenantId/rooms"
+                element={
+                  <HelperCreateEditDialog
+                    accountId="acc-1"
+                    mode="create"
+                    onClose={vi.fn()}
+                    tenantId="t-1"
+                  />
+                }
+              />
+              <Route
+                path="/t/:tenantId/rooms/:roomId/chat"
+                element={<LocationEcho />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(/Runs on Studio Mac · GPT-5/)).toBeVisible();
+    expect(screen.getByTestId("helper-four-line-preview")).toBeVisible();
+
+    // Unchecking the default Never preset disables submit and shows required guidance.
+    const defaultChip = document.querySelector(
+      '[data-never-preset="no_external_send"]',
+    ) as HTMLButtonElement;
+    expect(defaultChip).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(defaultChip);
+    expect(screen.getByTestId("helper-never-required-warning")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Create helper" }),
+    ).toBeDisabled();
+
+    // Dictating / typing a one-sentence brief with a Never clause populates the 4-line card.
+    fireEvent.change(
+      screen.getByLabelText("What would you like this helper to do?"),
+      {
+        target: {
+          value:
+            "Called Weekly Brief, summarize release progress, deliver Friday 5-line recap, never share draft URLs",
+        },
+      },
+    );
+
+    // Toggle an additional preset chip + add a custom Never boundary.
+    const noFabricateChip = document.querySelector(
+      '[data-never-preset="no_fabricate_data"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(noFabricateChip);
+
+    const customInput = screen.getByTestId("helper-never-custom-input");
+    fireEvent.change(customInput, {
+      target: { value: "Never change production files" },
+    });
+    fireEvent.keyDown(customInput, { key: "Enter" });
+
+    const submitButton = screen.getByRole("button", { name: "Create helper" });
+    expect(submitButton).not.toBeDisabled();
+    fireEvent.click(submitButton);
+
+    await waitFor(() => {
+      expect(createdBodies).toHaveLength(1);
+    });
+    const rawInstructions = createdBodies[0]?.instructions;
+    const instructions =
+      typeof rawInstructions === "string" ? rawInstructions : "";
+    expect(instructions).toContain("## Never");
+    expect(instructions).toContain("never share draft URLs");
+    expect(instructions).toContain("Never fabricate data, numbers, or sources");
+    expect(instructions).toContain("Never change production files");
+  });
 });

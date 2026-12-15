@@ -456,3 +456,55 @@ recoverySnapshotRestore:
         $ref: "../components/common.yaml#/components/responses/NotFound"
       "409":
         $ref: "../components/common.yaml#/components/responses/Conflict"
+
+styleProfile:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Mirror & Recovery]
+    operationId: getPersonalStyleProfile
+    summary: Read the authenticated Human's local editable writing style profile (style-profile.md).
+    responses:
+      "200":
+        description: Current personal writing style profile.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/PersonalStyleProfile"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  put:
+    tags: [Local Mirror & Recovery]
+    operationId: putPersonalStyleProfile
+    summary: Save or update the Human's local writing style profile, capture a pre_style_edit Time Machine snapshot, and mirror to profile/style-profile.md.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/PersonalStyleProfilePutRequest"
+    responses:
+      "200":
+        description: Updated personal writing style profile.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/PersonalStyleProfile"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "422":
+        description: Blocked because potential credentials or redaction placeholders were detected in style-profile.md.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"

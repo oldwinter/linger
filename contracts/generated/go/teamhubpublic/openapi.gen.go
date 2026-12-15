@@ -10072,6 +10072,7 @@ const (
 	RecoverySnapshotTriggerPreRulesEdit      RecoverySnapshotTrigger = "pre_rules_edit"
 	RecoverySnapshotTriggerPreSkillChange    RecoverySnapshotTrigger = "pre_skill_change"
 	RecoverySnapshotTriggerPreSoulEdit       RecoverySnapshotTrigger = "pre_soul_edit"
+	RecoverySnapshotTriggerPreStyleEdit      RecoverySnapshotTrigger = "pre_style_edit"
 )
 
 // Valid indicates whether the value is a known member of the RecoverySnapshotTrigger enum.
@@ -10106,6 +10107,8 @@ func (e RecoverySnapshotTrigger) Valid() bool {
 	case RecoverySnapshotTriggerPreSkillChange:
 		return true
 	case RecoverySnapshotTriggerPreSoulEdit:
+		return true
+	case RecoverySnapshotTriggerPreStyleEdit:
 		return true
 	default:
 		return false
@@ -12854,6 +12857,7 @@ const (
 	VaultMirrorAssetKindManifest        VaultMirrorAssetKind = "manifest"
 	VaultMirrorAssetKindReadme          VaultMirrorAssetKind = "readme"
 	VaultMirrorAssetKindRules           VaultMirrorAssetKind = "rules"
+	VaultMirrorAssetKindStyleProfile    VaultMirrorAssetKind = "style_profile"
 	VaultMirrorAssetKindUserProfile     VaultMirrorAssetKind = "user_profile"
 )
 
@@ -12885,6 +12889,8 @@ func (e VaultMirrorAssetKind) Valid() bool {
 	case VaultMirrorAssetKindReadme:
 		return true
 	case VaultMirrorAssetKindRules:
+		return true
+	case VaultMirrorAssetKindStyleProfile:
 		return true
 	case VaultMirrorAssetKindUserProfile:
 		return true
@@ -25824,6 +25830,21 @@ type PersonalProfileTimelineEntry struct {
 // PersonalProfileTimelineEntryKind Whether a timeline entry represents formal employment (jobs, internships, founding or running a company, faculty or research appointments, or ongoing consulting/independent practice — never individual papers, projects, or conference reviewing/submissions) or education (schools, degrees, academic programs).
 type PersonalProfileTimelineEntryKind string
 
+// PersonalStyleProfile defines model for PersonalStyleProfile.
+type PersonalStyleProfile struct {
+	Exists     bool   `json:"exists"`
+	Markdown   string `json:"markdown"`
+	MirrorPath string `json:"mirror_path"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// PersonalStyleProfilePutRequest defines model for PersonalStyleProfilePutRequest.
+type PersonalStyleProfilePutRequest struct {
+	Markdown string `json:"markdown"`
+}
+
 // PersonalWiki defines model for PersonalWiki.
 type PersonalWiki struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -26439,6 +26460,12 @@ type ProactiveRuleBook struct {
 	Mandates []ProactiveRuleMandate `json:"mandates"`
 	Rules    []ProactiveRule        `json:"rules"`
 	Version  int                    `json:"version"`
+}
+
+// ProactiveRuleCreateRequest defines model for ProactiveRuleCreateRequest.
+type ProactiveRuleCreateRequest struct {
+	Note *string `json:"note,omitempty"`
+	Text string  `json:"text"`
 }
 
 // ProactiveRuleEditRequest defines model for ProactiveRuleEditRequest.
@@ -34081,6 +34108,9 @@ type UpdateTenantMyDocumentPlacementJSONRequestBody = DocumentPlacementUpdateReq
 // PutTodayPocketNoteJSONRequestBody defines body for PutTodayPocketNote for application/json ContentType.
 type PutTodayPocketNoteJSONRequestBody = PocketNoteUpdateRequest
 
+// CreateProactiveRuleJSONRequestBody defines body for CreateProactiveRule for application/json ContentType.
+type CreateProactiveRuleJSONRequestBody = ProactiveRuleCreateRequest
+
 // EditProactiveRuleJSONRequestBody defines body for EditProactiveRule for application/json ContentType.
 type EditProactiveRuleJSONRequestBody = ProactiveRuleEditRequest
 
@@ -34188,6 +34218,9 @@ type CreateRoomJSONRequestBody = HumanRoomCreateRequest
 
 // PutRoomSidebarOrganizationJSONRequestBody defines body for PutRoomSidebarOrganization for application/json ContentType.
 type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRequest
+
+// PutPersonalStyleProfileJSONRequestBody defines body for PutPersonalStyleProfile for application/json ContentType.
+type PutPersonalStyleProfileJSONRequestBody = PersonalStyleProfilePutRequest
 
 // ApplySystemModelRoutePresetJSONRequestBody defines body for ApplySystemModelRoutePreset for application/json ContentType.
 type ApplySystemModelRoutePresetJSONRequestBody = ApplySystemModelRoutePresetRequest

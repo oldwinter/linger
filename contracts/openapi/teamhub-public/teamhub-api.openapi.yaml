@@ -7075,6 +7075,27 @@ paths:
                 $ref: '../components/proactive.yaml#/components/schemas/ProactiveRuleBook'
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+    post:
+      tags: [My Rules]
+      operationId: createProactiveRule
+      summary: Save one active permanent rule confirmed by the Human, capturing a local recovery snapshot and syncing profile/RULES.md.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/proactive.yaml#/components/schemas/ProactiveRuleCreateRequest'
+      responses:
+        '200':
+          description: The Human's rules after adding the permanent rule.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/proactive.yaml#/components/schemas/ProactiveRuleBook'
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
   /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -7695,6 +7716,8 @@ paths:
     $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotDiff'
   /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore:
     $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotRestore'
+  /v0/tenants/{tenantId}/style-profile:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/styleProfile'
   /v0/tenants/{tenantId}/companion/status:
     $ref: '../paths/teamhub-public-companion.yaml#/status'
   /v0/tenants/{tenantId}/companion/config:

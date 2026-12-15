@@ -82,6 +82,14 @@ const HelperLocalVaultsSection = lazy(() =>
   ),
 );
 
+const HelperStyleProfileSection = lazy(() =>
+  import("@/features/style-profile/helper-style-profile-section").then(
+    (module) => ({
+      default: module.HelperStyleProfileSection,
+    }),
+  ),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
   ["tasks", agentInfoMessages.tabTasks],
@@ -364,6 +372,13 @@ export function AgentInfoContent({
           </section>
         ) : null}
         {detailsActions}
+        <Suspense fallback={null}>
+          <HelperStyleProfileSection
+            agentActorId={actor.id}
+            canEdit={canEditIdentity}
+            tenantId={tenantId}
+          />
+        </Suspense>
         <Suspense fallback={null}>
           <HelperLocalVaultsSection
             agentActorId={actor.id}

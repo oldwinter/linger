@@ -2430,6 +2430,11 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       rules: [],
       version: 1,
     }))
+    .on("GET", "/v0/tenants/{tenantId}/style-profile", () => ({
+      exists: false,
+      markdown: "",
+      mirror_path: "profile/style-profile.md",
+    }))
     .on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => ({
       items: [],
       page: { has_more: false },

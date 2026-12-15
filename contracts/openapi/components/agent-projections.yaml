@@ -55,7 +55,7 @@ components:
           maxLength: 200
         excerpt:
           type: string
-          maxLength: 1000
+          maxLength: 4000
         document_id:
           $ref: "./common.yaml#/components/schemas/Id"
         wiki_page_key:
