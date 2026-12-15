@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	maxTrackedBreakerTargets = 256
-	breakerMinuteWindow      = time.Minute
-	breakerHourWindow        = time.Hour
+	maxTrackedBreakerTargets  = 256
+	maxAllowedCooldownSeconds = 86400
+	breakerMinuteWindow       = time.Minute
+	breakerHourWindow         = time.Hour
 )
 
 type targetBucket struct {
@@ -81,8 +82,14 @@ func normalizeCircuitBreakerConfig(cfg CircuitBreakerConfig) CircuitBreakerConfi
 	if cfg.BaseCooldownSeconds <= 0 {
 		cfg.BaseCooldownSeconds = def.BaseCooldownSeconds
 	}
+	if cfg.BaseCooldownSeconds > maxAllowedCooldownSeconds {
+		cfg.BaseCooldownSeconds = maxAllowedCooldownSeconds
+	}
 	if cfg.MaxCooldownSeconds < cfg.BaseCooldownSeconds {
 		cfg.MaxCooldownSeconds = max(def.MaxCooldownSeconds, cfg.BaseCooldownSeconds)
+	}
+	if cfg.MaxCooldownSeconds > maxAllowedCooldownSeconds {
+		cfg.MaxCooldownSeconds = maxAllowedCooldownSeconds
 	}
 	return cfg
 }
@@ -357,6 +364,9 @@ func (b *OutboundCircuitBreaker) ImportSnapshot(snap CircuitBreakerSnapshot) {
 		cp.Target = target
 		cp.Timestamps = slices.Clone(bucket.Timestamps)
 		pruneBucketTimestamps(&cp, now)
+		if _, exists := b.targets[target]; !exists && len(b.targets) >= maxTrackedBreakerTargets {
+			b.evictOneLocked()
+		}
 		b.targets[target] = &cp
 	}
 }
@@ -365,43 +375,66 @@ func (b *OutboundCircuitBreaker) ensureBucketLocked(target string) *targetBucket
 	if bucket, ok := b.targets[target]; ok {
 		return bucket
 	}
-	if len(b.targets) >= maxTrackedBreakerTargets {
-		b.evictOldestIdleLocked()
+	for len(b.targets) >= maxTrackedBreakerTargets {
+		if !b.evictOneLocked() {
+			break
+		}
 	}
 	bucket := &targetBucket{Target: target}
 	b.targets[target] = bucket
 	return bucket
 }
 
-func (b *OutboundCircuitBreaker) evictOldestIdleLocked() {
+func (b *OutboundCircuitBreaker) evictOneLocked() bool {
 	now := b.now()
-	var oldestKey string
-	var oldestAt time.Time
+	var evictIdleKey string
+	var evictIdleAt time.Time
+	var evictOpenKey string
+	var evictOpenUntil time.Time
+	var evictOpenReqAt time.Time
 	for k, v := range b.targets {
-		if v.CooldownUntil.After(now) {
+		if !v.CooldownUntil.After(now) {
+			if evictIdleKey == "" || v.LastRequestAt.Before(evictIdleAt) || (v.LastRequestAt.Equal(evictIdleAt) && k < evictIdleKey) {
+				evictIdleKey = k
+				evictIdleAt = v.LastRequestAt
+			}
 			continue
 		}
-		if oldestKey == "" || v.LastRequestAt.Before(oldestAt) {
-			oldestKey = k
-			oldestAt = v.LastRequestAt
+		if evictOpenKey == "" ||
+			v.CooldownUntil.Before(evictOpenUntil) ||
+			(v.CooldownUntil.Equal(evictOpenUntil) && v.LastRequestAt.Before(evictOpenReqAt)) ||
+			(v.CooldownUntil.Equal(evictOpenUntil) && v.LastRequestAt.Equal(evictOpenReqAt) && k < evictOpenKey) {
+			evictOpenKey = k
+			evictOpenUntil = v.CooldownUntil
+			evictOpenReqAt = v.LastRequestAt
 		}
 	}
-	if oldestKey != "" {
-		delete(b.targets, oldestKey)
+	if evictIdleKey != "" {
+		delete(b.targets, evictIdleKey)
+		return true
 	}
+	if evictOpenKey != "" {
+		delete(b.targets, evictOpenKey)
+		return true
+	}
+	return false
 }
 
 func (b *OutboundCircuitBreaker) tripLocked(bucket *targetBucket, reason BreakerTripReason, now time.Time, retryAfter time.Duration) {
+	cfg := normalizeCircuitBreakerConfig(b.cfg)
 	bucket.TripCount++
 	bucket.TripReason = reason
 	bucket.TrippedAt = now
 
 	shift := min(bucket.TripCount-1, 4)
-	cooldown := time.Duration(b.cfg.BaseCooldownSeconds) * time.Second * (1 << shift)
-	maxCooldown := time.Duration(b.cfg.MaxCooldownSeconds) * time.Second
-	if cooldown > maxCooldown || cooldown <= 0 {
-		cooldown = maxCooldown
+	baseSecs := min(cfg.BaseCooldownSeconds, maxAllowedCooldownSeconds)
+	maxSecs := min(cfg.MaxCooldownSeconds, maxAllowedCooldownSeconds)
+	cooldownSecs := min(int64(baseSecs)<<shift, int64(maxSecs))
+	if cooldownSecs <= 0 {
+		cooldownSecs = int64(maxSecs)
 	}
+	cooldown := time.Duration(cooldownSecs) * time.Second
+	maxCooldown := time.Duration(maxSecs) * time.Second
 	if retryAfter > cooldown {
 		cooldown = min(retryAfter, maxCooldown)
 	}

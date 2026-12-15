@@ -10,11 +10,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -22,6 +24,8 @@ import (
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
+	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
@@ -167,6 +171,72 @@ func (a *App) requestContext() gin.HandlerFunc {
 		if level, ok := httpRequestLogLevel(c.Request.Method, c.Request.URL.Path, status, duration); ok {
 			a.logger.Log(c.Request.Context(), level, "http request", append(fields, "status", status)...)
 		}
+	}
+}
+
+func hasURLNULOrInvalidUTF8(s string) bool {
+	return strings.ContainsRune(s, 0) || !utf8.ValidString(s)
+}
+
+func requestURLHasNULOrInvalidUTF8(u *url.URL, params gin.Params) bool {
+	if u != nil {
+		if hasURLNULOrInvalidUTF8(u.Path) || hasURLNULOrInvalidUTF8(u.RawPath) || hasURLNULOrInvalidUTF8(u.Fragment) {
+			return true
+		}
+		if u.RawQuery != "" {
+			if hasURLNULOrInvalidUTF8(u.RawQuery) {
+				return true
+			}
+			if strings.ContainsRune(u.RawQuery, '%') {
+				values, _ := url.ParseQuery(u.RawQuery)
+				for k, vs := range values {
+					if hasURLNULOrInvalidUTF8(k) {
+						return true
+					}
+					for _, v := range vs {
+						if hasURLNULOrInvalidUTF8(v) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, p := range params {
+		if hasURLNULOrInvalidUTF8(p.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// rejectURLNULMiddleware rejects requests whose URL path, route params, or
+// decoded query parameters contain NUL bytes or invalid UTF-8 before handlers
+// pass them to PostgreSQL (SQLSTATE 22021).
+func (a *App) rejectURLNULMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !requestURLHasNULOrInvalidUTF8(c.Request.URL, c.Params) {
+			c.Next()
+			return
+		}
+		if _, exists := c.Get("request_id"); !exists {
+			c.Set("request_id", "")
+		}
+		path := ""
+		if c.Request.URL != nil {
+			path = c.Request.URL.Path
+		}
+		switch {
+		case strings.HasPrefix(path, "/api/agent/"):
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request URL contains invalid characters")
+		case strings.HasPrefix(path, "/internal/mcp/"):
+			a.writeMcpContextError(c, http.StatusBadRequest, teamhubinternal.McpContextErrorCodeInvalidRequest, "Request URL contains invalid characters")
+		case strings.HasPrefix(path, "/internal/voice/"):
+			c.JSON(http.StatusBadRequest, teamhubinternal.VoiceError{Code: "INVALID_REQUEST", Message: "Request URL contains invalid characters"})
+		default:
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Request URL contains invalid characters")
+		}
+		c.Abort()
 	}
 }
 

@@ -433,6 +433,14 @@ func buildAgentFileMap(source ExportSource) (builtAgentFiles, error) {
 				t := raw.RunAt.UTC()
 				runAtCopy = &t
 			}
+			eventRules, strippedWebhookBinding := sanitizeRoutineEventRules(raw.EventRules)
+			if strippedWebhookBinding {
+				stripped = append(stripped, StrippedItem{
+					Kind:   "routine_event_rule_webhook_id",
+					Name:   schedName,
+					Reason: "Tenant-bound webhook_id stripped from event_listener rule; rebind a webhook endpoint on the target workspace before enabling.",
+				})
+			}
 			routines = append(routines, ScheduleEntry{
 				ID:              strings.TrimSpace(raw.ID),
 				Name:            schedName,
@@ -447,6 +455,7 @@ func buildAgentFileMap(source ExportSource) (builtAgentFiles, error) {
 				WaitEventSource: strings.TrimSpace(raw.WaitEventSource),
 				WaitEventKey:    strings.TrimSpace(raw.WaitEventKey),
 				WaitEventKinds:  slices.Clone(raw.WaitEventKinds),
+				EventRules:      eventRules,
 				Trigger:         cloneRoutineListeners(raw.Trigger),
 				RoomScope:       roomScope,
 				SourceRoomName:  strings.TrimSpace(raw.SourceRoomName),
@@ -818,6 +827,41 @@ func renderSessionSummaryMarkdown(sessionKey string, raw json.RawMessage) string
 		}
 	}
 	return ""
+}
+
+func sanitizeRoutineEventRules(in []RoutineEventRule) ([]RoutineEventRule, bool) {
+	if len(in) == 0 {
+		return nil, false
+	}
+	out := make([]RoutineEventRule, 0, len(in))
+	strippedWebhook := false
+	for _, rule := range in {
+		src := strings.TrimSpace(rule.Source)
+		evt := strings.TrimSpace(rule.Event)
+		if src == "" || evt == "" {
+			continue
+		}
+		needsRebind := rule.NeedsWebhookRebind || strings.TrimSpace(rule.WebhookID) != ""
+		if strings.TrimSpace(rule.WebhookID) != "" {
+			strippedWebhook = true
+		}
+		out = append(out, RoutineEventRule{
+			Source:             src,
+			Event:              evt,
+			In:                 slices.Clone(rule.In),
+			Subject:            strings.TrimSpace(rule.Subject),
+			Contains:           strings.TrimSpace(rule.Contains),
+			From:               slices.Clone(rule.From),
+			Except:             slices.Clone(rule.Except),
+			Label:              strings.TrimSpace(rule.Label),
+			Project:            strings.TrimSpace(rule.Project),
+			NeedsWebhookRebind: needsRebind,
+		})
+	}
+	if len(out) == 0 {
+		return nil, strippedWebhook
+	}
+	return out, strippedWebhook
 }
 
 func cloneRoutineListeners(in []RoutineListenerSpec) []RoutineListenerSpec {

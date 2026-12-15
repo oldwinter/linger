@@ -37,9 +37,14 @@ func (a *App) authorizeWebSearchWithAuth(c *gin.Context, input any, optional boo
 	if a.writeAgentAuthError(c, "authorize web search", err) {
 		return "", false, false
 	}
+	ctx := c.Request.Context()
 	if auth.SponsorAccountID != "" {
-		c.Request = c.Request.WithContext(a.activity.context(c.Request.Context(), networkactivity.Scope{Owner: auth.SponsorAccountID, Room: auth.RoomID, Turn: auth.RunID}))
+		ctx = a.activity.context(ctx, networkactivity.Scope{Owner: auth.SponsorAccountID, Room: auth.RoomID, Turn: auth.RunID})
 	}
+	if auth.TenantID != "" {
+		ctx = websearch.WithTenantID(ctx, auth.TenantID)
+	}
+	c.Request = c.Request.WithContext(ctx)
 	c.Header("Cache-Control", "no-store")
 	return token, auth.IsReadOnlySweep(), true
 }

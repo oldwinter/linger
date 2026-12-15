@@ -57,10 +57,7 @@
   "slim_pack_wiring_legacy_gaps": [],
   "go_casefold_slice_legacy_sites": {},
   "ipv6_ssrf_parity_legacy_gaps": [],
-  "ssrf_trailing_dot_ip_legacy_gaps": [
-    "teamhub-inferencepool:trailing_dot_ip",
-    "teamhub-sso:trailing_dot_ip"
-  ],
+  "ssrf_trailing_dot_ip_legacy_gaps": [],
   "readonly_git_diff_non_value_flag_legacy_sites": [],
   "web_proxy_openapi_prefix_legacy_gaps": [],
   "cross_agent_read_external_non_owner_legacy_gaps": [],
@@ -79,11 +76,7 @@
     "recovery-coordinator:cleanup-error-fail-queued-run",
     "recovery-coordinator:resolve-activation-mode-try-boundary"
   ],
-  "teamhub_taint_and_global_rbac_legacy_gaps": [
-    "enterprise-rbac:local-airgap-write",
-    "enterprise-rbac:local-runtime-modules-write",
-    "enterprise-rbac:mobile-relays-global-write"
-  ],
+  "teamhub_taint_and_global_rbac_legacy_gaps": [],
   "daemon_cli_mobile_confinement_legacy_gaps": [
     "daemon-permission:git-dash-c-workspace-confinement",
     "mobile-android:voice-biometric-lock-guard",
@@ -120,8 +113,7 @@
   ],
   "autoreview_and_outbound_guard_legacy_gaps": [
     "autoreview-daemon:model-verdict-and-local-proxy-hardening",
-    "autoreview-daemon:no-pre-switch-explicit-allow-bypass",
-    "outboundguard:no-global-cross-tenant-leak-and-cooldown-cap"
+    "autoreview-daemon:no-pre-switch-explicit-allow-bypass"
   ],
   "openkitchen_airgap_and_teachtask_legacy_gaps": [
     "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser",

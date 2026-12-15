@@ -823,3 +823,106 @@ func TestCloudMetadataSSRFBypassesBlockedOnExportAndImport(t *testing.T) {
 		}
 	}
 }
+
+func TestEventListenerRoutineExportAndImportRoundTrip1453(t *testing.T) {
+	t.Parallel()
+
+	res, err := BuildArchive(ExportSource{
+		Name:             "PR Watcher",
+		Description:      "Watches GitHub PR events and custom webhooks",
+		SoulMarkdown:     "# PR Watcher\nReview incoming PRs.",
+		IncludeSchedules: true,
+		Schedules: []RawScheduleInput{
+			{
+				ID:          "rem_evt_1",
+				Name:        "Watch PRs and Webhook",
+				CadenceKind: "event_listener",
+				Timezone:    "UTC",
+				RoomScope:   "direct",
+				Instruction: "Summarize incoming pull requests and webhook calls.",
+				Enabled:     true,
+				EventRules: []RoutineEventRule{
+					{
+						Source: "github",
+						Event:  "pr_opened",
+						In:     []string{"oldwinter/linger"},
+						Label:  "needs-review",
+					},
+					{
+						Source:    "webhook",
+						Event:     "call",
+						Subject:   "deploy",
+						WebhookID: "wh_secret_tenant_a_123",
+					},
+				},
+			},
+		},
+	})
+	if err != nil || res.Blocked {
+		t.Fatalf("BuildArchive failed: err=%v blocked=%v findings=%+v", err, res.Blocked, res.Findings)
+	}
+
+	// Verify tenant-bound webhook_id never leaked into the archive and was recorded in Stripped.
+	if bytes.Contains(res.Archive, []byte("wh_secret_tenant_a_123")) {
+		t.Fatal("tenant-bound webhook_id leaked into exported agent package")
+	}
+	foundStrippedWebhook := false
+	for _, item := range res.Stripped {
+		if item.Kind == "routine_event_rule_webhook_id" {
+			foundStrippedWebhook = true
+			break
+		}
+	}
+	if !foundStrippedWebhook {
+		t.Fatalf("expected routine_event_rule_webhook_id in Stripped, got %+v", res.Stripped)
+	}
+
+	parsed, err := ParseAndValidateArchive(res.Archive, DefaultLimits())
+	if err != nil || parsed.Blocked {
+		t.Fatalf("ParseAndValidateArchive failed: err=%v blocked=%v", err, parsed.Blocked)
+	}
+	if len(parsed.Schedules) != 1 {
+		t.Fatalf("parsed schedules = %d, want 1", len(parsed.Schedules))
+	}
+	entry := parsed.Schedules[0]
+	if entry.CadenceKind != "event_listener" || entry.Enabled || !entry.WasEnabled {
+		t.Fatalf("unexpected imported schedule metadata: %+v", entry)
+	}
+	if len(entry.EventRules) != 2 {
+		t.Fatalf("expected 2 event_rules preserved, got %+v", entry.EventRules)
+	}
+	if entry.EventRules[0].Source != "github" || entry.EventRules[0].Event != "pr_opened" || len(entry.EventRules[0].In) != 1 {
+		t.Fatalf("github rule not preserved: %+v", entry.EventRules[0])
+	}
+	if !entry.EventRules[1].NeedsWebhookRebind || entry.EventRules[1].WebhookID != "" {
+		t.Fatalf("webhook rule should require rebind with empty WebhookID: %+v", entry.EventRules[1])
+	}
+	foundRebindWarn := false
+	for _, w := range parsed.Plan.Warnings {
+		if strings.Contains(w, "rebinding a webhook endpoint") {
+			foundRebindWarn = true
+			break
+		}
+	}
+	if !foundRebindWarn {
+		t.Fatalf("expected webhook rebind warning in import plan, got %+v", parsed.Plan.Warnings)
+	}
+
+	// Verify buildDisabledReminderParams restores event_listener cleanly with EventOwnerActorID & EventRules.
+	params, ok := buildDisabledReminderParams("ten_dest", "room_direct", "actor_sponsor", "actor_agent", entry)
+	if !ok {
+		t.Fatal("buildDisabledReminderParams returned ok=false for event_listener")
+	}
+	if !params.CadenceKind.Valid || params.CadenceKind.String != "event_listener" {
+		t.Fatalf("unexpected CadenceKind: %+v", params.CadenceKind)
+	}
+	if !params.EventOwnerActorID.Valid || params.EventOwnerActorID.String != "actor_sponsor" {
+		t.Fatalf("expected EventOwnerActorID=actor_sponsor, got %+v", params.EventOwnerActorID)
+	}
+	if params.Enabled || params.NextRunAt.Valid {
+		t.Fatalf("imported event_listener must be disabled with NULL next_run_at: enabled=%v next=%+v", params.Enabled, params.NextRunAt)
+	}
+	if len(params.EventRules) == 0 || strings.Contains(string(params.EventRules), "wh_secret_tenant_a_123") {
+		t.Fatalf("unexpected marshaled EventRules: %s", string(params.EventRules))
+	}
+}

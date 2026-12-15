@@ -334,7 +334,7 @@ func (a *App) enterpriseStrictAirgapPolicyLocked(c *gin.Context) (bool, string, 
 	}
 	pol, err := a.enterprise.GetSecurityPolicy(c.Request.Context(), tenantID)
 	if err != nil {
-		return false, tenantID, p, hasPrincipal
+		return true, tenantID, p, hasPrincipal
 	}
 	if pol.AirgapZeroEgress ||
 		slices.Contains(pol.LockedFields, "airgap_zero_egress") ||

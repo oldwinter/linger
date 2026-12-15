@@ -1056,3 +1056,18 @@ func TestSSRFIPv6SpecialPrefixParityInInferencePool(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateNodeURLBlocksTrailingDotIMDS(t *testing.T) {
+	t.Parallel()
+
+	for _, rawURL := range []string{
+		"http://169.254.169.254.:80",
+		"http://169.254.169.254..:80",
+		"http://100.100.100.200.:80",
+		"http://169.254.170.2.:80",
+	} {
+		if _, err := ValidateNodeURL(rawURL); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("ValidateNodeURL(%q) = %v, want ErrSSRFBlocked", rawURL, err)
+		}
+	}
+}

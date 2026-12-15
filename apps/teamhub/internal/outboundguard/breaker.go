@@ -23,10 +23,15 @@ const (
 	defaultConsecutiveLimit = 3
 	defaultBaseCooldownSecs = 900
 	defaultMaxCooldownSecs  = 7200
+	maxAllowedCooldownSecs  = 86400
 	maxTargetsPerTenant     = 256
 	minuteWindow            = time.Minute
 	hourWindow              = time.Hour
 )
+
+// MaxAllowedCooldownSeconds is the hard upper bound (24 hours) for circuit
+// breaker cooldown durations, preventing int64 time.Duration overflow.
+const MaxAllowedCooldownSeconds = maxAllowedCooldownSecs
 
 // TripReason classifies why an outbound target's circuit opened.
 type TripReason string
@@ -195,6 +200,11 @@ func isLoopback(target string) bool {
 	return strings.HasSuffix(target, ".localhost")
 }
 
+// NormalizeConfig applies conservative defaults and hard safety bounds to cfg.
+func NormalizeConfig(cfg Config) Config {
+	return normalizeConfig(cfg)
+}
+
 func normalizeConfig(cfg Config) Config {
 	def := DefaultConfig()
 	if cfg.MaxRequestsPerMinute <= 0 {
@@ -212,8 +222,14 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.BaseCooldownSeconds <= 0 {
 		cfg.BaseCooldownSeconds = def.BaseCooldownSeconds
 	}
+	if cfg.BaseCooldownSeconds > maxAllowedCooldownSecs {
+		cfg.BaseCooldownSeconds = maxAllowedCooldownSecs
+	}
 	if cfg.MaxCooldownSeconds < cfg.BaseCooldownSeconds {
 		cfg.MaxCooldownSeconds = max(def.MaxCooldownSeconds, cfg.BaseCooldownSeconds)
+	}
+	if cfg.MaxCooldownSeconds > maxAllowedCooldownSecs {
+		cfg.MaxCooldownSeconds = maxAllowedCooldownSecs
 	}
 	return cfg
 }
@@ -221,9 +237,17 @@ func normalizeConfig(cfg Config) Config {
 func normalizeTenant(tenantID string) string {
 	trimmed := strings.TrimSpace(tenantID)
 	if trimmed == "" {
-		return "_global"
+		return "_unscoped"
 	}
 	return trimmed
+}
+
+func isolatedTenantKey(tenantID string) (string, bool) {
+	trimmed := strings.TrimSpace(tenantID)
+	if trimmed == "" || strings.HasPrefix(trimmed, "_") {
+		return "", false
+	}
+	return trimmed, true
 }
 
 func (s *Service) ensureTenantLocked(tenantID string) *tenantState {
@@ -237,6 +261,24 @@ func (s *Service) ensureTenantLocked(tenantID string) *tenantState {
 		s.tenants[key] = st
 	}
 	return st
+}
+
+// GetTenantConfig returns the active normalized configuration for tenantID.
+func (s *Service) GetTenantConfig(tenantID string) Config {
+	if s == nil {
+		return DefaultConfig()
+	}
+	tk, ok := isolatedTenantKey(tenantID)
+	if !ok {
+		return DefaultConfig()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, exists := s.tenants[tk]
+	if !exists {
+		return DefaultConfig()
+	}
+	return normalizeConfig(st.cfg)
 }
 
 // UpdateTenantConfig updates rate-limit settings for one tenant.
@@ -334,69 +376,65 @@ func (s *Service) RecordOutcome(tenantID, rawTarget string, statusCode int, retr
 	return nil
 }
 
-// Reset manually recovers a single target or all targets (when rawTarget is "" or "*").
+// Reset manually recovers a single target or all targets (when rawTarget is "" or "*")
+// strictly within tenantID's isolated state.
 func (s *Service) Reset(tenantID, rawTarget string) int {
 	if s == nil {
+		return 0
+	}
+	tk, ok := isolatedTenantKey(tenantID)
+	if !ok {
 		return 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
-	keys := []string{normalizeTenant(tenantID)}
-	if normalizeTenant(tenantID) != "_global" {
-		keys = append(keys, "_global")
+	st, exists := s.tenants[tk]
+	if !exists {
+		return 0
 	}
-
 	trimmed := strings.TrimSpace(rawTarget)
 	cleared := 0
-	for _, tk := range keys {
-		st, ok := s.tenants[tk]
-		if !ok {
-			continue
-		}
-		if trimmed == "" || trimmed == "*" {
-			for _, b := range st.buckets {
-				if b.cooldownUntil.After(now) || b.consecutiveErrors > 0 || b.tripCount > 0 {
-					cleared++
-				}
-				resetBucket(b)
+	if trimmed == "" || trimmed == "*" {
+		for _, b := range st.buckets {
+			if b.cooldownUntil.After(now) || b.consecutiveErrors > 0 || b.tripCount > 0 {
+				cleared++
 			}
-			continue
-		}
-		target := NormalizeTarget(trimmed)
-		if b, ok := st.buckets[target]; ok {
 			resetBucket(b)
-			cleared++
 		}
+		return cleared
+	}
+	target := NormalizeTarget(trimmed)
+	if b, found := st.buckets[target]; found {
+		resetBucket(b)
+		cleared++
 	}
 	return cleared
 }
 
-// ActiveAlerts returns all open circuit alerts for tenantID (plus global websearch alerts).
+// ActiveAlerts returns all open circuit alerts strictly for tenantID.
 func (s *Service) ActiveAlerts(tenantID string) []Alert {
 	if s == nil {
 		return nil
+	}
+	tk, ok := isolatedTenantKey(tenantID)
+	if !ok {
+		return []Alert{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
-	keys := []string{normalizeTenant(tenantID)}
-	if normalizeTenant(tenantID) != "_global" {
-		keys = append(keys, "_global")
-	}
 	out := make([]Alert, 0)
-	for _, tk := range keys {
-		st, ok := s.tenants[tk]
-		if !ok {
-			continue
-		}
-		for _, b := range st.buckets {
-			pruneTimestamps(b, now)
-			if b.cooldownUntil.After(now) {
-				out = append(out, makeAlert(b, st.cfg, now))
-			}
+	st, exists := s.tenants[tk]
+	if !exists {
+		return out
+	}
+	for _, b := range st.buckets {
+		pruneTimestamps(b, now)
+		if b.cooldownUntil.After(now) {
+			out = append(out, makeAlert(b, st.cfg, now))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -405,59 +443,57 @@ func (s *Service) ActiveAlerts(tenantID string) []Alert {
 	return out
 }
 
-// TargetStates returns tracked target metrics for tenantID (plus global websearch targets).
+// TargetStates returns tracked target metrics strictly for tenantID.
 func (s *Service) TargetStates(tenantID string) []TargetState {
 	if s == nil {
 		return nil
+	}
+	tk, ok := isolatedTenantKey(tenantID)
+	if !ok {
+		return []TargetState{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
-	keys := []string{normalizeTenant(tenantID)}
-	if normalizeTenant(tenantID) != "_global" {
-		keys = append(keys, "_global")
-	}
 	out := make([]TargetState, 0)
-	for _, tk := range keys {
-		st, ok := s.tenants[tk]
-		if !ok {
-			continue
-		}
-		for _, b := range st.buckets {
-			pruneTimestamps(b, now)
-			reqMin, reqHour := countRequests(b.timestamps, now)
-			state := "closed"
-			cooldownUntil := ""
-			trippedAt := ""
-			reason := TripReason("")
-			if b.cooldownUntil.After(now) {
-				state = "open"
-				cooldownUntil = b.cooldownUntil.UTC().Format(time.RFC3339)
-				if !b.trippedAt.IsZero() {
-					trippedAt = b.trippedAt.UTC().Format(time.RFC3339)
-				}
-				reason = b.tripReason
+	st, exists := s.tenants[tk]
+	if !exists {
+		return out
+	}
+	for _, b := range st.buckets {
+		pruneTimestamps(b, now)
+		reqMin, reqHour := countRequests(b.timestamps, now)
+		state := "closed"
+		cooldownUntil := ""
+		trippedAt := ""
+		reason := TripReason("")
+		if b.cooldownUntil.After(now) {
+			state = "open"
+			cooldownUntil = b.cooldownUntil.UTC().Format(time.RFC3339)
+			if !b.trippedAt.IsZero() {
+				trippedAt = b.trippedAt.UTC().Format(time.RFC3339)
 			}
-			lastReq := ""
-			if !b.lastRequestAt.IsZero() {
-				lastReq = b.lastRequestAt.UTC().Format(time.RFC3339)
-			}
-			out = append(out, TargetState{
-				Target:            b.target,
-				State:             state,
-				RequestsLastMin:   reqMin,
-				RequestsLastHour:  reqHour,
-				ConsecutiveErrors: b.consecutiveErrors,
-				LastStatusCode:    b.lastStatusCode,
-				TripCount:         b.tripCount,
-				TripReason:        reason,
-				TrippedAt:         trippedAt,
-				CooldownUntil:     cooldownUntil,
-				LastRequestAt:     lastReq,
-				Source:            "teamhub",
-			})
+			reason = b.tripReason
 		}
+		lastReq := ""
+		if !b.lastRequestAt.IsZero() {
+			lastReq = b.lastRequestAt.UTC().Format(time.RFC3339)
+		}
+		out = append(out, TargetState{
+			Target:            b.target,
+			State:             state,
+			RequestsLastMin:   reqMin,
+			RequestsLastHour:  reqHour,
+			ConsecutiveErrors: b.consecutiveErrors,
+			LastStatusCode:    b.lastStatusCode,
+			TripCount:         b.tripCount,
+			TripReason:        reason,
+			TrippedAt:         trippedAt,
+			CooldownUntil:     cooldownUntil,
+			LastRequestAt:     lastReq,
+			Source:            "teamhub",
+		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].State != out[j].State {
@@ -472,20 +508,35 @@ func (s *Service) ensureBucketLocked(st *tenantState, target string, now time.Ti
 	if b, ok := st.buckets[target]; ok {
 		return b
 	}
-	if len(st.buckets) >= maxTargetsPerTenant {
-		var oldestKey string
-		var oldestAt time.Time
+	for len(st.buckets) >= maxTargetsPerTenant {
+		var evictIdleKey string
+		var evictIdleAt time.Time
+		var evictOpenKey string
+		var evictOpenUntil time.Time
+		var evictOpenReqAt time.Time
 		for k, v := range st.buckets {
-			if v.cooldownUntil.After(now) {
+			if !v.cooldownUntil.After(now) {
+				if evictIdleKey == "" || v.lastRequestAt.Before(evictIdleAt) || (v.lastRequestAt.Equal(evictIdleAt) && k < evictIdleKey) {
+					evictIdleKey = k
+					evictIdleAt = v.lastRequestAt
+				}
 				continue
 			}
-			if oldestKey == "" || v.lastRequestAt.Before(oldestAt) {
-				oldestKey = k
-				oldestAt = v.lastRequestAt
+			if evictOpenKey == "" ||
+				v.cooldownUntil.Before(evictOpenUntil) ||
+				(v.cooldownUntil.Equal(evictOpenUntil) && v.lastRequestAt.Before(evictOpenReqAt)) ||
+				(v.cooldownUntil.Equal(evictOpenUntil) && v.lastRequestAt.Equal(evictOpenReqAt) && k < evictOpenKey) {
+				evictOpenKey = k
+				evictOpenUntil = v.cooldownUntil
+				evictOpenReqAt = v.lastRequestAt
 			}
 		}
-		if oldestKey != "" {
-			delete(st.buckets, oldestKey)
+		if evictIdleKey != "" {
+			delete(st.buckets, evictIdleKey)
+		} else if evictOpenKey != "" {
+			delete(st.buckets, evictOpenKey)
+		} else {
+			break
 		}
 	}
 	b := &bucket{target: target}
@@ -494,16 +545,20 @@ func (s *Service) ensureBucketLocked(st *tenantState, target string, now time.Ti
 }
 
 func tripBucket(b *bucket, cfg Config, reason TripReason, now time.Time, retryAfter time.Duration) {
+	cfg = normalizeConfig(cfg)
 	b.tripCount++
 	b.tripReason = reason
 	b.trippedAt = now
 
 	shift := min(b.tripCount-1, 4)
-	cooldown := time.Duration(cfg.BaseCooldownSeconds) * time.Second * (1 << shift)
-	maxCooldown := time.Duration(cfg.MaxCooldownSeconds) * time.Second
-	if cooldown > maxCooldown || cooldown <= 0 {
-		cooldown = maxCooldown
+	baseSecs := min(cfg.BaseCooldownSeconds, maxAllowedCooldownSecs)
+	maxSecs := min(cfg.MaxCooldownSeconds, maxAllowedCooldownSecs)
+	cooldownSecs := min(int64(baseSecs)<<shift, int64(maxSecs))
+	if cooldownSecs <= 0 {
+		cooldownSecs = int64(maxSecs)
 	}
+	cooldown := time.Duration(cooldownSecs) * time.Second
+	maxCooldown := time.Duration(maxSecs) * time.Second
 	if retryAfter > cooldown {
 		cooldown = min(retryAfter, maxCooldown)
 	}

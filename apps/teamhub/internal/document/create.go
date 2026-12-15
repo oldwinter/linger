@@ -30,7 +30,8 @@ func (s *Service) Create(ctx context.Context, input CreateDocumentInput) (Create
 		input.RepresentationFormat = "markdown"
 	}
 	if input.AccountID == "" || (input.RoomID == "" && input.TenantID == "") ||
-		(input.ParentID != nil && *input.ParentID == "") || (input.ParentID != nil && input.RoomID != "") ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.RoomID) ||
+		(input.ParentID != nil && (*input.ParentID == "" || invalidDocumentText(*input.ParentID))) || (input.ParentID != nil && input.RoomID != "") ||
 		(input.RepresentationFormat != "markdown" && input.RepresentationFormat != "html") {
 		return CreateDocumentResult{}, ErrInvalidInput
 	}

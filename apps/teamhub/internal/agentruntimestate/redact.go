@@ -33,45 +33,50 @@ const (
 var (
 	hostPathRules = []hostPathReplacementRule{
 		{
-			pattern:     regexp.MustCompile(`(?i)\bfile://(?:/+)?(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}/)*` + hostPathToken + `/?`),
+			pattern:     regexp.MustCompile(`(?i)\bfile://(?:/+)?(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}/)*` + hostPathToken + `/?`),
 			replacement: redactedHostPathPlaceholder,
 		},
 		{
-			pattern:     regexp.MustCompile(`(?i)[A-Za-z]:\\+Users\\+(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}\\+)*` + hostPathToken + `\\*`),
-			replacement: redactedHostPathPlaceholder,
-		},
-		{
-			pattern:     regexp.MustCompile(`(?i)[A-Za-z]:/Users/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}/)*` + hostPathToken + `/?`),
-			replacement: redactedHostPathPlaceholder,
-		},
-		{
-			pattern:     regexp.MustCompile(`(?i)/Users/[^/\s"'` + "`" + `<>|;,)\]}]+/Library/Application Support(?:/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}/)*` + hostPathToken + `)?`),
-			replacement: redactedHostPathPlaceholder,
-		},
-		{
-			pattern:     regexp.MustCompile(`(?i)/Library/Application Support/LingerX(?:/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}/)*` + hostPathToken + `)?`),
-			replacement: redactedHostPathPlaceholder,
-		},
-		{
-			pattern:     regexp.MustCompile(`(?i)` + hostPathLeadingBoundary + `~/Library/Application Support(?:/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}/)*` + hostPathToken + `)?`),
+			pattern:     regexp.MustCompile(`(?i)` + hostPathLeadingBoundary + `\\\\[?.]\\+(?:UNC\\+[A-Za-z0-9._-]+|[A-Za-z]:)[/\\]+(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}[/\\]+)*` + hostPathToken + `[/\\]*`),
 			replacement: `${1}` + redactedHostPathPlaceholder,
 		},
 		{
-			pattern:     regexp.MustCompile(`(?i)(?:/Users|/home|/private|/var/folders)/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}/)*` + hostPathToken + `/?`),
+			pattern:     regexp.MustCompile(`(?i)[A-Za-z]:[/\\]+Users[/\\]+(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}[/\\]+)*` + hostPathToken + `[/\\]*`),
 			replacement: redactedHostPathPlaceholder,
 		},
 		{
-			pattern:     regexp.MustCompile(`(?i)` + hostPathLeadingBoundary + `~/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}/)*` + hostPathToken + `/?`),
+			pattern:     regexp.MustCompile(`(?i)/Users/[^/\s"'` + "`" + `<>|;,)\]}]+/Library/Application Support(?:/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}/)*` + hostPathToken + `)?`),
+			replacement: redactedHostPathPlaceholder,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)/Library/Application Support/LingerX(?:/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}/)*` + hostPathToken + `)?`),
+			replacement: redactedHostPathPlaceholder,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)` + hostPathLeadingBoundary + `(?:~/|~[A-Za-z_][A-Za-z0-9._-]*/)Library/Application Support(?:/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}/)*` + hostPathToken + `)?`),
 			replacement: `${1}` + redactedHostPathPlaceholder,
 		},
 		{
-			pattern:     regexp.MustCompile(hostPathLeadingBoundary + `\\{2,4}[A-Za-z0-9._-]+\\+(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,3}\\+)*` + hostPathToken + `\\*`),
+			pattern:     regexp.MustCompile(`(?i)(?:/Users|/home|/private|/var/folders)/(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}/)*` + hostPathToken + `/?`),
+			replacement: redactedHostPathPlaceholder,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)` + hostPathLeadingBoundary + `(?:~/|~[A-Za-z_][A-Za-z0-9._-]*/)(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}/)*` + hostPathToken + `/?`),
 			replacement: `${1}` + redactedHostPathPlaceholder,
+		},
+		{
+			pattern:     regexp.MustCompile(hostPathLeadingBoundary + `\\{2,4}[A-Za-z0-9._-]+\\+(?:` + hostPathToken + `(?:[ ]` + hostPathSpaceWord + `){0,12}[/\\]+)*` + hostPathToken + `[/\\]*`),
+			replacement: `${1}` + redactedHostPathPlaceholder,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)(?:%2f(?:Users|home|private|var%2ffolders)%2f|[A-Za-z](?:%3a|:)(?:%5c|%2f)+Users(?:%5c|%2f)+)(?:[A-Za-z0-9._~+-]|%[0-9a-f]{2})+`),
+			replacement: redactedHostPathPlaceholder,
 		},
 	}
 
 	routineRunSecretPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?is)-----begin [a-z0-9 -]*private key(?: block)?-----[\s\S]*?(?:-----end [a-z0-9 -]*private key(?: block)?-----|$)`),
+		regexp.MustCompile(`(?im)(?:[A-Za-z0-9+/=_-]{16,}[ \t]*\r?\n)*(?:^[ \t]*[A-Za-z0-9+/=_-]{4,}[ \t]*\r?\n)*[ \t]*-----end [a-z0-9 -]*private key(?: block)?-----`),
 		regexp.MustCompile(`(?i)/hooks/v1/[^\s"'<>)}\]]+`),
 		regexp.MustCompile(`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`),
 		regexp.MustCompile(`(?i)\bwh_[0-9a-f]{16,32}\b`),
@@ -80,6 +85,9 @@ var (
 		regexp.MustCompile(`(?i)\bakia[a-z0-9_-]{8,}`),
 		regexp.MustCompile(`\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b`),
 		regexp.MustCompile(`(?i)\b(?:github_pat_[a-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,})`),
+		regexp.MustCompile(`(?i)\bxox[abprsec]-[a-z0-9-]{10,}\b`),
+		regexp.MustCompile(`(?i)\bxapp-[0-9]+-[a-z0-9-]{10,}\b`),
+		regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`),
 		regexp.MustCompile(`(?i)\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`),
 		regexp.MustCompile(`(?i)\b(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`),
 		regexp.MustCompile(`\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b`),

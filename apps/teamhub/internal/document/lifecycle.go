@@ -22,7 +22,7 @@ type RestoreDocumentInput struct {
 // suspended Bindings and the new permission count commit together, and the Runtime closes the open connections after commit.
 // Trashing a trashed Document changes nothing.
 func (s *Service) Trash(ctx context.Context, input TrashDocumentInput) error {
-	if input.AccountID == "" || input.DocumentID == "" {
+	if input.AccountID == "" || input.DocumentID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.DocumentID) {
 		return ErrInvalidInput
 	}
 	// A serialization failure aborts the entire transaction. Retry with a new
@@ -104,7 +104,7 @@ func suspendDocumentBindingsForTrash(
 // Restore makes a trashed Document active again for its owner. Revoked access
 // stays revoked. Restoring an active Document changes nothing.
 func (s *Service) Restore(ctx context.Context, input RestoreDocumentInput) error {
-	if input.AccountID == "" || input.DocumentID == "" {
+	if input.AccountID == "" || input.DocumentID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.DocumentID) {
 		return ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})

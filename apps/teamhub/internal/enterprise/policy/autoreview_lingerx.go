@@ -81,7 +81,7 @@ func ValidateAutoReviewConfigUpdate(
 			Attempted: "false",
 		}
 	}
-	if lock.MaxOutboundRPM > 0 && maxRPM > lock.MaxOutboundRPM {
+	if lock.MaxOutboundRPM > 0 && (maxRPM <= 0 || maxRPM > lock.MaxOutboundRPM) {
 		return &PolicyLockedError{
 			Code:      ErrorCodePolicyLocked,
 			Field:     "autoreview.circuit_breaker.max_requests_per_minute",
@@ -90,7 +90,7 @@ func ValidateAutoReviewConfigUpdate(
 			Attempted: fmt.Sprintf("%d", maxRPM),
 		}
 	}
-	if lock.MaxOutboundRPH > 0 && maxRPH > lock.MaxOutboundRPH {
+	if lock.MaxOutboundRPH > 0 && (maxRPH <= 0 || maxRPH > lock.MaxOutboundRPH) {
 		return &PolicyLockedError{
 			Code:      ErrorCodePolicyLocked,
 			Field:     "autoreview.circuit_breaker.max_requests_per_hour",
@@ -99,7 +99,7 @@ func ValidateAutoReviewConfigUpdate(
 			Attempted: fmt.Sprintf("%d", maxRPH),
 		}
 	}
-	if lock.MaxConsecutiveErrors > 0 && maxConsecutive > lock.MaxConsecutiveErrors {
+	if lock.MaxConsecutiveErrors > 0 && (maxConsecutive <= 0 || maxConsecutive > lock.MaxConsecutiveErrors) {
 		return &PolicyLockedError{
 			Code:      ErrorCodePolicyLocked,
 			Field:     "autoreview.circuit_breaker.consecutive_error_threshold",

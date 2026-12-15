@@ -835,10 +835,14 @@ func ValidDocumentTitle(title string) bool {
 	return validCharacterLength(title, MaxDocumentTitleCharacters)
 }
 
+func invalidDocumentText(text string) bool {
+	return !utf8.ValidString(text) || strings.ContainsRune(text, '\x00')
+}
+
 // validCharacterLength reports whether text is one to max characters of valid
 // UTF-8, the unit a contract's maxLength states.
 func validCharacterLength(text string, limit int) bool {
-	if !utf8.ValidString(text) || strings.ContainsRune(text, '\x00') {
+	if invalidDocumentText(text) {
 		return false
 	}
 	count := utf8.RuneCountInString(text)

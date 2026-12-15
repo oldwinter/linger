@@ -322,7 +322,11 @@ func isTenantAdminMutationPath(path string) bool {
 	if strings.HasPrefix(path, "/v0/web-search/") ||
 		path == "/v0/external-apps/provider-key" ||
 		strings.HasPrefix(path, "/v0/external-apps/provider-key/") ||
-		strings.HasPrefix(path, "/v0/voice-provider-keys/") {
+		strings.HasPrefix(path, "/v0/voice-provider-keys/") ||
+		path == "/v0/mobile/relays" ||
+		strings.HasPrefix(path, "/v0/mobile/relays/") ||
+		path == "/v0/local/runtime-modules" ||
+		path == "/v0/local/airgap" {
 		return true
 	}
 	trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")

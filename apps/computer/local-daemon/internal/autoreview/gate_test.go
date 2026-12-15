@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -560,4 +561,44 @@ func TestGateHardeningHighRiskSnakeCaseAskOverrideRequireLocalModelAndProxyNil(t
 			t.Fatalf("RequireLocalModel on HTTP 500 must fail closed to Ask, got %+v", v)
 		}
 	})
+}
+
+func TestOutboundCircuitBreakerOverflowCapAndHardBucketLimit1511(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	breaker := NewOutboundCircuitBreaker(CircuitBreakerConfig{
+		Enabled:                   true,
+		MaxRequestsPerMinute:      5,
+		MaxRequestsPerHour:        50,
+		ConsecutiveErrorThreshold: 1,
+		BaseCooldownSeconds:       10000000000,
+		MaxCooldownSeconds:        10000000000,
+	}, func() time.Time { return now })
+
+	cfg := breaker.Config()
+	if cfg.BaseCooldownSeconds > maxAllowedCooldownSeconds || cfg.MaxCooldownSeconds > maxAllowedCooldownSeconds {
+		t.Fatalf("expected cooldown clamped <= %d, got %+v", maxAllowedCooldownSeconds, cfg)
+	}
+	alert := breaker.RecordOutcome("https://api.example.com/v1", 429, 0)
+	if alert == nil {
+		t.Fatalf("expected 429 to trip local-daemon circuit breaker")
+	}
+	cooldownUntil, err := time.Parse(time.RFC3339, alert.CooldownUntil)
+	if err != nil {
+		t.Fatalf("parse CooldownUntil %q: %v", alert.CooldownUntil, err)
+	}
+	if !cooldownUntil.After(now) {
+		t.Fatalf("CooldownUntil %s must be after %s (int64 overflow regression)", cooldownUntil, now)
+	}
+	if res := breaker.CheckAndConsume("https://api.example.com/v1", true); res.Allowed {
+		t.Fatalf("expected api.example.com blocked after clamped 429 cooldown")
+	}
+
+	// Tripping 300 distinct targets must never grow tracked buckets past maxTrackedBreakerTargets (256).
+	for i := range 300 {
+		_ = breaker.RecordOutcome(fmt.Sprintf("https://host-%03d.example.com/api", i), 429, 0)
+	}
+	states := breaker.TargetStates()
+	if len(states) > maxTrackedBreakerTargets {
+		t.Fatalf("TargetStates len = %d, want <= %d", len(states), maxTrackedBreakerTargets)
+	}
 }

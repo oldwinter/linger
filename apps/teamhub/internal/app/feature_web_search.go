@@ -97,7 +97,8 @@ func (a *App) saveWebSearchKey(c *gin.Context) {
 	}
 	if card.Open && card.Request != nil {
 		var replay websearch.Replay
-		replay, err = a.webSearch.SaveReplayed(ctx, backend, request.ApiKey, webSearchRequestFromCard(*card.Request))
+		replayCtx := websearch.WithTenantID(ctx, currentPrincipal(c).Session.HumanTenantID)
+		replay, err = a.webSearch.SaveReplayed(replayCtx, backend, request.ApiKey, webSearchRequestFromCard(*card.Request))
 		if err == nil {
 			view = replay.View
 			replayed = searchKeyReplay(*request.DecisionId, replay)

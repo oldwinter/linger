@@ -80,6 +80,7 @@ func (a *App) routeGroups() []routeGroup {
 // registerContractRoutes binds parameters first, then runs the caller's
 // credential middleware and the operation's own handlers.
 func (a *App) registerContractRoutes(engine *gin.Engine) {
+	engine.Use(a.rejectURLNULMiddleware())
 	for _, group := range a.routeGroups() {
 		mountRouteGroup(engine, group)
 	}

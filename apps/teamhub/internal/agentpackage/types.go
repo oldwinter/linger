@@ -305,6 +305,22 @@ type RoutineListenerSpec struct {
 	PollIntervalSeconds int                   `json:"poll_interval_seconds,omitempty"`
 }
 
+// RoutineEventRule represents one portable persistent event-listener match rule.
+// Tenant-bound webhook endpoint IDs are stripped on export and never serialized.
+type RoutineEventRule struct {
+	Source             string   `json:"source"`
+	Event              string   `json:"event"`
+	In                 []string `json:"in,omitempty"`
+	Subject            string   `json:"subject,omitempty"`
+	Contains           string   `json:"contains,omitempty"`
+	From               []string `json:"from,omitempty"`
+	Except             []string `json:"except,omitempty"`
+	Label              string   `json:"label,omitempty"`
+	Project            string   `json:"project,omitempty"`
+	NeedsWebhookRebind bool     `json:"needs_webhook_rebind,omitempty"`
+	WebhookID          string   `json:"-"`
+}
+
 // ScheduleEntry represents one portable Routine stored in routines.json or legacy schedules.json.
 // Enabled is always forced false on export and import so imported Agents never double-fire.
 type ScheduleEntry struct {
@@ -321,6 +337,7 @@ type ScheduleEntry struct {
 	WaitEventSource string                `json:"wait_event_source,omitempty"`
 	WaitEventKey    string                `json:"wait_event_key,omitempty"`
 	WaitEventKinds  []string              `json:"wait_event_kinds,omitempty"`
+	EventRules      []RoutineEventRule    `json:"event_rules,omitempty"`
 	Trigger         []RoutineListenerSpec `json:"trigger,omitempty"`
 	RoomScope       string                `json:"room_scope,omitempty"`
 	SourceRoomName  string                `json:"source_room_name,omitempty"`
@@ -345,6 +362,7 @@ type RawScheduleInput struct {
 	WaitEventSource string
 	WaitEventKey    string
 	WaitEventKinds  []string
+	EventRules      []RoutineEventRule
 	Trigger         []RoutineListenerSpec
 	RoomScope       string
 	SourceRoomName  string

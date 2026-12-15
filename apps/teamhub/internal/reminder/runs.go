@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -146,11 +147,15 @@ func finalizeRoutineRunDeliveryTx(
 	return err
 }
 
+func hasInvalidRunText(s string) bool {
+	return !utf8.ValidString(s) || strings.ContainsRune(s, 0)
+}
+
 // ListRuns returns a cursor-paginated history of executions for one Routine
 // living in authority.RoomID.
 func (s *Service) ListRuns(ctx context.Context, authority Authority, routineID, cursor string, limit int32) (RoutineRunPage, error) {
 	routineID = strings.TrimSpace(routineID)
-	if routineID == "" {
+	if routineID == "" || hasInvalidRunText(routineID) || hasInvalidRunText(cursor) {
 		return RoutineRunPage{}, ErrInvalid
 	}
 	queries := store.New(s.pool)
@@ -166,7 +171,7 @@ func (s *Service) ListRuns(ctx context.Context, authority Authority, routineID, 
 // Routine accessible to accountID as a current participating Room member.
 func (s *Service) ListRunsForHuman(ctx context.Context, accountID, routineID, cursor string, limit int32) (RoutineRunPage, error) {
 	routineID = strings.TrimSpace(routineID)
-	if routineID == "" {
+	if routineID == "" || hasInvalidRunText(routineID) || hasInvalidRunText(cursor) {
 		return RoutineRunPage{}, ErrInvalid
 	}
 	caller := HumanCaller(accountID)
@@ -196,7 +201,7 @@ func (s *Service) ListRunsForTargetAgent(
 		return RoutineRunPage{}, err
 	}
 	routineID = strings.TrimSpace(routineID)
-	if routineID == "" {
+	if routineID == "" || hasInvalidRunText(routineID) || hasInvalidRunText(cursor) {
 		return RoutineRunPage{}, ErrInvalid
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -365,7 +370,7 @@ func (s *Service) CancelRun(
 ) (CancelRunResult, error) {
 	routineID = strings.TrimSpace(routineID)
 	runID = strings.TrimSpace(runID)
-	if routineID == "" || runID == "" {
+	if routineID == "" || runID == "" || hasInvalidRunText(routineID) || hasInvalidRunText(runID) {
 		return CancelRunResult{}, ErrInvalid
 	}
 	replayKey := caller.replayKey("cancelRoutineRun:"+routineID+":"+runID, key)
@@ -407,7 +412,7 @@ func (s *Service) CancelRunForTargetAgent(
 	}
 	routineID = strings.TrimSpace(routineID)
 	runID = strings.TrimSpace(runID)
-	if routineID == "" || runID == "" {
+	if routineID == "" || runID == "" || hasInvalidRunText(routineID) || hasInvalidRunText(runID) {
 		return CancelRunResult{}, ErrInvalid
 	}
 	replayKey := idempotency.AgentKey(auth.AgentActorID, "cancelRoutineRun:target:"+resolvedTargetID+":"+routineID+":"+runID, key)

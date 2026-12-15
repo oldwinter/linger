@@ -739,6 +739,9 @@ func (s *Service) ListConflicts(ctx context.Context, tenantID, accountID string,
 // or merged content, applying the chosen content via adapters, and marking the
 // conflict record resolved.
 func (s *Service) ResolveConflict(ctx context.Context, tenantID, accountID, conflictID, resolution, mergedContent string) (SyncConflictRecord, error) {
+	if strings.TrimSpace(conflictID) == "" || !utf8.ValidString(conflictID) || strings.ContainsRune(conflictID, 0) {
+		return SyncConflictRecord{}, fmt.Errorf("%w: invalid conflict id", ErrInvalidConfig)
+	}
 	record, found, err := s.repo.GetConflict(ctx, conflictID, tenantID, accountID)
 	if err != nil {
 		return SyncConflictRecord{}, err
@@ -858,6 +861,9 @@ func (s *Service) ListSnapshots(ctx context.Context, tenantID, accountID string)
 // creating the protection snapshot fails, the rollback aborts without touching
 // local data.
 func (s *Service) RollbackToSnapshot(ctx context.Context, tenantID, accountID, snapshotID string) (RollbackResult, error) {
+	if !utf8.ValidString(snapshotID) || strings.ContainsRune(snapshotID, 0) {
+		return RollbackResult{}, fmt.Errorf("%w: invalid snapshot id", ErrInvalidConfig)
+	}
 	snapshotID = strings.TrimSpace(snapshotID)
 	if snapshotID == "" {
 		return RollbackResult{}, ErrSnapshotNotFound

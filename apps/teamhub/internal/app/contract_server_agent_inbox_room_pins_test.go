@@ -1057,13 +1057,14 @@ func TestAgentNeedsYouInboxAllFieldsAndHostPathBypasses1236(t *testing.T) {
 					ID:           "comp_1/term_1236",
 					ComputerID:   "comp_1",
 					ComputerName: "Mac /Users/alice/private-host",
-					Address:      "term_1236",
+					Address:      "unix:///Users/alice/.herdr/sock?token=sk-proj-addrsecret12345",
 					Name:         "/Users/alice/private-name",
 					Cwd:          "/users/alice/code",
 					Title:        "Opening /Users/alice/My Projects/secret-app",
 					RoomName:     &termRoomName,
+					BlockKind:    "prompt /Users/alice/blockkind sk-proj-blksecret12345",
 					BlockReason:  `Allow C:\users\alice\.ssh\id_rsa`,
-					Tail:         `Authorization: Bearer sk-live-SUPERSECRET9999 and ~/projects/prod/keys.env and \\fileserver\finance\payroll.xlsx and th_agent_abcdef1234567890`,
+					Tail:         "Authorization: Bearer sk-live-SUPERSECRET9999 and ~/projects/prod/keys.env and \\\\fileserver\\finance\\payroll.xlsx and th_agent_abcdef1234567890\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgw_HEAD_CUT_PEM_BODY_777\n-----END RSA PRIVATE KEY-----",
 					UpdatedAt:    now,
 				}},
 				DueTrackingItems: []needsyouinbox.TrackingItemEntry{{
@@ -1104,6 +1105,11 @@ func TestAgentNeedsYouInboxAllFieldsAndHostPathBypasses1236(t *testing.T) {
 		"keys.env",
 		"fileserver",
 		"payroll.xlsx",
+		"sk-proj-addrsecret12345",
+		"sk-proj-blksecret12345",
+		"blockkind",
+		"HEAD_CUT_PEM_BODY_777",
+		"END RSA PRIVATE KEY",
 	} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("/inbox/needs-you leaked %q in body=%s", forbidden, body)

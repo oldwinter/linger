@@ -294,12 +294,13 @@ func SanitizeWebhookHeaderMap(raw map[string]string) map[string]string {
 }
 
 func sanitizeHeaderValue(raw string) string {
+	raw = strings.ToValidUTF8(strings.TrimSpace(raw), "")
 	cleaned := strings.Map(func(r rune) rune {
 		if r == 0 || r < 0x20 || r == 0x7f {
 			return ' '
 		}
 		return r
-	}, strings.TrimSpace(raw))
+	}, raw)
 	cleaned = strings.TrimSpace(cleaned)
 	if utf8.RuneCountInString(cleaned) > MaxSanitizedHeaderValueRunes {
 		cleaned = string([]rune(cleaned)[:MaxSanitizedHeaderValueRunes])
@@ -1235,8 +1236,45 @@ func boundSummaryMap(m map[string]any, maxBytes int) map[string]any {
 	return bounded
 }
 
+func sanitizeWebhookString(raw string) string {
+	if !strings.ContainsRune(raw, 0) && utf8.ValidString(raw) {
+		return raw
+	}
+	return strings.ToValidUTF8(strings.ReplaceAll(raw, "\x00", ""), "")
+}
+
+func sanitizeWebhookJSONValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return sanitizeWebhookString(x)
+	case map[string]any:
+		return sanitizeWebhookJSONMap(x)
+	case []any:
+		for i, elem := range x {
+			x[i] = sanitizeWebhookJSONValue(elem)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func sanitizeWebhookJSONMap(doc map[string]any) map[string]any {
+	if len(doc) == 0 {
+		return doc
+	}
+	out := make(map[string]any, len(doc))
+	for k, v := range doc {
+		out[sanitizeWebhookString(k)] = sanitizeWebhookJSONValue(v)
+	}
+	return out
+}
+
 // decodeWebhookObject decodes a top-level JSON object after enforcing a strict
 // maximum nesting depth in O(n) to prevent deeply nested JSON stack/CPU DoS.
+// Any NUL bytes or invalid UTF-8 sequences inside decoded JSON strings/keys are
+// stripped after signature verification so PostgreSQL text/jsonb writes never
+// fail with SQLSTATE 22021 / 22P05.
 func decodeWebhookObject(raw []byte) (map[string]any, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -1249,7 +1287,7 @@ func decodeWebhookObject(raw []byte) (map[string]any, error) {
 	if err := json.Unmarshal(trimmed, &doc); err != nil || doc == nil {
 		return nil, ErrPayloadInvalid
 	}
-	return doc, nil
+	return sanitizeWebhookJSONMap(doc), nil
 }
 
 func withinJSONDepth(raw []byte, maxDepth int) bool {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companioncrypto"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -249,6 +250,9 @@ func (s *Service) Status(ctx context.Context, tenantID, accountID string) (Statu
 
 // UpdateConfig validates and persists Companion configuration changes.
 func (s *Service) UpdateConfig(ctx context.Context, tenantID, accountID string, input UpdateConfigInput) (StatusView, error) {
+	if input.DeviceName != nil && (!utf8.ValidString(*input.DeviceName) || strings.ContainsRune(*input.DeviceName, 0)) {
+		return StatusView{}, fmt.Errorf("%w: device_name contains invalid characters", ErrInvalidConfig)
+	}
 	state, err := s.loadOrInitState(ctx, tenantID, accountID)
 	if err != nil {
 		return StatusView{}, err
@@ -284,6 +288,9 @@ func (s *Service) UpdateConfig(ctx context.Context, tenantID, accountID string, 
 		}
 	}
 	if input.DeviceName != nil {
+		if !utf8.ValidString(*input.DeviceName) || strings.ContainsRune(*input.DeviceName, 0) {
+			return StatusView{}, fmt.Errorf("%w: device_name contains invalid characters", ErrInvalidConfig)
+		}
 		name := strings.TrimSpace(*input.DeviceName)
 		if name != "" {
 			state.DeviceName = name
