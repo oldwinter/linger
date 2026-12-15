@@ -507,4 +507,54 @@ describe("Round 39 #1613 Guard 52 isolated mutations", () => {
     "return ErrPrecheckInvalid",
     ["if 1 + 1 == 3 { $& }"],
   );
+
+  test("G52 #1454 (#1631) rejects unrelated !isEditingEventListener + rule.Source == '[redacted]' spoof and accepts singular NormalizeEventRule fix", () => {
+    const spoofFiles = makeHardenedGuard52Fixture({
+      [GUARD52_FILES.routineDialog]: `export function RoutineDialogContent() {
+  const _noop = !isEditingEventListener;
+  void _noop;
+  const nextCadence = cadenceChanged ? cadenceFromDraft(draft) : undefined;
+  const patchBody = { ...(nextCadence ? { cadence: nextCadence } : {}) };
+  return client.api.PATCH("/v0/routines/{routineId}", { body: patchBody });
+}
+`,
+      [GUARD52_FILES.eventRules]: `package reminder
+func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
+  for _, rule := range rules {
+    if rule.Source == "[redacted]" {
+      return nil, fmt.Errorf("%w: redacted", ErrEventRuleInvalid)
+    }
+  }
+  return rules, nil
+}
+`,
+    });
+    withTempRepo(spoofFiles, (dir) => {
+      assert.deepEqual(checkGuard52(dir).measured.observedGaps, [
+        "event-listener-edit:no-redacted-event-rules-overwrite",
+      ]);
+    });
+
+    const singularFixFiles = makeHardenedGuard52Fixture({
+      [GUARD52_FILES.eventRules]: `package reminder
+func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
+  for _, r := range rules {
+    if _, err := NormalizeEventRule(r); err != nil {
+      return nil, err
+    }
+  }
+  return rules, nil
+}
+func NormalizeEventRule(rule EventRule) (EventRule, error) {
+  if strings.TrimSpace(rule.Subject) == "[redacted]" {
+    return EventRule{}, fmt.Errorf("%w: redacted subject", ErrEventRuleInvalid)
+  }
+  return rule, nil
+}
+`,
+    });
+    withTempRepo(singularFixFiles, (dir) => {
+      assert.deepEqual(checkGuard52(dir).measured.observedGaps, []);
+    });
+  });
 });

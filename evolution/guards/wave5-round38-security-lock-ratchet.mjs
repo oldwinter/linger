@@ -1,19 +1,24 @@
 #!/usr/bin/env node
-// Pure Node.js zero-debt anti-regression ratchet for Guard 53 (Round 38 security lock, PR #1595 + PR #1598):
+// Pure Node.js zero-debt anti-regression ratchet for Guard 53 (Round 38 security lock, PR #1595 + PR #1598, hardened in #1631):
 // - Local-Daemon Auto-Review & Read-Only Sweep (#1510, #1431):
-//   * canHonorAutoReviewExplicitAllow fails closed at tail, recursively confines all file write targets,
-//     and parses shell commands via parseShell / parsePowerShellSteps rejecting pipes/heredocs/redirects
-//   * classifyConnectedApp normalizes camelCase/snake_case tokens and inspects inner apps_execute slugs
-//   * checkReadOnlySweepProtectedPaths recursively collects all normalized path-suffixed keys without short-circuiting
+//   * canHonorAutoReviewExplicitAllow enforces Hint risk/injection/enterprise gates, checks file write
+//     targets inside the dedicated autoReviewFileWriteTools/file_edit branch, fails closed at tail,
+//     and delegates shell tools to autoReviewShellCommandAllowed -> autoReviewShellStepAllowed blocking
+//     pipes, heredocs, and redirects
+//   * classifyConnectedApp feeds toolTokens + innerTokens into matchScope, passes matchScope to
+//     payment/delete/outbound/security checks returning DecisionAsk BEFORE any read-only DecisionAllow
+//   * checkReadOnlySweepProtectedPaths rejects malformed JSON / nil payload with non-empty reason,
+//     collectSweepPaths gates string/slice appends on isReadOnlySweepPathKey, and confineSweepPath returns non-empty reason
 // - Cross-Stack Teach-a-Task Privacy Parity (#1518, #1519):
-//   * Mixed-separator credit card regex (no `\1` backreference) across Service-Kit & Desktop DOM hook
-//   * CamelCase splitting, NUL stripping, & trailing-digit field/URL/auth-path boundaries in Service-Kit
+//   * Mixed-separator credit card regex (no `\1` backreference) wired into DOM_SECRET_VALUE_RES -> secretValueResLiteral -> SECRET_VALUE_RES
+//   * CamelCase normalizeIdentifierWords invoked across URL param, auth URL, and field classification detectors
 // - TeamHub Round-38 Security & PG17 Boundaries (#1587, #1432, #1495, #1491, #1512, #1494):
-//   * No invalid local_computers.id (`lc.id` / `SELECT id FROM local_computers`) or `revoked_reason = 'suspended'`
-//   * Recursive NUL/UTF-8 rejection (`400 INVALID_CARD`) on TypedCard & IM channel decision endpoints
-//   * Team Bot Unicode whitespace (`unicode.IsSpace` / `\p{Z}`) redaction in leak_guard.go
-//   * Connector autonomy irreversible/enterprise-lock check before WritePolicyAlwaysAllow, revoke resetting
-//     `write_policy = 'auto'`, and SLACK_SEND_MESSAGE draft edit stripping stale `blocks`/`attachments`
+//   * No invalid local_computers.id (table or any alias) and no 'suspended' anywhere inside UPDATE auth_sessions
+//   * Recursive hasInvalidNULOrUTF8Value across string/[]string/[]any/map[string]any + IM handler body/cmd NUL guards
+//   * Team Bot replaceCaseInsensitive Unicode whitespace (`unicode.IsSpace`) + regex fallback `\p{Z}`
+//   * Connector autonomy running AFTER WritePolicyAlwaysAllow with no subsequent hold=false override,
+//     RevokeRuntimeCategoryAutonomy executing UPDATE external_connection_agent_grants via checked tx.Exec,
+//     and SLACK_SEND_MESSAGE draft edits syncing both markdown_text & text while deleting blocks/attachments
 
 import fs from "node:fs";
 import path from "node:path";
@@ -27,13 +32,16 @@ import {
   readBalancedBraces as readBracesG53,
   stripCStyleComments as stripTsG53,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
+import { readTsFunctionBlock as extractTsFnG53 } from "./wave2-desktop-companion-idor-ratchet.mjs";
 import { extractSwitchCaseBodies as extractCasesG53 } from "./wave2-taint-rbac-confinement-ratchet.mjs";
 import {
+  escapeRegex as escReG53,
   findGoIfOpenBrace as findGoIfG53,
   goStringLiteralPattern as goStrLitG53,
   isAlwaysFalseExpr as isFalseG53,
   readBalancedParens as readParensG53,
   REPO_ROOT_DEFAULT,
+  splitTopLevelOp as splitOpG53,
   stripDeadFalseBranches as stripDeadG53,
 } from "./wave4-static-analysis-helpers.mjs";
 
@@ -67,6 +75,21 @@ function hasLiveGoIf(liveCode, condPred, bodyPred) {
   return false;
 }
 
+function findLiveGoIfBody(liveCode, condPred) {
+  const ifRe = /\bif\b/g;
+  let m;
+  while ((m = ifRe.exec(liveCode)) !== null) {
+    const bIdx = findGoIfG53(liveCode, m.index + 2);
+    if (bIdx < 0) continue;
+    const cond = liveCode.slice(m.index + 2, bIdx);
+    if (isFalseG53(cond)) continue;
+    const body = readBracesG53(liveCode, bIdx);
+    if (!body) continue;
+    if (condPred(cond)) return stripDeadG53(body);
+  }
+  return null;
+}
+
 function verifyDaemonAutoReviewAndSweepLocks(
   autoReviewGo,
   heuristicsGo,
@@ -74,8 +97,11 @@ function verifyDaemonAutoReviewAndSweepLocks(
 ) {
   const violations = [];
 
-  // 1. canHonorAutoReviewExplicitAllow must fail closed at tail, check all extracted file write targets,
-  // and delegate shell tools to autoReviewShellCommandAllowed (#1510).
+  // 1. canHonorAutoReviewExplicitAllow (#1510, #1631 G53-1A/1B/1C):
+  //    - Enforces outcome.Hint risk/irreversible/injection/enterprise gates
+  //    - Checks file write targets INSIDE the autoReviewFileWriteTools/file_edit branch (not satisfied by applypatch)
+  //    - Fails closed at tail and delegates shell tools to autoReviewShellCommandAllowed
+  //    - autoReviewShellCommandAllowed blocks pipeIn, pipeOut, heredoc, AND redirects, then calls autoReviewShellStepAllowed
   const explicitFn = extractGoFnG53(
     autoReviewGo,
     "canHonorAutoReviewExplicitAllow",
@@ -87,13 +113,47 @@ function verifyDaemonAutoReviewAndSweepLocks(
     const endsFailClosed =
       /\breturn\s+false\s*\}\s*$/.test(liveExplicit) &&
       !/\bdefault\s*:\s*return\s+true\b/.test(liveExplicit);
-    const checksWriteTargets =
-      /\bextractFileWriteTargets\s*\(/.test(liveExplicit) &&
+
+    const hintGateBody = findLiveGoIfBody(liveExplicit, (c) =>
+      /\boutcome\.Hint\s*!=\s*nil\b/.test(c),
+    );
+    const checksHintRiskGate =
+      Boolean(hintGateBody) &&
       hasLiveGoIf(
-        liveExplicit,
-        (c) => /!\s*autoReviewFileTargetAllowed\s*\(/.test(c),
-        (b) => /\breturn\s+false\b/.test(b),
+        hintGateBody,
+        (c) =>
+          new RegExp(goStrLitG53("high")).test(c) &&
+          new RegExp(goStrLitG53("irreversible")).test(c) &&
+          /\bIrreversibleBoundary\b/.test(c) &&
+          /\bInjectionDetected\b/.test(c) &&
+          /\bEnterpriseLocked\b/.test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
       );
+
+    const fileWriteBranch = findLiveGoIfBody(
+      liveExplicit,
+      (c) =>
+        /\bautoReviewFileWriteTools\b/.test(c) &&
+        new RegExp(goStrLitG53("file_edit")).test(c),
+    );
+    const checksWriteTargets =
+      Boolean(fileWriteBranch) &&
+      /(?:^|[\n;{])[ \t]*(?!_\b)[A-Za-z_]\w*\s*,\s*(?!_\b)[A-Za-z_]\w*\s*:?=\s*extractFileWriteTargets\s*\(/m.test(
+        fileWriteBranch,
+      ) &&
+      hasLiveGoIf(
+        fileWriteBranch,
+        (c) =>
+          /!\s*ok\b/.test(c) &&
+          /\blen\s*\(\s*paths\s*\)\s*(?:==\s*0|<\s*1)/.test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      ) &&
+      hasLiveGoIf(
+        fileWriteBranch,
+        (c) => /!\s*autoReviewFileTargetAllowed\s*\(/.test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      );
+
     const delegatesShell = /\breturn\s+autoReviewShellCommandAllowed\s*\(/.test(
       liveExplicit,
     );
@@ -102,54 +162,128 @@ function verifyDaemonAutoReviewAndSweepLocks(
     const parsesBothShells =
       /\bparsePowerShellSteps\s*\(/.test(liveShell) &&
       /\bparseShell\s*\(/.test(liveShell);
-    const blocksPipeAndHeredoc = hasLiveGoIf(
-      liveShell,
-      (c) =>
-        /\bstep\.pipeIn\b/.test(c) &&
-        /\bstep\.pipeOut\b/.test(c) &&
-        /\bstep\.heredoc\b/.test(c),
-      (b) => /\breturn\s+false\b/.test(b),
-    );
+    const blocksPipeHeredocAndRedirects =
+      hasLiveGoIf(
+        liveShell,
+        (c) =>
+          /\bstep\.pipeIn\b/.test(c) &&
+          /\bstep\.pipeOut\b/.test(c) &&
+          /\bstep\.heredoc\b/.test(c) &&
+          /\blen\s*\(\s*step\.redirects\s*\)\s*(?:!=\s*0|>\s*0)/.test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      ) &&
+      /\breturn\s+autoReviewShellStepAllowed\s*\(\s*step\s*,\s*workspace\s*\)/.test(
+        liveShell,
+      );
+
     autoReviewHardened =
       endsFailClosed &&
+      checksHintRiskGate &&
       checksWriteTargets &&
       delegatesShell &&
       parsesBothShells &&
-      blocksPipeAndHeredoc;
+      blocksPipeHeredocAndRedirects;
   }
   if (!autoReviewHardened) {
     violations.push(
-      "autoreview_lingerx.go must keep canHonorAutoReviewExplicitAllow fail-closed (ending in return false), check all extractFileWriteTargets via autoReviewFileTargetAllowed, and parse shell steps via parseShell/parsePowerShellSteps blocking pipes and heredocs (#1510).",
+      "autoreview_lingerx.go must keep canHonorAutoReviewExplicitAllow enforcing Hint risk/injection/enterprise gates, checking file write targets inside the autoReviewFileWriteTools branch, failing closed at tail, and blocking shell pipes/heredocs/redirects before autoReviewShellStepAllowed (#1510/#1631).",
     );
   }
 
-  // 2. heuristics.go classifyConnectedApp must normalize camelCase/snake_case tokens and inspect inner apps_execute slugs (#1510).
+  // 2. heuristics.go classifyConnectedApp (#1510, #1631 G53-2A/2B):
+  //    - Feeds toolTokens + innerTokens into matchScope and passes matchScope to payment/delete/send/security checks
+  //    - Matches all irreversible categories returning DecisionAsk BEFORE any connectedAppReadRe DecisionAllow case
   const connFn = extractGoFnG53(heuristicsGo, "classifyConnectedApp");
   let heuristicsHardened = false;
   if (connFn) {
     const liveConn = stripDeadG53(connFn);
-    const normalizesTokens =
-      /(?:^|[\n;{])[ \t]*(?!_\b)[A-Za-z_]\w*\s*:?=\s*[^\n;{}]*\bnormalizeIdentifierTokens\s*\(/m.test(
+    const toolTokMatch =
+      /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*normalizeIdentifierTokens\s*\(\s*rawTool\s*\)/m.exec(
         liveConn,
       );
-    const inspectsInnerSlugs =
-      /(?:^|[\n;{])[ \t]*(?!_\b)[A-Za-z_]\w*\s*:?=\s*[^\n;{}]*\bextractConnectedAppInnerSlugs\s*\(/m.test(
+    const innerSlugMatch =
+      /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*extractConnectedAppInnerSlugs\s*\(/m.exec(
         liveConn,
       );
-    const matchesIrreversible =
-      /\bpaymentHintRe\.MatchString\s*\(/.test(liveConn) &&
-      /\bdeleteHintRe\.MatchString\s*\(/.test(liveConn) &&
-      /\bconnectedAppSendRe\.MatchString\s*\(/.test(liveConn);
-    heuristicsHardened =
-      normalizesTokens && inspectsInnerSlugs && matchesIrreversible;
+    const innerTokMatch = innerSlugMatch
+      ? new RegExp(
+          `(?:^|[\\n;{])[ \\t]*(?!_\\b)([A-Za-z_]\\w*)\\s*:?=\\s*normalizeIdentifierTokens\\s*\\([^\\n]*\\b${escReG53(innerSlugMatch[1])}\\b`,
+          "m",
+        ).exec(liveConn)
+      : null;
+    const scopeMatch =
+      toolTokMatch && innerTokMatch
+        ? new RegExp(
+            `(?:^|[\\n;{])[ \\t]*(?!_\\b)([A-Za-z_]\\w*)\\s*:?=\\s*[^\\n;{}]*\\b${escReG53(toolTokMatch[1])}\\b[^\\n;{}]*\\b${escReG53(innerTokMatch[1])}\\b`,
+            "m",
+          ).exec(liveConn)
+        : null;
+    const scopeVar = scopeMatch ? escReG53(scopeMatch[1]) : null;
+    const swMatch = /\bswitch\b[^{]*\{/.exec(liveConn);
+    let switchOrderOk = false;
+    if (scopeVar && swMatch) {
+      const swBody = readBracesG53(
+        liveConn,
+        swMatch.index + swMatch[0].length - 1,
+      );
+      if (swBody) {
+        const clauses = extractCasesG53(swBody);
+        const findCaseIdx = (re) =>
+          clauses.findIndex(
+            (c) =>
+              re.test(c.header) &&
+              /\bDefaultDecision\s*:\s*DecisionAsk\b/.test(
+                stripDeadG53(c.body),
+              ),
+          );
+        const payIdx = findCaseIdx(
+          new RegExp(
+            `\\bpaymentHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
+          ),
+        );
+        const delIdx = findCaseIdx(
+          new RegExp(
+            `\\bdeleteHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
+          ),
+        );
+        const sendIdx = findCaseIdx(
+          new RegExp(
+            `\\bconnectedAppSendRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
+          ),
+        );
+        const secIdx = findCaseIdx(
+          new RegExp(
+            `\\bsecurityMutateHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
+          ),
+        );
+        const readAllowIdx = clauses.findIndex(
+          (c) =>
+            /\bconnectedAppReadRe\.MatchString\b/.test(c.header) ||
+            /\bDefaultDecision\s*:\s*DecisionAllow\b/.test(
+              stripDeadG53(c.body),
+            ),
+        );
+        const maxIrrev = Math.max(payIdx, delIdx, sendIdx, secIdx);
+        switchOrderOk =
+          payIdx >= 0 &&
+          delIdx >= 0 &&
+          sendIdx >= 0 &&
+          secIdx >= 0 &&
+          (readAllowIdx < 0 || readAllowIdx > maxIrrev);
+      }
+    }
+    heuristicsHardened = Boolean(scopeVar) && switchOrderOk;
   }
   if (!heuristicsHardened) {
     violations.push(
-      "autoreview/heuristics.go classifyConnectedApp must normalize identifier tokens and inspect inner apps_execute slugs before matching payment/delete/outbound rules (#1510).",
+      "autoreview/heuristics.go classifyConnectedApp must feed normalized toolTokens + innerTokens into matchScope and evaluate payment/delete/send/security DecisionAsk cases before any read-only DecisionAllow (#1510/#1631).",
     );
   }
 
-  // 3. read_only_sweep.go must recursively collect and confine all normalized path-suffixed keys (#1431).
+  // 3. read_only_sweep.go (#1431, #1631 G53-3A/3B):
+  //    - Rejects malformed JSON & nil payload with non-empty reason
+  //    - Confines every collected path returning non-empty reason (not discarded)
+  //    - collectSweepPaths binds isReadOnlySweepPathKey and appends matched string/[]any items into *out
   const checkPathsFn = extractGoFnG53(
     readOnlySweepGo,
     "checkReadOnlySweepProtectedPaths",
@@ -162,35 +296,113 @@ function verifyDaemonAutoReviewAndSweepLocks(
     const liveKey = stripDeadG53(isPathKeyFn);
     const liveCollect = stripDeadG53(collectFn);
 
+    const rejectsMalformedJson =
+      hasLiveGoIf(
+        liveCheck,
+        (c) => /\bjson\.Unmarshal\s*\(/.test(c) && /\berr\s*!=\s*nil\b/.test(c),
+        (b) => /\breturn\s+"[^"]+"/.test(stripDeadG53(b)),
+      ) &&
+      hasLiveGoIf(
+        liveCheck,
+        (c) => /\bpayload\s*==\s*nil\b/.test(c),
+        (b) => /\breturn\s+"[^"]+"/.test(stripDeadG53(b)),
+      );
     const confinesAll =
       /\bcollectSweepPaths\s*\(/.test(liveCheck) &&
-      /\bfor\b[\s\S]*?\bconfineSweepPath\s*\(/.test(liveCheck);
+      hasLiveGoIf(
+        liveCheck,
+        (c) =>
+          /\b(?!_\b)([A-Za-z_]\w*)\s*:?=\s*confineSweepPath\s*\([^)]*\)\s*;\s*\1\s*!=\s*""/.test(
+            c,
+          ),
+        (b) => /\breturn\s+[A-Za-z_]\w*\b/.test(stripDeadG53(b)),
+      );
     const coversSuffixes = ["path", "dir", "directory", "file"].every((sfx) =>
       new RegExp(
         `\\bstrings\\.HasSuffix\\s*\\([^,)]+,\\s*${goStrLitG53(sfx)}\\s*\\)`,
       ).test(liveKey),
     );
-    const recursesNested =
+    const keyBind =
+      /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*isReadOnlySweepPathKey\s*\(/m.exec(
+        liveCollect,
+      );
+    const keyVar = keyBind ? escReG53(keyBind[1]) : null;
+    const swMatch = /\bswitch\b[^{]*\{/.exec(liveCollect);
+    let collectCasesOk = false;
+    if (keyVar && swMatch) {
+      const swBody = readBracesG53(
+        liveCollect,
+        swMatch.index + swMatch[0].length - 1,
+      );
+      if (swBody) {
+        const clauses = extractCasesG53(swBody);
+        const strCase = clauses.find((c) =>
+          /^\s*case\s+string\b/.test(c.header),
+        );
+        const sliceCase = clauses.find((c) =>
+          /^\s*case\s+\[\]any\b/.test(c.header),
+        );
+        const mapCase = clauses.find((c) =>
+          /^\s*case\s+map\[string\]any\b/.test(c.header),
+        );
+        const strAppends =
+          Boolean(strCase) &&
+          hasLiveGoIf(
+            stripDeadG53(strCase.body),
+            (c) => new RegExp(`\\b${keyVar}\\b`).test(c),
+            (b) => /\*out\s*=\s*append\s*\(\s*\*out\s*,/.test(stripDeadG53(b)),
+          );
+        const sliceRecurses =
+          Boolean(sliceCase) &&
+          /\bcollectSweepPaths\s*\(/.test(stripDeadG53(sliceCase.body));
+        const mapRecurses =
+          Boolean(mapCase) &&
+          /\bcollectSweepPaths\s*\(/.test(stripDeadG53(mapCase.body));
+        collectCasesOk = strAppends && sliceRecurses && mapRecurses;
+      }
+    }
+    sweepHardened =
+      rejectsMalformedJson &&
+      confinesAll &&
+      coversSuffixes &&
       /\bnormalizeSweepKey\s*\(/.test(liveCollect) &&
-      /\bcase\s+map\[string\]any\s*:/.test(liveCollect) &&
-      /\bcase\s+\[\]any\s*:/.test(liveCollect) &&
-      (liveCollect.match(/\bcollectSweepPaths\s*\(/g) ?? []).length >= 2;
-    sweepHardened = confinesAll && coversSuffixes && recursesNested;
+      collectCasesOk;
   }
   if (!sweepHardened) {
     violations.push(
-      "read_only_sweep.go must recursively collect all normalized path/dir/directory/file keys via collectSweepPaths and confine every path via confineSweepPath without short-circuiting (#1431).",
+      "read_only_sweep.go must reject malformed/nil JSON with non-empty reasons, collect matched path/dir/directory/file keys via isReadOnlySweepPathKey into *out recursively, and return non-empty confineSweepPath reasons (#1431/#1631).",
     );
   }
 
   return violations;
 }
 
+function tsFnCallsAndUsesHelper(fileSrc, fnName, helperName) {
+  const fn = extractTsFnG53(fileSrc, fnName);
+  if (!fn) return false;
+  const liveFn = stripDeadG53(fn);
+  const esc = escReG53(helperName);
+  const assignRe = new RegExp(
+    `\\b(?:const|let|var)\\s+(\\w+)\\s*=\\s*${esc}\\s*\\(`,
+    "g",
+  );
+  let m;
+  while ((m = assignRe.exec(liveFn)) !== null) {
+    const varName = m[1];
+    const rest = liveFn.slice(m.index + m[0].length);
+    if (new RegExp(`(?<!\\bvoid\\s+)\\b${escReG53(varName)}\\b`).test(rest)) {
+      return true;
+    }
+  }
+  return new RegExp(`\\breturn\\b[^;]*\\b${esc}\\s*\\(`).test(liveFn);
+}
+
 function verifyTeachTaskPrivacyParityLocks(serviceKitTs, domHookTs) {
   const violations = [];
 
-  // 1. Service-Kit teach-task-privacy.ts: mixed-separator card regex (no \1 backreference),
-  // camelCase splitting, NUL stripping, and trailing-digit boundaries (#1518/#1519).
+  // 1. Service-Kit teach-task-privacy.ts (#1518/#1519, #1631 G53-4A):
+  //    Must keep mixed-separator card regex, camelCase normalizeIdentifierWords INVOKED in detectors,
+  //    and trailing-digit boundaries.
   const liveKit = stripDeadG53(serviceKitTs);
   const ccDecl = /const\s+CREDIT_CARD_CANDIDATE_RE\s*=\s*([^;]+);/.exec(
     liveKit,
@@ -199,10 +411,18 @@ function verifyTeachTaskPrivacyParityLocks(serviceKitTs, domHookTs) {
     Boolean(ccDecl) &&
     !/\\1/.test(ccDecl[1]) &&
     /\[ -\]\?\\d\{4\}\[ -\]\?\\d\{4\}/.test(ccDecl[1]);
-  const camelSplit =
-    /\bfunction\s+normalizeIdentifierWords\b/.test(liveKit) &&
-    /\(\[a-z\]\)\(\[A-Z\]\)/.test(liveKit) &&
-    /\bstripNulBytes\s*\(/.test(liveKit);
+  const normFn = extractTsFnG53(serviceKitTs, "normalizeIdentifierWords");
+  const camelSplitDef =
+    Boolean(normFn) &&
+    /\(\[a-z\]\)\(\[A-Z\]\)/.test(stripDeadG53(normFn)) &&
+    /\bstripNulBytes\s*\(/.test(stripDeadG53(normFn));
+  const camelSplitCalled = [
+    "isSensitiveUrlParamName",
+    "isSensitiveAuthUrl",
+    "classifyTeachTaskMaskReason",
+  ].every((fnName) =>
+    tsFnCallsAndUsesHelper(serviceKitTs, fnName, "normalizeIdentifierWords"),
+  );
   const digitBoundariesOk = [
     "PASSWORD_FIELD_HINT_RE",
     "VERIFICATION_CODE_HINT_RE",
@@ -216,58 +436,160 @@ function verifyTeachTaskPrivacyParityLocks(serviceKitTs, domHookTs) {
       /\[\^a-z0-9\]/.test(m[1])
     );
   });
-  if (!ccMixedSep || !camelSplit || !digitBoundariesOk) {
+  if (
+    !ccMixedSep ||
+    !camelSplitDef ||
+    !camelSplitCalled ||
+    !digitBoundariesOk
+  ) {
     violations.push(
-      "packages/service-kit/src/teach-task-privacy.ts must keep mixed-separator CREDIT_CARD_CANDIDATE_RE (no \\1 backreference), camelCase normalizeIdentifierWords, and (?:\\d+)? + [^a-z0-9] boundaries across password/OTP/URL-param/auth-path regexes (#1518/#1519).",
+      "packages/service-kit/src/teach-task-privacy.ts must keep mixed-separator CREDIT_CARD_CANDIDATE_RE (no \\1), camelCase normalizeIdentifierWords invoked across URL/field detectors, and (?:\\d+)? + [^a-z0-9] boundaries (#1518/#1519/#1631).",
     );
   }
 
-  // 2. Desktop browser-dom-hook.ts: mirror mixed-separator card regex without \1 backreference (#1518).
+  // 2. Desktop browser-dom-hook.ts (#1518, #1631 G53-5A):
+  //    Must mirror mixed-separator card regex inside DOM_SECRET_VALUE_RES AND wire DOM_SECRET_VALUE_RES -> secretValueResLiteral -> SECRET_VALUE_RES.
   const liveDom = stripDeadG53(domHookTs);
-  const domCardLine = liveDom
-    .split("\n")
-    .find((line) => /3\[47\]\\d\{2\}/.test(line));
+  const domArrMatch =
+    /\bconst\s+DOM_SECRET_VALUE_RES(?:\s*:[^=]+)?\s*=\s*\[([\s\S]*?)\];/.exec(
+      liveDom,
+    );
+  const domCardLine = domArrMatch
+    ? domArrMatch[1].split("\n").find((line) => /3\[47\]\\d\{2\}/.test(line))
+    : null;
   const domCardMixedSep =
     Boolean(domCardLine) &&
     !/\\1/.test(domCardLine) &&
     /\[ -\]\?\\d\{4\}\[ -\]\?\\d\{4\}\[ -\]\?\\d\{4\}/.test(domCardLine);
-  if (!domCardMixedSep) {
+  const buildFn = extractTsFnG53(domHookTs, "buildBrowserDomObserverScript");
+  const liveBuild = buildFn ? stripDeadG53(buildFn) : "";
+  const literalBind =
+    /\bconst\s+(\w+)\s*=\s*[^;]*\bDOM_SECRET_VALUE_RES\.map\s*\(/.exec(
+      liveBuild,
+    );
+  const wiredIntoObserver =
+    Boolean(literalBind) &&
+    new RegExp(
+      `\\bconst\\s+SECRET_VALUE_RES\\s*=\\s*\\$\\{\\s*${escReG53(literalBind[1])}\\s*\\}`,
+    ).test(liveBuild);
+  if (!domCardMixedSep || !wiredIntoObserver) {
     violations.push(
-      "apps/desktop/src/main/teach-task/browser-dom-hook.ts must mirror mixed-separator credit card matching without \\1 backreference in DOM_SECRET_VALUE_RES (#1518).",
+      "apps/desktop/src/main/teach-task/browser-dom-hook.ts must mirror mixed-separator credit card matching without \\1 in DOM_SECRET_VALUE_RES and wire DOM_SECRET_VALUE_RES.map(...) into SECRET_VALUE_RES (#1518/#1631).",
     );
   }
 
   return violations;
 }
 
+function goFileUsesInvalidLocalComputersId(goSrc) {
+  if (
+    /\blocal_computers\.id\b|\bSELECT\s+id\s+FROM\s+local_computers\b/i.test(
+      goSrc,
+    )
+  ) {
+    return true;
+  }
+  const sqlLiterals = [...goSrc.matchAll(/`([\s\S]*?)`|"([^"\n]*)"/g)].map(
+    (m) => m[1] ?? m[2] ?? "",
+  );
+  const sqlKeywords = new Set([
+    "where",
+    "set",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "outer",
+    "on",
+    "and",
+    "or",
+    "order",
+    "group",
+    "limit",
+    "as",
+    "values",
+  ]);
+  for (const sql of sqlLiterals) {
+    if (!/\blocal_computers\b/i.test(sql)) continue;
+    for (const am of sql.matchAll(
+      /\b(?:FROM|JOIN)\s+local_computers\s+(?:AS\s+)?([a-z_][a-z0-9_]*)\b/gi,
+    )) {
+      const alias = am[1];
+      if (sqlKeywords.has(alias.toLowerCase())) continue;
+      if (new RegExp(`\\b${escReG53(alias)}\\.id\\b`, "i").test(sql)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function verifyTeamHubRound38Locks(loaded) {
   const violations = [];
 
-  // 1. PG17 local_computers.computer_id & revoked_reason = 'admin_revoked' (#1587/#1432).
-  const invalidLocalCompIdRe =
-    /\blc\.id\b|\bSELECT\s+id\s+FROM\s+local_computers\b/i;
+  // 1. PG17 local_computers.computer_id & no 'suspended' inside UPDATE auth_sessions (#1587/#1432, #1631 G53-6A/6B).
+  const authSessionSqls = [...loaded.enterprisePgRepo.matchAll(/`([\s\S]*?)`/g)]
+    .map((m) => m[1])
+    .filter((sql) => /\bUPDATE\s+auth_sessions\b/i.test(sql));
+  const setsSuspendedReason =
+    authSessionSqls.some((sql) => /'suspended'/i.test(sql)) ||
+    /\brevoked_reason\s*=\s*'suspended'/i.test(loaded.enterprisePgRepo);
+  const hasAdminRevokedUpdate = authSessionSqls.some((sql) =>
+    /'admin_revoked'/i.test(sql),
+  );
   if (
-    invalidLocalCompIdRe.test(loaded.agentCredSvc) ||
-    invalidLocalCompIdRe.test(loaded.enterprisePgRepo) ||
+    goFileUsesInvalidLocalComputersId(loaded.agentCredSvc) ||
+    goFileUsesInvalidLocalComputersId(loaded.enterprisePgRepo) ||
     !/\bcomputer_id\b/.test(loaded.agentCredSvc) ||
     !/\bSELECT\s+computer_id\s+FROM\s+local_computers\b/i.test(
       loaded.enterprisePgRepo,
     ) ||
-    /\brevoked_reason\s*=\s*'suspended'/i.test(loaded.enterprisePgRepo)
+    setsSuspendedReason ||
+    !hasAdminRevokedUpdate
   ) {
     violations.push(
-      "agentcredential/service.go and enterprise/service/postgres_repository.go must query local_computers.computer_id (never lc.id / SELECT id FROM local_computers) and never set auth_sessions.revoked_reason = 'suspended' (#1587/#1432).",
+      "agentcredential/service.go and enterprise/service/postgres_repository.go must query local_computers.computer_id (never local_computers.id or <alias>.id) and must set auth_sessions.revoked_reason to 'admin_revoked' (never 'suspended' anywhere in UPDATE auth_sessions) (#1587/#1432/#1631).",
     );
   }
 
-  // 2. TypedCard recursive NUL/UTF-8 rejection returning 400 INVALID_CARD (#1495).
+  // 2. TypedCard recursive NUL/UTF-8 rejection returning 400 INVALID_CARD (#1495, #1631 G53-7A/7B).
   const hasNulFn = extractGoFnG53(loaded.decisionVal, "HasInvalidNULOrUTF8");
+  const hasValFn = extractGoFnG53(
+    loaded.decisionVal,
+    "hasInvalidNULOrUTF8Value",
+  );
   const hasCmdFn = extractGoFnG53(
     loaded.decisionVal,
     "HasInvalidDecisionCommandStrings",
   );
+  let recursiveValOk = false;
+  if (hasValFn) {
+    const liveVal = stripDeadG53(hasValFn);
+    const swMatch = /\bswitch\b[^{]*\{/.exec(liveVal);
+    if (swMatch) {
+      const swBody = readBracesG53(
+        liveVal,
+        swMatch.index + swMatch[0].length - 1,
+      );
+      if (swBody) {
+        const clauses = extractCasesG53(swBody);
+        const hasCase = (hdrRe, bodyRe) =>
+          clauses.some(
+            (c) => hdrRe.test(c.header) && bodyRe.test(stripDeadG53(c.body)),
+          );
+        recursiveValOk =
+          hasCase(/^\s*case\s+string\b/, /\bHasInvalidNULOrUTF8\s*\(/) &&
+          hasCase(/^\s*case\s+\[\]any\b/, /\bhasInvalidNULOrUTF8Value\s*\(/) &&
+          hasCase(
+            /^\s*case\s+map\[string\]any\b/,
+            /\bHasInvalidNULOrUTF8\s*\([\s\S]*\bhasInvalidNULOrUTF8Value\s*\(/,
+          );
+      }
+    }
+  }
   const valOk =
     Boolean(hasNulFn && hasCmdFn) &&
+    recursiveValOk &&
     /\bstrings\.(?:IndexByte|ContainsRune)\s*\(/.test(stripDeadG53(hasNulFn)) &&
     /!\s*utf8\.ValidString\s*\(/.test(stripDeadG53(hasNulFn)) &&
     /\bhasInvalidNULOrUTF8Value\s*\(\s*cmd\.Links\s*\)/.test(
@@ -306,6 +628,8 @@ function verifyTeamHubRound38Locks(loaded) {
     const openIdx = liveImState.search(/\.CheckDecisionOpen\s*\(/);
     const liveImDecide = stripDeadG53(imDecideFn);
     const verifiedIdx = liveImDecide.search(/\.DecideCardVerified\s*\(/);
+    const preVerified =
+      verifiedIdx > 0 ? liveImDecide.slice(0, verifiedIdx) : "";
     imHandlersGuarded =
       openIdx > 0 &&
       verifiedIdx > 0 &&
@@ -315,19 +639,44 @@ function verifyTeamHubRound38Locks(loaded) {
         (b) => /\bwriteInvalidCardError\s*\(/.test(b) && /\breturn\b/.test(b),
       ) &&
       hasLiveGoIf(
-        liveImDecide.slice(0, verifiedIdx),
-        (c) => /\bHasInvalidNULOrUTF8\s*\(/.test(c),
+        preVerified,
+        (c) =>
+          /\bHasInvalidNULOrUTF8\s*\(\s*bindingID\s*\)/.test(c) &&
+          /\bHasInvalidNULOrUTF8\s*\(\s*decisionID\s*\)/.test(c),
+        (b) => /\bwriteInvalidCardError\s*\(/.test(b) && /\breturn\b/.test(b),
+      ) &&
+      hasLiveGoIf(
+        preVerified,
+        (c) => {
+          const liveDisjuncts = splitOpG53(c, "||").filter(
+            (d) => !isFalseG53(d),
+          );
+          return (
+            liveDisjuncts.some((d) =>
+              /\bHasInvalidNULOrUTF8\s*\(\s*senderExternalID\s*\)/.test(d),
+            ) &&
+            liveDisjuncts.some((d) =>
+              /\bHasInvalidNULOrUTF8\s*\(\s*source\s*\)/.test(d),
+            ) &&
+            liveDisjuncts.some((d) =>
+              /\bHasInvalidDecisionCommandStrings\s*\(\s*decisionID\s*,\s*cmd\s*\)/.test(
+                d,
+              ),
+            )
+          );
+        },
         (b) => /\bwriteInvalidCardError\s*\(/.test(b) && /\breturn\b/.test(b),
       );
   }
   if (!valOk || !decideHandlerGuarded || !imHandlersGuarded) {
     violations.push(
-      "TypedCard and IM decision handlers must keep recursive NUL-byte + UTF-8 validation (HasInvalidNULOrUTF8 / HasInvalidDecisionCommandStrings) returning 400 INVALID_CARD (#1495).",
+      "TypedCard and IM decision handlers must keep recursive hasInvalidNULOrUTF8Value (string/[]any/map[string]any) and validate both path IDs and body/cmd fields returning 400 INVALID_CARD (#1495/#1631).",
     );
   }
 
-  // 3. Team Bot leak_guard.go Unicode whitespace redaction (#1491).
-  const liveLeakGuard = stripDeadG53(loaded.leakGuard);
+  // 3. Team Bot leak_guard.go replaceCaseInsensitive Unicode whitespace redaction (#1491, #1631 G53-8A).
+  const replaceFn = extractGoFnG53(loaded.leakGuard, "replaceCaseInsensitive");
+  const liveReplace = replaceFn ? stripDeadG53(replaceFn) : "";
   const fallbackFn = extractGoFnG53(
     loaded.leakGuard,
     "replaceCaseInsensitiveRegexFallback",
@@ -341,20 +690,22 @@ function verifyTeamHubRound38Locks(loaded) {
       )
     : null;
   const handlesUnicodeSpace =
+    Boolean(liveReplace) &&
     hasLiveGoIf(
-      liveLeakGuard,
+      liveReplace,
       (c) => /\bunicode\.IsSpace\s*\(/.test(c),
-      (b) => /\b(?:break|continue|return)\b/.test(b),
+      (b) => /\b(?:break|continue|return)\b/.test(stripDeadG53(b)),
     ) &&
     Boolean(compileArgs) &&
     /\\p\{Z\}/.test(compileArgs);
   if (!handlesUnicodeSpace) {
     violations.push(
-      "teambot/leak_guard.go must match Unicode whitespace via unicode.IsSpace and \\p{Z} so NBSP/ideographic spaces cannot bypass leak redaction (#1491).",
+      "teambot/leak_guard.go replaceCaseInsensitive must match Unicode whitespace via unicode.IsSpace (scoped inside replaceCaseInsensitive) and replaceCaseInsensitiveRegexFallback must retain \\p{Z} (#1491/#1631).",
     );
   }
 
-  // 4. Connector autonomy before WritePolicyAlwaysAllow, revoke write_policy reset, & Slack draft strip (#1512/#1494).
+  // 4. Connector autonomy AFTER WritePolicyAlwaysAllow with no later hold=false,
+  //    RevokeRuntimeCategoryAutonomy checked tx.Exec, & SLACK_SEND_MESSAGE text/markdown_text sync (#1512/#1494, #1631 G53-9A/9B/9C).
   const liveConnSvc = stripDeadG53(loaded.connAppSvc);
   const autonomyBind =
     /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*,\s*(?!_\b)([A-Za-z_]\w*)\s*,\s*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*[^\n;{}]*\bevaluateConnectorAutonomyBeforeExecute\s*\(/m.exec(
@@ -364,21 +715,27 @@ function verifyTeamHubRound38Locks(loaded) {
   if (autonomyBind) {
     const [, irrevVar, lockedVar, disableVar] = autonomyBind;
     const afterBind = liveConnSvc.slice(autonomyBind.index);
-    const irrevRe = new RegExp(`\\b${irrevVar}\\b`);
-    const lockedRe = new RegExp(`\\b${lockedVar}\\b`);
-    const disableRe = new RegExp(`\\b${disableVar}\\b`);
+    const prepareIdx = afterBind.search(/\bprepareConfirmation\s*\(/);
+    const gateSlice =
+      prepareIdx >= 0 ? afterBind.slice(0, prepareIdx) : afterBind;
+    const irrevRe = new RegExp(`\\b${escReG53(irrevVar)}\\b`);
+    const lockedRe = new RegExp(`\\b${escReG53(lockedVar)}\\b`);
+    const disableRe = new RegExp(`\\b${escReG53(disableVar)}\\b`);
+    const overwritesHoldFalse = /\bhold\s*=\s*false\b/.test(gateSlice);
     autonomyGateOk =
+      prepareIdx > 0 &&
+      !overwritesHoldFalse &&
       hasLiveGoIf(
-        afterBind,
+        gateSlice,
         (c) => irrevRe.test(c),
         (b) =>
-          /\bhold\s*=\s*true\b/.test(b) &&
-          /\bcanRemember\s*=\s*false\b/.test(b),
+          /\bhold\s*=\s*true\b/.test(stripDeadG53(b)) &&
+          /\bcanRemember\s*=\s*false\b/.test(stripDeadG53(b)),
       ) &&
       hasLiveGoIf(
-        afterBind,
+        gateSlice,
         (c) => lockedRe.test(c) && disableRe.test(c),
-        (b) => /\bhold\s*=\s*true\b/.test(b),
+        (b) => /\bhold\s*=\s*true\b/.test(stripDeadG53(b)),
       );
   }
 
@@ -403,6 +760,12 @@ function verifyTeamHubRound38Locks(loaded) {
           const liveCase = stripDeadG53(slackCase.body);
           slackStripsRichFields =
             new RegExp(
+              `\\bargs\\s*\\[\\s*${goStrLitG53("markdown_text")}\\s*\\]\\s*=\\s*body\\b`,
+            ).test(liveCase) &&
+            new RegExp(
+              `\\bargs\\s*\\[\\s*${goStrLitG53("text")}\\s*\\]\\s*=\\s*body\\b`,
+            ).test(liveCase) &&
+            new RegExp(
               `\\bdelete\\s*\\(\\s*args\\s*,\\s*${goStrLitG53("blocks")}\\s*\\)`,
             ).test(liveCase) &&
             new RegExp(
@@ -417,17 +780,41 @@ function verifyTeamHubRound38Locks(loaded) {
     loaded.gradAutonomy,
     "RevokeRuntimeCategoryAutonomy",
   );
-  const revokeResetsGrants =
-    Boolean(revokeFn) &&
-    /\bUPDATE\s+external_connection_agent_grants\b/i.test(
-      stripDeadG53(revokeFn),
-    ) &&
-    /\bSET\s+write_policy\s*=\s*'auto'/i.test(stripDeadG53(revokeFn)) &&
-    /\bwrite_policy\s*=\s*'always_allow'/i.test(stripDeadG53(revokeFn));
+  let revokeResetsGrants = false;
+  if (revokeFn) {
+    const liveRevoke = stripDeadG53(revokeFn);
+    const execRe =
+      /(?:^|[\n;{])[ \t]*(?:[A-Za-z_]\w*\s*,\s*)?(?!_\b)([A-Za-z_]\w*)\s*:?=\s*tx\.Exec\s*\(/gm;
+    let em;
+    while ((em = execRe.exec(liveRevoke)) !== null) {
+      const args = readParensG53(liveRevoke, em.index + em[0].length - 1);
+      if (!args) continue;
+      if (
+        /\bUPDATE\s+external_connection_agent_grants\b/i.test(args) &&
+        /\bSET\s+write_policy\s*=\s*'auto'/i.test(args) &&
+        /\bwrite_policy\s*=\s*'always_allow'/i.test(args)
+      ) {
+        const errVar = escReG53(em[1]);
+        const afterExec = liveRevoke.slice(
+          em.index + em[0].length - 1 + args.length,
+        );
+        if (
+          hasLiveGoIf(
+            afterExec,
+            (c) => new RegExp(`\\b${errVar}\\s*!=\\s*nil\\b`).test(c),
+            (b) => /\breturn\b/.test(stripDeadG53(b)),
+          )
+        ) {
+          revokeResetsGrants = true;
+          break;
+        }
+      }
+    }
+  }
 
   if (!autonomyGateOk || !slackStripsRichFields || !revokeResetsGrants) {
     violations.push(
-      "Connector autonomy must run evaluateConnectorAutonomyBeforeExecute before always_allow, RevokeRuntimeCategoryAutonomy must reset write_policy='always_allow' to 'auto', and SLACK_SEND_MESSAGE draft edits must delete stale blocks/attachments (#1512/#1494).",
+      "Connector autonomy must run evaluateConnectorAutonomyBeforeExecute without subsequent hold=false override, RevokeRuntimeCategoryAutonomy must execute UPDATE external_connection_agent_grants via error-checked tx.Exec, and SLACK_SEND_MESSAGE draft edits must sync markdown_text/text and delete blocks/attachments (#1512/#1494/#1631).",
     );
   }
 
@@ -435,7 +822,7 @@ function verifyTeamHubRound38Locks(loaded) {
 }
 
 /**
- * Guard 53 (Zero-Debt, PR #1595 + PR #1598):
+ * Guard 53 (Zero-Debt, PR #1595 + PR #1598, hardened in #1631):
  * Permanently locks Round-38 P0/P1 security fixes across Local-Daemon Auto-Review &
  * Read-Only Sweep, Cross-Stack Teach-a-Task Privacy, and TeamHub PG17/NUL/TeamBot/Autonomy.
  */

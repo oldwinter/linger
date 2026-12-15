@@ -97,8 +97,5 @@
     "precheck-command:write-side-lexical-policy-validation",
     "report-source-failure:stage1-authz-guards-and-idempotency"
   ],
-  "daemon_desktop_stability_legacy_gaps": [
-    "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
-    "desktop-deferred-upgrade:single-reload-without-double-navigation"
-  ]
+  "daemon_desktop_stability_legacy_gaps": []
 }

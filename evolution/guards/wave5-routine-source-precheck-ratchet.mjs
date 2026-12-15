@@ -342,61 +342,91 @@ function eventListenerEditPreservesRedactedRules(
   eventRulesGo,
   reminderServiceGo,
 ) {
-  // 1. Web RoutineDialogContent must NOT send redacted event_rules in PATCH when editing an event_listener (#1454).
+  // 1. Web RoutineDialogContent must NOT send redacted event_rules in PATCH when editing an event_listener (#1454/#1631).
   const liveDialog = stripDeadFalseBranches(routineDialogTsx);
-  const patchIdx = liveDialog.indexOf('PATCH("/v0/routines/{routineId}"');
-  if (patchIdx < 0) return false;
-  // Inspect the routine-edit block leading into the generic PATCH (not watch_pr).
   const lastPatchIdx = liveDialog.lastIndexOf(
     'PATCH("/v0/routines/{routineId}"',
   );
-  const editSliceStart = Math.max(0, lastPatchIdx - 1400);
+  if (lastPatchIdx < 0) return false;
+  const editSliceStart = Math.max(0, lastPatchIdx - 1600);
   const editSlice = liveDialog.slice(editSliceStart, lastPatchIdx);
-  const unconditionalCadenceSend =
-    /\bconst\s+nextCadence\s*=\s*cadenceChanged\s*\?\s*cadenceFromDraft\s*\(\s*draft\s*\)\s*:\s*undefined\b/.test(
-      editSlice,
-    ) &&
-    !/!\s*(?:isEditingEventListener|isEventListenerMode)\b[\s\S]{0,80}\bnextCadence\b/.test(
-      editSlice,
-    );
-  const webGuardsEventListenerPatch =
-    !unconditionalCadenceSend &&
-    /(?:!\s*(?:isEditingEventListener|isEventListenerMode)\b[\s\S]{0,120}(?:cadenceFromDraft|nextCadence|cadence\s*:)|\b(?:isEditingEventListener|isEventListenerMode)\s*\?\s*undefined\s*:)/.test(
-      editSlice,
-    );
-  if (!webGuardsEventListenerPatch) return false;
+  const eventListenerFlag = "(?:isEditingEventListener|isEventListenerMode)";
+  // Require the actual `nextCadence` initializer OR the `cadence:` property in `patchBody`
+  // to be directly gated by `!isEditingEventListener` (rejecting unrelated references elsewhere in editSlice).
+  const nextCadenceInit = /\bconst\s+nextCadence\s*=\s*([^;]+);/.exec(
+    editSlice,
+  );
+  const patchBodyMatch = /\bconst\s+patchBody\b[^=]*=\s*\{/.exec(editSlice);
+  const patchBodyObj = patchBodyMatch
+    ? readBracesG52(
+        editSlice,
+        patchBodyMatch.index + patchBodyMatch[0].length - 1,
+      )
+    : "";
+  const cadenceInitGated =
+    Boolean(nextCadenceInit) &&
+    new RegExp(
+      `(?:!\\s*${eventListenerFlag}\\b[\\s\\S]*&&|\\b${eventListenerFlag}\\s*\\?\\s*undefined\\s*:)`,
+    ).test(nextCadenceInit[1]);
+  const patchCadenceGated =
+    Boolean(patchBodyObj) &&
+    new RegExp(
+      `!\\s*${eventListenerFlag}\\b[^?:]*\\?\\s*\\{\\s*cadence\\b|\\b${eventListenerFlag}\\s*\\?\\s*\\{\\s*\\}\\s*:\\s*\\{\\s*cadence\\b`,
+    ).test(patchBodyObj);
+  const patchOmitsCadence =
+    Boolean(patchBodyObj) && !/\bcadence\s*:/.test(patchBodyObj);
+  if (!cadenceInitGated && !patchCadenceGated && !patchOmitsCadence) {
+    return false;
+  }
 
-  // 2. TeamHub NormalizeEventRules or reminder Update must reject literal "[redacted]" sentinel values (#1454).
+  // 2. TeamHub NormalizeEventRule (singular), NormalizeEventRules (plural), or reminder Update
+  // must reject literal "[redacted]" sentinel values on actual redactable rule fields (#1454/#1631).
+  const normRuleFn = extractGoBlockG52(eventRulesGo, "NormalizeEventRule");
   const normRulesFn = extractGoBlockG52(eventRulesGo, "NormalizeEventRules");
   const updateFn = extractGoBlockG52(reminderServiceGo, "Update");
   const redactedLitRe = new RegExp(goStringLiteralPattern("[redacted]"), "i");
-  const rejectsSentinelInGo = (fnBody) => {
+  const nonRedactableSourceOnlyRe =
+    /^\s*(?:strings\.\w+\s*\(\s*)*\b(?:r|rule)\.(?:Source|Event)\b(?:\s*\))*\s*==\s*["`]?\[redacted\]["`]?\s*$/i;
+  const rejectsSentinelInGo = (fnBody, fileSrc) => {
     if (!fnBody) return false;
-    const live = stripDeadFalseBranches(fnBody);
-    const ifRe = /\bif\b/g;
-    let im;
-    while ((im = ifRe.exec(live)) !== null) {
-      const bIdx = findGoIfG52(live, im.index + 2);
-      if (bIdx < 0) continue;
-      const cond = live.slice(im.index + 2, bIdx);
-      if (isFalseG52(cond)) continue;
-      const body = readBracesG52(live, bIdx);
-      if (!body || !/\breturn\b/.test(body)) continue;
-      if (
-        (redactedLitRe.test(cond) ||
+    const bodies = [
+      stripDeadFalseBranches(fnBody),
+      ...collectHelpersG52(fileSrc, fnBody, 2).map((h) => h.body),
+    ];
+    for (const live of bodies) {
+      const ifRe = /\bif\b/g;
+      let im;
+      while ((im = ifRe.exec(live)) !== null) {
+        const bIdx = findGoIfG52(live, im.index + 2);
+        if (bIdx < 0) continue;
+        const cond = live.slice(im.index + 2, bIdx);
+        if (isFalseG52(cond)) continue;
+        const body = readBracesG52(live, bIdx);
+        if (!body || !/\breturn\b/.test(stripDeadFalseBranches(body))) continue;
+        if (nonRedactableSourceOnlyRe.test(cond)) continue;
+        const checksRedacted =
+          (redactedLitRe.test(cond) &&
+            !/\b(?:r|rule)\.(?:Source|Event)\b/.test(cond)) ||
           /\b(?:containsRedacted|hasRedacted|isRedactedSentinel|redactedSentinel)\w*/i.test(
             cond,
-          )) &&
-        /\b(?:ErrEventRuleInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
-          body,
-        )
-      ) {
-        return true;
+          );
+        if (
+          checksRedacted &&
+          /\b(?:ErrEventRuleInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
+            body,
+          )
+        ) {
+          return true;
+        }
       }
     }
     return false;
   };
-  return rejectsSentinelInGo(normRulesFn) || rejectsSentinelInGo(updateFn);
+  return (
+    rejectsSentinelInGo(normRuleFn, eventRulesGo) ||
+    rejectsSentinelInGo(normRulesFn, eventRulesGo) ||
+    rejectsSentinelInGo(updateFn, reminderServiceGo)
+  );
 }
 
 /**

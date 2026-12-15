@@ -62,8 +62,24 @@ const GUARD53_FILES = {
 function makeHardenedGuard53Fixture(overrides = {}) {
   return {
     [GUARD53_FILES.autoReview]: `package permission
-func canHonorAutoReviewExplicitAllow(req Request) bool {
-  if autoReviewFileWriteTools[canonical] {
+func canHonorAutoReviewExplicitAllow(req Request, ws string, outcome AutoReviewOutcome) bool {
+  if outcome.Hint != nil {
+    risk := outcome.Hint.RiskTier
+    if risk == "high" || risk == "irreversible" ||
+      outcome.Hint.IrreversibleBoundary != "" ||
+      outcome.Hint.InjectionDetected || outcome.Hint.EnterpriseLocked {
+      return false
+    }
+  }
+  if canonical == "applypatch" {
+    if ps, ok := extractFileWriteTargets(req.Input); ok {
+      for _, p := range ps {
+        if !autoReviewFileTargetAllowed(p, ws) { return false }
+      }
+    }
+    return true
+  }
+  if autoReviewFileWriteTools[canonical] || surfaceLower == "file_edit" {
     paths, ok := extractFileWriteTargets(req.Input)
     if !ok || len(paths) == 0 { return false }
     for _, p := range paths {
@@ -71,37 +87,43 @@ func canHonorAutoReviewExplicitAllow(req Request) bool {
     }
     return true
   }
-  if autoReviewShellTools[canonical] {
+  if IsShellTool(tool) || surfaceLower == "shell" {
     return autoReviewShellCommandAllowed(canonical, req.Command, req.Input, ws)
   }
   return false
 }
-func autoReviewShellCommandAllowed(tool, cmd, input, ws string) bool {
+func autoReviewShellCommandAllowed(tool, cmd, input, workspace string) bool {
   if tool == "powershell" {
     steps, ok := parsePowerShellSteps(cmd)
     if !ok || len(steps) != 1 { return false }
     return true
   }
   steps, ok := parseShell(cmd)
-  if !ok || len(steps) == 0 { return false }
-  for _, step := range steps {
-    if step.pipeIn || step.pipeOut || step.heredoc { return false }
+  if !ok || len(steps) != 1 { return false }
+  step := steps[0]
+  if step.pipeIn || step.pipeOut || step.heredoc || len(step.redirects) != 0 {
+    return false
   }
-  return true
+  return autoReviewShellStepAllowed(step, workspace)
 }
 `,
     [GUARD53_FILES.heuristics]: `package autoreview
 func classifyConnectedApp(rawTool, rawInput, dom string) ActionClassification {
   toolTokens := normalizeIdentifierTokens(rawTool)
   innerSlugs := extractConnectedAppInnerSlugs(rawInput)
-  matchScope := toolTokens + " " + strings.Join(innerSlugs, " ")
+  innerTokens := normalizeIdentifierTokens(strings.Join(innerSlugs, " "))
+  matchScope := strings.TrimSpace(toolTokens + " " + innerTokens)
   switch {
   case paymentHintRe.MatchString(matchScope):
-    return ActionClassification{}
+    return ActionClassification{DefaultDecision: DecisionAsk}
   case deleteHintRe.MatchString(matchScope):
-    return ActionClassification{}
+    return ActionClassification{DefaultDecision: DecisionAsk}
   case connectedAppSendRe.MatchString(matchScope):
-    return ActionClassification{}
+    return ActionClassification{DefaultDecision: DecisionAsk}
+  case securityMutateHintRe.MatchString(matchScope):
+    return ActionClassification{DefaultDecision: DecisionAsk}
+  case connectedAppReadRe.MatchString(toolTokens):
+    return ActionClassification{DefaultDecision: DecisionAllow}
   }
   return ActionClassification{}
 }
@@ -114,6 +136,13 @@ func isReadOnlySweepPathKey(normKey string, includePattern bool) bool {
     strings.HasSuffix(normKey, "file")
 }
 func checkReadOnlySweepProtectedPaths(tool, inputJSON, ws string) string {
+  var payload map[string]any
+  if err := json.Unmarshal([]byte(inputJSON), &payload); err != nil {
+    return "malformed json"
+  }
+  if payload == nil {
+    return "nil payload"
+  }
   var paths []string
   collectSweepPaths(payload, false, &paths)
   for _, candidate := range paths {
@@ -128,13 +157,17 @@ func collectSweepPaths(node any, includePattern bool, out *[]string) {
   if !ok { return }
   for k, v := range m {
     normKey := normalizeSweepKey(k)
+    isPathKey := isReadOnlySweepPathKey(normKey, includePattern)
     switch typed := v.(type) {
+    case string:
+      if isPathKey && typed != "" {
+        *out = append(*out, typed)
+      }
     case []any:
       for _, elem := range typed { collectSweepPaths(elem, includePattern, out) }
     case map[string]any:
       collectSweepPaths(typed, includePattern, out)
     }
-    _ = normKey
   }
 }
 `,
@@ -151,21 +184,52 @@ const SENSITIVE_AUTH_PATH_RE =
 function normalizeIdentifierWords(value: string): string {
   return stripNulBytes(value).replace(/([a-z])([A-Z])/gu, "$1 $2");
 }
+function isSensitiveUrlParamName(key: string): boolean {
+  const normalized = normalizeIdentifierWords(key);
+  return SENSITIVE_URL_PARAM_RE.test(normalized);
+}
+export function isSensitiveAuthUrl(rawUrl?: string): boolean {
+  const decodedPath = normalizeIdentifierWords(rawUrl ?? "");
+  return SENSITIVE_AUTH_PATH_RE.test(decodedPath);
+}
+export function classifyTeachTaskMaskReason(input: { fieldName?: string }) {
+  const fieldMeta = normalizeIdentifierWords(input.fieldName ?? "");
+  return PASSWORD_FIELD_HINT_RE.test(fieldMeta) ? "password_field" : null;
+}
 `,
     [GUARD53_FILES.domHook]: `const DOM_SECRET_VALUE_RES = [
   /(?<![0-9A-Za-z-])(?:3[47]\\d{2}[ -]?\\d{6}[ -]?\\d{5}|4\\d{3}[ -]?\\d{4}[ -]?\\d{4}[ -]?\\d{4})(?![0-9A-Za-z-])/,
 ];
+export function buildBrowserDomObserverScript(): string {
+  const secretValueResLiteral = "[" + DOM_SECRET_VALUE_RES.map((re) => re.toString()).join(",") + "]";
+  return \`const SECRET_VALUE_RES = \${secretValueResLiteral};\`;
+}
 `,
     [GUARD53_FILES.agentCredSvc]: `package agentcredential
-const q = "SELECT 1 FROM local_computers lc WHERE lc.computer_id = $1"
+const q = \`SELECT 1 FROM local_computers lc WHERE lc.computer_id = $1\`
 `,
     [GUARD53_FILES.enterprisePgRepo]: `package service
-const q1 = "SELECT computer_id FROM local_computers WHERE owner_actor_id = $1"
-const q2 = "UPDATE auth_sessions SET revoked_reason = 'admin_revoked'"
+const q1 = \`SELECT computer_id FROM local_computers WHERE owner_actor_id = $1\`
+const q2 = \`UPDATE auth_sessions SET revoked_reason = CASE WHEN revoked_at IS NULL THEN 'admin_revoked' ELSE revoked_reason END\`
 `,
     [GUARD53_FILES.decisionVal]: `package typedcard
 func HasInvalidNULOrUTF8(s string) bool {
   return strings.IndexByte(s, 0) >= 0 || !utf8.ValidString(s)
+}
+func hasInvalidNULOrUTF8Value(v any) bool {
+  switch x := v.(type) {
+  case string:
+    return HasInvalidNULOrUTF8(x)
+  case []any:
+    for _, item := range x {
+      if hasInvalidNULOrUTF8Value(item) { return true }
+    }
+  case map[string]any:
+    for k, val := range x {
+      if HasInvalidNULOrUTF8(k) || hasInvalidNULOrUTF8Value(val) { return true }
+    }
+  }
+  return false
 }
 func HasInvalidDecisionCommandStrings(id string, cmd DecisionAnswerCommand) bool {
   return hasInvalidNULOrUTF8Value(cmd.Links) ||
@@ -184,22 +248,36 @@ func (a *App) decideTypedCardDecision(c *gin.Context) {
 `,
     [GUARD53_FILES.imHandlers]: `package app
 func (a *App) getInternalIMChannelDecisionState(c *gin.Context) {
-  if typedcard.HasInvalidNULOrUTF8(bid) || typedcard.HasInvalidNULOrUTF8(did) {
+  if typedcard.HasInvalidNULOrUTF8(bindingID) ||
+    typedcard.HasInvalidNULOrUTF8(decisionID) {
     a.writeInvalidCardError(c)
     return
   }
-  _, _ = a.imChannels.CheckDecisionOpen(c.Request.Context(), bid, did)
+  _, _ = a.imChannels.CheckDecisionOpen(c.Request.Context(), bindingID, decisionID)
 }
 func (a *App) decideInternalIMChannelDecision(c *gin.Context) {
-  if typedcard.HasInvalidNULOrUTF8(bid) || typedcard.HasInvalidNULOrUTF8(did) {
+  if typedcard.HasInvalidNULOrUTF8(bindingID) ||
+    typedcard.HasInvalidNULOrUTF8(decisionID) {
     a.writeInvalidCardError(c)
     return
   }
-  _, _ = a.imChannels.DecideCardVerified(c.Request.Context(), bid, did)
+  if typedcard.HasInvalidNULOrUTF8(senderExternalID) ||
+    typedcard.HasInvalidNULOrUTF8(source) ||
+    typedcard.HasInvalidDecisionCommandStrings(decisionID, cmd) {
+    a.writeInvalidCardError(c)
+    return
+  }
+  _, _ = a.imChannels.DecideCardVerified(c.Request.Context(), bindingID, decisionID)
 }
 `,
     [GUARD53_FILES.leakGuard]: `package teambot
-func replacePhrase(haystack string) string {
+func collapseSpacesUnicode(s string) string {
+  for _, r := range s {
+    if unicode.IsSpace(r) { continue }
+  }
+  return s
+}
+func replaceCaseInsensitive(haystack, needle, repl string) string {
   for cur < len(haystack) {
     r, sz := utf8.DecodeRuneInString(haystack[cur:])
     if sz <= 0 || !unicode.IsSpace(r) {
@@ -216,7 +294,7 @@ func replaceCaseInsensitiveRegexFallback(haystack, needle, repl string) string {
 }
 `,
     [GUARD53_FILES.connAppSvc]: `package agentconnectedapps
-func (s *Service) execute(ctx Context) {
+func (s *Service) execute(ctx Context) (Result, error) {
   irreversible, catLocked, disableAutonomy := s.evaluateConnectorAutonomyBeforeExecute(ctx, conn, act, canRemember)
   if irreversible {
     hold = true
@@ -225,13 +303,22 @@ func (s *Service) execute(ctx Context) {
   if catLocked || disableAutonomy {
     hold = true
   }
+  if hold {
+    return s.prepareConfirmation(ctx, conn, act, canRemember)
+  }
+  return Result{}, nil
 }
 `,
     [GUARD53_FILES.draftPayload]: `package agentconnectedapps
-func applyEditedBodyToArguments(slug string, args map[string]any, txt string) error {
+func applyEditedBodyToArguments(
+  slug string, args map[string]any, body string,
+) error {
   switch slug {
   case "SLACK_SEND_MESSAGE":
-    args["markdown_text"] = txt
+    args["markdown_text"] = body
+    if _, exists := args["text"]; exists {
+      args["text"] = body
+    }
     delete(args, "blocks")
     delete(args, "attachments")
     return nil
@@ -241,8 +328,11 @@ func applyEditedBodyToArguments(slug string, args map[string]any, txt string) er
 `,
     [GUARD53_FILES.gradAutonomy]: `package typedcard
 func (s *Service) RevokeRuntimeCategoryAutonomy(ctx Context, tid, aid, cat string) (int64, error) {
-  _, err := tx.Exec(ctx, "UPDATE external_connection_agent_grants SET write_policy = 'auto' WHERE write_policy = 'always_allow'")
-  return 1, err
+  _, err := tx.Exec(ctx, \`UPDATE external_connection_agent_grants SET write_policy = 'auto' WHERE write_policy = 'always_allow'\`)
+  if err != nil {
+    return 0, err
+  }
+  return 1, nil
 }
 `,
     ...overrides,
@@ -269,7 +359,7 @@ describe("evolution/guards Guard 53 live repository checks (Round 38 security lo
   });
 });
 
-describe("Guard 53 synthetic regression & adversarial spoof proofs (PR #1595 + PR #1598)", () => {
+describe("Guard 53 isolated 17/17 #1631 regression & spoof proofs", () => {
   test("passes hardened fixture with zero violations", () => {
     withTempRepo(makeHardenedGuard53Fixture(), (dir) => {
       const res = checkGuard53(dir);
@@ -277,125 +367,184 @@ describe("Guard 53 synthetic regression & adversarial spoof proofs (PR #1595 + P
     });
   });
 
-  test("catches #1510/#1431 Daemon regressions: fail-open explicit allow, skipped inner slugs, and missing recursive path suffix", () => {
-    withTempRepo(
-      makeHardenedGuard53Fixture({
-        [GUARD53_FILES.autoReview]: mustReplace(
-          makeHardenedGuard53Fixture()[GUARD53_FILES.autoReview],
-          "return false\n}\nfunc autoReviewShellCommandAllowed",
-          "return true\n}\nfunc autoReviewShellCommandAllowed",
+  const base = makeHardenedGuard53Fixture();
+  const isolatedCases = [
+    [
+      "G53-1A autoReviewFileWriteTools skips target check despite applypatch",
+      GUARD53_FILES.autoReview,
+      (s) =>
+        mustReplace(
+          s,
+          `  if autoReviewFileWriteTools[canonical] || surfaceLower == "file_edit" {
+    paths, ok := extractFileWriteTargets(req.Input)
+    if !ok || len(paths) == 0 { return false }
+    for _, p := range paths {
+      if !autoReviewFileTargetAllowed(p, ws) { return false }
+    }
+    return true
+  }`,
+          `  if autoReviewFileWriteTools[canonical] || surfaceLower == "file_edit" {
+    return true
+  }`,
         ),
-        [GUARD53_FILES.heuristics]: mustReplace(
-          makeHardenedGuard53Fixture()[GUARD53_FILES.heuristics],
-          "innerSlugs := extractConnectedAppInnerSlugs(rawInput)",
-          "_ = extractConnectedAppInnerSlugs(rawInput)\n  var innerSlugs []string",
+      "autoreview_lingerx.go",
+    ],
+    [
+      "G53-1B shell drops redirects check",
+      GUARD53_FILES.autoReview,
+      (s) => mustReplace(s, "|| len(step.redirects) != 0", ""),
+      "autoreview_lingerx.go",
+    ],
+    [
+      "G53-1C canHonorAutoReviewExplicitAllow drops Hint risk gate",
+      GUARD53_FILES.autoReview,
+      (s) => mustReplace(s, "if outcome.Hint != nil {", "if 1 + 1 == 3 {"),
+      "autoreview_lingerx.go",
+    ],
+    [
+      "G53-2A heuristics ignores toolTokens/innerTokens in matchScope",
+      GUARD53_FILES.heuristics,
+      (s) =>
+        mustReplace(
+          s,
+          'matchScope := strings.TrimSpace(toolTokens + " " + innerTokens)',
+          "matchScope := rawTool",
         ),
-        [GUARD53_FILES.readOnlySweep]: mustReplace(
-          makeHardenedGuard53Fixture()[GUARD53_FILES.readOnlySweep],
-          'strings.HasSuffix(normKey, "directory") ||',
-          "",
+      "heuristics.go",
+    ],
+    [
+      "G53-2B heuristics hoists connectedAppReadRe DecisionAllow before payment",
+      GUARD53_FILES.heuristics,
+      (s) =>
+        mustReplace(
+          s,
+          `  case paymentHintRe.MatchString(matchScope):`,
+          `  case connectedAppReadRe.MatchString(toolTokens):
+    return ActionClassification{DefaultDecision: DecisionAllow}
+  case paymentHintRe.MatchString(matchScope):`,
         ),
-      }),
-      (dir) => {
-        const res = checkGuard53(dir);
-        assert.equal(res.ok, false);
-        assert.ok(
-          res.violations.some((v) => v.includes("autoreview_lingerx.go")),
-        );
-        assert.ok(res.violations.some((v) => v.includes("heuristics.go")));
-        assert.ok(res.violations.some((v) => v.includes("read_only_sweep.go")));
-      },
-    );
-  });
+      "heuristics.go",
+    ],
+    [
+      "G53-3A collectSweepPaths drops *out append in case string",
+      GUARD53_FILES.readOnlySweep,
+      (s) => mustReplace(s, "*out = append(*out, typed)", "_ = typed"),
+      "read_only_sweep.go",
+    ],
+    [
+      "G53-3B checkReadOnlySweepProtectedPaths returns empty on malformed JSON",
+      GUARD53_FILES.readOnlySweep,
+      (s) => mustReplace(s, 'return "malformed json"', 'return ""'),
+      "read_only_sweep.go",
+    ],
+    [
+      "G53-4A teach-task-privacy stops invoking normalizeIdentifierWords",
+      GUARD53_FILES.serviceKitPrivacy,
+      (s) =>
+        mustReplace(
+          s,
+          'const fieldMeta = normalizeIdentifierWords(input.fieldName ?? "");',
+          'const fieldMeta = String(input.fieldName ?? "");',
+        ),
+      "teach-task-privacy.ts",
+    ],
+    [
+      "G53-5A browser-dom-hook sets secretValueResLiteral = []",
+      GUARD53_FILES.domHook,
+      (s) =>
+        mustReplace(
+          s,
+          '"[" + DOM_SECRET_VALUE_RES.map((re) => re.toString()).join(",") + "]"',
+          '"[]"',
+        ),
+      "browser-dom-hook.ts",
+    ],
+    [
+      "G53-6A enterprise PG repo rolls back CASE WHEN ... THEN 'suspended' (#1432)",
+      GUARD53_FILES.enterprisePgRepo,
+      (s) => mustReplace(s, "'admin_revoked'", "'suspended'"),
+      "#1432",
+    ],
+    [
+      "G53-6B agentcredential uses local_computers.id (#1587)",
+      GUARD53_FILES.agentCredSvc,
+      (s) => mustReplace(s, "lc.computer_id", "local_computers.id"),
+      "#1587",
+    ],
+    [
+      "G53-7A decision_validation drops recursive []any / map[string]any",
+      GUARD53_FILES.decisionVal,
+      (s) =>
+        mustReplace(
+          s,
+          "if hasInvalidNULOrUTF8Value(item) { return true }",
+          "_ = item",
+        ),
+      "hasInvalidNULOrUTF8Value",
+    ],
+    [
+      "G53-7B IM decide handler drops body/cmd NUL validation",
+      GUARD53_FILES.imHandlers,
+      (s) =>
+        mustReplace(
+          s,
+          "if typedcard.HasInvalidNULOrUTF8(senderExternalID)",
+          "if 1 + 1 == 3 && typedcard.HasInvalidNULOrUTF8(senderExternalID)",
+        ),
+      "#1495",
+    ],
+    [
+      "G53-8A leak_guard replaceCaseInsensitive reverts to ASCII-only while helper still uses unicode.IsSpace (#1491)",
+      GUARD53_FILES.leakGuard,
+      (s) =>
+        mustReplace(
+          s,
+          "!unicode.IsSpace(r)",
+          "!isRE2Whitespace(haystack[cur])",
+        ),
+      "replaceCaseInsensitive",
+    ],
+    [
+      "G53-9A agentconnectedapps overwrites hold = false after autonomy check",
+      GUARD53_FILES.connAppSvc,
+      (s) => mustReplace(s, "if hold {", "hold = false\n  if hold {"),
+      "evaluateConnectorAutonomyBeforeExecute",
+    ],
+    [
+      "G53-9B SLACK_SEND_MESSAGE drops args[text] = body sync",
+      GUARD53_FILES.draftPayload,
+      (s) => mustReplace(s, 'args["text"] = body', "_ = body"),
+      "SLACK_SEND_MESSAGE",
+    ],
+    [
+      "G53-9C RevokeRuntimeCategoryAutonomy assigns UPDATE SQL to _ instead of tx.Exec",
+      GUARD53_FILES.gradAutonomy,
+      (s) =>
+        mustReplace(
+          s,
+          "_, err := tx.Exec(ctx, `UPDATE",
+          "var err error\n  _ = `UPDATE",
+        ),
+      "RevokeRuntimeCategoryAutonomy",
+    ],
+  ];
 
-  test("catches #1518/#1519 Teach-a-Task \\1 credit-card backreference regression across Service-Kit & Desktop DOM hook", () => {
-    withTempRepo(
-      makeHardenedGuard53Fixture({
-        [GUARD53_FILES.serviceKitPrivacy]: mustReplace(
-          makeHardenedGuard53Fixture()[GUARD53_FILES.serviceKitPrivacy],
-          "4\\d{3}[ -]?\\d{4}[ -]?\\d{4}[ -]?\\d{4}",
-          "4\\d{3}([ -]?)\\d{4}\\1\\d{4}\\1\\d{4}",
-        ),
-        [GUARD53_FILES.domHook]: mustReplace(
-          makeHardenedGuard53Fixture()[GUARD53_FILES.domHook],
-          "4\\d{3}[ -]?\\d{4}[ -]?\\d{4}[ -]?\\d{4}",
-          "4\\d{3}([ -]?)\\d{4}\\1\\d{4}\\1\\d{4}",
-        ),
-      }),
-      (dir) => {
+  for (const [label, rel, mutate, expectedSubstr] of isolatedCases) {
+    test(`isolates regression: ${label}`, () => {
+      const files = { ...base, [rel]: mutate(base[rel]) };
+      withTempRepo(files, (dir) => {
         const res = checkGuard53(dir);
-        assert.equal(res.ok, false);
-        assert.ok(
-          res.violations.some((v) => v.includes("teach-task-privacy.ts")),
+        assert.equal(res.ok, false, `expected guard failure for ${label}`);
+        assert.equal(
+          res.violations.length,
+          1,
+          `expected 1 violation for ${label}, got: ${res.violations.join(" | ")}`,
         );
         assert.ok(
-          res.violations.some((v) => v.includes("browser-dom-hook.ts")),
+          res.violations[0].includes(expectedSubstr),
+          `expected "${expectedSubstr}" in "${res.violations[0]}"`,
         );
-      },
-    );
-  });
-
-  test("catches #1587/#1432/#1495/#1491/#1512/#1494 TeamHub regressions and adversarial spoofs", () => {
-    withTempRepo(
-      makeHardenedGuard53Fixture({
-        [GUARD53_FILES.enterprisePgRepo]: `package service
-const q1 = "SELECT id FROM local_computers WHERE owner_actor_id = $1"
-const q2 = "UPDATE auth_sessions SET revoked_reason = 'suspended'"
-`,
-        [GUARD53_FILES.decisionHandlers]: `package app
-func (a *App) decideTypedCardDecision(c *gin.Context) {
-  _, _ = a.typedCards.DecideDecision(c.Request.Context(), accountID, decisionID, command)
-  if typedcard.HasInvalidDecisionCommandStrings(decisionID, command) {
-    a.writeInvalidCardError(c)
-    return
+      });
+    });
   }
-}
-`,
-        [GUARD53_FILES.leakGuard]: `package teambot
-func replacePhrase(haystack string) string {
-  _ = unicode.IsSpace(' ')
-  return haystack
-}
-func replaceCaseInsensitiveRegexFallback(haystack, needle, repl string) string {
-  pat, err := regexp.Compile("(?i)" + strings.Join(quoted, \`\\s+\`))
-  if err != nil { return haystack }
-  return pat.ReplaceAllString(haystack, repl)
-}
-`,
-        [GUARD53_FILES.connAppSvc]: `package agentconnectedapps
-func (s *Service) execute(ctx Context) {
-  _, _, _ = s.evaluateConnectorAutonomyBeforeExecute(ctx, conn, act, canRemember)
-}
-`,
-        [GUARD53_FILES.draftPayload]: mustReplace(
-          makeHardenedGuard53Fixture()[GUARD53_FILES.draftPayload],
-          'delete(args, "blocks")',
-          "",
-        ),
-        [GUARD53_FILES.gradAutonomy]: `package typedcard
-func (s *Service) RevokeRuntimeCategoryAutonomy(ctx Context, tid, aid, cat string) (int64, error) {
-  return 0, nil
-}
-`,
-      }),
-      (dir) => {
-        const res = checkGuard53(dir);
-        assert.equal(res.ok, false);
-        assert.ok(
-          res.violations.some((v) => v.includes("local_computers.computer_id")),
-        );
-        assert.ok(
-          res.violations.some((v) =>
-            v.includes("HasInvalidDecisionCommandStrings"),
-          ),
-        );
-        assert.ok(res.violations.some((v) => v.includes("leak_guard.go")));
-        assert.ok(
-          res.violations.some((v) =>
-            v.includes("evaluateConnectorAutonomyBeforeExecute"),
-          ),
-        );
-      },
-    );
-  });
 });
