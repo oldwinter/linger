@@ -169,7 +169,7 @@ WHERE tenant_id = $1::text
   AND computer_id <> ''
   AND $2::text <> ''
   AND computer_id = $2::text
-  AND $3::timestamptz <= reported_at + interval '5 seconds'
+  AND reported_at >= $3::timestamptz - interval '5 seconds'
   AND reported_at >= $3::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
 LIMIT 1
@@ -235,7 +235,7 @@ WHERE tenant_id = $1::text
   AND computer_id <> ''
   AND $2::text <> ''
   AND computer_id = $2::text
-  AND $3::timestamptz <= reported_at + interval '5 seconds'
+  AND reported_at >= $3::timestamptz - interval '5 seconds'
   AND reported_at >= $3::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
 LIMIT 1
