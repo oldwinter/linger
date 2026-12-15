@@ -21,6 +21,11 @@ import {
   type HerdrCoreDetectorDeps,
 } from "./detector.js";
 import {
+  readTerminalScreen,
+  matchesBlockedPrompt,
+  terminalSendConflict,
+} from "./conversation.js";
+import {
   callHerdrCoreRpc,
   FrameKind,
   HerdrCoreFramedSession,
@@ -91,6 +96,7 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly maxSessions?: number;
   readonly getAllowedOrigin?: () => string | undefined;
   readonly detectorDeps?: HerdrCoreDetectorDeps;
+  readonly requestDaemon?: import("../local-vaults.js").DaemonControlRequester;
   readonly dialTargetOverride?: () => HerdrCoreDialTarget;
   readonly worktreeService?: HerdrCoreWorktreePort;
   readonly log?: Logger;
@@ -1458,10 +1464,13 @@ export class HerdrCoreLocalBridge {
           return;
         }
         const lines = parsePositiveInt(query.get("lines"), 120, 0, 10_000);
-        const readResult = await callHerdrCoreRpc(target, "terminal.read", {
-          terminal: address,
+        const readResult = await readTerminalScreen(
+          target,
+          address,
           lines,
-        });
+          Number(query.get("conversation_for")),
+          this.#options.requestDaemon,
+        );
         writeJson(res, 200, readResult, extraHeaders);
         return;
       }
@@ -1491,6 +1500,16 @@ export class HerdrCoreLocalBridge {
         };
         const rawIf =
           typeof body.data.if === "string" ? body.data.if.trim() : "";
+        if (body.data.blocked !== undefined && rawIf !== "blocked") {
+          writeError(
+            res,
+            400,
+            "INVALID_REQUEST",
+            "A blocked guard requires if=blocked.",
+            extraHeaders,
+          );
+          return;
+        }
         if (rawIf === "idle" || rawIf === "working") {
           params.if = rawIf;
         } else if (
@@ -1517,30 +1536,14 @@ export class HerdrCoreLocalBridge {
             );
             return;
           }
-          const actualStatus = terminalStatusWord(current);
-          if (actualStatus !== rawIf) {
-            writeError(
-              res,
-              409,
-              "CONFLICT",
-              `Terminal "${address}" status is "${actualStatus ?? "none"}", expected "${rawIf}".`,
-              extraHeaders,
-            );
-            return;
-          }
-          if (
-            rawIf === "blocked" &&
-            typeof body.data.turn === "number" &&
-            Number.isInteger(body.data.turn) &&
-            current.turn !== body.data.turn
-          ) {
-            writeError(
-              res,
-              409,
-              "CONFLICT",
-              `Terminal "${address}" turn is ${String(current.turn ?? "unknown")}, expected ${body.data.turn}.`,
-              extraHeaders,
-            );
+          const conflict = terminalSendConflict(
+            current,
+            rawIf,
+            body.data.turn,
+            body.data.blocked,
+          );
+          if (conflict) {
+            writeError(res, 409, "CONFLICT", conflict, extraHeaders);
             return;
           }
           if (rawIf === "blocked" && body.data.force === undefined) {
@@ -1590,6 +1593,23 @@ export class HerdrCoreLocalBridge {
             extraHeaders,
           );
           return;
+        }
+        if (body.data.blocked !== undefined) {
+          const current = await callHerdrCoreRpc<HerdrCoreTerminal>(
+            target,
+            "terminal.get",
+            { terminal: address },
+          );
+          if (!matchesBlockedPrompt(current, body.data.blocked)) {
+            writeError(
+              res,
+              409,
+              "CONFLICT",
+              "The blocked prompt changed.",
+              extraHeaders,
+            );
+            return;
+          }
         }
         const result = await callHerdrCoreRpc(target, "terminal.keys", {
           terminal: address,

@@ -4925,6 +4925,54 @@ func (e HelperSimilarMatchMatchReason) Valid() bool {
 	}
 }
 
+// Defines values for HerdrCoreConversationAgent.
+const (
+	HerdrCoreConversationAgentClaude HerdrCoreConversationAgent = "claude"
+	HerdrCoreConversationAgentCodex  HerdrCoreConversationAgent = "codex"
+	HerdrCoreConversationAgentPi     HerdrCoreConversationAgent = "pi"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationAgent enum.
+func (e HerdrCoreConversationAgent) Valid() bool {
+	switch e {
+	case HerdrCoreConversationAgentClaude:
+		return true
+	case HerdrCoreConversationAgentCodex:
+		return true
+	case HerdrCoreConversationAgentPi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreConversationEntriesKind.
+const (
+	HerdrCoreConversationAssistant HerdrCoreConversationEntriesKind = "assistant"
+	HerdrCoreConversationCode      HerdrCoreConversationEntriesKind = "code"
+	HerdrCoreConversationDiff      HerdrCoreConversationEntriesKind = "diff"
+	HerdrCoreConversationTool      HerdrCoreConversationEntriesKind = "tool"
+	HerdrCoreConversationUser      HerdrCoreConversationEntriesKind = "user"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationEntriesKind enum.
+func (e HerdrCoreConversationEntriesKind) Valid() bool {
+	switch e {
+	case HerdrCoreConversationAssistant:
+		return true
+	case HerdrCoreConversationCode:
+		return true
+	case HerdrCoreConversationDiff:
+		return true
+	case HerdrCoreConversationTool:
+		return true
+	case HerdrCoreConversationUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HerdrCoreTerminalState.
 const (
 	HerdrCoreTerminalStateFinished HerdrCoreTerminalState = "finished"
@@ -22031,6 +22079,34 @@ type HelperSimilarMatch struct {
 // HelperSimilarMatchMatchReason defines model for HelperSimilarMatch.MatchReason.
 type HelperSimilarMatchMatchReason string
 
+// HerdrCoreBlockedPrompt Verify this exact live blocked prompt immediately before sending input.
+type HerdrCoreBlockedPrompt struct {
+	CreatedMs int64 `json:"created_ms"`
+	StatusMs  int64 `json:"status_ms"`
+	Turn      int64 `json:"turn"`
+}
+
+// HerdrCoreConversation defines model for HerdrCoreConversation.
+type HerdrCoreConversation struct {
+	Agent   HerdrCoreConversationAgent `json:"agent"`
+	Entries []struct {
+		Id     string                           `json:"id"`
+		Kind   HerdrCoreConversationEntriesKind `json:"kind"`
+		Name   *string                          `json:"name,omitempty"`
+		Result *string                          `json:"result,omitempty"`
+		Text   string                           `json:"text"`
+
+		// Truncated Only the tail of the text or tool output is shown.
+		Truncated *bool `json:"truncated,omitempty"`
+	} `json:"entries"`
+}
+
+// HerdrCoreConversationAgent defines model for HerdrCoreConversation.Agent.
+type HerdrCoreConversationAgent string
+
+// HerdrCoreConversationEntriesKind defines model for HerdrCoreConversation.Entries.Kind.
+type HerdrCoreConversationEntriesKind string
+
 // HerdrCoreCreateTerminalRequest defines model for HerdrCoreCreateTerminalRequest.
 type HerdrCoreCreateTerminalRequest struct {
 	Argv     *[]string          `json:"argv,omitempty"`
@@ -22136,15 +22212,18 @@ type HerdrCoreTemplatesResponse struct {
 // HerdrCoreTerminal Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab.
 type HerdrCoreTerminal struct {
 	// Address Local address (for example t7) or remote address (for example vps/t7).
-	Address       string            `json:"address"`
-	Cols          int               `json:"cols"`
-	CreatedMs     int64             `json:"created_ms"`
-	Cwd           string            `json:"cwd"`
-	ExitCode      *int              `json:"exit_code"`
-	FinishedMs    *int64            `json:"finished_ms"`
-	ForegroundCwd string            `json:"foreground_cwd"`
-	Keep          bool              `json:"keep"`
-	Labels        map[string]string `json:"labels"`
+	Address string `json:"address"`
+
+	// CodingAssistant Whether this terminal reports a supported coding assistant, without forwarding process arguments.
+	CodingAssistant *bool             `json:"coding_assistant,omitempty"`
+	Cols            int               `json:"cols"`
+	CreatedMs       int64             `json:"created_ms"`
+	Cwd             string            `json:"cwd"`
+	ExitCode        *int              `json:"exit_code"`
+	FinishedMs      *int64            `json:"finished_ms"`
+	ForegroundCwd   string            `json:"foreground_cwd"`
+	Keep            bool              `json:"keep"`
+	Labels          map[string]string `json:"labels"`
 
 	// Machine Remote machine name, or empty string for the local machine.
 	Machine  string                   `json:"machine"`
@@ -22181,8 +22260,11 @@ type HerdrCoreTerminalInterruptResponse struct {
 
 // HerdrCoreTerminalKeysRequest defines model for HerdrCoreTerminalKeysRequest.
 type HerdrCoreTerminalKeysRequest struct {
-	Address string   `json:"address"`
-	Keys    []string `json:"keys"`
+	Address string `json:"address"`
+
+	// Blocked Verify this exact live blocked prompt immediately before sending input.
+	Blocked *HerdrCoreBlockedPrompt `json:"blocked,omitempty"`
+	Keys    []string                `json:"keys"`
 }
 
 // HerdrCoreTerminalKeysResponse defines model for HerdrCoreTerminalKeysResponse.
@@ -22222,10 +22304,11 @@ type HerdrCoreTerminalPutResponse struct {
 
 // HerdrCoreTerminalReadResponse defines model for HerdrCoreTerminalReadResponse.
 type HerdrCoreTerminalReadResponse struct {
-	Complete bool   `json:"complete"`
-	How      string `json:"how"`
-	Text     string `json:"text"`
-	Why      string `json:"why"`
+	Complete     bool                   `json:"complete"`
+	Conversation *HerdrCoreConversation `json:"conversation,omitempty"`
+	How          string                 `json:"how"`
+	Text         string                 `json:"text"`
+	Why          string                 `json:"why"`
 }
 
 // HerdrCoreTerminalResponse defines model for HerdrCoreTerminalResponse.
@@ -22238,7 +22321,10 @@ type HerdrCoreTerminalResponse struct {
 // HerdrCoreTerminalSendRequest defines model for HerdrCoreTerminalSendRequest.
 type HerdrCoreTerminalSendRequest struct {
 	Address string `json:"address"`
-	Force   *bool  `json:"force,omitempty"`
+
+	// Blocked Verify this exact live blocked prompt immediately before sending input.
+	Blocked *HerdrCoreBlockedPrompt `json:"blocked,omitempty"`
+	Force   *bool                   `json:"force,omitempty"`
 
 	// If Optional precondition state guard. herdr-core v0.1.21 terminal.send accepts only "idle" and "working" directly; when "blocked" is requested, the Local Computer Daemon performs a terminal.get CAS check (state == "live", status.state == "blocked", and matching turn when provided) and calls terminal.send with force: true and no "if" field rather than forwarding if="blocked" to herdr-core.
 	If      *HerdrCoreTerminalSendRequestIf `json:"if,omitempty"`
@@ -34334,6 +34420,9 @@ type GetHerdrCoreTerminalParams struct {
 type ReadHerdrCoreTerminalParams struct {
 	Address string `form:"address" json:"address"`
 	Lines   *int   `form:"lines,omitempty" json:"lines,omitempty"`
+
+	// ConversationFor Opt in to a coding assistant timeline for this terminal creation timestamp (created_ms).
+	ConversationFor *int64 `form:"conversation_for,omitempty" json:"conversation_for,omitempty"`
 }
 
 // ListHerdrCoreTerminalsParams defines parameters for ListHerdrCoreTerminals.

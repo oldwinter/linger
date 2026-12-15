@@ -6848,7 +6848,7 @@ export interface paths {
     put?: never;
     /**
      * Send text input to one herdr-core terminal.
-     * @description Forwards text input to the Local Computer Daemon's herdr_core send tool. When if="blocked" is specified, the Daemon validates liveness, blocked status, and optional turn via terminal.get and invokes terminal.send with force: true and no "if" field, because herdr-core v0.1.21 terminal.send only accepts "idle" and "working" in its own "if" parameter.
+     * @description Forwards text input to the Local Computer Daemon's herdr_core send tool. When if="blocked" is specified, the Daemon validates liveness, blocked status, optional turn, and optional blocked prompt identity via terminal.get. The blocked guard requires if="blocked". The Daemon invokes terminal.send with force: true and no "if" field, because herdr-core v0.1.21 terminal.send only accepts "idle" and "working" in its own "if" parameter.
      */
     post: operations["sendHerdrCoreTerminalText"];
     delete?: never;
@@ -21835,6 +21835,8 @@ export interface components {
       /** Format: int64 */
       status_ms: number;
       cwd: string;
+      /** @description Whether this terminal reports a supported coding assistant, without forwarding process arguments. */
+      coding_assistant?: boolean;
       foreground_cwd: string;
       title: string;
       template: string;
@@ -21920,11 +21922,35 @@ export interface components {
     HerdrCoreTerminalDeleteResponse: {
       removed: boolean;
     };
+    HerdrCoreConversation: {
+      /** @enum {string} */
+      agent: "claude" | "codex" | "pi";
+      entries: {
+        id: string;
+        /** @enum {string} */
+        kind: "user" | "assistant" | "tool" | "diff" | "code";
+        text: string;
+        name?: string;
+        result?: string;
+        /** @description Only the tail of the text or tool output is shown. */
+        truncated?: boolean;
+      }[];
+    };
     HerdrCoreTerminalReadResponse: {
       text: string;
       complete: boolean;
       how: string;
       why: string;
+      conversation?: components["schemas"]["HerdrCoreConversation"];
+    };
+    /** @description Verify this exact live blocked prompt immediately before sending input. */
+    HerdrCoreBlockedPrompt: {
+      /** Format: int64 */
+      created_ms: number;
+      /** Format: int64 */
+      turn: number;
+      /** Format: int64 */
+      status_ms: number;
     };
     HerdrCoreTerminalSendRequest: {
       address: string;
@@ -21939,6 +21965,7 @@ export interface components {
        * @description Optional expected terminal turn checked by the Daemon when if="blocked".
        */
       turn?: number;
+      blocked?: components["schemas"]["HerdrCoreBlockedPrompt"];
       force?: boolean;
       wait?: boolean;
       timeout?: number;
@@ -21952,6 +21979,7 @@ export interface components {
     HerdrCoreTerminalKeysRequest: {
       address: string;
       keys: string[];
+      blocked?: components["schemas"]["HerdrCoreBlockedPrompt"];
     };
     HerdrCoreTerminalKeysResponse: {
       status: string;
@@ -38948,6 +38976,8 @@ export interface operations {
       query: {
         address: string;
         lines?: number;
+        /** @description Opt in to a coding assistant timeline for this terminal creation timestamp (created_ms). */
+        conversation_for?: number;
       };
       header?: never;
       path: {

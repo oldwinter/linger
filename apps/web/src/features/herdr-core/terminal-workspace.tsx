@@ -76,7 +76,7 @@ import {
   isTerminalControl,
   writePreference,
 } from "./terminal-project";
-import { terminalDisplayName } from "./tree";
+import { reportsCodingAssistant, terminalDisplayName } from "./tree";
 import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 import type { DesktopHerdrCoreApi, HerdrCoreTerminal } from "./types";
 import { recoverKept, useWorkbenchLayout } from "./workbench-layout";
@@ -947,7 +947,11 @@ export function TerminalWorkspace({
                   }
                   items.push({
                     id: "view-transcript",
-                    label: t(m.paneViewTranscript),
+                    label: t(
+                      reportsCodingAssistant(term)
+                        ? m.conversationTitle
+                        : m.paneViewTranscript,
+                    ),
                     icon: <Icon icon={File01Icon} size={13} />,
                     checked: paneMode === "transcript",
                     onSelect: () => setPaneMode("transcript"),
@@ -1132,7 +1136,11 @@ export function TerminalWorkspace({
                         onClick={() => setPaneMode("transcript")}
                         type="button"
                       >
-                        {t(m.paneViewTranscript)}
+                        {t(
+                          reportsCodingAssistant(term)
+                            ? m.conversationTitle
+                            : m.paneViewTranscript,
+                        )}
                       </button>
                     </div>
                   ) : canInspectTerm &&
@@ -1307,10 +1315,14 @@ export function TerminalWorkspace({
                               client={client}
                               key={pane.id}
                               onRefreshList={refresh}
-                              onToggleWrite={() => {
+                              onToggleWrite={(stayInConversation) => {
                                 const nextWrite = !paneCanWrite;
                                 setPaneWrite(pane.id, nextWrite);
-                                if (nextWrite && isLive) {
+                                if (
+                                  nextWrite &&
+                                  isLive &&
+                                  !stayInConversation
+                                ) {
                                   setPaneMode("terminal");
                                 }
                               }}

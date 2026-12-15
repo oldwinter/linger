@@ -629,7 +629,7 @@ describe("HerdrCoreWorkbench UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reply" }));
     expect(
       await screen.findByText(
-        "Terminal already moved on to a new turn — nothing was typed.",
+        "The terminal already moved on. Nothing was typed.",
       ),
     ).toBeVisible();
   });

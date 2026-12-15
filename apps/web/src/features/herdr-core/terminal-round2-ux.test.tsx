@@ -589,7 +589,7 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
       expect(onLaunch).toHaveBeenLastCalledWith(
         {
           cwd: "/Users/alice/Documents",
-          line: "claude",
+          line: expect.stringMatching(/^claude --session-id [a-f0-9-]{36}$/u),
         },
         { interactive: true },
       ),
@@ -604,7 +604,7 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
       expect(onLaunch).toHaveBeenLastCalledWith(
         {
           cwd: "/Users/alice/Documents",
-          line: "pi",
+          line: expect.stringMatching(/^pi --session-id [a-f0-9-]{36}$/u),
         },
         { interactive: true },
       ),
@@ -672,6 +672,30 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
 });
 
 describe("Launcher and attach regressions", () => {
+  it.each(["claude", "pi"])(
+    "keeps the original %s command without randomUUID",
+    (line) => {
+      defineGlobalProperty(globalThis.crypto, "randomUUID", {
+        value: undefined,
+      });
+      const launch = vi.fn();
+      renderWithQuery(
+        <LaunchTerminalDialog
+          inline
+          machines={[]}
+          templates={[]}
+          onClose={vi.fn()}
+          onLaunch={launch}
+        />,
+      );
+      fireEvent.click(screen.getByTestId(`launcher-agent-${line}`));
+      expect(launch).toHaveBeenCalledWith(
+        { line, on: "local" },
+        { interactive: true },
+      );
+    },
+  );
+
   it.each([
     ["launcher-open-terminal", undefined],
     ["launcher-agent-claude", "claude"],
@@ -715,7 +739,16 @@ describe("Launcher and attach regressions", () => {
       fireEvent.change(input, { target: { value: "/repos/local" } });
       fireEvent.click(button);
       expect(launch).toHaveBeenLastCalledWith(
-        { ...program, worktree: { repo_path: "/repos/local" } },
+        {
+          ...(line === "pi" || line === "claude"
+            ? {
+                line: expect.stringMatching(
+                  new RegExp(`^${line} --session-id [a-f0-9-]{36}$`, "u"),
+                ),
+              }
+            : program),
+          worktree: { repo_path: "/repos/local" },
+        },
         { interactive: true },
       );
       fireEvent.click(screen.getByLabelText("Machine"));

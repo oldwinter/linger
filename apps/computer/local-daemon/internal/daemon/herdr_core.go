@@ -292,7 +292,7 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 	case "get":
 		return d.herdrCoreGet(callCtx, arguments), nil
 	case "read":
-		return d.herdrCoreRead(callCtx, arguments), nil
+		return d.herdrCoreRead(callCtx, agentID, arguments), nil
 	case "run":
 		return d.herdrCoreRun(callCtx, agentID, arguments), nil
 	case "send":
@@ -451,11 +451,12 @@ func (d *Daemon) herdrCoreGet(ctx context.Context, arguments json.RawMessage) ma
 	return map[string]any{"terminal": serializeHerdrCoreTerminal(term)}
 }
 
-func (d *Daemon) herdrCoreRead(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreRead(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
-		Address  string `json:"address"`
-		Terminal string `json:"terminal"`
-		Lines    uint   `json:"lines"`
+		Address         string `json:"address"`
+		Terminal        string `json:"terminal"`
+		Lines           uint   `json:"lines"`
+		ConversationFor uint64 `json:"conversation_for"`
 	}
 	if !decodes(arguments, &req) {
 		return map[string]any{"status": "invalid_arguments", "detail": "Invalid read arguments"}
@@ -474,12 +475,37 @@ func (d *Daemon) herdrCoreRead(ctx context.Context, arguments json.RawMessage) m
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"text":     res.Text,
 		"complete": res.Complete,
 		"how":      res.How,
 		"why":      derefString(res.Why),
 	}
+	if agentID == ownerHerdrCoreAgentID && req.ConversationFor > 0 {
+		if conversation := d.TerminalConversation(ctx, address, req.ConversationFor); conversation != nil {
+			out["conversation"] = conversation
+		}
+	}
+	return out
+}
+
+// TerminalConversation serves the owner-only control socket and owner-scoped terminal reads.
+// Never resolve a remote core's PID, a recycled address or a caller-provided path on this host.
+func (d *Daemon) TerminalConversation(ctx context.Context, address string, createdMS uint64) *herdrcore.Conversation {
+	if d.herdrCore == nil || address == "" || strings.Contains(address, "/") || createdMS == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
+	if err != nil || term.Address != address || term.CreatedMS != createdMS {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	return herdrcore.ReadConversation(ctx, home, term)
 }
 
 func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
@@ -603,14 +629,15 @@ func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments jso
 
 func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) map[string]any {
 	var req struct {
-		Address  string   `json:"address"`
-		Terminal string   `json:"terminal"`
-		Text     string   `json:"text"`
-		If       string   `json:"if"`
-		Turn     *uint64  `json:"turn"`
-		Force    bool     `json:"force"`
-		Wait     bool     `json:"wait"`
-		Timeout  *float64 `json:"timeout"`
+		Blocked  *herdrcore.BlockedPrompt `json:"blocked"`
+		Address  string                   `json:"address"`
+		Terminal string                   `json:"terminal"`
+		Text     string                   `json:"text"`
+		If       string                   `json:"if"`
+		Turn     *uint64                  `json:"turn"`
+		Force    bool                     `json:"force"`
+		Wait     bool                     `json:"wait"`
+		Timeout  *float64                 `json:"timeout"`
 	}
 	if !decodes(arguments, &req) {
 		return map[string]any{"status": "invalid_arguments", "detail": "Invalid send arguments"}
@@ -626,17 +653,17 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 		Wait:     req.Wait,
 		Timeout:  normalizeHerdrCoreTimeoutSeconds(req.Timeout),
 	}
-	switch strings.TrimSpace(req.If) {
+	condition := herdrcore.SendCondition(strings.TrimSpace(req.If))
+	if req.Blocked != nil && condition != herdrcore.StatusBlocked {
+		return map[string]any{"status": "invalid_arguments", "detail": "blocked guard requires if=blocked"}
+	}
+	switch condition {
 	case "":
-	case string(herdrcore.SendIfIdle):
-		cond := herdrcore.SendIfIdle
-		params.If = &cond
-	case string(herdrcore.SendIfWorking):
-		cond := herdrcore.SendIfWorking
-		params.If = &cond
+	case herdrcore.SendIfIdle, herdrcore.SendIfWorking:
+		params.If = &condition
 	case herdrcore.StatusBlocked:
 		// herdr-core v0.1.21 rejects if="blocked" with invalid_params.
-		// Perform terminal.get CAS (live + blocked + optional turn) first, then
+		// Check liveness, turn and any supplied prompt identity first, then
 		// dispatch terminal.send with force=true and no "if" field.
 		term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
 		if err != nil {
@@ -648,11 +675,10 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 		if term.Status == nil || term.Status.State != herdrcore.StatusBlocked {
 			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "Terminal is not blocked"}
 		}
-		if req.Turn != nil && term.Turn != *req.Turn {
-			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "Terminal turn has moved on"}
+		if (req.Turn != nil && term.Turn != *req.Turn) || (req.Blocked != nil && !req.Blocked.Matches(term)) {
+			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "The blocked prompt changed"}
 		}
 		params.Force = true
-		params.If = nil
 	default:
 		return map[string]any{"status": "invalid_arguments", "detail": "if must be one of idle, working, or blocked"}
 	}
@@ -673,9 +699,10 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 
 func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) map[string]any {
 	var req struct {
-		Address  string   `json:"address"`
-		Terminal string   `json:"terminal"`
-		Keys     []string `json:"keys"`
+		Address  string                   `json:"address"`
+		Terminal string                   `json:"terminal"`
+		Keys     []string                 `json:"keys"`
+		Blocked  *herdrcore.BlockedPrompt `json:"blocked"`
 	}
 	if !decodes(arguments, &req) {
 		return map[string]any{"status": "invalid_arguments", "detail": "Invalid keys arguments"}
@@ -694,6 +721,15 @@ func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) m
 			return map[string]any{"status": "invalid_arguments", "detail": "each key must be 1 to 64 characters"}
 		}
 		cleaned[i] = trimmed
+	}
+	if guard := req.Blocked; guard != nil {
+		term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
+		if err != nil {
+			return herdrCoreBlockedCASReadError(err)
+		}
+		if !guard.Matches(term) {
+			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "The blocked prompt changed"}
+		}
 	}
 	res, err := d.herdrCore.TerminalKeys(ctx, herdrcore.TerminalKeysParams{
 		Terminal: address,
@@ -1318,27 +1354,28 @@ func serializeHerdrCoreTerminal(t herdrcore.Terminal) map[string]any {
 		statusMS = *t.StatusMS
 	}
 	return map[string]any{
-		"address":        t.Address,
-		"machine":        machineFromAddress(t.Address),
-		"name":           derefString(t.Name),
-		"state":          t.State,
-		"status":         serializeHerdrCoreStatus(t.Status),
-		"turn":           t.Turn,
-		"status_ms":      statusMS,
-		"cwd":            t.Cwd,
-		"foreground_cwd": fgCwd,
-		"title":          t.Title,
-		"template":       derefString(t.Template),
-		"parent":         derefString(t.Parent),
-		"keep":           t.Keep,
-		"labels":         labels,
-		"cols":           t.Cols,
-		"rows":           t.Rows,
-		"created_ms":     t.CreatedMS,
-		"pid":            t.PID,
-		"reported":       t.Reported,
-		"finished_ms":    t.FinishedMS,
-		"exit_code":      t.ExitCode,
+		"address":          t.Address,
+		"machine":          machineFromAddress(t.Address),
+		"name":             derefString(t.Name),
+		"state":            t.State,
+		"status":           serializeHerdrCoreStatus(t.Status),
+		"turn":             t.Turn,
+		"status_ms":        statusMS,
+		"cwd":              t.Cwd,
+		"foreground_cwd":   fgCwd,
+		"coding_assistant": herdrcore.ReportsCodingAssistant(t),
+		"title":            t.Title,
+		"template":         derefString(t.Template),
+		"parent":           derefString(t.Parent),
+		"keep":             t.Keep,
+		"labels":           labels,
+		"cols":             t.Cols,
+		"rows":             t.Rows,
+		"created_ms":       t.CreatedMS,
+		"pid":              t.PID,
+		"reported":         t.Reported,
+		"finished_ms":      t.FinishedMS,
+		"exit_code":        t.ExitCode,
 	}
 }
 
