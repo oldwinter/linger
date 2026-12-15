@@ -12,6 +12,11 @@
       "linger-production": "./dist/index.js",
       "default": "./src/index.ts"
     },
+    "./herdr-viewer": {
+      "types": "./src/herdr-viewer.ts",
+      "linger-production": "./dist/herdr-viewer.js",
+      "default": "./src/herdr-viewer.ts"
+    },
     "./agent-defaults": {
       "types": "./src/agent-defaults.ts",
       "linger-production": "./dist/agent-defaults.js",

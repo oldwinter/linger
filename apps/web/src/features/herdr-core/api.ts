@@ -866,6 +866,8 @@ export function createHerdrCoreClient(
     buildAttachWsUrl: (params) => {
       const url = new URL(`${wsBase}/attach`);
       url.searchParams.set("address", params.address);
+      url.searchParams.set("client_credit", "true");
+      url.searchParams.set("size_control", "true");
       url.searchParams.set("cols", String(params.cols));
       url.searchParams.set("rows", String(params.rows));
       url.searchParams.set("observe", params.observe ? "true" : "false");

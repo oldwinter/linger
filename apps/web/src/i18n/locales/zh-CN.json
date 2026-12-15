@@ -6599,6 +6599,8 @@
     "machineNeedsLogin": "需要登录",
     "machineOffline": "离线",
     "moreFilters": "筛选",
+    "keepRecovery": "自动重启",
+    "keepRecoveryHint": "已开启保活。启用 restore_screen 后可恢复屏幕历史，支持 OSC 7577 的助手可续接会话。",
     "newShell": "新建 Shell 标签（Ctrl+B，C）",
     "noComputersBody": "请先连接一台本地电脑，再查看或启动实时终端。",
     "noComputersTitle": "尚未连接本地电脑",

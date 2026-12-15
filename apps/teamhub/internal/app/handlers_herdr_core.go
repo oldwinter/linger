@@ -2,9 +2,7 @@ package app
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,7 +35,6 @@ import (
 )
 
 const (
-	herdrCoreAttachDomain           = "herdr-core-attach-v1"
 	herdrCoreAttachTokenTTL         = 60 * time.Second
 	herdrCoreAttachWSPath           = "/v1/herdr-core/attach"
 	herdrCoreMaxPutBodyBytes        = 16 << 20
@@ -50,40 +47,6 @@ const (
 	herdrCoreOpCacheTTL             = 15 * time.Minute
 	herdrCoreOpCacheMaxEntries      = 1024
 )
-
-// HerdrCoreAttachTokenClaims matches Node Services' verified attach token shape.
-type HerdrCoreAttachTokenClaims struct {
-	Events       bool   `json:"events,omitempty"`
-	V            int    `json:"v"`
-	SessionID    string `json:"session_id"`
-	ComputerID   string `json:"computer_id"`
-	TenantID     string `json:"tenant_id"`
-	OwnerActorID string `json:"owner_actor_id"`
-	Address      string `json:"address"`
-	Cols         int    `json:"cols"`
-	Rows         int    `json:"rows"`
-	Observe      bool   `json:"observe"`
-	History      int    `json:"history"`
-	Resumed      bool   `json:"resumed,omitempty"`
-	Exp          int64  `json:"exp"`
-}
-
-// SignHerdrCoreAttachToken signs short-lived attach claims using HMAC-SHA256 in
-// the exact base64url wire format verified by Node Services runner-herdr-core-stream.
-func SignHerdrCoreAttachToken(claims HerdrCoreAttachTokenClaims, signingKey string) (string, error) {
-	if signingKey == "" {
-		return "", errors.New("attach token signing key is required")
-	}
-	payloadBytes, err := json.Marshal(claims)
-	if err != nil {
-		return "", err
-	}
-	payload := base64.RawURLEncoding.EncodeToString(payloadBytes)
-	mac := hmac.New(sha256.New, []byte(signingKey))
-	mac.Write([]byte(herdrCoreAttachDomain + "\n" + payload))
-	signature := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return payload + "." + signature, nil
-}
 
 type herdrCoreOpEntry struct {
 	hash      [32]byte
@@ -1035,6 +998,8 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		Observe:      observe,
 		History:      history,
 		Resumed:      resumed,
+		ClientCredit: params.ClientCredit != nil && *params.ClientCredit,
+		SizeControl:  params.SizeControl != nil && *params.SizeControl,
 		Exp:          time.Now().UTC().Add(herdrCoreAttachTokenTTL).Unix(),
 	}
 	a.serveHerdrCoreStream(c, claims)

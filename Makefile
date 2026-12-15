@@ -101,7 +101,9 @@ check-repository:
 DOCTOR_BASE = $(if $(filter-out 0000000000000000000000000000000000000000,$(BASE)),--base '$(BASE)')
 
 WEB_TYPES = pnpm --filter @linger/web typecheck
-WEB_LINT = pnpm --filter @linger/web lint
+# Web ESLint exceeds the default 4 GiB heap on CI. Keep the extra headroom
+# local to lint so the other concurrent checks retain their own limits.
+WEB_LINT = node scripts/run-with-env.mjs NODE_OPTIONS=--max-old-space-size=6144 -- pnpm --filter @linger/web lint
 WEB_TESTS = pnpm --filter @linger/web test
 WEB_DOCTOR = pnpm react:doctor $(DOCTOR_BASE)
 

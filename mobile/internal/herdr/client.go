@@ -451,6 +451,7 @@ func (c *Client) attachURLWithPrefix(prefix, address string, opts AttachOptions)
 		q.Set("rows", strconv.Itoa(opts.Rows))
 	}
 	q.Set("observe", strconv.FormatBool(opts.Observe))
+	q.Set("size_control", "true")
 	if opts.Resumed {
 		q.Set("resumed", "true")
 	}

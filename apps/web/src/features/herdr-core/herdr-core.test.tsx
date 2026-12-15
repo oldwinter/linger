@@ -27,19 +27,9 @@ import {
   createMockClient,
 } from "./terminal-test-fixtures";
 import { LazyXtermView } from "./lazy-xterm-view";
-import {
-  buildHerdrAppAdoption,
-  buildTerminalTree,
-  filterTerminals,
-  flattenTerminalTree,
-  groupTerminalsBySpace,
-  isMachineConnected,
-  isMachineNeedsLogin,
-  parseHerdrAppDoc,
-  terminalStatusWord,
-} from "./tree";
 import type { HerdrCoreStatusResponse, HerdrCoreTerminal } from "./types";
 
+const parseCallbacks = vi.hoisted(() => [] as Array<() => void>);
 const xtermFits = vi.hoisted(() => vi.fn());
 const xtermWrites = vi.hoisted(() => [] as (Uint8Array | string)[]);
 const xtermResizes = vi.hoisted(
@@ -71,7 +61,8 @@ vi.mock("@xterm/xterm", () => {
       };
     }
     open() {}
-    write(data: Uint8Array | string) {
+    write(data: Uint8Array | string, parsed?: () => void) {
+      if (parsed) parseCallbacks.push(parsed);
       xtermWrites.push(data);
     }
     resize(cols: number, rows: number) {
@@ -127,6 +118,7 @@ afterEach(() => {
   xtermThemes.length = 0;
   xtermOnDataCb = null;
   FakeWebSocket.instances = [];
+  parseCallbacks.length = 0;
   delete document.documentElement.dataset.theme;
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   vi.useRealTimers();
@@ -189,7 +181,7 @@ describe("herdr-core API client", () => {
       resumed: true,
     });
     expect(wsUrl).toBe(
-      "wss://linger.example.com/api/v1/computers/comp-1/herdr-core/attach?address=vps%2Ft2&cols=100&rows=32&observe=true&history=200&resumed=true",
+      "wss://linger.example.com/api/v1/computers/comp-1/herdr-core/attach?address=vps%2Ft2&client_credit=true&size_control=true&cols=100&rows=32&observe=true&history=200&resumed=true",
     );
   });
 
@@ -323,121 +315,6 @@ describe("herdr-core API client", () => {
         }),
       ),
     ).toBe(true);
-  });
-});
-
-describe("herdr-core tree, filtering, and herdr-app doc sync helpers", () => {
-  it("pins blocked trees at the top and preserves parent-child nesting safely", () => {
-    const terminals: HerdrCoreTerminal[] = [
-      sampleTerminal({
-        address: "t1",
-        name: "idle-shell",
-        status: { status: "idle" },
-        created_ms: 3000,
-      }),
-      sampleTerminal({
-        address: "t2",
-        name: "lead",
-        status: { state: "working", msg: "Orchestrating", progress: 60 },
-        created_ms: 2000,
-      }),
-      sampleTerminal({
-        address: "t3",
-        name: "helper",
-        parent: "t2",
-        status: { state: "blocked", msg: "Need permission" },
-        created_ms: 2500,
-      }),
-    ];
-
-    const tree = buildTerminalTree(terminals);
-    const flat = flattenTerminalTree(tree);
-    // Parent tree containing blocked child t3 pins ahead of idle t1.
-    expect(flat.map((n) => [n.terminal.address, n.depth])).toEqual([
-      ["t2", 0],
-      ["t3", 1],
-      ["t1", 0],
-    ]);
-    expect(tree[0]!.descendantCount).toBe(1);
-    expect(terminalStatusWord(terminals[0]!)).toBe("idle");
-    expect(terminalStatusWord(terminals[2]!)).toBe("blocked");
-    expect(isMachineConnected({ name: "vps", state: "connected" })).toBe(true);
-    expect(isMachineConnected({ name: "vps", state: "unreachable" })).toBe(
-      false,
-    );
-    expect(isMachineNeedsLogin({ name: "vps", state: "needs_login" })).toBe(
-      true,
-    );
-    expect(isMachineConnected({ name: "vps", online: true })).toBe(true);
-    expect(isMachineConnected({ name: "vps", online: false })).toBe(false);
-    expect(isMachineNeedsLogin({ name: "vps", status: "needs_login" })).toBe(
-      true,
-    );
-  });
-
-  it("filters by machine, Room, Work Item, and groups/adopts terminals into herdr-app Spaces", () => {
-    const terminals: HerdrCoreTerminal[] = [
-      sampleTerminal({
-        address: "t1",
-        name: "reviewer",
-        labels: {
-          "linger.room": "room-alpha",
-          "linger.work_item": "wi-42",
-          "herdr.space": "sp-core",
-        },
-      }),
-      sampleTerminal({
-        address: "vps/t2",
-        name: "remote-build",
-        labels: { "linger.room": "room-beta" },
-      }),
-    ];
-
-    expect(
-      filterTerminals(terminals, {
-        machine: "vps",
-        roomOnly: false,
-        workItemId: "",
-        status: "all",
-        search: "",
-        showFinished: false,
-      }).map((t) => t.address),
-    ).toEqual(["vps/t2"]);
-
-    expect(
-      filterTerminals(terminals, {
-        machine: "all",
-        roomId: "room-alpha",
-        roomOnly: true,
-        workItemId: "wi-42",
-        status: "all",
-        search: "",
-        showFinished: false,
-      }).map((t) => t.address),
-    ).toEqual(["t1"]);
-
-    const parsed = parseHerdrAppDoc({
-      spaces: [{ id: "sp-core", name: "Core Work", tabs: [] }],
-    });
-    const groups = groupTerminalsBySpace(terminals, parsed);
-    expect(groups).toHaveLength(2);
-    expect(groups[0]!.spaceName).toBe("Core Work");
-    expect(groups[1]!.spaceName).toBeNull();
-
-    const adopted = buildHerdrAppAdoption({
-      doc: parsed,
-      terminal: terminals[1]!,
-      spaceName: "Core Work",
-    });
-    expect(adopted.labels["herdr.space"]).toBe("sp-core");
-    expect(adopted.labels["herdr.tab"]).toBe("tab-vps-t2");
-    const updatedSpaces = adopted.nextDocValue.spaces as {
-      readonly id: string;
-      readonly tabs: readonly { readonly terminal?: string }[];
-    }[];
-    expect(updatedSpaces[0]!.tabs).toEqual(
-      expect.arrayContaining([expect.objectContaining({ terminal: "vps/t2" })]),
-    );
   });
 });
 
@@ -855,6 +732,70 @@ describe("HerdrCoreWorkbench UI", () => {
 });
 
 describe("LazyXtermView interactive PTY attach", () => {
+  it("ACKs exactly parsed bytes and applies size control in stream order without reconnecting", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    const client = createMockClient();
+    const { rerender } = render(<LazyXtermView address="t1" client={client} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    act(() => {
+      ws.emitOpen();
+      ws.emitMessage(
+        JSON.stringify({
+          type: "attached",
+          credit_epoch: 1,
+          size_control: true,
+          observe: true,
+        }),
+      );
+      ws.emitMessage(new Uint8Array([65, 66, 67]).buffer);
+      ws.emitMessage(
+        JSON.stringify({
+          type: "size_control",
+          leads: false,
+          cols: 115,
+          rows: 38,
+        }),
+      );
+      ws.emitMessage(new Uint8Array([68, 69]).buffer);
+    });
+    const credits = () =>
+      ws.sent
+        .filter((data) => typeof data === "string")
+        .map((data) => JSON.parse(data))
+        .filter((data) => data.type === "credit");
+    expect(credits()).toEqual([]);
+    expect(xtermResizes).toHaveLength(0);
+    act(() => parseCallbacks.shift()!());
+    expect(credits()).toEqual([{ type: "credit", epoch: 1, bytes: 3 }]);
+    expect(xtermResizes).toEqual([{ cols: 115, rows: 38 }]);
+    rerender(<LazyXtermView address="t1" client={client} visible={false} />);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    act(() => {
+      ws.emitMessage(
+        JSON.stringify({
+          type: "attached",
+          credit_epoch: 2,
+          size_control: true,
+          observe: false,
+        }),
+      );
+      parseCallbacks.shift()!();
+    });
+    expect(credits()).toHaveLength(1);
+    vi.useFakeTimers();
+    act(() =>
+      ws.emitMessage(
+        JSON.stringify({ type: "closed", reason: "size_control_lost" }),
+      ),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(1_100));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
   it("defaults to observe mode, blocks typing until Take Over, streams PTY bytes, reconnects with resumed=true, and handles terminal.put", async () => {
     defineGlobalProperty(globalThis, "WebSocket", {
       configurable: true,

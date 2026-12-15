@@ -820,6 +820,7 @@ export function HerdrCoreWorkbench({
       );
     return (
       <TerminalWorkspace
+        key={JSON.stringify([projectKey, coreId])}
         storageKey={projectKey}
         onOpenWorkItem={onOpenWorkItem}
         coreId={coreId}

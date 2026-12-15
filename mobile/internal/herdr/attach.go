@@ -52,8 +52,15 @@ type AttachCallbacks struct {
 	OnError       func(err error)
 }
 
+type preferredSize struct {
+	Cols int `json:"cols"`
+	Rows int `json:"rows"`
+}
+
 // ControlFrame represents a JSON control message sent over the live attach WebSocket.
 type ControlFrame struct {
+	Size *preferredSize `json:"size,omitempty"`
+
 	Type    string   `json:"type"`
 	Text    string   `json:"text,omitempty"`
 	Keys    []string `json:"keys,omitempty"`
@@ -73,6 +80,7 @@ type AttachClient struct {
 	paintRows int // owned by the WebSocket read loop
 
 	mu                    sync.Mutex
+	sizeControl           bool
 	mode                  AttachMode
 	ws                    *wsConn
 	cancel                context.CancelFunc
@@ -426,11 +434,15 @@ func (a *AttachClient) Resize(_ context.Context, cols, rows int) error {
 	a.mu.Lock()
 	a.opts.Cols = cols
 	a.opts.Rows = rows
+	negotiated := a.sizeControl
 	mode := a.mode
 	ws := a.ws
 	a.mu.Unlock()
 
 	if mode == AttachModeWebSocket && ws != nil {
+		if negotiated {
+			return a.writeControl(ws, ControlFrame{Type: "facts", Size: &preferredSize{Cols: cols, Rows: rows}})
+		}
 		return a.writeControl(ws, ControlFrame{Type: "resize", Cols: cols, Rows: rows})
 	}
 	return nil
@@ -596,6 +608,7 @@ func (a *AttachClient) readWebSocketOnce(ctx context.Context, ws *wsConn) {
 		_ = ws.Close()
 		a.mu.Lock()
 		if a.ws == ws {
+			a.sizeControl = false
 			a.ws = nil
 		}
 		a.resolvePendingModeLocked(ErrNotConnected, nil)
@@ -663,6 +676,8 @@ func (a *AttachClient) handleTextFrame(payload []byte) bool {
 		Reason   string          `json:"reason"`
 		Code     string          `json:"code"`
 		Message  string          `json:"message"`
+
+		SizeControl bool `json:"size_control"`
 	}
 	if err := json.Unmarshal(payload, &env); err != nil || env.Type == "" {
 		a.emitOutput(AttachOutput{
@@ -675,10 +690,11 @@ func (a *AttachClient) handleTextFrame(payload []byte) bool {
 	switch strings.ToLower(strings.TrimSpace(env.Type)) {
 	case "attached":
 		a.mu.Lock()
-		if env.Cols > 0 {
+		a.sizeControl = env.SizeControl
+		if !env.SizeControl && env.Cols > 0 {
 			a.opts.Cols = env.Cols
 		}
-		if env.Rows > 0 {
+		if !env.SizeControl && env.Rows > 0 {
 			a.opts.Rows = env.Rows
 		}
 		a.paintRows = a.opts.Rows
@@ -701,6 +717,11 @@ func (a *AttachClient) handleTextFrame(payload []byte) bool {
 		a.mu.Unlock()
 		if env.Terminal != nil && (env.Terminal.Status != nil || env.Terminal.OSCStatus != nil) && a.cb.OnStatus != nil {
 			a.cb.OnStatus(env.Terminal.EffectiveStatus())
+		}
+	case "size_control":
+		if env.Rows > 0 && env.Cols > 0 {
+			// Preserve the phone's preferred grid for the next focus/reconnect.
+			a.paintRows = env.Rows
 		}
 	case "resize":
 		if env.Cols > 0 && env.Rows > 0 {

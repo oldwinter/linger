@@ -410,6 +410,7 @@ type ReadResult struct {
 
 // TerminalAttachParams are parameters for `terminal.attach`.
 type TerminalAttachParams struct {
+	SizeControl         bool     `json:"size_control,omitempty"`
 	Caller              *string  `json:"caller,omitempty"`
 	Cols                uint16   `json:"cols"`
 	Display             *Display `json:"display,omitempty"`
@@ -423,6 +424,7 @@ type TerminalAttachParams struct {
 
 // AttachResult is returned by `terminal.attach`.
 type AttachResult struct {
+	SizeControl         bool     `json:"size_control,omitempty"`
 	AutomaticInput      bool     `json:"automatic_input"`
 	Channel             uint32   `json:"channel"`
 	ResizeNotifications bool     `json:"resize_notifications"`

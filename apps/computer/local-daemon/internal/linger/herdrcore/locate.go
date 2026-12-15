@@ -79,7 +79,7 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 		Socket:      socket,
 		Session:     session,
 		Transport:   transport,
-		stateSocket: socket,
+		stateSocket: resolveStateSocketForOS(goos, environment, session),
 	}, true
 }
 
@@ -102,7 +102,7 @@ func isValidSessionName(session string) bool {
 	return true
 }
 
-// SocketPath returns herdr-core's Unix socket path from HC_SOCKET, else
+// SocketPath checks HC_SOCKET first, then the current core's runtime socket, else
 // $XDG_STATE_HOME/herdr-core/<session>/<session>.sock, else
 // $HOME/.local/state/herdr-core/<session>/<session>.sock.
 func SocketPath(environment map[string]string) string {
@@ -110,6 +110,16 @@ func SocketPath(environment map[string]string) string {
 		return path
 	}
 	session := SessionName(environment)
+	run := strings.TrimSpace(environment["XDG_RUNTIME_DIR"])
+	if run == "" && runtime.GOOS == "linux" {
+		run = fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+	if filepath.IsAbs(run) {
+		socket := filepath.Join(run, "herdr-core", session+".sock")
+		if validateUnixSocket(socket) == nil {
+			return socket
+		}
+	}
 	if state := strings.TrimSpace(environment["XDG_STATE_HOME"]); filepath.IsAbs(state) {
 		return filepath.Join(state, "herdr-core", session, session+".sock")
 	}

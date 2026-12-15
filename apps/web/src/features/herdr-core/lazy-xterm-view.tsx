@@ -53,6 +53,7 @@ import type {
 import { useHerdrClipboard } from "./use-herdr-clipboard";
 import {
   isApplePlatform,
+  preferredGrid,
   startXtermAttachSession,
   type FitAddonLike,
   type LandedFileNotice,
@@ -60,6 +61,7 @@ import {
   type SearchAddonLike,
   type XtermLike,
 } from "./xterm-attach-session";
+import type { terminalRenderer } from "./terminal-webgl";
 import { isTerminalControl } from "./terminal-project";
 import {
   resolveXtermSearchDecorations,
@@ -226,30 +228,8 @@ export function LazyXtermView({
   }, []);
 
   const refitNow = useCallback(() => {
-    const host = hostRef.current;
-    const fit = fitRef.current;
-    const term = termRef.current;
-    if (!host || !fit || !term || !host.clientWidth || !host.clientHeight) {
-      return;
-    }
-    const prevCols = term.cols;
-    const prevRows = term.rows;
-    try {
-      fit.fit();
-    } catch {
-      return;
-    }
-    if (
-      !observeRef.current &&
-      (term.cols !== prevCols || term.rows !== prevRows)
-    ) {
-      sendControl({
-        type: "resize",
-        cols: term.cols,
-        rows: term.rows,
-      });
-    }
-  }, [sendControl]);
+    fitRef.current?.fit();
+  }, []);
 
   const applyFontSizeToTerminal = useCallback(
     (nextSize: number, showBadge: boolean) => {
@@ -444,9 +424,11 @@ export function LazyXtermView({
   }, [openSearch, zoomIn, zoomOut, resetZoom]);
 
   const prevVisibleRef = useRef(visible);
+  const rendererRef = useRef<ReturnType<typeof terminalRenderer> | null>(null);
   useEffect(() => {
     const wasVisible = prevVisibleRef.current;
     prevVisibleRef.current = visible;
+    rendererRef.current?.show(visible);
     if (!wasVisible && visible) {
       const refit = () => {
         refitNow();
@@ -479,19 +461,11 @@ export function LazyXtermView({
     setObserve(nextObserve);
     setObserveNudge(false);
     setErrorText(null);
-    const fit = fitRef.current;
     const term = termRef.current;
-    if (!nextObserve && fit) {
-      try {
-        fit.fit();
-      } catch {
-        // Ignore fit metrics errors when container has not painted yet.
-      }
-    }
     sendControl({
       type: "mode",
       observe: nextObserve,
-      ...(term ? { cols: term.cols, rows: term.rows } : {}),
+      ...preferredGrid(fitRef.current, term),
     });
     if (!nextObserve) {
       sendControl({ type: "focus", focused: true });
@@ -508,19 +482,11 @@ export function LazyXtermView({
     onModeChange?.(!nextObserve);
     setObserveNudge(false);
     setErrorText(null);
-    const fit = fitRef.current;
     const term = termRef.current;
-    if (!nextObserve && fit) {
-      try {
-        fit.fit();
-      } catch {
-        // Ignore fit metrics errors when container has not painted yet.
-      }
-    }
     sendControl({
       type: "mode",
       observe: nextObserve,
-      ...(term ? { cols: term.cols, rows: term.rows } : {}),
+      ...preferredGrid(fitRef.current, term),
     });
     if (!nextObserve) {
       sendControl({ type: "focus", focused: true });
@@ -661,6 +627,8 @@ export function LazyXtermView({
         wsRef,
         termRef,
         fitRef,
+        rendererRef,
+        visibleRef: prevVisibleRef,
         searchAddonRef,
         observeRef,
         focusRef,

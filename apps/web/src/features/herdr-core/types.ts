@@ -368,6 +368,10 @@ export interface HerdrAppParsedDoc {
 }
 
 export type HerdrCoreAttachClientMessage =
+  | { readonly type: "credit"; readonly epoch: number; readonly bytes: number }
+  | ({
+      readonly type: "facts";
+    } & import("@linger/service-kit/herdr-viewer").HerdrViewerFacts)
   | { readonly type: "resize"; readonly cols: number; readonly rows: number }
   | {
       readonly type: "mode";
@@ -385,7 +389,15 @@ export type HerdrCoreAttachClientMessage =
 
 export type HerdrCoreAttachServerMessage =
   | {
+      readonly type: "size_control";
+      readonly cols: number;
+      readonly rows: number;
+      readonly leads: boolean;
+    }
+  | {
       readonly type: "attached";
+      readonly credit_epoch?: number;
+      readonly size_control?: boolean;
       readonly terminal?: HerdrCoreTerminal;
       readonly cols?: number;
       readonly rows?: number;

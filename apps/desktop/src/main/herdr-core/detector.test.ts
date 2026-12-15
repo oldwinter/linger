@@ -80,3 +80,22 @@ describe("probeHerdrCoreFast Windows state detection (#951)", () => {
     expect(result.running).toBe(false);
   });
 });
+
+it("uses an available runtime socket while respecting explicit and legacy paths", () => {
+  const env = {
+    HC_SESSION: "grid",
+    XDG_RUNTIME_DIR: "/run/user/271",
+    XDG_STATE_HOME: "/state",
+  };
+  const socket = "/run/user/271/herdr-core/grid.sock";
+  const detect = (isSocket: (p: string) => boolean, override?: string) =>
+    probeHerdrCoreFast({
+      platform: "linux",
+      homeDir: "/home/viewer",
+      env: { ...env, HC_SOCKET: override },
+      isSocket,
+    }).socketPath;
+  expect(detect((p) => p === socket)).toBe(socket);
+  expect(detect(() => false)).toBe("/state/herdr-core/grid/grid.sock");
+  expect(detect(() => true, "/custom/hc.sock")).toBe("/custom/hc.sock");
+});

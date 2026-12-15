@@ -40,47 +40,12 @@ type fakeHerdrCoreAttachRecord struct {
 	Conn   *fakeFramedPeer
 }
 
-type fakeFramedPeer struct {
-	conn    net.Conn
-	writeMu sync.Mutex
-	channel uint32
-
-	mu       sync.Mutex
-	received []herdrcore.Frame
-	closed   chan struct{}
-	once     sync.Once
-}
-
-func (p *fakeFramedPeer) sendFrame(kind herdrcore.FrameKind, payload []byte) error {
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-	return herdrcore.WriteFrame(p.conn, herdrcore.Frame{
-		Channel: p.channel,
-		Kind:    kind,
-		Payload: payload,
-	})
-}
-
-func (p *fakeFramedPeer) close() {
-	p.once.Do(func() {
-		close(p.closed)
-		_ = p.conn.Close()
-	})
-}
-
-func (p *fakeFramedPeer) snapshotFrames() []herdrcore.Frame {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	out := make([]herdrcore.Frame, len(p.received))
-	copy(out, p.received)
-	return out
-}
-
 // fakeHerdrCoreServer serves newline JSON-RPC and framed binary PTY attach
 // sessions in memory over net.Pipe, so tests are deterministic and work across
 // platforms with -race.
 type fakeHerdrCoreServer struct {
-	t *testing.T
+	features []string
+	t        *testing.T
 
 	mu               sync.Mutex
 	terminals        map[string]herdrcore.Terminal
@@ -179,6 +144,7 @@ func (s *fakeHerdrCoreServer) serveConn(conn net.Conn) {
 			"id":      req.ID,
 			"result": herdrcore.HelloResult{
 				Core:       herdrcore.CoreInfo{ID: "core-fake", Name: "fake"},
+				Features:   s.features,
 				Framed:     params.Framed,
 				Generation: herdrcore.ProtocolGeneration,
 				Version:    "0.1.21",
@@ -250,6 +216,7 @@ func (s *fakeHerdrCoreServer) serveFramed(conn net.Conn, reader *bufio.Reader) {
 					"result": herdrcore.AttachResult{
 						Channel:             ch,
 						ResizeNotifications: params.ResizeNotifications,
+						SizeControl:         params.SizeControl,
 						Terminal:            term,
 					},
 				})
@@ -799,7 +766,7 @@ func TestHerdrCoreStatusKindFeatureGatingAndSerialization(t *testing.T) {
 		commands: []protocol.Command{{
 			Type:            protocol.CommandRunnerWelcome,
 			ConnectionEpoch: 1,
-			ServiceFeatures: []string{serviceFeatureHerdrCoreV1, serviceFeatureHerdrCoreStatusKind},
+			ServiceFeatures: []string{serviceFeatureHerdrCoreV1, serviceFeatureHerdrCoreStatusKind, serviceFeatureHerdrCoreViewer},
 		}},
 		wait: release,
 	}
@@ -822,7 +789,7 @@ func TestHerdrCoreStatusKindFeatureGatingAndSerialization(t *testing.T) {
 	waitCondition(t, func() bool {
 		d.connectionMu.Lock()
 		defer d.connectionMu.Unlock()
-		return d.diagnosticsStream == stream && d.herdrCoreV1.Load() && d.herdrCoreStatusKind.Load()
+		return d.diagnosticsStream == stream && d.herdrCoreV1.Load() && d.herdrCoreStatusKind.Load() && d.herdrCoreViewer.Load()
 	})
 
 	statusMS := uint64(1732670400000)
@@ -876,8 +843,8 @@ func TestHerdrCoreStatusKindFeatureGatingAndSerialization(t *testing.T) {
 
 	close(release)
 	<-connDone
-	if d.herdrCoreStatusKind.Load() {
-		t.Fatal("herdrCoreStatusKind was not cleared after disconnect")
+	if d.herdrCoreStatusKind.Load() || d.herdrCoreViewer.Load() {
+		t.Fatal("herdrCoreStatusKind or herdrCoreViewer was not cleared after disconnect")
 	}
 }
 

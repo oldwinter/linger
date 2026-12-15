@@ -44,6 +44,8 @@ Because a Local Computer Daemon can outlive its Agent Service release during des
 - **`herdr_core_stream`**:
   - Advertised by Agent Service once it supports multiplexed binary PTY attach tunnels bridging Daemon `AttachSession` channels to WebSocket clients.
   - The Daemon opens framed `terminal.attach` streams only when `runner.welcome.service_features` includes `herdr_core_stream`.
+- **`herdr_core_viewer_v1`**:
+  - The Agent Service can forward parser credit, display facts and ordered grid changes. The Daemon enables each extension only for an opted-in viewer. An older Daemon can ignore these requests. The client waits for the corresponding field on `attached` before using it.
 - **`herdr_core_status_kind`**:
   - Advertised by Agent Service once it decodes optional OSC 7501 `status.kind` (`permission`, `question`, `auth`) on `runner.herdr_core_event` frames.
   - The Daemon includes `status.kind` on `runner.herdr_core_event` only when `runner.welcome.service_features` includes `herdr_core_status_kind`, keeping older Agent Services compatible. When forwarding to an older TeamHub that rejects `status.kind` with HTTP 400, Agent Service drops `kind` and retries once so `status.msg` and the event still land.
@@ -170,9 +172,11 @@ After sending plain newline-delimited JSON-RPC `{"jsonrpc":"2.0","id":0,"method"
 | `4`  | `FOCUS`           | `u8` (`0` = unfocused, `1` = focused)                                                                                             | Client -> Core                                                                                                   |
 | `5`  | `FACTS`           | Stream metadata updates                                                                                                           | Bidirectional                                                                                                    |
 | `6`  | `AUTOMATIC_INPUT` | Automated input bytes when `AttachResult.automatic_input == true`                                                                 | Client -> Core                                                                                                   |
+| `7`  | `SIZE_CONTROL`    | `u16 LE cols`, `u16 LE rows`, `u8 flags` (bit 0 marks the leader)                                                                 | Core -> viewer before repaint                                                                                    |
 
 ### 7.2 Observe vs. Take Over, Reconnects, and File Drop (`terminal.put`)
 
+- **Negotiated sizing**: With `size_control=true`, the bridge checks the core's hello features and the attach result. Only a confirmed `attached.size_control` switches the client to ordered grid markers. The viewer reports its preferred size and display details (`fg`, `bg`, `cursor`, device-pixel `cell`) through `FACTS`. A focus or input event can transfer leadership. Merely fitting a follower never takes over. A `size_control_lost` close triggers renegotiation. The following resize behavior applies to legacy streams.
 - **Default Observe Mode**: Web Workbench and Mobile open `terminal.attach` with `observe: true, resize_notifications: true, history: <N>`. Observers never resize the underlying PTY or send keystrokes; when an active viewer resizes the terminal, `herdr-core` sends a `RESIZE(cols, rows)` frame immediately before the replacement screen paint so the remote xterm.js canvas matches the exact geometry.
 - **Explicit Take Over**: Clicking "Take Over" opens an interactive attach (`observe: false`) that forwards keystrokes as `DATA` frames, viewport changes as `RESIZE` frames, and focus transitions as `FOCUS` frames.
 - **Seamless Reconnect (`resumed: true`)**: After a dropped WebSocket or Runner Gateway reconnect, the client reattaches with `resumed: true` so `herdr-core` defers resizing the terminal until the viewer is active again, avoiding sudden reflows across multiple devices.
@@ -190,8 +194,10 @@ End-to-end PTY streaming across NATed Local Computers uses a dedicated outbound 
 2. **Outbound rendezvous dial**: The Daemon opens a framed `herdrcore.AttachSession` (passing `resumed` and `resize_notifications` through to `terminal.attach`), dials outbound to `<gateway-ws-origin>/v1/runner-gateway/herdr-core-stream?session_id=<id>` authenticating with its Runner Bearer token (verified server-side against `runner_id` and active `connection_epoch`), and returns `{ "status": "accepted", "session_id": "<id>" }` to the `computer_tool` call.
 3. **Dedicated WebSocket framing**:
    - **Binary frames**: raw PTY byte streams (`DATA`). When `observe: true`, the relay enforces read-only isolation server-side and drops any client binary input until mode switches to interactive.
-   - **JSON text frames (Client -> Server)**: `{ "type": "resize" | "mode" | "put" | "ping", ... }`
-   - **JSON text frames (Server -> Client)**: `{ "type": "attached" | "resize" | "status" | "put_result" | "closed" | "error" | "pong", ... }`
+   - **JSON text frames (Client -> Server)**: `{ "type": "resize" | "mode" | "put" | "ping" | "focus" | "credit" | "facts", ... }`
+   - **JSON text frames (Server -> Client)**: `{ "type": "attached" | "resize" | "size_control" | "status" | "put_result" | "closed" | "error" | "pong", ... }`
+
+With `client_credit=true` and a positive `attached.credit_epoch`, the viewer acknowledges binary bytes after xterm parses them using `{"type":"credit","epoch":1,"bytes":16384}`. Each channel replacement starts a new epoch. Late or excessive acknowledgements are discarded. A throttled viewer can exhaust the core's send window even when the WebSocket write buffer is empty. Without a negotiated epoch, the bridge continues to return credit on transport writes or drain.
 
 ## 8. `hc` / `herdr-core` Permission Guardrail
 
@@ -219,8 +225,9 @@ Terminals launched or adopted by Linger carry free-form `herdr-core` labels (nev
 
 `herdr-core` provides `doc.get` and `doc.set` (opaque JSON values up to 1 MiB, CAS `version` counter, emits `type: "doc"` events across subscribers).
 
-- Linger stores workbench metadata (pinned terminal groups, room-to-terminal bindings, last viewed layout) under its own dedicated document namespace (for example `linger-workbench`), NEVER overwriting `herdr-app`'s own document keys.
-- Writes always perform read-modify-write CAS (`doc.get` -> transform -> `doc.set(version)`) and retry cleanly on `conflict` (`data.kind = "conflict"`), allowing multiple Linger clients and `herdr-app` to stay synchronized in real time via `events.subscribe`.
+- The workbench stores project tabs, split geometry and selections under `linger-workbench` with schema 1 and a `layouts` map keyed by account, tenant and Computer. Local ownership receipts stay on the device. A missing scope is seeded from local storage. A missing service or unrecognized document keeps the local fallback available.
+- While open, the workbench checks the document every 15 seconds. Writes use the last read version, preserve unrelated scopes and skip intermediate drag positions. On conflict the client rereads the document, takes remote changes to existing tabs and preserves locally opened terminals.
+- A kept terminal with a replacement PID can be reopened read-only when its core, address and creation time still match. The public terminal record exposes `keep`. It does not attest that screen restoration (`restore_screen`) or agent resume (OSC 7577) succeeded. The badge describes those capabilities conditionally.
 
 ## 10. Execution Fabric
 

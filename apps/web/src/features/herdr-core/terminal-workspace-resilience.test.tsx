@@ -294,6 +294,7 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
 
     const term = sampleTerminal({
       address: "live-shell",
+      keep: true,
       cwd: "/workspace/linger",
       pid: 77,
     });
@@ -339,6 +340,9 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     await waitFor(() =>
       expect(document.querySelector(".xterm-helper-textarea")).not.toBeNull(),
     );
+    expect(
+      screen.getByRole("button", { name: "Auto-restart" }),
+    ).toHaveAccessibleDescription(/restore_screen.*OSC 7577/);
     const xtermInput = document.querySelector<HTMLTextAreaElement>(
       ".xterm-helper-textarea",
     )!;
@@ -538,6 +542,42 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     }));
     localStorage.setItem("linger.theme", "light");
     expect(detectDocumentTheme()).toBe("light");
+  });
+
+  it("attaches a restarted kept terminal as an observer even with a saved grant", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    const term = sampleTerminal({ address: "t-kept", keep: true, pid: 303 });
+    const old = paneFor("core-1", { ...term, pid: 102 }, true);
+    localStorage.setItem(
+      "test.kept.layout",
+      JSON.stringify(addPane(emptyLayout, old)),
+    );
+    const client = createMockClient();
+    renderWithQuery(
+      <TerminalWorkspace
+        client={client}
+        coreId="core-1"
+        error={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={vi.fn()}
+        renderLaunch={() => null}
+        renderList={() => null}
+        storageKey="test.kept"
+        terminals={[term]}
+        visible={[term]}
+      />,
+    );
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(client.buildAttachWsUrl).toHaveBeenCalledWith(
+      expect.objectContaining({ address: term.address, observe: true }),
+    );
+    expect(screen.getByTestId("herdr-take-over-toggle")).toHaveTextContent(
+      "Take Over",
+    );
   });
 
   it("wires Take Over / Release control across Changes, Transcript, and live Xterm panes (#1204)", async () => {

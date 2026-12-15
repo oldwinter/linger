@@ -1,3 +1,7 @@
+import {
+  HerdrViewerCredit,
+  viewerFacts,
+} from "@linger/service-kit/herdr-viewer";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
@@ -38,6 +42,7 @@ const MAX_PUT_BASE64_LENGTH = 1_500_000;
 const DRAIN_POLL_INTERVAL_MS = 25;
 const DAEMON_CONTROL_TYPES = new Set([
   "attached",
+  "size_control",
   "resize",
   "status",
   "put_result",
@@ -60,6 +65,8 @@ export interface HerdrCoreAttachTokenClaims {
   readonly history: number;
   readonly events?: boolean;
   readonly resumed?: boolean;
+  readonly client_credit?: boolean;
+  readonly size_control?: boolean;
   readonly exp: number;
 }
 
@@ -421,6 +428,8 @@ class AttachRelaySession {
   #cols: number;
   #rows: number;
   #attachedSent = false;
+  readonly #credit = new HerdrViewerCredit();
+  #sizeControl = false;
   #closed = false;
   #daemonPaused = false;
   #joinTimer?: ReturnType<typeof setTimeout>;
@@ -517,6 +526,8 @@ class AttachRelaySession {
           history: this.claims.history,
           resumed: Boolean(this.claims.resumed),
           resize_notifications: true,
+          ...(this.claims.client_credit ? { client_credit: true } : {}),
+          ...(this.claims.size_control ? { size_control: true } : {}),
         },
         deadlineMs: this.#daemonJoinTimeoutMs,
         signal: this.#abort.signal,
@@ -607,6 +618,22 @@ class AttachRelaySession {
     }
 
     switch (parsed.type) {
+      case "credit": {
+        const bytes = this.#credit.acknowledge(parsed);
+        if (bytes)
+          this.#sendDaemonControl({
+            type: "credit",
+            epoch: this.#credit.epoch,
+            bytes,
+          });
+        return;
+      }
+      case "facts": {
+        const facts = viewerFacts(parsed);
+        if (this.#sizeControl && facts)
+          this.#sendDaemonControl({ type: "facts", ...facts });
+        return;
+      }
       case "ping":
         this.#sendClientControl({ type: "pong" });
         return;
@@ -715,7 +742,11 @@ class AttachRelaySession {
         }
         this.#cols = cols;
         this.#rows = rows;
-        this.#sendDaemonControl({ type: "resize", cols, rows });
+        this.#sendDaemonControl(
+          this.#sizeControl
+            ? { type: "facts", size: { cols, rows } }
+            : { type: "resize", cols, rows },
+        );
         return;
       }
       case "put": {
@@ -788,7 +819,15 @@ class AttachRelaySession {
         this.closeWithReason("slow_consumer");
         return;
       }
-      this.#clientWs.send(rawDataToBuffer(data), { binary: true }, (err) => {
+      const bytes = rawDataToBuffer(data);
+      if (this.#credit.epoch) {
+        this.#credit.outstanding += bytes.length;
+        if (this.#credit.outstanding > this.#clientHardLimitBytes) {
+          this.closeWithReason("slow_consumer");
+          return;
+        }
+      }
+      this.#clientWs.send(bytes, { binary: true }, (err) => {
         if (err) this.#teardown("client_write_error");
       });
       if (this.#clientWs.bufferedAmount >= this.#clientHighWaterBytes) {
@@ -830,7 +869,12 @@ class AttachRelaySession {
     ) {
       return;
     }
+    if (parsed.type === "size_control" && !this.#sizeControl) return;
     if (parsed.type === "attached") {
+      this.#credit.reset(this.claims.client_credit && parsed.credit_epoch);
+      this.#sizeControl = Boolean(
+        this.claims.size_control && parsed.size_control === true,
+      );
       this.#attachedSent = true;
       if (typeof parsed.observe === "boolean") {
         this.#observe = parsed.observe;
@@ -1002,6 +1046,10 @@ function isValidAttachClaims(
     Number.isInteger(value.history) &&
     value.history >= 0 &&
     value.history <= 10_000 &&
+    (value.client_credit === undefined ||
+      typeof value.client_credit === "boolean") &&
+    (value.size_control === undefined ||
+      typeof value.size_control === "boolean") &&
     (value.resumed === undefined || typeof value.resumed === "boolean") &&
     typeof value.exp === "number" &&
     Number.isSafeInteger(value.exp) &&

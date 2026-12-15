@@ -584,6 +584,12 @@ func TestAttachHerdrCoreTerminalStopStreamsClosesBothSidesAndExits(t *testing.T)
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstreamClosed := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		encoded, _, _ := strings.Cut(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), ".")
+		data, err := base64.RawURLEncoding.DecodeString(encoded)
+		var claims HerdrCoreAttachTokenClaims
+		if err != nil || json.Unmarshal(data, &claims) != nil || !claims.ClientCredit || !claims.SizeControl {
+			t.Error("missing viewer capabilities on signed attach")
+		}
 		if r.URL.Path != herdrCoreAttachWSPath {
 			http.NotFound(w, r)
 			return
@@ -645,7 +651,7 @@ func TestAttachHerdrCoreTerminalStopStreamsClosesBothSidesAndExits(t *testing.T)
 	teamhubServer := httptest.NewServer(engine)
 	defer teamhubServer.Close()
 
-	wsURL := "ws" + strings.TrimPrefix(teamhubServer.URL, "http") + "/api/v1/computers/comp-1/herdr-core/attach?address=t1"
+	wsURL := "ws" + strings.TrimPrefix(teamhubServer.URL, "http") + "/api/v1/computers/comp-1/herdr-core/attach?address=t1&client_credit=true&size_control=true"
 	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("dial attach WS: %v", err)
