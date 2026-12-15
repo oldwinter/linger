@@ -3,6 +3,7 @@ package worldradio
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -135,6 +136,134 @@ func TestUpstreamGuardRedirectChecksAndHopLimit(t *testing.T) {
 		}
 		if !errors.Is(err, ErrTooManyRedirects) {
 			t.Fatalf("err = %v, want ErrTooManyRedirects", err)
+		}
+	})
+}
+
+type staticAirGapChecker bool
+
+func (s staticAirGapChecker) IsAirGapped() bool {
+	return bool(s)
+}
+
+func TestUpstreamGuardTUNFakeIPPolicy(t *testing.T) {
+	t.Run("allows DNS-resolved 198.18.x.x for public domain when TUN Fake-IP interface is active", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		var dialedAddr string
+		guard := NewUpstreamGuard(SSRFClientOptions{
+			LookupNetIP: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("198.18.0.28")}, nil
+			},
+			HasTUNFakeIPInterface: func() bool { return true },
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				dialedAddr = address
+				return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+			},
+		})
+		if _, err := guard.ValidateURL("http://stream.zeno.fm/jazz"); err != nil {
+			t.Fatalf("ValidateURL(public domain) failed: %v", err)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://stream.zeno.fm/jazz", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := guard.NewHTTPClient().Do(req)
+		if err != nil {
+			t.Fatalf("client.Do under active TUN Fake-IP failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if dialedAddr != "198.18.0.28:80" {
+			t.Fatalf("dialedAddr = %q, want 198.18.0.28:80", dialedAddr)
+		}
+	})
+
+	t.Run("blocks DNS-resolved 198.18.x.x when no TUN Fake-IP interface exists", func(t *testing.T) {
+		guard := NewUpstreamGuard(SSRFClientOptions{
+			LookupNetIP: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("198.18.0.28")}, nil
+			},
+			HasTUNFakeIPInterface: func() bool { return false },
+		})
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://stream.zeno.fm/jazz", nil)
+		resp, err := guard.NewHTTPClient().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("err = %v, want ErrSSRFBlocked", err)
+		}
+	})
+
+	t.Run("blocks literal 198.18.x.x URL even when TUN Fake-IP interface is active", func(t *testing.T) {
+		guard := NewUpstreamGuard(SSRFClientOptions{
+			HasTUNFakeIPInterface: func() bool { return true },
+		})
+		if _, err := guard.ValidateURL("http://198.18.0.28:8000/stream"); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("ValidateURL(literal 198.18.0.28) = %v, want ErrSSRFBlocked", err)
+		}
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://198.18.0.28:8000/stream", nil)
+		resp, err := guard.NewHTTPClient().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("client.Do(literal 198.18.0.28) = %v, want ErrSSRFBlocked", err)
+		}
+	})
+
+	t.Run("blocks under Air-Gap mode even when TUN Fake-IP interface is active", func(t *testing.T) {
+		guard := NewUpstreamGuard(SSRFClientOptions{
+			AirGap: staticAirGapChecker(true),
+			LookupNetIP: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("198.18.0.28")}, nil
+			},
+			HasTUNFakeIPInterface: func() bool { return true },
+		})
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://stream.zeno.fm/jazz", nil)
+		resp, err := guard.NewHTTPClient().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, ErrAirGapped) {
+			t.Fatalf("err = %v, want ErrAirGapped", err)
+		}
+	})
+
+	t.Run("blocks mixed DNS reply containing IMDS IP alongside 198.18.x.x", func(t *testing.T) {
+		guard := NewUpstreamGuard(SSRFClientOptions{
+			LookupNetIP: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{
+					netip.MustParseAddr("198.18.0.28"),
+					netip.MustParseAddr("169.254.169.254"),
+				}, nil
+			},
+			HasTUNFakeIPInterface: func() bool { return true },
+		})
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://rebind.zeno.fm/jazz", nil)
+		resp, err := guard.NewHTTPClient().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("err = %v, want ErrSSRFBlocked", err)
+		}
+	})
+
+	t.Run("per-dial Control allows only exact resolved Fake-IP and blocks other 198.18 or private IPs", func(t *testing.T) {
+		ctrl := dialControlForAllowedFakeIPs(map[netip.Addr]struct{}{
+			netip.MustParseAddr("198.18.0.28"): {},
+		})
+		if err := ctrl("tcp4", "198.18.0.28:443", nil); err != nil {
+			t.Fatalf("expected resolved Fake-IP 198.18.0.28 to pass Control, got %v", err)
+		}
+		for _, blocked := range []string{"198.18.0.99:443", "169.254.169.254:80", "127.0.0.1:8000"} {
+			if err := ctrl("tcp4", blocked, nil); !errors.Is(err, ErrSSRFBlocked) {
+				t.Fatalf("Control(%q) = %v, want ErrSSRFBlocked", blocked, err)
+			}
 		}
 	})
 }

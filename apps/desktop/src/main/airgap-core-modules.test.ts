@@ -540,4 +540,91 @@ describe("Desktop AirgapController & CoreModulesController", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("reports external-connectors as running when WeChat/IM channels or external connections are active without iMessage (#1389)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-desktop-im-"));
+    try {
+      const ctx = makeContext(tmpDir);
+      let bindings: Array<{ enabled: boolean; runtime_status: string }> = [
+        { enabled: true, runtime_status: "connected" },
+      ];
+      let connections: Array<{ status: string }> = [];
+
+      const controller = new CoreModulesController({
+        resolveServerUrl: () => "http://127.0.0.1:4318",
+        resolveSessionCookie: async () => "session=test_cookie",
+        resolveTargets: () => ({
+          imessage: {
+            setModuleSuspended() {},
+            isRunning: () => false,
+          },
+        }),
+        fetchImpl: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.endsWith("/v0/channels")) {
+            return new Response(JSON.stringify({ available: true, bindings }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (url.endsWith("/v0/external-connections")) {
+            return new Response(JSON.stringify({ connections }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ disabled_ids: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      });
+
+      await controller.start(ctx);
+      await controller.refreshExternalConnectorsStatus();
+      expect(controller.getState().statuses["external-connectors"]).toBe(
+        "running",
+      );
+
+      // Disconnected IM channel + active third-party connector still shows running.
+      bindings = [{ enabled: true, runtime_status: "disconnected" }];
+      connections = [{ status: "active" }];
+      await controller.refreshExternalConnectorsStatus();
+      expect(controller.getState().statuses["external-connectors"]).toBe(
+        "running",
+      );
+
+      // Neither iMessage, active IM channel, nor active external connection -> standby.
+      connections = [{ status: "expired" }];
+      await controller.refreshExternalConnectorsStatus();
+      expect(controller.getState().statuses["external-connectors"]).toBe(
+        "standby",
+      );
+
+      // Reconnected WeChat -> running; Air-Gap -> paused_by_airgap; disabled -> off.
+      bindings = [{ enabled: true, runtime_status: "connected" }];
+      await controller.refreshExternalConnectorsStatus();
+      expect(controller.getState().statuses["external-connectors"]).toBe(
+        "running",
+      );
+
+      setDesktopAirgapEnabledFlag(true);
+      expect(controller.getState().statuses["external-connectors"]).toBe(
+        "paused_by_airgap",
+      );
+      setDesktopAirgapEnabledFlag(false);
+
+      await controller.setEnabled("external-connectors", false);
+      expect(controller.getState().statuses["external-connectors"]).toBe("off");
+
+      await controller.stop();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

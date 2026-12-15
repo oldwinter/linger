@@ -10,21 +10,60 @@ import type {
   TeachTaskDesktopHost,
 } from "./controller.js";
 
+const MIN_SCREEN_COORD = -100_000;
+const MAX_SCREEN_COORD = 100_000;
+
+const noNullChars = (value: string): boolean => !value.includes("\u0000");
+
+function isSafeHttpUrl(raw: string): boolean {
+  if (!noNullChars(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+const safeText = (max: number) =>
+  z.string().trim().max(max).refine(noNullChars, "Must not contain NUL bytes");
+
+const safeNonEmptyText = (max: number) =>
+  z
+    .string()
+    .trim()
+    .min(1)
+    .max(max)
+    .refine(noNullChars, "Must not contain NUL bytes");
+
+const safeHttpUrl = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2_048)
+  .refine(isSafeHttpUrl, "URL must be a valid http or https URL");
+
 const startOptionsSchema = z
   .object({
     mode: z.enum(["isolated_browser", "native_ax", "hybrid"]).optional(),
-    previewId: z.string().trim().min(1).max(128).optional(),
-    initialUrl: z.string().trim().min(1).max(2_048).optional(),
+    previewId: safeNonEmptyText(128).optional(),
+    initialUrl: safeHttpUrl.optional(),
   })
   .strict()
   .optional();
 
-const previewIdSchema = z.union([z.string().trim().min(1).max(128), z.null()]);
+const previewIdSchema = z.union([safeNonEmptyText(128), z.null()]);
+
+const screenCoordSchema = z
+  .number()
+  .finite()
+  .min(MIN_SCREEN_COORD)
+  .max(MAX_SCREEN_COORD);
 
 const nativePointSchema = z
   .object({
-    x: z.number().finite(),
-    y: z.number().finite(),
+    x: screenCoordSchema,
+    y: screenCoordSchema,
     kind: z.enum(["click", "checkpoint"]).optional(),
   })
   .strict();
@@ -40,13 +79,13 @@ const manualStepSchema = z
       "shortcut",
       "checkpoint",
     ]),
-    appName: z.string().trim().min(1).max(80).optional(),
-    windowTitle: z.string().trim().max(240).optional(),
-    url: z.string().trim().max(2_048).optional(),
-    targetLabel: z.string().trim().min(1).max(200),
-    targetRole: z.string().trim().max(64).optional(),
-    targetSelectorHint: z.string().trim().max(200).optional(),
-    inputType: z.string().trim().max(40).optional(),
+    appName: safeNonEmptyText(80).optional(),
+    windowTitle: safeText(240).optional(),
+    url: safeHttpUrl.optional(),
+    targetLabel: safeNonEmptyText(200),
+    targetRole: safeText(64).optional(),
+    targetSelectorHint: safeText(200).optional(),
+    inputType: safeText(40).optional(),
     inputKind: z
       .enum([
         "text",
@@ -59,7 +98,11 @@ const manualStepSchema = z
         "file",
       ])
       .optional(),
-    value: z.string().max(400).optional(),
+    value: z
+      .string()
+      .max(400)
+      .refine(noNullChars, "Must not contain NUL bytes")
+      .optional(),
     isSecure: z.boolean().optional(),
   })
   .strict();

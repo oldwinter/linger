@@ -16,6 +16,7 @@ export interface DesktopAirgapHost extends Module {
 
 export interface DesktopCoreModulesHost extends Module {
   getState(): DesktopCoreModulesState;
+  refreshExternalConnectorsStatus?(): Promise<boolean>;
   setEnabled(
     moduleId: CoreModuleId,
     enabled: boolean,
@@ -73,7 +74,10 @@ export function registerAirgapAndCoreModulesIpc(
   }
 
   if (coreModules) {
-    handleMainFrame(IPC.coreModulesState, () => coreModules.getState());
+    handleMainFrame(IPC.coreModulesState, async () => {
+      await coreModules.refreshExternalConnectorsStatus?.().catch(() => false);
+      return coreModules.getState();
+    });
     handleMainFrame(IPC.coreModulesSet, (payload) => {
       const parsed = coreModuleSetInput.parse(payload);
       return coreModules.setEnabled(parsed.moduleId, parsed.enabled);

@@ -18,14 +18,15 @@ import (
 )
 
 const (
-	openKitchenCDPTimeout       = 2500 * time.Millisecond
-	maxOpenKitchenFrameBytes    = 192 * 1024
-	openKitchenJPEGQuality      = 58
-	openKitchenJPEGQualityLow   = 36
-	openKitchenMaxInputTextLen  = 512
-	openKitchenMaxCoord         = 4096
-	openKitchenMaxScrollDelta   = 4000
-	openKitchenMaxCDPTargetsLen = 512 * 1024
+	openKitchenCDPTimeout         = 2500 * time.Millisecond
+	maxOpenKitchenFrameBytes      = 192 * 1024
+	openKitchenJPEGQuality        = 58
+	openKitchenJPEGQualityLow     = 36
+	openKitchenMaxInputTextLen    = 512
+	openKitchenMaxCoord           = 4096
+	openKitchenMaxScrollDelta     = 4000
+	openKitchenMaxCDPTargetsLen   = 512 * 1024
+	openKitchenMaxCDPMessageBytes = 4 * 1024 * 1024
 )
 
 type openKitchenCapturedFrame struct {
@@ -59,7 +60,20 @@ type cdpPageTarget struct {
 	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 }
 
-func discoverOpenKitchenPageTarget(ctx context.Context, browserEndpoint string) (*cdpPageTarget, error) {
+func isAllowedOpenKitchenCDPTargetURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if strings.EqualFold(trimmed, "about:blank") {
+		return true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	return (scheme == "http" || scheme == "https") && parsed.Host != ""
+}
+
+func listOpenKitchenCDPTargets(ctx context.Context, browserEndpoint string) ([]cdpPageTarget, error) {
 	if strings.TrimSpace(browserEndpoint) == "" {
 		return nil, errors.New("browser endpoint is empty")
 	}
@@ -81,26 +95,39 @@ func discoverOpenKitchenPageTarget(ctx context.Context, browserEndpoint string) 
 	if err := json.NewDecoder(io.LimitReader(resp.Body, openKitchenMaxCDPTargetsLen)).Decode(&targets); err != nil {
 		return nil, err
 	}
+	return targets, nil
+}
+
+func selectOpenKitchenPageTarget(targets []cdpPageTarget) (*cdpPageTarget, error) {
 	var fallback *cdpPageTarget
 	for i := range targets {
 		t := &targets[i]
 		if t.Type != "page" || t.WebSocketDebuggerURL == "" {
 			continue
 		}
-		if strings.HasPrefix(t.URL, "devtools://") || strings.HasPrefix(t.URL, "chrome-extension://") {
+		if !isAllowedOpenKitchenCDPTargetURL(t.URL) {
 			continue
 		}
-		if fallback == nil {
-			fallback = t
+		if strings.EqualFold(strings.TrimSpace(t.URL), "about:blank") {
+			if fallback == nil {
+				fallback = t
+			}
+			continue
 		}
-		if t.URL != "" && t.URL != "about:blank" {
-			return t, nil
-		}
+		return t, nil
 	}
 	if fallback != nil {
 		return fallback, nil
 	}
 	return nil, errors.New("no active browser page target")
+}
+
+func discoverOpenKitchenPageTarget(ctx context.Context, browserEndpoint string) (*cdpPageTarget, error) {
+	targets, err := listOpenKitchenCDPTargets(ctx, browserEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	return selectOpenKitchenPageTarget(targets)
 }
 
 func setCDPConnDeadline(conn *websocket.Conn, deadline time.Time) {
@@ -116,7 +143,7 @@ func openKitchenCDPCall(ctx context.Context, wsURL string, method string, params
 		return nil, err
 	}
 	defer conn.Close()
-	conn.SetReadLimit(4 * 1024 * 1024)
+	conn.SetReadLimit(openKitchenMaxCDPMessageBytes)
 	if deadline, ok := callCtx.Deadline(); ok {
 		setCDPConnDeadline(conn, deadline)
 	}
@@ -168,7 +195,7 @@ func captureOpenKitchenFrame(ctx context.Context, browserEndpoint string) (*open
 		return nil, err
 	}
 	defer conn.Close()
-	conn.SetReadLimit(4 * 1024 * 1024)
+	conn.SetReadLimit(openKitchenMaxCDPMessageBytes)
 	if deadline, ok := callCtx.Deadline(); ok {
 		setCDPConnDeadline(conn, deadline)
 	}
@@ -291,6 +318,7 @@ func dispatchOpenKitchenInput(ctx context.Context, browserEndpoint string, input
 		return err
 	}
 	defer conn.Close()
+	conn.SetReadLimit(openKitchenMaxCDPMessageBytes)
 	if deadline, ok := callCtx.Deadline(); ok {
 		setCDPConnDeadline(conn, deadline)
 	}
@@ -401,10 +429,18 @@ func inspectOpenKitchenCookieDomains(ctx context.Context, browserEndpoint string
 	return counts, nil
 }
 
-// clearOpenKitchenSiteViaCDP clears cookies and site storage for domain inside
-// a running managed browser without touching other domains.
-func clearOpenKitchenSiteViaCDP(ctx context.Context, browserEndpoint, domain string) error {
-	target, err := discoverOpenKitchenPageTarget(ctx, browserEndpoint)
+// clearOpenKitchenSiteViaCDP clears cookies and site storage for domain and all
+// discovered matching subdomains inside a running managed browser without
+// touching other domains.
+func clearOpenKitchenSiteViaCDP(ctx context.Context, browserEndpoint, domain string, extraOrigins ...string) error {
+	if !isValidRFC1123Domain(domain) {
+		return errors.New("invalid site domain")
+	}
+	targets, err := listOpenKitchenCDPTargets(ctx, browserEndpoint)
+	if err != nil {
+		return err
+	}
+	target, err := selectOpenKitchenPageTarget(targets)
 	if err != nil {
 		return err
 	}
@@ -415,50 +451,112 @@ func clearOpenKitchenSiteViaCDP(ctx context.Context, browserEndpoint, domain str
 		return err
 	}
 	defer conn.Close()
+	conn.SetReadLimit(openKitchenMaxCDPMessageBytes)
 	if deadline, ok := callCtx.Deadline(); ok {
 		setCDPConnDeadline(conn, deadline)
 	}
+
+	seenOrigins := map[string]bool{}
+	origins := make([]string, 0, 8)
+	addOrigin := func(rawOrigin string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(rawOrigin), "/")
+		if trimmed == "" {
+			return
+		}
+		parsed, pErr := url.Parse(trimmed)
+		if pErr != nil {
+			return
+		}
+		scheme := strings.ToLower(parsed.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return
+		}
+		host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+		if !hostMatchesManagedDomain(host, domain) {
+			return
+		}
+		normalized := scheme + "://" + formatOriginHostPort(scheme, host, parsed.Port())
+		if seenOrigins[normalized] {
+			return
+		}
+		seenOrigins[normalized] = true
+		origins = append(origins, normalized)
+	}
+
+	addOrigin("https://" + domain)
+	addOrigin("https://www." + domain)
+	addOrigin("http://" + domain)
+	addOrigin("http://www." + domain)
+	for _, t := range targets {
+		addOrigin(t.URL)
+	}
+	for _, extra := range extraOrigins {
+		addOrigin(extra)
+	}
+
 	nextID := 1
-	for _, origin := range []string{
-		"https://" + domain,
-		"https://www." + domain,
-		"http://" + domain,
-	} {
+	// Discover any active frame/worker/tab targets matching the domain via CDP.
+	if targetRaw, tErr := sendCDPCommandOnConn(conn, nextID, "Target.getTargets", nil); tErr == nil {
+		var targetReply struct {
+			TargetInfos []struct {
+				URL string `json:"url"`
+			} `json:"targetInfos"`
+		}
+		if json.Unmarshal(targetRaw, &targetReply) == nil {
+			for _, info := range targetReply.TargetInfos {
+				addOrigin(info.URL)
+			}
+		}
+	}
+	nextID++
+
+	// Enumerate cookies first so subdomain cookie hosts are also cleared from
+	// localStorage / IndexedDB / Service Workers / Cache Storage.
+	type cdpCookie struct {
+		Name       string `json:"name"`
+		Domain     string `json:"domain"`
+		Path       string `json:"path"`
+		SourcePort int    `json:"sourcePort"`
+	}
+	var matchedCookies []cdpCookie
+	if raw, cErr := sendCDPCommandOnConn(conn, nextID, "Network.getAllCookies", nil); cErr == nil {
+		var payload struct {
+			Cookies []cdpCookie `json:"cookies"`
+		}
+		if json.Unmarshal(raw, &payload) == nil {
+			for _, cookie := range payload.Cookies {
+				cookieHost := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cookie.Domain)), ".")
+				if hostMatchesManagedDomain(cookieHost, domain) {
+					matchedCookies = append(matchedCookies, cookie)
+					addOrigin("https://" + cookieHost)
+					addOrigin("http://" + cookieHost)
+					if cookie.SourcePort > 0 && cookie.SourcePort != 80 && cookie.SourcePort != 443 {
+						addOrigin(fmt.Sprintf("https://%s:%d", cookieHost, cookie.SourcePort))
+						addOrigin(fmt.Sprintf("http://%s:%d", cookieHost, cookie.SourcePort))
+					}
+				}
+			}
+		}
+	}
+	nextID++
+
+	for _, origin := range origins {
 		_, _ = sendCDPCommandOnConn(conn, nextID, "Storage.clearDataForOrigin", map[string]any{
 			"origin":       origin,
 			"storageTypes": "cookies,local_storage,indexeddb,cache_storage,service_workers",
 		})
 		nextID++
 	}
-	// Delete any subdomain cookies that match the registrable domain.
-	raw, err := sendCDPCommandOnConn(conn, nextID, "Network.getAllCookies", nil)
-	nextID++
-	if err != nil {
-		return nil
-	}
-	var payload struct {
-		Cookies []struct {
-			Name   string `json:"name"`
-			Domain string `json:"domain"`
-			Path   string `json:"path"`
-		} `json:"cookies"`
-	}
-	if json.Unmarshal(raw, &payload) != nil {
-		return nil
-	}
-	for _, cookie := range payload.Cookies {
-		cookieHost := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cookie.Domain)), ".")
-		if cookieHost == domain || strings.HasSuffix(cookieHost, "."+domain) {
-			params := map[string]any{
-				"name":   cookie.Name,
-				"domain": cookie.Domain,
-			}
-			if cookie.Path != "" {
-				params["path"] = cookie.Path
-			}
-			_, _ = sendCDPCommandOnConn(conn, nextID, "Network.deleteCookies", params)
-			nextID++
+	for _, cookie := range matchedCookies {
+		params := map[string]any{
+			"name":   cookie.Name,
+			"domain": cookie.Domain,
 		}
+		if cookie.Path != "" {
+			params["path"] = cookie.Path
+		}
+		_, _ = sendCDPCommandOnConn(conn, nextID, "Network.deleteCookies", params)
+		nextID++
 	}
 	return nil
 }

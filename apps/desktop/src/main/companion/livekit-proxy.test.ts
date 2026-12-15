@@ -193,5 +193,62 @@ describe("CompanionGateway document routes and LiveKit proxy", () => {
       validated: true,
       path: "/rtc/validate?access_token=jwt-token-placeholder-value",
     });
+
+    // #1408: Unissued arbitrary 16+ char access_token must be rejected with 401.
+    const forgedTokenRes = await httpReq(
+      listenPort,
+      "GET",
+      "/companion/v1/livekit-rtc/rtc/validate?access_token=0123456789abcdef",
+    );
+    expect(forgedTokenRes.status).toBe(401);
+
+    // #1408: Non-GET HTTP methods (POST /twirp, DELETE /internal/metrics) are blocked even with valid auth.
+    const postTwirpRes = await httpReq(
+      listenPort,
+      "POST",
+      "/companion/v1/livekit-rtc/twirp/livekit.RoomService/ListRooms?access_token=jwt-token-placeholder-value",
+      { "content-type": "application/json" },
+      "{}",
+    );
+    expect(postTwirpRes.status).toBe(405);
+
+    const deleteMetricsRes = await httpReq(
+      listenPort,
+      "DELETE",
+      "/companion/v1/livekit-rtc/internal/metrics?access_token=jwt-token-placeholder-value",
+    );
+    expect(deleteMetricsRes.status).toBe(405);
+
+    // #1408: Non-allowlisted GET paths are blocked with 403.
+    for (const forbiddenPath of [
+      "/companion/v1/livekit-rtc/internal/metrics?access_token=jwt-token-placeholder-value",
+      "/companion/v1/livekit-rtc/twirp/livekit.RoomService/ListRooms?access_token=jwt-token-placeholder-value",
+      "/companion/v1/livekit-rtc/rtc/extra?access_token=jwt-token-placeholder-value",
+      "/companion/v1/livekit-rtc/?access_token=jwt-token-placeholder-value",
+    ]) {
+      const res = await httpReq(listenPort, "GET", forbiddenPath);
+      expect(res.status, forbiddenPath).toBe(403);
+    }
+
+    // #1408: Encoded traversal is rejected before upstream forwarding.
+    const traversalRes = await httpReq(
+      listenPort,
+      "GET",
+      "/companion/v1/livekit-rtc/rtc/%2e%2e/metrics?access_token=jwt-token-placeholder-value",
+    );
+    expect([400, 403]).toContain(traversalRes.status);
+
+    // #1408: Revoking the paired device immediately invalidates previously issued LiveKit credentials.
+    const devices = pairing.listDevices();
+    expect(devices).toHaveLength(1);
+    pairing.revokeDevice(devices[0]!.device_id);
+    gateway.revokeDeviceConnections(devices[0]!.device_id);
+
+    const revokedRes = await httpReq(
+      listenPort,
+      "GET",
+      "/companion/v1/livekit-rtc/rtc/validate?access_token=jwt-token-placeholder-value",
+    );
+    expect(revokedRes.status).toBe(401);
   });
 });

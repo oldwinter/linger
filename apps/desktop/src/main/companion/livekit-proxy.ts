@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import http, {
   type IncomingMessage,
   type OutgoingHttpHeaders,
@@ -6,11 +7,119 @@ import http, {
 import https from "node:https";
 import type { Duplex } from "node:stream";
 
+const LIVEKIT_CREDENTIAL_TTL_MS = 2 * 60 * 60 * 1000;
+const LIVEKIT_CREDENTIAL_MAX_ENTRIES = 256;
+
+const ALLOWED_LIVEKIT_HTTP_PATHS: ReadonlySet<string> = new Set([
+  "/rtc",
+  "/rtc/validate",
+]);
+
+const ALLOWED_LIVEKIT_WS_PATHS: ReadonlySet<string> = new Set(["/rtc"]);
+
+interface IssuedLiveKitCredential {
+  readonly digest: Buffer;
+  readonly deviceId: string;
+  readonly expiresAt: number;
+}
+
+/**
+ * Tracks LiveKit credentials issued via authenticated Companion voice-session
+ * requests, binding each credential to its paired deviceId using keyed
+ * HMAC-SHA256 digests so unauthenticated callers and revoked devices cannot
+ * reach the local LiveKit signaling server.
+ */
+export class LiveKitCredentialRegistry {
+  readonly #hmacKey = randomBytes(32);
+  readonly #entries = new Map<string, IssuedLiveKitCredential>();
+
+  #digest(credential: string): Buffer {
+    return createHmac("sha256", this.#hmacKey).update(credential).digest();
+  }
+
+  #prune(now: number): void {
+    for (const [key, entry] of this.#entries) {
+      if (entry.expiresAt <= now) {
+        this.#entries.delete(key);
+      }
+    }
+  }
+
+  register(
+    credential: string,
+    deviceId: string,
+    ttlMs = LIVEKIT_CREDENTIAL_TTL_MS,
+  ): void {
+    const trimmed = credential.trim();
+    if (!trimmed || !deviceId) return;
+    const now = Date.now();
+    this.#prune(now);
+    const digest = this.#digest(trimmed);
+    const key = digest.toString("hex");
+    if (this.#entries.has(key)) {
+      this.#entries.delete(key);
+    } else if (this.#entries.size >= LIVEKIT_CREDENTIAL_MAX_ENTRIES) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest !== undefined) {
+        this.#entries.delete(oldest);
+      }
+    }
+    this.#entries.set(key, {
+      digest,
+      deviceId,
+      expiresAt: now + ttlMs,
+    });
+  }
+
+  verify(
+    rawToken: string,
+    isDeviceActive: (deviceId: string) => boolean,
+  ): string | undefined {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return undefined;
+    const now = Date.now();
+    const candidate = this.#digest(trimmed);
+    const key = candidate.toString("hex");
+    const entry = this.#entries.get(key);
+    if (!entry) return undefined;
+    if (
+      entry.expiresAt <= now ||
+      entry.digest.length !== candidate.length ||
+      !timingSafeEqual(entry.digest, candidate)
+    ) {
+      this.#entries.delete(key);
+      return undefined;
+    }
+    if (!isDeviceActive(entry.deviceId)) {
+      this.#entries.delete(key);
+      return undefined;
+    }
+    return entry.deviceId;
+  }
+
+  revokeDevice(deviceId: string): void {
+    for (const [key, entry] of this.#entries) {
+      if (entry.deviceId === deviceId) {
+        this.#entries.delete(key);
+      }
+    }
+  }
+
+  clear(): void {
+    this.#entries.clear();
+  }
+}
+
 export interface LiveKitProxyDeps {
   readonly tls: boolean;
   readonly getTargetUrl: () => string | undefined;
   readonly setTargetUrl: (url: string) => void;
   readonly authenticateBearer: (req: IncomingMessage) => string | undefined;
+  readonly registerIssuedCredential?: (
+    credential: string,
+    deviceId: string,
+  ) => void;
+  readonly verifyAccessToken: (token: string) => string | undefined;
   readonly buildUpstreamHeaders: (
     req: IncomingMessage,
     upstreamHost: string,
@@ -81,6 +190,7 @@ export function rewriteLoopbackLiveKitCredentials(
   requestHost: string | undefined,
   tls: boolean,
   onTargetDiscovered: (targetUrl: string) => void,
+  onCredentialIssued?: (credential: string) => void,
 ): Buffer {
   const trimmedHost = requestHost?.trim();
   if (!trimmedHost) return rawBody;
@@ -101,6 +211,9 @@ export function rewriteLoopbackLiveKitCredentials(
     if (scheme !== "ws:" && scheme !== "wss:") return rawBody;
 
     onTargetDiscovered(`${scheme}//${endpointUrl.host}`);
+    if (typeof parsed.credential === "string" && parsed.credential.trim()) {
+      onCredentialIssued?.(parsed.credential.trim());
+    }
     const proxyScheme = tls ? "wss:" : "ws:";
     const basePath = endpointUrl.pathname.replace(/\/+$/u, "");
     parsed.endpoint = `${proxyScheme}//${trimmedHost}/companion/v1/livekit-rtc${basePath}`;
@@ -116,7 +229,11 @@ export function pipeRewrittenVoiceCredentials(
   outHeaders: OutgoingHttpHeaders,
   requestHost: string | undefined,
   cleanup: () => void,
-  deps: Pick<LiveKitProxyDeps, "tls" | "setTargetUrl" | "writeError">,
+  deps: Pick<
+    LiveKitProxyDeps,
+    "tls" | "setTargetUrl" | "writeError" | "registerIssuedCredential"
+  >,
+  deviceId?: string,
 ): void {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -148,6 +265,9 @@ export function pipeRewrittenVoiceCredentials(
       requestHost,
       deps.tls,
       deps.setTargetUrl,
+      deviceId
+        ? (credential) => deps.registerIssuedCredential?.(credential, deviceId)
+        : undefined,
     );
     delete outHeaders["transfer-encoding"];
     outHeaders["content-length"] = Buffer.byteLength(rewritten);
@@ -160,21 +280,38 @@ export function pipeRewrittenVoiceCredentials(
   });
 }
 
+function resolveAllowedLiveKitSubPath(
+  pathname: string,
+  allowedPaths: ReadonlySet<string>,
+): string | undefined {
+  if (
+    !pathname.startsWith("/companion/v1/livekit-rtc") ||
+    pathname.includes("..") ||
+    pathname.includes("\\") ||
+    pathname.includes("%") ||
+    pathname.includes("\0")
+  ) {
+    return undefined;
+  }
+  const subPath = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
+  return allowedPaths.has(subPath) ? subPath : undefined;
+}
+
 function authenticateLiveKitProxyRequest(
   req: IncomingMessage,
   search: string,
-  authenticateBearer: (req: IncomingMessage) => string | undefined,
+  deps: Pick<LiveKitProxyDeps, "authenticateBearer" | "verifyAccessToken">,
 ): string | undefined {
-  const deviceId = authenticateBearer(req);
+  const deviceId = deps.authenticateBearer(req);
   if (deviceId) return deviceId;
   const params = new URLSearchParams(
     search.startsWith("?") ? search.slice(1) : search,
   );
   const accessToken = params.get("access_token")?.trim();
-  if (accessToken && accessToken.length >= 16) {
-    return "livekit-rtc";
+  if (!accessToken) {
+    return undefined;
   }
-  return undefined;
+  return deps.verifyAccessToken(accessToken);
 }
 
 export function handleLiveKitHttpProxy(
@@ -184,17 +321,36 @@ export function handleLiveKitHttpProxy(
   search: string,
   deps: LiveKitProxyDeps,
 ): void {
-  const deviceId = authenticateLiveKitProxyRequest(
-    req,
-    search,
-    deps.authenticateBearer,
-  );
+  const deviceId = authenticateLiveKitProxyRequest(req, search, deps);
   if (!deviceId) {
     deps.writeError(
       res,
       401,
       "UNAUTHORIZED",
-      "Valid companion token or LiveKit access_token required.",
+      "Valid companion token or issued LiveKit access_token required.",
+    );
+    return;
+  }
+  const method = (req.method ?? "GET").toUpperCase();
+  if (method !== "GET") {
+    deps.writeError(
+      res,
+      405,
+      "METHOD_NOT_ALLOWED",
+      "Only GET requests are allowed on the LiveKit signaling proxy.",
+    );
+    return;
+  }
+  const subPath = resolveAllowedLiveKitSubPath(
+    pathname,
+    ALLOWED_LIVEKIT_HTTP_PATHS,
+  );
+  if (!subPath) {
+    deps.writeError(
+      res,
+      403,
+      "FORBIDDEN_PATH",
+      "Only LiveKit /rtc and /rtc/validate endpoints are accessible.",
     );
     return;
   }
@@ -208,7 +364,6 @@ export function handleLiveKitHttpProxy(
     );
     return;
   }
-  const subPath = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
   const isHttps = target.protocol === "https:" || target.protocol === "wss:";
   const requester = isHttps ? https.request : http.request;
   const upstreamHeaders = deps.buildUpstreamHeaders(req, target.host, {});
@@ -216,7 +371,7 @@ export function handleLiveKitHttpProxy(
     protocol: isHttps ? "https:" : "http:",
     hostname: target.hostname,
     port: target.port || (isHttps ? 443 : 80),
-    method: req.method ?? "GET",
+    method: "GET",
     path: `${subPath}${search}`,
     headers: upstreamHeaders,
   });
@@ -261,7 +416,7 @@ export function handleLiveKitHttpProxy(
     cleanup();
     if (!res.writableEnded) upstreamReq.destroy();
   });
-  req.pipe(upstreamReq);
+  upstreamReq.end();
 }
 
 export function handleLiveKitUpgrade(
@@ -272,13 +427,22 @@ export function handleLiveKitUpgrade(
   search: string,
   deps: LiveKitProxyDeps,
 ): void {
-  const deviceId = authenticateLiveKitProxyRequest(
-    req,
-    search,
-    deps.authenticateBearer,
-  );
+  const deviceId = authenticateLiveKitProxyRequest(req, search, deps);
   if (!deviceId) {
     deps.rejectUpgrade(socket, 401, "Unauthorized");
+    return;
+  }
+  const method = (req.method ?? "GET").toUpperCase();
+  if (method !== "GET") {
+    deps.rejectUpgrade(socket, 405, "Method Not Allowed");
+    return;
+  }
+  const subPath = resolveAllowedLiveKitSubPath(
+    pathname,
+    ALLOWED_LIVEKIT_WS_PATHS,
+  );
+  if (!subPath) {
+    deps.rejectUpgrade(socket, 403, "Forbidden");
     return;
   }
   const target = resolveLoopbackLiveKitTarget(deps.getTargetUrl());
@@ -288,7 +452,6 @@ export function handleLiveKitUpgrade(
   }
   if (socket.destroyed) return;
 
-  const subPath = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
   const isHttps = target.protocol === "https:" || target.protocol === "wss:";
   const requester = isHttps ? https.request : http.request;
   const upstreamHeaders = deps.buildUpstreamHeaders(req, target.host, {
@@ -300,7 +463,7 @@ export function handleLiveKitUpgrade(
     protocol: isHttps ? "https:" : "http:",
     hostname: target.hostname,
     port: target.port || (isHttps ? 443 : 80),
-    method: req.method ?? "GET",
+    method: "GET",
     path: `${subPath}${search}`,
     headers: upstreamHeaders,
     agent: false,

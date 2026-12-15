@@ -148,4 +148,40 @@ describe("TeachTaskRecorder session lifecycle", () => {
     expect(withAnchors).toHaveLength(2);
     recorder.dispose();
   });
+
+  it("preserves secret_masked inputKind when coalescing a masked input with a follow-up plain text input (#1527)", () => {
+    let now = 5_000;
+    const recorder = new TeachTaskRecorder({ now: () => now });
+    recorder.start();
+
+    recorder.appendStep({
+      kind: "input",
+      source: "browser_dom",
+      appName: "Isolated Browser",
+      url: "https://app.example.com/settings",
+      targetLabel: "Note",
+      targetSelectorHint: 'input[name="note"]',
+      rawValue: "sk-proj-secret1234567890abcdef",
+    });
+    expect(recorder.getSnapshot().steps[0]!.inputKind).toBe("secret_masked");
+
+    now += 500;
+    recorder.appendStep({
+      kind: "input",
+      source: "browser_dom",
+      appName: "Isolated Browser",
+      url: "https://app.example.com/settings",
+      targetLabel: "Note",
+      targetSelectorHint: 'input[name="note"]',
+      inputType: "text",
+      rawValue: "harmless edit",
+    });
+
+    const snap = recorder.getSnapshot();
+    expect(snap.steps).toHaveLength(1);
+    expect(snap.steps[0]!.masked).toBe(true);
+    expect(snap.steps[0]!.inputKind).toBe("secret_masked");
+    expect(snap.steps[0]!.valueSummary).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+    recorder.dispose();
+  });
 });

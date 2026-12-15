@@ -1,6 +1,13 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { IPC } from "../shared/api.js";
+import type { OpenKitchenSnapshot } from "../shared/open-kitchen-api.js";
+import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import { rejectForbiddenKeys } from "./desktop-ipc-sanitizers.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
 import {
@@ -8,7 +15,10 @@ import {
   normalizeOpenKitchenSnapshot,
   normalizeProfileSitesSnapshot,
 } from "./open-kitchen.js";
-import type { DaemonControlRequester } from "./local-vaults.js";
+import {
+  resolveDaemonControlSocketPath,
+  type DaemonControlRequester,
+} from "./local-vaults.js";
 
 describe("OpenKitchenBridge & Desktop IPC", () => {
   it("normalizes daemon snake_case snapshots with optional-pack and Flight Mode enrichment", () => {
@@ -221,7 +231,207 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     expect(() =>
       handlers.get(IPC.openKitchenClearSiteSession)!("https://bad/path"),
     ).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenStopSession)!("foo%00bar"),
+    ).toThrow();
+    expect(() => handlers.get(IPC.openKitchenStopSession)!("..")).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenStopSession)!("foo..bar"),
+    ).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenClearSiteSession)!("______.com"),
+    ).toThrow();
 
     cleanup();
+  });
+
+  it("delivers >1 MiB multi-session SSE snapshots, drops out-of-order enrichment, and resets subscriptions on navigation/destroy (#1526)", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ok-sse-"));
+    const sockPath = resolveDaemonControlSocketPath(stateDir, process.platform);
+    fs.mkdirSync(path.dirname(sockPath), { recursive: true });
+
+    let sseResponse: http.ServerResponse | undefined;
+    const server = http.createServer((req, res) => {
+      if (req.url === "/open-kitchen/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        });
+        res.flushHeaders();
+        sseResponse = res;
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(sockPath, () => resolve());
+    });
+
+    try {
+      const pendingPackResolvers: Array<(val: OptionalPackState) => void> = [];
+      let enrichCall = 0;
+      const bridge = new OpenKitchenBridge({
+        requestDaemon: async () => ({ status: 200, body: { ok: true } }),
+        resolveStateDirectory: () => stateDir,
+        platform: process.platform,
+        resolveComputerUsePackState: () => {
+          enrichCall += 1;
+          if (enrichCall === 2 || enrichCall === 3) {
+            return new Promise<OptionalPackState>((resolve) => {
+              pendingPackResolvers.push(resolve);
+            });
+          }
+          return Promise.resolve("installed");
+        },
+        isAirgapEnabled: () => false,
+      });
+
+      const delivered: OpenKitchenSnapshot[] = [];
+      bridge.startEventStream((snap) => {
+        delivered.push(snap);
+        return true;
+      });
+
+      await vi.waitFor(() => {
+        expect(sseResponse).toBeDefined();
+      });
+
+      // 1) Multi-session >1.5 MiB snapshot (3 concurrent sessions with ~520 KiB frames each) must NOT be dropped.
+      const bigFrame = `data:image/jpeg;base64,${"A".repeat(520 * 1024)}`;
+      const multiSessionPayload = JSON.stringify({
+        available: true,
+        pack_installed: true,
+        airgap_enabled: false,
+        active_session_id: "op-1",
+        updated_at: "2026-12-15T00:00:00Z",
+        sessions: [
+          {
+            session_id: "op-1",
+            state: "browsing",
+            frame_seq: 1,
+            frame_data_url: bigFrame,
+          },
+          {
+            session_id: "op-2",
+            state: "browsing",
+            frame_seq: 1,
+            frame_data_url: bigFrame,
+          },
+          {
+            session_id: "op-3",
+            state: "browsing",
+            frame_seq: 1,
+            frame_data_url: bigFrame,
+          },
+        ],
+      });
+      expect(multiSessionPayload.length).toBeGreaterThan(1_500_000);
+      sseResponse!.write(`event: snapshot\ndata: ${multiSessionPayload}\n\n`);
+
+      await vi.waitFor(() => {
+        expect(delivered).toHaveLength(1);
+      });
+      expect(delivered[0]!.sessions).toHaveLength(3);
+
+      // 2) Out-of-order async enrichment: event #2 ("stopped") finishes before event #1 ("browsing").
+      sseResponse!.write(
+        `event: snapshot\ndata: ${JSON.stringify({
+          available: true,
+          pack_installed: true,
+          active_session_id: "op-1",
+          updated_at: "2026-12-15T00:00:01Z",
+          sessions: [{ session_id: "op-1", state: "browsing", frame_seq: 2 }],
+        })}\n\n`,
+      );
+      sseResponse!.write(
+        `event: snapshot\ndata: ${JSON.stringify({
+          available: true,
+          pack_installed: true,
+          active_session_id: "op-1",
+          updated_at: "2026-12-15T00:00:02Z",
+          sessions: [{ session_id: "op-1", state: "stopped", frame_seq: 3 }],
+        })}\n\n`,
+      );
+
+      await vi.waitFor(() => {
+        expect(pendingPackResolvers).toHaveLength(2);
+      });
+
+      // Resolve newer event (#2: stopped) FIRST, then stale event (#1: browsing).
+      pendingPackResolvers[1]!("installed");
+      await vi.waitFor(() => {
+        expect(delivered).toHaveLength(2);
+      });
+      pendingPackResolvers[0]!("installed");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(delivered).toHaveLength(2);
+      expect(delivered[1]!.sessions[0]!.state).toBe("stopped");
+
+      bridge.stopEventStream();
+
+      // 3) subscriberCount must reset on main-frame did-start-navigation and destroyed.
+      const wcListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+      const fakeWebContents = {
+        on(event: string, listener: (...args: unknown[]) => void) {
+          let set = wcListeners.get(event);
+          if (!set) {
+            set = new Set();
+            wcListeners.set(event, set);
+          }
+          set.add(listener);
+        },
+        removeListener(event: string, listener: (...args: unknown[]) => void) {
+          wcListeners.get(event)?.delete(listener);
+        },
+      };
+      const emitWc = (event: string, ...args: unknown[]) => {
+        for (const fn of wcListeners.get(event) ?? []) fn(...args);
+      };
+
+      const startSpy = vi.spyOn(bridge, "startEventStream");
+      const stopSpy = vi.spyOn(bridge, "stopEventStream");
+      const handlers = new Map<string, (...args: unknown[]) => unknown>();
+      const cleanup = registerOpenKitchenIpcHandlers(
+        (channel, handler) => handlers.set(channel, handler),
+        () => true,
+        rejectForbiddenKeys,
+        bridge,
+        () => fakeWebContents,
+      );
+
+      handlers.get(IPC.openKitchenSubscribe)!();
+      handlers.get(IPC.openKitchenSubscribe)!();
+      expect(startSpy).toHaveBeenCalledTimes(2);
+
+      // In-place SPA hash navigation must NOT drop subscriptions.
+      emitWc("did-start-navigation", {}, "https://app/room", true, true);
+      expect(stopSpy).not.toHaveBeenCalled();
+
+      // Full page reload resets subscriberCount to 0 and stops stream immediately.
+      emitWc("did-start-navigation", {}, "https://app/room", false, true);
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+
+      // Re-subscribe once, then destroy resets again.
+      handlers.get(IPC.openKitchenSubscribe)!();
+      emitWc("destroyed");
+      expect(stopSpy).toHaveBeenCalledTimes(2);
+
+      // After reset, a single subscribe + single unsubscribe stops cleanly (no leaked count).
+      handlers.get(IPC.openKitchenSubscribe)!();
+      handlers.get(IPC.openKitchenUnsubscribe)!();
+      expect(stopSpy).toHaveBeenCalledTimes(3);
+
+      cleanup();
+    } finally {
+      sseResponse?.end();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(stateDir, { recursive: true, force: true });
+      if (path.dirname(sockPath) !== stateDir) {
+        fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
+      }
+    }
   });
 });

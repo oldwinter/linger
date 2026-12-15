@@ -1,6 +1,6 @@
 import { operationHeaders, teamHubData } from "./http-client.js";
 import { createHash } from "node:crypto";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type {
@@ -244,13 +244,24 @@ async function saveAsset(
           context.cwd,
           named && named !== "." && named !== ".." ? named : fallbackFilename,
         );
-  if (path.resolve(output).split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+  const resolvedOutput = path.resolve(output);
+  if (resolvedOutput.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+    throw inputError(
+      `Refusing to write protected path ${output}; choose another path with -o.`,
+    );
+  }
+  const canonicalParent = await realpath(path.dirname(resolvedOutput));
+  const canonicalOutput = path.join(
+    canonicalParent,
+    path.basename(resolvedOutput),
+  );
+  if (canonicalOutput.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
     throw inputError(
       `Refusing to write protected path ${output}; choose another path with -o.`,
     );
   }
   // Never overwrite a local file.
-  await writeFile(output, bytes, { flag: "wx" }).catch(
+  await writeFile(canonicalOutput, bytes, { flag: "wx" }).catch(
     (error: NodeJS.ErrnoException) => {
       throw error.code === "EEXIST"
         ? inputError(`${output} already exists; choose another path with -o.`)

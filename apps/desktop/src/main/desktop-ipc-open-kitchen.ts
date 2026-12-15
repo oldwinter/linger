@@ -8,10 +8,8 @@ const sessionIdSchema = z
   .trim()
   .min(1)
   .max(160)
-  .refine(
-    (v) => !v.includes("\0") && !/[\r\n/\\]/.test(v),
-    "Invalid session ID",
-  );
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/, "Invalid session ID")
+  .refine((v) => !v.includes(".."), "Invalid session ID");
 
 const getStateOptionsSchema = z
   .object({
@@ -53,15 +51,24 @@ const takeoverInputSchema = z
   })
   .strict();
 
+const RFC1123_DOMAIN_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
 const domainSchema = z
   .string()
   .trim()
   .min(1)
   .max(253)
-  .refine(
-    (v) => !v.includes("\0") && !/[\s/\\?#@]/.test(v),
-    "Invalid site domain",
-  );
+  .transform((v) => v.replace(/^\.+/, "").toLowerCase())
+  .refine((v) => RFC1123_DOMAIN_RE.test(v), "Invalid site domain");
+
+interface ObservableWebContentsLike {
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  removeListener?: (
+    event: string,
+    listener: (...args: unknown[]) => void,
+  ) => unknown;
+}
 
 export function registerOpenKitchenIpcHandlers(
   handleMainFrame: (
@@ -71,10 +78,58 @@ export function registerOpenKitchenIpcHandlers(
   sendToWindow: (channel: string, payload: unknown) => boolean,
   rejectForbiddenKeys: (value: unknown) => unknown,
   bridge: OpenKitchenBridge | undefined,
+  getWebContents?: () => unknown,
 ): () => void {
   if (!bridge) return () => {};
 
   let subscriberCount = 0;
+  const observedContents = new WeakSet<object>();
+  const detachListeners: Array<() => void> = [];
+
+  const resetSubscriptions = () => {
+    subscriberCount = 0;
+    bridge.stopEventStream();
+  };
+
+  const observeReset = () => {
+    const contents = getWebContents?.() as
+      | ObservableWebContentsLike
+      | undefined;
+    if (
+      !contents ||
+      typeof contents !== "object" ||
+      typeof contents.on !== "function" ||
+      observedContents.has(contents)
+    ) {
+      return;
+    }
+    observedContents.add(contents);
+    const onNavigate = (
+      _event: unknown,
+      _url: unknown,
+      isInPlace: unknown,
+      isMainFrame: unknown,
+    ) => {
+      if (isMainFrame !== false && isInPlace !== true) {
+        resetSubscriptions();
+      }
+    };
+    const onDestroyed = () => {
+      resetSubscriptions();
+    };
+    const onRenderProcessGone = () => {
+      resetSubscriptions();
+    };
+    contents.on("did-start-navigation", onNavigate);
+    contents.on("destroyed", onDestroyed);
+    contents.on("render-process-gone", onRenderProcessGone);
+    detachListeners.push(() => {
+      contents.removeListener?.("did-start-navigation", onNavigate);
+      contents.removeListener?.("destroyed", onDestroyed);
+      contents.removeListener?.("render-process-gone", onRenderProcessGone);
+    });
+  };
+  observeReset();
 
   handleMainFrame(IPC.openKitchenGetState, (options) =>
     bridge.getState(
@@ -84,6 +139,7 @@ export function registerOpenKitchenIpcHandlers(
     ),
   );
   handleMainFrame(IPC.openKitchenSubscribe, () => {
+    observeReset();
     subscriberCount += 1;
     bridge.startEventStream((snapshot) =>
       sendToWindow(IPC.openKitchenEvent, snapshot),
@@ -125,7 +181,9 @@ export function registerOpenKitchenIpcHandlers(
   );
 
   return () => {
-    subscriberCount = 0;
-    bridge.stopEventStream();
+    for (const detach of detachListeners.splice(0)) {
+      detach();
+    }
+    resetSubscriptions();
   };
 }

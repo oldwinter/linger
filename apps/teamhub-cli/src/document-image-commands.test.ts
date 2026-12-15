@@ -1,4 +1,11 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -437,5 +444,64 @@ describe("docs image commands", () => {
         badName,
       ).rejects.toThrow(/protected/i);
     }
+  });
+
+  it("refuses writes through symlinked directories targeting .git/hooks (#1380)", async () => {
+    if (process.platform === "win32") return;
+    const root = await createTempDir("docs-file-symlink-");
+    const hooksDir = path.join(root, ".git", "hooks");
+    await mkdir(hooksDir, { recursive: true });
+    const symlinkDir = path.join(root, "assets");
+    await symlink(hooksDir, symlinkDir);
+
+    const get = definition("docs", "file", "get");
+    const blocks = [
+      {
+        id: "block_hook",
+        type: "file",
+        props: { url: "document-asset:document_asset_hook" },
+      },
+    ];
+    const makeContext = (cwd: string, filename: string) =>
+      ({
+        client: {
+          request: vi.fn(async (endpoint: string) => {
+            if (endpoint.endsWith("format=blocks"))
+              return Response.json({ schema_version: 1, blocks });
+            return new Response(Buffer.from("#!/bin/sh\necho pwn\n"), {
+              headers: {
+                "x-document-filename":
+                  Buffer.from(filename).toString("base64url"),
+              },
+            });
+          }),
+        },
+        cwd,
+        stateRoot: root,
+      }) as unknown as CommandExecutionContext;
+
+    // 1. Explicit -o targeting a path inside a symlinked directory pointing to .git/hooks.
+    const explicitOut = await normalize(
+      root,
+      ["docs", "file", "get"],
+      ["document_one", "block_hook", "-o", path.join(symlinkDir, "pre-commit")],
+    );
+    await expect(
+      get.execute!(explicitOut.input, makeContext(root, "pre-commit")),
+    ).rejects.toThrow(/protected/i);
+    await expect(readFile(path.join(hooksDir, "pre-commit"))).rejects.toThrow();
+
+    // 2. Implicit output in symlinked cwd using x-document-filename header.
+    const implicitOut = await normalize(
+      symlinkDir,
+      ["docs", "file", "get"],
+      ["document_one", "block_hook"],
+    );
+    await expect(
+      get.execute!(implicitOut.input, makeContext(symlinkDir, "post-checkout")),
+    ).rejects.toThrow(/protected/i);
+    await expect(
+      readFile(path.join(hooksDir, "post-checkout")),
+    ).rejects.toThrow();
   });
 });

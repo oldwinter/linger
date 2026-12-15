@@ -141,11 +141,10 @@ import type { WorkspaceGrantsModule } from "./workspace-grants.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
 import type { TailscaleMeshState } from "../shared/tailscale-mesh.js";
 import {
-  MAX_PINNED_CARD_HTML_BYTES,
-  MAX_PINNED_CARD_OPACITY,
-  MAX_PINNED_CARD_TITLE_CHARS,
-  MIN_PINNED_CARD_OPACITY,
-} from "../shared/pinned-cards.js";
+  pinnedCardIdInput,
+  pinnedCardOpenInput,
+  pinnedCardUpdateInput,
+} from "./pinned-cards-ipc-schema.js";
 import type { DesktopPinnedCardsHost } from "./pinned-cards.js";
 import { registerWorldRadioIpc } from "./world-radio/ipc.js";
 
@@ -178,51 +177,6 @@ const grantIdInput = z
   .min(1)
   .max(128)
   .refine(noControlChars, "Invalid grant id");
-const pinnedCardIdInput = z
-  .string()
-  .regex(/^[A-Za-z0-9_-]{1,128}$/, "Invalid pinned card id");
-const pinnedCardSizePresetInput = z.enum(["compact", "medium", "wide"]);
-const pinnedCardTitleInput = z
-  .string()
-  .trim()
-  .min(1)
-  .max(MAX_PINNED_CARD_TITLE_CHARS)
-  .refine(noControlChars, "Invalid pinned card title");
-const pinnedCardHtmlInput = z
-  .string()
-  .min(1)
-  .refine((v) => !v.includes("\u0000"), "Invalid HTML fragment")
-  .refine(
-    (v) => Buffer.byteLength(v, "utf8") <= MAX_PINNED_CARD_HTML_BYTES,
-    "HTML fragment exceeds 128 KiB",
-  );
-const pinnedCardOpacityInput = z
-  .number()
-  .finite()
-  .min(MIN_PINNED_CARD_OPACITY)
-  .max(MAX_PINNED_CARD_OPACITY);
-const pinnedCardOpenInput = z
-  .object({
-    widgetId: pinnedCardIdInput,
-    sourceRoomId: pinnedCardIdInput,
-    sourceMessageId: pinnedCardIdInput,
-    title: pinnedCardTitleInput,
-    htmlFragment: pinnedCardHtmlInput,
-    sizePreset: pinnedCardSizePresetInput.optional(),
-    opacity: pinnedCardOpacityInput.optional(),
-    alwaysOnTop: z.boolean().optional(),
-    replaceWidgetId: pinnedCardIdInput.optional(),
-  })
-  .strict();
-const pinnedCardUpdateInput = z
-  .object({
-    title: pinnedCardTitleInput.optional(),
-    htmlFragment: pinnedCardHtmlInput.optional(),
-    sizePreset: pinnedCardSizePresetInput.optional(),
-    opacity: pinnedCardOpacityInput.optional(),
-    alwaysOnTop: z.boolean().optional(),
-  })
-  .strict();
 // Electron's badge is a count on the app icon, so it takes only a small
 // non-negative integer.
 const badgeCountInput = z.number().int().min(0).max(1_000_000);

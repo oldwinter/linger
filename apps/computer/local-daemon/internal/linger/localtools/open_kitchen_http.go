@@ -5,13 +5,35 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const openKitchenMaxBodyBytes = 32 * 1024
+const (
+	openKitchenMaxBodyBytes  = 32 * 1024
+	openKitchenMaxSessionLen = 160
+)
+
+func isValidOpenKitchenSessionID(id string) bool {
+	if id == "" || len(id) > openKitchenMaxSessionLen {
+		return false
+	}
+	if strings.Contains(id, "..") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' && c != ':' {
+			return false
+		}
+	}
+	return true
+}
 
 // OpenKitchenHTTPHandler returns an owner-only HTTP handler mounted under
 // `/open-kitchen` on the Local Computer Daemon control socket.
@@ -106,8 +128,10 @@ func (m *Manager) handleOpenKitchenSessionAction(w http.ResponseWriter, r *http.
 		writeOpenKitchenError(w, http.StatusNotFound, "not_found", "Unknown Open Kitchen session route")
 		return
 	}
-	sessionID, err := url.PathUnescape(rawID)
-	if err != nil || strings.TrimSpace(sessionID) == "" {
+	// r.URL.Path is already unescaped by net/http; do not call url.PathUnescape
+	// a second time (which would turn %2500 into a NUL byte).
+	sessionID := rawID
+	if !isValidOpenKitchenSessionID(sessionID) {
 		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Invalid session ID")
 		return
 	}

@@ -24,6 +24,7 @@ import {
   MAX_PINNED_CARD_WINDOWS,
   PINNED_CARD_DIMENSIONS,
 } from "../shared/pinned-cards.js";
+import { pinnedCardOpenInput } from "./pinned-cards-ipc-schema.js";
 import {
   PINNED_CARD_CSP,
   PINNED_CARD_ORIGIN,
@@ -714,5 +715,53 @@ describe("PinnedCardWindowManager", () => {
     expect(html).toContain("Daily To-Do List");
     expect(html).not.toContain("lingerx://room/");
     expect(openedSources).toHaveLength(0);
+  });
+
+  it("validates standalone Live Panel empty source pairs in desktop IPC schema (#1497)", () => {
+    const standalone = pinnedCardOpenInput.safeParse({
+      widgetId: "lp_todo_1",
+      sourceRoomId: "",
+      sourceMessageId: "",
+      title: "Daily To-Do List",
+      htmlFragment: "<div>Checklist</div>",
+      sizePreset: "medium",
+    });
+    expect(standalone.success).toBe(true);
+
+    const sourced = pinnedCardOpenInput.safeParse({
+      widgetId: "pw_1",
+      sourceRoomId: "room_1",
+      sourceMessageId: "msg_1",
+      title: "Room Widget",
+      htmlFragment: "<div>Widget</div>",
+    });
+    expect(sourced.success).toBe(true);
+
+    const partialRoomOnly = pinnedCardOpenInput.safeParse({
+      widgetId: "lp_partial_1",
+      sourceRoomId: "room_1",
+      sourceMessageId: "",
+      title: "Partial",
+      htmlFragment: "<div>Bad</div>",
+    });
+    expect(partialRoomOnly.success).toBe(false);
+
+    const partialMsgOnly = pinnedCardOpenInput.safeParse({
+      widgetId: "lp_partial_2",
+      sourceRoomId: "",
+      sourceMessageId: "msg_1",
+      title: "Partial",
+      htmlFragment: "<div>Bad</div>",
+    });
+    expect(partialMsgOnly.success).toBe(false);
+
+    const invalidChars = pinnedCardOpenInput.safeParse({
+      widgetId: "lp_bad",
+      sourceRoomId: "../escape",
+      sourceMessageId: "msg_1",
+      title: "Bad",
+      htmlFragment: "<div>Bad</div>",
+    });
+    expect(invalidChars.success).toBe(false);
   });
 });
