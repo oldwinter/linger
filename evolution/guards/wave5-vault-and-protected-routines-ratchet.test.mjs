@@ -150,7 +150,10 @@ func (sc *SecretScrubber) ScrubJSONBytes(raw []byte) []byte {
   var v any
   if err := json.Unmarshal(raw, &v); err != nil { return sc.ScrubBytes(raw) }
   scrubbedVal, _ := sc.scrubJSONValue(v)
+  var buf bytes.Buffer
+  enc := json.NewEncoder(&buf)
   _ = enc.Encode(scrubbedVal)
+  out := buf.Bytes()
   return sc.ScrubBytes(out)
 }
 `,
@@ -748,133 +751,170 @@ func (s *Store) ClearAll() error {
         );
       },
     );
-
-    // 8. Round 39 (#1613) G50-M1..M12 structural blind-spot regression suite
-    // M1: helper forwarding handleVaultTool before runOpenKitchenBrowserCall
-    withTempRepo(
-      makeHardenedGuard50Fixture({
-        [GUARD50_FILES.manager]: `package localtools
-func (m *Mgr) dispatchVaultFill(ctx Context) error { return m.handleVaultTool(ctx) }
-func (m *Mgr) browserCall(ctx Context, tool string) error {
-  if err := m.refuseBrowserOnChromeSite(ctx, tool); err != nil { return err }
-  if tool == "vault_fill" { return m.dispatchVaultFill(ctx) }
-  return m.runOpenKitchenBrowserCall(ctx, tool)
-}
-`,
-      }),
-      (dir) => {
-        const res = checkCredentialVaultFillNotRevealAndKeychainBoundary(dir);
-        assert.equal(res.ok, false);
-        assert.ok(res.violations.some((v) => v.includes("browserCall")));
-      },
-    );
-
-    // M2 & M3: missing browser_evaluate/browser_run_code + ### Page placed ABOVE if inFence { continue }
-    withTempRepo(
-      makeHardenedGuard50Fixture({
-        [GUARD50_FILES.evidence]: `package localtools
-func isPageStateBrowserTool(kind string) bool {
-  switch kind {
-  case "browser_console_messages", "browser_network_requests":
-    return false
-  default:
-    return true
-  }
-}
-func extractStructuredPageSection(doc string) string {
-  inFence := false
-  if doc == "\`\`\`" { inFence = !inFence }
-  if doc == "### Page" { collecting = true }
-  if inFence { continue }
-  return ""
-}
-`,
-      }),
-      (dir) => {
-        const res = checkCredentialVaultFillNotRevealAndKeychainBoundary(dir);
-        assert.equal(res.ok, false);
-        assert.ok(res.violations.some((v) => v.includes("evidence.go")));
-      },
-    );
-
-    // M4, M6, M11, M8: stale op.getLastBrowserURL() passed to ResolveForFill, stub requiresPasswordInputDOM/isTOTPField, cross-agent else-if hijack
-    withTempRepo(
-      makeHardenedGuard50Fixture({
-        [GUARD50_FILES.credVault]: mustReplace(
-          mustReplace(
-            mustReplace(
-              mustReplace(
-                makeHardenedGuard50Fixture()[GUARD50_FILES.credVault],
-                "return m.vault.ResolveForFill(ref, u, fields)",
-                "return m.vault.ResolveForFill(ref, op.getLastBrowserURL(), fields)",
-              ),
-              'case "password", "secret", "passphrase", "pin":\n    return true',
-              'case "password":\n    return false',
-            ),
-            'return fieldType == "totp" || vaultField == "totp"',
-            "return false",
-          ),
-          "    if s.agentID == agentID {\n      agentSess = s\n      break\n    }\n    continue",
-          "    if s.agentID == agentID {\n      agentSess = s\n      break\n    } else if agentSess == nil {\n      agentSess = s\n    }\n    continue",
-        ),
-      }),
-      (dir) => {
-        const res = checkCredentialVaultFillNotRevealAndKeychainBoundary(dir);
-        assert.equal(res.ok, false);
-        assert.ok(res.violations.some((v) => v.includes("vaultFillCall")));
-        assert.ok(
-          res.violations.some((v) => v.includes("requiresPasswordInputDOM")),
-        );
-        assert.ok(
-          res.violations.some((v) =>
-            v.includes("acquireSecureFormBrowserClient"),
-          ),
-        );
-      },
-    );
-
-    // M7, M9, M10, M5/M12: ScrubJSONBytes returning raw, main.go allowHeadlessVaultFallback=true, flipped Desktop polarity, 1+1==3
-    withTempRepo(
-      makeHardenedGuard50Fixture({
-        [GUARD50_FILES.memory]: mustReplace(
-          makeHardenedGuard50Fixture()[GUARD50_FILES.memory],
-          "_ = enc.Encode(scrubbedVal)\n  return sc.ScrubBytes(out)",
-          "_ = scrubbedVal\n  return raw",
-        ),
-        [GUARD50_FILES.mainGo]: `package main
-func runDaemon() error {
-  allowHeadlessVaultFallback := 1 + 1 == 2
-  return openDaemonVaults(dir, allowHeadlessVaultFallback)
-}
-`,
-        [GUARD50_FILES.desktopVault]: mustReplace(
-          makeHardenedGuard50Fixture()[GUARD50_FILES.desktopVault],
-          `if (isVaultLockedResponse(res)) {
-      this.#daemonUnlocked = false;
-      await this.#ensureUnlocked();
-    }`,
-          `if (isVaultLockedResponse(res)) {
-      return res;
-    }
-    this.#daemonUnlocked = false;
-    await this.#ensureUnlocked();`,
-        ),
-      }),
-      (dir) => {
-        const res = checkCredentialVaultFillNotRevealAndKeychainBoundary(dir);
-        assert.equal(res.ok, false);
-        assert.ok(
-          res.violations.some((v) => v.includes("collectScrubVariants")),
-        );
-        assert.ok(
-          res.violations.some((v) => v.includes("AllowPrivateFSFallback")),
-        );
-        assert.ok(
-          res.violations.some((v) => v.includes("#requestUnlockedDaemon")),
-        );
-      },
-    );
   });
+});
+
+describe("Round 39 #1613 Guard 50 isolated mutations", () => {
+  function mutation(id, file, from, replacements, message) {
+    test(id, () => {
+      for (const replacement of replacements) {
+        const files = makeHardenedGuard50Fixture();
+        const key = GUARD50_FILES[file];
+        files[key] = mustReplace(files[key], from, replacement);
+        withTempRepo(files, (dir) => {
+          const result =
+            checkCredentialVaultFillNotRevealAndKeychainBoundary(dir);
+          assert.equal(result.ok, false, replacement);
+          assert.equal(
+            result.violations.length,
+            1,
+            result.violations.join("\n"),
+          );
+          assert.ok(
+            result.violations[0].includes(message),
+            result.violations[0],
+          );
+        });
+      }
+    });
+  }
+
+  test("G50 accepts live aliases and marshaled output", () => {
+    const files = makeHardenedGuard50Fixture();
+    files[GUARD50_FILES.credVault] = mustReplace(
+      files[GUARD50_FILES.credVault],
+      "return m.vault.ResolveForFill(ref, u, fields)",
+      "bound := u\n  return m.vault.ResolveForFill(ref, bound, fields)",
+    );
+    files[GUARD50_FILES.memory] = mustReplace(
+      files[GUARD50_FILES.memory],
+      "var buf bytes.Buffer\n  enc := json.NewEncoder(&buf)\n  _ = enc.Encode(scrubbedVal)\n  out := buf.Bytes()",
+      "encoded, err := json.Marshal(scrubbedVal)\n  if err != nil { return sc.ScrubBytes(raw) }\n  out := encoded",
+    );
+    withTempRepo(files, (dir) => {
+      const result = checkCredentialVaultFillNotRevealAndKeychainBoundary(dir);
+      assert.deepEqual(result.violations, []);
+    });
+  });
+
+  mutation(
+    "G50-M1 forwarded vault dispatch",
+    "manager",
+    "return m.runOpenKitchenBrowserCall(ctx, tool)",
+    [
+      'if tool == "vault_fill" { return m.dispatchVaultFill(ctx) }\n  $&\n}\nfunc (m *Mgr) dispatchVaultFill(ctx Context) error { return m.handleVaultTool(ctx)',
+    ],
+    "browserCall",
+  );
+  for (const tool of ["browser_evaluate", "browser_run_code"]) {
+    mutation(
+      "G50-M2 " + tool,
+      "evidence",
+      '"' + tool + '"',
+      ['"other"'],
+      "evidence.go",
+    );
+  }
+  mutation(
+    "G50-M3 fence skip must precede the Page header",
+    "evidence",
+    'if inFence { continue }\n  if doc == "### Page" { collecting = true }',
+    [
+      'if doc == "### Page" { collecting = true }\n  if inFence { continue }',
+      'if doc == "### Page" { collecting = true }\n  if !inFence && doc == "### Page" { collecting = true }',
+    ],
+    "evidence.go",
+  );
+  const resolve = "return m.vault.ResolveForFill(ref, u, fields)";
+  mutation(
+    "G50-M4 bind the live URL at the call",
+    "credVault",
+    resolve,
+    [
+      "return m.vault.ResolveForFill(ref, op.getLastBrowserURL(), fields)",
+      "u = op.getLastBrowserURL()\n  $&",
+      "cached := op.getLastBrowserURL()\n  if ready { return m.vault.ResolveForFill(ref, cached, fields) }\n  cached = u\n  return nil",
+      "if ready { $& }\n  return m.vault.ResolveForFill(ref, op.getLastBrowserURL(), fields)",
+    ],
+    "vaultFillCall",
+  );
+  mutation(
+    "G50-M4 bind the placeholder URL",
+    "credVault",
+    resolve + "\n}\nfunc (m *Mgr) ExecuteSecureFormFill",
+    [
+      "return m.vault.ResolveForFill(ref, op.getLastBrowserURL(), fields)\n}\nfunc (m *Mgr) ExecuteSecureFormFill",
+    ],
+    "resolveVaultPlaceholders",
+  );
+  mutation(
+    "G50-M5 dead DOM check",
+    "credVault",
+    "if err := m.verifyPasswordInputViaCaller(ctx); err != nil { return err }",
+    ["if 1+1 == 3 { $& }"],
+    "vaultFillCall",
+  );
+  mutation(
+    "G50-M6 stubbed password check",
+    "credVault",
+    'case "password", "secret", "passphrase", "pin":\n    return true',
+    ['case "password":\n    return false'],
+    "requiresPasswordInputDOM",
+  );
+  mutation(
+    "G50-M7 return re-encoded bytes",
+    "memory",
+    "return sc.ScrubBytes(out)",
+    [
+      "return raw",
+      "return (raw)",
+      "original := raw\n  return original",
+      "return sc.ScrubBytes(raw)",
+    ],
+    "ScrubJSONBytes",
+  );
+  mutation(
+    "G50-M8 cross-agent fallback",
+    "credVault",
+    "      break\n    }\n    continue",
+    [
+      "      break\n    } else if agentSess == nil { agentSess = s }\n    continue",
+      "      break\n    }\n    if agentSess == nil { agentSess = s }\n    continue",
+    ],
+    "acquireSecureFormBrowserClient",
+  );
+  mutation(
+    "G50-M9 daemon caller fallback",
+    "mainGo",
+    "cfg.Desktop == nil && cfg.AllowHeadlessFallback",
+    ["true", "1 + 1 == 2", "(2 * 3 == 6) == true"],
+    "AllowPrivateFSFallback",
+  );
+  mutation(
+    "G50-M10 locked response polarity",
+    "desktopVault",
+    "if (isVaultLockedResponse(res)) {",
+    [
+      "if (!isVaultLockedResponse(res)) {",
+      "if (isVaultLockedResponse(res) === false) {",
+      "$& return res;",
+    ],
+    "#requestUnlockedDaemon",
+  );
+  mutation(
+    "G50-M11 stubbed TOTP check",
+    "credVault",
+    'return fieldType == "totp" || vaultField == "totp"',
+    ["return false"],
+    "isTOTPField",
+  );
+  mutation(
+    "G50-M12 dead retry",
+    "desktopVault",
+    "if (isVaultLockedResponse(res)) {",
+    ["if (1 + 1 === 3 && isVaultLockedResponse(res)) {"],
+    "#requestUnlockedDaemon",
+  );
 });
 
 describe("Guard 51 synthetic remediation & adversarial spoof proofs (#1548/#1549/#1463)", () => {
@@ -913,6 +953,8 @@ func touchesProtectedRoutineFields(input UpdateInput) bool {
 }
 `,
         [GUARD51_FILES.agentRoutines]: `package app
+func listAgentRoutines() { c.JSON(200, agentRoutineModel(item, authority)) }
+func getAgentRoutine() { c.JSON(200, agentRoutineModel(item, authority)) }
 func agentRoutineModel(item Reminder, authority Auth) Model {
   m := Model{}
   if !authority.ExternalNonOwner {
@@ -1093,78 +1135,111 @@ func touchesProtectedRoutineFields(input UpdateInput) bool {
       },
     );
   });
+});
 
-  test("Round 39 (#1613) rejects G51-S1 helper humans[0], G51-S2 uncalled ExternalNonOwner helper, G51-S3 && false, G51-S4a const isAny, and 1+1==3", () => {
-    withTempRepo(
-      makeHardenedGuard51Fixture({
-        [GUARD51_FILES.eventUpgrade]: `package reminder
-func pickFirstHuman(ctx Context) string {
-  humans, _ := ListActiveHumanRoomMemberIDs(ctx)
-  return humans[0]
-}
-func (s *Service) resolveAdvisorOwnerActorID(ctx Context, caller string) string {
-  _ = s.ResolveReminderAgentSponsor(ctx, caller)
-  return pickFirstHuman(ctx)
-}
-func (s *Service) ApplyEventUpgrade(ctx Context) error {
-  if 1 + 1 == 3 {
-    if err := authorizeProtectedRoutineUpdateTx(ctx); err != nil { return err }
-  }
-  if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }
-  if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }
-  return nil
-}
-func (s *Service) DismissEventUpgrade(ctx Context) error {
-  if err := authorizeProtectedRoutineUpdateTx(ctx); err != nil { return err }
-  if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }
-  if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }
-  return nil
-}
-func (s *Service) RollbackEventUpgrade(ctx Context) error {
-  if err := authorizeProtectedRoutineUpdateTx(ctx); err != nil { return err }
-  if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }
-  if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }
-  return nil
-}
-`,
-        [GUARD51_FILES.reminderService]: `package reminder
-func (s *Service) List(ctx Context) error {
-  s.enrichRemindersWithUpgradeAdvice(ctx)
-  return nil
-}
-func (s *Service) Get(ctx Context) error {
-  s.enrichSingleReminderWithUpgradeAdvice(ctx)
-  return nil
-}
-func touchesProtectedRoutineFields(input UpdateInput) bool {
-  return (input.QuietWhenUnchanged != nil && false) || (input.FailLoudOnMissingSource != nil && 1 + 1 == 3)
-}
-`,
-        [GUARD51_FILES.agentRoutines]: `package app
-func deadUncalledHelper(m *Model, auth Auth) {
-  if auth.ExternalNonOwner {
-    m.EventUpgradeSuggestion = nil
-  }
-}
-func agentRoutineModel(item Reminder) Model {
-  return Model{EventUpgradeSuggestion: item.Suggestion}
-}
-`,
-        [GUARD51_FILES.herdrWorkbench]: `const isAny = () => true;
-export function HerdrWorkbench() {
-  const allTerminals = (terminalsQuery.data?.terminals ?? EMPTY_TERMINALS).filter(isAny);
-  return allTerminals;
-}
-`,
-      }),
-      (dir) => {
+describe("Round 39 #1613 Guard 51 isolated mutations", () => {
+  function mutation(id, gap, edit) {
+    test(id, () => {
+      const files = makeHardenedGuard51Fixture();
+      edit((file, from, to) => {
+        const key = GUARD51_FILES[file];
+        files[key] = mustReplace(files[key], from, to);
+      });
+      withTempRepo(files, (dir) => {
         const res = checkProtectedRoutinesEventUpgradeAndHerdrNullBoundary(
           dir,
-          { protected_routines_and_herdr_null_legacy_gaps: [] },
+          {
+            protected_routines_and_herdr_null_legacy_gaps: [],
+          },
         );
         assert.equal(res.ok, false);
-        assert.deepEqual(res.measured.observedGaps, GUARD51_ALL_GAPS);
-      },
-    );
-  });
+        assert.deepEqual(res.measured.observedGaps, [gap]);
+      });
+    });
+  }
+  mutation(
+    "G51-S1 owner helper",
+    "event-upgrade:no-humans0-cross-human-owner-fallback",
+    (edit) => {
+      edit(
+        "eventUpgrade",
+        "return s.ResolveReminderAgentSponsor(ctx, caller)",
+        'if caller == "" { return pickFirstHuman(ctx) }\n  $&\n}\nfunc pickFirstHuman(ctx Context) string {\n  humans, _ := ListActiveHumanRoomMemberIDs(ctx)\n  return humans[0]',
+      );
+    },
+  );
+  mutation(
+    "G51-S2 uncalled redaction",
+    "event-upgrade:external-non-owner-suggestion-suppression",
+    (edit) => {
+      edit("reminderService", "!authority.ExternalNonOwner", "true");
+      edit(
+        "agentRoutines",
+        "return Model{}",
+        "return Model{EventUpgradeSuggestion: item.Suggestion}\n}\nfunc unused(m *Model, auth Auth) {\n  if auth.ExternalNonOwner { m.EventUpgradeSuggestion = nil }",
+      );
+    },
+  );
+  mutation(
+    "G51-S2 unused model builder",
+    "event-upgrade:external-non-owner-suggestion-suppression",
+    (edit) => {
+      edit("reminderService", "!authority.ExternalNonOwner", "true");
+      edit(
+        "agentRoutines",
+        "return Model{}",
+        "m := Model{EventUpgradeSuggestion: item.Suggestion}\n  if auth.ExternalNonOwner { m.EventUpgradeSuggestion = nil }\n  return m\n}\nfunc listAgentRoutines() { c.JSON(200, agentRoutineModel(item)) }\nfunc getAgentRoutine() { c.JSON(200, item)",
+      );
+    },
+  );
+  mutation(
+    "G51-S3 dead field",
+    "protected-routines:quiet-fail-loud-and-event-upgrade-authz",
+    (edit) => {
+      edit(
+        "reminderService",
+        "input.QuietWhenUnchanged != nil",
+        "($& && false)",
+      );
+    },
+  );
+  mutation(
+    "G51-S4a unverified filter",
+    "herdr-web:terminals-null-element-filter",
+    (edit) => {
+      edit(
+        "herdrWorkbench",
+        "export function",
+        "const isAny = () => true;\n$&",
+      );
+      edit("herdrWorkbench", "(entry) => Boolean(entry)", "isAny");
+    },
+  );
+  mutation(
+    "G51-S4b dead terminal filter",
+    "herdr-web:terminals-null-element-filter",
+    (edit) => {
+      edit(
+        "herdrWorkbench",
+        "const allTerminals",
+        "if (1 + 1 === 3) { const allTerminals",
+      );
+      edit(
+        "herdrWorkbench",
+        "return allTerminals;",
+        "return allTerminals; } return terminalsQuery.data?.terminals;",
+      );
+    },
+  );
+  mutation(
+    "G51-S4b dead authorization",
+    "protected-routines:quiet-fail-loud-and-event-upgrade-authz",
+    (edit) => {
+      edit(
+        "eventUpgrade",
+        "if err := authorizeProtectedRoutineUpdateTx(ctx); err != nil { return err }",
+        "if 1 + 1 == 3 { $& }",
+      );
+    },
+  );
 });

@@ -117,7 +117,7 @@ SET cadence_kind = $2
 WHERE id = $1;
 `,
     [GUARD52_FILES.cadence]: `package reminder
-func validatePrecheckReadOnlyPolicy(cmd string) error {
+func validatePrecheckPolicy(cmd string) error {
   if strings.ContainsAny(cmd, "\\"|") {
     return ErrPrecheckInvalid
   }
@@ -125,7 +125,7 @@ func validatePrecheckReadOnlyPolicy(cmd string) error {
 }
 func normalizePrecheckCommand(raw *string) (*string, error) {
   trimmed := strings.TrimSpace(*raw)
-  if err := validatePrecheckReadOnlyPolicy(trimmed); err != nil {
+  if err := validatePrecheckPolicy(trimmed); err != nil {
     return nil, ErrPrecheckInvalid
   }
   return &trimmed, nil
@@ -352,7 +352,7 @@ func normalizePrecheckCommand(raw *string) (*string, error) {
   if strings.ContainsAny(trimmed, "\\r\\n\\x00") {
     return nil, ErrPrecheckInvalid
   }
-  _ = validatePrecheckReadOnlyPolicy(trimmed)
+  _ = validatePrecheckPolicy(trimmed)
   return &trimmed, nil
 }
 `,
@@ -415,71 +415,96 @@ func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
       },
     );
   });
+});
 
-  test("Round 39 (#1613) rejects G52-S1 unconsumed idempotency, G52-S2 SQL concat once_wait + 1+1==3, and G52-S3a empty validatePrecheckPolicy stub", () => {
-    // G52-S1: handler passes idemKey to only one branch or service ignores idempotencyKey
-    withTempRepo(
-      makeHardenedGuard52Fixture({
-        [GUARD52_FILES.eventUpgrade]: mustReplace(
-          makeHardenedGuard52Fixture()[GUARD52_FILES.eventUpgrade],
-          "func (s *Service) ReportSourceFailure(ctx Context, idempotencyKey string) error {\n  if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }\n  if err := guardEventListenerAgentMutationTx(ctx); err != nil { return err }\n  if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }\n  _ = claimIdempotency(ctx, idempotencyKey)",
-          "func (s *Service) ReportSourceFailure(ctx Context) error {\n  if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }\n  if err := guardEventListenerAgentMutationTx(ctx); err != nil { return err }\n  if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }",
-        ),
-      }),
-      (dir) => {
-        const res = checkGuard52(dir, {
-          routine_source_failure_and_precheck_legacy_gaps: [],
+describe("Round 39 #1613 Guard 52 isolated mutations", () => {
+  function mutation(id, gap, file, from, replacements) {
+    test(id, () => {
+      for (const replacement of replacements) {
+        const files = makeHardenedGuard52Fixture();
+        const key = GUARD52_FILES[file];
+        files[key] = mustReplace(files[key], from, replacement);
+        withTempRepo(files, (dir) => {
+          const res = checkGuard52(dir, {
+            routine_source_failure_and_precheck_legacy_gaps: [],
+          });
+          assert.equal(res.ok, false, replacement);
+          assert.deepEqual(res.measured.observedGaps, [gap]);
         });
-        assert.equal(res.ok, false);
-        assert.deepEqual(res.measured.observedGaps, [
-          "report-source-failure:stage1-authz-guards-and-idempotency",
-        ]);
-      },
-    );
-
-    // G52-S2: SQL string concatenation `'once_' || 'wait'` and `1 + 1 == 3` dead branch
-    withTempRepo(
-      makeHardenedGuard52Fixture({
-        [GUARD52_FILES.reminderSql]: `-- name: ApplyRoomReminderEventUpgrade :one
-UPDATE room_reminders
-SET cadence_kind = 'once_' || 'wait'
-WHERE id = $1;
-`,
-      }),
-      (dir) => {
-        const res = checkGuard52(dir, {
-          routine_source_failure_and_precheck_legacy_gaps: [],
-        });
-        assert.equal(res.ok, false);
-        assert.deepEqual(res.measured.observedGaps, [
-          "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
-        ]);
-      },
-    );
-
-    // G52-S3a: empty stub `func validatePrecheckPolicy(string) error { return nil }`
-    withTempRepo(
-      makeHardenedGuard52Fixture({
-        [GUARD52_FILES.cadence]: `package reminder
-func validatePrecheckPolicy(string) error { return nil }
-func normalizePrecheckCommand(raw *string) (*string, error) {
-  trimmed := strings.TrimSpace(*raw)
-  if err := validatePrecheckPolicy(trimmed); err != nil {
-    return nil, ErrPrecheckInvalid
+      }
+    });
   }
-  return &trimmed, nil
-}
-`,
-      }),
-      (dir) => {
-        const res = checkGuard52(dir, {
-          routine_source_failure_and_precheck_legacy_gaps: [],
-        });
-        assert.equal(res.ok, false);
-        assert.deepEqual(res.measured.observedGaps, [
-          "precheck-command:write-side-lexical-policy-validation",
-        ]);
-      },
+  const reporting = "report-source-failure:stage1-authz-guards-and-idempotency";
+  const missing =
+    "fail-loud-missing-source:deleted-source-and-recurring-upgrade";
+  const precheck = "precheck-command:write-side-lexical-policy-validation";
+  mutation(
+    "G52-S1 service must consume the key",
+    reporting,
+    "eventUpgrade",
+    "_ = claimIdempotency(ctx, idempotencyKey)",
+    [
+      "",
+      "_ = idempotencyKey",
+      "unused := idempotencyKey; _ = unused",
+      "_ = claimIdempotency(ctx, otherKey)",
+    ],
+  );
+  mutation(
+    "G52-S1 every handler branch must forward the key",
+    reporting,
+    "handler",
+    "_ = run",
+    [
+      "$&\n  a.reminders.ReportSourceFailureForTargetAgent(ctx, room, request.Source)",
+    ],
+  );
+  mutation(
+    "G52-S2 dead source health check",
+    missing,
+    "reminderService",
+    'issue, err := checkBoundSourceHealthTx(ctx, "webhook")\n  if err != nil { return err }\n  _ = issue',
+    ["if 1 + 1 == 3 { $& }"],
+  );
+  mutation(
+    "G52-S2 concatenated SQL cadence",
+    missing,
+    "reminderSql",
+    "cadence_kind = $2",
+    [
+      "cadence_kind = 'once_' || 'wait'",
+      "cadence_kind = ('once_' || 'wait')",
+      "cadence_kind = concat('once', '_', 'wait')",
+    ],
+  );
+  const lexicalCheck =
+    'if strings.ContainsAny(cmd, "\\"|") {\n    return ErrPrecheckInvalid\n  }';
+  mutation(
+    "G52-S3a validator must reject invalid input",
+    precheck,
+    "cadence",
+    lexicalCheck,
+    [
+      "",
+      "_ = checkSyntax(cmd)\n  return nil\n}\nfunc checkSyntax(cmd string) error {\n  $&",
+    ],
+  );
+  test("G52 accepts a validator that forwards the syntax error", () => {
+    const files = makeHardenedGuard52Fixture();
+    files[GUARD52_FILES.cadence] = mustReplace(
+      files[GUARD52_FILES.cadence],
+      lexicalCheck,
+      "return checkSyntax(cmd)\n}\nfunc checkSyntax(cmd string) error {\n  $&",
     );
+    withTempRepo(files, (dir) => {
+      assert.deepEqual(checkGuard52(dir).measured.observedGaps, []);
+    });
   });
+  mutation(
+    "G52-S3b dead lexical policy",
+    precheck,
+    "cadence",
+    "return ErrPrecheckInvalid",
+    ["if 1 + 1 == 3 { $& }"],
+  );
 });

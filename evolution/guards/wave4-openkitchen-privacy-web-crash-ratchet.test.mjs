@@ -563,7 +563,7 @@ test("G49-M5: each live storage mapper must return the normalized actionItems", 
   }
 });
 
-describe("Round 38 #1590 — isolated zero-debt regressions", () => {
+describe("Rounds 38-39 #1590 — isolated zero-debt regressions", () => {
   function mutation(id, gap, file, from, replacements) {
     const is48 = id.startsWith("G48");
     const check = is48
@@ -595,6 +595,7 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     G48_FILES.browserGo,
     "if sess := op.takeAgentBrowserSession()",
     [
+      "_ = (*op).agentBrowserSession; $&",
       "_ = op.takeAgentBrowserSession(); o := op; o.agentBrowserSession = nil; $&",
       "o := op; other := o; _ = other.agentBrowserSession; $&",
     ],
@@ -609,6 +610,9 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
       "bg := context.Background(); ctx, cancel := context.WithCancel(bg); defer cancel(); _ = ctx; h.captureAndPublishFrame(bg,",
     ],
   );
+  mutation("G48-M1 dead lock", watcher, G48_FILES.openKitchen, "op.mu.Lock()", [
+    "if 1 + 1 == 3 { $& }",
+  ]);
   const states = "openkitchen-daemon:takeover-and-frame-state-machine";
   for (const [name, condition] of [
     [
@@ -739,6 +743,18 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
   );
 
   mutation(
+    "G48-M6 validator failure",
+    "openkitchen-web:frame-data-url-scheme-validation",
+    G48_FILES.shared,
+    "return url && SAFE_FRAME_RE.test(url) ? url : undefined;",
+    [
+      "const trimmed = url.trim(); SAFE_FRAME_RE.test(trimmed); return trimmed;",
+      "const trimmed = url.trim(); const ignored = SAFE_FRAME_RE.test(trimmed) ? trimmed : undefined; return trimmed;",
+      "const trimmed = url.trim(); return !SAFE_FRAME_RE.test(trimmed) ? trimmed : undefined;",
+      "if (1+1 === 3) { if (!SAFE_FRAME_RE.test(url)) return undefined; } return url;",
+    ],
+  );
+  mutation(
     "G49-M1",
     "autoreview-web:boundary-enum-default-fallback",
     G49_FILES.autoreviewConsole,
@@ -755,6 +771,8 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     G49_FILES.autoreviewConsole,
     "const cb = overview?.config?.circuit_breaker;",
     [
+      "const { config, personal_rules } = overview; const cb = config.circuit_breaker;",
+      "const { personal_rules: rows }: Overview = overview; rows.map(render); $&",
       "const ov = overview; const cb = ov.config.circuit_breaker;",
       "const ov = overview; const rules2 = ov.personal_rules.map(render); $&",
     ],
@@ -772,7 +790,10 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     sites,
     G49_FILES.openKitchenStore,
     "const nextSessions = normalizeSessions(incoming?.sessions);",
-    ["const inc = incoming; const nextSessions = inc.sessions.map(copy);"],
+    [
+      "const inc = incoming; const nextSessions = inc.sessions.map(copy);",
+      "const { sessions } = incoming; const nextSessions = sessions.map(copy);",
+    ],
   );
   mutation(
     "G49-M3 sites",
@@ -797,7 +818,10 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     mutes,
     G49_FILES.actionHomeModel,
     /const cleanLabel = [^;]+;/,
-    ["const lbl = rule.label; const cleanLabel = lbl.trim();"],
+    [
+      "const lbl = rule.label; const cleanLabel = lbl.trim();",
+      "const { label } = rule; const cleanLabel = label.trim();",
+    ],
   );
   mutation(
     "G49-M4 muted_at",
@@ -813,6 +837,30 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     /raw\.items\.filter\([^\n]+/,
     ["raw.items.filter(() => true)"],
   );
+  for (const [id, gap, file, collection] of [
+    ["G49-M3", sites, G49_FILES.openKitchenSessions, "data.sites"],
+    ["G49-M4", mutes, G49_FILES.actionHomeQueries, "raw.items"],
+  ]) {
+    mutation(
+      id + " predicate",
+      gap,
+      file,
+      /^[\s\S]+$/,
+      [
+        "isAny",
+        "(s) => s !== null || s === null",
+        "(s) => Boolean(s) || 1 + 1 === 2",
+        "(s) => true || s !== null",
+      ].map((predicate) => (source) => {
+        const changed = source.replace(
+          /\b(?:data\.sites|raw\.items)\.filter\([^\n]+/,
+          collection + ".filter(" + predicate + ")",
+        );
+        assert.notEqual(changed, source);
+        return "const isAny = () => true;\n" + changed;
+      }),
+    );
+  }
   const hydration = "voice-recap-web:localstorage-array-field-hydration-guard";
   mutation(
     "G49-M5",
@@ -820,6 +868,7 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     G49_FILES.voiceCallStore,
     /return parsed\.filter\([\s\S]*?\n {2}\);/,
     [
+      "return parsed.map((e) => ({ transcript: Array.isArray(e.transcript) ? e.transcript : [], actionItems: Array.isArray(e.actionItems) ? e.actionItems : [], ...e }));",
       "return parsed.map((entry) => { void Array.isArray(entry.transcript); void Array.isArray(entry.actionItems); return entry; });",
       "const ignored = parsed.filter((entry) => Array.isArray(entry.actionItems) && Array.isArray(entry.transcript)); return parsed;",
     ],
@@ -916,128 +965,5 @@ describe("Guard 49: wave4-web-null-hydration-and-forward-enum-crash-boundary", (
         "voice-recap-web:localstorage-array-field-hydration-guard",
       ]);
     });
-  });
-
-  test("Round 39 (#1590): catches noop frameDataUrl validator, (*op) deref, React destructuring, tail-spread overwrite, local isAny, tautology filter, and 1+1==3", () => {
-    const emptyBase = {
-      openkitchen_concurrency_and_teachtask_privacy_legacy_gaps: [],
-      wave4_web_null_and_enum_crash_legacy_gaps: [],
-    };
-
-    // R39-G48-M6-validator-noop & (*op).agentBrowserSession unlocked deref
-    const brokenG48 = makeHardenedG48Fixtures();
-    brokenG48[G48_FILES.shared] =
-      `const SAFE_FRAME_RE = /^data:image\\/(?:png|jpeg|webp);base64,/i;
-export function sanitizeFrameDataUrl(url?: string): string | undefined {
-  if (typeof url !== "string") return undefined;
-  const trimmed = url.trim();
-  SAFE_FRAME_RE.test(trimmed);
-  return trimmed;
-}
-`;
-    brokenG48[G48_FILES.openKitchen] = brokenG48[G48_FILES.openKitchen]
-      .replace("op.mu.Lock()", "if 1 + 1 == 3 { op.mu.Lock() }")
-      .replace("op.agentBrowserSession", "(*op).agentBrowserSession");
-    withSyntheticWorkspace(brokenG48, (dir) => {
-      const res = checkOpenKitchenConcurrencyAndTeachTaskPrivacyBoundary(
-        dir,
-        emptyBase,
-      );
-      assert.equal(res.ok, false);
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "openkitchen-web:frame-data-url-scheme-validation",
-        ),
-      );
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "openkitchen-daemon:teardown-lock-and-cancellable-watcher",
-        ),
-      );
-    });
-
-    // R39-G49-M2/M3/M4 destructuring + R39-G49-M5 tail-spread overwrite
-    const brokenG49 = makeHardenedG49Fixtures();
-    const origConsole = brokenG49[G49_FILES.autoreviewConsole];
-    brokenG49[G49_FILES.autoreviewConsole] = origConsole.replace(
-      "overview?.config?.circuit_breaker",
-      "(() => { const { config } = overview; return config.circuit_breaker; })()",
-    );
-    assert.notEqual(brokenG49[G49_FILES.autoreviewConsole], origConsole);
-    const origOkStore = brokenG49[G49_FILES.openKitchenStore];
-    brokenG49[G49_FILES.openKitchenStore] = origOkStore.replace(
-      "const nextSessions = normalizeSessions(incoming?.sessions);",
-      "const { sessions } = incoming; const nextSessions = sessions.map((s: any) => s);",
-    );
-    assert.notEqual(brokenG49[G49_FILES.openKitchenStore], origOkStore);
-    const origActionModel = brokenG49[G49_FILES.actionHomeModel];
-    brokenG49[G49_FILES.actionHomeModel] = origActionModel.replace(
-      'typeof rule.label === "string" ? rule.label.trim() : ""',
-      "(() => { const { label } = rule; return label.trim(); })()",
-    );
-    assert.notEqual(brokenG49[G49_FILES.actionHomeModel], origActionModel);
-    brokenG49[G49_FILES.voiceCallStore] = `export function readFromStorage() {
-  return parsed.map((e) => ({
-    transcript: Array.isArray(e.transcript) ? e.transcript : [],
-    actionItems: Array.isArray(e.actionItems) ? e.actionItems : [],
-    ...e,
-  }));
-}
-`;
-    withSyntheticWorkspace(brokenG49, (dir) => {
-      const res = checkWave4WebNullHydrationAndEnumCrashBoundary(
-        dir,
-        emptyBase,
-      );
-      assert.equal(res.ok, false);
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "autoreview-web:overview-null-slice-and-config-guards",
-        ),
-      );
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "openkitchen-web:null-sessions-and-sites-normalization",
-        ),
-      );
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "actionhome-web:source-icon-fallback-and-null-mute-guards",
-        ),
-      );
-      assert.ok(
-        res.measured.observedGaps.includes(
-          "voice-recap-web:localstorage-array-field-hydration-guard",
-        ),
-      );
-    });
-
-    // R39-G49-M3/M4: `const isAny = () => true; .filter(isAny)` and tautology `.filter((s) => s !== null || s === null)`
-    for (const badFilter of [
-      "isAny",
-      "(s) => s !== null || s === null",
-      "(s) => Boolean(s) || 1 + 1 === 2",
-    ]) {
-      const files = makeHardenedG49Fixtures();
-      files[G49_FILES.openKitchenSessions] =
-        `const isAny = () => true;\n` +
-        files[G49_FILES.openKitchenSessions].replace(
-          /data\.sites\.filter\([^\n]+/,
-          `data.sites.filter(${badFilter})`,
-        );
-      withSyntheticWorkspace(files, (dir) => {
-        const res = checkWave4WebNullHydrationAndEnumCrashBoundary(
-          dir,
-          emptyBase,
-        );
-        assert.equal(res.ok, false, badFilter);
-        assert.ok(
-          res.measured.observedGaps.includes(
-            "openkitchen-web:null-sessions-and-sites-normalization",
-          ),
-          badFilter,
-        );
-      });
-    }
   });
 });

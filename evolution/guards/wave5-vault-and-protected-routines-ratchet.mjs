@@ -246,7 +246,6 @@ function verifyVaultLiveUrlAndAirgapInvariants(
     let fenceToggleIdx = -1;
     let inFenceSkipIdx = -1;
     let pageCollectIdx = -1;
-    let combinedUnfencedPage = false;
     const extIfRe = /\bif\b/g;
     let eim;
     while ((eim = extIfRe.exec(liveExtract)) !== null) {
@@ -265,9 +264,8 @@ function verifyVaultLiveUrlAndAirgapInvariants(
       }
       if (
         inFenceSkipIdx < 0 &&
-        /\binFence\b/.test(cond) &&
-        !/!\s*inFence\b/.test(cond) &&
-        /\bcontinue\b/.test(body)
+        unwrapOuterParens(cond) === "inFence" &&
+        /^\{\s*continue\b/.test(body)
       ) {
         inFenceSkipIdx = eim.index;
       }
@@ -276,15 +274,14 @@ function verifyVaultLiveUrlAndAirgapInvariants(
         /\b(?:collecting\s*=\s*true|return)\b/.test(body)
       ) {
         if (pageCollectIdx < 0) pageCollectIdx = eim.index;
-        if (/!\s*inFence\b/.test(cond)) combinedUnfencedPage = true;
+        break;
       }
     }
     pageStateHardened =
       rejectsUntrustedTools &&
       fenceToggleIdx >= 0 &&
-      pageCollectIdx > fenceToggleIdx &&
-      (combinedUnfencedPage ||
-        (inFenceSkipIdx >= 0 && inFenceSkipIdx < pageCollectIdx));
+      inFenceSkipIdx > fenceToggleIdx &&
+      pageCollectIdx > inFenceSkipIdx;
   }
   if (!pageStateHardened) {
     violations.push(
@@ -316,44 +313,38 @@ function verifyVaultLiveUrlAndAirgapInvariants(
       );
       continue;
     }
-    const resolveMatch = /\.ResolveForFill\s*\(/.exec(liveFn);
-    if (!resolveMatch) {
+    const resolveCalls = [...liveFn.matchAll(/\.ResolveForFill\s*\(/g)];
+    if (!resolveCalls.length) {
       violations.push(`${fnName} must invoke ResolveForFill (#1543).`);
       continue;
     }
-    const resolveIdx = resolveMatch.index;
-    const preResolve = liveFn.slice(0, resolveIdx);
+    const preResolve = liveFn.slice(0, resolveCalls[0].index);
     const liveUrlMatch =
       /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*,\s*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*[^\n;{}]*\bqueryLiveBrowserURL\s*\(/m.exec(
         preResolve,
       );
     let liveUrlFlowsToAirgapAndResolve = false;
     if (liveUrlMatch) {
-      const liveUrlAliases = collectGoDirectAliases(liveFn, [liveUrlMatch[1]]);
-      const airgapCall = /\bcheckBrowserAirgapTarget\s*\(/.exec(preResolve);
-      const airgapArgs = airgapCall
-        ? readBalancedParens(
-            preResolve,
-            airgapCall.index + airgapCall[0].length - 1,
-          )
-        : null;
-      const resolveArgs = readBalancedParens(
-        liveFn,
-        resolveIdx + resolveMatch[0].length - 1,
-      );
-      const resolveArgList = resolveArgs
-        ? splitTopLevelOp(resolveArgs.slice(1, -1), ",").map((a) => a.trim())
-        : [];
-      const airgapUsesLive =
-        Boolean(airgapArgs) &&
-        [...liveUrlAliases].some((v) =>
-          new RegExp(`\\b${escapeRegex(v)}\\b`).test(airgapArgs),
+      // An alias is only valid between the query and its use, until overwritten.
+      const afterQuery = liveUrlMatch.index + liveUrlMatch[0].length;
+      const usesLiveUrl = (call, position) => {
+        if (!call || call.index < afterQuery) return false;
+        const args = readBalancedParens(
+          liveFn,
+          call.index + call[0].length - 1,
         );
-      const resolveUrlArg = resolveArgList[1] ?? resolveArgList[0] ?? "";
-      const resolveUsesLive = [...liveUrlAliases].some(
-        (v) => unwrapOuterParens(resolveUrlArg) === v,
-      );
-      liveUrlFlowsToAirgapAndResolve = airgapUsesLive && resolveUsesLive;
+        if (!args) return false;
+        const arg = splitTopLevelOp(args.slice(1, -1), ",")[position];
+        const aliases = collectGoDirectAliases(
+          liveFn.slice(afterQuery, call.index),
+          [liveUrlMatch[1]],
+          { invalidateReassigned: true },
+        );
+        return Boolean(arg && aliases.has(unwrapOuterParens(arg)));
+      };
+      liveUrlFlowsToAirgapAndResolve =
+        usesLiveUrl(/\bcheckBrowserAirgapTarget\s*\(/.exec(preResolve), 0) &&
+        resolveCalls.every((call) => usesLiveUrl(call, 1));
     }
     const hasGuards =
       liveUrlFlowsToAirgapAndResolve &&
@@ -424,6 +415,37 @@ function verifyVaultLiveUrlAndAirgapInvariants(
   return violations;
 }
 
+// Trace the success return to the encoder's buffer or json.Marshal result.
+// Error paths may legitimately fall back to ScrubBytes(raw).
+function returnsEncodedScrubbedBytes(code, scrubbed) {
+  const finalReturn = /\breturn\s+([^\n{}]+)\s*\}\s*$/.exec(code);
+  if (!finalReturn) return false;
+  let result = unwrapOuterParens(finalReturn[1]);
+  const scrub = /^\w+\.ScrubBytes\s*(\(.*\))$/.exec(result);
+  if (scrub) result = unwrapOuterParens(scrub[1]);
+  const before = code.slice(0, finalReturn.index);
+  const marshaled = new RegExp(
+    `\\b(\\w+)\\s*,\\s*\\w+\\s*:?=\\s*json\\.Marshal(?:Indent)?\\s*\\(\\s*${scrubbed}\\b`,
+  ).exec(before);
+  const encoder = /\b(\w+)\s*:?=\s*json\.NewEncoder\s*\(\s*&(\w+)\s*\)/.exec(
+    before,
+  );
+  const encoded =
+    encoder &&
+    new RegExp(`\\b${encoder[1]}\\.Encode\\s*\\(\\s*${scrubbed}\\s*\\)`).exec(
+      before,
+    );
+  const write = marshaled ?? encoded;
+  if (!write || (encoded && encoded.index < encoder.index)) return false;
+  const source = marshaled ? marshaled[1] : encoder[2] + ".Bytes()";
+  const aliases = collectGoDirectAliases(
+    before.slice(write.index + write[0].length),
+    [source],
+    { allowWrappers: ["bytes.TrimSuffix"], invalidateReassigned: true },
+  );
+  return aliases.has(result);
+}
+
 function verifyScrubberAndHttpsAndSecureFormInvariants(
   memoryGo,
   domainGo,
@@ -461,18 +483,10 @@ function verifyScrubberAndHttpsAndSecureFormInvariants(
       );
     let decodesAndScrubsJson = false;
     if (scrubBind && /\bjson\.Unmarshal\s*\(/.test(liveScrubJson)) {
-      const sv = escapeRegex(scrubBind[1]);
-      const afterScrub = liveScrubJson.slice(scrubBind.index);
-      const encodesScrubbed = new RegExp(
-        `\\b(?:enc\\.Encode|json\\.Marshal(?:Indent)?)\\s*\\(\\s*${sv}\\b`,
-      ).test(afterScrub);
-      const finalReturn = /\breturn\s+([^\n{}]+)\s*\}\s*$/.exec(liveScrubJson);
-      const returnsRawAtEnd =
-        !finalReturn ||
-        /^(?:nil|raw|\w+\.ScrubBytes\s*\(\s*raw\s*\))$/.test(
-          finalReturn[1].trim(),
-        );
-      decodesAndScrubsJson = encodesScrubbed && !returnsRawAtEnd;
+      decodesAndScrubsJson = returnsEncodedScrubbedBytes(
+        liveScrubJson.slice(scrubBind.index),
+        scrubBind[1],
+      );
     }
 
     scrubberHardened =
@@ -582,24 +596,22 @@ function verifyScrubberAndHttpsAndSecureFormInvariants(
       ) {
         guardsOpAgent = true;
       }
-      if (/\bs\.agentID\s*==\s*agentID\b/.test(cond)) {
-        guardsSessionAgent = true;
-        // Reject `if s.agentID == agentID { ... } else if agentSess == nil { agentSess = s }` cross-agent hijack.
-        const afterIf = liveAcq.slice(bIdx + body.length).trimStart();
-        if (/^else\b/.test(afterIf)) {
-          const elseBrace = findGoIfOpenBrace(afterIf, 4);
-          const elseBody =
-            elseBrace >= 0 ? scanBalancedBraces(afterIf, elseBrace) : "";
-          if (elseBody && /\b(?:agentSess|userSess)\s*=\s*s\b/.test(elseBody)) {
-            hasCrossAgentFallback = true;
-          }
-        }
+      if (!/^\s*agentID\s*!=\s*""\s*$/.test(cond)) continue;
+      // In each nonempty-agent branch, the only assignment may be inside
+      // the exact match. Check the whole remainder, including sibling ifs.
+      const match = /\bif\s+s\.agentID\s*==\s*agentID\s*\{/.exec(body);
+      const assignment = /\b(?:agentSess|userSess)\s*=\s*s\b/;
+      if (!assignment.test(body)) continue;
+      const open = match ? match.index + match[0].length - 1 : -1;
+      const matched = match && scanBalancedBraces(body, open);
+      if (!matched || !assignment.test(matched)) {
+        hasCrossAgentFallback = true;
+        continue;
       }
-      if (
-        /^\s*agentID\s*!=\s*""\s*$/.test(cond) &&
-        /\bs\.agentID\s*==\s*agentID\b/.test(body) &&
-        !/\bcontinue\b/.test(body)
-      ) {
+      guardsSessionAgent = true;
+      const outside =
+        body.slice(0, match.index) + body.slice(open + matched.length);
+      if (assignment.test(outside) || !/\bcontinue\b/.test(outside)) {
         hasCrossAgentFallback = true;
       }
     }
@@ -782,8 +794,11 @@ function verifyKeychainOnlyAndClearAllInvariants(
       const bodyStart = afterCondIdx + openRel;
       const body = scanBalancedBraces(liveReq, bodyStart);
       if (!body) continue;
-      const isNegated = /^!\s*isVaultLockedResponse\b/.test(condInner);
-      const isPositive = /^isVaultLockedResponse\b/.test(condInner);
+      const locked = /^isVaultLockedResponse\s*\(\s*res\s*\)$/;
+      const isNegated =
+        condInner.startsWith("!") &&
+        locked.test(unwrapOuterParens(condInner.slice(1)));
+      const isPositive = locked.test(condInner);
       if (isNegated) {
         const afterIf = liveReq.slice(bodyStart + body.length);
         if (
@@ -977,40 +992,52 @@ function eventUpgradeSuppressedForExternalNonOwner(
     return true;
   }
 
-  const modelFn = readGoFn(agentRoutinesGo, "agentRoutineModel");
-  const liveModel = modelFn ? stripDeadFalseBranches(maskStrings(modelFn)) : "";
-  let gatesModelSuggestion = false;
-  if (liveModel) {
-    const ifRe = /\bif\b/g;
-    let im;
-    while ((im = ifRe.exec(liveModel)) !== null) {
-      const bIdx = findGoIfOpenBrace(liveModel, im.index + 2);
-      if (bIdx < 0) continue;
-      const cond = liveModel.slice(im.index + 2, bIdx);
-      if (isAlwaysFalseExpr(cond)) continue;
-      const body = scanBalancedBraces(liveModel, bIdx);
-      if (!body) continue;
-      if (
-        /(?:!\s*[A-Za-z_.]*ExternalNonOwner\b|\bExternalNonOwner\s*==\s*false\b)/.test(
-          cond,
-        ) &&
-        /\bEventUpgradeSuggestion\b/.test(body)
-      ) {
-        gatesModelSuggestion = true;
-        break;
-      }
-      if (
-        /\bExternalNonOwner\b/.test(cond) &&
-        !/!\s*[A-Za-z_.]*ExternalNonOwner\b/.test(cond) &&
-        /\bEventUpgradeSuggestion\s*=\s*nil\b/.test(body)
-      ) {
-        gatesModelSuggestion = true;
-        break;
-      }
+  // Both endpoints must reach the redaction. A model builder defined in
+  // this file may be used only by a different response path.
+  return ["listAgentRoutines", "getAgentRoutine"].every((handler) => {
+    const fn = readGoFn(agentRoutinesGo, handler);
+    if (!fn) return false;
+    const liveHandler = stripDeadFalseBranches(maskStrings(fn));
+    const builders = collectCalledGoHelperBodies(
+      agentRoutinesGo,
+      liveHandler,
+    ).filter(({ name }) =>
+      /^agentRoutineModel(?:ForAuth|WithWebhookEncoder)?$/.test(name),
+    );
+    return (
+      modelSuppressesSuggestion(liveHandler) ||
+      builders.some(({ body }) => modelSuppressesSuggestion(maskStrings(body)))
+    );
+  });
+}
+
+function modelSuppressesSuggestion(liveModel) {
+  const ifRe = /\bif\b/g;
+  let im;
+  while ((im = ifRe.exec(liveModel)) !== null) {
+    const bIdx = findGoIfOpenBrace(liveModel, im.index + 2);
+    if (bIdx < 0) continue;
+    const cond = liveModel.slice(im.index + 2, bIdx);
+    if (isAlwaysFalseExpr(cond)) continue;
+    const body = scanBalancedBraces(liveModel, bIdx);
+    if (!body) continue;
+    if (
+      /(?:!\s*[A-Za-z_.]*ExternalNonOwner\b|\bExternalNonOwner\s*==\s*false\b)/.test(
+        cond,
+      ) &&
+      /\bEventUpgradeSuggestion\s*(?:=(?!=)|:)/.test(body)
+    ) {
+      return true;
+    }
+    if (
+      /\bExternalNonOwner\b/.test(cond) &&
+      !/!\s*[A-Za-z_.]*ExternalNonOwner\b/.test(cond) &&
+      /\bEventUpgradeSuggestion\s*=\s*nil\b/.test(body)
+    ) {
+      return true;
     }
   }
-  // Only inspect reachable agentRoutineModel (NEVER arbitrary uncalled functions in the file, #1613 G51-S2).
-  return gatesModelSuggestion;
+  return false;
 }
 
 export function extractSqlQueryBlock(sqlSource, queryName) {

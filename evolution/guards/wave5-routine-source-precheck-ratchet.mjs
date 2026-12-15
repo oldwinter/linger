@@ -34,6 +34,7 @@ import { extractSwitchCaseBodies as splitSwitchG52 } from "./wave2-taint-rbac-co
 import { stripStringLiterals as maskStringsG52 } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 import {
   collectCalledGoHelperBodies as collectHelpersG52,
+  collectGoDirectAliases,
   escapeRegex as escapeRegexG52,
   findGoIfOpenBrace as findGoIfG52,
   goStringLiteralPattern,
@@ -153,11 +154,24 @@ function reportSourceFailureAuthzAndIdempotencyHardened(
       "m",
     ).test(liveHandler),
   );
+  // A named parameter, a discarded local, or a call with a different key
+  // does not demonstrate that the service used this invocation for deduplication.
+  const claims =
+    /\b(?:claimIdempotency|CheckIdempotency|RecordIdempotency)\s*\(/g;
   const serviceConsumesIdem =
     wrapperPassesIdem ||
-    /\b(?:idempotencyKey|idempotency|Idempotency|claimIdempotency|CheckIdempotency|RecordIdempotency|InvocationID|invocationID)\b/.test(
-      liveReport,
-    );
+    [...liveReport.matchAll(claims)].some((call) => {
+      const args = readParensG52(liveReport, call.index + call[0].length - 1);
+      if (!args) return false;
+      const keys = collectGoDirectAliases(
+        liveReport.slice(0, call.index),
+        ["idempotencyKey", "invocationID", "InvocationID", "IdempotencyKey"],
+        { invalidateReassigned: true },
+      );
+      return [...keys].some((key) =>
+        new RegExp(`\\b${escapeRegexG52(key)}\\b`).test(args),
+      );
+    });
   return (
     (allReportCallsCarryIdem || wrapperPassesIdem) &&
     !discardedIdem &&
@@ -241,9 +255,10 @@ function failLoudDeletedSourceAndRecurringUpgradeHardened(
     const next = normalizedSql
       .replace(/'([^']*)'\s*\|\|\s*'([^']*)'/g, (_, a, b) => `'${a}${b}'`)
       .replace(
-        /\bconcat\s*\(\s*'([^']*)'\s*,\s*'([^']*)'\s*\)/gi,
-        (_, a, b) => `'${a}${b}'`,
-      );
+        /\bconcat\s*\(\s*('[a-z_]*'(?:\s*,\s*'[a-z_]*')+)\s*\)/gi,
+        (_, literals) => "'" + literals.replace(/['\s,]/g, "") + "'",
+      )
+      .replace(/\(\s*('[a-z_]*')\s*\)/gi, "$1");
     if (next === normalizedSql) break;
     normalizedSql = next;
   }
@@ -298,15 +313,25 @@ function precheckCommandValidatesLexicalPolicyAtWriteTime(cadenceGo) {
       continue;
     }
     const helpers = collectHelpersG52(cadenceGo, `${fnName}()`, 2);
-    const combinedHelperBody = helpers.map((h) => h.body).join("\n");
-    if (
-      combinedHelperBody &&
-      goBodyValidatesPrecheckLexicalSyntax(combinedHelperBody) &&
-      /\breturn\b[^\n]*\b(?:ErrPrecheckInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
-        combinedHelperBody,
+    const validator = helpers.find((h) => h.name === fnName);
+    if (!validator) continue;
+    for (const { name, body } of helpers) {
+      // Forwarding only counts if a helper's error reaches its caller.
+      if (
+        name !== fnName &&
+        !hasCheckedGoErrorCall(validator.body, name) &&
+        !new RegExp(`\\breturn\\s+${escapeRegexG52(name)}\\s*\\(`).test(
+          validator.body,
+        )
       )
-    ) {
-      return true;
+        continue;
+      if (
+        goBodyValidatesPrecheckLexicalSyntax(body) &&
+        /\breturn\b[^\n]*\b(?:ErrPrecheckInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
+          body,
+        )
+      )
+        return true;
     }
   }
   return false;

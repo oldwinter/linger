@@ -667,7 +667,14 @@ function collectFrameDataUrlValidatorNames(files) {
         const before = liveBody.slice(0, tm.index);
         const after = liveBody.slice(tm.index + tm[0].length);
         // Case 1: ternary `RE.test(x) ? x : undefined|null|""`
-        if (/^\s*\?[^:;]+:\s*(?:undefined|null|""|'')\b/.test(after)) {
+        const tested = /\(\s*(\w+)\s*\)$/.exec(tm[0])?.[1];
+        const result =
+          /^\s*\?\s*(\w+)\s*:\s*(?:undefined|null|""|'')\s*(?:;|})/.exec(after);
+        if (
+          result &&
+          tested === result[1] &&
+          /\breturn\s+(?:\w+\s*&&\s*)?$/.test(before)
+        ) {
           return true;
         }
         // Case 2: `if (!RE.test(x)) return undefined|null|""`
