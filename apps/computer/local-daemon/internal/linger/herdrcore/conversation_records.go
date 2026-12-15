@@ -86,8 +86,8 @@ func editDiff(input transcriptObject) string {
 	for _, value := range edits {
 		raw, _ := value.(map[string]any)
 		edit := transcriptObject(raw)
-		before := firstNonEmpty(edit.text("old_string"), edit.text("oldText"))
-		after := firstNonEmpty(edit.text("new_string"), edit.text("newText"))
+		before := RedactSecrets(firstNonEmpty(edit.text("old_string"), edit.text("oldText")))
+		after := RedactSecrets(firstNonEmpty(edit.text("new_string"), edit.text("newText")))
 		if before != "" || after != "" {
 			hunks = append(hunks, "-"+strings.ReplaceAll(before, "\n", "\n-")+"\n+"+strings.ReplaceAll(after, "\n", "\n+"))
 		}

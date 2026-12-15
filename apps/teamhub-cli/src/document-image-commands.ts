@@ -1,6 +1,6 @@
 import { operationHeaders, teamHubData } from "./http-client.js";
 import { createHash } from "node:crypto";
-import { readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import type {
@@ -10,7 +10,10 @@ import type {
 import { assertPositionals, oneOf, option } from "./command-input.js";
 import { CliError } from "./errors.js";
 import { displayText } from "./display-text.js";
-import { isExcludedPublicationEntry } from "./files/publication-filter.js";
+import {
+  assertOutputSegments,
+  assertPublicPath,
+} from "./files/protected-output.js";
 
 // Images and files in a Native Document: upload a local image and place it
 // after a block or in place of an image block, save an image block's
@@ -227,16 +230,6 @@ async function saveAsset(
   const named = path.basename(
     Buffer.from(encoded, "base64url").toString("utf8"),
   );
-  if (
-    typeof requestedPath !== "string" &&
-    named &&
-    named !== "." &&
-    isExcludedPublicationEntry(named)
-  ) {
-    throw inputError(
-      `Refusing to write protected filename ${named}; choose another path with -o.`,
-    );
-  }
   const output =
     typeof requestedPath === "string"
       ? requestedPath
@@ -244,30 +237,12 @@ async function saveAsset(
           context.cwd,
           named && named !== "." && named !== ".." ? named : fallbackFilename,
         );
-  const resolvedOutput = path.resolve(output);
-  if (resolvedOutput.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
-    throw inputError(
-      `Refusing to write protected path ${output}; choose another path with -o.`,
-    );
-  }
-  const canonicalParent = await realpath(path.dirname(resolvedOutput));
-  const canonicalOutput = path.join(
-    canonicalParent,
-    path.basename(resolvedOutput),
-  );
-  if (canonicalOutput.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
-    throw inputError(
-      `Refusing to write protected path ${output}; choose another path with -o.`,
-    );
-  }
-  // Never overwrite a local file.
-  await writeFile(canonicalOutput, bytes, { flag: "wx" }).catch(
-    (error: NodeJS.ErrnoException) => {
-      throw error.code === "EEXIST"
-        ? inputError(`${output} already exists; choose another path with -o.`)
-        : error;
-    },
-  );
+  const target = await assertPublicPath(output, context.cwd);
+  await target.writeFile(bytes).catch((error: NodeJS.ErrnoException) => {
+    throw error.code === "EEXIST"
+      ? inputError(`${output} already exists; choose another path with -o.`)
+      : error;
+  });
   return { path: output, size_bytes: bytes.length };
 }
 
@@ -426,6 +401,7 @@ export const documentImageCommandDefinitions: readonly CommandDefinition[] = [
     async normalize(args, reader) {
       assertPositionals(args, 2);
       const output = option(args, "-o") ?? option(args, "--output");
+      if (output !== undefined) assertOutputSegments(output);
       const documentId = id(args.positionals[0], "Document");
       return {
         input: {
@@ -594,6 +570,7 @@ export const documentImageCommandDefinitions: readonly CommandDefinition[] = [
     async normalize(args, reader) {
       assertPositionals(args, 2);
       const output = option(args, "-o") ?? option(args, "--output");
+      if (output !== undefined) assertOutputSegments(output);
       const documentId = id(args.positionals[0], "Document");
       return {
         input: {

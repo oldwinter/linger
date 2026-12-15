@@ -51,7 +51,10 @@ func (prompt BlockedPrompt) Matches(term Terminal) bool {
 		term.StatusMS != nil && *term.StatusMS == prompt.StatusMS
 }
 
-const conversationTail = 512 << 10
+const (
+	conversationTail    = 512 << 10
+	maxConversationTail = 4 << 20
+)
 
 var claudeProjectUnsafe = regexp.MustCompile("[^a-zA-Z0-9]")
 
@@ -67,10 +70,11 @@ func ReadConversation(ctx context.Context, home string, term Terminal) *Conversa
 		// The assistant may have resolved a symlink in the launch directory.
 		cwd = fg.Cwd
 	}
-	var dir, name string
+	var dir, project, name string
 	switch agent {
 	case "claude":
-		dir = filepath.Join(home, ".claude", "projects", claudeProjectUnsafe.ReplaceAllString(cwd, "-"))
+		dir = filepath.Join(".claude", "projects")
+		project = claudeProjectUnsafe.ReplaceAllString(cwd, "-")
 		if id == "" && term.Foreground != nil && term.Foreground.PID > 0 {
 			id = claudeSession(home, term.Foreground.PID, cwd)
 		}
@@ -82,22 +86,34 @@ func ReadConversation(ctx context.Context, home string, term Terminal) *Conversa
 		if !validSessionID(id) {
 			return nil
 		}
-		project := strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(strings.TrimLeft(cwd, "/\\"))
-		dir = filepath.Join(home, ".pi", "agent", "sessions", "--"+project+"--")
-		name = uniqueSessionFile(dir, "_"+id+".jsonl")
+		dir = filepath.Join(".pi", "agent", "sessions")
+		project = "--" + strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(strings.TrimLeft(cwd, "/\\")) + "--"
 	case "codex":
 		if term.Foreground == nil || term.Foreground.PID <= 0 {
 			return nil
 		}
-		dir = filepath.Join(home, ".codex", "sessions")
-		name = openRollout(ctx, dir, term.Foreground.PID)
+		dir = filepath.Join(".codex", "sessions")
+		name = openRollout(ctx, filepath.Join(home, dir), term.Foreground.PID)
 	default:
 		return nil
+	}
+	root := sessionRoot(home, dir)
+	if root == nil {
+		return nil
+	}
+	defer root.Close()
+	if project != "" {
+		if info, err := root.Lstat(project); err != nil || !info.IsDir() {
+			return nil
+		}
+	}
+	if agent == "pi" {
+		name = uniqueSessionFile(root, project, "_"+id+".jsonl")
 	}
 	if name == "" || ctx.Err() != nil {
 		return nil
 	}
-	f := openSession(dir, name)
+	f := openSession(root, filepath.Join(project, name))
 	if f == nil {
 		return nil
 	}
@@ -109,20 +125,22 @@ func ReadConversation(ctx context.Context, home string, term Terminal) *Conversa
 	// Read a fixed snapshot; a writer may be appending a partial last record.
 	// Include the preceding byte so a record starting exactly at the
 	// window boundary survives. Pass its absolute byte position to the parser.
-	start := max(0, info.Size()-conversationTail-1)
-	tail, err := io.ReadAll(io.NewSectionReader(f, start, info.Size()-start))
-	if err != nil {
-		return nil
-	}
-	if info.Size() > conversationTail {
-		_, rest, found := bytes.Cut(tail, []byte{'\n'})
-		if !found {
+	// Grow only when an oversized record or a non-display tail hides all turns.
+	for window := int64(conversationTail); window <= maxConversationTail && ctx.Err() == nil; window *= 2 {
+		start := max(0, info.Size()-window-1)
+		tail := make([]byte, info.Size()-start)
+		if _, err := f.ReadAt(tail, start); err != nil {
 			return nil
 		}
-		start += int64(len(tail) - len(rest))
-		tail = rest
+		if start > 0 {
+			_, tail, _ = bytes.Cut(tail, []byte{'\n'})
+		}
+		got := projectConversation(ctx, agent, tail, info.Size()-int64(len(tail)))
+		if got != nil || start == 0 {
+			return got
+		}
 	}
-	return projectConversation(ctx, agent, tail, start)
+	return nil
 }
 
 // ReportsCodingAssistant gives relay clients the launch/foreground hint
@@ -180,12 +198,30 @@ func validSessionID(id string) bool {
 	return len(id) == 36 && uuid.Validate(id) == nil
 }
 
-func openSession(dir, name string) *os.File {
-	root, err := os.OpenRoot(dir)
+// Pin the container below the trusted home, never a project supplied by a
+// session. Both directory enumeration and file opens stay below this root.
+func sessionRoot(home, dir string) *os.Root {
+	base, err := os.OpenRoot(home)
 	if err != nil {
 		return nil
 	}
-	defer root.Close()
+	defer base.Close()
+	info, err := base.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	root, err := base.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	if actual, err := root.Stat("."); err != nil || !os.SameFile(info, actual) {
+		_ = root.Close()
+		return nil
+	}
+	return root
+}
+
+func openSession(root *os.Root, name string) *os.File {
 	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil
@@ -202,7 +238,12 @@ func openSession(dir, name string) *os.File {
 }
 
 func claudeSession(home string, pid int32, cwd string) string {
-	f := openSession(filepath.Join(home, ".claude", "sessions"), strconv.Itoa(int(pid))+".json")
+	root := sessionRoot(home, filepath.Join(".claude", "sessions"))
+	if root == nil {
+		return ""
+	}
+	defer root.Close()
+	f := openSession(root, strconv.Itoa(int(pid))+".json")
 	if f == nil {
 		return ""
 	}
@@ -218,8 +259,8 @@ func claudeSession(home string, pid int32, cwd string) string {
 	return meta.SessionID
 }
 
-func uniqueSessionFile(dir, suffix string) string {
-	f, err := os.Open(dir)
+func uniqueSessionFile(root *os.Root, project, suffix string) string {
+	f, err := root.Open(project)
 	if err != nil {
 		return ""
 	}

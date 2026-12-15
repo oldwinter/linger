@@ -96,8 +96,9 @@ func credentialName(name string) bool {
 	case "auth", "authorization", "proxy_authorization", "cookie", "set_cookie", "password", "passwd", "secret", "token", "credentials", "credential", "database_url", "db_url", "redis_url", "private_key", "gateway_key", "magpie_key", "caller_key", "callerkey", "totp_secret", "totp_input", "totp_code", "vault_master_key", "master_key_base64":
 		return true
 	}
-	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_id_token", "_password", "_private_key", "_gateway_key", "_magpie_key", "_caller_key", "_callerkey", "_totp_secret", "_master_key"} {
-		if strings.HasSuffix("_"+name, suffix) {
+	name = "_" + name
+	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_token", "_pass", "_passwd", "_password", "_private_key", "_gateway_key", "_magpie_key", "_caller_key", "_callerkey", "_totp_secret", "_master_key"} {
+		if strings.HasSuffix(name, suffix) {
 			return true
 		}
 	}
@@ -109,25 +110,84 @@ type removal struct {
 	label      string
 }
 
+// Match the delimiter itself, even when a diff marker precedes the footer.
+// An incomplete key must stay hidden through the end of the input.
+func privateKeyEnd(s string) int {
+	const begin = "-----BEGIN "
+	if len(s) < len(begin) || !strings.EqualFold(s[:len(begin)], begin) {
+		return 0
+	}
+	kind, body, found := strings.Cut(s[len(begin):], "-----")
+	if !found || strings.ContainsAny(kind, "\r\n") {
+		return 0
+	}
+	kind = strings.ToUpper(kind)
+	if !strings.HasSuffix(kind, "PRIVATE KEY") && !strings.HasSuffix(kind, "PRIVATE KEY BLOCK") {
+		return 0
+	}
+	footer := "-----END " + kind + "-----"
+	for len(body) >= len(footer) {
+		at := strings.Index(body, "-----")
+		if at < 0 {
+			break
+		}
+		body = body[at:]
+		if len(body) >= len(footer) && strings.EqualFold(body[:len(footer)], footer) {
+			return len(s) - len(body) + len(footer)
+		}
+		body = body[1:]
+	}
+	return len(s)
+}
+
+func escapedQuote(s string, at int) bool {
+	return at+1 < len(s) && s[at] == '\\' && (s[at+1] == '"' || s[at+1] == '\'')
+}
+
+// In JSON embedded in a string, a closing quote has one backslash and
+// an embedded quote has three. A literal backslash adds four more.
+func quotedValue(s string, at int) (int, int) {
+	escaped := s[at] == '\\'
+	if escaped {
+		at++
+	}
+	quote := s[at]
+	at++
+	slashes := 0
+	for end := at; end < len(s); end++ {
+		if s[end] == '\\' {
+			slashes++
+			continue
+		}
+		if s[end] == quote {
+			if escaped && slashes%4 == 1 {
+				return at, end - 1
+			}
+			if !escaped && slashes%2 == 0 {
+				return at, end
+			}
+		}
+		slashes = 0
+	}
+	return at, len(s)
+}
+
 // Text finds spans in the original input before replacing any of them, so
 // replacement markers cannot be reinterpreted as credentials. Paths stay usable.
 func Text(input string) string {
 	var spans []removal
 	for i := 0; i < len(input); {
-		if strings.HasPrefix(input[i:], "-----BEGIN ") {
-			if header := strings.Index(input[i+11:], "-----"); header >= 0 {
-				kind := input[i+11 : i+11+header]
-				if strings.HasSuffix(kind, "PRIVATE KEY") {
-					end := len(input)
-					terminator := "-----END " + kind + "-----"
-					if at := strings.Index(input[i+11+header+5:], terminator); at >= 0 {
-						end = i + 11 + header + 5 + at + len(terminator)
-					}
-					spans = append(spans, removal{i, end, "[REDACTED PRIVATE KEY]"})
-					i = end
-					continue
-				}
+		if input[i] == '-' {
+			if n := privateKeyEnd(input[i:]); n > 0 {
+				spans = append(spans, removal{i, i + n, "[REDACTED PRIVATE KEY]"})
+				i += n
+				continue
 			}
+		}
+		// Keep the unified diff marker outside the next word or key block.
+		if (i == 0 || input[i-1] == '\n') && (input[i] == '-' || input[i] == '+') {
+			i++
+			continue
 		}
 		if !word(input[i]) {
 			// Redact loopback proxy capability prefix paths ("/p/<hex>/" or trailing "/p/<hex>").
@@ -158,25 +218,22 @@ func Text(input string) string {
 		}
 		// Parse named assignments in JSON, shell output and HTTP headers.
 		if credentialName(atom) {
-			at := i
-			if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
+			at := skipSpace(input, i)
+			if escapedQuote(input, at) {
+				at += 2
+			} else if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
 				at++
 			}
 			at = skipSpace(input, at)
+			if at < len(input) && input[at] == ']' {
+				at = skipSpace(input, at+1)
+			}
 			if at < len(input) && (input[at] == ':' || input[at] == '=') {
 				at = skipSpace(input, at+1)
 				end := valueEnd(input, at)
-				if at < len(input) && (input[at] == '"' || input[at] == '\'') {
-					quote := input[at]
-					at++
-					end = at
-					for end < len(input) && input[end] != quote {
-						if input[end] == '\\' && end+1 < len(input) {
-							end++
-						}
-						end++
-					}
-				} else if strings.EqualFold(atom, "authorization") || strings.EqualFold(atom, "cookie") || strings.EqualFold(atom, "set-cookie") {
+				if at < len(input) && (input[at] == '"' || input[at] == '\'' || escapedQuote(input, at)) {
+					at, end = quotedValue(input, at)
+				} else if strings.EqualFold(atom, "authorization") || strings.EqualFold(atom, "proxy-authorization") || strings.EqualFold(atom, "proxy_authorization") || strings.EqualFold(atom, "cookie") || strings.EqualFold(atom, "set-cookie") {
 					var enclosing byte
 					if start > 0 && (input[start-1] == '\'' || input[start-1] == '"') {
 						enclosing = input[start-1]
@@ -198,7 +255,7 @@ func Text(input string) string {
 			for end < len(input) && !strings.ContainsRune("/\r\n\t ?#\"'<>}", rune(input[end])) {
 				end++
 			}
-			if separator := strings.LastIndexByte(input[at:end], '@'); separator >= 0 && strings.Contains(input[at:at+separator], ":") {
+			if separator := strings.LastIndexByte(input[at:end], '@'); separator > 0 {
 				spans = append(spans, removal{at, at + separator, hidden})
 			}
 			// Redact otpauth:// provisioning URI secret parameters completely.
@@ -289,7 +346,7 @@ func tokenLabel(token string) string {
 	if (strings.HasPrefix(token, "sk-") || strings.HasPrefix(token, "pk-") || strings.HasPrefix(token, "rk-")) && len(token) >= 19 {
 		return "[REDACTED API KEY]"
 	}
-	if strings.HasPrefix(token, "AKIA") && len(token) == 20 {
+	if (strings.HasPrefix(token, "AKIA") || strings.HasPrefix(token, "ASIA")) && len(token) == 20 {
 		return "[REDACTED AWS KEY]"
 	}
 	if strings.HasPrefix(token, "AIza") && len(token) == 39 {
@@ -311,8 +368,11 @@ func tokenLabel(token string) string {
 			return "[REDACTED SLACK TOKEN]"
 		}
 	}
-	if (strings.HasPrefix(token, "sk_live_") || strings.HasPrefix(token, "rk_live_")) && len(token) >= 24 {
+	if (strings.HasPrefix(token, "sk_live_") || strings.HasPrefix(token, "rk_live_") || strings.HasPrefix(token, "whsec_")) && len(token) >= 24 {
 		return "[REDACTED STRIPE KEY]"
+	}
+	if (strings.HasPrefix(token, "hf_") || strings.HasPrefix(token, "npm_")) && len(token) >= 20 {
+		return "[REDACTED API KEY]"
 	}
 	if parts := strings.Split(token, "."); len(parts) == 3 && strings.HasPrefix(parts[0], "ey") && len(parts[0]) >= 12 && len(parts[1]) >= 10 && len(parts[2]) >= 10 {
 		return "[REDACTED JWT]"

@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -333,15 +336,15 @@ func (m *Manager) ClearOpenKitchenSiteSession(ctx context.Context, rawDomain str
 		}
 	}
 
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
 	m.openKitchenSitesMu.Lock()
 	sites := m.loadPersistedSitesLocked()
 	delete(sites, domain)
 	saveErr := m.savePersistedSitesLocked(sites)
 	m.openKitchenSitesMu.Unlock()
-	if saveErr != nil {
-		errs = append(errs, saveErr)
-	}
-	return errors.Join(errs...)
+	return saveErr
 }
 
 // ClearAllOpenKitchenBrowserSessions stops every active isolated browser
@@ -522,195 +525,118 @@ func extractOriginFromStorageEntryName(name string) (origin string, host string)
 	if idx := strings.IndexByte(portDigits, '.'); idx >= 0 {
 		portDigits = portDigits[:idx]
 	}
+	if _, err := strconv.ParseUint(portDigits, 10, 16); err != nil || !isValidRFC1123Domain(hostPart) {
+		return "", ""
+	}
 	return scheme + "://" + formatOriginHostPort(scheme, hostPart, portDigits), hostPart
 }
 
+var storageOrigin = regexp.MustCompile(`(?i)https?://[a-z0-9.-]+(?::[0-9]+)?`)
+
+func scanStorageOrigins(data []byte, add func(string, string)) {
+	for {
+		match := storageOrigin.FindIndex(data)
+		if match == nil {
+			return
+		}
+		raw := strings.ToLower(string(data[match[0]:match[1]]))
+		data = data[match[1]:]
+		scheme, authority, _ := strings.Cut(raw, "://")
+		host, port, hasPort := strings.Cut(authority, ":")
+		if !isValidRFC1123Domain(host) {
+			continue
+		}
+		if hasPort {
+			if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+				continue
+			}
+		}
+		add(scheme+"://"+formatOriginHostPort(scheme, host, port), host)
+	}
+}
+
+// Closed tabs can leave origin keys in shared storage without any cookies.
+// Only read bounded regular files and retain normalized origins, never values.
 func discoverProfileOriginsForDomain(profileDir, domain string) []string {
 	if profileDir == "" || !isValidRFC1123Domain(domain) {
 		return nil
 	}
-	defaultDir := filepath.Join(profileDir, "Default")
+	root, err := os.OpenRoot(profileDir)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
 	var origins []string
 	seen := map[string]bool{}
-	for _, rel := range []string{"IndexedDB", "Local Storage"} {
-		entries, err := os.ReadDir(filepath.Join(defaultDir, rel))
-		if err != nil {
-			continue
+	add := func(origin, host string) {
+		if hostMatchesManagedDomain(host, domain) && !seen[origin] {
+			seen[origin] = true
+			origins = append(origins, origin)
 		}
+	}
+	for _, dir := range []string{"Default/IndexedDB", "Default/Local Storage", "Default/WebStorage"} {
+		entries, _ := fs.ReadDir(root.FS(), dir)
 		for _, entry := range entries {
-			origin, host := extractOriginFromStorageEntryName(entry.Name())
-			if origin != "" && hostMatchesManagedDomain(host, domain) && !seen[origin] {
-				seen[origin] = true
-				origins = append(origins, origin)
-			}
+			add(extractOriginFromStorageEntryName(entry.Name()))
 		}
+	}
+	for _, dir := range []string{"Default/Local Storage/leveldb", "Default/WebStorage"} {
+		remaining := int64(64 << 20)
+		_ = fs.WalkDir(root.FS(), dir, func(name string, entry fs.DirEntry, err error) error {
+			if remaining <= 0 {
+				return fs.SkipAll
+			}
+			if err != nil || !entry.Type().IsRegular() {
+				return nil
+			}
+			if dir != "Default/WebStorage" && !strings.HasSuffix(name, ".ldb") && !strings.HasSuffix(name, ".log") {
+				return nil
+			}
+			f, err := root.Open(filepath.FromSlash(name))
+			if err != nil {
+				return nil
+			}
+			defer f.Close()
+			data, err := io.ReadAll(io.LimitReader(f, min(remaining, 8<<20)))
+			remaining -= int64(len(data))
+			if err == nil {
+				scanStorageOrigins(data, add)
+			}
+			return nil
+		})
 	}
 	return origins
 }
 
-const maxOfflineStorageScanBytes = 8 * 1024 * 1024
-
-func asciiLowerByte(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
-}
-
-func isHostLabelChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
-}
-
-func containsManagedDomainReference(data []byte, domain string) bool {
-	nLen := len(domain)
-	if nLen == 0 || len(data) < nLen {
-		return false
-	}
-	first := asciiLowerByte(domain[0])
-	for pos := 0; pos <= len(data)-nLen; pos++ {
-		if asciiLowerByte(data[pos]) != first {
-			continue
-		}
-		if pos > 0 && isHostLabelChar(data[pos-1]) {
-			continue
-		}
-		end := pos + nLen
-		if end < len(data) && (isHostLabelChar(data[end]) || data[end] == '.') {
-			continue
-		}
-		matched := true
-		for i := 1; i < nLen; i++ {
-			if asciiLowerByte(data[pos+i]) != asciiLowerByte(domain[i]) {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return true
-		}
-	}
-	return false
-}
-
-func fileReferencesManagedDomain(path, domain string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, maxOfflineStorageScanBytes))
-	if err != nil {
-		return false
-	}
-	return containsManagedDomainReference(raw, domain)
-}
-
-func dirReferencesManagedDomain(dir, domain string) bool {
-	stack := []string{dir}
-	for len(stack) > 0 {
-		current := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		entries, err := os.ReadDir(current)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if _, host := extractOriginFromStorageEntryName(entry.Name()); host != "" && hostMatchesManagedDomain(host, domain) {
-				return true
-			}
-			fullPath := filepath.Join(current, entry.Name())
-			if entry.IsDir() {
-				stack = append(stack, fullPath)
-				continue
-			}
-			if entry.Type().IsRegular() && fileReferencesManagedDomain(fullPath, domain) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// clearOfflineProfileSiteStorage removes domain-scoped SPA storage artifacts
-// (IndexedDB, Local Storage, Session Storage, Service Workers, WebStorage)
-// from a stopped isolated Chromium profile without touching unrelated sites'
-// cookies or per-origin directories.
+// Offline we can only delete entries whose names identify a single origin.
+// Shared LevelDB, Session Storage, Service Worker and opaque WebStorage
+// buckets require origin-scoped CDP cleanup while the profile is running.
 func clearOfflineProfileSiteStorage(ctx context.Context, profileDir, domain string) error {
 	if !isValidRFC1123Domain(domain) {
 		return errors.New("invalid site domain")
 	}
-	if err := ctx.Err(); err != nil {
+	root, err := os.OpenRoot(profileDir)
+	if err != nil {
 		return err
 	}
-	defaultDir := filepath.Join(profileDir, "Default")
+	defer root.Close()
 	var errs []error
-
-	// 1. Per-origin IndexedDB directories (e.g. https_app.example.com_0.indexeddb.leveldb).
-	idbDir := filepath.Join(defaultDir, "IndexedDB")
-	if entries, err := os.ReadDir(idbDir); err == nil {
+	for _, dir := range []string{"Default/IndexedDB", "Default/Local Storage", "Default/WebStorage"} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := fs.ReadDir(root.FS(), dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+			continue
+		}
 		for _, entry := range entries {
-			if _, host := extractOriginFromStorageEntryName(entry.Name()); host != "" && hostMatchesManagedDomain(host, domain) {
-				if rmErr := os.RemoveAll(filepath.Join(idbDir, entry.Name())); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-					errs = append(errs, rmErr)
+			if _, host := extractOriginFromStorageEntryName(entry.Name()); hostMatchesManagedDomain(host, domain) {
+				if err := root.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+					errs = append(errs, err)
 				}
 			}
 		}
 	}
-
-	// 2. Legacy per-origin Local Storage files + shared LevelDB store when referencing domain.
-	localStorageDir := filepath.Join(defaultDir, "Local Storage")
-	if entries, err := os.ReadDir(localStorageDir); err == nil {
-		for _, entry := range entries {
-			if entry.Name() == "leveldb" {
-				continue
-			}
-			if _, host := extractOriginFromStorageEntryName(entry.Name()); host != "" && hostMatchesManagedDomain(host, domain) {
-				if rmErr := os.RemoveAll(filepath.Join(localStorageDir, entry.Name())); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-					errs = append(errs, rmErr)
-				}
-			}
-		}
-	}
-	localStorageLevelDB := filepath.Join(localStorageDir, "leveldb")
-	if info, err := os.Stat(localStorageLevelDB); err == nil && info.IsDir() {
-		if dirReferencesManagedDomain(localStorageLevelDB, domain) {
-			if rmErr := os.RemoveAll(localStorageLevelDB); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				errs = append(errs, rmErr)
-			}
-		}
-	}
-
-	// 3. Session Storage and Service Worker stores when referencing domain.
-	for _, storeDir := range []string{
-		filepath.Join(defaultDir, "Session Storage"),
-		filepath.Join(defaultDir, "Service Worker", "Database"),
-		filepath.Join(defaultDir, "Service Worker", "CacheStorage"),
-		filepath.Join(defaultDir, "Service Worker", "ScriptCache"),
-	} {
-		if info, err := os.Stat(storeDir); err == nil && info.IsDir() {
-			if dirReferencesManagedDomain(storeDir, domain) {
-				if rmErr := os.RemoveAll(storeDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-					errs = append(errs, rmErr)
-				}
-			}
-		}
-	}
-
-	// 4. WebStorage bucket subdirectories when referencing domain.
-	webStorageDir := filepath.Join(defaultDir, "WebStorage")
-	if entries, err := os.ReadDir(webStorageDir); err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			subDir := filepath.Join(webStorageDir, entry.Name())
-			if dirReferencesManagedDomain(subDir, domain) {
-				if rmErr := os.RemoveAll(subDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-					errs = append(errs, rmErr)
-				}
-			}
-		}
-	}
-
 	return errors.Join(errs...)
 }
