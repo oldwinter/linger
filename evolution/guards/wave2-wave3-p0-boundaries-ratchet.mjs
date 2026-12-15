@@ -31,6 +31,7 @@ import {
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
 import { readGoMapEntryBlock as readMapEntry } from "./wave2-taint-rbac-confinement-ratchet.mjs";
 import { readTsFunctionBlock as readTsFn } from "./wave2-desktop-companion-idor-ratchet.mjs";
+import { stripStringLiterals as stripQuotedLiterals } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 import { collectReachableGoBodies as collectGoBodies } from "./wave2-worktree-sweep-offboarding-ratchet.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -85,6 +86,56 @@ function hasTsIfMatching(fnBody, condPredicate, bodyPredicate) {
   return false;
 }
 
+function extractGoVarMapBlock(source, varName) {
+  const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(
+    `\\bvar\\s+${escaped}\\s*=\\s*map\\[[^\\]]+\\][^{]+\\{`,
+  );
+  const m = re.exec(source);
+  if (!m) return null;
+  return readBalancedBraces(source, m.index + m[0].length - 1);
+}
+
+function goCallExecutesAtTopLevel(fnBody, callRe) {
+  // Returns true iff `callRe` matches outside any nested `{ ... }` block (braceDepth === 1
+  // inside the function's own outer `{ ... }`), so conditional wrappers like `if sender != ""`
+  // or `if peerHostID != ""` never count as unconditional execution (#1523).
+  const startBrace = fnBody.indexOf("{");
+  if (startBrace < 0) return false;
+  let depth = 0;
+  let inStr = null;
+  let topLevelBuf = "";
+  for (let i = startBrace; i < fnBody.length; i += 1) {
+    const ch = fnBody[i];
+    if (inStr) {
+      if (ch === "\\" && inStr !== "`") {
+        if (depth === 1) topLevelBuf += ch + (fnBody[i + 1] ?? "");
+        i += 1;
+        continue;
+      }
+      if (ch === inStr) inStr = null;
+      if (depth === 1) topLevelBuf += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inStr = ch;
+      if (depth === 1) topLevelBuf += ch;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+      if (depth === 2) topLevelBuf += " ";
+      continue;
+    }
+    if (ch === "}") {
+      depth -= 1;
+      continue;
+    }
+    if (depth === 1) topLevelBuf += ch;
+  }
+  return callRe.test(topLevelBuf);
+}
+
 function briefingPoliciesAreAnotherMeOnly(actionPolicyGo) {
   const sensitiveBriefingActions = [
     "briefing_context",
@@ -94,8 +145,9 @@ function briefingPoliciesAreAnotherMeOnly(actionPolicyGo) {
   for (const action of sensitiveBriefingActions) {
     const entry = readMapEntry(actionPolicyGo, action);
     if (!entry) return false;
+    // Reject ANY non-AnotherMe or external-non-owner allowance (#1488/#1523).
     if (
-      /\b(?:GeneralAgentAllowed|TaskContextAllowed|ReadOnlySweepAllowed)\s*:\s*true\b/.test(
+      /\b(?:GeneralAgentAllowed|TaskContextAllowed|ReadOnlySweepAllowed|ExternalNonOwnerAllowed)\s*:\s*true\b/.test(
         entry,
       )
     ) {
@@ -106,13 +158,34 @@ function briefingPoliciesAreAnotherMeOnly(actionPolicyGo) {
 }
 
 function daemonBriefingAllowlistAndPathsConfined(allowlistGo, shellGo) {
+  // Scope strictly to the actual TeamHub judge-flag / allowlist functions & maps
+  // (ignoring unrelated maps like readOnlyLocalTools, #1523).
+  const outputMap =
+    extractGoVarMapBlock(allowlistGo, "defaultTeamHubOutputFlagCommands") ?? "";
+  const judgeFlagsFn = readGoFnBlock(allowlistGo, "defaultTeamHubJudgeFlags");
+  const allowedCmdsFn = readGoFnBlock(allowlistGo, "TeamHubAllowedCommands");
+  const judgeGraph = [
+    outputMap,
+    ...collectGoBodies(judgeFlagsFn, allowlistGo, 2),
+    ...collectGoBodies(allowedCmdsFn, allowlistGo, 2),
+  ];
+  // Also include any sibling `defaultTeamHub*Commands` map referenced by defaultTeamHubJudgeFlags.
+  const mapRefRe = /\b(defaultTeamHub[A-Za-z0-9_]*Commands)\b/g;
+  let mm;
+  while ((mm = mapRefRe.exec(judgeFlagsFn ?? "")) !== null) {
+    const extraMap = extractGoVarMapBlock(allowlistGo, mm[1]);
+    if (extraMap) judgeGraph.push(extraMap);
+  }
+  const scopedAllowlist = judgeGraph.join("\n");
+
   const allowlistCoversBoth =
-    /"briefing transcribe"/.test(allowlistGo) &&
-    /"briefing barge-in"/.test(allowlistGo);
+    /"briefing transcribe"/.test(scopedAllowlist) &&
+    /"briefing barge-in"/.test(scopedAllowlist);
   const allowlistBlocksAllBriefingPrefix =
-    /\bisTeamHub\w*Briefing\w*\s*\(/i.test(allowlistGo) ||
-    /\bstrings\.HasPrefix\s*\([^)]*"briefing"/.test(allowlistGo) ||
-    /\bpath\[0\]\s*==\s*"briefing"/.test(allowlistGo);
+    /\bisTeamHub\w*Briefing\w*\s*\(/i.test(scopedAllowlist) ||
+    /\bstrings\.HasPrefix\s*\([^)]*"briefing"/.test(scopedAllowlist) ||
+    /\bpath\[0\]\s*==\s*"briefing"/.test(scopedAllowlist) ||
+    /\bcase\b[^\n:]*"briefing"/.test(scopedAllowlist);
   if (!allowlistCoversBoth && !allowlistBlocksAllBriefingPrefix) {
     return false;
   }
@@ -141,53 +214,125 @@ function daemonBriefingAllowlistAndPathsConfined(allowlistGo, shellGo) {
   );
 }
 
+function tsExprChecksWavMagicBytes(cond) {
+  // Require BOTH "RIFF" (or 0x52) AND "WAVE" (or 0x57) compared against byte/buffer expressions
+  // inside the `if` condition itself (never matched inside an error message string, #1523).
+  const hasBufferExpr =
+    /\b(?:subarray|slice|toString|readUInt32|bytes|buf|header)\b|\[\s*(?:0|8)\s*\]/.test(
+      cond,
+    );
+  const checksRiff =
+    /(?:!==|!=)\s*["']RIFF["']|["']RIFF["']\s*(?:!==|!=)|(?:!==|!=)\s*0x52\b/.test(
+      cond,
+    );
+  const checksWave =
+    /(?:!==|!=)\s*["']WAVE["']|["']WAVE["']\s*(?:!==|!=)|(?:!==|!=)\s*0x57\b/.test(
+      cond,
+    );
+  return hasBufferExpr && checksRiff && checksWave;
+}
+
 function briefingCliGuardsAncestorsAndWavHeader(briefingIoTs) {
   const ensureFn = readTsFn(briefingIoTs, "ensureSafeAudioDirectory");
   const readWavFn = readTsFn(briefingIoTs, "readBriefingWavClip");
   if (!ensureFn || !readWavFn) return false;
 
-  // ensureSafeAudioDirectory must NOT stop at the first existing ancestor without walking
-  // higher ancestors or comparing canonical realpath against the workspace/resolved path.
-  const breaksAtFirstDir =
-    /if\s*\(\s*!info\.isDirectory\s*\(\s*\)\s*\)\s*\{[^}]*\}\s*break\s*;/.test(
-      ensureFn,
+  // Positive proof that ensureSafeAudioDirectory checks ALL existing ancestor directories:
+  // either rejects `canonicalDir !== resolvedDir` via `throw`, calls a dedicated ancestor-check
+  // helper, or walks ancestors with `lstat` WITHOUT breaking on `isDirectory()` (#1523).
+  const ensureCode = stripQuotedLiterals(ensureFn);
+  const throwsOnCanonicalDrift = hasTsIfMatching(
+    ensureCode,
+    (cond) =>
+      /\bcanonicalDir\s*(?:!==|!=)\s*resolvedDir\b|\bresolvedDir\s*(?:!==|!=)\s*canonicalDir\b/.test(
+        cond,
+      ),
+    (body) => /\bthrow\b/.test(body),
+  );
+  const callsAncestorHelper =
+    /\b(?:assertNoSymlinkAncestors|walkAncestors|verifyAncestor\w*)\s*\(/i.test(
+      ensureCode,
     );
-  const verifiesCanonicalAncestors =
-    /\bcanonicalDir\s*!==\s*resolvedDir\b|\bresolvedDir\s*!==\s*canonicalDir\b/.test(
-      ensureFn,
+  const breaksInDirectoryCheck =
+    hasTsIfMatching(
+      ensureCode,
+      (cond) => /\bisDirectory\s*\(\s*\)/.test(cond),
+      (body) => /\bbreak\b/.test(body),
     ) ||
-    /\bassertNoSymlinkAncestors\s*\(|\bwalkAncestors\s*\(|\bverifyAncestor\w*\s*\(/i.test(
-      ensureFn,
-    ) ||
-    (!breaksAtFirstDir && /\bpath\.dirname\s*\(/.test(ensureFn));
-  if (!verifiesCanonicalAncestors) return false;
+    /if\s*\(\s*!info\.isDirectory\s*\(\s*\)\s*\)\s*\{[^}]*\}\s*break\s*;/.test(
+      ensureCode,
+    );
+  const walksParentsWithoutEarlyBreak =
+    !breaksInDirectoryCheck &&
+    /\bwhile\b|\bfor\b/.test(ensureCode) &&
+    /\blstat\s*\(/.test(ensureCode) &&
+    /\bpath\.dirname\s*\(/.test(ensureCode) &&
+    !/\bbreak\s*;/.test(
+      ensureCode.slice(
+        Math.max(0, ensureCode.indexOf("try")),
+        Math.max(0, ensureCode.indexOf("catch")),
+      ),
+    );
+  if (
+    !throwsOnCanonicalDrift &&
+    !callsAncestorHelper &&
+    !walksParentsWithoutEarlyBreak
+  ) {
+    return false;
+  }
 
-  // readBriefingWavClip must reject protected paths, reject ancestor symlinks, and verify RIFF/WAVE magic header.
+  // readBriefingWavClip must reject protected paths, reject ancestor symlinks, and verify RIFF/WAVE magic header
+  // on actual byte/buffer reads inside the `if` condition (never error message text, #1523).
+  const readWavCode = stripQuotedLiterals(readWavFn);
   const checksProtected =
     /\bassertNoProtectedPathSegments\s*\(|\bisExcludedPublicationEntry\s*\(/.test(
-      readWavFn,
+      readWavCode,
     );
   const checksAncestors =
     /\bensureSafeAudioDirectory\s*\(|\brealpath\s*\(|\bassertNoSymlinkAncestors\s*\(|\bverifyAncestor\w*\s*\(/i.test(
-      readWavFn,
+      readWavCode,
     );
-  const checksRiff =
-    /["']RIFF["']|0x52\b[\s\S]{0,40}0x49\b[\s\S]{0,40}0x46\b/.test(readWavFn);
-  const checksWave =
-    /["']WAVE["']|0x57\b[\s\S]{0,40}0x41\b[\s\S]{0,40}0x56\b/.test(readWavFn);
-  const throwsOnInvalidHeader =
-    checksRiff &&
-    checksWave &&
-    (/\bisValidWavHeader\s*\(/.test(readWavFn) ||
-      hasTsIfMatching(
-        readWavFn,
-        (cond) =>
-          /(?:!==|!=)/.test(cond) &&
-          /(?:["']RIFF["']|["']WAVE["']|0x52|0x57)/.test(cond),
-        (body) => /\bthrow\b/.test(body),
-      ));
+  const wavHelperMatch = /\b(isValidWavHeader|assertWavHeader)\s*\(/.exec(
+    readWavCode,
+  );
+  let wavHeaderVerified = false;
+  if (wavHelperMatch) {
+    const helperBody = readTsFn(briefingIoTs, wavHelperMatch[1]);
+    wavHeaderVerified = Boolean(
+      helperBody &&
+      /["']RIFF["']|0x52\b/.test(helperBody) &&
+      /["']WAVE["']|0x57\b/.test(helperBody),
+    );
+  }
+  if (!wavHeaderVerified) {
+    wavHeaderVerified = hasTsIfMatching(
+      readWavFn,
+      (cond) => tsExprChecksWavMagicBytes(cond),
+      (body) => /\bthrow\b/.test(body),
+    );
+  }
 
-  return checksProtected && checksAncestors && throwsOnInvalidHeader;
+  return checksProtected && checksAncestors && wavHeaderVerified;
+}
+
+function goApprovalExprPositivelyCoversRunRoutine(expr, kindIdentPattern) {
+  // Reject explicit negation like `!(action.ActionKind == ActionKindRunRoutine)`
+  // or `action.ActionKind != ActionKindRunRoutine` (#1523).
+  if (
+    /!\s*\([^)]*\bActionKindRunRoutine\b/.test(expr) ||
+    /!=\s*(?:pinnedwidget\.)?ActionKindRunRoutine\b/.test(expr) ||
+    /\bActionKindRunRoutine\s*!=/.test(expr)
+  ) {
+    return false;
+  }
+  const directPositive =
+    /(?:==\s*(?:pinnedwidget\.)?ActionKindRunRoutine\b|(?:pinnedwidget\.)?ActionKindRunRoutine\s*==)/.test(
+      expr,
+    );
+  const allNonRefresh = new RegExp(
+    `(?:${kindIdentPattern})\\s*!=\\s*(?:pinnedwidget\\.)?ActionKindRefreshPanel\\b`,
+  ).test(expr);
+  return directPositive || allNonRefresh;
 }
 
 function livePanelRunRoutineRequiresApproval(livePanelGo, handlersGo) {
@@ -196,24 +341,36 @@ function livePanelRunRoutineRequiresApproval(livePanelGo, handlersGo) {
   if (!validateBlockFn || !execActionFn) return false;
 
   // 1. validatePanelBlock must force ActionSafetyRequiresApproval on ActionKindRunRoutine too (positive polarity).
-  const blockForcesApproval =
-    /\bif\s+[^{]*(?:==\s*ActionKindRunRoutine\b|ActionKindRunRoutine\s*==|\bkind\s*!=\s*ActionKindRefreshPanel\b)[^{]*\{[\s\S]{0,120}safety\s*=\s*ActionSafetyRequiresApproval/.test(
-      validateBlockFn,
-    );
+  let blockForcesApproval = false;
+  const ifRe = /\bif\b/g;
+  let im;
+  while ((im = ifRe.exec(validateBlockFn)) !== null) {
+    const braceIdx = validateBlockFn.indexOf("{", im.index + 2);
+    if (braceIdx < 0) continue;
+    const cond = validateBlockFn.slice(im.index + 2, braceIdx);
+    const body = readBalancedBraces(validateBlockFn, braceIdx);
+    if (
+      body &&
+      /\bsafety\s*=\s*ActionSafetyRequiresApproval\b/.test(body) &&
+      goApprovalExprPositivelyCoversRunRoutine(cond, "\\bkind\\b")
+    ) {
+      blockForcesApproval = true;
+      break;
+    }
+  }
 
   // 2. executeLivePanelAction's `requiresApproval :=` check before `if requiresApproval && !approved`
-  // must positively cover ActionKindRunRoutine (or every kind != ActionKindRefreshPanel).
+  // must positively cover ActionKindRunRoutine (rejecting `!(ActionKind == ActionKindRunRoutine)`, #1523).
   const reqAppMatch =
-    /\brequiresApproval\s*:=\s*([^\n]+(?:\n\s*[^\n]+){0,6})/.exec(execActionFn);
+    /\brequiresApproval\s*:=\s*([\s\S]{1,320}?)(?=\n\s*\bif\b)/.exec(
+      execActionFn,
+    );
   if (!reqAppMatch) return false;
   const reqAppExpr = reqAppMatch[1];
-  const handlerForcesApproval =
-    /(?:==\s*(?:pinnedwidget\.)?ActionKindRunRoutine\b|(?:pinnedwidget\.)?ActionKindRunRoutine\s*==)/.test(
-      reqAppExpr,
-    ) ||
-    /ActionKind\s*!=\s*(?:pinnedwidget\.)?ActionKindRefreshPanel\b/.test(
-      reqAppExpr,
-    );
+  const handlerForcesApproval = goApprovalExprPositivelyCoversRunRoutine(
+    reqAppExpr,
+    "ActionKind",
+  );
 
   return blockForcesApproval && handlerForcesApproval;
 }
@@ -227,8 +384,20 @@ function livePanelApprovedPromptPopulatesSegments(handlersGo) {
   while ((m = reqRe.exec(execActionFn)) !== null) {
     foundAny = true;
     const body = readBalancedBraces(execActionFn, m.index + m[0].length - 1);
-    if (!body || !/\bSegments\s*:/.test(body)) {
-      return false;
+    if (!body) return false;
+    const segIdx = body.search(/\bSegments\s*:/);
+    if (segIdx < 0) return false;
+    const afterColon = body.slice(body.indexOf(":", segIdx) + 1).trim();
+    if (/^nil\b/.test(afterColon)) return false;
+    const slicePrefix = /^\[\][A-Za-z0-9_.*]+\s*\{/.exec(afterColon);
+    if (slicePrefix) {
+      const sliceBody = readBalancedBraces(
+        afterColon,
+        slicePrefix[0].length - 1,
+      );
+      if (!sliceBody || /^\{\s*\}$/.test(sliceBody)) {
+        return false;
+      }
     }
   }
   return foundAny;
@@ -337,26 +506,12 @@ function imApprovalAlwaysVerifiedWithNonEmptySender(imHandlersGo, imInboundGo) {
     !/\.DecideCard\s*\(/.test(handlerFn);
   if (!handlerAlwaysVerified) return false;
 
-  // 2. DecideCardVerified must NOT gate expectedRemoteUserID check on `if isEmojiReaction || sender != ""`
-  // (which skips owner verification when source="text_reply" and sender_external_id="").
-  let strippedOptionalGate = decideVerifiedFn;
-  const optGateRe =
-    /\bif\s+[^{]*(?:isEmojiReaction\s*\|\|\s*sender\s*!=\s*""|sender\s*!=\s*""\s*\|\|\s*isEmojiReaction)[^{]*\{/g;
-  let gm;
-  while ((gm = optGateRe.exec(strippedOptionalGate)) !== null) {
-    const openIdx = gm.index + gm[0].length - 1;
-    const body = readBalancedBraces(strippedOptionalGate, openIdx);
-    if (!body) break;
-    strippedOptionalGate =
-      strippedOptionalGate.slice(0, gm.index) +
-      " " +
-      strippedOptionalGate.slice(openIdx + body.length);
-    optGateRe.lastIndex = 0;
-  }
-
+  // 2. DecideCardVerified must execute expectedRemoteUserID() + ConstantTimeCompare()
+  // UNCONDITIONALLY at function top-level (rejecting BOTH `if isEmojiReaction || sender != ""`
+  // AND weakened `if sender != ""`, #1484/#1523).
   return (
-    /\bexpectedRemoteUserID\s*\(/.test(strippedOptionalGate) &&
-    /\bConstantTimeCompare\s*\(/.test(strippedOptionalGate)
+    goCallExecutesAtTopLevel(decideVerifiedFn, /\bexpectedRemoteUserID\s*\(/) &&
+    goCallExecutesAtTopLevel(decideVerifiedFn, /\bConstantTimeCompare\s*\(/)
   );
 }
 
@@ -390,14 +545,14 @@ function supervisorAndReactionApprovalAreFailClosed(
   );
   if (!checksOwnerBeforeDecide) return false;
 
-  // 2. #tryHandlePendingCardReply must NOT clear runner.pendingCard unconditionally before checking outcome,
-  // and must explicitly handle outcome === "forbidden" WITHOUT clear_pending_card: true.
+  // 2. #tryHandlePendingCardReply must NOT clear runner.pendingCard ANYWHERE before `outcome === "ok"`
+  // (including before `decideCard()`, #1523), and must handle `outcome === "forbidden"` without clearing.
   const okOutcomeIdx = tryReplyFn.search(
     /\bif\s*\(\s*outcome\s*===\s*["']ok["']\s*\)/,
   );
   if (okOutcomeIdx < 0) return false;
-  const betweenDecideAndOk = tryReplyFn.slice(decideIdx, okOutcomeIdx);
-  if (/\brunner\.pendingCard\s*=\s*undefined\b/.test(betweenDecideAndOk)) {
+  const beforeOkOutcome = tryReplyFn.slice(0, okOutcomeIdx);
+  if (/\brunner\.pendingCard\s*=\s*undefined\b/.test(beforeOkOutcome)) {
     return false;
   }
   const forbiddenIfMatch =
@@ -418,17 +573,32 @@ function supervisorAndReactionApprovalAreFailClosed(
     return false;
   }
 
-  // 3. reaction-approval-lingerx.ts Gate 3 must fail closed when outboundExternalMessageId(s) is missing/empty.
-  const gate3FailOpenRe =
-    /\bif\s*\(\s*(?:reaction\.targetExternalMessageId\?\.trim\(\)\s*&&\s*meta\.outboundExternalMessageId\s*&&|meta\.outboundExternalMessageId\s*&&\s*reaction\.targetExternalMessageId\?\.trim\(\)\s*&&)/;
-  if (gate3FailOpenRe.test(handleReactionFn)) return false;
+  // 3. reaction-approval-lingerx.ts Gate 3 must fail closed BEFORE calling decideCard whenever
+  // outboundExternalMessageId(s) is missing/empty (forbidding optional `meta.outboundExternalMessageId &&` guards, #1523).
+  const rxDecideIdx = handleReactionFn.indexOf("decideCard(");
+  const gate3Surface =
+    rxDecideIdx >= 0
+      ? handleReactionFn.slice(0, rxDecideIdx)
+      : handleReactionFn;
+  if (
+    hasTsIfMatching(
+      gate3Surface,
+      (cond) =>
+        /(?:&&\s*meta\.outboundExternalMessageId\b|\bmeta\.outboundExternalMessageId\s*&&)/.test(
+          cond,
+        ),
+      () => true,
+    )
+  ) {
+    return false;
+  }
 
   const rejectsMissingTarget = hasTsIfMatching(
-    handleReactionFn,
+    gate3Surface,
     (cond) =>
-      /!meta\.outboundExternalMessageId|outboundExternalMessageIds\.length\s*===\s*0|!allowedTargets\.length|!targetMsgId/.test(
+      /(?:!meta\.outboundExternalMessageId|outboundExternalMessageIds\.length\s*===\s*0|!allowedTargets\.length|!targetMsgId)/.test(
         cond,
-      ),
+      ) && !/&&\s*meta\.outboundExternalMessageId\b/.test(cond),
     (body) => /\breturn\b[\s\S]{0,160}rejected_/.test(body),
   );
   return rejectsMissingTarget;
@@ -457,9 +627,9 @@ function typedCardPayloadLockIsFailClosedAndComplete(
   }
 
   // 1. VerifyDecisionPayloadLock / extractDecisionPayloadMeta must fail closed on malformed payload_digest
-  // instead of silently treating malformed payload_digest as "" and returning nil.
+  // regardless of `storedDigest`/`approvedDigest` operand order (#1494/#1523).
   const failOpenOnEmpty =
-    /\bif\s+storedDigest\s*==\s*""\s*&&\s*approvedDigest\s*==\s*""\s*\{\s*return\s+nil\s*\}/.test(
+    /\bif\s+(?:storedDigest\s*==\s*""\s*&&\s*approvedDigest\s*==\s*""|approvedDigest\s*==\s*""\s*&&\s*storedDigest\s*==\s*"")\s*\{\s*return\s+nil\s*\}/.test(
       verifyLockFn,
     );
   const extractReturnsMismatch =
@@ -472,19 +642,26 @@ function typedCardPayloadLockIsFailClosedAndComplete(
     return false;
   }
 
-  // 2. OpenExternalAccessRequest must seal the request envelope before InsertDecision.
+  // 2. OpenExternalAccessRequest must seal the request envelope (and check error) before InsertDecision.
   const insertIdx = openExtFn.indexOf("InsertDecision(");
-  if (
-    insertIdx < 0 ||
-    !/\bsealDecisionRequestEnvelope\s*\(/.test(openExtFn.slice(0, insertIdx))
-  ) {
-    return false;
-  }
+  if (insertIdx < 0) return false;
+  const preInsertExt = openExtFn.slice(0, insertIdx);
+  const sealsBeforeInsert =
+    /(?:[A-Za-z]\w*|_[A-Za-z0-9_]+)\s*,[\s\S]{0,40}:?=\s*sealDecisionRequestEnvelope\s*\(/.test(
+      preInsertExt,
+    );
+  if (!sealsBeforeInsert) return false;
 
-  // 3. ClaimRuntimeComputerTaskApproval must verify payload lock before returning claimed decision.
-  if (!/\bVerifyDecisionPayloadLock\s*\(/.test(claimTaskFn)) return false;
-
-  return true;
+  // 3. ClaimRuntimeComputerTaskApproval must invoke VerifyDecisionPayloadLock AND fail closed on error
+  // (rejecting discarded `_ = VerifyDecisionPayloadLock(...)`, #1523).
+  const claimVerifiesAndReturnsErr =
+    /\bif\s+([A-Za-z_]\w*)\s*:?=\s*VerifyDecisionPayloadLock\s*\([^;\n]*\)\s*;\s*\1\s*!=\s*nil\s*\{[\s\S]{0,120}\breturn\b/.test(
+      claimTaskFn,
+    ) ||
+    /\b([A-Za-z]\w*|_[A-Za-z0-9_]+)\s*:?=\s*VerifyDecisionPayloadLock\s*\([^)\n]*\)\s*\n\s*if\s+\1\s*!=\s*nil\s*\{[\s\S]{0,120}\breturn\b/.test(
+      claimTaskFn,
+    );
+  return claimVerifiesAndReturnsErr;
 }
 
 function peerRelayBindHostPopAndRelayBlockCheckEnforced(
@@ -496,36 +673,54 @@ function peerRelayBindHostPopAndRelayBlockCheckEnforced(
   const handleConnectFn = readGoFnBlock(relayGo, "handleConnect");
   if (!bindHostFn || !handleConnectFn) return false;
 
-  // 1. BindHost (or a reachable helper) must verify private-key Proof-of-Possession, not only sha256(pub)[:16].
-  const bindGraph = collectGoBodies(bindHostFn, peerRelayCombinedGo, 2).join(
-    "\n",
+  // 1. BindHost (or a reachable helper) must actively enforce cryptographic Proof-of-Possession
+  // inside a rejecting `if` guard (rejecting dead `_ = ed25519.Verify`, #1523).
+  const bindGraph = stripQuotedLiterals(
+    collectGoBodies(bindHostFn, peerRelayCombinedGo, 2).join("\n"),
   );
-  const verifiesPop =
-    /\b(?:ed25519\.Verify|verifyHostProof|verifyBindProof|verifyPoP|verifyHostSignature|VerifySignature|curve25519\.X25519|ecdh)\b/i.test(
-      bindGraph,
-    );
-  if (!verifiesPop) return false;
+  const popCallNames =
+    "(?:ed25519\\.Verify|verifyHostProof|verifyBindProof|verifyPoP|verifyHostSignature|VerifySignature|curve25519\\.X25519|ecdh)";
+  const enforcesPopCall =
+    new RegExp(
+      `\\bif\\s+[^{]*${popCallNames}\\s*\\([^{]*\\{[\\s\\S]{0,120}\\breturn\\b`,
+      "i",
+    ).test(bindGraph) ||
+    new RegExp(
+      `\\b([A-Za-z]\\w*|_[A-Za-z0-9_]+)(?:\\s*,\\s*[A-Za-z_]\\w*)?\\s*:?=\\s*${popCallNames}\\s*\\([^\\n]*\\)\\s*\\n\\s*if\\s+[^{]*\\{[\\s\\S]{0,120}\\breturn\\b`,
+      "i",
+    ).test(bindGraph);
+  if (!enforcesPopCall) return false;
 
-  // 2. Relay handleConnect must NOT gate PeerBlockChecker solely on an optional `peerHostID != ""` header.
+  // 2. Relay handleConnect must enforce PeerBlockChecker unconditionally BEFORE upgrader.Upgrade
+  // (NOT gated only inside an inline OR multi-line `if peerHostID != ""` block, #1523).
   const upgradeIdx = handleConnectFn.indexOf("upgrader.Upgrade(");
   if (upgradeIdx < 0) return false;
   const beforeUpgrade = handleConnectFn.slice(0, upgradeIdx);
-  const optionalHeaderOnlyRe =
-    /\bif\s+peerHostID\s*:=\s*strings\.ToLower\s*\(\s*strings\.TrimSpace\s*\(\s*req\.Header\.Get\s*\(\s*PeerHostHeader\s*\)\s*\)\s*\)\s*;\s*peerHostID\s*!=\s*""\s*\{/;
-  if (optionalHeaderOnlyRe.test(beforeUpgrade)) {
-    // Only acceptable if handleConnect also enforces PeerBlockChecker or rejects missing peerHostID outside that `if`.
-    const m = optionalHeaderOnlyRe.exec(beforeUpgrade);
-    const body = readBalancedBraces(beforeUpgrade, m.index + m[0].length - 1);
-    const outsideIf = body
-      ? beforeUpgrade.slice(0, m.index) +
-        beforeUpgrade.slice(m.index + m[0].length - 1 + body.length)
-      : beforeUpgrade;
-    if (!/\bPeerBlockChecker\b/.test(outsideIf)) {
-      return false;
-    }
+  if (!/\bPeerBlockChecker\b/.test(beforeUpgrade)) return false;
+
+  // Strip ANY `if ... peerHostID != ""` block (both single-line and split-line forms).
+  let strippedOptionalPeerIf = beforeUpgrade;
+  const optPeerIfRe = /\bif\s+[^{]*\bpeerHostID\s*!=\s*""[^{]*\{/g;
+  let pm;
+  while ((pm = optPeerIfRe.exec(strippedOptionalPeerIf)) !== null) {
+    const openIdx = pm.index + pm[0].length - 1;
+    const body = readBalancedBraces(strippedOptionalPeerIf, openIdx);
+    if (!body) break;
+    strippedOptionalPeerIf =
+      strippedOptionalPeerIf.slice(0, pm.index) +
+      " " +
+      strippedOptionalPeerIf.slice(openIdx + body.length);
+    optPeerIfRe.lastIndex = 0;
   }
 
-  return /\bPeerBlockChecker\b/.test(beforeUpgrade);
+  const rejectsEmptyPeerHeader =
+    /\bif\s+[^{]*\bpeerHostID\s*==\s*""[^{]*\{[\s\S]{0,160}\breturn\b/.test(
+      beforeUpgrade,
+    );
+  return (
+    /\bPeerBlockChecker\b/.test(strippedOptionalPeerIf) ||
+    rejectsEmptyPeerHeader
+  );
 }
 
 function teamBotPublicCheckAuditAndAuditorProtected(
@@ -540,42 +735,54 @@ function teamBotPublicCheckAuditAndAuditorProtected(
   const listKnowledgeFn = readGoFnBlock(teamBotSvcGo, "ListKnowledge");
   if (!routesFn || !checkPublicFn || !listKnowledgeFn) return false;
 
-  // 1. /public-channel-check route must NOT be exposed to arbitrary RoleMember (`session, notAuditor` without adminOnly).
+  // 1. /public-channel-check route (if mounted) must require adminOnly or an admin-only requireOrgRole
+  // that NEVER includes RoleMember or RoleAuditor (#1482/#1523).
   const pubRouteLine = routesFn
     .split("\n")
     .find((line) => line.includes("/public-channel-check"));
-  if (pubRouteLine && !/\badminOnly\b|\brequireOrgRole\b/.test(pubRouteLine)) {
-    return false;
+  if (pubRouteLine) {
+    const hasAdminOnly = /\badminOnly\b/.test(pubRouteLine);
+    const reqRoleMatch = /\brequireOrgRole\s*\(([^)]*)\)/.exec(pubRouteLine);
+    const hasStrictAdminRole = Boolean(
+      reqRoleMatch &&
+      /\b(?:RoleOwner|RoleAdmin|RoleSecurityAdmin)\b/.test(reqRoleMatch[1]) &&
+      !/\b(?:RoleMember|RoleAuditor)\b/.test(reqRoleMatch[1]),
+    );
+    if (!hasAdminOnly && !hasStrictAdminRole) {
+      return false;
+    }
   }
 
-  // 2. CheckPublicChannelMessage must fail closed on RecordLeakAudit errors (no `_ =` or ignored err).
-  if (/_\s*=\s*[a-z]\w*\.repo\.RecordLeakAudit\s*\(/.test(checkPublicFn)) {
+  // 2. CheckPublicChannelMessage MUST call RecordLeakAudit AND fail closed on non-nil error
+  // (never ignore via `_ =` and never delete RecordLeakAudit altogether, #1523).
+  if (
+    /_\s*=\s*[a-z]\w*\.repo\.RecordLeakAudit\s*\(/.test(checkPublicFn) ||
+    !/\bRecordLeakAudit\s*\(/.test(checkPublicFn)
+  ) {
     return false;
   }
-  const hasRecordAudit = /\bRecordLeakAudit\s*\(/.test(checkPublicFn);
   const failsClosedOnAuditErr =
     /\bif\s+([A-Za-z_]\w*)\s*:?=\s*[a-z]\w*\.repo\.RecordLeakAudit\s*\([^;\n]*\)\s*;\s*\1\s*!=\s*nil\s*\{[\s\S]{0,120}\breturn\b/.test(
       checkPublicFn,
     ) ||
-    /\b([A-Za-z_]\w*)\s*:?=\s*[a-z]\w*\.repo\.RecordLeakAudit\s*\([^)\n]*\)\s*\n\s*if\s+\1\s*!=\s*nil\s*\{[\s\S]{0,120}\breturn\b/.test(
+    /\b([A-Za-z]\w*|_[A-Za-z0-9_]+)\s*:?=\s*[a-z]\w*\.repo\.RecordLeakAudit\s*\([^)\n]*\)\s*\n\s*if\s+\1\s*!=\s*nil\s*\{[\s\S]{0,120}\breturn\b/.test(
       checkPublicFn,
     );
-  if (hasRecordAudit && !failsClosedOnAuditErr) return false;
+  if (!failsClosedOnAuditErr) return false;
 
-  // 3. ListKnowledge must protect unredacted `privacy_precheck_passed=false` contributions from RoleAuditor.
-  const auditorRawAccessRe =
-    /\bif\s+caller\.CanManage\(\)\s*\|\|\s*caller\.IsAuditor\(\)\s*\|\|/;
+  // 3. ListKnowledge must protect unredacted `privacy_precheck_passed=false` contributions from RoleAuditor
+  // (catching both `caller.IsAuditor()` and `caller.Role == RoleAuditor`, #1523).
   const gatesPrecheckInBranch =
     /\bif\s+[^{]*(?:!c\.PrivacyPrecheckPassed|PrivacyPrecheckPassed\s*==\s*false)[^{]*\{[\s\S]{0,160}(?:\bcontinue\b|\bContentMarkdown\s*=)/.test(
       listKnowledgeFn,
     ) ||
-    /\bcaller\.IsAuditor\(\)\s*&&\s*[^\n{]*\bPrivacyPrecheckPassed\b/.test(
+    /(?:caller\.IsAuditor\(\)|RoleAuditor)\s*&&\s*[^\n{]*\bPrivacyPrecheckPassed\b/.test(
       listKnowledgeFn,
     );
-  const auditorRemovedFromUnfiltered =
-    !auditorRawAccessRe.test(listKnowledgeFn) &&
-    !/\bcaller\.IsAuditor\(\)/.test(listKnowledgeFn);
-  return gatesPrecheckInBranch || auditorRemovedFromUnfiltered;
+  const auditorExcludedCompletely =
+    !/\bIsAuditor\s*\(/.test(listKnowledgeFn) &&
+    !/\bRoleAuditor\b/.test(listKnowledgeFn);
+  return gatesPrecheckInBranch || auditorExcludedCompletely;
 }
 
 /**
