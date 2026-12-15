@@ -12,6 +12,7 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { useRoomOutletContext } from "../room-connectivity";
 import { chatMessages } from "./chat.messages";
 import { composerMessages } from "./composer.messages";
@@ -34,6 +35,19 @@ import { findUnreadDividerIndex } from "./unread-divider";
 import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
 import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
+import { useRoomVoiceCallSummaries } from "./voice-mode/voice-call-summary-store";
+import { useTenantMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
+
+const LazyVoiceCallSummaryCard = lazy(async () => ({
+  default: (await import("./voice-mode/voice-call-summary-card"))
+    .VoiceCallSummaryCard,
+}));
+
+const LazyMeetingCompanionRecapCard = lazy(async () => ({
+  default: (
+    await import("@/features/voice-companion/meeting-companion-recap-card")
+  ).MeetingCompanionRecapCard,
+}));
 
 const RoomActionReceiptCollector = lazy(async () => ({
   default: (await import("./action-receipt/room-action-receipt-collector"))
@@ -54,6 +68,7 @@ export function RoomChatTimelineSection({
 }: RoomChatTimelineSectionProps) {
   const translation = useTranslation();
   const { t } = translation;
+  const interfaceMode = useInterfaceMode();
   const { onForkToSideChat, onSaveHelperSnippet } = useRoomOutletContext();
   const {
     actorItems,
@@ -201,6 +216,16 @@ export function RoomChatTimelineSection({
   }, [scrollToLatest]);
   const { composerRef, holdReply } = interactions;
   const { cancelMessage } = delivery;
+  const onQuickFollowUp = useCallback(
+    (prompt: string) => {
+      composerRef.current?.restoreDraft({
+        body: prompt,
+        mentions: [],
+      });
+      composerRef.current?.focus();
+    },
+    [composerRef],
+  );
   const onSelectStarterPrompt = useCallback(
     (prompt: string) => {
       composerRef.current?.restoreDraft({
@@ -272,6 +297,9 @@ export function RoomChatTimelineSection({
     linkedPresentedMessage,
     refetchLinkedMessage,
   ]);
+  const allMeetingRecaps = useTenantMeetingCompanionRecaps(tenantId);
+  const roomMeetingRecaps =
+    interfaceMode?.anotherMeRoomId === room.id ? allMeetingRecaps : [];
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {asOf !== undefined ? (
@@ -375,6 +403,7 @@ export function RoomChatTimelineSection({
         onOpenUrl={actions.timelineActions.onOpenUrl}
         onOpenThread={isChannelRoom ? undefined : navigation.openThread}
         onReply={isChannelRoom ? undefined : interactions.replyToMessage}
+        onQuickFollowUp={isChannelRoom ? undefined : onQuickFollowUp}
         onReplyWithQuote={
           // A structured reply already stages the same Message as context, so
           // the quote action steps aside rather than stacking a second strip.
@@ -407,6 +436,8 @@ export function RoomChatTimelineSection({
         unreadDividerRef={timeline.unreadDividerRef}
         viewportOnScroll={viewportOnScroll}
         viewportRef={timeline.timelineRef}
+        voiceCallSummaries={useRoomVoiceCallSummaries(tenantId, room.id)}
+        meetingCompanionRecaps={roomMeetingRecaps}
       />
       <DirectRoomWorkItemInspector
         currentActorId={currentActorId}
@@ -442,6 +473,8 @@ type RoomTimelineViewportProps = ComponentProps<typeof MessageTimeline> & {
   showUnreadJump: boolean;
   viewportOnScroll: NonNullable<ComponentProps<"div">["onScroll"]>;
   viewportRef: ComponentProps<"div">["ref"];
+  voiceCallSummaries: ReturnType<typeof useRoomVoiceCallSummaries>;
+  meetingCompanionRecaps: ReturnType<typeof useTenantMeetingCompanionRecaps>;
 };
 
 function RoomTimelineViewport({
@@ -453,6 +486,8 @@ function RoomTimelineViewport({
   showUnreadJump,
   viewportOnScroll,
   viewportRef,
+  voiceCallSummaries,
+  meetingCompanionRecaps,
   ...timelineProps
 }: RoomTimelineViewportProps) {
   const t = useT();
@@ -481,6 +516,35 @@ function RoomTimelineViewport({
         ref={viewportRef}
       >
         <MessageTimeline {...timelineProps} />
+        {voiceCallSummaries.length > 0 ? (
+          <div className="px-4 pb-3 md:px-6" data-testid="voice-call-summaries">
+            <Suspense fallback={null}>
+              {voiceCallSummaries.map((summary) => (
+                <LazyVoiceCallSummaryCard
+                  key={summary.callId}
+                  onFollowUp={timelineProps.onQuickFollowUp}
+                  summary={summary}
+                />
+              ))}
+            </Suspense>
+          </div>
+        ) : null}
+        {meetingCompanionRecaps.length > 0 ? (
+          <div
+            className="px-4 pb-3 md:px-6"
+            data-testid="meeting-companion-recaps"
+          >
+            <Suspense fallback={null}>
+              {meetingCompanionRecaps.map((recap) => (
+                <LazyMeetingCompanionRecapCard
+                  key={recap.recapId}
+                  onFollowUp={timelineProps.onQuickFollowUp}
+                  recap={recap}
+                />
+              ))}
+            </Suspense>
+          </div>
+        ) : null}
       </div>
       {showUnreadJump ? (
         <RoomUnreadJump aboveLatest={awayFromLatest} onJump={onJumpToUnread} />

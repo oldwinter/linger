@@ -1,0 +1,123 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  readReplyRhythm,
+  rhythmStorageKey,
+  writeReplyRhythm,
+} from "../interface-mode/rhythm-preference";
+import { analyzeConciseReply } from "./concise-reply-rhythm";
+import { ConciseReplyCard } from "./concise-reply-card";
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+describe("Simple Mode concise reply rhythm", () => {
+  it("defaults to concise per account and persists toggles cleanly", () => {
+    expect(readReplyRhythm("acc-1")).toBe("concise");
+    writeReplyRhythm("acc-1", "detailed");
+    expect(localStorage.getItem(rhythmStorageKey("acc-1"))).toBe("detailed");
+    expect(readReplyRhythm("acc-1")).toBe("detailed");
+    expect(readReplyRhythm("acc-2")).toBe("concise");
+  });
+
+  it("keeps short direct replies inline without unnecessary folding", () => {
+    const result = analyzeConciseReply(
+      "Shipped the fix. All 12 unit tests pass locally.",
+    );
+    expect(result.condensed).toBe(false);
+    expect(result.visualCards).toHaveLength(0);
+    expect(result.leadMarkdown).toContain("Shipped the fix.");
+  });
+
+  it("extracts short lead, diagram/table/code visual cards, folded details, and structural checklist chips", () => {
+    const markdown = [
+      "Migration is ready and verified locally.",
+      "",
+      "Here are the full benchmark numbers and architecture notes across all three environments so you can audit every step before rolling out.",
+      "",
+      "| Service | Latency | Status |",
+      "| --- | --- | --- |",
+      "| TeamHub | 12ms | OK |",
+      "| Voice | 48ms | OK |",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  A[Mic] --> B[Local ASR]",
+      "  B --> C[Coach]",
+      "```",
+      "",
+      "Next actions:",
+      "- [ ] Review the canary metrics",
+      "- [ ] Merge PR #1420 into main",
+    ].join("\n");
+
+    const structure = analyzeConciseReply(markdown);
+    expect(structure.condensed).toBe(true);
+    expect(structure.leadMarkdown).toBe(
+      "Migration is ready and verified locally.",
+    );
+    expect(structure.visualCards.map((c) => c.kind)).toEqual([
+      "table",
+      "diagram",
+    ]);
+    expect(structure.actionChips.map((c) => c.label)).toEqual([
+      "Review the canary metrics",
+      "Merge PR #1420 into main",
+    ]);
+    expect(structure.detailSectionCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it("renders folded cards, expands visual cards and full details, and fires action chip follow-up", () => {
+    const onQuickFollowUp = vi.fn();
+    const onSwitchToDetailed = vi.fn();
+    const markdown = [
+      "Done — the build passed cleanly.",
+      "",
+      "Here is the detailed breakdown across every workspace package along with timing diagnostics and cache hit rates for each target.",
+      "",
+      "| Package | Time |",
+      "| --- | --- |",
+      "| web | 4.2s |",
+      "",
+      "- [ ] Push the tag to origin",
+    ].join("\n");
+
+    render(
+      <ConciseReplyCard
+        body={markdown}
+        onQuickFollowUp={onQuickFollowUp}
+        onSwitchToDetailed={onSwitchToDetailed}
+      />,
+    );
+
+    expect(screen.getByTestId("concise-reply-card")).toBeVisible();
+    expect(screen.getByTestId("concise-reply-lead")).toHaveTextContent(
+      "Done — the build passed cleanly.",
+    );
+    expect(screen.queryByText(/cache hit rates/i)).toBeNull();
+
+    // Open the table card inline.
+    const tableTrigger = screen.getByRole("button", { name: /Table card/i });
+    fireEvent.click(tableTrigger);
+    expect(screen.getByText("4.2s")).toBeVisible();
+
+    // Click the structural action chip.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Push the tag to origin" }),
+    );
+    expect(onQuickFollowUp).toHaveBeenCalledWith("Push the tag to origin");
+
+    // Expand full reply, then switch to Detailed mode.
+    fireEvent.click(screen.getByTestId("concise-expand-button"));
+    expect(screen.getByTestId("concise-reply-expanded")).toBeVisible();
+    expect(screen.getByText(/cache hit rates/i)).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("concise-switch-detailed"));
+    expect(onSwitchToDetailed).toHaveBeenCalledTimes(1);
+  });
+});

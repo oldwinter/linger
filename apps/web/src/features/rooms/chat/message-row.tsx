@@ -111,6 +111,7 @@ import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
 import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
+import { AdaptiveMessageBody } from "./concise-reply-card";
 import { MessageMarkdown } from "./message-markdown";
 import * as pointChat from "./point-chat-context-chip";
 import { MessageReactionBar } from "./message-reactions/message-reaction-bar";
@@ -210,6 +211,8 @@ interface MessageRowProps {
   onForwardMessage?: (message: TeamHubMessage) => void;
   onSaveToHelper?: (message: TeamHubMessage) => void;
   onReply?: (message: TeamHubMessage) => void;
+  /** Fills the Room composer with a quick follow-up prompt (e.g. from concise action chips). */
+  onQuickFollowUp?: (prompt: string) => void;
   /** Stages the Message as a Markdown quote in the composer. */
   onReplyWithQuote?: (reply: StagedQuoteReply) => void;
   onToggleReaction?: (
@@ -403,6 +406,7 @@ function ConversationMessageRow({
   onForwardMessage,
   onSaveToHelper,
   onReply,
+  onQuickFollowUp,
   onReplyWithQuote,
   onToggleReaction,
   onTogglePin,
@@ -636,24 +640,17 @@ function ConversationMessageRow({
         key={`text:${index}`}
       >
         {context ? <pointChat.PointChatContextChip context={context} /> : null}
-        <MessageMarkdown
+        <AdaptiveMessageBody
           authorKind={message.author.kind}
           body={cleanBody}
-          segments={segments}
           documentTitles={documentTitles}
+          hasCard={Boolean(message.card || message.card_title)}
           mentions={presentationMentions}
           onOpenActor={onOpenProfile}
+          onOpenMessageFile={onOpenMessageFile}
           onOpenUrl={onOpenUrl}
-          onOpenDocument={(document) =>
-            onOpenMessageFile({
-              ...document,
-              content:
-                documentTitles[document.document_id] ??
-                (typeof document.content === "string"
-                  ? document.content.slice(1)
-                  : ""),
-            })
-          }
+          onQuickFollowUp={onQuickFollowUp}
+          segments={segments}
         />
       </div>
     );

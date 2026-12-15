@@ -494,6 +494,10 @@ function RecordingPanel({
                   active={view === "coach"}
                   captureId={recording.id}
                   client={coachClient}
+                  partialTranscript={livekit?.partialTranscript}
+                  startedAt={recording.created_at}
+                  tenantId={tenantId ?? livekit?.tenantId}
+                  transcriptItems={livekit?.transcriptItems ?? []}
                 />
               ),
             }

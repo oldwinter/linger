@@ -28,6 +28,8 @@ import {
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
+import { useLiveAtmosphere } from "@/app/live-atmosphere";
+import { liveAtmosphereMessages } from "@/app/live-atmosphere.messages";
 import { useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -151,6 +153,7 @@ export function WorldRadioPage({
     : requireRoomRouteParam(tenantIdProp ?? routeTenantId, "Tenant");
   const [searchParams] = useSearchParams();
   const { resolved: appTheme } = useTheme();
+  const atmosphere = useLiveAtmosphere();
   const labs = useExperimentalFeaturesControl();
   const runtime = useOptionalTeamHubRuntime();
   const radio = useWorldRadioState();
@@ -621,6 +624,66 @@ export function WorldRadioPage({
               ))
             )}
           </div>
+
+          {/* Live Atmosphere Sky Sync Toggle */}
+          <button
+            aria-pressed={
+              atmosphere.preferences.enabled &&
+              atmosphere.preferences.syncWorldRadio
+            }
+            className="wr-hud-btn"
+            data-active={
+              atmosphere.preferences.enabled &&
+              atmosphere.preferences.syncWorldRadio
+            }
+            data-testid="world-radio-atmosphere-sync-toggle"
+            data-voice-risk="never"
+            onClick={() => {
+              if (!atmosphere.preferences.enabled) {
+                atmosphere.setEnabled(true);
+                atmosphere.setSyncWorldRadio(true);
+              } else {
+                atmosphere.setSyncWorldRadio(
+                  !atmosphere.preferences.syncWorldRadio,
+                );
+              }
+            }}
+            title={t(liveAtmosphereMessages.syncWorldRadioHint)}
+            type="button"
+          >
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 rounded-full"
+              style={{
+                backgroundColor:
+                  atmosphere.preferences.enabled &&
+                  atmosphere.preferences.syncWorldRadio
+                    ? "var(--app-atmosphere-dot)"
+                    : "currentColor",
+                opacity:
+                  atmosphere.preferences.enabled &&
+                  atmosphere.preferences.syncWorldRadio
+                    ? 1
+                    : 0.4,
+              }}
+            />
+            <span>
+              {atmosphere.preferences.enabled &&
+              atmosphere.preferences.syncWorldRadio
+                ? t(liveAtmosphereMessages.worldRadioSyncPill, {
+                    phase: t(
+                      solarPhase === "dawn"
+                        ? liveAtmosphereMessages.phaseDawn
+                        : solarPhase === "day"
+                          ? liveAtmosphereMessages.phaseNoon
+                          : solarPhase === "dusk"
+                            ? liveAtmosphereMessages.phaseDusk
+                            : liveAtmosphereMessages.phaseNight,
+                    ),
+                  })
+                : t(liveAtmosphereMessages.worldRadioSyncOffPill)}
+            </span>
+          </button>
 
           {/* Break-until-Agent-Ready Toggle */}
           <button

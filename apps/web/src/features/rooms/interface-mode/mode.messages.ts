@@ -61,4 +61,17 @@ export const modeMessages = defineMessages("interfaceMode", {
     "Tools can access the network independently of the model. Check network activity for observed transfers.",
   context: "Context nearly full. Earlier messages may be summarized.",
   networkPending: "Network access requested in another chat",
+  rhythmLabel: "Reply rhythm",
+  rhythmConcise: "Concise",
+  rhythmDetailed: "Detailed",
+  rhythmConciseHint:
+    "Lead with short answers and clickable actions; fold long details, tables, and diagrams.",
+  rhythmDetailedHint:
+    "Show full replies expanded without folding long sections.",
+  rhythmExpandDetails: "Full details ({sections})",
+  rhythmFoldDetails: "Back to summary",
+  rhythmAlwaysDetailed: "Switch to Detailed",
+  rhythmCardDiagram: "Diagram card",
+  rhythmCardTable: "Table card · {rows} rows",
+  rhythmCardCode: "Code card · {language} · {lines} lines",
 });

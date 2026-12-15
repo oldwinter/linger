@@ -43,6 +43,7 @@ import {
   useOptionalTeachTask,
 } from "@/features/teach-task/entry";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { ReplyRhythmToggle } from "../interface-mode/mode-controls";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
 import { ChannelBrandIcon } from "../channel-icon";
@@ -1213,6 +1214,7 @@ export function RoomChatComposerSection({
             className="mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-center text-xs text-app-muted"
             title={t(m.network)}
           >
+            {directAgentPeer ? <ReplyRhythmToggle /> : null}
             <span>
               {computerName
                 ? t(m.device, { computer: computerName })

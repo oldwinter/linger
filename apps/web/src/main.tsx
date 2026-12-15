@@ -33,6 +33,9 @@ installVitePreloadRecovery({ buildId: import.meta.url });
 void import("@/app/theme").then((module) => {
   module.initTheme();
 });
+void import("@/app/live-atmosphere").then((module) => {
+  module.initLiveAtmosphere();
+});
 markDesktopShell();
 loadHanFont(navigator.languages);
 

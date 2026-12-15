@@ -16,8 +16,16 @@ import {
   type RoomTool,
 } from "./discovery";
 
+import {
+  useReplyRhythmPreference,
+  type ReplyRhythm,
+} from "./rhythm-preference";
+
+export type { ReplyRhythm };
+
 export function useInterfacePreferences(account: string) {
   const desktopApi = desktopOnboardingLx();
+  const { replyRhythm, setReplyRhythm } = useReplyRhythmPreference(account);
   const [accept] = useState(completedOperations);
   const [hasLocalOriginMode] = useState(() => hasStoredInterfaceMode(account));
   const [desktopHydrated, setDesktopHydrated] = useState(
@@ -172,6 +180,8 @@ export function useInterfacePreferences(account: string) {
       request,
       setRequest,
       returnToChat,
+      replyRhythm,
+      setReplyRhythm,
     }),
     [
       state,
@@ -184,6 +194,8 @@ export function useInterfacePreferences(account: string) {
       markExplored,
       request,
       returnToChat,
+      replyRhythm,
+      setReplyRhythm,
     ],
   );
 }

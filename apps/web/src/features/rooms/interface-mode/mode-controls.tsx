@@ -236,7 +236,27 @@ export function useModeMenu() {
         };
       }),
     });
-    if (mode.simple)
+    if (mode.simple) {
+      const currentRhythm = mode.replyRhythm ?? "concise";
+      if (mode.setReplyRhythm) {
+        items.push({
+          label: t(m.rhythmLabel),
+          children: (["concise", "detailed"] as const).map((rhythm) => {
+            const active = currentRhythm === rhythm;
+            return {
+              checked: active,
+              id: `reply-rhythm:${rhythm}`,
+              label: t(
+                rhythm === "concise" ? m.rhythmConcise : m.rhythmDetailed,
+              ),
+              onSelect: () => mode.setReplyRhythm?.(rhythm),
+              trailing: active ? (
+                <Icon icon={Tick02Icon} size={14} />
+              ) : undefined,
+            };
+          }),
+        });
+      }
       items.push(
         { label: t(m.actions), onSelect: mode.openActions },
         { label: t(m.settings), onSelect: mode.openSettings },
@@ -244,6 +264,7 @@ export function useModeMenu() {
           ? []
           : [{ label: t(m.preview), onSelect: () => mode.explore() }]),
       );
+    }
     if (onboarding) {
       if (companionMeshEnabled) {
         items.push({
@@ -452,6 +473,49 @@ export function Invitation({ busy }: { busy: boolean }) {
       >
         <Icon icon={Cancel01Icon} size={14} />
       </Button>
+    </div>
+  );
+}
+
+/**
+ * Quiet segmented pill shown in Simple Mode direct Agent chats to toggle
+ * between short-sentence Concise (default) and Detailed expanded replies.
+ */
+export function ReplyRhythmToggle() {
+  const mode = useInterfaceMode();
+  const t = useT();
+  if (!mode?.simple || !mode.setReplyRhythm) return null;
+  const rhythm = mode.replyRhythm ?? "concise";
+  return (
+    <div
+      aria-label={t(m.rhythmLabel)}
+      className="inline-flex items-center rounded-full border border-app-border bg-app-surface-soft p-0.5 text-[11px]"
+      data-testid="simple-reply-rhythm-toggle"
+      role="group"
+    >
+      {(["concise", "detailed"] as const).map((option) => {
+        const active = rhythm === option;
+        return (
+          <button
+            aria-pressed={active}
+            className={`rounded-full px-2 py-0.5 font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none ${
+              active
+                ? "bg-app-surface text-app-ink shadow-xs"
+                : "text-app-muted hover:text-app-ink"
+            }`}
+            data-testid={`reply-rhythm-${option}`}
+            data-voice-risk="never"
+            key={option}
+            onClick={() => mode.setReplyRhythm?.(option)}
+            title={t(
+              option === "concise" ? m.rhythmConciseHint : m.rhythmDetailedHint,
+            )}
+            type="button"
+          >
+            {t(option === "concise" ? m.rhythmConcise : m.rhythmDetailed)}
+          </button>
+        );
+      })}
     </div>
   );
 }

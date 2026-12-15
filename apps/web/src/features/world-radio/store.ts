@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from "react";
 
+import { publishWorldRadioAtmosphereStation } from "@/app/live-atmosphere";
+
 import {
   claimExclusiveAudioFocusForWorldRadio,
   disableBotFm,
@@ -187,8 +189,26 @@ function emit(): void {
   for (const listener of listeners) listener();
 }
 
+function syncAtmosphereStation(nextState: WorldRadioState): void {
+  if (
+    nextState.sourceMode === "world-radio" &&
+    nextState.playbackStatus === "playing" &&
+    nextState.currentStation
+  ) {
+    publishWorldRadioAtmosphereStation({
+      city: nextState.currentStation.city,
+      countryCode: nextState.currentStation.countryCode,
+      lat: nextState.currentStation.lat,
+      lon: nextState.currentStation.lon,
+    });
+  } else {
+    publishWorldRadioAtmosphereStation(null);
+  }
+}
+
 function setState(patch: Partial<WorldRadioState>): void {
   state = { ...state, ...patch };
+  syncAtmosphereStation(state);
   emit();
 }
 

@@ -14,7 +14,14 @@ export interface CrewOrganizerOpenIntent {
   readonly suggestionId?: string;
 }
 
-type Workspace = ReturnType<typeof useInterfacePreferences> & {
+type BasePreferences = Omit<
+  ReturnType<typeof useInterfacePreferences>,
+  "replyRhythm" | "setReplyRhythm"
+>;
+
+type Workspace = BasePreferences & {
+  replyRhythm?: ReturnType<typeof useInterfacePreferences>["replyRhythm"];
+  setReplyRhythm?: ReturnType<typeof useInterfacePreferences>["setReplyRhythm"];
   ComposerTools: ComponentType<{ attach: () => void }>;
   Invitation: ComponentType<{ busy: boolean }>;
   anotherMeRoomId?: string;

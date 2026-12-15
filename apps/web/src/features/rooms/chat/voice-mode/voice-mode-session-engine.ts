@@ -1,6 +1,8 @@
-import type { QueryClient } from "@tanstack/react-query";
+import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 
+import { roomMessagesQueryKey } from "@/features/rooms/room-queries";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubMessagePage } from "@/features/teamhub/teamhub-types";
 import type { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
 import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 import { tryAcquireVoicePublisherLease } from "@/features/rooms/voice-control/voice-publisher-lease";
@@ -40,6 +42,12 @@ import { closeVoicePip } from "./voice-pip";
 import { roomMessageSender } from "../room-message-sender";
 import { translate } from "@/i18n/language";
 import { voiceSessionMessages as m } from "./voice-session.messages";
+import { voiceCallMessages } from "./voice-call-experience.messages";
+import {
+  buildVoiceCallSummaryRecord,
+  type VoiceCallTranscriptEntry,
+} from "./voice-call-summary";
+import { recordVoiceCallSummary } from "./voice-call-summary-store";
 
 interface LiveView {
   connection?: VoiceLiveConnection;
@@ -65,6 +73,7 @@ export function runVoiceModeSession({
   modes,
   muted,
   onDictationConnection,
+  onDictationTurnSent,
   onLevel,
   onLive,
   onSilenceChange,
@@ -87,6 +96,7 @@ export function runVoiceModeSession({
   modes: VoiceModeModes;
   muted?: () => boolean;
   onDictationConnection?: (connection: VoiceModeConnection | undefined) => void;
+  onDictationTurnSent?: (entry: VoiceCallTranscriptEntry) => void;
   onLevel: (level: number) => void;
   /** The live connection and its transcript, or undefined for dictation. */
   onLive: (live: LiveView | undefined) => void;
@@ -243,6 +253,16 @@ export function runVoiceModeSession({
       (onQueued?: () => void, onCommitted?: (messageId: string) => void) => {
         dictationConnection?.cancelReplySpeech?.("user_turn");
         cancelSystemReplySpeech();
+        const trimmed = text.trim();
+        if (trimmed) {
+          onDictationTurnSent?.({
+            id: eventId,
+            speaker: "user",
+            speakerName: translate(voiceCallMessages.recapSpeakerYou),
+            text: trimmed,
+            timestampMs: Date.now(),
+          });
+        }
         return send(undefined, onQueued, onCommitted);
       },
       {
@@ -511,6 +531,9 @@ export function createVoiceModeSessionEngine({
   let soundOff = false;
   let live: LiveView | undefined;
   let dictationConnection: VoiceModeConnection | undefined;
+  let dictationUserTurns: VoiceCallTranscriptEntry[] = [];
+  let latestLiveTranscript: readonly VoiceLiveLine[] = [];
+  let sessionMode: "live" | "dictation" = "dictation";
   let entered = false;
   let closing = false;
   let exitPromise: Promise<void> | undefined;
@@ -587,6 +610,9 @@ export function createVoiceModeSessionEngine({
       soundOff = false;
       live = undefined;
       dictationConnection = undefined;
+      dictationUserTurns = [];
+      latestLiveTranscript = [];
+      sessionMode = modes.live ? "live" : "dictation";
       state = { ...idleState, status: "connecting" };
       snapshot();
       bindings.get(target.roomId)?.onChange(present(current, state));
@@ -604,9 +630,15 @@ export function createVoiceModeSessionEngine({
           dictationConnection = next;
           snapshot();
         },
+        onDictationTurnSent: (entry) => {
+          dictationUserTurns = [...dictationUserTurns, entry];
+        },
         onLevel: publishLevel,
         onLive: (next) => {
           live = next;
+          if (next?.transcript?.length) {
+            latestLiveTranscript = next.transcript;
+          }
           snapshot();
         },
         onSilenceChange: (silent) => {
@@ -674,6 +706,91 @@ export function createVoiceModeSessionEngine({
       })
         .catch(() => undefined)
         .then(() => {
+          try {
+            const assistantName =
+              current.target.recipient?.kind === "agent"
+                ? current.target.recipient.display_name
+                : current.target.roomName || "Another Me";
+            const youLabel = translate(voiceCallMessages.recapSpeakerYou);
+            const collected: VoiceCallTranscriptEntry[] = [];
+            if (latestLiveTranscript.length > 0) {
+              for (const line of latestLiveTranscript) {
+                const text = line.text.trim();
+                if (!text) continue;
+                collected.push({
+                  id: line.id,
+                  speaker: line.speaker === "you" ? "user" : "assistant",
+                  speakerName:
+                    line.speaker === "you" ? youLabel : assistantName,
+                  text,
+                  timestampMs: Date.now(),
+                });
+              }
+            } else {
+              const cached = deps().queryClient?.getQueryData<
+                InfiniteData<TeamHubMessagePage>
+              >(
+                roomMessagesQueryKey(
+                  current.target.tenantId,
+                  current.target.roomId,
+                ),
+              );
+              const startedMs = Date.parse(current.startedAt);
+              const pages = cached?.pages;
+              if (pages && Number.isFinite(startedMs)) {
+                for (let idx = pages.length - 1; idx >= 0; idx -= 1) {
+                  for (const msg of pages[idx]?.items ?? []) {
+                    const createdMs = Date.parse(msg.created_at);
+                    const trimmed =
+                      typeof msg.raw_message === "string"
+                        ? msg.raw_message.trim()
+                        : "";
+                    if (
+                      !Number.isFinite(createdMs) ||
+                      createdMs < startedMs ||
+                      !trimmed
+                    ) {
+                      continue;
+                    }
+                    const isUser = msg.author.kind === "human";
+                    collected.push({
+                      id: msg.id,
+                      speaker: isUser ? "user" : "assistant",
+                      speakerName: isUser
+                        ? youLabel
+                        : msg.author.display_name || assistantName,
+                      text: trimmed,
+                      timestampMs: createdMs || Date.now(),
+                    });
+                  }
+                }
+              }
+              if (collected.length === 0) {
+                collected.push(...dictationUserTurns);
+              }
+            }
+
+            const summary = buildVoiceCallSummaryRecord({
+              callId: current.sourceId,
+              tenantId: current.target.tenantId,
+              roomId: current.target.roomId,
+              roomName: current.target.roomName,
+              assistantName,
+              assistantActorId:
+                current.target.recipient?.kind === "agent"
+                  ? current.target.recipient.id
+                  : undefined,
+              mode: latestLiveTranscript.length > 0 ? "live" : sessionMode,
+              startedAt: current.startedAt,
+              endedAt: new Date().toISOString(),
+              transcript: collected,
+            });
+            if (summary) {
+              recordVoiceCallSummary(summary);
+            }
+          } catch {
+            // Summary creation is best-effort and must never disturb call exit.
+          }
           stop?.();
           stop = undefined;
           run = undefined;
@@ -682,6 +799,8 @@ export function createVoiceModeSessionEngine({
           state = idleState;
           live = undefined;
           dictationConnection = undefined;
+          dictationUserTurns = [];
+          latestLiveTranscript = [];
           publishLevel(0);
           snapshot();
         });

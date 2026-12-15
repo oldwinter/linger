@@ -415,4 +415,90 @@
   --app-placeholder: hsl(var(--town-foreground) / 0.55);
   --app-field-surface: hsl(var(--town-sidebar));
   --chat-own-bubble-bg: hsl(var(--town-border-hover) / 0.75);
+  --app-atmosphere-glow: none;
+  --app-atmosphere-rim: transparent;
+  --app-atmosphere-dot: transparent;
+}
+
+/* Subtle Raycast-grade Live Atmosphere micro-glow (100% offline solar phases). */
+:root {
+  --app-atmosphere-glow: none;
+  --app-atmosphere-rim: transparent;
+  --app-atmosphere-dot: hsl(var(--town-muted-foreground) / 0.45);
+  --atmo-a: 130 172 216;
+  --atmo-b: 164 198 224;
+  --atmo-alpha-a: 0.064;
+  --atmo-alpha-b: 0.044;
+  --atmo-rim-alpha: 0.13;
+}
+
+:root[data-theme="dark"] {
+  --atmo-alpha-a: 0.082;
+  --atmo-alpha-b: 0.058;
+  --atmo-rim-alpha: 0.16;
+}
+
+:root[data-atmosphere="on"] {
+  --app-atmosphere-glow:
+    radial-gradient(
+      920px 380px at 20% -10%,
+      rgb(var(--atmo-a) / var(--atmo-alpha-a)) 0%,
+      transparent 76%
+    ),
+    radial-gradient(
+      780px 350px at 82% -8%,
+      rgb(var(--atmo-b) / var(--atmo-alpha-b)) 0%,
+      transparent 74%
+    );
+  --app-atmosphere-rim: rgb(var(--atmo-a) / var(--atmo-rim-alpha));
+}
+
+:root[data-atmosphere-phase="dawn"] {
+  --atmo-a: 229 152 108;
+  --atmo-b: 148 174 214;
+  --app-atmosphere-dot: #d99068;
+}
+
+:root[data-atmosphere-phase="noon"] {
+  --atmo-a: 130 172 216;
+  --atmo-b: 164 198 224;
+  --app-atmosphere-dot: #6c99c8;
+}
+
+:root[data-atmosphere-phase="dusk"] {
+  --atmo-a: 216 122 86;
+  --atmo-b: 128 118 178;
+  --app-atmosphere-dot: #ce7a5c;
+}
+
+:root[data-atmosphere-phase="night"] {
+  --atmo-a: 96 122 178;
+  --atmo-b: 74 92 144;
+  --app-atmosphere-dot: #6e86b8;
+}
+
+:root[data-theme="dark"][data-theme-variant="black"] {
+  --app-atmosphere-glow: none;
+  --app-atmosphere-rim: transparent;
+}
+
+.app-shell::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image: var(--app-atmosphere-glow);
+  opacity: 0;
+  transition: opacity 600ms ease;
+}
+
+:root[data-atmosphere="on"] .app-shell::before {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell::before {
+    transition: none;
+  }
 }

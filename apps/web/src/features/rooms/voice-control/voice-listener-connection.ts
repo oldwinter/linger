@@ -135,6 +135,7 @@ export async function connectVoiceListener(
       livekit,
       binding.deviceId,
       controller.signal,
+      { includeMeetingSystemAudio: true },
     );
     // A superseded or failed connection must never leave it open.
     microphone.catch(() => undefined);

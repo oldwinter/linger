@@ -6,6 +6,10 @@ import type { TeamHubVoiceLiveRuntimeEvent } from "@/features/teamhub/teamhub-ty
 import type { VoiceModeEvent } from "./voice-mode-controller";
 import type { VoiceModeSession } from "./voice-mode-session";
 import { createVoiceModeSessionEngine } from "./voice-mode-session-engine";
+import {
+  clearAllVoiceCallSummaries,
+  getRoomVoiceCallSummaries,
+} from "./voice-call-summary-store";
 
 interface Opened {
   receive: (event: VoiceModeEvent) => void;
@@ -110,6 +114,7 @@ function start() {
 
 afterEach(() => {
   vi.clearAllMocks();
+  clearAllVoiceCallSummaries();
   live.failToOpen = false;
   live.opened = undefined;
   live.providerReady = true;
@@ -356,6 +361,39 @@ describe("Voice Mode session engine live mode", () => {
     expect(dictation.setSoundOff).toHaveBeenCalledWith(true);
     expect(session?.replySoundOff).toBe(true);
     expect(session?.muted).toBe(false);
+    engine.dispose();
+  });
+
+  it("persists a post-call VoiceCallSummaryRecord with user and assistant speakers on live exit", async () => {
+    const { engine, session } = start();
+    await vi.waitFor(() => expect(session()?.state.status).toBe("listening"));
+
+    live.opened!.receive({
+      kind: "turn",
+      id: "lt_recap_1",
+      text: "Review the release checklist",
+      endOffsetMs: 2,
+    });
+    live.opened!.runtime!({
+      type: "reply_delta",
+      turn_id: "lt_recap_1",
+      text: "- Run smoke tests before tagging\n- Publish release notes",
+    });
+    live.opened!.runtime!({
+      type: "reply_done",
+      turn_id: "lt_recap_1",
+      interrupted: false,
+    });
+
+    await engine.exit();
+    const summaries = getRoomVoiceCallSummaries(target.tenantId, target.roomId);
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]!.mode).toBe("live");
+    expect(summaries[0]!.transcript.map((entry) => entry.speaker)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect(summaries[0]!.actionItems.length).toBeGreaterThanOrEqual(2);
     engine.dispose();
   });
 });

@@ -476,6 +476,9 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     renderMenu();
     const menu = await openMenu();
     const profileButton = within(menu).getByRole("button", { name: /owner/ });
+    const atmosphereToggle = within(menu).getByTestId(
+      "account-menu-atmosphere-toggle",
+    );
     const settingsItem = within(menu).getByRole("menuitem", {
       name: "Settings",
     });
@@ -483,6 +486,9 @@ describe("AccountMenu unsaved document logout confirmation", () => {
 
     settingsItem.focus();
     fireEvent.keyDown(settingsItem, { key: "ArrowUp" });
+    expect(atmosphereToggle).toHaveFocus();
+
+    fireEvent.keyDown(atmosphereToggle, { key: "ArrowUp" });
     expect(profileButton).toHaveFocus();
 
     fireEvent.keyDown(profileButton, { key: "ArrowUp" });
@@ -490,6 +496,15 @@ describe("AccountMenu unsaved document logout confirmation", () => {
 
     fireEvent.keyDown(logOutItem, { key: "ArrowDown" });
     expect(profileButton).toHaveFocus();
+
+    // Toggling Live Atmosphere updates aria-pressed without closing the menu.
+    const initialPressed = atmosphereToggle.getAttribute("aria-pressed");
+    fireEvent.click(atmosphereToggle);
+    expect(atmosphereToggle.getAttribute("aria-pressed")).toBe(
+      initialPressed === "true" ? "false" : "true",
+    );
+    fireEvent.click(atmosphereToggle);
+    expect(atmosphereToggle.getAttribute("aria-pressed")).toBe(initialPressed);
 
     // When focus is outside the enabled control list, ArrowUp wraps to the last item.
     menu.focus();

@@ -17,6 +17,9 @@ import {
 import { useParams } from "react-router";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
+import { useLiveAtmosphere, type AtmospherePhase } from "@/app/live-atmosphere";
+import { OFFLINE_ATMOSPHERE_CITIES } from "@/app/live-atmosphere-cities";
+import { liveAtmosphereMessages } from "@/app/live-atmosphere.messages";
 import { useTheme, type ThemePreference } from "@/app/theme";
 import { themeMessages } from "@/app/theme.messages";
 import { Button } from "@/components/ui/button";
@@ -170,7 +173,37 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
             </Select>
           </SettingRow>
         )}
+        {mode?.simple && mode.setReplyRhythm ? (
+          <SettingRow
+            description={t(
+              (mode.replyRhythm ?? "concise") === "concise"
+                ? modeMessages.rhythmConciseHint
+                : modeMessages.rhythmDetailedHint,
+            )}
+            label={t(modeMessages.rhythmLabel)}
+          >
+            <Select
+              align="right"
+              aria-label={t(modeMessages.rhythmLabel)}
+              onValueChange={(value) => {
+                if (value === "concise" || value === "detailed") {
+                  mode.setReplyRhythm?.(value);
+                }
+              }}
+              value={mode.replyRhythm ?? "concise"}
+              variant="pill"
+            >
+              <SelectItem value="concise">
+                {t(modeMessages.rhythmConcise)}
+              </SelectItem>
+              <SelectItem value="detailed">
+                {t(modeMessages.rhythmDetailed)}
+              </SelectItem>
+            </Select>
+          </SettingRow>
+        ) : null}
         <AppearanceSettingRow />
+        <LiveAtmosphereSettingRow />
         {!mode?.simple ? (
           <SettingRow
             description={t(
@@ -413,6 +446,156 @@ function AppearanceSettingRow() {
             </button>
           );
         })}
+      </div>
+    </SettingRow>
+  );
+}
+
+function atmospherePhaseLabel(
+  phase: AtmospherePhase,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (phase) {
+    case "dawn":
+      return t(liveAtmosphereMessages.phaseDawn);
+    case "noon":
+      return t(liveAtmosphereMessages.phaseNoon);
+    case "dusk":
+      return t(liveAtmosphereMessages.phaseDusk);
+    case "night":
+      return t(liveAtmosphereMessages.phaseNight);
+  }
+}
+
+function LiveAtmosphereSettingRow() {
+  const t = useT();
+  const atmosphere = useLiveAtmosphere();
+  const phaseLabel = atmospherePhaseLabel(atmosphere.phase, t);
+  const sourceCaption = atmosphere.suppressedByBlackTheme
+    ? t(liveAtmosphereMessages.suppressedByBlack)
+    : atmosphere.source === "world-radio" && atmosphere.worldRadioStation
+      ? t(liveAtmosphereMessages.sourceWorldRadio, {
+          city: atmosphere.worldRadioStation.city,
+        })
+      : atmosphere.source === "city" && atmosphere.activeCity
+        ? `${atmosphere.activeCity.label} (${atmosphere.activeCity.region})`
+        : atmosphere.source === "manual"
+          ? t(liveAtmosphereMessages.sourceManual)
+          : t(liveAtmosphereMessages.sourceLocal);
+
+  return (
+    <SettingRow
+      data-testid="live-atmosphere-setting-row"
+      description={
+        <span className="flex flex-col gap-1">
+          <span>{t(liveAtmosphereMessages.hint)}</span>
+          <span className="text-[11px] text-muted-foreground">
+            {`${phaseLabel} · ${sourceCaption} · ${t(liveAtmosphereMessages.offlineNotice)}`}
+          </span>
+        </span>
+      }
+      label={
+        <span className="inline-flex items-center gap-2">
+          <span
+            aria-hidden="true"
+            className="size-2 rounded-full"
+            style={{
+              backgroundColor: atmosphere.effectiveEnabled
+                ? "var(--app-atmosphere-dot)"
+                : "hsl(var(--town-muted-foreground) / 0.35)",
+            }}
+          />
+          <span>{t(liveAtmosphereMessages.title)}</span>
+        </span>
+      }
+    >
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <input
+          aria-label={t(liveAtmosphereMessages.toggleLabel)}
+          checked={atmosphere.preferences.enabled}
+          className="agent-connector-switch"
+          data-testid="live-atmosphere-toggle"
+          onChange={(event) => atmosphere.setEnabled(event.target.checked)}
+          role="switch"
+          type="checkbox"
+        />
+        {atmosphere.preferences.enabled ? (
+          <>
+            <Select
+              align="right"
+              aria-label={t(liveAtmosphereMessages.phaseLabel)}
+              onValueChange={(value) => {
+                if (
+                  value === "auto" ||
+                  value === "dawn" ||
+                  value === "noon" ||
+                  value === "dusk" ||
+                  value === "night"
+                ) {
+                  atmosphere.setPhaseOverride(value);
+                }
+              }}
+              value={atmosphere.preferences.phaseOverride}
+              variant="pill"
+            >
+              <SelectItem value="auto">
+                {t(liveAtmosphereMessages.phaseAuto)}
+              </SelectItem>
+              <SelectItem value="dawn">
+                {t(liveAtmosphereMessages.phaseDawn)}
+              </SelectItem>
+              <SelectItem value="noon">
+                {t(liveAtmosphereMessages.phaseNoon)}
+              </SelectItem>
+              <SelectItem value="dusk">
+                {t(liveAtmosphereMessages.phaseDusk)}
+              </SelectItem>
+              <SelectItem value="night">
+                {t(liveAtmosphereMessages.phaseNight)}
+              </SelectItem>
+            </Select>
+            {atmosphere.preferences.phaseOverride === "auto" ? (
+              <Select
+                align="right"
+                aria-label={t(liveAtmosphereMessages.locationLabel)}
+                onValueChange={(value) => {
+                  atmosphere.setCityId(value === "__local__" ? null : value);
+                }}
+                value={atmosphere.preferences.cityId ?? "__local__"}
+                variant="pill"
+              >
+                <SelectItem value="__local__">
+                  {t(liveAtmosphereMessages.localClockOption)}
+                </SelectItem>
+                {OFFLINE_ATMOSPHERE_CITIES.map((city) => (
+                  <SelectItem key={city.id} value={city.id}>
+                    {`${city.label} · ${city.region}`}
+                  </SelectItem>
+                ))}
+              </Select>
+            ) : null}
+            <button
+              aria-pressed={atmosphere.preferences.syncWorldRadio}
+              className={cn(
+                "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                atmosphere.preferences.syncWorldRadio
+                  ? "border-border bg-card text-foreground shadow-xs"
+                  : "border-border/70 bg-transparent text-muted-foreground hover:text-foreground",
+              )}
+              data-testid="live-atmosphere-world-radio-sync"
+              data-voice-risk="never"
+              onClick={() =>
+                atmosphere.setSyncWorldRadio(
+                  !atmosphere.preferences.syncWorldRadio,
+                )
+              }
+              title={t(liveAtmosphereMessages.syncWorldRadioHint)}
+              type="button"
+            >
+              {t(liveAtmosphereMessages.syncWorldRadioLabel)}
+            </button>
+          </>
+        ) : null}
       </div>
     </SettingRow>
   );
