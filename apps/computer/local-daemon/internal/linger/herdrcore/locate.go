@@ -79,7 +79,7 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 		Socket:      socket,
 		Session:     session,
 		Transport:   transport,
-		stateSocket: socket,
+		stateSocket: resolveStateSocketForOS(goos, environment, session),
 	}, true
 }
 

@@ -8,7 +8,7 @@ import {
   type Dispatch,
   type SetStateAction,
 } from "react";
-import type { HerdrCoreClient } from "./api";
+import { HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import {
   addPane,
   mapTree,
@@ -55,12 +55,15 @@ export function sharedLayout(layout: Layout) {
 }
 
 function withLocalGrants(remote: Layout, local: Layout) {
-  const owned = new Set(
+  const owned = new Map(
     leaves(local)
       .filter((p) => p.owned)
-      .map((p) => p.id),
+      .map((p) => [p.id, p.address]),
   );
-  return mapPanes(remote, (pane) => ({ ...pane, owned: owned.has(pane.id) }));
+  return mapPanes(remote, (pane) => ({
+    ...pane,
+    owned: owned.get(pane.id) === pane.address,
+  }));
 }
 
 // A kept program can restart with a new PID. A recycled address without the
@@ -159,7 +162,12 @@ export function useWorkbenchLayout(
     enabled: Boolean(scope && coreId && open),
     refetchOnMount: "always",
     retry: false,
-    refetchInterval: open ? 15_000 : false,
+    refetchInterval: ({ state }) =>
+      !open ||
+      (state.error instanceof HerdrCoreApiError &&
+        state.error.kind === "not_implemented")
+        ? false
+        : 15_000,
   });
   const initial = useRef(layout);
   const base = useRef<Layout | undefined>(undefined);
@@ -176,6 +184,7 @@ export function useWorkbenchLayout(
   } = query;
   useEffect(() => {
     if (
+      !open ||
       !scope ||
       !coreId ||
       dragging ||
@@ -246,6 +255,7 @@ export function useWorkbenchLayout(
       .finally(() => setSaving(false));
   }, [
     client,
+    open,
     scope,
     coreId,
     layout,

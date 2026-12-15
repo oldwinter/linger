@@ -35,6 +35,13 @@ func TestRuntimeSocketDiscovery(t *testing.T) {
 	if got := SocketPath(env); got != socket {
 		t.Fatalf("expected runtime path, got %q", got)
 	}
+	env["PATH"] = run
+	if err := os.WriteFile(filepath.Join(run, "hc"), nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := Locate(env); !ok || got.Socket != socket || got.stateSocket != legacy {
+		t.Fatalf("expected separate runtime and state paths, got %+v", got)
+	}
 	env["HC_SOCKET"] = legacy
 	if got := SocketPath(env); got != legacy {
 		t.Fatalf("explicit path was ignored: %q", got)

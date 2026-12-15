@@ -17,7 +17,7 @@ import {
   sharedLayout,
   useWorkbenchLayout,
 } from "./workbench-layout";
-import type { HerdrCoreClient } from "./api";
+import { HerdrCoreApiError, type HerdrCoreClient } from "./api";
 
 const term = sampleTerminal({ address: "t1", keep: true, pid: 45 });
 const first = paneFor("core", term, true);
@@ -33,7 +33,7 @@ function mount(client: HerdrCoreClient, initial = local) {
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
   return renderHook(
-    ({ dragging }) => {
+    ({ dragging, open }) => {
       const [layout, setLayout] = useState<Layout>(initial);
       useWorkbenchLayout(
         client,
@@ -41,13 +41,13 @@ function mount(client: HerdrCoreClient, initial = local) {
         "core",
         layout,
         setLayout,
-        true,
+        open,
         dragging,
       );
       return { layout, setLayout };
     },
     {
-      initialProps: { dragging: false },
+      initialProps: { dragging: false, open: true },
       wrapper: ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={cache}>{children}</QueryClientProvider>
       ),
@@ -75,12 +75,12 @@ describe("linger-workbench document", () => {
     expect(sharedLayout(local).projects[0]!.tabs[0]!.tree).toMatchObject({
       owned: false,
     });
-    view.rerender({ dragging: true });
+    view.rerender({ dragging: true, open: true });
     act(() =>
       view.result.current.setLayout(addPane(local, second, "horizontal")),
     );
     expect(client.putDoc).toHaveBeenCalledTimes(1);
-    view.rerender({ dragging: false });
+    view.rerender({ dragging: false, open: true });
     await waitFor(() => expect(client.putDoc).toHaveBeenCalledTimes(2));
     expect(client.putDoc).toHaveBeenLastCalledWith(
       "linger-workbench",
@@ -109,6 +109,58 @@ describe("linger-workbench document", () => {
       ),
     ).toEqual([true, false]);
     expect(client.putDoc).not.toHaveBeenCalled();
+  });
+
+  it("does not restore a local grant for the same ID at a different address", async () => {
+    const remote = addPane(emptyLayout, { ...first, address: "other" });
+    const client = createMockClient({
+      getDoc: vi.fn().mockResolvedValue({
+        version: 3,
+        value: { schema: 1, layouts: { "account.tenant.pc": remote } },
+      }),
+    });
+    const view = mount(client);
+    await waitFor(() =>
+      expect(view.result.current.layout).toEqual(sharedLayout(remote)),
+    );
+    expect(client.putDoc).not.toHaveBeenCalled();
+  });
+
+  it("does not publish local changes while the workspace is closed", async () => {
+    const client = createMockClient({
+      getDoc: vi.fn().mockResolvedValue({ version: 0, value: null }),
+      putDoc: vi.fn().mockResolvedValue({ version: 1 }),
+    });
+    const view = mount(client);
+    await waitFor(() => expect(client.putDoc).toHaveBeenCalledOnce());
+    view.rerender({ dragging: false, open: false });
+    act(() => view.result.current.setLayout(addPane(local, second)));
+    expect(client.putDoc).toHaveBeenCalledOnce();
+  });
+
+  it("stops polling unsupported docs and retries on reopen", async () => {
+    vi.useFakeTimers();
+    const client = createMockClient({
+      getDoc: vi.fn().mockRejectedValue(
+        new HerdrCoreApiError({
+          status: 501,
+          kind: "not_implemented",
+          message: "No document service",
+        }),
+      ),
+    });
+    const view = mount(client);
+    try {
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      expect(client.getDoc).toHaveBeenCalledOnce();
+      view.rerender({ dragging: false, open: false });
+      view.rerender({ dragging: false, open: true });
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(client.getDoc).toHaveBeenCalledTimes(2);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
   });
 
   it("refetches after a CAS conflict and preserves unrelated scopes and new local tabs", async () => {
