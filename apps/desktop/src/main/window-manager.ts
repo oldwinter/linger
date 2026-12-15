@@ -434,6 +434,11 @@ export class WindowManagerModule implements Module {
   #pendingNavigatePath: string | undefined;
   #revealTimer: NodeJS.Timeout | undefined;
   #pendingNavigationTimer: NodeJS.Immediate | undefined;
+  readonly backendUpgrade = {
+    currentOrigin: () => (this.#quitting ? undefined : this.#serverUrl()),
+    repaint: new WeakSet<WebContents>(),
+  };
+  deferBackendNavigation?: (url: string, reason: WindowLoadReason) => boolean;
   #cleanupWindow: (() => void) | undefined;
   #updatingProgress: UpdatingProgressState | undefined;
   #updatingPageLoaded = false;
@@ -911,6 +916,13 @@ export class WindowManagerModule implements Module {
       }
     };
     layout();
+    content.webContents.on("did-finish-load", () => {
+      if (!this.backendUpgrade.repaint.delete(content.webContents)) return;
+      // Reapply bounds even when a background WebContentsView hasn't resized.
+      lastLayoutWidth = -1;
+      layout();
+      content.webContents.invalidate?.();
+    });
     window.contentView.on?.("bounds-changed", layout);
     content.webContents.on("enter-html-full-screen", () =>
       setHtmlFullScreen(true),
@@ -1126,12 +1138,9 @@ export class WindowManagerModule implements Module {
     const { moved, changed } = serverSwitch(previous, serverUrl, movedFrom);
     const reason: WindowLoadReason =
       options?.reason ?? (moved ? "port_moved" : "server_changed");
-    const decision = windowLoadDecision(
-      this.#loadState(),
-      previous,
-      serverUrl,
-      { ...(movedFrom !== undefined ? { movedFrom } : {}), reason },
-    );
+    const navigation = { movedFrom, reason };
+    const state = this.#loadState();
+    const decision = windowLoadDecision(state, previous, serverUrl, navigation);
     if (
       decision.action === "noop" &&
       previous !== undefined &&
@@ -1145,14 +1154,13 @@ export class WindowManagerModule implements Module {
     this.#loadFailureSeq += 1;
     if (this.#pendingNavigationTimer !== undefined) {
       clearImmediate(this.#pendingNavigationTimer);
+      this.#pendingNavigationTimer = undefined;
     }
+    if (this.deferBackendNavigation?.(serverUrl, reason)) return true;
     this.#pendingNavigationTimer = setImmediate(() => {
       this.#pendingNavigationTimer = undefined;
       if (this.#quitting) return;
-      this.#navigateToServer(serverUrl, {
-        ...(movedFrom !== undefined ? { movedFrom } : {}),
-        reason,
-      });
+      this.#navigateToServer(serverUrl, navigation);
     });
     return true;
   }
@@ -1194,15 +1202,10 @@ export class WindowManagerModule implements Module {
 
   #loadState(): WindowLoadState {
     const contents = this.#content?.webContents;
-    const currentUrl =
-      contents && !contents.isDestroyed()
-        ? contents.getURL() || undefined
-        : undefined;
     return {
-      ...(currentUrl ? { currentUrl } : {}),
-      ...(this.#pendingTargetOrigin
-        ? { pendingTargetOrigin: this.#pendingTargetOrigin }
-        : {}),
+      currentUrl:
+        contents && !contents.isDestroyed() ? contents.getURL() : undefined,
+      pendingTargetOrigin: this.#pendingTargetOrigin,
       showingShellPage: this.#showingShellPage,
       loadFailed: this.#loadFailed,
     };
@@ -1239,8 +1242,6 @@ export class WindowManagerModule implements Module {
   // While the services on this computer restart on a new version; the
   // server's own pages would fail until they are back.
   showUpdating(): void {
-    this.#updatingProgress = undefined;
-    this.#updatingPageLoaded = false;
     this.#loadLocal("updating", "1");
   }
 
@@ -1292,19 +1293,18 @@ export class WindowManagerModule implements Module {
   // While the services on this computer start again after the app or the
   // computer restarted.
   showStarting(): void {
-    this.#updatingProgress = undefined;
-    this.#updatingPageLoaded = false;
     this.#loadLocal("starting", "1");
   }
 
   // The services on this computer did not start; Try Again starts them again.
   showStartFailed(reason: string): void {
-    this.#updatingProgress = undefined;
-    this.#updatingPageLoaded = false;
     this.#loadLocal("failed", reason);
   }
 
   #loadLocal(mode: "updating" | "starting" | "failed", value: string): void {
+    if (this.deferBackendNavigation && mode !== "failed") return;
+    this.#updatingProgress = undefined;
+    this.#updatingPageLoaded = false;
     const contents = this.#content?.webContents;
     if (
       mode === "starting" &&

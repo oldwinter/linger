@@ -15,6 +15,7 @@ import {
 import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Logger } from "./log.js";
+import { sameOrigin } from "./navigation.js";
 import {
   hasBundledWindowsRuntimeTools,
   isPathInsideRoots,
@@ -421,18 +422,69 @@ export function createDeferredSeedGuard(options: {
   };
 }
 
+async function reloadForBackendUpgrade(
+  windows: WindowManagerModule,
+  origin: string,
+): Promise<void> {
+  const { repaint, currentOrigin } = windows.backendUpgrade;
+  const contents = windows.webContents();
+  if (!contents || contents.isDestroyed() || currentOrigin() !== origin) return;
+  if (sameOrigin(contents.getURL(), origin)) {
+    repaint.add(contents);
+    contents.reloadIgnoringCache();
+    return;
+  }
+  // A port move or a shell page needs a new URL. Still follow the configured
+  // server if Chromium cannot clear the HTTP cache.
+  await contents.session.clearCache().catch(() => undefined);
+  if (
+    contents.isDestroyed() ||
+    contents !== windows.webContents() ||
+    currentOrigin() !== origin
+  )
+    return;
+  repaint.add(contents);
+  windows.loadServer("resume_revived");
+}
+
 export function createDesktopDeferredUpgradeCoordinator(options: {
   readonly windows: WindowManagerModule;
-  readonly localServer: LocalServerModule;
-  readonly daemon: ComputerDaemonModule;
-  readonly bundleStore: BundleStoreModule;
-  readonly updater: UpdaterModule;
+  readonly localServer: Pick<
+    LocalServerModule,
+    "home" | "applyDeferredSourceUpgrade"
+  >;
+  readonly daemon: Pick<
+    ComputerDaemonModule,
+    "rotateToExpectedBinaryNow" | "activeRuntimePaths" | "currentExecutablePath"
+  >;
+  readonly bundleStore: Pick<BundleStoreModule, "commitDeferredSeed">;
+  readonly updater: Pick<UpdaterModule, "requestDeferredCleanup">;
   readonly stagedRuntime: StagedShellRuntimePaths;
 }): DeferredBackgroundUpgradeCoordinator {
+  const { windows } = options;
+  let backendOrigin: string | undefined;
   return new DeferredBackgroundUpgradeCoordinator({
-    isVoiceIdle: () => !options.windows.hasVoiceWindow(),
-    applyDeferredBackendUpgrade: () =>
-      options.localServer.applyDeferredSourceUpgrade(),
+    isVoiceIdle: () => !windows.hasVoiceWindow(),
+    applyDeferredBackendUpgrade: async () => {
+      // Keep the current view attached while LocalServer publishes readiness
+      // and port moves. Only the completed switch should navigate the window.
+      backendOrigin = undefined;
+      windows.deferBackendNavigation = (origin, reason) => {
+        if (
+          reason !== "resume_ready" &&
+          reason !== "resume_revived" &&
+          reason !== "port_moved"
+        )
+          return false;
+        backendOrigin = origin;
+        return true;
+      };
+      try {
+        await options.localServer.applyDeferredSourceUpgrade();
+      } finally {
+        windows.deferBackendNavigation = undefined;
+      }
+    },
     rotateDaemonBinary: () => options.daemon.rotateToExpectedBinaryNow(),
     commitDeferredSeed: async (targetVersion) => {
       await options.bundleStore.commitDeferredSeed(targetVersion);
@@ -446,8 +498,8 @@ export function createDesktopDeferredUpgradeCoordinator(options: {
       await pruneStagedRuntimes(options.localServer.home, { keepPaths }).catch(
         () => undefined,
       );
-      if (components.includes("backend")) {
-        options.windows.webContents()?.reloadIgnoringCache();
+      if (components.includes("backend") && backendOrigin) {
+        await reloadForBackendUpgrade(windows, backendOrigin);
       }
     },
   });
@@ -471,7 +523,10 @@ export function createPruneStagedRuntimesCallback(options: {
 
 export function collectStagedRuntimeKeepPaths(
   stagedRuntime: StagedShellRuntimePaths,
-  daemon?: ComputerDaemonModule,
+  daemon?: Pick<
+    ComputerDaemonModule,
+    "activeRuntimePaths" | "currentExecutablePath"
+  >,
 ): string[] {
   const active = daemon?.activeRuntimePaths();
   return [

@@ -243,6 +243,61 @@ func TestProviderPrepareDrainingOrStoppedAgentIsNotEligibleWithoutSpawn(t *testi
 	}
 }
 
+func TestProviderPrepareUnderHostMemoryPressure(t *testing.T) {
+	for _, pressure := range []string{"warning", "critical", " elevated "} {
+		t.Run(pressure, func(t *testing.T) {
+			backend := &prepareBackend{}
+			d, stream, operation := prepareDaemonFixture(t, backend, true)
+			d.lastHostMemoryPressure.Store(pressure)
+			for _, id := range []string{"presence-1", "presence-2"} {
+				if err := d.handleProviderPrepare(t.Context(), stream, providerPrepareCommand(id)); err != nil {
+					t.Fatal(err)
+				}
+				receipt := waitForProviderPrepared(t, stream, id)
+				if receipt["outcome"] != "not_eligible" || receipt["duration_ms"] != float64(0) ||
+					receipt["reason"] != "Skipped speculative provider prewarm under host memory pressure" {
+					t.Fatalf("unexpected pressure receipt: %v", receipt)
+				}
+			}
+			d.WaitForOperations()
+			if got := len(backend.snapshot()); got != 0 {
+				t.Fatalf("provider executions=%d, want no speculative starts", got)
+			}
+
+			if err := d.handleOperationStart(t.Context(), stream, startFromPrepare(operation)); err != nil {
+				t.Fatal(err)
+			}
+			d.WaitForOperations()
+			if got := backend.snapshot(); len(got) != 1 || got[0].PrepareOnly {
+				t.Fatalf("provider executions=%d, want one on-demand start", len(got))
+			}
+		})
+	}
+}
+
+func TestProviderPrepareResumesAfterHostMemoryPressureClears(t *testing.T) {
+	backend := &providerPrepareBackend{}
+	d, stream := providerPrepareFixture(t, backend)
+	d.lastHostMemoryPressure.Store("critical")
+	if err := d.handleProviderPrepare(t.Context(), stream, providerPrepareCommand("skipped")); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitForProviderPrepared(t, stream, "skipped")["outcome"]; got != "not_eligible" {
+		t.Fatalf("prepare outcome under pressure=%v", got)
+	}
+	d.lastHostMemoryPressure.Store("normal")
+	if err := d.handleProviderPrepare(t.Context(), stream, providerPrepareCommand("allowed")); err != nil {
+		t.Fatal(err)
+	}
+	d.WaitForOperations()
+	if got := backend.executions(); len(got) != 1 || !got[0].PrepareOnly {
+		t.Fatalf("provider executions=%d, want one prepare after recovery", len(got))
+	}
+	if got := waitForProviderPrepared(t, stream, "allowed")["outcome"]; got != "ready" && got != "already_ready" {
+		t.Fatalf("prepare outcome after recovery=%v", got)
+	}
+}
+
 func TestProviderPrepareSingleFlightAnswersSecondPrepareAlreadyReady(t *testing.T) {
 	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
 	d, stream := providerPrepareFixture(t, backend)
