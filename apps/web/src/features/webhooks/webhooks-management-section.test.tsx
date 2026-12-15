@@ -23,6 +23,7 @@ import {
   buildWebhookCallbackUrl,
   formatRedactedWhereRuleSummary,
   webhooksQueryKey,
+  type WebhookWhereRule,
 } from "./webhook-queries";
 import { WebhooksManagementSection } from "./webhooks-management-section";
 
@@ -1311,5 +1312,46 @@ describe("WebhooksManagementSection", () => {
         value: "urgent",
       }),
     ).toBe("payload.title contains •••");
+  });
+
+  it("renders cleanly when rooms, agents, webhooks, and filters.where contain [null] elements (#1606)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const room = runtime.seed.rooms[0]!;
+    const endpoint = makeEndpoint({
+      id: "wh_nullsafe",
+      name: "Null-safe Hook",
+      target_room_id: room.id,
+      tenant_id: tenantId,
+      filters: {
+        pick: [null as unknown as string, "action"],
+        where: [
+          null as unknown as WebhookWhereRule,
+          { op: "eq", path: "action", value: "opened" },
+        ],
+      },
+    });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [null, room] as unknown as never[],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        null,
+        { actor: { display_name: "Nova", id: "agent_1", kind: "agent" } },
+      ] as unknown as never[],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [null, endpoint] as unknown as never[],
+      page: { has_more: false },
+    }));
+
+    renderWebhooks(runtime, { searchQuery: "Null-safe" });
+
+    expect(await screen.findByText("Null-safe Hook")).toBeVisible();
+    expect(screen.getByTestId("webhook-card-wh_nullsafe")).toBeVisible();
+    expect(screen.getByText("action = •••")).toBeVisible();
   });
 });

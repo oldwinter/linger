@@ -80,12 +80,20 @@ export function LiveStudioPage() {
     tenantId,
   });
 
-  const timelapseEvents = Array.isArray(timelapse?.events)
-    ? timelapse.events.filter(
-        (event): event is NonNullable<typeof event> =>
-          Boolean(event) && typeof event === "object",
-      )
-    : [];
+  const timelapseEvents = useMemo(
+    () =>
+      Array.isArray(timelapse?.events)
+        ? timelapse.events.filter(
+            (event): event is NonNullable<typeof event> =>
+              Boolean(event) && typeof event === "object",
+          )
+        : [],
+    [timelapse?.events],
+  );
+  const sanitizedTimelapse = useMemo(
+    () => (timelapse ? { ...timelapse, events: timelapseEvents } : undefined),
+    [timelapse, timelapseEvents],
+  );
   const showMorningBanner = Boolean(
     !bannerDismissed && timelapseEvents.length > 0,
   );
@@ -298,7 +306,7 @@ export function LiveStudioPage() {
 
         {/* 10-Second Overnight Timelapse Replay & Export Studio */}
         <StudioTimelapsePanel
-          data={timelapse}
+          data={sanitizedTimelapse}
           handleRef={timelapseHandleRef}
           isLoading={timelapseQuery.isLoading}
           onRedactChange={setRedactTimelapse}

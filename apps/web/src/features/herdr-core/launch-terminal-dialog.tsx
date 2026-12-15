@@ -122,7 +122,11 @@ function formatTemplateCommand(
 ): string | null {
   if (!command) return null;
   if (typeof command === "string") return command.trim() || null;
-  const joined = command.join(" ").trim();
+  if (!Array.isArray(command)) return null;
+  const joined = command
+    .filter((part): part is string => typeof part === "string")
+    .join(" ")
+    .trim();
   return joined || null;
 }
 
@@ -247,7 +251,11 @@ export function LaunchTerminalDialog({
       (isLocalMachine ? recentCwds : []))
       add(dir);
     if (desktopWorkspace) {
-      for (const grant of desktopWorkspacesQuery.data ?? []) add(grant.path);
+      for (const grant of Array.isArray(desktopWorkspacesQuery.data)
+        ? desktopWorkspacesQuery.data
+        : []) {
+        if (grant && typeof grant === "object") add(grant.path);
+      }
     }
     return out.slice(0, 6);
   }, [
@@ -278,6 +286,34 @@ export function LaunchTerminalDialog({
     return labels;
   }, [directorySuggestions]);
 
+  const safeTemplates = useMemo(
+    () =>
+      Array.isArray(templates)
+        ? templates.filter(
+            (tpl): tpl is HerdrCoreTemplate =>
+              Boolean(tpl) &&
+              typeof tpl === "object" &&
+              typeof tpl.name === "string" &&
+              tpl.name.length > 0,
+          )
+        : [],
+    [templates],
+  );
+
+  const safeMachines = useMemo(
+    () =>
+      Array.isArray(machines)
+        ? machines.filter(
+            (entry): entry is HerdrCoreMachine =>
+              Boolean(entry) &&
+              typeof entry === "object" &&
+              typeof entry.name === "string" &&
+              entry.name.length > 0,
+          )
+        : [],
+    [machines],
+  );
+
   const fallbackTenantsQuery = useQuery({
     enabled: isExpert && Boolean(teamHubApi) && !explicitTenantId,
     queryFn: () => teamHubData(teamHubApi!.GET("/v0/tenants")),
@@ -286,8 +322,20 @@ export function LaunchTerminalDialog({
     staleTime: 60_000,
   });
 
-  const resolvedTenantId =
-    explicitTenantId || fallbackTenantsQuery.data?.items[0]?.id || "";
+  const fallbackTenantId = useMemo(() => {
+    const items = fallbackTenantsQuery.data?.items;
+    if (!Array.isArray(items)) return "";
+    const first = items.find(
+      (entry) =>
+        Boolean(entry) &&
+        typeof entry === "object" &&
+        typeof entry.id === "string" &&
+        entry.id.length > 0,
+    );
+    return first?.id ?? "";
+  }, [fallbackTenantsQuery.data?.items]);
+
+  const resolvedTenantId = explicitTenantId || fallbackTenantId;
 
   const workItemsQuery = useQuery({
     enabled: isExpert && Boolean(teamHubApi) && resolvedTenantId.length > 0,
@@ -306,7 +354,15 @@ export function LaunchTerminalDialog({
   });
 
   const allWorkItems = useMemo(
-    () => workItemsQuery.data?.items ?? [],
+    () =>
+      Array.isArray(workItemsQuery.data?.items)
+        ? workItemsQuery.data.items.filter(
+            (item): item is TeamHubWorkItemSummary =>
+              Boolean(item) &&
+              typeof item === "object" &&
+              typeof item.id === "string",
+          )
+        : [],
     [workItemsQuery.data?.items],
   );
 
@@ -330,7 +386,9 @@ export function LaunchTerminalDialog({
     return activeWorkItems
       .filter(
         (item) =>
-          item.title.toLowerCase().includes(normalized) ||
+          (typeof item.title === "string"
+            ? item.title.toLowerCase().includes(normalized)
+            : false) ||
           item.id.toLowerCase().includes(normalized) ||
           String(item.number).includes(normalized),
       )
@@ -866,7 +924,7 @@ export function LaunchTerminalDialog({
           onSelect={() => setSelectedTemplate("")}
           selected={selectedTemplate === ""}
         />
-        {templates.map((tpl) => (
+        {safeTemplates.map((tpl) => (
           <TemplateCard
             command={formatTemplateCommand(tpl.command)}
             description={tpl.description ?? null}
@@ -903,7 +961,7 @@ export function LaunchTerminalDialog({
             variant="field"
           >
             <SelectItem value="local">{t(m.localMachine)}</SelectItem>
-            {machines.map((entry) => {
+            {safeMachines.map((entry) => {
               const suffix = isMachineNeedsLogin(entry)
                 ? ` (${t(m.machineNeedsLogin)})`
                 : !isMachineConnected(entry)
@@ -995,6 +1053,9 @@ export function LaunchTerminalDialog({
                 }
               }}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                  return;
+                }
                 if (event.key === "Escape" && workItemDropdownOpen) {
                   event.preventDefault();
                   event.stopPropagation();

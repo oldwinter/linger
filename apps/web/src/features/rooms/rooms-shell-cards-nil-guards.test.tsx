@@ -20,6 +20,8 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { useAnotherMeArrival } from "./another-me-arrived";
 import {
   roomMembersQueryOptions,
+  teamHubTenantsQueryOptions,
+  tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "./bootstrap-queries";
 import { DecisionCard, type DecisionMessageCard } from "./cards/decision-card";
@@ -421,5 +423,78 @@ describe("Room shell, decision cards, bootstrap queries & hit targets (#602 / #6
 
     expect(screen.getByText("archive")).toBeVisible();
     expect(screen.getByText("queued_remote")).toBeVisible();
+  });
+
+  it("filters [null] entries across tenantRooms, roomMembers, tenantAgents, and tenants bootstrap queries (#1606)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = runtime.seed.tenant;
+    const room = runtime.seed.rooms[0]!;
+    const validMember = {
+      actor: {
+        display_name: "Leo",
+        id: "actor_leo",
+        kind: "human" as const,
+        tenant_id: tenant.id,
+      },
+      joined_at: "2026-11-01T00:00:00Z",
+      role: "owner" as const,
+      room_id: room.id,
+    };
+    const validAgent = {
+      actor: {
+        display_name: "Nova",
+        id: "actor_nova",
+        kind: "agent" as const,
+        tenant_id: tenant.id,
+      },
+      created_at: "2026-11-01T00:00:00Z",
+      created_by: {
+        display_name: "Leo",
+        id: "actor_leo",
+        kind: "human" as const,
+        tenant_id: tenant.id,
+      },
+      updated_at: "2026-11-01T00:00:00Z",
+    };
+
+    runtime.server.on("GET", "/v0/tenants", () => ({
+      items: [null, tenant] as unknown as never[],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [null, room] as unknown as never[],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/members", () => ({
+      items: [null, validMember] as unknown as never[],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [null, validAgent] as unknown as never[],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const tenantsPage = await queryClient.fetchQuery(
+      teamHubTenantsQueryOptions(runtime.client),
+    );
+    expect(tenantsPage.items.map((t) => t.id)).toEqual([tenant.id]);
+
+    const roomsPage = await queryClient.fetchQuery(
+      tenantRoomsQueryOptions(runtime.client, tenant.id),
+    );
+    expect(roomsPage.items.map((r) => r.id)).toEqual([room.id]);
+
+    const membersPage = await queryClient.fetchQuery(
+      roomMembersQueryOptions(runtime.client, tenant.id, room.id),
+    );
+    expect(membersPage.items.map((m) => m.actor.id)).toEqual(["actor_leo"]);
+
+    const agentsPage = await queryClient.fetchQuery(
+      tenantAgentsQueryOptions(runtime.client, tenant.id),
+    );
+    expect(agentsPage.items.map((a) => a.actor.id)).toEqual(["actor_nova"]);
   });
 });

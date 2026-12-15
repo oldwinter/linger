@@ -165,252 +165,265 @@ export function EvolutionGenesisStrip({
 
         {/* Precision interactive SVG fork & epoch coordinate diagram */}
         <div className="overflow-hidden rounded-xl border border-border bg-background px-3 py-2.5">
-          <svg
-            aria-label={t(m.genesisOriginLabel)}
-            className="w-full select-none"
-            preserveAspectRatio="xMidYMid meet"
-            style={{ height: "80px" }}
-            viewBox="0 0 860 90"
+          <div
+            className="-mx-1 overflow-x-auto px-1"
+            data-testid="evolution-genesis-svg-scroll"
           >
-            {/* Upstream baseline reference rail */}
-            <line
-              stroke="var(--app-border-strong)"
-              strokeDasharray="3 4"
-              strokeWidth="1.25"
-              x1="28"
-              x2="754"
-              y1="20"
-              y2="20"
-            />
-
-            {/* Subtle vertical merge ticks representing upstream syncs */}
-            {UPSTREAM_SYNC_TICK_X.map((x) => (
-              <line
-                key={x}
-                stroke="var(--app-border-strong)"
-                strokeDasharray="2 3"
-                strokeOpacity="0.65"
-                strokeWidth="1"
-                x1={x}
-                x2={x}
-                y1="20"
-                y2="54"
-              />
-            ))}
-
-            {/* Upstream genesis anchor */}
-            <circle
-              cx="24"
-              cy="20"
-              fill="var(--app-surface)"
-              r="4.5"
-              stroke="var(--app-muted)"
-              strokeWidth="1.5"
-            />
-            <text
-              fill="var(--app-muted)"
-              fontFamily="var(--app-font-mono)"
-              fontSize="10"
-              x="36"
-              y="13"
+            <svg
+              aria-label={t(m.genesisOriginLabel)}
+              className="h-[90px] w-full min-w-[780px] select-none"
+              preserveAspectRatio="xMidYMid meet"
+              viewBox="0 0 860 90"
             >
-              {GENESIS_TELEMETRY.upstreamOriginTag} ·{" "}
-              {GENESIS_TELEMETRY.forkBaseCommit}
-            </text>
+              {/* Upstream baseline reference rail */}
+              <line
+                stroke="var(--app-border-strong)"
+                strokeDasharray="3 4"
+                strokeWidth="1.25"
+                x1="28"
+                x2="754"
+                y1="20"
+                y2="20"
+              />
 
-            {/* 45-degree fork inflection from upstream into LingerX spine */}
-            <path
-              d={`M 28 20 L 74 20 C 92 20, 98 56, 118 56 L ${lastSpineX} 56`}
-              fill="none"
-              stroke="var(--app-ink)"
-              strokeLinecap="round"
-              strokeWidth="2"
-            />
-
-            {/* Dashed Horizon extension beyond current main */}
-            {showHorizon ? (
-              <g
-                aria-label={t(m.genesisHorizonJumpLabel)}
-                className="group cursor-pointer outline-none"
-                data-testid="evolution-spine-tick-horizon"
-                onClick={() => onJumpEpoch("horizon")}
-                onKeyDown={(event) =>
-                  handleSvgButtonKeyDown(event, () => onJumpEpoch("horizon"))
-                }
-                role="button"
-                tabIndex={0}
-              >
-                <title>{t(m.genesisHorizonJumpLabel)}</title>
+              {/* Subtle vertical merge ticks representing upstream syncs */}
+              {UPSTREAM_SYNC_TICK_X.map((x) => (
                 <line
-                  stroke="var(--app-muted)"
-                  strokeDasharray="4 4"
-                  strokeOpacity="0.7"
-                  strokeWidth="1.5"
-                  x1={lastSpineX + 6}
-                  x2="824"
-                  y1="56"
-                  y2="56"
+                  key={x}
+                  stroke="var(--app-border-strong)"
+                  strokeDasharray="2 3"
+                  strokeOpacity="0.65"
+                  strokeWidth="1"
+                  x1={x}
+                  x2={x}
+                  y1="20"
+                  y2="54"
                 />
-                <circle
-                  className="fill-transparent transition-opacity group-hover:fill-(--app-ink)/10 group-focus-visible:fill-(--app-ink)/15"
-                  cx="830"
-                  cy="56"
-                  r="14"
-                />
-                <circle
-                  cx="830"
-                  cy="56"
-                  fill="var(--app-surface)"
-                  r={activeEpochId === "horizon" ? "5.5" : "4.5"}
-                  stroke={
-                    activeEpochId === "horizon"
-                      ? "var(--app-ink)"
-                      : "var(--app-muted)"
-                  }
-                  strokeDasharray="2 2"
-                  strokeWidth="1.5"
-                />
-                <text
-                  className="transition-colors group-hover:fill-(--app-ink)"
-                  fill={
-                    activeEpochId === "horizon"
-                      ? "var(--app-ink)"
-                      : "var(--app-muted)"
-                  }
-                  fontFamily="var(--app-font-sans)"
-                  fontSize="10.5"
-                  fontWeight={activeEpochId === "horizon" ? "600" : "400"}
-                  textAnchor="end"
-                  x="848"
-                  y="78"
-                >
-                  {t(m.genesisHorizonLabel)}
-                </text>
-              </g>
-            ) : null}
+              ))}
 
-            {/* Interactive LingerX milestone ticks along primary spine */}
-            {spineTicks.map((tick) => {
-              const tickLabelText = tick.isNow
-                ? `${tick.label} · ${t(m.genesisNowLabel)}`
-                : tick.label;
-              const jumpAria = t(m.genesisTickJumpLabel, {
-                epoch: t(epochTitleMessage(tick.epochId)),
-                label: tick.label,
-              });
-              const matchesSelected = Boolean(
-                activeNodeVersion &&
-                ((tick.versionMatch &&
-                  activeNodeVersion
-                    .toLowerCase()
-                    .startsWith(tick.versionMatch.toLowerCase())) ||
-                  activeNodeVersion.toLowerCase() === tick.label.toLowerCase()),
-              );
+              {/* Upstream genesis anchor */}
+              <circle
+                cx="24"
+                cy="20"
+                fill="var(--app-surface)"
+                r="4.5"
+                stroke="var(--app-muted)"
+                strokeWidth="1.5"
+              />
+              <text
+                fill="var(--app-muted)"
+                fontFamily="var(--app-font-mono)"
+                fontSize="10"
+                x="36"
+                y="13"
+              >
+                {GENESIS_TELEMETRY.upstreamOriginTag} ·{" "}
+                {GENESIS_TELEMETRY.forkBaseCommit}
+              </text>
 
-              return (
+              {/* 45-degree fork inflection from upstream into LingerX spine */}
+              <path
+                d={`M 28 20 L 74 20 C 92 20, 98 56, 118 56 L ${lastSpineX} 56`}
+                fill="none"
+                stroke="var(--app-ink)"
+                strokeLinecap="round"
+                strokeWidth="2"
+              />
+
+              {/* Dashed Horizon extension beyond current main */}
+              {showHorizon ? (
                 <g
-                  aria-label={jumpAria}
+                  aria-label={t(m.genesisHorizonJumpLabel)}
                   className="group cursor-pointer outline-none"
-                  data-active={matchesSelected ? "true" : undefined}
-                  data-testid={`evolution-spine-tick-${tick.label}`}
-                  key={tick.label}
-                  onClick={() => activateTick(tick)}
+                  data-testid="evolution-spine-tick-horizon"
+                  onClick={() => onJumpEpoch("horizon")}
                   onKeyDown={(event) =>
-                    handleSvgButtonKeyDown(event, () => activateTick(tick))
+                    handleSvgButtonKeyDown(event, () => onJumpEpoch("horizon"))
                   }
                   role="button"
                   tabIndex={0}
                 >
-                  <title>{jumpAria}</title>
-                  {/* Generous hit target + hover/focus halo */}
+                  <title>{t(m.genesisHorizonJumpLabel)}</title>
                   <rect
                     fill="transparent"
-                    height="46"
+                    height="48"
                     rx="6"
-                    width="58"
-                    x={tick.x - 29}
-                    y="40"
+                    width="56"
+                    x="800"
+                    y="38"
+                  />
+                  <line
+                    stroke="var(--app-muted)"
+                    strokeDasharray="4 4"
+                    strokeOpacity="0.7"
+                    strokeWidth="1.5"
+                    x1={lastSpineX + 6}
+                    x2="824"
+                    y1="56"
+                    y2="56"
                   />
                   <circle
-                    className="fill-transparent stroke-transparent transition-all group-hover:fill-(--app-ink)/10 group-focus-visible:stroke-(--app-focus)"
-                    cx={tick.x}
+                    className="fill-transparent transition-opacity group-hover:fill-(--app-ink)/10 group-focus-visible:fill-(--app-ink)/15"
+                    cx="830"
                     cy="56"
-                    r="11.5"
+                    r="14"
+                  />
+                  <circle
+                    cx="830"
+                    cy="56"
+                    fill="var(--app-surface)"
+                    r={activeEpochId === "horizon" ? "5.5" : "4.5"}
+                    stroke={
+                      activeEpochId === "horizon"
+                        ? "var(--app-ink)"
+                        : "var(--app-muted)"
+                    }
+                    strokeDasharray="2 2"
                     strokeWidth="1.5"
                   />
-                  {tick.isNow ? (
-                    <>
-                      <circle
-                        cx={tick.x}
-                        cy="56"
-                        fill="var(--app-unread)"
-                        fillOpacity="0.18"
-                        r="9.5"
-                      />
-                      <circle
-                        cx={tick.x}
-                        cy="56"
-                        fill="var(--app-unread)"
-                        r="4.5"
-                      />
-                      <text
-                        data-testid="evolution-now-marker"
-                        fill="var(--app-ink)"
-                        fontFamily="var(--app-font-mono)"
-                        fontSize="10"
-                        fontWeight="600"
-                        textAnchor="middle"
-                        x={tick.x}
-                        y="78"
-                      >
-                        {tickLabelText}
-                      </text>
-                    </>
-                  ) : (
-                    <>
-                      {matchesSelected ? (
+                  <text
+                    className="transition-colors group-hover:fill-(--app-ink)"
+                    fill={
+                      activeEpochId === "horizon"
+                        ? "var(--app-ink)"
+                        : "var(--app-muted)"
+                    }
+                    fontFamily="var(--app-font-sans)"
+                    fontSize="10.5"
+                    fontWeight={activeEpochId === "horizon" ? "600" : "400"}
+                    textAnchor="end"
+                    x="848"
+                    y="78"
+                  >
+                    {t(m.genesisHorizonLabel)}
+                  </text>
+                </g>
+              ) : null}
+
+              {/* Interactive LingerX milestone ticks along primary spine */}
+              {spineTicks.map((tick) => {
+                const tickLabelText = tick.isNow
+                  ? `${tick.label} · ${t(m.genesisNowLabel)}`
+                  : tick.label;
+                const jumpAria = t(m.genesisTickJumpLabel, {
+                  epoch: t(epochTitleMessage(tick.epochId)),
+                  label: tick.label,
+                });
+                const matchesSelected = Boolean(
+                  activeNodeVersion &&
+                  ((tick.versionMatch &&
+                    activeNodeVersion
+                      .toLowerCase()
+                      .startsWith(tick.versionMatch.toLowerCase())) ||
+                    activeNodeVersion.toLowerCase() ===
+                      tick.label.toLowerCase()),
+                );
+
+                return (
+                  <g
+                    aria-label={jumpAria}
+                    className="group cursor-pointer outline-none"
+                    data-active={matchesSelected ? "true" : undefined}
+                    data-testid={`evolution-spine-tick-${tick.label}`}
+                    key={tick.label}
+                    onClick={() => activateTick(tick)}
+                    onKeyDown={(event) =>
+                      handleSvgButtonKeyDown(event, () => activateTick(tick))
+                    }
+                    role="button"
+                    tabIndex={0}
+                  >
+                    <title>{jumpAria}</title>
+                    {/* Generous hit target + hover/focus halo */}
+                    <rect
+                      fill="transparent"
+                      height="48"
+                      rx="6"
+                      width="58"
+                      x={tick.x - 29}
+                      y="38"
+                    />
+                    <circle
+                      className="fill-transparent stroke-transparent transition-all group-hover:fill-(--app-ink)/10 group-focus-visible:stroke-(--app-focus)"
+                      cx={tick.x}
+                      cy="56"
+                      r="11.5"
+                      strokeWidth="1.5"
+                    />
+                    {tick.isNow ? (
+                      <>
                         <circle
                           cx={tick.x}
                           cy="56"
-                          fill="var(--app-ink)"
-                          fillOpacity="0.14"
-                          r="8"
+                          fill="var(--app-unread)"
+                          fillOpacity="0.18"
+                          r="9.5"
                         />
-                      ) : null}
-                      <circle
-                        cx={tick.x}
-                        cy="56"
-                        fill={
-                          matchesSelected
-                            ? "var(--app-ink)"
-                            : "var(--app-surface)"
-                        }
-                        r={matchesSelected ? "4.25" : "3.75"}
-                        stroke="var(--app-ink)"
-                        strokeWidth="1.75"
-                      />
-                      <text
-                        className="transition-colors group-hover:fill-(--app-ink)"
-                        fill={
-                          matchesSelected
-                            ? "var(--app-ink)"
-                            : "var(--app-muted)"
-                        }
-                        fontFamily="var(--app-font-mono)"
-                        fontSize="10"
-                        fontWeight={matchesSelected ? "600" : "400"}
-                        textAnchor="middle"
-                        x={tick.x}
-                        y="78"
-                      >
-                        {tick.label}
-                      </text>
-                    </>
-                  )}
-                </g>
-              );
-            })}
-          </svg>
+                        <circle
+                          cx={tick.x}
+                          cy="56"
+                          fill="var(--app-unread)"
+                          r="4.5"
+                        />
+                        <text
+                          data-testid="evolution-now-marker"
+                          fill="var(--app-ink)"
+                          fontFamily="var(--app-font-mono)"
+                          fontSize="10"
+                          fontWeight="600"
+                          textAnchor="middle"
+                          x={tick.x}
+                          y="78"
+                        >
+                          {tickLabelText}
+                        </text>
+                      </>
+                    ) : (
+                      <>
+                        {matchesSelected ? (
+                          <circle
+                            cx={tick.x}
+                            cy="56"
+                            fill="var(--app-ink)"
+                            fillOpacity="0.14"
+                            r="8"
+                          />
+                        ) : null}
+                        <circle
+                          cx={tick.x}
+                          cy="56"
+                          fill={
+                            matchesSelected
+                              ? "var(--app-ink)"
+                              : "var(--app-surface)"
+                          }
+                          r={matchesSelected ? "4.25" : "3.75"}
+                          stroke="var(--app-ink)"
+                          strokeWidth="1.75"
+                        />
+                        <text
+                          className="transition-colors group-hover:fill-(--app-ink)"
+                          fill={
+                            matchesSelected
+                              ? "var(--app-ink)"
+                              : "var(--app-muted)"
+                          }
+                          fontFamily="var(--app-font-mono)"
+                          fontSize="10"
+                          fontWeight={matchesSelected ? "600" : "400"}
+                          textAnchor="middle"
+                          x={tick.x}
+                          y="78"
+                        >
+                          {tick.label}
+                        </text>
+                      </>
+                    )}
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
 
           {/* Interactive epoch quick-jump strip */}
           <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2">

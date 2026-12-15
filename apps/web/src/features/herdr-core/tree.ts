@@ -1,5 +1,6 @@
 import { isRecord } from "@linger/service-kit";
 
+import { formatFriendlyFolderLabel } from "./terminal-paths";
 import type {
   HerdrAppParsedDoc,
   HerdrAppSpaceEntry,
@@ -25,10 +26,48 @@ export interface TerminalFilterCriteria {
   readonly showFinished: boolean;
 }
 
+const OPAQUE_HERDR_SPACE_ID_RE = /^sp[0-9a-f]{16,}$/iu;
+
+export function isOpaqueSpaceId(value: string): boolean {
+  return OPAQUE_HERDR_SPACE_ID_RE.test(value.trim());
+}
+
+export interface FormattedSpaceDisplay {
+  readonly label: string;
+  readonly title?: string;
+}
+
+export function formatSpaceDisplayLabel(
+  spaceIdOrName: string,
+  terminal?: Pick<HerdrCoreTerminal, "cwd" | "foreground" | "foreground_cwd">,
+): FormattedSpaceDisplay {
+  const trimmed = spaceIdOrName.trim();
+  if (!isOpaqueSpaceId(trimmed)) {
+    return { label: trimmed };
+  }
+  const cwd = terminal ? terminalCurrentCwd(terminal) : "";
+  const friendlyFolder = cwd ? formatFriendlyFolderLabel(cwd) : "";
+  if (
+    friendlyFolder &&
+    friendlyFolder !== "/" &&
+    !isOpaqueSpaceId(friendlyFolder)
+  ) {
+    return { label: friendlyFolder, title: trimmed };
+  }
+  return {
+    label: `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`,
+    title: trimmed,
+  };
+}
+
 function readTerminalLabels(
-  terminal: Pick<HerdrCoreTerminal, "labels">,
+  terminal: Pick<HerdrCoreTerminal, "labels"> | null | undefined,
 ): Readonly<Record<string, string>> {
-  return isRecord(terminal.labels) ? terminal.labels : {};
+  return terminal && isRecord(terminal.labels) ? terminal.labels : {};
+}
+
+function trimString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }
 
 export function extractMachineName(address: string): string {
@@ -37,24 +76,29 @@ export function extractMachineName(address: string): string {
 }
 
 export function terminalDisplayName(terminal: HerdrCoreTerminal): string {
-  const trimmedName = terminal.name?.trim();
+  const trimmedName = trimString(terminal.name);
   if (trimmedName) return trimmedName;
-  const trimmedTitle = terminal.title?.trim();
+  const trimmedTitle = trimString(terminal.title);
   if (trimmedTitle) return trimmedTitle;
   return terminal.address;
 }
 
-export function terminalCurrentCwd(terminal: HerdrCoreTerminal): string {
+export function terminalCurrentCwd(
+  terminal: Pick<HerdrCoreTerminal, "cwd" | "foreground" | "foreground_cwd">,
+): string {
   return (
-    terminal.foreground?.cwd?.trim() ||
-    terminal.foreground_cwd?.trim() ||
-    terminal.cwd ||
+    trimString(terminal.foreground?.cwd) ||
+    trimString(terminal.foreground_cwd) ||
+    trimString(terminal.cwd) ||
     ""
   );
 }
 
 export function reportsCodingAssistant(terminal?: HerdrCoreTerminal) {
-  const app = terminal?.status?.app?.toLowerCase();
+  const app =
+    typeof terminal?.status?.app === "string"
+      ? terminal.status.app.toLowerCase()
+      : undefined;
   if (app)
     return ["claude", "claude code", "claude-code", "codex", "pi"].includes(
       app,
@@ -63,7 +107,10 @@ export function reportsCodingAssistant(terminal?: HerdrCoreTerminal) {
     return terminal.coding_assistant;
   const foreground = terminal?.foreground;
   if (!foreground) return false;
-  const name = foreground.name?.toLowerCase().replace(/\.exe$/u, "");
+  const name =
+    typeof foreground.name === "string"
+      ? foreground.name.toLowerCase().replace(/\.exe$/u, "")
+      : undefined;
   if (["claude", "codex", "pi"].includes(name ?? "")) return true;
   // Before the first status, native Claude can report a version number
   // and Pi can report Node. Only match our exact shell launch form.
@@ -71,9 +118,11 @@ export function reportsCodingAssistant(terminal?: HerdrCoreTerminal) {
   return Boolean(
     foreground.pid &&
     foreground.pid === terminal?.pid &&
-    argv?.length === 3 &&
+    Array.isArray(argv) &&
+    argv.length === 3 &&
     argv[1] === "-c" &&
-    /^(?:claude|pi) --session-id [a-f0-9-]{36}$/u.test(argv[2] ?? ""),
+    typeof argv[2] === "string" &&
+    /^(?:claude|pi) --session-id [a-f0-9-]{36}$/u.test(argv[2]),
   );
 }
 
@@ -136,10 +185,14 @@ export function filterTerminals(
   terminals: readonly HerdrCoreTerminal[],
   criteria: TerminalFilterCriteria,
 ): HerdrCoreTerminal[] {
+  if (!Array.isArray(terminals)) return [];
   const searchLower = criteria.search.trim().toLowerCase();
   const workItemTrimmed = criteria.workItemId.trim();
 
   return terminals.filter((term) => {
+    if (!term || typeof term !== "object" || typeof term.address !== "string") {
+      return false;
+    }
     const labels = readTerminalLabels(term);
     if (!criteria.showFinished && term.state !== "live") return false;
     if (criteria.machine && criteria.machine !== "all") {
@@ -160,12 +213,14 @@ export function filterTerminals(
     if (searchLower) {
       const haystack = [
         term.address,
-        term.name ?? "",
-        term.title ?? "",
-        term.template ?? "",
+        typeof term.name === "string" ? term.name : "",
+        typeof term.title === "string" ? term.title : "",
+        typeof term.template === "string" ? term.template : "",
         terminalCurrentCwd(term),
-        term.status?.msg ?? "",
-        ...Object.values(labels),
+        typeof term.status?.msg === "string" ? term.status.msg : "",
+        ...Object.values(labels).filter(
+          (value): value is string => typeof value === "string",
+        ),
       ]
         .join(" ")
         .toLowerCase();
@@ -182,16 +237,24 @@ export function filterTerminals(
 export function buildTerminalTree(
   terminals: readonly HerdrCoreTerminal[],
 ): TerminalTreeNode[] {
+  const validTerminals = Array.isArray(terminals)
+    ? terminals.filter(
+        (term): term is HerdrCoreTerminal =>
+          Boolean(term) &&
+          typeof term === "object" &&
+          typeof term.address === "string",
+      )
+    : [];
   const byAddress = new Map<string, HerdrCoreTerminal>();
-  for (const term of terminals) {
+  for (const term of validTerminals) {
     byAddress.set(term.address, term);
   }
 
   const childrenMap = new Map<string, HerdrCoreTerminal[]>();
   const roots: HerdrCoreTerminal[] = [];
 
-  for (const term of terminals) {
-    const parentAddr = term.parent?.trim();
+  for (const term of validTerminals) {
+    const parentAddr = trimString(term.parent);
     if (
       parentAddr &&
       parentAddr !== term.address &&
@@ -232,7 +295,7 @@ export function buildTerminalTree(
   }
 
   // Include any cycle members that were skipped as roots.
-  for (const term of terminals) {
+  for (const term of validTerminals) {
     if (!visited.has(term.address)) {
       nodes.push(buildNode(term, 0));
     }
@@ -321,6 +384,7 @@ export function parseHerdrAppDoc(value: unknown): HerdrAppParsedDoc {
 export interface SpaceGroup {
   readonly spaceId: string | null;
   readonly spaceName: string | null;
+  readonly spaceTitle?: string;
   readonly nodes: readonly TerminalTreeNode[];
 }
 
@@ -342,8 +406,11 @@ export function groupTerminalsBySpace(
   const buckets = new Map<string, HerdrCoreTerminal[]>();
   const unassigned: HerdrCoreTerminal[] = [];
 
-  for (const term of terminals) {
-    const labelSpace = readTerminalLabels(term)["herdr.space"]?.trim();
+  for (const term of Array.isArray(terminals) ? terminals : []) {
+    if (!term || typeof term !== "object" || typeof term.address !== "string") {
+      continue;
+    }
+    const labelSpace = trimString(readTerminalLabels(term)["herdr.space"]);
     const spaceId = labelSpace || spaceByTerminal.get(term.address);
     if (spaceId) {
       const list = buckets.get(spaceId) ?? [];
@@ -356,9 +423,12 @@ export function groupTerminalsBySpace(
 
   const groups: SpaceGroup[] = [];
   for (const [spaceId, list] of buckets) {
+    const rawName = spaceNameById.get(spaceId) ?? spaceId;
+    const formatted = formatSpaceDisplayLabel(rawName, list[0]);
     groups.push({
       spaceId,
-      spaceName: spaceNameById.get(spaceId) ?? spaceId,
+      spaceName: formatted.label,
+      ...(formatted.title ? { spaceTitle: formatted.title } : {}),
       nodes: buildTerminalTree(list),
     });
   }

@@ -89,7 +89,6 @@
   "protected_routines_and_herdr_null_legacy_gaps": [
     "event-upgrade:external-non-owner-suggestion-suppression",
     "event-upgrade:no-humans0-cross-human-owner-fallback",
-    "herdr-web:terminals-null-element-filter",
     "protected-routines:quiet-fail-loud-and-event-upgrade-authz"
   ],
   "routine_source_failure_and_precheck_legacy_gaps": [

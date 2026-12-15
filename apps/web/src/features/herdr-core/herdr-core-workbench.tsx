@@ -68,6 +68,7 @@ import {
   buildTerminalTree,
   filterTerminals,
   flattenTerminalTree,
+  formatSpaceDisplayLabel,
   parseHerdrAppDoc,
   reportsCodingAssistant,
   terminalCurrentCwd,
@@ -78,6 +79,8 @@ import {
 import type {
   DesktopHerdrCoreBridgeInfo,
   HerdrCoreLaunchRequest,
+  HerdrCoreMachine,
+  HerdrCoreTemplate,
   HerdrCoreTerminal,
 } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
@@ -236,6 +239,7 @@ export function HerdrCoreWorkbench({
   useEffect(() => {
     if (!internalFullscreen) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (isInsideXterm(event.target) || hasNestedOpenModalDialog()) return;
       event.preventDefault();
@@ -421,9 +425,42 @@ export function HerdrCoreWorkbench({
     [herdrAppDocQuery.data?.value],
   );
 
-  const allTerminals = terminalsQuery.data?.terminals ?? EMPTY_TERMINALS;
-  const machines =
-    terminalsQuery.data?.machines ?? statusQuery.data?.machines ?? [];
+  const allTerminals = useMemo(
+    () =>
+      Array.isArray(terminalsQuery.data?.terminals)
+        ? terminalsQuery.data.terminals.filter(
+            (term): term is HerdrCoreTerminal =>
+              Boolean(term) &&
+              typeof term === "object" &&
+              typeof term.address === "string",
+          )
+        : EMPTY_TERMINALS,
+    [terminalsQuery.data?.terminals],
+  );
+  const machines = useMemo(() => {
+    const raw =
+      terminalsQuery.data?.machines ?? statusQuery.data?.machines ?? [];
+    return Array.isArray(raw)
+      ? raw.filter(
+          (machine): machine is HerdrCoreMachine =>
+            Boolean(machine) &&
+            typeof machine === "object" &&
+            typeof machine.name === "string",
+        )
+      : [];
+  }, [statusQuery.data?.machines, terminalsQuery.data?.machines]);
+  const templates = useMemo(
+    () =>
+      Array.isArray(templatesQuery.data?.templates)
+        ? templatesQuery.data.templates.filter(
+            (tpl): tpl is HerdrCoreTemplate =>
+              Boolean(tpl) &&
+              typeof tpl === "object" &&
+              typeof tpl.name === "string",
+          )
+        : [],
+    [templatesQuery.data?.templates],
+  );
 
   const filteredTerminals = useMemo(
     () => filterTerminals(allTerminals, { ...filters, roomId }),
@@ -733,13 +770,21 @@ export function HerdrCoreWorkbench({
     }
     return folders;
   }, [allTerminals]);
-  const selectedSpace = selectedTerminal
-    ? (selectedTerminal.labels?.["herdr.space"] ??
-      herdrAppDoc.spaces.find((s) =>
-        s.tabs.some((tab) => tab.terminal === selectedTerminal.address),
-      )?.name ??
-      null)
+  const selectedSpaceDisplay = selectedTerminal
+    ? (() => {
+        const labelSpace = selectedTerminal.labels?.["herdr.space"]?.trim();
+        const rawSpace = labelSpace
+          ? (herdrAppDoc.spaces.find((s) => s.id === labelSpace)?.name ??
+            labelSpace)
+          : (herdrAppDoc.spaces.find((s) =>
+              s.tabs.some((tab) => tab.terminal === selectedTerminal.address),
+            )?.name ?? null);
+        return rawSpace
+          ? formatSpaceDisplayLabel(rawSpace, selectedTerminal)
+          : null;
+      })()
     : null;
+  const selectedSpace = selectedSpaceDisplay?.label ?? null;
   const selectedWorkItem =
     selectedTerminal?.labels?.["linger.work_item"]?.trim();
   const selectedRoom = selectedTerminal?.labels?.["linger.room"]?.trim();
@@ -797,7 +842,7 @@ export function HerdrCoreWorkbench({
       pending={launching}
       machineFolders={machineFolders}
       teamHubApi={teamHubApi}
-      templates={templatesQuery.data?.templates ?? []}
+      templates={templates}
       tenantId={tenantId}
     />
   );
