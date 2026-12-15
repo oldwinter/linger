@@ -178,6 +178,37 @@ func TestAllowedVoiceMediaPolicyReadOnly(t *testing.T) {
 	}
 }
 
+func TestDispatchMobileRouteParity(t *testing.T) {
+	g := newTestGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(r.URL.RequestURI()))
+	}), &fakePhones{known: map[string]Phone{}, invites: map[string]bool{"inv": true}})
+	phone, _ := startSession(t, g, helloPayload{Type: "pair", Invite: "inv"}, phoneKey(t))
+	for i, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/v0/routines/rt_1/runs/run_1/cancel/", http.StatusNotFound},
+		{"/v0/routines//rt_1/runs/run_1/cancel", http.StatusNotFound},
+		{"//v0/routines/rt_1/runs/run_1/cancel", http.StatusNotFound},
+		{"///v0/routines///rt_1///runs///run_1///cancel///", http.StatusNotFound},
+		{"/v0/routines/%20/runs/run_1/cancel", http.StatusNotFound},
+		{"/v0/routines/rt_1/runs/1/cancel?x=%00", http.StatusNotFound},
+		{"/v0/routines/rt_1/runs/run_1/cancel?x=a%20b", http.StatusAccepted},
+	} {
+		raw, err := json.Marshal(requestHead{Method: http.MethodPost, Path: tc.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := uint32(2*i + 1)
+		phone.write(frameRequest, id, raw)
+		head, body := phone.response(id)
+		if head.Status != tc.want || (tc.want == http.StatusAccepted && body != tc.path) {
+			t.Errorf("POST %s returned %d %q, want %d", tc.path, head.Status, body, tc.want)
+		}
+	}
+}
+
 func TestDispatchStripsXLingerHeadersAndRejectsEncodedPathTraversal(t *testing.T) {
 	var seenHeaders http.Header
 	g := newTestGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

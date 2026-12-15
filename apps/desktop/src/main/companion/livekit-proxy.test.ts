@@ -224,11 +224,19 @@ describe("CompanionGateway document routes and LiveKit proxy", () => {
       "/companion/v1/livekit-rtc/internal/metrics?access_token=jwt-token-placeholder-value",
       "/companion/v1/livekit-rtc/twirp/livekit.RoomService/ListRooms?access_token=jwt-token-placeholder-value",
       "/companion/v1/livekit-rtc/rtc/extra?access_token=jwt-token-placeholder-value",
-      "/companion/v1/livekit-rtc/?access_token=jwt-token-placeholder-value",
+      "/companion/v1/livekit-rtc?access_token=jwt-token-placeholder-value",
     ]) {
       const res = await httpReq(listenPort, "GET", forbiddenPath);
       expect(res.status, forbiddenPath).toBe(403);
     }
+
+    // A trailing separator is rejected before the LiveKit route check.
+    const trailingSlash = await httpReq(
+      listenPort,
+      "GET",
+      "/companion/v1/livekit-rtc/?access_token=jwt-token-placeholder-value",
+    );
+    expect(trailingSlash.status).toBe(404);
 
     // #1408: Encoded traversal is rejected before upstream forwarding.
     const traversalRes = await httpReq(

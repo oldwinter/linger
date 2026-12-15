@@ -19,6 +19,7 @@ import {
   DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS,
   isAllowedV0Route,
   JURY_DEBATE_UPSTREAM_HEADER_TIMEOUT_MS,
+  normalizeRequestPath,
   PACKAGE_PREVIEW_UPSTREAM_HEADER_TIMEOUT_MS,
   readJsonBody,
   resolveUpstreamHeaderTimeoutMs,
@@ -791,6 +792,46 @@ describe("CompanionGateway end-to-end", () => {
     );
   });
 
+  it("rejects noncanonical mobile routes and encoded query NULs before proxying", async () => {
+    const upstreamHits: string[] = [];
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        upstreamHits.push(req.url ?? "");
+        res.writeHead(202).end();
+      },
+    });
+    const paired = await pairOne(h);
+    const send = (path: string) =>
+      requestRaw({
+        tls: false,
+        port: h.port,
+        method: "POST",
+        path,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+    for (const path of [
+      "/v0/routines/rt_1/runs/run_1/cancel/",
+      "/v0/routines//rt_1/runs/run_1/cancel",
+      "//v0/routines/rt_1/runs/run_1/cancel",
+      "///v0/routines///rt_1///runs///run_1///cancel///",
+      "/v0/routines/%20/runs/run_1/cancel",
+      "/v0/routines/rt_1/runs/1/cancel?x=%00",
+    ]) {
+      expect(normalizeRequestPath(path).ok, path).toBe(false);
+      expect(isAllowedV0Route("POST", path), path).toBe(false);
+      expect((await send(path)).status, path).toBe(404);
+    }
+    expect(isAllowedV0Route("POST", "/v0/routines/ /runs/run_1/cancel")).toBe(
+      false,
+    );
+    expect(normalizeRequestPath("/").ok).toBe(true);
+    expect(upstreamHits).toEqual([]);
+    const valid = "/v0/routines/rt_1/runs/run_1/cancel?x=a%20b";
+    expect((await send(valid)).status).toBe(202);
+    expect(upstreamHits).toEqual([valid]);
+  });
+
   it("blocks encoded delimiter/case bypasses on forbidden /v0/* paths and safely proxies percent-encoded UTF-8 paths", async () => {
     const upstreamHits: string[] = [];
     const h = await createHarness({
@@ -848,18 +889,15 @@ describe("CompanionGateway end-to-end", () => {
     }
     expect(upstreamHits).toEqual([]);
 
-    // Valid percent-encoded spaces and UTF-8 emoji reactions proxy cleanly without ERR_UNESCAPED_CHARACTERS.
+    // Even an embedded space is forbidden inside a path segment.
     const spaced = await requestRaw({
       tls: false,
       port: h.port,
       path: "/v0/rooms/my%20room?limit=10",
       headers: { authorization: `Bearer ${paired.token}` },
     });
-    expect(spaced.status).toBe(200);
-    expect(JSON.parse(spaced.body)).toEqual({
-      ok: true,
-      received_url: "/v0/rooms/my%20room?limit=10",
-    });
+    expect(spaced.status).toBe(404);
+    expect(upstreamHits).toEqual([]);
 
     const emoji = await requestRaw({
       tls: false,
@@ -874,12 +912,12 @@ describe("CompanionGateway end-to-end", () => {
       received_url: "/v0/document-comments/c1/reactions/%F0%9F%91%8D",
     });
 
-    // Percent-encoded space on WebSocket upgrade must not throw an uncaught exception.
+    // Valid encoded UTF-8 and query spaces survive a WebSocket upgrade.
     const wsReceived = await new Promise<string>((resolve, reject) => {
       const req = http.request({
         hostname: "127.0.0.1",
         port: h.port,
-        path: "/document-collaboration/doc%20name?token=abc",
+        path: "/document-collaboration/doc%E2%9C%93?q=a%20b",
         agent: false,
         headers: {
           authorization: `Bearer ${paired.token}`,
@@ -900,7 +938,7 @@ describe("CompanionGateway end-to-end", () => {
       req.on("error", reject);
       req.end();
     });
-    expect(wsReceived).toBe("/document-collaboration/doc%20name?token=abc");
+    expect(wsReceived).toBe("/document-collaboration/doc%E2%9C%93?q=a%20b");
   });
 
   it("sweeps expired pairing rate-limit buckets", async () => {
