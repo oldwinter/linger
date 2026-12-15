@@ -88,4 +88,18 @@ func TestAutoReviewHandlersMergeOutboundGuardAndManualReset(t *testing.T) {
 	if resetResp.Cleared != 1 || len(resetResp.CircuitBreakerAlerts) != 0 {
 		t.Fatalf("expected 1 cleared and 0 remaining alerts, got %+v", resetResp)
 	}
+
+	// POST autonomy revoke with NUL byte or control chars MUST return 400 INVALID_REQUEST (never 200).
+	for _, badCat := range []string{"shell\x00evil", "shell\nevil", ""} {
+		cRevoke, recRevoke := localAiTestContext(
+			http.MethodPost,
+			"/v0/tenants/tenant_space/local-computers/comp_1/autoreview/autonomy/revoke",
+			map[string]any{"category": badCat},
+			params,
+		)
+		application.revokeAutoReviewAutonomy(cRevoke)
+		if recRevoke.Code != http.StatusBadRequest {
+			t.Fatalf("POST autonomy revoke (%q) status=%d want 400 body=%s", badCat, recRevoke.Code, recRevoke.Body.String())
+		}
+	}
 }

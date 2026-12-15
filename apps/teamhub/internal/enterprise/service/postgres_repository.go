@@ -516,6 +516,55 @@ func (r *PostgresRepository) UpdateMembershipTx(ctx context.Context, params Upda
 		return Member{}, mapPGError(err)
 	}
 
+	// When suspending a member, atomically revoke all active auth_sessions and
+	// agent run tokens so live browser/mobile sessions and SSE streams sever immediately.
+	var suspendedTokenHashes [][]byte
+	if params.Status == MemberStatusSuspended {
+		sessionRows, sessErr := tx.Query(ctx, `
+			UPDATE auth_sessions
+			SET revoked_at = COALESCE(revoked_at, now()),
+			    revoked_reason = CASE WHEN revoked_at IS NULL THEN 'suspended' ELSE revoked_reason END
+			WHERE account_id = $1 AND revoked_at IS NULL
+			RETURNING token_hash`, current.AccountID)
+		if sessErr != nil {
+			return Member{}, mapPGError(sessErr)
+		}
+		for sessionRows.Next() {
+			var digest []byte
+			if scanErr := sessionRows.Scan(&digest); scanErr != nil {
+				sessionRows.Close()
+				return Member{}, mapPGError(scanErr)
+			}
+			suspendedTokenHashes = append(suspendedTokenHashes, digest)
+		}
+		if err := sessionRows.Err(); err != nil {
+			sessionRows.Close()
+			return Member{}, mapPGError(err)
+		}
+		sessionRows.Close()
+
+		if current.ActorID.Valid && current.ActorID.String != "" {
+			if _, rtErr := tx.Exec(ctx, `
+				UPDATE agent_run_tokens
+				SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+				WHERE tenant_id = $1
+				  AND revoked_at IS NULL
+				  AND agent_actor_id IN (
+				      SELECT actor_id FROM agent_registrations
+				      WHERE tenant_id = $1
+				        AND (created_by_actor_id = $2
+				          OR represented_human_actor_id = $2
+				          OR user_artifact_owner_actor_id = $2
+				          OR computer_id IN (SELECT id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
+				  )`, params.TenantID, current.ActorID.String); rtErr != nil {
+				return Member{}, mapPGError(rtErr)
+			}
+		}
+		if params.RevokedSessionTokenHashes != nil {
+			*params.RevokedSessionTokenHashes = suspendedTokenHashes
+		}
+	}
+
 	if params.Audit != nil {
 		if _, err := appendAuditEventTx(ctx, q, *params.Audit); err != nil {
 			return Member{}, err
@@ -635,8 +684,11 @@ func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, params Offboa
 		return OffboardResult{}, mapPGError(err)
 	}
 
-	// 6. Invalidate all local_computers credential generations owned by the member's actor.
+	// 6. Invalidate all local_computers credential generations owned by the member's actor,
+	// revoke all agent_access_credentials and agent_run_tokens, and deactivate agent_registrations.
 	var invalidatedComputers int64
+	var revokedAgentCreds int64
+	var revokedAgentRegs int64
 	if target.ActorID.Valid && target.ActorID.String != "" {
 		compTag, err := tx.Exec(ctx, `
 			UPDATE local_computers
@@ -648,6 +700,77 @@ func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, params Offboa
 			return OffboardResult{}, mapPGError(err)
 		}
 		invalidatedComputers = compTag.RowsAffected()
+
+		credTag, err := tx.Exec(ctx, `
+			UPDATE agent_access_credentials
+			SET expires_at = LEAST(COALESCE(expires_at, clock_timestamp()), clock_timestamp())
+			WHERE tenant_id = $1
+			  AND (expires_at IS NULL OR expires_at > clock_timestamp())
+			  AND agent_actor_id IN (
+			      SELECT actor_id FROM agent_registrations
+			      WHERE tenant_id = $1
+			        AND (created_by_actor_id = $2
+			          OR represented_human_actor_id = $2
+			          OR user_artifact_owner_actor_id = $2
+			          OR computer_id IN (SELECT id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
+			  )`,
+			params.TenantID, target.ActorID.String)
+		if err != nil {
+			return OffboardResult{}, mapPGError(err)
+		}
+		revokedAgentCreds = credTag.RowsAffected()
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE agent_run_tokens
+			SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+			WHERE tenant_id = $1
+			  AND revoked_at IS NULL
+			  AND agent_actor_id IN (
+			      SELECT actor_id FROM agent_registrations
+			      WHERE tenant_id = $1
+			        AND (created_by_actor_id = $2
+			          OR represented_human_actor_id = $2
+			          OR user_artifact_owner_actor_id = $2
+			          OR computer_id IN (SELECT id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))
+			  )`,
+			params.TenantID, target.ActorID.String); err != nil {
+			return OffboardResult{}, mapPGError(err)
+		}
+
+		regTag, err := tx.Exec(ctx, `
+			UPDATE agent_registrations
+			SET status = 'revoked',
+			    assignment_revision = assignment_revision + 1,
+			    updated_at = clock_timestamp()
+			WHERE tenant_id = $1
+			  AND status = 'active'
+			  AND (created_by_actor_id = $2
+			    OR represented_human_actor_id = $2
+			    OR user_artifact_owner_actor_id = $2
+			    OR computer_id IN (SELECT id FROM local_computers WHERE owner_tenant_id = $1 AND owner_actor_id = $2))`,
+			params.TenantID, target.ActorID.String)
+		if err != nil {
+			return OffboardResult{}, mapPGError(err)
+		}
+		revokedAgentRegs = regTag.RowsAffected()
+	}
+
+	// 6b. Revoke all pending enterprise_member_invitations for the offboarded email so
+	// unredeemed links can never be used to self-reinstate.
+	var revokedInvitations int64
+	if strings.TrimSpace(target.AccountEmail) != "" {
+		invTag, err := tx.Exec(ctx, `
+			UPDATE enterprise_member_invitations
+			SET status = 'revoked',
+			    revoked_at = COALESCE(revoked_at, now())
+			WHERE org_id = $1
+			  AND lower(email) = lower($2)
+			  AND status = 'pending'`,
+			params.OrgID, target.AccountEmail)
+		if err != nil {
+			return OffboardResult{}, mapPGError(err)
+		}
+		revokedInvitations = invTag.RowsAffected()
 	}
 
 	// 7. Write member.offboarded audit event into the tamper-evident hash chain inside the same transaction.
@@ -659,6 +782,9 @@ func (r *PostgresRepository) OffboardMemberTx(ctx context.Context, params Offboa
 	auditIn.Metadata["revoked_inference_tokens_count"] = revokedTokens
 	auditIn.Metadata["revoked_paired_phones_count"] = phoneTag.RowsAffected()
 	auditIn.Metadata["invalidated_computers_count"] = invalidatedComputers
+	auditIn.Metadata["revoked_agent_credentials_count"] = revokedAgentCreds
+	auditIn.Metadata["revoked_agent_registrations_count"] = revokedAgentRegs
+	auditIn.Metadata["revoked_pending_invitations_count"] = revokedInvitations
 	if _, err := appendAuditEventTx(ctx, q, auditIn); err != nil {
 		return OffboardResult{}, err
 	}
@@ -792,12 +918,18 @@ func (r *PostgresRepository) AcceptInvitationTx(ctx context.Context, params Acce
 		return AcceptInvitationTxResult{}, err
 	}
 
-	// Check seat cap if this account does not already hold an occupied seat.
+	// Check existing membership and seat cap: refuse self-reinstating offboarded or suspended members.
 	alreadyOccupied := false
 	if existing, err := q.GetEnterpriseMembershipByOrgAndAccount(ctx, store.GetEnterpriseMembershipByOrgAndAccountParams{
 		OrgID:     inv.OrgID,
 		AccountID: accountID,
 	}); err == nil {
+		if existing.Status == MemberStatusOffboarded {
+			return AcceptInvitationTxResult{}, ErrMemberOffboarded
+		}
+		if existing.Status == MemberStatusSuspended {
+			return AcceptInvitationTxResult{}, ErrMemberSuspended
+		}
 		alreadyOccupied = existing.SeatOccupied
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return AcceptInvitationTxResult{}, mapPGError(err)

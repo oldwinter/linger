@@ -52,7 +52,17 @@ const (
 	ProtocolScheduleAvailability = "schedule_availability"
 	ProtocolFileTransfer         = "file_transfer"
 	ProtocolTaskSync             = "task_sync"
+	ProtocolTrustConsentAck      = "trust_consent_ack"
+	ProtocolTrustConsentReject   = "trust_consent_reject"
 )
+
+// TrustConsentReceiptPayload is the mutually-authenticated E2EE control envelope
+// sent over Companion Cloud when an inviter approves or rejects a claimed peer.
+type TrustConsentReceiptPayload struct {
+	Decision    string `json:"decision"`
+	PeerHostID  string `json:"peer_host_id"`
+	RespondedAt string `json:"responded_at"`
+}
 
 // Exchange direction markers relative to the local owner.
 const (

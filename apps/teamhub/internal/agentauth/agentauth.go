@@ -496,7 +496,8 @@ func userArtifactOwnerAction(action string) bool {
 	case "alchemy_status", "alchemy_tickets_generate", "alchemy_tickets_update", "alchemy_flashback_act", "alchemy_undercurrents_act",
 		"studio_snapshot", "studio_timelapse",
 		"widgets_list", "widgets_create", "widgets_update", "widgets_delete",
-		"inbox_needs_you_list", "inbox_needs_you_snooze", "inbox_needs_you_unsnooze":
+		"inbox_needs_you_list", "inbox_needs_you_snooze", "inbox_needs_you_unsnooze",
+		"briefing_context", "briefing_barge_in", "briefing_latest", "briefing_generate", "briefing_audio":
 		return true
 	}
 	return false

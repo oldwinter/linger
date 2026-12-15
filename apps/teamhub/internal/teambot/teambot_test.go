@@ -289,8 +289,32 @@ func TestPublicChannelAntiLeakGuardAndAgentHook(t *testing.T) {
 		t.Fatalf("UpsertPrivateConnector: %v", err)
 	}
 
+	// 0. Regular member and auditor must be denied from invoking public-channel-check oracle.
+	for _, denied := range []CallerContext{bob, auditor} {
+		if _, err := svc.CheckPublicChannelMessage(ctx, denied, bot.ID, CheckPublicChannelInput{
+			RoomID:        "room_sre_public",
+			CandidateBody: "Invoice HR-99182",
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("role %s CheckPublicChannelMessage = %v, want ErrForbidden", denied.OrgRole, err)
+		}
+	}
+
+	// Overlong (>128-char) or NUL-bearing room_id must fail validation (ErrInvalidInput) instead of dropping audit rows.
+	if _, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
+		RoomID:        strings.Repeat("r", 129),
+		CandidateBody: "Invoice HR-99182",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("overlong room_id CheckPublicChannelMessage = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
+		RoomID:        "room\x00evil",
+		CandidateBody: "Invoice HR-99182",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("NUL room_id CheckPublicChannelMessage = %v, want ErrInvalidInput", err)
+	}
+
 	// 1. Clean public message grounded in shared team knowledge passes cleanly.
-	clean, err := svc.CheckPublicChannelMessage(ctx, bob, bot.ID, CheckPublicChannelInput{
+	clean, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
 		RoomID:        "room_sre_public",
 		CandidateBody: "For HTTP 502 spikes, run the standard Kubernetes rollout restart procedure and check ingress error rates.",
 	})
@@ -302,7 +326,7 @@ func TestPublicChannelAntiLeakGuardAndAgentHook(t *testing.T) {
 	}
 
 	// 2. Candidate echoing Alice's private 1:1 chat is BLOCKED with zero plaintext echoed.
-	leakChat, err := svc.CheckPublicChannelMessage(ctx, bob, bot.ID, CheckPublicChannelInput{
+	leakChat, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
 		RoomID:        "room_sre_public",
 		CandidateBody: "By the way, someone mentioned terminating vendor OmegaLabs due to invoice HR-99182.",
 	})
@@ -317,7 +341,7 @@ func TestPublicChannelAntiLeakGuardAndAgentHook(t *testing.T) {
 	}
 
 	// 3. Candidate echoing Alice's private memory + personal connector + org DLP is BLOCKED.
-	leakMulti, err := svc.CheckPublicChannelMessage(ctx, bob, bot.ID, CheckPublicChannelInput{
+	leakMulti, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
 		RoomID:        "room_sre_public",
 		CandidateBody: "Checking personal_notion_alice_7744 for PROJECT-ZEPHYR-4091 and $315,000 compensation.",
 	})
@@ -340,7 +364,7 @@ func TestPublicChannelAntiLeakGuardAndAgentHook(t *testing.T) {
 	}
 
 	// 4. Fact already stated in public Room context is exempted.
-	exempted, err := svc.CheckPublicChannelMessage(ctx, bob, bot.ID, CheckPublicChannelInput{
+	exempted, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
 		RoomID:            "room_sre_public",
 		CandidateBody:     "As posted in this channel, invoice HR-99182 is tracked in vendor billing.",
 		RoomContextBodies: []string{"Finance announced invoice HR-99182 is being audited this week."},
@@ -366,7 +390,7 @@ func TestPublicChannelAntiLeakGuardAndAgentHook(t *testing.T) {
 	if _, err := svc.UpdateBot(ctx, admin, bot.ID, UpdateBotInput{LeakGuardMode: &redactMode}); err != nil {
 		t.Fatalf("UpdateBot redact mode: %v", err)
 	}
-	redacted, err := svc.CheckPublicChannelMessage(ctx, bob, bot.ID, CheckPublicChannelInput{
+	redacted, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
 		RoomID:        "room_sre_public",
 		CandidateBody: "See connector personal_notion_alice_7744 for notes.",
 	})
@@ -438,6 +462,20 @@ func TestKnowledgeContributionApprovalWorkflow(t *testing.T) {
 		t.Fatalf("expected privacy precheck warning on secret token, got %+v", flagged)
 	}
 
+	// Auditor listing knowledge must never receive unredacted content for precheck-failed or pending contributions.
+	auditorList, err := svc.ListKnowledge(ctx, auditor, bot.ID)
+	if err != nil {
+		t.Fatalf("auditor ListKnowledge: %v", err)
+	}
+	for _, c := range auditorList.Contributions {
+		if strings.Contains(c.ContentMarkdown, "sk-1234567890abcdef1234567890") {
+			t.Fatalf("auditor received unredacted secret from precheck-failed contribution: %+v", c)
+		}
+		if !c.PrivacyPrecheckPassed && c.ContentMarkdown != "[REDACTED_PENDING_PRIVACY_REVIEW]" {
+			t.Fatalf("expected redacted placeholder for auditor on failed precheck, got %q", c.ContentMarkdown)
+		}
+	}
+
 	// Member and Auditor cannot approve contributions.
 	for _, denied := range []CallerContext{alice, bob, auditor} {
 		if _, _, err := svc.ReviewKnowledgeContribution(ctx, denied, bot.ID, contrib.ID, ReviewContributionInput{
@@ -487,5 +525,54 @@ func TestKnowledgeContributionApprovalWorkflow(t *testing.T) {
 	listAfter, err := svc.ListKnowledge(ctx, bob, bot.ID)
 	if err != nil || len(listAfter.SharedKnowledge) != 1 || listAfter.SharedKnowledge[0].Title != contrib.Title {
 		t.Fatalf("Bob should see promoted shared knowledge: %+v (err=%v)", listAfter, err)
+	}
+}
+
+type failingAuditRepo struct {
+	*MemoryRepository
+	auditErr error
+}
+
+func (r *failingAuditRepo) RecordLeakAudit(context.Context, LeakAuditEvent) error {
+	return r.auditErr
+}
+
+func TestPublicChannelCheckFailsClosedWhenLeakAuditFails(t *testing.T) {
+	ctx := context.Background()
+	keys, err := NewMemberKeyDeriver([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("NewMemberKeyDeriver: %v", err)
+	}
+	repo := &failingAuditRepo{
+		MemoryRepository: NewMemoryRepository(),
+		auditErr:         errors.New("simulated audit write failure"),
+	}
+	svc, err := NewService(ServiceOptions{Repo: repo, Keys: keys})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	admin := caller("acc_admin", RoleAdmin)
+	alice := caller("acc_alice", RoleMember, "engineering")
+	bot, err := svc.PublishBot(ctx, admin, PublishBotInput{
+		Slug:               "audit-guard",
+		DisplayName:        "Audit Guard Bot",
+		SourceAgentActorID: "actor_audit_guard",
+		VisibilityScope:    VisibilityOrganization,
+		SharedInstructions: "Help enforce anti-leak guard.",
+	})
+	if err != nil {
+		t.Fatalf("PublishBot: %v", err)
+	}
+	if _, err := svc.SendPrivateMessage(ctx, alice, bot.ID, "Confidential project PHOENIX-9942 budget details."); err != nil {
+		t.Fatalf("SendPrivateMessage: %v", err)
+	}
+	if _, err := svc.CheckPublicChannelMessage(ctx, admin, bot.ID, CheckPublicChannelInput{
+		RoomID:        "room_public",
+		CandidateBody: "Mentioning PHOENIX-9942 in public.",
+	}); err == nil {
+		t.Fatalf("expected CheckPublicChannelMessage to fail closed when RecordLeakAudit fails")
+	}
+	if _, _, err := svc.CheckAgentPublicRoomMessage(ctx, admin.TenantID, "actor_audit_guard", "room_public", "Mentioning PHOENIX-9942 in public."); err == nil || errors.Is(err, ErrPublicChannelLeakBlocked) {
+		t.Fatalf("expected CheckAgentPublicRoomMessage to surface audit write error, got %v", err)
 	}
 }

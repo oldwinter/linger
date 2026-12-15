@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 )
 
 // MemoryRepository is a thread-safe in-memory Repository used for unit and HTTP
@@ -188,6 +189,38 @@ func (m *MemoryRepository) ListPeers(_ context.Context, tenantID, accountID stri
 		return 1
 	})
 	return out, nil
+}
+
+// MirrorMutualConsentLocal mirrors an inviter's consent decision onto any local
+// counterpart peer record in the same tenant waiting on remote consent.
+func (m *MemoryRepository) MirrorMutualConsentLocal(_ context.Context, tenantID, approvingAccountID, localHostID, decision string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, other := range m.peers {
+		if other.TenantID != tenantID || other.AccountID == approvingAccountID || other.PeerHostID != localHostID || other.Status != PeerStatusPendingRemoteConsent {
+			continue
+		}
+		switch decision {
+		case "approve":
+			if other.LocalConsent != ConsentApproved {
+				continue
+			}
+			ts := now
+			other.RemoteConsent = ConsentApproved
+			other.Status = PeerStatusActive
+			other.EstablishedAt = &ts
+			other.UpdatedAt = now
+			m.peers[id] = other
+		case "reject":
+			ts := now
+			other.RemoteConsent = ConsentRejected
+			other.Status = PeerStatusRevoked
+			other.RevokedAt = &ts
+			other.UpdatedAt = now
+			m.peers[id] = other
+		}
+	}
+	return nil
 }
 
 // CreateExchange executes CreateExchange against the in-memory Trusted Network repository.

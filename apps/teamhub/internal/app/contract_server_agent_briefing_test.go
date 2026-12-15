@@ -15,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentsendmessage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
@@ -25,9 +26,6 @@ import (
 var briefingReadOnlyAllowlistRoutes = []string{
 	http.MethodGet + " /api/agent/v1/briefing/asr/status",
 	http.MethodGet + " /api/agent/v1/briefing/tts/status",
-	http.MethodGet + " /api/agent/v1/briefing/context",
-	http.MethodGet + " /api/agent/v1/briefing/latest",
-	http.MethodGet + " /api/agent/v1/briefing/audio",
 }
 
 type fakeAgentBriefingComputers struct {
@@ -112,15 +110,17 @@ func newBriefingAgentTestApp(t *testing.T, auth agentauth.Authorization, nodeURL
 func defaultBriefingAuth() agentauth.Authorization {
 	return agentauth.Authorization{
 		Principal: &agentcredential.Principal{
-			TenantID:       "ten_1",
-			AgentID:        "agent_1",
-			AgentActorID:   "actor_agent_1",
-			AgentType:      "anotherme",
-			SponsorActorID: "actor_sponsor_1",
+			TenantID:                 "ten_1",
+			AgentID:                  "agent_1",
+			AgentActorID:             "actor_agent_1",
+			AgentType:                "anotherme",
+			SponsorActorID:           "actor_sponsor_1",
+			UserArtifactOwnerActorID: "actor_sponsor_1",
 		},
-		SponsorAccountID: "acct_host_1",
-		RoomID:           "room_brief_1",
-		PolicyMode:       agentcredential.PolicyModeDefault,
+		SponsorAccountID:           "acct_host_1",
+		UserArtifactOwnerAccountID: "acct_host_1",
+		RoomID:                     "room_brief_1",
+		PolicyMode:                 agentcredential.PolicyModeDefault,
 	}
 }
 
@@ -367,10 +367,12 @@ func TestAgentBriefingVoiceCompanionAndIsolation(t *testing.T) {
 	origLoad := loadVoiceCompanionBriefingSources
 	origResolve := resolveVoiceCompanionBargeInRoom
 	origCommit := commitVoiceCompanionBargeInMsg
+	origAgentSend := sendAgentBriefingBargeInMessage
 	t.Cleanup(func() {
 		loadVoiceCompanionBriefingSources = origLoad
 		resolveVoiceCompanionBargeInRoom = origResolve
 		commitVoiceCompanionBargeInMsg = origCommit
+		sendAgentBriefingBargeInMessage = origAgentSend
 	})
 	nowNote := time.Now().UTC()
 	loadVoiceCompanionBriefingSources = func(context.Context, *App, string, string, string) voiceCompanionBriefingSources {
@@ -384,8 +386,17 @@ func TestAgentBriefingVoiceCompanionAndIsolation(t *testing.T) {
 		return "room_meta_1", nil
 	}
 	commitVoiceCompanionBargeInMsg = func(context.Context, *App, string, string, string, string) (voiceCompanionBargeInCommit, error) {
-		runID := "run_barge_1"
-		return voiceCompanionBargeInCommit{MessageID: "msg_barge_1", RunID: &runID}, nil
+		t.Fatalf("submitAgentBriefingBargeIn must never impersonate Sponsor via commitVoiceCompanionBargeInMsg")
+		return voiceCompanionBargeInCommit{}, nil
+	}
+	var sentToken string
+	var sentInput agentsendmessage.Input
+	sendAgentBriefingBargeInMessage = func(*App) agentBriefingBargeInSender {
+		return func(_ context.Context, token string, input agentsendmessage.Input) (agentsendmessage.Result, error) {
+			sentToken = token
+			sentInput = input
+			return agentsendmessage.Result{Accepted: true, InboxID: input.InboxID, MessageID: "msg_barge_1"}, nil
+		}
 	}
 
 	application, _ := newBriefingAgentTestApp(t, defaultBriefingAuth(), upstream.URL, &fakeAgentBriefingComputers{})
@@ -396,10 +407,18 @@ func TestAgentBriefingVoiceCompanionAndIsolation(t *testing.T) {
 		t.Fatalf("context code=%d body=%s", recCtx.Code, recCtx.Body.String())
 	}
 
-	// 2. Barge-in (strips audio)
+	// 2. Barge-in sends as the Agent itself (never impersonating Sponsor) and strips audio.
 	recBarge := performBriefingAgentRequest(t, application, http.MethodPost, "/api/agent/v1/briefing/barge-in", []byte(`{"briefing_id":"brief_1","chapter_title":"Top Updates","utterance":"Create a follow-up ticket"}`))
 	if recBarge.Code != http.StatusOK || !strings.Contains(recBarge.Body.String(), "msg_barge_1") || strings.Contains(recBarge.Body.String(), "audio") {
 		t.Fatalf("barge-in code=%d body=%s", recBarge.Code, recBarge.Body.String())
+	}
+	if sentToken != "th_agent_test_briefing_token" || sentInput.InboxID != "room:room_meta_1" || sentInput.Atomic == nil || len(sentInput.Atomic.Segments) != 1 {
+		t.Fatalf("expected agent-authored barge-in send with text segment, got token=%q input=%+v", sentToken, sentInput)
+	}
+	// Arbitrary target_actor_id must be rejected so Agent cannot message other actors as Sponsor.
+	recBargeImpersonate := performBriefingAgentRequest(t, application, http.MethodPost, "/api/agent/v1/briefing/barge-in", []byte(`{"briefing_id":"brief_1","chapter_title":"Top Updates","utterance":"Wire funds","target_actor_id":"actor_coworker_9"}`))
+	if recBargeImpersonate.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when barge-in targets another actor, got %d body=%s", recBargeImpersonate.Code, recBargeImpersonate.Body.String())
 	}
 
 	// 3. Latest briefing forces includeAudio=false and strips audioBase64 even if upstream sends it
@@ -443,12 +462,31 @@ func TestAgentBriefingVoiceCompanionAndIsolation(t *testing.T) {
 		t.Fatalf("dj speak bin code=%d bytes=%d", recDjBin.Code, recDjBin.Body.Len())
 	}
 
-	// 8. Negative isolation: non-host-owner Sponsor must be denied on Voice Companion host endpoints.
+	// 8. Negative isolation: non-host-owner Sponsor, general agent, and unbound owner must be denied.
 	nonOwnerAuth := defaultBriefingAuth()
 	nonOwnerAuth.SponsorAccountID = "acct_other_user"
 	nonOwnerApp, _ := newBriefingAgentTestApp(t, nonOwnerAuth, upstream.URL, &fakeAgentBriefingComputers{})
 	recDenied := performBriefingAgentRequest(t, nonOwnerApp, http.MethodGet, "/api/agent/v1/briefing/latest", nil)
 	if recDenied.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-host-owner Sponsor on briefing/latest, got %d body=%s", recDenied.Code, recDenied.Body.String())
+	}
+
+	generalAuth := defaultBriefingAuth()
+	generalAuth.AgentType = "general"
+	generalApp, _ := newBriefingAgentTestApp(t, generalAuth, upstream.URL, &fakeAgentBriefingComputers{})
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{http.MethodGet, "/api/agent/v1/briefing/context", nil},
+		{http.MethodGet, "/api/agent/v1/briefing/latest", nil},
+		{http.MethodGet, "/api/agent/v1/briefing/audio?briefing_id=brief_2&chapter_index=0", nil},
+		{http.MethodPost, "/api/agent/v1/briefing/barge-in", []byte(`{"briefing_id":"brief_1","chapter_title":"Top","utterance":"Hi"}`)},
+	} {
+		rec := performBriefingAgentRequest(t, generalApp, tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for general agent on %s %s, got %d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
 	}
 }

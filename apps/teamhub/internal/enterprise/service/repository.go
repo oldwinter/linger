@@ -98,15 +98,16 @@ type Repository interface {
 
 // UpdateMembershipTxParams parameterizes a transactional membership update.
 type UpdateMembershipTxParams struct {
-	OrgID        string
-	TenantID     string
-	MemberID     string
-	Role         string
-	Status       string
-	SeatOccupied bool
-	Department   string
-	SeatCap      int
-	Audit        *AppendAuditInput
+	OrgID                     string
+	TenantID                  string
+	MemberID                  string
+	Role                      string
+	Status                    string
+	SeatOccupied              bool
+	Department                string
+	SeatCap                   int
+	Audit                     *AppendAuditInput
+	RevokedSessionTokenHashes *[][]byte
 }
 
 // OffboardMemberTxParams parameterizes an atomic member offboarding transaction.

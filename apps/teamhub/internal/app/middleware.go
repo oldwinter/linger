@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -276,12 +277,19 @@ func (a *App) requireLocalControlOrSession() gin.HandlerFunc {
 }
 
 func (a *App) streamSessionInvalidationCode(ctx context.Context, digest []byte) (string, error) {
-	if _, err := a.activeStreamSession(ctx, digest); err == nil {
-		return "", nil
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+	sess, err := a.activeStreamSession(ctx, digest)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "SESSION_EXPIRED", nil
+		}
 		return "", err
 	}
-	return "SESSION_EXPIRED", nil
+	if a.cfg.Enterprise.Mode && a.enterprise != nil && strings.TrimSpace(sess.AccountID) != "" {
+		if _, mErr := a.enterprise.ResolvePrincipalMembership(ctx, sess.HumanTenantID, sess.AccountID); errors.Is(mErr, ent.ErrMemberOffboarded) || errors.Is(mErr, ent.ErrMemberSuspended) {
+			return "SESSION_EXPIRED", nil
+		}
+	}
+	return "", nil
 }
 
 func (a *App) optionalPrincipal(c *gin.Context) (principal, bool, error) {

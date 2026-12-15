@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
 )
@@ -580,12 +581,14 @@ func (s *Service) DeletePrivateConnector(ctx context.Context, caller CallerConte
 // CheckPublicChannelMessage evaluates a candidate public Room/channel utterance
 // against every member's encrypted 1:1 chats, private preference memories, personal
 // connectors, built-in secrets, and Enterprise DLP regex rules.
+// Restricted to organization admins; live cross-member leak protection runs inside
+// agentsendmessage.Service.Send via CheckAgentPublicRoomMessage.
 // Private member snippets and identities NEVER leave this function or appear in logs.
 func (s *Service) CheckPublicChannelMessage(ctx context.Context, caller CallerContext, botID string, in CheckPublicChannelInput) (PublicChannelCheckResult, error) {
 	if err := validateCaller(caller); err != nil {
 		return PublicChannelCheckResult{}, err
 	}
-	if caller.IsAuditor() {
+	if !caller.CanManage() || caller.IsAuditor() {
 		return PublicChannelCheckResult{}, ErrForbidden
 	}
 	bot, ok, err := s.repo.GetBot(ctx, caller.TenantID, botID)
@@ -598,7 +601,17 @@ func (s *Service) CheckPublicChannelMessage(ctx context.Context, caller CallerCo
 	if !canViewBot(caller, bot) {
 		return PublicChannelCheckResult{}, ErrForbidden
 	}
-	return s.evaluateAndAuditPublicChannel(ctx, bot, caller, in)
+	res, evt, err := s.evaluatePublicChannel(ctx, bot, in)
+	if err != nil {
+		return PublicChannelCheckResult{}, err
+	}
+	if evt != nil {
+		if err := s.repo.RecordLeakAudit(ctx, *evt); err != nil {
+			return PublicChannelCheckResult{}, fmt.Errorf("record team bot leak audit: %w", err)
+		}
+		s.emitPublicChannelLeakAudit(ctx, bot, caller, *evt)
+	}
+	return res, nil
 }
 
 // CheckAgentPublicRoomMessage is hooked directly into TeamHub's Agent Send Message
@@ -624,12 +637,18 @@ func (s *Service) CheckAgentPublicRoomMessage(
 		ActorID:  agentActorID,
 		OrgRole:  RoleMember,
 	}
-	res, checkErr := s.evaluateAndAuditPublicChannel(ctx, bot, caller, CheckPublicChannelInput{
+	res, evt, checkErr := s.evaluatePublicChannel(ctx, bot, CheckPublicChannelInput{
 		RoomID:        roomID,
 		CandidateBody: candidateBody,
 	})
 	if checkErr != nil {
 		return "", false, checkErr
+	}
+	if evt != nil {
+		if auditErr := s.repo.RecordLeakAudit(ctx, *evt); auditErr != nil {
+			return "", false, fmt.Errorf("record team bot leak audit: %w", auditErr)
+		}
+		s.emitPublicChannelLeakAudit(ctx, bot, caller, *evt)
 	}
 	if !res.Allowed {
 		return "", false, ErrPublicChannelLeakBlocked
@@ -640,22 +659,26 @@ func (s *Service) CheckAgentPublicRoomMessage(
 	return candidateBody, false, nil
 }
 
-func (s *Service) evaluateAndAuditPublicChannel(
+func (s *Service) evaluatePublicChannel(
 	ctx context.Context,
 	bot TeamBot,
-	caller CallerContext,
 	in CheckPublicChannelInput,
-) (PublicChannelCheckResult, error) {
-	if strings.TrimSpace(in.CandidateBody) == "" || len([]rune(in.CandidateBody)) > 50000 {
-		return PublicChannelCheckResult{}, fmt.Errorf("%w: candidate_body is required", ErrInvalidInput)
+) (PublicChannelCheckResult, *LeakAuditEvent, error) {
+	roomID := strings.TrimSpace(in.RoomID)
+	if len([]rune(roomID)) > 128 || !utf8.ValidString(roomID) || strings.ContainsRune(roomID, 0) {
+		return PublicChannelCheckResult{}, nil, fmt.Errorf("%w: room_id must be valid UTF-8 of at most 128 characters", ErrInvalidInput)
+	}
+	if strings.TrimSpace(in.CandidateBody) == "" || len([]rune(in.CandidateBody)) > 50000 ||
+		!utf8.ValidString(in.CandidateBody) || strings.ContainsRune(in.CandidateBody, 0) {
+		return PublicChannelCheckResult{}, nil, fmt.Errorf("%w: candidate_body is required", ErrInvalidInput)
 	}
 	corpora, err := s.loadAllPrivateCorporaForGuard(ctx, bot.TenantID, bot.ID)
 	if err != nil {
-		return PublicChannelCheckResult{}, err
+		return PublicChannelCheckResult{}, nil, err
 	}
 	shared, err := s.repo.ListSharedKnowledge(ctx, bot.TenantID, bot.ID)
 	if err != nil {
-		return PublicChannelCheckResult{}, err
+		return PublicChannelCheckResult{}, nil, err
 	}
 	approvedTexts := make([]string, 0, len(shared)+1)
 	approvedTexts = append(approvedTexts, bot.SharedInstructions)
@@ -677,38 +700,41 @@ func (s *Service) evaluateAndAuditPublicChannel(
 	})
 
 	if res.Action == LeakActionBlocked || res.Action == LeakActionRedacted {
-		evt := LeakAuditEvent{
+		evt := &LeakAuditEvent{
 			ID:                   newID("tbleak"),
 			TeamBotID:            bot.ID,
 			TenantID:             bot.TenantID,
-			RoomID:               strings.TrimSpace(in.RoomID),
+			RoomID:               roomID,
 			Action:               res.Action,
 			DetectorKinds:        res.DetectorKinds,
 			MatchCount:           res.MatchCount,
 			ProtectedMemberCount: res.ProtectedMemberCount,
 			OccurredAt:           s.now(),
 		}
-		_ = s.repo.RecordLeakAudit(ctx, evt)
-		s.emitAudit(ctx, AuditEvent{
-			OrgID:      bot.OrgID,
-			TenantID:   bot.TenantID,
-			Category:   "policy",
-			Action:     "team_bot.public_channel_leak_prevented",
-			Outcome:    "blocked",
-			Severity:   "warn",
-			Caller:     caller,
-			TargetType: "team_bot",
-			TargetID:   bot.ID,
-			Metadata: map[string]any{
-				"room_id":                evt.RoomID,
-				"action":                 evt.Action,
-				"detector_kinds":         evt.DetectorKinds,
-				"match_count":            evt.MatchCount,
-				"protected_member_count": evt.ProtectedMemberCount,
-			},
-		})
+		return res, evt, nil
 	}
-	return res, nil
+	return res, nil, nil
+}
+
+func (s *Service) emitPublicChannelLeakAudit(ctx context.Context, bot TeamBot, caller CallerContext, evt LeakAuditEvent) {
+	s.emitAudit(ctx, AuditEvent{
+		OrgID:      bot.OrgID,
+		TenantID:   bot.TenantID,
+		Category:   "policy",
+		Action:     "team_bot.public_channel_leak_prevented",
+		Outcome:    "blocked",
+		Severity:   "warn",
+		Caller:     caller,
+		TargetType: "team_bot",
+		TargetID:   bot.ID,
+		Metadata: map[string]any{
+			"room_id":                evt.RoomID,
+			"action":                 evt.Action,
+			"detector_kinds":         evt.DetectorKinds,
+			"match_count":            evt.MatchCount,
+			"protected_member_count": evt.ProtectedMemberCount,
+		},
+	})
 }
 
 // ListKnowledge lists admin-approved shared team knowledge and review queue contributions.
@@ -727,7 +753,15 @@ func (s *Service) ListKnowledge(ctx context.Context, caller CallerContext, botID
 	}
 	visibleContribs := make([]KnowledgeContribution, 0, len(allContribs))
 	for _, c := range allContribs {
-		if caller.CanManage() || caller.IsAuditor() || c.ContributorAccountID == caller.AccountID || c.Status == ContributionStatusApproved {
+		if caller.IsAuditor() {
+			if !c.PrivacyPrecheckPassed || c.Status != ContributionStatusApproved {
+				c.ContentMarkdown = "[REDACTED_PENDING_PRIVACY_REVIEW]"
+				c.Summary = ""
+			}
+			visibleContribs = append(visibleContribs, c)
+			continue
+		}
+		if caller.CanManage() || c.ContributorAccountID == caller.AccountID || c.Status == ContributionStatusApproved {
 			visibleContribs = append(visibleContribs, c)
 		}
 	}

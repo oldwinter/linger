@@ -18,16 +18,55 @@ import (
 	"github.com/oldwinter/lingerx-companion-cloud/internal/peerrelay"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/relay"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/server"
+	"golang.org/x/crypto/curve25519"
 )
 
-func testHostIdentity(t *testing.T) (hostID, pubB64 string) {
+func testHostIdentity(t *testing.T) (priv []byte, hostID, pubB64 string) {
 	t.Helper()
-	pub := make([]byte, 32)
-	if _, err := rand.Read(pub); err != nil {
+	priv = make([]byte, 32)
+	if _, err := rand.Read(priv); err != nil {
 		t.Fatalf("rand.Read: %v", err)
 	}
+	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
+	if err != nil {
+		t.Fatalf("X25519: %v", err)
+	}
 	sum := sha256.Sum256(pub)
-	return hex.EncodeToString(sum[:16]), base64.RawURLEncoding.EncodeToString(pub)
+	return priv, hex.EncodeToString(sum[:16]), base64.RawURLEncoding.EncodeToString(pub)
+}
+
+func bindHostWithPoP(t *testing.T, ts *httptest.Server, token string, priv []byte, hostID, pubB64 string) {
+	t.Helper()
+	chResp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts/challenge", token, peerrelay.HostChallengeRequest{
+		HostID:    hostID,
+		PublicKey: pubB64,
+	})
+	defer chResp.Body.Close()
+	if chResp.StatusCode != http.StatusOK {
+		t.Fatalf("host challenge status = %d, want 200", chResp.StatusCode)
+	}
+	var ch peerrelay.HostChallengeResponse
+	if err := json.NewDecoder(chResp.Body).Decode(&ch); err != nil {
+		t.Fatalf("decode challenge: %v", err)
+	}
+	serverPub, err := base64.RawURLEncoding.DecodeString(ch.ServerPublicKey)
+	if err != nil {
+		t.Fatalf("decode server pub: %v", err)
+	}
+	proof, err := peerrelay.ComputeHostBindProof(priv, serverPub, ch.ChallengeID, ch.Nonce, hostID, pubB64)
+	if err != nil {
+		t.Fatalf("ComputeHostBindProof: %v", err)
+	}
+	bindResp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts", token, peerrelay.RegisterHostRequest{
+		HostID:      hostID,
+		PublicKey:   pubB64,
+		ChallengeID: ch.ChallengeID,
+		ProofB64:    proof,
+	})
+	defer bindResp.Body.Close()
+	if bindResp.StatusCode != http.StatusOK {
+		t.Fatalf("bind host with PoP status = %d, want 200", bindResp.StatusCode)
+	}
 }
 
 func newTestApp(t *testing.T) (*server.App, *httptest.Server) {
@@ -95,9 +134,43 @@ func TestPeerInviteSingleUseExpiryRevokeAndZeroPlaintext(t *testing.T) {
 	bob := registerUser(t, app, "bob@example.test")
 	charlie := registerUser(t, app, "charlie@example.test")
 
-	aliceHost, alicePub := testHostIdentity(t)
-	bobHost, bobPub := testHostIdentity(t)
-	charlieHost, charliePub := testHostIdentity(t)
+	alicePriv, aliceHost, alicePub := testHostIdentity(t)
+	bobPriv, bobHost, bobPub := testHostIdentity(t)
+	charliePriv, charlieHost, charliePub := testHostIdentity(t)
+
+	// 0. Mallory (Charlie) cannot pre-bind Alice's host_id without Alice's X25519 private key!
+	zeroPopResp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts", charlie.AccessToken, peerrelay.RegisterHostRequest{
+		HostID:    aliceHost,
+		PublicKey: alicePub,
+	})
+	zeroPopResp.Body.Close()
+	if zeroPopResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("zero-PoP bind status = %d, want 403", zeroPopResp.StatusCode)
+	}
+	chMalloryResp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts/challenge", charlie.AccessToken, peerrelay.HostChallengeRequest{
+		HostID:    aliceHost,
+		PublicKey: alicePub,
+	})
+	var chMallory peerrelay.HostChallengeResponse
+	_ = json.NewDecoder(chMalloryResp.Body).Decode(&chMallory)
+	chMalloryResp.Body.Close()
+	srvPubMallory, _ := base64.RawURLEncoding.DecodeString(chMallory.ServerPublicKey)
+	forgedProof, _ := peerrelay.ComputeHostBindProof(charliePriv, srvPubMallory, chMallory.ChallengeID, chMallory.Nonce, aliceHost, alicePub)
+	forgedBindResp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts", charlie.AccessToken, peerrelay.RegisterHostRequest{
+		HostID:      aliceHost,
+		PublicKey:   alicePub,
+		ChallengeID: chMallory.ChallengeID,
+		ProofB64:    forgedProof,
+	})
+	forgedBindResp.Body.Close()
+	if forgedBindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong-key PoP bind status = %d, want 403", forgedBindResp.StatusCode)
+	}
+
+	// Legitimate Alice, Bob, and Charlie bind their own host IDs with X25519 Proof-of-Possession.
+	bindHostWithPoP(t, ts, alice.AccessToken, alicePriv, aliceHost, alicePub)
+	bindHostWithPoP(t, ts, bob.AccessToken, bobPriv, bobHost, bobPub)
+	bindHostWithPoP(t, ts, charlie.AccessToken, charliePriv, charlieHost, charliePub)
 
 	codeHashBytes := sha256.Sum256([]byte("LXTP1-secret-one-time-code"))
 	codeHash := hex.EncodeToString(codeHashBytes[:])
@@ -209,24 +282,14 @@ func TestBlindMailboxAckPurgeAndInstantPeerRevocationBlocksRelay(t *testing.T) {
 	alice := registerUser(t, app, "alice-mb@example.test")
 	bob := registerUser(t, app, "bob-mb@example.test")
 
-	aliceHost, alicePub := testHostIdentity(t)
-	bobHost, bobPub := testHostIdentity(t)
+	alicePriv, aliceHost, alicePub := testHostIdentity(t)
+	bobPriv, bobHost, bobPub := testHostIdentity(t)
+	charlie := registerUser(t, app, "charlie-mb@example.test")
+	charliePriv, charlieHost, charliePub := testHostIdentity(t)
 
-	for _, pair := range []struct {
-		tok, host, pub string
-	}{
-		{alice.AccessToken, aliceHost, alicePub},
-		{bob.AccessToken, bobHost, bobPub},
-	} {
-		r := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/hosts", pair.tok, peerrelay.RegisterHostRequest{
-			HostID:    pair.host,
-			PublicKey: pair.pub,
-		})
-		r.Body.Close()
-		if r.StatusCode != http.StatusOK {
-			t.Fatalf("bind host status = %d, want 200", r.StatusCode)
-		}
-	}
+	bindHostWithPoP(t, ts, alice.AccessToken, alicePriv, aliceHost, alicePub)
+	bindHostWithPoP(t, ts, bob.AccessToken, bobPriv, bobHost, bobPub)
+	bindHostWithPoP(t, ts, charlie.AccessToken, charliePriv, charlieHost, charliePub)
 
 	cipher1 := base64.RawURLEncoding.EncodeToString([]byte("xchacha20-opaque-ciphertext-frame-1"))
 	dep := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/envelopes", bob.AccessToken, peerrelay.DepositEnvelopeRequest{
@@ -320,7 +383,8 @@ func TestBlindMailboxAckPurgeAndInstantPeerRevocationBlocksRelay(t *testing.T) {
 		t.Fatalf("post-revoke deposit status = %d, want 403", dep3.StatusCode)
 	}
 
-	// Live WebSocket /v1/connect/{aliceHost} with X-Peer-Host-Id=bobHost is also blocked with 403.
+	// Live WebSocket /v1/connect/{aliceHost} blocks revoked Bob on ALL paths:
+	// 1. Honest X-Peer-Host-Id=bobHost -> 403
 	req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/connect/"+aliceHost, nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
@@ -333,5 +397,137 @@ func TestBlindMailboxAckPurgeAndInstantPeerRevocationBlocksRelay(t *testing.T) {
 	wsBlockResp.Body.Close()
 	if wsBlockResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("blocked peer relay connect status = %d, want 403", wsBlockResp.StatusCode)
+	}
+
+	// 2. Omitting X-Peer-Host-Id (unauthenticated OR with Bob's token) -> 403
+	for _, tok := range []string{"", bob.AccessToken} {
+		omitReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/connect/"+aliceHost, nil)
+		if tok != "" {
+			omitReq.Header.Set("Authorization", "Bearer "+tok)
+		}
+		omitResp, err := ts.Client().Do(omitReq)
+		if err != nil {
+			t.Fatalf("omit header connect: %v", err)
+		}
+		omitResp.Body.Close()
+		if omitResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("omit X-Peer-Host-Id (auth=%v) status = %d, want 403", tok != "", omitResp.StatusCode)
+		}
+	}
+
+	// 3. Spoofing X-Peer-Host-Id (random hex or Charlie's host under Bob's token) -> 403
+	for _, spoofHost := range []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", charlieHost} {
+		spoofReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/connect/"+aliceHost, nil)
+		spoofReq.Header.Set("Authorization", "Bearer "+bob.AccessToken)
+		spoofReq.Header.Set(relay.PeerHostHeader, spoofHost)
+		spoofResp, err := ts.Client().Do(spoofReq)
+		if err != nil {
+			t.Fatalf("spoof header connect: %v", err)
+		}
+		spoofResp.Body.Close()
+		if spoofResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("spoofed X-Peer-Host-Id=%s status = %d, want 403", spoofHost, spoofResp.StatusCode)
+		}
+	}
+}
+
+func TestBlindMailboxQuotaAntiStarvationAndErrorMapping(t *testing.T) {
+	app, ts := newTestApp(t)
+	alice := registerUser(t, app, "alice-hol@example.test")
+	bob := registerUser(t, app, "bob-hol@example.test")
+	mallory := registerUser(t, app, "mallory-hol@example.test")
+
+	alicePriv, aliceHost, alicePub := testHostIdentity(t)
+	bobPriv, bobHost, bobPub := testHostIdentity(t)
+	malloryPriv, malloryHost, malloryPub := testHostIdentity(t)
+
+	bindHostWithPoP(t, ts, alice.AccessToken, alicePriv, aliceHost, alicePub)
+	bindHostWithPoP(t, ts, bob.AccessToken, bobPriv, bobHost, bobPub)
+	bindHostWithPoP(t, ts, mallory.AccessToken, malloryPriv, malloryHost, malloryPub)
+
+	spamCipher := base64.RawURLEncoding.EncodeToString([]byte("spam-junk-packet"))
+	for i := 0; i < peerrelay.MaxPendingEnvelopesPerPair; i++ {
+		r := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/envelopes", mallory.AccessToken, peerrelay.DepositEnvelopeRequest{
+			SenderHostID:    malloryHost,
+			RecipientHostID: aliceHost,
+			CipherKind:      peerrelay.CipherKindSealedA2A,
+			CiphertextB64:   spamCipher,
+		})
+		r.Body.Close()
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("mallory deposit #%d status = %d, want 201", i+1, r.StatusCode)
+		}
+	}
+	// Exceeding per-(sender, recipient) pending quota fails closed with 429 MAILBOX_QUOTA_EXCEEDED.
+	overQuota := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/envelopes", mallory.AccessToken, peerrelay.DepositEnvelopeRequest{
+		SenderHostID:    malloryHost,
+		RecipientHostID: aliceHost,
+		CipherKind:      peerrelay.CipherKindSealedA2A,
+		CiphertextB64:   spamCipher,
+	})
+	overQuota.Body.Close()
+	if overQuota.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("over-quota deposit status = %d, want 429", overQuota.StatusCode)
+	}
+
+	// Legit Bob deposits an envelope; fair round-robin ordering surfaces it even on limit=2!
+	legitCipher := base64.RawURLEncoding.EncodeToString([]byte("legit-bob-envelope"))
+	bobDep := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/envelopes", bob.AccessToken, peerrelay.DepositEnvelopeRequest{
+		EnvelopeID:      "penv_legit_bob_1",
+		SenderHostID:    bobHost,
+		RecipientHostID: aliceHost,
+		CipherKind:      peerrelay.CipherKindSealedA2A,
+		CiphertextB64:   legitCipher,
+	})
+	bobDep.Body.Close()
+	if bobDep.StatusCode != http.StatusCreated {
+		t.Fatalf("bob legit deposit status = %d, want 201", bobDep.StatusCode)
+	}
+
+	listResp := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/peers/envelopes?host_id="+aliceHost+"&limit=2", alice.AccessToken, nil)
+	defer listResp.Body.Close()
+	var listed struct {
+		Envelopes []peerrelay.EnvelopeRecord `json:"envelopes"`
+	}
+	if err := json.NewDecoder(listResp.Body).Decode(&listed); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	foundBob := false
+	for _, env := range listed.Envelopes {
+		if env.EnvelopeID == "penv_legit_bob_1" {
+			foundBob = true
+		}
+	}
+	if !foundBob {
+		t.Fatalf("expected Bob's legit envelope in top 2 fair-ordered envelopes, got %+v", listed.Envelopes)
+	}
+
+	// Duplicate envelope_id maps cleanly to 409 ENVELOPE_EXISTS (never 500).
+	dupDep := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/envelopes", bob.AccessToken, peerrelay.DepositEnvelopeRequest{
+		EnvelopeID:      "penv_legit_bob_1",
+		SenderHostID:    bobHost,
+		RecipientHostID: aliceHost,
+		CipherKind:      peerrelay.CipherKindSealedA2A,
+		CiphertextB64:   legitCipher,
+	})
+	dupDep.Body.Close()
+	if dupDep.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate envelope_id status = %d, want 409", dupDep.StatusCode)
+	}
+
+	// NUL byte in envelope_id maps cleanly to 400 INVALID_REQUEST on both Deposit and Ack (never 500).
+	nulDep := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/peers/envelopes", bob.AccessToken, peerrelay.DepositEnvelopeRequest{
+		EnvelopeID:      "penv_bad\x00id",
+		SenderHostID:    bobHost,
+		RecipientHostID: aliceHost,
+		CipherKind:      peerrelay.CipherKindSealedA2A,
+		CiphertextB64:   legitCipher,
+	})
+	nulDep.Body.Close()
+	if nulDep.StatusCode != http.StatusBadRequest {
+		t.Fatalf("NUL deposit envelope_id status = %d, want 400", nulDep.StatusCode)
+	}
+	if err := app.PeerRelay.AckEnvelope(context.Background(), alice.User.ID, "penv_bad\x00id"); err != peerrelay.ErrInvalidInput {
+		t.Fatalf("NUL ack envelope_id err = %v, want ErrInvalidInput", err)
 	}
 }

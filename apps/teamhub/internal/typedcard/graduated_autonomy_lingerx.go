@@ -4,7 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+func isValidAutonomyCategory(cat string) bool {
+	if cat == "" || utf8.RuneCountInString(cat) > 128 || !utf8.ValidString(cat) {
+		return false
+	}
+	for _, r := range cat {
+		if r == 0 || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
 
 // GraduatedAutonomyRequiredStreak is the number of consecutive clean human
 // approvals after which an eligible low/medium-risk category suggests
@@ -107,7 +121,10 @@ func (s *Service) RuntimeCategoryAutonomyStatus(
 	tenantID, deciderActorID, actionCategory string,
 ) (CategoryAutonomySummary, error) {
 	cat := strings.ToLower(strings.TrimSpace(actionCategory))
-	if s == nil || s.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deciderActorID) == "" || cat == "" {
+	if !isValidAutonomyCategory(cat) {
+		return CategoryAutonomySummary{}, ErrInvalid
+	}
+	if s == nil || s.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deciderActorID) == "" {
 		return CategoryAutonomySummary{ActionCategory: cat}, nil
 	}
 	rows, err := s.pool.Query(ctx, `SELECT status,
@@ -154,7 +171,10 @@ func (s *Service) RevokeRuntimeCategoryAutonomy(
 	tenantID, deciderActorID, actionCategory string,
 ) (int64, error) {
 	cat := strings.ToLower(strings.TrimSpace(actionCategory))
-	if s == nil || s.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deciderActorID) == "" || cat == "" {
+	if !isValidAutonomyCategory(cat) {
+		return 0, ErrInvalid
+	}
+	if s == nil || s.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deciderActorID) == "" {
 		return 0, nil
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE decisions

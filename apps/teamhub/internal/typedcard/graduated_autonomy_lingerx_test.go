@@ -1,7 +1,10 @@
 package typedcard
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 )
 
@@ -71,4 +74,31 @@ func TestValidateRememberForRuntimePermissionRespectsIrreversibleAndEnterpriseLo
 			t.Fatalf("expected ErrInvalid when remembering an enterprise-locked action")
 		}
 	})
+}
+
+func TestRuntimeCategoryAutonomyRejectsNULAndControlBytes(t *testing.T) {
+	svc := &Service{}
+	badCategories := []string{
+		"",
+		"   ",
+		"shell\x00evil",
+		"shell\nevil",
+		"shell\x07bell",
+		strings.Repeat("a", 129),
+	}
+	for _, cat := range badCategories {
+		if _, err := svc.RuntimeCategoryAutonomyStatus(context.Background(), "t1", "a1", cat); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("RuntimeCategoryAutonomyStatus(%q) err=%v want ErrInvalid", cat, err)
+		}
+		if _, err := svc.RevokeRuntimeCategoryAutonomy(context.Background(), "t1", "a1", cat); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("RevokeRuntimeCategoryAutonomy(%q) err=%v want ErrInvalid", cat, err)
+		}
+	}
+
+	if summary, err := svc.RuntimeCategoryAutonomyStatus(context.Background(), "t1", "a1", "shell.cmd.pnpm.test"); err != nil || summary.ActionCategory != "shell.cmd.pnpm.test" {
+		t.Fatalf("valid category failed: summary=%+v err=%v", summary, err)
+	}
+	if _, err := svc.RevokeRuntimeCategoryAutonomy(context.Background(), "t1", "a1", "shell.cmd.pnpm.test"); err != nil {
+		t.Fatalf("valid revoke failed: %v", err)
+	}
 }

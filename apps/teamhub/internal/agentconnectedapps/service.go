@@ -71,16 +71,24 @@ type ExternalAttributionResolver interface {
 	ApplyToolWatermark(toolSlug string, arguments map[string]any, askerName, agentName string) map[string]any
 }
 
+// EnterpriseAutoReviewLockChecker checks whether an organization's Enterprise
+// Policy Lock forbids graduated autonomy or locks a connector action category.
+type EnterpriseAutoReviewLockChecker func(
+	ctx context.Context,
+	tenantID, category string,
+) (categoryLocked, autonomyDisabled bool)
+
 type Service struct {
-	canvasSource        CanvasSourceReader
-	externalAttribution ExternalAttributionResolver
-	outboundGuard       *outboundguard.Service
-	nativeSelectors     []NativeToolkitSelector
-	pool                *pgxpool.Pool
-	contexts            *agentauth.Service
-	connections         connectionAuthority
-	provider            ToolProvider
-	logger              *slog.Logger
+	canvasSource             CanvasSourceReader
+	externalAttribution      ExternalAttributionResolver
+	outboundGuard            *outboundguard.Service
+	enterpriseAutoReviewLock EnterpriseAutoReviewLockChecker
+	nativeSelectors          []NativeToolkitSelector
+	pool                     *pgxpool.Pool
+	contexts                 *agentauth.Service
+	connections              connectionAuthority
+	provider                 ToolProvider
+	logger                   *slog.Logger
 	// pinnedTools keeps fetched tool versions for pinnedToolTTL; every call
 	// otherwise waits on the same Composio lookup before it runs.
 	pinnedTools sync.Map
@@ -103,6 +111,15 @@ func (s *Service) SetOutboundGuard(guard *outboundguard.Service) {
 		return
 	}
 	s.outboundGuard = guard
+}
+
+// SetEnterpriseAutoReviewLock installs the Enterprise Policy Lock checker consulted
+// when attaching graduated-autonomy metadata to connector approval cards.
+func (s *Service) SetEnterpriseAutoReviewLock(checker EnterpriseAutoReviewLockChecker) {
+	if s == nil {
+		return
+	}
+	s.enterpriseAutoReviewLock = checker
 }
 
 // SetExternalAttributionResolver installs the resolver used to enforce Sponsor

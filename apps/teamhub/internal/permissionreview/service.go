@@ -288,6 +288,7 @@ type authority struct {
 	kind              string
 	cardRoomID        string
 	evidenceInbox     string
+	externalNonOwner  bool
 }
 
 func (s *Service) loadAuthority(ctx context.Context, input ReviewInput) (authority, error) {
@@ -306,14 +307,17 @@ func (s *Service) loadAuthority(ctx context.Context, input ReviewInput) (authori
      WHERE link.work_item_id=context.task_id AND link.tenant_id=context.tenant_id AND link.link_type='origin')
  END,
  EXISTS(SELECT 1 FROM agent_local_runs run WHERE run.run_id=$2 AND run.context_key=context.context_key
-   AND run.status='running' AND NOT run.cancellation_requested)
+   AND run.status='running' AND NOT run.cancellation_requested),
+ (EXISTS(SELECT 1 FROM agent_local_runs run WHERE run.run_id=$2 AND run.context_key=context.context_key
+   AND run.external_taint IS NOT NULL AND (run.external_taint->>'tainted')::boolean IS TRUE)
+  OR COALESCE((agent_context_active_external_taint(context.context_key)->>'tainted')::boolean, false))
  FROM agent_execution_contexts context
  JOIN agent_registrations registration ON registration.actor_id=context.agent_actor_id AND registration.tenant_id=context.tenant_id
  JOIN actors agent ON agent.id=context.agent_actor_id AND agent.tenant_id=context.tenant_id
  JOIN actors sponsor ON sponsor.id=registration.created_by_actor_id AND sponsor.tenant_id=context.tenant_id
  WHERE context.context_key=$1 AND context.terminal_reason IS NULL`,
 		input.ContextKey, input.RunID).Scan(&a.tenantID, &a.agentActorID, &a.agentManagementID, &a.agentName,
-		&a.computerID, &a.sponsorActorID, &a.sponsorName, &a.kind, &roomID, &running)
+		&a.computerID, &a.sponsorActorID, &a.sponsorName, &a.kind, &roomID, &running, &a.externalNonOwner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return authority{}, ErrConflict
 	}

@@ -402,6 +402,114 @@ func TestMembersSeatCapLastOwnerAndAtomicOffboarding(t *testing.T) {
 	}
 }
 
+func TestOffboardRevokesPendingInvitesBlocksSelfRejoinAndSuspendSeversSSE(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	pub, _, env := newSignedTestLicense(t, now, license.EditionEnterprise, 10, 10, license.AllModules(), now.Add(30*24*time.Hour), 7)
+	svc, repo, revoker := newTestService(t, &now, config.EnterpriseConfig{
+		Mode:               true,
+		LicensePublicKey:   formatKeyOverride("test-k1", pub),
+		AuditRetentionDays: 365,
+	})
+	if _, err := svc.InstallLicense(ctx, "ten_sec", env, AuditActor{AccountID: "acc_owner", Role: RoleOwner}); err != nil {
+		t.Fatalf("InstallLicense: %v", err)
+	}
+	repo.SeedAccount("ten_sec", "acc_owner", "act_owner", "owner@acme.local", "Owner")
+	repo.SeedAccount("ten_sec", "acc_charlie", "act_charlie", "charlie@acme.local", "Charlie")
+	repo.SeedAccount("ten_sec", "acc_dave", "act_dave", "dave@acme.local", "Dave")
+	if _, err := svc.ResolvePrincipalMembership(ctx, "ten_sec", "acc_owner"); err != nil {
+		t.Fatalf("owner bootstrap: %v", err)
+	}
+
+	// 1. Onboard Charlie and also create a pending invitation for Charlie's email before offboarding.
+	inv1, err := svc.CreateInvitation(ctx, "ten_sec", CreateInvitationInput{Email: "charlie@acme.local", Role: RoleMember}, AuditActor{AccountID: "acc_owner", Role: RoleOwner})
+	if err != nil {
+		t.Fatalf("CreateInvitation charlie 1: %v", err)
+	}
+	charlieAcc, err := svc.AcceptInvitation(ctx, AcceptInvitationInput{
+		InviteToken: inv1.InviteToken,
+		DisplayName: "Charlie",
+	}, AuditActor{AccountID: "acc_charlie", Role: RoleMember})
+	if err != nil {
+		t.Fatalf("AcceptInvitation charlie: %v", err)
+	}
+	invStale, err := svc.CreateInvitation(ctx, "ten_sec", CreateInvitationInput{Email: "charlie@acme.local", Role: RoleMember}, AuditActor{AccountID: "acc_owner", Role: RoleOwner})
+	if err != nil {
+		t.Fatalf("CreateInvitation charlie stale: %v", err)
+	}
+
+	// Offboard Charlie -> stale pending invitation must be revoked atomically.
+	if _, err := svc.OffboardMember(ctx, "ten_sec", charlieAcc.Member.ID, "departed", AuditActor{AccountID: "acc_owner", Role: RoleOwner}); err != nil {
+		t.Fatalf("OffboardMember charlie: %v", err)
+	}
+	if _, err := svc.AcceptInvitation(ctx, AcceptInvitationInput{
+		InviteToken: invStale.InviteToken,
+		DisplayName: "Charlie Rejoin",
+	}, AuditActor{}); !errors.Is(err, ErrInvalidInviteToken) {
+		t.Fatalf("expected ErrInvalidInviteToken for revoked stale invite after offboarding, got %v", err)
+	}
+
+	// Even if a fresh pending invite exists for an offboarded member, AcceptInvitation refuses to overwrite offboarded status.
+	invAfterOffboard, err := svc.CreateInvitation(ctx, "ten_sec", CreateInvitationInput{Email: "charlie@acme.local", Role: RoleMember}, AuditActor{AccountID: "acc_owner", Role: RoleOwner})
+	if err != nil {
+		t.Fatalf("CreateInvitation charlie after offboard: %v", err)
+	}
+	if _, err := svc.AcceptInvitation(ctx, AcceptInvitationInput{
+		InviteToken: invAfterOffboard.InviteToken,
+		DisplayName: "Charlie Self Reinstate",
+	}, AuditActor{}); !errors.Is(err, ErrMemberOffboarded) {
+		t.Fatalf("expected ErrMemberOffboarded blocking self-reinstatement, got %v", err)
+	}
+
+	// 2. Onboard Dave, seed active session, then suspend Dave -> session revoked & SSE revoker notified!
+	invDave, err := svc.CreateInvitation(ctx, "ten_sec", CreateInvitationInput{Email: "dave@acme.local", Role: RoleMember}, AuditActor{AccountID: "acc_owner", Role: RoleOwner})
+	if err != nil {
+		t.Fatalf("CreateInvitation dave: %v", err)
+	}
+	daveAcc, err := svc.AcceptInvitation(ctx, AcceptInvitationInput{
+		InviteToken: invDave.InviteToken,
+		DisplayName: "Dave",
+	}, AuditActor{AccountID: "acc_dave", Role: RoleMember})
+	if err != nil {
+		t.Fatalf("AcceptInvitation dave: %v", err)
+	}
+	daveSessHash := sha256Bytes("dave-active-session")
+	repo.SeedSession(MemorySessionRecord{
+		ID:            "sess_dave",
+		AccountID:     daveAcc.Member.AccountID,
+		Email:         "dave@acme.local",
+		HumanActorID:  daveAcc.Member.ActorID,
+		HumanTenantID: "ten_sec",
+		TokenHash:     daveSessHash,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(12 * time.Hour),
+	})
+
+	revoker.digests = nil
+	revoker.accounts = nil
+	suspendedStatus := MemberStatusSuspended
+	updatedDave, err := svc.UpdateMember(ctx, "ten_sec", daveAcc.Member.ID, UpdateMemberInput{
+		Status: &suspendedStatus,
+	}, AuditActor{AccountID: "acc_owner", Role: RoleOwner})
+	if err != nil {
+		t.Fatalf("UpdateMember suspend dave: %v", err)
+	}
+	if updatedDave.Status != MemberStatusSuspended {
+		t.Fatalf("dave status = %q, want suspended", updatedDave.Status)
+	}
+	if _, active := repo.GetActiveSession(daveSessHash); active {
+		t.Fatalf("dave session must be revoked upon suspension")
+	}
+	if len(revoker.digests) != 1 || revoker.digests[0] != hex.EncodeToString(daveSessHash) {
+		t.Fatalf("expected SSE session token revocation for suspended dave, got %v", revoker.digests)
+	}
+	if len(revoker.accounts) != 1 || revoker.accounts[0] != daveAcc.Member.AccountID {
+		t.Fatalf("expected SSE account revocation for suspended dave, got %v", revoker.accounts)
+	}
+}
+
 func TestOIDCSSOFullPKCEFlowBindingCookieAndReplayRejection(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

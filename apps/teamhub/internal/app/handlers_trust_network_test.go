@@ -28,6 +28,17 @@ func attachTrustNetworkToHarness(t *testing.T, h *enterpriseTestHarness, airGapp
 	var outboundCount atomic.Int64
 	mockCloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		outboundCount.Add(1)
+		if r.URL.Path == "/v1/peers/hosts/challenge" {
+			kp, _ := trustnet.GenerateStaticKeypair()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"challenge_id":      "pch_test_1",
+				"nonce":             base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32)),
+				"server_public_key": trustnet.EncodePublicKey(kp.Public),
+				"expires_at":        time.Now().UTC().Add(2 * time.Minute).Format(time.RFC3339Nano),
+			})
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"envelopes":[]}`))
 	}))

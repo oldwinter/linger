@@ -90,6 +90,22 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 const LiveSQL = `(credential.expires_at IS NULL OR credential.expires_at>clock_timestamp())
  AND (credential.assignment_revision IS NULL OR credential.assignment_revision=registration.assignment_revision)`
 
+func activeEnterpriseMembershipSQL(regAlias string) string {
+	return `NOT EXISTS (
+ SELECT 1 FROM enterprise_memberships em
+ WHERE em.tenant_id=` + regAlias + `.tenant_id
+   AND em.actor_id IN (` + regAlias + `.created_by_actor_id,` + regAlias + `.represented_human_actor_id,` + regAlias + `.user_artifact_owner_actor_id)
+   AND em.status<>'active'
+) AND NOT EXISTS (
+ SELECT 1 FROM local_computers lc
+ JOIN enterprise_memberships em
+   ON em.tenant_id=lc.owner_tenant_id AND em.actor_id=lc.owner_actor_id
+ WHERE lc.id=` + regAlias + `.computer_id
+   AND lc.owner_tenant_id=` + regAlias + `.tenant_id
+   AND em.status<>'active'
+)`
+}
+
 // RevalidateInTx checks the durable credential again at the business commit,
 // after computations or uploads that ran outside the transaction.
 func RevalidateInTx(ctx context.Context, tx interface {
@@ -104,7 +120,7 @@ func RevalidateInTx(ctx context.Context, tx interface {
  AND registration.agent_management_id=credential.agent_management_id AND registration.status='active'
  WHERE credential.id=$1 AND credential.tenant_id=$2 AND credential.agent_actor_id=$3
  AND credential.agent_management_id=$4
- AND `+LiveSQL+` AND ($5::bytea IS NULL OR credential.token_hash=$5)
+ AND `+LiveSQL+` AND `+activeEnterpriseMembershipSQL("registration")+` AND ($5::bytea IS NULL OR credential.token_hash=$5)
  FOR SHARE OF credential,registration`, principal.CredentialID, principal.TenantID, principal.AgentActorID, principal.AgentID, principal.tokenHash).Scan(&valid)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrInvalid
@@ -388,7 +404,7 @@ func AuthenticateInTx(ctx context.Context, tx pgx.Tx, token string) (Principal, 
  FROM agent_access_credentials credential JOIN agent_registrations registration
  ON registration.actor_id=credential.agent_actor_id AND registration.tenant_id=credential.tenant_id
  AND registration.agent_management_id=credential.agent_management_id AND registration.status='active'
- WHERE credential.token_hash=$1 AND `+LiveSQL+`
+ WHERE credential.token_hash=$1 AND `+LiveSQL+` AND `+activeEnterpriseMembershipSQL("registration")+`
  FOR SHARE OF credential,registration`, digest[:]).Scan(
 		&p.CredentialID, &p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType, &p.UserArtifactOwnerActorID, &representedHumanActorID, &createdByActorID, &p.PlacementBound)
 	if errors.Is(err, pgx.ErrNoRows) {

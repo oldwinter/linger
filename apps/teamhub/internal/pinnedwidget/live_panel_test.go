@@ -223,6 +223,13 @@ func TestShareSanitizationSecretScanningAndXSSSafety(t *testing.T) {
 						RoutineID:   "rt_secret_77",
 						Prompt:      "Deploy production now",
 					},
+					{
+						ID:          "a2",
+						Label:       "Trigger Automation",
+						ActionKind:  ActionKindRunRoutine,
+						SafetyLevel: ActionSafetyReadOnly, // must be forced to requires_approval!
+						RoutineID:   "rt_secret_77",
+					},
 				},
 			},
 		},
@@ -238,9 +245,12 @@ func TestShareSanitizationSecretScanningAndXSSSafety(t *testing.T) {
 		t.Fatalf("Create live panel: %v", err)
 	}
 
-	// Verify fail-closed safety level coercion for send_prompt.
+	// Verify fail-closed safety level coercion for send_prompt and run_routine.
 	if created.PanelSpec.Blocks[1].Actions[0].SafetyLevel != ActionSafetyRequiresApproval {
 		t.Fatalf("expected send_prompt to be forced to requires_approval, got %q", created.PanelSpec.Blocks[1].Actions[0].SafetyLevel)
+	}
+	if created.PanelSpec.Blocks[1].Actions[1].SafetyLevel != ActionSafetyRequiresApproval {
+		t.Fatalf("expected run_routine to be forced to requires_approval, got %q", created.PanelSpec.Blocks[1].Actions[1].SafetyLevel)
 	}
 	// Verify rendered HTML escapes XSS cleanly and emits no script or raw img tags.
 	if strings.Contains(created.HTMLFragment, "<script>") || strings.Contains(created.HTMLFragment, "<img ") || !strings.Contains(created.HTMLFragment, "&lt;img src=x onerror=alert(1)&gt;") {

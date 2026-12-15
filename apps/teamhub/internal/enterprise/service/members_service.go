@@ -168,15 +168,17 @@ func (s *Service) UpdateMember(ctx context.Context, tenantID, memberID string, i
 		nextDept = dept
 	}
 
-	return s.repo.UpdateMembershipTx(ctx, UpdateMembershipTxParams{
-		OrgID:        org.ID,
-		TenantID:     tenantID,
-		MemberID:     memberID,
-		Role:         nextRole,
-		Status:       nextStatus,
-		SeatOccupied: nextSeat,
-		Department:   nextDept,
-		SeatCap:      decision.EffectiveSeatCap,
+	var revokedSessionTokenHashes [][]byte
+	updated, err := s.repo.UpdateMembershipTx(ctx, UpdateMembershipTxParams{
+		OrgID:                     org.ID,
+		TenantID:                  tenantID,
+		MemberID:                  memberID,
+		Role:                      nextRole,
+		Status:                    nextStatus,
+		SeatOccupied:              nextSeat,
+		Department:                nextDept,
+		SeatCap:                   decision.EffectiveSeatCap,
+		RevokedSessionTokenHashes: &revokedSessionTokenHashes,
 		Audit: &AppendAuditInput{
 			OrgID:      org.ID,
 			TenantID:   tenantID,
@@ -195,6 +197,16 @@ func (s *Service) UpdateMember(ctx context.Context, tenantID, memberID string, i
 			},
 		},
 	})
+	if err != nil {
+		return Member{}, err
+	}
+	if nextStatus == MemberStatusSuspended && s.revoker != nil {
+		for _, digest := range revokedSessionTokenHashes {
+			s.revoker.NotifySessionTokenRevoked(digest)
+		}
+		s.revoker.NotifyAccountSessionsRevoked(updated.AccountID)
+	}
+	return updated, nil
 }
 
 // OffboardMember atomically offboards memberID in one transaction (guarding the
