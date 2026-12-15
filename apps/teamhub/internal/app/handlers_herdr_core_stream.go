@@ -102,11 +102,12 @@ type herdrCoreEventFrame struct {
 
 func (a *App) forwardHerdrCoreEvents(ctx context.Context, c *gin.Context, conn *websocket.Conn, opts wsProxyOptions) {
 	token, account := opts.sessionRevoked.Channels()
-	checks := time.NewTicker(opts.sessionCheckInterval)
-	defer checks.Stop()
+	checks, stopChecks := opts.sessionTicks()
+	defer stopChecks()
+	var timer *time.Timer
 	var expiry <-chan time.Time
 	if !opts.sessionExpiresAt.IsZero() {
-		timer := time.NewTimer(time.Until(opts.sessionExpiresAt))
+		timer = time.NewTimer(time.Until(opts.sessionExpiresAt))
 		defer timer.Stop()
 		expiry = timer.C
 	}
@@ -145,15 +146,12 @@ func (a *App) forwardHerdrCoreEvents(ctx context.Context, c *gin.Context, conn *
 		case <-account:
 			return
 		case <-expiry:
-			return
-		case <-checks.C:
-			if opts.checkSession != nil {
-				checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_, valid, err := opts.checkSession(checkCtx)
-				cancel()
-				if err != nil || !valid {
-					return
-				}
+			if opts.checkSession == nil || !opts.validateSession(ctx, timer) {
+				return
+			}
+		case <-checks:
+			if !opts.validateSession(ctx, timer) {
+				return
 			}
 		case frame, open := <-frames:
 			if !started {

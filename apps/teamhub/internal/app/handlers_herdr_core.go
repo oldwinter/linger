@@ -1242,6 +1242,32 @@ func (a *App) herdrCoreWSOptions(p principal, watch *sessionRevocationWatch) wsP
 	return opts
 }
 
+// Both PTY and event streams revalidate the owner's session while the
+// connection is open. Tests and internal proxies may omit the session lookup.
+func (o wsProxyOptions) sessionTicks() (<-chan time.Time, func()) {
+	if o.checkSession == nil || o.sessionCheckInterval <= 0 {
+		return nil, func() {}
+	}
+	ticker := time.NewTicker(o.sessionCheckInterval)
+	return ticker.C, ticker.Stop
+}
+
+func (o wsProxyOptions) validateSession(ctx context.Context, expiry *time.Timer) bool {
+	if o.checkSession == nil {
+		return true
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, min(o.writeTimeout, 5*time.Second))
+	defer cancel()
+	newExpiry, valid, err := o.checkSession(checkCtx)
+	if err != nil || !valid {
+		return false
+	}
+	if expiry != nil && !newExpiry.IsZero() {
+		expiry.Reset(max(time.Millisecond, time.Until(newExpiry)))
+	}
+	return true
+}
+
 // proxyWebSockets pumps binary and text frames bidirectionally between client
 // and upstream Node Services relay until either side closes or ctx ends.
 func proxyWebSockets(ctx context.Context, clientConn, upstreamConn *websocket.Conn) {
@@ -1357,13 +1383,8 @@ func proxyWebSocketsWithOptions(ctx context.Context, clientConn, upstreamConn *w
 		pingTicker := time.NewTicker(opts.pingInterval)
 		defer pingTicker.Stop()
 
-		var sessionTicker *time.Ticker
-		var sessionTickCh <-chan time.Time
-		if opts.checkSession != nil && opts.sessionCheckInterval > 0 {
-			sessionTicker = time.NewTicker(opts.sessionCheckInterval)
-			defer sessionTicker.Stop()
-			sessionTickCh = sessionTicker.C
-		}
+		sessionTickCh, stopChecks := opts.sessionTicks()
+		defer stopChecks()
 
 		var expiryTimer *time.Timer
 		var expiryCh <-chan time.Time
@@ -1375,27 +1396,12 @@ func proxyWebSocketsWithOptions(ctx context.Context, clientConn, upstreamConn *w
 
 		tokenRevokedCh, accountRevokedCh := opts.sessionRevoked.Channels()
 		verifySession := func() bool {
-			if opts.checkSession == nil {
+			if opts.validateSession(proxyCtx, expiryTimer) {
 				return true
 			}
-			checkCtx, checkCancel := context.WithTimeout(proxyCtx, min(opts.writeTimeout, 5*time.Second))
-			newExpiry, valid, err := opts.checkSession(checkCtx)
-			checkCancel()
-			if err != nil || !valid {
-				setCloseNotice(websocket.ClosePolicyViolation, "session expired")
-				cancelProxy()
-				return false
-			}
-			if expiryTimer != nil && !newExpiry.IsZero() {
-				if !expiryTimer.Stop() {
-					select {
-					case <-expiryTimer.C:
-					default:
-					}
-				}
-				expiryTimer.Reset(max(time.Millisecond, time.Until(newExpiry)))
-			}
-			return true
+			setCloseNotice(websocket.ClosePolicyViolation, "session expired")
+			cancelProxy()
+			return false
 		}
 
 		for {

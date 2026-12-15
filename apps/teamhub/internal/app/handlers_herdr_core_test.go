@@ -1151,7 +1151,7 @@ func TestLabelHerdrCoreTerminalValidatesAndForwardsNormalizedLabels(t *testing.T
 }
 
 func TestHerdrCoreEventsRelay(t *testing.T) {
-	for _, mode := range []string{"live", "old", "offline"} {
+	for _, mode := range []string{"live", "old", "offline", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -1168,7 +1168,7 @@ func TestHerdrCoreEventsRelay(t *testing.T) {
 					return
 				}
 				defer conn.Close()
-				if mode != "live" {
+				if mode != "live" && mode != "revoked" {
 					code := "COMPUTER_OFFLINE"
 					if mode == "old" {
 						code = "INVALID_ARGUMENTS"
@@ -1178,6 +1178,12 @@ func TestHerdrCoreEventsRelay(t *testing.T) {
 				}
 				for _, kind := range []string{"snapshot", "event", "missed", "heartbeat"} {
 					_ = conn.WriteJSON(map[string]any{"type": kind, "data": map[string]any{"seq": 1, "terminals": []string{}}})
+				}
+				if mode == "revoked" {
+					_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+					if _, _, err := conn.ReadMessage(); err == nil {
+						t.Error("expected the expired stream to close")
+					}
 				}
 			}))
 			defer upstream.Close()
@@ -1208,6 +1214,16 @@ func TestHerdrCoreEventsRelay(t *testing.T) {
 				},
 			}
 
+			var checks int
+			if mode == "revoked" {
+				application.herdrCoreWSOptionsOverride = &wsProxyOptions{
+					sessionCheckInterval: 20 * time.Millisecond,
+					checkSession: func(context.Context) (time.Time, bool, error) {
+						checks++
+						return time.Now().Add(time.Hour), checks == 1, nil
+					},
+				}
+			}
 			engine := gin.New()
 			engine.GET("/api/v1/computers/:computerId/herdr-core/events", func(c *gin.Context) {
 				c.Set("request_id", "events-test")
@@ -1216,7 +1232,10 @@ func TestHerdrCoreEventsRelay(t *testing.T) {
 			})
 			rec := httptest.NewRecorder()
 			engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/computers/comp-1/herdr-core/events", nil))
-			want := map[string]int{"live": 200, "old": 501, "offline": 503}[mode]
+			if mode == "revoked" && checks != 2 {
+				t.Fatalf("expected renewal then revocation, got %d checks", checks)
+			}
+			want := map[string]int{"live": 200, "old": 501, "offline": 503, "revoked": 200}[mode]
 			if rec.Code != want {
 				t.Fatalf("status=%d, body=%s", rec.Code, rec.Body.String())
 			}
