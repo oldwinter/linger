@@ -20,7 +20,6 @@ import {
 import {
   applyCommittedRoomTransition,
   deliverChannelEvent,
-  parseOutboundEventProgress,
   verifyRunnerAuthorized,
   type OutboundRunnerState,
 } from "./outbound-delivery.js";
@@ -31,23 +30,28 @@ import {
 import {
   bindingFingerprint,
   parseInboundIntents,
-  parsePendingCardState,
-  parsePendingCardTransition,
-  parsePendingQuestionDeliveryProgress,
   resolveBindingBotKey,
   type BoundInboundIntent,
   type ExpectedPendingCardTarget,
   type PendingQuestionDeliveryProgress,
 } from "./pending-card-codec.js";
 import {
+  applyCommittedWatermarkCleanup,
+  applyReconciledBindingRoomUpdate,
   buildRoomSwitchStatusReport,
+  buildStaleBindingSnapshotLogFields,
   buildWatermarkAdvanceReport,
-  findSupersedingQuestionWalForCard,
+  detectSupersededCardActionBlock,
   hasConfirmedRoomEpoch,
   hydrateInitialRunnerRoomState,
   isPendingCardSuperseded,
   normalizeRoomEpoch,
+  recordConfirmedBindingEpochEntry,
+  resetRunnerRoomState,
+  shouldClearSupersededPendingCardAtWatermark,
+  shouldIgnoreBindingSnapshotForConfirmedEpoch,
   shouldIgnoreReconcileBindingSnapshot,
+  type ConfirmedBindingEpoch,
 } from "./supervisor-room-state.js";
 import {
   createDefaultChannelProviderRegistry,
@@ -88,6 +92,7 @@ interface ActiveRunner extends OutboundRunnerState {
   ownerExternalId: string | undefined;
   pendingQuestionDelivery: PendingQuestionDeliveryProgress | undefined;
   persistedOutboundRoomId: string | undefined;
+  serverObservedRoomEpoch: boolean;
   initialOutboundSynced: boolean;
   inboundChain: Promise<unknown>;
   drainPromise: Promise<void> | undefined;
@@ -138,6 +143,7 @@ export class ChannelSupervisor {
   readonly #stoppingRunners = new Set<Promise<unknown>>();
   readonly #stoppingByBinding = new Map<string, Set<Promise<unknown>>>();
   readonly #revokedBindings = new Map<string, number>();
+  readonly #confirmedBindingEpochs = new Map<string, ConfirmedBindingEpoch>();
   readonly #retiredSnapshotInstanceIds = new Set<string>();
   readonly #stopController = new AbortController();
   #runnerGenerationSeq = 0;
@@ -192,8 +198,34 @@ export class ChannelSupervisor {
     this.#outboundTimer.unref();
   }
 
+  #recordConfirmedBindingEpoch(
+    bindingId: string,
+    epoch: number | undefined,
+    persistedRoomId?: string,
+  ): void {
+    recordConfirmedBindingEpochEntry(
+      this.#confirmedBindingEpochs,
+      bindingId,
+      epoch,
+      persistedRoomId,
+      MAX_REVOKED_BINDINGS,
+    );
+  }
+
+  #syncRunnerConfirmedEpoch(runner: ActiveRunner): void {
+    if (!runner.serverObservedRoomEpoch || !hasConfirmedRoomEpoch(runner)) {
+      return;
+    }
+    this.#recordConfirmedBindingEpoch(
+      runner.bindingId,
+      runner.outboundRoomEpoch,
+      runner.persistedOutboundRoomId,
+    );
+  }
+
   #retireRunners(runners: readonly ActiveRunner[]): void {
     for (const runner of runners) {
+      this.#syncRunnerConfirmedEpoch(runner);
       if (runner.retryTimer) {
         clearTimeout(runner.retryTimer);
         runner.retryTimer = undefined;
@@ -534,92 +566,50 @@ export class ChannelSupervisor {
       wanted.set(binding.id, binding);
     }
 
-    // Stop runners whose binding disappeared or changed credentials.
+    // Stop runners whose binding disappeared or changed credentials, AFTER
+    // applying the global Snapshot Epoch Gate for same-binding-ID snapshots.
     const toStop: ActiveRunner[] = [];
     for (const [id, runner] of this.#runners) {
+      this.#syncRunnerConfirmedEpoch(runner);
       const next = wanted.get(id);
-      if (!next || bindingFingerprint(next) !== runner.fingerprint) {
+      if (!next) {
         this.#runners.delete(id);
         this.#reactionApproval.clearBinding(id);
         toStop.push(runner);
-      } else {
-        const boundOwner = resolveBoundOwnerExternalId(next);
-        if (boundOwner) runner.ownerExternalId = boundOwner;
-        if (shouldIgnoreReconcileBindingSnapshot(runner, next)) {
-          continue;
-        }
-        const nextRoomId = next.another_me_room_id || next.outbound_room_id;
-        const roomSwitched =
-          Boolean(nextRoomId && runner.roomId) && nextRoomId !== runner.roomId;
-        const incomingEpoch = normalizeRoomEpoch(next.outbound_room_epoch);
-        const snapshotEpochCurrent =
-          incomingEpoch !== undefined
-            ? runner.outboundRoomEpoch === undefined ||
-              incomingEpoch >= runner.outboundRoomEpoch
-            : !hasConfirmedRoomEpoch(runner) &&
-              (runner.persistedOutboundRoomId === undefined ||
-                next.outbound_room_id === runner.persistedOutboundRoomId ||
-                roomSwitched);
-        if (snapshotEpochCurrent) {
-          runner.persistedOutboundRoomId = next.outbound_room_id;
-          if (incomingEpoch !== undefined) {
-            runner.outboundRoomEpoch = incomingEpoch;
-            runner.outboundRoomEpochConfirmed = true;
-          }
-        }
-        if (roomSwitched) {
-          const hasMatchingPersistedWatermark =
-            next.outbound_room_id === nextRoomId;
-          const nextTransition = parsePendingCardTransition(
-            next.adapter_state?.pending_card_transition,
-          );
-          const nextQuestionWal = parsePendingQuestionDeliveryProgress(
-            next.adapter_state?.pending_question_delivery,
-          );
-          const nextProgress = parseOutboundEventProgress(
-            next.adapter_state?.outbound_progress,
-          );
-          runner.roomId = nextRoomId;
-          runner.outboundSeq = hasMatchingPersistedWatermark
-            ? next.outbound_room_seq
-            : 0;
-          runner.outboundProgress =
-            nextProgress && nextProgress.roomId === nextRoomId
-              ? nextProgress
-              : undefined;
-          runner.armedCardProgressKey = undefined;
-          runner.pendingCardTransition =
-            nextTransition && nextTransition.roomId === nextRoomId
-              ? nextTransition
-              : undefined;
-          runner.pendingQuestionDelivery =
-            nextQuestionWal && nextQuestionWal.roomId === nextRoomId
-              ? nextQuestionWal
-              : undefined;
-          runner.initialOutboundSynced = false;
-          runner.pendingCard = hasMatchingPersistedWatermark
-            ? parsePendingCardState(next.pending_card)
-            : undefined;
-          runner.adapter.syncPendingCard?.(
-            isPendingCardSuperseded(runner, runner.pendingCard)
-              ? undefined
-              : runner.pendingCard,
-          );
-          runner.anotherMeActorId = next.another_me_actor_id;
-          runner.humanActorId = next.human_actor_id;
-          void this.#drainOutbound(runner);
-        } else {
-          if (
-            snapshotEpochCurrent &&
-            (!nextRoomId || next.outbound_room_id === nextRoomId) &&
-            next.outbound_room_seq > runner.outboundSeq
-          ) {
-            runner.outboundSeq = next.outbound_room_seq;
-          }
-          runner.roomId = nextRoomId;
-          runner.anotherMeActorId = next.another_me_actor_id;
-          runner.humanActorId = next.human_actor_id;
-        }
+        continue;
+      }
+      // Snapshot Epoch Gate: reject stale or epoch-less snapshots for the same
+      // binding.id BEFORE config fingerprint comparison or runner replacement,
+      // so a delayed pre-pairing R1 snapshot can never recreate a runner that
+      // already confirmed R2 / epoch >= 1.
+      if (shouldIgnoreReconcileBindingSnapshot(runner, next)) {
+        this.#logger.log(
+          "warn",
+          "channels.stale_binding_snapshot_ignored",
+          buildStaleBindingSnapshotLogFields(
+            id,
+            runner.outboundRoomEpoch,
+            runner.roomId,
+            next,
+          ),
+        );
+        continue;
+      }
+      if (bindingFingerprint(next) !== runner.fingerprint) {
+        this.#runners.delete(id);
+        this.#reactionApproval.clearBinding(id);
+        toStop.push(runner);
+        continue;
+      }
+      const boundOwner = resolveBoundOwnerExternalId(next);
+      if (boundOwner) runner.ownerExternalId = boundOwner;
+      const roomUpdate = applyReconciledBindingRoomUpdate(runner, next);
+      if (roomUpdate.observedServerEpoch) {
+        runner.serverObservedRoomEpoch = true;
+        this.#syncRunnerConfirmedEpoch(runner);
+      }
+      if (roomUpdate.roomSwitched) {
+        void this.#drainOutbound(runner);
       }
     }
     if (toStop.length > 0) {
@@ -634,6 +624,22 @@ export class ChannelSupervisor {
     for (const binding of wanted.values()) {
       if (this.#revokedBindings.has(binding.id)) continue;
       if (this.#runners.has(binding.id)) continue;
+      const confirmedEpoch = this.#confirmedBindingEpochs.get(binding.id);
+      if (
+        shouldIgnoreBindingSnapshotForConfirmedEpoch(confirmedEpoch, binding)
+      ) {
+        this.#logger.log(
+          "warn",
+          "channels.stale_binding_snapshot_ignored",
+          buildStaleBindingSnapshotLogFields(
+            binding.id,
+            confirmedEpoch?.epoch,
+            confirmedEpoch?.persistedRoomId,
+            binding,
+          ),
+        );
+        continue;
+      }
       let adapter: ChannelAdapter | undefined;
       try {
         adapter = this.#createAdapter(binding);
@@ -689,6 +695,7 @@ export class ChannelSupervisor {
       persistedOutboundRoomId: binding.outbound_room_id,
       outboundRoomEpoch: initialRoomEpoch ?? 0,
       outboundRoomEpochConfirmed: initialRoomEpoch !== undefined,
+      serverObservedRoomEpoch: initialRoomEpoch !== undefined,
       anotherMeActorId: binding.another_me_actor_id,
       humanActorId: binding.human_actor_id,
       outboundSeq: hydrated.outboundSeq,
@@ -705,6 +712,13 @@ export class ChannelSupervisor {
       drainQueued: false,
       retryTimer: undefined,
     };
+    if (initialRoomEpoch !== undefined) {
+      this.#recordConfirmedBindingEpoch(
+        binding.id,
+        initialRoomEpoch,
+        binding.outbound_room_id,
+      );
+    }
     adapter.syncPendingCard?.(
       isPendingCardSuperseded(runner, hydrated.pendingCard)
         ? undefined
@@ -761,6 +775,7 @@ export class ChannelSupervisor {
         }
       })
       .finally(() => {
+        this.#syncRunnerConfirmedEpoch(runner);
         if (runner.retryTimer) {
           clearTimeout(runner.retryTimer);
           runner.retryTimer = undefined;
@@ -895,41 +910,16 @@ export class ChannelSupervisor {
     if (runner.handledCardExternalIds.has(action.externalId)) {
       return "stale";
     }
-    const pendingTransition = runner.pendingCardTransition;
-    const blockedByTransition = Boolean(
-      pendingTransition && pendingTransition.decisionId !== action.decisionId,
+    const blockedAction = detectSupersededCardActionBlock(
+      runner,
+      action.externalId,
+      action.decisionId,
     );
-    const supersedingWal = blockedByTransition
-      ? undefined
-      : findSupersedingQuestionWalForCard(
-          runner,
-          action.decisionId,
-          runner.pendingCard,
-        );
-    if (blockedByTransition || supersedingWal) {
-      // An unsettled transition or higher-roomSeq question WAL targets a newer
-      // card B: NEVER let a callback for earlier card A commit or overwrite WAL.
+    if (blockedAction) {
       this.#logger.log(
         "warn",
-        blockedByTransition
-          ? "channels.card_action_blocked_by_pending_transition"
-          : "channels.card_action_blocked_by_newer_wal",
-        {
-          binding_id: runner.bindingId,
-          external_id: action.externalId,
-          action_decision_id: action.decisionId,
-          ...(blockedByTransition && pendingTransition
-            ? {
-                pending_transition_decision_id: pendingTransition.decisionId,
-                pending_transition_seq: pendingTransition.roomSeq,
-              }
-            : {
-                wal_decision_id: supersedingWal?.decisionId,
-                ...(supersedingWal?.roomSeq !== undefined
-                  ? { wal_room_seq: supersedingWal.roomSeq }
-                  : {}),
-              }),
-        },
+        blockedAction.eventName,
+        blockedAction.logFields,
       );
       this.#rememberHandledCard(runner, action.externalId);
       await this.#sendNotice(
@@ -1142,15 +1132,7 @@ export class ChannelSupervisor {
   }
 
   #resetRunnerForRoomSwitch(runner: ActiveRunner, newRoomId: string): void {
-    runner.roomId = newRoomId;
-    runner.outboundSeq = 0;
-    runner.outboundProgress = undefined;
-    runner.armedCardProgressKey = undefined;
-    runner.pendingCardTransition = undefined;
-    runner.pendingQuestionDelivery = undefined;
-    runner.initialOutboundSynced = false;
-    runner.pendingCard = undefined;
-    runner.adapter.syncPendingCard?.(undefined);
+    resetRunnerRoomState(runner, newRoomId);
   }
 
   #scheduleRunnerRetry(runner: ActiveRunner, delayMs: number): void {
@@ -1190,7 +1172,13 @@ export class ChannelSupervisor {
     if (!targetRoomId || runner.persistedOutboundRoomId === targetRoomId) {
       return true;
     }
-    const { report, committedEpoch } = buildRoomSwitchStatusReport(
+    const {
+      report,
+      committedEpoch,
+      clearSupersededCard,
+      clearSupersededQuestionDelivery,
+      clearSupersededOutboundProgress,
+    } = buildRoomSwitchStatusReport(
       runner,
       targetRoomId,
       nextSeq,
@@ -1206,10 +1194,14 @@ export class ChannelSupervisor {
     if (!applyCommittedRoomTransition(runner, targetRoomId, committedEpoch)) {
       return false;
     }
+    this.#syncRunnerConfirmedEpoch(runner);
     runner.outboundSeq = Math.max(runner.outboundSeq, nextSeq);
-    if (clearStaleTransition) {
-      runner.pendingCardTransition = undefined;
-    }
+    applyCommittedWatermarkCleanup(runner, {
+      clearTransition: clearStaleTransition,
+      clearCard: clearSupersededCard,
+      clearQuestionDelivery: clearSupersededQuestionDelivery,
+      clearOutboundProgress: clearSupersededOutboundProgress,
+    });
     return true;
   }
 
@@ -1224,6 +1216,7 @@ export class ChannelSupervisor {
       report,
       clearPreTransitionCard,
       clearPreTransitionQuestionDelivery,
+      clearOutboundProgress,
     } = buildWatermarkAdvanceReport(
       runner,
       eventRoomId,
@@ -1242,18 +1235,12 @@ export class ChannelSupervisor {
     }
     runner.outboundSeq = nextSeq;
     runner.persistedOutboundRoomId = eventRoomId;
-    if (clearTransition) {
-      runner.pendingCardTransition = undefined;
-      if (clearPreTransitionCard) {
-        runner.outboundProgress = undefined;
-        runner.armedCardProgressKey = undefined;
-        if (clearPreTransitionQuestionDelivery) {
-          runner.pendingQuestionDelivery = undefined;
-        }
-        runner.pendingCard = undefined;
-        runner.adapter.syncPendingCard?.(undefined);
-      }
-    }
+    applyCommittedWatermarkCleanup(runner, {
+      clearTransition,
+      clearCard: clearPreTransitionCard,
+      clearQuestionDelivery: clearPreTransitionQuestionDelivery,
+      clearOutboundProgress,
+    });
     return true;
   }
 
@@ -1308,13 +1295,20 @@ export class ChannelSupervisor {
           runner.persistedOutboundRoomId !== eventRoomId;
 
         if (page.items.length === 0) {
+          const nextSeq = Math.max(page.latest_room_seq, runner.outboundSeq);
           const clearStaleTransition = Boolean(
             runner.pendingCardTransition &&
             runner.pendingCardTransition.roomId === eventRoomId &&
-            page.latest_room_seq >= runner.pendingCardTransition.roomSeq,
+            nextSeq >= runner.pendingCardTransition.roomSeq,
           );
+          const clearSupersededCard =
+            shouldClearSupersededPendingCardAtWatermark(
+              runner,
+              eventRoomId,
+              nextSeq,
+              clearStaleTransition,
+            ).clearCard;
           if (roomWatermarkNeedsSync) {
-            const nextSeq = Math.max(page.latest_room_seq, runner.outboundSeq);
             const switched = await this.#confirmRoomSwitch(
               runner,
               eventRoomId,
@@ -1327,9 +1321,9 @@ export class ChannelSupervisor {
             }
           } else if (
             page.latest_room_seq > runner.outboundSeq ||
-            clearStaleTransition
+            clearStaleTransition ||
+            clearSupersededCard
           ) {
-            const nextSeq = Math.max(page.latest_room_seq, runner.outboundSeq);
             const advanced = await this.#advanceWatermarkAndClearTransition(
               runner,
               eventRoomId,
@@ -1421,21 +1415,32 @@ export class ChannelSupervisor {
           drainedToTip = blockedAfterTipCardPersisted;
           break;
         }
+        const nextTrailingSeq = Math.max(
+          page.latest_room_seq,
+          runner.outboundSeq,
+        );
         const clearTrailingTransition = Boolean(
           runner.pendingCardTransition &&
           runner.pendingCardTransition.roomId === eventRoomId &&
-          page.latest_room_seq >= runner.pendingCardTransition.roomSeq,
+          nextTrailingSeq >= runner.pendingCardTransition.roomSeq,
         );
+        const clearTrailingSupersededCard =
+          shouldClearSupersededPendingCardAtWatermark(
+            runner,
+            eventRoomId,
+            nextTrailingSeq,
+            clearTrailingTransition,
+          ).clearCard;
         if (
           page.latest_room_seq > runner.outboundSeq ||
           runner.persistedOutboundRoomId !== eventRoomId ||
-          clearTrailingTransition
+          clearTrailingTransition ||
+          clearTrailingSupersededCard
         ) {
-          const nextSeq = Math.max(page.latest_room_seq, runner.outboundSeq);
           const advanced = await this.#advanceWatermarkAndClearTransition(
             runner,
             eventRoomId,
-            nextSeq,
+            nextTrailingSeq,
             clearTrailingTransition,
           );
           if (!advanced) {

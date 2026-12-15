@@ -1,11 +1,14 @@
+import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import { createJsonLogger } from "@linger/service-kit/node";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 
 import type {
   AdapterRunContext,
   ChannelAdapter,
+  OutboundChannelCard,
   OutboundChannelMessage,
 } from "./adapter.js";
+import { attachPendingCardOriginMeta } from "./pending-card-codec.js";
 import { ChannelSupervisor } from "./supervisor.js";
 import type {
   ChannelsTeamHubClient,
@@ -26,7 +29,8 @@ type Action =
   | { readonly op: "recreateAnotherMe" }
   | { readonly op: "reconcile" }
   | { readonly op: "wakeActiveRoom" }
-  | { readonly op: "restart" };
+  | { readonly op: "restart" }
+  | { readonly op: "simulateC2WalRestart" };
 
 interface ActionReply {
   readonly ok: boolean;
@@ -36,6 +40,7 @@ interface ActionReply {
 interface DecisionRecord {
   readonly id: string;
   readonly roomId: RoomId;
+  readonly roomSeq: number;
   readonly messageId: string;
   status: "pending" | "approved" | "rejected";
 }
@@ -49,9 +54,17 @@ interface Snapshot {
   readonly activeRoomId: RoomId;
   readonly persistedOutboundRoomId: string | undefined;
   readonly persistedOutboundSeq: number;
+  readonly latestCardSeqAtOrBeforeWatermark: number | undefined;
   readonly persistedPendingCardDecisionId: string | undefined;
   readonly persistedPendingCardRoomId: RoomId | undefined;
+  readonly persistedPendingCardSeq: number | undefined;
   readonly persistedPendingCardClosed: boolean;
+  readonly persistedActiveCardRefDecisionId: string | undefined;
+  readonly persistedActiveCardRefRoomId: RoomId | undefined;
+  readonly persistedActiveCardRefSeq: number | undefined;
+  readonly persistedQuestionWalDecisionId: string | undefined;
+  readonly persistedQuestionWalRoomSeq: number | undefined;
+  readonly c1GhostClickAcceptedCount: number;
   readonly duplicateDeliveries: readonly string[];
   readonly activeCount: number;
 }
@@ -68,8 +81,11 @@ interface SupervisorApp {
   persistedOutboundSeq: number;
   persistedOutboundRoomEpoch: number;
   persistedPendingCard: Record<string, unknown> | undefined;
+  persistedAdapterState: Record<string, unknown>;
   nextDecisionSeq: number;
   nextInboundSeq: number;
+  nextCardMessageId: number;
+  c1GhostClickAcceptedCount: number;
   adapterCtx: AdapterRunContext | undefined;
   stopAdapter: (() => void) | undefined;
 }
@@ -118,7 +134,7 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
           enabled: true,
           credentials: { bot_token: "tok-1" },
           config: {},
-          adapter_state: {},
+          adapter_state: structuredClone(app.persistedAdapterState),
           another_me_actor_id: "bot-1",
           another_me_room_id: app.activeRoomId,
           ...(app.persistedOutboundRoomId !== undefined
@@ -164,6 +180,50 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
           return false;
         }
         const roomChanged = currentRoom !== "" && roomTransitioned;
+        if (roomChanged) {
+          delete app.persistedAdapterState.active_card_ref;
+          for (const key of [
+            "outbound_progress",
+            "pending_card_transition",
+            "pending_question_delivery",
+          ] as const) {
+            const entry = app.persistedAdapterState[key] as
+              | Record<string, unknown>
+              | undefined;
+            if (!entry || entry.roomId !== report.outbound_room_id) {
+              delete app.persistedAdapterState[key];
+            }
+          }
+        }
+        const curCardId =
+          typeof app.persistedPendingCard?.decisionId === "string"
+            ? app.persistedPendingCard.decisionId
+            : undefined;
+        const ignoreActiveCardRefClear = Boolean(
+          !roomChanged &&
+          report.clear_pending_card &&
+          report.clear_pending_card_decision_id &&
+          curCardId &&
+          curCardId !== report.clear_pending_card_decision_id,
+        );
+        if (report.adapter_state_patch) {
+          for (const [key, value] of Object.entries(
+            report.adapter_state_patch,
+          )) {
+            if (
+              key === "active_card_ref" &&
+              value === null &&
+              ignoreActiveCardRefClear
+            ) {
+              continue;
+            }
+            if (value === null) {
+              delete app.persistedAdapterState[key];
+            } else {
+              app.persistedAdapterState[key] = structuredClone(value);
+            }
+          }
+        }
         if (report.outbound_room_id !== undefined) {
           app.persistedOutboundRoomId = report.outbound_room_id;
         }
@@ -186,11 +246,7 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
           }
           if (report.clear_pending_card) {
             const targetId = report.clear_pending_card_decision_id;
-            const curId =
-              typeof app.persistedPendingCard?.decisionId === "string"
-                ? app.persistedPendingCard.decisionId
-                : undefined;
-            if (!targetId || curId === targetId) {
+            if (!targetId || curCardId === targetId) {
               app.persistedPendingCard = undefined;
             }
           } else if (report.pending_card !== undefined) {
@@ -263,10 +319,42 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
   };
 }
 
-function createFakeAdapter(app: SupervisorApp): ChannelAdapter {
+function cardStepKey(card: PendingCardState): string {
+  const stepIndex = card.kind === "question" ? card.currentIndex : -1;
+  return `${card.decisionId}:${card.kind}:${String(card.version)}:${String(stepIndex)}`;
+}
+
+function makeCardRef(
+  card: PendingCardState,
+  messageId: number,
+): Record<string, unknown> {
+  return {
+    decisionId: card.decisionId,
+    kind: card.kind,
+    version: card.version,
+    ...(card.kind === "question" ? { stepIndex: card.currentIndex } : {}),
+    messageId,
+  };
+}
+
+function createFakeAdapter(
+  app: SupervisorApp,
+  commitWatermarkAfterDelivery = false,
+): ChannelAdapter {
+  const sentRefByStep = new Map<string, Record<string, unknown>>();
+  const initialRef = app.persistedAdapterState.active_card_ref;
+  let activeCardRef: Record<string, unknown> | undefined =
+    initialRef && typeof initialRef === "object"
+      ? structuredClone(initialRef as Record<string, unknown>)
+      : undefined;
+
   return {
     provider: "wechat",
-    capabilities: { maxTextChars: 1000, supportsTyping: false },
+    capabilities: {
+      maxTextChars: 1000,
+      supportsTyping: false,
+      commitWatermarkAfterDelivery,
+    },
     start(ctx) {
       app.adapterCtx = ctx;
       return new Promise<void>((resolve) => {
@@ -277,6 +365,42 @@ function createFakeAdapter(app: SupervisorApp): ChannelAdapter {
         ctx.signal.addEventListener("abort", done, { once: true });
       });
     },
+    syncPendingCard(card: PendingCardState | undefined) {
+      if (!card) {
+        activeCardRef = undefined;
+        return;
+      }
+      const cached = sentRefByStep.get(cardStepKey(card));
+      if (cached) {
+        activeCardRef = structuredClone(cached);
+        return;
+      }
+      if (
+        activeCardRef &&
+        activeCardRef.decisionId === card.decisionId &&
+        activeCardRef.kind === card.kind &&
+        activeCardRef.version === card.version &&
+        (card.kind !== "question" ||
+          activeCardRef.stepIndex === card.currentIndex)
+      ) {
+        return;
+      }
+      activeCardRef = undefined;
+    },
+    getPendingCardStatePatch(card: PendingCardState) {
+      const candidate =
+        activeCardRef &&
+        activeCardRef.decisionId === card.decisionId &&
+        activeCardRef.kind === card.kind &&
+        activeCardRef.version === card.version &&
+        (card.kind !== "question" ||
+          activeCardRef.stepIndex === card.currentIndex)
+          ? activeCardRef
+          : sentRefByStep.get(cardStepKey(card));
+      return candidate
+        ? { active_card_ref: structuredClone(candidate) }
+        : undefined;
+    },
     sendText(message: OutboundChannelMessage) {
       return trackAsync(app, async () => {
         await hop();
@@ -285,6 +409,28 @@ function createFakeAdapter(app: SupervisorApp): ChannelAdapter {
           app.deliveredCounts.set(key, (app.deliveredCounts.get(key) ?? 0) + 1);
         }
         return { ok: true as const };
+      });
+    },
+    sendCard(card: OutboundChannelCard) {
+      return trackAsync(app, async () => {
+        await hop();
+        if (card.teamHubMessageId) {
+          const key = card.teamHubMessageId;
+          app.deliveredCounts.set(key, (app.deliveredCounts.get(key) ?? 0) + 1);
+        }
+        app.nextCardMessageId += 1;
+        const msgId = app.nextCardMessageId;
+        const ref = makeCardRef(card.state, msgId);
+        sentRefByStep.set(cardStepKey(card.state), ref);
+        if (!card.deferActivation) {
+          activeCardRef = ref;
+        }
+        return {
+          ok: true as const,
+          sentMessageId: msgId,
+          sentAtMs: 1_735_008_000_000 + msgId * 1_000,
+          adapterStatePatch: { active_card_ref: ref },
+        };
       });
     },
   };
@@ -306,8 +452,11 @@ async function openApp(): Promise<SupervisorApp> {
     persistedOutboundSeq: 0,
     persistedOutboundRoomEpoch: 0,
     persistedPendingCard: undefined,
+    persistedAdapterState: {},
     nextDecisionSeq: 0,
     nextInboundSeq: 0,
+    nextCardMessageId: 1000,
+    c1GhostClickAcceptedCount: 0,
     adapterCtx: undefined,
     stopAdapter: undefined,
   };
@@ -355,6 +504,7 @@ async function perform(
         app.decisions.set(decisionId, {
           id: decisionId,
           roomId,
+          roomSeq: room.seq,
           messageId,
           status: "pending",
         });
@@ -388,6 +538,7 @@ async function perform(
         app.decisions.set(decisionId, {
           id: decisionId,
           roomId,
+          roomSeq: room.seq,
           messageId,
           status: "pending",
         });
@@ -497,6 +648,227 @@ async function perform(
         await settleAll(app);
         return { ok: true };
       }
+      case "simulateC2WalRestart": {
+        // Exercises the exact Round-9 double-cold-start recovery invariant:
+        // stop the supervisor at a quiescent boundary, leave an older card C1
+        // in persisted pending_card + active_card_ref, append a newer question
+        // card C2 with outbound_progress(cardSent=true, cardPersisted=false)
+        // and a sent_question WAL for C2 Q2, then perform two cold restarts
+        // (boot #1 replays C2 and advances watermark; boot #2 verifies no ghost
+        // C1 or stale active_card_ref survives).
+        await app.supervisor.stop();
+        await settleAll(app);
+        const roomId = app.activeRoomId;
+        const room = app.rooms.get(roomId)!;
+        const c1Seq = room.seq + 1;
+        room.seq = c1Seq;
+        app.nextDecisionSeq += 1;
+        const c1Id = `dec-${String(app.nextDecisionSeq)}`;
+        const c1MsgId = `${roomId}-qcard-${String(c1Seq)}`;
+        app.decisions.set(c1Id, {
+          id: c1Id,
+          roomId,
+          roomSeq: c1Seq,
+          messageId: c1MsgId,
+          status: "pending",
+        });
+        room.events.push({
+          room_seq: c1Seq,
+          event_type: "message_created",
+          message_id: c1MsgId,
+          author_actor_id: "bot-1",
+          message_kind: "conversation",
+          card: {
+            kind: "question",
+            decision_id: c1Id,
+            status: "pending",
+            version: 1,
+            title: `Questions ${c1Id}`,
+            decision_owner: { id: "human-1" },
+            question: {
+              questions: [
+                {
+                  id: "q1",
+                  prompt: "C1 Pick one",
+                  input: "radio",
+                  options: [
+                    { id: "o1", label: "Opt A" },
+                    { id: "o2", label: "Opt B" },
+                  ],
+                },
+                {
+                  id: "q2",
+                  prompt: "C1 Pick two",
+                  input: "radio",
+                  options: [
+                    { id: "o3", label: "Opt C" },
+                    { id: "o4", label: "Opt D" },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+        const c2Seq = room.seq + 1;
+        room.seq = c2Seq;
+        app.nextDecisionSeq += 1;
+        const c2Id = `dec-${String(app.nextDecisionSeq)}`;
+        const c2MsgId = `${roomId}-qcard-${String(c2Seq)}`;
+        app.decisions.set(c2Id, {
+          id: c2Id,
+          roomId,
+          roomSeq: c2Seq,
+          messageId: c2MsgId,
+          status: "pending",
+        });
+        room.events.push({
+          room_seq: c2Seq,
+          event_type: "message_created",
+          message_id: c2MsgId,
+          author_actor_id: "bot-1",
+          message_kind: "conversation",
+          card: {
+            kind: "question",
+            decision_id: c2Id,
+            status: "pending",
+            version: 1,
+            title: `Questions ${c2Id}`,
+            decision_owner: { id: "human-1" },
+            question: {
+              questions: [
+                {
+                  id: "q1",
+                  prompt: "C2 Pick one",
+                  input: "radio",
+                  options: [
+                    { id: "o1", label: "Opt A" },
+                    { id: "o2", label: "Opt B" },
+                  ],
+                },
+                {
+                  id: "q2",
+                  prompt: "C2 Pick two",
+                  input: "radio",
+                  options: [
+                    { id: "o3", label: "Opt C" },
+                    { id: "o4", label: "Opt D" },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+        app.nextCardMessageId += 1;
+        const c1CardMsgId = app.nextCardMessageId;
+        app.nextCardMessageId += 1;
+        const c2Q2MsgId = app.nextCardMessageId;
+        const c1Pending = attachPendingCardOriginMeta(
+          {
+            kind: "question",
+            decisionId: c1Id,
+            messageId: c1MsgId,
+            version: 1,
+            title: `Questions ${c1Id}`,
+            currentIndex: 0,
+            questions: [
+              {
+                id: "q1",
+                prompt: "C1 Pick one",
+                input: "radio",
+                options: [
+                  { id: "o1", label: "Opt A" },
+                  { id: "o2", label: "Opt B" },
+                ],
+              },
+              {
+                id: "q2",
+                prompt: "C1 Pick two",
+                input: "radio",
+                options: [
+                  { id: "o3", label: "Opt C" },
+                  { id: "o4", label: "Opt D" },
+                ],
+              },
+            ],
+            answers: {},
+          },
+          { roomId, roomSeq: c1Seq },
+        );
+        app.persistedOutboundRoomId = roomId;
+        app.persistedOutboundSeq = c1Seq;
+        app.persistedPendingCard = structuredClone(
+          c1Pending,
+        ) as unknown as Record<string, unknown>;
+        app.persistedAdapterState = {
+          active_card_ref: makeCardRef(c1Pending, c1CardMsgId),
+          outbound_progress: {
+            roomId,
+            roomSeq: c2Seq,
+            sentChunks: 0,
+            cardSent: true,
+            cardPersisted: false,
+            sentHtmlAttachments: 0,
+            sentDocuments: 0,
+          },
+          pending_question_delivery: {
+            phase: "sent_question",
+            decisionId: c2Id,
+            version: 1,
+            stepIndex: 1,
+            questionIndex: 1,
+            sourceExternalId: `wal-${c2Id}`,
+            sentChunks: 0,
+            cardSent: true,
+            roomId,
+            roomSeq: c2Seq,
+            sentMessageId: c2Q2MsgId,
+          },
+        };
+        // Cold-start #1 (deferred watermark: replays C2 and advances watermark to c2Seq).
+        const boot1 = new ChannelSupervisor({
+          teamHub: createFakeTeamHub(app),
+          logger: silentLogger(),
+          createAdapter: () => createFakeAdapter(app, true),
+        });
+        (app as { supervisor: ChannelSupervisor }).supervisor = boot1;
+        await boot1.reconcile();
+        await settleAll(app);
+        // Cold-start #2 (re-hydrates post-watermark state and attempts a late C1 click).
+        await boot1.stop();
+        await settleAll(app);
+        const boot2 = new ChannelSupervisor({
+          teamHub: createFakeTeamHub(app),
+          logger: silentLogger(),
+          createAdapter: () => createFakeAdapter(app, true),
+        });
+        (app as { supervisor: ChannelSupervisor }).supervisor = boot2;
+        await boot2.reconcile();
+        await settleAll(app);
+        if (app.adapterCtx?.onCardAction) {
+          const outcome = await app.adapterCtx.onCardAction({
+            externalId: `ghost-c1-${c1Id}`,
+            senderExternalId: "wx-user-1",
+            decisionId: c1Id,
+            expectedVersion: 1,
+            stepIndex: 0,
+            answerText: "1",
+          });
+          if (outcome !== "stale") {
+            app.c1GhostClickAcceptedCount += 1;
+          }
+        }
+        await boot2.stop();
+        await settleAll(app);
+        const steady = new ChannelSupervisor({
+          teamHub: createFakeTeamHub(app),
+          logger: silentLogger(),
+          createAdapter: () => createFakeAdapter(app, false),
+        });
+        (app as { supervisor: ChannelSupervisor }).supervisor = steady;
+        await steady.reconcile();
+        await settleAll(app);
+        return { ok: true };
+      }
     }
   } catch (error) {
     return {
@@ -510,7 +882,9 @@ const supervisorHost = host<SupervisorApp, Action, ActionReply, Snapshot>({
   open: () => openApp(),
   act: (app, action) => perform(app, action),
   round: async (app, actions) => {
-    if (actions.some((a) => a.op === "restart")) {
+    if (
+      actions.some((a) => a.op === "restart" || a.op === "simulateC2WalRestart")
+    ) {
       const replies: ActionReply[] = [];
       for (const a of actions) {
         replies.push(await perform(app, a));
@@ -528,6 +902,41 @@ const supervisorHost = host<SupervisorApp, Action, ActionReply, Snapshot>({
     const pendingDecision = pendingDecisionId
       ? app.decisions.get(pendingDecisionId)
       : undefined;
+    const activeCardRef = app.persistedAdapterState.active_card_ref as
+      | Record<string, unknown>
+      | undefined;
+    const activeCardRefDecisionId =
+      typeof activeCardRef?.decisionId === "string"
+        ? activeCardRef.decisionId
+        : undefined;
+    const activeCardRefDecision = activeCardRefDecisionId
+      ? app.decisions.get(activeCardRefDecisionId)
+      : undefined;
+    const questionWal = app.persistedAdapterState.pending_question_delivery as
+      | Record<string, unknown>
+      | undefined;
+    const questionWalDecisionId =
+      typeof questionWal?.decisionId === "string"
+        ? questionWal.decisionId
+        : undefined;
+    const questionWalRoomSeq =
+      typeof questionWal?.roomSeq === "number"
+        ? questionWal.roomSeq
+        : undefined;
+    let latestCardSeqAtOrBeforeWatermark: number | undefined;
+    for (const d of app.decisions.values()) {
+      if (
+        d.roomId === app.activeRoomId &&
+        d.roomSeq <= app.persistedOutboundSeq
+      ) {
+        if (
+          latestCardSeqAtOrBeforeWatermark === undefined ||
+          d.roomSeq > latestCardSeqAtOrBeforeWatermark
+        ) {
+          latestCardSeqAtOrBeforeWatermark = d.roomSeq;
+        }
+      }
+    }
     const duplicateDeliveries = [...app.deliveredCounts.entries()]
       .filter(([, count]) => count > 1)
       .map(([id, count]) => `${id}x${String(count)}`)
@@ -536,10 +945,18 @@ const supervisorHost = host<SupervisorApp, Action, ActionReply, Snapshot>({
       activeRoomId: app.activeRoomId,
       persistedOutboundRoomId: app.persistedOutboundRoomId,
       persistedOutboundSeq: app.persistedOutboundSeq,
+      latestCardSeqAtOrBeforeWatermark,
       persistedPendingCardDecisionId: pendingDecisionId,
       persistedPendingCardRoomId: pendingDecision?.roomId,
+      persistedPendingCardSeq: pendingDecision?.roomSeq,
       persistedPendingCardClosed:
         pendingDecision !== undefined && pendingDecision.status !== "pending",
+      persistedActiveCardRefDecisionId: activeCardRefDecisionId,
+      persistedActiveCardRefRoomId: activeCardRefDecision?.roomId,
+      persistedActiveCardRefSeq: activeCardRefDecision?.roomSeq,
+      persistedQuestionWalDecisionId: questionWalDecisionId,
+      persistedQuestionWalRoomSeq: questionWalRoomSeq,
+      c1GhostClickAcceptedCount: app.c1GhostClickAcceptedCount,
       duplicateDeliveries,
       activeCount: app.supervisor.activeCount(),
     };
@@ -568,6 +985,7 @@ export default test<Action, undefined, { supervisor: typeof supervisorHost }>({
       choice<Action>({ op: "reconcile" }, 2),
       choice<Action>({ op: "wakeActiveRoom" }, 1),
       choice<Action>({ op: "restart" }, 1),
+      choice<Action>({ op: "simulateC2WalRestart" }, 2),
     ];
   },
   act(w, action) {
@@ -595,6 +1013,63 @@ export default test<Action, undefined, { supervisor: typeof supervisorHost }>({
         `persisted pending card ${String(snap.persistedPendingCardDecisionId)} belongs to ${snap.persistedPendingCardRoomId}, but active room is ${snap.activeRoomId}`,
       );
     }
+
+    if (
+      snap.persistedPendingCardSeq !== undefined &&
+      snap.latestCardSeqAtOrBeforeWatermark !== undefined
+    ) {
+      assert(
+        snap.persistedPendingCardSeq === snap.latestCardSeqAtOrBeforeWatermark,
+        "no-superseded-pending-card-after-watermark",
+        `superseded pending card ${String(snap.persistedPendingCardDecisionId)} (seq ${String(snap.persistedPendingCardSeq)}) remained after advancing past higher card seq ${String(snap.latestCardSeqAtOrBeforeWatermark)}`,
+      );
+    }
+
+    if (snap.persistedActiveCardRefDecisionId !== undefined) {
+      assert(
+        snap.persistedActiveCardRefRoomId === snap.activeRoomId,
+        "active-card-ref-matches-active-room",
+        `persisted active_card_ref ${snap.persistedActiveCardRefDecisionId} belongs to ${String(snap.persistedActiveCardRefRoomId)}, but active room is ${snap.activeRoomId}`,
+      );
+      if (
+        snap.persistedActiveCardRefSeq !== undefined &&
+        snap.latestCardSeqAtOrBeforeWatermark !== undefined
+      ) {
+        assert(
+          snap.persistedActiveCardRefSeq ===
+            snap.latestCardSeqAtOrBeforeWatermark,
+          "no-superseded-active-card-ref-after-watermark",
+          `superseded active_card_ref ${snap.persistedActiveCardRefDecisionId} (seq ${String(snap.persistedActiveCardRefSeq)}) remained after advancing past higher card seq ${String(snap.latestCardSeqAtOrBeforeWatermark)}`,
+        );
+      }
+      assert(
+        snap.persistedPendingCardDecisionId ===
+          snap.persistedActiveCardRefDecisionId,
+        "active-card-ref-matches-pending-card",
+        `persisted active_card_ref (${snap.persistedActiveCardRefDecisionId}) diverged from persisted pending_card (${String(snap.persistedPendingCardDecisionId)})`,
+      );
+    }
+
+    if (
+      snap.persistedQuestionWalDecisionId !== undefined &&
+      snap.persistedQuestionWalRoomSeq !== undefined &&
+      snap.persistedPendingCardDecisionId !== undefined &&
+      snap.persistedPendingCardSeq !== undefined &&
+      snap.persistedPendingCardDecisionId !==
+        snap.persistedQuestionWalDecisionId
+    ) {
+      assert(
+        snap.persistedPendingCardSeq >= snap.persistedQuestionWalRoomSeq,
+        "no-stale-pending-card-behind-question-wal",
+        `stale pending card ${snap.persistedPendingCardDecisionId} (seq ${String(snap.persistedPendingCardSeq)}) remained behind newer question WAL ${snap.persistedQuestionWalDecisionId} (seq ${String(snap.persistedQuestionWalRoomSeq)})`,
+      );
+    }
+
+    assert(
+      snap.c1GhostClickAcceptedCount === 0,
+      "no-c1-ghost-click-after-double-cold-start",
+      `stale C1 callback was accepted ${String(snap.c1GhostClickAcceptedCount)} time(s) after C2 WAL double cold start`,
+    );
 
     assert(
       snap.persistedOutboundRoomId === snap.activeRoomId,

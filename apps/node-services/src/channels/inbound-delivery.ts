@@ -15,6 +15,7 @@ import {
 } from "./pending-card-codec.js";
 import type { PendingCardReplyResult } from "./pending-card-reply.js";
 import { parseApprovalReactionEmoji } from "./reaction-approval-lingerx.js";
+import { isPendingCardSuperseded } from "./supervisor-room-state.js";
 import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 const MAX_INBOUND_ATTACHMENTS = 5;
@@ -234,7 +235,10 @@ export async function handleInboundChannelMessage(
   const existingIntent = runner.inboundIntents.get(msg.externalId);
   if (existingIntent) {
     if (existingIntent.kind === "card") {
-      if (!matchesPendingCardTarget(runner.pendingCard, existingIntent)) {
+      if (
+        !matchesPendingCardTarget(runner.pendingCard, existingIntent) ||
+        isPendingCardSuperseded(runner, runner.pendingCard)
+      ) {
         return rejectStaleBoundCardInbound(runner, ctx, msg, existingIntent);
       }
       let intentSnapshot = serializeInboundIntents(runner.inboundIntents);
@@ -245,7 +249,10 @@ export async function handleInboundChannelMessage(
           msg.externalId,
           existingIntent,
         );
-        if (!matchesPendingCardTarget(runner.pendingCard, existingIntent)) {
+        if (
+          !matchesPendingCardTarget(runner.pendingCard, existingIntent) ||
+          isPendingCardSuperseded(runner, runner.pendingCard)
+        ) {
           return rejectStaleBoundCardInbound(runner, ctx, msg, existingIntent);
         }
       }
@@ -268,7 +275,12 @@ export async function handleInboundChannelMessage(
       // update intent to chat before falling through.
       rememberInboundIntent(runner, msg.externalId, { kind: "chat" }, false);
     }
-  } else if (trimmedText && allowTextDecision && runner.pendingCard) {
+  } else if (
+    trimmedText &&
+    allowTextDecision &&
+    runner.pendingCard &&
+    !isPendingCardSuperseded(runner, runner.pendingCard)
+  ) {
     const activeCard = runner.pendingCard;
     // Telegram message dates only have 1-second resolution; reject plain-text
     // decision replies whose second is earlier than OR equal to the card's
@@ -315,7 +327,10 @@ export async function handleInboundChannelMessage(
         );
         // Re-verify active card AFTER awaiting persistence so a concurrent
         // outbound card swap during reportStatus can never be mis-approved.
-        if (!matchesPendingCardTarget(runner.pendingCard, boundIntent)) {
+        if (
+          !matchesPendingCardTarget(runner.pendingCard, boundIntent) ||
+          isPendingCardSuperseded(runner, runner.pendingCard)
+        ) {
           return rejectStaleBoundCardInbound(runner, ctx, msg, boundIntent);
         }
         const cardResult = await ctx.tryHandlePendingCardReply(

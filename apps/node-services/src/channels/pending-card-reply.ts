@@ -22,13 +22,18 @@ import {
 import {
   findSupersedingQuestionDeliveryWal,
   matchesPendingCardTarget,
+  readPendingCardOriginMeta,
   serializePendingQuestionDeliveryProgress,
   type ExpectedPendingCardTarget,
   type PendingQuestionDeliveryProgress,
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
 import { readPendingApprovalReactionMeta } from "./reaction-approval-lingerx.js";
-import { findSupersedingQuestionWalForCard } from "./supervisor-room-state.js";
+import {
+  findSupersedingQuestionWalForCard,
+  isPendingCardSuperseded,
+  resolveQuestionDeliveryTargetForRunner,
+} from "./supervisor-room-state.js";
 import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 export interface PendingCardReplyRunner extends OutboundRunnerState {
@@ -198,6 +203,7 @@ export async function handlePendingCardReply(
       ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
       : { handled: false, patchPersisted: false };
   }
+  const cardOrigin = readPendingCardOriginMeta(card);
   const cardRoomId =
     (runner.pendingCardTransition?.decisionId === card.decisionId
       ? runner.pendingCardTransition.roomId
@@ -205,6 +211,7 @@ export async function handlePendingCardReply(
     (runner.pendingQuestionDelivery?.decisionId === card.decisionId
       ? runner.pendingQuestionDelivery.roomId
       : undefined) ??
+    cardOrigin.roomId ??
     runner.roomId;
   if (expectedTarget && !matchesPendingCardTarget(card, expectedTarget)) {
     return { handled: false, patchPersisted: false, outcomeKind: "stale" };
@@ -229,13 +236,17 @@ export async function handlePendingCardReply(
     card.decisionId,
     card,
   );
-  if (entrySupersedingWal) {
+  if (entrySupersedingWal || isPendingCardSuperseded(runner, card)) {
     ctx.logger.log("warn", "channels.pending_card_reply_blocked_by_newer_wal", {
       binding_id: runner.bindingId,
       decision_id: card.decisionId,
-      wal_decision_id: entrySupersedingWal.decisionId,
-      ...(entrySupersedingWal.roomSeq !== undefined
-        ? { wal_room_seq: entrySupersedingWal.roomSeq }
+      ...(entrySupersedingWal
+        ? {
+            wal_decision_id: entrySupersedingWal.decisionId,
+            ...(entrySupersedingWal.roomSeq !== undefined
+              ? { wal_room_seq: entrySupersedingWal.roomSeq }
+              : {}),
+          }
         : {}),
     });
     return expectedTarget
@@ -278,8 +289,7 @@ export async function handlePendingCardReply(
       runner.pendingCard.version !== card.version ||
       runner.pendingCard.kind !== "question" ||
       runner.pendingCard.currentIndex !== card.currentIndex ||
-      findSupersedingQuestionWalForCard(runner, card.decisionId, card) !==
-        undefined
+      isPendingCardSuperseded(runner, card)
     ) {
       // Card was superseded or cleared while checkDecisionOpen was in flight.
       return expectedTarget
@@ -424,24 +434,28 @@ export async function handlePendingCardReply(
         runner.pendingCardTransition.version === card.version
           ? runner.pendingCardTransition
           : undefined;
+      const walTarget = resolveQuestionDeliveryTargetForRunner(
+        runner,
+        card.decisionId,
+        card,
+      );
       const walRoomId =
-        transitionForCard?.roomId ?? matchingProgress?.roomId ?? runner.roomId;
+        transitionForCard?.roomId ??
+        matchingProgress?.roomId ??
+        walTarget.roomId;
       const walRoomSeq =
         transitionForCard?.roomSeq ??
         matchingProgress?.roomSeq ??
-        (walRoomId && walRoomId === runner.roomId && runner.outboundSeq > 0
-          ? runner.outboundSeq
-          : undefined);
-      const walTarget: QuestionDeliveryWalTarget = {
-        roomId: walRoomId,
-        roomSeq:
-          walRoomSeq ??
-          (walRoomId && walRoomId === runner.roomId
+        (cardOrigin.roomSeq !== undefined &&
+        (!cardOrigin.roomId || !walRoomId || cardOrigin.roomId === walRoomId)
+          ? cardOrigin.roomSeq
+          : walRoomId && walRoomId === runner.roomId && runner.outboundSeq > 0
             ? runner.outboundSeq
-            : undefined),
-        decisionId: card.decisionId,
-      };
-      if (isQuestionWalBlocked(runner, walTarget)) {
+            : undefined);
+      if (
+        isPendingCardSuperseded(runner, card) ||
+        isQuestionWalBlocked(runner, walTarget)
+      ) {
         ctx.logger.log("warn", "channels.next_question_wal_write_blocked", {
           binding_id: runner.bindingId,
           decision_id: card.decisionId,
@@ -543,6 +557,7 @@ export async function handlePendingCardReply(
         runner.pendingCard.version !== card.version ||
         runner.pendingCard.kind !== "question" ||
         runner.pendingCard.currentIndex !== card.currentIndex ||
+        isPendingCardSuperseded(runner, card) ||
         isQuestionWalBlocked(runner, walTarget)
       ) {
         if (
@@ -563,15 +578,22 @@ export async function handlePendingCardReply(
     }
 
     const questionRoomId = qProgress.roomId ?? cardRoomId;
-    const questionWalTarget: QuestionDeliveryWalTarget = {
-      roomId: questionRoomId,
-      roomSeq:
-        qProgress.roomSeq ??
-        (questionRoomId && questionRoomId === runner.roomId
-          ? runner.outboundSeq
-          : undefined),
-      decisionId: card.decisionId,
-    };
+    const baseWalTarget = resolveQuestionDeliveryTargetForRunner(
+      runner,
+      card.decisionId,
+      card,
+    );
+    const questionWalTarget: QuestionDeliveryWalTarget =
+      qProgress.roomSeq !== undefined
+        ? {
+            roomId: questionRoomId,
+            roomSeq: qProgress.roomSeq,
+            decisionId: card.decisionId,
+          }
+        : {
+            ...baseWalTarget,
+            roomId: questionRoomId,
+          };
 
     let sendPatch: Record<string, unknown> | undefined = qProgress.sendPatch
       ? { ...qProgress.sendPatch }
@@ -854,6 +876,7 @@ export async function handlePendingCardReply(
       runner.pendingCard.version !== card.version ||
       runner.pendingCard.kind !== "question" ||
       runner.pendingCard.currentIndex !== card.currentIndex ||
+      isPendingCardSuperseded(runner, card) ||
       isQuestionWalBlocked(runner, questionWalTarget)
     ) {
       if (
@@ -962,7 +985,10 @@ export async function handlePendingCardReply(
     cardKind: card.kind,
     ...(card.kind === "question" ? { stepIndex: card.currentIndex } : {}),
   };
-  if (!matchesPendingCardTarget(activeBeforeSubmit, targetForSubmit)) {
+  if (
+    !matchesPendingCardTarget(activeBeforeSubmit, targetForSubmit) ||
+    isPendingCardSuperseded(runner, activeBeforeSubmit)
+  ) {
     return { handled: false, patchPersisted: false, outcomeKind: "stale" };
   }
   const approvalMeta = readPendingApprovalReactionMeta(card);
@@ -1017,14 +1043,11 @@ export async function handlePendingCardReply(
       : undefined;
     const clearMatchingTransition =
       runner.pendingCardTransition?.decisionId === step.decisionId;
-    const submitWalTarget: QuestionDeliveryWalTarget = {
-      roomId: cardRoomId,
-      roomSeq:
-        cardRoomId && cardRoomId === runner.roomId
-          ? runner.outboundSeq
-          : undefined,
-      decisionId: step.decisionId,
-    };
+    const submitWalTarget = resolveQuestionDeliveryTargetForRunner(
+      runner,
+      step.decisionId,
+      card,
+    );
     const clearMatchingQuestionDelivery = canMutateOwnQuestionWal(
       runner,
       submitWalTarget,

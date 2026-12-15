@@ -353,6 +353,7 @@ export function resolveAtomicCardWrite(
   originalCardStatePatch: Record<string, unknown> | undefined,
   cardAlreadyPersisted: boolean,
   cardSuperseded: boolean,
+  clearUnmatchedCardRef = false,
 ): {
   readonly pendingCard?: PendingCardState;
   readonly cardRefPatch?: Record<string, unknown>;
@@ -374,9 +375,12 @@ export function resolveAtomicCardWrite(
         : originalRef && cardRefMatchesPendingCard(originalRef, currentCard)
           ? { active_card_ref: originalRef }
           : undefined;
+    const effectiveRefPatch =
+      matchingPatch ??
+      (clearUnmatchedCardRef ? { active_card_ref: null } : undefined);
     return {
       pendingCard: currentCard,
-      ...(matchingPatch ? { cardRefPatch: matchingPatch } : {}),
+      ...(effectiveRefPatch ? { cardRefPatch: effectiveRefPatch } : {}),
     };
   }
   // If the same multi-question card already advanced (e.g. Q1 -> Q2) before
@@ -448,6 +452,11 @@ export async function deliverCardChanged(
   event: InternalIMChannelOutboundEvent,
   ctx: OutboundDeliveryContext,
   eventRoomId: string,
+  watermarkSuperseded?: {
+    readonly clearCard: boolean;
+    readonly clearQuestionDelivery: boolean;
+    readonly clearOutboundProgress: boolean;
+  },
 ): Promise<boolean> {
   const status =
     typeof event.card?.status === "string" ? event.card.status : undefined;
@@ -471,15 +480,19 @@ export async function deliverCardChanged(
       (shouldClear &&
         runner.pendingCardTransition.decisionId === clearDecisionId)),
   );
-  // If clearing a pending_card_transition without installing the new card,
+  // If clearing a pending_card_transition (or an earlier card superseded by a
+  // newer card's WAL/progress at <= room_seq) without installing the new card,
   // unconditionally clear any pre-transition active card A and active_card_ref
-  // so queued plain-text replies can never mis-approve A.
-  const clearUnconditionally = clearTransition;
+  // so queued plain-text replies or callbacks can never mis-approve A.
+  const clearUnconditionally =
+    clearTransition || Boolean(watermarkSuperseded?.clearCard);
+  const clearOutboundProgress =
+    clearTransition || Boolean(watermarkSuperseded?.clearOutboundProgress);
   const clearActiveCard =
     clearUnconditionally ||
     (shouldClear && runner.pendingCard?.decisionId === clearDecisionId);
   const clearQuestionDelivery =
-    (clearUnconditionally ||
+    (clearTransition ||
       (shouldClear &&
         Boolean(clearDecisionId) &&
         runner.pendingQuestionDelivery?.decisionId === clearDecisionId)) &&
@@ -493,12 +506,13 @@ export async function deliverCardChanged(
         allowSelf: shouldClear,
         initialOutboundSynced: runner.initialOutboundSynced,
       },
-    );
+    )
+      ? true
+      : Boolean(watermarkSuperseded?.clearQuestionDelivery);
   const statePatch: Record<string, unknown> = {
     ...(clearQuestionDelivery ? { pending_question_delivery: null } : {}),
-    ...(clearTransition
-      ? { pending_card_transition: null, outbound_progress: null }
-      : {}),
+    ...(clearTransition ? { pending_card_transition: null } : {}),
+    ...(clearOutboundProgress ? { outbound_progress: null } : {}),
     ...(clearActiveCard || shouldClear ? { active_card_ref: null } : {}),
   };
   const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
@@ -523,6 +537,8 @@ export async function deliverCardChanged(
   }
   if (clearTransition) {
     runner.pendingCardTransition = undefined;
+  }
+  if (clearOutboundProgress) {
     runner.outboundProgress = undefined;
     runner.armedCardProgressKey = undefined;
   }
@@ -749,6 +765,6 @@ export async function reconcileConcurrentPendingCardChange(
   await ctx.teamHub.reportStatus(runner.bindingId, {
     ...sameRoomCasFields(runner, eventRoomId),
     pending_card: currentCard as unknown as Record<string, unknown>,
-    ...(validRefPatch ? { adapter_state_patch: validRefPatch } : {}),
+    adapter_state_patch: validRefPatch ?? { active_card_ref: null },
   });
 }

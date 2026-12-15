@@ -89,10 +89,60 @@ export function resolveInitialBindingRoomState(
   };
 }
 
+export interface PendingCardOriginMeta {
+  readonly roomId?: string;
+  readonly roomSeq?: number;
+}
+
+type PendingCardWithOriginMeta = PendingCardState & PendingCardOriginMeta;
+
+export function parsePendingCardOriginMeta(
+  raw: Record<string, unknown> | undefined,
+): PendingCardOriginMeta {
+  if (!raw || !isRecord(raw)) return {};
+  const roomId =
+    typeof raw.roomId === "string" && raw.roomId.trim()
+      ? raw.roomId.trim()
+      : undefined;
+  const roomSeq =
+    typeof raw.roomSeq === "number" &&
+    Number.isSafeInteger(raw.roomSeq) &&
+    raw.roomSeq >= 1
+      ? raw.roomSeq
+      : undefined;
+  return {
+    ...(roomId ? { roomId } : {}),
+    ...(roomSeq !== undefined ? { roomSeq } : {}),
+  };
+}
+
+/** Attaches optional room origin coordinates `(roomId, roomSeq)` onto a PendingCardState. */
+export function attachPendingCardOriginMeta(
+  card: PendingCardState,
+  origin: PendingCardOriginMeta,
+): PendingCardState {
+  if (!origin.roomId && origin.roomSeq === undefined) return card;
+  const enriched: PendingCardWithOriginMeta = {
+    ...card,
+    ...(origin.roomId ? { roomId: origin.roomId } : {}),
+    ...(origin.roomSeq !== undefined ? { roomSeq: origin.roomSeq } : {}),
+  };
+  return enriched;
+}
+
+/** Reads optional room origin coordinates `(roomId, roomSeq)` from a PendingCardState. */
+export function readPendingCardOriginMeta(
+  card: PendingCardState | undefined,
+): PendingCardOriginMeta {
+  if (!card) return {};
+  return parsePendingCardOriginMeta(card as unknown as Record<string, unknown>);
+}
+
 export function parsePendingCardState(
   raw: Record<string, unknown> | undefined,
 ): PendingCardState | undefined {
   if (!raw || !isRecord(raw)) return undefined;
+  const originMeta = parsePendingCardOriginMeta(raw);
   const decisionId =
     typeof raw.decisionId === "string" ? raw.decisionId.trim() : "";
   const messageId =
@@ -141,9 +191,12 @@ export function parsePendingCardState(
       decisionKind,
       ...(promptedAtMs !== undefined ? { promptedAtMs } : {}),
     };
-    return attachPendingApprovalReactionMeta(
-      approval,
-      parsePendingApprovalReactionMeta(raw),
+    return attachPendingCardOriginMeta(
+      attachPendingApprovalReactionMeta(
+        approval,
+        parsePendingApprovalReactionMeta(raw),
+      ),
+      originMeta,
     );
   }
   if (
@@ -206,7 +259,7 @@ export function parsePendingCardState(
       answers,
       ...(promptedAtMs !== undefined ? { promptedAtMs } : {}),
     };
-    return questionCard;
+    return attachPendingCardOriginMeta(questionCard, originMeta);
   }
   return undefined;
 }
@@ -472,13 +525,22 @@ export interface QuestionDeliveryWalTarget {
   readonly roomId: string | undefined;
   readonly roomSeq: number | undefined;
   readonly decisionId: string;
+  /**
+   * True when `roomSeq` fell back to the room's committed watermark rather than
+   * the card's exact origin `room_seq`. Since distinct decision cards in the
+   * same room never share a `room_seq`, a same-room WAL with
+   * `wal.roomSeq >= roomSeq` strictly supersedes any different card bounded
+   * above by `roomSeq`.
+   */
+  readonly roomSeqIsUpperBound?: boolean;
 }
 
 /**
  * Returns the existing `pending_question_delivery` WAL when it belongs to a
- * different, newer card in the same room (`wal.roomSeq > target.roomSeq`, or
- * an untagged same-room WAL before initial outbound catch-up finishes) and
- * therefore MUST NOT be overwritten or cleared by `target`.
+ * different, newer card in the same room (`wal.roomSeq > target.roomSeq`,
+ * `wal.roomSeq >= target.roomSeq` when `target.roomSeq` is a watermark upper
+ * bound, or an untagged same-room WAL before initial outbound catch-up
+ * finishes) and therefore MUST NOT be overwritten or cleared by `target`.
  */
 export function findSupersedingQuestionDeliveryWal(
   wal: PendingQuestionDeliveryProgress | undefined,
@@ -490,7 +552,11 @@ export function findSupersedingQuestionDeliveryWal(
     return undefined;
   }
   if (wal.roomSeq !== undefined) {
-    if (target.roomSeq === undefined || wal.roomSeq > target.roomSeq) {
+    if (
+      target.roomSeq === undefined ||
+      wal.roomSeq > target.roomSeq ||
+      (target.roomSeqIsUpperBound === true && wal.roomSeq >= target.roomSeq)
+    ) {
       return wal;
     }
     return undefined;
