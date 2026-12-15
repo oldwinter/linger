@@ -54,6 +54,10 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
+import {
+  builtInAgentSummary,
+  displayAgentInstructions,
+} from "../../members/agent-instruction-text";
 import { needsYouInboxQueryKey } from "../../action-center/needs-you-query-key";
 import { useNeedsYouInbox } from "../../action-center/use-needs-you-inbox";
 import {
@@ -456,8 +460,15 @@ export function AgentTaskSidebarPanel({
     : roomName || t(m.roomFallbackName);
 
   const headerSubtitle = useMemo(() => {
-    const instructionsLine = extractFirstLineSummary(
+    const builtInSummary = builtInAgentSummary(
       agentRegistration?.instructions,
+      t,
+    );
+    if (builtInSummary) return builtInSummary;
+    const instructionsLine = extractFirstLineSummary(
+      typeof agentRegistration?.instructions === "string"
+        ? displayAgentInstructions(agentRegistration.instructions, t)
+        : undefined,
     );
     if (instructionsLine) return instructionsLine;
     const firstNeedsYou = grouped.groups.needs_you[0]?.item.title;

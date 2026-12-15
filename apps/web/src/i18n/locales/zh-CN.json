@@ -496,7 +496,29 @@
     "wakeSourceTerminal": "终端",
     "wakeSourceWebhook": "Webhook",
     "workingFor": "工作中 · {duration}",
-    "workingNow": "工作中"
+    "workingNow": "工作中",
+    "activityStagePlanning": "规划中",
+    "activityStageQueued": "排队中",
+    "activityStageResponding": "正在回复",
+    "activityStageRunning": "执行中",
+    "activityStageSearching": "检索中",
+    "activityStageThinking": "思考中",
+    "activityStageWaitingTool": "等待工具返回",
+    "activityStageWriting": "撰写中",
+    "failureCodeAuthExpired": "凭证已过期",
+    "failureCodeCanceled": "已取消",
+    "failureCodeComputerOffline": "设备离线",
+    "failureCodeContextOverflow": "上下文超限",
+    "failureCodeExecutionFailed": "执行失败",
+    "failureCodeInterrupted": "运行中断",
+    "failureCodeModelNotOffered": "模型不可用",
+    "failureCodeNetworkError": "网络异常",
+    "failureCodeQuotaExceeded": "额度已用尽",
+    "failureCodeRateLimited": "触发限流",
+    "failureCodeTimeout": "执行超时",
+    "failureCodeToolError": "工具失败",
+    "failureCodeUnclassified": "未分类",
+    "wakeSourceInterruptRecovery": "中断自动恢复"
   },
   "actionHome": {
     "actionDecline": "拒绝",
@@ -4228,7 +4250,8 @@
     "sectionSubtitle": "基于系统钥匙串 / Electron safeStorage 的本地「只填不看」凭据金库。助手仅可见条目引用与绑定域名，密码和动态码在校验域名后直接注入页面，永不进入模型提示词、聊天记录、记忆或云端同步。",
     "sectionTitle": "本机安全金库",
     "showValueAria": "显示密文",
-    "tagsLabel": "标签"
+    "tagsLabel": "标签",
+    "kindUnknown": "其他凭证"
   },
   "crew": {
     "appliedCustomizedSubtitle": "已按你调整后的安排生效，其余保持原样。",
@@ -12571,7 +12594,8 @@
     "workItemCurrentFallback": "工作项（{id}）",
     "workItemLabel": "关联工作项",
     "workItemNone": "不关联",
-    "workItemSearchPlaceholder": "筛选工作项…"
+    "workItemSearchPlaceholder": "筛选工作项…",
+    "waitEventPreviewHint": "等待 {source} · 填写匹配键以预览等待条件"
   },
   "routinesHub": {
     "archivedSwitchHint": "请先恢复这个 Room，再管理或运行其自动化。",
@@ -12707,7 +12731,14 @@
     "viewGrouped": "按 Agent / Room 分组",
     "viewModeLabel": "视图模式",
     "viewUpcoming": "按即将执行排序",
-    "webhooksManageInApps": "在应用中管理"
+    "webhooksManageInApps": "在应用中管理",
+    "cadenceUnknown": "未知频率",
+    "eventUpgradeCollapseBanner": "收起",
+    "eventUpgradeExpandBanner": "查看详情",
+    "eventUpgradeUnknownSource": "已连接来源",
+    "lookAroundEnabledToast": "已开启主动巡检。",
+    "lookAroundPausedToast": "已暂停主动巡检。",
+    "unknownModeValue": "其他（{value}）"
   },
   "runPanel": {
     "attemptedChanges": "尝试的改动",
@@ -13358,7 +13389,10 @@
     "submitAction": "直接安全填入 {domain}",
     "submittingAction": "正在本机安全填入…",
     "trustBanner": "以下内容将直接填入 {domain}，助手全程不可见",
-    "trustSubline": "由 LingerX 桌面端直连本机浏览器注入，绝不进入模型上下文、聊天记录或云端。"
+    "trustSubline": "由 LingerX 桌面端直连本机浏览器注入，绝不进入模型上下文、聊天记录或云端。",
+    "trustBannerFallback": "以下内容将仅在本机直接填入目标站点，助手全程不可见。",
+    "unavailableBody": "该请求缺少目标站点或字段信息，请拒绝并让助手重新发起。",
+    "unavailableTitle": "安全表单信息不完整"
   },
   "settings": {
     "about": "关于",
@@ -15420,7 +15454,9 @@
     "uploadWavButton": "上传 WAV 音频",
     "voicePackGuidanceBody": "通勤播客与音色工坊依赖可选的离线语音能力包（精简安装包默认不包含）。你可以在设置中按需安装或启用，也可以立即切换到无需语音包的 Bot FM 或远方电波。",
     "voicePackGuidanceTitle": "尚未安装可选离线语音包（或服务正在启动）",
-    "voicePackOptionalBadge": "需可选语音包"
+    "voicePackOptionalBadge": "需可选语音包",
+    "worldRadioPrivacyBadge": "仅下行收听 · 零云端上传",
+    "worldRadioPrivacyDetail": "音频上传 0 B · 可查看下方网络活动明细"
   },
   "voiceKey": {
     "apiKey": "{provider} API 密钥",
@@ -17269,7 +17305,10 @@
     "weatherRain": "降雨",
     "weatherSnow": "降雪",
     "weatherStorm": "雷暴",
-    "weatherToggleLabel": "当地实况天气"
+    "weatherToggleLabel": "当地实况天气",
+    "favoritesEmptyNotice": "还没有收藏电台，点击下方爱心即可收藏当前电台。",
+    "favoritesFilterAria": "仅显示收藏电台（当前 {count} 个）",
+    "favoritesShowAllAction": "显示全部电台"
   },
   "openKitchen": {
     "liveViewTitle": "实时浏览小窗",

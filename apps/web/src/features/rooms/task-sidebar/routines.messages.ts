@@ -184,6 +184,7 @@ export const routinesMessages = defineMessages("routines", {
   waitEventKeyPlaceholderChannel: "e.g. channel:feishu or channel:slack",
   waitEventKeyNormalizedHint: "Matches key: {key}",
   waitEventKeyRequired: "Enter a match key for the event to wait on.",
+  waitEventPreviewHint: "Wait for {source} · Enter a match key to preview",
   waitEventKindsLabel: "Event types (optional)",
   waitEventKindsPlaceholder:
     "Comma-separated, e.g. workflow_finished, pr_merged",

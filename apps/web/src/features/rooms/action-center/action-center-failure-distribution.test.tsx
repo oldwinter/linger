@@ -1,10 +1,22 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { formatWakeSource } from "@/features/work-items/work-item-external-links";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { ActionCenterDrawer } from "./action-center-drawer";
+import {
+  formatFailureCodeBadge,
+  formatLatestActivityStage,
+} from "./action-center-failure-distribution";
+
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
 
 function makeRoom(
   id: string,
@@ -90,9 +102,110 @@ describe("ActionCenterFailureDistribution", () => {
     expect(strip).toHaveTextContent("2 failures");
     expect(
       screen.getByTestId("action-center-failure-code-rate_limited"),
-    ).toHaveTextContent("Rate Limited");
+    ).toHaveTextContent("Rate limited");
     expect(
       screen.getByTestId("action-center-failure-code-network_error"),
-    ).toHaveTextContent("Network Error");
+    ).toHaveTextContent("Network error");
+  });
+
+  it("localizes 7-day failure distribution labels, interrupt recovery wake source, and bare runtime stages in zh-CN (#1346, #1536)", async () => {
+    await setLanguage("zh-CN");
+    const failedRoomA = makeRoom("room-fail-zh-a", { name: "Ops A" });
+    const failedRoomB = makeRoom("room-fail-zh-b", { name: "Ops B" });
+    const failedRoomC = makeRoom("room-fail-zh-c", { name: "Ops C" });
+    const failedRoomsByRoomId = new Map([
+      [
+        failedRoomA.id,
+        {
+          agent_actor_id: "agent-1",
+          agent_display_name: "Builder",
+          attempt_count: 1,
+          event_ordinal: 1,
+          failed_at: "2026-12-12T08:00:00Z",
+          failure: { code: "rate_limited" as const, detail: "429" },
+          latest_activity: "responding",
+          room_id: failedRoomA.id,
+          run_id: "run-1",
+          status_id: "rs-1",
+        },
+      ],
+      [
+        failedRoomB.id,
+        {
+          agent_actor_id: "agent-2",
+          agent_display_name: "Reviewer",
+          attempt_count: 1,
+          event_ordinal: 2,
+          failed_at: "2026-12-12T08:01:00Z",
+          failure: { code: "model_not_offered" as const, detail: "404" },
+          room_id: failedRoomB.id,
+          run_id: "run-2",
+          status_id: "rs-2",
+        },
+      ],
+      [
+        failedRoomC.id,
+        {
+          agent_actor_id: "agent-3",
+          agent_display_name: "Tester",
+          attempt_count: 1,
+          event_ordinal: 3,
+          failed_at: "2026-12-12T08:02:00Z",
+          failure: { code: "future_custom_fault" as never, detail: "500" },
+          room_id: failedRoomC.id,
+          run_id: "run-3",
+          status_id: "rs-3",
+        },
+      ],
+    ]);
+
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={[failedRoomA.id, failedRoomB.id, failedRoomC.id]}
+          failedRoomsByRoomId={failedRoomsByRoomId}
+          onClose={vi.fn()}
+          rooms={[failedRoomA, failedRoomB, failedRoomC]}
+          runningRoomIds={[]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    const rateBadge = screen.getByTestId(
+      "action-center-failure-code-rate_limited",
+    );
+    expect(rateBadge).toHaveTextContent(
+      zhCN.actionCenter.failureCodeRateLimited,
+    );
+    expect(rateBadge).toHaveAttribute("title", "rate_limited");
+    expect(
+      screen.getByTestId("action-center-failure-code-model_not_offered"),
+    ).toHaveTextContent(zhCN.actionCenter.failureCodeModelNotOffered);
+    expect(
+      screen.getByTestId("action-center-failure-code-future_custom_fault"),
+    ).toHaveTextContent("Future Custom Fault");
+
+    expect(formatFailureCodeBadge("unclassified", translate)).toBe(
+      zhCN.actionCenter.failureCodeUnclassified,
+    );
+    expect(formatFailureCodeBadge("execution_failed", translate)).toBe(
+      zhCN.actionCenter.failureCodeExecutionFailed,
+    );
+    expect(formatFailureCodeBadge("interrupted", translate)).toBe(
+      zhCN.actionCenter.failureCodeInterrupted,
+    );
+    expect(formatWakeSource("interrupt_recovery", translate)).toBe(
+      zhCN.actionCenter.wakeSourceInterruptRecovery,
+    );
+    expect(formatWakeSource("restart_recovery", translate)).toBe(
+      zhCN.actionCenter.wakeSourceInterruptRecovery,
+    );
+    expect(formatLatestActivityStage("responding", translate)).toBe(
+      zhCN.actionCenter.activityStageResponding,
+    );
+    expect(formatLatestActivityStage("Checking CI on PR #731", translate)).toBe(
+      "Checking CI on PR #731",
+    );
   });
 });

@@ -85,6 +85,9 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   eventUpgradeApplyFailed: "Could not switch to event trigger.",
   eventUpgradeDismissFailed: "Could not save suggestion preference.",
   eventUpgradeRollbackFailed: "Could not roll back to the previous schedule.",
+  eventUpgradeUnknownSource: "connected source",
+  eventUpgradeExpandBanner: "Show details",
+  eventUpgradeCollapseBanner: "Collapse",
   roomUpgradeBannerTarget: "Automation “{name}”",
   prWatchAttempts: "{pr} · {attempt}/{max}",
   prWatchAwaitingPush: "Awaiting push",
@@ -96,6 +99,8 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   prWatchPausedDeadline: "Deadline reached",
   prWatchPausedOther: "Paused",
   fireStatusUnknown: "Unknown status",
+  unknownModeValue: "Other ({value})",
+  cadenceUnknown: "Unknown cadence",
   untitledAutomation: "Untitled automation",
   nextRunLabel: "Next",
   lastRunLabel: "Last",
@@ -148,6 +153,8 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   lookAroundOpenAgentSettings: "Full settings",
   lookAroundEnabledBadge: "Enabled",
   lookAroundDisabledBadge: "Paused",
+  lookAroundEnabledToast: "Look Around enabled.",
+  lookAroundPausedToast: "Look Around paused.",
   // Webhooks aggregation tab
   webhooksManageInApps: "Manage in Apps",
 });

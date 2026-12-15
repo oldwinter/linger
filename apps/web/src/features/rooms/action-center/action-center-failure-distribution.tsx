@@ -11,6 +11,7 @@ import {
   tenantUsageSummaryQueryOptions,
   type TenantUsageSummaryFilters,
 } from "@/features/usage-telemetry/usage-telemetry-queries";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import type { TenantFailedRoomRun } from "../use-room-activity";
@@ -35,7 +36,7 @@ const FAILURE_DISTRIBUTION_COLORS = [
 
 const WEEKLY_RANGE: TenantUsageSummaryFilters = { range: "7d" };
 
-function formatFailureCodeBadge(code: string): string {
+function formatUnknownFailureCode(code: string): string {
   const words = code
     .trim()
     .split(/[_\s]+/u)
@@ -44,6 +45,95 @@ function formatFailureCodeBadge(code: string): string {
   return words
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
     .join(" ");
+}
+
+export function formatFailureCodeBadge(code: string, t: Translate): string {
+  const normalized = code.trim().toLowerCase();
+  switch (normalized) {
+    case "rate_limited":
+    case "provider_rate_limited":
+    case "rate_limit":
+      return t(m.failureCodeRateLimited);
+    case "model_not_offered":
+    case "model_unavailable":
+    case "unsupported_model":
+      return t(m.failureCodeModelNotOffered);
+    case "execution_failed":
+    case "run_failed":
+    case "runtime_error":
+    case "internal_error":
+      return t(m.failureCodeExecutionFailed);
+    case "interrupted":
+    case "process_interrupted":
+    case "runner_restarted":
+      return t(m.failureCodeInterrupted);
+    case "unclassified":
+    case "unknown":
+      return t(m.failureCodeUnclassified);
+    case "auth_expired":
+    case "auth_failed":
+    case "unauthorized":
+    case "invalid_api_key":
+      return t(m.failureCodeAuthExpired);
+    case "context_overflow":
+    case "context_length_exceeded":
+      return t(m.failureCodeContextOverflow);
+    case "timeout":
+    case "timed_out":
+    case "deadline_exceeded":
+      return t(m.failureCodeTimeout);
+    case "network_error":
+    case "connection_lost":
+    case "upstream_unreachable":
+      return t(m.failureCodeNetworkError);
+    case "quota_exceeded":
+    case "quota_exhausted":
+    case "insufficient_quota":
+      return t(m.failureCodeQuotaExceeded);
+    case "computer_offline":
+    case "runner_offline":
+    case "daemon_offline":
+      return t(m.failureCodeComputerOffline);
+    case "tool_error":
+    case "tool_failed":
+      return t(m.failureCodeToolError);
+    case "canceled":
+    case "cancelled":
+      return t(m.failureCodeCanceled);
+    default:
+      return formatUnknownFailureCode(code);
+  }
+}
+
+/** Localizes bare runtime activity stage tokens (e.g. `responding`) while leaving free-form prose intact. */
+export function formatLatestActivityStage(
+  raw: string | null | undefined,
+  t: Translate,
+): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  switch (trimmed.toLowerCase()) {
+    case "responding":
+      return t(m.activityStageResponding);
+    case "thinking":
+      return t(m.activityStageThinking);
+    case "running":
+      return t(m.activityStageRunning);
+    case "queued":
+      return t(m.activityStageQueued);
+    case "planning":
+      return t(m.activityStagePlanning);
+    case "searching":
+      return t(m.activityStageSearching);
+    case "writing":
+      return t(m.activityStageWriting);
+    case "waiting_tool":
+    case "tool_running":
+      return t(m.activityStageWaitingTool);
+    default:
+      return raw;
+  }
 }
 
 function collectLocalFailureDistribution(
@@ -145,7 +235,7 @@ function ActionCenterFailureDistributionStrip({
     .slice(0, 5)
     .map((item, idx) => ({
       id: item.code,
-      label: formatFailureCodeBadge(item.code),
+      label: formatFailureCodeBadge(item.code, t),
       value: item.count,
       color:
         FAILURE_DISTRIBUTION_COLORS[idx % FAILURE_DISTRIBUTION_COLORS.length]!,
@@ -187,7 +277,7 @@ function ActionCenterFailureDistributionStrip({
             }
             title={item.code}
           >
-            <span>{formatFailureCodeBadge(item.code)}</span>
+            <span>{formatFailureCodeBadge(item.code, t)}</span>
             <span className="font-mono text-app-muted">{item.count}</span>
           </span>
         ))}

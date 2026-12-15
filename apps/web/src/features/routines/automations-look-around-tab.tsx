@@ -5,7 +5,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -18,19 +18,42 @@ import { agentLookAroundConfigQueryKey } from "../look-around/agent-look-around-
 import { agentLookAroundMessages as lm } from "@/features/look-around/agent-look-around.messages";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
+import { openPanelTabAndReveal } from "@/features/rooms/task-sidebar/panel-tab-store";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { routinesHubMessages as m } from "./routines-page.messages";
+import { RoutineSwitchTrack } from "./routines-shared";
 
 type LookAroundConfig = components["schemas"]["AgentLookAroundConfig"];
 
 const FOCUS_MAX_LEN = 1000;
+
+function formatCadencePresetLabel(
+  preset: string | null | undefined,
+  t: Translate,
+): string {
+  switch (preset) {
+    case "weekdays_4h":
+      return t(lm.presetWeekdays4h);
+    case "daily":
+      return t(lm.presetDaily);
+    case "custom_hours":
+      return t(lm.presetCustomHours);
+    default: {
+      const normalized = typeof preset === "string" ? preset.trim() : "";
+      return normalized
+        ? t(m.unknownModeValue, { value: normalized })
+        : t(m.cadenceUnknown);
+    }
+  }
+}
 
 export default function AutomationsLookAroundTab({
   agents,
@@ -44,6 +67,7 @@ export default function AutomationsLookAroundTab({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
+  const accountId = identityQuery.data?.account.id;
   const currentActorId = identityQuery.data?.actors.find(
     (actor) => actor.tenant_id === tenantId,
   )?.id;
@@ -86,6 +110,7 @@ export default function AutomationsLookAroundTab({
               agent.created_by?.id === currentActorId;
             return (
               <AgentLookAroundFocusCard
+                accountId={accountId}
                 agent={agent}
                 canEdit={canEdit}
                 directRoomId={directRoomByAgentId.get(agent.actor.id)?.id}
@@ -101,11 +126,13 @@ export default function AutomationsLookAroundTab({
 }
 
 function AgentLookAroundFocusCard({
+  accountId,
   agent,
   canEdit,
   directRoomId,
   tenantId,
 }: {
+  readonly accountId?: string;
   readonly agent: TeamHubTenantAgent;
   readonly canEdit: boolean;
   readonly directRoomId?: string;
@@ -119,6 +146,8 @@ function AgentLookAroundFocusCard({
   const focusErrorId = useId();
   const configKey = agentLookAroundConfigQueryKey(tenantId, agentId);
   const [focusDraft, setFocusDraft] = useState<string | null>(null);
+  const updatingRef = useRef(false);
+  const runningRef = useRef(false);
 
   const configQuery = useQuery({
     queryFn: () =>
@@ -146,7 +175,8 @@ function AgentLookAroundFocusCard({
       body,
     }: {
       body: components["schemas"]["AgentLookAroundConfigUpdateRequest"];
-      submittedDraft: string;
+      kind: "focus" | "toggle";
+      submittedDraft?: string;
     }) =>
       teamHubData(
         client.api.PATCH(
@@ -164,13 +194,27 @@ function AgentLookAroundFocusCard({
         tone: "danger",
       });
     },
+    onSettled: () => {
+      updatingRef.current = false;
+    },
     onSuccess: async (updated, variables) => {
       queryClient.setQueryData(configKey, updated);
-      // Only clear the draft if the user has not typed newer input while saving.
-      setFocusDraft((current) =>
-        current === variables.submittedDraft ? null : current,
-      );
-      showToast({ message: t(m.lookAroundFocusSaved), tone: "success" });
+      if (variables.kind === "focus") {
+        // Only clear the draft if the user has not typed newer input while saving.
+        setFocusDraft((current) =>
+          current === variables.submittedDraft ? null : current,
+        );
+        showToast({ message: t(m.lookAroundFocusSaved), tone: "success" });
+      } else {
+        showToast({
+          message: t(
+            updated.enabled
+              ? m.lookAroundEnabledToast
+              : m.lookAroundPausedToast,
+          ),
+          tone: "neutral",
+        });
+      }
       await queryClient.invalidateQueries({ queryKey: configKey });
     },
   });
@@ -192,6 +236,9 @@ function AgentLookAroundFocusCard({
         tone: "danger",
       });
     },
+    onSettled: () => {
+      runningRef.current = false;
+    },
     onSuccess: async (receipt) => {
       if (receipt.config) {
         queryClient.setQueryData(configKey, receipt.config);
@@ -210,21 +257,27 @@ function AgentLookAroundFocusCard({
       className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 shadow-town-sm"
       data-testid={`automations-look-around-card-${agentId}`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex flex-nowrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <ActorAvatar
             actorId={agent.actor.id}
             kind={agent.actor.kind}
             name={agent.actor.display_name}
             size="sm"
           />
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <h3 className="truncate text-sm font-medium text-foreground">
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h3
+                className="min-w-0 truncate text-sm font-medium text-foreground"
+                title={agent.actor.display_name}
+              >
                 {agent.actor.display_name}
               </h3>
               {config ? (
-                <StatusPill tone={config.enabled ? "success" : "neutral"}>
+                <StatusPill
+                  className="shrink-0"
+                  tone={config.enabled ? "success" : "neutral"}
+                >
                   {config.enabled
                     ? t(m.lookAroundEnabledBadge)
                     : t(m.lookAroundDisabledBadge)}
@@ -232,18 +285,42 @@ function AgentLookAroundFocusCard({
               ) : null}
             </div>
             {config ? (
-              <p className="text-[11px] text-muted-foreground">
-                {config.cadence_preset === "weekdays_4h"
-                  ? t(lm.presetWeekdays4h)
-                  : config.cadence_preset === "daily"
-                    ? t(lm.presetDaily)
-                    : t(lm.presetCustomHours)}
+              <p className="truncate text-[11px] text-muted-foreground">
+                {formatCadencePresetLabel(config.cadence_preset, t)}
               </p>
             ) : null}
           </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {canEdit && config ? (
+            <button
+              aria-checked={config.enabled}
+              aria-label={t(lm.toggleLabel)}
+              className="group relative inline-flex h-7 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+              data-testid={`automations-look-around-toggle-${agentId}`}
+              disabled={updateMutation.isPending}
+              onClick={() => {
+                if (
+                  !canEdit ||
+                  updatingRef.current ||
+                  updateMutation.isPending
+                ) {
+                  return;
+                }
+                updatingRef.current = true;
+                updateMutation.mutate({
+                  body: { enabled: !config.enabled },
+                  kind: "toggle",
+                });
+              }}
+              role="switch"
+              title={t(lm.toggleLabel)}
+              type="button"
+            >
+              <RoutineSwitchTrack enabled={config.enabled} />
+            </button>
+          ) : null}
           {canEdit ? (
             <Button
               disabled={
@@ -253,7 +330,14 @@ function AgentLookAroundFocusCard({
               }
               loading={runNowMutation.isPending}
               onClick={() => {
-                if (!canEdit) return;
+                if (
+                  !canEdit ||
+                  runningRef.current ||
+                  runNowMutation.isPending
+                ) {
+                  return;
+                }
+                runningRef.current = true;
                 runNowMutation.mutate();
               }}
               size="compact"
@@ -266,7 +350,19 @@ function AgentLookAroundFocusCard({
           ) : null}
           {agentHref ? (
             <Link
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => {
+                if (!accountId || !directRoomId) return;
+                openPanelTabAndReveal(
+                  { accountId, roomId: directRoomId, tenantId },
+                  {
+                    actorId: agentId,
+                    agentInfoTab: "look-around",
+                    kind: "agentInfo",
+                    title: agent.actor.display_name,
+                  },
+                );
+              }}
               to={agentHref}
             >
               <span>{t(m.lookAroundOpenAgentSettings)}</span>
@@ -346,13 +442,22 @@ function AgentLookAroundFocusCard({
                 }
                 loading={updateMutation.isPending}
                 onClick={() => {
-                  if (!canEdit || isFocusTooLong) return;
+                  if (
+                    !canEdit ||
+                    isFocusTooLong ||
+                    updatingRef.current ||
+                    updateMutation.isPending
+                  ) {
+                    return;
+                  }
+                  updatingRef.current = true;
                   const submittedDraft = currentFocus;
                   const submittedTrimmed = submittedDraft.trim();
                   updateMutation.mutate({
                     body: submittedTrimmed
                       ? { focus_prompt: submittedTrimmed }
                       : { clear_focus_prompt: true },
+                    kind: "focus",
                     submittedDraft,
                   });
                 }}

@@ -951,10 +951,20 @@ function VoiceCompanionPageContent({
                   aria-hidden="true"
                   className="size-1.5 shrink-0 rounded-full bg-app-success"
                 />
-                <span>{t(m.localPrivacyBadge)}</span>
+                <span>
+                  {t(
+                    effectiveTab === "world-radio"
+                      ? m.worldRadioPrivacyBadge
+                      : m.localPrivacyBadge,
+                  )}
+                </span>
               </span>
               <span className="min-w-0 text-app-muted [overflow-wrap:anywhere]">
-                {t(m.localPrivacyDetail)}
+                {t(
+                  effectiveTab === "world-radio"
+                    ? m.worldRadioPrivacyDetail
+                    : m.localPrivacyDetail,
+                )}
               </span>
             </div>
           )}

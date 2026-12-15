@@ -26,6 +26,7 @@ export interface RoutineStats {
   readonly paused: number;
   readonly eventWait: number;
   readonly listeners: number;
+  readonly watching: number;
   readonly done: number;
 }
 
@@ -97,6 +98,7 @@ export function computeRoutineStats(
   let paused = 0;
   let eventWait = 0;
   let listeners = 0;
+  let watching = 0;
   let done = 0;
 
   for (const routine of routines) {
@@ -107,11 +109,17 @@ export function computeRoutineStats(
     } else {
       paused += 1;
     }
-    if (isEventWaitRoutine(routine)) {
+    const isWait = isEventWaitRoutine(routine);
+    const isListener =
+      isListenerRoutine(routine) || isEventListenerRoutine(routine);
+    if (isWait) {
       eventWait += 1;
     }
-    if (isListenerRoutine(routine) || isEventListenerRoutine(routine)) {
+    if (isListener) {
       listeners += 1;
+    }
+    if (routine.enabled && (isWait || isListener)) {
+      watching += 1;
     }
   }
 
@@ -121,6 +129,7 @@ export function computeRoutineStats(
     paused,
     eventWait,
     listeners,
+    watching,
     done,
   };
 }

@@ -45,9 +45,10 @@ describe("Shortcuts settings page", () => {
         expect(
           Array.from(row!.querySelectorAll("kbd"), (cap) => cap.textContent),
         ).toEqual(
-          shortcut.keys.other === undefined
-            ? [shortcut.keys.mac]
-            : [shortcut.keys.mac, shortcut.keys.other],
+          shortcut.keys.alternatives ??
+            (shortcut.keys.other === undefined
+              ? [shortcut.keys.mac]
+              : [shortcut.keys.mac, shortcut.keys.other]),
         );
       }
     }
@@ -323,6 +324,18 @@ describe("Shortcuts settings page", () => {
         }
       }
     }
+
+    // #1505: multi-key alternatives use localized zh-CN conjunction instead of raw English "or"
+    expect(screen.queryByText("Enter or Tab")).toBeNull();
+    expect(screen.queryByText("J or ↓")).toBeNull();
+    expect(screen.queryByText("K or ↑")).toBeNull();
+    const insertRow = screen
+      .getByText(zhCN.shortcutsSettings.actionInsertSuggestion)
+      .closest("div");
+    expect(insertRow?.querySelector("dd")?.textContent).toContain(
+      zhCN.shortcutsSettings.or,
+    );
+    expect(insertRow?.querySelector("dd")?.textContent).not.toMatch(/\bor\b/i);
   });
 
   it("remaps, cancels (disables), resets Quick Panel shortcut and updates Quick Ask thinking effort", async () => {

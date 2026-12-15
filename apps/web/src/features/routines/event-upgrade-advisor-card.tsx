@@ -1,5 +1,6 @@
 import { Pulse01Icon, Undo02Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -25,9 +26,23 @@ export function formatEventUpgradeReason(
   suggestion: TeamHubRoutineEventUpgradeSuggestion,
   t: Translate,
 ): string {
-  const source = suggestion.matched_target
-    ? `${suggestion.source_label} · ${suggestion.matched_target}`
-    : suggestion.source_label || suggestion.wait_event_key;
+  const sourceLabel =
+    typeof suggestion.source_label === "string"
+      ? suggestion.source_label.trim()
+      : "";
+  const matchedTarget =
+    typeof suggestion.matched_target === "string"
+      ? suggestion.matched_target.trim()
+      : "";
+  const waitEventKey =
+    typeof suggestion.wait_event_key === "string"
+      ? suggestion.wait_event_key.trim()
+      : "";
+  const sourceParts = [sourceLabel, matchedTarget].filter(Boolean);
+  const source =
+    sourceParts.length > 0
+      ? sourceParts.join(" · ")
+      : waitEventKey || t(m.eventUpgradeUnknownSource);
   const runs = Math.max(1, suggestion.estimated_daily_runs_saved ?? 1);
   const code: string = suggestion.reason_code;
   switch (code) {
@@ -58,9 +73,19 @@ export function useEventUpgradeActions({
 }) {
   const t = useT();
   const queryClient = useQueryClient();
+  // Synchronous per-routine mutex shared across apply, dismiss, inline rollback,
+  // and post-apply global toast rollback so same-tick double-clicks never fire
+  // competing requests against the same expected_revision.
+  const inFlightRoutineTokensRef = useRef<Map<string, symbol>>(new Map());
+
+  const releaseRoutineLock = (routineId: string, token: symbol) => {
+    if (inFlightRoutineTokensRef.current.get(routineId) === token) {
+      inFlightRoutineTokensRef.current.delete(routineId);
+    }
+  };
 
   const rollbackMutation = useMutation({
-    mutationFn: (routine: TeamHubRoutine) =>
+    mutationFn: ({ routine }: { routine: TeamHubRoutine; token: symbol }) =>
       teamHubData(
         client.api.POST("/v0/routines/{routineId}/event-upgrade/rollback", {
           params: { path: { routineId: routine.id } },
@@ -76,9 +101,13 @@ export function useEventUpgradeActions({
         tone: "danger",
       });
     },
-    onSuccess: async (saved) => {
+    onSettled: (_data, _error, { routine, token }) => {
+      releaseRoutineLock(routine.id, token);
+    },
+    onSuccess: async (saved, { token }) => {
       await invalidateRoutineQueries(queryClient, tenantId, saved.room_id);
       onMutated?.(saved);
+      releaseRoutineLock(saved.id, token);
       showToast({
         message: t(m.eventUpgradeRolledBackToast, {
           name: routineDisplayName(saved, t(m.untitledAutomation)),
@@ -88,8 +117,18 @@ export function useEventUpgradeActions({
     },
   });
 
+  const rollback = useCallback(
+    (routine: TeamHubRoutine) => {
+      if (inFlightRoutineTokensRef.current.has(routine.id)) return;
+      const token = Symbol("rollback");
+      inFlightRoutineTokensRef.current.set(routine.id, token);
+      rollbackMutation.mutate({ routine, token });
+    },
+    [rollbackMutation],
+  );
+
   const applyMutation = useMutation({
-    mutationFn: (routine: TeamHubRoutine) =>
+    mutationFn: ({ routine }: { routine: TeamHubRoutine; token: symbol }) =>
       teamHubData(
         client.api.POST("/v0/routines/{routineId}/event-upgrade/apply", {
           params: { path: { routineId: routine.id } },
@@ -105,14 +144,18 @@ export function useEventUpgradeActions({
         tone: "danger",
       });
     },
-    onSuccess: async (saved) => {
+    onSettled: (_data, _error, { routine, token }) => {
+      releaseRoutineLock(routine.id, token);
+    },
+    onSuccess: async (saved, { token }) => {
       await invalidateRoutineQueries(queryClient, tenantId, saved.room_id);
       onMutated?.(saved);
+      releaseRoutineLock(saved.id, token);
       showToast({
         action: saved.event_upgrade_rollback_available
           ? {
               label: t(m.eventUpgradeRollbackAction),
-              onClick: () => rollbackMutation.mutate(saved),
+              onClick: () => rollback(saved),
             }
           : undefined,
         durationMs: ROLLBACK_TOAST_MS,
@@ -125,7 +168,7 @@ export function useEventUpgradeActions({
   });
 
   const dismissMutation = useMutation({
-    mutationFn: (routine: TeamHubRoutine) =>
+    mutationFn: ({ routine }: { routine: TeamHubRoutine; token: symbol }) =>
       teamHubData(
         client.api.POST("/v0/routines/{routineId}/event-upgrade/dismiss", {
           params: { path: { routineId: routine.id } },
@@ -141,9 +184,13 @@ export function useEventUpgradeActions({
         tone: "danger",
       });
     },
-    onSuccess: async (saved) => {
+    onSettled: (_data, _error, { routine, token }) => {
+      releaseRoutineLock(routine.id, token);
+    },
+    onSuccess: async (saved, { token }) => {
       await invalidateRoutineQueries(queryClient, tenantId, saved.room_id);
       onMutated?.(saved);
+      releaseRoutineLock(saved.id, token);
       showToast({
         message: t(m.eventUpgradeDismissedToast, {
           name: routineDisplayName(saved, t(m.untitledAutomation)),
@@ -153,12 +200,32 @@ export function useEventUpgradeActions({
     },
   });
 
+  const apply = useCallback(
+    (routine: TeamHubRoutine) => {
+      if (inFlightRoutineTokensRef.current.has(routine.id)) return;
+      const token = Symbol("apply");
+      inFlightRoutineTokensRef.current.set(routine.id, token);
+      applyMutation.mutate({ routine, token });
+    },
+    [applyMutation],
+  );
+
+  const dismiss = useCallback(
+    (routine: TeamHubRoutine) => {
+      if (inFlightRoutineTokensRef.current.has(routine.id)) return;
+      const token = Symbol("dismiss");
+      inFlightRoutineTokensRef.current.set(routine.id, token);
+      dismissMutation.mutate({ routine, token });
+    },
+    [dismissMutation],
+  );
+
   return {
-    apply: applyMutation.mutate,
+    apply,
     applying: applyMutation.isPending,
-    dismiss: dismissMutation.mutate,
+    dismiss,
     dismissing: dismissMutation.isPending,
-    rollback: rollbackMutation.mutate,
+    rollback,
     rollingBack: rollbackMutation.isPending,
   };
 }

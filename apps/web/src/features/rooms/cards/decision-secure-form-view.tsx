@@ -9,7 +9,7 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -29,23 +29,24 @@ import type {
 } from "./room-message-card-contract";
 import { secureFormMessages as m } from "./secure-form.messages";
 
-type SecureFormFieldType =
-  | "username"
-  | "password"
-  | "totp"
-  | "email"
-  | "phone"
-  | "text"
-  | "secret";
+const UNMASKED_FIELD_TYPES = new Set<string>([
+  "username",
+  "email",
+  "phone",
+  "text",
+]);
 
-function isMaskedFieldType(fieldType: SecureFormFieldType): boolean {
-  return (
-    fieldType === "password" || fieldType === "secret" || fieldType === "totp"
-  );
+/**
+ * Fail-closed masking: only explicitly allowlisted non-secret field types
+ * render as plaintext; unknown forward field_type enums (e.g. "cvv_pin")
+ * default to masked password inputs.
+ */
+function isMaskedFieldType(fieldType: string | undefined): boolean {
+  return !UNMASKED_FIELD_TYPES.has(fieldType ?? "");
 }
 
 function htmlInputType(
-  fieldType: SecureFormFieldType,
+  fieldType: string | undefined,
   revealed: boolean,
 ): string {
   if (isMaskedFieldType(fieldType)) {
@@ -82,13 +83,26 @@ export function SecureFormDecision({
   const saveToVaultId = useId();
   const bridge =
     bridgeOverride !== undefined ? bridgeOverride : desktopCredentialVault();
-  const owner = currentActorId === card.decision_owner.id;
-  const view = card.secure_form;
-  const targetDomain = view?.target_domain ?? "";
-  const fields = view?.fields ?? [];
+  const owner =
+    Boolean(currentActorId) && currentActorId === card.decision_owner?.id;
+  const view =
+    card.secure_form && typeof card.secure_form === "object"
+      ? card.secure_form
+      : null;
+  const targetDomain =
+    typeof view?.target_domain === "string" ? view.target_domain.trim() : "";
+  const fields = Array.isArray(view?.fields)
+    ? view.fields.filter(
+        (field): field is NonNullable<typeof view>["fields"][number] =>
+          Boolean(field) &&
+          typeof field === "object" &&
+          typeof (field as { id?: unknown }).id === "string",
+      )
+    : [];
   const allowSaveToVault = view?.allow_save_to_vault !== false;
 
-  const [values, setValues] = useState<Record<string, string>>({});
+  const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const submittingRef = useRef(false);
   const [revealedFields, setRevealedFields] = useState<Record<string, boolean>>(
     {},
   );
@@ -100,10 +114,20 @@ export function SecureFormDecision({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  // Wipe local input state on unmount.
+  const clearInputElements = () => {
+    for (const el of Object.values(inputRefs.current)) {
+      if (el) el.value = "";
+    }
+    setRevealedFields({});
+  };
+
+  // Wipe DOM input values on unmount.
   useEffect(() => {
+    const refs = inputRefs.current;
     return () => {
-      setValues({});
+      for (const el of Object.values(refs)) {
+        if (el) el.value = "";
+      }
       setRevealedFields({});
     };
   }, []);
@@ -117,7 +141,19 @@ export function SecureFormDecision({
     void bridge
       .list({ domain: targetDomain })
       .then((items) => {
-        if (!cancelled) setMatchingEntries(items);
+        if (cancelled) return;
+        const normalized = Array.isArray(items)
+          ? items.filter(
+              (item): item is CredentialVaultEntrySummary =>
+                Boolean(item) &&
+                typeof item === "object" &&
+                typeof (item as Partial<CredentialVaultEntrySummary>)
+                  .vault_ref === "string" &&
+                typeof (item as Partial<CredentialVaultEntrySummary>).title ===
+                  "string",
+            )
+          : [];
+        setMatchingEntries(normalized);
       })
       .catch(() => {
         if (!cancelled) setMatchingEntries([]);
@@ -128,20 +164,29 @@ export function SecureFormDecision({
   }, [bridge, card.status, owner, targetDomain]);
 
   async function submitLocalFill(existingVaultRef?: string) {
-    if (!bridge || !view || busy) return;
+    if (!bridge || !view || !targetDomain || submittingRef.current || busy) {
+      return;
+    }
+    const snapshotValues: Record<string, string> = {};
     if (!existingVaultRef) {
+      for (const field of fields) {
+        snapshotValues[field.id] = inputRefs.current[field.id]?.value ?? "";
+      }
       const missing = fields.some(
-        (field) => field.required && !(values[field.id] ?? "").trim(),
+        (field) => field.required && !(snapshotValues[field.id] ?? "").trim(),
       );
       if (missing) {
+        for (const key of Object.keys(snapshotValues)) {
+          snapshotValues[key] = "";
+        }
         setError(t(m.missingRequired));
         return;
       }
     }
 
+    submittingRef.current = true;
     setBusy(true);
     setError("");
-    const snapshotValues = { ...values };
     try {
       const fillResult = await bridge.submitSecureForm({
         decision_id: card.decision_id,
@@ -166,9 +211,8 @@ export function SecureFormDecision({
         ...(view.vault_kind ? { vault_kind: view.vault_kind } : {}),
       });
 
-      // Immediately clear typed values from component state before settling.
-      setValues({});
-      setRevealedFields({});
+      // Immediately clear typed DOM values before settling.
+      clearInputElements();
 
       await onDecision({
         decision: fillResult.status,
@@ -180,11 +224,13 @@ export function SecureFormDecision({
           : {}),
       });
     } catch (cause) {
+      clearInputElements();
       setError(errorMessage(cause));
     } finally {
       for (const key of Object.keys(snapshotValues)) {
         snapshotValues[key] = "";
       }
+      submittingRef.current = false;
       setBusy(false);
     }
   }
@@ -195,11 +241,11 @@ export function SecureFormDecision({
   }
 
   async function handleDecline() {
-    if (busy) return;
+    if (submittingRef.current || busy) return;
+    submittingRef.current = true;
     setBusy(true);
     setError("");
-    setValues({});
-    setRevealedFields({});
+    clearInputElements();
     try {
       await onDecision({
         decision: "deny",
@@ -210,6 +256,7 @@ export function SecureFormDecision({
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   }
@@ -230,7 +277,9 @@ export function SecureFormDecision({
         />
         <div className="flex min-w-0 flex-col gap-0.5">
           <p className="font-medium text-foreground">
-            {t(m.trustBanner, { domain: targetDomain })}
+            {targetDomain
+              ? t(m.trustBanner, { domain: targetDomain })
+              : t(m.trustBannerFallback)}
           </p>
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             {t(m.trustSubline)}
@@ -241,7 +290,41 @@ export function SecureFormDecision({
       {settled ? (
         <CardDone icon={settled.icon} text={settled.text} tone={settled.tone} />
       ) : owner ? (
-        !bridge ? (
+        !view || !targetDomain ? (
+          <div
+            className="flex flex-col gap-2.5 rounded-xl border border-border bg-muted/30 p-3 text-xs"
+            data-secure-form-unavailable="true"
+            role="alert"
+          >
+            <div className="flex items-start gap-2">
+              <Icon
+                className="mt-0.5 shrink-0 text-muted-foreground"
+                icon={AlertCircleIcon}
+                size={15}
+              />
+              <div>
+                <p className="font-medium text-foreground">
+                  {t(m.unavailableTitle)}
+                </p>
+                <p className="mt-0.5 text-muted-foreground">
+                  {t(m.unavailableBody)}
+                </p>
+              </div>
+            </div>
+            <CardActions>
+              <Button
+                data-voice-risk="confirm"
+                disabled={busy}
+                onClick={() => void handleDecline()}
+                size="large"
+                tone="subtle"
+                type="button"
+              >
+                {t(m.declineAction)}
+              </Button>
+            </CardActions>
+          </div>
+        ) : !bridge ? (
           <div
             className="flex flex-col gap-2.5 rounded-xl border border-border bg-muted/30 p-3 text-xs"
             data-secure-form-desktop-required="true"
@@ -326,16 +409,13 @@ export function SecureFormDecision({
                         data-1p-ignore="true"
                         data-secure-form-field={field.id}
                         disabled={busy}
-                        onChange={(event) =>
-                          setValues((prev) => ({
-                            ...prev,
-                            [field.id]: event.target.value,
-                          }))
-                        }
                         placeholder={field.placeholder}
+                        ref={(el) => {
+                          inputRefs.current[field.id] = el;
+                        }}
                         required={Boolean(field.required)}
+                        spellCheck={false}
                         type={htmlInputType(field.field_type, revealed)}
-                        value={values[field.id] ?? ""}
                       />
                       {masked ? (
                         <button

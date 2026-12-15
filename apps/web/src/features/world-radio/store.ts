@@ -1142,6 +1142,7 @@ export function importWorldRadioPlaylistText(rawText: string): number {
 export async function applyWorldRadioAiTunePrompt(
   prompt: string,
 ): Promise<boolean> {
+  if (state.aiTuneBusy) return false;
   const trimmed = prompt.trim();
   if (!trimmed) {
     clearWorldRadioAiTune();
@@ -1210,6 +1211,15 @@ export function clearWorldRadioAiTune(): void {
 export async function translateWorldRadioRecent15s(
   targetLanguage?: string,
 ): Promise<WorldRadioTranslationResult> {
+  if (state.translationBusy) {
+    return (
+      state.lastTranslation ?? {
+        ok: false,
+        unavailableReason: "busy",
+        capturedAtMs: Date.now(),
+      }
+    );
+  }
   const lang = (targetLanguage ?? getLanguage()).trim() || "zh-CN";
   setState({ translationBusy: true });
   const nowMs = Date.now();

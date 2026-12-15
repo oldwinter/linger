@@ -113,10 +113,16 @@ describe("Briefing World Radio responsive layout (#1156)", () => {
       "World Radio",
     ]);
 
-    // Switching to World Radio mounts the embedded stage and all 5 dock playback controls.
+    // Switching to World Radio mounts the embedded stage and updates the header privacy badge truthfully (#1477).
     fireEvent.click(screen.getByRole("tab", { name: "World Radio" }));
     const stage = await screen.findByTestId("world-radio-stage");
     expect(stage).toHaveClass("wr-stage", "wr-stage--embedded");
+    expect(screen.getByTestId("local-only-privacy-badge")).toHaveTextContent(
+      "Receive-only stream — Zero cloud upload",
+    );
+    expect(
+      screen.getByTestId("local-only-privacy-badge"),
+    ).not.toHaveTextContent("100% Local Audio");
     expect(screen.getByTestId("world-radio-roam-next")).toBeVisible();
     expect(
       screen.getByRole("button", { name: /station to favorites/i }),

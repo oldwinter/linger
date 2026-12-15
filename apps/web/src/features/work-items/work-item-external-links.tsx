@@ -129,6 +129,10 @@ export function formatWakeSource(source: string, t: Translate): string {
         return t(m.wakeSourceSchedule);
       case "webhook":
         return t(m.wakeSourceWebhook);
+      case "interrupt_recovery":
+      case "restart_recovery":
+      case "process_interrupted":
+        return t(m.wakeSourceInterruptRecovery);
       case "email":
       case "mail":
         return t(m.wakeSourceEmail);

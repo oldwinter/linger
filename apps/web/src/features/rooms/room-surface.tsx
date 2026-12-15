@@ -120,6 +120,7 @@ import {
 import { useRoomPresence } from "./use-room-presence";
 import { readPanelTabState } from "./task-sidebar/panel-tab-store";
 import {
+  PANEL_COLLECTION_TAB_IDS,
   PANEL_COLLECTION_TAB_TITLES,
   panelTabKey,
   type PanelTabScope,
@@ -597,6 +598,8 @@ function RoomSurfaceContent({
     void reportedActiveTabId;
     return readPanelTabState(scope).activeTabId;
   }, [panelTabRevision, reportedActiveTabId, scope]);
+  const routinesPanelVisible =
+    panelVisible && activePanelTabId === PANEL_COLLECTION_TAB_IDS.routines;
   const detailOpen = Boolean(legacyProfileActor) || panelVisible;
   const closeProfile = useCallback(() => {
     setSearchParams((current) => roomProfileSearchParams(current));
@@ -981,7 +984,9 @@ function RoomSurfaceContent({
 
               {/* A layout-neutral wrapper; the desktop app draws it as a card. */}
               <div className="room-surface-card flex min-h-0 min-w-0 flex-1 flex-col">
-                {room.participation !== "left" && !room.archived_at ? (
+                {room.participation !== "left" &&
+                !room.archived_at &&
+                !routinesPanelVisible ? (
                   <Suspense fallback={null}>
                     <LazyRoomEventUpgradeBanner
                       client={client}

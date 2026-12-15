@@ -1,6 +1,6 @@
 import { ViewIcon, ViewOffIcon } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -52,21 +52,39 @@ export function CredentialVaultEntryDialog({
   const isEditing = editingEntry !== null;
 
   const [kind, setKind] = useState<CredentialVaultKind>(
-    editingEntry?.kind ?? "login",
+    editingEntry?.kind === "login" ||
+      editingEntry?.kind === "totp" ||
+      editingEntry?.kind === "contact"
+      ? editingEntry.kind
+      : "login",
   );
-  const [title, setTitle] = useState(editingEntry?.title ?? "");
-  const [vaultRef, setVaultRef] = useState(editingEntry?.vault_ref ?? "");
+  const [title, setTitle] = useState(
+    typeof editingEntry?.title === "string" ? editingEntry.title : "",
+  );
+  const [vaultRef, setVaultRef] = useState(
+    typeof editingEntry?.vault_ref === "string" ? editingEntry.vault_ref : "",
+  );
   const [domainsText, setDomainsText] = useState(
-    editingEntry?.domains.join(", ") ?? "",
+    Array.isArray(editingEntry?.domains)
+      ? editingEntry.domains
+          .filter((d): d is string => typeof d === "string")
+          .join(", ")
+      : "",
   );
   const [tagsText, setTagsText] = useState(
-    editingEntry?.tags?.join(", ") ?? "",
+    Array.isArray(editingEntry?.tags)
+      ? editingEntry.tags
+          .filter((tag): tag is string => typeof tag === "string")
+          .join(", ")
+      : "",
   );
   const [username, setUsername] = useState(initialUsername ?? "");
-  const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [totpInput, setTotpInput] = useState("");
   const [showTotp, setShowTotp] = useState(false);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const totpInputRef = useRef<HTMLInputElement | null>(null);
+  const secretInputsRef = useRef<Set<HTMLInputElement>>(new Set());
+  const savingRef = useRef(false);
   const [totpDigits, setTotpDigits] = useState<6 | 8>(
     editingEntry?.totp_digits === 8 ? 8 : 6,
   );
@@ -91,16 +109,28 @@ export function CredentialVaultEntryDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const clearSecretInputs = () => {
+    if (passwordInputRef.current) passwordInputRef.current.value = "";
+    if (totpInputRef.current) totpInputRef.current.value = "";
+    for (const el of secretInputsRef.current) {
+      el.value = "";
+    }
+  };
+
   useEffect(() => {
+    const inputs = secretInputsRef.current;
     return () => {
-      setPassword("");
-      setTotpInput("");
+      for (const el of inputs) {
+        el.value = "";
+      }
+      inputs.clear();
     };
   }, []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (savingRef.current || busy) return;
+    savingRef.current = true;
     setError(null);
 
     const parsedDomains = domainsText
@@ -111,6 +141,8 @@ export function CredentialVaultEntryDialog({
       .split(/[\n,]+/u)
       .map((item) => item.trim())
       .filter(Boolean);
+    const currentPassword = passwordInputRef.current?.value ?? "";
+    const currentTotpInput = totpInputRef.current?.value ?? "";
 
     const input: CredentialVaultSaveInput = {
       ...(vaultRef.trim() ? { vault_ref: vaultRef.trim().toLowerCase() } : {}),
@@ -122,12 +154,14 @@ export function CredentialVaultEntryDialog({
       ...(kind === "login"
         ? {
             ...(username.trim() ? { username: username.trim() } : {}),
-            ...(password ? { password } : {}),
+            ...(currentPassword ? { password: currentPassword } : {}),
           }
         : {}),
       ...(kind === "totp"
         ? {
-            ...(totpInput.trim() ? { totp_input: totpInput.trim() } : {}),
+            ...(currentTotpInput.trim()
+              ? { totp_input: currentTotpInput.trim() }
+              : {}),
             totp_digits: totpDigits,
             totp_period: totpPeriod,
             totp_algorithm: totpAlgorithm,
@@ -148,12 +182,13 @@ export function CredentialVaultEntryDialog({
     setBusy(true);
     try {
       await onSave(input);
-      setPassword("");
-      setTotpInput("");
+      clearSecretInputs();
       onClose();
     } catch (cause) {
+      clearSecretInputs();
       setError(errorMessage(cause));
     } finally {
+      savingRef.current = false;
       setBusy(false);
     }
   }
@@ -327,13 +362,17 @@ export function CredentialVaultEntryDialog({
                 <input
                   autoComplete="new-password"
                   className="h-9 w-full rounded-lg border border-border bg-background pr-9 pl-3 font-mono text-sm text-foreground focus:border-ring focus:outline-none"
+                  data-1p-ignore="true"
                   disabled={busy}
-                  onChange={(event) => setPassword(event.target.value)}
                   placeholder={
                     isEditing ? t(m.placeholderPasswordKeep) : undefined
                   }
+                  ref={(el) => {
+                    passwordInputRef.current = el;
+                    if (el) secretInputsRef.current.add(el);
+                  }}
+                  spellCheck={false}
                   type={showPassword ? "text" : "password"}
-                  value={password}
                 />
                 <button
                   aria-label={
@@ -367,16 +406,20 @@ export function CredentialVaultEntryDialog({
                 <input
                   autoComplete="off"
                   className="h-9 w-full rounded-lg border border-border bg-background pr-9 pl-3 font-mono text-xs text-foreground focus:border-ring focus:outline-none"
+                  data-1p-ignore="true"
                   disabled={busy}
-                  onChange={(event) => setTotpInput(event.target.value)}
                   placeholder={
                     isEditing
                       ? t(m.placeholderTotpKeep)
                       : t(m.placeholderTotpInput)
                   }
+                  ref={(el) => {
+                    totpInputRef.current = el;
+                    if (el) secretInputsRef.current.add(el);
+                  }}
                   required={!isEditing}
+                  spellCheck={false}
                   type={showTotp ? "text" : "password"}
-                  value={totpInput}
                 />
                 <button
                   aria-label={

@@ -7,6 +7,25 @@ import { cn } from "@/lib/cn";
 export { DrawerRoomAvatar as RoutineRoomAvatar } from "@/features/rooms/action-center/action-center-room-avatar";
 export { routinesMessages } from "@/features/rooms/task-sidebar/routines.messages";
 
+export function RoutineSwitchTrack({ enabled }: { readonly enabled: boolean }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "relative inline-flex h-4 w-7 items-center rounded-full shadow-sm transition-colors duration-150 group-focus-visible:ring-2 group-focus-visible:ring-ring group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-card motion-reduce:transition-none",
+        enabled ? "bg-primary" : "bg-input",
+      )}
+    >
+      <span
+        className={cn(
+          "inline-block size-3 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none",
+          enabled ? "translate-x-3.5" : "translate-x-0.5",
+        )}
+      />
+    </span>
+  );
+}
+
 export function RoutineMonoChip({
   as = "code",
   children,

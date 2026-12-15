@@ -4,7 +4,7 @@ import {
   CommandLineIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { type ReactNode, useId, useMemo, useState } from "react";
+import { type ReactNode, useId, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -54,6 +54,7 @@ import {
   type RunsInModeValue,
   validateCronExpressionClient,
   validateOrchestrationModes,
+  waitEventSourceLabel,
 } from "./routine-cadence";
 import {
   DIALOG_FIELD_CLASS as FIELD,
@@ -339,6 +340,8 @@ export default function RoutineDialogContent({
       ? normalizeGitHubPrReference(draft.watchPr)
       : null;
 
+  const mutatingRef = useRef(false);
+
   const save = useMutation({
     mutationFn: async () => {
       const trimmedModel = draft.modelOverride.trim();
@@ -598,6 +601,9 @@ export default function RoutineDialogContent({
       return onSaved(saved);
     },
     onError: fail(m.saveFailed),
+    onSettled: () => {
+      mutatingRef.current = false;
+    },
   });
 
   const remove = useMutation({
@@ -613,6 +619,9 @@ export default function RoutineDialogContent({
       setConfirmingDelete(false);
       fail(m.deleteFailed)(cause);
     },
+    onSettled: () => {
+      mutatingRef.current = false;
+    },
   });
 
   const runNow = useMutation({
@@ -626,6 +635,9 @@ export default function RoutineDialogContent({
     },
     onSuccess: () => onSaved(),
     onError: fail(m.runFailed),
+    onSettled: () => {
+      mutatingRef.current = false;
+    },
   });
 
   const busy = save.isPending || remove.isPending || runNow.isPending;
@@ -740,7 +752,11 @@ export default function RoutineDialogContent({
         : t(m.modeWatchPr)
       : cadence
         ? cadenceLabel(cadence, t)
-        : t(m.chooseTime);
+        : draft.mode === "once_wait"
+          ? t(m.waitEventPreviewHint, {
+              source: waitEventSourceLabel(draft.waitEventSource, t),
+            })
+          : t(m.chooseTime);
 
   const modeTabs: readonly SegmentedTab<PrimaryModeTab>[] = useMemo(
     () => [
@@ -776,7 +792,8 @@ export default function RoutineDialogContent({
                   disabled={busy}
                   loading={remove.isPending}
                   onClick={() => {
-                    if (busy) return;
+                    if (mutatingRef.current || busy) return;
+                    mutatingRef.current = true;
                     setError(null);
                     remove.mutate();
                   }}
@@ -819,7 +836,8 @@ export default function RoutineDialogContent({
               disabled={busy || isDirty}
               loading={runNow.isPending}
               onClick={() => {
-                if (busy || isDirty) return;
+                if (mutatingRef.current || busy || isDirty) return;
+                mutatingRef.current = true;
                 setError(null);
                 runNow.mutate();
               }}
@@ -856,7 +874,8 @@ export default function RoutineDialogContent({
         id={formId}
         onSubmit={(event) => {
           event.preventDefault();
-          if (busy) return;
+          if (mutatingRef.current || busy) return;
+          mutatingRef.current = true;
           setError(null);
           save.mutate();
         }}

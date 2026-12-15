@@ -6,6 +6,8 @@ export interface KeyboardShortcut {
   /** What pressing the keys does. */
   action: string;
   keys: {
+    /** Optional list of alternative keys on the same platform (rendered with localized "or"). */
+    alternatives?: readonly string[];
     /** The keys on macOS, named as the app names its modifier keys. */
     mac: string;
     /** The keys elsewhere, set only when another platform differs. */
@@ -145,7 +147,7 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
       },
       {
         action: "Insert the highlighted suggestion",
-        keys: { mac: "Enter or Tab" },
+        keys: { alternatives: ["Enter", "Tab"], mac: "Enter / Tab" },
       },
       {
         action: "Dismiss the suggestions",
@@ -178,11 +180,11 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
       },
       {
         action: "Select the next Work Item card",
-        keys: { mac: "J or ↓" },
+        keys: { alternatives: ["J", "↓"], mac: "J / ↓" },
       },
       {
         action: "Select the previous Work Item card",
-        keys: { mac: "K or ↑" },
+        keys: { alternatives: ["K", "↑"], mac: "K / ↑" },
       },
       {
         action: "Peek the selected Work Item card",
@@ -248,7 +250,11 @@ export function filterKeyboardShortcutGroups(
       (shortcut) =>
         shortcut.action.toLowerCase().includes(needle) ||
         shortcut.keys.mac.toLowerCase().includes(needle) ||
-        (shortcut.keys.other?.toLowerCase().includes(needle) ?? false),
+        (shortcut.keys.other?.toLowerCase().includes(needle) ?? false) ||
+        (shortcut.keys.alternatives?.some((alt) =>
+          alt.toLowerCase().includes(needle),
+        ) ??
+          false),
     );
     if (shortcuts.length > 0) {
       filtered.push({ ...group, shortcuts });

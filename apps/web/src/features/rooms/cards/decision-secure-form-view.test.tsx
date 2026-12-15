@@ -376,4 +376,180 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
       ),
     ).toBeTruthy();
   });
+
+  it("survives null bridge.list, [null] entries, null decision_owner, [null] fields, and null secure_form (#1552)", async () => {
+    const bridge = makeMockBridge({
+      list: vi.fn(async () => null as never),
+    });
+    const v1 = render(
+      <SecureFormDecision
+        bridgeOverride={bridge}
+        card={makeSecureFormCard({
+          decision_owner: null as never,
+          secure_form: {
+            ...makeSecureFormCard().secure_form!,
+            fields: [
+              null as never,
+              makeSecureFormCard().secure_form!.fields[0]!,
+            ],
+          },
+        })}
+        currentActorId={owner.id}
+        messageId="msg_chaos_1"
+        onDecision={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "These values will be filled directly into erp.acme.com. The assistant cannot see them.",
+      ),
+    ).toBeTruthy();
+    v1.unmount();
+
+    const listWithNull = makeMockBridge({
+      list: vi.fn(async () => [null as never]),
+    });
+    const v2 = render(
+      <SecureFormDecision
+        bridgeOverride={listWithNull}
+        card={makeSecureFormCard({
+          secure_form: {
+            ...makeSecureFormCard().secure_form!,
+            fields: [
+              null as never,
+              makeSecureFormCard().secure_form!.fields[1]!,
+            ],
+          },
+        })}
+        currentActorId={owner.id}
+        messageId="msg_chaos_2"
+        onDecision={vi.fn()}
+      />,
+    );
+    expect(await screen.findByLabelText(/Password/)).toBeTruthy();
+    v2.unmount();
+
+    render(
+      <SecureFormDecision
+        bridgeOverride={makeMockBridge()}
+        card={makeSecureFormCard({ secure_form: null as never })}
+        currentActorId={owner.id}
+        messageId="msg_chaos_3"
+        onDecision={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Secure form details unavailable")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fill directly/ })).toBeNull();
+  });
+
+  it("fail-closes unknown forward field_type, never writes secret to HTML value attribute, clears on submit error, and locks same-tick double-clicks (#1553)", async () => {
+    let rejectFill!: (reason?: unknown) => void;
+    let resolveDecline!: () => void;
+    const bridge = makeMockBridge({
+      list: vi.fn(async () => [
+        {
+          vault_ref: "vault_erp_saved",
+          kind: "login" as const,
+          title: "ERP Saved",
+          domains: ["erp.acme.com"],
+          allow_agent_read: false,
+          available_fields: ["username", "password"],
+          created_at: "2026-12-14T00:00:00Z",
+          updated_at: "2026-12-14T00:00:00Z",
+        },
+      ]),
+      submitSecureForm: vi.fn(
+        () =>
+          new Promise((_, reject) => {
+            rejectFill = reject;
+          }),
+      ),
+    });
+    const onDecision = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDecline = resolve;
+        }),
+    );
+
+    const card = makeSecureFormCard({
+      secure_form: {
+        ...makeSecureFormCard().secure_form!,
+        fields: [
+          {
+            id: "cvv_pin",
+            label: "Security PIN",
+            field_type: "cvv_pin" as never,
+            required: true,
+          },
+        ],
+      },
+    });
+
+    render(
+      <SecureFormDecision
+        bridgeOverride={bridge}
+        card={card}
+        currentActorId={owner.id}
+        messageId="msg_hardening"
+        onDecision={onDecision}
+      />,
+    );
+
+    // Unknown forward field_type defaults fail-closed to type="password" + spellCheck=false
+    const pinInput = screen.getByLabelText<HTMLInputElement>(/Security PIN/);
+    expect(pinInput.type).toBe("password");
+    expect(pinInput.getAttribute("spellcheck")).toBe("false");
+
+    const secretPin = "UltraSecretPin!9481";
+    fireEvent.change(pinInput, { target: { value: secretPin } });
+    // Secret MUST NOT be serialized into HTML value attribute / outerHTML
+    expect(pinInput.getAttribute("value")).toBeNull();
+    expect(document.documentElement.outerHTML).not.toContain(secretPin);
+
+    // Same-tick double-click submit fires bridge.submitSecureForm strictly once
+    const submitBtn = screen.getByRole("button", {
+      name: "Fill directly into erp.acme.com",
+    });
+    submitBtn.click();
+    submitBtn.click();
+    await waitFor(() =>
+      expect(bridge.submitSecureForm).toHaveBeenCalledTimes(1),
+    );
+
+    // On bridge failure, secret MUST be wiped from DOM input
+    rejectFill(new Error("DOM injection failed"));
+    expect(await screen.findByText("DOM injection failed")).toBeTruthy();
+    expect(pinInput.value).toBe("");
+
+    // Same-tick double-click quick-pick vault entry fires once
+    vi.mocked(bridge.submitSecureForm).mockClear();
+    let resolveQuick!: (v: { status: "filled" }) => void;
+    vi.mocked(bridge.submitSecureForm).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveQuick = resolve;
+        }),
+    );
+    const quickBtn = await screen.findByRole("button", {
+      name: "Use ERP Saved",
+    });
+    quickBtn.click();
+    quickBtn.click();
+    await waitFor(() =>
+      expect(bridge.submitSecureForm).toHaveBeenCalledTimes(1),
+    );
+    resolveQuick({ status: "filled" });
+    await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(1));
+    resolveDecline();
+    await waitFor(() => expect(quickBtn).not.toBeDisabled());
+
+    // Same-tick double-click Decline calls onDecision once
+    onDecision.mockClear();
+    const declineBtn = screen.getByRole("button", { name: "Decline" });
+    declineBtn.click();
+    declineBtn.click();
+    await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(1));
+    resolveDecline();
+  });
 });

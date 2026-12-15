@@ -661,10 +661,10 @@ export function RoutinesPage() {
                     {t(m.statPaused, { count: stats.paused })}
                   </span>
                 ) : null}
-                {stats.eventWait + stats.listeners > 0 ? (
+                {stats.watching > 0 ? (
                   <span className="inline-flex items-center rounded-full border border-border bg-card px-2.5 py-0.5">
                     {t(m.statWatching, {
-                      count: stats.eventWait + stats.listeners,
+                      count: stats.watching,
                     })}
                   </span>
                 ) : null}

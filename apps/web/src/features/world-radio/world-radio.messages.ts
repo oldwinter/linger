@@ -50,6 +50,10 @@ export const worldRadioMessages = defineMessages("worldRadio", {
   countryLockActive: "Locked to {country}",
   countryLockClear: "Unlock region",
   favoritesMapToggle: "Favorites map",
+  favoritesFilterAria: "Show favorite stations only ({count} saved)",
+  favoritesEmptyNotice:
+    "No favorite stations saved yet. Click the heart below to save the current station.",
+  favoritesShowAllAction: "Show all stations",
   favoritesCount: "{count} saved",
   exploredCountriesCount: "{count} countries explored",
 

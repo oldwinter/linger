@@ -711,8 +711,13 @@ export function HelperCreateEditDialog({
               {t(commonMessages.cancel)}
             </Button>
             <Button
+              disabled={mutation.isPending}
               loading={mutation.isPending}
-              onClick={() => mutation.mutate()}
+              onClick={() => {
+                if (submitPendingRef.current || mutation.isPending) return;
+                submitPendingRef.current = true;
+                mutation.mutate();
+              }}
               tone="primary"
               type="button"
             >

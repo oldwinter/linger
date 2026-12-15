@@ -108,6 +108,52 @@ describe("routines-model", () => {
       paused: 1,
       eventWait: 1,
       listeners: 1,
+      watching: 2,
+      done: 1,
+    });
+  });
+
+  it("counts only enabled event waits and listeners in watching stat (#1366)", () => {
+    const completedWait = makeRoutine({
+      id: "r-done-wait",
+      enabled: false,
+      last_fire_status: "event_triggered",
+      cadence: {
+        kind: "once_wait",
+        timezone: "UTC",
+        run_at: "2026-12-20T08:00:00Z",
+        wait_event_source: "quota_reset",
+        wait_event_key: "workitem_1",
+      },
+      next_run_at: undefined,
+    });
+    const pausedListener = makeRoutine({
+      id: "r-paused-listener",
+      enabled: false,
+      cadence: undefined,
+      listener: { app: "github" },
+      next_run_at: undefined,
+    });
+    const activeListener = makeRoutine({
+      id: "r-active-listener",
+      enabled: true,
+      cadence: undefined,
+      listener: { app: "gmail" },
+      next_run_at: undefined,
+    });
+
+    expect(
+      computeRoutineStats(
+        [completedWait, pausedListener, activeListener],
+        NOW_MS,
+      ),
+    ).toEqual({
+      total: 3,
+      active: 1,
+      paused: 1,
+      eventWait: 1,
+      listeners: 2,
+      watching: 1,
       done: 1,
     });
   });
@@ -389,6 +435,7 @@ describe("routines-model", () => {
       paused: 0,
       eventWait: 0,
       listeners: 1,
+      watching: 1,
       done: 0,
     });
 

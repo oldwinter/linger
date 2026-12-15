@@ -32,6 +32,7 @@ export const credentialVaultMessages = defineMessages("credentialVault", {
   kindLogin: "Website login",
   kindTotp: "2FA / TOTP",
   kindContact: "Contact & form",
+  kindUnknown: "Other credential",
   domainsLabel: "Bound domains",
   tagsLabel: "Tags",
   agentReadAllowed: "Assistant readable",

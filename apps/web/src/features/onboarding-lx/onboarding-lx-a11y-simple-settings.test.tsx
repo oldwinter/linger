@@ -279,4 +279,80 @@ describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and
     expect(status).toHaveTextContent(zhCN.chat.loadingConversationStatus);
     expect(status.textContent).not.toContain("Chat");
   });
+
+  it("portals OnboardingLxChecklistDrawer with inert/aria-hidden isolation, Tab focus trap, and a single Close guide button (#1505)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/me/phones", () => ({ items: [] }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function ChecklistTrigger() {
+      const onboarding = useOnboardingLx();
+      return (
+        <button
+          data-testid="open-checklist-trigger"
+          onClick={() => onboarding.setChecklistOpen(true)}
+          type="button"
+        >
+          Open checklist
+        </button>
+      );
+    }
+
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-northstar/settings/shortcuts"]}
+          >
+            <InterfaceContext
+              value={makeInterfaceContextValue({ simple: true })}
+            >
+              <OnboardingLxProvider
+                accountId="acct-checklist-a11y"
+                activeRoomId={undefined}
+                anotherMeRoomId="room-am"
+                inChat={false}
+                inert={false}
+                roomCount={1}
+                tenantId="tenant-northstar"
+              >
+                <ChecklistTrigger />
+              </OnboardingLxProvider>
+            </InterfaceContext>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const trigger = screen.getByTestId("open-checklist-trigger");
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const drawer = await screen.findByTestId("onboarding-lx-checklist-drawer");
+    expect(container).toHaveAttribute("aria-hidden", "true");
+    expect(container.inert).toBe(true);
+
+    // Exactly ONE accessible "Close guide" button (no duplicate backdrop button)
+    expect(screen.getAllByRole("button", { name: "Close guide" })).toHaveLength(
+      1,
+    );
+
+    // Tab wraps within the checklist drawer
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(drawer.contains(document.activeElement)).toBe(true);
+
+    // Escape closes drawer and restores background isolation
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("onboarding-lx-checklist-drawer"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(container).not.toHaveAttribute("aria-hidden");
+    expect(container.inert).toBe(false);
+  });
 });

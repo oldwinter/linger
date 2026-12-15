@@ -9,6 +9,7 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { HelperArchivedDialog } from "./helper-archived-dialog";
 import { HelperCreateEditDialog } from "./helper-create-edit-dialog";
 import type { HelperProfileSummary } from "./helper-model";
 
@@ -726,5 +727,121 @@ describe("HelperCreateEditDialog", () => {
     expect(instructions).toContain("never share draft URLs");
     expect(instructions).toContain("Never fabricate data, numbers, or sources");
     expect(instructions).toContain("Never change production files");
+  });
+
+  it("locks same-tick double-clicks on purpose conversion confirm and tolerates null archived helper names (#1384)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let patchCount = 0;
+    let resolvePatch!: (value: unknown) => void;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+      makeReadyComputerResponse(),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [],
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview",
+      () => ({
+        agent_actor_id: "actor-conv-1",
+        direct_room_id: "room-conv-1",
+        routines: [],
+        work_items: [],
+      }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      () => {
+        patchCount += 1;
+        return new Promise((resolve) => {
+          resolvePatch = resolve;
+        });
+      },
+    );
+
+    const view = render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms"]}>
+            <HelperCreateEditDialog
+              editTarget={{
+                actorId: "actor-conv-1",
+                archived: false,
+                configurationRevision: 2,
+                description: "Monitor release health daily",
+                expectation: "Daily digest at 09:00",
+                instructions: "Custom instructions",
+                isWorking: false,
+                name: "Release Monitor",
+                purpose: "ongoing",
+                roomId: "room-conv-1",
+              }}
+              enabledRoutines={[
+                {
+                  id: "rt-1",
+                  name: "Daily check",
+                  revision: 1,
+                },
+              ]}
+              mode="edit"
+              onClose={() => {}}
+              tenantId="t-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Ask anytime" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    const confirmDialog = await screen.findByTestId(
+      "helper-convert-confirm-dialog",
+    );
+    expect(confirmDialog).toBeVisible();
+
+    const confirmBtn = screen.getByRole("button", {
+      name: "Confirm change",
+    });
+    confirmBtn.click();
+    confirmBtn.click();
+    await waitFor(() => expect(patchCount).toBe(1));
+    resolvePatch({
+      actor: {
+        id: "actor-conv-1",
+        display_name: "Release Monitor",
+        kind: "agent",
+        tenant_id: "t-1",
+      },
+      configuration_revision: 3,
+    });
+    view.unmount();
+
+    // HelperArchivedDialog must not throw when item.name is null
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <HelperArchivedDialog
+              items={[
+                {
+                  actorId: "actor-null-name",
+                  canRestore: false,
+                  description: "Null name helper",
+                  name: null as unknown as string,
+                  roomId: "room-null",
+                },
+              ]}
+              onClose={() => {}}
+              onOpenHelper={() => {}}
+              tenantId="t-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "null name" } });
+    expect(screen.getByRole("button", { name: "View" })).toBeVisible();
   });
 });

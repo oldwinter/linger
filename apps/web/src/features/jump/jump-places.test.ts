@@ -237,4 +237,27 @@ describe("jump places", () => {
       .map((place) => place.id);
     expect(roomIds).toEqual(["room-room-null-name", "room-room-beta"]);
   });
+
+  it("filters archived Rooms and archived direct peers out of /jump (#1504)", () => {
+    const places = buildJumpPlaces({
+      meetings: [],
+      rooms: [
+        room("room-active", "Active Project"),
+        {
+          ...room("room-archived", "[Old] Archived Helper"),
+          archived_at: "2026-12-01T00:00:00Z",
+        },
+        {
+          ...room("room-archived-peer", "Chat", "direct"),
+          direct_peer_archived: true,
+        },
+      ],
+      tenantId: "tenant-1",
+    });
+
+    const roomIds = places
+      .filter((place) => place.id.startsWith("room-"))
+      .map((place) => place.id);
+    expect(roomIds).toEqual(["room-room-active"]);
+  });
 });
