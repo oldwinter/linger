@@ -65,7 +65,12 @@ import {
   RecurringEditor,
   WatchPrEditor,
 } from "./routine-dialog-editors";
+import {
+  EventUpgradeAdvisorCard,
+  EventUpgradeRollbackStrip,
+} from "@/features/routines/event-upgrade-advisor-card";
 import { deleteRoomRoutine } from "./routine-mutations";
+import { RoutineQuietContractFields } from "./routine-quiet-contract-fields";
 import { routinesMessages as m } from "./routines.messages";
 
 export interface RoutineDialogPrefill {
@@ -356,6 +361,8 @@ export default function RoutineDialogContent({
           pr: draft.watchPr.trim(),
           max_attempts: draft.watchPrMaxAttempts,
           timezone: trimmedTimezone,
+          quiet_when_unchanged: draft.quietWhenUnchanged,
+          fail_loud_on_missing_source: draft.failLoudOnMissingSource,
           ...(name.trim() ? { name: name.trim() } : {}),
           ...(draft.instruction.trim()
             ? { instruction: draft.instruction.trim() }
@@ -442,6 +449,14 @@ export default function RoutineDialogContent({
               (isEditingWatchPr ? routine.watch_pr?.work_item_id : "") ??
               "")
               ? { work_item_id: trimmedWorkItem || null }
+              : {}),
+            ...(draft.quietWhenUnchanged !==
+            (routine.quiet_when_unchanged ?? true)
+              ? { quiet_when_unchanged: draft.quietWhenUnchanged }
+              : {}),
+            ...(draft.failLoudOnMissingSource !==
+            (routine.fail_loud_on_missing_source ?? true)
+              ? { fail_loud_on_missing_source: draft.failLoudOnMissingSource }
               : {}),
           }
         : {};
@@ -553,6 +568,8 @@ export default function RoutineDialogContent({
             name: nextName,
             instruction: draft.instruction.trim(),
             cadence,
+            quiet_when_unchanged: draft.quietWhenUnchanged,
+            fail_loud_on_missing_source: draft.failLoudOnMissingSource,
             ...(mention ? { mention_actor_id: mention } : {}),
             ...(trimmedModel ? { model_override: trimmedModel } : {}),
             ...(draft.reasoningEffortOverride
@@ -1067,6 +1084,36 @@ export default function RoutineDialogContent({
                 ) : null}
               </Select>
             </div>
+          ) : null}
+
+          <RoutineQuietContractFields
+            disabled={busy}
+            failLoudOnMissingSource={draft.failLoudOnMissingSource}
+            lastQuietRunAt={routine?.last_quiet_run_at}
+            onChangeFailLoud={(next) =>
+              update({ failLoudOnMissingSource: next })
+            }
+            onChangeQuiet={(next) => update({ quietWhenUnchanged: next })}
+            quietWhenUnchanged={draft.quietWhenUnchanged}
+          />
+
+          {routine && tenantId && routine.event_upgrade_suggestion ? (
+            <EventUpgradeAdvisorCard
+              client={client}
+              compact
+              onMutated={(saved) => void onSaved(saved)}
+              routine={routine}
+              tenantId={tenantId}
+            />
+          ) : null}
+
+          {routine && tenantId && routine.event_upgrade_rollback_available ? (
+            <EventUpgradeRollbackStrip
+              client={client}
+              onMutated={(saved) => void onSaved(saved)}
+              routine={routine}
+              tenantId={tenantId}
+            />
           ) : null}
 
           {/* Collapsible Advanced options disclosure */}

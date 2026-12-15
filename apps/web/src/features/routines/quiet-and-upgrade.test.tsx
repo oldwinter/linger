@@ -1,0 +1,355 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { RoomEventUpgradeBanner } from "@/features/rooms/chat/room-event-upgrade-banner";
+import RoutineDialogContent from "@/features/rooms/task-sidebar/routine-dialog-content";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubRoutine,
+  TeamHubRoutineRun,
+  TeamHubScheduledRoutine,
+} from "@/features/teamhub/teamhub-types";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { EventUpgradeAdvisorCard } from "./event-upgrade-advisor-card";
+import { RoutineListRow } from "./routine-list-row";
+import { RoutineRunsDrawer } from "./routine-runs-drawer";
+
+const TENANT_ID = "tenant-test";
+const ROOM_ID = "room-1";
+
+function wrap(
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+  ui: React.ReactNode,
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>{ui}</TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
+function makeScheduledRoutine(
+  overrides: Partial<TeamHubScheduledRoutine> = {},
+): TeamHubScheduledRoutine {
+  return {
+    id: "rt-quiet-1",
+    room_id: ROOM_ID,
+    created_by_actor_id: "actor-1",
+    name: "Poll GitHub PR #42",
+    instruction:
+      "Check oldwinter/linger#42 for new CI failures every 10 minutes",
+    cadence: {
+      kind: "every_n_minutes",
+      interval_minutes: 10,
+      timezone: "Asia/Shanghai",
+    },
+    enabled: true,
+    quiet_when_unchanged: true,
+    fail_loud_on_missing_source: true,
+    revision: 3,
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-10T00:00:00Z",
+    ...overrides,
+  };
+}
+
+const SAMPLE_SUGGESTION: NonNullable<
+  TeamHubRoutine["event_upgrade_suggestion"]
+> = {
+  source_kind: "github",
+  source_label: "GitHub",
+  matched_target: "oldwinter/linger#42",
+  reason_code: "github_pr_polling",
+  wait_event_source: "github",
+  wait_event_key: "oldwinter/linger#42",
+  wait_event_kinds: ["ci_failed", "pr_merged"],
+  estimated_daily_runs_saved: 144,
+  recommended_event_rule: {
+    source: "github",
+    event: "ci_failed",
+    subject: "oldwinter/linger#42",
+  },
+};
+
+describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => {
+  beforeEach(() => clearToasts());
+  afterEach(() => clearToasts());
+
+  it("defaults quiet_when_unchanged and fail_loud_on_missing_source ON in RoutineDialog and serializes toggles on create", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const onSaved = vi.fn(async () => {});
+
+    runtime.server.on("POST", "/v0/rooms/{roomId}/routines", ({ body }) => {
+      const parsed = (body ?? {}) as Record<string, unknown>;
+      capturedBodies.push(parsed);
+      return makeScheduledRoutine({
+        id: "rt-created",
+        quiet_when_unchanged: Boolean(parsed.quiet_when_unchanged),
+        fail_loud_on_missing_source: Boolean(
+          parsed.fail_loud_on_missing_source,
+        ),
+      });
+    });
+
+    wrap(
+      runtime,
+      <RoutineDialogContent
+        client={runtime.client}
+        mentionOptions={[]}
+        onClose={() => {}}
+        onSaved={onSaved}
+        roomId={ROOM_ID}
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    const quietSwitch = screen.getByTestId(
+      "routine-quiet-when-unchanged-switch",
+    );
+    const failLoudSwitch = screen.getByTestId(
+      "routine-fail-loud-on-missing-source-switch",
+    );
+    expect(quietSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(failLoudSwitch.getAttribute("aria-checked")).toBe("true");
+
+    // Toggle quiet off while keeping fail-loud on.
+    fireEvent.click(quietSwitch);
+    expect(quietSwitch.getAttribute("aria-checked")).toBe("false");
+
+    const textarea = screen.getByRole("textbox", { name: /instruction/i });
+    fireEvent.change(textarea, {
+      target: { value: "Check nightly release status" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^create$/i }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.quiet_when_unchanged).toBe(false);
+    expect(capturedBodies[0]?.fail_loud_on_missing_source).toBe(true);
+  });
+
+  it("renders last_quiet_run_at, missing-source reconnect alert, and one-click upgrade + rollback on RoutineListRow", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const appliedBodies: unknown[] = [];
+    const rolledBackBodies: unknown[] = [];
+    const dismissedBodies: unknown[] = [];
+
+    const routine = makeScheduledRoutine({
+      last_fire_status: "failed_missing_source",
+      last_fire_at: "2026-12-14T08:00:00Z",
+      last_fire_detail: "GitHub OAuth token expired",
+      last_quiet_run_at: "2026-12-14T07:30:00Z",
+      event_upgrade_suggestion: SAMPLE_SUGGESTION,
+    });
+
+    runtime.server
+      .on(
+        "POST",
+        "/v0/routines/{routineId}/event-upgrade/apply",
+        ({ body }) => {
+          appliedBodies.push(body);
+          return makeScheduledRoutine({
+            revision: 4,
+            cadence: {
+              kind: "once_wait",
+              timezone: "Asia/Shanghai",
+              wait_event_source: "github",
+              wait_event_key: "oldwinter/linger#42",
+            },
+            event_upgrade_suggestion: undefined,
+            event_upgrade_rollback_available: true,
+          });
+        },
+      )
+      .on(
+        "POST",
+        "/v0/routines/{routineId}/event-upgrade/rollback",
+        ({ body }) => {
+          rolledBackBodies.push(body);
+          return makeScheduledRoutine({
+            revision: 5,
+            event_upgrade_rollback_available: false,
+          });
+        },
+      )
+      .on(
+        "POST",
+        "/v0/routines/{routineId}/event-upgrade/dismiss",
+        ({ body }) => {
+          dismissedBodies.push(body);
+          return makeScheduledRoutine({
+            revision: 4,
+            event_upgrade_suggestion: undefined,
+            event_upgrade_dismissed_at: "2026-12-14T08:05:00Z",
+          });
+        },
+      );
+
+    wrap(
+      runtime,
+      <ul>
+        <RoutineListRow
+          client={runtime.client}
+          context={{
+            isArchived: false,
+            isDirect: false,
+            roomId: ROOM_ID,
+            roomName: "Engineering",
+          }}
+          deleting={false}
+          nowMs={Date.parse("2026-12-14T08:10:00Z")}
+          onDelete={() => {}}
+          onEdit={() => {}}
+          onOpenHistory={() => {}}
+          onRunNow={() => {}}
+          onToggle={() => {}}
+          routine={routine}
+          running={false}
+          showRoomBadge={false}
+          tenantId={TENANT_ID}
+          toggling={false}
+        />
+      </ul>,
+    );
+
+    expect(
+      screen.getByTestId(`global-routine-last-quiet-${routine.id}`),
+    ).toBeTruthy();
+    const missingAlert = screen.getByTestId(
+      `global-routine-missing-source-${routine.id}`,
+    );
+    expect(missingAlert.textContent).toContain("GitHub OAuth token expired");
+    expect(
+      missingAlert.querySelector(`a[href="/t/${TENANT_ID}/settings/apps"]`),
+    ).not.toBeNull();
+
+    // One-click apply triggers POST /event-upgrade/apply and offers rollback toast.
+    fireEvent.click(screen.getByTestId(`event-upgrade-apply-${routine.id}`));
+    await waitFor(() => expect(appliedBodies).toHaveLength(1));
+    expect(appliedBodies[0]).toEqual({ expected_revision: 3 });
+
+    const toast = getToastsSnapshot().find((entry) => entry.action != null);
+    expect(toast).toBeDefined();
+    toast?.action?.onClick();
+    await waitFor(() => expect(rolledBackBodies).toHaveLength(1));
+    expect(rolledBackBodies[0]).toEqual({ expected_revision: 4 });
+
+    // Dismiss button triggers POST /event-upgrade/dismiss.
+    fireEvent.click(screen.getByTestId(`event-upgrade-dismiss-${routine.id}`));
+    await waitFor(() => expect(dismissedBodies).toHaveLength(1));
+    expect(dismissedBodies[0]).toEqual({ expected_revision: 3 });
+  });
+
+  it("renders skipped_quiet and failed_missing_source runs with last_quiet_run_at banner and reconnect link in RoutineRunsDrawer", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const routine = makeScheduledRoutine({
+      last_quiet_run_at: "2026-12-14T07:30:00Z",
+    });
+    const runs: TeamHubRoutineRun[] = [
+      {
+        id: "run-quiet",
+        tenant_id: TENANT_ID,
+        room_id: ROOM_ID,
+        routine_id: routine.id,
+        trigger_kind: "scheduled",
+        status: "skipped_quiet",
+        started_at: "2026-12-14T07:30:00Z",
+        finished_at: "2026-12-14T07:30:05Z",
+        summary: "No new changes detected",
+        created_at: "2026-12-14T07:30:00Z",
+        updated_at: "2026-12-14T07:30:05Z",
+      },
+      {
+        id: "run-missing",
+        tenant_id: TENANT_ID,
+        room_id: ROOM_ID,
+        routine_id: routine.id,
+        trigger_kind: "scheduled",
+        status: "failed_missing_source",
+        started_at: "2026-12-14T08:00:00Z",
+        finished_at: "2026-12-14T08:00:02Z",
+        error_message: "Linear API credential revoked",
+        created_at: "2026-12-14T08:00:00Z",
+        updated_at: "2026-12-14T08:00:02Z",
+      },
+    ];
+
+    runtime.server.on("GET", "/v0/routines/{routineId}/runs", () => ({
+      items: runs,
+      page: { has_more: false },
+    }));
+
+    wrap(
+      runtime,
+      <RoutineRunsDrawer
+        client={runtime.client}
+        onClose={() => {}}
+        routine={routine}
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("routine-runs-list")).toBeTruthy(),
+    );
+    expect(screen.getByTestId("routine-runs-last-quiet-banner")).toBeTruthy();
+    expect(screen.getByText(/quiet \(no change\)/i)).toBeTruthy();
+    expect(screen.getByText(/source disconnected/i)).toBeTruthy();
+    expect(screen.getByText(/reconnect or troubleshoot source/i)).toBeTruthy();
+  });
+
+  it("shows RoomEventUpgradeBanner inside a Room conversation when a Room routine has an upgrade suggestion", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const routine = makeScheduledRoutine({
+      event_upgrade_suggestion: SAMPLE_SUGGESTION,
+    });
+
+    runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      items: [routine],
+    }));
+
+    wrap(
+      runtime,
+      <RoomEventUpgradeBanner
+        client={runtime.client}
+        roomId={ROOM_ID}
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("room-event-upgrade-banner")).toBeTruthy(),
+    );
+    expect(
+      screen.getByTestId(`event-upgrade-advisor-card-${routine.id}`),
+    ).toBeTruthy();
+  });
+
+  it("omits EventUpgradeAdvisorCard when a routine has no suggestion", () => {
+    const runtime = createTestTeamHubRuntime();
+    const routine = makeScheduledRoutine({
+      event_upgrade_suggestion: undefined,
+    });
+
+    const { container } = wrap(
+      runtime,
+      <EventUpgradeAdvisorCard
+        client={runtime.client}
+        routine={routine}
+        tenantId={TENANT_ID}
+      />,
+    );
+    expect(container.textContent).toBe("");
+  });
+});

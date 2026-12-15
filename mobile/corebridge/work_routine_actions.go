@@ -83,6 +83,8 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		RunsInMode              *string            `json:"runs_in_mode,omitempty"`
 		ResultsToMode           *string            `json:"results_to_mode,omitempty"`
 		PrecheckCommand         *string            `json:"precheck_command,omitempty"`
+		QuietWhenUnchanged      *bool              `json:"quiet_when_unchanged,omitempty"`
+		FailLoudOnMissingSource *bool              `json:"fail_loud_on_missing_source,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -119,6 +121,14 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		if p.Enabled != nil {
 			enabled = *p.Enabled
 		}
+		quietWhenUnchanged := true
+		if p.QuietWhenUnchanged != nil {
+			quietWhenUnchanged = *p.QuietWhenUnchanged
+		}
+		failLoud := true
+		if p.FailLoudOnMissingSource != nil {
+			failLoud = *p.FailLoudOnMissingSource
+		}
 		now := time.Now().UTC()
 		next := now.Add(time.Hour)
 		ws.mu.Lock()
@@ -139,6 +149,8 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 			RunsInMode:              runsInPtr,
 			ResultsToMode:           resultsToPtr,
 			PrecheckCommand:         precheckPtr,
+			QuietWhenUnchanged:      &quietWhenUnchanged,
+			FailLoudOnMissingSource: &failLoud,
 			NextRunAt:               &next,
 			CreatedByActorID:        "act_alex",
 			CreatedAt:               now,
@@ -167,6 +179,8 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		RunsInMode:              runsInPtr,
 		ResultsToMode:           resultsToPtr,
 		PrecheckCommand:         precheckPtr,
+		QuietWhenUnchanged:      p.QuietWhenUnchanged,
+		FailLoudOnMissingSource: p.FailLoudOnMissingSource,
 	})
 	if err != nil {
 		code, mappedErr := classifyRoutineAPIError(client, err, false)
@@ -193,6 +207,8 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		RunsInMode              *string             `json:"runs_in_mode,omitempty"`
 		ResultsToMode           *string             `json:"results_to_mode,omitempty"`
 		PrecheckCommand         api.OptionalString  `json:"precheck_command"`
+		QuietWhenUnchanged      *bool               `json:"quiet_when_unchanged,omitempty"`
+		FailLoudOnMissingSource *bool               `json:"fail_loud_on_missing_source,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -240,7 +256,8 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	}
 	hasField := namePtr != nil || instrPtr != nil || cadPtr != nil || p.Enabled != nil ||
 		mentionOpt.Set || modelOpt.Set || effortOpt.Set || workItemOpt.Set ||
-		p.MissedRunGraceMinutes.Set || runsInPtr != nil || resultsToPtr != nil || precheckOpt.Set
+		p.MissedRunGraceMinutes.Set || runsInPtr != nil || resultsToPtr != nil || precheckOpt.Set ||
+		p.QuietWhenUnchanged != nil || p.FailLoudOnMissingSource != nil
 	if !hasField {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.update requires at least one field")
 	}
@@ -289,6 +306,14 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 				if precheckOpt.Set {
 					demo.routines[i].PrecheckCommand = precheckOpt.Value
 				}
+				if p.QuietWhenUnchanged != nil {
+					v := *p.QuietWhenUnchanged
+					demo.routines[i].QuietWhenUnchanged = &v
+				}
+				if p.FailLoudOnMissingSource != nil {
+					v := *p.FailLoudOnMissingSource
+					demo.routines[i].FailLoudOnMissingSource = &v
+				}
 				demo.routines[i].Revision++
 				demo.routines[i].UpdatedAt = time.Now().UTC()
 				updated := demo.routines[i]
@@ -318,6 +343,8 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		RunsInMode:              runsInPtr,
 		ResultsToMode:           resultsToPtr,
 		PrecheckCommand:         precheckOpt,
+		QuietWhenUnchanged:      p.QuietWhenUnchanged,
+		FailLoudOnMissingSource: p.FailLoudOnMissingSource,
 	})
 	if err != nil {
 		code, mappedErr := classifyRoutineAPIError(client, err, false)

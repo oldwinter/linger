@@ -401,6 +401,7 @@ func buildFallbackWebhookEvent(endpoint Endpoint, eventType, providerDelivery, f
 	stableDelivery := firstNonEmptyString(providerDelivery, dedupeKey, fallbackDeliveryID)
 	event, err := proactive.WebhookEvent(proactive.WebhookEventInput{
 		WebhookEndpointID: endpoint.ID,
+		EndpointName:      endpoint.Name,
 		TenantID:          endpoint.TenantID,
 		OwnerActorID:      endpoint.OwnerActorID,
 		Adapter:           string(endpoint.Adapter),

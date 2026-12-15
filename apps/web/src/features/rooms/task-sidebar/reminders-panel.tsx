@@ -59,6 +59,7 @@ import {
   routinesInTheSameMinute,
   type SameMinuteRoutines,
 } from "./routine-same-minute";
+import { EventUpgradeAdvisorCard as SidebarEventUpgradeAdvisorCard } from "@/features/routines/event-upgrade-advisor-card";
 import { RoutineRunsDrawer } from "@/features/routines/routine-runs-drawer";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { RoutineDialog } from "./routine-dialog";
@@ -361,6 +362,12 @@ function RoutineAgenda({
   );
   const done = scheduled.filter(isDone);
   const upcoming = [...reminders].sort((a, b) => runTime(a) - runTime(b));
+  const upgradeCandidate = !roomArchived
+    ? routines.find(
+        (routine) =>
+          routine.enabled && routine.event_upgrade_suggestion != null,
+      )
+    : undefined;
   const rowProps = {
     agentActorId,
     client,
@@ -388,6 +395,17 @@ function RoutineAgenda({
         >
           <Icon className="shrink-0" icon={Archive02Icon} size={14} />
           <span>{t(m.roomArchivedNotice)}</span>
+        </div>
+      ) : null}
+      {upgradeCandidate ? (
+        <div className="mx-1.5">
+          <SidebarEventUpgradeAdvisorCard
+            client={client}
+            compact
+            routine={upgradeCandidate}
+            showTargetName
+            tenantId={tenantId}
+          />
         </div>
       ) : null}
       {showMergeNotice && mergeCandidate && mergeCandidateKey ? (
@@ -808,6 +826,10 @@ export function formatFireStatus(
       return t(m.fireStatusSkippedMissedGrace);
     case "skipped_closed":
       return t(m.fireStatusSkippedClosed);
+    case "skipped_quiet":
+      return t(m.fireStatusSkippedQuiet);
+    case "failed_missing_source":
+      return t(m.fireStatusFailedMissingSource);
     case "event_triggered":
       return t(m.fireStatusEventTriggered);
     case "deadline_triggered":
@@ -1130,6 +1152,17 @@ function InspectableRoutineRow({
                   {routine.last_fire_detail
                     ? ` — ${routine.last_fire_detail}`
                     : null}
+                </dd>
+              </>
+            ) : null}
+
+            {routine.last_quiet_run_at ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(m.detailLastQuietRun)}
+                </dt>
+                <dd className="text-foreground">
+                  {formatWhen(routine.last_quiet_run_at)}
                 </dd>
               </>
             ) : null}

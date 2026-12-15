@@ -291,7 +291,12 @@ describe("Phase 1A cloud prompt efficiency and prefix cache invariants", () => {
       expect(prefix, tier).toContain("--cron");
       expect(prefix, tier).toContain("--precheck");
       expect(prefix, tier).toContain("--model");
-      expect(prefix, tier).toContain("--wait-source github|linear|webhook");
+      expect(prefix, tier).toContain(
+        "--wait-source github|linear|webhook|channel",
+      );
+      expect(prefix, tier).toContain("--quiet");
+      expect(prefix, tier).toContain("--fail-loud");
+      expect(prefix, tier).toContain("report-source-failure");
       expect(prefix, tier).not.toContain("quota_reset");
     }
 

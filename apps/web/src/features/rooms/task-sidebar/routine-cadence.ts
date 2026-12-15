@@ -30,7 +30,11 @@ export const WORKFLOW_CONCLUSIONS = [
 ] as const;
 
 export type WorkflowConclusion = (typeof WORKFLOW_CONCLUSIONS)[number];
-export type EditableWaitEventSource = "github" | "linear" | "webhook";
+export type EditableWaitEventSource =
+  | "github"
+  | "linear"
+  | "webhook"
+  | "channel";
 export type WaitEventSourceValue = EditableWaitEventSource | (string & {});
 export type RunsInModeValue = TeamHubRoutineRunsInMode | (string & {});
 export type ResultsToModeValue = TeamHubRoutineResultsToMode | (string & {});
@@ -47,6 +51,7 @@ export const KNOWN_EDITABLE_WAIT_SOURCES = new Set<string>([
   "github",
   "linear",
   "webhook",
+  "channel",
 ]);
 export const KNOWN_RUNS_IN_MODES = new Set<string>([
   "room",
@@ -110,6 +115,9 @@ export interface RoutineDraft {
   watchPrMaxAttempts: 1 | 2 | 3;
   /** Preserved verbatim when editing an `event_listener` Automation. */
   eventRules: TeamHubRoutineEventRule[];
+  // Quiet Automation & Missing-Source contract (both default ON)
+  quietWhenUnchanged: boolean;
+  failLoudOnMissingSource: boolean;
   // Advanced options (all lossless on round-trip)
   modelOverride: string;
   reasoningEffortOverride: "" | TeamHubRoutineReasoningEffort;
@@ -144,6 +152,8 @@ export const emptyRoutineDraft = (): RoutineDraft => ({
   watchPrDurationPreset: "2h",
   watchPrMaxAttempts: 2,
   eventRules: [],
+  quietWhenUnchanged: true,
+  failLoudOnMissingSource: true,
   modelOverride: "",
   reasoningEffortOverride: "",
   precheckCommand: "",
@@ -325,6 +335,8 @@ export function waitEventSourceLabel(
       return t(m.eventSourceQuotaReset);
     case "webhook":
       return t(m.eventSourceWebhook);
+    case "channel":
+      return t(m.eventSourceChannel);
     default:
       return t(fallbackMessages.eventSourceOther);
   }
@@ -833,6 +845,8 @@ export function draftFromRoutine(
     watchPrDurationPreset: runAt ? "custom" : "2h",
     watchPrMaxAttempts,
     eventRules,
+    quietWhenUnchanged: routine.quiet_when_unchanged ?? true,
+    failLoudOnMissingSource: routine.fail_loud_on_missing_source ?? true,
     modelOverride:
       typeof routine.model_override === "string" ? routine.model_override : "",
     reasoningEffortOverride: routine.reasoning_effort_override ?? "",

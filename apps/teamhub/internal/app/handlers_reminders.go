@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/eventupgrade"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -189,20 +190,68 @@ func (a *App) cancelRoutineRun(c *gin.Context) {
 	c.JSON(result.Status, publicRoutineRunModel(result.Run))
 }
 
+func (a *App) applyRoutineEventUpgrade(c *gin.Context) {
+	var request httpapi.RoutineEventUpgradeActionRequest
+	if decodeJSON(c, &request) != nil || request.ExpectedRevision < 1 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Event upgrade request is invalid")
+		return
+	}
+	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
+	a.captureVaultPreMutationByRoutineID(c, c.Param("routineId"), vaultmirror.TriggerPreRoutinesEdit, "")
+	result, err := a.reminders.ApplyEventUpgrade(c.Request.Context(), caller, c.Param("routineId"), request.ExpectedRevision)
+	if a.writeReminderError(c, "apply Routine event upgrade", err) {
+		return
+	}
+	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
+	writeReminderResult(c, result)
+}
+
+func (a *App) dismissRoutineEventUpgrade(c *gin.Context) {
+	var request httpapi.RoutineEventUpgradeActionRequest
+	if decodeJSON(c, &request) != nil || request.ExpectedRevision < 1 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Event upgrade dismiss request is invalid")
+		return
+	}
+	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
+	result, err := a.reminders.DismissEventUpgrade(c.Request.Context(), caller, c.Param("routineId"), request.ExpectedRevision)
+	if a.writeReminderError(c, "dismiss Routine event upgrade", err) {
+		return
+	}
+	writeReminderResult(c, result)
+}
+
+func (a *App) rollbackRoutineEventUpgrade(c *gin.Context) {
+	var request httpapi.RoutineEventUpgradeActionRequest
+	if decodeJSON(c, &request) != nil || request.ExpectedRevision < 1 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Event upgrade rollback request is invalid")
+		return
+	}
+	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
+	a.captureVaultPreMutationByRoutineID(c, c.Param("routineId"), vaultmirror.TriggerPreRoutinesEdit, "")
+	result, err := a.reminders.RollbackEventUpgrade(c.Request.Context(), caller, c.Param("routineId"), request.ExpectedRevision)
+	if a.writeReminderError(c, "rollback Routine event upgrade", err) {
+		return
+	}
+	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
+	writeReminderResult(c, result)
+}
+
 func reminderCreateInput(request httpapi.RoutineCreateRequest) (reminder.CreateInput, error) {
 	cadence, err := reminderCadence(request.Cadence)
 	if err != nil {
 		return reminder.CreateInput{}, err
 	}
 	input := reminder.CreateInput{
-		Name:                  request.Name,
-		Instruction:           request.Instruction,
-		Cadence:               cadence,
-		ModelOverride:         request.ModelOverride,
-		WorkItemID:            request.WorkItemId,
-		MissedRunGraceMinutes: request.MissedRunGraceMinutes,
-		PrecheckCommand:       request.PrecheckCommand,
-		Enabled:               request.Enabled,
+		Name:                    request.Name,
+		Instruction:             request.Instruction,
+		Cadence:                 cadence,
+		ModelOverride:           request.ModelOverride,
+		WorkItemID:              request.WorkItemId,
+		MissedRunGraceMinutes:   request.MissedRunGraceMinutes,
+		PrecheckCommand:         request.PrecheckCommand,
+		QuietWhenUnchanged:      request.QuietWhenUnchanged,
+		FailLoudOnMissingSource: request.FailLoudOnMissingSource,
+		Enabled:                 request.Enabled,
 	}
 	if request.ReasoningEffortOverride != nil {
 		effort := string(*request.ReasoningEffortOverride)
@@ -240,6 +289,12 @@ func reminderUpdateInput(request httpapi.RoutineUpdateRequest, payload []byte) (
 	}
 	if request.Enabled != nil {
 		input.Enabled = request.Enabled
+	}
+	if request.QuietWhenUnchanged != nil {
+		input.QuietWhenUnchanged = request.QuietWhenUnchanged
+	}
+	if request.FailLoudOnMissingSource != nil {
+		input.FailLoudOnMissingSource = request.FailLoudOnMissingSource
 	}
 	if mention, ok := mentionPatch(payload); ok {
 		input.MentionActorID = &mention
@@ -432,6 +487,29 @@ func reminderModelForViewer(value reminder.Reminder, viewerActorID string) httpa
 	if value.PrecheckCommand != nil {
 		cmd := *value.PrecheckCommand
 		model.PrecheckCommand = &cmd
+	}
+	quiet := value.QuietWhenUnchanged
+	model.QuietWhenUnchanged = &quiet
+	failLoud := value.FailLoudOnMissingSource
+	model.FailLoudOnMissingSource = &failLoud
+	if value.LastQuietRunAt != nil {
+		quietAt := value.LastQuietRunAt.UTC()
+		model.LastQuietRunAt = &quietAt
+	}
+	if value.EventUpgradeDismissedAt != nil {
+		dismissedAt := value.EventUpgradeDismissedAt.UTC()
+		model.EventUpgradeDismissedAt = &dismissedAt
+	}
+	if value.EventUpgradeRollbackAvailable {
+		avail := true
+		model.EventUpgradeRollbackAvailable = &avail
+	}
+	if value.EventUpgradePreviousCadence != nil {
+		prev := reminderCadenceModel(*value.EventUpgradePreviousCadence)
+		model.EventUpgradePreviousCadence = &prev
+	}
+	if value.EventUpgradeSuggestion != nil {
+		model.EventUpgradeSuggestion = publicEventUpgradeSuggestionModel(value.EventUpgradeSuggestion)
 	}
 	if value.LastFireStatus != nil {
 		status := httpapi.RoutineFireStatus(*value.LastFireStatus)
@@ -753,6 +831,10 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 		a.writeError(c, http.StatusConflict, "ROUTINE_APP_LISTENER", "This Routine listens to a connected app and can only be paused or resumed; it goes away when you revoke your AnotherMe's access to the app")
 	case errors.Is(err, reminder.ErrTemplateAgentUnavailable):
 		a.writeError(c, http.StatusConflict, "ROUTINE_AGENT_UNAVAILABLE", "The Agent this Routine belongs to is not active; try again after it is back")
+	case errors.Is(err, reminder.ErrNoEventUpgradeAvailable):
+		a.writeError(c, http.StatusConflict, "NO_EVENT_UPGRADE_AVAILABLE", "This Automation is not currently eligible for an event-trigger upgrade")
+	case errors.Is(err, reminder.ErrNoEventUpgradeRollback):
+		a.writeError(c, http.StatusConflict, "NO_EVENT_UPGRADE_ROLLBACK", "This Automation has no saved schedule to roll back to")
 	case errors.Is(err, reminder.ErrConflict):
 		a.writeError(c, http.StatusConflict, "CONFLICT", "Reminder was updated by another request")
 	case errors.Is(err, reminder.ErrLimitReached):
@@ -763,4 +845,37 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 		a.internalError(c, action, err)
 	}
 	return true
+}
+
+func publicEventUpgradeSuggestionModel(s *eventupgrade.Suggestion) *httpapi.RoutineEventUpgradeSuggestion {
+	if s == nil {
+		return nil
+	}
+	rule := httpapi.RoutineEventUpgradeRuleDescriptor{
+		Source: s.RecommendedEventRule.Source,
+		Event:  s.RecommendedEventRule.Event,
+	}
+	if len(s.RecommendedEventRule.In) > 0 {
+		in := append([]string(nil), s.RecommendedEventRule.In...)
+		rule.In = &in
+	}
+	if s.RecommendedEventRule.Subject != "" {
+		subj := s.RecommendedEventRule.Subject
+		rule.Subject = &subj
+	}
+	model := &httpapi.RoutineEventUpgradeSuggestion{
+		ReasonCode:              httpapi.RoutineEventUpgradeReasonCode(s.ReasonCode),
+		SourceKind:              httpapi.RoutineEventUpgradeSuggestionSourceKind(s.SourceKind),
+		SourceLabel:             s.SourceLabel,
+		MatchedTarget:           s.MatchedTarget,
+		WaitEventSource:         httpapi.RoutineWaitEventSource(s.WaitEventSource),
+		WaitEventKey:            s.WaitEventKey,
+		EstimatedDailyRunsSaved: s.EstimatedDailyRunsSaved,
+		RecommendedEventRule:    rule,
+	}
+	if len(s.WaitEventKinds) > 0 {
+		kinds := append([]string(nil), s.WaitEventKinds...)
+		model.WaitEventKinds = &kinds
+	}
+	return model
 }

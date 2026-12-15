@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/eventupgrade"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
@@ -67,6 +68,7 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 			ModelOverride: request.ModelOverride, ReasoningEffortOverride: effortOverride,
 			WorkItemID: request.WorkItemId, MissedRunGraceMinutes: request.MissedRunGraceMinutes,
 			RunsInMode: runsInMode, ResultsToMode: resultsToMode, PrecheckCommand: request.PrecheckCommand,
+			QuietWhenUnchanged: request.QuietWhenUnchanged, FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 			TrackingItemID: valueOrEmpty(request.TrackingItemId), TrackingPurpose: valueOrEmpty(request.TrackingPurpose),
 		})
 		if a.writeAgentRoutineError(c, err) {
@@ -89,6 +91,7 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 		ModelOverride: request.ModelOverride, ReasoningEffortOverride: effortOverride,
 		WorkItemID: request.WorkItemId, MissedRunGraceMinutes: request.MissedRunGraceMinutes,
 		RunsInMode: runsInMode, ResultsToMode: resultsToMode, PrecheckCommand: request.PrecheckCommand,
+		QuietWhenUnchanged: request.QuietWhenUnchanged, FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 		TrackingItemID: valueOrEmpty(request.TrackingItemId), TrackingPurpose: valueOrEmpty(request.TrackingPurpose),
 	})
 	if a.writeAgentRoutineError(c, err) {
@@ -773,6 +776,7 @@ func agentRoutineUpdateInput(request teamhubagentapi.AgentUpdateRoutineRequest, 
 	input := reminder.UpdateInput{
 		ExpectedRevision: request.ExpectedRevision, Name: request.Name,
 		Instruction: request.Instruction, Enabled: request.Enabled,
+		QuietWhenUnchanged: request.QuietWhenUnchanged, FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 	}
 	if request.Schedule != nil {
 		cadence, err := reminder.ParseSchedule(reminderSchedule(*request.Schedule))
@@ -899,6 +903,36 @@ func (a *App) cancelAgentRoutineRun(c *gin.Context) {
 	}
 	c.JSON(status, teamhubagentapi.AgentCancelRoutineRunResponse{
 		Run: agentRoutineRunModel(result.Run),
+	})
+}
+
+func (a *App) reportAgentRoutineSourceFailure(c *gin.Context) {
+	_, request, ok := decodeAgentRoutineBody[teamhubagentapi.AgentReportRoutineSourceFailureRequest](c)
+	if !ok {
+		return
+	}
+	authority, ok := a.authorizeAgentRoutineContext(c, "report_routine_source_failure")
+	if !ok {
+		return
+	}
+	var (
+		run reminder.RoutineRun
+		err error
+	)
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		run, err = a.reminders.ReportSourceFailureForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId, request.Source, request.Reason)
+	} else {
+		room, roomOK := a.resolveAgentRoutineRoom(c, authority)
+		if !roomOK {
+			return
+		}
+		run, err = a.reminders.ReportSourceFailure(c.Request.Context(), room, request.RoutineId, request.Source, request.Reason)
+	}
+	if a.writeAgentRoutineError(c, err) {
+		return
+	}
+	c.JSON(http.StatusOK, teamhubagentapi.AgentReportRoutineSourceFailureResponse{
+		Run: agentRoutineRunModel(run),
 	})
 }
 
@@ -1391,6 +1425,21 @@ func agentRoutineModelWithWebhookEncoder(value reminder.Reminder, encodeWebhook 
 		model.ResultsToMode = &resultsTo
 	}
 	model.PrecheckCommand = value.PrecheckCommand
+	quiet := value.QuietWhenUnchanged
+	model.QuietWhenUnchanged = &quiet
+	failLoud := value.FailLoudOnMissingSource
+	model.FailLoudOnMissingSource = &failLoud
+	if value.LastQuietRunAt != nil {
+		quietAt := value.LastQuietRunAt.UTC()
+		model.LastQuietRunAt = &quietAt
+	}
+	if value.EventUpgradeRollbackAvailable {
+		avail := true
+		model.EventUpgradeRollbackAvailable = &avail
+	}
+	if value.EventUpgradeSuggestion != nil {
+		model.EventUpgradeSuggestion = agentEventUpgradeSuggestionModel(value.EventUpgradeSuggestion)
+	}
 	if value.LastFireStatus != nil {
 		status := teamhubagentapi.AgentRoutineLastFireStatus(*value.LastFireStatus)
 		model.LastFireStatus = &status
@@ -1460,4 +1509,38 @@ func agentRoutineScheduleWithWebhookEncoder(cadence reminder.Cadence, encodeWebh
 func hashRoutineBody(raw []byte) []byte {
 	sum := sha256.Sum256(raw)
 	return sum[:]
+}
+
+func agentEventUpgradeSuggestionModel(s *eventupgrade.Suggestion) *teamhubagentapi.RoutineEventUpgradeSuggestion {
+	if s == nil {
+		return nil
+	}
+	// Never expose raw webhook IDs or sensitive tokens to Agent responses.
+	rule := teamhubagentapi.RoutineEventUpgradeRuleDescriptor{
+		Source: s.RecommendedEventRule.Source,
+		Event:  s.RecommendedEventRule.Event,
+	}
+	if len(s.RecommendedEventRule.In) > 0 {
+		in := append([]string(nil), s.RecommendedEventRule.In...)
+		rule.In = &in
+	}
+	if s.RecommendedEventRule.Subject != "" {
+		subj := agentruntimestate.RedactRoutineRunText(s.RecommendedEventRule.Subject)
+		rule.Subject = &subj
+	}
+	model := &teamhubagentapi.RoutineEventUpgradeSuggestion{
+		ReasonCode:              teamhubagentapi.RoutineEventUpgradeReasonCode(s.ReasonCode),
+		SourceKind:              teamhubagentapi.RoutineEventUpgradeSuggestionSourceKind(s.SourceKind),
+		SourceLabel:             agentruntimestate.RedactRoutineRunText(s.SourceLabel),
+		MatchedTarget:           agentruntimestate.RedactRoutineRunText(s.MatchedTarget),
+		WaitEventSource:         teamhubagentapi.RoutineWaitEventSource(s.WaitEventSource),
+		WaitEventKey:            agentruntimestate.RedactRoutineRunText(s.WaitEventKey),
+		EstimatedDailyRunsSaved: s.EstimatedDailyRunsSaved,
+		RecommendedEventRule:    rule,
+	}
+	if len(s.WaitEventKinds) > 0 {
+		kinds := append([]string(nil), s.WaitEventKinds...)
+		model.WaitEventKinds = &kinds
+	}
+	return model
 }

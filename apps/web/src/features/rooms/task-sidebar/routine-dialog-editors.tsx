@@ -554,7 +554,9 @@ export function EventWaitEditor({
       ? t(m.waitEventKeyPlaceholderGithub)
       : draft.waitEventSource === "linear"
         ? t(m.waitEventKeyPlaceholderLinear)
-        : t(m.waitEventKeyPlaceholderWebhook);
+        : draft.waitEventSource === "channel"
+          ? t(m.waitEventKeyPlaceholderChannel)
+          : t(m.waitEventKeyPlaceholderWebhook);
 
   const deadlinePresets: readonly (readonly [
     WaitDeadlinePreset,
@@ -595,6 +597,7 @@ export function EventWaitEditor({
           <SelectItem value="github">{t(m.eventSourceGithub)}</SelectItem>
           <SelectItem value="linear">{t(m.eventSourceLinear)}</SelectItem>
           <SelectItem value="webhook">{t(m.eventSourceWebhook)}</SelectItem>
+          <SelectItem value="channel">{t(m.eventSourceChannel)}</SelectItem>
           {draft.waitEventSource &&
           !KNOWN_EDITABLE_WAIT_SOURCES.has(draft.waitEventSource) ? (
             <SelectItem value={draft.waitEventSource}>

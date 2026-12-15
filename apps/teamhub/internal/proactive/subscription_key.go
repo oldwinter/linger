@@ -119,13 +119,14 @@ type CalendarRef struct {
 // WebhookRef identifies one inbound Webhook delivery and optional subject
 // folding key carried on a proactive Event.
 type WebhookRef struct {
-	WebhookID   string `json:"webhook_id"`
-	Adapter     string `json:"adapter"`
-	EventType   string `json:"event_type,omitempty"`
-	SubjectKey  string `json:"subject_key,omitempty"`
-	BareSubject string `json:"bare_subject,omitempty"`
-	DeliveryID  string `json:"delivery_id,omitempty"`
-	DedupeKey   string `json:"dedupe_key,omitempty"`
+	WebhookID    string `json:"webhook_id"`
+	EndpointName string `json:"endpoint_name,omitempty"`
+	Adapter      string `json:"adapter"`
+	EventType    string `json:"event_type,omitempty"`
+	SubjectKey   string `json:"subject_key,omitempty"`
+	BareSubject  string `json:"bare_subject,omitempty"`
+	DeliveryID   string `json:"delivery_id,omitempty"`
+	DedupeKey    string `json:"dedupe_key,omitempty"`
 }
 
 // EventActorKind classifies who or what produced an outside proactive event.
@@ -848,6 +849,7 @@ func LinearEvent(input LinearEventInput) (Event, error) {
 // WebhookEventInput builds a structured generic inbound Webhook proactive Event.
 type WebhookEventInput struct {
 	WebhookEndpointID string
+	EndpointName      string
 	TenantID          string
 	OwnerActorID      string
 	Adapter           string
@@ -904,13 +906,14 @@ func WebhookEvent(input WebhookEventInput) (Event, error) {
 		Urgent:            input.Urgent,
 		Actor:             input.Actor,
 		Webhook: &WebhookRef{
-			WebhookID:   hookID,
-			Adapter:     strings.ToLower(strings.TrimSpace(input.Adapter)),
-			EventType:   kind,
-			SubjectKey:  subjectNorm,
-			BareSubject: bareSubject,
-			DeliveryID:  deliveryID,
-			DedupeKey:   dedupeKey,
+			WebhookID:    hookID,
+			EndpointName: strings.TrimSpace(input.EndpointName),
+			Adapter:      strings.ToLower(strings.TrimSpace(input.Adapter)),
+			EventType:    kind,
+			SubjectKey:   subjectNorm,
+			BareSubject:  bareSubject,
+			DeliveryID:   deliveryID,
+			DedupeKey:    dedupeKey,
 		},
 	}, nil
 }

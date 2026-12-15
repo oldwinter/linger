@@ -30,6 +30,8 @@ type WatchPRUpsertInput struct {
 	WorkItemID              string
 	TaskID                  string
 	HeadSHA                 string
+	QuietWhenUnchanged      *bool
+	FailLoudOnMissingSource *bool
 }
 
 // WatchPRStopInput identifies an active composite watch-pr Routine to stop.
@@ -65,6 +67,8 @@ type normalizedWatchPRUpsert struct {
 	workItemID              *string
 	cadence                 Cadence
 	state                   WatchPRState
+	quietWhenUnchanged      bool
+	failLoudOnMissingSource bool
 }
 
 func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normalizedWatchPRUpsert, error) {
@@ -174,6 +178,10 @@ func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normali
 			mention = &trimmed
 		}
 	}
+	quietWhenUnchanged, failLoudOnMissingSource := resolveQuietContractFlags(
+		input.QuietWhenUnchanged,
+		input.FailLoudOnMissingSource,
+	)
 	return normalizedWatchPRUpsert{
 		name:                    name,
 		instruction:             instruction,
@@ -183,6 +191,8 @@ func (s *Service) normalizeWatchPRUpsertInput(input WatchPRUpsertInput) (normali
 		workItemID:              workItemPtr,
 		cadence:                 cadence,
 		state:                   state,
+		quietWhenUnchanged:      quietWhenUnchanged,
+		failLoudOnMissingSource: failLoudOnMissingSource,
 	}, nil
 }
 
@@ -255,6 +265,8 @@ func (s *Service) upsertWatchPRTx(
 			ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
 			WorkItemID:              optionalText(normalized.workItemID),
 			WaitEventKinds:          normalized.cadence.WaitEventKinds,
+			QuietWhenUnchanged:      normalized.quietWhenUnchanged,
+			FailLoudOnMissingSource: normalized.failLoudOnMissingSource,
 			ID:                      primary.ID,
 			TenantID:                authority.TenantID,
 			RoomID:                  authority.RoomID,
@@ -292,6 +304,8 @@ func (s *Service) upsertWatchPRTx(
 		WorkItemID:              optionalText(normalized.workItemID),
 		RunsInMode:              RunsInRoom,
 		ResultsToMode:           ResultsToRoom,
+		QuietWhenUnchanged:      normalized.quietWhenUnchanged,
+		FailLoudOnMissingSource: normalized.failLoudOnMissingSource,
 		WaitEventSource:         optionalNonEmptyText(normalized.cadence.WaitEventSource),
 		WaitEventKey:            optionalNonEmptyText(normalized.cadence.WaitEventKey),
 		WaitEventKinds:          normalized.cadence.WaitEventKinds,

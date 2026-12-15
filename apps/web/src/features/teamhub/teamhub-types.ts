@@ -396,6 +396,14 @@ export type TeamHubRoutineUpdateRequest =
   components["schemas"]["RoutineUpdateRequest"];
 export type TeamHubRoutineWatchPrState =
   components["schemas"]["RoutineWatchPrState"];
+export type TeamHubRoutineEventUpgradeSuggestion =
+  components["schemas"]["RoutineEventUpgradeSuggestion"];
+export type TeamHubRoutineEventUpgradeReasonCode =
+  components["schemas"]["RoutineEventUpgradeReasonCode"];
+export type TeamHubRoutineEventUpgradeActionRequest =
+  components["schemas"]["RoutineEventUpgradeActionRequest"];
+export type TeamHubRoutineWaitEventSource =
+  components["schemas"]["RoutineWaitEventSource"];
 export type TeamHubWorkItemActiveAutomation =
   components["schemas"]["WorkItemActiveAutomation"];
 /** A Routine on a cadence; an app listener Routine has none. */

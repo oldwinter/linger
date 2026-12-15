@@ -604,6 +604,7 @@ export function RoutinesPage() {
     );
     return (
       <RoutineListRow
+        client={client}
         context={context}
         deleting={deletingIds.has(routine.id)}
         key={routine.id}

@@ -1997,7 +1997,7 @@ components:
           description: Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
         wait_event_source:
           type: string
-          enum: [github, linear, webhook, quota_reset]
+          enum: [github, linear, webhook, channel, quota_reset]
           description: Event source family watched by a once_wait Routine (responses may include system-managed quota_reset records; write requests use AgentRoutineScheduleInput without quota_reset).
         wait_event_key:
           type: string
@@ -2078,7 +2078,7 @@ components:
           description: Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
         wait_event_source:
           type: string
-          enum: [github, linear, webhook]
+          enum: [github, linear, webhook, channel]
           description: External event source family watched by a once_wait Routine.
         wait_event_key:
           type: string
@@ -2171,6 +2171,20 @@ components:
           minLength: 1
           maxLength: 1000
           description: Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. Not supported for event_listener schedules.
+        quiet_when_unchanged:
+          type: boolean
+          description: When true (default), unchanged runs stay quiet without posting chat messages and are recorded as skipped_quiet.
+        fail_loud_on_missing_source:
+          type: boolean
+          description: When true (default), disconnected sources, expired credentials, or fetch failures must raise an explicit alert instead of silently reusing stale data.
+        last_quiet_run_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Timestamp of the most recent quiet run (skipped_quiet).
+        event_upgrade_rollback_available:
+          type: boolean
+          description: True when this Routine was upgraded from a polling schedule and supports one-click rollback.
+        event_upgrade_suggestion:
+          $ref: "./routines.yaml#/components/schemas/RoutineEventUpgradeSuggestion"
         last_fire_status:
           type: string
           enum:
@@ -2180,6 +2194,8 @@ components:
             - skipped_inactive
             - skipped_missed_grace
             - skipped_closed
+            - skipped_quiet
+            - failed_missing_source
             - event_triggered
             - deadline_triggered
         last_fire_at:
@@ -2266,6 +2282,12 @@ components:
           minLength: 1
           maxLength: 1000
           description: Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener schedules.
+        quiet_when_unchanged:
+          type: boolean
+          description: Defaults to true when omitted.
+        fail_loud_on_missing_source:
+          type: boolean
+          description: Defaults to true when omitted.
         tracking_item_id:
           type: string
           pattern: "^ti_[a-f0-9]{32}$"
@@ -2353,6 +2375,12 @@ components:
           minLength: 1
           maxLength: 1000
           description: Omit to keep, set a precheck command, or null to clear. Not supported for event_listener schedules.
+        quiet_when_unchanged:
+          type: boolean
+          description: Omit to keep, or set whether unchanged runs stay quiet.
+        fail_loud_on_missing_source:
+          type: boolean
+          description: Omit to keep, or set whether missing external sources alert loudly.
         enabled:
           type: boolean
     AgentRoutineIdRequest:
@@ -2498,6 +2526,44 @@ components:
           minLength: 7
           maxLength: 40
           pattern: "^[0-9a-fA-F]{7,40}$"
+        quiet_when_unchanged:
+          type: boolean
+          description: Defaults to true when omitted.
+        fail_loud_on_missing_source:
+          type: boolean
+          description: Defaults to true when omitted.
+    AgentReportRoutineSourceFailureRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - invocation_id
+        - routine_id
+        - source
+        - reason
+      properties:
+        invocation_id:
+          $ref: "#/components/schemas/AgentInvocationId"
+        routine_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Name or identifier of the disconnected, expired, or unreachable external source.
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Concise error reason explaining why the external source could not be read.
+    AgentReportRoutineSourceFailureResponse:
+      type: object
+      additionalProperties: false
+      required: [run]
+      properties:
+        run:
+          $ref: "./routines.yaml#/components/schemas/RoutineRun"
     AgentStopWatchPrRoutineRequest:
       type: object
       additionalProperties: false

@@ -381,6 +381,8 @@ type RoutineCreateInput struct {
 	RunsInMode              *string        `json:"runs_in_mode,omitempty"`
 	ResultsToMode           *string        `json:"results_to_mode,omitempty"`
 	PrecheckCommand         *string        `json:"precheck_command,omitempty"`
+	QuietWhenUnchanged      *bool          `json:"quiet_when_unchanged,omitempty"`
+	FailLoudOnMissingSource *bool          `json:"fail_loud_on_missing_source,omitempty"`
 }
 
 // RoutineUpdateInput patches a Routine via PATCH /v0/routines/:routineId.
@@ -398,6 +400,8 @@ type RoutineUpdateInput struct {
 	RunsInMode              *string
 	ResultsToMode           *string
 	PrecheckCommand         OptionalString
+	QuietWhenUnchanged      *bool
+	FailLoudOnMissingSource *bool
 }
 
 // MarshalJSON encodes RoutineUpdateInput preserving explicit null values for
@@ -442,6 +446,12 @@ func (in RoutineUpdateInput) MarshalJSON() ([]byte, error) {
 	if in.PrecheckCommand.Set {
 		m["precheck_command"] = in.PrecheckCommand.Value
 	}
+	if in.QuietWhenUnchanged != nil {
+		m["quiet_when_unchanged"] = *in.QuietWhenUnchanged
+	}
+	if in.FailLoudOnMissingSource != nil {
+		m["fail_loud_on_missing_source"] = *in.FailLoudOnMissingSource
+	}
 	return json.Marshal(m)
 }
 
@@ -462,6 +472,8 @@ func (in *RoutineUpdateInput) UnmarshalJSON(data []byte) error {
 		RunsInMode              *string         `json:"runs_in_mode"`
 		ResultsToMode           *string         `json:"results_to_mode"`
 		PrecheckCommand         OptionalString  `json:"precheck_command"`
+		QuietWhenUnchanged      *bool           `json:"quiet_when_unchanged"`
+		FailLoudOnMissingSource *bool           `json:"fail_loud_on_missing_source"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -479,6 +491,8 @@ func (in *RoutineUpdateInput) UnmarshalJSON(data []byte) error {
 	in.RunsInMode = raw.RunsInMode
 	in.ResultsToMode = raw.ResultsToMode
 	in.PrecheckCommand = raw.PrecheckCommand
+	in.QuietWhenUnchanged = raw.QuietWhenUnchanged
+	in.FailLoudOnMissingSource = raw.FailLoudOnMissingSource
 	return nil
 }
 

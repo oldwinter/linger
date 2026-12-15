@@ -178,7 +178,9 @@ describe("automation and routine CLI commands", () => {
         issues: [
           expect.objectContaining({
             path: "--wait-source",
-            message: expect.stringContaining("github, linear, or webhook"),
+            message: expect.stringContaining(
+              "github, linear, webhook, or channel",
+            ),
           }),
         ],
       },
@@ -214,7 +216,9 @@ describe("automation and routine CLI commands", () => {
         issues: [
           expect.objectContaining({
             path: "--wait-source",
-            message: expect.stringContaining("github, linear, or webhook"),
+            message: expect.stringContaining(
+              "github, linear, webhook, or channel",
+            ),
           }),
         ],
       },
@@ -593,5 +597,66 @@ describe("automation and routine CLI commands", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("supports --quiet/--no-quiet, --fail-loud/--no-fail-loud, and report-source-failure", async () => {
+    const createCmd = command("automation create");
+    const updateCmd = command("automation update");
+    const reportCmd = command("automation report-source-failure");
+
+    const quietDisabled = await createCmd.normalize(
+      args({
+        "--name": "Loud check",
+        "--content": "Check repo",
+        "--every-minutes": "30",
+        "--no-quiet": "true",
+        "--fail-loud": "true",
+      }),
+      reader,
+    );
+    expect(quietDisabled.input.quiet_when_unchanged).toBe(false);
+    expect(quietDisabled.input.fail_loud_on_missing_source).toBe(true);
+
+    await expect(
+      createCmd.normalize(
+        args({
+          "--name": "Conflict",
+          "--content": "Check repo",
+          "--every-minutes": "30",
+          "--quiet": "true",
+          "--no-quiet": "true",
+        }),
+        reader,
+      ),
+    ).rejects.toThrow();
+
+    const updated = await updateCmd.normalize(
+      args(
+        {
+          "--quiet": "true",
+          "--no-fail-loud": "true",
+        },
+        ["routine_quiet_1"],
+      ),
+      reader,
+    );
+    expect(updated.input.quiet_when_unchanged).toBe(true);
+    expect(updated.input.fail_loud_on_missing_source).toBe(false);
+
+    const reported = await reportCmd.normalize(
+      args(
+        {
+          "--source": "GitHub",
+          "--reason": "OAuth token expired (401)",
+        },
+        ["routine_quiet_1"],
+      ),
+      reader,
+    );
+    expect(reported.input).toEqual({
+      routine_id: "routine_quiet_1",
+      source: "GitHub",
+      reason: "OAuth token expired (401)",
+    });
   });
 });

@@ -90,20 +90,22 @@ func (s *Service) ScheduleQuotaWaitTx(ctx context.Context, tx pgx.Tx, req QuotaW
 	cadenceKind := "once_wait"
 	source := QuotaWaitEventSource
 	record, err := queries.CreateRoomReminder(ctx, store.CreateRoomReminderParams{
-		ID:               ids.New("routine"),
-		TenantID:         req.TenantID,
-		RoomID:           req.RoomID,
-		CreatedByActorID: req.CreatedByActorID,
-		Name:             name,
-		Instruction:      instruction,
-		MentionActorID:   optionalNonEmptyText(req.MentionActorID),
-		CadenceKind:      optionalText(&cadenceKind),
-		Timezone:         "UTC",
-		RunAt:            optionalTimestamptz(&resumeAt),
-		WaitEventSource:  optionalNonEmptyText(source),
-		WaitEventKey:     optionalNonEmptyText(waitKey),
-		Enabled:          true,
-		NextRunAt:        optionalTimestamptz(&resumeAt),
+		ID:                      ids.New("routine"),
+		TenantID:                req.TenantID,
+		RoomID:                  req.RoomID,
+		CreatedByActorID:        req.CreatedByActorID,
+		Name:                    name,
+		Instruction:             instruction,
+		MentionActorID:          optionalNonEmptyText(req.MentionActorID),
+		CadenceKind:             optionalText(&cadenceKind),
+		Timezone:                "UTC",
+		RunAt:                   optionalTimestamptz(&resumeAt),
+		WaitEventSource:         optionalNonEmptyText(source),
+		WaitEventKey:            optionalNonEmptyText(waitKey),
+		QuietWhenUnchanged:      true,
+		FailLoudOnMissingSource: true,
+		Enabled:                 true,
+		NextRunAt:               optionalTimestamptz(&resumeAt),
 	})
 	if err != nil {
 		return "", err

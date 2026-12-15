@@ -265,11 +265,11 @@ export function createAutomationCommandDefinitions(
         ]);
       const source =
         waitSource !== undefined ? waitSource.trim().toLowerCase() : "github";
-      if (!["github", "linear", "webhook"].includes(source))
+      if (!["github", "linear", "webhook", "channel"].includes(source))
         throw invalidFlag(
           "--wait-source",
           "invalid_value",
-          `expected github, linear, or webhook; got ${echo(waitSource)}.`,
+          `expected github, linear, webhook, or channel; got ${echo(waitSource)}.`,
         );
       if (waitRun !== undefined && source !== "github") {
         throw conflictingFlags(["--wait-source", "--wait-run"]);
@@ -696,7 +696,7 @@ export function createAutomationCommandDefinitions(
                   'Standard 5-field cron expression ("minute hour dom month dow").',
                 ),
                 "--wait-source": flag(
-                  "External event source for once_wait: github, linear, or webhook.",
+                  "External event source for once_wait: github, linear, webhook, or channel.",
                 ),
                 "--wait-key": flag(
                   "Normalized subject key for once_wait (for example owner/repo#42, owner/repo#run:<id>, or eng-123).",
@@ -738,6 +738,26 @@ export function createAutomationCommandDefinitions(
                 "--precheck": flag(
                   "Optional single-line precheck command; non-zero exit skips waking an Agent (requires permission review).",
                 ),
+                "--quiet": {
+                  description:
+                    "Stay quiet without posting chat messages when unchanged (default on).",
+                  boolean: true,
+                },
+                "--no-quiet": {
+                  description:
+                    "Always post a Room update even when nothing changed.",
+                  boolean: true,
+                },
+                "--fail-loud": {
+                  description:
+                    "Alert explicitly when external data sources disconnect or fail instead of reusing stale data (default on).",
+                  boolean: true,
+                },
+                "--no-fail-loud": {
+                  description:
+                    "Disable automatic loud alerts on missing external data sources.",
+                  boolean: true,
+                },
                 "--tracking-item": flag(
                   `Tracking Item ID this ${noun} serves; requires --purpose.`,
                 ),
@@ -822,6 +842,17 @@ export function createAutomationCommandDefinitions(
               ...optional("tracking_item_id", option(args, "--tracking-item")),
               ...optional("tracking_purpose", option(args, "--purpose")),
             };
+            const quietOn = option(args, "--quiet") !== undefined;
+            const quietOff = option(args, "--no-quiet") !== undefined;
+            if (quietOn && quietOff)
+              throw conflictingFlags(["--quiet", "--no-quiet"]);
+            const failLoudOn = option(args, "--fail-loud") !== undefined;
+            const failLoudOff = option(args, "--no-fail-loud") !== undefined;
+            if (failLoudOn && failLoudOff)
+              throw conflictingFlags(["--fail-loud", "--no-fail-loud"]);
+            if (quietOn !== quietOff) input.quiet_when_unchanged = quietOn;
+            if (failLoudOn !== failLoudOff)
+              input.fail_loud_on_missing_source = failLoudOn;
             if (
               !(input.name as string).trim() ||
               !(input.instruction as string).trim()
@@ -940,7 +971,7 @@ export function createAutomationCommandDefinitions(
           'Standard 5-field cron expression ("minute hour dom month dow").',
         ),
         "--wait-source": flag(
-          "External event source for once_wait: github, linear, or webhook.",
+          "External event source for once_wait: github, linear, webhook, or channel.",
         ),
         "--wait-key": flag("Normalized subject key for once_wait."),
         "--wait-run": flag(
@@ -994,6 +1025,25 @@ export function createAutomationCommandDefinitions(
         ),
         "--no-precheck": {
           description: "Clear the precheck command.",
+          boolean: true,
+        },
+        "--quiet": {
+          description:
+            "Stay quiet without posting chat messages when unchanged.",
+          boolean: true,
+        },
+        "--no-quiet": {
+          description: "Always post a Room update even when nothing changed.",
+          boolean: true,
+        },
+        "--fail-loud": {
+          description:
+            "Alert explicitly when external data sources disconnect or fail.",
+          boolean: true,
+        },
+        "--no-fail-loud": {
+          description:
+            "Disable automatic loud alerts on missing external data sources.",
           boolean: true,
         },
         "--enable": { description: `Enable the ${noun}.`, boolean: true },
@@ -1102,6 +1152,14 @@ export function createAutomationCommandDefinitions(
                 : "--on";
           throw conflictingFlags([scheduleFlag, "--precheck"]);
         }
+        const quietOn = option(args, "--quiet") !== undefined,
+          quietOff = option(args, "--no-quiet") !== undefined;
+        if (quietOn && quietOff)
+          throw conflictingFlags(["--quiet", "--no-quiet"]);
+        const failLoudOn = option(args, "--fail-loud") !== undefined,
+          failLoudOff = option(args, "--no-fail-loud") !== undefined;
+        if (failLoudOn && failLoudOff)
+          throw conflictingFlags(["--fail-loud", "--no-fail-loud"]);
         const patch: Json = {
           ...optional("name", option(args, "--name")),
           ...optional(
@@ -1130,13 +1188,21 @@ export function createAutomationCommandDefinitions(
             ? { precheck_command: null }
             : optional("precheck_command", precheck)),
           ...optional(
+            "quiet_when_unchanged",
+            quietOn !== quietOff ? quietOn : undefined,
+          ),
+          ...optional(
+            "fail_loud_on_missing_source",
+            failLoudOn !== failLoudOff ? failLoudOn : undefined,
+          ),
+          ...optional(
             "enabled",
             effectiveEnable !== off ? effectiveEnable : undefined,
           ),
         };
         if (Object.keys(patch).length === 0)
           throw invalidInput(
-            "Provide --name, --content, a schedule or --on flag, a mention flag, --work-item, --model, --effort, --missed-run-grace, --runs-in, --results-to, --precheck, --enable or --off.",
+            "Provide --name, --content, a schedule or --on flag, a mention flag, --work-item, --model, --effort, --missed-run-grace, --runs-in, --results-to, --precheck, --quiet/--no-quiet, --fail-loud/--no-fail-loud, --enable or --off.",
             [
               inputIssue(
                 "input",
@@ -1209,7 +1275,8 @@ export function createAutomationCommandDefinitions(
       },
     );
 
-    const [runsCmd, cancelRunCmd] = buildAutomationRunCommands(group);
+    const [runsCmd, cancelRunCmd, reportSourceFailureCmd] =
+      buildAutomationRunCommands(group);
 
     return [
       triggerOptionsCmd,
@@ -1217,6 +1284,7 @@ export function createAutomationCommandDefinitions(
       showCmd,
       runsCmd!,
       cancelRunCmd!,
+      reportSourceFailureCmd!,
       updateCmd,
     ];
   }

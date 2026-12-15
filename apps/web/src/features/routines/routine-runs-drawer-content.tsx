@@ -1,4 +1,9 @@
-import { Clock01Icon, RefreshIcon, StopIcon } from "@hugeicons/core-free-icons";
+import {
+  ArrowUpRight01Icon,
+  Clock01Icon,
+  RefreshIcon,
+  StopIcon,
+} from "@hugeicons/core-free-icons";
 import {
   type InfiniteData,
   useInfiniteQuery,
@@ -6,6 +11,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -51,11 +57,13 @@ const MAX_CONVERGENCE_POLLS = 24;
 const TERMINAL_RUN_STATUSES = new Set<string>([
   "succeeded",
   "failed",
+  "failed_missing_source",
   "skipped_precheck",
   "skipped_overlap",
   "skipped_missed_grace",
   "skipped_inactive",
   "skipped_closed",
+  "skipped_quiet",
   "canceled",
 ]);
 
@@ -121,6 +129,8 @@ function runStatusPresentation(run: TeamHubRoutineRun): {
       return { label: m.statusSucceeded, tone: "success" };
     case "failed":
       return { label: m.statusFailed, tone: "danger" };
+    case "failed_missing_source":
+      return { label: m.statusFailedMissingSource, tone: "danger" };
     case "skipped_precheck":
       return { label: m.statusSkippedPrecheck, tone: "warning" };
     case "skipped_overlap":
@@ -131,6 +141,8 @@ function runStatusPresentation(run: TeamHubRoutineRun): {
       return { label: m.statusSkippedInactive, tone: "neutral" };
     case "skipped_closed":
       return { label: m.statusSkippedClosed, tone: "neutral" };
+    case "skipped_quiet":
+      return { label: m.statusSkippedQuiet, tone: "neutral" };
     case "canceled":
       return { label: m.statusCanceled, tone: "neutral" };
     default:
@@ -374,6 +386,17 @@ export default function RoutineRunsDrawerContent({
         className="flex flex-col gap-3 px-5 py-4"
         data-testid={`routine-runs-drawer-${routine.id}`}
       >
+        {routine.last_quiet_run_at ? (
+          <p
+            className="rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs tabular-nums text-muted-foreground"
+            data-testid="routine-runs-last-quiet-banner"
+          >
+            {t(m.lastQuietRunBanner, {
+              when: formatTabularDateTime(routine.last_quiet_run_at, locale),
+            })}
+          </p>
+        ) : null}
+
         {actionError ? (
           <p
             className="rounded-lg border border-destructive/30 bg-(--app-status-danger-surface) px-3 py-2 text-xs text-destructive"
@@ -538,14 +561,29 @@ export default function RoutineRunsDrawerContent({
                       </div>
                     ) : null}
 
-                    {run.error_message ? (
-                      <div className="mt-2 flex flex-col gap-0.5 rounded-md border border-destructive/30 bg-(--app-status-danger-surface) px-2.5 py-1.5 text-destructive">
+                    {run.error_message ||
+                    run.status === "failed_missing_source" ? (
+                      <div className="mt-2 flex flex-col gap-1.5 rounded-md border border-destructive/30 bg-(--app-status-danger-surface) px-2.5 py-1.5 text-destructive">
                         <span className="text-[11px] font-medium">
                           {t(m.errorLabel)}
                         </span>
-                        <p className="whitespace-pre-wrap leading-4 [overflow-wrap:anywhere]">
-                          {run.error_message}
-                        </p>
+                        {run.error_message ? (
+                          <p className="whitespace-pre-wrap leading-4 [overflow-wrap:anywhere]">
+                            {run.error_message}
+                          </p>
+                        ) : null}
+                        {run.status === "failed_missing_source" ? (
+                          <div>
+                            <Link
+                              className="inline-flex items-center gap-1 rounded-md border border-destructive/30 bg-card px-2 py-0.5 text-[11px] font-medium text-destructive hover:bg-destructive/10"
+                              onClick={onClose}
+                              to={`/t/${encodeURIComponent(tenantId)}/settings/apps`}
+                            >
+                              <span>{t(m.reconnectSourceLink)}</span>
+                              <Icon icon={ArrowUpRight01Icon} size={11} />
+                            </Link>
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
                   </li>

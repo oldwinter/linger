@@ -1048,16 +1048,18 @@ func buildDisabledReminderParams(
 		tz = "UTC"
 	}
 	params := store.CreateRoomReminderParams{
-		ID:               idgen.New("rem"),
-		TenantID:         tenantID,
-		RoomID:           roomID,
-		CreatedByActorID: sponsorActorID,
-		Name:             entry.Name,
-		Instruction:      entry.Instruction,
-		MentionActorID:   pgtype.Text{String: agentActorID, Valid: true},
-		Timezone:         tz,
-		Enabled:          false, // Always disabled on import so imported Agents never double-fire.
-		NextRunAt:        pgtype.Timestamptz{Valid: false},
+		ID:                      idgen.New("rem"),
+		TenantID:                tenantID,
+		RoomID:                  roomID,
+		CreatedByActorID:        sponsorActorID,
+		Name:                    entry.Name,
+		Instruction:             entry.Instruction,
+		MentionActorID:          pgtype.Text{String: agentActorID, Valid: true},
+		Timezone:                tz,
+		QuietWhenUnchanged:      true,
+		FailLoudOnMissingSource: true,
+		Enabled:                 false, // Always disabled on import so imported Agents never double-fire.
+		NextRunAt:               pgtype.Timestamptz{Valid: false},
 	}
 	if strings.TrimSpace(entry.ModelOverride) != "" && len(entry.ModelOverride) <= 128 {
 		params.ModelOverride = pgtype.Text{String: strings.TrimSpace(entry.ModelOverride), Valid: true}

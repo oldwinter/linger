@@ -138,10 +138,16 @@ const waitEventSourceSchema = z.enum([
   "github",
   "linear",
   "webhook",
+  "channel",
   "quota_reset",
 ]);
 
-const creatableWaitEventSourceSchema = z.enum(["github", "linear", "webhook"]);
+const creatableWaitEventSourceSchema = z.enum([
+  "github",
+  "linear",
+  "webhook",
+  "channel",
+]);
 
 const buildOnceWaitScheduleSchema = (sourceSchema: z.ZodType<string>) =>
   z
@@ -382,10 +388,74 @@ const lastFireStatusSchema = z
     "skipped_inactive",
     "skipped_missed_grace",
     "skipped_closed",
+    "skipped_quiet",
+    "failed_missing_source",
     "event_triggered",
     "deadline_triggered",
   ])
   .describe("Outcome recorded on the most recent Routine evaluation.");
+
+const eventUpgradeSuggestionSchema = z
+  .object({
+    reason_code: z
+      .string()
+      .min(1)
+      .describe("Structured reason code why an event upgrade is advised."),
+    source_kind: z
+      .enum(["github", "linear", "webhook", "channel"])
+      .describe("Connected external source family behind this upgrade."),
+    source_label: z
+      .string()
+      .min(1)
+      .describe("Display label of the matched connected source."),
+    matched_target: z
+      .string()
+      .min(1)
+      .describe("Normalized target identifier detected in the Automation."),
+    wait_event_source: waitEventSourceSchema.describe(
+      "Target event source for the upgraded trigger.",
+    ),
+    wait_event_key: z
+      .string()
+      .min(1)
+      .describe("Normalized event key for the upgraded trigger."),
+    wait_event_kinds: z
+      .array(z.string().min(1).describe("Event kind filter."))
+      .optional()
+      .describe("Optional event kind allowlist for the upgraded trigger."),
+    estimated_daily_runs_saved: z
+      .number()
+      .int()
+      .min(1)
+      .describe("Estimated polling runs per day avoided by switching."),
+    recommended_event_rule: z
+      .object({
+        source: z.string().min(1).describe("Recommended event rule source."),
+        event: z.string().min(1).describe("Recommended event rule event name."),
+        in: z
+          .array(z.string().min(1).describe("Scope filter value."))
+          .optional()
+          .describe("Optional scope allowlist."),
+        subject: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional subject filter."),
+        webhook_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional webhook identifier."),
+      })
+      .strict()
+      .describe(
+        "Wave 3A compatible persistent listener rule descriptor for the advised upgrade.",
+      ),
+  })
+  .strict()
+  .describe(
+    "Heuristic recommendation to upgrade a polling Automation to a real-time event trigger.",
+  );
 
 const mentionSchema = teamHubIdSchema.describe(
   'Omit to post plain text. Use "self" to wake yourself. Otherwise pass the actor id of an Agent still in this room.',
@@ -492,6 +562,34 @@ export const routineSchema = z
     runs_in_mode: runsInModeSchema.optional(),
     results_to_mode: resultsToModeSchema.optional(),
     precheck_command: precheckCommandSchema.optional(),
+    quiet_when_unchanged: z
+      .boolean()
+      .optional()
+      .describe(
+        "When true (default), unchanged runs stay quiet without posting chat messages and record skipped_quiet.",
+      ),
+    fail_loud_on_missing_source: z
+      .boolean()
+      .optional()
+      .describe(
+        "When true (default), disconnected sources, expired credentials, or fetch failures raise an explicit alert instead of reusing stale cache.",
+      ),
+    last_quiet_run_at: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("UTC timestamp of the most recent skipped_quiet run."),
+    event_upgrade_rollback_available: z
+      .boolean()
+      .optional()
+      .describe(
+        "True when this Routine was upgraded from a polling schedule and supports one-click rollback.",
+      ),
+    event_upgrade_suggestion: eventUpgradeSuggestionSchema
+      .optional()
+      .describe(
+        "Advised Schedule-to-Event upgrade when this Routine polls a connected external source.",
+      ),
     last_fire_status: lastFireStatusSchema.optional(),
     last_fire_at: z
       .string()
@@ -553,6 +651,18 @@ export const createRoutineInputSchema = z
     runs_in_mode: runsInModeSchema.optional(),
     results_to_mode: resultsToModeSchema.optional(),
     precheck_command: precheckCommandSchema.optional(),
+    quiet_when_unchanged: z
+      .boolean()
+      .optional()
+      .describe(
+        "Stay quiet without posting chat messages when unchanged (default true).",
+      ),
+    fail_loud_on_missing_source: z
+      .boolean()
+      .optional()
+      .describe(
+        "Alert explicitly when external sources disconnect or fail (default true).",
+      ),
     tracking_item_id: z
       .string()
       .regex(/^ti_[a-f0-9]{32}$/u)
@@ -667,6 +777,18 @@ export const updateRoutineInputSchema = z
       ])
       .optional()
       .describe("Omit to keep, set a precheck command, or null to clear."),
+    quiet_when_unchanged: z
+      .boolean()
+      .optional()
+      .describe(
+        "Omit to keep, or set whether unchanged runs stay quiet without posting chat messages.",
+      ),
+    fail_loud_on_missing_source: z
+      .boolean()
+      .optional()
+      .describe(
+        "Omit to keep, or set whether missing/disconnected sources raise an explicit alert.",
+      ),
     enabled: z
       .boolean()
       .optional()
@@ -687,6 +809,8 @@ export const updateRoutineInputSchema = z
         input.runs_in_mode,
         input.results_to_mode,
         input.precheck_command,
+        input.quiet_when_unchanged,
+        input.fail_loud_on_missing_source,
         input.enabled,
       ].some((value) => value !== undefined),
     "Provide at least one field to change.",

@@ -5,12 +5,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/eventupgrade"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 // FromRecord projects a stored RoomReminder row into the domain Reminder value.
 func FromRecord(record store.RoomReminder) Reminder {
 	return reminderFromRecord(record)
+}
+
+func resolveQuietContractFlags(quiet, failLoud *bool) (bool, bool) {
+	q := quiet == nil || *quiet
+	f := failLoud == nil || *failLoud
+	return q, f
 }
 
 func reminderFromRecord(record store.RoomReminder) Reminder {
@@ -24,12 +31,17 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 	}
 	value := Reminder{
 		ID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,
-		EventOwnerActorID: record.EventOwnerActorID.String,
-		Name:              record.Name, Instruction: record.Instruction, Cadence: cadenceFromRecord(record), Enabled: record.Enabled,
-		RunsInMode:     runsInMode,
-		ResultsToMode:  resultsToMode,
-		LastFireDetail: record.LastFireDetail,
-		Revision:       record.Revision, CreatedAt: record.CreatedAt.Time, UpdatedAt: record.UpdatedAt.Time,
+		EventOwnerActorID:       record.EventOwnerActorID.String,
+		Name:                    record.Name,
+		Instruction:             record.Instruction,
+		Cadence:                 cadenceFromRecord(record),
+		Enabled:                 record.Enabled,
+		RunsInMode:              runsInMode,
+		ResultsToMode:           resultsToMode,
+		QuietWhenUnchanged:      record.QuietWhenUnchanged,
+		FailLoudOnMissingSource: record.FailLoudOnMissingSource,
+		LastFireDetail:          record.LastFireDetail,
+		Revision:                record.Revision, CreatedAt: record.CreatedAt.Time, UpdatedAt: record.UpdatedAt.Time,
 	}
 	if record.MentionActorID.Valid {
 		mention := record.MentionActorID.String
@@ -62,6 +74,22 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 	if record.LastFireAt.Valid {
 		firedAt := record.LastFireAt.Time.UTC()
 		value.LastFireAt = &firedAt
+	}
+	if record.LastQuietRunAt.Valid {
+		quietAt := record.LastQuietRunAt.Time.UTC()
+		value.LastQuietRunAt = &quietAt
+	}
+	if record.EventUpgradeDismissedAt.Valid {
+		dismissedAt := record.EventUpgradeDismissedAt.Time.UTC()
+		value.EventUpgradeDismissedAt = &dismissedAt
+	}
+	if len(record.EventUpgradeRollbackCadence) > 0 {
+		var rollback eventupgrade.RollbackRecord
+		if json.Unmarshal(record.EventUpgradeRollbackCadence, &rollback) == nil && rollback.PreviousCadence.Kind != "" {
+			prev := cadenceFromSnapshot(rollback.PreviousCadence)
+			value.EventUpgradeRollbackAvailable = true
+			value.EventUpgradePreviousCadence = &prev
+		}
 	}
 	if record.NextRunAt.Valid {
 		next := record.NextRunAt.Time.UTC()

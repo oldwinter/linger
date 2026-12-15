@@ -75,6 +75,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/routines/run", nil, a.runAgentRoutine),
 		route(http.MethodPost, "/api/agent/v1/routines/runs/cancel", nil, a.cancelAgentRoutineRun),
 		route(http.MethodPost, "/api/agent/v1/routines/runs/query", nil, a.listAgentRoutineRuns),
+		route(http.MethodPost, "/api/agent/v1/routines/runs/source-failure", nil, a.reportAgentRoutineSourceFailure),
 		route(http.MethodGet, "/api/agent/v1/routines/trigger-options", nil, a.getAgentRoutineTriggerOptions),
 		route(http.MethodPost, "/api/agent/v1/routines/updates", nil, a.updateAgentRoutine),
 		route(http.MethodPost, "/api/agent/v1/routines/watch-pr", nil, a.upsertAgentWatchPrRoutine),

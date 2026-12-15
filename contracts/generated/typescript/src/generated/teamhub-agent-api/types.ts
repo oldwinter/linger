@@ -883,6 +883,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/routines/runs/source-failure": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record a missing, disconnected, or failed external data source for a Routine run */
+    post: operations["reportAgentRoutineSourceFailure"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/routines/deletion": {
     parameters: {
       query?: never;
@@ -5397,7 +5414,7 @@ export interface components {
        * @description External event source family watched by a once_wait Routine.
        * @enum {string}
        */
-      wait_event_source?: "github" | "linear" | "webhook";
+      wait_event_source?: "github" | "linear" | "webhook" | "channel";
       /** @description Normalized external event subject key watched by a once_wait Routine (for example owner/repo#42 or eng-123). */
       wait_event_key?: string;
       /** @description Optional list of event kinds that satisfy a once_wait Routine. */
@@ -5431,6 +5448,10 @@ export interface components {
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener schedules. */
       precheck_command?: string;
+      /** @description Defaults to true when omitted. */
+      quiet_when_unchanged?: boolean;
+      /** @description Defaults to true when omitted. */
+      fail_loud_on_missing_source?: boolean;
       /** @description Tracking Item of the represented Human this Routine serves. Deleting the item deletes the Routine. */
       tracking_item_id?: string;
       /** @description What this Routine checks or reminds for its Tracking Item. Required with tracking_item_id. */
@@ -5468,7 +5489,12 @@ export interface components {
        * @description Event source family watched by a once_wait Routine (responses may include system-managed quota_reset records; write requests use AgentRoutineScheduleInput without quota_reset).
        * @enum {string}
        */
-      wait_event_source?: "github" | "linear" | "webhook" | "quota_reset";
+      wait_event_source?:
+        | "github"
+        | "linear"
+        | "webhook"
+        | "channel"
+        | "quota_reset";
       /** @description Normalized external event subject key watched by a once_wait Routine (for example owner/repo#42 or eng-123). */
       wait_event_key?: string;
       /** @description Optional list of event kinds that satisfy a once_wait Routine. */
@@ -5488,6 +5514,42 @@ export interface components {
         | "outlook_calendar"
         | "slack"
         | "feishu_mail";
+    };
+    /** @enum {string} */
+    RoutineEventUpgradeReasonCode:
+      | "github_pr_polling"
+      | "github_ci_polling"
+      | "github_repo_polling"
+      | "linear_issue_polling"
+      | "webhook_source_polling"
+      | "connected_channel_polling";
+    /** @enum {string} */
+    RoutineWaitEventSource:
+      | "github"
+      | "linear"
+      | "webhook"
+      | "channel"
+      | "quota_reset";
+    /** @description Wave 3A compatible persistent listener rule descriptor produced by the fork-exclusive event upgrade advisor. */
+    RoutineEventUpgradeRuleDescriptor: {
+      source: string;
+      event: string;
+      in?: string[];
+      subject?: string;
+      webhook_id?: string;
+    };
+    /** @description Heuristic recommendation to upgrade a polling Automation to a real-time event trigger backed by an already-connected source. */
+    RoutineEventUpgradeSuggestion: {
+      reason_code: components["schemas"]["RoutineEventUpgradeReasonCode"];
+      /** @enum {string} */
+      source_kind: "github" | "linear" | "webhook" | "channel";
+      source_label: string;
+      matched_target: string;
+      wait_event_source: components["schemas"]["RoutineWaitEventSource"];
+      wait_event_key: string;
+      wait_event_kinds?: string[];
+      estimated_daily_runs_saved: number;
+      recommended_event_rule: components["schemas"]["RoutineEventUpgradeRuleDescriptor"];
     };
     AgentWatchPrState: {
       pr_subject: string;
@@ -5530,6 +5592,15 @@ export interface components {
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. Not supported for event_listener schedules. */
       precheck_command?: string;
+      /** @description When true (default), unchanged runs stay quiet without posting chat messages and are recorded as skipped_quiet. */
+      quiet_when_unchanged?: boolean;
+      /** @description When true (default), disconnected sources, expired credentials, or fetch failures must raise an explicit alert instead of silently reusing stale data. */
+      fail_loud_on_missing_source?: boolean;
+      /** @description Timestamp of the most recent quiet run (skipped_quiet). */
+      last_quiet_run_at?: components["schemas"]["Timestamp"];
+      /** @description True when this Routine was upgraded from a polling schedule and supports one-click rollback. */
+      event_upgrade_rollback_available?: boolean;
+      event_upgrade_suggestion?: components["schemas"]["RoutineEventUpgradeSuggestion"];
       /** @enum {string} */
       last_fire_status?:
         | "fired"
@@ -5538,6 +5609,8 @@ export interface components {
         | "skipped_inactive"
         | "skipped_missed_grace"
         | "skipped_closed"
+        | "skipped_quiet"
+        | "failed_missing_source"
         | "event_triggered"
         | "deadline_triggered";
       last_fire_at?: components["schemas"]["Timestamp"];
@@ -5586,6 +5659,10 @@ export interface components {
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Omit to keep, set a precheck command, or null to clear. Not supported for event_listener schedules. */
       precheck_command?: string | null;
+      /** @description Omit to keep, or set whether unchanged runs stay quiet. */
+      quiet_when_unchanged?: boolean;
+      /** @description Omit to keep, or set whether missing external sources alert loudly. */
+      fail_loud_on_missing_source?: boolean;
       enabled?: boolean;
     };
     AgentRoutineCommandRequest: {
@@ -5628,6 +5705,8 @@ export interface components {
       | "skipped_inactive"
       | "skipped_missed_grace"
       | "skipped_closed"
+      | "skipped_quiet"
+      | "failed_missing_source"
       | "canceled";
     RoutineRun: {
       id: components["schemas"]["Id"];
@@ -5665,6 +5744,18 @@ export interface components {
     AgentCancelRoutineRunResponse: {
       run: components["schemas"]["RoutineRun"];
     };
+    AgentReportRoutineSourceFailureRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      routine_id: components["schemas"]["Id"];
+      target_agent_id?: components["schemas"]["Id"];
+      /** @description Name or identifier of the disconnected, expired, or unreachable external source. */
+      source: string;
+      /** @description Concise error reason explaining why the external source could not be read. */
+      reason: string;
+    };
+    AgentReportRoutineSourceFailureResponse: {
+      run: components["schemas"]["RoutineRun"];
+    };
     AgentDeleteRoutineResponse: {
       /** @constant */
       deleted: true;
@@ -5695,6 +5786,10 @@ export interface components {
       work_item_id?: components["schemas"]["Id"];
       task_id?: components["schemas"]["Id"];
       head_sha?: string;
+      /** @description Defaults to true when omitted. */
+      quiet_when_unchanged?: boolean;
+      /** @description Defaults to true when omitted. */
+      fail_loud_on_missing_source?: boolean;
     };
     AgentStopWatchPrRoutineRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
@@ -11412,6 +11507,37 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentCancelRoutineRunResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  reportAgentRoutineSourceFailure: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentReportRoutineSourceFailureRequest"];
+      };
+    };
+    responses: {
+      /** @description Source failure recorded on the Routine run and Routine status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentReportRoutineSourceFailureResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

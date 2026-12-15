@@ -485,26 +485,53 @@ type RoutineWatchPrState struct {
 	TaskID       *string `json:"task_id,omitempty"`
 }
 
+type RoutineEventUpgradeRuleDescriptor struct {
+	Source    string   `json:"source"`
+	Event     string   `json:"event"`
+	In        []string `json:"in,omitempty"`
+	Subject   *string  `json:"subject,omitempty"`
+	WebhookID *string  `json:"webhook_id,omitempty"`
+}
+
+type RoutineEventUpgradeSuggestion struct {
+	ReasonCode              string                            `json:"reason_code"`
+	SourceKind              string                            `json:"source_kind"`
+	SourceLabel             string                            `json:"source_label"`
+	MatchedTarget           string                            `json:"matched_target"`
+	WaitEventSource         string                            `json:"wait_event_source"`
+	WaitEventKey            string                            `json:"wait_event_key"`
+	WaitEventKinds          []string                          `json:"wait_event_kinds,omitempty"`
+	EstimatedDailyRunsSaved int                               `json:"estimated_daily_runs_saved"`
+	RecommendedEventRule    RoutineEventUpgradeRuleDescriptor `json:"recommended_event_rule"`
+}
+
 type Routine struct {
-	ID                      string          `json:"id"`
-	RoomID                  string          `json:"room_id"`
-	Name                    string          `json:"name"`
-	Instruction             string          `json:"instruction"`
-	Enabled                 bool            `json:"enabled"`
-	Revision                int64           `json:"revision"`
-	MentionActorID          *string         `json:"mention_actor_id,omitempty"`
-	Cadence                 json.RawMessage `json:"cadence,omitempty"`
-	Listener                json.RawMessage `json:"listener,omitempty"`
-	ModelOverride           *string         `json:"model_override,omitempty"`
-	ReasoningEffortOverride *string         `json:"reasoning_effort_override,omitempty"`
-	WorkItemID              *string         `json:"work_item_id,omitempty"`
-	MissedRunGraceMinutes   *int            `json:"missed_run_grace_minutes,omitempty"`
-	RunsInMode              *string         `json:"runs_in_mode,omitempty"`
-	ResultsToMode           *string         `json:"results_to_mode,omitempty"`
-	PrecheckCommand         *string         `json:"precheck_command,omitempty"`
-	LastFireStatus          *string         `json:"last_fire_status,omitempty"`
-	LastFireAt              *time.Time      `json:"last_fire_at,omitempty"`
-	LastFireDetail          *string         `json:"last_fire_detail,omitempty"`
+	ID                            string                         `json:"id"`
+	RoomID                        string                         `json:"room_id"`
+	Name                          string                         `json:"name"`
+	Instruction                   string                         `json:"instruction"`
+	Enabled                       bool                           `json:"enabled"`
+	Revision                      int64                          `json:"revision"`
+	MentionActorID                *string                        `json:"mention_actor_id,omitempty"`
+	Cadence                       json.RawMessage                `json:"cadence,omitempty"`
+	Listener                      json.RawMessage                `json:"listener,omitempty"`
+	ModelOverride                 *string                        `json:"model_override,omitempty"`
+	ReasoningEffortOverride       *string                        `json:"reasoning_effort_override,omitempty"`
+	WorkItemID                    *string                        `json:"work_item_id,omitempty"`
+	MissedRunGraceMinutes         *int                           `json:"missed_run_grace_minutes,omitempty"`
+	RunsInMode                    *string                        `json:"runs_in_mode,omitempty"`
+	ResultsToMode                 *string                        `json:"results_to_mode,omitempty"`
+	PrecheckCommand               *string                        `json:"precheck_command,omitempty"`
+	QuietWhenUnchanged            *bool                          `json:"quiet_when_unchanged,omitempty"`
+	FailLoudOnMissingSource       *bool                          `json:"fail_loud_on_missing_source,omitempty"`
+	LastQuietRunAt                *time.Time                     `json:"last_quiet_run_at,omitempty"`
+	UpgradeDismissedAt            *time.Time                     `json:"event_upgrade_dismissed_at,omitempty"`
+	EventUpgradeRollbackAvailable *bool                          `json:"event_upgrade_rollback_available,omitempty"`
+	EventUpgradePreviousCadence   json.RawMessage                `json:"event_upgrade_previous_cadence,omitempty"`
+	EventUpgradeSuggestion        *RoutineEventUpgradeSuggestion `json:"event_upgrade_suggestion,omitempty"`
+	LastFireStatus                *string                        `json:"last_fire_status,omitempty"`
+	LastFireAt                    *time.Time                     `json:"last_fire_at,omitempty"`
+	LastFireDetail                *string                        `json:"last_fire_detail,omitempty"`
 	// LastFireError is a legacy alias kept only for backwards-compatible decoding;
 	// OpenAPI canonical field is LastFireDetail.
 	LastFireError    *string              `json:"last_fire_error,omitempty"`

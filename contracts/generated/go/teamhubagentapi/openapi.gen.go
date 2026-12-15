@@ -1873,14 +1873,16 @@ func (e AgentRoomKind) Valid() bool {
 
 // Defines values for AgentRoutineLastFireStatus.
 const (
-	DeadlineTriggered  AgentRoutineLastFireStatus = "deadline_triggered"
-	EventTriggered     AgentRoutineLastFireStatus = "event_triggered"
-	Fired              AgentRoutineLastFireStatus = "fired"
-	SkippedClosed      AgentRoutineLastFireStatus = "skipped_closed"
-	SkippedInactive    AgentRoutineLastFireStatus = "skipped_inactive"
-	SkippedMissedGrace AgentRoutineLastFireStatus = "skipped_missed_grace"
-	SkippedOverlap     AgentRoutineLastFireStatus = "skipped_overlap"
-	SkippedPrecheck    AgentRoutineLastFireStatus = "skipped_precheck"
+	DeadlineTriggered   AgentRoutineLastFireStatus = "deadline_triggered"
+	EventTriggered      AgentRoutineLastFireStatus = "event_triggered"
+	FailedMissingSource AgentRoutineLastFireStatus = "failed_missing_source"
+	Fired               AgentRoutineLastFireStatus = "fired"
+	SkippedClosed       AgentRoutineLastFireStatus = "skipped_closed"
+	SkippedInactive     AgentRoutineLastFireStatus = "skipped_inactive"
+	SkippedMissedGrace  AgentRoutineLastFireStatus = "skipped_missed_grace"
+	SkippedOverlap      AgentRoutineLastFireStatus = "skipped_overlap"
+	SkippedPrecheck     AgentRoutineLastFireStatus = "skipped_precheck"
+	SkippedQuiet        AgentRoutineLastFireStatus = "skipped_quiet"
 )
 
 // Valid indicates whether the value is a known member of the AgentRoutineLastFireStatus enum.
@@ -1889,6 +1891,8 @@ func (e AgentRoutineLastFireStatus) Valid() bool {
 	case DeadlineTriggered:
 		return true
 	case EventTriggered:
+		return true
+	case FailedMissingSource:
 		return true
 	case Fired:
 		return true
@@ -1901,6 +1905,8 @@ func (e AgentRoutineLastFireStatus) Valid() bool {
 	case SkippedOverlap:
 		return true
 	case SkippedPrecheck:
+		return true
+	case SkippedQuiet:
 		return true
 	default:
 		return false
@@ -2062,6 +2068,7 @@ func (e AgentRoutineScheduleKind) Valid() bool {
 
 // Defines values for AgentRoutineScheduleWaitEventSource.
 const (
+	AgentRoutineScheduleWaitEventSourceChannel    AgentRoutineScheduleWaitEventSource = "channel"
 	AgentRoutineScheduleWaitEventSourceGithub     AgentRoutineScheduleWaitEventSource = "github"
 	AgentRoutineScheduleWaitEventSourceLinear     AgentRoutineScheduleWaitEventSource = "linear"
 	AgentRoutineScheduleWaitEventSourceQuotaReset AgentRoutineScheduleWaitEventSource = "quota_reset"
@@ -2071,6 +2078,8 @@ const (
 // Valid indicates whether the value is a known member of the AgentRoutineScheduleWaitEventSource enum.
 func (e AgentRoutineScheduleWaitEventSource) Valid() bool {
 	switch e {
+	case AgentRoutineScheduleWaitEventSourceChannel:
+		return true
 	case AgentRoutineScheduleWaitEventSourceGithub:
 		return true
 	case AgentRoutineScheduleWaitEventSourceLinear:
@@ -2122,6 +2131,7 @@ func (e AgentRoutineScheduleInputKind) Valid() bool {
 
 // Defines values for AgentRoutineScheduleInputWaitEventSource.
 const (
+	Channel AgentRoutineScheduleInputWaitEventSource = "channel"
 	Github  AgentRoutineScheduleInputWaitEventSource = "github"
 	Linear  AgentRoutineScheduleInputWaitEventSource = "linear"
 	Webhook AgentRoutineScheduleInputWaitEventSource = "webhook"
@@ -2130,6 +2140,8 @@ const (
 // Valid indicates whether the value is a known member of the AgentRoutineScheduleInputWaitEventSource enum.
 func (e AgentRoutineScheduleInputWaitEventSource) Valid() bool {
 	switch e {
+	case Channel:
+		return true
 	case Github:
 		return true
 	case Linear:
@@ -4433,6 +4445,60 @@ func (e RoutineEventRuleSource) Valid() bool {
 	}
 }
 
+// Defines values for RoutineEventUpgradeReasonCode.
+const (
+	RoutineEventUpgradeReasonCodeConnectedChannelPolling RoutineEventUpgradeReasonCode = "connected_channel_polling"
+	RoutineEventUpgradeReasonCodeGitHubCiPolling         RoutineEventUpgradeReasonCode = "github_ci_polling"
+	RoutineEventUpgradeReasonCodeGitHubPrPolling         RoutineEventUpgradeReasonCode = "github_pr_polling"
+	RoutineEventUpgradeReasonCodeGitHubRepoPolling       RoutineEventUpgradeReasonCode = "github_repo_polling"
+	RoutineEventUpgradeReasonCodeLinearIssuePolling      RoutineEventUpgradeReasonCode = "linear_issue_polling"
+	RoutineEventUpgradeReasonCodeWebhookSourcePolling    RoutineEventUpgradeReasonCode = "webhook_source_polling"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventUpgradeReasonCode enum.
+func (e RoutineEventUpgradeReasonCode) Valid() bool {
+	switch e {
+	case RoutineEventUpgradeReasonCodeConnectedChannelPolling:
+		return true
+	case RoutineEventUpgradeReasonCodeGitHubCiPolling:
+		return true
+	case RoutineEventUpgradeReasonCodeGitHubPrPolling:
+		return true
+	case RoutineEventUpgradeReasonCodeGitHubRepoPolling:
+		return true
+	case RoutineEventUpgradeReasonCodeLinearIssuePolling:
+		return true
+	case RoutineEventUpgradeReasonCodeWebhookSourcePolling:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineEventUpgradeSuggestionSourceKind.
+const (
+	RoutineEventUpgradeSourceKindChannel RoutineEventUpgradeSuggestionSourceKind = "channel"
+	RoutineEventUpgradeSourceKindGithub  RoutineEventUpgradeSuggestionSourceKind = "github"
+	RoutineEventUpgradeSourceKindLinear  RoutineEventUpgradeSuggestionSourceKind = "linear"
+	RoutineEventUpgradeSourceKindWebhook RoutineEventUpgradeSuggestionSourceKind = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventUpgradeSuggestionSourceKind enum.
+func (e RoutineEventUpgradeSuggestionSourceKind) Valid() bool {
+	switch e {
+	case RoutineEventUpgradeSourceKindChannel:
+		return true
+	case RoutineEventUpgradeSourceKindGithub:
+		return true
+	case RoutineEventUpgradeSourceKindLinear:
+		return true
+	case RoutineEventUpgradeSourceKindWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineReasoningEffort.
 const (
 	RoutineReasoningEffortHigh   RoutineReasoningEffort = "high"
@@ -4480,15 +4546,17 @@ func (e RoutineResultsToMode) Valid() bool {
 
 // Defines values for RoutineRunStatus.
 const (
-	RoutineRunStatusCanceled           RoutineRunStatus = "canceled"
-	RoutineRunStatusFailed             RoutineRunStatus = "failed"
-	RoutineRunStatusRunning            RoutineRunStatus = "running"
-	RoutineRunStatusSkippedClosed      RoutineRunStatus = "skipped_closed"
-	RoutineRunStatusSkippedInactive    RoutineRunStatus = "skipped_inactive"
-	RoutineRunStatusSkippedMissedGrace RoutineRunStatus = "skipped_missed_grace"
-	RoutineRunStatusSkippedOverlap     RoutineRunStatus = "skipped_overlap"
-	RoutineRunStatusSkippedPrecheck    RoutineRunStatus = "skipped_precheck"
-	RoutineRunStatusSucceeded          RoutineRunStatus = "succeeded"
+	RoutineRunStatusCanceled            RoutineRunStatus = "canceled"
+	RoutineRunStatusFailed              RoutineRunStatus = "failed"
+	RoutineRunStatusFailedMissingSource RoutineRunStatus = "failed_missing_source"
+	RoutineRunStatusRunning             RoutineRunStatus = "running"
+	RoutineRunStatusSkippedClosed       RoutineRunStatus = "skipped_closed"
+	RoutineRunStatusSkippedInactive     RoutineRunStatus = "skipped_inactive"
+	RoutineRunStatusSkippedMissedGrace  RoutineRunStatus = "skipped_missed_grace"
+	RoutineRunStatusSkippedOverlap      RoutineRunStatus = "skipped_overlap"
+	RoutineRunStatusSkippedPrecheck     RoutineRunStatus = "skipped_precheck"
+	RoutineRunStatusSkippedQuiet        RoutineRunStatus = "skipped_quiet"
+	RoutineRunStatusSucceeded           RoutineRunStatus = "succeeded"
 )
 
 // Valid indicates whether the value is a known member of the RoutineRunStatus enum.
@@ -4497,6 +4565,8 @@ func (e RoutineRunStatus) Valid() bool {
 	case RoutineRunStatusCanceled:
 		return true
 	case RoutineRunStatusFailed:
+		return true
+	case RoutineRunStatusFailedMissingSource:
 		return true
 	case RoutineRunStatusRunning:
 		return true
@@ -4509,6 +4579,8 @@ func (e RoutineRunStatus) Valid() bool {
 	case RoutineRunStatusSkippedOverlap:
 		return true
 	case RoutineRunStatusSkippedPrecheck:
+		return true
+	case RoutineRunStatusSkippedQuiet:
 		return true
 	case RoutineRunStatusSucceeded:
 		return true
@@ -4565,6 +4637,33 @@ func (e RoutineRunsInMode) Valid() bool {
 	case RoutineRunsInModeNewThread:
 		return true
 	case RoutineRunsInModeRoom:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineWaitEventSource.
+const (
+	RoutineWaitEventSourceChannel    RoutineWaitEventSource = "channel"
+	RoutineWaitEventSourceGithub     RoutineWaitEventSource = "github"
+	RoutineWaitEventSourceLinear     RoutineWaitEventSource = "linear"
+	RoutineWaitEventSourceQuotaReset RoutineWaitEventSource = "quota_reset"
+	RoutineWaitEventSourceWebhook    RoutineWaitEventSource = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWaitEventSource enum.
+func (e RoutineWaitEventSource) Valid() bool {
+	switch e {
+	case RoutineWaitEventSourceChannel:
+		return true
+	case RoutineWaitEventSourceGithub:
+		return true
+	case RoutineWaitEventSourceLinear:
+		return true
+	case RoutineWaitEventSourceQuotaReset:
+		return true
+	case RoutineWaitEventSourceWebhook:
 		return true
 	default:
 		return false
@@ -6581,7 +6680,9 @@ type AgentCreateAgentRequest struct {
 
 // AgentCreateRoutineRequest defines model for AgentCreateRoutineRequest.
 type AgentCreateRoutineRequest struct {
-	Instruction string `json:"instruction"`
+	// FailLoudOnMissingSource Defaults to true when omitted.
+	FailLoudOnMissingSource *bool  `json:"fail_loud_on_missing_source,omitempty"`
+	Instruction             string `json:"instruction"`
 
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
@@ -6597,7 +6698,10 @@ type AgentCreateRoutineRequest struct {
 	Name          string  `json:"name"`
 
 	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener schedules.
-	PrecheckCommand         *string                 `json:"precheck_command,omitempty"`
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
+
+	// QuietWhenUnchanged Defaults to true when omitted.
+	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
 	RunsInMode              *RoutineRunsInMode      `json:"runs_in_mode,omitempty"`
@@ -8877,6 +8981,29 @@ type AgentReplaceDocumentBlocksSemanticOperation struct {
 	StableBlockIds []Id                     `json:"stable_block_ids"`
 }
 
+// AgentReportRoutineSourceFailureRequest defines model for AgentReportRoutineSourceFailureRequest.
+type AgentReportRoutineSourceFailureRequest struct {
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// Reason Concise error reason explaining why the external source could not be read.
+	Reason string `json:"reason"`
+
+	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoutineId Id `json:"routine_id"`
+
+	// Source Name or identifier of the disconnected, expired, or unreachable external source.
+	Source string `json:"source"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+}
+
+// AgentReportRoutineSourceFailureResponse defines model for AgentReportRoutineSourceFailureResponse.
+type AgentReportRoutineSourceFailureResponse struct {
+	Run RoutineRun `json:"run"`
+}
+
 // AgentRoomActorSummary defines model for AgentRoomActorSummary.
 type AgentRoomActorSummary struct {
 	DisplayName string `json:"display_name"`
@@ -9063,6 +9190,15 @@ type AgentRoutine struct {
 	CreatedByActorId *Id  `json:"created_by_actor_id,omitempty"`
 	Enabled          bool `json:"enabled"`
 
+	// EventUpgradeRollbackAvailable True when this Routine was upgraded from a polling schedule and supports one-click rollback.
+	EventUpgradeRollbackAvailable *bool `json:"event_upgrade_rollback_available,omitempty"`
+
+	// EventUpgradeSuggestion Heuristic recommendation to upgrade a polling Automation to a real-time event trigger backed by an already-connected source.
+	EventUpgradeSuggestion *RoutineEventUpgradeSuggestion `json:"event_upgrade_suggestion,omitempty"`
+
+	// FailLoudOnMissingSource When true (default), disconnected sources, expired credentials, or fetch failures must raise an explicit alert instead of silently reusing stale data.
+	FailLoudOnMissingSource *bool `json:"fail_loud_on_missing_source,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id          Id     `json:"id"`
 	Instruction string `json:"instruction"`
@@ -9071,7 +9207,10 @@ type AgentRoutine struct {
 	LastFireAt     *Timestamp                  `json:"last_fire_at,omitempty"`
 	LastFireDetail *string                     `json:"last_fire_detail,omitempty"`
 	LastFireStatus *AgentRoutineLastFireStatus `json:"last_fire_status,omitempty"`
-	Listener       *AgentRoutineListener       `json:"listener,omitempty"`
+
+	// LastQuietRunAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastQuietRunAt *Timestamp            `json:"last_quiet_run_at,omitempty"`
+	Listener       *AgentRoutineListener `json:"listener,omitempty"`
 
 	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	MentionActorId *Id `json:"mention_actor_id,omitempty"`
@@ -9087,7 +9226,10 @@ type AgentRoutine struct {
 	NextRunAt *Timestamp `json:"next_run_at,omitempty"`
 
 	// PrecheckCommand Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. Not supported for event_listener schedules.
-	PrecheckCommand         *string                 `json:"precheck_command,omitempty"`
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
+
+	// QuietWhenUnchanged When true (default), unchanged runs stay quiet without posting chat messages and are recorded as skipped_quiet.
+	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
 
@@ -10040,8 +10182,11 @@ type AgentUpdateRoutineRequest struct {
 	Enabled *bool `json:"enabled,omitempty"`
 
 	// ExpectedRevision Revision from list_routines; a stale value is a conflict.
-	ExpectedRevision int64   `json:"expected_revision"`
-	Instruction      *string `json:"instruction,omitempty"`
+	ExpectedRevision int64 `json:"expected_revision"`
+
+	// FailLoudOnMissingSource Omit to keep, or set whether missing external sources alert loudly.
+	FailLoudOnMissingSource *bool   `json:"fail_loud_on_missing_source,omitempty"`
+	Instruction             *string `json:"instruction,omitempty"`
 
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
@@ -10058,6 +10203,9 @@ type AgentUpdateRoutineRequest struct {
 
 	// PrecheckCommand Omit to keep, set a precheck command, or null to clear. Not supported for event_listener schedules.
 	PrecheckCommand *string `json:"precheck_command,omitempty"`
+
+	// QuietWhenUnchanged Omit to keep, or set whether unchanged runs stay quiet.
+	QuietWhenUnchanged *bool `json:"quiet_when_unchanged,omitempty"`
 
 	// ReasoningEffortOverride Omit to keep, set to override reasoning effort, or null to clear.
 	ReasoningEffortOverride *AgentUpdateRoutineRequestReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
@@ -10124,6 +10272,9 @@ type AgentWatchPrRoutineRequest struct {
 	// By Explicit RFC 3339 fallback deadline (at most 7 days ahead). Mutually exclusive with for_duration.
 	By *time.Time `json:"by,omitempty"`
 
+	// FailLoudOnMissingSource Defaults to true when omitted.
+	FailLoudOnMissingSource *bool `json:"fail_loud_on_missing_source,omitempty"`
+
 	// ForDuration Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by.
 	ForDuration *string `json:"for_duration,omitempty"`
 	HeadSha     *string `json:"head_sha,omitempty"`
@@ -10141,7 +10292,10 @@ type AgentWatchPrRoutineRequest struct {
 	Name           *string `json:"name,omitempty"`
 
 	// Pr GitHub PR reference (owner/repo#n or full github.com pull request URL).
-	Pr                      string                  `json:"pr"`
+	Pr string `json:"pr"`
+
+	// QuietWhenUnchanged Defaults to true when omitted.
+	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
 	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -12124,6 +12278,36 @@ type RoutineEventRule struct {
 // RoutineEventRuleSource defines model for RoutineEventRuleSource.
 type RoutineEventRuleSource string
 
+// RoutineEventUpgradeReasonCode defines model for RoutineEventUpgradeReasonCode.
+type RoutineEventUpgradeReasonCode string
+
+// RoutineEventUpgradeRuleDescriptor Wave 3A compatible persistent listener rule descriptor produced by the fork-exclusive event upgrade advisor.
+type RoutineEventUpgradeRuleDescriptor struct {
+	Event     string    `json:"event"`
+	In        *[]string `json:"in,omitempty"`
+	Source    string    `json:"source"`
+	Subject   *string   `json:"subject,omitempty"`
+	WebhookId *string   `json:"webhook_id,omitempty"`
+}
+
+// RoutineEventUpgradeSuggestion Heuristic recommendation to upgrade a polling Automation to a real-time event trigger backed by an already-connected source.
+type RoutineEventUpgradeSuggestion struct {
+	EstimatedDailyRunsSaved int                           `json:"estimated_daily_runs_saved"`
+	MatchedTarget           string                        `json:"matched_target"`
+	ReasonCode              RoutineEventUpgradeReasonCode `json:"reason_code"`
+
+	// RecommendedEventRule Wave 3A compatible persistent listener rule descriptor produced by the fork-exclusive event upgrade advisor.
+	RecommendedEventRule RoutineEventUpgradeRuleDescriptor       `json:"recommended_event_rule"`
+	SourceKind           RoutineEventUpgradeSuggestionSourceKind `json:"source_kind"`
+	SourceLabel          string                                  `json:"source_label"`
+	WaitEventKey         string                                  `json:"wait_event_key"`
+	WaitEventKinds       *[]string                               `json:"wait_event_kinds,omitempty"`
+	WaitEventSource      RoutineWaitEventSource                  `json:"wait_event_source"`
+}
+
+// RoutineEventUpgradeSuggestionSourceKind defines model for RoutineEventUpgradeSuggestion.SourceKind.
+type RoutineEventUpgradeSuggestionSourceKind string
+
 // RoutineReasoningEffort defines model for RoutineReasoningEffort.
 type RoutineReasoningEffort string
 
@@ -12180,6 +12364,9 @@ type RoutineRunTriggerKind string
 
 // RoutineRunsInMode defines model for RoutineRunsInMode.
 type RoutineRunsInMode string
+
+// RoutineWaitEventSource defines model for RoutineWaitEventSource.
+type RoutineWaitEventSource string
 
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
 type SkillIdentifier = string
@@ -13655,6 +13842,9 @@ type CancelAgentRoutineRunJSONRequestBody = AgentCancelRoutineRunRequest
 
 // ListAgentRoutineRunsJSONRequestBody defines body for ListAgentRoutineRuns for application/json ContentType.
 type ListAgentRoutineRunsJSONRequestBody = AgentListRoutineRunsRequest
+
+// ReportAgentRoutineSourceFailureJSONRequestBody defines body for ReportAgentRoutineSourceFailure for application/json ContentType.
+type ReportAgentRoutineSourceFailureJSONRequestBody = AgentReportRoutineSourceFailureRequest
 
 // UpdateAgentRoutineJSONRequestBody defines body for UpdateAgentRoutine for application/json ContentType.
 type UpdateAgentRoutineJSONRequestBody = AgentUpdateRoutineRequest

@@ -126,6 +126,7 @@ describe("Routine schedules in the language on screen", () => {
     const zhRoutineValues = [
       ...Object.values(zhCN.routines),
       ...Object.values(zhCN.routinesHub),
+      ...Object.values(zhCN.routineRuns),
       zhCN.navigation.routines,
       zhCN.agentTaskSidebar.newRoutine,
       zhCN.interfaceMode.routines,
@@ -138,5 +139,8 @@ describe("Routine schedules in the language on screen", () => {
       expect(value).not.toMatch(/\bRoutines?\b/iu);
       expect(value).not.toContain("\u4f8b\u7a0b");
     }
+    expect(zhCN.routines.quietWhenUnchangedLabel).toBeTruthy();
+    expect(zhCN.routines.failLoudOnMissingSourceLabel).toBeTruthy();
+    expect(zhCN.routinesHub.eventUpgradeTitle).toBeTruthy();
   });
 });

@@ -237,6 +237,25 @@ function buildWatchPrCommand(
         "Agent Actor ID to mention on wake; defaults to self (or target Agent when --target-agent-id is set).",
       ),
       "--timezone": optFlag("Optional IANA timezone for display."),
+      "--quiet": {
+        description:
+          "Stay quiet without posting chat messages when unchanged (default on).",
+        boolean: true,
+      },
+      "--no-quiet": {
+        description: "Always post a Room update even when nothing changed.",
+        boolean: true,
+      },
+      "--fail-loud": {
+        description:
+          "Alert explicitly when external data sources disconnect or fail (default on).",
+        boolean: true,
+      },
+      "--no-fail-loud": {
+        description:
+          "Disable automatic loud alerts on missing external data sources.",
+        boolean: true,
+      },
     },
     examples: [
       `teamhub ${group} watch-pr oldwinter/linger#42 --for 2h --max-attempts 2`,
@@ -262,6 +281,8 @@ function buildWatchPrCommand(
           enum: ["low", "medium", "high", "xhigh"],
         },
         timezone: { type: "string", minLength: 1, maxLength: 255 },
+        quiet_when_unchanged: { type: "boolean" },
+        fail_loud_on_missing_source: { type: "boolean" },
       },
       required: ["pr"],
       additionalProperties: false,
@@ -374,6 +395,17 @@ function buildWatchPrCommand(
         effort = normalizedEffort;
       }
 
+      const quietOn = option(args, "--quiet") !== undefined;
+      const quietOff = option(args, "--no-quiet") !== undefined;
+      if (quietOn && quietOff) {
+        throw conflictingFlags(["--quiet", "--no-quiet"]);
+      }
+      const failLoudOn = option(args, "--fail-loud") !== undefined;
+      const failLoudOff = option(args, "--no-fail-loud") !== undefined;
+      if (failLoudOn && failLoudOff) {
+        throw conflictingFlags(["--fail-loud", "--no-fail-loud"]);
+      }
+
       const input: Json = {
         pr,
         ...optionalField("mention_actor_id", mention),
@@ -389,6 +421,14 @@ function buildWatchPrCommand(
         ...optionalField("model_override", model),
         ...optionalField("reasoning_effort_override", effort),
         ...optionalField("timezone", timezone),
+        ...optionalField(
+          "quiet_when_unchanged",
+          quietOn !== quietOff ? quietOn : undefined,
+        ),
+        ...optionalField(
+          "fail_loud_on_missing_source",
+          failLoudOn !== failLoudOff ? failLoudOn : undefined,
+        ),
       };
       return { input };
     },

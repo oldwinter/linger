@@ -192,7 +192,15 @@ func (s *Service) AgentRoomAuthority(ctx context.Context, actorID, agentManageme
 }
 
 func (s *Service) List(ctx context.Context, authority Authority, cursor string, limit int32) (Page, error) {
-	return s.listRoomReminders(ctx, store.New(s.pool), authority.TenantID, authority.RoomID, cursor, limit)
+	queries := store.New(s.pool)
+	page, err := s.listRoomReminders(ctx, queries, authority.TenantID, authority.RoomID, cursor, limit)
+	if err != nil {
+		return Page{}, err
+	}
+	if ownerID := resolveAdvisorOwnerActorID(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID); ownerID != "" {
+		s.enrichRemindersWithUpgradeAdvice(ctx, queries, authority.TenantID, ownerID, page.Items)
+	}
+	return page, nil
 }
 
 // Get returns one Routine living in authority.RoomID.
@@ -201,13 +209,16 @@ func (s *Service) Get(ctx context.Context, authority Authority, routineID string
 	if !isValidRoutineID(routineID) {
 		return Reminder{}, ErrInvalid
 	}
-	record, err := store.New(s.pool).GetRoomReminder(ctx, store.GetRoomReminderParams{
+	queries := store.New(s.pool)
+	record, err := queries.GetRoomReminder(ctx, store.GetRoomReminderParams{
 		ID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID,
 	})
 	if err != nil {
 		return Reminder{}, notFound(err)
 	}
-	return reminderFromRecord(record), nil
+	value := reminderFromRecord(record)
+	s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID, &value)
+	return value, nil
 }
 
 // HumanActorIDForTenant resolves the Human Actor ID for accountID in tenantID.
@@ -249,11 +260,21 @@ func (s *Service) ListForTenantHuman(ctx context.Context, accountID, tenantID st
 		params.CursorCreatedAt = pgtype.Timestamptz{Time: createdAt.UTC(), Valid: true}
 		params.CursorID = pgtype.Text{String: id, Valid: true}
 	}
-	records, err := store.New(s.pool).ListTenantRemindersForHuman(ctx, params)
+	queries := store.New(s.pool)
+	records, err := queries.ListTenantRemindersForHuman(ctx, params)
 	if err != nil {
 		return Page{}, err
 	}
-	return pageFromRecords(records, limit), nil
+	page := pageFromRecords(records, limit)
+	if len(page.Items) > 0 {
+		if actor, actorErr := queries.GetHumanActor(ctx, store.GetHumanActorParams{
+			TenantID:  tenantID,
+			AccountID: pgtype.Text{String: accountID, Valid: true},
+		}); actorErr == nil {
+			s.enrichRemindersWithUpgradeAdvice(ctx, queries, tenantID, actor.ID, page.Items)
+		}
+	}
+	return page, nil
 }
 
 func (s *Service) listRoomReminders(ctx context.Context, queries *store.Queries, tenantID, roomID, cursor string, limit int32) (Page, error) {
@@ -311,6 +332,8 @@ type normalizedCreateInput struct {
 	missedRunGraceMinutes   *int
 	runsInMode              string
 	resultsToMode           string
+	quietWhenUnchanged      bool
+	failLoudOnMissingSource bool
 	enabled                 bool
 	trackingID              pgtype.Text
 	trackingPurpose         pgtype.Text
@@ -375,6 +398,7 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 		return normalizedCreateInput{}, err
 	}
 	enabled := input.Enabled == nil || *input.Enabled
+	quietWhenUnchanged, failLoudOnMissingSource := resolveQuietContractFlags(input.QuietWhenUnchanged, input.FailLoudOnMissingSource)
 	var trackingID, trackingPurpose pgtype.Text
 	if input.TrackingItemID != "" || input.TrackingPurpose != "" {
 		purpose := strings.TrimSpace(input.TrackingPurpose)
@@ -395,6 +419,8 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 		missedRunGraceMinutes:   missedRunGraceMinutes,
 		runsInMode:              runsInMode,
 		resultsToMode:           resultsToMode,
+		quietWhenUnchanged:      quietWhenUnchanged,
+		failLoudOnMissingSource: failLoudOnMissingSource,
 		enabled:                 enabled,
 		trackingID:              trackingID,
 		trackingPurpose:         trackingPurpose,
@@ -476,6 +502,8 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			MissedRunGraceMinutes:   optionalInt4(normalized.missedRunGraceMinutes),
 			RunsInMode:              normalized.runsInMode,
 			ResultsToMode:           normalized.resultsToMode,
+			QuietWhenUnchanged:      normalized.quietWhenUnchanged,
+			FailLoudOnMissingSource: normalized.failLoudOnMissingSource,
 		})
 		if err != nil {
 			return Result{}, err
@@ -483,7 +511,11 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 		if err := scheduleTx(ctx, tx, record.ID, next); err != nil {
 			return Result{}, err
 		}
-		return changed(ctx, queries, authority, record, "created", http.StatusCreated)
+		res, err := changed(ctx, queries, authority, record, "created", http.StatusCreated)
+		if err == nil {
+			s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, roomID, authority.ActorID, &res.Value)
+		}
+		return res, err
 	})
 }
 
@@ -702,6 +734,12 @@ func (s *Service) applyUpdateTx(
 	if input.ResultsToMode != nil {
 		value.ResultsToMode = normalized.resultsToMode
 	}
+	if input.QuietWhenUnchanged != nil {
+		value.QuietWhenUnchanged = *input.QuietWhenUnchanged
+	}
+	if input.FailLoudOnMissingSource != nil {
+		value.FailLoudOnMissingSource = *input.FailLoudOnMissingSource
+	}
 	if input.Enabled != nil {
 		value.Enabled = *input.Enabled
 	}
@@ -773,6 +811,8 @@ func (s *Service) applyUpdateTx(
 		MissedRunGraceMinutes:   optionalInt4(value.MissedRunGraceMinutes),
 		RunsInMode:              value.RunsInMode,
 		ResultsToMode:           value.ResultsToMode,
+		QuietWhenUnchanged:      value.QuietWhenUnchanged,
+		FailLoudOnMissingSource: value.FailLoudOnMissingSource,
 		Enabled:                 value.Enabled, NextRunAt: optionalTimestamptz(next),
 		ID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID,
 		ExpectedRevision: current.Revision,
@@ -791,7 +831,11 @@ func (s *Service) applyUpdateTx(
 			return Result{}, err
 		}
 	}
-	return changed(ctx, queries, authority, record, "updated", http.StatusOK)
+	res, err := changed(ctx, queries, authority, record, "updated", http.StatusOK)
+	if err == nil {
+		s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID, &res.Value)
+	}
+	return res, err
 }
 
 // Delete removes a Routine. expectedRevision 0 takes the current revision.

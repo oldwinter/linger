@@ -546,6 +546,21 @@ export function renderBusinessResult(command: string, result: Json): string {
       ...optionalLine("Runs in", routine.runs_in_mode),
       ...optionalLine("Results to", routine.results_to_mode),
       ...optionalLine("Precheck command", routine.precheck_command),
+      ...(typeof routine.quiet_when_unchanged === "boolean"
+        ? [`Quiet when unchanged: ${String(routine.quiet_when_unchanged)}`]
+        : []),
+      ...(typeof routine.fail_loud_on_missing_source === "boolean"
+        ? [
+            `Fail loud on missing source: ${String(routine.fail_loud_on_missing_source)}`,
+          ]
+        : []),
+      ...optionalLine("Last quiet run at", routine.last_quiet_run_at),
+      ...(routine.event_upgrade_suggestion &&
+      typeof routine.event_upgrade_suggestion === "object"
+        ? [
+            `Event upgrade advisor: connected ${String((routine.event_upgrade_suggestion as Json).source_label)} (${String((routine.event_upgrade_suggestion as Json).matched_target)}) can replace polling (~${String((routine.event_upgrade_suggestion as Json).estimated_daily_runs_saved)} runs/day saved)`,
+          ]
+        : []),
       ...optionalLine("Tracking Item ID", routine.tracking_item_id),
       ...optionalLine("Last fire status", routine.last_fire_status),
       ...optionalLine("Last fire at", routine.last_fire_at),

@@ -305,3 +305,100 @@ roomWatchPrRoutineStop:
         $ref: "../components/common.yaml#/components/responses/NotFound"
       "409":
         $ref: "../components/common.yaml#/components/responses/Conflict"
+
+routineEventUpgradeApply:
+  post:
+    tags: [Routines]
+    operationId: applyRoutineEventUpgrade
+    summary: Upgrade a polling Routine to a real-time event trigger with rollback snapshot.
+    description: >-
+      Atomically switches an eligible polling Routine to its advised real-time event trigger
+      while preserving its instruction, timezone, quiet_when_unchanged, and
+      fail_loud_on_missing_source settings, and saves the previous schedule for one-click rollback.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/routines.yaml#/components/schemas/RoutineEventUpgradeActionRequest"
+    responses:
+      "200":
+        description: Routine upgraded to event trigger.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/Routine"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+routineEventUpgradeDismiss:
+  post:
+    tags: [Routines]
+    operationId: dismissRoutineEventUpgrade
+    summary: Dismiss the Schedule-to-Event upgrade suggestion for a Routine.
+    description: >-
+      Records that the owner chose to keep the current polling schedule and suppresses future
+      upgrade prompts for this Routine.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/routines.yaml#/components/schemas/RoutineEventUpgradeActionRequest"
+    responses:
+      "200":
+        description: Upgrade suggestion dismissed.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/Routine"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+routineEventUpgradeRollback:
+  post:
+    tags: [Routines]
+    operationId: rollbackRoutineEventUpgrade
+    summary: Roll back an event-upgraded Routine to its previous polling schedule.
+    description: >-
+      Atomically restores the previously snapshotted polling cadence while keeping the
+      Routine's instruction, quiet settings, and other metadata intact.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/routines.yaml#/components/schemas/RoutineEventUpgradeActionRequest"
+    responses:
+      "200":
+        description: Routine rolled back to its previous schedule.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/Routine"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
