@@ -7,8 +7,9 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { CrewBackgroundPill } from "./crew-background-pill";
 import {
   hydrateCrewDiagnosisFromOverview,
+  releaseCrewDiagnosisScopeHost,
   resetCrewDiagnosisScope,
-  stopCrewDiagnosisScopePolling,
+  retainCrewDiagnosisScopeHost,
 } from "./crew-diagnosis-store";
 import { crewScopeKey } from "./crew-model";
 import { CrewProactiveCard } from "./crew-proactive-card";
@@ -97,8 +98,9 @@ function CrewBackgroundStatusHost({
       resetCrewDiagnosisScope(prevScope);
       prevScopeKeyRef.current = scopeKey;
     }
+    retainCrewDiagnosisScopeHost(scopeKey);
     return () => {
-      stopCrewDiagnosisScopePolling(scopeKey);
+      releaseCrewDiagnosisScopeHost(scopeKey);
     };
   }, [scopeKey]);
 

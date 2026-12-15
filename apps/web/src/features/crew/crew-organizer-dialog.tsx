@@ -127,6 +127,10 @@ export function CrewOrganizerDialog({
     readonly revision: CrewRevisionSummary;
     readonly scopeKey: string;
   } | null>(null);
+  const [pausedSuggestionRef, setPausedSuggestionRef] = useState<{
+    readonly scopeKey: string;
+    readonly suggestionId: string;
+  } | null>(null);
   const [dryRunErrorState, setDryRunErrorState] =
     useState<CrewDryRunErrorState | null>(null);
 
@@ -167,7 +171,25 @@ export function CrewOrganizerDialog({
     [helpers, helpersLoaded],
   );
 
-  const activeSuggestion = overview?.active_suggestion;
+  const snoozedSuggestionId =
+    pausedSuggestionRef?.scopeKey === scopeKey
+      ? pausedSuggestionRef.suggestionId
+      : null;
+  // Invariant (F5): TeamHub returns only `proposed` suggestions in
+  // `overview.active_suggestion`, while snoozed suggestions stay in
+  // `overview.recent_suggestions`. Recover the same snoozed suggestion across
+  // window-focus overview refreshes so unchecked draft state and Reopen remain intact.
+  const recoveredPausedSuggestion = useMemo(() => {
+    if (!overview || overview.active_suggestion || !snoozedSuggestionId) {
+      return undefined;
+    }
+    return overview.recent_suggestions.find(
+      (sug) => sug.id === snoozedSuggestionId && sug.status === "snoozed",
+    );
+  }, [overview, snoozedSuggestionId]);
+
+  const activeSuggestion =
+    overview?.active_suggestion ?? recoveredPausedSuggestion;
   const recentRevisions = useMemo(
     () => overview?.recent_revisions ?? [],
     [overview?.recent_revisions],
@@ -245,13 +267,14 @@ export function CrewOrganizerDialog({
       diagnosisState.completedSeq > lastCompletedSeqRef.current.seq &&
       overview &&
       activeSuggestion &&
-      (!diagnosisState.completedSuggestionId ||
-        activeSuggestion.id === diagnosisState.completedSuggestionId)
+      diagnosisState.completedSuggestionId !== null &&
+      activeSuggestion.id === diagnosisState.completedSuggestionId
     ) {
       lastCompletedSeqRef.current = {
         scopeKey,
         seq: diagnosisState.completedSeq,
       };
+      setPausedSuggestionRef(null);
       setActiveRevisionId(undefined);
       const lens = diagnosisState.activeLens;
       const explicitChoice =
@@ -313,7 +336,10 @@ export function CrewOrganizerDialog({
       const keepPausedOrOptedOut =
         draft.scopeKey === scopeKey &&
         (draft.step === "paused" || draft.step === "opted_out") &&
-        nextSuggestionId === "";
+        (nextSuggestionId === "" ||
+          (draft.step === "paused" &&
+            snoozedSuggestionId !== null &&
+            nextSuggestionId === snoozedSuggestionId));
       const nextDraft = createInitialCrewDraft({
         crewStateVersion: nextVersion,
         existingGroups,
@@ -331,6 +357,9 @@ export function CrewOrganizerDialog({
       const preserveNotice =
         draft.scopeKey === scopeKey &&
         (keepAppliedOrReview || draft.statusNotice === "undone");
+      if (nextDraft.step !== "paused") {
+        setPausedSuggestionRef(null);
+      }
       dispatch({
         draft: preserveNotice
           ? { ...nextDraft, statusNotice: draft.statusNotice }
@@ -352,6 +381,7 @@ export function CrewOrganizerDialog({
     overview,
     scopeKey,
     selectedRevision,
+    snoozedSuggestionId,
   ]);
 
   const liveReviewQuery = useQuery({
@@ -453,6 +483,7 @@ export function CrewOrganizerDialog({
     startScopedAction("dialog", ["dryRun"]);
     dispatch({ error: null, type: "set_error" });
     clearCrewDiagnosisError(scopeKey);
+    setPausedSuggestionRef(null);
     setActiveRevisionId(undefined);
     void startCrewDiagnosis({
       accountId,
@@ -494,6 +525,7 @@ export function CrewOrganizerDialog({
     setCheerCount,
     setDryRunErrorState,
     setLastAppliedRevision,
+    setPausedSuggestionRef,
     startScopedAction,
     t,
     tenantId,

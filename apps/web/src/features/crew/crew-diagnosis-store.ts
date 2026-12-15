@@ -1,43 +1,44 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 
-import { TeamHubError } from "@/features/teamhub/teamhub-client";
-
+import {
+  canAdoptRunningJob,
+  isIncomingOverviewStale,
+  isJobSettledOrSuperseded,
+  isLocalJobId,
+  isTerminalJobStatus,
+  markJobSuperseded,
+  markTerminalJobConsumed,
+  patchOverviewDiagnosisJobIfFresh,
+  writeOverviewCacheIfFresh,
+} from "./crew-diagnosis-freshness";
+import {
+  applyOverviewJobUpdate,
+  executeServerCancel,
+  reconcilePendingCancelAfterStartError,
+  settleTerminalServerJob,
+  type DiagnosisCancelOptions,
+  type DiagnosisReconcileOps,
+  type DiagnosisScopeStateShape,
+  type PendingStartState,
+  type ReconcileScopeRecord,
+  type SingleFlightOverviewResult,
+} from "./crew-diagnosis-reconcile";
 import {
   crewScopeKey,
   normalizeSelectedLifeAreas,
   type CrewActionError,
   type CrewDiagnosisJob,
-  type CrewDiagnosisJobStage,
   type CrewLifeWheelArea,
   type CrewOverview,
   type CrewTemplateLens,
 } from "./crew-model";
 import { crewOverviewQueryKey } from "./crew-queries";
-import {
-  classifyCrewDiagnosisJobError,
-  classifyCrewError,
-  type CrewApiAdapter,
-} from "./crew-transport";
+import { classifyCrewError, type CrewApiAdapter } from "./crew-transport";
 
 export type CrewBackgroundPhase = "idle" | "running" | "ready" | "failed";
-
-export interface CrewDiagnosisScopeState {
-  readonly activeFocusAreas: readonly CrewLifeWheelArea[];
-  readonly activeLens: CrewTemplateLens;
-  readonly cancelling: boolean;
-  readonly completedSeq: number;
-  readonly completedSuggestionId: string | null;
-  readonly dialogOpen: boolean;
-  readonly dismissedJobId: string | null;
-  readonly error: CrewActionError | null;
-  readonly explicitTemplateSelected: boolean;
-  readonly job: CrewDiagnosisJob | null;
-  readonly minimizedNotice: boolean;
-  readonly phase: CrewBackgroundPhase;
-  readonly revision: number;
-  readonly scopeKey: string;
-}
+export type CrewDiagnosisScopeState = DiagnosisScopeStateShape;
+export type CancelCrewDiagnosisOptions = DiagnosisCancelOptions;
 
 export interface StartCrewDiagnosisOptions {
   readonly accountId: string | undefined;
@@ -50,33 +51,20 @@ export interface StartCrewDiagnosisOptions {
   readonly tenantId: string;
 }
 
-export interface CancelCrewDiagnosisOptions {
-  readonly accountId: string | undefined;
-  readonly adapter: CrewApiAdapter;
-  readonly queryClient: QueryClient;
-  readonly tenantId: string;
-}
-
-interface PendingStartHandle {
+interface QueuedPollRequest {
+  readonly delayMs: number | undefined;
   readonly token: number;
-  cancelRequested: boolean;
-  cancelOptions: CancelCrewDiagnosisOptions | null;
-  readonly settled: Promise<void>;
-  resolveSettled: () => void;
 }
 
-interface InternalScopeRecord {
-  state: CrewDiagnosisScopeState;
-  runToken: number;
-  pollRequestSeq: number;
-  inFlightPoll: boolean;
+interface InternalScopeRecord extends ReconcileScopeRecord {
+  pollEpoch: number;
+  activePollAbortController: AbortController | null;
+  inFlightOverviewPromise: Promise<void> | null;
+  queuedPollAfterInFlight: QueuedPollRequest | null;
   pollingStopped: boolean;
+  hostConsumers: number;
+  dialogConsumers: number;
   consecutivePollErrors: number;
-  missingJobPolls: number;
-  completedSyncJobId: string | null;
-  completedSyncRetries: number;
-  consumedTerminalJobIds: Set<string>;
-  pendingStart: PendingStartHandle | null;
   pollTimer: ReturnType<typeof setTimeout> | null;
   noticeTimer: ReturnType<typeof setTimeout> | null;
   activeAdapter: CrewApiAdapter | null;
@@ -87,20 +75,9 @@ interface InternalScopeRecord {
 
 const DEFAULT_POLL_INTERVAL_MS = 1_600;
 const MINIMIZED_NOTICE_DURATION_MS = 3_600;
-const COMPLETED_SYNC_RETRY_MAX = 3;
 const COMPLETED_SYNC_RETRY_DELAY_MS = 250;
 const MAX_CONSECUTIVE_POLL_ERRORS = 5;
-const MAX_MISSING_JOB_POLLS = 2;
-const MAX_CONSUMED_TERMINAL_JOB_IDS = 32;
 const SESSION_JOB_PREFIX = "linger.crew.activeJob.v1:";
-
-const STAGE_RANK: Readonly<Record<CrewDiagnosisJobStage, number>> = {
-  analyzing_model: 2,
-  collecting_evidence: 1,
-  repairing_proposal: 3,
-  saving_suggestion: 5,
-  validating_proposal: 4,
-};
 
 let pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
 const records = new Map<string, InternalScopeRecord>();
@@ -131,25 +108,34 @@ function getOrCreateRecord(scopeKey: string): InternalScopeRecord {
     rec = {
       activeAccountId: undefined,
       activeAdapter: null,
+      activePollAbortController: null,
       activeQueryClient: null,
       activeTenantId: null,
       completedSyncJobId: null,
       completedSyncRetries: 0,
       consecutivePollErrors: 0,
       consumedTerminalJobIds: new Set<string>(),
-      inFlightPoll: false,
+      dialogConsumers: 0,
+      hostConsumers: 0,
+      inFlightOverviewPromise: null,
       missingJobPolls: 0,
       noticeTimer: null,
       pendingStart: null,
-      pollRequestSeq: 0,
+      pollEpoch: 0,
       pollTimer: null,
       pollingStopped: false,
+      queuedPollAfterInFlight: null,
       runToken: 0,
       state: createEmptyState(scopeKey),
+      supersededJobIds: new Set<string>(),
     };
     records.set(scopeKey, rec);
   }
   return rec;
+}
+
+function asInternalRecord(rec: ReconcileScopeRecord): InternalScopeRecord {
+  return rec as InternalScopeRecord;
 }
 
 function emit(): void {
@@ -159,51 +145,27 @@ function emit(): void {
 }
 
 function updateRecordState(
-  rec: InternalScopeRecord,
+  rec: ReconcileScopeRecord,
   patch: Partial<CrewDiagnosisScopeState>,
 ): void {
-  rec.state = {
-    ...rec.state,
-    ...patch,
-    revision: rec.state.revision + 1,
-  };
+  rec.state = { ...rec.state, ...patch, revision: rec.state.revision + 1 };
   emit();
 }
 
-function clearPollTimer(rec: InternalScopeRecord): void {
-  if (rec.pollTimer !== null) {
-    clearTimeout(rec.pollTimer);
-    rec.pollTimer = null;
+function clearPollTimer(rec: ReconcileScopeRecord): void {
+  const internal = asInternalRecord(rec);
+  if (internal.pollTimer !== null) {
+    clearTimeout(internal.pollTimer);
+    internal.pollTimer = null;
   }
 }
 
-function clearNoticeTimer(rec: InternalScopeRecord): void {
-  if (rec.noticeTimer !== null) {
-    clearTimeout(rec.noticeTimer);
-    rec.noticeTimer = null;
+function clearNoticeTimer(rec: ReconcileScopeRecord): void {
+  const internal = asInternalRecord(rec);
+  if (internal.noticeTimer !== null) {
+    clearTimeout(internal.noticeTimer);
+    internal.noticeTimer = null;
   }
-}
-
-function markTerminalJobConsumed(
-  rec: InternalScopeRecord,
-  jobId: string | undefined,
-): void {
-  if (!jobId) return;
-  rec.consumedTerminalJobIds.add(jobId);
-  while (rec.consumedTerminalJobIds.size > MAX_CONSUMED_TERMINAL_JOB_IDS) {
-    const oldest = rec.consumedTerminalJobIds.values().next().value;
-    if (!oldest) break;
-    rec.consumedTerminalJobIds.delete(oldest);
-  }
-}
-
-function stageRank(stage: CrewDiagnosisJobStage | undefined): number {
-  if (!stage) return 0;
-  return STAGE_RANK[stage] ?? 0;
-}
-
-function isLocalJobId(jobId: string | undefined): boolean {
-  return Boolean(jobId?.startsWith("local_"));
 }
 
 function readTrackedSessionJobId(scopeKey: string): string | null {
@@ -222,11 +184,8 @@ function writeTrackedSessionJobId(
   try {
     if (typeof sessionStorage === "undefined") return;
     const key = `${SESSION_JOB_PREFIX}${scopeKey}`;
-    if (jobId) {
-      sessionStorage.setItem(key, jobId);
-    } else {
-      sessionStorage.removeItem(key);
-    }
+    if (jobId) sessionStorage.setItem(key, jobId);
+    else sessionStorage.removeItem(key);
   } catch {
     // Ignore storage failures in private browsing or restricted embeds.
   }
@@ -234,6 +193,50 @@ function writeTrackedSessionJobId(
 
 function shortRetryDelayMs(): number {
   return Math.min(pollIntervalMs, COMPLETED_SYNC_RETRY_DELAY_MS);
+}
+
+function invalidateActivePoll(rec: ReconcileScopeRecord): void {
+  const internal = asInternalRecord(rec);
+  clearPollTimer(internal);
+  internal.pollEpoch += 1;
+  internal.queuedPollAfterInFlight = null;
+  if (internal.activePollAbortController) {
+    internal.activePollAbortController.abort();
+    internal.activePollAbortController = null;
+  }
+}
+
+function settleToIdle(
+  rec: ReconcileScopeRecord,
+  job: CrewDiagnosisJob | null,
+): void {
+  clearPollTimer(rec);
+  writeTrackedSessionJobId(rec.state.scopeKey, null);
+  updateRecordState(rec, {
+    cancelling: false,
+    completedSuggestionId: null,
+    error: null,
+    job,
+    minimizedNotice: false,
+    phase: "idle",
+  });
+}
+
+function settleToFailed(
+  rec: ReconcileScopeRecord,
+  job: CrewDiagnosisJob | null,
+  error: CrewActionError,
+): void {
+  clearPollTimer(rec);
+  writeTrackedSessionJobId(rec.state.scopeKey, null);
+  updateRecordState(rec, {
+    cancelling: false,
+    completedSuggestionId: null,
+    error,
+    job,
+    minimizedNotice: false,
+    phase: "failed",
+  });
 }
 
 function scheduleNextPoll(
@@ -246,23 +249,129 @@ function scheduleNextPoll(
     !rec ||
     rec.runToken !== expectedToken ||
     rec.state.phase !== "running" ||
-    rec.inFlightPoll ||
     rec.pollingStopped ||
     rec.pendingStart !== null
   ) {
     return;
   }
-  if (rec.pollTimer !== null) {
-    if (delayOverrideMs === undefined) {
-      return;
+  if (rec.inFlightOverviewPromise !== null) {
+    // True per-scope single-flight (F3): queue follow-up until in-flight settles.
+    const existing = rec.queuedPollAfterInFlight;
+    if (
+      !existing ||
+      existing.token !== expectedToken ||
+      (delayOverrideMs !== undefined &&
+        (existing.delayMs === undefined || delayOverrideMs < existing.delayMs))
+    ) {
+      rec.queuedPollAfterInFlight = {
+        delayMs: delayOverrideMs,
+        token: expectedToken,
+      };
     }
+    return;
+  }
+  if (rec.pollTimer !== null) {
+    if (delayOverrideMs === undefined) return;
     clearPollTimer(rec);
   }
   const delay = delayOverrideMs ?? pollIntervalMs;
   rec.pollTimer = setTimeout(() => {
+    rec.pollTimer = null;
     void pollDiagnosisOnce(scopeKey, expectedToken);
   }, delay);
 }
+
+function flushQueuedOrScheduledPoll(
+  rec: InternalScopeRecord,
+  expectedToken: number,
+  shouldScheduleNext: boolean,
+  nextDelayMs?: number,
+): void {
+  const queued = rec.queuedPollAfterInFlight;
+  rec.queuedPollAfterInFlight = null;
+  if (queued && rec.runToken === queued.token) {
+    scheduleNextPoll(rec.state.scopeKey, queued.token, queued.delayMs);
+  } else if (shouldScheduleNext) {
+    scheduleNextPoll(rec.state.scopeKey, expectedToken, nextDelayMs);
+  }
+}
+
+async function fetchOverviewSingleFlight(
+  rawRec: ReconcileScopeRecord,
+  adapter: CrewApiAdapter,
+  tenantId: string,
+  expectedToken: number,
+): Promise<SingleFlightOverviewResult> {
+  const rec = asInternalRecord(rawRec);
+  invalidateActivePoll(rec);
+  if (rec.inFlightOverviewPromise !== null) {
+    await Promise.resolve();
+  }
+  if (rec.runToken !== expectedToken) return { kind: "aborted" };
+  if (rec.inFlightOverviewPromise !== null) return { kind: "busy" };
+
+  rec.pollEpoch += 1;
+  const myEpoch = rec.pollEpoch;
+  const controller = new AbortController();
+  rec.activePollAbortController = controller;
+
+  let outcome: SingleFlightOverviewResult = { kind: "aborted" };
+
+  const runPromise = (async () => {
+    try {
+      const overview = await adapter.getOverview(tenantId, controller.signal);
+      if (
+        rec.runToken !== expectedToken ||
+        rec.pollEpoch !== myEpoch ||
+        controller.signal.aborted
+      ) {
+        outcome = { kind: "aborted" };
+        return;
+      }
+      outcome = { kind: "ok", overview };
+    } catch (error) {
+      if (
+        rec.runToken !== expectedToken ||
+        rec.pollEpoch !== myEpoch ||
+        controller.signal.aborted
+      ) {
+        outcome = { kind: "aborted" };
+        return;
+      }
+      outcome = { kind: "error", error };
+    } finally {
+      if (rec.activePollAbortController === controller) {
+        rec.activePollAbortController = null;
+      }
+    }
+  })();
+
+  rec.inFlightOverviewPromise = runPromise;
+  try {
+    await runPromise;
+  } finally {
+    if (rec.inFlightOverviewPromise === runPromise) {
+      rec.inFlightOverviewPromise = null;
+    }
+  }
+
+  flushQueuedOrScheduledPoll(rec, expectedToken, false);
+  return outcome;
+}
+
+const reconcileOps: DiagnosisReconcileOps = {
+  clearNoticeTimer,
+  clearPollTimer,
+  fetchOverviewSingleFlight,
+  invalidateActivePoll,
+  readTrackedSessionJobId,
+  scheduleNextPoll,
+  settleToFailed,
+  settleToIdle,
+  shortRetryDelayMs,
+  updateRecordState,
+  writeTrackedSessionJobId,
+};
 
 async function pollDiagnosisOnce(
   scopeKey: string,
@@ -273,7 +382,6 @@ async function pollDiagnosisOnce(
     !rec ||
     rec.runToken !== expectedToken ||
     rec.state.phase !== "running" ||
-    rec.inFlightPoll ||
     rec.pollingStopped ||
     rec.pendingStart !== null ||
     !rec.activeAdapter ||
@@ -282,10 +390,16 @@ async function pollDiagnosisOnce(
   ) {
     return;
   }
+  if (rec.inFlightOverviewPromise !== null) {
+    scheduleNextPoll(scopeKey, expectedToken, 0);
+    return;
+  }
+
   clearPollTimer(rec);
-  rec.inFlightPoll = true;
-  rec.pollRequestSeq += 1;
-  const mySeq = rec.pollRequestSeq;
+  rec.pollEpoch += 1;
+  const myEpoch = rec.pollEpoch;
+  const controller = new AbortController();
+  rec.activePollAbortController = controller;
   const adapter = rec.activeAdapter;
   const queryClient = rec.activeQueryClient;
   const tenantId = rec.activeTenantId;
@@ -294,555 +408,131 @@ async function pollDiagnosisOnce(
   let nextDelayMs: number | undefined;
   let shouldScheduleNext = false;
 
-  try {
-    const overview = await adapter.getOverview(tenantId);
-    if (rec.runToken !== expectedToken || rec.pollRequestSeq !== mySeq) {
-      return;
-    }
-    rec.consecutivePollErrors = 0;
-    queryClient.setQueryData<CrewOverview>(
-      crewOverviewQueryKey(tenantId, accountId),
-      overview,
-    );
-    nextDelayMs = applyOverviewJobUpdate(rec, overview, expectedToken);
-    if (
-      rec.runToken === expectedToken &&
-      rec.pollRequestSeq === mySeq &&
-      rec.state.phase === "running" &&
-      !rec.pollingStopped
-    ) {
-      shouldScheduleNext = true;
-    }
-  } catch (error) {
-    if (rec.runToken !== expectedToken || rec.pollRequestSeq !== mySeq) {
-      return;
-    }
-    rec.consecutivePollErrors += 1;
-    if (rec.consecutivePollErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
-      rec.consecutivePollErrors = 0;
-      writeTrackedSessionJobId(rec.state.scopeKey, null);
-      updateRecordState(rec, {
-        cancelling: false,
-        completedSuggestionId: null,
-        error: classifyCrewError(error),
-        minimizedNotice: false,
-        phase: "failed",
-      });
-      return;
-    }
-    if (rec.state.phase === "running" && !rec.pollingStopped) {
-      shouldScheduleNext = true;
-    }
-  } finally {
-    if (rec.pollRequestSeq === mySeq) {
-      rec.inFlightPoll = false;
-    }
-  }
-
-  if (shouldScheduleNext) {
-    scheduleNextPoll(scopeKey, expectedToken, nextDelayMs);
-  }
-}
-
-function classifyCancelRequestError(error: unknown): CrewActionError {
-  if (error instanceof TeamHubError && error.status === 404) {
-    return {
-      code: "CREW_CANCEL_UNSUPPORTED",
-      kind: "unknown",
-      retryable: false,
-    };
-  }
-  const classified = classifyCrewError(error);
-  return {
-    ...classified,
-    code: classified.code ?? "CREW_CANCEL_FAILED",
-  };
-}
-
-/**
- * Applies an overview snapshot's `diagnosis_job` state to the per-scope record.
- * Returns a short retry delay (in ms) when a `completed` job has not yet been
- * reflected in `overview.active_suggestion` or when a missing job needs bounded
- * confirmation before clearing.
- */
-function applyOverviewJobUpdate(
-  rec: InternalScopeRecord,
-  overview: CrewOverview,
-  expectedToken?: number,
-): number | undefined {
-  if (expectedToken !== undefined && rec.runToken !== expectedToken) {
-    return undefined;
-  }
-  const job = overview.diagnosis_job;
-  const current = rec.state;
-  const trackedJobId = readTrackedSessionJobId(current.scopeKey);
-
-  // Never let an unrelated React Query overview hydration overwrite an in-flight
-  // startDiagnosis call waiting for its 202 Accepted job_id.
-  if (
-    expectedToken === undefined &&
-    rec.pendingStart !== null &&
-    current.phase === "running" &&
-    isLocalJobId(current.job?.job_id)
-  ) {
-    return undefined;
-  }
-
-  if (!job) {
-    if (current.phase === "running" && current.job) {
-      // Orphaned optimistic local_ placeholder with no pending start call -> clear cleanly.
-      if (isLocalJobId(current.job.job_id)) {
-        if (rec.pendingStart === null) {
-          clearPollTimer(rec);
-          rec.missingJobPolls = 0;
-          updateRecordState(rec, {
-            cancelling: false,
-            completedSuggestionId: null,
-            job: null,
-            minimizedNotice: false,
-            phase: "idle",
-          });
-        }
-        return undefined;
-      }
-
-      // Backend no longer reports a tracked job (TTL expired or server restarted).
-      // Never promote a pre-existing active_suggestion as a newly finished diagnosis.
-      rec.missingJobPolls += 1;
-      if (rec.missingJobPolls >= MAX_MISSING_JOB_POLLS) {
-        clearPollTimer(rec);
-        rec.missingJobPolls = 0;
-        writeTrackedSessionJobId(current.scopeKey, null);
-        updateRecordState(rec, {
-          cancelling: false,
-          completedSuggestionId: null,
-          job: null,
-          minimizedNotice: false,
-          phase: "idle",
-        });
-        return undefined;
-      }
-      return shortRetryDelayMs();
-    }
-    return undefined;
-  }
-
-  rec.missingJobPolls = 0;
-
-  // One-shot terminal consumption + stale rollback protection:
-  // once a job_id has settled as terminal, neither duplicate terminal hydrations
-  // nor late out-of-order `running` responses for that job_id may re-apply it.
-  if (rec.consumedTerminalJobIds.has(job.job_id)) {
-    return undefined;
-  }
-
-  const currentServerJob =
-    current.job && !isLocalJobId(current.job.job_id) ? current.job : null;
-
-  // Generation & identity guard: never allow an older job J1 (terminal or running)
-  // to clobber or terminate a newer active job J2.
-  if (
-    current.phase === "running" &&
-    currentServerJob &&
-    job.job_id !== currentServerJob.job_id
-  ) {
-    if (job.status !== "running") {
-      return undefined;
-    }
-    const incomingStartedMs = Date.parse(job.started_at);
-    const currentStartedMs = Date.parse(currentServerJob.started_at);
-    if (
-      !Number.isNaN(incomingStartedMs) &&
-      !Number.isNaN(currentStartedMs) &&
-      incomingStartedMs < currentStartedMs
-    ) {
-      return undefined;
-    }
-  }
-
-  if (job.status === "running") {
-    if (
-      current.phase === "running" &&
-      currentServerJob &&
-      currentServerJob.job_id === job.job_id
-    ) {
-      const incomingUpdatedMs = Date.parse(job.updated_at);
-      const currentUpdatedMs = Date.parse(currentServerJob.updated_at);
-      if (!Number.isNaN(incomingUpdatedMs) && !Number.isNaN(currentUpdatedMs)) {
-        if (incomingUpdatedMs < currentUpdatedMs) {
-          return undefined;
-        }
-        if (
-          incomingUpdatedMs === currentUpdatedMs &&
-          stageRank(job.stage) < stageRank(currentServerJob.stage)
-        ) {
-          return undefined;
-        }
-      }
-    }
-
-    const sameActiveJob = currentServerJob?.job_id === job.job_id;
-    writeTrackedSessionJobId(current.scopeKey, job.job_id);
-    const lens = job.template_lens;
-    const focusAreas = normalizeSelectedLifeAreas(job.focus_areas);
-    updateRecordState(rec, {
-      activeFocusAreas: focusAreas,
-      activeLens: lens,
-      cancelling: sameActiveJob ? current.cancelling : false,
-      completedSuggestionId: null,
-      dismissedJobId:
-        current.dismissedJobId === job.job_id ? null : current.dismissedJobId,
-      error: sameActiveJob ? current.error : null,
-      explicitTemplateSelected: lens !== "auto",
-      job,
-      phase: "running",
-    });
-    return undefined;
-  }
-
-  const wasTracking =
-    (current.phase === "running" &&
-      (!currentServerJob || currentServerJob.job_id === job.job_id)) ||
-    trackedJobId === job.job_id;
-
-  if (job.status === "completed") {
-    if (!wasTracking) {
-      markTerminalJobConsumed(rec, job.job_id);
-      return undefined;
-    }
-
-    const expectedSuggestionId = job.suggestion_id?.trim() || null;
-    if (expectedSuggestionId) {
-      if (overview.active_suggestion?.id === expectedSuggestionId) {
-        clearPollTimer(rec);
-        rec.completedSyncJobId = null;
-        rec.completedSyncRetries = 0;
-        markTerminalJobConsumed(rec, job.job_id);
-        writeTrackedSessionJobId(current.scopeKey, null);
-        updateRecordState(rec, {
-          cancelling: false,
-          completedSeq: current.completedSeq + 1,
-          completedSuggestionId: expectedSuggestionId,
-          error: null,
-          job,
-          minimizedNotice: false,
-          phase: current.dialogOpen ? "idle" : "ready",
-        });
-        return undefined;
-      }
-
-      // If the completed suggestion already transitioned out of `proposed`
-      // (e.g. applied/snoozed/dismissed elsewhere), settle cleanly without
-      // treating it as a sync error or resetting local UI state.
+  const runPromise = (async () => {
+    try {
+      const overview = await adapter.getOverview(tenantId, controller.signal);
       if (
-        overview.recent_suggestions.some((s) => s.id === expectedSuggestionId)
+        rec.runToken !== expectedToken ||
+        rec.pollEpoch !== myEpoch ||
+        controller.signal.aborted
       ) {
-        clearPollTimer(rec);
-        rec.completedSyncJobId = null;
-        rec.completedSyncRetries = 0;
-        markTerminalJobConsumed(rec, job.job_id);
-        writeTrackedSessionJobId(current.scopeKey, null);
-        updateRecordState(rec, {
-          cancelling: false,
-          completedSuggestionId: null,
-          error: null,
-          job,
-          minimizedNotice: false,
-          phase: "idle",
-        });
-        return undefined;
+        return;
+      }
+      rec.consecutivePollErrors = 0;
+
+      // Invariant (F1): validate freshness BEFORE writing to QueryClient cache.
+      const cached = queryClient.getQueryData<CrewOverview>(
+        crewOverviewQueryKey(tenantId, accountId),
+      );
+      if (isIncomingOverviewStale(rec, cached, overview)) {
+        if (
+          rec.runToken === expectedToken &&
+          rec.pollEpoch === myEpoch &&
+          rec.state.phase === "running" &&
+          !rec.pollingStopped
+        ) {
+          shouldScheduleNext = true;
+        }
+        return;
       }
 
-      // Completed job points to a suggestion not yet present in overview:
-      // never show an older active_suggestion as the fresh result; perform a
-      // bounded short retry and then report an honest sync failure.
-      if (rec.completedSyncJobId !== job.job_id) {
-        rec.completedSyncJobId = job.job_id;
-        rec.completedSyncRetries = 0;
-      }
-      rec.completedSyncRetries += 1;
-      if (rec.completedSyncRetries <= COMPLETED_SYNC_RETRY_MAX) {
-        return shortRetryDelayMs();
-      }
-      clearPollTimer(rec);
-      rec.completedSyncJobId = null;
-      rec.completedSyncRetries = 0;
-      markTerminalJobConsumed(rec, job.job_id);
-      writeTrackedSessionJobId(current.scopeKey, null);
-      updateRecordState(rec, {
-        cancelling: false,
-        completedSuggestionId: null,
-        error: {
-          code: "CREW_OVERVIEW_SYNC_MISMATCH",
-          kind: "network",
-          retryable: true,
+      const applied = applyOverviewJobUpdate(
+        rec,
+        overview,
+        {
+          expectedToken,
+          onAcceptWriteCache: () => {
+            writeOverviewCacheIfFresh(
+              queryClient,
+              tenantId,
+              accountId,
+              overview,
+              rec,
+            );
+          },
+          source: "poll",
         },
-        job,
-        minimizedNotice: false,
-        phase: "failed",
-      });
-      return undefined;
-    }
+        reconcileOps,
+      );
+      nextDelayMs = applied.retryDelayMs;
 
-    // Defensive fallback when server omits suggestion_id on a completed job:
-    // accept explicit non-proposal verdicts (no_change_needed / needs_input),
-    // otherwise settle cleanly to idle without mistaking an older proposal.
-    clearPollTimer(rec);
-    rec.completedSyncJobId = null;
-    rec.completedSyncRetries = 0;
-    markTerminalJobConsumed(rec, job.job_id);
-    writeTrackedSessionJobId(current.scopeKey, null);
-    if (
-      overview.active_suggestion &&
-      (overview.active_suggestion.verdict === "no_change_needed" ||
-        overview.active_suggestion.verdict === "needs_input")
-    ) {
-      updateRecordState(rec, {
-        cancelling: false,
-        completedSeq: current.completedSeq + 1,
-        completedSuggestionId: overview.active_suggestion.id,
-        error: null,
-        job,
-        minimizedNotice: false,
-        phase: current.dialogOpen ? "idle" : "ready",
-      });
-      return undefined;
+      if (
+        rec.runToken === expectedToken &&
+        rec.pollEpoch === myEpoch &&
+        rec.state.phase === "running" &&
+        !rec.pollingStopped
+      ) {
+        shouldScheduleNext = true;
+      }
+    } catch (error) {
+      if (
+        rec.runToken !== expectedToken ||
+        rec.pollEpoch !== myEpoch ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      rec.consecutivePollErrors += 1;
+      if (rec.consecutivePollErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+        rec.consecutivePollErrors = 0;
+        // Keep rec.state.job as status="running" so dismissing this poll-error
+        // pill never marks the server job consumed (F4).
+        settleToFailed(rec, rec.state.job, classifyCrewError(error));
+        return;
+      }
+      if (rec.state.phase === "running" && !rec.pollingStopped) {
+        shouldScheduleNext = true;
+      }
+    } finally {
+      if (rec.activePollAbortController === controller) {
+        rec.activePollAbortController = null;
+      }
+    }
+  })();
+
+  rec.inFlightOverviewPromise = runPromise;
+  try {
+    await runPromise;
+  } finally {
+    if (rec.inFlightOverviewPromise === runPromise) {
+      rec.inFlightOverviewPromise = null;
+    }
+  }
+
+  flushQueuedOrScheduledPoll(
+    rec,
+    expectedToken,
+    shouldScheduleNext,
+    nextDelayMs,
+  );
+}
+
+function cleanupWhenAllConsumersUnmounted(rec: InternalScopeRecord): void {
+  if (rec.hostConsumers > 0 || rec.dialogConsumers > 0) return;
+  invalidateActivePoll(rec);
+  clearNoticeTimer(rec);
+  rec.pollingStopped = true;
+
+  // Invariant (F6): order-independent cleanup once all mounted consumers
+  // (both host and dialog) have unmounted. Clear any uncancelled local_*
+  // placeholder and detach its hanging pendingStart so remounting never stalls.
+  if (
+    rec.state.phase === "running" &&
+    isLocalJobId(rec.state.job?.job_id) &&
+    !rec.pendingStart?.cancelRequested
+  ) {
+    if (rec.pendingStart) {
+      rec.runToken += 1;
+      rec.pendingStart.resolveSettled();
+      rec.pendingStart = null;
     }
     updateRecordState(rec, {
       cancelling: false,
       completedSuggestionId: null,
-      error: null,
-      job,
+      job: null,
       minimizedNotice: false,
       phase: "idle",
     });
-    return undefined;
-  }
-
-  if (job.status === "failed") {
-    markTerminalJobConsumed(rec, job.job_id);
-    if (wasTracking) {
-      clearPollTimer(rec);
-      writeTrackedSessionJobId(current.scopeKey, null);
-      updateRecordState(rec, {
-        cancelling: false,
-        completedSuggestionId: null,
-        error: classifyCrewDiagnosisJobError(job.error_code, job.error_message),
-        job,
-        minimizedNotice: false,
-        phase: "failed",
-      });
-    }
-    return undefined;
-  }
-
-  if (job.status === "cancelled") {
-    markTerminalJobConsumed(rec, job.job_id);
-    if (wasTracking) {
-      clearPollTimer(rec);
-      writeTrackedSessionJobId(current.scopeKey, null);
-      updateRecordState(rec, {
-        cancelling: false,
-        completedSuggestionId: null,
-        error: null,
-        job,
-        minimizedNotice: false,
-        phase: "idle",
-      });
-    }
-  }
-  return undefined;
-}
-
-async function executeServerCancel(
-  rec: InternalScopeRecord,
-  options: CancelCrewDiagnosisOptions,
-  serverJobId: string,
-  existingToken?: number,
-): Promise<void> {
-  const { accountId, adapter, queryClient, tenantId } = options;
-  const scopeKey = rec.state.scopeKey;
-
-  clearPollTimer(rec);
-  clearNoticeTimer(rec);
-  rec.pollRequestSeq += 1;
-  rec.inFlightPoll = false;
-  if (existingToken === undefined) {
-    rec.runToken += 1;
-  }
-  const cancelToken = rec.runToken;
-
-  updateRecordState(rec, {
-    cancelling: true,
-    error: null,
-    minimizedNotice: false,
-  });
-
-  if (!adapter.cancelDiagnosis) {
-    updateRecordState(rec, {
-      cancelling: false,
-      error: {
-        code: "CREW_CANCEL_UNSUPPORTED",
-        kind: "unknown",
-        retryable: false,
-      },
-      phase: "running",
-    });
-    scheduleNextPoll(scopeKey, cancelToken);
-    return;
-  }
-
-  try {
-    const res = await adapter.cancelDiagnosis(tenantId, {
-      job_id: serverJobId,
-    });
-    if (rec.runToken !== cancelToken) return;
-
-    if (res.diagnosis_job !== undefined) {
-      queryClient.setQueryData<CrewOverview | undefined>(
-        crewOverviewQueryKey(tenantId, accountId),
-        (current) =>
-          current
-            ? {
-                ...current,
-                diagnosis_job: res.diagnosis_job,
-              }
-            : current,
-      );
-    }
-
-    if (res.cancelled) {
-      markTerminalJobConsumed(rec, res.diagnosis_job?.job_id ?? serverJobId);
-      writeTrackedSessionJobId(scopeKey, null);
-      updateRecordState(rec, {
-        cancelling: false,
-        completedSuggestionId: null,
-        error: null,
-        job: res.diagnosis_job ?? null,
-        minimizedNotice: false,
-        phase: "idle",
-      });
-      return;
-    }
-
-    // Server returned cancelled=false: reconcile strictly against returned
-    // diagnosis_job snapshot (or live overview) instead of faking idle.
-    const latestJob = res.diagnosis_job;
-    if (latestJob) {
-      if (latestJob.status === "cancelled") {
-        markTerminalJobConsumed(rec, latestJob.job_id);
-        writeTrackedSessionJobId(scopeKey, null);
-        updateRecordState(rec, {
-          cancelling: false,
-          completedSuggestionId: null,
-          error: null,
-          job: latestJob,
-          minimizedNotice: false,
-          phase: "idle",
-        });
-        return;
-      }
-      if (latestJob.status === "failed") {
-        markTerminalJobConsumed(rec, latestJob.job_id);
-        writeTrackedSessionJobId(scopeKey, null);
-        updateRecordState(rec, {
-          cancelling: false,
-          completedSuggestionId: null,
-          error: classifyCrewDiagnosisJobError(
-            latestJob.error_code,
-            latestJob.error_message,
-          ),
-          job: latestJob,
-          minimizedNotice: false,
-          phase: "failed",
-        });
-        return;
-      }
-      if (latestJob.status === "completed") {
-        updateRecordState(rec, {
-          cancelling: false,
-          error: null,
-          job: latestJob,
-        });
-        const freshOverview = await adapter.getOverview(tenantId);
-        if (rec.runToken !== cancelToken) return;
-        queryClient.setQueryData<CrewOverview>(
-          crewOverviewQueryKey(tenantId, accountId),
-          freshOverview,
-        );
-        const retryDelayMs = applyOverviewJobUpdate(
-          rec,
-          freshOverview,
-          cancelToken,
-        );
-        if (rec.runToken === cancelToken && rec.state.phase === "running") {
-          scheduleNextPoll(scopeKey, cancelToken, retryDelayMs);
-        }
-        return;
-      }
-      // Still running (e.g. inside server commit fence): resume live polling.
-      updateRecordState(rec, {
-        cancelling: false,
-        error: null,
-        job: latestJob,
-        phase: "running",
-      });
-      scheduleNextPoll(scopeKey, cancelToken, shortRetryDelayMs());
-      return;
-    }
-
-    // cancelled=false with no diagnosis_job snapshot: query live overview to
-    // distinguish "job already gone on server" from "still running on server".
-    const freshOverview = await adapter.getOverview(tenantId);
-    if (rec.runToken !== cancelToken) return;
-    queryClient.setQueryData<CrewOverview>(
-      crewOverviewQueryKey(tenantId, accountId),
-      freshOverview,
-    );
-    if (!freshOverview.diagnosis_job) {
-      writeTrackedSessionJobId(scopeKey, null);
-      updateRecordState(rec, {
-        cancelling: false,
-        completedSuggestionId: null,
-        error: null,
-        job: null,
-        minimizedNotice: false,
-        phase: "idle",
-      });
-      return;
-    }
-    if (freshOverview.diagnosis_job.status === "running") {
-      updateRecordState(rec, {
-        cancelling: false,
-        error: {
-          code: "CREW_CANCEL_FAILED",
-          kind: "network",
-          retryable: true,
-        },
-        job: freshOverview.diagnosis_job,
-        phase: "running",
-      });
-      scheduleNextPoll(scopeKey, cancelToken);
-      return;
-    }
-    const retryDelayMs = applyOverviewJobUpdate(
-      rec,
-      freshOverview,
-      cancelToken,
-    );
-    if (rec.runToken === cancelToken && rec.state.phase === "running") {
-      scheduleNextPoll(scopeKey, cancelToken, retryDelayMs);
-    }
-  } catch (error) {
-    if (rec.runToken !== cancelToken) return;
-    // Never silently pretend idle when cancel fails or is unsupported (e.g. 404):
-    // surface the honest error and preserve live polling of the running job.
-    updateRecordState(rec, {
-      cancelling: false,
-      error: classifyCancelRequestError(error),
-      phase: "running",
-    });
-    scheduleNextPoll(scopeKey, cancelToken);
   }
 }
 
@@ -873,30 +563,60 @@ export function useCrewDiagnosisState(
   );
 }
 
+export function retainCrewDiagnosisScopeHost(scopeKey: string): void {
+  const rec = getOrCreateRecord(scopeKey);
+  rec.hostConsumers += 1;
+  rec.pollingStopped = false;
+  if (
+    rec.state.phase === "running" &&
+    rec.pendingStart === null &&
+    rec.pollTimer === null &&
+    rec.inFlightOverviewPromise === null
+  ) {
+    scheduleNextPoll(scopeKey, rec.runToken);
+  }
+}
+
+export function releaseCrewDiagnosisScopeHost(scopeKey: string): void {
+  const rec = records.get(scopeKey);
+  if (!rec) return;
+  rec.hostConsumers = Math.max(0, rec.hostConsumers - 1);
+  cleanupWhenAllConsumersUnmounted(rec);
+}
+
 export function setCrewDialogOpen(scopeKey: string, open: boolean): void {
   const rec = getOrCreateRecord(scopeKey);
-  if (rec.state.dialogOpen === open) return;
   if (open) {
+    rec.dialogConsumers += 1;
+    rec.pollingStopped = false;
     clearNoticeTimer(rec);
     const nextPhase = rec.state.phase === "ready" ? "idle" : rec.state.phase;
-    updateRecordState(rec, {
-      dialogOpen: true,
-      minimizedNotice: false,
-      phase: nextPhase,
-    });
+    if (
+      !rec.state.dialogOpen ||
+      rec.state.phase !== nextPhase ||
+      rec.state.minimizedNotice
+    ) {
+      updateRecordState(rec, {
+        dialogOpen: true,
+        minimizedNotice: false,
+        phase: nextPhase,
+      });
+    }
     return;
   }
-  updateRecordState(rec, { dialogOpen: false });
+  rec.dialogConsumers = Math.max(0, rec.dialogConsumers - 1);
+  const nextDialogOpen = rec.dialogConsumers > 0;
+  if (rec.state.dialogOpen !== nextDialogOpen) {
+    updateRecordState(rec, { dialogOpen: nextDialogOpen });
+  }
+  cleanupWhenAllConsumersUnmounted(rec);
 }
 
 export function markCrewMinimizedToBackground(scopeKey: string): void {
   const rec = getOrCreateRecord(scopeKey);
   clearNoticeTimer(rec);
   const showNotice = rec.state.phase === "running";
-  updateRecordState(rec, {
-    dialogOpen: false,
-    minimizedNotice: showNotice,
-  });
+  updateRecordState(rec, { dialogOpen: false, minimizedNotice: showNotice });
   if (showNotice) {
     rec.noticeTimer = setTimeout(() => {
       rec.noticeTimer = null;
@@ -910,31 +630,61 @@ export function markCrewMinimizedToBackground(scopeKey: string): void {
 export function dismissCrewBackgroundPill(scopeKey: string): void {
   const rec = getOrCreateRecord(scopeKey);
   clearNoticeTimer(rec);
-  const jobId = rec.state.job?.job_id ?? `terminal_${rec.state.revision}`;
-  markTerminalJobConsumed(rec, rec.state.job?.job_id);
+  const job = rec.state.job;
+  const isServerTerminal = Boolean(
+    job && !isLocalJobId(job.job_id) && isTerminalJobStatus(job.status),
+  );
+  if (isServerTerminal) {
+    markTerminalJobConsumed(rec, job);
+  }
+  const dismissedId = isServerTerminal
+    ? (job?.job_id ?? `terminal_${rec.state.revision}`)
+    : `dismissed_${rec.state.revision}`;
   updateRecordState(rec, {
-    dismissedJobId: jobId,
+    dismissedJobId: dismissedId,
     minimizedNotice: false,
     ...(rec.state.phase === "ready" || rec.state.phase === "failed"
-      ? { phase: "idle" as const }
+      ? { error: null, phase: "idle" as const }
       : {}),
   });
 }
 
+/**
+ * Invariant (F4): only consumes the scope's current diagnosis job if it is a
+ * completed server job whose `suggestion_id` matches `targetSuggestionId`.
+ */
 export function markCrewDiagnosisTerminalHandled(
   scopeKey: string,
-  jobId?: string,
+  targetSuggestionId: string | undefined,
 ): void {
   const rec = records.get(scopeKey);
   if (!rec) return;
-  const targetJobId = jobId ?? rec.state.job?.job_id;
-  if (targetJobId && !isLocalJobId(targetJobId)) {
-    markTerminalJobConsumed(rec, targetJobId);
+  const normalizedTargetId = targetSuggestionId?.trim();
+  if (!normalizedTargetId) return;
+
+  const currentJob = rec.state.job;
+  const jobMatchesTarget = Boolean(
+    currentJob &&
+    !isLocalJobId(currentJob.job_id) &&
+    currentJob.status === "completed" &&
+    currentJob.suggestion_id?.trim() === normalizedTargetId,
+  );
+  if (jobMatchesTarget) {
+    markTerminalJobConsumed(rec, currentJob);
   }
-  if (rec.state.phase === "ready" || rec.state.completedSuggestionId !== null) {
+
+  const completedMatchesTarget =
+    rec.state.completedSuggestionId === normalizedTargetId;
+  if (
+    completedMatchesTarget ||
+    (rec.state.phase === "ready" && jobMatchesTarget)
+  ) {
     updateRecordState(rec, {
-      completedSuggestionId: null,
-      ...(rec.state.phase === "ready" ? { phase: "idle" as const } : {}),
+      ...(completedMatchesTarget ? { completedSuggestionId: null } : {}),
+      ...(rec.state.phase === "ready" &&
+      (jobMatchesTarget || completedMatchesTarget)
+        ? { phase: "idle" as const }
+        : {}),
     });
   }
 }
@@ -965,14 +715,23 @@ export function hydrateCrewDiagnosisFromOverview(options: {
   rec.activeAccountId = accountId;
   rec.pollingStopped = false;
 
-  const retryDelayMs = applyOverviewJobUpdate(rec, overview);
+  const applied = applyOverviewJobUpdate(
+    rec,
+    overview,
+    { source: "hydrate" },
+    reconcileOps,
+  );
+  if (applied.advanced) {
+    invalidateActivePoll(rec);
+  }
   if (
     rec.state.phase === "running" &&
-    !rec.inFlightPoll &&
     rec.pendingStart === null &&
-    (retryDelayMs !== undefined || rec.pollTimer === null)
+    (applied.advanced ||
+      applied.retryDelayMs !== undefined ||
+      (rec.pollTimer === null && rec.inFlightOverviewPromise === null))
   ) {
-    scheduleNextPoll(scopeKey, rec.runToken, retryDelayMs);
+    scheduleNextPoll(scopeKey, rec.runToken, applied.retryDelayMs);
   }
 }
 
@@ -991,7 +750,22 @@ export async function startCrewDiagnosis(
   } = options;
   const scopeKey = crewScopeKey(accountId, tenantId);
   const rec = getOrCreateRecord(scopeKey);
-  clearPollTimer(rec);
+
+  const previousServerJobId =
+    rec.state.job && !isLocalJobId(rec.state.job.job_id)
+      ? rec.state.job.job_id
+      : null;
+  const cachedOverviewBeforeStart = queryClient.getQueryData<CrewOverview>(
+    crewOverviewQueryKey(tenantId, accountId),
+  );
+  const baselineJobId =
+    previousServerJobId ??
+    (cachedOverviewBeforeStart?.diagnosis_job &&
+    !isLocalJobId(cachedOverviewBeforeStart.diagnosis_job.job_id)
+      ? cachedOverviewBeforeStart.diagnosis_job.job_id
+      : null);
+
+  invalidateActivePoll(rec);
   clearNoticeTimer(rec);
 
   if (rec.pendingStart) {
@@ -1000,8 +774,6 @@ export async function startCrewDiagnosis(
   }
 
   rec.runToken += 1;
-  rec.pollRequestSeq += 1;
-  rec.inFlightPoll = false;
   rec.pollingStopped = false;
   rec.consecutivePollErrors = 0;
   rec.missingJobPolls = 0;
@@ -1017,7 +789,8 @@ export async function startCrewDiagnosis(
   const settled = new Promise<void>((resolve) => {
     resolveSettled = resolve;
   });
-  const pendingHandle: PendingStartHandle = {
+  const pendingHandle: PendingStartState = {
+    baselineJobId,
     cancelOptions: null,
     cancelRequested: false,
     resolveSettled,
@@ -1066,95 +839,107 @@ export async function startCrewDiagnosis(
   };
 
   try {
-    const started = adapter.startDiagnosis
-      ? await adapter.startDiagnosis(tenantId, payload)
-      : {
-          kind: "completed" as const,
-          response: await adapter.diagnose(tenantId, payload),
-        };
+    let started: Awaited<
+      ReturnType<NonNullable<CrewApiAdapter["startDiagnosis"]>>
+    >;
+    try {
+      started = adapter.startDiagnosis
+        ? await adapter.startDiagnosis(tenantId, payload)
+        : {
+            kind: "completed" as const,
+            response: await adapter.diagnose(tenantId, payload),
+          };
+    } catch (error) {
+      if (rec.runToken !== myToken) return;
+      if (rec.pendingStart === pendingHandle) rec.pendingStart = null;
+      const classified = classifyCrewError(error);
+      if (classified.kind === "diagnosis_cancelled") {
+        settleToIdle(rec, null);
+        return;
+      }
+      if (pendingHandle.cancelRequested && pendingHandle.cancelOptions) {
+        await reconcilePendingCancelAfterStartError(
+          rec,
+          pendingHandle.cancelOptions,
+          myToken,
+          reconcileOps,
+        );
+        return;
+      }
+      const failedJob: CrewDiagnosisJob = {
+        ...optimisticJob,
+        ...(classified.code ? { error_code: classified.code } : {}),
+        ...(classified.message ? { error_message: classified.message } : {}),
+        status: "failed",
+        updated_at: new Date().toISOString(),
+      };
+      settleToFailed(rec, failedJob, classified);
+      return;
+    }
 
     if (rec.runToken !== myToken) return;
-    if (rec.pendingStart === pendingHandle) {
-      rec.pendingStart = null;
-    }
+    if (rec.pendingStart === pendingHandle) rec.pendingStart = null;
 
     if (started.kind === "accepted") {
       const serverJob = started.response.diagnosis_job;
-      queryClient.setQueryData<CrewOverview | undefined>(
-        crewOverviewQueryKey(tenantId, accountId),
-        (current) =>
-          current
-            ? {
-                ...current,
-                crew_state_version: started.response.crew_state_version,
-                diagnosis_job: serverJob,
-              }
-            : current,
+      if (previousServerJobId && previousServerJobId !== serverJob.job_id) {
+        markJobSuperseded(rec, previousServerJobId);
+      }
+      if (isJobSettledOrSuperseded(rec, serverJob.job_id, serverJob)) return;
+
+      patchOverviewDiagnosisJobIfFresh(
+        queryClient,
+        tenantId,
+        accountId,
+        serverJob,
+        started.response.crew_state_version,
+        rec,
       );
 
-      if (pendingHandle.cancelRequested && pendingHandle.cancelOptions) {
-        if (serverJob.status === "running") {
-          updateRecordState(rec, {
-            cancelling: true,
-            error: null,
-            job: serverJob,
-            phase: "running",
-          });
-          await executeServerCancel(
-            rec,
-            pendingHandle.cancelOptions,
-            serverJob.job_id,
-            myToken,
-          );
-          return;
-        }
-        // Server job already reached a terminal state before cancel could run.
-        const freshOverview = await adapter.getOverview(tenantId);
-        if (rec.runToken !== myToken) return;
-        queryClient.setQueryData<CrewOverview>(
-          crewOverviewQueryKey(tenantId, accountId),
-          freshOverview,
-        );
-        const retryDelayMs = applyOverviewJobUpdate(
+      if (isTerminalJobStatus(serverJob.status)) {
+        await settleTerminalServerJob(
           rec,
-          freshOverview,
+          adapter,
+          queryClient,
+          tenantId,
+          accountId,
+          serverJob,
           myToken,
+          reconcileOps,
         );
-        if (rec.runToken === myToken && rec.state.phase === "running") {
-          scheduleNextPoll(scopeKey, myToken, retryDelayMs);
-        }
         return;
       }
 
-      writeTrackedSessionJobId(
-        scopeKey,
-        serverJob.status === "running" ? serverJob.job_id : null,
-      );
-      if (serverJob.status === "running") {
+      if (!canAdoptRunningJob(rec, serverJob)) return;
+      writeTrackedSessionJobId(scopeKey, serverJob.job_id);
+      if (pendingHandle.cancelRequested && pendingHandle.cancelOptions) {
         updateRecordState(rec, {
-          cancelling: false,
+          cancelling: true,
           error: null,
           job: serverJob,
           phase: "running",
         });
-        scheduleNextPoll(scopeKey, myToken);
+        await executeServerCancel(
+          rec,
+          pendingHandle.cancelOptions,
+          serverJob.job_id,
+          reconcileOps,
+          myToken,
+        );
         return;
       }
-      // Server returned an already-terminal job; fetch overview to hydrate suggestion.
-      const freshOverview = await adapter.getOverview(tenantId);
-      if (rec.runToken !== myToken) return;
-      queryClient.setQueryData<CrewOverview>(
-        crewOverviewQueryKey(tenantId, accountId),
-        freshOverview,
-      );
-      const retryDelayMs = applyOverviewJobUpdate(rec, freshOverview, myToken);
-      if (rec.runToken === myToken && rec.state.phase === "running") {
-        scheduleNextPoll(scopeKey, myToken, retryDelayMs);
-      }
+
+      updateRecordState(rec, {
+        cancelling: false,
+        error: null,
+        job: serverJob,
+        phase: "running",
+      });
+      scheduleNextPoll(scopeKey, myToken);
       return;
     }
 
-    // Synchronous completion (legacy TeamHub fallback or test adapter returning CrewDiagnoseResponse).
+    // Synchronous completion fallback (legacy TeamHub or test adapter).
     const res = started.response;
     writeTrackedSessionJobId(scopeKey, null);
     const completedJob: CrewDiagnosisJob = {
@@ -1164,7 +949,6 @@ export async function startCrewDiagnosis(
       suggestion_id: res.suggestion.id,
       updated_at: new Date().toISOString(),
     };
-    markTerminalJobConsumed(rec, completedJob.job_id);
     queryClient.setQueryData<CrewOverview | undefined>(
       crewOverviewQueryKey(tenantId, accountId),
       (current) =>
@@ -1186,46 +970,8 @@ export async function startCrewDiagnosis(
       minimizedNotice: false,
       phase: rec.state.dialogOpen ? "idle" : "ready",
     });
-  } catch (error) {
-    if (rec.runToken !== myToken) return;
-    if (rec.pendingStart === pendingHandle) {
-      rec.pendingStart = null;
-    }
-    writeTrackedSessionJobId(scopeKey, null);
-    const classified = classifyCrewError(error);
-    if (
-      classified.kind === "diagnosis_cancelled" ||
-      pendingHandle.cancelRequested
-    ) {
-      updateRecordState(rec, {
-        cancelling: false,
-        error: null,
-        job: null,
-        minimizedNotice: false,
-        phase: "idle",
-      });
-      return;
-    }
-    const failedJob: CrewDiagnosisJob = {
-      ...optimisticJob,
-      ...(classified.code ? { error_code: classified.code } : {}),
-      ...(classified.message ? { error_message: classified.message } : {}),
-      status: "failed",
-      updated_at: new Date().toISOString(),
-    };
-    markTerminalJobConsumed(rec, failedJob.job_id);
-    updateRecordState(rec, {
-      cancelling: false,
-      completedSuggestionId: null,
-      error: classified,
-      job: failedJob,
-      minimizedNotice: false,
-      phase: "failed",
-    });
   } finally {
-    if (rec.pendingStart === pendingHandle) {
-      rec.pendingStart = null;
-    }
+    if (rec.pendingStart === pendingHandle) rec.pendingStart = null;
     pendingHandle.resolveSettled();
   }
 }
@@ -1238,9 +984,6 @@ export async function cancelCrewDiagnosis(
   const rec = getOrCreateRecord(scopeKey);
   const currentJobId = rec.state.job?.job_id;
 
-  // While waiting for 202 Accepted (`local_` placeholder), record cancel intent
-  // and wait for the real server job_id before issuing a targeted `{ job_id }`
-  // cancel request (never blindly send `{}`).
   if (rec.pendingStart !== null && isLocalJobId(currentJobId)) {
     const pending = rec.pendingStart;
     pending.cancelRequested = true;
@@ -1255,67 +998,23 @@ export async function cancelCrewDiagnosis(
   }
 
   if (currentJobId && !isLocalJobId(currentJobId)) {
-    await executeServerCancel(rec, options, currentJobId);
+    await executeServerCancel(rec, options, currentJobId, reconcileOps);
     return;
   }
 
-  // Orphaned local_ placeholder without an active start request -> reset cleanly.
   if (isLocalJobId(currentJobId)) {
-    clearPollTimer(rec);
+    invalidateActivePoll(rec);
     clearNoticeTimer(rec);
-    updateRecordState(rec, {
-      cancelling: false,
-      completedSuggestionId: null,
-      error: null,
-      job: null,
-      minimizedNotice: false,
-      phase: "idle",
-    });
+    settleToIdle(rec, null);
   }
 }
 
-export function stopCrewDiagnosisScopePolling(scopeKey: string): void {
-  const rec = records.get(scopeKey);
-  if (!rec) return;
-  clearPollTimer(rec);
-  clearNoticeTimer(rec);
-  rec.pollingStopped = true;
-  rec.pollRequestSeq += 1;
-  rec.inFlightPoll = false;
-  // Clean up any local_ placeholder if the host unmounts while dialog is closed
-  // so it never stays stranded in `running` if 202 never completes. If 202 does
-  // arrive later, startCrewDiagnosis will still adopt the real server job_id
-  // (or execute a deferred targeted cancel) without starting a zombie timer.
-  if (
-    rec.state.phase === "running" &&
-    isLocalJobId(rec.state.job?.job_id) &&
-    !rec.state.dialogOpen &&
-    !rec.pendingStart?.cancelRequested
-  ) {
-    updateRecordState(rec, {
-      cancelling: false,
-      completedSuggestionId: null,
-      job: null,
-      minimizedNotice: false,
-      phase: "idle",
-    });
-  }
-}
-
-/**
- * Clears local diagnosis controller state and invalidates in-flight promises
- * for a scope when the user switches account or tenant, preventing cross-scope
- * leakage or stale bounce errors while fresh server state still rehydrates on
- * return via `GET /crew/overview`.
- */
 export function resetCrewDiagnosisScope(scopeKey: string): void {
   const rec = records.get(scopeKey);
   if (!rec) return;
-  clearPollTimer(rec);
+  invalidateActivePoll(rec);
   clearNoticeTimer(rec);
   rec.runToken += 1;
-  rec.pollRequestSeq += 1;
-  rec.inFlightPoll = false;
   rec.pollingStopped = true;
   if (rec.pendingStart) {
     rec.pendingStart.resolveSettled();
@@ -1332,7 +1031,7 @@ export function setCrewDiagnosisPollIntervalForTests(ms: number): void {
 
 export function resetCrewDiagnosisStoreForTests(): void {
   for (const rec of records.values()) {
-    clearPollTimer(rec);
+    invalidateActivePoll(rec);
     clearNoticeTimer(rec);
     if (rec.pendingStart) {
       rec.pendingStart.resolveSettled();

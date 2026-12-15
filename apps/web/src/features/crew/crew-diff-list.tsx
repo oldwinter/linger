@@ -362,9 +362,23 @@ export function CrewDiffList({
                       issue.code !== "helper_unavailable",
                   )
                 : [];
+              const hasConflictingEntryOverride = item.issues.some(
+                (issue) => issue.code === "conflicting_scenario_entry_override",
+              );
               const avatarActorId =
                 op.kind === "upsert_scenario"
                   ? (resolveScenarioEntryHelper(item)?.actorId ?? item.actorId)
+                  : item.actorId;
+              // Invariant (F7): non-conflicting parent scenario editor stays
+              // aligned with title, avatar, flow strip, and confirm step via
+              // resolveScenarioEntryHelper; conflicting overrides expose this
+              // row's own override so the user can see and resolve the conflict.
+              const displayedAssigneeActorId =
+                op.kind === "upsert_scenario"
+                  ? hasConflictingEntryOverride
+                    ? (item.entryHelper?.actorId ?? item.actorId)
+                    : (resolveScenarioEntryHelper(item)?.actorId ??
+                      item.actorId)
                   : item.actorId;
               const showHelperAvatar =
                 op.target_kind === "helper" ||
@@ -724,9 +738,10 @@ export function CrewDiffList({
                             }}
                             value={
                               eligibleHelpers.some(
-                                (helper) => helper.actor_id === item.actorId,
+                                (helper) =>
+                                  helper.actor_id === displayedAssigneeActorId,
                               )
-                                ? (item.actorId ?? "")
+                                ? (displayedAssigneeActorId ?? "")
                                 : ""
                             }
                           >

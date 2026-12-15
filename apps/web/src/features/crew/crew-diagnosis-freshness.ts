@@ -1,0 +1,344 @@
+import type { QueryClient } from "@tanstack/react-query";
+
+import type {
+  CrewDiagnosisJob,
+  CrewDiagnosisJobStage,
+  CrewOverview,
+} from "./crew-model";
+import { crewOverviewQueryKey } from "./crew-queries";
+
+export interface DiagnosisFreshnessContext {
+  readonly consumedTerminalJobIds: Set<string>;
+  readonly state: {
+    readonly job: CrewDiagnosisJob | null;
+    readonly phase: "idle" | "running" | "ready" | "failed";
+  };
+  readonly supersededJobIds: Set<string>;
+}
+
+const MAX_TRACKED_JOB_IDS = 32;
+
+const STAGE_RANK: Readonly<Record<CrewDiagnosisJobStage, number>> = {
+  analyzing_model: 2,
+  collecting_evidence: 1,
+  repairing_proposal: 3,
+  saving_suggestion: 5,
+  validating_proposal: 4,
+};
+
+export function isLocalJobId(jobId: string | undefined): boolean {
+  return Boolean(jobId?.startsWith("local_"));
+}
+
+export function isTerminalJobStatus(
+  status: CrewDiagnosisJob["status"] | undefined,
+): status is "cancelled" | "completed" | "failed" {
+  return (
+    status === "completed" || status === "failed" || status === "cancelled"
+  );
+}
+
+export function stageRank(stage: CrewDiagnosisJobStage | undefined): number {
+  if (!stage) return 0;
+  return STAGE_RANK[stage] ?? 0;
+}
+
+function addBoundedId(set: Set<string>, id: string): void {
+  set.add(id);
+  while (set.size > MAX_TRACKED_JOB_IDS) {
+    const oldest = set.values().next().value;
+    if (!oldest) break;
+    set.delete(oldest);
+  }
+}
+
+/**
+ * Invariant (F4): only genuine server-confirmed terminal diagnosis jobs
+ * (`completed` / `failed` / `cancelled`) may enter `consumedTerminalJobIds`.
+ * Running jobs and optimistic `local_*` placeholders are structurally rejected.
+ */
+export function markTerminalJobConsumed(
+  ctx: DiagnosisFreshnessContext,
+  job: Pick<CrewDiagnosisJob, "job_id" | "status"> | null | undefined,
+): void {
+  if (!job || !job.job_id || isLocalJobId(job.job_id)) return;
+  if (!isTerminalJobStatus(job.status)) return;
+  addBoundedId(ctx.consumedTerminalJobIds, job.job_id);
+}
+
+export function markJobSuperseded(
+  ctx: DiagnosisFreshnessContext,
+  jobId: string | undefined,
+): void {
+  if (!jobId || isLocalJobId(jobId)) return;
+  addBoundedId(ctx.supersededJobIds, jobId);
+}
+
+export function isOlderJobStart(
+  incoming: Pick<CrewDiagnosisJob, "started_at">,
+  reference: Pick<CrewDiagnosisJob, "started_at">,
+): boolean {
+  const incomingMs = Date.parse(incoming.started_at);
+  const referenceMs = Date.parse(reference.started_at);
+  return (
+    !Number.isNaN(incomingMs) &&
+    !Number.isNaN(referenceMs) &&
+    incomingMs < referenceMs
+  );
+}
+
+export function isRunningJobRegressed(
+  reference: CrewDiagnosisJob,
+  incoming: CrewDiagnosisJob,
+): boolean {
+  const inUpd = Date.parse(incoming.updated_at);
+  const refUpd = Date.parse(reference.updated_at);
+  if (!Number.isNaN(inUpd) && !Number.isNaN(refUpd)) {
+    if (inUpd < refUpd) return true;
+    if (
+      inUpd === refUpd &&
+      stageRank(incoming.stage) < stageRank(reference.stage)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isRunningJobStrictlyNewer(
+  reference: CrewDiagnosisJob,
+  incoming: CrewDiagnosisJob,
+): boolean {
+  const inUpd = Date.parse(incoming.updated_at);
+  const refUpd = Date.parse(reference.updated_at);
+  if (!Number.isNaN(inUpd) && !Number.isNaN(refUpd)) {
+    if (inUpd > refUpd) return true;
+    if (
+      inUpd === refUpd &&
+      stageRank(incoming.stage) > stageRank(reference.stage)
+    ) {
+      return true;
+    }
+  }
+  return (
+    (incoming.helper_count !== undefined &&
+      incoming.helper_count !== reference.helper_count) ||
+    (incoming.evidence_count !== undefined &&
+      incoming.evidence_count !== reference.evidence_count)
+  );
+}
+
+/**
+ * Checks whether an incoming server job snapshot is strictly stale compared to
+ * a reference server job or the scope's settled/superseded history.
+ */
+export function isJobStaleComparedTo(
+  incoming: CrewDiagnosisJob,
+  reference: CrewDiagnosisJob | null | undefined,
+  ctx: DiagnosisFreshnessContext,
+): boolean {
+  if (isLocalJobId(incoming.job_id)) return false;
+  if (ctx.supersededJobIds.has(incoming.job_id)) return true;
+  if (
+    ctx.consumedTerminalJobIds.has(incoming.job_id) &&
+    incoming.status === "running"
+  ) {
+    return true;
+  }
+  if (!reference || isLocalJobId(reference.job_id)) return false;
+  if (incoming.job_id === reference.job_id) {
+    if (
+      isTerminalJobStatus(reference.status) &&
+      incoming.status === "running"
+    ) {
+      return true;
+    }
+    if (
+      reference.status === "running" &&
+      incoming.status === "running" &&
+      isRunningJobRegressed(reference, incoming)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (isOlderJobStart(incoming, reference)) {
+    return true;
+  }
+  return (
+    ctx.consumedTerminalJobIds.has(incoming.job_id) &&
+    !ctx.consumedTerminalJobIds.has(reference.job_id)
+  );
+}
+
+/**
+ * Unified terminal-irreversibility & supersession guard (F3): returns true if
+ * `jobId` has already reached a terminal state, entered `consumedTerminalJobIds`
+ * or `supersededJobIds`, or been replaced by a newer server job in this scope.
+ */
+export function isJobSettledOrSuperseded(
+  ctx: DiagnosisFreshnessContext,
+  jobId: string | undefined,
+  candidateJob?: CrewDiagnosisJob,
+): boolean {
+  if (!jobId || isLocalJobId(jobId)) return false;
+  if (ctx.consumedTerminalJobIds.has(jobId)) return true;
+  if (ctx.supersededJobIds.has(jobId)) return true;
+  const currentJob = ctx.state.job;
+  if (currentJob && !isLocalJobId(currentJob.job_id)) {
+    if (currentJob.job_id === jobId && isTerminalJobStatus(currentJob.status)) {
+      return true;
+    }
+    if (currentJob.job_id !== jobId) {
+      if (candidateJob && !isOlderJobStart(candidateJob, currentJob)) {
+        return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Single gate guarding every path that may write `phase: "running"` for a
+ * server job (poll, start 202, cancel=false, or hydrate).
+ */
+export function canAdoptRunningJob(
+  ctx: DiagnosisFreshnessContext,
+  candidateJob: CrewDiagnosisJob,
+): boolean {
+  if (candidateJob.status !== "running" || isLocalJobId(candidateJob.job_id)) {
+    return false;
+  }
+  if (isJobSettledOrSuperseded(ctx, candidateJob.job_id, candidateJob)) {
+    return false;
+  }
+  const currentJob = ctx.state.job;
+  if (currentJob && !isLocalJobId(currentJob.job_id)) {
+    if (isJobStaleComparedTo(candidateJob, currentJob, ctx)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Evaluates whether an incoming overview response is stale relative to both
+ * the store's monotonic diagnosis state and the current React Query cache.
+ * Stale responses MUST NOT overwrite `QueryClient` cache (F1).
+ */
+export function isIncomingOverviewStale(
+  ctx: DiagnosisFreshnessContext,
+  cached: CrewOverview | undefined,
+  incoming: CrewOverview,
+): boolean {
+  const inJob = incoming.diagnosis_job;
+  const cachedJob =
+    cached?.diagnosis_job && !isLocalJobId(cached.diagnosis_job.job_id)
+      ? cached.diagnosis_job
+      : null;
+  const stateJob =
+    ctx.state.job && !isLocalJobId(ctx.state.job.job_id) ? ctx.state.job : null;
+
+  if (inJob && !isLocalJobId(inJob.job_id)) {
+    if (
+      isJobStaleComparedTo(inJob, stateJob, ctx) ||
+      isJobStaleComparedTo(inJob, cachedJob, ctx)
+    ) {
+      return true;
+    }
+    if (
+      cached &&
+      cachedJob &&
+      cachedJob.job_id === inJob.job_id &&
+      cachedJob.status === "completed" &&
+      inJob.status === "completed"
+    ) {
+      const expectedId = inJob.suggestion_id?.trim();
+      if (
+        expectedId &&
+        cached.active_suggestion?.id === expectedId &&
+        incoming.active_suggestion?.id !== expectedId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // If the cache already holds a matched completed result for the currently
+  // tracked job (e.g., focus refresh wrote completed(J)/S2 before React
+  // flushed useEffect), a late response missing diagnosis_job with a different
+  // suggestion must not clobber the fresher cache.
+  if (
+    !inJob &&
+    ctx.state.phase === "running" &&
+    stateJob &&
+    cached &&
+    cachedJob &&
+    cachedJob.job_id === stateJob.job_id &&
+    cachedJob.status === "completed"
+  ) {
+    const expectedId = cachedJob.suggestion_id?.trim();
+    if (
+      expectedId &&
+      cached.active_suggestion?.id === expectedId &&
+      incoming.active_suggestion?.id !== expectedId
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function writeOverviewCacheIfFresh(
+  queryClient: QueryClient,
+  tenantId: string,
+  accountId: string | undefined,
+  incoming: CrewOverview,
+  ctx: DiagnosisFreshnessContext,
+): void {
+  queryClient.setQueryData<CrewOverview | undefined>(
+    crewOverviewQueryKey(tenantId, accountId),
+    (current) =>
+      isIncomingOverviewStale(ctx, current, incoming) ? current : incoming,
+  );
+}
+
+export function patchOverviewDiagnosisJobIfFresh(
+  queryClient: QueryClient,
+  tenantId: string,
+  accountId: string | undefined,
+  job: CrewDiagnosisJob,
+  crewStateVersion: number | undefined,
+  ctx: DiagnosisFreshnessContext,
+): void {
+  queryClient.setQueryData<CrewOverview | undefined>(
+    crewOverviewQueryKey(tenantId, accountId),
+    (current) => {
+      if (!current) return current;
+      const cachedJob =
+        current.diagnosis_job && !isLocalJobId(current.diagnosis_job.job_id)
+          ? current.diagnosis_job
+          : null;
+      const stateJob =
+        ctx.state.job && !isLocalJobId(ctx.state.job.job_id)
+          ? ctx.state.job
+          : null;
+      if (
+        isJobStaleComparedTo(job, cachedJob, ctx) ||
+        isJobStaleComparedTo(job, stateJob, ctx)
+      ) {
+        return current;
+      }
+      return {
+        ...current,
+        ...(crewStateVersion !== undefined
+          ? { crew_state_version: crewStateVersion }
+          : {}),
+        diagnosis_job: job,
+      };
+    },
+  );
+}

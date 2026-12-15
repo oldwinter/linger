@@ -91,6 +91,12 @@ export interface UseCrewOrganizerMutationsOptions {
       readonly scopeKey: string;
     } | null>
   >;
+  readonly setPausedSuggestionRef: Dispatch<
+    SetStateAction<{
+      readonly scopeKey: string;
+      readonly suggestionId: string;
+    } | null>
+  >;
   readonly startScopedAction: (
     channel: string,
     invalidates?: readonly string[],
@@ -129,6 +135,7 @@ export function useCrewOrganizerMutations(
     setCheerCount,
     setDryRunErrorState,
     setLastAppliedRevision,
+    setPausedSuggestionRef,
     startScopedAction,
     t,
     tenantId,
@@ -206,9 +213,10 @@ export function useCrewOrganizerMutations(
       const appliedPartial =
         operations.length > 0 &&
         effectivePlan.selectedItems.length < operations.length;
+      const targetSuggestionId = activeSuggestion.id;
       const res = await adapter.applySuggestion(
         tenantId,
-        activeSuggestion.id,
+        targetSuggestionId,
         {
           expected_crew_version: overview.crew_state_version,
           operation_overrides:
@@ -225,6 +233,7 @@ export function useCrewOrganizerMutations(
         captured,
         res,
         summarySnapshot,
+        targetSuggestionId,
       };
     },
     onMutate: () => {
@@ -238,9 +247,11 @@ export function useCrewOrganizerMutations(
       captured,
       res,
       summarySnapshot,
+      targetSuggestionId,
     }) => {
       if (!isScopeCurrent(captured)) return;
-      markCrewDiagnosisTerminalHandled(captured.scopeKey);
+      markCrewDiagnosisTerminalHandled(captured.scopeKey, targetSuggestionId);
+      setPausedSuggestionRef(null);
       setAppliedSnapshot({
         customized: appliedCustomized,
         items: summarySnapshot,
@@ -259,13 +270,14 @@ export function useCrewOrganizerMutations(
           current
             ? {
                 ...current,
-                active_suggestion: current.active_suggestion
-                  ? {
-                      ...current.active_suggestion,
-                      applied_revision_id: res.revision.id,
-                      status: "applied",
-                    }
-                  : undefined,
+                active_suggestion:
+                  current.active_suggestion?.id === targetSuggestionId
+                    ? {
+                        ...current.active_suggestion,
+                        applied_revision_id: res.revision.id,
+                        status: "applied",
+                      }
+                    : current.active_suggestion,
                 crew_state_version: res.crew_state_version,
                 groups: res.groups,
                 recent_revisions: [
@@ -308,25 +320,26 @@ export function useCrewOrganizerMutations(
     ) => {
       if (!activeSuggestion) throw new Error("No suggestion loaded");
       const captured = readScopedAction("dialog");
+      const targetSuggestionId = activeSuggestion.id;
       const res = await adapter.actOnSuggestion(
         tenantId,
-        activeSuggestion.id,
+        targetSuggestionId,
         action.kind === "snooze"
           ? { action: "snooze", snooze_hours: DEFAULT_SNOOZE_HOURS }
           : action.kind === "opt_out"
             ? { action: "dismiss", suppress_scope: "all_proactive" }
             : { action: "reopen" },
       );
-      return { action, captured, res };
+      return { action, captured, res, targetSuggestionId };
     },
     onMutate: () => {
       const captured = startScopedAction("dialog", ["dryRun"]);
       dispatch({ error: null, type: "set_error" });
       return { captured };
     },
-    onSuccess: ({ action, captured, res }) => {
+    onSuccess: ({ action, captured, res, targetSuggestionId }) => {
       if (!isScopeCurrent(captured)) return;
-      markCrewDiagnosisTerminalHandled(captured.scopeKey);
+      markCrewDiagnosisTerminalHandled(captured.scopeKey, targetSuggestionId);
       queryClient.setQueryData<CrewOverview | undefined>(
         crewOverviewQueryKey(tenantId, accountId),
         (current) =>
@@ -335,14 +348,26 @@ export function useCrewOrganizerMutations(
                 ...current,
                 active_suggestion: res.suggestion,
                 preferences: res.preferences,
+                recent_suggestions: [
+                  res.suggestion,
+                  ...current.recent_suggestions.filter(
+                    (item) => item.id !== res.suggestion.id,
+                  ),
+                ],
               }
             : current,
       );
       if (action.kind === "snooze") {
+        setPausedSuggestionRef({
+          scopeKey: captured.scopeKey,
+          suggestionId: res.suggestion.id,
+        });
         dispatch({ step: "paused", type: "set_step" });
       } else if (action.kind === "opt_out") {
+        setPausedSuggestionRef(null);
         dispatch({ step: "opted_out", type: "set_step" });
       } else {
+        setPausedSuggestionRef(null);
         dispatch({ step: "preview", type: "set_step" });
       }
     },
@@ -389,16 +414,21 @@ export function useCrewOrganizerMutations(
         { expected_crew_version: overview.crew_state_version },
         createCrewIdempotencyKey("crew_undo"),
       );
-      return { captured, res };
+      return {
+        captured,
+        res,
+        targetSuggestionId:
+          revision.suggestion_id ?? res.revision.suggestion_id,
+      };
     },
     onMutate: () => {
       const captured = startScopedAction("dialog", ["dryRun"]);
       dispatch({ error: null, type: "set_error" });
       return { captured };
     },
-    onSuccess: async ({ captured, res }) => {
+    onSuccess: async ({ captured, res, targetSuggestionId }) => {
       if (!isScopeCurrent(captured)) return;
-      markCrewDiagnosisTerminalHandled(captured.scopeKey);
+      markCrewDiagnosisTerminalHandled(captured.scopeKey, targetSuggestionId);
       queryClient.setQueryData<CrewOverview | undefined>(
         crewOverviewQueryKey(tenantId, accountId),
         (current) =>
