@@ -55,6 +55,8 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   mirrorSearchPlaceholder: "Filter files...",
   mirrorEmpty:
     "No mirrored files yet. Click Sync Now to write your readable mirror.",
+  mirrorFilterEmpty: "No mirrored files match your filter.",
+  mirrorClearFilter: "Clear filter",
   mirrorSelectPrompt:
     "Choose a file on the left to inspect its contents or review local changes.",
   mirrorFileLoadFailed: "Could not load mirrored file.",

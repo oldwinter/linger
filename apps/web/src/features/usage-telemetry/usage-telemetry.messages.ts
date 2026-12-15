@@ -82,6 +82,8 @@ export const usageTelemetryMessages = defineMessages("usageTelemetry", {
   colTokens: "Tokens",
   colCacheHit: "Cache Hit",
   colCompactions: "Compactions",
+  agentCompactionsBadge: "{count} compactions",
+  agentCompactionsTooltip: "{count} context compactions in this window",
   colRuns: "Runs",
   colAvgDuration: "Avg Time",
   colCostSavings: "Est. Cost / Saved",

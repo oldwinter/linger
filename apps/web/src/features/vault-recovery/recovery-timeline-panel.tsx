@@ -138,6 +138,34 @@ function formatSnapshotTime(iso: string, locale: string): string {
   }).format(date);
 }
 
+function shortSnapshotId(id: string): string {
+  if (id.length <= 16) return id;
+  if (id.startsWith("snap_")) {
+    return id.slice(5, 17);
+  }
+  return id.slice(0, 12);
+}
+
+function snapshotCardSubtitle(
+  snap: RecoverySnapshotSummary,
+  t: ReturnType<typeof useT>,
+): string | null {
+  const customNote = snap.note?.trim();
+  if (customNote) return customNote;
+  if (
+    snap.trigger === "pre_rollback" &&
+    typeof snap.restored_from_snapshot_id === "string" &&
+    snap.restored_from_snapshot_id.length > 0
+  ) {
+    return t(m.snapshotAutoTitlePreRollback, {
+      id: snap.restored_from_snapshot_id.slice(0, 14),
+    });
+  }
+  const agentName = snap.target_agent_name?.trim();
+  if (agentName) return agentName;
+  return null;
+}
+
 function snapshotDisplayTitle(
   snap: RecoverySnapshotSummary,
   t: ReturnType<typeof useT>,
@@ -284,6 +312,7 @@ export function RecoveryTimelinePanel({
                 <div className="space-y-1">
                   {safeSnapshots.map((snap) => {
                     const selected = snap.id === effectiveId;
+                    const cardSubtitle = snapshotCardSubtitle(snap, t);
                     return (
                       <button
                         className={cn(
@@ -292,6 +321,7 @@ export function RecoveryTimelinePanel({
                             ? "border-app-border-strong bg-app-selected"
                             : "border-transparent hover:bg-app-hover",
                         )}
+                        data-snapshot-card={snap.id}
                         key={snap.id}
                         onClick={() => onSelectSnapshot(snap.id)}
                         type="button"
@@ -300,31 +330,37 @@ export function RecoveryTimelinePanel({
                           <StatusPill tone={triggerTone(snap.trigger)}>
                             {triggerLabel(snap.trigger, t)}
                           </StatusPill>
-                          <span className="shrink-0 text-[11px] text-app-muted">
-                            {formatSnapshotTime(snap.created_at, language)}
-                          </span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {snap.pinned ? (
+                              <Icon
+                                className="shrink-0 text-app-info"
+                                icon={PinIcon}
+                                size={13}
+                              />
+                            ) : null}
+                            <span className="text-[11px] text-app-muted">
+                              {formatSnapshotTime(snap.created_at, language)}
+                            </span>
+                          </div>
                         </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-xs font-medium text-app-ink">
-                            {snapshotDisplayTitle(snap, t)}
-                          </span>
-                          {snap.pinned ? (
-                            <Icon
-                              className="shrink-0 text-app-info"
-                              icon={PinIcon}
-                              size={13}
-                            />
-                          ) : null}
-                        </div>
-                        <div className="flex items-center gap-2 text-[11px] text-app-muted">
+                        {cardSubtitle ? (
+                          <div className="truncate text-xs font-medium text-app-ink">
+                            {cardSubtitle}
+                          </div>
+                        ) : null}
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-app-muted">
                           <span className="shrink-0 whitespace-nowrap">
                             {t(m.snapshotAssetsCount, {
                               count: snap.asset_count,
                             })}
                           </span>
                           {isExpert ? (
-                            <span className="truncate font-mono">
-                              · {snap.id}
+                            <span
+                              className="truncate font-mono"
+                              data-snapshot-short-id=""
+                              title={snap.id}
+                            >
+                              {shortSnapshotId(snap.id)}
                             </span>
                           ) : null}
                         </div>

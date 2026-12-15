@@ -53,6 +53,9 @@ export function LocalVaultSearchBox({
   const safeVaults: readonly LocalVaultStatus[] = Array.isArray(vaults)
     ? vaults
     : [];
+  const vaultLabelById = new Map(
+    safeVaults.map((v) => [v.vault_id, v.label || v.vault_name]),
+  );
   const resultHits = Array.isArray(result?.hits) ? result.hits : [];
 
   const handleSubmit = async (event: FormEvent) => {
@@ -178,7 +181,8 @@ export function LocalVaultSearchBox({
                         </span>
                       </div>
                       <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                        {hit.vault_name} / {hit.rel_path}
+                        {vaultLabelById.get(hit.vault_id) || hit.vault_name} /{" "}
+                        {hit.rel_path}
                         {hit.heading_path ? ` › ${hit.heading_path}` : ""}
                       </div>
                     </div>

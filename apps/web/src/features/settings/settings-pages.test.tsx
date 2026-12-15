@@ -1173,6 +1173,80 @@ describe("Account API keys", () => {
       .map((link) => link.getAttribute("href"));
     expect(new Set(reExpandedHrefs).size).toBe(reExpandedHrefs.length);
   });
+
+  it("blocks same-tick double-clicks on DisconnectAccountDialog (#1468)", async () => {
+    const runtime = await testRuntime();
+    const existing = {
+      id: "conn-double-1",
+      provider: "github",
+      identity_label: "octocat",
+      revision: 3,
+      status: "connected",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    } as const;
+    let resolveDisconnect!: (value: unknown) => void;
+    const disconnectSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveDisconnect = resolve;
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/external-connections/{connectionId}/disconnects",
+      disconnectSpy,
+    );
+
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <DisconnectAccountDialog
+          client={runtime.client}
+          connection={existing}
+          onClose={onClose}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Disconnect account?" });
+    const confirmBtn = within(dialog).getByRole("button", {
+      name: "Disconnect",
+    });
+    confirmBtn.click();
+    confirmBtn.click();
+    await waitFor(() => expect(disconnectSpy).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      resolveDisconnect({ ...existing, status: "disconnecting" });
+    });
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets SettingsLayout content viewport scrollTop when switching between settings subpages in the same group (#1387)", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime, "/t/tenant-northstar/settings/models");
+
+    const viewport = await screen.findByTestId("settings-content-viewport");
+    expect(screen.getByText("Models page")).toBeVisible();
+
+    viewport.scrollTop = 480;
+    expect(viewport.scrollTop).toBe(480);
+
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    fireEvent.click(within(nav).getByRole("link", { name: "Voice" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/t/tenant-northstar/settings/voice",
+      );
+    });
+    expect(viewport.scrollTop).toBe(0);
+  });
 });
 
 async function testRuntime() {

@@ -331,9 +331,28 @@ export function VaultMirrorBrowser({
 
             <div className="max-h-[32rem] flex-1 overflow-y-auto p-2">
               {visibleEntries.length === 0 && hiddenAdvancedCount === 0 ? (
-                <p className="px-2.5 py-6 text-center text-xs text-app-muted">
-                  {t(m.mirrorEmpty)}
-                </p>
+                safeEntries.length > 0 && search.trim().length > 0 ? (
+                  <div
+                    className="flex flex-col items-center gap-2 px-2.5 py-6 text-center"
+                    data-testid="vault-mirror-filter-empty"
+                  >
+                    <p className="text-xs text-app-muted">
+                      {t(m.mirrorFilterEmpty)}
+                    </p>
+                    <Button
+                      onClick={() => setSearch("")}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      {t(m.mirrorClearFilter)}
+                    </Button>
+                  </div>
+                ) : (
+                  <p className="px-2.5 py-6 text-center text-xs text-app-muted">
+                    {t(m.mirrorEmpty)}
+                  </p>
+                )
               ) : (
                 <div className="space-y-3">
                   {profileEntries.length > 0 ? (
@@ -452,8 +471,11 @@ export function VaultMirrorBrowser({
           ) : detail ? (
             <div className="flex min-w-0 flex-col">
               {/* File Header */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app-border px-4 py-3">
-                <div className="min-w-0">
+              <div
+                className="flex items-start justify-between gap-3 border-b border-app-border px-4 py-3"
+                data-testid="vault-mirror-detail-header"
+              >
+                <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate font-mono text-xs font-medium text-app-ink">
                       {detail.entry.relative_path}
@@ -464,24 +486,37 @@ export function VaultMirrorBrowser({
                       {statusPillProps(detail.entry.sync_status, t).label}
                     </StatusPill>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-app-muted">
+                  <div
+                    className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-app-muted"
+                    data-testid="vault-mirror-detail-meta"
+                  >
                     <span>
                       {detail.entry.editable
                         ? t(m.editableBadge)
                         : t(m.readOnlyBadge)}
                     </span>
                     {detail.entry.agent_name ? (
-                      <span>· {detail.entry.agent_name}</span>
+                      <span>{detail.entry.agent_name}</span>
                     ) : null}
                     {isExpert && detail.entry.base_revision ? (
-                      <span className="font-mono">
-                        · {t(m.expertMetadataRevision)}:{" "}
-                        {detail.entry.base_revision}
+                      <span
+                        className="font-mono"
+                        data-testid="vault-mirror-detail-revision"
+                        title={detail.entry.base_revision}
+                      >
+                        {t(m.expertMetadataRevision)}:{" "}
+                        {detail.entry.base_revision.length > 20
+                          ? `${detail.entry.base_revision.slice(0, 8)}…${detail.entry.base_revision.slice(-8)}`
+                          : detail.entry.base_revision}
                       </span>
                     ) : null}
                     {isExpert && detail.entry.authority_sha256 ? (
-                      <span className="font-mono">
-                        · {t(m.expertMetadataDigest)}:{" "}
+                      <span
+                        className="font-mono"
+                        data-testid="vault-mirror-detail-digest"
+                        title={detail.entry.authority_sha256}
+                      >
+                        {t(m.expertMetadataDigest)}:{" "}
                         {detail.entry.authority_sha256.slice(0, 12)}
                       </span>
                     ) : null}
@@ -490,6 +525,7 @@ export function VaultMirrorBrowser({
 
                 {canRevealOnDesktop && onRevealFile ? (
                   <Button
+                    className="shrink-0"
                     onClick={() => onRevealFile(detail.entry.relative_path)}
                     size="compact"
                     tone="secondary"

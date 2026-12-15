@@ -696,4 +696,79 @@ describe("System Monitor Phase P2 features", () => {
       screen.getByRole("button", { name: /Run Benchmark/u }),
     ).toBeDisabled();
   });
+
+  it("ModelPerfComparisonPanel separates cloud/proxy fallback rows from local bandwidth ceiling comparisons and localizes badges (#1460)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", systemTelemetryPerfRollupPath, () => ({
+      computer_id: computerId,
+      online: true,
+      supported: true,
+      window: "7d",
+      models: [
+        {
+          model_id: "gemini-4-neon",
+          engine: "local",
+          request_count: 14,
+          prompt_tokens: 120_000,
+          completion_tokens: 18_000,
+          cached_tokens: 60_000,
+          decode_tok_s_avg: 106.0,
+          decode_tok_s_p50: 106.0,
+          decode_tok_s_p95: 130.0,
+          prefill_tok_s_avg: 16_627.0,
+          prefill_tok_s_p50: 16_627.0,
+          prefill_tok_s_p95: 19_000.0,
+          ttft_ms_p50: 420,
+          ttft_ms_p95: 800,
+          error_count: 0,
+          eviction_count: 0,
+        },
+        {
+          model_id: "gpt-6.3-astra",
+          engine: "local",
+          request_count: 9,
+          prompt_tokens: 80_000,
+          completion_tokens: 12_000,
+          cached_tokens: 20_000,
+          decode_tok_s_avg: 88.0,
+          decode_tok_s_p50: 88.0,
+          decode_tok_s_p95: 104.0,
+          prefill_tok_s_avg: 8_400.0,
+          prefill_tok_s_p50: 8_400.0,
+          prefill_tok_s_p95: 9_600.0,
+          ttft_ms_p50: 510,
+          ttft_ms_p95: 900,
+          error_count: 0,
+          eviction_count: 0,
+        },
+      ],
+    }));
+
+    const snap = makeSnapshot();
+    snap.inference.loaded_models = [];
+    const { container } = renderWithQuery(
+      runtime,
+      <ModelPerfComparisonPanel
+        client={runtime.client}
+        computerId={computerId}
+        hardware={snap.hardware}
+        inference={snap.inference}
+        tenantId={tenantId}
+      />,
+    );
+
+    expect(await screen.findByText(/Cloud \/ Proxy Observed/u)).toBeVisible();
+    expect(container.querySelector("[data-perf-local-empty]")).toBeVisible();
+
+    const proxySection = container.querySelector("[data-perf-proxy-section]")!;
+    expect(proxySection).toBeTruthy();
+    expect(
+      proxySection.querySelectorAll("[data-perf-ceiling-marker]"),
+    ).toHaveLength(0);
+    const badges = Array.from(
+      proxySection.querySelectorAll("[data-perf-engine-badge]"),
+    ).map((el) => el.textContent);
+    expect(badges).toEqual(["Cloud / Proxy", "Cloud / Proxy"]);
+    expect(badges).not.toContain("local");
+  });
 });

@@ -250,6 +250,14 @@ export const systemMonitorMessages = defineMessages("systemMonitor", {
   perfEvictionsBadge: "{count} evictions",
   perfErrorsBadge: "{count} errors",
   perfWarmMeasuredTag: "warm",
+  perfLocalBadge: "Local",
+  perfCloudProxyBadge: "Cloud / Proxy",
+  perfCloudProviderBadge: "Cloud · {provider}",
+  perfLocalEmptyWithProxy:
+    "No local models measured in this window — host bandwidth ceiling applies to local runtimes only.",
+  perfCloudProxySectionTitle: "Cloud / Proxy Observed",
+  perfCloudProxySectionSubtitle:
+    "Observed via local gateway; excluded from host memory-bandwidth ceiling.",
   benchmarkRegion: "4-axis local benchmark and hardware leaderboard",
   benchmarkTitle: "4-Axis Local Benchmark & Hardware Leaderboard",
   benchmarkSubtitle:

@@ -163,6 +163,7 @@ export const composerMessages = defineMessages("composer", {
   effortExtraHigh: "Extra",
   effortMaximum: "Maximum",
   effortUltra: "Ultra",
+  effortPersistent: "Persistent",
 
   // Notices above the input.
   agentsUnavailable: "Your agents are unavailable",

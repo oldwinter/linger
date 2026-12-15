@@ -202,13 +202,13 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
   if (embedded) {
     return (
       <section
-        aria-label={t(m.awayFromWifiTitle)}
+        aria-label={t(m.listLabel)}
         className="flex flex-col gap-4 border-t border-border pt-6"
         data-desktop-relay-phones="true"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-base font-semibold text-foreground">
-            {t(m.awayFromWifiTitle)}
+            {t(m.listLabel)}
           </h2>
           {pairButton}
         </div>

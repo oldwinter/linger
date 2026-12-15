@@ -1245,4 +1245,75 @@ describe("AgentPackage shared MCP opt-out & re-check computer runtime hydration 
       reasoningEffort: undefined,
     });
   });
+
+  it("bounds workspace export Agent list height and provides search filtering preserving selection when >6 Agents exist (#1394)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const manyAgents: TeamHubTenantAgent[] = Array.from(
+      { length: 9 },
+      (_, idx) => ({
+        ...sampleReleaseAgent,
+        actor: {
+          ...sampleReleaseAgent.actor,
+          id: `actor-many-${idx + 1}`,
+          display_name: idx === 7 ? "Security Auditor" : `Helper ${idx + 1}`,
+        },
+        agent_management_id: `mgmt-many-${idx + 1}`,
+      }),
+    );
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: manyAgents,
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      configured: false,
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+      items: [],
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/settings/data"]}>
+            <Routes>
+              <Route
+                element={<DataMigrationSettingsPage />}
+                path="/t/:tenantId/settings/data"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const scrollBox = await screen.findByTestId("export-agent-list-scroll");
+    expect(scrollBox).toHaveClass("overflow-y-auto");
+    expect(scrollBox.className).toContain("max-h-[320px]");
+
+    // Search input appears when >6 exportable Agents exist
+    const searchInput = screen.getByTestId("export-agent-search");
+    expect(screen.getByText("9 of 9 selected")).toBeVisible();
+
+    // Filtering narrows visible rows without clearing hidden checked selections
+    fireEvent.change(searchInput, { target: { value: "Security" } });
+    expect(screen.getByText("Showing 1 of 9")).toBeVisible();
+    expect(screen.getByTestId("export-agent-row-actor-many-8")).toBeVisible();
+    expect(screen.queryByTestId("export-agent-row-actor-many-1")).toBeNull();
+    expect(screen.getByText("9 of 9 selected")).toBeVisible();
+
+    // Unchecking the filtered Agent only updates that Agent's selection
+    const checkbox = screen
+      .getByTestId("export-agent-row-actor-many-8")
+      .querySelector("input[type='checkbox']") as HTMLInputElement;
+    fireEvent.click(checkbox);
+    expect(screen.getByText("8 of 9 selected")).toBeVisible();
+
+    queryClient.clear();
+  });
 });

@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import type { Language, Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -14,10 +15,84 @@ import {
   type SystemTelemetryInference,
 } from "./system-monitor-queries";
 
+type PerfExecutionTier = "local" | "proxy";
+
+const KNOWN_LOCAL_ENGINES = new Set([
+  "coreml",
+  "gguf",
+  "llama-server",
+  "llama.cpp",
+  "llama_cpp",
+  "llamacpp",
+  "lmstudio",
+  "local-llm",
+  "local_llm",
+  "mlx",
+  "mlx-lm",
+  "ollama",
+  "omlx",
+  "pi-local",
+  "polystrata",
+  "vllm",
+]);
+
+const GENERIC_PROXY_ENGINES = new Set([
+  "",
+  "api",
+  "cloud",
+  "gateway",
+  "local",
+  "proxy",
+  "remote",
+]);
+
+const LOCAL_ENGINE_DISPLAY: Readonly<Record<string, string>> = {
+  "llama-server": "llama.cpp",
+  "llama.cpp": "llama.cpp",
+  llama_cpp: "llama.cpp",
+  llamacpp: "llama.cpp",
+  lmstudio: "LM Studio",
+  mlx: "MLX",
+  "mlx-lm": "MLX",
+  ollama: "Ollama",
+  omlx: "oMLX",
+  polystrata: "Polystrata",
+  vllm: "vLLM",
+};
+
+const PERF_TAG_BADGE_CLASS =
+  "shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground";
+
+function normalizeEngineToken(engine: string | null | undefined): string {
+  return typeof engine === "string" ? engine.trim().toLowerCase() : "";
+}
+
+function isKnownLocalEngine(engine: string | null | undefined): boolean {
+  return KNOWN_LOCAL_ENGINES.has(normalizeEngineToken(engine));
+}
+
+function formatPerfEngineBadge(row: ComparisonModelRow, t: Translate): string {
+  const normalized = normalizeEngineToken(row.engine);
+  if (row.executionTier === "local") {
+    if (Object.hasOwn(LOCAL_ENGINE_DISPLAY, normalized)) {
+      return LOCAL_ENGINE_DISPLAY[normalized]!;
+    }
+    if (normalized && normalized !== "local") {
+      return row.engine.trim();
+    }
+    return t(m.perfLocalBadge);
+  }
+  if (GENERIC_PROXY_ENGINES.has(normalized)) {
+    return t(m.perfCloudProxyBadge);
+  }
+  return t(m.perfCloudProviderBadge, { provider: row.engine.trim() });
+}
+
 interface ComparisonModelRow {
   readonly id: string;
   readonly name: string;
   readonly engine: string;
+  readonly executionTier: PerfExecutionTier;
   readonly prefillTokS: number;
   readonly decodeTokS: number;
   readonly requestCount: number;
@@ -60,8 +135,20 @@ export function ModelPerfComparisonPanel({
 
   const rows = useMemo<readonly ComparisonModelRow[]>(() => {
     const byId = new Map<string, ComparisonModelRow>();
-    const rollupModels: readonly LocalModelPerfRollup[] =
-      rollupQuery.data?.models ?? [];
+    const loadedModels = Array.isArray(inference.loaded_models)
+      ? inference.loaded_models.filter(
+          (model): model is NonNullable<typeof model> =>
+            Boolean(model && typeof model.id === "string"),
+        )
+      : [];
+    const loadedById = new Map(loadedModels.map((model) => [model.id, model]));
+    const rollupModels: readonly LocalModelPerfRollup[] = Array.isArray(
+      rollupQuery.data?.models,
+    )
+      ? rollupQuery.data.models.filter((item): item is LocalModelPerfRollup =>
+          Boolean(item && typeof item.model_id === "string"),
+        )
+      : [];
 
     for (const item of rollupModels) {
       const decode = item.decode_tok_s_p50 ?? item.decode_tok_s_avg ?? 0;
@@ -70,10 +157,19 @@ export function ModelPerfComparisonPanel({
         item.prompt_tokens > 0
           ? Math.round((item.cached_tokens / item.prompt_tokens) * 1000) / 10
           : null;
+      const loadedMatch = loadedById.get(item.model_id);
+      const isLocal = Boolean(loadedMatch) || isKnownLocalEngine(item.engine);
+      const resolvedEngine =
+        isLocal &&
+        loadedMatch?.engine &&
+        (!item.engine || normalizeEngineToken(item.engine) === "local")
+          ? loadedMatch.engine
+          : item.engine || "";
       byId.set(item.model_id, {
         id: item.model_id,
-        name: item.model_id,
-        engine: item.engine,
+        name: loadedMatch?.name || item.model_id,
+        engine: resolvedEngine,
+        executionTier: isLocal ? "local" : "proxy",
         prefillTokS: prefill,
         decodeTokS: decode,
         requestCount: item.request_count,
@@ -88,9 +184,6 @@ export function ModelPerfComparisonPanel({
       });
     }
 
-    const loadedModels = Array.isArray(inference.loaded_models)
-      ? inference.loaded_models
-      : [];
     for (const model of loadedModels) {
       const warmDecode =
         model.avg_generation_tps ?? model.warm_decode_tok_s ?? 0;
@@ -100,6 +193,13 @@ export function ModelPerfComparisonPanel({
       if (existing) {
         byId.set(model.id, {
           ...existing,
+          engine:
+            model.engine &&
+            (!existing.engine ||
+              normalizeEngineToken(existing.engine) === "local")
+              ? model.engine
+              : existing.engine,
+          executionTier: "local",
           name: model.name || existing.name,
           decodeTokS:
             existing.decodeTokS > 0 ? existing.decodeTokS : warmDecode,
@@ -110,7 +210,8 @@ export function ModelPerfComparisonPanel({
         byId.set(model.id, {
           id: model.id,
           name: model.name || model.id,
-          engine: model.engine,
+          engine: model.engine || "",
+          executionTier: "local",
           prefillTokS: warmPrefill,
           decodeTokS: warmDecode,
           requestCount: 0,
@@ -129,20 +230,16 @@ export function ModelPerfComparisonPanel({
     );
   }, [inference.loaded_models, rollupQuery.data?.models]);
 
-  const maxPrefill = useMemo(
-    () => rows.reduce((acc, row) => Math.max(acc, row.prefillTokS), 0) || 1,
+  const localRows = useMemo(
+    () => rows.filter((row) => row.executionTier === "local"),
     [rows],
   );
-  const decodeCeiling = inference.theoretical_decode_ceiling_tok_s ?? null;
-  const maxDecode = useMemo(
-    () =>
-      Math.max(
-        decodeCeiling ?? 0,
-        rows.reduce((acc, row) => Math.max(acc, row.decodeTokS), 0),
-        1,
-      ),
-    [decodeCeiling, rows],
+  const proxyRows = useMemo(
+    () => rows.filter((row) => row.executionTier === "proxy"),
+    [rows],
   );
+
+  const decodeCeiling = inference.theoretical_decode_ceiling_tok_s ?? null;
   const theoreticalBw = hardware.bandwidth.theoretical_gb_s;
 
   return (
@@ -232,160 +329,229 @@ export function ModelPerfComparisonPanel({
           {t(m.perfEmpty)}
         </p>
       ) : (
-        <div className="mt-3 divide-y divide-border/60">
-          {rows.map((row) => {
-            const prefillPct =
-              row.prefillTokS > 0
-                ? Math.min(
-                    100,
-                    Math.max(3, (row.prefillTokS / maxPrefill) * 100),
-                  )
-                : 0;
-            const decodePct =
-              row.decodeTokS > 0
-                ? Math.min(100, Math.max(3, (row.decodeTokS / maxDecode) * 100))
-                : 0;
-            const ceilingMarkerPct =
-              decodeCeiling != null && decodeCeiling > 0 && maxDecode > 0
-                ? Math.min(100, (decodeCeiling / maxDecode) * 100)
-                : null;
+        <div className="mt-3 space-y-4">
+          {localRows.length > 0 ? (
+            <PerfModelRowList
+              decodeCeiling={decodeCeiling}
+              language={language}
+              rows={localRows}
+              t={t}
+              tier="local"
+            />
+          ) : (
+            <p
+              className="rounded-lg border border-dashed border-border/80 bg-muted/25 px-3 py-3 text-center text-xs text-muted-foreground"
+              data-perf-local-empty=""
+            >
+              {t(m.perfLocalEmptyWithProxy)}
+            </p>
+          )}
 
-            return (
-              <div
-                className="py-2.5 first:pt-0 last:pb-0"
-                data-perf-model-row={row.id}
-                key={row.id}
-              >
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {row.name}
-                    </span>
-                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                      {row.engine}
-                    </span>
-                    {row.isWarmOnly ? (
-                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                        {t(m.perfWarmMeasuredTag)}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums text-muted-foreground">
-                    {row.requestCount > 0 ? (
-                      <span>
-                        {t(m.perfRequestsCount, {
-                          count: formatInteger(row.requestCount, language),
-                        })}
-                      </span>
-                    ) : null}
-                    {row.decodeP50 != null && row.decodeP95 != null ? (
-                      <span>
-                        {t(m.perfDecodeP50P95, {
-                          p50: formatRate(row.decodeP50, language),
-                          p95: formatRate(row.decodeP95, language),
-                        })}
-                      </span>
-                    ) : null}
-                    {row.ttftP50 != null && row.ttftP95 != null ? (
-                      <span>
-                        {t(m.perfTtftP50P95, {
-                          p50: formatMs(row.ttftP50, language),
-                          p95: formatMs(row.ttftP95, language),
-                        })}
-                      </span>
-                    ) : null}
-                    {row.cacheHitPct != null && row.cacheHitPct > 0 ? (
-                      <span>
-                        {t(m.perfCacheHitPct, {
-                          pct: formatInteger(row.cacheHitPct, language),
-                        })}
-                      </span>
-                    ) : null}
-                    {row.evictionCount > 0 ? (
-                      <span className="town-badge town-badge-warning">
-                        {t(m.perfEvictionsBadge, { count: row.evictionCount })}
-                      </span>
-                    ) : null}
-                    {row.errorCount > 0 ? (
-                      <span className="town-badge town-badge-danger">
-                        {t(m.perfErrorsBadge, { count: row.errorCount })}
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-
-                {/* Grouped Prefill + Decode horizontal bars */}
-                <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2 sm:gap-3">
-                  {/* Prefill Bar */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] tabular-nums">
-                      <span className="text-muted-foreground">
-                        {t(m.waterfallPrefill)}
-                      </span>
-                      <span className="font-mono font-medium text-foreground">
-                        {row.prefillTokS > 0
-                          ? `${formatRate(row.prefillTokS, language)} ${t(m.tokPerSec)}`
-                          : t(m.unavailableValue)}
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                      <div
-                        className={cn(
-                          "h-full rounded-full transition-[width]",
-                          "duration-200 motion-reduce:transition-none",
-                        )}
-                        style={{
-                          backgroundColor: "var(--telemetry-kv)",
-                          width: `${prefillPct}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Decode Bar with Hardware BW Ceiling hairline */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] tabular-nums">
-                      <span className="text-muted-foreground">
-                        {t(m.waterfallDecode)}
-                      </span>
-                      <span className="font-mono font-medium text-foreground">
-                        {row.decodeTokS > 0
-                          ? `${formatRate(row.decodeTokS, language)} ${t(m.tokPerSec)}`
-                          : t(m.unavailableValue)}
-                      </span>
-                    </div>
-                    <div className="relative h-1.5 w-full rounded-full bg-muted">
-                      <div
-                        className={cn(
-                          "h-full rounded-full transition-[width]",
-                          "duration-200 motion-reduce:transition-none",
-                        )}
-                        style={{
-                          backgroundColor: "var(--telemetry-weights)",
-                          width: `${decodePct}%`,
-                        }}
-                      />
-                      {ceilingMarkerPct != null ? (
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "pointer-events-none absolute top-[-2px]",
-                            "bottom-[-2px] w-px bg-foreground/55",
-                          )}
-                          style={{ left: `${ceilingMarkerPct}%` }}
-                          title={t(m.perfDecodeCeilingBadge, {
-                            tok: formatRate(decodeCeiling, language),
-                          })}
-                        />
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
+          {proxyRows.length > 0 ? (
+            <div
+              className="border-t border-border/70 pt-3"
+              data-perf-proxy-section=""
+            >
+              <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="text-xs font-medium text-foreground">
+                  {t(m.perfCloudProxySectionTitle)}
+                </h3>
+                <p className="text-[11px] text-muted-foreground">
+                  {t(m.perfCloudProxySectionSubtitle)}
+                </p>
               </div>
-            );
-          })}
+              <PerfModelRowList
+                decodeCeiling={null}
+                language={language}
+                rows={proxyRows}
+                t={t}
+                tier="proxy"
+              />
+            </div>
+          ) : null}
         </div>
       )}
     </section>
+  );
+}
+
+function PerfModelRowList({
+  decodeCeiling,
+  language,
+  rows,
+  t,
+  tier,
+}: {
+  readonly decodeCeiling: number | null;
+  readonly language: Language;
+  readonly rows: readonly ComparisonModelRow[];
+  readonly t: Translate;
+  readonly tier: PerfExecutionTier;
+}) {
+  const maxPrefill =
+    rows.reduce((acc, row) => Math.max(acc, row.prefillTokS), 0) || 1;
+  const maxDecode = Math.max(
+    decodeCeiling ?? 0,
+    rows.reduce((acc, row) => Math.max(acc, row.decodeTokS), 0),
+    1,
+  );
+
+  return (
+    <div className="divide-y divide-border/60" data-perf-tier={tier}>
+      {rows.map((row) => {
+        const prefillPct =
+          row.prefillTokS > 0
+            ? Math.min(100, Math.max(3, (row.prefillTokS / maxPrefill) * 100))
+            : 0;
+        const decodePct =
+          row.decodeTokS > 0
+            ? Math.min(100, Math.max(3, (row.decodeTokS / maxDecode) * 100))
+            : 0;
+        const ceilingMarkerPct =
+          decodeCeiling != null && decodeCeiling > 0 && maxDecode > 0
+            ? Math.min(100, (decodeCeiling / maxDecode) * 100)
+            : null;
+        const badgeText = formatPerfEngineBadge(row, t);
+
+        return (
+          <div
+            className="py-2.5 first:pt-0 last:pb-0"
+            data-perf-model-row={row.id}
+            data-perf-model-tier={row.executionTier}
+            key={row.id}
+          >
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-xs font-medium text-foreground">
+                  {row.name}
+                </span>
+                <span
+                  className={PERF_TAG_BADGE_CLASS}
+                  data-perf-engine-badge=""
+                >
+                  {badgeText}
+                </span>
+                {row.isWarmOnly ? (
+                  <span className={PERF_TAG_BADGE_CLASS}>
+                    {t(m.perfWarmMeasuredTag)}
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums text-muted-foreground">
+                {row.requestCount > 0 ? (
+                  <span>
+                    {t(m.perfRequestsCount, {
+                      count: formatInteger(row.requestCount, language),
+                    })}
+                  </span>
+                ) : null}
+                {row.decodeP50 != null && row.decodeP95 != null ? (
+                  <span>
+                    {t(m.perfDecodeP50P95, {
+                      p50: formatRate(row.decodeP50, language),
+                      p95: formatRate(row.decodeP95, language),
+                    })}
+                  </span>
+                ) : null}
+                {row.ttftP50 != null && row.ttftP95 != null ? (
+                  <span>
+                    {t(m.perfTtftP50P95, {
+                      p50: formatMs(row.ttftP50, language),
+                      p95: formatMs(row.ttftP95, language),
+                    })}
+                  </span>
+                ) : null}
+                {row.cacheHitPct != null && row.cacheHitPct > 0 ? (
+                  <span>
+                    {t(m.perfCacheHitPct, {
+                      pct: formatInteger(row.cacheHitPct, language),
+                    })}
+                  </span>
+                ) : null}
+                {row.evictionCount > 0 ? (
+                  <span className="town-badge town-badge-warning">
+                    {t(m.perfEvictionsBadge, { count: row.evictionCount })}
+                  </span>
+                ) : null}
+                {row.errorCount > 0 ? (
+                  <span className="town-badge town-badge-danger">
+                    {t(m.perfErrorsBadge, { count: row.errorCount })}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            {/* Grouped Prefill + Decode horizontal bars */}
+            <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2 sm:gap-3">
+              {/* Prefill Bar */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] tabular-nums">
+                  <span className="text-muted-foreground">
+                    {t(m.waterfallPrefill)}
+                  </span>
+                  <span className="font-mono font-medium text-foreground">
+                    {row.prefillTokS > 0
+                      ? `${formatRate(row.prefillTokS, language)} ${t(m.tokPerSec)}`
+                      : t(m.unavailableValue)}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-[width]",
+                      "duration-200 motion-reduce:transition-none",
+                    )}
+                    style={{
+                      backgroundColor: "var(--telemetry-kv)",
+                      width: `${prefillPct}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Decode Bar with optional local Hardware BW Ceiling hairline */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] tabular-nums">
+                  <span className="text-muted-foreground">
+                    {t(m.waterfallDecode)}
+                  </span>
+                  <span className="font-mono font-medium text-foreground">
+                    {row.decodeTokS > 0
+                      ? `${formatRate(row.decodeTokS, language)} ${t(m.tokPerSec)}`
+                      : t(m.unavailableValue)}
+                  </span>
+                </div>
+                <div className="relative h-1.5 w-full rounded-full bg-muted">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-[width]",
+                      "duration-200 motion-reduce:transition-none",
+                    )}
+                    style={{
+                      backgroundColor: "var(--telemetry-weights)",
+                      width: `${decodePct}%`,
+                    }}
+                  />
+                  {ceilingMarkerPct != null ? (
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "pointer-events-none absolute top-[-2px]",
+                        "bottom-[-2px] w-px bg-foreground/55",
+                      )}
+                      data-perf-ceiling-marker=""
+                      style={{ left: `${ceilingMarkerPct}%` }}
+                      title={t(m.perfDecodeCeilingBadge, {
+                        tok: formatRate(decodeCeiling, language),
+                      })}
+                    />
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
   );
 }

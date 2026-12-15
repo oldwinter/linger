@@ -4,7 +4,7 @@ import {
   Upload01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -103,6 +103,9 @@ export function BenchmarkLeaderboardPanel({
   >("all");
   const [actionError, setActionError] = useState<string | null>(null);
   const [submittedOverall, setSubmittedOverall] = useState<number | null>(null);
+  const startInFlightRef = useRef(false);
+  const cancelInFlightRef = useRef(false);
+  const submitInFlightRef = useRef(false);
 
   const effectiveModelId = useMemo(() => {
     if (
@@ -181,6 +184,9 @@ export function BenchmarkLeaderboardPanel({
         );
       }
     },
+    onSettled: () => {
+      startInFlightRef.current = false;
+    },
   });
 
   const cancelMutation = useMutation({
@@ -209,6 +215,9 @@ export function BenchmarkLeaderboardPanel({
         );
       }
     },
+    onSettled: () => {
+      cancelInFlightRef.current = false;
+    },
   });
 
   const submitMutation = useMutation({
@@ -230,7 +239,34 @@ export function BenchmarkLeaderboardPanel({
         queryKey: ["teamhub", "local-benchmarks"],
       });
     },
+    onSettled: () => {
+      submitInFlightRef.current = false;
+    },
   });
+
+  function handleStartRun() {
+    if (!canStart || startMutation.isPending || startInFlightRef.current) {
+      return;
+    }
+    startInFlightRef.current = true;
+    startMutation.mutate();
+  }
+
+  function handleCancelRun() {
+    if (cancelMutation.isPending || cancelInFlightRef.current) {
+      return;
+    }
+    cancelInFlightRef.current = true;
+    cancelMutation.mutate();
+  }
+
+  function handleSubmitResult() {
+    if (submitMutation.isPending || submitInFlightRef.current) {
+      return;
+    }
+    submitInFlightRef.current = true;
+    submitMutation.mutate();
+  }
 
   function badgeLabel(badge: string): string {
     switch (badge) {
@@ -387,7 +423,7 @@ export function BenchmarkLeaderboardPanel({
           {isRunning ? (
             <Button
               loading={cancelMutation.isPending}
-              onClick={() => cancelMutation.mutate()}
+              onClick={handleCancelRun}
               size="compact"
               tone="secondary"
             >
@@ -398,7 +434,7 @@ export function BenchmarkLeaderboardPanel({
             <Button
               disabled={!canStart}
               loading={startMutation.isPending}
-              onClick={() => startMutation.mutate()}
+              onClick={handleStartRun}
               size="compact"
               tone="primary"
             >
@@ -677,7 +713,7 @@ export function BenchmarkLeaderboardPanel({
                 <Button
                   data-voice-risk="confirm"
                   loading={submitMutation.isPending}
-                  onClick={() => submitMutation.mutate()}
+                  onClick={handleSubmitResult}
                   size="compact"
                   tone="secondary"
                 >

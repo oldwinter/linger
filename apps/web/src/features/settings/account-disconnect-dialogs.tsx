@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -22,6 +23,7 @@ export function DisconnectAccountDialog({
 }) {
   const t = useT();
   const queryClient = useQueryClient();
+  const disconnectInFlightRef = useRef(false);
   const disconnect = useMutation({
     mutationFn: () =>
       client.disconnectExternalConnection(connection.id, {
@@ -33,10 +35,19 @@ export function DisconnectAccountDialog({
       });
       onClose();
     },
+    onSettled: () => {
+      disconnectInFlightRef.current = false;
+    },
   });
 
   function requestClose() {
-    if (!disconnect.isPending) onClose();
+    if (!disconnect.isPending && !disconnectInFlightRef.current) onClose();
+  }
+
+  function handleDisconnect() {
+    if (disconnect.isPending || disconnectInFlightRef.current) return;
+    disconnectInFlightRef.current = true;
+    disconnect.mutate();
   }
 
   return (
@@ -61,7 +72,7 @@ export function DisconnectAccountDialog({
           </Button>
           <Button
             loading={disconnect.isPending}
-            onClick={() => disconnect.mutate()}
+            onClick={handleDisconnect}
             size="compact"
             tone="danger"
           >

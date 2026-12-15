@@ -38,6 +38,10 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   loadingAgents: "Loading Agents…",
   loadAgentsError: "Could not load Agents for export.",
   noExportableAgents: "No Agents are available to export yet.",
+  filterAgentsPlaceholder: "Filter Agents by name or model…",
+  filteredAgentsSummary: "Showing {visible} of {total}",
+  noMatchingExportAgents: "No Agents match your filter.",
+  clearAgentFilterAction: "Clear filter",
 
   // Export: Agent data options
   agentDataHeading: "Agent data",

@@ -17,7 +17,6 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
-import { StatusDot } from "@/features/local-computer/computer-row";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
@@ -336,24 +335,17 @@ export function CompanionSyncSection({
 
         <CompanionRow
           description={
-            <span className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5">
-                <StatusDot
-                  tone={status.vault_unlocked ? "success" : "neutral"}
-                />
-                {vaultStateText}
-              </span>
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               {status.vault_id ? (
                 <>
-                  <span aria-hidden="true">·</span>
                   <span className="font-mono">
                     {t(m.syncVaultIdLabel, {
                       id: shortKeyDigest(status.vault_id),
                     })}
                   </span>
+                  <span aria-hidden="true">·</span>
                 </>
               ) : null}
-              <span aria-hidden="true">·</span>
               <span className="tabular-nums">
                 {status.last_synced_at
                   ? t(m.syncLastSyncedAt, {
@@ -448,79 +440,79 @@ export function CompanionSyncSection({
         </CompanionRow>
 
         {desktopBridge && desktopSettings.data ? (
-          <CompanionRow
-            description={
-              desktopSettings.data.encryptionAvailable
-                ? desktopSettings.data.hasCachedVaultKey
-                  ? t(m.syncDesktopKeystoreCached)
-                  : t(m.syncDesktopKeystoreEmpty)
-                : t(m.syncDesktopKeystoreUnavailable)
-            }
-            footer={
-              desktopKeyMessage ? (
-                <div className="mt-2">
-                  <FormFeedback tone="success">
-                    {desktopKeyMessage}
-                  </FormFeedback>
-                </div>
-              ) : null
-            }
-            label={t(m.syncDesktopKeystoreLabel)}
-            leading={<Icon icon={Shield01Icon} size={18} />}
-          >
-            <input
-              aria-checked={desktopSettings.data.effectiveAutoSync}
-              aria-label={t(m.syncDesktopAutoSyncLabel)}
+          <>
+            <CompanionSwitchRow
               checked={desktopSettings.data.effectiveAutoSync}
-              className="agent-connector-switch"
+              description={t(m.syncDesktopAutoSyncDescription)}
               disabled={
                 status.air_gapped ||
                 desktopSettings.data.airGapped ||
                 desktopAutoSyncMutation.isPending
               }
-              onChange={(event) => {
+              icon={<Icon icon={RefreshIcon} size={18} />}
+              label={t(m.syncDesktopAutoSyncLabel)}
+              onChange={(checked) => {
                 if (desktopAutoSyncInFlightRef.current) return;
                 desktopAutoSyncInFlightRef.current = true;
-                desktopAutoSyncMutation.mutate(event.target.checked);
+                desktopAutoSyncMutation.mutate(checked);
               }}
-              role="switch"
-              type="checkbox"
             />
-            {expert && desktopSettings.data.hasCachedVaultKey ? (
-              confirmClearKey ? (
-                <div className="flex items-center gap-1.5">
+            <CompanionRow
+              description={
+                desktopSettings.data.encryptionAvailable
+                  ? desktopSettings.data.hasCachedVaultKey
+                    ? t(m.syncDesktopKeystoreCached)
+                    : t(m.syncDesktopKeystoreEmpty)
+                  : t(m.syncDesktopKeystoreUnavailable)
+              }
+              footer={
+                desktopKeyMessage ? (
+                  <div className="mt-2">
+                    <FormFeedback tone="success">
+                      {desktopKeyMessage}
+                    </FormFeedback>
+                  </div>
+                ) : null
+              }
+              label={t(m.syncDesktopKeystoreLabel)}
+              leading={<Icon icon={Shield01Icon} size={18} />}
+            >
+              {expert && desktopSettings.data.hasCachedVaultKey ? (
+                confirmClearKey ? (
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      disabled={clearDesktopKeyMutation.isPending}
+                      onClick={() => setConfirmClearKey(false)}
+                      size="compact"
+                      tone="ghost"
+                    >
+                      {t(commonMessages.cancel)}
+                    </Button>
+                    <Button
+                      loading={clearDesktopKeyMutation.isPending}
+                      onClick={() => {
+                        if (clearDesktopKeyInFlightRef.current) return;
+                        clearDesktopKeyInFlightRef.current = true;
+                        clearDesktopKeyMutation.mutate();
+                      }}
+                      size="compact"
+                      tone="danger"
+                    >
+                      {t(m.syncDesktopClearKeyConfirm)}
+                    </Button>
+                  </div>
+                ) : (
                   <Button
-                    disabled={clearDesktopKeyMutation.isPending}
-                    onClick={() => setConfirmClearKey(false)}
+                    onClick={() => setConfirmClearKey(true)}
                     size="compact"
                     tone="ghost"
                   >
-                    {t(commonMessages.cancel)}
+                    {t(m.syncDesktopClearKeyAction)}
                   </Button>
-                  <Button
-                    loading={clearDesktopKeyMutation.isPending}
-                    onClick={() => {
-                      if (clearDesktopKeyInFlightRef.current) return;
-                      clearDesktopKeyInFlightRef.current = true;
-                      clearDesktopKeyMutation.mutate();
-                    }}
-                    size="compact"
-                    tone="danger"
-                  >
-                    {t(m.syncDesktopClearKeyConfirm)}
-                  </Button>
-                </div>
-              ) : (
-                <Button
-                  onClick={() => setConfirmClearKey(true)}
-                  size="compact"
-                  tone="ghost"
-                >
-                  {t(m.syncDesktopClearKeyAction)}
-                </Button>
-              )
-            ) : null}
-          </CompanionRow>
+                )
+              ) : null}
+            </CompanionRow>
+          </>
         ) : null}
 
         {expert &&

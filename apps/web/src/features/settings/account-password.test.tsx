@@ -161,4 +161,52 @@ describe("Account password through the live HTTP client", () => {
       }),
     );
   });
+
+  it("blocks same-tick double-submit on ChangePasswordDialog (#1468)", async () => {
+    let resolveChange!: () => void;
+    const changePassword = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveChange = resolve;
+        }),
+    );
+    const onChanged = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <ChangePasswordDialog
+          changePassword={changePassword}
+          onChanged={onChanged}
+          onClose={onClose}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Change password" });
+    for (const [label, value] of [
+      ["Current password", "old-password"],
+      ["New password", "new-password"],
+      ["Confirm new password", "new-password"],
+    ] as const) {
+      fireEvent.change(within(dialog).getByLabelText(label), {
+        target: { value },
+      });
+    }
+
+    const submitBtn = within(dialog).getByRole("button", {
+      name: "Change password",
+    });
+    submitBtn.click();
+    submitBtn.click();
+    await waitFor(() => expect(changePassword).toHaveBeenCalledTimes(1));
+
+    resolveChange();
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(changePassword).toHaveBeenCalledTimes(1);
+  });
 });

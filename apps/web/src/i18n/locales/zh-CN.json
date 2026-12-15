@@ -1356,7 +1356,11 @@
     "workspaceMergePolicyLabel": "当目标设备已有配置时",
     "workspaceMergeReplace": "替换覆盖",
     "workspaceMergeSafe": "安全合并（推荐）",
-    "workspacePreviewHeading": "整机个人配置预览"
+    "workspacePreviewHeading": "整机个人配置预览",
+    "filterAgentsPlaceholder": "按名称或模型筛选 Agent…",
+    "filteredAgentsSummary": "显示 {visible} / {total}",
+    "noMatchingExportAgents": "没有匹配的 Agent。",
+    "clearAgentFilterAction": "清除筛选"
   },
   "agentRuntime": {
     "chooseComputer": "选择一台电脑",
@@ -3392,7 +3396,8 @@
     "updatedYesterday": "更新于昨天 {time}",
     "uploadFailed": "上传失败。",
     "uploadingFile": "正在上传 {name}",
-    "uploadingPercent": "已上传 {percent}%"
+    "uploadingPercent": "已上传 {percent}%",
+    "effortPersistent": "持久"
   },
   "computeMesh": {
     "gameModeActionNone": "暂无让路动作",
@@ -9430,7 +9435,10 @@
     "unsupportedTitle": "此电脑暂不支持本地笔记库",
     "wikilinkCountLabel": {
       "other": "{count} 条双链"
-    }
+    },
+    "unmountConfirmTitle": "卸载“{name}”？",
+    "unmountConfirmDescription": "此操作仅解除挂载并清理本地索引缓存，不会删除磁盘上的原始笔记文件。",
+    "unmountConfirmAction": "确认卸载"
   },
   "magpieGateway": {
     "applyNewSessionsAction": "新会话生效",
@@ -10361,7 +10369,22 @@
     "webInstaller": "在线引导安装器",
     "webInstallerAuditHeading": "首次在线引导安装审计",
     "window": "全部活动 · 60 秒",
-    "worldRadio": "远方电波"
+    "worldRadio": "远方电波",
+    "packVoiceLabel": "语音通话与会议记录",
+    "packVoiceDescription": "提供实时语音通话、音频录制与会议纪要转写能力。",
+    "packComputerUseLabel": "桌面操控与浏览器助手",
+    "packComputerUseDescription": "经你授权后，允许助手操作桌面应用与浏览器完成自动化任务。",
+    "packWindowsShellLabel": "Windows 命令行环境",
+    "packWindowsShellDescription": "为 Windows 提供本地命令行工具与脚本运行环境。",
+    "installModeSimple": "极简模式",
+    "installModeExpert": "专家模式",
+    "auditStatusSucceeded": "已完成",
+    "auditStatusSignatureFailed": "签名校验失败",
+    "auditStatusFailed": "安装失败",
+    "auditStatusCancelled": "已取消",
+    "auditStatusInProgress": "进行中",
+    "packVerificationUnverified": "未验证",
+    "auditFingerprintLabel": "公钥指纹：{fp}"
   },
   "onboardingLx": {
     "back": "上一步",
@@ -10958,7 +10981,8 @@
     "tailscaleStep3": "3. 回到此页面——LingerX 会自动识别电脑的 100.x.x.x 地址并优先走直连，无需中继。",
     "tailscaleTitle": "Tailscale",
     "unreachable": "这台电脑暂时无法接受手机连接。",
-    "waitingApproval": "等待批准"
+    "waitingApproval": "等待批准",
+    "noRelayTailscaleReady": "尚未设置中继。已检测到本机 Tailscale，手机可通过 Tailscale 直连或在同一 Wi-Fi 下连接这台电脑。"
   },
   "pinnedWidgets": {
     "alwaysOnTop": "始终置顶",
@@ -14342,7 +14366,13 @@
     "waterfallFreshPrefill": "增量预填充",
     "waterfallGateway": "网关",
     "waterfallPrefill": "预填充",
-    "waterfallPrefixHit": "前缀缓存命中"
+    "waterfallPrefixHit": "前缀缓存命中",
+    "perfLocalBadge": "本地",
+    "perfCloudProxyBadge": "云端代理",
+    "perfCloudProviderBadge": "云端 · {provider}",
+    "perfLocalEmptyWithProxy": "当前时间窗口内暂无本地模型实测数据，主机理论内存带宽上限仅用于本地推理对比。",
+    "perfCloudProxySectionTitle": "云端代理观测",
+    "perfCloudProxySectionSubtitle": "经本机代理观测到的远端模型吞吐，不计入主机内存带宽上限对比。"
   },
   "tailscaleMesh": {
     "actionFailed": "多设备组网操作失败。",
@@ -15079,7 +15109,9 @@
     "title": "用量与上下文",
     "tooltipCompactions": "{count} 次压缩",
     "tooltipFailures": "{count} 次失败",
-    "tooltipRuns": "{count} 次运行"
+    "tooltipRuns": "{count} 次运行",
+    "agentCompactionsBadge": "{count} 次压缩",
+    "agentCompactionsTooltip": "当前时间窗口内发生 {count} 次上下文压缩"
   },
   "vaultRecovery": {
     "agentFilterBanner": "当前仅展示单个助手的文件与快照",
@@ -15231,7 +15263,9 @@
     "undoRollbackAction": "撤销本次回滚",
     "undoRollbackBanner": "回滚已完成。如需反悔，可一键撤销本次回滚。",
     "undoRollbackSuccess": "已撤销回滚，恢复到回滚前的状态。",
-    "webReadOnlyNotice": "当前通过浏览器访问，可在此预览镜像文件或下载已脱敏的 ZIP 压缩包。"
+    "webReadOnlyNotice": "当前通过浏览器访问，可在此预览镜像文件或下载已脱敏的 ZIP 压缩包。",
+    "mirrorFilterEmpty": "没有匹配的镜像文件。",
+    "mirrorClearFilter": "清除筛选"
   },
   "voiceCallExperience": {
     "audioOpenFullSettings": "全部语音设置",
