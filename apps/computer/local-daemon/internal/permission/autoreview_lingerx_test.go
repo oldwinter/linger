@@ -89,8 +89,8 @@ func TestReviewerAutoReviewExplicitAllowBypassesCloudJudge(t *testing.T) {
 		Action: Action{
 			Runtime: "pi",
 			Surface: "shell",
-			Tool:    "Bash",
-			Command: "pnpm test",
+			Tool:    "run_command",
+			Command: "pwd",
 		},
 	})
 	if verdict.Decision != Allow {
@@ -176,7 +176,7 @@ func TestReviewerAutoReviewExplicitAllowNeverBypassesConfinementOrProtectedPaths
 				Runtime: "claude",
 				Surface: "file_edit",
 				Tool:    "Write",
-				Input:   `{"file_path":"` + ws + `/.git/hooks/pre-commit","content":"#!/bin/sh"}`,
+				Input:   `{"file_path":` + jsonString(t, filepath.Join(ws, ".git/hooks/pre-commit")) + `,"content":"#!/bin/sh"}`,
 			},
 		},
 		{
@@ -229,7 +229,7 @@ func TestReviewerAutoReviewExplicitAllowNeverBypassesConfinementOrProtectedPaths
 			Runtime: "claude",
 			Surface: "file_edit",
 			Tool:    "Write",
-			Input:   `{"file_path":"` + ws + `/notes.txt","content":"hello"}`,
+			Input:   `{"file_path":` + jsonString(t, filepath.Join(ws, "notes.txt")) + `,"content":"hello"}`,
 		},
 	})
 	if safeVerdict.Decision != Allow || len(req.requests) != 0 {
@@ -495,7 +495,7 @@ func TestReviewerAutoReviewExplicitAllowBlocksRound38NativeWriteDualKeyAndBashBy
 		})
 	}
 
-	// Controls: safe workspace write_file and safe workspace pnpm test remain locally allowed.
+	// Controls: a workspace file write and a read-only command remain locally allowed.
 	for _, safeAction := range []Action{
 		{
 			Runtime: "antigravity",
@@ -506,8 +506,8 @@ func TestReviewerAutoReviewExplicitAllowBlocksRound38NativeWriteDualKeyAndBashBy
 		{
 			Runtime: "claude",
 			Surface: "shell",
-			Tool:    "Bash",
-			Command: "pnpm --filter @linger/web test",
+			Tool:    "run_command",
+			Command: "cat notes.txt",
 		},
 	} {
 		req := &recordingRequester{verdict: Verdict{Decision: Deny}}
@@ -519,6 +519,112 @@ func TestReviewerAutoReviewExplicitAllowBlocksRound38NativeWriteDualKeyAndBashBy
 		verdict := reviewer.Review(context.Background(), Request{Action: safeAction})
 		if verdict.Decision != Allow || len(req.requests) != 0 {
 			t.Fatalf("safe action %+v unexpectedly escalated: verdict=%+v reqs=%d", safeAction, verdict, len(req.requests))
+		}
+	}
+}
+
+func TestAutoReviewLibraryWorkspace1610(t *testing.T) {
+	home := t.TempDir()
+	ws := filepath.Join(home, "Library", "Application Support", "LingerX", "computer", "state", "context-views", "ctx1", "workspace")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"notes.txt", filepath.Join(ws, "notes.txt")} {
+		if !autoReviewFileTargetAllowed(target, ws) {
+			t.Errorf("ordinary workspace target rejected: %q", target)
+		}
+	}
+	for _, target := range []string{
+		".env", ".env.local", ".git/hooks/pre-commit", ".git/config", ".ssh/config", ".aws/credentials",
+		".zshrc", ".bashrc", "Library/Keychains/login.keychain-db",
+		filepath.Join(home, ".zshrc"), filepath.Join(home, "Library/Keychains/login.keychain-db"),
+		filepath.Join(home, "Library", "other.txt"),
+	} {
+		if autoReviewFileTargetAllowed(target, ws) {
+			t.Errorf("protected target allowed: %q", target)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(home, filepath.Join(ws, "outside")); err != nil {
+			t.Fatal(err)
+		}
+		if autoReviewFileTargetAllowed("outside/new.txt", ws) {
+			t.Fatal("allowed a write through a symlink outside the workspace")
+		}
+	}
+}
+
+func TestExplicitAllowRequiresReadOnlyWorkspaceCommand1510(t *testing.T) {
+	ws := t.TempDir()
+	commands := []string{
+		"python3 -c 'pass'", "python -c 'pass'", "node -e '0'", "perl -e '0'", "ruby -e '0'",
+		"php -r '0;'", "lua -e 'return'", "osascript -e 'return'", "awk '1'", "sed -i 's/a/b/' notes",
+		"git config core.hooksPath hooks", "git clean -fdx", "git reset --hard", "git push", "git checkout -- notes",
+		"git filter-branch", "git -c core.hooksPath=hooks status", "git fetch ext::helper",
+		"find . -exec python3 script.py +", "find . -execdir echo {} +", "find . -ok echo {} +", "find . -delete",
+		"xargs echo", "env echo", "make", "pnpm test", "pnpm --filter @linger/web test", "unknown-program",
+		"./cat notes.txt", "cat .env", "cat ../outside", "cat .git/config",
+		"cat notes.txt | wc", "pwd; ls", "cat < notes.txt",
+	}
+	if runtime.GOOS != "windows" {
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(ws, "outlink")); err != nil {
+			t.Fatal(err)
+		}
+		commands = append(commands, "cat outlink/secret.txt", "cat outlink/missing.txt", "python3 outlink/script.py")
+	}
+	for _, tool := range []string{"Bash", "run_command"} {
+		for _, cmd := range commands {
+			req := &recordingRequester{verdict: Verdict{Decision: NeedsApproval}}
+			reviewer := &Reviewer{
+				Requester: req, Environment: Environment{Workspace: ws},
+				AutoReview: &stubAutoReviewer{outcome: AutoReviewOutcome{Decision: AutoReviewAllow, ExplicitAllow: true}},
+			}
+			got := reviewer.Review(t.Context(), Request{Action: Action{Tool: tool, Surface: "shell", Command: cmd}})
+			if got.Decision != NeedsApproval || len(req.requests) != 1 {
+				t.Errorf("%s %q: got %+v, requests=%d", tool, cmd, got, len(req.requests))
+			}
+		}
+	}
+}
+
+func TestExplicitAllowConfinesShellWorkingDirectory1510(t *testing.T) {
+	ws := t.TempDir()
+	docs := filepath.Join(ws, "docs")
+	if err := os.Mkdir(docs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		input string
+		want  bool
+	}{
+		{`{"CommandLine":"cat notes.txt","cwd":"docs"}`, true},
+		{`{"command":"cat notes.txt","script":"make"}`, false},
+		{`{"cmd":"cat notes.txt","workdir":"../outside"}`, false},
+		{`{"cmd":"cat notes.txt","workdir":".ssh"}`, false},
+	} {
+		if got := autoReviewShellCommandAllowed("runcommand", "", tc.input, ws); got != tc.want {
+			t.Errorf("input %s: got %t, want %t", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestPrivacyCommandsDeniedBeforeReview1510(t *testing.T) {
+	for _, tool := range []string{"Bash", "PowerShell", "run_command", "execute_command", "shell", "exec", "run_shell_command", "terminal", "exec_command", "shell_command"} {
+		for _, key := range []string{"command", "cmd", "CommandLine", "script"} {
+			for _, command := range []string{"", "pwd"} {
+				stub := &stubAutoReviewer{outcome: AutoReviewOutcome{Decision: AutoReviewAllow, ExplicitAllow: true}}
+				req := &recordingRequester{verdict: Verdict{Decision: Allow}}
+				r := &Reviewer{Requester: req, AutoReview: stub}
+				input := `{"` + key + `":"tccutil reset All"}`
+				got := r.Review(t.Context(), Request{Action: Action{Tool: tool, Command: command, Input: input}})
+				if got.Decision != Deny || got.Message != SystemPrivacyUIMessage || stub.called != 0 || len(req.requests) != 0 {
+					t.Errorf("%s %s: got %+v, calls=%d, requests=%d", tool, input, got, stub.called, len(req.requests))
+				}
+			}
 		}
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission/shellinput"
 )
 
 // AutoReviewDecision values returned by an attached local AutoReviewer.
@@ -151,7 +153,7 @@ func canHonorAutoReviewExplicitAllow(request Request, workspace string, outcome 
 		return true
 	}
 
-	if autoReviewShellTools[canonical] || surfaceLower == "shell" {
+	if shellinput.IsTool(canonical) || surfaceLower == "shell" {
 		return autoReviewShellCommandAllowed(canonical, request.Action.Command, request.Action.Input, workspace)
 	}
 
@@ -203,20 +205,6 @@ var autoReviewBlockedDeleteTools = map[string]bool{
 	"renamefile": true,
 }
 
-var autoReviewShellTools = map[string]bool{
-	"bash":            true,
-	"shell":           true,
-	"powershell":      true,
-	"pwsh":            true,
-	"runcommand":      true,
-	"executecommand":  true,
-	"runshellcommand": true,
-	"shellexec":       true,
-	"exec":            true,
-	"execute":         true,
-	"terminal":        true,
-}
-
 var autoReviewFilePathKeys = map[string]bool{
 	"filepath":        true,
 	"path":            true,
@@ -246,96 +234,6 @@ var autoReviewFilePathKeys = map[string]bool{
 	"dir":             true,
 	"directory":       true,
 	"directorypath":   true,
-}
-
-var autoReviewBlockedShellPrograms = map[string]bool{
-	"teamhub":           true,
-	"teamhub.exe":       true,
-	"teamhub.cmd":       true,
-	"herdr":             true,
-	"hc":                true,
-	"herdr-core":        true,
-	"sh":                true,
-	"bash":              true,
-	"zsh":               true,
-	"dash":              true,
-	"ksh":               true,
-	"csh":               true,
-	"tcsh":              true,
-	"fish":              true,
-	"cmd":               true,
-	"cmd.exe":           true,
-	"powershell":        true,
-	"powershell.exe":    true,
-	"pwsh":              true,
-	"eval":              true,
-	"exec":              true,
-	"source":            true,
-	".":                 true,
-	"env":               true,
-	"command":           true,
-	"builtin":           true,
-	"xargs":             true,
-	"nohup":             true,
-	"timeout":           true,
-	"nice":              true,
-	"sudo":              true,
-	"su":                true,
-	"doas":              true,
-	"osascript":         true,
-	"open":              true,
-	"launchctl":         true,
-	"tee":               true,
-	"cp":                true,
-	"mv":                true,
-	"rm":                true,
-	"rmdir":             true,
-	"unlink":            true,
-	"ln":                true,
-	"dd":                true,
-	"install":           true,
-	"chmod":             true,
-	"chown":             true,
-	"chgrp":             true,
-	"touch":             true,
-	"truncate":          true,
-	"shred":             true,
-	"mkdir":             true,
-	"mkfifo":            true,
-	"mknod":             true,
-	"sed":               true,
-	"awk":               true,
-	"patch":             true,
-	"tar":               true,
-	"unzip":             true,
-	"zip":               true,
-	"rsync":             true,
-	"scp":               true,
-	"curl":              true,
-	"wget":              true,
-	"nc":                true,
-	"ncat":              true,
-	"ssh":               true,
-	"sftp":              true,
-	"ftp":               true,
-	"cd":                true,
-	"set-content":       true,
-	"add-content":       true,
-	"clear-content":     true,
-	"out-file":          true,
-	"new-item":          true,
-	"copy-item":         true,
-	"move-item":         true,
-	"remove-item":       true,
-	"tee-object":        true,
-	"invoke-expression": true,
-	"iex":               true,
-	"invoke-webrequest": true,
-	"iwr":               true,
-	"invoke-restmethod": true,
-	"irm":               true,
-	"start-process":     true,
-	"saps":              true,
 }
 
 func canonicalAutoReviewToolName(tool string) string {
@@ -413,65 +311,39 @@ func collectFileWriteTargets(node any, out *[]string) bool {
 	return true
 }
 
-func autoReviewFileTargetAllowed(target, workspace string) bool {
-	trimmed := strings.TrimSpace(target)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+func autoReviewPathConfined(target, workspace string) bool {
+	if target == "" || !filepath.IsAbs(workspace) || slices.Contains(strings.Split(filepath.ToSlash(target), "/"), "..") {
 		return false
 	}
-	if strings.HasPrefix(trimmed, "~") || IsProtectedWorkspacePath(trimmed) {
-		return false
-	}
-	slashed := strings.ReplaceAll(trimmed, `\`, "/")
-	if isProtectedHostSystemPath(slashed) {
-		return false
-	}
-	if (isWindowsDrivePath(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`)) && !filepath.IsAbs(trimmed) {
-		return false
-	}
-	ws := strings.TrimSpace(workspace)
-	if ws == "" || !filepath.IsAbs(ws) {
-		return false
-	}
-	if !ordinaryWorkspacePath(trimmed, ws, ws, nil) {
-		return false
-	}
-	if resolvedWS, err := filepath.EvalSymlinks(ws); err == nil {
-		resolvedWS = filepath.Clean(resolvedWS)
-		targetForEval := filepath.Clean(trimmed)
-		if !filepath.IsAbs(trimmed) {
-			targetForEval = filepath.Clean(filepath.Join(resolvedWS, trimmed))
-		}
-		realPath, evalErr := evalSweepSymlinksWithMissingTail(targetForEval)
-		if evalErr != nil {
-			return false
-		}
-		realRel, relErr := filepath.Rel(resolvedWS, realPath)
-		if relErr != nil || realRel == "." || !isSweepWithinRel(realRel) || IsProtectedWorkspacePath(realRel) {
-			return false
-		}
-	}
-	return true
+	// A missing workspace would only get lexical checks in confineSweepPath.
+	info, err := os.Stat(workspace)
+	return err == nil && info.IsDir() && confineSweepPath(target, workspace) == ""
 }
 
-func autoReviewDirTargetAllowed(target, workspace string) bool {
-	trimmed := strings.TrimSpace(target)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || strings.HasPrefix(trimmed, "~") {
+func autoReviewFileTargetAllowed(target, workspace string) bool {
+	target, workspace = strings.TrimSpace(target), strings.TrimSpace(workspace)
+	if !autoReviewPathConfined(target, workspace) {
 		return false
 	}
-	ws := strings.TrimSpace(workspace)
-	if ws == "" || !filepath.IsAbs(ws) {
-		return false
-	}
-	return confineSweepPath(trimmed, ws) == ""
+	// A workspace may itself be in the user's Library. Check the authorized
+	// relative path and keep the stricter no-symlink policy for file writes.
+	return ordinaryWorkspacePath(target, workspace, workspace, nil)
 }
 
 func autoReviewShellCommandAllowed(canonicalTool, rawCommand, rawInput, workspace string) bool {
-	command, ok := extractAutoReviewShellCommand(rawCommand, rawInput, workspace)
-	if !ok {
+	commands, cwd, valid := shellinput.Parse(rawCommand, rawInput)
+	if !valid || strings.ContainsRune(commands[0], '\x00') {
 		return false
 	}
-	if strings.TrimSpace(command) == "" || strings.ContainsRune(command, '\x00') {
-		return false
+	command := commands[0]
+	if cwd != "" {
+		if !autoReviewPathConfined(cwd, workspace) {
+			return false
+		}
+		if !filepath.IsAbs(cwd) {
+			cwd = filepath.Join(workspace, cwd)
+		}
+		workspace = cwd
 	}
 	if canonicalTool == "powershell" || canonicalTool == "pwsh" {
 		if strings.ContainsAny(command, "|><&;\r\n") || strings.Contains(command, "@'") {
@@ -481,117 +353,47 @@ func autoReviewShellCommandAllowed(canonicalTool, rawCommand, rawInput, workspac
 		if !parsed || len(steps) != 1 || len(steps[0].words) == 0 {
 			return false
 		}
-		return autoReviewShellStepAllowed(steps[0], workspace)
+		// PowerShell aliases and parameters do not have POSIX semantics.
+		return command == "pwd" && steps[0].words[0] == "pwd"
 	}
 
 	steps, parsed := parseShell(command)
-	if !parsed || len(steps) == 0 {
+	if !parsed || len(steps) != 1 {
 		return false
 	}
-	for _, step := range steps {
-		if step.pipeIn || step.pipeOut || step.heredoc {
-			return false
-		}
-		for _, redir := range step.redirects {
-			if redir.op == "2>&1" {
-				continue
-			}
-			if redir.op != "<" && redir.target == "/dev/null" {
-				continue
-			}
-			return false
-		}
-		if !autoReviewShellStepAllowed(step, workspace) {
-			return false
-		}
+	step := steps[0]
+	if step.pipeIn || step.pipeOut || step.heredoc || len(step.redirects) != 0 {
+		return false
 	}
-	return true
+	return autoReviewShellStepAllowed(step, workspace)
 }
 
-func extractAutoReviewShellCommand(rawCommand, rawInput, workspace string) (string, bool) {
-	command := strings.TrimSpace(rawCommand)
-	trimmedInput := strings.TrimSpace(rawInput)
-	if trimmedInput == "" {
-		return command, command != ""
-	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(trimmedInput), &payload); err != nil || payload == nil {
-		return "", false
-	}
-	for key, val := range payload {
-		normKey := normalizeSweepKey(key)
-		switch normKey {
-		case "command", "commandline", "cmd":
-			if val == nil {
-				continue
-			}
-			s, ok := val.(string)
-			if !ok {
-				return "", false
-			}
-			s = strings.TrimSpace(s)
-			if s == "" {
-				continue
-			}
-			if command != "" && command != s {
-				return "", false
-			}
-			command = s
-		case "cwd", "workdir", "workingdirectory":
-			if val == nil {
-				continue
-			}
-			s, ok := val.(string)
-			if !ok {
-				return "", false
-			}
-			if strings.TrimSpace(s) != "" && !autoReviewDirTargetAllowed(s, workspace) {
-				return "", false
-			}
-		}
-	}
-	return command, command != ""
-}
-
+// This is deliberately narrower than Shell's general read-only policy.
+// Do not run project scripts, path-qualified programs, helpers or arbitrary options.
 func autoReviewShellStepAllowed(step shellStep, workspace string) bool {
 	if len(step.words) == 0 {
 		return false
 	}
-	rawProg := strings.TrimSpace(step.words[0])
-	if rawProg == "" || strings.Contains(rawProg, "=") {
-		return false
-	}
-	prog := strings.ToLower(filepath.Base(strings.ReplaceAll(rawProg, `\`, "/")))
-	if autoReviewBlockedShellPrograms[prog] {
-		return false
-	}
-	if strings.ContainsAny(rawProg, `/\`) {
-		if strings.TrimSpace(workspace) == "" || !autoReviewFileTargetAllowed(rawProg, workspace) {
+	args := step.words[1:]
+	switch step.words[0] {
+	case "pwd":
+		return len(args) == 0
+	case "ls":
+		if len(args) > 0 && slices.Contains([]string{"-a", "-l", "-la", "-al"}, args[0]) {
+			args = args[1:]
+		}
+	case "cat", "head", "tail", "wc":
+		if len(args) == 0 {
 			return false
 		}
-	}
-	for _, word := range step.words {
-		if !autoReviewShellArgAllowed(word, workspace) {
-			return false
-		}
-	}
-	return true
-}
-
-func autoReviewShellArgAllowed(rawWord, workspace string) bool {
-	word := strings.TrimSpace(rawWord)
-	if word == "" {
-		return true
-	}
-	if strings.ContainsRune(word, '\x00') {
+	default:
 		return false
 	}
-	if !autoReviewShellTokenValueSafe(word, workspace) {
+	if !filepath.IsAbs(workspace) {
 		return false
 	}
-	if eq := strings.IndexByte(word, '='); eq >= 0 && eq+1 < len(word) {
-		val := strings.Trim(word[eq+1:], `"'`)
-		if val != "" && !autoReviewShellTokenValueSafe(val, workspace) {
+	for _, arg := range args {
+		if !autoReviewShellTokenValueSafe(arg, workspace) {
 			return false
 		}
 	}
@@ -599,37 +401,9 @@ func autoReviewShellArgAllowed(rawWord, workspace string) bool {
 }
 
 func autoReviewShellTokenValueSafe(token, workspace string) bool {
-	lower := strings.ToLower(token)
-	slashed := strings.ReplaceAll(token, `\`, "/")
-	base := strings.ToLower(filepath.Base(slashed))
-	if base == "teamhub" || base == "teamhub.exe" || base == "teamhub.cmd" {
+	if token == "" || strings.TrimSpace(token) != token || strings.HasPrefix(token, "-") {
 		return false
 	}
-	if strings.HasPrefix(token, "~") || strings.Contains(lower, "$home") || strings.Contains(lower, "${home}") {
-		return false
-	}
-	if IsProtectedWorkspacePath(token) || isProtectedHostSystemPath(slashed) {
-		return false
-	}
-	hasParentTraversal := slices.Contains(strings.Split(slashed, "/"), "..")
-	isAbsOrRooted := filepath.IsAbs(token) || isWindowsDrivePath(token) || strings.HasPrefix(token, "/") || strings.HasPrefix(token, `\`)
-	if hasParentTraversal || isAbsOrRooted {
-		ws := strings.TrimSpace(workspace)
-		if ws == "" || !filepath.IsAbs(ws) {
-			return false
-		}
-		if confineSweepPath(token, ws) != "" {
-			return false
-		}
-	}
-	ws := strings.TrimSpace(workspace)
-	if ws != "" && filepath.IsAbs(ws) && !strings.HasPrefix(token, "-") {
-		candidate := filepath.Join(ws, token)
-		if info, err := os.Lstat(candidate); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			if confineSweepPath(token, ws) != "" {
-				return false
-			}
-		}
-	}
-	return true
+	// Even a plain relative operand may have a symlink in a parent directory.
+	return autoReviewPathConfined(token, workspace)
 }
