@@ -6,11 +6,19 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   backButton: "Back",
   searchPlaceholder: "Filter milestones, versions, or PRs…",
   searchAriaLabel: "Filter evolution milestones",
+  clearSearch: "Clear search",
   clearFilters: "Reset",
   filterAllLineages: "All lineages",
   filterRecentDelta: "Recent pulse",
   filterHorizon: "Horizon",
-  keyboardLegend: "Arrows navigate · 1-6 lineage · Enter try · / search",
+  inspectorToggle: "Inspector",
+  inspectorShowLabel: "Show specimen inspector",
+  inspectorHideLabel: "Hide specimen inspector",
+  inspectorPinLabel: "Pin inspector open across visits",
+  inspectorUnpinLabel: "Unpin inspector (default collapsed)",
+  inspectorPinnedBadge: "Pinned",
+  keyboardLegend:
+    "Arrows navigate · 1-6 lineage · I inspector · Enter try · / search",
   awakenedProgress: "{awakened} / {total} awakened",
   awakenedShort: "{awakened}/{total}",
   emptyFilterTitle: "No milestones match this filter",
@@ -31,6 +39,8 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   genesisStatSyncsLabel: "Upstream syncs",
   genesisNowLabel: "NOW",
   genesisHorizonLabel: "Horizon",
+  genesisTickJumpLabel: "Jump to {label} ({epoch})",
+  genesisHorizonJumpLabel: "Jump to Evolution Horizon",
 
   // Status & Tier Badges
   statusReleased: "Released",
@@ -70,6 +80,17 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   actionOpenTerminal: "Open terminal workspace",
   actionOpenActionCenter: "Open Live Center",
   actionOpenCommandPalette: "Open Command Palette",
+  actionOpenKnowledgeVaults: "Open Knowledge Vaults",
+  actionOpenModelCheckup: "Open Model Checkup",
+  actionOpenComputers: "Open Computers & Permissions",
+  actionOpenMyRules: "Open Crew & My Rules",
+  actionOpenGeneralSettings: "Open Interface Settings",
+  actionOpenPrivacyRouter: "Open Privacy Airlock",
+  actionOpenRooms: "Open Chat Rooms",
+  actionOpenMyHelpers: "Open My Helpers",
+  actionCreateHelper: "Create a Helper",
+  actionExpertHelpersNote:
+    "My Helpers is the primary workspace in Simple mode. In Expert mode, create a Helper directly here or switch modes in Settings › General.",
   actionEnableAndTryLab: "Enable in Labs & try",
   actionOpenLabsInSimple: "Manage in Labs settings",
   actionSimpleLabNote:
@@ -94,10 +115,10 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Privacy Airlock boundaries, multi-computer Tailscale Mesh, native Android Hybrid v2, and Obsidian-synced living wikis.",
   epochCraftTitle: "Clarity, Governance & Craft",
   epochCraftSubtitle:
-    "Pure Local Air-Gapped mode, Companion E2EE sync, My Helpers, Orca governance, token discipline, Graphite craft, Simple/Expert modes, and Labs.",
+    "Air-Gapped mode, Companion E2EE, Point & Chat, L2 restart-resume, Another Me Crew, full-type Automations & --on listeners, decision receipts, and Phase 1 memory governance.",
   epochHorizonTitle: "Evolution Horizon",
   epochHorizonSubtitle:
-    "Open pull requests exploring Another Me Crew organization and Life Wheel division of labor.",
+    "Open pull requests exploring pluggable personal IM channels, async Crew diagnosis, and Phase 2 process resource management.",
 
   // Lineages
   lineageSovereigntyTitle: "Sovereignty",
@@ -442,19 +463,73 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
 
   node_horizon_another_me_crew_title: "Another Me Crew & Life Wheel",
   node_horizon_another_me_crew_summary:
-    "Adds a Life Wheel 8-area Crew organizer and reversible division-of-labor advisor for structuring your personal Agent roster.",
+    "Shipped the Life Wheel 8-area Crew organizer, reversible division-of-labor advisor, and validation guardrails across Web and TeamHub.",
   node_horizon_another_me_crew_before:
     "Deciding how to split responsibilities across multiple helpers required ad-hoc manual setup.",
   node_horizon_another_me_crew_after:
-    "Map personal focus areas on the Life Wheel and let Another Me propose clean, reversible specialist rosters.",
+    "Map personal focus areas on the Life Wheel and let Another Me propose clean, reversible specialist rosters with built-in review.",
 
   node_horizon_restart_resume_l2_title: "L2 Restart-Resume Recovery Core",
   node_horizon_restart_resume_l2_summary:
-    "Persists execution checkpoints and guardrails so interrupted Agent workflows resume deterministically across daemon restarts.",
+    "Completed Phase 2A and 2B durable execution checkpoints, Web/Desktop/Android recovery UX, and tenant recovery settings across restarts.",
   node_horizon_restart_resume_l2_before:
     "Unexpected host reboots or daemon restarts forced multi-step runs to start over from scratch.",
   node_horizon_restart_resume_l2_after:
-    "Durable L2 recovery checkpoints pick up long-running tasks safely without repeating side effects.",
+    "Durable L2 recovery checkpoints resume interrupted tasks deterministically with live recovery pills and configurable policies.",
+
+  node_point_chat_screen_pointer_title:
+    "Point & Chat Pointer & 4-Layer Privacy",
+  node_point_chat_screen_pointer_summary:
+    "Launched cross-app screen pointer with floating composer, Side Chat routing, and 4-layer region privacy redaction on Desktop.",
+  node_point_chat_screen_pointer_before:
+    "Asking an Agent about text or UI in another desktop app required manual screenshots, cropping, and switching windows.",
+  node_point_chat_screen_pointer_after:
+    "Point directly at any window with one global hotkey while 4-layer redaction strips sensitive regions before sending.",
+
+  node_agent_inheritance_automation_cli_title:
+    "3-Tier Inheritance, Automation Unification & CLI Parity",
+  node_agent_inheritance_automation_cli_summary:
+    "Added 3-tier runtime inheritance for new Agents, unified Automation terminology across clients, and expanded sidebar/Room/inbox CLI parity.",
+  node_agent_inheritance_automation_cli_before:
+    "Newly created Agents started without inherited runtime defaults, automation labels diverged across apps, and CLI coverage trailed Web.",
+  node_agent_inheritance_automation_cli_after:
+    "New Agents inherit parent runtime configuration cleanly while Automation workflows and CLI commands align end to end.",
+
+  node_voice_cloning_memory_hardening_title:
+    "Local Voice Cloning, Phase 1 Memory & Deep Security",
+  node_voice_cloning_memory_hardening_summary:
+    "Closed the end-to-end local voice cloning loop alongside Phase 1 cross-PGID memory governance, adaptive backpressure, and strict Airlock/watermark hardening.",
+  node_voice_cloning_memory_hardening_before:
+    "Long-running local voice and multi-process workloads risked orphan memory growth and subtle strict-Airlock edge bypasses.",
+  node_voice_cloning_memory_hardening_after:
+    "Clone voices completely locally while cross-PGID lineage reaping, adaptive backpressure, and hardened Airlock guards protect stability.",
+
+  node_automation_wave2_events_title:
+    "Full-Type Automation Hub, --on Listeners & Android Sync",
+  node_automation_wave2_events_summary:
+    "Shipped Wave 2 full-type Automation forms, run history drawers, persistent --on event listeners with in-flight folding, and Android Automation sync.",
+  node_automation_wave2_events_before:
+    "Scheduled triggers lacked unified multi-type configuration, persistent event listeners, run inspection drawers, and mobile parity.",
+  node_automation_wave2_events_after:
+    "Configure scheduled, webhook, and persistent --on event Automations in one hub with live run history across Desktop, Web, and Android.",
+
+  node_decision_receipts_workspace_polish_title:
+    "Decision Receipt Bubbles, Calm Chat & Terminal Polish",
+  node_decision_receipts_workspace_polish_summary:
+    "Turned answered decision prompts into crisp right-aligned receipt bubbles, decluttered the chat composer, and polished terminal workspace ergonomics.",
+  node_decision_receipts_workspace_polish_before:
+    "Answered decision cards lingered as verbose widgets while extra composer bars and selection overlays crowded active chats.",
+  node_decision_receipts_workspace_polish_after:
+    "Resolved choices settle into scannable receipt bubbles inside a calmer composer, paired with aligned terminal navigation and flicker-free transitions.",
+
+  node_cross_platform_resilience_v08_title:
+    "Keychain-Silent Companion & Hardening Guards 35–40",
+  node_cross_platform_resilience_v08_summary:
+    "Eliminated macOS Keychain popups on passive Companion checks, hardened Go-null safety across clients, and locked security ratchets Guards 35–40.",
+  node_cross_platform_resilience_v08_before:
+    "Passive Companion status checks could prompt macOS Keychain, and sparse backend payloads risked client edge crashes.",
+  node_cross_platform_resilience_v08_after:
+    "Companion checks stay silent, Android and Web handle null slices cleanly, and automated ratchets guard cross-platform security boundaries.",
 
   node_horizon_ondemand_packs_title:
     "Modular Capability Packs & Voice Split APK",
@@ -472,6 +547,34 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Moving a richly trained LingerX workspace to a new Mac or PC required stitching together manual backups.",
   node_horizon_agent_migration_after:
     "Export and restore your entire Agent roster, rules, and local state cleanly in one guided migration flow.",
+
+  // Horizon (Open PRs)
+  node_horizon_pluggable_im_channels_title:
+    "Pluggable Personal IM Channels & Telegram",
+  node_horizon_pluggable_im_channels_summary:
+    "Introduces a pluggable multi-provider personal IM channel architecture starting with a native Telegram provider (Wave 1A).",
+  node_horizon_pluggable_im_channels_before:
+    "Reaching your personal Agents from everyday messaging apps required bespoke one-off integrations.",
+  node_horizon_pluggable_im_channels_after:
+    "Connect Telegram and future personal IM apps through one unified, permission-scoped channel adapter layer.",
+
+  node_horizon_crew_async_diagnosis_title:
+    "Async Crew Diagnosis & Redesigned Result Cards",
+  node_horizon_crew_async_diagnosis_summary:
+    "Moves Crew organization diagnosis to an async background flow with a floating status pill and scannable result cards.",
+  node_horizon_crew_async_diagnosis_before:
+    "Running a full Crew roster diagnosis held the dialog open until analysis finished.",
+  node_horizon_crew_async_diagnosis_after:
+    "Continue working while diagnosis runs asynchronously, tracked by a live floating pill that opens redesigned action cards.",
+
+  node_horizon_phase2_resource_manager_title:
+    "Phase 2 Resource Manager & 4-Tier Attribution",
+  node_horizon_phase2_resource_manager_summary:
+    "Adds 4-tier process attribution, safe automated reaping, and a dual-view Resource Manager UI across Daemon, Desktop, and Web.",
+  node_horizon_phase2_resource_manager_before:
+    "Understanding which Agent or subsystem owned background CPU and memory spikes required manual OS activity monitoring.",
+  node_horizon_phase2_resource_manager_after:
+    "Inspect live 4-tier process ownership and reclaim runaway worker subtrees safely from one Resource Manager view.",
 });
 
 export type EvolutionAtlasMessageMap = typeof evolutionAtlasMessages;

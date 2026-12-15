@@ -611,4 +611,85 @@ describe("RoomShell Live Center state preservation", () => {
       localStorage.removeItem(modeStorageKey);
     }
   });
+
+  it("opens ActionCenterDrawer in-place over non-Room routes when presentation=overlay is requested in Expert mode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const accountId = runtime.seed.identity.account.id;
+    const tenant = runtime.seed.tenant;
+    const modeStorageKey = modeKey(accountId);
+    localStorage.setItem(
+      modeStorageKey,
+      JSON.stringify({
+        actions: {},
+        days: [],
+        explored: false,
+        mode: "expert",
+        quiet: true,
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { gcTime: Infinity, retry: false, staleTime: Infinity },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      runtime.seed.identity,
+    );
+    queryClient.setQueryData(
+      teamHubTenantQueryOptions(runtime.client, tenant.id).queryKey,
+      tenant,
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/t/:tenantId",
+          element: <RoomShell />,
+          children: [
+            {
+              path: "evolution",
+              element: (
+                <div data-testid="evolution-surface">Evolution Atlas</div>
+              ),
+            },
+            { path: "*", element: <div data-testid="other-route">Other</div> },
+          ],
+        },
+      ],
+      { initialEntries: [`/t/${tenant.id}/evolution`] },
+    );
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByTestId("evolution-surface");
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent("linger:open-action-center", {
+            detail: { presentation: "overlay", tab: "needs-you" },
+          }),
+        );
+      });
+
+      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      expect(router.state.location.pathname).toBe(`/t/${tenant.id}/evolution`);
+      expect(screen.getByTestId("evolution-surface")).toBeInTheDocument();
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() =>
+        expect(screen.queryByTestId("action-center-drawer")).toBeNull(),
+      );
+      expect(router.state.location.pathname).toBe(`/t/${tenant.id}/evolution`);
+    } finally {
+      localStorage.removeItem(modeStorageKey);
+    }
+  });
 });

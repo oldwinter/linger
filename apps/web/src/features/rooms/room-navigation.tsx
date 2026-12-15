@@ -71,6 +71,7 @@ import { workItemsViewMessages } from "@/features/work-items/work-items-view.mes
 import {
   OPEN_ACTION_CENTER_EVENT,
   parseActionCenterTab,
+  type ActionCenterShellTabRequest,
   type OpenActionCenterEventDetail,
 } from "./action-center/action-center-events";
 import {
@@ -185,7 +186,7 @@ export function RoomNavigation({
   accountId?: string;
   accountMenu?: ReactNode | ((options: { expanded: boolean }) => ReactNode);
   actionCenterOpen?: boolean;
-  actionCenterTabRequest?: { seq: number; tab?: ActionCenterTab };
+  actionCenterTabRequest?: ActionCenterShellTabRequest;
   autoListCollapsed?: boolean;
   /**
    * Optional overlay container mounted inside `.app-shell` after
@@ -305,11 +306,18 @@ export function RoomNavigation({
   const canCollapseRoomList = desktopShell || Boolean(webTopBarHost);
   // When hosted inside RoomShell in Expert mode, off-room Live Center opens
   // navigate back to /rooms/* and render inline in the secondary sidebar rather
-  // than flashing the full-screen overlay drawer while the route transitions.
+  // than flashing the full-screen overlay drawer while the route transitions,
+  // unless an in-place overlay presentation was explicitly requested.
+  const forceOverlayActionCenter = Boolean(
+    effectiveActionCenterTabRequest?.overlay,
+  );
   const usesInlineActionCenterOnRooms =
-    !simpleChat && Boolean(onOpenActionCenter);
+    !simpleChat && Boolean(onOpenActionCenter) && !forceOverlayActionCenter;
   const inlineActionCenter =
-    actionCenterOpen && roomNavigationVisible && !simpleChat;
+    actionCenterOpen &&
+    roomNavigationVisible &&
+    !simpleChat &&
+    !forceOverlayActionCenter;
   const overlayActionCenter =
     actionCenterOpen && !inlineActionCenter && !usesInlineActionCenterOnRooms;
   const prefetchLiveCenter = useCallback(() => {

@@ -8,6 +8,7 @@ import {
 
 import type {
   EvolutionNodeDefinition,
+  EvolutionNodeSecondaryAction,
   ExperimentalFeatureId,
 } from "./evolution-manifest";
 import type { ExploredNodeState } from "./evolution-atlas-storage";
@@ -96,9 +97,10 @@ export function executeAtlasAction(
     case "action-center": {
       ctx.onRecordExplored(node.id);
       if (typeof window !== "undefined") {
-        const detail: OpenActionCenterEventDetail = node.action.tab
-          ? { tab: node.action.tab }
-          : {};
+        const detail: OpenActionCenterEventDetail = {
+          ...(node.action.tab ? { tab: node.action.tab } : {}),
+          presentation: "overlay",
+        };
         window.dispatchEvent(
           new CustomEvent(OPEN_ACTION_CENTER_EVENT, { detail }),
         );
@@ -134,6 +136,17 @@ export function executeAtlasAction(
       }
       return;
     }
+    case "helpers": {
+      ctx.onRecordExplored(node.id);
+      if (ctx.labs.isSimpleMode) {
+        ctx.navigate(`/t/${encodedTenant}/rooms`);
+        return;
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("linger:new-helper"));
+      }
+      return;
+    }
     case "external-pr": {
       openExternal(pullRequestUrl(node.action.prNumber));
       return;
@@ -141,6 +154,29 @@ export function executeAtlasAction(
     case "info": {
       ctx.onRecordExplored(node.id);
       openExternal(pullRequestUrl(node.action.prNumber));
+      return;
+    }
+  }
+}
+
+/**
+ * Executes an optional secondary destination CTA on dual-entry milestones
+ * (e.g., opening Local Model Checkup alongside Knowledge Vaults).
+ */
+export function executeAtlasSecondaryAction(
+  node: EvolutionNodeDefinition,
+  action: EvolutionNodeSecondaryAction,
+  ctx: AtlasActionContext,
+): void {
+  const encodedTenant = encodeURIComponent(ctx.tenantId);
+  ctx.onRecordExplored(node.id);
+  switch (action.kind) {
+    case "route": {
+      ctx.navigate(`/t/${encodedTenant}${action.pathSuffix}`);
+      return;
+    }
+    case "terminal": {
+      openTerminal();
       return;
     }
   }

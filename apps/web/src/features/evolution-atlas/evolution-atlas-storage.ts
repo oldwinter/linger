@@ -12,10 +12,13 @@ export const EVOLUTION_ATLAS_SEEN_VERSION_KEY =
 export const EVOLUTION_ATLAS_EXPLORED_KEY =
   "lingerx.evolutionAtlas.exploredNodes.v1";
 
+export const EVOLUTION_ATLAS_INSPECTOR_PINNED_KEY =
+  "lingerx.evolutionAtlas.inspectorPinned.v1";
+
 export const EVOLUTION_ATLAS_CHANGE_EVENT = "linger:evolution-atlas-changed";
 
 /** Latest Evolution Atlas edition marker tied to current fork milestones. */
-export const EVOLUTION_ATLAS_EDITION = "0.6.0.20261214";
+export const EVOLUTION_ATLAS_EDITION = "0.8.0.20261215";
 
 const MAX_STORED_NODE_IDS = 128;
 
@@ -45,7 +48,8 @@ export function subscribeEvolutionAtlasChange(
   const onStorage = (event: StorageEvent) => {
     if (
       event.key === EVOLUTION_ATLAS_SEEN_VERSION_KEY ||
-      event.key === EVOLUTION_ATLAS_EXPLORED_KEY
+      event.key === EVOLUTION_ATLAS_EXPLORED_KEY ||
+      event.key === EVOLUTION_ATLAS_INSPECTOR_PINNED_KEY
     ) {
       listener();
     }
@@ -198,4 +202,39 @@ export function toggleExploredNode(
   const next: ExploredNodeState = { manual, dismissed };
   writeExploredNodeState(next, storage);
   return next;
+}
+
+/**
+ * Reads the user's desktop Specimen Inspector pin preference. Defaults to
+ * `false` so Evolution Atlas opens in full 6-column panoramic view.
+ */
+export function readInspectorPinned(
+  storage: Pick<Storage, "getItem"> | undefined = getStorage(),
+): boolean {
+  if (!storage) return false;
+  try {
+    return storage.getItem(EVOLUTION_ATLAS_INSPECTOR_PINNED_KEY) === "pinned";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persists whether the desktop Specimen Inspector stays pinned open across
+ * visits (`"pinned"` vs `"collapsed"`).
+ */
+export function writeInspectorPinned(
+  pinned: boolean,
+  storage: Pick<Storage, "setItem"> | undefined = getStorage(),
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(
+      EVOLUTION_ATLAS_INSPECTOR_PINNED_KEY,
+      pinned ? "pinned" : "collapsed",
+    );
+    emitEvolutionAtlasChange();
+  } catch {
+    // Ignore storage write failures cleanly.
+  }
 }

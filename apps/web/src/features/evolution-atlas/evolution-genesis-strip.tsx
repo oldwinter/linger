@@ -1,4 +1,5 @@
 import { GitForkIcon } from "@hugeicons/core-free-icons";
+import type { KeyboardEvent } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -7,51 +8,55 @@ import { cn } from "@/lib/cn";
 import {
   EVOLUTION_EPOCHS,
   GENESIS_TELEMETRY,
+  compareReleaseLabels,
+  deriveFormalSpineReleases,
   resolveCurrentVersionTag,
   type EvolutionEpochId,
+  type FormalSpineRelease,
 } from "./evolution-manifest";
 import {
   epochTitleMessage,
   evolutionAtlasMessages as m,
 } from "./evolution-atlas.messages";
 
-interface MilestoneTick {
+export interface MilestoneTick {
   readonly x: number;
   readonly label: string;
   readonly epochId: EvolutionEpochId;
+  readonly versionMatch?: string;
+  readonly focusNodeId?: string;
   readonly isNow?: boolean;
 }
 
-const HISTORICAL_TICKS: readonly Omit<MilestoneTick, "x">[] = [
-  { label: "PR #4", epochId: "genesis" },
-  { label: "v0.1.0", epochId: "genesis" },
-  { label: "v0.2.0", epochId: "genesis" },
-  { label: "v0.3.3", epochId: "silicon" },
-  { label: "v0.4.0", epochId: "airlock" },
-  { label: "v0.5.0", epochId: "craft" },
-];
-
 export function buildSpineTicks(
   currentVersionTag: string = GENESIS_TELEMETRY.latestReleaseTag,
+  formalReleases: readonly FormalSpineRelease[] = deriveFormalSpineReleases(),
 ): readonly MilestoneTick[] {
   const normalizedNow = resolveCurrentVersionTag(currentVersionTag);
   const items: Omit<MilestoneTick, "x">[] = [];
   let matchedExisting = false;
 
-  for (const tick of HISTORICAL_TICKS) {
-    if (tick.label.toLowerCase() === normalizedNow.toLowerCase()) {
-      items.push({ ...tick, label: normalizedNow, isNow: true });
+  for (const release of formalReleases) {
+    if (release.label.toLowerCase() === normalizedNow.toLowerCase()) {
+      items.push({ ...release, label: normalizedNow, isNow: true });
       matchedExisting = true;
     } else {
-      items.push(tick);
+      items.push(release);
     }
   }
   if (!matchedExisting) {
-    items.push({ label: normalizedNow, epochId: "craft", isNow: true });
+    const versionPrefixMatch = /^(v\d+\.\d+)/iu.exec(normalizedNow);
+    items.push({
+      label: normalizedNow,
+      epochId: "craft",
+      versionMatch: versionPrefixMatch?.[1]?.toLowerCase(),
+      isNow: true,
+    });
+    items.sort((left, right) => compareReleaseLabels(left.label, right.label));
   }
 
-  const startX = 148;
-  const endX = 682;
+  const startX = 128;
+  const endX = 716;
   const step = items.length > 1 ? (endX - startX) / (items.length - 1) : 0;
   return items.map((item, index) => ({
     ...item,
@@ -60,16 +65,29 @@ export function buildSpineTicks(
 }
 
 const UPSTREAM_SYNC_TICK_X = [
-  178, 224, 272, 316, 368, 412, 464, 510, 558, 602, 646, 682,
+  168, 214, 260, 306, 352, 398, 444, 490, 536, 582, 628, 674, 716,
 ];
+
+function handleSvgButtonKeyDown(
+  event: KeyboardEvent<SVGGElement>,
+  onActivate: () => void,
+) {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    onActivate();
+  }
+}
 
 export interface EvolutionGenesisStripProps {
   readonly awakenedCount: number;
   readonly totalLandedCount: number;
   readonly activeEpochId?: EvolutionEpochId;
+  readonly activeNodeVersion?: string;
+  readonly visibleEpochIds?: ReadonlySet<EvolutionEpochId>;
   readonly currentVersionTag?: string;
   readonly showHorizon: boolean;
   readonly onJumpEpoch: (epochId: EvolutionEpochId) => void;
+  readonly onSelectSpineTick?: (tick: MilestoneTick) => void;
 }
 
 /**
@@ -81,17 +99,28 @@ export function EvolutionGenesisStrip({
   awakenedCount,
   totalLandedCount,
   activeEpochId,
+  activeNodeVersion,
+  visibleEpochIds,
   currentVersionTag = GENESIS_TELEMETRY.latestReleaseTag,
   showHorizon,
   onJumpEpoch,
+  onSelectSpineTick,
 }: EvolutionGenesisStripProps) {
   const t = useT();
   const spineTicks = buildSpineTicks(currentVersionTag);
-  const nowTickX = spineTicks.find((tick) => tick.isNow)?.x ?? 682;
+  const lastSpineX = spineTicks[spineTicks.length - 1]?.x ?? 716;
   const progressPercent =
     totalLandedCount > 0
       ? Math.round((awakenedCount / totalLandedCount) * 100)
       : 0;
+
+  const activateTick = (tick: MilestoneTick) => {
+    if (onSelectSpineTick) {
+      onSelectSpineTick(tick);
+      return;
+    }
+    onJumpEpoch(tick.epochId);
+  };
 
   return (
     <section
@@ -134,14 +163,14 @@ export function EvolutionGenesisStrip({
           </div>
         </div>
 
-        {/* Precision SVG fork & epoch coordinate diagram */}
+        {/* Precision interactive SVG fork & epoch coordinate diagram */}
         <div className="overflow-hidden rounded-xl border border-border bg-background px-3 py-2.5">
           <svg
-            aria-hidden="true"
+            aria-label={t(m.genesisOriginLabel)}
             className="w-full select-none"
             preserveAspectRatio="xMidYMid meet"
-            style={{ height: "76px" }}
-            viewBox="0 0 860 84"
+            style={{ height: "80px" }}
+            viewBox="0 0 860 90"
           >
             {/* Upstream baseline reference rail */}
             <line
@@ -154,7 +183,7 @@ export function EvolutionGenesisStrip({
               y2="20"
             />
 
-            {/* Subtle vertical merge ticks representing 115 upstream syncs */}
+            {/* Subtle vertical merge ticks representing upstream syncs */}
             {UPSTREAM_SYNC_TICK_X.map((x) => (
               <line
                 key={x}
@@ -191,7 +220,7 @@ export function EvolutionGenesisStrip({
 
             {/* 45-degree fork inflection from upstream into LingerX spine */}
             <path
-              d={`M 28 20 L 82 20 C 102 20, 108 56, 130 56 L ${nowTickX} 56`}
+              d={`M 28 20 L 74 20 C 92 20, 98 56, 118 56 L ${lastSpineX} 56`}
               fill="none"
               stroke="var(--app-ink)"
               strokeLinecap="round"
@@ -200,94 +229,187 @@ export function EvolutionGenesisStrip({
 
             {/* Dashed Horizon extension beyond current main */}
             {showHorizon ? (
-              <>
+              <g
+                aria-label={t(m.genesisHorizonJumpLabel)}
+                className="group cursor-pointer outline-none"
+                data-testid="evolution-spine-tick-horizon"
+                onClick={() => onJumpEpoch("horizon")}
+                onKeyDown={(event) =>
+                  handleSvgButtonKeyDown(event, () => onJumpEpoch("horizon"))
+                }
+                role="button"
+                tabIndex={0}
+              >
+                <title>{t(m.genesisHorizonJumpLabel)}</title>
                 <line
                   stroke="var(--app-muted)"
                   strokeDasharray="4 4"
                   strokeOpacity="0.7"
                   strokeWidth="1.5"
-                  x1={nowTickX + 6}
+                  x1={lastSpineX + 6}
                   x2="824"
                   y1="56"
                   y2="56"
                 />
                 <circle
+                  className="fill-transparent transition-opacity group-hover:fill-(--app-ink)/10 group-focus-visible:fill-(--app-ink)/15"
+                  cx="830"
+                  cy="56"
+                  r="14"
+                />
+                <circle
                   cx="830"
                   cy="56"
                   fill="var(--app-surface)"
-                  r="4.5"
-                  stroke="var(--app-muted)"
+                  r={activeEpochId === "horizon" ? "5.5" : "4.5"}
+                  stroke={
+                    activeEpochId === "horizon"
+                      ? "var(--app-ink)"
+                      : "var(--app-muted)"
+                  }
                   strokeDasharray="2 2"
                   strokeWidth="1.5"
                 />
                 <text
-                  fill="var(--app-muted)"
+                  className="transition-colors group-hover:fill-(--app-ink)"
+                  fill={
+                    activeEpochId === "horizon"
+                      ? "var(--app-ink)"
+                      : "var(--app-muted)"
+                  }
                   fontFamily="var(--app-font-sans)"
                   fontSize="10.5"
+                  fontWeight={activeEpochId === "horizon" ? "600" : "400"}
                   textAnchor="end"
-                  x="844"
-                  y="76"
+                  x="848"
+                  y="78"
                 >
                   {t(m.genesisHorizonLabel)}
                 </text>
-              </>
+              </g>
             ) : null}
 
-            {/* LingerX milestone ticks along primary spine */}
-            {spineTicks.map((tick) => (
-              <g key={tick.label}>
-                {tick.isNow ? (
-                  <>
-                    <circle
-                      cx={tick.x}
-                      cy="56"
-                      fill="var(--app-unread)"
-                      fillOpacity="0.18"
-                      r="9.5"
-                    />
-                    <circle
-                      cx={tick.x}
-                      cy="56"
-                      fill="var(--app-unread)"
-                      r="4.5"
-                    />
-                    <text
-                      data-testid="evolution-now-marker"
-                      fill="var(--app-ink)"
-                      fontFamily="var(--app-font-mono)"
-                      fontSize="10.5"
-                      fontWeight="600"
-                      textAnchor="middle"
-                      x={tick.x}
-                      y="76"
-                    >
-                      {tick.label} · {t(m.genesisNowLabel)}
-                    </text>
-                  </>
-                ) : (
-                  <>
-                    <circle
-                      cx={tick.x}
-                      cy="56"
-                      fill="var(--app-surface)"
-                      r="3.75"
-                      stroke="var(--app-ink)"
-                      strokeWidth="1.75"
-                    />
-                    <text
-                      fill="var(--app-muted)"
-                      fontFamily="var(--app-font-mono)"
-                      fontSize="10"
-                      textAnchor="middle"
-                      x={tick.x}
-                      y="76"
-                    >
-                      {tick.label}
-                    </text>
-                  </>
-                )}
-              </g>
-            ))}
+            {/* Interactive LingerX milestone ticks along primary spine */}
+            {spineTicks.map((tick) => {
+              const tickLabelText = tick.isNow
+                ? `${tick.label} · ${t(m.genesisNowLabel)}`
+                : tick.label;
+              const jumpAria = t(m.genesisTickJumpLabel, {
+                epoch: t(epochTitleMessage(tick.epochId)),
+                label: tick.label,
+              });
+              const matchesSelected = Boolean(
+                activeNodeVersion &&
+                ((tick.versionMatch &&
+                  activeNodeVersion
+                    .toLowerCase()
+                    .startsWith(tick.versionMatch.toLowerCase())) ||
+                  activeNodeVersion.toLowerCase() === tick.label.toLowerCase()),
+              );
+
+              return (
+                <g
+                  aria-label={jumpAria}
+                  className="group cursor-pointer outline-none"
+                  data-active={matchesSelected ? "true" : undefined}
+                  data-testid={`evolution-spine-tick-${tick.label}`}
+                  key={tick.label}
+                  onClick={() => activateTick(tick)}
+                  onKeyDown={(event) =>
+                    handleSvgButtonKeyDown(event, () => activateTick(tick))
+                  }
+                  role="button"
+                  tabIndex={0}
+                >
+                  <title>{jumpAria}</title>
+                  {/* Generous hit target + hover/focus halo */}
+                  <rect
+                    fill="transparent"
+                    height="46"
+                    rx="6"
+                    width="58"
+                    x={tick.x - 29}
+                    y="40"
+                  />
+                  <circle
+                    className="fill-transparent stroke-transparent transition-all group-hover:fill-(--app-ink)/10 group-focus-visible:stroke-(--app-focus)"
+                    cx={tick.x}
+                    cy="56"
+                    r="11.5"
+                    strokeWidth="1.5"
+                  />
+                  {tick.isNow ? (
+                    <>
+                      <circle
+                        cx={tick.x}
+                        cy="56"
+                        fill="var(--app-unread)"
+                        fillOpacity="0.18"
+                        r="9.5"
+                      />
+                      <circle
+                        cx={tick.x}
+                        cy="56"
+                        fill="var(--app-unread)"
+                        r="4.5"
+                      />
+                      <text
+                        data-testid="evolution-now-marker"
+                        fill="var(--app-ink)"
+                        fontFamily="var(--app-font-mono)"
+                        fontSize="10"
+                        fontWeight="600"
+                        textAnchor="middle"
+                        x={tick.x}
+                        y="78"
+                      >
+                        {tickLabelText}
+                      </text>
+                    </>
+                  ) : (
+                    <>
+                      {matchesSelected ? (
+                        <circle
+                          cx={tick.x}
+                          cy="56"
+                          fill="var(--app-ink)"
+                          fillOpacity="0.14"
+                          r="8"
+                        />
+                      ) : null}
+                      <circle
+                        cx={tick.x}
+                        cy="56"
+                        fill={
+                          matchesSelected
+                            ? "var(--app-ink)"
+                            : "var(--app-surface)"
+                        }
+                        r={matchesSelected ? "4.25" : "3.75"}
+                        stroke="var(--app-ink)"
+                        strokeWidth="1.75"
+                      />
+                      <text
+                        className="transition-colors group-hover:fill-(--app-ink)"
+                        fill={
+                          matchesSelected
+                            ? "var(--app-ink)"
+                            : "var(--app-muted)"
+                        }
+                        fontFamily="var(--app-font-mono)"
+                        fontSize="10"
+                        fontWeight={matchesSelected ? "600" : "400"}
+                        textAnchor="middle"
+                        x={tick.x}
+                        y="78"
+                      >
+                        {tick.label}
+                      </text>
+                    </>
+                  )}
+                </g>
+              );
+            })}
           </svg>
 
           {/* Interactive epoch quick-jump strip */}
@@ -296,15 +418,22 @@ export function EvolutionGenesisStrip({
               (epoch) => showHorizon || !epoch.isHorizon,
             ).map((epoch) => {
               const active = activeEpochId === epoch.id;
+              const hasVisibleNodes =
+                !visibleEpochIds || visibleEpochIds.has(epoch.id);
               return (
                 <button
+                  aria-current={active ? "true" : undefined}
                   className={cn(
                     "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[11px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
                     epoch.isHorizon && "border border-dashed border-border",
                     active
                       ? "bg-muted font-medium text-foreground"
                       : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                    !hasVisibleNodes &&
+                      !active &&
+                      "opacity-55 hover:opacity-90",
                   )}
+                  data-testid={`evolution-epoch-jump-${epoch.id}`}
                   key={epoch.id}
                   onClick={() => onJumpEpoch(epoch.id)}
                   type="button"

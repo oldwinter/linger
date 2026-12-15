@@ -3,6 +3,7 @@ import {
   Cancel01Icon,
   Orbit01Icon,
   Search01Icon,
+  SidebarRightIcon,
 } from "@hugeicons/core-free-icons";
 import { domAnimation, LazyMotion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -14,24 +15,31 @@ import { readModuleActivity } from "@/features/desktop-update/release-unbox-mode
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { hasOpenModalDialog } from "@/lib/modal-presence";
 
 import {
   executeAtlasAction,
+  executeAtlasSecondaryAction,
   resolveNodeAwakening,
   type NodeAwakeningStatus,
 } from "./evolution-atlas-actions";
 import {
   markEvolutionAtlasSeen,
   readExploredNodeState,
+  readInspectorPinned,
   recordExploredNode,
   toggleExploredNode,
+  writeInspectorPinned,
 } from "./evolution-atlas-storage";
 import {
   evolutionAtlasMessages as m,
   getNodeMessages,
   lineageTitleMessage,
 } from "./evolution-atlas.messages";
-import { EvolutionGenesisStrip } from "./evolution-genesis-strip";
+import {
+  EvolutionGenesisStrip,
+  type MilestoneTick,
+} from "./evolution-genesis-strip";
 import {
   EVOLUTION_EPOCHS,
   EVOLUTION_LINEAGES,
@@ -42,11 +50,15 @@ import {
   type EvolutionEpochId,
   type EvolutionLineageId,
   type EvolutionNodeDefinition,
+  type EvolutionNodeSecondaryAction,
 } from "./evolution-manifest";
 import { EvolutionSpecimenInspector } from "./evolution-specimen-drawer";
-import { EvolutionStrataCanvas } from "./evolution-strata-canvas";
+import {
+  EvolutionStrataCanvas,
+  type CanvasVariant,
+} from "./evolution-strata-canvas";
 
-const DEFAULT_SELECTED_NODE_ID = "network-activity-telemetry";
+const DEFAULT_SELECTED_NODE_ID = "automation-wave2-events";
 
 interface DesktopVersionHost {
   readonly version?: string;
@@ -79,11 +91,25 @@ function isTypingTarget(target: EventTarget | null): boolean {
   );
 }
 
+function pickVisibleElement<T extends HTMLElement>(
+  desktopEl: T | undefined,
+  mobileEl: T | undefined,
+): T | undefined {
+  if (desktopEl && desktopEl.offsetParent !== null) return desktopEl;
+  if (mobileEl && mobileEl.offsetParent !== null) return mobileEl;
+  return desktopEl ?? mobileEl;
+}
+
+type PendingScrollTarget =
+  | { readonly kind: "epoch"; readonly epochId: EvolutionEpochId }
+  | { readonly kind: "node"; readonly nodeId: string };
+
 /**
  * LingerX Evolution Atlas (`/t/:tenantId/evolution`):
- * Native, lazy-loaded Orbital Strata map charting LingerX's 30-day fork
- * evolution from `simplexai-labs/linger @ edc9f5de` through v0.5.0, main,
- * and the dashed upcoming Horizon.
+ * Native, lazy-loaded Orbital Strata map charting LingerX's evolution from
+ * `simplexai-labs/linger @ edc9f5de` through v0.8.0 and the dashed Horizon.
+ * Opens with the desktop Specimen Inspector collapsed for an unobstructed
+ * 6-column panoramic view, expanding smoothly on card click or pin toggle.
  */
 export function EvolutionAtlasPage() {
   const t = useT();
@@ -97,8 +123,17 @@ export function EvolutionAtlasPage() {
   );
   const [recentOnly, setRecentOnly] = useState(false);
   const [showHorizon, setShowHorizon] = useState(true);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
-    DEFAULT_SELECTED_NODE_ID,
+  const [inspectorPinned, setInspectorPinned] = useState(() =>
+    readInspectorPinned(),
+  );
+  const [desktopInspectorOpen, setDesktopInspectorOpen] = useState(() =>
+    readInspectorPinned(),
+  );
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() =>
+    readInspectorPinned() ? DEFAULT_SELECTED_NODE_ID : null,
+  );
+  const [focusedPulseNodeId, setFocusedPulseNodeId] = useState<string | null>(
+    null,
   );
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [exploredState, setExploredState] = useState(() =>
@@ -110,7 +145,15 @@ export function EvolutionAtlasPage() {
   );
 
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const epochRefs = useRef<Map<EvolutionEpochId, HTMLElement>>(new Map());
+  const strataScrollRef = useRef<HTMLDivElement>(null);
+  const desktopEpochRefs = useRef<Map<EvolutionEpochId, HTMLElement>>(
+    new Map(),
+  );
+  const mobileEpochRefs = useRef<Map<EvolutionEpochId, HTMLElement>>(new Map());
+  const desktopNodeRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const mobileNodeRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingScrollRef = useRef<PendingScrollTarget | null>(null);
+  const focusPulseTimerRef = useRef<number | null>(null);
 
   // Resolve the active app bundle version when Desktop's 2+1 updater reports
   // a newer bundle than the Electron shell version.
@@ -132,6 +175,15 @@ export function EvolutionAtlasPage() {
     };
   }, []);
 
+  useEffect(
+    () => () => {
+      if (focusPulseTimerRef.current !== null) {
+        window.clearTimeout(focusPulseTimerRef.current);
+      }
+    },
+    [],
+  );
+
   const currentVersionTag = useMemo(
     () => resolveCurrentVersionTag(runningVersion),
     [runningVersion],
@@ -144,12 +196,76 @@ export function EvolutionAtlasPage() {
   }, [runningVersion]);
 
   const registerEpochRef = useCallback(
-    (epochId: EvolutionEpochId, element: HTMLElement | null) => {
-      if (element) epochRefs.current.set(epochId, element);
-      else epochRefs.current.delete(epochId);
+    (
+      epochId: EvolutionEpochId,
+      variant: CanvasVariant,
+      element: HTMLElement | null,
+    ) => {
+      const targetMap =
+        variant === "desktop"
+          ? desktopEpochRefs.current
+          : mobileEpochRefs.current;
+      if (element) targetMap.set(epochId, element);
+      else targetMap.delete(epochId);
     },
     [],
   );
+
+  const registerNodeRef = useCallback(
+    (
+      nodeId: string,
+      variant: CanvasVariant,
+      element: HTMLButtonElement | null,
+    ) => {
+      const targetMap =
+        variant === "desktop"
+          ? desktopNodeRefs.current
+          : mobileNodeRefs.current;
+      if (element) targetMap.set(nodeId, element);
+      else targetMap.delete(nodeId);
+    },
+    [],
+  );
+
+  const scrollEpochIntoView = useCallback((epochId: EvolutionEpochId) => {
+    const target = pickVisibleElement(
+      desktopEpochRefs.current.get(epochId),
+      mobileEpochRefs.current.get(epochId),
+    );
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      return true;
+    }
+    return false;
+  }, []);
+
+  const triggerFocusPulse = useCallback((nodeId: string) => {
+    setFocusedPulseNodeId(nodeId);
+    if (typeof window === "undefined") return;
+    if (focusPulseTimerRef.current !== null) {
+      window.clearTimeout(focusPulseTimerRef.current);
+    }
+    focusPulseTimerRef.current = window.setTimeout(() => {
+      setFocusedPulseNodeId((current) => (current === nodeId ? null : current));
+      focusPulseTimerRef.current = null;
+    }, 900);
+  }, []);
+
+  const scrollNodeIntoView = useCallback((nodeId: string) => {
+    const target = pickVisibleElement(
+      desktopNodeRefs.current.get(nodeId),
+      mobileNodeRefs.current.get(nodeId),
+    );
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+        inline: "nearest",
+      });
+      return true;
+    }
+    return false;
+  }, []);
 
   const visibleNodes = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase();
@@ -178,6 +294,24 @@ export function EvolutionAtlasPage() {
     });
   }, [activeLineage, query, recentOnly, showHorizon, t]);
 
+  const visibleEpochIds = useMemo(
+    () => new Set(visibleNodes.map((node) => node.epochId)),
+    [visibleNodes],
+  );
+
+  // Flush deferred scrolls after filter changes reveal the target DOM node.
+  useEffect(() => {
+    const pending = pendingScrollRef.current;
+    if (!pending) return;
+    const scrolled =
+      pending.kind === "node"
+        ? scrollNodeIntoView(pending.nodeId)
+        : scrollEpochIntoView(pending.epochId);
+    if (scrolled) {
+      pendingScrollRef.current = null;
+    }
+  }, [scrollEpochIntoView, scrollNodeIntoView, visibleNodes]);
+
   const effectiveSelectedId = useMemo(() => {
     if (
       selectedNodeId &&
@@ -185,8 +319,11 @@ export function EvolutionAtlasPage() {
     ) {
       return selectedNodeId;
     }
-    return visibleNodes[0]?.id ?? null;
-  }, [selectedNodeId, visibleNodes]);
+    if (desktopInspectorOpen || mobileInspectorOpen) {
+      return visibleNodes[0]?.id ?? null;
+    }
+    return null;
+  }, [desktopInspectorOpen, mobileInspectorOpen, selectedNodeId, visibleNodes]);
 
   const selectedNode = effectiveSelectedId
     ? (NODE_BY_ID[effectiveSelectedId] ?? null)
@@ -229,38 +366,200 @@ export function EvolutionAtlasPage() {
     recentOnly ||
     !showHorizon;
 
+  const resetHorizontalScroll = useCallback(() => {
+    if (strataScrollRef.current) {
+      strataScrollRef.current.scrollLeft = 0;
+    }
+  }, []);
+
   const handleResetFilters = useCallback(() => {
     setQuery("");
     setActiveLineage(null);
     setRecentOnly(false);
     setShowHorizon(true);
-  }, []);
+    resetHorizontalScroll();
+  }, [resetHorizontalScroll]);
 
-  const handleToggleLineage = useCallback((lineageId: EvolutionLineageId) => {
-    setActiveLineage((current) => (current === lineageId ? null : lineageId));
-  }, []);
+  const handleSelectAllLineages = useCallback(() => {
+    setActiveLineage(null);
+    resetHorizontalScroll();
+  }, [resetHorizontalScroll]);
+
+  const handleToggleLineage = useCallback(
+    (lineageId: EvolutionLineageId) => {
+      setActiveLineage((current) => {
+        const next = current === lineageId ? null : lineageId;
+        if (next === null) resetHorizontalScroll();
+        return next;
+      });
+    },
+    [resetHorizontalScroll],
+  );
 
   const handleSelectNode = useCallback(
     (nodeId: string, openMobileSheet = false) => {
       setSelectedNodeId(nodeId);
-      if (openMobileSheet) setMobileInspectorOpen(true);
+      if (openMobileSheet) {
+        setMobileInspectorOpen(true);
+      } else {
+        setDesktopInspectorOpen(true);
+      }
     },
     [],
   );
 
+  // Clicking an ancestor/descendant causal pill reveals the node if filtered,
+  // synchronizes the top epoch highlight, and scrolls the card into view.
+  const handleSelectFromInspector = useCallback(
+    (nodeId: string) => {
+      const target = NODE_BY_ID[nodeId];
+      if (!target) return;
+      const alreadyVisible = visibleNodes.some((node) => node.id === nodeId);
+      if (!alreadyVisible) {
+        if (target.status === "horizon") setShowHorizon(true);
+        if (activeLineage && target.lineageId !== activeLineage) {
+          setActiveLineage(null);
+          resetHorizontalScroll();
+        }
+        if (recentOnly && !target.recentDelta && target.status !== "horizon") {
+          setRecentOnly(false);
+        }
+        if (query.trim()) setQuery("");
+      }
+      setSelectedNodeId(nodeId);
+      triggerFocusPulse(nodeId);
+      if (alreadyVisible) {
+        scrollNodeIntoView(nodeId);
+      } else {
+        pendingScrollRef.current = { kind: "node", nodeId };
+      }
+    },
+    [
+      activeLineage,
+      query,
+      recentOnly,
+      resetHorizontalScroll,
+      scrollNodeIntoView,
+      triggerFocusPulse,
+      visibleNodes,
+    ],
+  );
+
   const handleJumpEpoch = useCallback(
     (epochId: EvolutionEpochId) => {
-      const target = epochRefs.current.get(epochId);
-      if (target && typeof target.scrollIntoView === "function") {
-        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      const hasEpochVisible = visibleNodes.some(
+        (node) => node.epochId === epochId,
+      );
+      if (!hasEpochVisible) {
+        if (epochId === "horizon") setShowHorizon(true);
+        setActiveLineage(null);
+        setRecentOnly(false);
+        setQuery("");
+        resetHorizontalScroll();
+        const fallbackNode = EVOLUTION_NODES.find(
+          (node) => node.epochId === epochId,
+        );
+        if (fallbackNode) setSelectedNodeId(fallbackNode.id);
+        pendingScrollRef.current = { kind: "epoch", epochId };
+        return;
       }
+      scrollEpochIntoView(epochId);
       const firstInEpoch = visibleNodes.find(
         (node) => node.epochId === epochId,
       );
       if (firstInEpoch) setSelectedNodeId(firstInEpoch.id);
     },
-    [visibleNodes],
+    [resetHorizontalScroll, scrollEpochIntoView, visibleNodes],
   );
+
+  const handleSelectSpineTick = useCallback(
+    (tick: MilestoneTick) => {
+      const findMatch = (pool: readonly EvolutionNodeDefinition[]) => {
+        if (tick.focusNodeId) {
+          const direct = pool.find((node) => node.id === tick.focusNodeId);
+          if (direct) return direct;
+        }
+        if (tick.versionMatch) {
+          const prefix = tick.versionMatch.toLowerCase();
+          const byVersion = pool.find((node) =>
+            node.version.toLowerCase().startsWith(prefix),
+          );
+          if (byVersion) return byVersion;
+        }
+        return pool.find((node) => node.epochId === tick.epochId);
+      };
+
+      const visibleMatch = findMatch(visibleNodes);
+      if (visibleMatch) {
+        setSelectedNodeId(visibleMatch.id);
+        triggerFocusPulse(visibleMatch.id);
+        if (!scrollNodeIntoView(visibleMatch.id)) {
+          scrollEpochIntoView(tick.epochId);
+        }
+        return;
+      }
+
+      const fullMatch = findMatch(EVOLUTION_NODES);
+      setActiveLineage(null);
+      setRecentOnly(false);
+      setQuery("");
+      if (tick.epochId === "horizon") setShowHorizon(true);
+      resetHorizontalScroll();
+      if (fullMatch) {
+        setSelectedNodeId(fullMatch.id);
+        triggerFocusPulse(fullMatch.id);
+        pendingScrollRef.current = { kind: "node", nodeId: fullMatch.id };
+      } else {
+        pendingScrollRef.current = { kind: "epoch", epochId: tick.epochId };
+      }
+    },
+    [
+      resetHorizontalScroll,
+      scrollEpochIntoView,
+      scrollNodeIntoView,
+      triggerFocusPulse,
+      visibleNodes,
+    ],
+  );
+
+  const handleToggleDesktopInspector = useCallback(() => {
+    setDesktopInspectorOpen((open) => {
+      if (open) {
+        if (inspectorPinned) {
+          setInspectorPinned(false);
+          writeInspectorPinned(false);
+        }
+        return false;
+      }
+      setSelectedNodeId((current) => {
+        if (current && visibleNodes.some((node) => node.id === current)) {
+          return current;
+        }
+        const preferred = visibleNodes.find(
+          (node) => node.id === DEFAULT_SELECTED_NODE_ID,
+        );
+        return preferred?.id ?? visibleNodes[0]?.id ?? DEFAULT_SELECTED_NODE_ID;
+      });
+      return true;
+    });
+  }, [inspectorPinned, visibleNodes]);
+
+  const handleCloseDesktopInspector = useCallback(() => {
+    setDesktopInspectorOpen(false);
+    if (inspectorPinned) {
+      setInspectorPinned(false);
+      writeInspectorPinned(false);
+    }
+  }, [inspectorPinned]);
+
+  const handleToggleInspectorPinned = useCallback(() => {
+    setInspectorPinned((current) => {
+      const next = !current;
+      writeInspectorPinned(next);
+      if (next) setDesktopInspectorOpen(true);
+      return next;
+    });
+  }, []);
 
   const handleRecordExplored = useCallback((nodeId: string) => {
     setExploredState(recordExploredNode(nodeId));
@@ -277,6 +576,21 @@ export function EvolutionAtlasPage() {
     (node: EvolutionNodeDefinition) => {
       setMobileInspectorOpen(false);
       executeAtlasAction(node, {
+        tenantId,
+        navigate: (to) => {
+          void navigate(to);
+        },
+        onRecordExplored: handleRecordExplored,
+        labs,
+      });
+    },
+    [handleRecordExplored, labs, navigate, tenantId],
+  );
+
+  const handleTriggerSecondaryAction = useCallback(
+    (node: EvolutionNodeDefinition, action: EvolutionNodeSecondaryAction) => {
+      setMobileInspectorOpen(false);
+      executeAtlasSecondaryAction(node, action, {
         tenantId,
         navigate: (to) => {
           void navigate(to);
@@ -310,6 +624,12 @@ export function EvolutionAtlasPage() {
         return;
       }
 
+      // Yield all keyboard shortcuts (including Escape) to any foreground modal
+      // such as the in-place Live Center drawer or Create Helper dialog.
+      if (!mobileInspectorOpen && hasOpenModalDialog()) {
+        return;
+      }
+
       if (event.key === "Escape") {
         if (mobileInspectorOpen) {
           event.preventDefault();
@@ -317,7 +637,17 @@ export function EvolutionAtlasPage() {
           return;
         }
         if (isTypingTarget(event.target)) {
-          (event.target as HTMLElement).blur();
+          if (query) {
+            event.preventDefault();
+            setQuery("");
+          } else {
+            (event.target as HTMLElement).blur();
+          }
+          return;
+        }
+        if (desktopInspectorOpen) {
+          event.preventDefault();
+          setDesktopInspectorOpen(false);
           return;
         }
         if (hasActiveFilters) {
@@ -332,6 +662,12 @@ export function EvolutionAtlasPage() {
       if (event.key === "/") {
         event.preventDefault();
         searchInputRef.current?.focus();
+        return;
+      }
+
+      if (event.key === "i" || event.key === "I" || event.key === "]") {
+        event.preventDefault();
+        handleToggleDesktopInspector();
         return;
       }
 
@@ -357,7 +693,9 @@ export function EvolutionAtlasPage() {
           ? visibleNodes.findIndex((node) => node.id === effectiveSelectedId)
           : -1;
         if (currentIndex < 0) {
-          setSelectedNodeId(visibleNodes[0]!.id);
+          const initial = visibleNodes[0]!;
+          setSelectedNodeId(initial.id);
+          scrollNodeIntoView(initial.id);
           return;
         }
 
@@ -380,15 +718,18 @@ export function EvolutionAtlasPage() {
           const nextInEpoch = sameEpochSorted[pos + delta];
           if (nextInEpoch) {
             setSelectedNodeId(nextInEpoch.id);
+            scrollNodeIntoView(nextInEpoch.id);
             return;
           }
           const linear = visibleNodes[currentIndex + delta];
-          if (linear) setSelectedNodeId(linear.id);
+          if (linear) {
+            setSelectedNodeId(linear.id);
+            scrollNodeIntoView(linear.id);
+          }
           return;
         }
 
         const dir = event.key === "ArrowDown" ? 1 : -1;
-        // Prefer same lineage moving up/down across epochs, else nearest epoch row.
         const sameLineage = visibleNodes.filter(
           (node) => node.lineageId === current.lineageId,
         );
@@ -398,6 +739,7 @@ export function EvolutionAtlasPage() {
         const nextInLineage = sameLineage[posInLineage + dir];
         if (nextInLineage) {
           setSelectedNodeId(nextInLineage.id);
+          scrollNodeIntoView(nextInLineage.id);
           return;
         }
         const candidateEpochNodes = visibleNodes.filter((node) => {
@@ -415,7 +757,9 @@ export function EvolutionAtlasPage() {
               Math.abs((lineageOrder.get(b.lineageId) ?? 0) - currentCol)
             );
           });
-          setSelectedNodeId(candidateEpochNodes[0]!.id);
+          const nextNode = candidateEpochNodes[0]!;
+          setSelectedNodeId(nextNode.id);
+          scrollNodeIntoView(nextNode.id);
         }
         return;
       }
@@ -434,12 +778,16 @@ export function EvolutionAtlasPage() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    desktopInspectorOpen,
     effectiveSelectedId,
     handleResetFilters,
+    handleToggleDesktopInspector,
     handleToggleLineage,
     handleTriggerAction,
     hasActiveFilters,
     mobileInspectorOpen,
+    query,
+    scrollNodeIntoView,
     selectedNode,
     visibleNodes,
   ]);
@@ -479,7 +827,7 @@ export function EvolutionAtlasPage() {
             </div>
           </div>
 
-          {/* Search + Delta / Horizon Filter Controls */}
+          {/* Search + Delta / Horizon Filter Controls + Desktop Inspector Toggle */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative flex items-center">
               <Icon
@@ -499,10 +847,12 @@ export function EvolutionAtlasPage() {
               />
               {query ? (
                 <button
-                  aria-label={t(m.clearFilters)}
+                  aria-label={t(m.clearSearch)}
                   className="absolute right-2 inline-flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                  data-testid="evolution-clear-search"
                   data-voice-risk="confirm"
                   onClick={() => setQuery("")}
+                  title={t(m.clearSearch)}
                   type="button"
                 >
                   <Icon icon={Cancel01Icon} size={11} />
@@ -551,7 +901,7 @@ export function EvolutionAtlasPage() {
               <span>{t(m.filterHorizon)}</span>
             </button>
 
-            {hasActiveFilters ? (
+            {hasActiveFilters && visibleNodes.length > 0 ? (
               <Button
                 data-testid="evolution-reset-filters"
                 data-voice-risk="confirm"
@@ -562,26 +912,55 @@ export function EvolutionAtlasPage() {
                 {t(m.clearFilters)}
               </Button>
             ) : null}
+
+            <button
+              aria-label={
+                desktopInspectorOpen
+                  ? t(m.inspectorHideLabel)
+                  : t(m.inspectorShowLabel)
+              }
+              aria-pressed={desktopInspectorOpen}
+              className={cn(
+                "hidden h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none lg:inline-flex",
+                desktopInspectorOpen
+                  ? "border-app-border-strong bg-muted text-foreground"
+                  : "border-border bg-card text-muted-foreground hover:border-app-border-strong hover:text-foreground",
+              )}
+              data-testid="evolution-inspector-toggle"
+              onClick={handleToggleDesktopInspector}
+              title={
+                desktopInspectorOpen
+                  ? t(m.inspectorHideLabel)
+                  : t(m.inspectorShowLabel)
+              }
+              type="button"
+            >
+              <Icon icon={SidebarRightIcon} size={14} />
+              <span>{t(m.inspectorToggle)}</span>
+            </button>
           </div>
         </header>
 
-        {/* Main Split Workspace: Left Scrollable Strata Canvas + Right Specimen Inspector */}
+        {/* Main Split Workspace: Left Scrollable Strata Canvas + Collapsible Right Specimen Inspector */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <div className="workspace-scrollbar min-h-0 min-w-0 flex-1 space-y-5 overflow-y-auto px-4 pb-6 md:px-6">
-            <div className="pt-5">
+          <div className="workspace-scrollbar min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto px-4 pb-6 md:px-6">
+            <div className="pt-4">
               <EvolutionGenesisStrip
                 activeEpochId={selectedNode?.epochId}
+                activeNodeVersion={selectedNode?.version}
                 awakenedCount={awakenedCount}
                 currentVersionTag={currentVersionTag}
                 onJumpEpoch={handleJumpEpoch}
+                onSelectSpineTick={handleSelectSpineTick}
                 showHorizon={showHorizon}
                 totalLandedCount={totalLandedCount}
+                visibleEpochIds={visibleEpochIds}
               />
             </div>
 
-            {/* Responsive wrapping lineage chip filter bar (full labels at all desktop & mobile widths) */}
+            {/* Mobile-only wrapping lineage chip filter bar (desktop uses integrated sticky column headers) */}
             <div
-              className="flex flex-wrap items-center gap-1.5"
+              className="flex flex-wrap items-center gap-1.5 lg:hidden"
               data-testid="evolution-lineage-filter-bar"
             >
               <button
@@ -593,7 +972,7 @@ export function EvolutionAtlasPage() {
                     : "border-border bg-card text-muted-foreground hover:border-app-border-strong hover:text-foreground",
                 )}
                 data-testid="evolution-lineage-chip-all"
-                onClick={() => setActiveLineage(null)}
+                onClick={handleSelectAllLineages}
                 type="button"
               >
                 {t(m.filterAllLineages)}
@@ -622,12 +1001,6 @@ export function EvolutionAtlasPage() {
                       style={{ backgroundColor: lineage.svgStrokeVar }}
                     />
                     <span>{t(lineageTitleMessage(lineage.id))}</span>
-                    <kbd
-                      aria-hidden="true"
-                      className="hidden rounded border border-border bg-background px-1 font-mono text-[10px] text-muted-foreground tabular-nums lg:inline"
-                    >
-                      {lineage.shortcutKey}
-                    </kbd>
                   </button>
                 );
               })}
@@ -638,9 +1011,13 @@ export function EvolutionAtlasPage() {
                 activeLineage={activeLineage}
                 awakeningById={awakeningById}
                 causalClosure={causalClosure}
+                focusedPulseNodeId={focusedPulseNodeId}
+                onSelectAllLineages={handleSelectAllLineages}
                 onSelectNode={handleSelectNode}
                 onToggleLineage={handleToggleLineage}
                 registerEpochRef={registerEpochRef}
+                registerNodeRef={registerNodeRef}
+                scrollContainerRef={strataScrollRef}
                 selectedNodeId={effectiveSelectedId}
                 showHorizon={showHorizon}
                 visibleNodes={visibleNodes}
@@ -657,6 +1034,7 @@ export function EvolutionAtlasPage() {
                   {t(m.emptyFilterDescription)}
                 </p>
                 <Button
+                  data-testid="evolution-empty-reset"
                   data-voice-risk="confirm"
                   onClick={handleResetFilters}
                   size="compact"
@@ -685,14 +1063,19 @@ export function EvolutionAtlasPage() {
                   })
                 : { awakened: false, source: "none" }
             }
+            desktopOpen={desktopInspectorOpen}
             isLabEnabled={labs.isRawEnabled}
             isSimpleMode={labs.isSimpleMode}
             mobileOpen={mobileInspectorOpen}
             node={selectedNode}
+            onCloseDesktop={handleCloseDesktopInspector}
             onCloseMobile={() => setMobileInspectorOpen(false)}
-            onSelectNode={(id) => handleSelectNode(id, false)}
+            onSelectNode={handleSelectFromInspector}
             onToggleExplored={handleToggleExplored}
+            onTogglePinned={handleToggleInspectorPinned}
             onTriggerAction={handleTriggerAction}
+            onTriggerSecondaryAction={handleTriggerSecondaryAction}
+            pinned={inspectorPinned}
           />
         </div>
       </main>
