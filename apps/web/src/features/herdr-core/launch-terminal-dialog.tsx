@@ -407,7 +407,14 @@ export function LaunchTerminalDialog({
       ...(quick
         ? quick === "shell"
           ? {}
-          : { line: quick.commandLine }
+          : {
+              line:
+                isLocalMachine &&
+                quick.id !== "codex" &&
+                globalThis.crypto?.randomUUID
+                  ? `${quick.commandLine} --session-id ${globalThis.crypto.randomUUID()}`
+                  : quick.commandLine,
+            }
         : selectedTemplate
           ? {
               template: selectedTemplate,

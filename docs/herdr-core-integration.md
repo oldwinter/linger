@@ -129,6 +129,20 @@ The Daemon watcher (`internal/linger/herdrcore/watch.go`) subscribes via `events
 - **`agent_finished`**: Terminal completed work (`turn` advanced into `done` or `idle`, or status entered `done` from a non-`done` state). Never fires for a fresh terminal starting `idle` at `turn == 0`.
 - **`agent_error`**: Root status entered `error` (new `turn`, `status_ms`, or `msg`).
 
+### 5.3 Terminal conversations and Room Chat
+
+The [Herdr-style conversation view](https://alma.now/docs/features/herdr) follows one terminal. The owner can read its recent messages, expand a tool call, inspect a patch, or return to the live Terminal in one click. Taking over enables input to that same process. Room Chat owns shared messages and their history. Opening this view, reading a file, and answering here never create Room messages, start a Linger agent turn, or change the separate Question Card delivery flow below.
+
+The owner opts in on a screen read with `conversation_for=<created_ms>`. TeamHub relays this to the Computer. The Desktop local bridge uses the authenticated Daemon control socket for the same projection. The Daemon checks the address and creation time against `terminal.get` and resolves a session locally:
+
+- Claude Code uses a session UUID from the launch command or its foreground PID registry entry with a matching working directory.
+- Pi uses a unique session file for the supplied UUID in its project directory. Local quick launches of Claude Code and Pi supply a fresh UUID.
+- Codex uses a single open rollout file held by the foreground process on macOS or Linux.
+
+The reader never selects the newest file in a folder. Remote core addresses, ambiguous identity, unavailable files, unsupported storage formats, and older bridges fall back to the existing plain transcript. The reader projects up to 80 entries and 96 KiB of display fields from the last 512 KiB of JSONL, redacts common secrets, and skips reasoning and configuration records. Code and tool output remain untrusted text. The existing screen read stays available to show the current dialog.
+
+OSC 7501 identifies a blocked question or permission request but does not describe the assistant's menu items. The view shows the actual screen on demand and offers previous, next, confirm, and cancel controls. It never infers a choice from the wording. The client rechecks the prompt before dispatch. Updated bridges also check the terminal creation time, turn, and status timestamp before sending a guarded key. These are prechecks, not an atomic operation in the underlying core. For sign-in or unfamiliar prompts, use the live Terminal.
+
 ## 6. Answer Card Delivery
 
 When an owner answers a blocked-agent Question Card in Linger Web, Desktop, or Mobile, TeamHub delivers the answer through the Local Computer Daemon with strict at-most-once semantics (never retried after dispatch).

@@ -292,7 +292,7 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 	case "get":
 		return d.herdrCoreGet(callCtx, arguments), nil
 	case "read":
-		return d.herdrCoreRead(callCtx, arguments), nil
+		return d.herdrCoreRead(callCtx, agentID, arguments), nil
 	case "run":
 		return d.herdrCoreRun(callCtx, agentID, arguments), nil
 	case "send":
@@ -451,11 +451,12 @@ func (d *Daemon) herdrCoreGet(ctx context.Context, arguments json.RawMessage) ma
 	return map[string]any{"terminal": serializeHerdrCoreTerminal(term)}
 }
 
-func (d *Daemon) herdrCoreRead(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreRead(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
-		Address  string `json:"address"`
-		Terminal string `json:"terminal"`
-		Lines    uint   `json:"lines"`
+		Address         string `json:"address"`
+		Terminal        string `json:"terminal"`
+		Lines           uint   `json:"lines"`
+		ConversationFor uint64 `json:"conversation_for"`
 	}
 	if !decodes(arguments, &req) {
 		return map[string]any{"status": "invalid_arguments", "detail": "Invalid read arguments"}
@@ -474,12 +475,37 @@ func (d *Daemon) herdrCoreRead(ctx context.Context, arguments json.RawMessage) m
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"text":     res.Text,
 		"complete": res.Complete,
 		"how":      res.How,
 		"why":      derefString(res.Why),
 	}
+	if agentID == ownerHerdrCoreAgentID && req.ConversationFor > 0 {
+		if conversation := d.TerminalConversation(ctx, address, req.ConversationFor); conversation != nil {
+			out["conversation"] = conversation
+		}
+	}
+	return out
+}
+
+// TerminalConversation serves the owner-only control socket and owner-scoped terminal reads.
+// Never resolve a remote core's PID, a recycled address or a caller-provided path on this host.
+func (d *Daemon) TerminalConversation(ctx context.Context, address string, createdMS uint64) *herdrcore.Conversation {
+	if d.herdrCore == nil || address == "" || strings.Contains(address, "/") || createdMS == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
+	if err != nil || term.Address != address || term.CreatedMS != createdMS {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	return herdrcore.ReadConversation(ctx, home, term)
 }
 
 func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
@@ -676,6 +702,11 @@ func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) m
 		Address  string   `json:"address"`
 		Terminal string   `json:"terminal"`
 		Keys     []string `json:"keys"`
+		Blocked  *struct {
+			CreatedMS uint64 `json:"created_ms"`
+			Turn      uint64 `json:"turn"`
+			StatusMS  uint64 `json:"status_ms"`
+		} `json:"blocked"`
 	}
 	if !decodes(arguments, &req) {
 		return map[string]any{"status": "invalid_arguments", "detail": "Invalid keys arguments"}
@@ -694,6 +725,16 @@ func (d *Daemon) herdrCoreKeys(ctx context.Context, arguments json.RawMessage) m
 			return map[string]any{"status": "invalid_arguments", "detail": "each key must be 1 to 64 characters"}
 		}
 		cleaned[i] = trimmed
+	}
+	if guard := req.Blocked; guard != nil {
+		term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
+		if err != nil {
+			return herdrCoreBlockedCASReadError(err)
+		}
+		if term.State != herdrcore.TerminalStateLive || term.Status == nil || term.Status.State != herdrcore.StatusBlocked ||
+			term.CreatedMS != guard.CreatedMS || term.Turn != guard.Turn || term.StatusMS == nil || *term.StatusMS != guard.StatusMS {
+			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "The blocked prompt changed"}
+		}
 	}
 	res, err := d.herdrCore.TerminalKeys(ctx, herdrcore.TerminalKeysParams{
 		Terminal: address,

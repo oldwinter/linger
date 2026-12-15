@@ -1026,6 +1026,38 @@ func (f *fakeOwnerHerdrCoreCaller) CallLocalComputerHerdrCore(_ context.Context,
 	return map[string]any{"terminal": map[string]any{"address": call.Arguments["address"]}}, nil
 }
 
+func TestHerdrCoreConversationReadAndGuardedKeys(t *testing.T) {
+	now := time.Now().UTC()
+	caller := &fakeOwnerHerdrCoreCaller{result: map[string]any{"text": "screen", "conversation": map[string]any{"agent": "pi"}}}
+	a := &App{
+		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		localComputers: caller,
+		localComputerGetter: func(context.Context, string) (agentruntimestate.LocalComputer, error) {
+			return agentruntimestate.LocalComputer{ComputerID: "comp-1", Status: "online", LastSeenAt: &now,
+				Owner: agentruntimestate.LocalComputerOwner{TenantID: "tenant_hc", OwnerActorID: "actor_hc"}}, nil
+		},
+	}
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		c.Set("request_id", "req-herdr-read")
+		c.Set(principalKey, testPrincipal("acct_hc", "tenant_hc", "actor_hc", "tok_hc_read", now.Add(time.Hour)))
+	})
+	engine.GET("/:computerId/read", a.readHerdrCoreTerminal)
+	engine.POST("/:computerId/keys", a.sendHerdrCoreTerminalKeys)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/comp-1/read?address=t1&conversation_for=314", nil))
+	if rec.Code != http.StatusOK || caller.lastCall.Arguments["conversation_for"] != int64(314) || !strings.Contains(rec.Body.String(), `"conversation"`) {
+		t.Fatalf("read %d %s %+v", rec.Code, rec.Body.String(), caller.lastCall)
+	}
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/comp-1/keys", strings.NewReader(`{"address":"t1","keys":["esc"],"blocked":{"created_ms":314,"turn":2,"status_ms":900}}`))
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || caller.lastCall.ToolName != "keys" || caller.lastCall.Arguments["blocked"] == nil {
+		t.Fatalf("keys %d %s %+v", rec.Code, rec.Body.String(), caller.lastCall)
+	}
+}
+
 func TestLabelHerdrCoreTerminalValidatesAndForwardsNormalizedLabels(t *testing.T) {
 	now := time.Now().UTC()
 	p := testPrincipal("acct_hc_lbl", "tenant_hc_lbl", "actor_hc_lbl", "tok_hc_lbl", time.Now().Add(time.Hour))

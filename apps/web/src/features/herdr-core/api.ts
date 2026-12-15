@@ -97,6 +97,7 @@ export interface HerdrCoreClient {
     address: string,
     lines?: number,
     signal?: AbortSignal,
+    conversationFor?: number,
   ): Promise<HerdrCoreReadResponse>;
   launchTerminal(
     input: HerdrCoreLaunchRequest,
@@ -457,19 +458,22 @@ export function createHerdrCoreClient(
             query: { address },
             signal,
           }),
-    readTerminal: (address, lines = 120, signal) =>
+    readTerminal: (address, lines = 120, signal, conversationFor) =>
       teamHubApi
         ? runTeamHub<HerdrCoreReadResponse>(() =>
             teamHubApi.GET(
               "/api/v1/computers/{computerId}/herdr-core/terminal/read",
               {
-                params: { path: { computerId }, query: { address, lines } },
+                params: {
+                  path: { computerId },
+                  query: { address, lines, conversation_for: conversationFor },
+                },
                 signal,
               },
             ),
           )
         : requestJson<HerdrCoreReadResponse>("/terminal/read", {
-            query: { address, lines },
+            query: { address, lines, conversation_for: conversationFor },
             signal,
           }),
     launchTerminal: (input) =>
@@ -534,7 +538,11 @@ export function createHerdrCoreClient(
               "/api/v1/computers/{computerId}/herdr-core/terminal/keys",
               {
                 params: { path: { computerId } },
-                body: { address: input.address, keys: [...input.keys] },
+                body: {
+                  address: input.address,
+                  keys: [...input.keys],
+                  blocked: input.blocked,
+                },
               },
             ),
           )

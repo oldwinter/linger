@@ -1335,6 +1335,10 @@ func (c *controlController) RuntimeExecutable(runtimeKind string) string {
 	return ""
 }
 
+func (c *controlController) TerminalConversation(ctx context.Context, address string, createdMS uint64) any {
+	return c.daemon.TerminalConversation(ctx, address, createdMS)
+}
+
 func (c *controlController) Runners(ctx context.Context) (any, error) {
 	return c.assignments.List(ctx)
 }

@@ -27,6 +27,7 @@ export interface HerdrCoreBridgeModuleOptions {
   readonly port?: number;
   readonly stateDir?: string;
   readonly detectorDeps?: HerdrCoreDetectorDeps;
+  readonly requestDaemon?: import("../local-vaults.js").DaemonControlRequester;
   readonly openPath?: (directoryPath: string) => Promise<string>;
   readonly openWithXdg?: (directoryPath: string) => Promise<void>;
   readonly runAppCommand?: (
@@ -82,6 +83,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
       const bridge = new HerdrCoreLocalBridge({
         port: this.#options.port,
         detectorDeps: this.#options.detectorDeps,
+        requestDaemon: this.#options.requestDaemon,
         worktreeService,
         getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
         log: ctx.log,
@@ -106,6 +108,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
       const bridge = new HerdrCoreLocalBridge({
         port: this.#options.port,
         detectorDeps: this.#options.detectorDeps,
+        requestDaemon: this.#options.requestDaemon,
         worktreeService: this.#worktreeService,
         getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
         log: this.#ctx.log,

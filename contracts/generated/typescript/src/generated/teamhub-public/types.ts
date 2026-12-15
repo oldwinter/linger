@@ -21920,11 +21920,24 @@ export interface components {
     HerdrCoreTerminalDeleteResponse: {
       removed: boolean;
     };
+    HerdrCoreConversation: {
+      /** @enum {string} */
+      agent: "claude" | "codex" | "pi";
+      entries: {
+        id: string;
+        /** @enum {string} */
+        kind: "user" | "assistant" | "tool" | "diff" | "code";
+        text: string;
+        name?: string;
+        result?: string;
+      }[];
+    };
     HerdrCoreTerminalReadResponse: {
       text: string;
       complete: boolean;
       how: string;
       why: string;
+      conversation?: components["schemas"]["HerdrCoreConversation"];
     };
     HerdrCoreTerminalSendRequest: {
       address: string;
@@ -21952,6 +21965,15 @@ export interface components {
     HerdrCoreTerminalKeysRequest: {
       address: string;
       keys: string[];
+      /** @description Verify the same live blocked prompt before pressing a selection key. */
+      blocked?: {
+        /** Format: int64 */
+        created_ms: number;
+        /** Format: int64 */
+        turn: number;
+        /** Format: int64 */
+        status_ms: number;
+      };
     };
     HerdrCoreTerminalKeysResponse: {
       status: string;
@@ -38948,6 +38970,8 @@ export interface operations {
       query: {
         address: string;
         lines?: number;
+        /** @description Opt in to a coding assistant timeline for this terminal creation timestamp (created_ms). */
+        conversation_for?: number;
       };
       header?: never;
       path: {

@@ -1,0 +1,258 @@
+package herdrcore
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+// Conversation is a bounded display projection. Native records, instructions,
+// reasoning, environment and session paths never cross the owner boundary.
+type Conversation struct {
+	Agent   string              `json:"agent"`
+	Entries []ConversationEntry `json:"entries"`
+}
+
+type ConversationEntry struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Text   string `json:"text"`
+	Name   string `json:"name,omitempty"`
+	Result string `json:"result,omitempty"`
+}
+
+const conversationTail = 512 << 10
+
+var claudeProjectUnsafe = regexp.MustCompile("[^a-zA-Z0-9]")
+
+// ReadConversation only follows a session ID or an open rollout belonging to
+// this terminal. Two panes may be working in the same folder at the same time.
+func ReadConversation(ctx context.Context, home string, term Terminal) *Conversation {
+	if ctx.Err() != nil || strings.Contains(term.Address, "/") || !filepath.IsAbs(term.Cwd) {
+		return nil
+	}
+	agent, id := terminalAgent(term)
+	cwd := term.Cwd
+	if fg := term.Foreground; fg != nil && filepath.IsAbs(fg.Cwd) {
+		// The assistant may have resolved a symlink in the launch directory.
+		cwd = fg.Cwd
+	}
+	var dir, name string
+	switch agent {
+	case "claude":
+		dir = filepath.Join(home, ".claude", "projects", claudeProjectUnsafe.ReplaceAllString(cwd, "-"))
+		if id == "" && term.Foreground != nil && term.Foreground.PID > 0 {
+			id = claudeSession(home, term.Foreground.PID, cwd)
+		}
+		if !validSessionID(id) {
+			return nil
+		}
+		name = id + ".jsonl"
+	case "pi":
+		if !validSessionID(id) {
+			return nil
+		}
+		project := strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(strings.TrimLeft(cwd, "/\\"))
+		dir = filepath.Join(home, ".pi", "agent", "sessions", "--"+project+"--")
+		name = uniqueSessionFile(dir, "_"+id+".jsonl")
+	case "codex":
+		if term.Foreground == nil || term.Foreground.PID <= 0 {
+			return nil
+		}
+		dir = filepath.Join(home, ".codex", "sessions")
+		name = openRollout(ctx, dir, term.Foreground.PID)
+	default:
+		return nil
+	}
+	if name == "" || ctx.Err() != nil {
+		return nil
+	}
+	f := openSession(dir, name)
+	if f == nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return nil
+	}
+	// Read a fixed snapshot; a writer may be appending a partial last record.
+	start := max(0, info.Size()-conversationTail)
+	tail, err := io.ReadAll(io.NewSectionReader(f, start, info.Size()-start))
+	if err != nil {
+		return nil
+	}
+	if start > 0 {
+		_, rest, found := bytes.Cut(tail, []byte{'\n'})
+		if !found {
+			return nil
+		}
+		start += int64(len(tail) - len(rest))
+		tail = rest
+	}
+	return projectConversation(ctx, agent, tail, start)
+}
+
+func terminalAgent(term Terminal) (string, string) {
+	argv := term.Argv
+	// hc stores line launches as [shell, -c, line]. Only accept the exact
+	// launcher form, never interpret arbitrary shell syntax.
+	if len(argv) == 3 && (argv[1] == "-c" || argv[1] == "-lc") {
+		argv = strings.Fields(argv[2])
+		if len(argv) != 3 || argv[1] != "--session-id" {
+			argv = nil
+		}
+	}
+	agent := ""
+	if len(argv) > 0 {
+		agent = strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
+	}
+	if fg := term.Foreground; fg != nil {
+		name := strings.TrimSuffix(filepath.Base(fg.Name), ".exe")
+		if name == "claude" || name == "pi" || name == "codex" {
+			if name != agent || len(argv) < 2 {
+				argv = fg.Argv
+			}
+			agent = name
+		} else if name != "node" && name != "bun" && (term.Status == nil || term.Status.App == "") {
+			agent, argv = "", nil
+		}
+	}
+	if term.Status != nil {
+		switch strings.ToLower(term.Status.App) {
+		case "claude", "claude-code", "claude code":
+			agent = "claude"
+		case "codex", "pi":
+			agent = strings.ToLower(term.Status.App)
+		}
+	}
+	for i, arg := range argv {
+		if i+1 < len(argv) && (arg == "--session-id" || (agent == "claude" && arg == "--resume") || (agent == "pi" && arg == "--session")) {
+			return agent, argv[i+1]
+		}
+	}
+	return agent, ""
+}
+
+func validSessionID(id string) bool {
+	return len(id) == 36 && uuid.Validate(id) == nil
+}
+
+func openSession(dir, name string) *os.File {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	info, err := root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil
+	}
+	if actual, err := f.Stat(); err != nil || !os.SameFile(info, actual) {
+		f.Close()
+		return nil
+	}
+	return f
+}
+
+func claudeSession(home string, pid int32, cwd string) string {
+	f := openSession(filepath.Join(home, ".claude", "sessions"), strconv.Itoa(int(pid))+".json")
+	if f == nil {
+		return ""
+	}
+	defer f.Close()
+	var meta struct {
+		SessionID string
+		Cwd       string
+		PID       int32
+	}
+	if json.NewDecoder(io.LimitReader(f, 16<<10)).Decode(&meta) != nil || meta.PID != pid || meta.Cwd != cwd {
+		return ""
+	}
+	return meta.SessionID
+}
+
+func uniqueSessionFile(dir, suffix string) string {
+	f, err := os.Open(dir)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(4097)
+	if err != nil || len(names) > 4096 {
+		return ""
+	}
+	match := ""
+	for _, name := range names {
+		if strings.HasSuffix(name, suffix) {
+			if match != "" {
+				return ""
+			}
+			match = name
+		}
+	}
+	return match
+}
+
+// The Codex CLI keeps its JSONL writer open. Match exactly one file held by
+// the foreground PID instead of guessing from timestamps or scanning history.
+func openRollout(ctx context.Context, dir string, pid int32) string {
+	var paths []string
+	process := strconv.Itoa(int(pid))
+	switch runtime.GOOS {
+	case "darwin":
+		cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-p", process, "-F0n")
+		out, err := cmd.Output()
+		if err != nil {
+			return ""
+		}
+		for _, field := range strings.Split(string(out), "\x00") {
+			if name, ok := strings.CutPrefix(field, "n/"); ok {
+				paths = append(paths, "/"+name)
+			}
+		}
+	case "linux":
+		fdDir := filepath.Join("/proc", process, "fd")
+		files, err := os.ReadDir(fdDir)
+		if err != nil || len(files) > 4096 {
+			return ""
+		}
+		for _, file := range files {
+			if ctx.Err() != nil {
+				return ""
+			}
+			if name, err := os.Readlink(filepath.Join(fdDir, file.Name())); err == nil {
+				paths = append(paths, name)
+			}
+		}
+	}
+	match := ""
+	for _, path := range paths {
+		if !strings.HasPrefix(filepath.Base(path), "rollout-") || !strings.HasSuffix(path, ".jsonl") {
+			continue
+		}
+		name, err := filepath.Rel(dir, path)
+		if err != nil || !filepath.IsLocal(name) {
+			continue
+		}
+		if match != "" && name != match {
+			return ""
+		}
+		match = name
+	}
+	return match
+}

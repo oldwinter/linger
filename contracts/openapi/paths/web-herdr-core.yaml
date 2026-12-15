@@ -298,6 +298,14 @@ terminalRead:
           minimum: 1
           maximum: 5000
           default: 120
+      - name: conversation_for
+        in: query
+        required: false
+        description: Opt in to a coding assistant timeline for this terminal creation timestamp (created_ms).
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
     responses:
       "200":
         description: Terminal screen text and read metadata.

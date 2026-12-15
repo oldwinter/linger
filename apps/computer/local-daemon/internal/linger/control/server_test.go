@@ -481,3 +481,45 @@ func TestControlDrainEndpoint(t *testing.T) {
 		t.Fatalf("invalid payload status=%d, want 400", resp.Status)
 	}
 }
+
+type conversationController struct{ *fakeController }
+
+func (c *conversationController) TerminalConversation(_ context.Context, address string, created uint64) any {
+	return map[string]any{"address": address, "created_ms": created}
+}
+
+func TestTerminalConversationControlIdentity(t *testing.T) {
+	server, err := New(controlTestDirectory(t), &conversationController{&fakeController{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+	client := localHTTPClient(server.socketPath)
+	for _, tc := range []struct {
+		query  string
+		status int
+	}{
+		{"?address=t1", 400},
+		{"?created_ms=123", 400},
+		{"?address=t1&created_ms=123", 200},
+	} {
+		response, err := client.Get("http://unix/herdr-core/conversation" + tc.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var envelope struct {
+			Data struct {
+				Address string
+				Created uint64 `json:"created_ms"`
+			}
+		}
+		err = json.NewDecoder(response.Body).Decode(&envelope)
+		response.Body.Close()
+		if err != nil || response.StatusCode != tc.status || (tc.status == 200 && (envelope.Data.Address != "t1" || envelope.Data.Created != 123)) {
+			t.Fatalf("query %s: got %d %+v %v", tc.query, response.StatusCode, envelope, err)
+		}
+	}
+}

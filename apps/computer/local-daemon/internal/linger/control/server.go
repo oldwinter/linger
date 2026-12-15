@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -187,6 +188,28 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	ctx := request.Context()
 	switch request.URL.Path {
+	case "/herdr-core/conversation":
+		if request.Method != http.MethodGet {
+			writeMethod(writer)
+			return
+		}
+		if !requireEmptyBody(writer, request) {
+			return
+		}
+		controller, ok := s.controller.(interface {
+			TerminalConversation(context.Context, string, uint64) any
+		})
+		if !ok {
+			http.NotFound(writer, request)
+			return
+		}
+		query := request.URL.Query()
+		created, err := strconv.ParseUint(query.Get("created_ms"), 10, 64)
+		if err != nil || created == 0 || query.Get("address") == "" {
+			writeError(writer, http.StatusBadRequest, "invalid_request", "Terminal identity is required")
+			return
+		}
+		writeResult(writer, controller.TerminalConversation(ctx, query.Get("address"), created), nil)
 	case "/status":
 		if request.Method != http.MethodGet {
 			writeMethod(writer)

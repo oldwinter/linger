@@ -96,6 +96,7 @@ import { buildV2HealthProbes } from "./v2-runtime-helpers.js";
 import { createV2DatabaseBackupHooks } from "./v2-db-backup.js";
 import { createFailedServiceLogReader } from "./v2-service-logs.js";
 import { storageHosts } from "./vault-mirror-storage.js";
+import { createDaemonControlRequester } from "./local-vaults.js";
 import * as localVaultsWiring from "./local-vaults-wiring.js";
 import {
   LocalServerModule,
@@ -690,6 +691,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   daemonRef.current = daemon;
   const power = new PowerGuardModule(electronPower());
   const herdrCoreBridge = new HerdrCoreBridgeModule({
+    requestDaemon: createDaemonControlRequester(() =>
+      path.join(daemonDirectory, "state"),
+    ),
     stateDir: path.join(userData, "worktrees"),
     openPath: (directoryPath) => shell.openPath(directoryPath),
     ...(process.platform === "linux" ? { openWithXdg } : {}),

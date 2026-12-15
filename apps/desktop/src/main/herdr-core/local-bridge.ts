@@ -91,6 +91,7 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly maxSessions?: number;
   readonly getAllowedOrigin?: () => string | undefined;
   readonly detectorDeps?: HerdrCoreDetectorDeps;
+  readonly requestDaemon?: import("../local-vaults.js").DaemonControlRequester;
   readonly dialTargetOverride?: () => HerdrCoreDialTarget;
   readonly worktreeService?: HerdrCoreWorktreePort;
   readonly log?: Logger;
@@ -1458,10 +1459,41 @@ export class HerdrCoreLocalBridge {
           return;
         }
         const lines = parsePositiveInt(query.get("lines"), 120, 0, 10_000);
-        const readResult = await callHerdrCoreRpc(target, "terminal.read", {
-          terminal: address,
-          lines,
-        });
+        const readResult = await callHerdrCoreRpc<Record<string, unknown>>(
+          target,
+          "terminal.read",
+          {
+            terminal: address,
+            lines,
+          },
+        );
+        const created = Number(query.get("conversation_for"));
+        const requestDaemon = this.#options.requestDaemon;
+        if (
+          requestDaemon &&
+          !address.includes("/") &&
+          Number.isSafeInteger(created) &&
+          created > 0
+        ) {
+          // The daemon resolves the terminal independently. An offline or
+          // older daemon must never turn a readable screen into an error.
+          const identity = new URLSearchParams({
+            address,
+            created_ms: String(created),
+          });
+          const response = await requestDaemon(
+            "GET",
+            `/herdr-core/conversation?${identity}`,
+          ).catch(() => null);
+          if (response?.status === 200) {
+            const envelope = response.body as {
+              ok?: boolean;
+              data?: unknown;
+            } | null;
+            if (envelope?.ok && envelope.data)
+              readResult.conversation = envelope.data;
+          }
+        }
         writeJson(res, 200, readResult, extraHeaders);
         return;
       }
@@ -1590,6 +1622,32 @@ export class HerdrCoreLocalBridge {
             extraHeaders,
           );
           return;
+        }
+        if (body.data.blocked !== undefined) {
+          const guard = body.data.blocked as Record<string, unknown> | null;
+          const current = await callHerdrCoreRpc<HerdrCoreTerminal>(
+            target,
+            "terminal.get",
+            { terminal: address },
+          );
+          if (
+            !guard ||
+            current.state !== "live" ||
+            terminalStatusWord(current) !== "blocked" ||
+            current.created_ms !== guard.created_ms ||
+            current.turn !== guard.turn ||
+            typeof current.status_ms !== "number" ||
+            current.status_ms !== guard.status_ms
+          ) {
+            writeError(
+              res,
+              409,
+              "CONFLICT",
+              "The blocked prompt changed.",
+              extraHeaders,
+            );
+            return;
+          }
         }
         const result = await callHerdrCoreRpc(target, "terminal.keys", {
           terminal: address,

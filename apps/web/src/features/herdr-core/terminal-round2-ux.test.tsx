@@ -589,7 +589,7 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
       expect(onLaunch).toHaveBeenLastCalledWith(
         {
           cwd: "/Users/alice/Documents",
-          line: "claude",
+          line: expect.stringMatching(/^claude --session-id [a-f0-9-]{36}$/u),
         },
         { interactive: true },
       ),
@@ -604,7 +604,7 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
       expect(onLaunch).toHaveBeenLastCalledWith(
         {
           cwd: "/Users/alice/Documents",
-          line: "pi",
+          line: expect.stringMatching(/^pi --session-id [a-f0-9-]{36}$/u),
         },
         { interactive: true },
       ),
@@ -715,7 +715,16 @@ describe("Launcher and attach regressions", () => {
       fireEvent.change(input, { target: { value: "/repos/local" } });
       fireEvent.click(button);
       expect(launch).toHaveBeenLastCalledWith(
-        { ...program, worktree: { repo_path: "/repos/local" } },
+        {
+          ...(line === "pi" || line === "claude"
+            ? {
+                line: expect.stringMatching(
+                  new RegExp(`^${line} --session-id [a-f0-9-]{36}$`, "u"),
+                ),
+              }
+            : program),
+          worktree: { repo_path: "/repos/local" },
+        },
         { interactive: true },
       );
       fireEvent.click(screen.getByLabelText("Machine"));

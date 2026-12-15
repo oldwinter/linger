@@ -53,6 +53,12 @@ export function terminalCurrentCwd(terminal: HerdrCoreTerminal): string {
   );
 }
 
+export function reportsCodingAssistant(terminal?: HerdrCoreTerminal) {
+  return ["claude", "claude code", "claude-code", "codex", "pi"].includes(
+    terminal?.status?.app?.toLowerCase() ?? "",
+  );
+}
+
 export function terminalStatusWord(
   terminal: Pick<HerdrCoreTerminal, "status">,
 ): string | null {

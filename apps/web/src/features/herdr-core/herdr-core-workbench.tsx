@@ -69,6 +69,7 @@ import {
   filterTerminals,
   flattenTerminalTree,
   parseHerdrAppDoc,
+  reportsCodingAssistant,
   terminalCurrentCwd,
   terminalDisplayName,
   terminalStatusWord,
@@ -1176,7 +1177,11 @@ export function HerdrCoreWorkbench({
                         onClick={() => setViewMode("light")}
                         type="button"
                       >
-                        {t(m.lightMode)}
+                        {t(
+                          reportsCodingAssistant(selectedTerminal)
+                            ? m.conversationTitle
+                            : m.lightMode,
+                        )}
                       </button>
                       {selectedTerminal.state === "live" ? (
                         <button
@@ -1190,7 +1195,11 @@ export function HerdrCoreWorkbench({
                           onClick={() => setViewMode("interactive")}
                           type="button"
                         >
-                          {t(m.interactiveMode)}
+                          {t(
+                            reportsCodingAssistant(selectedTerminal)
+                              ? m.paneViewTerminal
+                              : m.interactiveMode,
+                          )}
                         </button>
                       ) : null}
                       {!simple ? (

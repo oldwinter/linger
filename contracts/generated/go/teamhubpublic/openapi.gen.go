@@ -4925,6 +4925,54 @@ func (e HelperSimilarMatchMatchReason) Valid() bool {
 	}
 }
 
+// Defines values for HerdrCoreConversationAgent.
+const (
+	HerdrCoreConversationAgentClaude HerdrCoreConversationAgent = "claude"
+	HerdrCoreConversationAgentCodex  HerdrCoreConversationAgent = "codex"
+	HerdrCoreConversationAgentPi     HerdrCoreConversationAgent = "pi"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationAgent enum.
+func (e HerdrCoreConversationAgent) Valid() bool {
+	switch e {
+	case HerdrCoreConversationAgentClaude:
+		return true
+	case HerdrCoreConversationAgentCodex:
+		return true
+	case HerdrCoreConversationAgentPi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreConversationEntriesKind.
+const (
+	HerdrCoreConversationAssistant HerdrCoreConversationEntriesKind = "assistant"
+	HerdrCoreConversationCode      HerdrCoreConversationEntriesKind = "code"
+	HerdrCoreConversationDiff      HerdrCoreConversationEntriesKind = "diff"
+	HerdrCoreConversationTool      HerdrCoreConversationEntriesKind = "tool"
+	HerdrCoreConversationUser      HerdrCoreConversationEntriesKind = "user"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationEntriesKind enum.
+func (e HerdrCoreConversationEntriesKind) Valid() bool {
+	switch e {
+	case HerdrCoreConversationAssistant:
+		return true
+	case HerdrCoreConversationCode:
+		return true
+	case HerdrCoreConversationDiff:
+		return true
+	case HerdrCoreConversationTool:
+		return true
+	case HerdrCoreConversationUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HerdrCoreTerminalState.
 const (
 	HerdrCoreTerminalStateFinished HerdrCoreTerminalState = "finished"
@@ -22031,6 +22079,24 @@ type HelperSimilarMatch struct {
 // HelperSimilarMatchMatchReason defines model for HelperSimilarMatch.MatchReason.
 type HelperSimilarMatchMatchReason string
 
+// HerdrCoreConversation defines model for HerdrCoreConversation.
+type HerdrCoreConversation struct {
+	Agent   HerdrCoreConversationAgent `json:"agent"`
+	Entries []struct {
+		Id     string                           `json:"id"`
+		Kind   HerdrCoreConversationEntriesKind `json:"kind"`
+		Name   *string                          `json:"name,omitempty"`
+		Result *string                          `json:"result,omitempty"`
+		Text   string                           `json:"text"`
+	} `json:"entries"`
+}
+
+// HerdrCoreConversationAgent defines model for HerdrCoreConversation.Agent.
+type HerdrCoreConversationAgent string
+
+// HerdrCoreConversationEntriesKind defines model for HerdrCoreConversation.Entries.Kind.
+type HerdrCoreConversationEntriesKind string
+
 // HerdrCoreCreateTerminalRequest defines model for HerdrCoreCreateTerminalRequest.
 type HerdrCoreCreateTerminalRequest struct {
 	Argv     *[]string          `json:"argv,omitempty"`
@@ -22181,8 +22247,15 @@ type HerdrCoreTerminalInterruptResponse struct {
 
 // HerdrCoreTerminalKeysRequest defines model for HerdrCoreTerminalKeysRequest.
 type HerdrCoreTerminalKeysRequest struct {
-	Address string   `json:"address"`
-	Keys    []string `json:"keys"`
+	Address string `json:"address"`
+
+	// Blocked Verify the same live blocked prompt before pressing a selection key.
+	Blocked *struct {
+		CreatedMs int64 `json:"created_ms"`
+		StatusMs  int64 `json:"status_ms"`
+		Turn      int64 `json:"turn"`
+	} `json:"blocked,omitempty"`
+	Keys []string `json:"keys"`
 }
 
 // HerdrCoreTerminalKeysResponse defines model for HerdrCoreTerminalKeysResponse.
@@ -22222,10 +22295,11 @@ type HerdrCoreTerminalPutResponse struct {
 
 // HerdrCoreTerminalReadResponse defines model for HerdrCoreTerminalReadResponse.
 type HerdrCoreTerminalReadResponse struct {
-	Complete bool   `json:"complete"`
-	How      string `json:"how"`
-	Text     string `json:"text"`
-	Why      string `json:"why"`
+	Complete     bool                   `json:"complete"`
+	Conversation *HerdrCoreConversation `json:"conversation,omitempty"`
+	How          string                 `json:"how"`
+	Text         string                 `json:"text"`
+	Why          string                 `json:"why"`
 }
 
 // HerdrCoreTerminalResponse defines model for HerdrCoreTerminalResponse.
@@ -34334,6 +34408,9 @@ type GetHerdrCoreTerminalParams struct {
 type ReadHerdrCoreTerminalParams struct {
 	Address string `form:"address" json:"address"`
 	Lines   *int   `form:"lines,omitempty" json:"lines,omitempty"`
+
+	// ConversationFor Opt in to a coding assistant timeline for this terminal creation timestamp (created_ms).
+	ConversationFor *int64 `form:"conversation_for,omitempty" json:"conversation_for,omitempty"`
 }
 
 // ListHerdrCoreTerminalsParams defines parameters for ListHerdrCoreTerminals.

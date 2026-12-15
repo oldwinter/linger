@@ -266,6 +266,45 @@ components:
         why:
           type: string
           maxLength: 500
+        conversation:
+          $ref: "#/components/schemas/HerdrCoreConversation"
+    HerdrCoreConversation:
+      type: object
+      additionalProperties: false
+      required: [agent, entries]
+      properties:
+        agent:
+          type: string
+          enum: [claude, codex, pi]
+          x-enum-varnames:
+            - HerdrCoreConversationAgentClaude
+            - HerdrCoreConversationAgentCodex
+            - HerdrCoreConversationAgentPi
+        entries:
+          type: array
+          maxItems: 80
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, kind, text]
+            properties:
+              id:
+                type: string
+              kind:
+                type: string
+                enum: [user, assistant, tool, diff, code]
+                x-enum-varnames:
+                  - HerdrCoreConversationUser
+                  - HerdrCoreConversationAssistant
+                  - HerdrCoreConversationTool
+                  - HerdrCoreConversationDiff
+                  - HerdrCoreConversationCode
+              text:
+                type: string
+              name:
+                type: string
+              result:
+                type: string
     HerdrCoreCreateTerminalRequest:
       type: object
       additionalProperties: false
@@ -378,6 +417,21 @@ components:
             type: string
             minLength: 1
             maxLength: 64
+        blocked:
+          description: Verify the same live blocked prompt before pressing a selection key.
+          type: object
+          additionalProperties: false
+          required: [created_ms, turn, status_ms]
+          properties:
+            created_ms:
+              type: integer
+              format: int64
+            turn:
+              type: integer
+              format: int64
+            status_ms:
+              type: integer
+              format: int64
     HerdrCoreTerminalKeysResponse:
       type: object
       additionalProperties: false

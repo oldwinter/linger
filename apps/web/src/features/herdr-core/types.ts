@@ -1,3 +1,8 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+
+export type HerdrCoreConversation =
+  components["schemas"]["HerdrCoreConversation"];
+
 export type HerdrCoreTerminalStatusWord =
   | "idle"
   | "working"
@@ -264,6 +269,7 @@ export interface HerdrCoreTerminalResponse {
 }
 
 export interface HerdrCoreReadResponse {
+  readonly conversation?: HerdrCoreConversation;
   readonly text: string;
   readonly complete: boolean;
   readonly how?: string | null;
@@ -304,6 +310,7 @@ export interface HerdrCoreSendResponse {
 }
 
 export interface HerdrCoreKeysRequest {
+  readonly blocked?: components["schemas"]["HerdrCoreTerminalKeysRequest"]["blocked"];
   readonly address: string;
   readonly keys: readonly string[];
 }

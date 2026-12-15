@@ -430,10 +430,11 @@ func (a *App) readHerdrCoreTerminal(c *gin.Context) {
 		}
 		lines = *params.Lines
 	}
-	result, ok := a.callOwnerHerdrCore(c, "read", map[string]any{
-		"address": strings.TrimSpace(params.Address),
-		"lines":   lines,
-	}, 0)
+	args := map[string]any{"address": strings.TrimSpace(params.Address), "lines": lines}
+	if params.ConversationFor != nil && *params.ConversationFor > 0 {
+		args["conversation_for"] = *params.ConversationFor
+	}
+	result, ok := a.callOwnerHerdrCore(c, "read", args, 0)
 	if !ok {
 		return
 	}
@@ -564,10 +565,11 @@ func (a *App) sendHerdrCoreTerminalKeys(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "address and 1 to 128 keys are required")
 		return
 	}
-	result, ok := a.callOwnerHerdrCore(c, "keys", map[string]any{
-		"address": strings.TrimSpace(request.Address),
-		"keys":    request.Keys,
-	}, 0)
+	args := map[string]any{"address": strings.TrimSpace(request.Address), "keys": request.Keys}
+	if request.Blocked != nil {
+		args["blocked"] = request.Blocked
+	}
+	result, ok := a.callOwnerHerdrCore(c, "keys", args, 0)
 	if !ok {
 		return
 	}
