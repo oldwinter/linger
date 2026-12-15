@@ -512,6 +512,7 @@ export function MinimalResourceView({
         <button
           aria-expanded={coreExpanded}
           className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+          data-voice-close
           onClick={() => setCoreExpanded((prev) => !prev)}
           type="button"
         >

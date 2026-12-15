@@ -113,6 +113,7 @@ export function MemoryPressureBanner({
         <button
           aria-label={t(m.bannerDismiss)}
           className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md opacity-75 hover:opacity-100"
+          data-voice-close
           onClick={() => setDismissedAt(health.sampledAtMs)}
           type="button"
         >

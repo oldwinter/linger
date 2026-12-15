@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -66,6 +67,7 @@ export function ExpertPolicyDrawer({
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <Button
+            data-voice-risk="confirm"
             disabled={busy}
             onClick={() => {
               setDraft(DEFAULT_RESOURCE_POLICY);
@@ -119,22 +121,24 @@ export function ExpertPolicyDrawer({
           <p className="text-xs text-muted-foreground">
             {t(m.policyGuardHint)}
           </p>
-          <select
-            className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          <Select
+            aria-label={t(m.policyGuardLabel)}
             id="rm-policy-guard"
-            onChange={(event) =>
+            onValueChange={(value) =>
               setDraft((prev) => ({
                 ...prev,
-                childResourceGuard: event.target
-                  .value as ChildResourceGuardMode,
+                childResourceGuard: value as ChildResourceGuardMode,
               }))
             }
             value={draft.childResourceGuard}
+            variant="field"
           >
-            <option value="balanced">{t(m.policyGuardBalanced)}</option>
-            <option value="conservative">{t(m.policyGuardConservative)}</option>
-            <option value="off">{t(m.policyGuardOff)}</option>
-          </select>
+            <SelectItem value="balanced">{t(m.policyGuardBalanced)}</SelectItem>
+            <SelectItem value="conservative">
+              {t(m.policyGuardConservative)}
+            </SelectItem>
+            <SelectItem value="off">{t(m.policyGuardOff)}</SelectItem>
+          </Select>
         </div>
 
         {/* High-Pressure Stagger Toggle */}

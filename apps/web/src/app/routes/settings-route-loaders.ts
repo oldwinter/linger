@@ -142,7 +142,7 @@ export async function loadSettingsRoute(
     case "resources":
       return {
         Component: (
-          await import("@/features/resource-manager/resources-settings-page")
+          await import("@/features/resource-manager/resources-settings-route")
         ).ResourcesSettingsPage,
       };
     case "privacy-router":

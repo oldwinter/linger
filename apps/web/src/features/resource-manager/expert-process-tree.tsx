@@ -15,6 +15,7 @@ import { useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -590,7 +591,7 @@ export function ExpertProcessTree({
               />
               <input
                 aria-label={t(m.expertSearchPlaceholder)}
-                className="h-8 w-56 rounded-lg border border-border bg-app-canvas pr-2.5 pl-8 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="h-8 w-56 rounded-lg border border-border bg-app-canvas pr-2.5 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 data-testid="expert-process-search"
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder={t(m.expertSearchPlaceholder)}
@@ -599,18 +600,18 @@ export function ExpertProcessTree({
               />
             </div>
 
-            <select
+            <Select
               aria-label={t(m.expertSortLabel)}
-              className="h-8 rounded-lg border border-border bg-app-canvas px-2 text-xs text-foreground"
-              data-testid="expert-process-sort"
-              onChange={(event) => setSortBy(event.target.value as SortKey)}
+              className="h-8 text-xs"
+              onValueChange={(value) => setSortBy(value as SortKey)}
               value={sortBy}
+              variant="pill"
             >
-              <option value="memory">{t(m.expertSortMemory)}</option>
-              <option value="cpu">{t(m.expertSortCpu)}</option>
-              <option value="elapsed">{t(m.expertSortElapsed)}</option>
-              <option value="pid">{t(m.expertSortPid)}</option>
-            </select>
+              <SelectItem value="memory">{t(m.expertSortMemory)}</SelectItem>
+              <SelectItem value="cpu">{t(m.expertSortCpu)}</SelectItem>
+              <SelectItem value="elapsed">{t(m.expertSortElapsed)}</SelectItem>
+              <SelectItem value="pid">{t(m.expertSortPid)}</SelectItem>
+            </Select>
           </div>
         </div>
 
