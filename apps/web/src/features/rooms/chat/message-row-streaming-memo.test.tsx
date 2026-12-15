@@ -183,16 +183,23 @@ describe("Wave 1D C-04 streaming render memoization", () => {
       published_through_ordinal: "3",
     });
 
+    const emptyActiveRunStatuses: TeamHubRunStatus[] = [];
     const snapshots: Array<ReturnType<typeof useRoomRuntimePresentations>> = [];
     let bumpParent: (() => void) | undefined;
 
-    function PresentationObserver() {
+    function PresentationObserver({
+      activeStatuses,
+      statuses,
+    }: {
+      activeStatuses: readonly TeamHubRunStatus[];
+      statuses: readonly TeamHubRunStatus[];
+    }) {
       const [, setTick] = useState(0);
       bumpParent = () => setTick((value) => value + 1);
       const result = useRoomRuntimePresentations({
-        activeRunStatuses: [],
+        activeRunStatuses: activeStatuses,
         roomId: "room-stream-1",
-        runStatuses,
+        runStatuses: statuses,
         tenantId: runtime.seed.tenant.id,
       });
       snapshots.push(result);
@@ -202,7 +209,10 @@ describe("Wave 1D C-04 streaming render memoization", () => {
     render(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
-          <PresentationObserver />
+          <PresentationObserver
+            activeStatuses={emptyActiveRunStatuses}
+            statuses={runStatuses}
+          />
         </TeamHubRuntimeProvider>
       </QueryClientProvider>,
     );

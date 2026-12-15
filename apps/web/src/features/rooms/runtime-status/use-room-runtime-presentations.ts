@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRunStatus,
+  TeamHubRuntimePresentationEventPage,
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
 
@@ -16,22 +17,6 @@ interface RoomRuntimePresentationsResult {
     readonly TeamHubRuntimePresentationEventRecord[]
   >;
   readonly progressVersion: string;
-}
-
-function sameRuntimePresentations(
-  prev: RoomRuntimePresentationsResult | null,
-  next: RoomRuntimePresentationsResult,
-): boolean {
-  if (!prev || prev.progressVersion !== next.progressVersion) return false;
-  const prevKeys = Object.keys(prev.eventsByRunStatusId);
-  const nextKeys = Object.keys(next.eventsByRunStatusId);
-  if (prevKeys.length !== nextKeys.length) return false;
-  for (const key of nextKeys) {
-    if (prev.eventsByRunStatusId[key] !== next.eventsByRunStatusId[key]) {
-      return false;
-    }
-  }
-  return true;
 }
 
 export function useRoomRuntimePresentations({
@@ -69,7 +54,6 @@ export function useRoomRuntimePresentations({
     }
     return runStatusIds;
   }, [runStatuses, eagerlySyncedRunStatuses, releasedSyncs]);
-  const previousResultRef = useRef<RoomRuntimePresentationsResult | null>(null);
   const queryOptions = useMemo(
     () =>
       observedRunStatusIds.map((runStatusId) => ({
@@ -87,34 +71,55 @@ export function useRoomRuntimePresentations({
     queries: queryOptions,
   });
 
+  const queryIndexByRunStatusId = useMemo(
+    () =>
+      new Map(
+        observedRunStatusIds.map((runStatusId, index) => [runStatusId, index]),
+      ),
+    [observedRunStatusIds],
+  );
+
+  // Primitive cache signature keeps `combined` referentially identical across
+  // parent streaming re-renders while reading exact shared `page.items`
+  // references from TanStack Query's cache when any query updates.
+  const queryDataVersion = runStatuses
+    .map((runStatus) => {
+      const index = queryIndexByRunStatusId.get(runStatus.id);
+      const result = index === undefined ? undefined : eventQueries[index];
+      const page = result?.data;
+      if (!page) return "";
+      return `${runStatus.id}:${result.dataUpdatedAt}:${page.published_through_ordinal}:${page.items.length}`;
+    })
+    .join("|");
+
   const combined = useMemo<RoomRuntimePresentationsResult>(() => {
+    void queryDataVersion;
     const eventsByRunStatusId: Record<
       string,
       readonly TeamHubRuntimePresentationEventRecord[]
     > = {};
     const publishedOrdinals: string[] = [];
-    const queryIndexByRunStatusId = new Map(
-      observedRunStatusIds.map((runStatusId, index) => [runStatusId, index]),
-    );
     for (const runStatus of runStatuses) {
-      const index = queryIndexByRunStatusId.get(runStatus.id);
-      const page = index === undefined ? undefined : eventQueries[index]?.data;
+      const page =
+        queryClient.getQueryData<TeamHubRuntimePresentationEventPage>(
+          roomRuntimePresentationEventsQueryOptions(
+            client,
+            tenantId,
+            roomId,
+            runStatus.id,
+          ).queryKey,
+        );
       if (!page) continue;
       eventsByRunStatusId[runStatus.id] = page.items;
       publishedOrdinals.push(
         `${runStatus.id}:${page.published_through_ordinal}`,
       );
     }
-    const next: RoomRuntimePresentationsResult = {
+    return {
       eventsByRunStatusId,
       progressVersion: publishedOrdinals.join("|"),
     };
-    if (sameRuntimePresentations(previousResultRef.current, next)) {
-      return previousResultRef.current!;
-    }
-    previousResultRef.current = next;
-    return next;
-  }, [eventQueries, observedRunStatusIds, runStatuses]);
+  }, [client, queryClient, queryDataVersion, roomId, runStatuses, tenantId]);
 
   useEffect(() => {
     const sync = createRuntimePresentationEventsSync({
