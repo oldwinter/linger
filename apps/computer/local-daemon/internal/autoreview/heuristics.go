@@ -371,17 +371,24 @@ func normalizeIdentifierTokens(raw string) string {
 			}
 			continue
 		}
-		if i > 0 && !prevSpace && unicode.IsUpper(r) {
-			prev := runes[i-1]
-			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
-			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
-				b.WriteByte(' ')
-			}
+		if i > 0 && !prevSpace && unicode.IsUpper(r) && isIdentifierWordBreak(runes, i) {
+			b.WriteByte(' ')
 		}
 		b.WriteRune(unicode.ToLower(r))
 		prevSpace = false
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func isIdentifierWordBreak(runes []rune, idx int) bool {
+	prev := runes[idx-1]
+	if unicode.IsLower(prev) || unicode.IsDigit(prev) {
+		return true
+	}
+	if !unicode.IsUpper(prev) || idx+1 >= len(runes) {
+		return false
+	}
+	return unicode.IsLower(runes[idx+1])
 }
 
 var connectedAppInnerToolKeys = map[string]bool{
@@ -402,7 +409,10 @@ func extractConnectedAppInnerSlugs(rawInput string) []string {
 		return nil
 	}
 	var payload map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil || payload == nil {
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return nil
+	}
+	if payload == nil {
 		return nil
 	}
 	var slugs []string
