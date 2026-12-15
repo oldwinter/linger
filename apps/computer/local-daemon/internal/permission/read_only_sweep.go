@@ -212,7 +212,10 @@ func EvaluateReadOnlySweep(request Request, workspace string) Verdict {
 		return Verdict{Decision: Allow}
 	}
 	if readOnlySweepShellTools[tool] {
-		command := extractSweepCommand(request.Action)
+		command, reason := extractAndValidateSweepCommand(request.Action, workspace)
+		if reason != "" {
+			return sweepDeny(reason)
+		}
 		ok, reason := evaluateReadOnlySweepCommandInWorkspace(command, workspace)
 		if ok {
 			return Verdict{Decision: Allow}
@@ -223,22 +226,53 @@ func EvaluateReadOnlySweep(request Request, workspace string) Verdict {
 }
 
 var readOnlySweepPathKeys = map[string]bool{
-	"file_path":      true,
-	"filepath":       true,
-	"path":           true,
-	"target_file":    true,
-	"target_path":    true,
-	"directory":      true,
-	"dir":            true,
-	"directory_path": true,
-	"search_path":    true,
-	"search_dir":     true,
-	"absolute_path":  true,
-	"root":           true,
-	"cwd":            true,
-	"file":           true,
-	"files":          true,
-	"paths":          true,
+	"filepath":         true,
+	"path":             true,
+	"paths":            true,
+	"targetfile":       true,
+	"targetpath":       true,
+	"directory":        true,
+	"dir":              true,
+	"directorypath":    true,
+	"dirpath":          true,
+	"searchpath":       true,
+	"searchdir":        true,
+	"searchdirectory":  true,
+	"absolutepath":     true,
+	"root":             true,
+	"rootdir":          true,
+	"rootpath":         true,
+	"basepath":         true,
+	"basedir":          true,
+	"workdir":          true,
+	"workingdirectory": true,
+	"cwd":              true,
+	"file":             true,
+	"files":            true,
+	"filename":         true,
+	"include":          true,
+	"includes":         true,
+}
+
+func normalizeSweepKey(key string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(key)) {
+		if r == '_' || r == '-' || r == ' ' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isReadOnlySweepPathKey(normKey string, includePattern bool) bool {
+	if readOnlySweepPathKeys[normKey] || normKey == "glob" || (includePattern && normKey == "pattern") {
+		return true
+	}
+	return strings.HasSuffix(normKey, "path") ||
+		strings.HasSuffix(normKey, "dir") ||
+		strings.HasSuffix(normKey, "directory") ||
+		strings.HasSuffix(normKey, "file")
 }
 
 func checkReadOnlySweepProtectedPaths(tool, inputJSON, workspace string) string {
@@ -253,7 +287,7 @@ func checkReadOnlySweepProtectedPaths(tool, inputJSON, workspace string) string 
 	if payload == nil {
 		return "malformed non-object tool input is forbidden in read_only_sweep mode"
 	}
-	isGlobTool := strings.EqualFold(tool, "glob") || strings.EqualFold(tool, "find_by_name")
+	isGlobTool := strings.EqualFold(tool, "glob") || strings.EqualFold(tool, "find_by_name") || strings.EqualFold(tool, "find")
 	var paths []string
 	collectSweepPaths(payload, isGlobTool, &paths)
 	for _, candidate := range paths {
@@ -270,8 +304,8 @@ func collectSweepPaths(node any, includePattern bool, out *[]string) {
 		return
 	}
 	for k, v := range m {
-		lowerKey := strings.ToLower(strings.TrimSpace(k))
-		isPathKey := readOnlySweepPathKeys[lowerKey] || lowerKey == "glob" || (includePattern && lowerKey == "pattern")
+		normKey := normalizeSweepKey(k)
+		isPathKey := isReadOnlySweepPathKey(normKey, includePattern)
 		switch typed := v.(type) {
 		case string:
 			if isPathKey && strings.TrimSpace(typed) != "" {
@@ -471,23 +505,54 @@ func sweepDeny(reason string) Verdict {
 	}
 }
 
-func extractSweepCommand(action Action) string {
-	if strings.TrimSpace(action.Command) != "" {
-		return action.Command
-	}
-	if strings.TrimSpace(action.Input) == "" {
-		return ""
+func extractAndValidateSweepCommand(action Action, workspace string) (string, string) {
+	command := strings.TrimSpace(action.Command)
+	trimmedInput := strings.TrimSpace(action.Input)
+	if trimmedInput == "" {
+		return command, ""
 	}
 	var payload map[string]any
-	if err := json.Unmarshal([]byte(action.Input), &payload); err != nil {
-		return ""
+	if err := json.Unmarshal([]byte(trimmedInput), &payload); err != nil {
+		return "", "malformed non-JSON shell tool input is forbidden in read_only_sweep mode"
 	}
-	for _, key := range []string{"command", "CommandLine", "cmd"} {
-		if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
-			return value
+	if payload == nil {
+		return "", "malformed non-object shell tool input is forbidden in read_only_sweep mode"
+	}
+	for k, v := range payload {
+		normKey := normalizeSweepKey(k)
+		switch normKey {
+		case "command", "commandline", "cmd":
+			if v == nil {
+				continue
+			}
+			s, ok := v.(string)
+			if !ok {
+				return "", "non-string command parameter is forbidden in read_only_sweep mode"
+			}
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				continue
+			}
+			if command != "" && command != trimmed {
+				return "", "conflicting command keys are forbidden in read_only_sweep mode"
+			}
+			command = trimmed
+		case "cwd", "workdir", "workingdirectory":
+			if v == nil {
+				continue
+			}
+			s, ok := v.(string)
+			if !ok {
+				return "", "non-string working directory parameter is forbidden in read_only_sweep mode"
+			}
+			if strings.TrimSpace(s) != "" {
+				if reason := confineSweepPath(s, workspace); reason != "" {
+					return "", reason
+				}
+			}
 		}
 	}
-	return ""
+	return command, ""
 }
 
 // EvaluateReadOnlySweepCommand strictly parses a single shell command and

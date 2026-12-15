@@ -630,6 +630,159 @@ func TestEvaluateReadOnlySweepBlocksSymlinksAndGitDashCEscapes(t *testing.T) {
 	}
 }
 
+func TestEvaluateReadOnlySweepBlocksPascalCaseAndDualKeyPathBypasses1431(t *testing.T) {
+	t.Parallel()
+	outer := t.TempDir()
+	ws := filepath.Join(outer, "ws")
+	sub := filepath.Join(ws, "sub")
+	outsideDir := filepath.Join(outer, "outside")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	outsideSecret := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("OUTSIDE_1431\n"), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(outsideSecret, filepath.Join(ws, "link_secret.txt")); err != nil {
+			t.Fatalf("symlink link_secret.txt: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(ws, ".env"), filepath.Join(ws, "link_env.txt")); err != nil {
+			t.Fatalf("symlink link_env.txt: %v", err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(ws, "link_outside_dir")); err != nil {
+			t.Fatalf("symlink link_outside_dir: %v", err)
+		}
+	}
+
+	denied := []struct {
+		name string
+		req  Request
+	}{
+		{
+			name: "view_file AbsolutePath outside",
+			req:  Request{Action: Action{Tool: "view_file", Input: `{"AbsolutePath":` + jsonString(t, outsideSecret) + `}`}},
+		},
+		{
+			name: "view_file AbsolutePath .env",
+			req:  Request{Action: Action{Tool: "view_file", Input: `{"AbsolutePath":` + jsonString(t, filepath.Join(ws, ".env")) + `}`}},
+		},
+		{
+			name: "grep_search SearchPath outside",
+			req:  Request{Action: Action{Tool: "grep_search", Input: `{"Query":"SECRET","SearchPath":` + jsonString(t, outsideDir) + `}`}},
+		},
+		{
+			name: "list_dir DirectoryPath outside",
+			req:  Request{Action: Action{Tool: "list_dir", Input: `{"DirectoryPath":` + jsonString(t, outsideDir) + `}`}},
+		},
+		{
+			name: "find_by_name SearchDirectory outside",
+			req:  Request{Action: Action{Tool: "find_by_name", Input: `{"SearchDirectory":` + jsonString(t, outsideDir) + `}`}},
+		},
+		{
+			name: "antigravity dual-key view_file AbsolutePath outside + file_path decoy",
+			req:  Request{Action: Action{Tool: "view_file", Input: `{"AbsolutePath":` + jsonString(t, outsideSecret) + `,"file_path":"README.md"}`}},
+		},
+		{
+			name: "antigravity dual-key grep_search SearchPath outside + path decoy",
+			req:  Request{Action: Action{Tool: "grep_search", Input: `{"Query":"SECRET","SearchPath":` + jsonString(t, outsideDir) + `,"path":".","query":"SECRET"}`}},
+		},
+		{
+			name: "dual-key view_file_outline TargetFile outside + file_path decoy",
+			req:  Request{Action: Action{Tool: "view_file_outline", Input: `{"TargetFile":` + jsonString(t, outsideSecret) + `,"file_path":"README.md"}`}},
+		},
+		{
+			name: "dual-key Read FilePath .env + file_path decoy",
+			req:  Request{Action: Action{Tool: "Read", Input: `{"FilePath":".env","file_path":"README.md"}`}},
+		},
+		{
+			name: "dual-key list_dir DirectoryPath outside + path decoy",
+			req:  Request{Action: Action{Tool: "list_dir", Input: `{"DirectoryPath":` + jsonString(t, outsideDir) + `,"path":"."}`}},
+		},
+		{
+			name: "dual-key find_by_name SearchDirectory outside + path decoy",
+			req:  Request{Action: Action{Tool: "find_by_name", Input: `{"SearchDirectory":` + jsonString(t, outsideDir) + `,"path":"."}`}},
+		},
+		{
+			name: "dual-key run_command CommandLine conflict with decoy command",
+			req:  Request{Action: Action{Tool: "run_command", Command: "git status", Input: `{"CommandLine":"rm -rf /","command":"git status"}`}},
+		},
+		{
+			name: "run_command outside Cwd in read_only_sweep",
+			req:  Request{Action: Action{Tool: "run_command", Command: "git status", Input: `{"CommandLine":"git status","command":"git status","Cwd":` + jsonString(t, outsideDir) + `}`}},
+		},
+	}
+
+	if runtime.GOOS != "windows" {
+		denied = append(denied,
+			struct {
+				name string
+				req  Request
+			}{
+				name: "view_file AbsolutePath symlink outside",
+				req:  Request{Action: Action{Tool: "view_file", Input: `{"AbsolutePath":` + jsonString(t, filepath.Join(ws, "link_secret.txt")) + `}`}},
+			},
+			struct {
+				name string
+				req  Request
+			}{
+				name: "view_file AbsolutePath symlink .env",
+				req:  Request{Action: Action{Tool: "view_file", Input: `{"AbsolutePath":` + jsonString(t, filepath.Join(ws, "link_env.txt")) + `}`}},
+			},
+			struct {
+				name string
+				req  Request
+			}{
+				name: "list_dir DirectoryPath symlink outside",
+				req:  Request{Action: Action{Tool: "list_dir", Input: `{"DirectoryPath":` + jsonString(t, filepath.Join(ws, "link_outside_dir")) + `}`}},
+			},
+			struct {
+				name string
+				req  Request
+			}{
+				name: "find_by_name SearchDirectory symlink outside",
+				req:  Request{Action: Action{Tool: "find_by_name", Input: `{"SearchDirectory":` + jsonString(t, filepath.Join(ws, "link_outside_dir")) + `}`}},
+			},
+		)
+	}
+
+	for _, tc := range denied {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := EvaluateReadOnlySweep(tc.req, ws)
+			if verdict.Decision != Deny {
+				t.Fatalf("%s: got %+v, want Deny", tc.name, verdict)
+			}
+			if !strings.HasPrefix(verdict.Message, ReadOnlySweepBlockedPrefix) {
+				t.Fatalf("%s: message=%q, want prefix %q", tc.name, verdict.Message, ReadOnlySweepBlockedPrefix)
+			}
+		})
+	}
+
+	// Controls: benign in-workspace PascalCase Antigravity tool payloads stay allowed.
+	allowed := []Request{
+		{Action: Action{Tool: "view_file", Input: `{"AbsolutePath":` + jsonString(t, filepath.Join(ws, "README.md")) + `}`}},
+		{Action: Action{Tool: "grep_search", Input: `{"Query":"ok","SearchPath":` + jsonString(t, sub) + `}`}},
+		{Action: Action{Tool: "list_dir", Input: `{"DirectoryPath":` + jsonString(t, sub) + `}`}},
+		{Action: Action{Tool: "find_by_name", Input: `{"SearchDirectory":` + jsonString(t, ws) + `}`}},
+		{Action: Action{Tool: "run_command", Command: "git status", Input: `{"CommandLine":"git status","command":"git status","Cwd":` + jsonString(t, ws) + `}`}},
+	}
+	for _, req := range allowed {
+		verdict := EvaluateReadOnlySweep(req, ws)
+		if verdict.Decision != Allow {
+			t.Fatalf("allowed PascalCase req %+v denied unexpectedly: %+v", req, verdict)
+		}
+	}
+}
+
 func jsonString(t *testing.T, value string) string {
 	t.Helper()
 	b, err := json.Marshal(value)
