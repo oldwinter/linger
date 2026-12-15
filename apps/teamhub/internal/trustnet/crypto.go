@@ -79,14 +79,14 @@ func (k *StaticKeypair) Zeroize() {
 	clear(k.Private)
 }
 
-// HostID derives the 32 lowercase hex character host identifier matching
+// HostIDFromPublicKey derives the 32 lowercase hex character host identifier matching
 // mobilegateway.HostIDOf and companion-cloud relay.HostIDFromPublicKey.
 func HostIDFromPublicKey(pub []byte) string {
 	sum := sha256.Sum256(pub)
 	return hex.EncodeToString(sum[:16])
 }
 
-// PublicKeyBase64 returns unpadded base64url encoding of the 32-byte public key.
+// EncodePublicKey returns unpadded base64url encoding of the 32-byte public key.
 func EncodePublicKey(pub []byte) string {
 	return base64.RawURLEncoding.EncodeToString(pub)
 }

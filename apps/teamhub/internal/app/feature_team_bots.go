@@ -51,7 +51,7 @@ func (a *App) registerTeamBots(cfg config.Config, deps Deps) error {
 		Repo: repo,
 		Keys: keys,
 		Audit: func(ctx context.Context, evt teambot.AuditEvent) {
-			if !a.cfg.Enterprise.Mode || a.enterprise == nil || strings.TrimSpace(evt.TenantID) == "" {
+			if !a.teamBotEnterpriseReady(evt.TenantID) {
 				return
 			}
 			severity := evt.Severity
@@ -80,7 +80,7 @@ func (a *App) registerTeamBots(cfg config.Config, deps Deps) error {
 			})
 		},
 		OrgRegexProvider: func(ctx context.Context, tenantID, _ string) []policy.RegexRule {
-			if !a.cfg.Enterprise.Mode || a.enterprise == nil || strings.TrimSpace(tenantID) == "" {
+			if !a.teamBotEnterpriseReady(tenantID) {
 				return nil
 			}
 			eff, ok, err := a.enterprise.EffectivePolicy(ctx, tenantID, policy.PersonalSecurityPolicy{})
@@ -96,6 +96,10 @@ func (a *App) registerTeamBots(cfg config.Config, deps Deps) error {
 	a.teamBots = svc
 	a.attachTeamBotPublicChannelGuard()
 	return nil
+}
+
+func (a *App) teamBotEnterpriseReady(tenantID string) bool {
+	return a.cfg.Enterprise.Mode && a.enterprise != nil && strings.TrimSpace(tenantID) != ""
 }
 
 func (a *App) attachTeamBotPublicChannelGuard() {

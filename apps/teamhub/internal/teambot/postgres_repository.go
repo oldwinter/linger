@@ -84,6 +84,7 @@ func scanBot(row pgx.Row) (TeamBot, error) {
 	return b, nil
 }
 
+// CreateBot executes CreateBot against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) CreateBot(ctx context.Context, bot TeamBot) error {
 	_, err := r.pool.Exec(ctx, `
 INSERT INTO public.team_bots (
@@ -111,6 +112,7 @@ INSERT INTO public.team_bots (
 	return nil
 }
 
+// GetBot executes GetBot against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) GetBot(ctx context.Context, tenantID, botID string) (TeamBot, bool, error) {
 	b, err := scanBot(r.pool.QueryRow(ctx, selectBotColumns+` WHERE b.tenant_id = $1 AND b.id = $2`, tenantID, botID))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -122,6 +124,7 @@ func (r *PostgresRepository) GetBot(ctx context.Context, tenantID, botID string)
 	return b, true, nil
 }
 
+// GetBotBySourceAgent executes GetBotBySourceAgent against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) GetBotBySourceAgent(ctx context.Context, tenantID, sourceAgentActorID string) (TeamBot, bool, error) {
 	if strings.TrimSpace(sourceAgentActorID) == "" {
 		return TeamBot{}, false, nil
@@ -139,6 +142,7 @@ func (r *PostgresRepository) GetBotBySourceAgent(ctx context.Context, tenantID, 
 	return b, true, nil
 }
 
+// ListBots executes ListBots against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListBots(ctx context.Context, tenantID string) ([]TeamBot, error) {
 	rows, err := r.pool.Query(ctx, selectBotColumns+` WHERE b.tenant_id = $1 ORDER BY b.updated_at DESC, b.id DESC`, tenantID)
 	if err != nil {
@@ -157,6 +161,7 @@ func (r *PostgresRepository) ListBots(ctx context.Context, tenantID string) ([]T
 	return out, rows.Err()
 }
 
+// UpdateBot executes UpdateBot against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) UpdateBot(ctx context.Context, bot TeamBot) error {
 	tag, err := r.pool.Exec(ctx, `
 UPDATE public.team_bots
@@ -189,6 +194,7 @@ WHERE tenant_id = $1 AND id = $2`,
 	return nil
 }
 
+// GetOrCreatePrivateSession executes GetOrCreatePrivateSession against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) GetOrCreatePrivateSession(ctx context.Context, tenantID, botID, memberAccountID string) (PrivateSession, error) {
 	now := time.Now().UTC()
 	var s PrivateSession
@@ -206,6 +212,7 @@ RETURNING id, team_bot_id, tenant_id, member_account_id, created_at, updated_at`
 	return s, nil
 }
 
+// GetPrivateSessionByID executes GetPrivateSessionByID against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) GetPrivateSessionByID(ctx context.Context, tenantID, botID, sessionID string) (PrivateSession, bool, error) {
 	var s PrivateSession
 	err := r.pool.QueryRow(ctx, `
@@ -223,6 +230,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND id = $3`,
 	return s, true, nil
 }
 
+// CreatePrivateMessage executes CreatePrivateMessage against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) CreatePrivateMessage(ctx context.Context, msg PrivateMessage) error {
 	_, err := r.pool.Exec(ctx, `
 INSERT INTO public.team_bot_private_messages (
@@ -237,6 +245,7 @@ INSERT INTO public.team_bot_private_messages (
 	return nil
 }
 
+// ListPrivateMessages executes ListPrivateMessages against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListPrivateMessages(ctx context.Context, tenantID, botID, memberAccountID string) ([]PrivateMessage, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, session_id, team_bot_id, tenant_id, member_account_id, sender_role, body_sealed, created_at
@@ -261,6 +270,7 @@ ORDER BY created_at ASC, id ASC`,
 	return out, rows.Err()
 }
 
+// ListAllPrivateMessagesForLeakGuard executes ListAllPrivateMessagesForLeakGuard against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListAllPrivateMessagesForLeakGuard(ctx context.Context, tenantID, botID string) ([]PrivateMessage, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, session_id, team_bot_id, tenant_id, member_account_id, sender_role, body_sealed, created_at
@@ -285,6 +295,7 @@ ORDER BY created_at DESC LIMIT 500`,
 	return out, rows.Err()
 }
 
+// UpsertPrivateMemory executes UpsertPrivateMemory against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) UpsertPrivateMemory(ctx context.Context, mem PrivateMemory) (PrivateMemory, error) {
 	var out PrivateMemory
 	err := r.pool.QueryRow(ctx, `
@@ -302,6 +313,7 @@ RETURNING id, team_bot_id, tenant_id, member_account_id, memory_key, content_sea
 	return out, nil
 }
 
+// DeletePrivateMemory executes DeletePrivateMemory against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) DeletePrivateMemory(ctx context.Context, tenantID, botID, memberAccountID, memoryID string) error {
 	tag, err := r.pool.Exec(ctx, `
 DELETE FROM public.team_bot_private_memories
@@ -317,6 +329,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND member_account_id = $3 AND id = $4
 	return nil
 }
 
+// ListPrivateMemories executes ListPrivateMemories against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListPrivateMemories(ctx context.Context, tenantID, botID, memberAccountID string) ([]PrivateMemory, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, team_bot_id, tenant_id, member_account_id, memory_key, content_sealed, created_at, updated_at
@@ -341,6 +354,7 @@ ORDER BY updated_at DESC, id DESC`,
 	return out, rows.Err()
 }
 
+// ListAllPrivateMemoriesForLeakGuard executes ListAllPrivateMemoriesForLeakGuard against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListAllPrivateMemoriesForLeakGuard(ctx context.Context, tenantID, botID string) ([]PrivateMemory, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, team_bot_id, tenant_id, member_account_id, memory_key, content_sealed, created_at, updated_at
@@ -365,6 +379,7 @@ ORDER BY updated_at DESC LIMIT 500`,
 	return out, rows.Err()
 }
 
+// UpsertPrivateConnector executes UpsertPrivateConnector against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) UpsertPrivateConnector(ctx context.Context, conn PrivateConnector) (PrivateConnector, error) {
 	var out PrivateConnector
 	err := r.pool.QueryRow(ctx, `
@@ -383,6 +398,7 @@ RETURNING id, team_bot_id, tenant_id, member_account_id, connector_id, connector
 	return out, nil
 }
 
+// DeletePrivateConnector executes DeletePrivateConnector against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) DeletePrivateConnector(ctx context.Context, tenantID, botID, memberAccountID, connectorID string) error {
 	tag, err := r.pool.Exec(ctx, `
 DELETE FROM public.team_bot_private_connectors
@@ -398,6 +414,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND member_account_id = $3 AND (id = $
 	return nil
 }
 
+// ListPrivateConnectors executes ListPrivateConnectors against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListPrivateConnectors(ctx context.Context, tenantID, botID, memberAccountID string) ([]PrivateConnector, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, team_bot_id, tenant_id, member_account_id, connector_id, connector_label, scopes, created_at, updated_at
@@ -423,6 +440,7 @@ ORDER BY connector_id ASC`,
 	return out, rows.Err()
 }
 
+// ListAllPrivateConnectorsForLeakGuard executes ListAllPrivateConnectorsForLeakGuard against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListAllPrivateConnectorsForLeakGuard(ctx context.Context, tenantID, botID string) ([]PrivateConnector, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, team_bot_id, tenant_id, member_account_id, connector_id, connector_label, scopes, created_at, updated_at
@@ -447,6 +465,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2`,
 	return out, rows.Err()
 }
 
+// CreateKnowledgeContribution executes CreateKnowledgeContribution against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) CreateKnowledgeContribution(ctx context.Context, c KnowledgeContribution) error {
 	_, err := r.pool.Exec(ctx, `
 INSERT INTO public.team_bot_knowledge_contributions (
@@ -480,6 +499,7 @@ func scanContribution(row pgx.Row) (KnowledgeContribution, error) {
 	return c, nil
 }
 
+// GetKnowledgeContribution executes GetKnowledgeContribution against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) GetKnowledgeContribution(ctx context.Context, tenantID, botID, contributionID string) (KnowledgeContribution, bool, error) {
 	c, err := scanContribution(r.pool.QueryRow(ctx, `
 SELECT id, team_bot_id, tenant_id, contributor_account_id, title, summary, content_markdown,
@@ -498,6 +518,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND id = $3`,
 	return c, true, nil
 }
 
+// ListKnowledgeContributions executes ListKnowledgeContributions against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListKnowledgeContributions(ctx context.Context, tenantID, botID string) ([]KnowledgeContribution, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, team_bot_id, tenant_id, contributor_account_id, title, summary, content_markdown,
@@ -524,6 +545,7 @@ ORDER BY created_at DESC, id DESC`,
 	return out, rows.Err()
 }
 
+// UpdateKnowledgeContribution executes UpdateKnowledgeContribution against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) UpdateKnowledgeContribution(ctx context.Context, c KnowledgeContribution) error {
 	tag, err := r.pool.Exec(ctx, `
 UPDATE public.team_bot_knowledge_contributions
@@ -544,6 +566,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND id = $3`,
 	return nil
 }
 
+// CreateSharedKnowledge executes CreateSharedKnowledge against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) CreateSharedKnowledge(ctx context.Context, k SharedKnowledge) error {
 	_, err := r.pool.Exec(ctx, `
 INSERT INTO public.team_bot_shared_knowledge (
@@ -556,6 +579,7 @@ INSERT INTO public.team_bot_shared_knowledge (
 	return err
 }
 
+// ListSharedKnowledge executes ListSharedKnowledge against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListSharedKnowledge(ctx context.Context, tenantID, botID string) ([]SharedKnowledge, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, team_bot_id, tenant_id, COALESCE(source_contribution_id, ''), title, summary, content_markdown,
@@ -583,6 +607,7 @@ ORDER BY approved_at DESC, id DESC`,
 	return out, rows.Err()
 }
 
+// RecordLeakAudit executes RecordLeakAudit against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) RecordLeakAudit(ctx context.Context, evt LeakAuditEvent) error {
 	_, err := r.pool.Exec(ctx, `
 INSERT INTO public.team_bot_leak_audit_events (
@@ -594,6 +619,7 @@ INSERT INTO public.team_bot_leak_audit_events (
 	return err
 }
 
+// ListLeakAudits executes ListLeakAudits against the PostgreSQL Team Bot repository.
 func (r *PostgresRepository) ListLeakAudits(ctx context.Context, tenantID, botID string) ([]LeakAuditEvent, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, team_bot_id, tenant_id, room_id, action, detector_kinds, match_count, protected_member_count, occurred_at

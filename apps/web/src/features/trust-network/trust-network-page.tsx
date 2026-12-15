@@ -25,6 +25,7 @@ import {
   SegmentedTabs,
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { QrCodeGraphic } from "@/features/settings/qr-code-graphic";
@@ -589,6 +590,7 @@ export function TrustNetworkPage() {
                       </div>
                       {inv.status === "pending" ? (
                         <Button
+                          data-voice-risk="confirm"
                           onClick={() =>
                             void mutations.revokeInvite.mutateAsync(inv.id)
                           }
@@ -688,6 +690,7 @@ export function TrustNetworkPage() {
                         {peer.status === "pending_local_consent" ? (
                           <>
                             <Button
+                              data-voice-risk="confirm"
                               onClick={() =>
                                 void mutations.respondConsent.mutateAsync({
                                   peerId: peer.id,
@@ -701,6 +704,7 @@ export function TrustNetworkPage() {
                               {t(m.approveConsentAction)}
                             </Button>
                             <Button
+                              data-voice-risk="confirm"
                               onClick={() =>
                                 void mutations.respondConsent.mutateAsync({
                                   peerId: peer.id,
@@ -716,6 +720,7 @@ export function TrustNetworkPage() {
                         ) : null}
                         {peer.status !== "revoked" ? (
                           <Button
+                            data-voice-risk="confirm"
                             onClick={() =>
                               void mutations.revokePeer.mutateAsync(peer.id)
                             }
@@ -774,6 +779,7 @@ export function TrustNetworkPage() {
                     </div>
                     <div className="flex items-center gap-2">
                       <Button
+                        data-voice-risk="never"
                         disabled={mutations.approveExchange.isPending}
                         onClick={() => {
                           void (async () => {
@@ -804,6 +810,7 @@ export function TrustNetworkPage() {
                         {t(m.approveAndSendAction)}
                       </Button>
                       <Button
+                        data-voice-risk="confirm"
                         onClick={() =>
                           void mutations.rejectExchange.mutateAsync(ex.id)
                         }
@@ -833,40 +840,47 @@ export function TrustNetworkPage() {
                 onSubmit={(e) => void handleStageExchange(e)}
               >
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="space-y-1">
+                  <div className="space-y-1">
                     <span className="text-xs font-medium text-foreground">
                       {t(m.selectPeerLabel)}
                     </span>
-                    <select
-                      className={fieldControlClassName}
-                      onChange={(e) => setSelectedPeerId(e.target.value)}
+                    <Select
+                      aria-label={t(m.selectPeerLabel)}
+                      onValueChange={setSelectedPeerId}
                       value={effectivePeerId}
                     >
                       {activePeers.map((p) => (
-                        <option key={p.id} value={p.id}>
+                        <SelectItem key={p.id} value={p.id}>
                           {p.display_name} ({p.peer_host_id})
-                        </option>
+                        </SelectItem>
                       ))}
-                    </select>
-                  </label>
-                  <label className="space-y-1">
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
                     <span className="text-xs font-medium text-foreground">
                       {t(m.protocolLabel)}
                     </span>
-                    <select
-                      className={fieldControlClassName}
-                      onChange={(e) =>
-                        setProtocol(e.target.value as ProtocolChoice)
+                    <Select
+                      aria-label={t(m.protocolLabel)}
+                      onValueChange={(val) =>
+                        setProtocol(val as ProtocolChoice)
                       }
                       value={protocol}
                     >
-                      <option value="schedule_availability">
+                      <SelectItem value="schedule_availability">
                         {t(m.protocolSchedule)}
-                      </option>
-                      <option value="file_transfer">{t(m.protocolFile)}</option>
-                      <option value="task_sync">{t(m.protocolTask)}</option>
-                    </select>
-                  </label>
+                      </SelectItem>
+                      <SelectItem
+                        data-voice-risk="confirm"
+                        value="file_transfer"
+                      >
+                        {t(m.protocolFile)}
+                      </SelectItem>
+                      <SelectItem value="task_sync">
+                        {t(m.protocolTask)}
+                      </SelectItem>
+                    </Select>
+                  </div>
                 </div>
 
                 {protocol === "schedule_availability" ? (
@@ -990,15 +1004,15 @@ export function TrustNetworkPage() {
                         value={taskTitle}
                       />
                     </label>
-                    <label className="space-y-1">
+                    <div className="space-y-1">
                       <span className="text-xs font-medium text-foreground">
                         {t(m.taskStatusLabel)}
                       </span>
-                      <select
-                        className={fieldControlClassName}
-                        onChange={(e) =>
+                      <Select
+                        aria-label={t(m.taskStatusLabel)}
+                        onValueChange={(val) =>
                           setTaskStatus(
-                            e.target.value as
+                            val as
                               | "todo"
                               | "in_progress"
                               | "waiting"
@@ -1009,14 +1023,14 @@ export function TrustNetworkPage() {
                         }
                         value={taskStatus}
                       >
-                        <option value="todo">todo</option>
-                        <option value="in_progress">in_progress</option>
-                        <option value="waiting">waiting</option>
-                        <option value="blocked">blocked</option>
-                        <option value="done">done</option>
-                        <option value="cancelled">cancelled</option>
-                      </select>
-                    </label>
+                        <SelectItem value="todo">todo</SelectItem>
+                        <SelectItem value="in_progress">in_progress</SelectItem>
+                        <SelectItem value="waiting">waiting</SelectItem>
+                        <SelectItem value="blocked">blocked</SelectItem>
+                        <SelectItem value="done">done</SelectItem>
+                        <SelectItem value="cancelled">cancelled</SelectItem>
+                      </Select>
+                    </div>
                     <label className="space-y-1">
                       <span className="text-xs font-medium text-foreground">
                         {t(m.taskNoteLabel)}
@@ -1234,6 +1248,7 @@ export function TrustNetworkPage() {
                     </button>
                     {grp.status === "active" ? (
                       <Button
+                        data-voice-close="true"
                         onClick={() =>
                           void mutations.closeGroup.mutateAsync(grp.id)
                         }

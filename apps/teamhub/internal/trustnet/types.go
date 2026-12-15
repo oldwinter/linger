@@ -24,6 +24,7 @@ const (
 	IsolationModeStrictEphemeral = "strict_ephemeral"
 )
 
+// Peer lifecycle states across bidirectional trust consent and revocation.
 const (
 	PeerStatusPendingLocalConsent  = "pending_local_consent"
 	PeerStatusPendingRemoteConsent = "pending_remote_consent"
@@ -31,12 +32,14 @@ const (
 	PeerStatusRevoked              = "revoked"
 )
 
+// Explicit consent states recorded independently for local and remote owners.
 const (
 	ConsentPending  = "pending"
 	ConsentApproved = "approved"
 	ConsentRejected = "rejected"
 )
 
+// Single-use trust invitation states.
 const (
 	InviteStatusPending = "pending"
 	InviteStatusClaimed = "claimed"
@@ -44,17 +47,20 @@ const (
 	InviteStatusExpired = "expired"
 )
 
+// Supported lightweight end-to-end encrypted A2A protocol kinds.
 const (
 	ProtocolScheduleAvailability = "schedule_availability"
 	ProtocolFileTransfer         = "file_transfer"
 	ProtocolTaskSync             = "task_sync"
 )
 
+// Exchange direction markers relative to the local owner.
 const (
 	DirectionOutbound = "outbound"
 	DirectionInbound  = "inbound"
 )
 
+// Exchange lifecycle states across the local owner privacy gate and relay delivery.
 const (
 	ExchangeStatusPendingOwnerApproval  = "pending_owner_approval"
 	ExchangeStatusApprovedAndSent       = "approved_and_sent"
@@ -65,11 +71,13 @@ const (
 	ExchangeStatusRejected              = "rejected"
 )
 
+// Ephemeral isolated group context lifecycle states.
 const (
 	GroupStatusActive = "active"
 	GroupStatusClosed = "closed"
 )
 
+// Sentinel errors returned by Trusted Person A2A Network operations.
 var (
 	ErrInvalidInput            = errors.New("invalid trust network input")
 	ErrNotFound                = errors.New("trust network resource not found")

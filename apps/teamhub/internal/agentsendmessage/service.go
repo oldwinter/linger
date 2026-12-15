@@ -29,6 +29,7 @@ const (
 	idempotencyOperation = "send_message"
 )
 
+// Sentinel errors returned by Agent Send Message validation and delivery.
 var (
 	ErrInvalid                  = errors.New("Agent Send Message input is invalid")
 	ErrForbidden                = errors.New("Agent Send Message is forbidden")

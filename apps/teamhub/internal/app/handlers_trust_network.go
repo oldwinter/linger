@@ -543,7 +543,7 @@ func (a *App) writeTrustNetworkError(c *gin.Context, action string, err error) b
 	case errors.Is(err, trustnet.ErrInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 	case errors.Is(err, trustnet.ErrSecretBoxUnavailable):
-		a.writeError(c, http.StatusServiceUnavailable, "SECRET_ENCRYPTION_UNAVAILABLE", err.Error())
+		a.writeSecretEncryptionUnavailable(c, err)
 	case errors.Is(err, trustnet.ErrCloudUpstream):
 		a.writeError(c, http.StatusBadGateway, "PEER_RELAY_UNAVAILABLE", err.Error())
 	default:

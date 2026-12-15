@@ -19,6 +19,7 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
+// GetIdentity executes GetIdentity against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) GetIdentity(ctx context.Context, tenantID, accountID string) (LocalIdentity, bool, error) {
 	if r == nil || r.pool == nil {
 		return LocalIdentity{}, false, ErrNotFound
@@ -43,6 +44,7 @@ func (r *PostgresRepository) GetIdentity(ctx context.Context, tenantID, accountI
 	return out, true, nil
 }
 
+// SaveIdentity executes SaveIdentity against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) SaveIdentity(ctx context.Context, id LocalIdentity) error {
 	_, err := r.pool.Exec(ctx,
 		`INSERT INTO public.trust_local_identities (
@@ -59,6 +61,7 @@ func (r *PostgresRepository) SaveIdentity(ctx context.Context, id LocalIdentity)
 	return err
 }
 
+// CreateInvite executes CreateInvite against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) CreateInvite(ctx context.Context, inv InviteRecord) error {
 	_, err := r.pool.Exec(ctx,
 		`INSERT INTO public.trust_peer_invites (
@@ -73,6 +76,7 @@ func (r *PostgresRepository) CreateInvite(ctx context.Context, inv InviteRecord)
 	return err
 }
 
+// GetInvite executes GetInvite against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) GetInvite(ctx context.Context, tenantID, accountID, inviteID string) (InviteRecord, bool, error) {
 	var (
 		out     InviteRecord
@@ -102,6 +106,7 @@ func (r *PostgresRepository) GetInvite(ctx context.Context, tenantID, accountID,
 	return out, true, nil
 }
 
+// GetInviteByCodeHash executes GetInviteByCodeHash against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) GetInviteByCodeHash(ctx context.Context, codeHash string) (InviteRecord, bool, error) {
 	var (
 		out     InviteRecord
@@ -131,6 +136,7 @@ func (r *PostgresRepository) GetInviteByCodeHash(ctx context.Context, codeHash s
 	return out, true, nil
 }
 
+// ListInvites executes ListInvites against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) ListInvites(ctx context.Context, tenantID, accountID string) ([]InviteRecord, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT id, tenant_id, account_id, invite_code_hash, label, relay_url,
@@ -166,6 +172,7 @@ func (r *PostgresRepository) ListInvites(ctx context.Context, tenantID, accountI
 	return out, rows.Err()
 }
 
+// UpdateInvite executes UpdateInvite against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) UpdateInvite(ctx context.Context, inv InviteRecord) error {
 	tag, err := r.pool.Exec(ctx,
 		`UPDATE public.trust_peer_invites
@@ -183,6 +190,7 @@ func (r *PostgresRepository) UpdateInvite(ctx context.Context, inv InviteRecord)
 	return nil
 }
 
+// UpsertPeer executes UpsertPeer against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) UpsertPeer(ctx context.Context, peer PeerRecord) error {
 	_, err := r.pool.Exec(ctx,
 		`INSERT INTO public.trust_peers (
@@ -210,6 +218,7 @@ func (r *PostgresRepository) UpsertPeer(ctx context.Context, peer PeerRecord) er
 	return err
 }
 
+// GetPeer executes GetPeer against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) GetPeer(ctx context.Context, tenantID, accountID, peerID string) (PeerRecord, bool, error) {
 	return r.scanPeer(r.pool.QueryRow(ctx,
 		`SELECT id, tenant_id, account_id, peer_host_id, peer_public_key_b64, display_name,
@@ -221,6 +230,7 @@ func (r *PostgresRepository) GetPeer(ctx context.Context, tenantID, accountID, p
 	))
 }
 
+// GetPeerByHostID executes GetPeerByHostID against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) GetPeerByHostID(ctx context.Context, tenantID, accountID, peerHostID string) (PeerRecord, bool, error) {
 	return r.scanPeer(r.pool.QueryRow(ctx,
 		`SELECT id, tenant_id, account_id, peer_host_id, peer_public_key_b64, display_name,
@@ -254,6 +264,7 @@ func (r *PostgresRepository) scanPeer(row pgx.Row) (PeerRecord, bool, error) {
 	return out, true, nil
 }
 
+// ListPeers executes ListPeers against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) ListPeers(ctx context.Context, tenantID, accountID string) ([]PeerRecord, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT id, tenant_id, account_id, peer_host_id, peer_public_key_b64, display_name,
@@ -289,6 +300,7 @@ func (r *PostgresRepository) ListPeers(ctx context.Context, tenantID, accountID 
 	return out, rows.Err()
 }
 
+// CreateExchange executes CreateExchange against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) CreateExchange(ctx context.Context, ex ExchangeRecord) error {
 	_, err := r.pool.Exec(ctx,
 		`INSERT INTO public.trust_a2a_exchanges (
@@ -303,6 +315,7 @@ func (r *PostgresRepository) CreateExchange(ctx context.Context, ex ExchangeReco
 	return err
 }
 
+// GetExchange executes GetExchange against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) GetExchange(ctx context.Context, tenantID, accountID, exchangeID string) (ExchangeRecord, bool, error) {
 	var (
 		out   ExchangeRecord
@@ -332,6 +345,7 @@ func (r *PostgresRepository) GetExchange(ctx context.Context, tenantID, accountI
 	return out, true, nil
 }
 
+// ListExchanges executes ListExchanges against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) ListExchanges(ctx context.Context, tenantID, accountID, peerID, status string) ([]ExchangeRecord, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT id, tenant_id, account_id, peer_id, group_context_id, direction, protocol, status,
@@ -370,6 +384,7 @@ func (r *PostgresRepository) ListExchanges(ctx context.Context, tenantID, accoun
 	return out, rows.Err()
 }
 
+// UpdateExchange executes UpdateExchange against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) UpdateExchange(ctx context.Context, ex ExchangeRecord) error {
 	tag, err := r.pool.Exec(ctx,
 		`UPDATE public.trust_a2a_exchanges
@@ -389,6 +404,7 @@ func (r *PostgresRepository) UpdateExchange(ctx context.Context, ex ExchangeReco
 	return nil
 }
 
+// CancelPendingOutboundExchangesForPeer executes CancelPendingOutboundExchangesForPeer against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) CancelPendingOutboundExchangesForPeer(ctx context.Context, tenantID, accountID, peerID string) error {
 	now := time.Now().UTC()
 	_, err := r.pool.Exec(ctx,
@@ -401,6 +417,7 @@ func (r *PostgresRepository) CancelPendingOutboundExchangesForPeer(ctx context.C
 	return err
 }
 
+// CreateGroupContext executes CreateGroupContext against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) CreateGroupContext(ctx context.Context, grp GroupContextRecord) error {
 	_, err := r.pool.Exec(ctx,
 		`INSERT INTO public.trust_group_contexts (
@@ -415,6 +432,7 @@ func (r *PostgresRepository) CreateGroupContext(ctx context.Context, grp GroupCo
 	return err
 }
 
+// GetGroupContext executes GetGroupContext against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) GetGroupContext(ctx context.Context, tenantID, accountID, groupID string) (GroupContextRecord, bool, error) {
 	var out GroupContextRecord
 	err := r.pool.QueryRow(ctx,
@@ -438,6 +456,7 @@ func (r *PostgresRepository) GetGroupContext(ctx context.Context, tenantID, acco
 	return out, true, nil
 }
 
+// ListGroupContexts executes ListGroupContexts against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) ListGroupContexts(ctx context.Context, tenantID, accountID string) ([]GroupContextRecord, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT id, tenant_id, account_id, title, purpose, member_peer_ids,
@@ -467,6 +486,7 @@ func (r *PostgresRepository) ListGroupContexts(ctx context.Context, tenantID, ac
 	return out, rows.Err()
 }
 
+// UpdateGroupContext executes UpdateGroupContext against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) UpdateGroupContext(ctx context.Context, grp GroupContextRecord) error {
 	tag, err := r.pool.Exec(ctx,
 		`UPDATE public.trust_group_contexts
@@ -483,6 +503,7 @@ func (r *PostgresRepository) UpdateGroupContext(ctx context.Context, grp GroupCo
 	return nil
 }
 
+// CreateGroupMessage executes CreateGroupMessage against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) CreateGroupMessage(ctx context.Context, msg GroupMessageRecord) error {
 	_, err := r.pool.Exec(ctx,
 		`INSERT INTO public.trust_group_messages (
@@ -494,6 +515,7 @@ func (r *PostgresRepository) CreateGroupMessage(ctx context.Context, msg GroupMe
 	return err
 }
 
+// ListGroupMessages executes ListGroupMessages against the PostgreSQL Trusted Network repository.
 func (r *PostgresRepository) ListGroupMessages(ctx context.Context, tenantID, accountID, groupID string) ([]GroupMessageRecord, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT id, group_context_id, tenant_id, account_id, sender_label, sender_peer_id, body, created_at

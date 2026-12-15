@@ -18,6 +18,7 @@ import (
 	"time"
 )
 
+// Team Bot visibility scopes, leak guard modes, lifecycle states, and RBAC roles.
 const (
 	VisibilityOrganization = "organization"
 	VisibilityGroups       = "groups"
@@ -43,6 +44,7 @@ const (
 	RoleMember        = "member"
 )
 
+// Sentinel errors returned by Enterprise Team Bot operations.
 var (
 	ErrInvalidInput             = errors.New("invalid team bot request")
 	ErrNotFound                 = errors.New("team bot resource not found")

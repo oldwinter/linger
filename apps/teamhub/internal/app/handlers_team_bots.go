@@ -450,7 +450,7 @@ func (a *App) writeTeamBotError(c *gin.Context, action string, err error) bool {
 	case errors.Is(err, teambot.ErrInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 	case errors.Is(err, teambot.ErrSecretBoxUnavailable):
-		a.writeError(c, http.StatusServiceUnavailable, "SECRET_ENCRYPTION_UNAVAILABLE", err.Error())
+		a.writeSecretEncryptionUnavailable(c, err)
 	default:
 		a.internalError(c, action, err)
 	}

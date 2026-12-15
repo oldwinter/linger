@@ -64,6 +64,7 @@ func (r *MemoryRepository) populateBotCountsLocked(b *TeamBot) {
 	b.PendingContributionCount = pending
 }
 
+// CreateBot executes CreateBot against the in-memory Team Bot repository.
 func (r *MemoryRepository) CreateBot(_ context.Context, bot TeamBot) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -76,6 +77,7 @@ func (r *MemoryRepository) CreateBot(_ context.Context, bot TeamBot) error {
 	return nil
 }
 
+// GetBot executes GetBot against the in-memory Team Bot repository.
 func (r *MemoryRepository) GetBot(_ context.Context, tenantID, botID string) (TeamBot, bool, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -88,6 +90,7 @@ func (r *MemoryRepository) GetBot(_ context.Context, tenantID, botID string) (Te
 	return out, true, nil
 }
 
+// GetBotBySourceAgent executes GetBotBySourceAgent against the in-memory Team Bot repository.
 func (r *MemoryRepository) GetBotBySourceAgent(_ context.Context, tenantID, sourceAgentActorID string) (TeamBot, bool, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -104,6 +107,7 @@ func (r *MemoryRepository) GetBotBySourceAgent(_ context.Context, tenantID, sour
 	return TeamBot{}, false, nil
 }
 
+// ListBots executes ListBots against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListBots(_ context.Context, tenantID string) ([]TeamBot, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -128,6 +132,7 @@ func (r *MemoryRepository) ListBots(_ context.Context, tenantID string) ([]TeamB
 	return out, nil
 }
 
+// UpdateBot executes UpdateBot against the in-memory Team Bot repository.
 func (r *MemoryRepository) UpdateBot(_ context.Context, bot TeamBot) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -139,6 +144,7 @@ func (r *MemoryRepository) UpdateBot(_ context.Context, bot TeamBot) error {
 	return nil
 }
 
+// GetOrCreatePrivateSession executes GetOrCreatePrivateSession against the in-memory Team Bot repository.
 func (r *MemoryRepository) GetOrCreatePrivateSession(_ context.Context, tenantID, botID, memberAccountID string) (PrivateSession, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -160,6 +166,7 @@ func (r *MemoryRepository) GetOrCreatePrivateSession(_ context.Context, tenantID
 	return sess, nil
 }
 
+// GetPrivateSessionByID executes GetPrivateSessionByID against the in-memory Team Bot repository.
 func (r *MemoryRepository) GetPrivateSessionByID(_ context.Context, tenantID, botID, sessionID string) (PrivateSession, bool, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -170,6 +177,7 @@ func (r *MemoryRepository) GetPrivateSessionByID(_ context.Context, tenantID, bo
 	return s, true, nil
 }
 
+// CreatePrivateMessage executes CreatePrivateMessage against the in-memory Team Bot repository.
 func (r *MemoryRepository) CreatePrivateMessage(_ context.Context, msg PrivateMessage) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -184,6 +192,7 @@ func (r *MemoryRepository) CreatePrivateMessage(_ context.Context, msg PrivateMe
 	return nil
 }
 
+// ListPrivateMessages executes ListPrivateMessages against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListPrivateMessages(_ context.Context, tenantID, botID, memberAccountID string) ([]PrivateMessage, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -207,6 +216,7 @@ func (r *MemoryRepository) ListPrivateMessages(_ context.Context, tenantID, botI
 	return out, nil
 }
 
+// ListAllPrivateMessagesForLeakGuard executes ListAllPrivateMessagesForLeakGuard against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListAllPrivateMessagesForLeakGuard(_ context.Context, tenantID, botID string) ([]PrivateMessage, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -221,6 +231,7 @@ func (r *MemoryRepository) ListAllPrivateMessagesForLeakGuard(_ context.Context,
 	return out, nil
 }
 
+// UpsertPrivateMemory executes UpsertPrivateMemory against the in-memory Team Bot repository.
 func (r *MemoryRepository) UpsertPrivateMemory(_ context.Context, mem PrivateMemory) (PrivateMemory, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -247,6 +258,7 @@ func (r *MemoryRepository) UpsertPrivateMemory(_ context.Context, mem PrivateMem
 	return ret, nil
 }
 
+// DeletePrivateMemory executes DeletePrivateMemory against the in-memory Team Bot repository.
 func (r *MemoryRepository) DeletePrivateMemory(_ context.Context, tenantID, botID, memberAccountID, memoryID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -258,6 +270,7 @@ func (r *MemoryRepository) DeletePrivateMemory(_ context.Context, tenantID, botI
 	return nil
 }
 
+// ListPrivateMemories executes ListPrivateMemories against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListPrivateMemories(_ context.Context, tenantID, botID, memberAccountID string) ([]PrivateMemory, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -281,6 +294,7 @@ func (r *MemoryRepository) ListPrivateMemories(_ context.Context, tenantID, botI
 	return out, nil
 }
 
+// ListAllPrivateMemoriesForLeakGuard executes ListAllPrivateMemoriesForLeakGuard against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListAllPrivateMemoriesForLeakGuard(_ context.Context, tenantID, botID string) ([]PrivateMemory, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -295,6 +309,7 @@ func (r *MemoryRepository) ListAllPrivateMemoriesForLeakGuard(_ context.Context,
 	return out, nil
 }
 
+// UpsertPrivateConnector executes UpsertPrivateConnector against the in-memory Team Bot repository.
 func (r *MemoryRepository) UpsertPrivateConnector(_ context.Context, conn PrivateConnector) (PrivateConnector, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -320,6 +335,7 @@ func (r *MemoryRepository) UpsertPrivateConnector(_ context.Context, conn Privat
 	return ret, nil
 }
 
+// DeletePrivateConnector executes DeletePrivateConnector against the in-memory Team Bot repository.
 func (r *MemoryRepository) DeletePrivateConnector(_ context.Context, tenantID, botID, memberAccountID, connectorID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -335,6 +351,7 @@ func (r *MemoryRepository) DeletePrivateConnector(_ context.Context, tenantID, b
 	return ErrNotFound
 }
 
+// ListPrivateConnectors executes ListPrivateConnectors against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListPrivateConnectors(_ context.Context, tenantID, botID, memberAccountID string) ([]PrivateConnector, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -352,6 +369,7 @@ func (r *MemoryRepository) ListPrivateConnectors(_ context.Context, tenantID, bo
 	return out, nil
 }
 
+// ListAllPrivateConnectorsForLeakGuard executes ListAllPrivateConnectorsForLeakGuard against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListAllPrivateConnectorsForLeakGuard(_ context.Context, tenantID, botID string) ([]PrivateConnector, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -366,6 +384,7 @@ func (r *MemoryRepository) ListAllPrivateConnectorsForLeakGuard(_ context.Contex
 	return out, nil
 }
 
+// CreateKnowledgeContribution executes CreateKnowledgeContribution against the in-memory Team Bot repository.
 func (r *MemoryRepository) CreateKnowledgeContribution(_ context.Context, c KnowledgeContribution) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -376,6 +395,7 @@ func (r *MemoryRepository) CreateKnowledgeContribution(_ context.Context, c Know
 	return nil
 }
 
+// GetKnowledgeContribution executes GetKnowledgeContribution against the in-memory Team Bot repository.
 func (r *MemoryRepository) GetKnowledgeContribution(_ context.Context, tenantID, botID, contributionID string) (KnowledgeContribution, bool, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -389,6 +409,7 @@ func (r *MemoryRepository) GetKnowledgeContribution(_ context.Context, tenantID,
 	return cp, true, nil
 }
 
+// ListKnowledgeContributions executes ListKnowledgeContributions against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListKnowledgeContributions(_ context.Context, tenantID, botID string) ([]KnowledgeContribution, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -413,6 +434,7 @@ func (r *MemoryRepository) ListKnowledgeContributions(_ context.Context, tenantI
 	return out, nil
 }
 
+// UpdateKnowledgeContribution executes UpdateKnowledgeContribution against the in-memory Team Bot repository.
 func (r *MemoryRepository) UpdateKnowledgeContribution(_ context.Context, c KnowledgeContribution) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -427,6 +449,7 @@ func (r *MemoryRepository) UpdateKnowledgeContribution(_ context.Context, c Know
 	return nil
 }
 
+// CreateSharedKnowledge executes CreateSharedKnowledge against the in-memory Team Bot repository.
 func (r *MemoryRepository) CreateSharedKnowledge(_ context.Context, k SharedKnowledge) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -436,6 +459,7 @@ func (r *MemoryRepository) CreateSharedKnowledge(_ context.Context, k SharedKnow
 	return nil
 }
 
+// ListSharedKnowledge executes ListSharedKnowledge against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListSharedKnowledge(_ context.Context, tenantID, botID string) ([]SharedKnowledge, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -459,6 +483,7 @@ func (r *MemoryRepository) ListSharedKnowledge(_ context.Context, tenantID, botI
 	return out, nil
 }
 
+// RecordLeakAudit executes RecordLeakAudit against the in-memory Team Bot repository.
 func (r *MemoryRepository) RecordLeakAudit(_ context.Context, evt LeakAuditEvent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -468,6 +493,7 @@ func (r *MemoryRepository) RecordLeakAudit(_ context.Context, evt LeakAuditEvent
 	return nil
 }
 
+// ListLeakAudits executes ListLeakAudits against the in-memory Team Bot repository.
 func (r *MemoryRepository) ListLeakAudits(_ context.Context, tenantID, botID string) ([]LeakAuditEvent, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

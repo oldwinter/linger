@@ -32,6 +32,7 @@ func NewMemoryRepository() *MemoryRepository {
 
 func identityKey(tenantID, accountID string) string { return tenantID + "|" + accountID }
 
+// GetIdentity executes GetIdentity against the in-memory Trusted Network repository.
 func (m *MemoryRepository) GetIdentity(_ context.Context, tenantID, accountID string) (LocalIdentity, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -43,6 +44,7 @@ func (m *MemoryRepository) GetIdentity(_ context.Context, tenantID, accountID st
 	return id, true, nil
 }
 
+// SaveIdentity executes SaveIdentity against the in-memory Trusted Network repository.
 func (m *MemoryRepository) SaveIdentity(_ context.Context, id LocalIdentity) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -52,6 +54,7 @@ func (m *MemoryRepository) SaveIdentity(_ context.Context, id LocalIdentity) err
 	return nil
 }
 
+// CreateInvite executes CreateInvite against the in-memory Trusted Network repository.
 func (m *MemoryRepository) CreateInvite(_ context.Context, inv InviteRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -64,6 +67,7 @@ func (m *MemoryRepository) CreateInvite(_ context.Context, inv InviteRecord) err
 	return nil
 }
 
+// GetInvite executes GetInvite against the in-memory Trusted Network repository.
 func (m *MemoryRepository) GetInvite(_ context.Context, tenantID, accountID, inviteID string) (InviteRecord, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -74,6 +78,7 @@ func (m *MemoryRepository) GetInvite(_ context.Context, tenantID, accountID, inv
 	return inv, true, nil
 }
 
+// GetInviteByCodeHash executes GetInviteByCodeHash against the in-memory Trusted Network repository.
 func (m *MemoryRepository) GetInviteByCodeHash(_ context.Context, codeHash string) (InviteRecord, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -85,6 +90,7 @@ func (m *MemoryRepository) GetInviteByCodeHash(_ context.Context, codeHash strin
 	return InviteRecord{}, false, nil
 }
 
+// ListInvites executes ListInvites against the in-memory Trusted Network repository.
 func (m *MemoryRepository) ListInvites(_ context.Context, tenantID, accountID string) ([]InviteRecord, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -112,6 +118,7 @@ func (m *MemoryRepository) ListInvites(_ context.Context, tenantID, accountID st
 	return out, nil
 }
 
+// UpdateInvite executes UpdateInvite against the in-memory Trusted Network repository.
 func (m *MemoryRepository) UpdateInvite(_ context.Context, inv InviteRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -122,6 +129,7 @@ func (m *MemoryRepository) UpdateInvite(_ context.Context, inv InviteRecord) err
 	return nil
 }
 
+// UpsertPeer executes UpsertPeer against the in-memory Trusted Network repository.
 func (m *MemoryRepository) UpsertPeer(_ context.Context, peer PeerRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -134,6 +142,7 @@ func (m *MemoryRepository) UpsertPeer(_ context.Context, peer PeerRecord) error 
 	return nil
 }
 
+// GetPeer executes GetPeer against the in-memory Trusted Network repository.
 func (m *MemoryRepository) GetPeer(_ context.Context, tenantID, accountID, peerID string) (PeerRecord, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -144,6 +153,7 @@ func (m *MemoryRepository) GetPeer(_ context.Context, tenantID, accountID, peerI
 	return p, true, nil
 }
 
+// GetPeerByHostID executes GetPeerByHostID against the in-memory Trusted Network repository.
 func (m *MemoryRepository) GetPeerByHostID(_ context.Context, tenantID, accountID, peerHostID string) (PeerRecord, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -155,6 +165,7 @@ func (m *MemoryRepository) GetPeerByHostID(_ context.Context, tenantID, accountI
 	return PeerRecord{}, false, nil
 }
 
+// ListPeers executes ListPeers against the in-memory Trusted Network repository.
 func (m *MemoryRepository) ListPeers(_ context.Context, tenantID, accountID string) ([]PeerRecord, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -179,6 +190,7 @@ func (m *MemoryRepository) ListPeers(_ context.Context, tenantID, accountID stri
 	return out, nil
 }
 
+// CreateExchange executes CreateExchange against the in-memory Trusted Network repository.
 func (m *MemoryRepository) CreateExchange(_ context.Context, ex ExchangeRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -188,6 +200,7 @@ func (m *MemoryRepository) CreateExchange(_ context.Context, ex ExchangeRecord) 
 	return nil
 }
 
+// GetExchange executes GetExchange against the in-memory Trusted Network repository.
 func (m *MemoryRepository) GetExchange(_ context.Context, tenantID, accountID, exchangeID string) (ExchangeRecord, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -199,6 +212,7 @@ func (m *MemoryRepository) GetExchange(_ context.Context, tenantID, accountID, e
 	return ex, true, nil
 }
 
+// ListExchanges executes ListExchanges against the in-memory Trusted Network repository.
 func (m *MemoryRepository) ListExchanges(_ context.Context, tenantID, accountID, peerID, status string) ([]ExchangeRecord, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -232,6 +246,7 @@ func (m *MemoryRepository) ListExchanges(_ context.Context, tenantID, accountID,
 	return out, nil
 }
 
+// UpdateExchange executes UpdateExchange against the in-memory Trusted Network repository.
 func (m *MemoryRepository) UpdateExchange(_ context.Context, ex ExchangeRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -244,6 +259,7 @@ func (m *MemoryRepository) UpdateExchange(_ context.Context, ex ExchangeRecord) 
 	return nil
 }
 
+// CancelPendingOutboundExchangesForPeer executes CancelPendingOutboundExchangesForPeer against the in-memory Trusted Network repository.
 func (m *MemoryRepository) CancelPendingOutboundExchangesForPeer(_ context.Context, tenantID, accountID, peerID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -257,6 +273,7 @@ func (m *MemoryRepository) CancelPendingOutboundExchangesForPeer(_ context.Conte
 	return nil
 }
 
+// CreateGroupContext executes CreateGroupContext against the in-memory Trusted Network repository.
 func (m *MemoryRepository) CreateGroupContext(_ context.Context, grp GroupContextRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -266,6 +283,7 @@ func (m *MemoryRepository) CreateGroupContext(_ context.Context, grp GroupContex
 	return nil
 }
 
+// GetGroupContext executes GetGroupContext against the in-memory Trusted Network repository.
 func (m *MemoryRepository) GetGroupContext(_ context.Context, tenantID, accountID, groupID string) (GroupContextRecord, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -277,6 +295,7 @@ func (m *MemoryRepository) GetGroupContext(_ context.Context, tenantID, accountI
 	return g, true, nil
 }
 
+// ListGroupContexts executes ListGroupContexts against the in-memory Trusted Network repository.
 func (m *MemoryRepository) ListGroupContexts(_ context.Context, tenantID, accountID string) ([]GroupContextRecord, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -300,6 +319,7 @@ func (m *MemoryRepository) ListGroupContexts(_ context.Context, tenantID, accoun
 	return out, nil
 }
 
+// UpdateGroupContext executes UpdateGroupContext against the in-memory Trusted Network repository.
 func (m *MemoryRepository) UpdateGroupContext(_ context.Context, grp GroupContextRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -312,6 +332,7 @@ func (m *MemoryRepository) UpdateGroupContext(_ context.Context, grp GroupContex
 	return nil
 }
 
+// CreateGroupMessage executes CreateGroupMessage against the in-memory Trusted Network repository.
 func (m *MemoryRepository) CreateGroupMessage(_ context.Context, msg GroupMessageRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -319,6 +340,7 @@ func (m *MemoryRepository) CreateGroupMessage(_ context.Context, msg GroupMessag
 	return nil
 }
 
+// ListGroupMessages executes ListGroupMessages against the in-memory Trusted Network repository.
 func (m *MemoryRepository) ListGroupMessages(_ context.Context, tenantID, accountID, groupID string) ([]GroupMessageRecord, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

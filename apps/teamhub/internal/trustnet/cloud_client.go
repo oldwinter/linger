@@ -117,6 +117,7 @@ func NewHTTPPeerRelayClient(
 	}
 }
 
+// RegisterHost binds the local X25519 public key to its derived host ID on Companion Cloud.
 func (c *HTTPPeerRelayClient) RegisterHost(ctx context.Context, endpoint, bearer, hostID, publicKey string) error {
 	return c.doJSON(ctx, http.MethodPost, trimEndpoint(endpoint)+"/v1/peers/hosts", bearer, map[string]string{
 		"host_id":    hostID,
@@ -124,6 +125,7 @@ func (c *HTTPPeerRelayClient) RegisterHost(ctx context.Context, endpoint, bearer
 	}, nil)
 }
 
+// CreateInvite publishes a hashed single-use invite with client-encrypted metadata to Companion Cloud.
 func (c *HTTPPeerRelayClient) CreateInvite(ctx context.Context, endpoint, bearer string, req CloudInviteRequest) (CloudInviteRecord, error) {
 	var out CloudInviteRecord
 	if err := c.doJSON(ctx, http.MethodPost, trimEndpoint(endpoint)+"/v1/peers/invites", bearer, req, &out); err != nil {
@@ -132,6 +134,7 @@ func (c *HTTPPeerRelayClient) CreateInvite(ctx context.Context, endpoint, bearer
 	return out, nil
 }
 
+// ClaimInvite redeems a single-use invite hash on Companion Cloud with an encrypted acceptance blob.
 func (c *HTTPPeerRelayClient) ClaimInvite(ctx context.Context, endpoint, bearer string, req CloudClaimInviteRequest) (CloudInviteRecord, error) {
 	var out CloudInviteRecord
 	if err := c.doJSON(ctx, http.MethodPost, trimEndpoint(endpoint)+"/v1/peers/invites/claim", bearer, req, &out); err != nil {
@@ -140,6 +143,7 @@ func (c *HTTPPeerRelayClient) ClaimInvite(ctx context.Context, endpoint, bearer 
 	return out, nil
 }
 
+// GetInvite polls the status and encrypted claim payload of a published invite hash.
 func (c *HTTPPeerRelayClient) GetInvite(ctx context.Context, endpoint, bearer, codeHash string) (CloudInviteRecord, error) {
 	var out CloudInviteRecord
 	target := trimEndpoint(endpoint) + "/v1/peers/invites/" + url.PathEscape(codeHash)
@@ -149,11 +153,13 @@ func (c *HTTPPeerRelayClient) GetInvite(ctx context.Context, endpoint, bearer, c
 	return out, nil
 }
 
+// RevokeInvite removes an unused invite hash from Companion Cloud.
 func (c *HTTPPeerRelayClient) RevokeInvite(ctx context.Context, endpoint, bearer, codeHash string) error {
 	target := trimEndpoint(endpoint) + "/v1/peers/invites/" + url.PathEscape(codeHash)
 	return c.doJSON(ctx, http.MethodDelete, target, bearer, nil, nil)
 }
 
+// DepositEnvelope uploads an opaque E2EE peer ciphertext envelope to the blind mailbox.
 func (c *HTTPPeerRelayClient) DepositEnvelope(ctx context.Context, endpoint, bearer string, req CloudDepositEnvelopeRequest) (CloudEnvelopeRecord, error) {
 	var out CloudEnvelopeRecord
 	if err := c.doJSON(ctx, http.MethodPost, trimEndpoint(endpoint)+"/v1/peers/envelopes", bearer, req, &out); err != nil {
@@ -162,6 +168,7 @@ func (c *HTTPPeerRelayClient) DepositEnvelope(ctx context.Context, endpoint, bea
 	return out, nil
 }
 
+// ListEnvelopes fetches queued opaque E2EE ciphertext envelopes addressed to hostID.
 func (c *HTTPPeerRelayClient) ListEnvelopes(ctx context.Context, endpoint, bearer, hostID string, limit int) ([]CloudEnvelopeRecord, error) {
 	if limit <= 0 {
 		limit = 50
@@ -179,11 +186,13 @@ func (c *HTTPPeerRelayClient) ListEnvelopes(ctx context.Context, endpoint, beare
 	return resp.Envelopes, nil
 }
 
+// AckEnvelope acknowledges and purges a delivered ciphertext envelope from Companion Cloud.
 func (c *HTTPPeerRelayClient) AckEnvelope(ctx context.Context, endpoint, bearer, envelopeID string) error {
 	target := trimEndpoint(endpoint) + "/v1/peers/envelopes/" + url.PathEscape(envelopeID) + "/ack"
 	return c.doJSON(ctx, http.MethodPost, target, bearer, map[string]string{}, nil)
 }
 
+// RevokePeer registers a bidirectional peer revocation on Companion Cloud and purges queued envelopes.
 func (c *HTTPPeerRelayClient) RevokePeer(ctx context.Context, endpoint, bearer string, req CloudRevokePeerRequest) error {
 	return c.doJSON(ctx, http.MethodPost, trimEndpoint(endpoint)+"/v1/peers/revocations", bearer, req, nil)
 }

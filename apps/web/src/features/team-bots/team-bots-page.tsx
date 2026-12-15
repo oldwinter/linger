@@ -23,6 +23,7 @@ import {
   SegmentedTabs,
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -388,46 +389,44 @@ export function TeamBotsPanel({
                   value={description}
                 />
               </label>
-              <label className="space-y-1">
+              <div className="space-y-1">
                 <span className="text-xs font-medium text-foreground">
                   {t(m.visibilityLabel)}
                 </span>
-                <select
-                  className={fieldControlClassName}
-                  onChange={(e) =>
-                    setVisibilityScope(
-                      e.target.value as "organization" | "groups",
-                    )
+                <Select
+                  aria-label={t(m.visibilityLabel)}
+                  onValueChange={(val) =>
+                    setVisibilityScope(val as "organization" | "groups")
                   }
                   value={visibilityScope}
                 >
-                  <option value="organization">
+                  <SelectItem value="organization">
                     {t(m.visibilityOrgOption)}
-                  </option>
-                  <option value="groups">{t(m.visibilityGroupsOption)}</option>
-                </select>
-              </label>
-              <label className="space-y-1">
+                  </SelectItem>
+                  <SelectItem value="groups">
+                    {t(m.visibilityGroupsOption)}
+                  </SelectItem>
+                </Select>
+              </div>
+              <div className="space-y-1">
                 <span className="text-xs font-medium text-foreground">
                   {t(m.leakGuardModeLabel)}
                 </span>
-                <select
-                  className={fieldControlClassName}
-                  onChange={(e) =>
-                    setLeakGuardMode(
-                      e.target.value as "strict_block" | "redact_and_audit",
-                    )
+                <Select
+                  aria-label={t(m.leakGuardModeLabel)}
+                  onValueChange={(val) =>
+                    setLeakGuardMode(val as "strict_block" | "redact_and_audit")
                   }
                   value={leakGuardMode}
                 >
-                  <option value="strict_block">
+                  <SelectItem data-voice-risk="confirm" value="strict_block">
                     {t(m.leakGuardStrictOption)}
-                  </option>
-                  <option value="redact_and_audit">
+                  </SelectItem>
+                  <SelectItem value="redact_and_audit">
                     {t(m.leakGuardRedactOption)}
-                  </option>
-                </select>
-              </label>
+                  </SelectItem>
+                </Select>
+              </div>
               {visibilityScope === "groups" ? (
                 <label className="space-y-1 sm:col-span-2">
                   <span className="text-xs font-medium text-foreground">
@@ -511,6 +510,7 @@ export function TeamBotsPanel({
                       : "border-border bg-muted/15 hover:bg-accent/50"
                   }`}
                   data-team-bot-card={bot.slug}
+                  data-voice-risk="confirm"
                   key={bot.id}
                   onClick={() => {
                     setSelectedBotId(bot.id);
@@ -641,6 +641,7 @@ export function TeamBotsPanel({
                         value={privateInput}
                       />
                       <Button
+                        data-voice-risk="never"
                         disabled={mutations.sendPrivateMessage.isPending}
                         size="compact"
                         tone="primary"
@@ -679,6 +680,7 @@ export function TeamBotsPanel({
                                   </p>
                                 </div>
                                 <Button
+                                  data-voice-risk="never"
                                   onClick={() =>
                                     void mutations.deletePrivateMemory.mutateAsync(
                                       {
@@ -748,6 +750,7 @@ export function TeamBotsPanel({
                                   </p>
                                 </div>
                                 <Button
+                                  data-voice-risk="never"
                                   onClick={() =>
                                     void mutations.deletePrivateConnector.mutateAsync(
                                       {
@@ -878,6 +881,7 @@ export function TeamBotsPanel({
                       value={contribTags}
                     />
                     <Button
+                      data-voice-risk="confirm"
                       disabled={mutations.submitContribution.isPending}
                       size="compact"
                       tone="primary"
@@ -950,6 +954,7 @@ export function TeamBotsPanel({
                         {canManage && item.status === "pending_approval" ? (
                           <div className="flex items-center gap-2 pt-1">
                             <Button
+                              data-voice-risk="confirm"
                               onClick={() =>
                                 void mutations.reviewContribution.mutateAsync({
                                   botId: effectiveBotId,
@@ -964,6 +969,7 @@ export function TeamBotsPanel({
                               {t(m.approveContribAction)}
                             </Button>
                             <Button
+                              data-voice-risk="confirm"
                               onClick={() =>
                                 void mutations.reviewContribution.mutateAsync({
                                   botId: effectiveBotId,
@@ -1102,7 +1108,7 @@ export function TeamBotsPanel({
                   <ul className="space-y-2">
                     {(leakAuditQuery.data?.items ?? []).map((ev) => (
                       <li
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 px-3 py-2 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/75 bg-muted/15 px-3 py-2 text-xs"
                         key={ev.id}
                       >
                         <div className="min-w-0">
