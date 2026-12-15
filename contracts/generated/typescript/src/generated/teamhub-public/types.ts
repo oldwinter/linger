@@ -16046,6 +16046,11 @@ export interface components {
       | "consumed"
       | "authorizing";
     /**
+     * @description Whether this approval card was requested from an interactive foreground chat (waits indefinitely) or a background/automation run (auto-expires after the configured background approval TTL).
+     * @enum {string}
+     */
+    DecisionTriggerSource: "foreground" | "background";
+    /**
      * @description Scope of a runtime_permission approval: once (single retry), task (for the current Context lifetime), or always (persistent per-app grant on the Local Computer).
      * @enum {string}
      */
@@ -16090,6 +16095,10 @@ export interface components {
       links?: string[];
       /** @description Message attachment uploads a profile_setup_sources "done" answer attaches to the Human's message; same rules as message creation. */
       attachment_upload_ids?: components["schemas"]["AttachmentUploadToken"][];
+      /** @description Server-computed SHA-256 digest of the exact approved payload text and execution parameters bound when the Sponsor decided the card. */
+      approved_payload_digest?: string;
+      /** @description True when the Sponsor edited the outbound draft body or subject in-place before approving and TeamHub rebound the payload digest. */
+      edited_body_applied?: boolean;
     };
     ConnectorConfirmationMessage: {
       to?: string[];
@@ -16131,6 +16140,8 @@ export interface components {
       input: string;
       /** @description Whether approving this write may also remember "Always allow" for non-destructive workspace writes on this connection. */
       can_remember?: boolean;
+      /** @description Whether the Sponsor may edit the outbound message body or subject in-place before sending; TeamHub re-hashes the edited payload before execution. */
+      editable_body?: boolean;
     };
     AgentChangeConfirmationChange: {
       /** @enum {string} */
@@ -16320,6 +16331,9 @@ export interface components {
       outcome?: string;
       /** @description When a pending card expires; absent for a card that waits until it is answered. For an approved runtime_permission, when the approval lapses. */
       expires_at?: components["schemas"]["Timestamp"];
+      /** @description Canonical SHA-256 hash over the exact visible payload text and critical execution parameters shown on this approval card. */
+      payload_digest?: string;
+      trigger_source?: components["schemas"]["DecisionTriggerSource"];
       answer?: components["schemas"]["DecisionAnswer"];
       decided_by?: components["schemas"]["MessageCardHumanActorRef"];
       decided_at?: components["schemas"]["Timestamp"];
@@ -17402,6 +17416,12 @@ export interface components {
       };
       links?: string[];
       attachment_upload_ids?: components["schemas"]["AttachmentUploadToken"][];
+      /** @description Optional SHA-256 payload digest observed by the client; when set, TeamHub rejects the decision with 409 PAYLOAD_DIGEST_MISMATCH if the card's canonical payload digest no longer matches. */
+      expected_payload_digest?: string;
+      /** @description Optional Sponsor-edited outbound message body for an editable connector_write message approval; TeamHub rewrites the stored call arguments and recomputes the payload digest before execution. */
+      edited_body?: string;
+      /** @description Optional Sponsor-edited subject or title for an editable connector_write message approval. */
+      edited_subject?: string;
     };
     /**
      * @description error.code returned when forwarding a browser connection action (including skipping a browser_connection decision card) to a Local Computer fails. LOCAL_COMPUTER_NOT_FOUND (404): the Computer is not found for this owner. BROWSER_CONNECTION_UNSUPPORTED (409): the Computer must be upgraded before browser connection management works. BROWSER_CONNECTION_FAILED (502): the Computer could not complete or save the browser preference; known Computer failure codes (BROWSER_TOKEN_REJECTED, BROWSER_EXTENSION_UNAVAILABLE, BROWSER_UNAVAILABLE, BROWSER_BUSY, BROWSER_CONNECTION_INVALID, INVALID_BROWSER_TOKEN) are also returned with 502. LOCAL_COMPUTER_OFFLINE, BROWSER_CONNECTION_TIMEOUT, and BROWSER_CONNECTION_UNAVAILABLE are returned with 503.

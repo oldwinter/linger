@@ -1,6 +1,10 @@
 import type { components as NodeComponents } from "@linger/wire-contracts/node-services-internal/types";
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
 
+import type { InboundChannelReaction } from "./reaction-approval-lingerx.js";
+
+export type { InboundChannelReaction };
+
 export type ChannelProvider = components["schemas"]["IMChannelProvider"];
 export type ChannelRuntimeStatus =
   components["schemas"]["IMChannelRuntimeStatus"];
@@ -55,6 +59,7 @@ export type SendPreflight =
 export type SendOutcome =
   | {
       readonly ok: true;
+      readonly externalMessageId?: string;
       readonly adapterStatePatch?: Record<string, unknown>;
     }
   | {
@@ -76,6 +81,8 @@ export interface AdapterRunContext {
   readonly signal: AbortSignal;
   /** Returns true when adapterStatePatch (if any) was persisted by TeamHub. */
   onInbound(message: InboundChannelMessage): Promise<boolean>;
+  /** Optional hook for structured IM emoji reactions (e.g. 👍 / 👎 draft approvals). */
+  onReaction?(reaction: InboundChannelReaction): Promise<boolean>;
   /** Returns false when TeamHub rejected or could not persist the status update. */
   onStatus(update: AdapterStatusUpdate): Promise<boolean | void>;
 }

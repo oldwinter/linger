@@ -12,6 +12,7 @@ import type {
   ChannelAdapter,
   ChannelProvider,
   InboundChannelMessage,
+  InboundChannelReaction,
 } from "./adapter.js";
 import {
   deliverChannelEvent,
@@ -22,6 +23,12 @@ import {
   bindingFingerprint,
   parsePendingCardState,
 } from "./pending-card-codec.js";
+import {
+  ChannelReactionApprovalHook,
+  parseApprovalReactionEmoji,
+  readPendingApprovalReactionMeta,
+  resolveBoundOwnerExternalId,
+} from "./reaction-approval-lingerx.js";
 import {
   assertSafeWeChatUrl,
   WeChatClawBotAdapter,
@@ -45,6 +52,7 @@ interface ActiveRunner extends OutboundRunnerState {
   readonly controller: AbortController;
   readonly done: Promise<void>;
   readonly handledCardExternalIds: Set<string>;
+  ownerExternalId: string | undefined;
   persistedOutboundRoomId: string | undefined;
   inboundChain: Promise<unknown>;
   drainPromise: Promise<void> | undefined;
@@ -138,6 +146,7 @@ export class ChannelSupervisor {
   readonly #reconcileIntervalMs: number;
   readonly #outboundIntervalMs: number;
   readonly #runners = new Map<string, ActiveRunner>();
+  readonly #reactionApproval: ChannelReactionApprovalHook;
 
   #reconcileInFlight: Promise<number> | undefined;
   #reconcileQueued = false;
@@ -155,6 +164,10 @@ export class ChannelSupervisor {
     this.#reconcileIntervalMs =
       options.reconcileIntervalMs ?? RECONCILE_POLL_MS;
     this.#outboundIntervalMs = options.outboundIntervalMs ?? OUTBOUND_POLL_MS;
+    this.#reactionApproval = new ChannelReactionApprovalHook({
+      teamHub: this.#teamHub,
+      logger: this.#logger,
+    });
   }
 
   startBackgroundLoops(): void {
@@ -293,9 +306,12 @@ export class ChannelSupervisor {
       const next = wanted.get(id);
       if (!next || bindingFingerprint(next) !== runner.fingerprint) {
         this.#runners.delete(id);
+        this.#reactionApproval.clearBinding(id);
         runner.controller.abort();
         toStop.push(runner);
       } else {
+        const boundOwner = resolveBoundOwnerExternalId(next);
+        if (boundOwner) runner.ownerExternalId = boundOwner;
         const nextRoomId = next.another_me_room_id || next.outbound_room_id;
         const roomSwitched =
           Boolean(nextRoomId && runner.roomId) && nextRoomId !== runner.roomId;
@@ -376,6 +392,7 @@ export class ChannelSupervisor {
       controller,
       done: Promise.resolve(),
       roomId: initialRoomState.roomId,
+      ownerExternalId: resolveBoundOwnerExternalId(binding),
       persistedOutboundRoomId: binding.outbound_room_id,
       anotherMeActorId: binding.another_me_actor_id,
       humanActorId: binding.human_actor_id,
@@ -391,6 +408,7 @@ export class ChannelSupervisor {
       .start({
         signal: controller.signal,
         onInbound: (msg) => this.#enqueueInbound(runner, msg),
+        onReaction: (reaction) => this.#enqueueReaction(runner, reaction),
         onStatus: (update) =>
           this.#teamHub.reportStatus(runner.bindingId, {
             runtime_status: update.runtimeStatus,
@@ -441,6 +459,41 @@ export class ChannelSupervisor {
     return run;
   }
 
+  #enqueueReaction(
+    runner: ActiveRunner,
+    reaction: InboundChannelReaction,
+  ): Promise<boolean> {
+    const run = runner.inboundChain.then(async () => {
+      const result = await this.#reactionApproval.handleReaction(
+        this.#reactionRunnerView(runner),
+        reaction,
+        { allowShortcodes: true },
+      );
+      return result.patchPersisted;
+    });
+    runner.inboundChain = run.catch(() => undefined);
+    return run;
+  }
+
+  #reactionRunnerView(runner: ActiveRunner) {
+    return {
+      bindingId: runner.bindingId,
+      provider: runner.adapter.provider,
+      get ownerExternalId() {
+        return runner.ownerExternalId;
+      },
+      get pendingCard() {
+        return runner.pendingCard;
+      },
+      set pendingCard(next: PendingCardState | undefined) {
+        runner.pendingCard = next;
+      },
+      sendNotice: (text: string) => this.#sendNotice(runner, text),
+      setTypingBestEffort: (active: boolean) =>
+        this.#setTypingBestEffort(runner, active),
+    };
+  }
+
   async #handleInbound(
     runner: ActiveRunner,
     msg: InboundChannelMessage,
@@ -460,9 +513,40 @@ export class ChannelSupervisor {
     // Handle active pending question/approval cards through the single shared
     // channel-bridge state machine before falling back to normal chat ingest.
     if (trimmedText && !hasAttachments && !hasQuote && runner.pendingCard) {
+      // Fork-only lightweight 👍 / 👎 approval hook for plain-text channels
+      // without native reaction events (zero edits to upstream provider code).
+      if (
+        runner.pendingCard.kind === "approval" &&
+        parseApprovalReactionEmoji(trimmedText, { allowShortcodes: false }) !==
+          undefined
+      ) {
+        const reactionResult = await this.#reactionApproval.handleReaction(
+          this.#reactionRunnerView(runner),
+          {
+            reactionEventId: msg.externalId,
+            senderExternalId: msg.senderExternalId,
+            emoji: trimmedText,
+            receivedAtMs: msg.receivedAtMs,
+            ...(msg.adapterStatePatch
+              ? { adapterStatePatch: msg.adapterStatePatch }
+              : {}),
+          },
+          { allowShortcodes: false },
+        );
+        if (reactionResult.handled) return reactionResult.patchPersisted;
+        if (
+          reactionResult.outcome === "rejected_owner_mismatch" ||
+          reactionResult.outcome === "rejected_missing_digest" ||
+          reactionResult.outcome === "rejected_digest_mismatch" ||
+          reactionResult.outcome === "rejected_unsupported_card"
+        ) {
+          return false;
+        }
+      }
       const cardResult = await this.#tryHandlePendingCardReply(
         runner,
         msg.externalId,
+        msg.senderExternalId,
         trimmedText,
         msg.adapterStatePatch,
       );
@@ -556,6 +640,9 @@ export class ChannelSupervisor {
       return false;
     }
     const response = ingest.value;
+    if (!runner.ownerExternalId && msg.senderExternalId.trim()) {
+      runner.ownerExternalId = msg.senderExternalId.trim();
+    }
     if (response.room_id) {
       if (runner.roomId && runner.roomId !== response.room_id) {
         this.#resetRunnerForRoomSwitch(runner, response.room_id);
@@ -600,6 +687,7 @@ export class ChannelSupervisor {
   async #tryHandlePendingCardReply(
     runner: ActiveRunner,
     externalId: string,
+    senderExternalId: string,
     trimmedText: string,
     adapterStatePatch: Record<string, unknown> | undefined,
   ): Promise<{ readonly handled: boolean; readonly patchPersisted: boolean }> {
@@ -745,6 +833,7 @@ export class ChannelSupervisor {
     if (!this.#teamHub.decideCard) {
       return { handled: false, patchPersisted: false };
     }
+    const approvalMeta = readPendingApprovalReactionMeta(card);
     const outcome =
       step.action === "submit_question"
         ? await this.#teamHub.decideCard(runner.bindingId, step.decisionId, {
@@ -755,6 +844,15 @@ export class ChannelSupervisor {
         : await this.#teamHub.decideCard(runner.bindingId, step.decisionId, {
             expected_version: step.version,
             decision: step.decision,
+            ...(approvalMeta.payloadDigest
+              ? {
+                  expected_payload_digest: approvalMeta.payloadDigest,
+                  ...(senderExternalId.trim()
+                    ? { sender_external_id: senderExternalId.trim() }
+                    : {}),
+                  source: "text_reply" as const,
+                }
+              : {}),
           });
 
     if (outcome === "error") {

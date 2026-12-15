@@ -43,12 +43,26 @@ export function createRoomCardDecisionController({
               ...(action.attachmentUploadIds?.length
                 ? { attachment_upload_ids: action.attachmentUploadIds }
                 : {}),
+              ...(action.expectedPayloadDigest
+                ? { expected_payload_digest: action.expectedPayloadDigest }
+                : {}),
+              ...(action.editedBody !== undefined
+                ? { edited_body: action.editedBody }
+                : {}),
+              ...(action.editedSubject !== undefined
+                ? { edited_subject: action.editedSubject }
+                : {}),
             },
           }),
         );
       } catch (error) {
         if (!(error instanceof TeamHubError) || error.status !== 409)
           throw error;
+        if (error.code === "PAYLOAD_DIGEST_MISMATCH") {
+          throw new Error(translate(cardsMessages.payloadDigestMismatch), {
+            cause: error,
+          });
+        }
         message = await teamHubData(
           client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
             params: { path: { roomId, messageId: action.messageId } },

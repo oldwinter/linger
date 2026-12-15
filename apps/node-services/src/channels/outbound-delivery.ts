@@ -23,6 +23,10 @@ import {
   isMarkdownFile,
   readableDocumentFilename,
 } from "./pending-card-codec.js";
+import {
+  attachPendingApprovalReactionMeta,
+  extractPendingApprovalReactionMeta,
+} from "./reaction-approval-lingerx.js";
 import type {
   ChannelsTeamHubClient,
   InternalIMChannelOutboundEvent,
@@ -314,9 +318,13 @@ export async function deliverChannelEvent(
     const formatted = formatPendingCard(card, runner.humanActorId);
     if (formatted) {
       chunks.push(...channelText(formatted.text, caps.maxTextChars));
-      nextPendingCard = event.message_id
+      const basePending = event.message_id
         ? { ...formatted.state, messageId: event.message_id }
         : formatted.state;
+      nextPendingCard = attachPendingApprovalReactionMeta(
+        basePending,
+        extractPendingApprovalReactionMeta(event.card),
+      );
     } else {
       const notice = formatUnsupportedCardNotice(card, undefined);
       if (notice) {
@@ -381,6 +389,7 @@ export async function deliverChannelEvent(
     if (patch) adapterStatePatch = { ...adapterStatePatch, ...patch };
   };
 
+  let lastExternalMessageId: string | undefined;
   for (const chunk of chunks) {
     const outcome = await sendTextWithRetry(
       runner,
@@ -397,7 +406,15 @@ export async function deliverChannelEvent(
       );
       return false;
     }
+    if (outcome.externalMessageId) {
+      lastExternalMessageId = outcome.externalMessageId;
+    }
     mergeAdapterStatePatch(outcome.adapterStatePatch);
+  }
+  if (nextPendingCard && lastExternalMessageId) {
+    nextPendingCard = attachPendingApprovalReactionMeta(nextPendingCard, {
+      outboundExternalMessageId: lastExternalMessageId,
+    });
   }
 
   // Arm the pending card as soon as its prompt chunks are delivered so fast

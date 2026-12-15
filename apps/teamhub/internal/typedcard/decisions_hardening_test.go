@@ -689,7 +689,7 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 			return fakeRow{err: pgx.ErrNoRows}
 		}
 		return fakeRow{vals: []any{
-			st.kind, st.tenantID, st.roomID, st.requestedByID, st.deciderID, st.request, st.status,
+			st.kind, st.tenantID, st.roomID, st.requestedByID, st.deciderID, st.request, st.status, st.view, st.answer,
 		}}
 
 	case strings.Contains(sql, "-- name: LockHerdrAnswerDecision"):

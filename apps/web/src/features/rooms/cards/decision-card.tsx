@@ -69,6 +69,13 @@ import {
   PermissionScreenshot,
   RuntimePermissionDecisionView,
 } from "./decision-runtime-permission-view";
+import {
+  ApprovalPayloadTrustMeta,
+  computeBackgroundRemainingMinutes,
+  DraftOutboundActions,
+  DraftOutboundEditor,
+  supportsEditableDraftSubject,
+} from "./draft-outbound-card";
 import type {
   DecisionMessageCard,
   RoomCardDecision,
@@ -231,7 +238,14 @@ function useDecisionClock(card: DecisionMessageCard): {
     }
 
     let delayMs: number;
-    if (remaining > EXPIRING_SOON_WINDOW_MS) {
+    if (
+      card.trigger_source === "background" &&
+      card.status === "pending" &&
+      remaining > EXPIRING_SOON_WINDOW_MS
+    ) {
+      const remainder = remaining % 60_000;
+      delayMs = remainder > 0 ? remainder : 60_000;
+    } else if (remaining > EXPIRING_SOON_WINDOW_MS) {
       delayMs = remaining - EXPIRING_SOON_WINDOW_MS;
     } else if (remaining > 60_000) {
       delayMs = remaining - 60_000;
@@ -253,7 +267,7 @@ function useDecisionClock(card: DecisionMessageCard): {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [card.expires_at, now, watchesExpiry]);
+  }, [card.expires_at, card.status, card.trigger_source, now, watchesExpiry]);
 
   return { now, refreshNow: () => setNow(Date.now()) };
 }
@@ -298,6 +312,66 @@ function ApprovalDecision({
       : currentActorId === card.decision_owner?.id ||
         (roomCreation && Boolean(roomMemberDecisionAllowed)));
 
+  const draftEditable =
+    canDecide &&
+    !isCliAction &&
+    write?.kind === "message" &&
+    Boolean(write.editable_body && write.message);
+  const supportsDraftSubject =
+    draftEditable && supportsEditableDraftSubject(write?.tool);
+  const draftResetKey = `${card.decision_id}:${card.version}`;
+  const originalDraftBody =
+    typeof write?.message?.body === "string" ? write.message.body : "";
+  const originalDraftSubject =
+    typeof write?.message?.subject === "string" ? write.message.subject : "";
+  const [draftState, setDraftState] = useState<{
+    body: string;
+    editing: boolean;
+    key: string;
+    subject: string;
+  }>(() => ({
+    body: originalDraftBody,
+    editing: false,
+    key: draftResetKey,
+    subject: originalDraftSubject,
+  }));
+  const activeDraft =
+    draftState.key === draftResetKey
+      ? draftState
+      : {
+          body: originalDraftBody,
+          editing: false,
+          key: draftResetKey,
+          subject: originalDraftSubject,
+        };
+  const draftBodyChanged =
+    draftEditable && activeDraft.body !== originalDraftBody;
+  const draftSubjectChanged =
+    supportsDraftSubject &&
+    activeDraft.subject.trim() !== originalDraftSubject.trim();
+  const hasDraftEdits = draftBodyChanged || draftSubjectChanged;
+  const draftBodyEmpty =
+    draftEditable &&
+    (activeDraft.editing || hasDraftEdits) &&
+    activeDraft.body.trim().length === 0;
+  const previewMessage =
+    write?.message && hasDraftEdits
+      ? {
+          ...write.message,
+          body: activeDraft.body,
+          ...(supportsDraftSubject ? { subject: activeDraft.subject } : {}),
+        }
+      : write?.message;
+  const previewWrite =
+    write && hasDraftEdits && previewMessage
+      ? { ...write, message: previewMessage }
+      : write;
+  const previewEmail = email && previewMessage ? previewMessage : email;
+
+  const backgroundRemainingMinutes = computeBackgroundRemainingMinutes(
+    card,
+    now,
+  );
   const expiringMinutes = (() => {
     if (state !== "pending" || !card.expires_at) return undefined;
     const expiresAtMs = Date.parse(card.expires_at);
@@ -312,6 +386,8 @@ function ApprovalDecision({
     reason?: string,
     options?: {
       approvalScope?: "once" | "task" | "always";
+      editedBody?: string;
+      editedSubject?: string;
       remember?: boolean;
     },
   ) {
@@ -324,6 +400,10 @@ function ApprovalDecision({
     setDecisionError(null);
     setSubmitting(true);
     try {
+      const payloadDigest =
+        decision === "approve"
+          ? card.payload_digest?.trim() || undefined
+          : undefined;
       await onDecision({
         approvalScope: isCliAction ? undefined : options?.approvalScope,
         decision,
@@ -332,6 +412,13 @@ function ApprovalDecision({
         messageId,
         remember: isCliAction ? undefined : options?.remember || undefined,
         requestId: card.decision_id,
+        ...(payloadDigest ? { expectedPayloadDigest: payloadDigest } : {}),
+        ...(decision === "approve" && options?.editedBody !== undefined
+          ? { editedBody: options.editedBody }
+          : {}),
+        ...(decision === "approve" && options?.editedSubject !== undefined
+          ? { editedSubject: options.editedSubject }
+          : {}),
       });
     } catch (error) {
       setDecisionError(
@@ -389,17 +476,52 @@ function ApprovalDecision({
           >
             {t(cliActionCardsMessages.frozenDetailsUnavailable)}
           </p>
-        ) : email ? (
-          <EmailDecisionView account={write?.account ?? ""} message={email} />
+        ) : previewEmail ? (
+          <EmailDecisionView
+            account={write?.account ?? ""}
+            message={previewEmail}
+          />
         ) : (
           <CardRow
             detail={summary.detail}
             icon={summary.icon}
             onToggle={() => setOpen((current) => !current)}
-            open={open}
+            open={open && !(draftEditable && activeDraft.editing)}
             title={summary.title}
           />
         )}
+        <ApprovalPayloadTrustMeta
+          backgroundRemainingMinutes={backgroundRemainingMinutes}
+          card={card}
+        />
+        {draftEditable && activeDraft.editing ? (
+          <DraftOutboundEditor
+            body={activeDraft.body}
+            disabled={submitting}
+            hasEdits={hasDraftEdits}
+            onBodyChange={(value) =>
+              setDraftState({
+                ...activeDraft,
+                body: value,
+              })
+            }
+            onReset={() =>
+              setDraftState({
+                ...activeDraft,
+                body: originalDraftBody,
+                subject: originalDraftSubject,
+              })
+            }
+            onSubjectChange={(value) =>
+              setDraftState({
+                ...activeDraft,
+                subject: value,
+              })
+            }
+            subject={activeDraft.subject}
+            supportsSubject={supportsDraftSubject}
+          />
+        ) : null}
         {/* Why the review stopped the call: what a person weighs before
             allowing it, so it stays in view. */}
         {computerApp ? (
@@ -414,7 +536,9 @@ function ApprovalDecision({
             {card.runtime_permission.rationale}
           </p>
         ) : null}
-        {!isCliAction && expiringMinutes !== undefined ? (
+        {!isCliAction &&
+        backgroundRemainingMinutes === undefined &&
+        expiringMinutes !== undefined ? (
           <p
             className="pb-1.5 text-xs text-app-warning"
             data-testid="decision-expiry-hint"
@@ -426,13 +550,20 @@ function ApprovalDecision({
                 })}
           </p>
         ) : null}
-        <CardRowDetails open={!email && !isCliAction && open}>
+        <CardRowDetails
+          open={
+            !email &&
+            !isCliAction &&
+            open &&
+            !(draftEditable && activeDraft.editing)
+          }
+        >
           <DecisionDetailsErrorBoundary
             resetKey={`${card.decision_id}:${card.version}`}
           >
             {state === "pending" ? null : screenshot}
-            {card.connector_write ? (
-              <ConnectorWriteDecisionView view={card.connector_write} />
+            {previewWrite ? (
+              <ConnectorWriteDecisionView view={previewWrite} />
             ) : null}
             {card.agent_change ? (
               <AgentChangeDecisionView view={card.agent_change} />
@@ -472,17 +603,51 @@ function ApprovalDecision({
           </p>
         ) : null}
         {canDecide ? (
-          <ApprovalDecisionActions
-            cliActionPresentation={cliActionPresentation}
-            computerApp={computerApp}
-            decide={decide}
-            email={Boolean(email)}
-            isCliAction={isCliAction}
-            roomCreation={roomCreation}
-            submitting={submitting}
-            words={words}
-            write={write}
-          />
+          draftEditable ? (
+            <CardActions>
+              <DraftOutboundActions
+                approveRisk={words.approveRisk}
+                denyRisk={words.denyRisk}
+                disabled={submitting}
+                editing={activeDraft.editing}
+                hasEdits={hasDraftEdits}
+                onDiscard={() => void decide("deny")}
+                onSend={() =>
+                  void decide("approve", undefined, {
+                    ...(draftBodyChanged
+                      ? { editedBody: activeDraft.body }
+                      : {}),
+                    ...(draftSubjectChanged
+                      ? { editedSubject: activeDraft.subject.trim() }
+                      : {}),
+                  })
+                }
+                onToggleEdit={() => {
+                  const nextEditing = !activeDraft.editing;
+                  if (!nextEditing && !email) {
+                    setOpen(true);
+                  }
+                  setDraftState({
+                    ...activeDraft,
+                    editing: nextEditing,
+                  });
+                }}
+                sendDisabled={draftBodyEmpty}
+              />
+            </CardActions>
+          ) : (
+            <ApprovalDecisionActions
+              cliActionPresentation={cliActionPresentation}
+              computerApp={computerApp}
+              decide={decide}
+              email={Boolean(email)}
+              isCliAction={isCliAction}
+              roomCreation={roomCreation}
+              submitting={submitting}
+              words={words}
+              write={write}
+            />
+          )
         ) : done ? (
           <div className="flex min-w-0 items-center justify-between gap-2">
             <CardDone icon={done.icon} text={done.text} tone={done.tone} />

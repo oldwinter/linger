@@ -498,6 +498,69 @@
     "workingFor": "工作中 · {duration}",
     "workingNow": "工作中"
   },
+  "actionReceipt": {
+    "labelOutbound": "本次外发流量",
+    "labelRead": "读了什么来源",
+    "labelUntouched": "没碰什么",
+    "labelWrote": "写了 / 发了什么",
+    "listSeparator": "、",
+    "openNetworkActivity": "查看网络活动",
+    "outboundDestinations": "去向：{hosts}",
+    "outboundEstimatedSuffix": "（估算）",
+    "outboundSummary": "外发 {sent} · 接收 {received}",
+    "outboundZeroLocal": "0 B（未离开本机）",
+    "readSourceFiles": {
+      "other": "{count} 份文件"
+    },
+    "readSourceMessages": {
+      "other": "{count} 条消息"
+    },
+    "readSourceNone": "仅当前对话上下文",
+    "readSourceSearch": {
+      "other": "{count} 次网页搜索"
+    },
+    "readSourceTools": {
+      "other": "{count} 次工具查询"
+    },
+    "readSourceWeb": {
+      "other": "{count} 个网页"
+    },
+    "receiptRegionAria": "行动回执",
+    "stepCount": {
+      "other": "{count} 步操作"
+    },
+    "summaryOutbound": "本次外发 {traffic}",
+    "summaryOutboundUnavailable": "外发流量暂不可用",
+    "summaryRead": "读取了 {summary}",
+    "summaryUntouched": "未触碰 {summary}",
+    "summaryWrote": "写入/发送了 {summary}",
+    "summaryWroteNone": "未写入或外发",
+    "toggleCollapseAria": "收起行动回执详情",
+    "toggleExpandAria": "展开行动回执详情",
+    "untouchedExternalMessages": "外部消息与邮件",
+    "untouchedLocalFiles": "本地文件",
+    "untouchedNone": "已涉及所有常见操作类别",
+    "untouchedOffDevice": "设备外上传",
+    "untouchedSystemCommands": "系统命令",
+    "wroteAppAction": "{app}（{count} 次）",
+    "wroteAppActionSingle": "{app}",
+    "wroteCommands": {
+      "other": "{count} 条命令"
+    },
+    "wroteDelegations": {
+      "other": "{count} 次协作任务"
+    },
+    "wroteFiles": {
+      "other": "{count} 处文件修改"
+    },
+    "wroteImages": {
+      "other": "{count} 张图片"
+    },
+    "wroteMessages": {
+      "other": "{count} 条消息"
+    },
+    "wroteNone": "未修改文件或发送外部内容"
+  },
   "activityPanel": {
     "activitiesLoadFailedDetail": "无法读取这条消息的活动记录。",
     "activitiesLoadFailedTitle": "无法加载活动",
@@ -1991,6 +2054,7 @@
     "pageTitle": "标题",
     "pageUrl": "页面",
     "pasteLink": "粘贴链接",
+    "payloadDigestMismatch": "操作内容在展示审批卡片后发生了变化，请核对最新请求后重新批准。",
     "permissionAccessibility": "辅助功能",
     "permissionAccessibilityPurpose": "让 {name} 控制你的电脑",
     "permissionScreenRecording": "屏幕录制",
@@ -4686,6 +4750,27 @@
     "personalWiki": "个人 Wiki",
     "room": "Room",
     "workItem": "工作项"
+  },
+  "draftOutbound": {
+    "backgroundExpiresInMinutes": "后台触发 · 剩余 {minutes} 分钟过期",
+    "backgroundExpiresSoon": "后台触发 · 不足 1 分钟后过期",
+    "discardDraft": "丢弃",
+    "draftBodyEmptyHint": "消息正文不能为空。",
+    "draftBodyLabel": "消息正文",
+    "draftBodyPlaceholder": "输入要发送的精确内容",
+    "draftCharCount": "{count} / {max}",
+    "draftEditorRegion": "编辑外发草稿",
+    "draftRehashHint": "修改后的正文将在发送前重新计算哈希并锁定。",
+    "draftSubjectLabel": "主题",
+    "draftSubjectPlaceholder": "主题",
+    "editBody": "编辑正文",
+    "editedBeforeSending": "发送前已微调",
+    "payloadLockedShort": "载荷已锁 · {digest}",
+    "payloadLockedTooltip": "SHA-256 载荷锁（{digest}）。若正文或参数在批准后被修改，系统将立即拦截执行。",
+    "previewDraft": "预览草稿",
+    "resetDraft": "恢复原文",
+    "sendDraft": "发送",
+    "sendEditedDraft": "发送修改后的草稿"
   },
   "enterprise": {
     "accessDeniedDescription": "你当前的工作区角色无权打开企业安全控制台，请联系组织所有者或安全管理员。",

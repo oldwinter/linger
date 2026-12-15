@@ -5168,6 +5168,15 @@ export interface components {
       answers?: {
         [key: string]: unknown;
       };
+      /** @description Canonical SHA-256 payload digest bound to the pending approval card; required for emoji reaction approvals so stale or modified drafts are rejected. */
+      expected_payload_digest?: string;
+      /** @description External IM user ID that triggered the approval action, verified against the binding's bound owner identity. */
+      sender_external_id?: string;
+      /**
+       * @description Origin of the IM channel decision submission.
+       * @enum {string}
+       */
+      source?: "text_reply" | "emoji_reaction";
     };
     InternalIMChannelRecentMessage: {
       id: components["schemas"]["Id"];

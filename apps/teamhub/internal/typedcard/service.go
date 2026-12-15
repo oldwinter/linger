@@ -56,6 +56,10 @@ type Service struct {
 	herdrDeliverer HerdrDeliverer
 	// herdrCoreDeliverer delivers herdr-core answer cards' text or keys; the app installs it.
 	herdrCoreDeliverer HerdrCoreDeliverer
+	// backgroundApprovalTTL configures the expiry window for background/automation approval cards.
+	backgroundApprovalTTL time.Duration
+	// connectorWriteDraftEditor rewrites editable outbound connector_write drafts on approval.
+	connectorWriteDraftEditor ConnectorWriteDraftEditor
 }
 
 func New(pool *pgxpool.Pool) *Service {

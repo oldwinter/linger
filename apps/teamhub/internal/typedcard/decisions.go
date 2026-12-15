@@ -76,6 +76,10 @@ type DecisionCommand struct {
 	// then wakes that Task instead of @mentioning the Agent in the Room. A
 	// permission card of an AlterEgo Context sets it from the Context.
 	AlterEgoTaskID string
+	// TriggerSource optionally classifies the request as "foreground" (waits
+	// indefinitely) or "background" (auto-expires after BackgroundApprovalTTL).
+	// When empty, CreateDecision infers it from RunID's visibility_kind.
+	TriggerSource string
 	// Exactly one kind is set.
 	ConnectorWrite        *ConnectorWriteDecision
 	AgentChange           *AgentChangeDecision
@@ -191,6 +195,8 @@ type ClaimedDecision struct {
 	RequestedByActorID         string
 	DeciderActorID             string
 	Request                    json.RawMessage
+	View                       json.RawMessage
+	Answer                     json.RawMessage
 }
 
 // DecisionResult is how a run ended.
@@ -377,6 +383,10 @@ func (s *Service) CreateDecision(
 	if err != nil {
 		return CreateResult{}, err
 	}
+	requestJSON, err = sealCreateDecisionPayload(ctx, tx, &draft, viewJSON, requestJSON, command, s.effectiveBackgroundApprovalTTL())
+	if err != nil {
+		return CreateResult{}, err
+	}
 	insert := store.InsertDecisionParams{
 		ID: idgen.New("decision"), TenantID: authority.TenantID, RoomID: authority.RoomID, MessageID: message.Message.ID,
 		Kind: draft.kind, RequestedByActorID: author.ID, DeciderActorID: decider.ID,
@@ -431,29 +441,35 @@ func optionalText(value string) pgtype.Text {
 // answers and an optional note for a question, connected or skipped for the
 // apps card, and done or skipped with links and uploads for the sources card.
 type DecisionAnswerCommand struct {
-	ExpectedVersion     int64
-	Decision            string
-	Comment             string
-	ConnectionID        string
-	Remember            bool
-	ApprovalScope       string
-	Answers             map[string]any
-	Links               []string
-	AttachmentUploadIDs []string
+	ExpectedVersion       int64
+	Decision              string
+	Comment               string
+	ConnectionID          string
+	Remember              bool
+	ApprovalScope         string
+	Answers               map[string]any
+	Links                 []string
+	AttachmentUploadIDs   []string
+	ExpectedPayloadDigest string
+	EditedBody            *string
+	EditedSubject         *string
+	ViaEmojiReaction      bool
 }
 
 // decisionAnswer is the stored answer. Backend is the web search backend
 // whose key answered a search_key card.
 type decisionAnswer struct {
-	Decision            string         `json:"decision"`
-	Comment             string         `json:"comment,omitempty"`
-	ConnectionID        string         `json:"connection_id,omitempty"`
-	Remember            bool           `json:"remember,omitempty"`
-	ApprovalScope       string         `json:"approval_scope,omitempty"`
-	Backend             string         `json:"backend,omitempty"`
-	Answers             map[string]any `json:"answers,omitempty"`
-	Links               []string       `json:"links,omitempty"`
-	AttachmentUploadIDs []string       `json:"attachment_upload_ids,omitempty"`
+	Decision              string         `json:"decision"`
+	Comment               string         `json:"comment,omitempty"`
+	ConnectionID          string         `json:"connection_id,omitempty"`
+	Remember              bool           `json:"remember,omitempty"`
+	ApprovalScope         string         `json:"approval_scope,omitempty"`
+	Backend               string         `json:"backend,omitempty"`
+	Answers               map[string]any `json:"answers,omitempty"`
+	Links                 []string       `json:"links,omitempty"`
+	AttachmentUploadIDs   []string       `json:"attachment_upload_ids,omitempty"`
+	ApprovedPayloadDigest string         `json:"approved_payload_digest,omitempty"`
+	EditedBodyApplied     bool           `json:"edited_body_applied,omitempty"`
 }
 
 // normalizeDecisionAnswer checks an answer against its kind and names the
@@ -467,6 +483,9 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 		kind != DecisionKindRuntimePermission && command.ApprovalScope != "" ||
 		kind != DecisionKindProfileSetupSources && (len(command.Links) > 0 || len(command.AttachmentUploadIDs) > 0) {
 		return decisionAnswer{}, "", ErrInvalid
+	}
+	if err := validatePayloadLockAnswerCommand(kind, command); err != nil {
+		return decisionAnswer{}, "", err
 	}
 	switch kind {
 	case DecisionKindQuestion:
@@ -687,6 +706,10 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 	if err != nil {
 		return decisionOutcome{}, err
 	}
+	updatedRequest, updatedView, err := verifyAndApplyAnswerPayloadLock(d.service.draftEditor(), authority, d.command, &answer)
+	if err != nil {
+		return decisionOutcome{}, err
+	}
 	encoded, err := json.Marshal(answer)
 	if err != nil {
 		return decisionOutcome{}, err
@@ -806,14 +829,10 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 		}
 		return decisionOutcome{}, nil
 	}
-	var expiresAt pgtype.Timestamptz
-	if err := tx.QueryRow(ctx, `UPDATE decisions SET status=$2, answer=$3, decided_at=clock_timestamp(), decided_by_actor_id=$5,
- finished_at=CASE WHEN $2 IN ('denied','answered','succeeded') THEN clock_timestamp() END,
- expires_at=CASE WHEN $6::boolean THEN NULL WHEN $4::float8>0 THEN clock_timestamp()+make_interval(secs => $4::float8) ELSE expires_at END
- WHERE id=$1 AND status IN ('pending','authorizing') RETURNING expires_at`, d.id, status, encoded, lifetime, authority.CallerActorID, clearExpiry).Scan(&expiresAt); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return decisionOutcome{}, ErrConflict
-		}
+	expiresAt, err := updateDecisionAnswerRow(
+		ctx, tx, d.id, status, encoded, lifetime, authority.CallerActorID, clearExpiry, updatedRequest, updatedView,
+	)
+	if err != nil {
 		return decisionOutcome{}, err
 	}
 	switch {
@@ -861,6 +880,9 @@ func (s *Service) RunDecision(ctx context.Context, decisionID string) (DecisionN
 		return DecisionNotice{}, err
 	}
 	if run {
+		if notice, ok, lockErr := s.checkClaimedDecisionPayloadLock(ctx, decisionID, claim); !ok {
+			return notice, lockErr
+		}
 		result, err := executor.Run(ctx, claim)
 		if err != nil {
 			return DecisionNotice{}, err
@@ -884,9 +906,9 @@ func (s *Service) claimDecision(ctx context.Context, decisionID string) (Claimed
 	defer tx.Rollback(ctx)
 	claim := ClaimedDecision{ID: decisionID}
 	var status string
-	err = tx.QueryRow(ctx, `SELECT kind, tenant_id, room_id, requested_by_actor_id, decider_actor_id, request, status
+	err = tx.QueryRow(ctx, `SELECT kind, tenant_id, room_id, requested_by_actor_id, decider_actor_id, request, status, view, answer
  FROM decisions WHERE id=$1 FOR UPDATE`, decisionID).Scan(
-		&claim.Kind, &claim.TenantID, &claim.RoomID, &claim.RequestedByActorID, &claim.DeciderActorID, &claim.Request, &status)
+		&claim.Kind, &claim.TenantID, &claim.RoomID, &claim.RequestedByActorID, &claim.DeciderActorID, &claim.Request, &status, &claim.View, &claim.Answer)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimedDecision{}, DecisionExecutor{}, false, ErrNotFound
 	}
@@ -1245,6 +1267,8 @@ type decisionCard struct {
 	Status        string          `json:"status"`
 	Outcome       string          `json:"outcome,omitempty"`
 	ExpiresAt     *time.Time      `json:"expires_at,omitempty"`
+	PayloadDigest string          `json:"payload_digest,omitempty"`
+	TriggerSource string          `json:"trigger_source,omitempty"`
 	Answer        *decisionAnswer `json:"answer,omitempty"`
 	DecidedBy     *cardActor      `json:"decided_by,omitempty"`
 	DecidedAt     *time.Time      `json:"decided_at,omitempty"`
@@ -1280,6 +1304,7 @@ func encodeDecisionCard(
 		expiresAt := decision.ExpiresAt.Time
 		card.ExpiresAt = &expiresAt
 	}
+	populateDecisionCardPayloadMeta(&card, decision)
 	var err error
 	switch decision.Kind {
 	case DecisionKindConnectorWrite:

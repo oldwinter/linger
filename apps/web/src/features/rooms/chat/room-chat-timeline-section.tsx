@@ -1,5 +1,7 @@
 import {
   type ComponentProps,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -33,6 +35,11 @@ import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
 import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 
+const RoomActionReceiptCollector = lazy(async () => ({
+  default: (await import("./action-receipt/room-action-receipt-collector"))
+    .RoomActionReceiptCollector,
+}));
+
 interface RoomChatTimelineSectionProps {
   actions: RoomChatTimelineActions;
   data: RoomChatData;
@@ -50,6 +57,7 @@ export function RoomChatTimelineSection({
   const { onForkToSideChat, onSaveHelperSnippet } = useRoomOutletContext();
   const {
     actorItems,
+    client,
     linkedInTimeline,
     linkedMessage,
     linkedMessageId,
@@ -407,6 +415,20 @@ export function RoomChatTimelineSection({
         roomId={room.id}
         tenantId={tenantId}
       />
+      {agentStreaming.runStatuses.length > 0 ? (
+        <Suspense fallback={null}>
+          <RoomActionReceiptCollector
+            client={client}
+            messages={presentedMessages}
+            roomId={room.id}
+            runStatuses={agentStreaming.runStatuses}
+            runtimePresentationEventsByRunStatusId={
+              agentStreaming.runtimePresentationEventsByRunStatusId
+            }
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

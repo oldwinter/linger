@@ -11,6 +11,9 @@ export interface RoomCardDecision {
   answers?: Record<string, string | string[]>;
   attachmentUploadIds?: string[];
   decision: "approve" | "connected" | "deny" | "done" | "skipped" | "submit";
+  editedBody?: string;
+  editedSubject?: string;
+  expectedPayloadDigest?: string;
   expectedVersion: number;
   feedback?: string;
   links?: string[];

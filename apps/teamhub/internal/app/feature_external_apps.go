@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // registerExternalApps builds connected apps over Composio, or over the
@@ -27,7 +28,7 @@ func (a *App) registerExternalApps(ctx context.Context, cfg config.ExternalAppsC
 	client, err := composio.New(composio.Config{
 		BaseURL: cfg.ComposioBaseURL, APIKey: cfg.ComposioAPIKey, EnvironmentKey: cfg.ComposioEnvironmentKey,
 		CallbackURL:      composio.OAuthCallbackURL(a.cfg.PublicWebURL),
-		HTTPClient:       &http.Client{Timeout: config.ExternalSourceRequestTimeout},
+		HTTPClient:       &http.Client{Timeout: config.ExternalSourceRequestTimeout, Transport: networkactivity.ServerTransport(nil, networkactivity.SourceSync, "connector")},
 		FetchConcurrency: config.ExternalSourceFetchConcurrency,
 		MaxThreadBytes:   config.GmailImportMaxThreadBytes,
 		MaxBodyBytes:     config.GmailImportMaxBodyBytes,

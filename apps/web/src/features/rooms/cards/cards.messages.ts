@@ -11,6 +11,8 @@ export const cardsMessages = defineMessages("cards", {
   cardUpdateFailed: "The card could not be updated.",
   decisionMismatch:
     "Card decision response does not match the active Room command.",
+  payloadDigestMismatch:
+    "The action content changed after this approval card was shown. Review the updated request and approve again.",
   expired: "Expired",
   connected: "Connected",
   notConnected: "Not connected",

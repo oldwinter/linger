@@ -1298,6 +1298,24 @@ func (e InternalIMChannelDecisionRequestDecision) Valid() bool {
 	}
 }
 
+// Defines values for InternalIMChannelDecisionRequestSource.
+const (
+	InternalIMChannelDecisionSourceEmojiReaction InternalIMChannelDecisionRequestSource = "emoji_reaction"
+	InternalIMChannelDecisionSourceTextReply     InternalIMChannelDecisionRequestSource = "text_reply"
+)
+
+// Valid indicates whether the value is a known member of the InternalIMChannelDecisionRequestSource enum.
+func (e InternalIMChannelDecisionRequestSource) Valid() bool {
+	switch e {
+	case InternalIMChannelDecisionSourceEmojiReaction:
+		return true
+	case InternalIMChannelDecisionSourceTextReply:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for InternalIMChannelInboundResponseKind.
 const (
 	Message     InternalIMChannelInboundResponseKind = "message"
@@ -5498,13 +5516,25 @@ type InternalIMChannelBindingList struct {
 
 // InternalIMChannelDecisionRequest defines model for InternalIMChannelDecisionRequest.
 type InternalIMChannelDecisionRequest struct {
-	Answers         *map[string]interface{}                  `json:"answers,omitempty"`
-	Decision        InternalIMChannelDecisionRequestDecision `json:"decision"`
-	ExpectedVersion int64                                    `json:"expected_version"`
+	Answers  *map[string]interface{}                  `json:"answers,omitempty"`
+	Decision InternalIMChannelDecisionRequestDecision `json:"decision"`
+
+	// ExpectedPayloadDigest Canonical SHA-256 payload digest bound to the pending approval card; required for emoji reaction approvals so stale or modified drafts are rejected.
+	ExpectedPayloadDigest *string `json:"expected_payload_digest,omitempty"`
+	ExpectedVersion       int64   `json:"expected_version"`
+
+	// SenderExternalId External IM user ID that triggered the approval action, verified against the binding's bound owner identity.
+	SenderExternalId *string `json:"sender_external_id,omitempty"`
+
+	// Source Origin of the IM channel decision submission.
+	Source *InternalIMChannelDecisionRequestSource `json:"source,omitempty"`
 }
 
 // InternalIMChannelDecisionRequestDecision defines model for InternalIMChannelDecisionRequest.Decision.
 type InternalIMChannelDecisionRequestDecision string
+
+// InternalIMChannelDecisionRequestSource Origin of the IM channel decision submission.
+type InternalIMChannelDecisionRequestSource string
 
 // InternalIMChannelDecisionState defines model for InternalIMChannelDecisionState.
 type InternalIMChannelDecisionState struct {

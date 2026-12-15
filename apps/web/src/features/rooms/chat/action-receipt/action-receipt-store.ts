@@ -1,0 +1,213 @@
+import { useSyncExternalStore } from "react";
+
+const MAX_ACTION_RECEIPTS = 128;
+
+export type ActionReceiptReadKind =
+  | "files"
+  | "search"
+  | "web"
+  | "messages"
+  | "tools";
+
+export type ActionReceiptWriteKind =
+  | "files"
+  | "messages"
+  | "commands"
+  | "images"
+  | "delegations";
+
+export type ActionReceiptUntouchedKind =
+  | "local_files"
+  | "external_messages"
+  | "system_commands"
+  | "off_device";
+
+export interface ActionReceiptReadItem {
+  readonly kind: ActionReceiptReadKind;
+  readonly count: number;
+  readonly samples: readonly string[];
+}
+
+export interface ActionReceiptWriteItem {
+  readonly kind: ActionReceiptWriteKind;
+  readonly count: number;
+  readonly samples: readonly string[];
+}
+
+export interface ActionReceiptExternalAppAction {
+  readonly appKey: string;
+  readonly appName: string;
+  readonly count: number;
+  readonly samples: readonly string[];
+}
+
+/**
+ * In-RAM semantic execution receipt attributed to one completed Agent message.
+ * Kept only for the active tab session so outbound byte totals survive Network
+ * Activity's 15-minute rolling window without persisting to browser disk.
+ */
+export interface MessageActionReceipt {
+  readonly messageId: string;
+  readonly roomId: string;
+  readonly runId: string;
+  readonly totalSteps: number;
+  readonly readItems: readonly ActionReceiptReadItem[];
+  readonly writeItems: readonly ActionReceiptWriteItem[];
+  readonly externalAppActions: readonly ActionReceiptExternalAppAction[];
+  readonly untouched: readonly ActionReceiptUntouchedKind[];
+  /** Null when Network Activity monitoring is unavailable (e.g. remote mode). */
+  readonly outboundBytes: number | null;
+  readonly inboundBytes: number | null;
+  readonly outboundEstimated: boolean;
+  readonly outboundTargets: readonly string[];
+}
+
+const receiptsByMessageId = new Map<string, MessageActionReceipt>();
+const listeners = new Set<() => void>();
+
+function notify(): void {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function sameStringList(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function sameItems<
+  T extends { readonly count: number; readonly samples: readonly string[] },
+>(
+  left: readonly T[],
+  right: readonly T[],
+  keyOf: (item: T) => string,
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (
+      keyOf(a) !== keyOf(b) ||
+      a.count !== b.count ||
+      !sameStringList(a.samples, b.samples)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSameReceipt(
+  existing: MessageActionReceipt | undefined,
+  next: MessageActionReceipt,
+): boolean {
+  if (!existing) return false;
+  return (
+    existing.messageId === next.messageId &&
+    existing.roomId === next.roomId &&
+    existing.runId === next.runId &&
+    existing.totalSteps === next.totalSteps &&
+    existing.outboundBytes === next.outboundBytes &&
+    existing.inboundBytes === next.inboundBytes &&
+    existing.outboundEstimated === next.outboundEstimated &&
+    sameStringList(existing.untouched, next.untouched) &&
+    sameStringList(existing.outboundTargets, next.outboundTargets) &&
+    sameItems(existing.readItems, next.readItems, (item) => item.kind) &&
+    sameItems(existing.writeItems, next.writeItems, (item) => item.kind) &&
+    sameItems(
+      existing.externalAppActions,
+      next.externalAppActions,
+      (item) => item.appKey,
+    )
+  );
+}
+
+/**
+ * Merges newly derived receipts into the bounded volatile store, preserving
+ * previously observed network traffic totals once a turn ages out of Network
+ * Activity's 15-minute rolling buffer.
+ */
+export function upsertMessageActionReceipts(
+  nextReceipts: readonly MessageActionReceipt[],
+): void {
+  let changed = false;
+  for (const incoming of nextReceipts) {
+    if (!incoming.messageId) continue;
+    const existing = receiptsByMessageId.get(incoming.messageId);
+    const merged: MessageActionReceipt =
+      existing &&
+      existing.runId === incoming.runId &&
+      existing.outboundBytes !== null &&
+      existing.outboundBytes > 0 &&
+      (incoming.outboundBytes === null || incoming.outboundBytes === 0)
+        ? {
+            ...incoming,
+            outboundBytes: existing.outboundBytes,
+            inboundBytes: existing.inboundBytes,
+            outboundEstimated: existing.outboundEstimated,
+            outboundTargets: existing.outboundTargets,
+            untouched: incoming.untouched.filter(
+              (item) => item !== "off_device",
+            ),
+          }
+        : incoming;
+
+    if (isSameReceipt(existing, merged)) continue;
+    if (existing) {
+      receiptsByMessageId.delete(incoming.messageId);
+    }
+    receiptsByMessageId.set(incoming.messageId, merged);
+    changed = true;
+  }
+
+  while (receiptsByMessageId.size > MAX_ACTION_RECEIPTS) {
+    const oldestKey = receiptsByMessageId.keys().next().value;
+    if (oldestKey === undefined) break;
+    receiptsByMessageId.delete(oldestKey);
+    changed = true;
+  }
+
+  if (changed) notify();
+}
+
+/** Clears stored receipts (used in tests or room resets). */
+export function purgeMessageActionReceipts(roomId?: string): void {
+  if (!roomId) {
+    if (receiptsByMessageId.size === 0) return;
+    receiptsByMessageId.clear();
+    notify();
+    return;
+  }
+  let removed = false;
+  for (const [key, value] of receiptsByMessageId.entries()) {
+    if (value.roomId === roomId) {
+      receiptsByMessageId.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) notify();
+}
+
+export function useMessageActionReceipt(
+  messageId: string,
+): MessageActionReceipt | undefined {
+  return useSyncExternalStore(
+    subscribe,
+    () => receiptsByMessageId.get(messageId),
+    () => undefined,
+  );
+}

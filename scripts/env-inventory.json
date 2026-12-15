@@ -316,6 +316,11 @@
         "TEAMHUB_ROUTINE_PRECHECK_TIMEOUT"
       ]
     },
+    "background-approval-ttl": {
+      "owner": "docs",
+      "description": "Configurable auto-expiry TTL for background/automation-triggered approval cards in TeamHub (internal/config/approval_lingerx.go). Defaults to 30m (bounds: 1m..24h); foreground interactive chat approvals wait indefinitely.",
+      "names": ["TEAMHUB_BACKGROUND_APPROVAL_TTL"]
+    },
     "local-inference": {
       "owner": "code-default",
       "description": "Optional loopback-only local oMLX OpenAI-compatible inference endpoint, local ASR relay URL, localmodels state directory, and omlx-runtime.json descriptor overrides read by node-services (Local Jury, Savings Cockpit, and Voice Companion), voice-runtime (Voice Companion), teamhub (agent package preview chat), and local-daemon (Privacy Airlock classifier). Code defaults target http://127.0.0.1:8000/v1/chat/completions.",
