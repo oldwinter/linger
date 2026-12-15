@@ -10,6 +10,7 @@ import type { Duplex } from "node:stream";
 import type { Logger } from "../log.js";
 import { sameOrigin } from "../navigation.js";
 import { summarizeHerdrTerminals } from "./activity-summary.js";
+import { handleHerdrCoreEventsSse, mapRpcError } from "./events-sse.js";
 import { enrichMachinesWithTerminalCounts } from "./machine-counts.js";
 import {
   detectHerdrCore,
@@ -22,7 +23,6 @@ import {
   decodeResizePayload,
   FrameKind,
   HerdrCoreFramedSession,
-  HerdrCoreRpcError,
   type HerdrCoreDialTarget,
   type HerdrCoreFrame,
 } from "./protocol.js";
@@ -70,9 +70,6 @@ const MAX_CONCURRENT_WS_PUTS = 4;
 const WS_HARD_LIMIT_BYTES = 16 * 1024 * 1024;
 const MAX_PENDING_ATTACH_FRAMES = 512;
 const MAX_PENDING_ATTACH_BYTES = WS_HARD_LIMIT_BYTES;
-const MAX_ACTIVE_SSE_STREAMS = 16;
-const MAX_SSE_LINE_BUFFER_BYTES = 4 * 1024 * 1024;
-const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
 const MAX_METADATA_ENTRIES = 32;
 const MAX_METADATA_KEY_LEN = 64;
 const MAX_METADATA_VALUE_LEN = 512;
@@ -103,12 +100,6 @@ interface AttachRpcResult {
   readonly terminal: HerdrCoreTerminal;
   readonly resize_notifications?: boolean;
   readonly automatic_input?: boolean;
-}
-
-interface EventsSubscribeRpcResult {
-  readonly channel?: number | null;
-  readonly seq: number;
-  readonly terminals: readonly HerdrCoreTerminal[];
 }
 
 interface ServerStatusRpcResult {
@@ -578,49 +569,6 @@ function readJsonBody(
   });
 }
 
-function mapRpcError(error: unknown): {
-  readonly status: number;
-  readonly code: string;
-  readonly message: string;
-} {
-  if (error instanceof HerdrCoreRpcError) {
-    switch (error.kind) {
-      case "not_found":
-      case "machine_unknown":
-        return { status: 404, code: "NOT_FOUND", message: error.message };
-      case "blocked":
-        return { status: 409, code: "BLOCKED", message: error.message };
-      case "conflict":
-      case "status_mismatch":
-        return { status: 409, code: "CONFLICT", message: error.message };
-      case "finished":
-        return { status: 410, code: "FINISHED", message: error.message };
-      case "invalid_params":
-      case "usage":
-        return { status: 400, code: "INVALID_REQUEST", message: error.message };
-      case "unavailable":
-      case "needs_update":
-        return {
-          status: 503,
-          code: "HERDR_CORE_UNAVAILABLE",
-          message: error.message,
-        };
-      default:
-        return {
-          status: 502,
-          code: "HERDR_CORE_ERROR",
-          message: error.message,
-        };
-    }
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return {
-    status: 503,
-    code: "HERDR_CORE_UNAVAILABLE",
-    message,
-  };
-}
-
 function extractSubPath(pathname: string): string | null {
   if (pathname === "/herdr-core" || pathname.startsWith("/herdr-core/")) {
     return pathname.slice("/herdr-core".length) || "/";
@@ -747,7 +695,6 @@ export class HerdrCoreLocalBridge {
   readonly #worktreeService: HerdrCoreWorktreePort | undefined;
   readonly #sockets = new Set<Duplex>();
   readonly #activeSessions = new Set<{ close: () => void }>();
-  readonly #activeSseStreams = new Set<{ close: () => void }>();
   #server: http.Server | undefined;
   #listenPort: number | undefined;
   #lastDetection: HerdrCoreDetection | undefined;
@@ -1235,7 +1182,16 @@ export class HerdrCoreLocalBridge {
 
     try {
       if (subPath === "/events" && method === "GET") {
-        await this.#handleEventsSse(req, res, target, query, extraHeaders);
+        await handleHerdrCoreEventsSse({
+          req,
+          res,
+          target,
+          query,
+          extraHeaders,
+          activeSessions: this.#activeSessions,
+          validateIdentifier,
+          writeError,
+        });
         return;
       }
 
@@ -1953,269 +1909,6 @@ export class HerdrCoreLocalBridge {
     } catch (error) {
       const mapped = mapRpcError(error);
       writeError(res, mapped.status, mapped.code, mapped.message, extraHeaders);
-    }
-  }
-
-  async #handleEventsSse(
-    req: IncomingMessage,
-    res: ServerResponse,
-    target: HerdrCoreDialTarget,
-    query: URLSearchParams,
-    extraHeaders: OutgoingHttpHeaders,
-  ): Promise<void> {
-    if (this.#activeSseStreams.size >= MAX_ACTIVE_SSE_STREAMS) {
-      writeError(
-        res,
-        503,
-        "TOO_MANY_STREAMS",
-        "Too many active herdr-core event streams.",
-        extraHeaders,
-      );
-      return;
-    }
-
-    const params: Record<string, unknown> = {};
-    const rawTerminal = query.get("terminal");
-    if (rawTerminal && rawTerminal.trim()) {
-      const valid = validateIdentifier(rawTerminal);
-      if (!valid) {
-        writeError(
-          res,
-          400,
-          "INVALID_REQUEST",
-          "Invalid terminal filter.",
-          extraHeaders,
-        );
-        return;
-      }
-      params.terminal = valid;
-    }
-    const rawChildrenOf = query.get("children_of");
-    if (rawChildrenOf && rawChildrenOf.trim()) {
-      const valid = validateIdentifier(rawChildrenOf);
-      if (!valid) {
-        writeError(
-          res,
-          400,
-          "INVALID_REQUEST",
-          "Invalid children_of filter.",
-          extraHeaders,
-        );
-        return;
-      }
-      params.children_of = valid;
-    }
-
-    req.setTimeout(0);
-    res.setTimeout(0);
-    req.socket?.setTimeout(0);
-
-    let eventChannel: number | null = null;
-    let headersSent = false;
-    let closed = false;
-    let lineBuffer = "";
-    let framedSession: HerdrCoreFramedSession | null = null;
-    let keepaliveTimer: NodeJS.Timeout | undefined;
-    const preChannelFrames: HerdrCoreFrame[] = [];
-
-    const writeSse = (chunk: string): void => {
-      if (closed || !headersSent || res.writableEnded || res.destroyed) return;
-      try {
-        res.write(chunk);
-      } catch {
-        teardown();
-      }
-    };
-
-    const emitRpcLine = (rawLine: string): void => {
-      const trimmed = rawLine.trim();
-      if (!trimmed) return;
-      let parsed: {
-        readonly method?: unknown;
-        readonly params?: Record<string, unknown>;
-      };
-      try {
-        parsed = JSON.parse(trimmed) as {
-          readonly method?: unknown;
-          readonly params?: Record<string, unknown>;
-        };
-      } catch {
-        return;
-      }
-      if (parsed.method === "heartbeat") {
-        writeSse("event: heartbeat\ndata: {}\n\n");
-        return;
-      }
-      if (parsed.method === "event" && parsed.params) {
-        const seq = parsed.params.seq;
-        const idLine =
-          typeof seq === "number" && Number.isFinite(seq) ? `id: ${seq}\n` : "";
-        writeSse(
-          `event: event\n${idLine}data: ${JSON.stringify(parsed.params)}\n\n`,
-        );
-        return;
-      }
-      if (parsed.method === "missed" && parsed.params) {
-        const seq = parsed.params.seq;
-        const idLine =
-          typeof seq === "number" && Number.isFinite(seq) ? `id: ${seq}\n` : "";
-        writeSse(
-          `event: missed\n${idLine}data: ${JSON.stringify(parsed.params)}\n\n`,
-        );
-      }
-    };
-
-    const handleChannelFrame = (
-      session: HerdrCoreFramedSession,
-      frame: HerdrCoreFrame,
-    ): void => {
-      if (closed || frame.channel !== eventChannel) return;
-      if (frame.kind === FrameKind.CLOSE) {
-        teardown();
-        return;
-      }
-      if (frame.kind !== FrameKind.DATA) return;
-      if (frame.payload.length > 0) {
-        session.sendCredit(frame.channel, frame.payload.length);
-        lineBuffer += frame.payload.toString("utf8");
-        if (Buffer.byteLength(lineBuffer, "utf8") > MAX_SSE_LINE_BUFFER_BYTES) {
-          teardown();
-          return;
-        }
-        let nl = lineBuffer.indexOf("\n");
-        while (nl !== -1) {
-          const line = lineBuffer.slice(0, nl);
-          lineBuffer = lineBuffer.slice(nl + 1);
-          emitRpcLine(line);
-          nl = lineBuffer.indexOf("\n");
-        }
-      }
-    };
-
-    const sseHandle = {
-      close: () => teardown(),
-    };
-
-    const teardown = (): void => {
-      if (closed) return;
-      closed = true;
-      preChannelFrames.length = 0;
-      lineBuffer = "";
-      if (keepaliveTimer) {
-        clearInterval(keepaliveTimer);
-        keepaliveTimer = undefined;
-      }
-      this.#activeSseStreams.delete(sseHandle);
-      this.#activeSessions.delete(sseHandle);
-      if (framedSession) {
-        if (eventChannel !== null) {
-          framedSession.sendCloseChannel(eventChannel);
-        }
-        framedSession.close();
-        framedSession = null;
-      }
-      if (headersSent && !res.writableEnded && !res.destroyed) {
-        try {
-          res.end();
-        } catch {
-          // Ignore teardown write errors.
-        }
-      }
-    };
-
-    this.#activeSseStreams.add(sseHandle);
-    this.#activeSessions.add(sseHandle);
-
-    // Node 16+ emits req "close" as soon as a bodyless GET finishes reading;
-    // detect client disconnects via res "close" and req "aborted" instead.
-    req.once("aborted", teardown);
-    res.once("close", teardown);
-
-    try {
-      const connected = await HerdrCoreFramedSession.connect(target, {
-        onFrame: (frame) => {
-          if (closed) return;
-          if (eventChannel === null || !headersSent) {
-            if (preChannelFrames.length < MAX_PENDING_ATTACH_FRAMES) {
-              preChannelFrames.push(frame);
-            }
-            return;
-          }
-          if (framedSession) {
-            handleChannelFrame(framedSession, frame);
-          }
-        },
-        onClose: () => {
-          teardown();
-        },
-      });
-      framedSession = connected.session;
-      if (closed) {
-        framedSession.close();
-        return;
-      }
-
-      const sub = await framedSession.call<EventsSubscribeRpcResult>(
-        "events.subscribe",
-        params,
-      );
-      if (closed) return;
-      if (typeof sub.channel !== "number") {
-        teardown();
-        if (!res.headersSent) {
-          writeError(
-            res,
-            502,
-            "HERDR_CORE_ERROR",
-            "herdr-core events.subscribe returned no channel.",
-            extraHeaders,
-          );
-        }
-        return;
-      }
-      eventChannel = sub.channel;
-
-      res.writeHead(200, {
-        ...extraHeaders,
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache, no-transform",
-        connection: "keep-alive",
-        "x-accel-buffering": "no",
-        "x-content-type-options": "nosniff",
-      });
-      res.flushHeaders?.();
-      headersSent = true;
-
-      const seq = typeof sub.seq === "number" ? sub.seq : 0;
-      const snapshotPayload = {
-        seq,
-        terminals: sub.terminals ?? [],
-      };
-      writeSse(
-        `event: snapshot\nid: ${seq}\ndata: ${JSON.stringify(snapshotPayload)}\n\n`,
-      );
-
-      const queued = preChannelFrames.splice(0, preChannelFrames.length);
-      for (const frame of queued) {
-        handleChannelFrame(framedSession, frame);
-      }
-
-      keepaliveTimer = setInterval(() => {
-        writeSse(": keepalive\n\n");
-      }, SSE_HEARTBEAT_INTERVAL_MS);
-      keepaliveTimer.unref();
-    } catch (error) {
-      teardown();
-      if (!res.headersSent) {
-        const mapped = mapRpcError(error);
-        writeError(
-          res,
-          mapped.status,
-          mapped.code,
-          mapped.message,
-          extraHeaders,
-        );
-      }
     }
   }
 

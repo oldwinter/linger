@@ -18,6 +18,7 @@ export interface TerminalContextMenuItem {
   readonly disabled?: boolean;
   readonly danger?: boolean;
   readonly separatorBefore?: boolean;
+  readonly voiceClose?: boolean;
   readonly onSelect: () => void;
 }
 
@@ -190,6 +191,7 @@ export function TerminalContextMenu({
               "flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs outline-none transition-colors hover:bg-accent focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-45",
               item.danger ? "text-destructive" : "text-foreground",
             )}
+            data-voice-close={item.voiceClose ? "" : undefined}
             disabled={item.disabled}
             onClick={(event) => {
               event.preventDefault();

@@ -36,7 +36,6 @@ import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
-import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
@@ -76,6 +75,7 @@ import {
   writePreference,
 } from "./terminal-project";
 import { terminalDisplayName } from "./tree";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 import type { DesktopHerdrCoreApi, HerdrCoreTerminal } from "./types";
 import { WorktreeDiffStepInView } from "./worktree-diff-view";
 
@@ -152,7 +152,7 @@ export function TerminalWorkspace({
   launchOpen,
 }: Props) {
   const t = useT();
-  const interfaceMode = useInterfaceMode();
+  const interfaceMode = useHerdrInterfaceMode();
   const isSimpleMode = interfaceMode ? interfaceMode.simple : false;
   const key = storageKey && storageKey + ".layout";
   const [layout, setLayout] = useState(() => {
@@ -942,6 +942,7 @@ export function TerminalWorkspace({
                         {
                           id: "zoom-reset",
                           label: t(m.fontZoomReset),
+                          voiceRisk: "confirm",
                           onSelect: () => controls.resetZoom(),
                         },
                       ],

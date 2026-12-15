@@ -24,7 +24,6 @@ import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
-import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -41,6 +40,7 @@ import {
   validateLaunchCwd,
 } from "./terminal-paths";
 import { isMachineConnected, isMachineNeedsLogin } from "./tree";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 import type {
   HerdrCoreLaunchRequest,
   HerdrCoreMachine,
@@ -160,7 +160,7 @@ export function LaunchTerminalDialog({
   onLaunch,
 }: LaunchTerminalDialogProps) {
   const t = useT();
-  const interfaceMode = useInterfaceMode();
+  const interfaceMode = useHerdrInterfaceMode();
   // Novice-first: in Simple mode (and the inline empty state by default), hide
   // git/worktree/project jargon and present the 1-click launcher.
   const isExpert =
@@ -535,7 +535,7 @@ export function LaunchTerminalDialog({
   const quickLauncherSection = (
     <div className="flex flex-col gap-4">
       {/* Primary 1-click Open Terminal bar */}
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span

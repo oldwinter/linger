@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 
 import type { TeamHubEventTransport } from "@/features/teamhub/event-transport";
 
+export type { TeamHubEventTransport };
+
 import { HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { terminalStatusWord } from "./tree";
 import type {

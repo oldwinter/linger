@@ -38,7 +38,6 @@ import {
 } from "./terminal-project";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
-import type { TeamHubEventTransport } from "@/features/teamhub/event-transport";
 import { commonMessages } from "@/i18n/common.messages";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
@@ -53,7 +52,10 @@ import {
   type HerdrCoreClient,
 } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
-import { useHerdrCoreEvents } from "./herdr-core-events";
+import {
+  useHerdrCoreEvents,
+  type TeamHubEventTransport,
+} from "./herdr-core-events";
 import { LaunchTerminalDialog } from "./launch-terminal-dialog";
 import { HerdrCoreStatusPill } from "./status-pill";
 import { TerminalLightView } from "./terminal-light-view";
