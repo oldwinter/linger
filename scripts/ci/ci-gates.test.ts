@@ -93,30 +93,49 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
       expect(targetSection).toContain(pkg);
     }
 
-    const computerGoJob = ci.jobs.computer_go;
-    expect(computerGoJob).toBeDefined();
-    const checkout = (computerGoJob?.steps ?? []).find((step) =>
+    const computerGoAggregator = ci.jobs.computer_go;
+    expect(computerGoAggregator?.name).toBe("check (computer-go)");
+    expect(computerGoAggregator?.needs).toEqual([
+      "changes",
+      "computer_go_lint_race",
+      "computer_go_unit",
+      "computer_ts_compat",
+    ]);
+
+    const lintRaceJob = ci.jobs.computer_go_lint_race;
+    expect(lintRaceJob).toBeDefined();
+    const checkout = (lintRaceJob?.steps ?? []).find((step) =>
       String(step.uses ?? "").startsWith("actions/checkout@"),
     );
     expect(checkout?.with?.["fetch-depth"]).toBe(0);
-
-    const computerGoRuns = (computerGoJob?.steps ?? [])
+    const lintRaceRuns = (lintRaceJob?.steps ?? [])
       .map((step) => step.run ?? "")
       .join("\n");
-    expect(computerGoRuns).toContain("pnpm --filter @linger/computer check");
-
-    const restoreToolsStep = checkAction.runs.steps.find(
+    expect(lintRaceRuns).toContain(
+      'make check-computer-go-lint-race BASE="$BASE"',
+    );
+    const restoreToolsStep = (lintRaceJob?.steps ?? []).find(
       (step) =>
         String(step.uses ?? "").startsWith("actions/cache/restore@") &&
-        String(step.with?.path ?? "") === "apps/teamhub/.tools/bin" &&
-        String(step.if ?? "").includes("computer-go"),
+        String(step.with?.path ?? "") === "apps/teamhub/.tools/bin",
     );
     expect(restoreToolsStep).toBeDefined();
+
+    const unitRuns = (ci.jobs.computer_go_unit?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(unitRuns).toContain("make check-computer-go-unit");
+
+    const tsCompatRuns = (ci.jobs.computer_ts_compat?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(tsCompatRuns).toContain("pnpm --filter @linger/computer check");
 
     const pruneRun = (ci.jobs["prune-caches"]?.steps ?? [])
       .map((step) => step.run ?? "")
       .join("\n");
     expect(pruneRun).toContain("--keep-latest golangci-lint-daemon-Linux-");
+    expect(pruneRun).toContain("--keep-latest go-computer-go-race-Linux-");
   });
 
   it("enforces gofmt in mobile/Makefile and Mobile Companion CI", () => {
@@ -166,11 +185,103 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
     expect(planRun).toContain("voice-runtime");
   });
 
-  it("enforces make check-web-build in web-static CI job", () => {
-    const webStaticRuns = (ci.jobs["web-static"]?.steps ?? [])
+  it("splits web-static into parallel lint, typecheck+doctor, and budget-checked build jobs under check (web)", () => {
+    const webAggregator = ci.jobs.web;
+    expect(webAggregator?.name).toBe("check (web)");
+    expect(webAggregator?.needs).toEqual([
+      "changes",
+      "web-lint",
+      "web-typecheck-doctor",
+      "web-build",
+      "web-tests",
+    ]);
+
+    const webLintSteps = ci.jobs["web-lint"]?.steps ?? [];
+    const webLintRuns = webLintSteps.map((step) => step.run ?? "").join("\n");
+    expect(webLintRuns).toContain("make check-web-lint");
+    expect(webLintRuns).toContain("--cache-strategy content");
+    const webLintSave = webLintSteps.find(
+      (step) => step.uses === "actions/cache/save@v6",
+    );
+    expect(String(webLintSave?.if ?? "")).toContain("refs/heads/main");
+
+    const webTypecheckSteps = ci.jobs["web-typecheck-doctor"]?.steps ?? [];
+    const webTypecheckCheckout = webTypecheckSteps.find((step) =>
+      String(step.uses ?? "").startsWith("actions/checkout@"),
+    );
+    expect(webTypecheckCheckout?.with?.["fetch-depth"]).toBe(0);
+    const webTypecheckRuns = webTypecheckSteps
       .map((step) => step.run ?? "")
       .join("\n");
-    expect(webStaticRuns).toContain("make check-web-build");
+    expect(webTypecheckRuns).toContain(
+      'make check-web-typecheck-doctor BASE="$BASE"',
+    );
+    const webTsSave = webTypecheckSteps.find(
+      (step) => step.uses === "actions/cache/save@v6",
+    );
+    expect(String(webTsSave?.if ?? "")).toContain("refs/heads/main");
+
+    const webBuildRuns = (ci.jobs["web-build"]?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(webBuildRuns).toContain(
+      "make check-web-build WEB_BUILD_ASSETS_ARGS=--skip-precompress",
+    );
+  });
+
+  it("splits check (teamhub) into parallel static and race-test jobs under an aggregator", () => {
+    const teamhubAggregator = ci.jobs.teamhub;
+    expect(teamhubAggregator?.name).toBe("check (teamhub)");
+    expect(teamhubAggregator?.needs).toEqual([
+      "changes",
+      "teamhub_static",
+      "teamhub_test",
+    ]);
+
+    const staticSteps = ci.jobs.teamhub_static?.steps ?? [];
+    const staticCheckout = staticSteps.find((step) =>
+      String(step.uses ?? "").startsWith("actions/checkout@"),
+    );
+    expect(staticCheckout?.with?.["fetch-depth"]).toBe(0);
+    const staticRuns = staticSteps.map((step) => step.run ?? "").join("\n");
+    expect(staticRuns).toContain('make check-teamhub-static BASE="$BASE"');
+
+    const testRuns = (ci.jobs.teamhub_test?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(testRuns).toContain("make check-teamhub-test");
+  });
+
+  it("splits Mobile Android debug tests and release APK builds with warm Gradle daemon and setup-gradle", () => {
+    const androidAggregator = mobileCi.jobs["mobile-android-hybrid-v2-build"];
+    expect(androidAggregator?.name).toBe(
+      "Mobile Android Compose Build & Unit Tests",
+    );
+    expect(androidAggregator?.needs).toEqual([
+      "changes",
+      "mobile-android-debug",
+      "mobile-android-release",
+    ]);
+
+    for (const jobId of [
+      "mobile-android-debug",
+      "mobile-android-release",
+    ] as const) {
+      const steps = mobileCi.jobs[jobId]?.steps ?? [];
+      const setupGradle = steps.find(
+        (step) => step.uses === "gradle/actions/setup-gradle@v4",
+      );
+      expect(setupGradle, `${jobId} uses setup-gradle@v4`).toBeDefined();
+      expect(String(setupGradle?.with?.["cache-read-only"] ?? "")).toContain(
+        "refs/heads/main",
+      );
+      const runs = steps.map((step) => step.run ?? "").join("\n");
+      expect(runs).toContain('init_script="/tmp/linger-gradle-mirror.gradle"');
+      expect(runs).not.toContain("mktemp /tmp/linger-gradle-mirror");
+      expect(runs).toContain("--daemon");
+      expect(runs).toContain("--max-workers=2");
+      expect(runs).toContain("./gradlew --stop");
+    }
   });
 
   it("wires check-companion-cloud in Makefile and CI for clean-room compliance and -race tests", () => {

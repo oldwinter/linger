@@ -14,6 +14,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -67,6 +68,58 @@ export function run(command, args, options = {}) {
   });
 }
 
+function resolveDaemonBuildBudget(targetCount) {
+  const cpus = Math.max(1, availableParallelism());
+  if (targetCount <= 1) {
+    return { concurrency: 1, goParallel: null };
+  }
+  const concurrency = Math.min(
+    targetCount,
+    Math.max(1, Math.min(4, Math.floor(cpus / 2))),
+  );
+  const goParallel =
+    concurrency > 1 ? Math.max(1, Math.floor(cpus / concurrency)) : null;
+  return { concurrency, goParallel };
+}
+
+async function buildSingleDaemonTarget(target, version, goParallel) {
+  const go = DAEMON_TARGETS[target];
+  if (!go) throw new Error(`Unknown daemon target ${target}`);
+  const output = path.join(
+    desktop,
+    "dist/computer",
+    target,
+    daemonFileName(target),
+  );
+  const buildArgs = ["build", "-trimpath"];
+  const hasExplicitParallel = /(?:^|\s)-p(?:=|\s|$)/.test(
+    process.env.GOFLAGS ?? "",
+  );
+  if (goParallel !== null && !hasExplicitParallel) {
+    buildArgs.push("-p", String(goParallel));
+  }
+  buildArgs.push(
+    "-ldflags",
+    `-s -w -X github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport.ReleaseVersion=${version}`,
+    "-o",
+    output,
+    "./cmd/linger-computer-daemon",
+  );
+  await run("go", buildArgs, {
+    cwd: localDaemon,
+    env: {
+      ...process.env,
+      CGO_ENABLED: "0",
+      GOOS: go.goos,
+      GOARCH: go.goarch,
+    },
+  }).catch((error) => {
+    if (error?.code === "ENOENT") throw error;
+    throw new Error(`Go build of the daemon for ${target} failed`);
+  });
+  await stageWindowShareHelper(target, go, version);
+}
+
 export const buildDaemon = async (targets) => {
   const { version } = JSON.parse(
     await readFile(path.join(desktop, "../computer/package.json"), "utf8"),
@@ -75,43 +128,18 @@ export const buildDaemon = async (targets) => {
     recursive: true,
     force: true,
   });
-  // Build targets sequentially so each Go invocation uses its own parallelism
-  // budget without multiplying concurrent compilers and linkers across targets.
-  for (const target of targets) {
-    const go = DAEMON_TARGETS[target];
-    if (!go) throw new Error(`Unknown daemon target ${target}`);
-    const output = path.join(
-      desktop,
-      "dist/computer",
-      target,
-      daemonFileName(target),
-    );
-    await run(
-      "go",
-      [
-        "build",
-        "-trimpath",
-        "-ldflags",
-        `-s -w -X github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport.ReleaseVersion=${version}`,
-        "-o",
-        output,
-        "./cmd/linger-computer-daemon",
-      ],
-      {
-        cwd: localDaemon,
-        env: {
-          ...process.env,
-          CGO_ENABLED: "0",
-          GOOS: go.goos,
-          GOARCH: go.goarch,
-        },
-      },
-    ).catch((error) => {
-      if (error?.code === "ENOENT") throw error;
-      throw new Error(`Go build of the daemon for ${target} failed`);
-    });
-    await stageWindowShareHelper(target, go, version);
-  }
+  // Overlap cross-target linking while budgeting per-invocation `-p` so
+  // concurrent Go builds share GOCACHE without oversubscribing runner CPUs.
+  const { concurrency, goParallel } = resolveDaemonBuildBudget(targets.length);
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < targets.length) {
+      const target = targets[nextIndex];
+      nextIndex += 1;
+      await buildSingleDaemonTarget(target, version, goParallel);
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
 };
 
 function windowShareInfoPlist(version) {

@@ -2,23 +2,27 @@ name: CI
 
 # The repository gate runs on every pull request and merge-queue build; each
 # app's fast check runs only when its paths change; the web check is split
-# into a static job and two test shards, and node-services is split into a
-# static job, project-grouped test jobs, and PostgreSQL integration tests
-# aggregated under check (node-services) (PostgreSQL tests also run on TeamHub
-# migration changes). An unchanged app's job is skipped, which GitHub reports
-# as success for its required check; a failed path filter makes every app check
-# fail instead of skipping. A merge-queue build checks the paths its whole
-# group changes, on top of the latest main. Pushes to main run every check.
-# scripts/check-plan.mjs maps paths to checks, here and in `make check`. Only
-# jobs that use BASE check out full history. CI runs the computer daemon's Go
-# format, lint, core -race, and unit tests plus the @linger/computer TypeScript
-# suite, and on Windows builds every daemon package and tests only its Windows
-# launcher, CLI, config, local-model and process packages; web-static also
-# builds production Web assets and enforces the bundle budgets; a TeamHub
-# migration change applies every migration to an empty PostgreSQL; the
-# daemon-to-node-services process test and the heavier suites (integration,
-# containers and E2E) stay local: run `make check BASE=<target-ref>` and the
-# targets in the Makefile before you open a pull request.
+# into parallel lint, typecheck+doctor, build+budgets, and two test shards
+# aggregated under check (web); teamhub is split into static and race-test jobs
+# aggregated under check (teamhub); computer-go is split into lint+race, unit,
+# and @linger/computer TS+compat jobs aggregated under check (computer-go); and
+# node-services is split into a static job, project-grouped test jobs, and
+# PostgreSQL integration tests aggregated under check (node-services)
+# (PostgreSQL tests also run on TeamHub migration changes). An unchanged app's
+# job is skipped, which GitHub reports as success for its required check; a
+# failed path filter makes every app check fail instead of skipping. A
+# merge-queue build checks the paths its whole group changes, on top of the
+# latest main. Pushes to main run every check. scripts/check-plan.mjs maps
+# paths to checks, here and in `make check`. Only jobs that use BASE check out
+# full history. CI runs the computer daemon's Go format, lint, core -race, and
+# unit tests plus the @linger/computer TypeScript suite, and on Windows runs
+# its Windows launcher, CLI, config, local-model, and process tests plus a
+# compile check of the remaining daemon packages; web-build builds production
+# Web assets and enforces the bundle budgets; a TeamHub migration change
+# applies every migration to an empty PostgreSQL; the daemon-to-node-services
+# process test and the heavier suites (integration, containers and E2E) stay
+# local: run `make check BASE=<target-ref>` and the targets in the Makefile
+# before you open a pull request.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
@@ -103,14 +107,41 @@ jobs:
         run: bash scripts/ci/check-workflows.sh
       - run: make check-repository-gate BASE="$BASE"
 
-  web-static:
+  web-lint:
+    name: web lint
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # Give @linger/web ESLint + TypeScript enough V8 heap headroom under
-      # concurrent static checks to avoid 4 GB default heap OOM flakes.
+      # Give @linger/web ESLint enough V8 heap headroom to avoid 4 GB default
+      # heap OOM flakes.
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          go: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: .cache/web-eslintcache
+          key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
+          restore-keys: |
+            web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-
+      - run: mkdir -p .cache && make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: .cache/web-eslintcache
+          key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
+
+  web-typecheck-doctor:
+    name: web typecheck & doctor
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
       NODE_OPTIONS: --max-old-space-size=6144
     steps:
       - uses: actions/checkout@v7
@@ -119,9 +150,32 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           go: false
-      - run: make check-web-static BASE="$BASE"
+      - uses: actions/cache/restore@v6
+        with:
+          path: apps/web/tsconfig.tsbuildinfo
+          key: web-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/web/tsconfig.json', 'pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            web-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/web/tsconfig.json', 'pnpm-lock.yaml') }}-
+      - run: make check-web-typecheck-doctor BASE="$BASE"
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: apps/web/tsconfig.tsbuildinfo
+          key: web-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/web/tsconfig.json', 'pnpm-lock.yaml') }}-${{ github.sha }}
+
+  web-build:
+    name: web build & budgets
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          go: false
       - name: Build production Web assets and enforce bundle budgets
-        run: make check-web-build
+        run: make check-web-build WEB_BUILD_ASSETS_ARGS=--skip-precompress
 
   web-tests:
     name: web tests (${{ matrix.shard }}/2)
@@ -145,7 +199,7 @@ jobs:
   # otherwise they must have been skipped. A failed path filter always fails.
   web:
     name: check (web)
-    needs: [changes, web-static, web-tests]
+    needs: [changes, web-lint, web-typecheck-doctor, web-build, web-tests]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -154,7 +208,9 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           WEB_CHANGED: ${{ needs.changes.outputs.web }}
-          WEB_STATIC_RESULT: ${{ needs.web-static.result }}
+          WEB_LINT_RESULT: ${{ needs.web-lint.result }}
+          WEB_TYPECHECK_DOCTOR_RESULT: ${{ needs.web-typecheck-doctor.result }}
+          WEB_BUILD_RESULT: ${{ needs.web-build.result }}
           WEB_TESTS_RESULT: ${{ needs.web-tests.result }}
         run: |
           set -euo pipefail
@@ -163,7 +219,11 @@ jobs:
             exit 1
           fi
           status=0
-          for job in web-static:"$WEB_STATIC_RESULT" web-tests:"$WEB_TESTS_RESULT"; do
+          for job in \
+            web-lint:"$WEB_LINT_RESULT" \
+            web-typecheck-doctor:"$WEB_TYPECHECK_DOCTOR_RESULT" \
+            web-build:"$WEB_BUILD_RESULT" \
+            web-tests:"$WEB_TESTS_RESULT"; do
             name=${job%%:*}
             result=${job#*:}
             if [ "$WEB_CHANGED" = true ]; then
@@ -435,20 +495,166 @@ jobs:
           app: contracts
           changes-result: ${{ needs.changes.result }}
 
-  teamhub:
-    name: check (teamhub)
+  teamhub_static:
+    name: teamhub static
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.teamhub == 'true') }}
+    if: needs.changes.outputs.teamhub == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/check
+      - uses: ./.github/actions/setup
         with:
-          app: teamhub
-          changes-result: ${{ needs.changes.result }}
+          node: false
+          install: false
+          go: true
+      - id: gomod
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
+          restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-teamhub-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-teamhub-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+            go-teamhub-${{ runner.os }}-
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
+          fi
+      - id: teamhub-tools
+        uses: actions/cache/restore@v6
+        with:
+          path: apps/teamhub/.tools/bin
+          key: teamhub-tools-${{ runner.os }}-${{ hashFiles('apps/teamhub/Makefile', 'apps/teamhub/go.mod') }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-
+      - run: make check-teamhub-static BASE="$BASE"
+      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -mmin +60 -delete
+          fi
+      # Populate the shared GOMODCACHE once per go.sum change from the
+      # teamhub_static push job on main so desktop, computer-go, contracts,
+      # and desktop-release share one module cache.
+      - name: Populate shared Go module cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          (cd apps/computer/local-daemon && go mod download)
+          (cd contracts/generated/go && go mod download)
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.teamhub-tools.outputs.cache-hit != 'true'
+        with:
+          path: apps/teamhub/.tools/bin
+          key: ${{ steps.teamhub-tools.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.gomod.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-${{ github.sha }}
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: ~/.cache/go-build
+          key: go-teamhub-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+
+  teamhub_test:
+    name: teamhub test
+    needs: changes
+    if: needs.changes.outputs.teamhub == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: false
+          install: false
+          go: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
+          restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-teamhub-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-teamhub-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+            go-teamhub-race-${{ runner.os }}-
+            go-teamhub-${{ runner.os }}-
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
+          fi
+      - run: make check-teamhub-test
+      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -mmin +60 -delete
+          fi
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: ~/.cache/go-build
+          key: go-teamhub-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+
+  # Reports the required `check (teamhub)` context from the parallel static and
+  # race-test jobs. When teamhub paths changed, both must succeed; otherwise
+  # both must have been skipped.
+  teamhub:
+    name: check (teamhub)
+    needs: [changes, teamhub_static, teamhub_test]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          TEAMHUB_CHANGED: ${{ needs.changes.outputs.teamhub }}
+          TEAMHUB_STATIC_RESULT: ${{ needs.teamhub_static.result }}
+          TEAMHUB_TEST_RESULT: ${{ needs.teamhub_test.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "changes job result: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          status=0
+          for job in \
+            teamhub_static:"$TEAMHUB_STATIC_RESULT" \
+            teamhub_test:"$TEAMHUB_TEST_RESULT"; do
+            name=${job%%:*}
+            result=${job#*:}
+            if [ "$TEAMHUB_CHANGED" = true ]; then
+              [ "$result" = success ] && continue
+            else
+              [ "$result" = success ] || [ "$result" = skipped ] && continue
+            fi
+            echo "$name job result: $result (teamhub changed: $TEAMHUB_CHANGED)" >&2
+            status=1
+          done
+          exit "$status"
 
   relay:
     name: check (relay)
@@ -568,20 +774,133 @@ jobs:
           path: ~/.cache/go-build
           key: go-companion-cloud-${{ runner.os }}-${{ hashFiles('services/companion-cloud/go.sum') }}-${{ github.sha }}
 
-  computer_go:
-    name: check (computer-go)
+  computer_go_lint_race:
+    name: computer-go lint & race
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['computer-go'] == 'true') }}
+    if: needs.changes.outputs['computer-go'] == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/check
+      - uses: ./.github/actions/setup
         with:
-          app: computer-go
-          changes-result: ${{ needs.changes.result }}
+          node: false
+          install: false
+          go: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
+          restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-computer-go-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-computer-go-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+            go-computer-go-race-${{ runner.os }}-
+            go-computer-go-${{ runner.os }}-
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
+          fi
+      - uses: actions/cache/restore@v6
+        with:
+          path: apps/teamhub/.tools/bin
+          key: teamhub-tools-${{ runner.os }}-${{ hashFiles('apps/teamhub/Makefile', 'apps/teamhub/go.mod') }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-
+      - run: make check-computer-go-lint-race BASE="$BASE"
+      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -mmin +60 -delete
+          fi
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: ~/.cache/go-build
+          key: go-computer-go-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+
+  computer_go_unit:
+    name: computer-go unit
+    needs: changes
+    if: needs.changes.outputs['computer-go'] == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: true
+          install: true
+          go: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
+          restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+            go-computer-go-${{ runner.os }}-
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
+          fi
+      - run: make check-computer-go-unit
+      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -mmin +60 -delete
+          fi
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: ~/.cache/go-build
+          key: go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+
+  computer_ts_compat:
+    name: computer-ts & native compat
+    needs: changes
+    if: needs.changes.outputs['computer-go'] == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: true
+          install: true
+          go: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
+          restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+            go-computer-go-${{ runner.os }}-
       # The Codex and Claude Code the pinned localmodels kit installs, so a
       # Daemon change or a kit pin that breaks the managed Runtimes fails this
       # required check. The daily canaries cover the newest releases.
@@ -601,6 +920,47 @@ jobs:
           (cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./internal/provider -count=1 -v \
             -run '^(TestNativeCodexAuthenticationWithoutAuthFile|TestNativeClaudeAuthenticationDoesNotCallModel|TestNativeClaudeFirstRunResume)$')
           pnpm --filter @linger/computer check
+
+  # Reports the required `check (computer-go)` context from the three parallel
+  # computer-go jobs. When computer-go paths changed, all three must succeed;
+  # otherwise all three must have been skipped.
+  computer_go:
+    name: check (computer-go)
+    needs:
+      [changes, computer_go_lint_race, computer_go_unit, computer_ts_compat]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          COMPUTER_GO_CHANGED: ${{ needs.changes.outputs['computer-go'] }}
+          COMPUTER_GO_LINT_RACE_RESULT: ${{ needs.computer_go_lint_race.result }}
+          COMPUTER_GO_UNIT_RESULT: ${{ needs.computer_go_unit.result }}
+          COMPUTER_TS_COMPAT_RESULT: ${{ needs.computer_ts_compat.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "changes job result: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          status=0
+          for job in \
+            computer_go_lint_race:"$COMPUTER_GO_LINT_RACE_RESULT" \
+            computer_go_unit:"$COMPUTER_GO_UNIT_RESULT" \
+            computer_ts_compat:"$COMPUTER_TS_COMPAT_RESULT"; do
+            name=${job%%:*}
+            result=${job#*:}
+            if [ "$COMPUTER_GO_CHANGED" = true ]; then
+              [ "$result" = success ] && continue
+            else
+              [ "$result" = success ] || [ "$result" = skipped ] && continue
+            fi
+            echo "$name job result: $result (computer-go changed: $COMPUTER_GO_CHANGED)" >&2
+            status=1
+          done
+          exit "$status"
 
   # The migration history gate compares only file bytes, so a migration that
   # cannot apply (for example a foreign key to a missing table) needs a real
@@ -732,12 +1092,22 @@ jobs:
           if [ -d "$cache" ]; then
             find "$cache" -type f -exec touch -m -d '2 hours ago' {} +
           fi
-      # Builds every package and test for Windows, then runs the packages that
-      # hold the Windows launcher, process Job, CLI, overlay path, private
-      # file, daemon platform worker and update swap helper code.
-      - run: go test -trimpath -run '^$' ./...
+      # Runs the packages that hold the Windows launcher, process Job, CLI,
+      # overlay path, private file, daemon platform worker, and update swap
+      # helper code, then compiles only the remaining non-executed package
+      # complement so every Windows package and test builds without compiling
+      # and launching the executed test binaries twice.
       - run: go test -trimpath ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
       - run: go test -trimpath -v ./internal/provider -run '^TestWindowsAntigravityProbeUsesPrivateTempBase$'
+      - name: Compile remaining non-executed Windows packages and tests
+        run: |
+          set -euo pipefail
+          mapfile -t complement < <(
+            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$)'
+          )
+          if [ "${#complement[@]}" -gt 0 ]; then
+            go test -trimpath -run '^$' "${complement[@]}"
+          fi
       # A failed run saves unpruned; the next successful push prunes.
       - if: success() && github.event_name == 'push'
         run: |
@@ -778,10 +1148,11 @@ jobs:
         with:
           go: true
           go-version-file: apps/computer/local-daemon/go.mod
-          # Only Windows Node job in CI: save pnpm-verified on main pushes.
-          # Windows never tar-caches node_modules (MSYS2 tar corrupts pnpm
-          # NTFS junctions); setup-node caches the flat pnpm store instead.
+          # Only Windows Node job in CI: save pnpm-verified on main pushes and
+          # restrict NTFS workspace linking to root lint tooling + service-kit +
+          # teamhub-cli instead of linking all 1,500+ monorepo packages.
           save-pnpm-verified: ${{ github.event_name == 'push' }}
+          pnpm-filters: ". @linger/service-kit... @linger/teamhub-cli..."
       # Restore read-only from the Windows Go module and build caches that
       # computer_go_windows saves on main.
       - name: Point the Go caches at the runner temp directory
@@ -856,13 +1227,17 @@ jobs:
   prune-caches:
     needs:
       - repository-gate
+      - web-lint
+      - web-typecheck-doctor
       - packages
       - desktop
       - contracts
-      - teamhub
+      - teamhub_static
+      - teamhub_test
       - relay
       - companion_cloud
-      - computer_go
+      - computer_go_lint_race
+      - computer_go_unit
       - computer_go_windows
       - teamhub_cli_windows
     if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -882,14 +1257,18 @@ jobs:
             --ref refs/heads/main \
             --keep 1 \
             --keep-latest go-teamhub-Linux- \
+            --keep-latest go-teamhub-race-Linux- \
             --keep-latest go-desktop-Linux- \
             --keep-latest go-computer-go-Linux- \
+            --keep-latest go-computer-go-race-Linux- \
             --keep-latest go-computer-go-windows- \
             --keep-latest go-relay-Linux- \
             --keep-latest go-companion-cloud-Linux- \
             --keep-latest go-contracts-Linux- \
             --keep-latest golangci-lint-Linux- \
             --keep-latest golangci-lint-daemon-Linux- \
+            --keep-latest web-eslint-Linux- \
+            --keep-latest web-tsbuildinfo-Linux- \
             --keep-latest gomod-Linux-X64- \
             --keep-latest gomod-relay-v2-Linux-X64- \
             --keep-latest gomod-companion-cloud-v1-Linux-X64- \

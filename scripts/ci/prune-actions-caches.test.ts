@@ -755,12 +755,16 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
     const ciKeepPrefixes = extractFlagValues(ciPruneRun, "--keep-latest");
     for (const requiredPrefix of [
       "go-teamhub-Linux-",
+      "go-teamhub-race-Linux-",
       "go-desktop-Linux-",
       "go-computer-go-Linux-",
+      "go-computer-go-race-Linux-",
       "go-computer-go-windows-",
       "go-relay-Linux-",
       "go-contracts-Linux-",
       "golangci-lint-Linux-",
+      "web-eslint-Linux-",
+      "web-tsbuildinfo-Linux-",
       "desktop-gobuild-darwin-arm64-",
       "desktop-gobuild-linux-x64-",
       "desktop-gobuild-win32-x64-",
@@ -839,6 +843,10 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
   it("unifies Mobile CI and Release Linux runners on ubuntu-24.04 with single-writer Go cache (CI-01.4)", () => {
     for (const [jobName, job] of Object.entries(mobileCi.jobs)) {
       if (jobName === "prune-caches") {
+        continue;
+      }
+      if (jobName === "mobile-android-hybrid-v2-build") {
+        expect(job["runs-on"], `mobile-ci.yml ${jobName}`).toBe("ubuntu-slim");
         continue;
       }
       expect(job["runs-on"], `mobile-ci.yml ${jobName}`).toBe("ubuntu-24.04");
@@ -952,6 +960,9 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
     expect(winCliSetup?.with?.["go-version-file"]).toBe(
       "apps/computer/local-daemon/go.mod",
     );
+    expect(winCliSetup?.with?.["pnpm-filters"]).toBe(
+      ". @linger/service-kit... @linger/teamhub-cli...",
+    );
 
     const ciPruneRun = (ci.jobs["prune-caches"]?.steps ?? [])
       .map((s) => s.run ?? "")
@@ -997,7 +1008,10 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
     );
     expect(ci.jobs.computer_go_windows?.env?.CGO_ENABLED).toBe("0");
     const winComputerRuns = winComputerSteps.map((s) => s.run ?? "").join("\n");
-    expect(winComputerRuns).toContain("go test -trimpath -run '^$' ./...");
+    expect(winComputerRuns).toContain(
+      "go test -trimpath -run '^$' \"${complement[@]}\"",
+    );
+    expect(winComputerRuns).toContain("go list ./...");
   });
 
   it("avoids PR cache writes in setup/check actions and drops dead localmodels-test-kit cache", () => {

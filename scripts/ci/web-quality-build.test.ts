@@ -34,3 +34,32 @@ it("builds production Web assets without invoking Computer packaging", () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("forwards optional WEB_BUILD_ASSETS_ARGS (such as --skip-precompress) to build:assets", () => {
+  const root = mkdtempSync(join(tmpdir(), "web-quality-skip-"));
+  try {
+    const log = join(root, "commands");
+    writeFileSync(
+      join(root, "pnpm"),
+      '#!/bin/sh\nprintf "%s\\n" "$*" >> "$COMMAND_LOG"\n',
+    );
+    chmodSync(join(root, "pnpm"), 0o755);
+    execFileSync(
+      "make",
+      ["check-web-build", "WEB_BUILD_ASSETS_ARGS=--skip-precompress"],
+      {
+        env: {
+          ...process.env,
+          COMMAND_LOG: log,
+          PATH: `${root}:${process.env.PATH}`,
+        },
+      },
+    );
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+      "--filter @linger/web test:build",
+      "--filter @linger/web run build:assets --skip-precompress",
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
