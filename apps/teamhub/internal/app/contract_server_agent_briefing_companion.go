@@ -57,21 +57,32 @@ func (a *App) requireAnotherMeBriefingOwner(
 	domainLabel string,
 ) (string, string, bool) {
 	if auth.Principal == nil || strings.TrimSpace(auth.TenantID) == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, domainLabel+" requires a bound Human owner")
+		a.writeAgentAPIError(
+			c,
+			http.StatusForbidden,
+			teamhubagentapi.AgentApiErrorCodeOperationForbidden,
+			domainLabel+" requires a bound Human owner",
+		)
 		return "", "", false
 	}
 	if auth.AgentType != "anotherme" {
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, domainLabel+" is restricted to Another Me")
 		return "", "", false
 	}
-	ownerActorID := strings.TrimSpace(auth.UserArtifactOwnerActorID)
-	sponsorActorID := strings.TrimSpace(auth.SponsorActorID)
-	ownerAccountID := strings.TrimSpace(auth.UserArtifactOwnerAccountID)
-	if ownerActorID == "" || (sponsorActorID != "" && ownerActorID != sponsorActorID) || ownerAccountID == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, domainLabel+" requires a bound Human owner")
+	ownerActor := strings.TrimSpace(auth.UserArtifactOwnerActorID)
+	sponsorActor := strings.TrimSpace(auth.SponsorActorID)
+	ownerAccount := strings.TrimSpace(auth.UserArtifactOwnerAccountID)
+	mismatch := sponsorActor != "" && ownerActor != sponsorActor
+	if ownerActor == "" || ownerAccount == "" || mismatch {
+		a.writeAgentAPIError(
+			c,
+			http.StatusForbidden,
+			teamhubagentapi.AgentApiErrorCodeOperationForbidden,
+			domainLabel+" requires a bound Human owner",
+		)
 		return "", "", false
 	}
-	return ownerActorID, ownerAccountID, true
+	return ownerActor, ownerAccount, true
 }
 
 func (a *App) requireAgentBriefingHostOwner(c *gin.Context, auth agentauth.Authorization) bool {
@@ -174,9 +185,8 @@ func (a *App) submitAgentBriefingBargeIn(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "utterance must be 1 to 4000 characters")
 		return
 	}
-	targetActorID := ""
 	if req.TargetActorId != nil {
-		targetActorID = strings.TrimSpace(*req.TargetActorId)
+		targetActorID := strings.TrimSpace(*req.TargetActorId)
 		if targetActorID == "" {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "target_actor_id must not be empty when provided")
 			return
@@ -195,7 +205,12 @@ func (a *App) submitAgentBriefingBargeIn(c *gin.Context) {
 	}
 	sender := sendAgentBriefingBargeInMessage(a)
 	if sender == nil {
-		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Agent message delivery service is unavailable")
+		a.writeAgentAPIError(
+			c,
+			http.StatusServiceUnavailable,
+			teamhubagentapi.AgentApiErrorCodeDependencyUnavailable,
+			"Voice Briefing barge-in delivery service is unavailable",
+		)
 		return
 	}
 	rawMessage := "[Voice Briefing \u00b7 " + chapterTitle + "] " + utterance
@@ -654,10 +669,12 @@ func (a *App) writeAgentBargeInResolveError(c *gin.Context, err error) {
 
 func (a *App) writeAgentBargeInCommitError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, agentsendmessage.ErrInvalid), errors.Is(err, agentauth.ErrInvalid):
+	case errors.Is(err, agentsendmessage.ErrInvalid):
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Barge-in message request is invalid")
+	case errors.Is(err, agentauth.ErrInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Barge-in message request is invalid")
 	case errors.Is(err, agentauth.ErrCredentialInvalid):
-		a.writeAgentAPIError(c, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeAgentCredentialInvalid, "Agent credential is invalid or expired")
+		a.writeCliFacadeAuthError(c, "briefing_barge_in", err)
 	case errors.Is(err, agentsendmessage.ErrForbidden), errors.Is(err, agentauth.ErrForbidden), errors.Is(err, collaboration.ErrRoomParticipationLeft):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, agentForbiddenMessage(err, "Room participation is closed for barge-in delivery"))
 	case errors.Is(err, collaboration.ErrRoomArchived):

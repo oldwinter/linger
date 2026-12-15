@@ -1015,7 +1015,8 @@ func validatePanelBlock(raw LivePanelBlock) (LivePanelBlock, error) {
 				return LivePanelBlock{}, fmt.Errorf("%w: invalid safety_level", ErrInvalidInput)
 			}
 			// Fail-closed: mutating prompt, skill, or automation invocations always carry requires_approval.
-			if (kind == ActionKindSendPrompt || kind == ActionKindInvokeSkill || kind == ActionKindRunRoutine) && safety != ActionSafetyRequiresApproval {
+			if safety != ActionSafetyRequiresApproval &&
+				(kind == ActionKindRunRoutine || kind == ActionKindSendPrompt || kind == ActionKindInvokeSkill) {
 				safety = ActionSafetyRequiresApproval
 			}
 			routineID := strings.TrimSpace(act.RoutineID)

@@ -37,7 +37,10 @@ type CloudHostBindChallenge struct {
 
 // ComputeHostBindProof computes the X25519 + HMAC-SHA256 Proof-of-Possession binding
 // (challengeID, nonce, hostID, publicKey) to the caller's X25519 private key.
-func ComputeHostBindProof(hostPriv, serverPub []byte, challengeID, nonceB64, hostID, publicKeyB64 string) (string, error) {
+func ComputeHostBindProof(
+	hostPriv, serverPub []byte,
+	challengeID, nonceB64, hostID, publicKeyB64 string,
+) (string, error) {
 	if len(hostPriv) != x25519KeyBytes || len(serverPub) != x25519KeyBytes {
 		return "", ErrInvalidInput
 	}

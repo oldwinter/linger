@@ -73,7 +73,10 @@ type ExternalAttributionResolver interface {
 
 // EnterpriseAutoReviewLockChecker checks whether an organization's Enterprise
 // Policy Lock forbids graduated autonomy or locks a connector action category.
-type EnterpriseAutoReviewLockChecker func(ctx context.Context, tenantID, actionCategory string) (locked bool, disableGraduatedAutonomy bool)
+type EnterpriseAutoReviewLockChecker func(
+	ctx context.Context,
+	tenantID, category string,
+) (categoryLocked, autonomyDisabled bool)
 
 type Service struct {
 	canvasSource             CanvasSourceReader

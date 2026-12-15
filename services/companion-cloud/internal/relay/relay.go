@@ -972,7 +972,8 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if r.opts.PeerBlockChecker != nil {
-		peerHostID := strings.ToLower(strings.TrimSpace(req.Header.Get(PeerHostHeader)))
+		rawPeerHost := req.Header.Get(PeerHostHeader)
+		peerHostID := strings.ToLower(strings.TrimSpace(rawPeerHost))
 		if peerHostID != "" {
 			if !isValidHostID(peerHostID) {
 				httpx.WriteError(w, http.StatusBadRequest, "INVALID_PEER_HOST_ID", "X-Peer-Host-Id must be 32 lowercase hex characters")
