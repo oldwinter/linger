@@ -20,6 +20,9 @@ inputs:
   save-pnpm-verified:
     description: Save only the pnpm lockfile verification cache when no entry matched, without saving node_modules. Used on Windows where setup-node caches the flat pnpm store instead.
     default: "false"
+  pnpm-filters:
+    description: Optional space-separated pnpm --filter selectors to limit workspace linking (for example on Windows). Leave empty to install the full workspace.
+    default: ""
 
 runs:
   using: composite
@@ -133,7 +136,7 @@ runs:
     # actions/setup-node and links node_modules natively instead.
     - id: node-modules
       uses: actions/cache/restore@v6
-      if: inputs.install == 'true' && runner.os != 'Windows'
+      if: inputs.install == 'true' && runner.os != 'Windows' && inputs.pnpm-filters == ''
       with:
         path: |
           node_modules
@@ -193,20 +196,36 @@ runs:
       if: inputs.install == 'true'
       env:
         PNPM_VERIFIED: ${{ steps.versions.outputs.pnpm-verified }}
+        PNPM_FILTERS: ${{ inputs.pnpm-filters }}
       run: |
+        set -euo pipefail
         echo "pnpm_config_enable_global_virtual_store=false" >>"$GITHUB_ENV"
-        pnpm_config_enable_global_virtual_store=false pnpm install --frozen-lockfile --ignore-scripts \
-          --fetch-retries=5 \
-          --fetch-timeout=120000 \
-          --fetch-retry-mintimeout=5000 \
+        install_args=(
+          install
+          --frozen-lockfile
+          --ignore-scripts
+          --prefer-offline
+          --fetch-retries=5
+          --fetch-timeout=120000
+          --fetch-retry-mintimeout=5000
           --fetch-retry-maxtimeout=60000
+        )
+        if [ -n "$PNPM_FILTERS" ]; then
+          read -r -a filter_selectors <<<"$PNPM_FILTERS"
+          if [ "${#filter_selectors[@]}" -gt 0 ]; then
+            for selector in "${filter_selectors[@]}"; do
+              install_args+=(--filter "$selector")
+            done
+          fi
+        fi
+        pnpm_config_enable_global_virtual_store=false pnpm "${install_args[@]}"
         if [ -f "$PNPM_VERIFIED" ]; then
           echo "has-pnpm-verified=true" >>"$GITHUB_OUTPUT"
         fi
     # Saved before any check runs, so tool caches such as node_modules/.vite
     # never enter the entry. Never saved on Windows (see restore step above).
     - uses: actions/cache/save@v6
-      if: inputs.install == 'true' && runner.os != 'Windows' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'
+      if: inputs.install == 'true' && runner.os != 'Windows' && inputs.pnpm-filters == '' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'
       with:
         path: |
           node_modules
