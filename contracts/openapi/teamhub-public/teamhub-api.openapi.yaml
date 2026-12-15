@@ -5518,6 +5518,8 @@ paths:
     $ref: '../paths/teamhub-public-wiki-garden.yaml#/sharedRead'
   /v0/shared-wiki-garden/ask:
     $ref: '../paths/teamhub-public-wiki-garden.yaml#/sharedAsk'
+  /v0/shared-live-panels/read:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/sharedLivePanelRead'
   /v0/documents/{documentId}/agent-mention-candidates:
     parameters:
       - $ref: '#/components/parameters/DocumentId'
@@ -7609,10 +7611,22 @@ paths:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/tenantQuickAsk'
   /v0/tenants/{tenantId}/pinned-widgets:
     $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidgets'
+  /v0/tenants/{tenantId}/pinned-widgets/generate:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantLivePanelGenerate'
   /v0/tenants/{tenantId}/pinned-widgets/{widgetId}:
     $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidget'
   /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing:
     $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedBriefing'
+  /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/reply:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantLivePanelReply'
+  /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/refresh:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantLivePanelRefresh'
+  /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/actions/{actionId}/execute:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantLivePanelActionExecute'
+  /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantLivePanelShares'
+  /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares/{shareId}:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantLivePanelShareItem'
   /v0/rooms/{roomId}/jury-verdicts:
     $ref: '../paths/teamhub-public-jury-verdict.yaml#/roomJuryVerdicts'
   /v0/tenants/{tenantId}/life-alchemy/overview:

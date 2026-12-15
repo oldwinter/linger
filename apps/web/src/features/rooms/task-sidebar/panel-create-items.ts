@@ -26,6 +26,10 @@ const ALL_PANEL_CREATE_ITEMS = [
     label: routinesMessages.routines,
   },
   {
+    kind: "livePanels",
+    label: m.livePanelsTab,
+  },
+  {
     kind: "collaboration",
     label: m.collaboration,
   },

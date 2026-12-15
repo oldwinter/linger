@@ -18,6 +18,7 @@ export type PanelTabKind =
   | "roomSettings"
   | "roomInfo"
   | "routines"
+  | "livePanels"
   | "collaboration"
   | "terminals"
   | "url";
@@ -64,6 +65,7 @@ export const PANEL_COLLECTION_TAB_IDS = {
   roomSettings: "roomSettings:current",
   roomInfo: "roomInfo:current",
   routines: "routines:current",
+  livePanels: "livePanels:current",
   collaboration: "collaboration:current",
   terminals: "terminals:current",
   url: "url:preview",
@@ -81,6 +83,7 @@ export const PANEL_COLLECTION_TAB_TITLES = {
   roomSettings: "Room settings",
   roomInfo: "Room info",
   routines: "Automations",
+  livePanels: "Live Panels",
   collaboration: "Collaboration",
   terminals: "Terminals",
   url: "Lovable vs Enter Pro | AI Website Builder",
@@ -119,6 +122,7 @@ export function panelTabKey(
     if (kind === "roomSettings") return PANEL_COLLECTION_TAB_IDS.roomSettings;
     if (kind === "roomInfo") return PANEL_COLLECTION_TAB_IDS.roomInfo;
     if (kind === "routines") return PANEL_COLLECTION_TAB_IDS.routines;
+    if (kind === "livePanels") return PANEL_COLLECTION_TAB_IDS.livePanels;
     if (kind === "collaboration") return PANEL_COLLECTION_TAB_IDS.collaboration;
     if (kind === "terminals") return PANEL_COLLECTION_TAB_IDS.terminals;
     if (kind === "url") return PANEL_COLLECTION_TAB_IDS.url;
@@ -135,6 +139,7 @@ export function isPanelCollectionTab(tab: PanelTab): boolean {
     tab.kind === "roomSettings" ||
     tab.kind === "roomInfo" ||
     tab.kind === "routines" ||
+    tab.kind === "livePanels" ||
     tab.kind === "collaboration" ||
     tab.kind === "terminals" ||
     tab.kind === "url"

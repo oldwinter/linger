@@ -289,7 +289,13 @@ export function buildPinnedCardDocument(
   const openInRoomLabel = escapeHtml(
     translator(language)(pinnedCardMessages.openInRoom),
   );
-  const deepLink = `lingerx://room/${encodeURIComponent(card.sourceRoomId)}?message=${encodeURIComponent(card.sourceMessageId)}`;
+  const hasSource = Boolean(card.sourceRoomId && card.sourceMessageId);
+  const deepLink = hasSource
+    ? `lingerx://room/${encodeURIComponent(card.sourceRoomId)}?message=${encodeURIComponent(card.sourceMessageId)}`
+    : "";
+  const jumpMarkup = hasSource
+    ? `<a class="linger-pinned-jump" href="${escapeHtml(deepLink)}">${openInRoomLabel}</a>`
+    : "";
   return `<!DOCTYPE html>
 <html lang="${safeLang}">
 <head>
@@ -353,7 +359,7 @@ export function buildPinnedCardDocument(
   <div class="linger-pinned-shell">
     <header class="linger-pinned-bar">
       <span class="linger-pinned-title">${safeTitle}</span>
-      <a class="linger-pinned-jump" href="${escapeHtml(deepLink)}">${openInRoomLabel}</a>
+      ${jumpMarkup}
     </header>
     <main class="linger-pinned-body">${card.htmlFragment}</main>
   </div>
@@ -452,14 +458,18 @@ export class PinnedCardWindowManager {
         "Pinned card windows are unavailable in the current session",
       );
     }
+    const hasStandaloneSource =
+      request.sourceRoomId === "" && request.sourceMessageId === "";
+    const hasLinkedSource =
+      isValidPinnedCardId(request.sourceRoomId) &&
+      isValidPinnedCardId(request.sourceMessageId);
     if (
       !isValidPinnedCardId(request.widgetId) ||
-      !isValidPinnedCardId(request.sourceRoomId) ||
-      !isValidPinnedCardId(request.sourceMessageId)
+      (!hasStandaloneSource && !hasLinkedSource)
     ) {
       return this.#reject(
         "INVALID_PINNED_CARD",
-        "widgetId, sourceRoomId, and sourceMessageId must be safe identifiers",
+        "widgetId must be a safe identifier and sourceRoomId/sourceMessageId must both be empty or safe identifiers",
       );
     }
     const title = sanitizeCardTitle(request.title);
@@ -771,7 +781,7 @@ export class PinnedCardWindowManager {
 
   #handleDeepLink(widgetId: string, rawUrl: string): void {
     const card = this.#cards.get(widgetId);
-    if (!card) return;
+    if (!card || !card.sourceRoomId || !card.sourceMessageId) return;
     const target = parsePinnedCardDeepLink(rawUrl);
     if (!target) return;
     // Bind jump-back strictly to the widget's own pinned Room & Message so

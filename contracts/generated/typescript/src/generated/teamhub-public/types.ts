@@ -5284,6 +5284,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/shared-live-panels/read": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Read a shared Live Panel snapshot (anonymous read-only) or live-refreshed view (authorized Tenant members only). */
+    post: operations["readSharedLivePanel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/documents/{documentId}/agent-mention-candidates": {
     parameters: {
       query?: never;
@@ -8201,16 +8218,35 @@ export interface paths {
       cookie?: never;
     };
     /**
-     * List the signed-in Human's pinned live cards in a Tenant.
-     * @description Returns up to 20 active pinned live cards owned by the authenticated Human Actor in the specified Tenant, ordered newest first, together with cloud and Desktop floating window capacity limits.
+     * List the signed-in Human's pinned live cards and Live Panels in a Tenant.
+     * @description Returns up to 20 active pinned live cards and Live Panels owned by the authenticated Human Actor in the specified Tenant, ordered newest first, together with cloud and Desktop floating window capacity limits.
      */
     get: operations["listPinnedWidgets"];
     put?: never;
     /**
-     * Pin an interactive chat HTML card for Web, Desktop, and Mobile sync.
-     * @description Saves a personal pinned live card linked to a conversation Message the caller can read. Enforces a maximum of 20 active cards per owner, 3 desktop-pinned floating windows per owner, a 128 KiB UTF-8 ceiling on html_fragment, and secret scanning on summary_json.
+     * Pin an interactive chat HTML card or create a declarative Live Panel.
+     * @description Saves a personal pinned live card or persistent Live Panel. Enforces a maximum of 20 active items per owner, 3 desktop-pinned floating windows per owner, a 128 KiB UTF-8 ceiling on html_fragment, 64 KiB on panel_spec, and secret scanning on all text fields.
      */
     post: operations["createPinnedWidget"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets/generate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Create a persistent Live Panel from one of the 4 built-in templates or a natural-language prompt. */
+    post: operations["generateLivePanel"];
     delete?: never;
     options?: never;
     head?: never;
@@ -8230,11 +8266,11 @@ export interface paths {
     get?: never;
     put?: never;
     post?: never;
-    /** Remove a pinned live card owned by the signed-in Human. */
+    /** Remove a pinned live card or Live Panel owned by the signed-in Human. */
     delete: operations["deletePinnedWidget"];
     options?: never;
     head?: never;
-    /** Update metadata, size preset, summary, or Desktop pin state of a pinned live card. */
+    /** Update metadata, docking surfaces, panel_spec, bound Automation, or Desktop pin state. */
     patch: operations["updatePinnedWidget"];
     trace?: never;
   };
@@ -8253,6 +8289,109 @@ export interface paths {
     /** Preview a private Room outline or explicitly synthesize one confirmed chapter. */
     post: operations["renderPinnedBriefing"];
     delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/reply": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Reply to a single Live Panel block for surgical revision or data drilldown without modifying sibling blocks. */
+    post: operations["replyLivePanelBlock"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Refresh a Live Panel's freshness metadata and optionally trigger its bound Automation or Work Item sync. */
+    post: operations["refreshLivePanel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/actions/{actionId}/execute": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+        actionId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Execute a declarative safe action button inside a Live Panel behind approval guardrails. */
+    post: operations["executeLivePanelAction"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List active Public Garden snapshot shares for a Live Panel. */
+    get: operations["listLivePanelShares"];
+    put?: never;
+    /** Publish a secret-scanned, zero-credential Public Garden snapshot share for a Live Panel. */
+    post: operations["createLivePanelShare"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares/{shareId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+        shareId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke a Live Panel Public Garden share link. */
+    delete: operations["revokeLivePanelShare"];
     options?: never;
     head?: never;
     patch?: never;
@@ -19326,6 +19465,166 @@ export interface components {
       citations: components["schemas"]["SharedWikiGardenCitation"][];
       sandbox_guarantees: components["schemas"]["SharedWikiGardenSandboxGuarantee"][];
     };
+    ReadSharedLivePanelRequest: {
+      token: string;
+      /** @enum {string} */
+      mode?: "snapshot" | "live";
+    };
+    /**
+     * @description Built-in high-consistency Live Panel template kind.
+     * @enum {string}
+     */
+    LivePanelTemplateKind:
+      | "custom"
+      | "daily_todo"
+      | "habit_tracker"
+      | "briefing_dashboard"
+      | "quick_actions";
+    /**
+     * @description Declarative, script-free Live Panel block type.
+     * @enum {string}
+     */
+    LivePanelBlockKind:
+      | "todo_list"
+      | "habit_tracker"
+      | "metric_grid"
+      | "chart"
+      | "action_bar"
+      | "markdown_note";
+    /** @enum {string} */
+    LivePanelTodoPriority: "low" | "medium" | "high";
+    LivePanelTodoItem: {
+      id: string;
+      text: string;
+      done: boolean;
+      priority?: components["schemas"]["LivePanelTodoPriority"];
+      due_label?: string;
+      work_item_id?: string;
+    };
+    LivePanelHabitDay: {
+      date: string;
+      completed: boolean;
+      value: number;
+    };
+    LivePanelHabitItem: {
+      id: string;
+      name: string;
+      unit: string;
+      target_per_day: number;
+      current_today: number;
+      streak_days: number;
+      best_streak: number;
+      last_checkin_date?: string;
+      history?: components["schemas"]["LivePanelHabitDay"][];
+    };
+    /**
+     * @description Semantic tone hint for a structured companion widget metric.
+     * @enum {string}
+     */
+    PinnedWidgetMetricTone: "neutral" | "positive" | "warning" | "danger";
+    LivePanelMetric: {
+      id: string;
+      label: string;
+      value: string;
+      delta?: string;
+      tone?: components["schemas"]["PinnedWidgetMetricTone"];
+      source_label?: string;
+    };
+    /**
+     * @description Supported chart visualization mode for a chart block.
+     * @enum {string}
+     */
+    LivePanelChartType: "line" | "bar" | "area" | "table";
+    LivePanelChartPoint: {
+      label: string;
+      value: number;
+      category?: string;
+      note?: string;
+    };
+    /** @enum {string} */
+    LivePanelActionKind:
+      | "run_routine"
+      | "invoke_skill"
+      | "send_prompt"
+      | "refresh_panel";
+    /** @enum {string} */
+    LivePanelActionSafetyLevel: "read_only" | "requires_approval";
+    /** @enum {string} */
+    LivePanelActionRunStatus:
+      | "idle"
+      | "succeeded"
+      | "failed"
+      | "pending_approval";
+    LivePanelAction: {
+      id: string;
+      label: string;
+      description?: string;
+      action_kind: components["schemas"]["LivePanelActionKind"];
+      safety_level: components["schemas"]["LivePanelActionSafetyLevel"];
+      routine_id?: string;
+      skill_id?: string;
+      skill_version?: string;
+      room_id?: string;
+      prompt?: string;
+      /** Format: date-time */
+      last_run_at?: string;
+      last_run_status?: components["schemas"]["LivePanelActionRunStatus"];
+    };
+    LivePanelBlockReply: {
+      id: string;
+      prompt: string;
+      /** @enum {string} */
+      mode: "revise" | "answer";
+      answer: string;
+      /** @enum {string} */
+      assistant_source?: "local_model" | "structured_engine";
+      /** Format: date-time */
+      created_at: string;
+    };
+    LivePanelBlock: {
+      id: string;
+      kind: components["schemas"]["LivePanelBlockKind"];
+      title: string;
+      tab_key?: string;
+      filter_tags?: string[];
+      sync_work_items?: boolean;
+      items?: components["schemas"]["LivePanelTodoItem"][];
+      habits?: components["schemas"]["LivePanelHabitItem"][];
+      metrics?: components["schemas"]["LivePanelMetric"][];
+      chart_type?: components["schemas"]["LivePanelChartType"];
+      unit?: string;
+      points?: components["schemas"]["LivePanelChartPoint"][];
+      actions?: components["schemas"]["LivePanelAction"][];
+      body?: string;
+      source_label?: string;
+      replies?: components["schemas"]["LivePanelBlockReply"][];
+    };
+    LivePanelSpec: {
+      version: number;
+      template_kind: components["schemas"]["LivePanelTemplateKind"];
+      subtitle?: string;
+      source_prompt?: string;
+      active_tab?: string;
+      active_filter?: string;
+      blocks: components["schemas"]["LivePanelBlock"][];
+    };
+    ReadSharedLivePanelResponse: {
+      share_id: components["schemas"]["Id"];
+      title: string;
+      description: string;
+      /** @enum {string} */
+      mode: "snapshot" | "live";
+      can_live_refresh: boolean;
+      allow_team_live_refresh: boolean;
+      template_kind: components["schemas"]["LivePanelTemplateKind"];
+      spec: components["schemas"]["LivePanelSpec"];
+      html_snapshot: string;
+      /** Format: date-time */
+      published_at: string;
+      /** Format: date-time */
+      last_refreshed_at?: string;
+      companion_public_url?: string;
+    };
     /** @enum {string} */
     DocumentAgentMentionRelationshipV1: "sponsor" | "ordinary_direct";
     DocumentAgentMentionCandidateV1: {
@@ -21943,11 +22242,6 @@ export interface components {
       seconds: number;
       room_ids: components["schemas"]["Id"][];
     };
-    /**
-     * @description Semantic tone hint for a structured companion widget metric.
-     * @enum {string}
-     */
-    PinnedWidgetMetricTone: "neutral" | "positive" | "warning" | "danger";
     PinnedWidgetSummaryMetric: {
       /** @description Short metric label without sensitive plaintext. */
       label: string;
@@ -21967,18 +22261,40 @@ export interface components {
      * @enum {string}
      */
     PinnedWidgetSizePreset: "compact" | "medium" | "wide";
+    /**
+     * @description Discriminator for legacy pinned HTML cards, commute briefings, and declarative Live Panels.
+     * @enum {string}
+     */
+    LivePanelKind: "widget" | "briefing" | "live_panel";
+    /**
+     * @description Latest background or manual refresh status for a Live Panel.
+     * @enum {string}
+     */
+    LivePanelRefreshStatus: "idle" | "refreshing" | "succeeded" | "failed";
     PinnedWidget: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
       owner_actor_id: components["schemas"]["Id"];
-      source_room_id: components["schemas"]["Id"];
-      source_message_id: components["schemas"]["Id"];
+      /** @description Source Room ID when torn off from a chat message; empty string for standalone Live Panels. */
+      source_room_id: string;
+      /** @description Source Message ID when torn off from a chat message; empty string for standalone Live Panels. */
+      source_message_id: string;
       title: string;
       /** @description Sandboxed HTML/SVG fragment capped at 128 KiB UTF-8 bytes. */
       html_fragment: string;
       summary_json: components["schemas"]["PinnedWidgetSummary"];
       size_preset: components["schemas"]["PinnedWidgetSizePreset"];
       desktop_pinned: boolean;
+      panel_kind?: components["schemas"]["LivePanelKind"];
+      template_kind?: components["schemas"]["LivePanelTemplateKind"];
+      dock_home?: boolean;
+      dock_sidebar?: boolean;
+      panel_spec?: components["schemas"]["LivePanelSpec"];
+      bound_routine_id?: string;
+      /** Format: date-time */
+      last_refreshed_at?: string;
+      refresh_status?: components["schemas"]["LivePanelRefreshStatus"];
+      refresh_error_code?: string;
       /** Format: date-time */
       created_at: string;
       /** Format: date-time */
@@ -21991,24 +22307,54 @@ export interface components {
       desktop_pinned_count: number;
     };
     CreatePinnedWidgetRequest: {
-      source_room_id: components["schemas"]["Id"];
-      source_message_id: components["schemas"]["Id"];
+      source_room_id?: string;
+      source_message_id?: string;
       title: string;
-      html_fragment: string;
+      html_fragment?: string;
       summary_json?: components["schemas"]["PinnedWidgetSummary"];
       size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
       desktop_pinned?: boolean;
+      panel_kind?: components["schemas"]["LivePanelKind"];
+      template_kind?: components["schemas"]["LivePanelTemplateKind"];
+      dock_home?: boolean;
+      dock_sidebar?: boolean;
+      panel_spec?: components["schemas"]["LivePanelSpec"];
+      bound_routine_id?: string;
+    };
+    GenerateLivePanelRequest: {
+      /** @enum {string} */
+      template_kind?:
+        | "auto"
+        | "custom"
+        | "daily_todo"
+        | "habit_tracker"
+        | "briefing_dashboard"
+        | "quick_actions";
+      prompt?: string;
+      title?: string;
+      source_room_id?: string;
+      source_message_id?: string;
+      dock_home?: boolean;
+      dock_sidebar?: boolean;
+      desktop_pinned?: boolean;
+      bound_routine_id?: string;
+      size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
     };
     UpdatePinnedWidgetRequest: {
       /**
        * Format: date-time
-       * @description Required for every change to a commute briefing card.
+       * @description Required for commute briefings and optimistic concurrency on Live Panels.
        */
       expected_updated_at?: string;
       title?: string;
       size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
       desktop_pinned?: boolean;
       summary_json?: components["schemas"]["PinnedWidgetSummary"];
+      dock_home?: boolean;
+      dock_sidebar?: boolean;
+      panel_spec?: components["schemas"]["LivePanelSpec"];
+      bound_routine_id?: string;
+      clear_bound_routine?: boolean;
     };
     PinnedBriefingRequest: {
       /** Format: date-time */
@@ -22024,6 +22370,116 @@ export interface components {
       outline_id: string;
       /** @description Ephemeral WAV for the requested chapter only. */
       audio_base64?: string;
+    };
+    LivePanelBlockReplyOperation: {
+      /** @enum {string} */
+      kind:
+        | "set_chart_type"
+        | "analyze_data"
+        | "add_todo"
+        | "clear_completed_todos"
+        | "update_title"
+        | "append_note"
+        | "set_habit_target";
+      chart_type?: components["schemas"]["LivePanelChartType"];
+      title?: string;
+      todo_text?: string;
+      todo_priority?: components["schemas"]["LivePanelTodoPriority"];
+      habit_id?: string;
+      target_per_day?: number;
+      note_append?: string;
+    };
+    LivePanelReplyRequest: {
+      /** Format: date-time */
+      expected_updated_at: string;
+      block_id: string;
+      prompt: string;
+      /** @enum {string} */
+      mode?: "auto" | "revise" | "answer";
+      operation?: components["schemas"]["LivePanelBlockReplyOperation"];
+    };
+    LivePanelReplyResponse: {
+      widget: components["schemas"]["PinnedWidget"];
+      reply: components["schemas"]["LivePanelBlockReply"];
+      revised: boolean;
+    };
+    LivePanelRefreshRequest: {
+      trigger_routine?: boolean;
+      sync_work_items?: boolean;
+    };
+    LivePanelRefreshResponse: {
+      widget: components["schemas"]["PinnedWidget"];
+      triggered_routine_run: boolean;
+    };
+    LivePanelActionExecuteRequest: {
+      approved?: boolean;
+      room_id?: string;
+    };
+    LivePanelActionApprovalPreview: {
+      action_kind: components["schemas"]["LivePanelActionKind"];
+      safety_level: components["schemas"]["LivePanelActionSafetyLevel"];
+      target_summary: string;
+      payload_preview?: string;
+    };
+    LivePanelActionExecuteResponse: {
+      /** @enum {string} */
+      status: "succeeded" | "approval_required";
+      widget: components["schemas"]["PinnedWidget"];
+      action_id: string;
+      message?: string;
+      preview?: components["schemas"]["LivePanelActionApprovalPreview"];
+    };
+    LivePanelShare: {
+      id: components["schemas"]["Id"];
+      widget_id: components["schemas"]["Id"];
+      title: string;
+      description: string;
+      /** @description Returned once on creation so the owner can copy the /s/panel/:token link. */
+      share_token?: string;
+      share_url?: string;
+      companion_slug?: string;
+      companion_public_url?: string;
+      allow_team_live_refresh: boolean;
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    LivePanelShareListResponse: {
+      items: components["schemas"]["LivePanelShare"][];
+    };
+    CreateLivePanelShareRequest: {
+      title?: string;
+      description?: string;
+      allow_team_live_refresh?: boolean;
+      publish_to_companion?: boolean;
+      companion_slug?: string;
+      local_only?: boolean;
+    };
+    CompanionGardenPublishedFile: {
+      path: string;
+      content_type: string;
+      sha256: string;
+      /** @description Populated for local_only static exports so the client can save the bundle offline. */
+      content_base64?: string;
+    };
+    CreateLivePanelShareResponse: {
+      share: components["schemas"]["LivePanelShare"];
+      companion_files?: components["schemas"]["CompanionGardenPublishedFile"][];
+    };
+    CompanionSecretFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: string;
+      masked_location: string;
+    };
+    CompanionSecretBlockedResponse: {
+      /** @enum {string} */
+      code: "COMPANION_SECRET_SCAN_BLOCKED" | "GARDEN_SECRET_SCAN_BLOCKED";
+      message: string;
+      findings: components["schemas"]["CompanionSecretFinding"][];
     };
     /**
      * @description Execution topology enforced by the 24 GB local memory guard.
@@ -23539,20 +23995,6 @@ export interface components {
       conflicts_created: number;
       synced_at: components["schemas"]["Timestamp"];
     };
-    CompanionSecretFinding: {
-      file: string;
-      line: number;
-      column: number;
-      rule: string;
-      severity: string;
-      masked_location: string;
-    };
-    CompanionSecretBlockedResponse: {
-      /** @enum {string} */
-      code: "COMPANION_SECRET_SCAN_BLOCKED" | "GARDEN_SECRET_SCAN_BLOCKED";
-      message: string;
-      findings: components["schemas"]["CompanionSecretFinding"][];
-    };
     CompanionSyncConflict: {
       id: components["schemas"]["Id"];
       source_path: string;
@@ -23620,13 +24062,6 @@ export interface components {
        */
       local_only: boolean;
       page_keys?: string[];
-    };
-    CompanionGardenPublishedFile: {
-      path: string;
-      content_type: string;
-      sha256: string;
-      /** @description Populated for local_only static exports so the client can save the bundle offline. */
-      content_base64?: string;
     };
     PublishCompanionGardenResponse: {
       slug: string;
@@ -33654,6 +34089,34 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  readSharedLivePanel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReadSharedLivePanelRequest"];
+      };
+    };
+    responses: {
+      /** @description Sanitized read-only Live Panel snapshot or live projection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ReadSharedLivePanelResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      429: components["responses"]["TooManyRequests"];
+    };
+  };
   listDocumentAgentMentionCandidates: {
     parameters: {
       query?: {
@@ -39047,7 +39510,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description Active pinned live cards for the signed-in Human. */
+      /** @description Active pinned live cards and Live Panels for the signed-in Human. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -39075,7 +39538,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Pinned live card created. */
+      /** @description Pinned live card or Live Panel created. */
       201: {
         headers: {
           [name: string]: unknown;
@@ -39089,7 +39552,46 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
-      /** @description Structured summary_json was rejected because it contains potential secrets. */
+      /** @description Structured summary_json or panel_spec was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  generateLivePanel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["GenerateLivePanelRequest"];
+      };
+    };
+    responses: {
+      /** @description Persistent Live Panel created. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PinnedWidget"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      /** @description Generated content was blocked by secret scanning. */
       422: {
         headers: {
           [name: string]: unknown;
@@ -39115,7 +39617,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description Pinned live card deleted. */
+      /** @description Pinned live card or Live Panel deleted. */
       204: {
         headers: {
           [name: string]: unknown;
@@ -39143,7 +39645,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Updated pinned live card. */
+      /** @description Updated pinned live card or Live Panel. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -39157,7 +39659,7 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
-      /** @description Structured summary_json was rejected because it contains potential secrets. */
+      /** @description Structured payload was rejected because it contains potential secrets. */
       422: {
         headers: {
           [name: string]: unknown;
@@ -39206,6 +39708,201 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+    };
+  };
+  replyLivePanelBlock: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LivePanelReplyRequest"];
+      };
+    };
+    responses: {
+      /** @description Block revised or question answered with sibling blocks preserved. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LivePanelReplyResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      /** @description Reply content was blocked by secret scanning. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  refreshLivePanel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LivePanelRefreshRequest"];
+      };
+    };
+    responses: {
+      /** @description Live Panel refreshed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LivePanelRefreshResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  executeLivePanelAction: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+        actionId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LivePanelActionExecuteRequest"];
+      };
+    };
+    responses: {
+      /** @description Declarative action executed or approval preview returned. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LivePanelActionExecuteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  listLivePanelShares: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Active shares for the Live Panel. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LivePanelShareListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createLivePanelShare: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["CreateLivePanelShareRequest"];
+      };
+    };
+    responses: {
+      /** @description Public Garden snapshot share created (and optionally published via Companion). */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CreateLivePanelShareResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Snapshot publish was hard-blocked by secret scanning. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSecretBlockedResponse"];
+        };
+      };
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  revokeLivePanelShare: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+        shareId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Share revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   postRoomJuryVerdict: {

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
@@ -12,6 +12,12 @@ import { closeTearOff, useTearOff } from "./tear-off";
 import { tearOffMessages as m } from "./tear-off-entry.messages";
 
 let failedImports = 0;
+
+const LazyLivePanelFloatingHost = lazy(() =>
+  import("./live-panel-floating-host").then((module) => ({
+    default: module.LivePanelFloatingHost,
+  })),
+);
 
 async function loadEditor() {
   try {
@@ -48,8 +54,14 @@ export function TearOffHost({
   useEffect(() => {
     if (!enabled) closeTearOff();
   }, [enabled]);
-  if (!enabled) return null;
-  return <TearOffHostActive tenantId={tenantId} rooms={rooms} />;
+  return (
+    <>
+      {enabled ? <TearOffHostActive tenantId={tenantId} rooms={rooms} /> : null}
+      <Suspense fallback={null}>
+        <LazyLivePanelFloatingHost rooms={rooms} tenantId={tenantId} />
+      </Suspense>
+    </>
+  );
 }
 
 function TearOffHostActive({

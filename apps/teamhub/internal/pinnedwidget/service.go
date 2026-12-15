@@ -1,8 +1,8 @@
-// Package pinnedwidget owns personal Pinned Live Cards synced across Web,
-// Desktop floating windows, and Mobile companion widgets. Every mutation is
-// strictly scoped to the authenticated Human Actor in one Tenant and validates
-// source Room/Message access, capacity caps, HTML fragment size, and secret
-// hygiene on structured summaries.
+// Package pinnedwidget owns personal Pinned Live Cards and persistent Live
+// Panels synced across Web, Desktop floating windows, and Mobile companion
+// widgets. Every mutation is strictly scoped to the authenticated Human Actor
+// in one Tenant and validates source Room/Message or Routine access, capacity
+// caps, HTML fragment size, declarative Live Panel bounds, and secret hygiene.
 package pinnedwidget
 
 import (
@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
@@ -25,8 +26,8 @@ import (
 )
 
 const (
-	// MaxWidgetsPerOwner bounds how many active pinned live cards one Human Actor
-	// may store in a Tenant.
+	// MaxWidgetsPerOwner bounds how many active pinned live cards and Live Panels
+	// one Human Actor may store in a Tenant.
 	MaxWidgetsPerOwner = 20
 	// MaxDesktopPinnedPerOwner bounds how many cards may be marked desktop_pinned
 	// simultaneously, mirroring the Desktop 3-window ceiling.
@@ -59,10 +60,10 @@ const (
 var (
 	// ErrInvalidInput reports malformed request fields outside allowed bounds.
 	ErrInvalidInput = errors.New("invalid pinned widget input")
-	// ErrPayloadTooLarge reports an html_fragment exceeding MaxHTMLFragmentBytes.
-	ErrPayloadTooLarge = errors.New("pinned widget html_fragment exceeds maximum size")
-	// ErrSensitiveSummary reports potential credentials or secrets inside summary_json.
-	ErrSensitiveSummary = errors.New("pinned widget summary_json contains potential secrets")
+	// ErrPayloadTooLarge reports an html_fragment or panel_spec exceeding maximum size.
+	ErrPayloadTooLarge = errors.New("pinned widget payload exceeds maximum size")
+	// ErrSensitiveSummary reports potential credentials or secrets inside summary_json or panel_spec.
+	ErrSensitiveSummary = errors.New("pinned widget content contains potential secrets")
 	// ErrNotFound reports a missing widget or one owned by another Actor/Tenant.
 	ErrNotFound = errors.New("pinned widget was not found")
 	// ErrSourceNotFound reports a missing or unreadable source Room/Message.
@@ -89,20 +90,29 @@ type Summary struct {
 	UpdatedLabel string          `json:"updated_label,omitempty"`
 }
 
-// Widget represents a persisted personal Pinned Live Card.
+// Widget represents a persisted personal Pinned Live Card or Live Panel.
 type Widget struct {
-	ID              string
-	TenantID        string
-	OwnerActorID    string
-	SourceRoomID    string
-	SourceMessageID string
-	Title           string
-	HTMLFragment    string
-	Summary         Summary
-	SizePreset      string
-	DesktopPinned   bool
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID               string
+	TenantID         string
+	OwnerActorID     string
+	SourceRoomID     string
+	SourceMessageID  string
+	Title            string
+	HTMLFragment     string
+	Summary          Summary
+	SizePreset       string
+	DesktopPinned    bool
+	PanelKind        string
+	TemplateKind     string
+	DockHome         bool
+	DockSidebar      bool
+	PanelSpec        *LivePanelSpec
+	BoundRoutineID   string
+	LastRefreshedAt  *time.Time
+	RefreshStatus    string
+	RefreshErrorCode string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 // ListResult holds the owner's pinned widgets alongside capacity metadata.
@@ -113,7 +123,7 @@ type ListResult struct {
 	DesktopPinnedCount int
 }
 
-// CreateInput contains validated parameters for pinning a new live card.
+// CreateInput contains validated parameters for pinning a new live card or Live Panel.
 type CreateInput struct {
 	SourceRoomID    string
 	SourceMessageID string
@@ -122,15 +132,49 @@ type CreateInput struct {
 	Summary         *Summary
 	SizePreset      *string
 	DesktopPinned   *bool
+	PanelKind       *string
+	TemplateKind    *string
+	DockHome        *bool
+	DockSidebar     *bool
+	PanelSpec       *LivePanelSpec
+	BoundRoutineID  *string
 }
 
-// UpdateInput contains optional patch fields for an existing pinned live card.
+// GenerateInput contains parameters for creating a Live Panel from a template or NL prompt.
+type GenerateInput struct {
+	TemplateKind    string
+	Prompt          string
+	Title           string
+	SourceRoomID    string
+	SourceMessageID string
+	DockHome        bool
+	DockSidebar     bool
+	DesktopPinned   bool
+	BoundRoutineID  string
+	SizePreset      *string
+}
+
+// UpdateInput contains optional patch fields for an existing pinned live card or Live Panel.
 type UpdateInput struct {
 	ExpectedUpdatedAt *time.Time
 	Title             *string
 	SizePreset        *string
 	DesktopPinned     *bool
 	Summary           *Summary
+	DockHome          *bool
+	DockSidebar       *bool
+	PanelSpec         *LivePanelSpec
+	BoundRoutineID    *string
+	ClearBoundRoutine bool
+}
+
+// CreateShareInput describes a new Public Garden share for a Live Panel.
+type CreateShareInput struct {
+	Title                string
+	Description          string
+	AllowTeamLiveRefresh bool
+	CompanionSlug        string
+	CompanionPublicURL   string
 }
 
 // Queries is the subset of sqlc store queries driven by Service.
@@ -139,6 +183,7 @@ type Queries interface {
 	ListBriefingExcerpts(context.Context, store.ListBriefingExcerptsParams) ([]store.ListBriefingExcerptsRow, error)
 	LockPinnedWidgetsOwner(ctx context.Context, arg store.LockPinnedWidgetsOwnerParams) error
 	HasPinnedWidgetSourceAccess(ctx context.Context, arg store.HasPinnedWidgetSourceAccessParams) (string, error)
+	HasPinnedWidgetRoutineAccess(ctx context.Context, arg store.HasPinnedWidgetRoutineAccessParams) (store.HasPinnedWidgetRoutineAccessRow, error)
 	ListPinnedWidgetsByOwner(ctx context.Context, arg store.ListPinnedWidgetsByOwnerParams) ([]store.PinnedWidget, error)
 	GetPinnedWidgetByIDForOwner(ctx context.Context, arg store.GetPinnedWidgetByIDForOwnerParams) (store.PinnedWidget, error)
 	CountPinnedWidgetsByOwner(ctx context.Context, arg store.CountPinnedWidgetsByOwnerParams) (int64, error)
@@ -146,6 +191,11 @@ type Queries interface {
 	InsertPinnedWidget(ctx context.Context, arg store.InsertPinnedWidgetParams) (store.PinnedWidget, error)
 	UpdatePinnedWidget(ctx context.Context, arg store.UpdatePinnedWidgetParams) (store.PinnedWidget, error)
 	DeletePinnedWidget(ctx context.Context, arg store.DeletePinnedWidgetParams) (int64, error)
+	ListLatestRoutineRunsByRoutineIDs(ctx context.Context, arg store.ListLatestRoutineRunsByRoutineIDsParams) ([]store.ListLatestRoutineRunsByRoutineIDsRow, error)
+	InsertLivePanelShare(ctx context.Context, arg store.InsertLivePanelShareParams) (store.LivePanelShare, error)
+	ListLivePanelSharesByWidget(ctx context.Context, arg store.ListLivePanelSharesByWidgetParams) ([]store.LivePanelShare, error)
+	RevokeLivePanelShare(ctx context.Context, arg store.RevokeLivePanelShareParams) (int64, error)
+	GetActiveLivePanelShareByTokenHash(ctx context.Context, tokenHash []byte) (store.GetActiveLivePanelShareByTokenHashRow, error)
 }
 
 var _ Queries = (*store.Queries)(nil)
@@ -153,11 +203,12 @@ var _ Queries = (*store.Queries)(nil)
 // TxRunner runs a unit of work inside a single PostgreSQL transaction.
 type TxRunner func(ctx context.Context, fn func(q Queries) error) error
 
-// Service manages personal Pinned Live Cards with transactional cap checks.
+// Service manages personal Pinned Live Cards and persistent Live Panels with transactional cap checks.
 type Service struct {
 	queries Queries
 	inTx    TxRunner
 	newID   func() string
+	now     func() time.Time
 	logger  *slog.Logger
 }
 
@@ -186,6 +237,7 @@ func NewService(pool *pgxpool.Pool, logger *slog.Logger) *Service {
 			return tx.Commit(ctx)
 		},
 		newID:  func() string { return ids.New("pinned_widget") },
+		now:    func() time.Time { return time.Now().UTC() },
 		logger: logger,
 	}
 }
@@ -200,11 +252,12 @@ func NewServiceWithRunner(queries Queries, inTx TxRunner, newID func() string, l
 		queries: queries,
 		inTx:    inTx,
 		newID:   newID,
+		now:     func() time.Time { return time.Now().UTC() },
 		logger:  logger,
 	}
 }
 
-// List returns the signed-in owner's pinned widgets ordered newest first.
+// List returns the signed-in owner's pinned widgets and Live Panels ordered newest first.
 func (s *Service) List(ctx context.Context, tenantID, ownerActorID string) (ListResult, error) {
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" ||
 		!utf8.ValidString(tenantID) || !utf8.ValidString(ownerActorID) ||
@@ -220,22 +273,60 @@ func (s *Service) List(ctx context.Context, tenantID, ownerActorID string) (List
 		return ListResult{}, err
 	}
 	items := make([]Widget, 0, len(rows))
-	var ids []string
+	var briefingRoomIDs []string
+	var boundRoutineIDs []string
 	for _, row := range rows {
 		w := widgetFromRow(row)
 		if b := w.Summary.Briefing; b != nil {
-			ids = append(ids, w.SourceRoomID)
-			ids = append(ids, b.RoomIDs...)
+			briefingRoomIDs = append(briefingRoomIDs, w.SourceRoomID)
+			briefingRoomIDs = append(briefingRoomIDs, b.RoomIDs...)
+		}
+		if w.BoundRoutineID != "" && !slices.Contains(boundRoutineIDs, w.BoundRoutineID) {
+			boundRoutineIDs = append(boundRoutineIDs, w.BoundRoutineID)
 		}
 		items = append(items, w)
 	}
 	// Polling a wall costs at most one additional access query across all cards.
-	if len(ids) > 0 {
-		allowed, err := s.queries.ListBriefingRooms(ctx, store.ListBriefingRoomsParams{TenantID: tenantID, OwnerActorID: ownerActorID, RoomIds: ids})
+	if len(briefingRoomIDs) > 0 {
+		allowed, err := s.queries.ListBriefingRooms(ctx, store.ListBriefingRoomsParams{TenantID: tenantID, OwnerActorID: ownerActorID, RoomIds: briefingRoomIDs})
 		if err != nil {
 			return ListResult{}, err
 		}
 		items = slices.DeleteFunc(items, func(w Widget) bool { return !w.canReadBriefing(allowed) })
+	}
+	// Hydrate latest freshness timestamp from background Automation runs in one batch query.
+	if len(boundRoutineIDs) > 0 {
+		if runs, runErr := s.queries.ListLatestRoutineRunsByRoutineIDs(ctx, store.ListLatestRoutineRunsByRoutineIDsParams{
+			TenantID:   tenantID,
+			RoutineIds: boundRoutineIDs,
+		}); runErr == nil && len(runs) > 0 {
+			byRoutine := make(map[string]store.ListLatestRoutineRunsByRoutineIDsRow, len(runs))
+			for _, r := range runs {
+				byRoutine[r.RoutineID] = r
+			}
+			for i := range items {
+				run, ok := byRoutine[items[i].BoundRoutineID]
+				if !ok {
+					continue
+				}
+				runTime := run.StartedAt.Time
+				if run.FinishedAt.Valid {
+					runTime = run.FinishedAt.Time
+				}
+				if items[i].LastRefreshedAt == nil || runTime.After(*items[i].LastRefreshedAt) {
+					ts := runTime
+					items[i].LastRefreshedAt = &ts
+					switch run.Status {
+					case "running":
+						items[i].RefreshStatus = RefreshStatusRefreshing
+					case "failed":
+						items[i].RefreshStatus = RefreshStatusFailed
+					default:
+						items[i].RefreshStatus = RefreshStatusSucceeded
+					}
+				}
+			}
+		}
 	}
 	desktopCount := 0
 	for _, w := range items {
@@ -251,7 +342,7 @@ func (s *Service) List(ctx context.Context, tenantID, ownerActorID string) (List
 	}, nil
 }
 
-// Get returns one pinned live card owned by ownerActorID in tenantID.
+// Get returns one pinned live card or Live Panel owned by ownerActorID in tenantID.
 func (s *Service) Get(ctx context.Context, tenantID, ownerActorID, widgetID string) (Widget, error) {
 	widgetID = strings.TrimSpace(widgetID)
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || widgetID == "" ||
@@ -277,18 +368,48 @@ func (s *Service) Get(ctx context.Context, tenantID, ownerActorID, widgetID stri
 // or database persistence so malformed UTF-8, NUL bytes, or control characters
 // fail fast with ErrInvalidInput.
 func ValidateCreateInput(input CreateInput) error {
+	panelKind := PanelKindWidget
+	if input.PanelKind != nil {
+		var err error
+		panelKind, err = ValidatePanelKind(*input.PanelKind)
+		if err != nil {
+			return err
+		}
+	} else if input.PanelSpec != nil {
+		panelKind = PanelKindLivePanel
+	} else if input.Summary != nil && input.Summary.Briefing != nil {
+		panelKind = PanelKindBriefing
+	}
+
 	sourceRoomID := strings.TrimSpace(input.SourceRoomID)
 	sourceMessageID := strings.TrimSpace(input.SourceMessageID)
-	if sourceRoomID == "" || sourceMessageID == "" ||
-		!utf8.ValidString(sourceRoomID) || !utf8.ValidString(sourceMessageID) ||
-		hasControlRune(sourceRoomID) || hasControlRune(sourceMessageID) {
+	if (sourceRoomID == "") != (sourceMessageID == "") {
+		return fmt.Errorf("%w: source_room_id and source_message_id must be provided together", ErrInvalidInput)
+	}
+	if sourceRoomID != "" && (!utf8.ValidString(sourceRoomID) || !utf8.ValidString(sourceMessageID) || hasControlRune(sourceRoomID) || hasControlRune(sourceMessageID)) {
+		return fmt.Errorf("%w: source_room_id and source_message_id are invalid", ErrInvalidInput)
+	}
+	if panelKind != PanelKindLivePanel && (sourceRoomID == "" || sourceMessageID == "") {
 		return fmt.Errorf("%w: source_room_id and source_message_id are required", ErrInvalidInput)
 	}
 	if _, err := validateTitle(input.Title); err != nil {
 		return err
 	}
-	if _, err := validateHTMLFragment(input.HTMLFragment); err != nil {
-		return err
+	if panelKind == PanelKindLivePanel {
+		if input.TemplateKind != nil {
+			if _, err := ValidateTemplateKind(*input.TemplateKind); err != nil {
+				return err
+			}
+		}
+		if input.PanelSpec != nil {
+			if _, _, err := ValidateAndEncodePanelSpec(input.PanelSpec); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, err := validateHTMLFragment(input.HTMLFragment); err != nil {
+			return err
+		}
 	}
 	if input.SizePreset != nil {
 		if _, err := validateSizePreset(*input.SizePreset); err != nil {
@@ -298,13 +419,21 @@ func ValidateCreateInput(input CreateInput) error {
 	if _, err := encodeAndValidateSummary(input.Summary); err != nil {
 		return err
 	}
+	if input.BoundRoutineID != nil {
+		rid := strings.TrimSpace(*input.BoundRoutineID)
+		if rid != "" && (!utf8.ValidString(rid) || hasControlRune(rid) || len(rid) > 128) {
+			return fmt.Errorf("%w: bound_routine_id is invalid", ErrInvalidInput)
+		}
+	}
 	return nil
 }
 
 // ValidateUpdateInput validates update fields before confirmation-card creation
 // or database persistence.
 func ValidateUpdateInput(input UpdateInput) error {
-	if input.Title == nil && input.SizePreset == nil && input.DesktopPinned == nil && input.Summary == nil {
+	if input.Title == nil && input.SizePreset == nil && input.DesktopPinned == nil &&
+		input.Summary == nil && input.DockHome == nil && input.DockSidebar == nil &&
+		input.PanelSpec == nil && input.BoundRoutineID == nil && !input.ClearBoundRoutine {
 		return fmt.Errorf("%w: at least one updatable field is required", ErrInvalidInput)
 	}
 	if input.Title != nil {
@@ -322,10 +451,21 @@ func ValidateUpdateInput(input UpdateInput) error {
 			return err
 		}
 	}
+	if input.PanelSpec != nil {
+		if _, _, err := ValidateAndEncodePanelSpec(input.PanelSpec); err != nil {
+			return err
+		}
+	}
+	if input.BoundRoutineID != nil {
+		rid := strings.TrimSpace(*input.BoundRoutineID)
+		if rid != "" && (!utf8.ValidString(rid) || hasControlRune(rid) || len(rid) > 128) {
+			return fmt.Errorf("%w: bound_routine_id is invalid", ErrInvalidInput)
+		}
+	}
 	return nil
 }
 
-// Create validates and persists a new pinned live card inside a serialized
+// Create validates and persists a new pinned live card or Live Panel inside a serialized
 // owner transaction so concurrent requests cannot bypass capacity caps.
 func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, input CreateInput) (Widget, error) {
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" ||
@@ -333,35 +473,116 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 		hasControlRune(tenantID) || hasControlRune(ownerActorID) {
 		return Widget{}, fmt.Errorf("%w: tenant_id and owner_actor_id are required", ErrInvalidInput)
 	}
+	panelKind := PanelKindWidget
+	if input.PanelKind != nil {
+		var err error
+		panelKind, err = ValidatePanelKind(*input.PanelKind)
+		if err != nil {
+			return Widget{}, err
+		}
+	} else if input.PanelSpec != nil {
+		panelKind = PanelKindLivePanel
+	} else if input.Summary != nil && input.Summary.Briefing != nil {
+		panelKind = PanelKindBriefing
+	}
+
 	sourceRoomID := strings.TrimSpace(input.SourceRoomID)
 	sourceMessageID := strings.TrimSpace(input.SourceMessageID)
-	if sourceRoomID == "" || sourceMessageID == "" ||
-		!utf8.ValidString(sourceRoomID) || !utf8.ValidString(sourceMessageID) ||
-		hasControlRune(sourceRoomID) || hasControlRune(sourceMessageID) {
+	if (sourceRoomID == "") != (sourceMessageID == "") {
+		return Widget{}, fmt.Errorf("%w: source_room_id and source_message_id must be provided together", ErrInvalidInput)
+	}
+	if sourceRoomID != "" && (!utf8.ValidString(sourceRoomID) || !utf8.ValidString(sourceMessageID) || hasControlRune(sourceRoomID) || hasControlRune(sourceMessageID)) {
+		return Widget{}, fmt.Errorf("%w: source_room_id and source_message_id are invalid", ErrInvalidInput)
+	}
+	if panelKind != PanelKindLivePanel && (sourceRoomID == "" || sourceMessageID == "") {
 		return Widget{}, fmt.Errorf("%w: source_room_id and source_message_id are required", ErrInvalidInput)
 	}
+
 	title, err := validateTitle(input.Title)
 	if err != nil {
 		return Widget{}, err
 	}
-	htmlFragment, err := validateHTMLFragment(input.HTMLFragment)
-	if err != nil {
-		return Widget{}, err
+	templateKind := TemplateKindCustom
+	if input.TemplateKind != nil {
+		templateKind, err = ValidateTemplateKind(*input.TemplateKind)
+		if err != nil {
+			return Widget{}, err
+		}
 	}
+
+	var (
+		htmlFragment   string
+		panelSpecBytes = []byte("{}")
+		normalizedSpec *LivePanelSpec
+		summaryInput   = input.Summary
+		now            = s.now()
+		refreshedAt    pgtype.Timestamptz
+		refreshStatus  = RefreshStatusIdle
+	)
+
+	if panelKind == PanelKindLivePanel {
+		specToUse := input.PanelSpec
+		if specToUse == nil {
+			specToUse = BuildTemplateSpec(templateKind, "", now)
+		}
+		if specToUse.TemplateKind == "" {
+			specToUse.TemplateKind = templateKind
+		} else {
+			templateKind = specToUse.TemplateKind
+		}
+		panelSpecBytes, normalizedSpec, err = ValidateAndEncodePanelSpec(specToUse)
+		if err != nil {
+			return Widget{}, err
+		}
+		htmlFragment = RenderPanelSpecHTML(title, normalizedSpec)
+		if _, err := validateHTMLFragment(htmlFragment); err != nil {
+			return Widget{}, err
+		}
+		refreshedAt = pgtype.Timestamptz{Time: now, Valid: true}
+		refreshStatus = RefreshStatusSucceeded
+		if summaryInput == nil {
+			derived := BuildSummaryFromPanelSpec(normalizedSpec, &now)
+			summaryInput = &derived
+		}
+	} else {
+		htmlFragment, err = validateHTMLFragment(input.HTMLFragment)
+		if err != nil {
+			return Widget{}, err
+		}
+	}
+
 	sizePreset := SizePresetCompact
+	if panelKind == PanelKindLivePanel {
+		sizePreset = SizePresetMedium
+	}
 	if input.SizePreset != nil {
 		sizePreset, err = validateSizePreset(*input.SizePreset)
 		if err != nil {
 			return Widget{}, err
 		}
 	}
-	summaryBytes, err := encodeAndValidateSummary(input.Summary)
+	summaryBytes, err := encodeAndValidateSummary(summaryInput)
 	if err != nil {
 		return Widget{}, err
 	}
 	desktopPinned := false
 	if input.DesktopPinned != nil {
 		desktopPinned = *input.DesktopPinned
+	}
+	dockHome := false
+	if input.DockHome != nil {
+		dockHome = *input.DockHome
+	}
+	dockSidebar := false
+	if input.DockSidebar != nil {
+		dockSidebar = *input.DockSidebar
+	}
+	boundRoutineID := ""
+	if input.BoundRoutineID != nil {
+		boundRoutineID = strings.TrimSpace(*input.BoundRoutineID)
+		if boundRoutineID != "" && (!utf8.ValidString(boundRoutineID) || hasControlRune(boundRoutineID) || len(boundRoutineID) > 128) {
+			return Widget{}, fmt.Errorf("%w: bound_routine_id is invalid", ErrInvalidInput)
+		}
 	}
 
 	var created Widget
@@ -372,16 +593,30 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 		}); err != nil {
 			return err
 		}
-		if _, err := q.HasPinnedWidgetSourceAccess(ctx, store.HasPinnedWidgetSourceAccessParams{
-			TenantID:        tenantID,
-			OwnerActorID:    ownerActorID,
-			SourceRoomID:    sourceRoomID,
-			SourceMessageID: sourceMessageID,
-		}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrSourceNotFound
+		if sourceRoomID != "" && sourceMessageID != "" {
+			if _, err := q.HasPinnedWidgetSourceAccess(ctx, store.HasPinnedWidgetSourceAccessParams{
+				TenantID:        tenantID,
+				OwnerActorID:    ownerActorID,
+				SourceRoomID:    sourceRoomID,
+				SourceMessageID: sourceMessageID,
+			}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrSourceNotFound
+				}
+				return err
 			}
-			return err
+		}
+		if boundRoutineID != "" {
+			if _, err := q.HasPinnedWidgetRoutineAccess(ctx, store.HasPinnedWidgetRoutineAccessParams{
+				TenantID:     tenantID,
+				OwnerActorID: ownerActorID,
+				RoutineID:    boundRoutineID,
+			}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrRoutineNotFound
+				}
+				return err
+			}
 		}
 		if input.Summary != nil && input.Summary.Briefing != nil {
 			b := input.Summary.Briefing
@@ -389,6 +624,7 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 				return err
 			}
 			htmlFragment = "<div></div>"
+			panelKind = PanelKindBriefing
 			// Re-dragging the same message opens the existing card without overwriting edits.
 			rows, err := q.ListPinnedWidgetsByOwner(ctx, store.ListPinnedWidgetsByOwnerParams{TenantID: tenantID, OwnerActorID: ownerActorID, LimitRows: MaxWidgetsPerOwner})
 			if err != nil {
@@ -428,16 +664,25 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 			}
 		}
 		row, err := q.InsertPinnedWidget(ctx, store.InsertPinnedWidgetParams{
-			ID:              s.newID(),
-			TenantID:        tenantID,
-			OwnerActorID:    ownerActorID,
-			SourceRoomID:    sourceRoomID,
-			SourceMessageID: sourceMessageID,
-			Title:           title,
-			HtmlFragment:    htmlFragment,
-			SummaryJson:     summaryBytes,
-			SizePreset:      sizePreset,
-			DesktopPinned:   desktopPinned,
+			ID:               s.newID(),
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			SourceRoomID:     nullableText(sourceRoomID),
+			SourceMessageID:  nullableText(sourceMessageID),
+			Title:            title,
+			HtmlFragment:     htmlFragment,
+			SummaryJson:      summaryBytes,
+			SizePreset:       sizePreset,
+			DesktopPinned:    desktopPinned,
+			PanelKind:        panelKind,
+			TemplateKind:     templateKind,
+			DockHome:         dockHome,
+			DockSidebar:      dockSidebar,
+			PanelSpecJson:    panelSpecBytes,
+			BoundRoutineID:   nullableText(boundRoutineID),
+			LastRefreshedAt:  refreshedAt,
+			RefreshStatus:    refreshStatus,
+			RefreshErrorCode: "",
 		})
 		if err != nil {
 			return err
@@ -451,8 +696,7 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 	return created, nil
 }
 
-// Update modifies title, size_preset, desktop_pinned, or summary_json on an
-// existing widget owned by ownerActorID in tenantID.
+// Update modifies metadata, docking surfaces, panel_spec, bound Automation, or Desktop pin state.
 func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID string, input UpdateInput) (Widget, error) {
 	widgetID = strings.TrimSpace(widgetID)
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || widgetID == "" ||
@@ -460,8 +704,8 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 		hasControlRune(tenantID) || hasControlRune(ownerActorID) || hasControlRune(widgetID) {
 		return Widget{}, fmt.Errorf("%w: tenant_id, owner_actor_id, and widget_id are required", ErrInvalidInput)
 	}
-	if input.Title == nil && input.SizePreset == nil && input.DesktopPinned == nil && input.Summary == nil {
-		return Widget{}, fmt.Errorf("%w: at least one updatable field is required", ErrInvalidInput)
+	if err := ValidateUpdateInput(input); err != nil {
+		return Widget{}, err
 	}
 	var nextTitle string
 	var err error
@@ -481,6 +725,14 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 	var nextSummaryBytes []byte
 	if input.Summary != nil {
 		nextSummaryBytes, err = encodeAndValidateSummary(input.Summary)
+		if err != nil {
+			return Widget{}, err
+		}
+	}
+	var nextPanelSpecBytes []byte
+	var nextNormalizedSpec *LivePanelSpec
+	if input.PanelSpec != nil {
+		nextPanelSpecBytes, nextNormalizedSpec, err = ValidateAndEncodePanelSpec(input.PanelSpec)
 		if err != nil {
 			return Widget{}, err
 		}
@@ -522,6 +774,7 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 				}
 			}
 		}
+
 		title := existing.Title
 		if input.Title != nil {
 			title = nextTitle
@@ -546,21 +799,89 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 				return ErrDesktopPinLimitReached
 			}
 		}
+		dockHome := existing.DockHome
+		if input.DockHome != nil {
+			dockHome = *input.DockHome
+		}
+		dockSidebar := existing.DockSidebar
+		if input.DockSidebar != nil {
+			dockSidebar = *input.DockSidebar
+		}
+		panelKind := existing.PanelKind
+		if panelKind == "" {
+			panelKind = PanelKindWidget
+		}
+		templateKind := existing.TemplateKind
+		if templateKind == "" {
+			templateKind = TemplateKindCustom
+		}
+		panelSpecBytes := existing.PanelSpecJson
+		if len(panelSpecBytes) == 0 {
+			panelSpecBytes = []byte("{}")
+		}
+		htmlFragment := existing.HtmlFragment
 		summaryBytes := existing.SummaryJson
 		if len(summaryBytes) == 0 {
 			summaryBytes = []byte("{}")
 		}
+		if nextNormalizedSpec != nil {
+			panelKind = PanelKindLivePanel
+			templateKind = nextNormalizedSpec.TemplateKind
+			panelSpecBytes = nextPanelSpecBytes
+			htmlFragment = RenderPanelSpecHTML(title, nextNormalizedSpec)
+			if input.Summary == nil {
+				derived := BuildSummaryFromPanelSpec(nextNormalizedSpec, w.LastRefreshedAt)
+				if b, sErr := encodeAndValidateSummary(&derived); sErr == nil {
+					summaryBytes = b
+				}
+			}
+		} else if panelKind == PanelKindLivePanel && input.Title != nil && w.PanelSpec != nil {
+			htmlFragment = RenderPanelSpecHTML(title, w.PanelSpec)
+		}
 		if input.Summary != nil {
 			summaryBytes = nextSummaryBytes
 		}
+
+		boundRoutine := existing.BoundRoutineID
+		if input.ClearBoundRoutine {
+			boundRoutine = pgtype.Text{}
+		} else if input.BoundRoutineID != nil {
+			rid := strings.TrimSpace(*input.BoundRoutineID)
+			if rid == "" {
+				boundRoutine = pgtype.Text{}
+			} else {
+				if _, err := q.HasPinnedWidgetRoutineAccess(ctx, store.HasPinnedWidgetRoutineAccessParams{
+					TenantID:     tenantID,
+					OwnerActorID: ownerActorID,
+					RoutineID:    rid,
+				}); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return ErrRoutineNotFound
+					}
+					return err
+				}
+				boundRoutine = nullableText(rid)
+			}
+		}
+
 		row, err := q.UpdatePinnedWidget(ctx, store.UpdatePinnedWidgetParams{
-			ID:            widgetID,
-			TenantID:      tenantID,
-			OwnerActorID:  ownerActorID,
-			Title:         title,
-			SizePreset:    preset,
-			DesktopPinned: desktopPinned,
-			SummaryJson:   summaryBytes,
+			ID:               widgetID,
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			Title:            title,
+			HtmlFragment:     htmlFragment,
+			SizePreset:       preset,
+			DesktopPinned:    desktopPinned,
+			SummaryJson:      summaryBytes,
+			PanelKind:        panelKind,
+			TemplateKind:     templateKind,
+			DockHome:         dockHome,
+			DockSidebar:      dockSidebar,
+			PanelSpecJson:    panelSpecBytes,
+			BoundRoutineID:   boundRoutine,
+			LastRefreshedAt:  existing.LastRefreshedAt,
+			RefreshStatus:    fallbackStr(existing.RefreshStatus, RefreshStatusIdle),
+			RefreshErrorCode: existing.RefreshErrorCode,
 		})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -577,7 +898,7 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 	return updated, nil
 }
 
-// Delete removes one pinned live card owned by ownerActorID in tenantID.
+// Delete removes one pinned live card or Live Panel owned by ownerActorID in tenantID.
 func (s *Service) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string, expected *time.Time) error {
 	widgetID = strings.TrimSpace(widgetID)
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || widgetID == "" ||
@@ -729,23 +1050,82 @@ func hasControlRune(value string) bool {
 	return false
 }
 
+func nullableText(value string) pgtype.Text {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: trimmed, Valid: true}
+}
+
+func textValue(t pgtype.Text) string {
+	if !t.Valid {
+		return ""
+	}
+	return t.String
+}
+
+func getOwnedWidget(ctx context.Context, q Queries, tenantID, ownerActorID, widgetID string) (store.PinnedWidget, error) {
+	row, err := q.GetPinnedWidgetByIDForOwner(ctx, store.GetPinnedWidgetByIDForOwnerParams{
+		ID:           widgetID,
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.PinnedWidget{}, ErrNotFound
+	}
+	return row, err
+}
+
+func fallbackStr(val, fallback string) string {
+	if strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return val
+}
+
 func widgetFromRow(row store.PinnedWidget) Widget {
 	var summary Summary
 	if len(row.SummaryJson) > 0 {
 		_ = json.Unmarshal(row.SummaryJson, &summary)
 	}
+	var spec *LivePanelSpec
+	if len(row.PanelSpecJson) > 2 {
+		var parsed LivePanelSpec
+		if json.Unmarshal(row.PanelSpecJson, &parsed) == nil && len(parsed.Blocks) > 0 {
+			spec = &parsed
+		}
+	}
+	var refreshedAt *time.Time
+	if row.LastRefreshedAt.Valid {
+		ts := row.LastRefreshedAt.Time
+		refreshedAt = &ts
+	}
+	panelKind := fallbackStr(row.PanelKind, PanelKindWidget)
+	if panelKind == PanelKindWidget && summary.Briefing != nil {
+		panelKind = PanelKindBriefing
+	}
 	return Widget{
-		ID:              row.ID,
-		TenantID:        row.TenantID,
-		OwnerActorID:    row.OwnerActorID,
-		SourceRoomID:    row.SourceRoomID,
-		SourceMessageID: row.SourceMessageID,
-		Title:           row.Title,
-		HTMLFragment:    row.HtmlFragment,
-		Summary:         summary,
-		SizePreset:      row.SizePreset,
-		DesktopPinned:   row.DesktopPinned,
-		CreatedAt:       row.CreatedAt.Time,
-		UpdatedAt:       row.UpdatedAt.Time,
+		ID:               row.ID,
+		TenantID:         row.TenantID,
+		OwnerActorID:     row.OwnerActorID,
+		SourceRoomID:     textValue(row.SourceRoomID),
+		SourceMessageID:  textValue(row.SourceMessageID),
+		Title:            row.Title,
+		HTMLFragment:     row.HtmlFragment,
+		Summary:          summary,
+		SizePreset:       row.SizePreset,
+		DesktopPinned:    row.DesktopPinned,
+		PanelKind:        panelKind,
+		TemplateKind:     fallbackStr(row.TemplateKind, TemplateKindCustom),
+		DockHome:         row.DockHome,
+		DockSidebar:      row.DockSidebar,
+		PanelSpec:        spec,
+		BoundRoutineID:   textValue(row.BoundRoutineID),
+		LastRefreshedAt:  refreshedAt,
+		RefreshStatus:    fallbackStr(row.RefreshStatus, RefreshStatusIdle),
+		RefreshErrorCode: row.RefreshErrorCode,
+		CreatedAt:        row.CreatedAt.Time,
+		UpdatedAt:        row.UpdatedAt.Time,
 	}
 }

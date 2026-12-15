@@ -82,6 +82,13 @@ const AgentTaskSidebarPanel = lazy(() =>
     default: module.AgentTaskSidebarPanel,
   })),
 );
+const LivePanelsSidebarTab = lazy(() =>
+  import("@/features/pinned-widgets/live-panels-sidebar-tab").then(
+    (module) => ({
+      default: module.LivePanelsSidebarTab,
+    }),
+  ),
+);
 /** Matches the panel reveal/collapse duration declared in globals.css. */
 const PANEL_COLLAPSE_MS = 200;
 const EMPTY_TASK_RESOLUTIONS: Readonly<Record<string, TaskAnchorResolution>> =
@@ -849,6 +856,16 @@ function MountedPanelTab({
               tenantId={tenantId}
             />
           </div>
+        </Suspense>
+      );
+    }
+    if (tab.kind === "livePanels") {
+      return (
+        <Suspense fallback={<PanelLoading label={t(m.loadingLivePanels)} />}>
+          <LivePanelsSidebarTab
+            hidden={hidden || !sidebarOpen}
+            tenantId={tenantId}
+          />
         </Suspense>
       );
     }

@@ -10,6 +10,404 @@ components:
       enum: [neutral, positive, warning, danger]
       description: Semantic tone hint for a structured companion widget metric.
 
+    LivePanelKind:
+      type: string
+      enum: [widget, briefing, live_panel]
+      x-enum-varnames:
+        [LivePanelKindWidget, LivePanelKindBriefing, LivePanelKindLivePanel]
+      description: Discriminator for legacy pinned HTML cards, commute briefings, and declarative Live Panels.
+
+    LivePanelTemplateKind:
+      type: string
+      enum:
+        [custom, daily_todo, habit_tracker, briefing_dashboard, quick_actions]
+      x-enum-varnames:
+        - LivePanelTemplateCustom
+        - LivePanelTemplateDailyTodo
+        - LivePanelTemplateHabitTracker
+        - LivePanelTemplateBriefingDashboard
+        - LivePanelTemplateQuickActions
+      description: Built-in high-consistency Live Panel template kind.
+
+    LivePanelRefreshStatus:
+      type: string
+      enum: [idle, refreshing, succeeded, failed]
+      x-enum-varnames:
+        - LivePanelRefreshIdle
+        - LivePanelRefreshRefreshing
+        - LivePanelRefreshSucceeded
+        - LivePanelRefreshFailed
+      description: Latest background or manual refresh status for a Live Panel.
+
+    LivePanelBlockKind:
+      type: string
+      enum:
+        [
+          todo_list,
+          habit_tracker,
+          metric_grid,
+          chart,
+          action_bar,
+          markdown_note,
+        ]
+      x-enum-varnames:
+        - LivePanelBlockTodoList
+        - LivePanelBlockHabitTracker
+        - LivePanelBlockMetricGrid
+        - LivePanelBlockChart
+        - LivePanelBlockActionBar
+        - LivePanelBlockMarkdownNote
+      description: Declarative, script-free Live Panel block type.
+
+    LivePanelChartType:
+      type: string
+      enum: [line, bar, area, table]
+      x-enum-varnames:
+        - LivePanelChartLine
+        - LivePanelChartBar
+        - LivePanelChartArea
+        - LivePanelChartTable
+      description: Supported chart visualization mode for a chart block.
+
+    LivePanelTodoPriority:
+      type: string
+      enum: [low, medium, high]
+      x-enum-varnames:
+        - LivePanelTodoPriorityLow
+        - LivePanelTodoPriorityMedium
+        - LivePanelTodoPriorityHigh
+
+    LivePanelActionKind:
+      type: string
+      enum: [run_routine, invoke_skill, send_prompt, refresh_panel]
+      x-enum-varnames:
+        - LivePanelActionRunRoutine
+        - LivePanelActionInvokeSkill
+        - LivePanelActionSendPrompt
+        - LivePanelActionRefreshPanel
+
+    LivePanelActionSafetyLevel:
+      type: string
+      enum: [read_only, requires_approval]
+      x-enum-varnames:
+        - LivePanelActionSafetyReadOnly
+        - LivePanelActionSafetyRequiresApproval
+
+    LivePanelActionRunStatus:
+      type: string
+      enum: [idle, succeeded, failed, pending_approval]
+      x-enum-varnames:
+        - LivePanelActionRunIdle
+        - LivePanelActionRunSucceeded
+        - LivePanelActionRunFailed
+        - LivePanelActionRunPendingApproval
+
+    LivePanelTodoItem:
+      type: object
+      additionalProperties: false
+      required: [id, text, done]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        text:
+          type: string
+          minLength: 1
+          maxLength: 240
+        done:
+          type: boolean
+        priority:
+          $ref: "#/components/schemas/LivePanelTodoPriority"
+        due_label:
+          type: string
+          maxLength: 40
+        work_item_id:
+          type: string
+          maxLength: 128
+
+    LivePanelHabitDay:
+      type: object
+      additionalProperties: false
+      required: [date, completed, value]
+      properties:
+        date:
+          type: string
+          minLength: 10
+          maxLength: 10
+        completed:
+          type: boolean
+        value:
+          type: number
+
+    LivePanelHabitItem:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          name,
+          unit,
+          target_per_day,
+          current_today,
+          streak_days,
+          best_streak,
+        ]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        unit:
+          type: string
+          minLength: 1
+          maxLength: 24
+        target_per_day:
+          type: number
+          minimum: 1
+          maximum: 10000
+        current_today:
+          type: number
+          minimum: 0
+          maximum: 10000
+        streak_days:
+          type: integer
+          minimum: 0
+          maximum: 3650
+        best_streak:
+          type: integer
+          minimum: 0
+          maximum: 3650
+        last_checkin_date:
+          type: string
+          maxLength: 10
+        history:
+          type: array
+          maxItems: 14
+          items:
+            $ref: "#/components/schemas/LivePanelHabitDay"
+
+    LivePanelMetric:
+      type: object
+      additionalProperties: false
+      required: [id, label, value]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        label:
+          type: string
+          minLength: 1
+          maxLength: 64
+        value:
+          type: string
+          minLength: 1
+          maxLength: 64
+        delta:
+          type: string
+          maxLength: 32
+        tone:
+          $ref: "#/components/schemas/PinnedWidgetMetricTone"
+        source_label:
+          type: string
+          maxLength: 48
+
+    LivePanelChartPoint:
+      type: object
+      additionalProperties: false
+      required: [label, value]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 32
+        value:
+          type: number
+        category:
+          type: string
+          maxLength: 32
+        note:
+          type: string
+          maxLength: 120
+
+    LivePanelAction:
+      type: object
+      additionalProperties: false
+      required: [id, label, action_kind, safety_level]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        label:
+          type: string
+          minLength: 1
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 160
+        action_kind:
+          $ref: "#/components/schemas/LivePanelActionKind"
+        safety_level:
+          $ref: "#/components/schemas/LivePanelActionSafetyLevel"
+        routine_id:
+          type: string
+          maxLength: 128
+        skill_id:
+          type: string
+          maxLength: 128
+        skill_version:
+          type: string
+          maxLength: 64
+        room_id:
+          type: string
+          maxLength: 128
+        prompt:
+          type: string
+          maxLength: 1000
+        last_run_at:
+          type: string
+          format: date-time
+        last_run_status:
+          $ref: "#/components/schemas/LivePanelActionRunStatus"
+
+    LivePanelBlockReply:
+      type: object
+      additionalProperties: false
+      required: [id, prompt, mode, answer, created_at]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 600
+        mode:
+          type: string
+          enum: [revise, answer]
+          x-enum-varnames:
+            [LivePanelBlockReplyModeRevise, LivePanelBlockReplyModeAnswer]
+        answer:
+          type: string
+          maxLength: 2000
+        assistant_source:
+          type: string
+          enum: [local_model, structured_engine]
+          x-enum-varnames:
+            [
+              LivePanelReplySourceLocalModel,
+              LivePanelReplySourceStructuredEngine,
+            ]
+        created_at:
+          type: string
+          format: date-time
+
+    LivePanelBlock:
+      type: object
+      additionalProperties: false
+      required: [id, kind, title]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        kind:
+          $ref: "#/components/schemas/LivePanelBlockKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        tab_key:
+          type: string
+          maxLength: 64
+        filter_tags:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+        sync_work_items:
+          type: boolean
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/LivePanelTodoItem"
+        habits:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/LivePanelHabitItem"
+        metrics:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/LivePanelMetric"
+        chart_type:
+          $ref: "#/components/schemas/LivePanelChartType"
+        unit:
+          type: string
+          maxLength: 24
+        points:
+          type: array
+          maxItems: 31
+          items:
+            $ref: "#/components/schemas/LivePanelChartPoint"
+        actions:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/LivePanelAction"
+        body:
+          type: string
+          maxLength: 4000
+        source_label:
+          type: string
+          maxLength: 64
+        replies:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/LivePanelBlockReply"
+
+    LivePanelSpec:
+      type: object
+      additionalProperties: false
+      required: [version, template_kind, blocks]
+      properties:
+        version:
+          type: integer
+          minimum: 1
+          maximum: 1
+        template_kind:
+          $ref: "#/components/schemas/LivePanelTemplateKind"
+        subtitle:
+          type: string
+          maxLength: 200
+        source_prompt:
+          type: string
+          maxLength: 1000
+        active_tab:
+          type: string
+          maxLength: 64
+        active_filter:
+          type: string
+          maxLength: 64
+        blocks:
+          type: array
+          minItems: 1
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/LivePanelBlock"
+
     PinnedWidgetSummaryMetric:
       type: object
       additionalProperties: false
@@ -130,9 +528,13 @@ components:
         owner_actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
         source_room_id:
-          $ref: "./common.yaml#/components/schemas/Id"
+          type: string
+          maxLength: 128
+          description: Source Room ID when torn off from a chat message; empty string for standalone Live Panels.
         source_message_id:
-          $ref: "./common.yaml#/components/schemas/Id"
+          type: string
+          maxLength: 128
+          description: Source Message ID when torn off from a chat message; empty string for standalone Live Panels.
         title:
           type: string
           minLength: 1
@@ -148,6 +550,27 @@ components:
           $ref: "#/components/schemas/PinnedWidgetSizePreset"
         desktop_pinned:
           type: boolean
+        panel_kind:
+          $ref: "#/components/schemas/LivePanelKind"
+        template_kind:
+          $ref: "#/components/schemas/LivePanelTemplateKind"
+        dock_home:
+          type: boolean
+        dock_sidebar:
+          type: boolean
+        panel_spec:
+          $ref: "#/components/schemas/LivePanelSpec"
+        bound_routine_id:
+          type: string
+          maxLength: 128
+        last_refreshed_at:
+          type: string
+          format: date-time
+        refresh_status:
+          $ref: "#/components/schemas/LivePanelRefreshStatus"
+        refresh_error_code:
+          type: string
+          maxLength: 64
         created_at:
           type: string
           format: date-time
@@ -182,22 +605,20 @@ components:
       type: object
       additionalProperties: false
       required:
-        - source_room_id
-        - source_message_id
         - title
-        - html_fragment
       properties:
         source_room_id:
-          $ref: "./common.yaml#/components/schemas/Id"
+          type: string
+          maxLength: 128
         source_message_id:
-          $ref: "./common.yaml#/components/schemas/Id"
+          type: string
+          maxLength: 128
         title:
           type: string
           minLength: 1
           maxLength: 120
         html_fragment:
           type: string
-          minLength: 1
           maxLength: 131072
         summary_json:
           $ref: "#/components/schemas/PinnedWidgetSummary"
@@ -205,6 +626,19 @@ components:
           $ref: "#/components/schemas/PinnedWidgetSizePreset"
         desktop_pinned:
           type: boolean
+        panel_kind:
+          $ref: "#/components/schemas/LivePanelKind"
+        template_kind:
+          $ref: "#/components/schemas/LivePanelTemplateKind"
+        dock_home:
+          type: boolean
+        dock_sidebar:
+          type: boolean
+        panel_spec:
+          $ref: "#/components/schemas/LivePanelSpec"
+        bound_routine_id:
+          type: string
+          maxLength: 128
 
     UpdatePinnedWidgetRequest:
       type: object
@@ -213,7 +647,7 @@ components:
         expected_updated_at:
           type: string
           format: date-time
-          description: Required for every change to a commute briefing card.
+          description: Required for commute briefings and optimistic concurrency on Live Panels.
         title:
           type: string
           minLength: 1
@@ -224,3 +658,351 @@ components:
           type: boolean
         summary_json:
           $ref: "#/components/schemas/PinnedWidgetSummary"
+        dock_home:
+          type: boolean
+        dock_sidebar:
+          type: boolean
+        panel_spec:
+          $ref: "#/components/schemas/LivePanelSpec"
+        bound_routine_id:
+          type: string
+          maxLength: 128
+        clear_bound_routine:
+          type: boolean
+
+    GenerateLivePanelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        template_kind:
+          type: string
+          enum:
+            [
+              auto,
+              custom,
+              daily_todo,
+              habit_tracker,
+              briefing_dashboard,
+              quick_actions,
+            ]
+          x-enum-varnames:
+            - LivePanelGenerateTemplateAuto
+            - LivePanelGenerateTemplateCustom
+            - LivePanelGenerateTemplateDailyTodo
+            - LivePanelGenerateTemplateHabitTracker
+            - LivePanelGenerateTemplateBriefingDashboard
+            - LivePanelGenerateTemplateQuickActions
+        prompt:
+          type: string
+          maxLength: 1000
+        title:
+          type: string
+          maxLength: 120
+        source_room_id:
+          type: string
+          maxLength: 128
+        source_message_id:
+          type: string
+          maxLength: 128
+        dock_home:
+          type: boolean
+        dock_sidebar:
+          type: boolean
+        desktop_pinned:
+          type: boolean
+        bound_routine_id:
+          type: string
+          maxLength: 128
+        size_preset:
+          $ref: "#/components/schemas/PinnedWidgetSizePreset"
+
+    LivePanelBlockReplyOperation:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum:
+            - set_chart_type
+            - analyze_data
+            - add_todo
+            - clear_completed_todos
+            - update_title
+            - append_note
+            - set_habit_target
+          x-enum-varnames:
+            - LivePanelReplyOpSetChartType
+            - LivePanelReplyOpAnalyzeData
+            - LivePanelReplyOpAddTodo
+            - LivePanelReplyOpClearCompletedTodos
+            - LivePanelReplyOpUpdateTitle
+            - LivePanelReplyOpAppendNote
+            - LivePanelReplyOpSetHabitTarget
+        chart_type:
+          $ref: "#/components/schemas/LivePanelChartType"
+        title:
+          type: string
+          maxLength: 120
+        todo_text:
+          type: string
+          maxLength: 240
+        todo_priority:
+          $ref: "#/components/schemas/LivePanelTodoPriority"
+        habit_id:
+          type: string
+          maxLength: 64
+        target_per_day:
+          type: number
+          minimum: 1
+          maximum: 10000
+        note_append:
+          type: string
+          maxLength: 1000
+
+    LivePanelReplyRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_updated_at, block_id, prompt]
+      properties:
+        expected_updated_at:
+          type: string
+          format: date-time
+        block_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 600
+        mode:
+          type: string
+          enum: [auto, revise, answer]
+          x-enum-varnames:
+            [
+              LivePanelReplyReqModeAuto,
+              LivePanelReplyReqModeRevise,
+              LivePanelReplyReqModeAnswer,
+            ]
+        operation:
+          $ref: "#/components/schemas/LivePanelBlockReplyOperation"
+
+    LivePanelReplyResponse:
+      type: object
+      additionalProperties: false
+      required: [widget, reply, revised]
+      properties:
+        widget:
+          $ref: "#/components/schemas/PinnedWidget"
+        reply:
+          $ref: "#/components/schemas/LivePanelBlockReply"
+        revised:
+          type: boolean
+
+    LivePanelRefreshRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        trigger_routine:
+          type: boolean
+        sync_work_items:
+          type: boolean
+
+    LivePanelRefreshResponse:
+      type: object
+      additionalProperties: false
+      required: [widget, triggered_routine_run]
+      properties:
+        widget:
+          $ref: "#/components/schemas/PinnedWidget"
+        triggered_routine_run:
+          type: boolean
+
+    LivePanelActionExecuteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        approved:
+          type: boolean
+        room_id:
+          type: string
+          maxLength: 128
+
+    LivePanelActionApprovalPreview:
+      type: object
+      additionalProperties: false
+      required: [action_kind, safety_level, target_summary]
+      properties:
+        action_kind:
+          $ref: "#/components/schemas/LivePanelActionKind"
+        safety_level:
+          $ref: "#/components/schemas/LivePanelActionSafetyLevel"
+        target_summary:
+          type: string
+          maxLength: 240
+        payload_preview:
+          type: string
+          maxLength: 500
+
+    LivePanelActionExecuteResponse:
+      type: object
+      additionalProperties: false
+      required: [status, widget, action_id]
+      properties:
+        status:
+          type: string
+          enum: [succeeded, approval_required]
+          x-enum-varnames:
+            [LivePanelActionExecSucceeded, LivePanelActionExecApprovalRequired]
+        widget:
+          $ref: "#/components/schemas/PinnedWidget"
+        action_id:
+          type: string
+        message:
+          type: string
+          maxLength: 400
+        preview:
+          $ref: "#/components/schemas/LivePanelActionApprovalPreview"
+
+    CreateLivePanelShareRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 400
+        allow_team_live_refresh:
+          type: boolean
+        publish_to_companion:
+          type: boolean
+        companion_slug:
+          type: string
+          maxLength: 160
+        local_only:
+          type: boolean
+
+    LivePanelShare:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          widget_id,
+          title,
+          description,
+          allow_team_live_refresh,
+          created_at,
+          updated_at,
+        ]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        widget_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+        description:
+          type: string
+        share_token:
+          type: string
+          description: Returned once on creation so the owner can copy the /s/panel/:token link.
+        share_url:
+          type: string
+        companion_slug:
+          type: string
+        companion_public_url:
+          type: string
+        allow_team_live_refresh:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateLivePanelShareResponse:
+      type: object
+      additionalProperties: false
+      required: [share]
+      properties:
+        share:
+          $ref: "#/components/schemas/LivePanelShare"
+        companion_files:
+          type: array
+          items:
+            $ref: "./companion.yaml#/components/schemas/CompanionGardenPublishedFile"
+
+    LivePanelShareListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/LivePanelShare"
+
+    ReadSharedLivePanelRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 1
+          maxLength: 128
+        mode:
+          type: string
+          enum: [snapshot, live]
+          x-enum-varnames:
+            [SharedLivePanelReqModeSnapshot, SharedLivePanelReqModeLive]
+
+    ReadSharedLivePanelResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - share_id
+        - title
+        - description
+        - mode
+        - can_live_refresh
+        - allow_team_live_refresh
+        - template_kind
+        - spec
+        - html_snapshot
+        - published_at
+      properties:
+        share_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+        description:
+          type: string
+        mode:
+          type: string
+          enum: [snapshot, live]
+          x-enum-varnames:
+            [SharedLivePanelRespModeSnapshot, SharedLivePanelRespModeLive]
+        can_live_refresh:
+          type: boolean
+        allow_team_live_refresh:
+          type: boolean
+        template_kind:
+          $ref: "#/components/schemas/LivePanelTemplateKind"
+        spec:
+          $ref: "#/components/schemas/LivePanelSpec"
+        html_snapshot:
+          type: string
+        published_at:
+          type: string
+          format: date-time
+        last_refreshed_at:
+          type: string
+          format: date-time
+        companion_public_url:
+          type: string

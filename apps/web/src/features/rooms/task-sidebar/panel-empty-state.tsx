@@ -154,6 +154,32 @@ export function PanelEmptyState({
               size={14}
             />
           </button>
+          <button
+            aria-label={t(m.livePanelsTab)}
+            className={rowClassName}
+            onClick={() => onCreate("livePanels")}
+            type="button"
+          >
+            <span
+              aria-hidden="true"
+              className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground"
+            >
+              <Icon icon={resolvePanelCreateIcon("livePanels")} size={16} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-semibold text-app-ink">
+                {t(m.livePanelsTab)}
+              </span>
+              <span className="mt-0.5 block text-xs text-app-muted">
+                {t(m.livePanelsHint)}
+              </span>
+            </span>
+            <Icon
+              className="shrink-0 text-app-muted"
+              icon={ArrowUpRight01Icon}
+              size={14}
+            />
+          </button>
           {!isDirectRoom ? (
             <button
               aria-label={t(m.collaboration)}

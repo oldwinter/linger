@@ -1739,6 +1739,24 @@ type LifeUndercurrentExperiment struct {
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
 
+type LivePanelShare struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	WidgetID             string             `json:"widget_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	TokenHash            []byte             `json:"token_hash"`
+	Title                string             `json:"title"`
+	Description          string             `json:"description"`
+	SnapshotSpecJson     []byte             `json:"snapshot_spec_json"`
+	SnapshotHtml         string             `json:"snapshot_html"`
+	CompanionSlug        string             `json:"companion_slug"`
+	CompanionPublicUrl   string             `json:"companion_public_url"`
+	AllowTeamLiveRefresh bool               `json:"allow_team_live_refresh"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	RevokedAt            pgtype.Timestamptz `json:"revoked_at"`
+}
+
 type LocalBenchmarkSubmission struct {
 	ID                          string             `json:"id"`
 	SubmittedAt                 pgtype.Timestamptz `json:"submitted_at"`
@@ -2460,18 +2478,27 @@ type PersonalWiki struct {
 }
 
 type PinnedWidget struct {
-	ID              string             `json:"id"`
-	TenantID        string             `json:"tenant_id"`
-	OwnerActorID    string             `json:"owner_actor_id"`
-	SourceRoomID    string             `json:"source_room_id"`
-	SourceMessageID string             `json:"source_message_id"`
-	Title           string             `json:"title"`
-	HtmlFragment    string             `json:"html_fragment"`
-	SummaryJson     []byte             `json:"summary_json"`
-	SizePreset      string             `json:"size_preset"`
-	DesktopPinned   bool               `json:"desktop_pinned"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	SourceRoomID     pgtype.Text        `json:"source_room_id"`
+	SourceMessageID  pgtype.Text        `json:"source_message_id"`
+	Title            string             `json:"title"`
+	HtmlFragment     string             `json:"html_fragment"`
+	SummaryJson      []byte             `json:"summary_json"`
+	SizePreset       string             `json:"size_preset"`
+	DesktopPinned    bool               `json:"desktop_pinned"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	PanelKind        string             `json:"panel_kind"`
+	TemplateKind     string             `json:"template_kind"`
+	DockHome         bool               `json:"dock_home"`
+	DockSidebar      bool               `json:"dock_sidebar"`
+	PanelSpecJson    []byte             `json:"panel_spec_json"`
+	BoundRoutineID   pgtype.Text        `json:"bound_routine_id"`
+	LastRefreshedAt  pgtype.Timestamptz `json:"last_refreshed_at"`
+	RefreshStatus    string             `json:"refresh_status"`
+	RefreshErrorCode string             `json:"refresh_error_code"`
 }
 
 type PocketNote struct {

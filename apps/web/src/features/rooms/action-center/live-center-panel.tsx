@@ -145,6 +145,14 @@ const LazyWorkItemCreateDialog = lazy(() =>
   })),
 );
 
+const LazyLiveCenterLivePanelsDock = lazy(() =>
+  import("@/features/pinned-widgets/live-center-live-panels-dock").then(
+    (module) => ({
+      default: module.LiveCenterLivePanelsDock,
+    }),
+  ),
+);
+
 const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
 const EMPTY_WORK_ITEMS: readonly TeamHubWorkItem[] = [];
 const EMPTY_AGENTS: readonly TeamHubTenantAgent[] = [];
@@ -1266,6 +1274,14 @@ export function LiveCenterPanel({
                   query={filter.query}
                   tenantId={tenantId}
                 />
+
+                <Suspense fallback={null}>
+                  <LazyLiveCenterLivePanelsDock
+                    onNavigate={handleExplicitJump}
+                    rooms={rooms}
+                    tenantId={tenantId}
+                  />
+                </Suspense>
 
                 {renderWorkGroupBlock("closed")}
 

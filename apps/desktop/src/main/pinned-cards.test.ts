@@ -672,4 +672,47 @@ describe("PinnedCardWindowManager", () => {
     });
     expect(manager2.list().items).toHaveLength(0);
   });
+
+  it("supports standalone Live Panels without source Room/Message while still rejecting partial source pairs", async () => {
+    const fakeSes = createFakeSession();
+    const openedSources: unknown[] = [];
+    const manager = new PinnedCardWindowManager({
+      headless: false,
+      getSession: () => fakeSes.ses,
+      getWorkArea: () => ({ x: 0, y: 0, width: 1440, height: 900 }),
+      getBackgroundColor: () => "#ffffff",
+      onOpenSource: (target) => openedSources.push(target),
+      createWindow: () => createFakeWindow().handle,
+    });
+    manager.start();
+
+    // Reject partial source IDs (room set without message).
+    const partial = await manager.open({
+      widgetId: "lp_partial",
+      sourceRoomId: "room_1",
+      sourceMessageId: "",
+      title: "Partial",
+      htmlFragment: "<div>bad</div>",
+    });
+    expect(partial).toMatchObject({ ok: false, code: "INVALID_PINNED_CARD" });
+
+    // Accept standalone Live Panel (both sourceRoomId and sourceMessageId empty).
+    const standalone = await manager.open({
+      widgetId: "lp_todo_1",
+      sourceRoomId: "",
+      sourceMessageId: "",
+      title: "Daily To-Do List",
+      htmlFragment: "<div>Checklist</div>",
+      sizePreset: "medium",
+    });
+    expect(standalone.ok).toBe(true);
+    const res = await fakeSes.getProtocolHandler()!(
+      new Request(`${PINNED_CARD_ORIGIN}/lp_todo_1`),
+    );
+    const html = await res.text();
+    expect(res.headers.get("Content-Security-Policy")).toBe(PINNED_CARD_CSP);
+    expect(html).toContain("Daily To-Do List");
+    expect(html).not.toContain("lingerx://room/");
+    expect(openedSources).toHaveLength(0);
+  });
 });

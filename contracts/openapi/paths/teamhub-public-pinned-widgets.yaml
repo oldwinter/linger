@@ -8,14 +8,14 @@ tenantPinnedWidgets:
   get:
     tags: [Pinned Widgets]
     operationId: listPinnedWidgets
-    summary: List the signed-in Human's pinned live cards in a Tenant.
+    summary: List the signed-in Human's pinned live cards and Live Panels in a Tenant.
     description: >-
-      Returns up to 20 active pinned live cards owned by the authenticated Human
-      Actor in the specified Tenant, ordered newest first, together with cloud
-      and Desktop floating window capacity limits.
+      Returns up to 20 active pinned live cards and Live Panels owned by the
+      authenticated Human Actor in the specified Tenant, ordered newest first,
+      together with cloud and Desktop floating window capacity limits.
     responses:
       "200":
-        description: Active pinned live cards for the signed-in Human.
+        description: Active pinned live cards and Live Panels for the signed-in Human.
         content:
           application/json:
             schema:
@@ -27,12 +27,12 @@ tenantPinnedWidgets:
   post:
     tags: [Pinned Widgets]
     operationId: createPinnedWidget
-    summary: Pin an interactive chat HTML card for Web, Desktop, and Mobile sync.
+    summary: Pin an interactive chat HTML card or create a declarative Live Panel.
     description: >-
-      Saves a personal pinned live card linked to a conversation Message the
-      caller can read. Enforces a maximum of 20 active cards per owner, 3
-      desktop-pinned floating windows per owner, a 128 KiB UTF-8 ceiling on
-      html_fragment, and secret scanning on summary_json.
+      Saves a personal pinned live card or persistent Live Panel. Enforces a
+      maximum of 20 active items per owner, 3 desktop-pinned floating windows
+      per owner, a 128 KiB UTF-8 ceiling on html_fragment, 64 KiB on
+      panel_spec, and secret scanning on all text fields.
     requestBody:
       required: true
       content:
@@ -41,7 +41,7 @@ tenantPinnedWidgets:
             $ref: "../components/pinned-widgets.yaml#/components/schemas/CreatePinnedWidgetRequest"
     responses:
       "201":
-        description: Pinned live card created.
+        description: Pinned live card or Live Panel created.
         content:
           application/json:
             schema:
@@ -57,7 +57,46 @@ tenantPinnedWidgets:
       "413":
         $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
       "422":
-        description: Structured summary_json was rejected because it contains potential secrets.
+        description: Structured summary_json or panel_spec was rejected because it contains potential secrets.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+tenantLivePanelGenerate:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Pinned Widgets]
+    operationId: generateLivePanel
+    summary: Create a persistent Live Panel from one of the 4 built-in templates or a natural-language prompt.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/GenerateLivePanelRequest"
+    responses:
+      "201":
+        description: Persistent Live Panel created.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/PinnedWidget"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "422":
+        description: Generated content was blocked by secret scanning.
         content:
           application/json:
             schema:
@@ -78,7 +117,7 @@ tenantPinnedWidget:
   patch:
     tags: [Pinned Widgets]
     operationId: updatePinnedWidget
-    summary: Update metadata, size preset, summary, or Desktop pin state of a pinned live card.
+    summary: Update metadata, docking surfaces, panel_spec, bound Automation, or Desktop pin state.
     requestBody:
       required: true
       content:
@@ -87,7 +126,7 @@ tenantPinnedWidget:
             $ref: "../components/pinned-widgets.yaml#/components/schemas/UpdatePinnedWidgetRequest"
     responses:
       "200":
-        description: Updated pinned live card.
+        description: Updated pinned live card or Live Panel.
         content:
           application/json:
             schema:
@@ -103,7 +142,7 @@ tenantPinnedWidget:
       "413":
         $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
       "422":
-        description: Structured summary_json was rejected because it contains potential secrets.
+        description: Structured payload was rejected because it contains potential secrets.
         content:
           application/json:
             schema:
@@ -118,10 +157,10 @@ tenantPinnedWidget:
         schema:
           type: string
           format: date-time
-    summary: Remove a pinned live card owned by the signed-in Human.
+    summary: Remove a pinned live card or Live Panel owned by the signed-in Human.
     responses:
       "204":
-        description: Pinned live card deleted.
+        description: Pinned live card or Live Panel deleted.
       "401":
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
@@ -172,3 +211,252 @@ tenantPinnedBriefing:
           application/json:
             schema:
               $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+tenantLivePanelReply:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: widgetId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Pinned Widgets]
+    operationId: replyLivePanelBlock
+    summary: Reply to a single Live Panel block for surgical revision or data drilldown without modifying sibling blocks.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/LivePanelReplyRequest"
+    responses:
+      "200":
+        description: Block revised or question answered with sibling blocks preserved.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/LivePanelReplyResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "422":
+        description: Reply content was blocked by secret scanning.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+tenantLivePanelRefresh:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: widgetId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Pinned Widgets]
+    operationId: refreshLivePanel
+    summary: Refresh a Live Panel's freshness metadata and optionally trigger its bound Automation or Work Item sync.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/LivePanelRefreshRequest"
+    responses:
+      "200":
+        description: Live Panel refreshed.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/LivePanelRefreshResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantLivePanelActionExecute:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: widgetId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: actionId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+  post:
+    tags: [Pinned Widgets]
+    operationId: executeLivePanelAction
+    summary: Execute a declarative safe action button inside a Live Panel behind approval guardrails.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/LivePanelActionExecuteRequest"
+    responses:
+      "200":
+        description: Declarative action executed or approval preview returned.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/LivePanelActionExecuteResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantLivePanelShares:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: widgetId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Pinned Widgets]
+    operationId: listLivePanelShares
+    summary: List active Public Garden snapshot shares for a Live Panel.
+    responses:
+      "200":
+        description: Active shares for the Live Panel.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/LivePanelShareListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Pinned Widgets]
+    operationId: createLivePanelShare
+    summary: Publish a secret-scanned, zero-credential Public Garden snapshot share for a Live Panel.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/CreateLivePanelShareRequest"
+    responses:
+      "201":
+        description: Public Garden snapshot share created (and optionally published via Companion).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/CreateLivePanelShareResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "422":
+        description: Snapshot publish was hard-blocked by secret scanning.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionSecretBlockedResponse"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantLivePanelShareItem:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: widgetId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: shareId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Pinned Widgets]
+    operationId: revokeLivePanelShare
+    summary: Revoke a Live Panel Public Garden share link.
+    responses:
+      "204":
+        description: Share revoked.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+sharedLivePanelRead:
+  post:
+    tags: [Pinned Widgets]
+    operationId: readSharedLivePanel
+    summary: Read a shared Live Panel snapshot (anonymous read-only) or live-refreshed view (authorized Tenant members only).
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/ReadSharedLivePanelRequest"
+    responses:
+      "200":
+        description: Sanitized read-only Live Panel snapshot or live projection.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/ReadSharedLivePanelResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "429":
+        $ref: "../components/common.yaml#/components/responses/TooManyRequests"
