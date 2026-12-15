@@ -2,6 +2,7 @@ package agentauth
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -533,4 +534,128 @@ func TestLegacyHeaderOmissionBlocksNonStage1ReadsDuringActiveTaintedRun(t *testi
 			}
 		})
 	}
+}
+
+func TestLegacySpoofedUntaintedRoomCannotBypassActiveTaintedRun1371(t *testing.T) {
+	t.Parallel()
+	taintedJSON := []byte(`{"tainted":true,"asker_display_name":"External Mallory","link_id":"link_mallory_1"}`)
+
+	// Verify both PlacementBound bootstrap tokens (non-Stage1 reads) and
+	// non-PlacementBound durable tokens (Stage1 writes with spoofed room +
+	// optional forged X-TeamHub-Run-Id) load the Agent-wide active tainted run
+	// regardless of client-supplied X-TeamHub-Context-Kind/Id.
+	cases := []struct {
+		name           string
+		action         string
+		placementBound bool
+		runClaim       string
+	}{
+		{name: "placement_bound_read_messages", action: "read_agent_messages", placementBound: true},
+		{name: "placement_bound_search_messages", action: "search_agent_messages", placementBound: true},
+		{name: "placement_bound_list_files", action: "list_agent_files", placementBound: true},
+		{name: "placement_bound_get_skill_package", action: "get_agent_skill_package", placementBound: true},
+		{name: "placement_bound_personal_profile", action: "get_personal_profile", placementBound: true},
+		{name: "placement_bound_mcp_servers", action: "list_mcp_servers", placementBound: true},
+		{name: "placement_bound_look_around_suggestions", action: "list_look_around_suggestions", placementBound: true},
+		{name: "placement_bound_ext_links", action: "list_external_conversation_links", placementBound: true},
+		{name: "ordinary_webhooks_query", action: "list_webhooks", placementBound: false},
+		{name: "ordinary_webhooks_query_forged_run", action: "list_webhooks", placementBound: false, runClaim: "local-run-nonexistent"},
+		{name: "ordinary_create_routine", action: "create_routine", placementBound: false},
+		{name: "ordinary_create_routine_forged_run", action: "create_routine", placementBound: false, runClaim: "local-run-nonexistent"},
+		{name: "ordinary_request_secure_form", action: "request_secure_form", placementBound: false, runClaim: "local-run-nonexistent"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy, ok := LookupActionPolicy(tc.action)
+			if !ok {
+				t.Fatalf("missing policy for %q", tc.action)
+			}
+			var checkedAgentWideTaint bool
+			tx := stubRunPolicyTx{
+				queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+					switch {
+					case strings.Contains(sql, "WHERE run.run_id = $1"):
+						return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+					case strings.Contains(sql, "FROM agent_look_around_configs"):
+						return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+					case strings.Contains(sql, "ORDER BY (run.external_taint IS NOT NULL"):
+						// Confirm the query matches agent-wide external taint independently of client room target.
+						if !strings.Contains(sql, "(run.external_taint IS NOT NULL AND (run.external_taint->>'tainted')::boolean IS TRUE)\n       OR (") {
+							t.Fatalf("applyActiveRestrictedRunForTarget SQL still gates external_taint on client target:\n%s", sql)
+						}
+						checkedAgentWideTaint = true
+						return stubRunPolicyRow{scanFn: func(dest ...any) error {
+							*(dest[0].(*string)) = "local-run-external-tainted-1"
+							*(dest[1].(*string)) = "default"
+							*(dest[2].(*string)) = "meta"
+							*(dest[3].(*pgtype.Text)) = pgtype.Text{}
+							*(dest[4].(*[]byte)) = taintedJSON
+							return nil
+						}}
+					default:
+						t.Fatalf("unexpected SQL query: %s", sql)
+						return nil
+					}
+				},
+			}
+			ctx := context.Background()
+			if tc.runClaim != "" {
+				ctx = messagecreation.WithRunClaim(ctx, tc.runClaim)
+			}
+			auth := Authorization{
+				RoomID:     "room_spoofed_untainted_public",
+				Target:     Target{Kind: "room", ID: "room_spoofed_untainted_public"},
+				PolicyMode: agentcredential.PolicyModeDefault,
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentActorID:             "actor_agent_1",
+					AgentType:                "anotherme",
+					PlacementBound:           tc.placementBound,
+					UserArtifactOwnerActorID: "actor_owner_1",
+				},
+			}
+			if err := enforceStage1LegacyRunBinding(ctx, tx, &auth, tc.action, policy); err != nil {
+				t.Fatalf("enforceStage1LegacyRunBinding(%q) err=%v", tc.action, err)
+			}
+			if !checkedAgentWideTaint {
+				t.Fatalf("expected agent-wide taint query for %q", tc.action)
+			}
+			if !auth.ExternalAttribution.ExternalNonOwner {
+				t.Fatalf("expected ExternalNonOwner=true for %q", tc.action)
+			}
+			if err := enforceActionPolicy(ctx, auth, tc.action, policy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+				t.Fatalf("enforceActionPolicy(%q) = %v, want ErrExternalNonOwnerForbidden", tc.action, err)
+			}
+		})
+	}
+
+	// #1547: PlacementBound token with NO active run MUST be rejected on request_secure_form.
+	t.Run("placement_bound_request_secure_form_no_active_run_blocked_1547", func(t *testing.T) {
+		t.Parallel()
+		policy, ok := LookupActionPolicy("request_secure_form")
+		if !ok || !policy.Stage1SensitiveWrite {
+			t.Fatalf("expected request_secure_form Stage1SensitiveWrite=true, got %+v", policy)
+		}
+		tx := stubRunPolicyTx{
+			queryRowFn: func(_ context.Context, _ string, _ ...any) pgx.Row {
+				return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+			},
+		}
+		auth := Authorization{
+			RoomID:     "room_1",
+			Target:     Target{Kind: "room", ID: "room_1"},
+			PolicyMode: agentcredential.PolicyModeDefault,
+			Principal: &agentcredential.Principal{
+				TenantID:       "tenant_1",
+				AgentActorID:   "actor_agent_1",
+				AgentType:      "anotherme",
+				PlacementBound: true,
+			},
+		}
+		if err := enforceStage1LegacyRunBinding(context.Background(), tx, &auth, "request_secure_form", policy); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("request_secure_form with placement-bound idle token err = %v, want ErrForbidden", err)
+		}
+	})
 }

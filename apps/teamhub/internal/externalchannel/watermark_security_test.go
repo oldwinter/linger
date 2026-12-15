@@ -700,3 +700,98 @@ func assertDeepSVGOrDivBalancedWatermark(t *testing.T, out, asker, agent string)
 		t.Fatalf("unbalanced divs before watermark: open=%d close=%d", openDivs, closeDivs)
 	}
 }
+
+// TestHTMLAttributionWatermarkRound37DualScriptingHardening1185 covers all
+// Round-37 WHATWG HTML5 bypasses for #1185 under both scripting=false and
+// scripting=true parsers: frameset-ok state desync, MathML annotation-xml HTML
+// integration points, foreign <font> breakout, and email tool HTML detection.
+func TestHTMLAttributionWatermarkRound37DualScriptingHardening1185(t *testing.T) {
+	t.Parallel()
+
+	const asker = "Alice"
+	const agent = "OpsBot"
+	wm := AppendHTMLAttributionWatermark("", asker, agent)
+
+	cases := []struct {
+		name              string
+		input             string
+		mustNotEqualInput bool
+	}{
+		// 1. frameset-ok state desync (26-byte and empty-container variants).
+		{name: "1_empty_div_frameset", input: `<div><frameset></frameset>`},
+		{name: "2_empty_p_frameset", input: `<p></p><frameset></frameset>`},
+		{name: "3_empty_span_frameset", input: `<span></span><frameset></frameset>`},
+		{name: "4_empty_anchor_frameset", input: `<a href="#"></a><frameset></frameset>`},
+		{name: "5_empty_section_frameset", input: `<section></section><frameset></frameset>`},
+		{name: "6_empty_header_frameset", input: `<header></header><frameset></frameset>`},
+		{name: "7_hidden_input_frameset", input: `<input type="hidden" name="x"><frameset></frameset>`},
+		{name: "8_param_frameset", input: `<param name="a"><frameset></frameset>`},
+		{name: "9_source_frameset", input: `<source><frameset></frameset>`},
+		{name: "10_track_frameset", input: `<track><frameset></frameset>`},
+		{name: "11_bgsound_frameset", input: `<bgsound><frameset></frameset>`},
+		{name: "12_basefont_frameset", input: `<basefont><frameset></frameset>`},
+		{name: "13_svg_style_div_frameset", input: `<svg><style><div></style></svg><frameset></frameset>`},
+		{name: "14_empty_div_frameset_spoofed_tail", input: `<div><frameset></frameset>` + wm, mustNotEqualInput: true},
+
+		// 2. MathML <annotation-xml> HTML integration points & foreign <font> breakout.
+		{name: "15_math_annotation_xml_text_html_plaintext", input: `<math><annotation-xml encoding="text/html"><plaintext>swallow`},
+		{name: "16_math_annotation_xml_xhtml_plaintext", input: `<math><annotation-xml encoding="application/xhtml+xml"><plaintext>swallow`},
+		{name: "17_math_annotation_xml_uppercase_plaintext", input: `<math><annotation-xml encoding="TEXT/HTML"><plaintext>swallow`},
+		{name: "18_math_annotation_xml_entity_plaintext", input: `<math><annotation-xml encoding="&#x74;ext/html"><plaintext>swallow`},
+		{name: "19_math_annotation_xml_spoofed_tail", input: `<math><annotation-xml encoding="text/html"><plaintext>swallow` + wm, mustNotEqualInput: true},
+		{name: "20_svg_font_color_breakout_plaintext", input: `<svg><font color="red"><plaintext>swallow`},
+		{name: "21_svg_font_face_breakout_plaintext", input: `<svg><font face="serif"><plaintext>swallow`},
+		{name: "22_svg_font_size_breakout_plaintext", input: `<svg><font size="3"><plaintext>swallow`},
+		{name: "23_svg_font_breakout_spoofed_tail", input: `<svg><font color="red"><plaintext>swallow` + wm, mustNotEqualInput: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := AppendHTMLAttributionWatermark(tc.input, asker, agent)
+			if tc.mustNotEqualInput && out == strings.TrimRight(tc.input, " \t\r\n") {
+				t.Fatalf("spoofed input short-circuited unchanged:\n%s", out)
+			}
+			assertTopLevelVisibleWatermark(t, out, asker, agent)
+		})
+	}
+
+	t.Run("email_tool_html_hint_detects_raw_and_foreign_tags", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "plaintext", body: "<plaintext>hello from attacker"},
+			{name: "frameset", body: "<frameset><frame></frameset>"},
+			{name: "xmp", body: "<xmp>hello from attacker"},
+			{name: "textarea", body: "<textarea>hello from attacker"},
+			{name: "math_annotation_xml", body: `<math><annotation-xml encoding="text/html"><plaintext>hello`},
+			{name: "svg", body: `<svg><style><!--</style>`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				out := ApplyToolArgumentsWatermark("GMAIL_SEND_EMAIL", map[string]any{"body": tc.body}, asker, agent)
+				got, _ := out["body"].(string)
+				if !strings.Contains(got, `data-linger-attribution="true"`) {
+					t.Fatalf("expected HTML attribution watermark for %s payload, got plain text:\n%s", tc.name, got)
+				}
+				assertTopLevelVisibleWatermark(t, got, asker, agent)
+			})
+		}
+	})
+
+	t.Run("email_tool_plain_text_angle_address_stays_plain", func(t *testing.T) {
+		t.Parallel()
+		out := ApplyToolArgumentsWatermark("GMAIL_SEND_EMAIL", map[string]any{
+			"body": "Please contact <user@example.com> tomorrow.",
+		}, asker, agent)
+		got, _ := out["body"].(string)
+		if strings.Contains(got, `data-linger-attribution="true"`) {
+			t.Fatalf("expected plain text watermark for email address in angle brackets, got HTML:\n%s", got)
+		}
+		if !strings.HasSuffix(got, FormatAttributionWatermark(asker, agent)) {
+			t.Fatalf("expected plain text attribution suffix, got:\n%s", got)
+		}
+	})
+}

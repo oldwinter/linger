@@ -143,3 +143,84 @@ func TestAirGappedIsStrictlyScopedPerTenantAndAccount(t *testing.T) {
 		t.Fatal("global IsAirGapped(\"\", \"\") must remain false for personal air_gapped")
 	}
 }
+
+func TestRelayStatusAndActiveRelayNodesRejectUntrustedRelayURLs1557(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	untrustedURLs := []string{
+		"ws://169.254.169.254:80",
+		"wss://169.254.169.254:443",
+		"ws://127.0.0.1:6379",
+		"wss://127.0.0.1:8443",
+		"wss://localhost:8443",
+		"wss://10.0.0.5:8443",
+		"wss://192.168.1.20:8443",
+		"wss://[::1]:8443",
+		"wss://100.100.100.200:443",
+		"wss://169.254.169.254.:443",
+		"ws://relay.companion.example",
+		"https://relay.companion.example",
+		"wss://user:pass@relay.companion.example",
+	}
+
+	for _, badURL := range untrustedURLs {
+		t.Run("reject_"+badURL, func(t *testing.T) {
+			var returnedURL = badURL
+			cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/auth/login":
+					_ = json.NewEncoder(w).Encode(CloudAuthResponse{Token: "tok_secret_1557", UserID: "u1"})
+				case "/v1/relay/info":
+					_ = json.NewEncoder(w).Encode(CloudRelayInfo{
+						RelayURL:        returnedURL,
+						StaticPublicKey: "pub_key_1",
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer cloud.Close()
+
+			repo := NewMemoryRepository()
+			svc := NewService(repo, testBox(t), Options{AllowPrivateEndpointsForTest: true})
+			if _, err := svc.UpdateConfig(ctx, "ten_1", "acct_1", UpdateConfigInput{
+				EndpointURL:  strPtr(cloud.URL),
+				Mode:         strPtr(ModeSelfHosted),
+				RelayEnabled: boolPtr(true),
+			}); err != nil {
+				t.Fatalf("UpdateConfig: %v", err)
+			}
+			if _, err := svc.Authenticate(ctx, "ten_1", "acct_1", AuthInput{
+				Action: "login", Email: "alice@example.com", Password: "password1234",
+			}); err != nil {
+				t.Fatalf("Authenticate: %v", err)
+			}
+
+			if _, err := svc.RelayStatus(ctx, "ten_1", "acct_1", true); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("RelayStatus(refresh=true) for %q err = %v, want ErrInvalidConfig", badURL, err)
+			}
+
+			// Even if a legacy DB row already persisted an untrusted URL, ActiveRelayNodes must drop it.
+			st, found, err := repo.GetClientState(ctx, "ten_1", "acct_1")
+			if err != nil || !found {
+				t.Fatalf("GetClientState: found=%v err=%v", found, err)
+			}
+			if st.RelayURL != "" {
+				t.Fatalf("RelayStatus persisted untrusted RelayURL %q", st.RelayURL)
+			}
+			st.RelayURL = badURL
+			st.RelayEnabled = true
+			if _, err := repo.UpsertClientState(ctx, st); err != nil {
+				t.Fatalf("UpsertClientState legacy row: %v", err)
+			}
+			nodes, err := svc.ActiveRelayNodes(ctx)
+			if err != nil {
+				t.Fatalf("ActiveRelayNodes: %v", err)
+			}
+			if len(nodes) != 0 {
+				t.Fatalf("ActiveRelayNodes returned untrusted relay URL %q: %+v", badURL, nodes)
+			}
+		})
+	}
+}

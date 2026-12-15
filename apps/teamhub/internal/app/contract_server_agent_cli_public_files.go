@@ -13,25 +13,6 @@ import (
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
-func (a *App) authenticatePublicAgentFile(c *gin.Context) (agentcredential.Principal, bool) {
-	token, ok := strictAgentBearer(c)
-	if !ok {
-		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent credential is required")
-		return agentcredential.Principal{}, false
-	}
-	p, err := a.agentCredentials.Authenticate(c.Request.Context(), token)
-	if errors.Is(err, agentcredential.ErrForbidden) {
-		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Configured Agent identity does not match credential")
-		return p, false
-	}
-	if err != nil {
-		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent credential is invalid")
-		return p, false
-	}
-	c.Request = c.Request.WithContext(agentcredential.WithPrincipal(c.Request.Context(), p))
-	return p, true
-}
-
 func (a *App) authorizeAgentAction(c *gin.Context, action string) (agentcredential.Principal, bool) {
 	token, ok := strictAgentBearer(c)
 	if !ok {

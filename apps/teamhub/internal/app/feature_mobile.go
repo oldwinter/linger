@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilerelay"
@@ -116,7 +117,11 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 			a.logger.Error("companion.relays_unavailable", "error", err)
 		} else {
 			for _, node := range companionRelays {
-				normalized, normErr := mobilerelay.NormalizeURL(node.URL)
+				validatedURL, validErr := companionclient.ValidatePublicRelayURL(node.URL)
+				if validErr != nil {
+					continue
+				}
+				normalized, normErr := mobilerelay.NormalizeURL(validatedURL)
 				if normErr != nil {
 					continue
 				}
@@ -128,7 +133,7 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 					ID:              "relay_companion",
 					URL:             normalized,
 					Label:           "LingerX Companion Relay",
-					PublicOnly:      false,
+					PublicOnly:      true,
 					SPKIPins:        node.SPKIPins,
 					StaticPublicKey: node.StaticPublicKey,
 					AuthToken:       node.AuthToken,

@@ -140,6 +140,14 @@ func TestPublicAgentFileAndAssetRoutesEnforceAgentAuthAndExternalNonOwner(t *tes
 				a.publishAgentSkillPackage(c)
 			},
 		},
+		{
+			name:       "get_skill_package",
+			wantAction: "get_agent_skill_package",
+			invoke: func(a *App, c *gin.Context) {
+				c.Params = gin.Params{{Key: "manifestId", Value: "skill_manifest_1"}}
+				a.getAgentSkillPackage(c)
+			},
+		},
 	}
 
 	errCases := []struct {

@@ -101,10 +101,13 @@ func AppendHTMLAttributionWatermark(body, askerName, agentName string) string {
 	}
 	closedPrefix := closeOpenHTMLContexts(prefix)
 	closedPrefix = ensureTopLevelHTMLContext(closedPrefix, watermarkBlock, footer)
+	var candidate string
 	if closedPrefix == "" {
-		return watermarkBlock + suffix
+		candidate = watermarkBlock + suffix
+	} else {
+		candidate = closedPrefix + "\n" + watermarkBlock + suffix
 	}
-	return closedPrefix + "\n" + watermarkBlock + suffix
+	return enforceVerifiedTopLevelHTMLWatermark(trimmed, candidate, watermarkBlock, footer)
 }
 
 var (
@@ -399,8 +402,9 @@ const (
 )
 
 type htmlStackEntry struct {
-	tag string
-	ns  htmlNamespace
+	tag       string
+	ns        htmlNamespace
+	htmlIntPt bool
 }
 
 type htmlOpenStack struct {
@@ -425,8 +429,7 @@ func (s *htmlOpenStack) isHTMLIntegrationPoint() bool {
 	if len(s.entries) == 0 {
 		return false
 	}
-	top := s.entries[len(s.entries)-1]
-	return top.ns == htmlNSSVG && htmlSVGIntegrationPoints[top.tag]
+	return s.entries[len(s.entries)-1].htmlIntPt
 }
 
 func (s *htmlOpenStack) isMathMLTextIntegrationPoint() bool {
@@ -471,14 +474,17 @@ func (s *htmlOpenStack) popForeignToHTMLOrIntegrationPoint() {
 	}
 }
 
-func (s *htmlOpenStack) push(tag string, ns htmlNamespace) {
+func (s *htmlOpenStack) push(tag string, ns htmlNamespace, htmlIntPt bool) {
+	if ns == htmlNSSVG && htmlSVGIntegrationPoints[tag] {
+		htmlIntPt = true
+	}
 	idx := len(s.entries)
-	s.entries = append(s.entries, htmlStackEntry{tag: tag, ns: ns})
+	s.entries = append(s.entries, htmlStackEntry{tag: tag, ns: ns, htmlIntPt: htmlIntPt})
 	if s.positions == nil {
 		s.positions = make(map[string][]int)
 	}
 	s.positions[tag] = append(s.positions[tag], idx)
-	if htmlScopeBarrierTags[tag] || (ns == htmlNSSVG && tag == "title") {
+	if htmlScopeBarrierTags[tag] || htmlIntPt {
 		s.barrierIndices = append(s.barrierIndices, idx)
 	}
 	if ns == htmlNSHTML && htmlSpecialContainerTags[tag] {
@@ -546,7 +552,6 @@ type htmlContextCloseResult struct {
 	plaintextTagEnd        int
 	framesetTagSpans       [][2]int
 	framesetCloseSpans     [][2]int
-	sawBodyOrContentTag    bool
 	safeBodyCloseInsertIdx int
 }
 
@@ -581,7 +586,6 @@ func closeOpenHTMLContextsForMode(fragment string, scriptingEnabled bool) htmlCo
 	plaintextEnd := -1
 	var framesetOpenSpans [][2]int
 	var framesetCloseSpans [][2]int
-	sawBodyOrContent := false
 	safeCloseIdx := -1
 	safeCloseValid := false
 
@@ -714,33 +718,36 @@ func closeOpenHTMLContextsForMode(fragment string, scriptingEnabled bool) htmlCo
 			}
 			tagName := asciiLowerTagName(fragment[nameStart:j])
 			nextIdx, closedTag, selfClosing, quote := scanHTMLTagRemainder(fragment, j)
+			attrSlice := fragment[j:nextIdx]
 			if !closedTag {
 				if quote != 0 {
 					suffix.WriteByte(quote)
 				}
 				suffix.WriteByte('>')
+				childNS := stack.nextChildNS(tagName)
+				if childNS == htmlNSHTML && tagName == "frameset" {
+					framesetOpenSpans = append(framesetOpenSpans, [2]int{tagStart, nextIdx})
+				}
 				if !htmlVoidTags[tagName] && !htmlRootTags[tagName] {
-					stack.push(tagName, stack.nextChildNS(tagName))
+					htmlIntPt := childNS == htmlNSMathML && tagName == "annotation-xml" && hasMathMLHTMLIntegrationEncoding(attrSlice)
+					stack.push(tagName, childNS, htmlIntPt)
 				}
 				break
 			}
 			i = nextIdx
-			if !stack.inForeignContent() {
-				if tagName == "frameset" && !sawBodyOrContent {
-					framesetOpenSpans = append(framesetOpenSpans, [2]int{tagStart, nextIdx})
-				} else if tagName != "html" && tagName != "head" && tagName != "meta" &&
-					tagName != "link" && tagName != "base" && tagName != "title" &&
-					tagName != "style" && tagName != "script" && tagName != "noscript" &&
-					tagName != "template" && tagName != "frame" && tagName != "noframes" {
-					sawBodyOrContent = true
-				}
-			}
 			if stack.inForeignContent() && !stack.isHTMLIntegrationPoint() && !stack.isMathMLTextIntegrationPoint() {
-				if htmlForeignBreakoutTags[tagName] {
+				if htmlForeignBreakoutTags[tagName] || (tagName == "font" && hasFontBreakoutAttr(attrSlice)) {
 					stack.popForeignToHTMLOrIntegrationPoint()
 				}
 			}
 			childNS := stack.nextChildNS(tagName)
+			if childNS == htmlNSHTML && tagName == "frameset" {
+				// Per WHATWG 13.2.6.4.7 ("in body"), frameset-ok stays "ok" across
+				// empty containers (<div>, <p>, <a>, <input type="hidden">, etc.),
+				// so any HTML-namespace <frameset> can replace <body> and drop the
+				// watermark. Record all HTML-namespace <frameset> tags unconditionally.
+				framesetOpenSpans = append(framesetOpenSpans, [2]int{tagStart, nextIdx})
+			}
 			if childNS == htmlNSHTML && (htmlVoidTags[tagName] || htmlRootTags[tagName]) {
 				continue
 			}
@@ -787,7 +794,8 @@ func closeOpenHTMLContextsForMode(fragment string, scriptingEnabled bool) htmlCo
 				i = endNext
 				continue
 			}
-			stack.push(tagName, childNS)
+			htmlIntPt := childNS == htmlNSMathML && tagName == "annotation-xml" && hasMathMLHTMLIntegrationEncoding(attrSlice)
+			stack.push(tagName, childNS, htmlIntPt)
 			continue
 		}
 		invalidateSafeClose()
@@ -812,7 +820,6 @@ func closeOpenHTMLContextsForMode(fragment string, scriptingEnabled bool) htmlCo
 			plaintextTagEnd:        plaintextEnd,
 			framesetTagSpans:       framesetOpenSpans,
 			framesetCloseSpans:     framesetCloseSpans,
-			sawBodyOrContentTag:    sawBodyOrContent,
 			safeBodyCloseInsertIdx: finalCloseIdx,
 		}
 	}
@@ -824,7 +831,6 @@ func closeOpenHTMLContextsForMode(fragment string, scriptingEnabled bool) htmlCo
 		plaintextTagEnd:        plaintextEnd,
 		framesetTagSpans:       framesetOpenSpans,
 		framesetCloseSpans:     framesetCloseSpans,
-		sawBodyOrContentTag:    sawBodyOrContent,
 		safeBodyCloseInsertIdx: finalCloseIdx,
 	}
 }
@@ -852,22 +858,14 @@ func neutralizeActiveHTMLPlaintextAndFrameset(fragment string) string {
 		if changed {
 			continue
 		}
-		// 2. Neutralize <frameset> when it suppresses <body> creation.
-		res := closeOpenHTMLContextsForMode(current, false)
-		if len(res.framesetTagSpans) > 0 && !res.sawBodyOrContentTag {
-			current = rewriteFramesetSpans(current, res.framesetTagSpans, res.framesetCloseSpans)
-			changed = true
-		} else {
-			for _, scripting := range []bool{true, false} {
-				doc, err := xnethtml.ParseWithOptions(strings.NewReader(current), xnethtml.ParseOptionEnableScripting(scripting))
-				if err == nil && findFirstElement(doc, "body") == nil && findFirstElement(doc, "frameset") != nil {
-					r := closeOpenHTMLContextsForMode(current, scripting)
-					if len(r.framesetTagSpans) > 0 {
-						current = rewriteFramesetSpans(current, r.framesetTagSpans, r.framesetCloseSpans)
-						changed = true
-						break
-					}
-				}
+		// 2. Unconditionally neutralize all HTML-namespace <frameset> tags in
+		// either scripting mode so frameset-ok quirks can never replace <body>.
+		for _, scripting := range []bool{false, true} {
+			res := closeOpenHTMLContextsForMode(current, scripting)
+			if len(res.framesetTagSpans) > 0 {
+				current = rewriteFramesetSpans(current, res.framesetTagSpans, res.framesetCloseSpans)
+				changed = true
+				break
 			}
 		}
 		if !changed {
@@ -1088,7 +1086,7 @@ func hasVisibleTopLevelTailWatermark(prefix, watermarkBlock, footer string) bool
 	beforeWM := prefix[:len(prefix)-len(watermarkBlock)]
 	for _, scripting := range []bool{false, true} {
 		res := closeOpenHTMLContextsForMode(beforeWM, scripting)
-		if res.neededClose || res.openPlaintext || (len(res.framesetTagSpans) > 0 && !res.sawBodyOrContentTag) {
+		if res.neededClose || res.openPlaintext || len(res.framesetTagSpans) > 0 {
 			return false
 		}
 	}

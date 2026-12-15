@@ -36,7 +36,7 @@ func (a *App) publishAgentSkillPackage(c *gin.Context) {
 // Context View names with the Agent credential it already holds.
 func (a *App) getAgentSkillPackage(c *gin.Context) {
 	manifestID := c.Param("manifestId")
-	p, ok := a.authenticatePublicAgentFile(c)
+	p, ok := a.authorizeAgentAction(c, "get_agent_skill_package")
 	if !ok {
 		return
 	}

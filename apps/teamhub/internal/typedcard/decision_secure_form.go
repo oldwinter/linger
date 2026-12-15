@@ -87,12 +87,16 @@ func validSecureFormDomainLabel(label string) bool {
 	return len(label) > 0 && len(label) <= 63 && label[0] != '-' && label[len(label)-1] != '-'
 }
 
+func validSecureFormText(value string, maxRunes int) bool {
+	return utf8.ValidString(value) && !strings.ContainsRune(value, 0) && utf8.RuneCountInString(value) <= maxRunes
+}
+
 func normalizeSecureFormOrigin(raw string, targetDomain string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
 	}
-	if len(trimmed) > 512 {
+	if !validSecureFormText(trimmed, 512) || len(trimmed) > 512 {
 		return "", ErrInvalid
 	}
 	u, err := url.Parse(trimmed)
@@ -126,10 +130,10 @@ func normalizeSecureFormFields(fields []SecureFormField) ([]SecureFormField, err
 		placeholder := strings.TrimSpace(field.Placeholder)
 
 		if !secureFormFieldIDPattern.MatchString(id) ||
-			label == "" || utf8.RuneCountInString(label) > 120 ||
+			label == "" || !validSecureFormText(label, 120) ||
 			!slices.Contains(allowedTypes, fieldType) ||
-			utf8.RuneCountInString(browserRef) > 128 ||
-			utf8.RuneCountInString(placeholder) > 160 {
+			!validSecureFormText(browserRef, 128) ||
+			!validSecureFormText(placeholder, 160) {
 			return nil, ErrInvalid
 		}
 		if vaultField != "" && !secureFormVaultFieldRE.MatchString(vaultField) {
@@ -172,7 +176,7 @@ func (command SecureFormDecision) draft() (decisionDraft, error) {
 	if prompt == "" {
 		prompt = fmt.Sprintf("Fill credentials for %s", domain)
 	}
-	if utf8.RuneCountInString(prompt) > 500 {
+	if !validSecureFormText(prompt, 500) {
 		return decisionDraft{}, ErrInvalid
 	}
 	vaultKind := strings.ToLower(strings.TrimSpace(command.VaultKind))
@@ -180,11 +184,11 @@ func (command SecureFormDecision) draft() (decisionDraft, error) {
 		return decisionDraft{}, ErrInvalid
 	}
 	suggestedTitle := strings.TrimSpace(command.SuggestedVaultTitle)
-	if utf8.RuneCountInString(suggestedTitle) > 120 {
+	if !validSecureFormText(suggestedTitle, 120) {
 		return decisionDraft{}, ErrInvalid
 	}
 	agentID := strings.TrimSpace(command.AgentID)
-	if utf8.RuneCountInString(agentID) > 128 {
+	if !validSecureFormText(agentID, 128) {
 		return decisionDraft{}, ErrInvalid
 	}
 	view := secureFormView{
