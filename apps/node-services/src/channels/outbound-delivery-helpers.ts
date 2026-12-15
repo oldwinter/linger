@@ -19,7 +19,6 @@ import {
   type PendingCardTransition,
   type PendingQuestionDeliveryProgress,
 } from "./pending-card-codec.js";
-import { shouldClearSupersededPendingCardAtWatermark } from "./supervisor-room-state.js";
 import type {
   ChannelsTeamHubClient,
   InternalIMChannelOutboundEvent,
@@ -1096,13 +1095,23 @@ export async function advanceEmptyOutboundEvent(
   eventRoomId: string,
   roomSeq: number,
   ctx: OutboundDeliveryContext,
+  resolveSuperseded: (
+    runner: OutboundRunnerState,
+    eventRoomId: string,
+    roomSeq: number,
+    clearTransition: boolean,
+  ) => {
+    readonly clearCard: boolean;
+    readonly clearQuestionDelivery: boolean;
+    readonly clearOutboundProgress: boolean;
+  },
 ): Promise<boolean> {
   const clearTransition = Boolean(
     runner.pendingCardTransition &&
     runner.pendingCardTransition.roomId === eventRoomId &&
     runner.pendingCardTransition.roomSeq <= roomSeq,
   );
-  const superseded = shouldClearSupersededPendingCardAtWatermark(
+  const superseded = resolveSuperseded(
     runner,
     eventRoomId,
     roomSeq,

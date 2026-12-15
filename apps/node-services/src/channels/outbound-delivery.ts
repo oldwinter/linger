@@ -111,7 +111,13 @@ export async function deliverChannelEvent(
     event.author_actor_id === runner.anotherMeActorId &&
     event.message_kind === "conversation";
   if (!isAnotherMe) {
-    return advanceEmptyOutboundEvent(runner, eventRoomId, event.room_seq, ctx);
+    return advanceEmptyOutboundEvent(
+      runner,
+      eventRoomId,
+      event.room_seq,
+      ctx,
+      shouldClearSupersededPendingCardAtWatermark,
+    );
   }
 
   const caps = runner.adapter.capabilities;
@@ -200,7 +206,13 @@ export async function deliverChannelEvent(
   }
 
   if (chunks.length === 0 && !interactiveCardPrompt && !hasTrailingMedia) {
-    return advanceEmptyOutboundEvent(runner, eventRoomId, event.room_seq, ctx);
+    return advanceEmptyOutboundEvent(
+      runner,
+      eventRoomId,
+      event.room_seq,
+      ctx,
+      shouldClearSupersededPendingCardAtWatermark,
+    );
   }
 
   const deferredWatermark = Boolean(caps.commitWatermarkAfterDelivery);
