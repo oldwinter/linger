@@ -118,6 +118,15 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			DurationMs:       durationMs(),
 		}, nil
 	}
+	if runtimeErr := validatePrecheckRuntimeConstraints(clauses, resolvedRoot); runtimeErr != nil {
+		return Result{
+			Passed:           false,
+			ExitCode:         -1,
+			RejectedByPolicy: true,
+			Detail:           clampString("precheck rejected by read-only policy: "+runtimeErr.Error(), MaxDetailBytes),
+			DurationMs:       durationMs(),
+		}, nil
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

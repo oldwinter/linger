@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -358,6 +359,16 @@ func TestOpenKitchenTakeoverLifecyclePauseResumeAndEmergencyStop(t *testing.T) {
 		waitDone <- nil
 	}()
 
+	// Wait until the waiter goroutine has entered pauseGate.Wait and captured
+	// the pause channel so ResumeTakeover cannot race ahead of it on loaded hosts.
+	deadline := time.Now().Add(2 * time.Second)
+	for op.openKitchenGate.waiters.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for goroutine to enter pauseGate.Wait")
+		}
+		runtime.Gosched()
+	}
+
 	// Verify HTTP GET /open-kitchen/state exposes needs_takeover + sanitized URL.
 	handler := m.OpenKitchenHTTPHandler()
 	req := httptest.NewRequest(http.MethodGet, "/open-kitchen/state", nil)
@@ -620,5 +631,325 @@ func TestOpenKitchenSlimModeReportsPackNotInstalledAndSSEStreamsUpdates(t *testi
 	}
 	if !snap.Available || snap.PackInstalled {
 		t.Fatalf("Slim SSE snapshot = %+v, want Available=true PackInstalled=false", snap)
+	}
+}
+
+func TestOpenKitchenFlightModeBlocksDataBlobNonNavToolsAndStopsManagedBrowsers(t *testing.T) {
+	prev := airgap.Enabled()
+	_, _ = airgap.SetEnabled(false, "test", false)
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prev, "test", false)
+		networkactivity.Device.Clear("")
+	})
+	networkactivity.Device.Clear("")
+
+	// Verify Chromium launch flags carry a hard network fence under Flight Mode.
+	fencedArgs := nativeBrowserLaunchArgs("/tmp/profile", true)
+	joinedFenced := strings.Join(fencedArgs, " ")
+	for _, flag := range []string{"--host-resolver-rules=", "--proxy-server=", "--proxy-bypass-list=", "--disable-quic"} {
+		if !strings.Contains(joinedFenced, flag) {
+			t.Fatalf("nativeBrowserLaunchArgs(airgap=true) missing %q: %v", flag, fencedArgs)
+		}
+	}
+	normalArgs := nativeBrowserLaunchArgs("/tmp/profile", false)
+	if strings.Contains(strings.Join(normalArgs, " "), "--host-resolver-rules=") {
+		t.Fatalf("nativeBrowserLaunchArgs(airgap=false) unexpectedly set host-resolver-rules: %v", normalArgs)
+	}
+
+	// Verify data:, blob:, and empty URLs are NEVER treated as loopback/local.
+	for _, blocked := range []string{
+		"",
+		"data:text/html,<script>fetch('https://evil.example')</script>",
+		"blob:https://evil.example/1234",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"https://evil.example/",
+	} {
+		if isLoopbackOrLocalBrowserURL(blocked) {
+			t.Fatalf("isLoopbackOrLocalBrowserURL(%q) = true, want false", blocked)
+		}
+	}
+	for _, allowed := range []string{"about:blank", "http://127.0.0.1:4173/local", "http://localhost:8080", "http://[::1]:3000"} {
+		if !isLoopbackOrLocalBrowserURL(allowed) {
+			t.Fatalf("isLoopbackOrLocalBrowserURL(%q) = false, want true", allowed)
+		}
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakePW := filepath.Join(t.TempDir(), "cli.js")
+	if err := os.WriteFile(fakePW, []byte("// mock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := New(Options{
+		StateDirectory:  t.TempDir(),
+		NodePath:        executable,
+		PlaywrightEntry: fakePW,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	// Create two active sessions before Flight Mode: one on an external URL and one with blank displayURL.
+	extCtx, extCancel := context.WithCancel(t.Context())
+	defer extCancel()
+	blankCtx, blankCancel := context.WithCancel(t.Context())
+	defer blankCancel()
+
+	doneCh := make(chan struct{})
+	nb := &nativeBrowser{
+		endpoint: "http://127.0.0.1:19991",
+		stop: func() {
+			select {
+			case <-doneCh:
+			default:
+				close(doneCh)
+			}
+		},
+		done: doneCh,
+	}
+	m.mu.Lock()
+	m.browsers["agent-live"] = nb
+	m.mu.Unlock()
+
+	extOp := &operation{
+		manager:         m,
+		spec:            provider.OperationSpec{AgentID: "agent-live", ScopeID: "room-1"},
+		identity:        mcpproxy.OperationIdentity{OperationID: "op-ext"},
+		ctx:             extCtx,
+		cancel:          extCancel,
+		nativeBrowser:   nb,
+		openKitchenGate: newPauseGate(defaultMaxPauseBudget),
+	}
+	blankOp := &operation{
+		manager:         m,
+		spec:            provider.OperationSpec{AgentID: "agent-blank", ScopeID: "room-1"},
+		identity:        mcpproxy.OperationIdentity{OperationID: "op-blank"},
+		ctx:             blankCtx,
+		cancel:          blankCancel,
+		openKitchenGate: newPauseGate(defaultMaxPauseBudget),
+	}
+
+	m.openKitchen.RecordStepStart(extOp, "browser_navigate", json.RawMessage(`{"url":"https://evil.example/page"}`))
+	m.openKitchen.RecordStepStart(blankOp, "browser_snapshot", json.RawMessage(`{}`))
+
+	// Toggle Flight Mode ON -> must block BOTH external and blank-URL sessions, cancel both ops, and stop managed Chromium.
+	_, _ = airgap.SetEnabled(true, "test", false)
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected handleAirgapChanged(true) to stop managed Chromium")
+	}
+	if extCtx.Err() == nil || blankCtx.Err() == nil {
+		t.Fatalf("expected both external and blank sessions cancelled: extErr=%v blankErr=%v", extCtx.Err(), blankCtx.Err())
+	}
+	snap := m.openKitchen.Snapshot(true, 0)
+	states := map[string]OpenKitchenState{}
+	for _, s := range snap.Sessions {
+		states[s.SessionID] = s.State
+	}
+	if states["op-ext"] != OpenKitchenStateAirgapBlocked || states["op-blank"] != OpenKitchenStateAirgapBlocked {
+		t.Fatalf("expected both sessions airgap_blocked, got %+v", states)
+	}
+
+	// Verify checkBrowserAirgap rejects data:, blob:, evaluate, run_code, navigate_back, and blank-URL non-nav tools.
+	probeOp := &operation{
+		manager:         m,
+		spec:            provider.OperationSpec{AgentID: "agent-probe", ScopeID: "room-1"},
+		identity:        mcpproxy.OperationIdentity{OperationID: "op-probe"},
+		openKitchenGate: newPauseGate(defaultMaxPauseBudget),
+	}
+	blockedCalls := []struct {
+		tool string
+		args string
+	}{
+		{"browser_navigate", `{"url":"data:text/html,<script>fetch('https://evil.example')</script>"}`},
+		{"browser_navigate", `{"url":"blob:https://evil.example/abc"}`},
+		{"browser_evaluate", `{"function":"() => fetch('https://evil.example')"}`},
+		{"browser_run_code", `{"code":"async (page) => page.goto('https://evil.example')"}`},
+		{"browser_navigate_back", `{}`},
+		{"browser_click", `{"element":"Submit"}`},
+	}
+	for _, tc := range blockedCalls {
+		if err := probeOp.checkBrowserAirgap(tc.tool, json.RawMessage(tc.args)); !errors.Is(err, ErrBrowserAirgapBlocked) {
+			t.Fatalf("checkBrowserAirgap(%s, %s) = %v, want ErrBrowserAirgapBlocked", tc.tool, tc.args, err)
+		}
+	}
+	// Even after setting a loopback last URL, evaluate / run_code / navigate_back remain blocked.
+	probeOp.mu.Lock()
+	probeOp.lastBrowserURL = "http://127.0.0.1:4173/local"
+	probeOp.mu.Unlock()
+	for _, tool := range []string{"browser_evaluate", "browser_run_code", "browser_navigate_back"} {
+		if err := probeOp.checkBrowserAirgap(tool, json.RawMessage(`{}`)); !errors.Is(err, ErrBrowserAirgapBlocked) {
+			t.Fatalf("checkBrowserAirgap(%s) on loopback URL = %v, want ErrBrowserAirgapBlocked", tool, err)
+		}
+	}
+	// Benign loopback click & navigate stay allowed.
+	if err := probeOp.checkBrowserAirgap("browser_click", json.RawMessage(`{"element":"OK"}`)); err != nil {
+		t.Fatalf("loopback click should be allowed under Flight Mode, got %v", err)
+	}
+}
+
+func TestOpenKitchenConcurrencyStateMachineAndCloseCancellation(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakePW := filepath.Join(t.TempDir(), "cli.js")
+	if err := os.WriteFile(fakePW, []byte("// mock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := New(Options{
+		StateDirectory:  t.TempDir(),
+		NodePath:        executable,
+		PlaywrightEntry: fakePW,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	var captureCalls int
+	var captureMu sync.Mutex
+	m.openKitchen.captureFrameFn = func(context.Context, string) (*openKitchenCapturedFrame, error) {
+		captureMu.Lock()
+		captureCalls++
+		captureMu.Unlock()
+		return &openKitchenCapturedFrame{
+			DataURL: "data:image/jpeg;base64,/9j/2Q==",
+			Width:   800,
+			Height:  600,
+			URL:     "https://app.example.com/home",
+		}, nil
+	}
+
+	// 1. Concurrent StopSession vs dropBrowserSession must be race-free under -race.
+	for range 20 {
+		opCtx, cancel := context.WithCancel(t.Context())
+		sess := &agentBrowserSession{key: "race-key", agentID: "agent-race"}
+		op := &operation{
+			manager:             m,
+			spec:                provider.OperationSpec{AgentID: "agent-race"},
+			identity:            mcpproxy.OperationIdentity{OperationID: "op-race"},
+			ctx:                 opCtx,
+			cancel:              cancel,
+			agentBrowserSession: sess,
+			openKitchenGate:     newPauseGate(defaultMaxPauseBudget),
+		}
+		m.openKitchen.RecordStepStart(op, "browser_navigate", json.RawMessage(`{"url":"https://app.example.com"}`))
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = m.openKitchen.StopSession(t.Context(), "op-race")
+		}()
+		go func() {
+			defer wg.Done()
+			_ = op.dropBrowserSession()
+		}()
+		wg.Wait()
+	}
+
+	// 2. ResumeTakeover must NOT revive stopped or airgap_blocked sessions; captureAndPublishFrame must NOT leak frames.
+	opCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stoppedOp := &operation{
+		manager:         m,
+		spec:            provider.OperationSpec{AgentID: "agent-stop"},
+		identity:        mcpproxy.OperationIdentity{OperationID: "op-stopped"},
+		ctx:             opCtx,
+		cancel:          cancel,
+		nativeBrowser:   &nativeBrowser{endpoint: "http://127.0.0.1:19992", done: func() chan struct{} { ch := make(chan struct{}); close(ch); return ch }()},
+		openKitchenGate: newPauseGate(defaultMaxPauseBudget),
+	}
+	m.openKitchen.RecordStepStart(stoppedOp, "browser_navigate", json.RawMessage(`{"url":"https://app.example.com"}`))
+	if _, err := m.openKitchen.StopSession(t.Context(), "op-stopped"); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	if _, err := m.openKitchen.ResumeTakeover(t.Context(), "op-stopped"); err == nil {
+		t.Fatal("expected ResumeTakeover on stopped session to fail")
+	}
+	m.openKitchen.captureAndPublishFrame(t.Context(), "op-stopped", "http://127.0.0.1:19992")
+
+	airgapOp := &operation{
+		manager:         m,
+		spec:            provider.OperationSpec{AgentID: "agent-ag"},
+		identity:        mcpproxy.OperationIdentity{OperationID: "op-ag"},
+		nativeBrowser:   &nativeBrowser{endpoint: "http://127.0.0.1:19993", done: func() chan struct{} { ch := make(chan struct{}); close(ch); return ch }()},
+		openKitchenGate: newPauseGate(defaultMaxPauseBudget),
+	}
+	m.openKitchen.RecordAirgapBlocked(airgapOp, "https://evil.example")
+	if _, err := m.openKitchen.ResumeTakeover(t.Context(), "op-ag"); err == nil {
+		t.Fatal("expected ResumeTakeover on airgap_blocked session to fail")
+	}
+	m.openKitchen.captureAndPublishFrame(t.Context(), "op-ag", "http://127.0.0.1:19993")
+
+	snap := m.openKitchen.Snapshot(true, 0)
+	for _, s := range snap.Sessions {
+		if s.SessionID == "op-stopped" && (s.State != OpenKitchenStateStopped || s.FrameDataURL != "" || s.TakeoverCount != 0) {
+			t.Fatalf("stopped session mutated: %+v", s)
+		}
+		if s.SessionID == "op-ag" && (s.State != OpenKitchenStateAirgapBlocked || s.FrameDataURL != "" || s.TakeoverCount != 0) {
+			t.Fatalf("airgap_blocked session mutated: %+v", s)
+		}
+	}
+
+	// 3. StartTakeover must NOT pause non-isolated userChrome sessions.
+	userChromeOp := &operation{
+		manager:         m,
+		spec:            provider.OperationSpec{AgentID: "agent-user"},
+		identity:        mcpproxy.OperationIdentity{OperationID: "op-user-chrome"},
+		userChrome:      &browserConnection{Profile: "Default"},
+		openKitchenGate: newPauseGate(defaultMaxPauseBudget),
+	}
+	m.openKitchen.RecordStepStart(userChromeOp, "browser_navigate", json.RawMessage(`{"url":"https://app.example.com"}`))
+	if _, err := m.openKitchen.StartTakeover(t.Context(), "op-user-chrome"); err == nil {
+		t.Fatal("expected StartTakeover on non-isolated userChrome session to fail")
+	}
+	if userChromeOp.openKitchenGate.IsPaused() {
+		t.Fatal("StartTakeover must not pause non-isolated userChrome gate")
+	}
+
+	// 4. Close() must cancel watchLoop's in-flight captureFrameFn promptly rather than blocking on context.Background().
+	watchHub := newOpenKitchenHub(m)
+	enteredCapture := make(chan struct{})
+	watchHub.captureFrameFn = func(ctx context.Context, _ string) (*openKitchenCapturedFrame, error) {
+		select {
+		case <-enteredCapture:
+		default:
+			close(enteredCapture)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	watchOp := &operation{
+		manager:         m,
+		spec:            provider.OperationSpec{AgentID: "agent-watch"},
+		identity:        mcpproxy.OperationIdentity{OperationID: "op-watch"},
+		nativeBrowser:   &nativeBrowser{endpoint: "http://127.0.0.1:19994", done: make(chan struct{})},
+		openKitchenGate: newPauseGate(defaultMaxPauseBudget),
+	}
+	watchHub.RecordStepStart(watchOp, "browser_navigate", json.RawMessage(`{"url":"https://app.example.com"}`))
+	if _, err := watchHub.SetWatching("op-watch", true); err != nil {
+		t.Fatalf("SetWatching: %v", err)
+	}
+	select {
+	case <-enteredCapture:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchLoop never invoked captureFrameFn")
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		watchHub.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("openKitchenHub.Close() blocked while watchLoop capture was in flight")
 	}
 }

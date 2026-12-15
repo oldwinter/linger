@@ -3,7 +3,9 @@ package permission
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -86,7 +88,8 @@ func TestReviewerReadOnlySweepAllowsOnlyReadToolsAndAllowlistedShell(t *testing.
 		{Action: Action{Tool: "read_file", Input: `{"path":"go.mod"}`}},
 		{Action: Action{Tool: "grep_search", Input: `{"query":"func main"}`}},
 		{Action: Action{Tool: "Bash", Command: "git status --short"}},
-		{Action: Action{Tool: "Bash", Command: "git -C /tmp/repo log -n 10 --oneline"}},
+		{Action: Action{Tool: "Bash", Command: "git -C /tmp/workspace/repo log -n 10 --oneline"}},
+		{Action: Action{Tool: "Bash", Command: "git -C repo log -n 10 --oneline"}},
 		{Action: Action{Tool: "Bash", Command: `git log -S"foo"`}},
 		{Action: Action{Tool: "Bash", Command: "git log -S'foo'"}},
 		{Action: Action{Tool: "Bash", Command: "git log -S foo"}},
@@ -357,6 +360,23 @@ func TestReviewerReadOnlySweepBlocksAdversarialToolsAndShellBypasses(t *testing.
 		{"gh api dotdot segment non-graphql", Request{Action: Action{Tool: "Bash", Command: "gh api repos/../issues"}}},
 		{"gh api double-dash ./graphql", Request{Action: Action{Tool: "Bash", Command: "gh api -- ./graphql"}}},
 		{"gh api multiple endpoints smuggling graphql", Request{Action: Action{Tool: "Bash", Command: "gh api repos/a/b ./graphql"}}},
+		// #1372: git -C external directory implicit --no-index bypasses.
+		{"git -C /etc diff passwd hosts", Request{Action: Action{Tool: "Bash", Command: "git -C /etc diff passwd hosts"}}},
+		{"git -C /tmp/repo log outside workspace", Request{Action: Action{Tool: "Bash", Command: "git -C /tmp/repo log -n 10 --oneline"}}},
+		{"git -C .. diff secret files", Request{Action: Action{Tool: "Bash", Command: "git -C .. diff secret.txt /dev/null"}}},
+		{"git -C /Users/alice/.aws diff credentials", Request{Action: Action{Tool: "Bash", Command: "git -C /Users/alice/.aws diff credentials config"}}},
+		{"git -C /Users/alice/.config/gh diff hosts", Request{Action: Action{Tool: "Bash", Command: "git -C /Users/alice/.config/gh diff hosts.yml config.yml"}}},
+		{"git -C chained escape", Request{Action: Action{Tool: "Bash", Command: "git -C repo -C ../.. diff a b"}}},
+		// #1431: read_only_sweep file tools must confine workspace and fail closed on non-JSON input.
+		{"read /etc/passwd outside workspace", Request{Action: Action{Tool: "Read", Input: `{"file_path":"/etc/passwd"}`}}},
+		{"grep /Users/alice/Documents outside workspace", Request{Action: Action{Tool: "Grep", Input: `{"pattern":"secret","path":"/Users/alice/Documents"}`}}},
+		{"read parent traversal outside workspace", Request{Action: Action{Tool: "Read", Input: `{"file_path":"../outside_secret.txt"}`}}},
+		{"glob parent traversal outside workspace", Request{Action: Action{Tool: "Glob", Input: `{"pattern":"../**/*.txt"}`}}},
+		{"read malformed non-json input", Request{Action: Action{Tool: "Read", Input: "file_path=/etc/passwd"}}},
+		{"read null json input", Request{Action: Action{Tool: "Read", Input: "null"}}},
+		{"read json array input", Request{Action: Action{Tool: "Read", Input: `["/etc/passwd"]`}}},
+		{"read .aws credentials", Request{Action: Action{Tool: "Read", Input: `{"file_path":".aws/credentials"}`}}},
+		{"read .config/gh/hosts.yml", Request{Action: Action{Tool: "Read", Input: `{"file_path":".config/gh/hosts.yml"}`}}},
 	}
 
 	for _, tc := range deniedRequests {
@@ -525,4 +545,96 @@ func TestEvaluateReadOnlySweepBlocksGitBlameShortSWithTempOutsideFile(t *testing
 			t.Fatalf("EvaluateReadOnlySweep(%q) = %+v, want Allow", cmd, verdict)
 		}
 	}
+}
+
+func TestEvaluateReadOnlySweepBlocksSymlinksAndGitDashCEscapes(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privilege on Windows")
+	}
+
+	outer := t.TempDir()
+	ws := filepath.Join(outer, "ws")
+	sub := filepath.Join(ws, "sub")
+	outsideDir := filepath.Join(outer, "outside")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	outsideSecret := filepath.Join(outsideDir, "host_secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("OUTSIDE_SECRET_1431\n"), 0o600); err != nil {
+		t.Fatalf("write host_secret: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(ws, ".env"), filepath.Join(ws, "innocent.txt")); err != nil {
+		t.Fatalf("symlink innocent.txt -> .env: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join(ws, "readme_link.md")); err != nil {
+		t.Fatalf("symlink readme_link.md -> outside: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(ws, "outlink")); err != nil {
+		t.Fatalf("symlink outlink -> outsideDir: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(sub, "sublink")); err != nil {
+		t.Fatalf("symlink sub/sublink -> outsideDir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "missing.txt"), filepath.Join(ws, "dangling.txt")); err != nil {
+		t.Fatalf("symlink dangling.txt -> missing: %v", err)
+	}
+
+	denied := []struct {
+		name string
+		req  Request
+	}{
+		{"read symlink to .env", Request{Action: Action{Tool: "Read", Input: `{"file_path":"innocent.txt"}`}}},
+		{"read symlink to outside file", Request{Action: Action{Tool: "Read", Input: `{"file_path":"readme_link.md"}`}}},
+		{"read file via symlink dir", Request{Action: Action{Tool: "ReadFile", Input: `{"path":"outlink/host_secret.txt"}`}}},
+		{"read dangling symlink", Request{Action: Action{Tool: "Read", Input: `{"file_path":"dangling.txt"}`}}},
+		{"grep via symlink dir", Request{Action: Action{Tool: "Grep", Input: `{"pattern":"SECRET","path":"outlink"}`}}},
+		{"glob via symlink dir", Request{Action: Action{Tool: "Glob", Input: `{"pattern":"outlink/**/*.txt"}`}}},
+		{"git -C symlink dir diff", Request{Action: Action{Tool: "Bash", Command: "git -C outlink diff host_secret.txt empty.txt"}}},
+		{"git -C sub/sublink diff", Request{Action: Action{Tool: "Bash", Command: "git -C sub -C sublink diff host_secret.txt empty.txt"}}},
+		{"git diff symlink operand", Request{Action: Action{Tool: "Bash", Command: "git diff outlink/host_secret.txt README.md"}}},
+		{"git diff symlink to .env", Request{Action: Action{Tool: "Bash", Command: "git diff innocent.txt README.md"}}},
+		{"git -C outside abs diff", Request{Action: Action{Tool: "Bash", Command: "git -C " + filepath.ToSlash(outsideDir) + " diff host_secret.txt empty.txt"}}},
+	}
+	for _, tc := range denied {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := EvaluateReadOnlySweep(tc.req, ws)
+			if verdict.Decision != Deny {
+				t.Fatalf("%s: got %+v, want Deny", tc.name, verdict)
+			}
+		})
+	}
+
+	allowed := []Request{
+		{Action: Action{Tool: "Read", Input: `{"file_path":"README.md"}`}},
+		{Action: Action{Tool: "Read", Input: `{"file_path":` + jsonString(t, filepath.Join(ws, "README.md")) + `}`}},
+		{Action: Action{Tool: "Grep", Input: `{"pattern":"hello","path":"sub"}`}},
+		{Action: Action{Tool: "Glob", Input: `{"pattern":"**/*.md"}`}},
+		{Action: Action{Tool: "Bash", Command: "git -C sub status --short"}},
+		{Action: Action{Tool: "Bash", Command: "git diff --stat HEAD~1"}},
+	}
+	for _, req := range allowed {
+		verdict := EvaluateReadOnlySweep(req, ws)
+		if verdict.Decision != Allow {
+			t.Fatalf("allowed req %+v denied unexpectedly: %+v", req, verdict)
+		}
+	}
+}
+
+func jsonString(t *testing.T, value string) string {
+	t.Helper()
+	b, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("json.Marshal(%q): %v", value, err)
+	}
+	return string(b)
 }

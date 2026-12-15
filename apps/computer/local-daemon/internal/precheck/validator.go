@@ -351,15 +351,34 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 		return errors.New(reason)
 	}
 	// Enforce WorkspaceGrant confinement on global -C repository directories.
+	effectiveDir := resolvedRoot
 	for _, dir := range inv.GlobalCDirs {
-		if _, err := ConfinePath(resolvedRoot, dir); err != nil {
+		target := dir
+		if !filepath.IsAbs(dir) {
+			target = filepath.Join(effectiveDir, dir)
+		}
+		confinedDir, err := ConfinePath(resolvedRoot, target)
+		if err != nil {
 			return fmt.Errorf("git -C path rejected: %w", err)
 		}
+		effectiveDir = confinedDir
+	}
+
+	confineRelative := func(raw string) error {
+		if _, err := ConfinePath(resolvedRoot, raw); err != nil {
+			return err
+		}
+		if effectiveDir != resolvedRoot && !filepath.IsAbs(raw) {
+			if _, err := ConfinePath(resolvedRoot, filepath.Join(effectiveDir, raw)); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	// Enforce WorkspaceGrant confinement on subcommand flags, flag-embedded
-	// paths, sticky short-flag paths, -L line-range file specs, and path-like
-	// positional arguments.
+	// paths, sticky short-flag paths, -L line-range file specs, and all
+	// positional arguments (including relative symlink paths before `--`).
 	afterDoubleDash := false
 	expectPathNext := false
 	expectLineRangeNext := false
@@ -368,14 +387,14 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 	for _, arg := range inv.SubArgs {
 		if expectPathNext {
 			expectPathNext = false
-			if _, err := ConfinePath(resolvedRoot, arg); err != nil {
+			if err := confineRelative(arg); err != nil {
 				return fmt.Errorf("git flag path %q rejected: %w", arg, err)
 			}
 			continue
 		}
 		if expectLineRangeNext {
 			expectLineRangeNext = false
-			if err := confineGitLineRangeSpec(arg, resolvedRoot); err != nil {
+			if err := confineGitLineRangeSpec(arg, resolvedRoot, effectiveDir); err != nil {
 				return err
 			}
 			continue
@@ -390,7 +409,7 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			}
 			if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
 				if (isGitPathValueFlag(name) && eqVal != "") || looksLikeExternalPath(eqVal) {
-					if _, err := ConfinePath(resolvedRoot, eqVal); err != nil {
+					if err := confineRelative(eqVal); err != nil {
 						return fmt.Errorf("git flag path %q rejected: %w", arg, err)
 					}
 				}
@@ -403,26 +422,32 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			if isLineLogSubcmd && strings.HasPrefix(arg, "-L") {
 				if arg == "-L" {
 					expectLineRangeNext = true
-				} else if err := confineGitLineRangeSpec(arg[2:], resolvedRoot); err != nil {
+				} else if err := confineGitLineRangeSpec(arg[2:], resolvedRoot, effectiveDir); err != nil {
 					return err
 				}
 				continue
 			}
 			if !strings.HasPrefix(arg, "--") && len(arg) > 2 && !isGitNonPathShortFlag(inv.Subcommand, arg[1]) {
 				if attached := arg[2:]; looksLikeExternalPath(attached) {
-					if _, err := ConfinePath(resolvedRoot, attached); err != nil {
+					if err := confineRelative(attached); err != nil {
 						return fmt.Errorf("git flag path %q rejected: %w", arg, err)
 					}
 				}
 			}
 			continue
 		}
-		if afterDoubleDash || looksLikeExternalPath(arg) {
-			if _, err := ConfinePath(resolvedRoot, arg); err != nil {
+		// Confine every positional argument unconditionally so relative symlink
+		// paths before `--` cannot escape the workspace grant (for example via
+		// `git diff outlink/host_secret.txt empty.txt`).
+		if _, err := ConfinePath(resolvedRoot, arg); err != nil {
+			return fmt.Errorf("git path argument %q rejected: %w", arg, err)
+		}
+		if effectiveDir != resolvedRoot && !filepath.IsAbs(arg) {
+			if _, err := ConfinePath(resolvedRoot, filepath.Join(effectiveDir, arg)); err != nil {
 				return fmt.Errorf("git path argument %q rejected: %w", arg, err)
 			}
 		}
-		if err := confineGitColonPaths(arg, resolvedRoot); err != nil {
+		if err := confineGitColonPaths(arg, resolvedRoot, effectiveDir); err != nil {
 			return err
 		}
 	}
@@ -467,7 +492,7 @@ func isGitNonPathShortFlag(subcommand string, ch byte) bool {
 	}
 }
 
-func confineGitLineRangeSpec(spec, resolvedRoot string) error {
+func confineGitLineRangeSpec(spec, resolvedRoot, effectiveDir string) error {
 	lastColon := strings.LastIndexByte(spec, ':')
 	if lastColon < 0 || lastColon+1 >= len(spec) {
 		return nil
@@ -476,17 +501,25 @@ func confineGitLineRangeSpec(spec, resolvedRoot string) error {
 	if _, err := ConfinePath(resolvedRoot, filePart); err != nil {
 		return fmt.Errorf("git -L path %q rejected: %w", spec, err)
 	}
+	if effectiveDir != resolvedRoot && !filepath.IsAbs(filePart) {
+		if _, err := ConfinePath(resolvedRoot, filepath.Join(effectiveDir, filePart)); err != nil {
+			return fmt.Errorf("git -L path %q rejected: %w", spec, err)
+		}
+	}
 	return nil
 }
 
-func confineGitColonPaths(arg, resolvedRoot string) error {
+func confineGitColonPaths(arg, resolvedRoot, effectiveDir string) error {
 	for rest := arg; ; {
 		_, pathPart, ok := strings.Cut(rest, ":")
 		if !ok || pathPart == "" {
 			break
 		}
-		if looksLikeExternalPath(pathPart) || permission.IsProtectedWorkspacePath(pathPart) {
-			if _, err := ConfinePath(resolvedRoot, pathPart); err != nil {
+		if _, err := ConfinePath(resolvedRoot, pathPart); err != nil {
+			return fmt.Errorf("git object path %q rejected: %w", arg, err)
+		}
+		if effectiveDir != resolvedRoot && !filepath.IsAbs(pathPart) {
+			if _, err := ConfinePath(resolvedRoot, filepath.Join(effectiveDir, pathPart)); err != nil {
 				return fmt.Errorf("git object path %q rejected: %w", arg, err)
 			}
 		}
@@ -833,11 +866,59 @@ func evalSymlinksWithMissingTail(target string) (string, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("dangling symlink cannot be resolved safely")
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return "", err
 		}
 		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func validatePrecheckRuntimeConstraints(clauses []Clause, resolvedRoot string) error {
+	for _, clause := range clauses {
+		if clause.Program != "git" {
+			continue
+		}
+		inv, ok, reason := permission.ValidateReadOnlyGitInWorkspace(clause.Args, resolvedRoot)
+		if !ok {
+			return errors.New(reason)
+		}
+		if inv.Subcommand != "diff" {
+			continue
+		}
+		targetDir := resolvedRoot
+		for _, dir := range inv.GlobalCDirs {
+			candidate := dir
+			if !filepath.IsAbs(dir) {
+				candidate = filepath.Join(targetDir, dir)
+			}
+			confined, err := ConfinePath(resolvedRoot, candidate)
+			if err != nil {
+				return fmt.Errorf("git -C path rejected: %w", err)
+			}
+			targetDir = confined
+		}
+		if !isInsideGitRepository(targetDir) {
+			return errors.New("git diff requires a git repository (implicit --no-index is forbidden)")
+		}
+	}
+	return nil
+}
+
+func isInsideGitRepository(dir string) bool {
+	cur := filepath.Clean(dir)
+	for {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
 		cur = parent
 	}
 }

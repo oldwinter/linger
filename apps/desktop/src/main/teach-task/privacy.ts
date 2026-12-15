@@ -6,6 +6,8 @@ import {
   containsTeachTaskSecretPattern,
   detectTeachTaskRiskFlags,
   isSecureAccessibilityRole,
+  isSensitiveAuthPage,
+  isSensitiveAuthUrl,
   sanitizeTeachTaskStepShared,
   scrubTeachTaskUrlShared,
   type RawTeachStepPrivacyInputShared,
@@ -28,6 +30,7 @@ const DESKTOP_PRIVACY_HOOKS: TeachStepPrivacyHooks = {
 export const isSecureRole = isSecureAccessibilityRole;
 export const scrubTeachTaskUrl = scrubTeachTaskUrlShared;
 export const detectTeachStepRiskFlags = detectTeachTaskRiskFlags;
+export { isSensitiveAuthPage, isSensitiveAuthUrl };
 
 export function containsSecretValuePattern(value: string): boolean {
   return containsTeachTaskSecretPattern(value, redactDiagnostics);

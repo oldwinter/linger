@@ -60,17 +60,18 @@ var (
 	}
 
 	sensitivePathPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(?:^|[\s"'=:/])(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.netrc|/etc/passwd|/etc/shadow|/etc/sudoers|\.env(?:\.local|\.prod|\.production)?(?:$|[\s"']))`),
+		regexp.MustCompile(`(?i)(?:^|[\s"'=:/\\])(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.docker/|\.azure/|\.lingerx/|\.netrc|/etc/passwd|/etc/shadow|/etc/sudoers|\.env(?:\.local|\.prod|\.production)?(?:$|[\s"'/\\]))`),
+		regexp.MustCompile(`(?i)(?:^|[\s"'=:/\\])(?:\.zshrc|\.zshenv|\.zprofile|\.zlogin|\.zlogout|\.bashrc|\.bash_profile|\.bash_login|\.bash_logout|\.profile|\.gitconfig|\.gitmodules|\.npmrc|\.mcp\.json|\.git/hooks(?:/|$)|\.git/config(?:$|[\s"']))`),
 		regexp.MustCompile(`(?i)(?:id_rsa|id_ed25519|credentials\.json|service[-_]?account.*\.json)`),
 	}
 
 	destructiveShellRe    = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git\s+push\s+(?:--force|-f)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
 	securityPolicyShellRe = regexp.MustCompile(`(?i)\b(?:chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|launchctl\s+(?:load|unload|bootout)|spctl\b|csrutil\b|security\s+(?:add-trusted-cert|delete-certificate|unlock-keychain))`)
-	outboundSendShellRe   = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s))`)
-	paymentHintRe         = regexp.MustCompile(`(?i)\b(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)\b`)
-	deleteHintRe          = regexp.MustCompile(`(?i)\b(?:delete|remove|destroy|purge|drop|wipe|erase|permanently\s+remove|close\s+account|cancel\s+subscription)\b`)
-	sendHintRe            = regexp.MustCompile(`(?i)\b(?:send|publish|post|submit|broadcast|tweet|reply\s+all|forward\s+email|dispatch\s+message)\b`)
-	securityMutateHintRe  = regexp.MustCompile(`(?i)\b(?:security\s+policy|policy\s+lock|enterprise\s+policy|api\s*key|access\s*token|password|2fa|mfa|ssh\s+key|firewall|permissions|grant\s+admin|revoke\s+all|autoreview)\b`)
+	outboundSendShellRe   = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s)|teamhub\s+(?:[a-z0-9_-]+\s+){1,3}(?:send|post|reply|publish|broadcast|forward|dispatch|invite)\b)`)
+	paymentHintRe         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|refund|transfer|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)(?:$|[^a-z0-9])`)
+	deleteHintRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:delete|remove|destroy|purge|drop|wipe|erase|permanently\s+remove|close\s+account|cancel\s+subscription)(?:$|[^a-z0-9])`)
+	sendHintRe            = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:send|publish|post|submit|broadcast|tweet|reply\s+all|forward\s+email|dispatch\s+message)(?:$|[^a-z0-9])`)
+	securityMutateHintRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:security\s+policy|policy\s+lock|enterprise\s+policy|api\s*key|access\s*token|password|2fa|mfa|ssh\s+key|firewall|permissions|grant\s+admin|revoke\s+all|revoke|grant|autoreview)(?:$|[^a-z0-9])`)
 	urlExtractRe          = regexp.MustCompile(`https?://[^\s"'<>)\]]+`)
 )
 
@@ -293,9 +294,23 @@ func isSubtaskCommand(cmdLower string) bool {
 		strings.Contains(cmdLower, "herdr ") || strings.Contains(cmdLower, "hc agent")
 }
 
+// normalizeIdentifierTokens splits snake_case / kebab-case / dot-separated tool
+// identifiers into space-delimited lowercase tokens so Go RE2 word boundaries
+// match verbs inside names like OUTLOOK_SEND_MAIL or GITHUB_DELETE_READ_KEY.
+func normalizeIdentifierTokens(raw string) string {
+	return strings.NewReplacer("_", " ", "-", " ", ".", " ", "/", " ", ":", " ").Replace(strings.ToLower(strings.TrimSpace(raw)))
+}
+
 func classifyConnectedApp(toolLower, combined, domain string) ActionClassification {
+	toolTokens := normalizeIdentifierTokens(toolLower)
+	combinedTokens := normalizeIdentifierTokens(combined)
+	shellBacked := toolLower == "bash" || toolLower == "powershell" || strings.HasPrefix(strings.TrimSpace(strings.ToLower(combined)), "teamhub ")
+	matchScope := toolTokens
+	if shellBacked {
+		matchScope = toolTokens + " " + combinedTokens
+	}
 	switch {
-	case paymentHintRe.MatchString(toolLower) || paymentHintRe.MatchString(combined):
+	case paymentHintRe.MatchString(toolTokens) || paymentHintRe.MatchString(combinedTokens):
 		return ActionClassification{
 			Surface:              "connected_app",
 			ActionCategory:       "connected_app.payment_spend",
@@ -306,7 +321,7 @@ func classifyConnectedApp(toolLower, combined, domain string) ActionClassificati
 			Rationale:            "Payment or purchase actions are permanently locked to Ask First.",
 			DefaultDecision:      DecisionAsk,
 		}
-	case deleteHintRe.MatchString(toolLower):
+	case deleteHintRe.MatchString(matchScope):
 		return ActionClassification{
 			Surface:              "connected_app",
 			ActionCategory:       "connected_app.destructive_delete",
@@ -317,7 +332,7 @@ func classifyConnectedApp(toolLower, combined, domain string) ActionClassificati
 			Rationale:            "Deleting external data or records is permanently locked to Ask First.",
 			DefaultDecision:      DecisionAsk,
 		}
-	case sendHintRe.MatchString(toolLower) || strings.Contains(toolLower, "mail_send") || strings.Contains(toolLower, "send_draft") || strings.Contains(toolLower, "post_message"):
+	case sendHintRe.MatchString(matchScope) || strings.Contains(toolLower, "mail_send") || strings.Contains(toolLower, "send_draft") || strings.Contains(toolLower, "post_message"):
 		return ActionClassification{
 			Surface:              "connected_app",
 			ActionCategory:       "connected_app.outbound_send",
@@ -328,7 +343,7 @@ func classifyConnectedApp(toolLower, combined, domain string) ActionClassificati
 			Rationale:            "Sending outbound emails or messages is permanently locked to Ask First.",
 			DefaultDecision:      DecisionAsk,
 		}
-	case securityMutateHintRe.MatchString(toolLower):
+	case securityMutateHintRe.MatchString(matchScope):
 		return ActionClassification{
 			Surface:              "connected_app",
 			ActionCategory:       "connected_app.security_policy_mutation",

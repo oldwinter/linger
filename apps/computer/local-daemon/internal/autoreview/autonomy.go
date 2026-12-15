@@ -60,6 +60,7 @@ func IsIrreversibleCategory(category string, boundary IrreversibleBoundary) bool
 		strings.Contains(c, "payment_spend") ||
 		strings.Contains(c, "payment_submit") ||
 		strings.Contains(c, "security_policy") ||
+		strings.Contains(c, "security_change") ||
 		strings.Contains(c, "sensitive_path") ||
 		strings.Contains(c, "outbound_submit") ||
 		strings.Contains(c, "destructive_click") ||

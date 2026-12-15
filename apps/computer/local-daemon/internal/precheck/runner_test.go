@@ -182,3 +182,50 @@ func TestBuildProcessEnvStripsHostSecrets(t *testing.T) {
 		t.Fatalf("buildProcessEnv dropped PATH: %v", env)
 	}
 }
+
+func TestRunRejectsGitDiffInNonGitDirectory(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	_, grant := setupTestGrantRoot(t)
+	if err := os.WriteFile(filepath.Join(grant, "a.txt"), []byte("alpha\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grant, "b.txt"), []byte("beta\n"), 0o644); err != nil {
+		t.Fatalf("write b.txt: %v", err)
+	}
+
+	res, err := Run(context.Background(), Request{
+		Command:   "git diff a.txt b.txt",
+		GrantRoot: grant,
+		Timeout:   5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run returned unexpected err: %v", err)
+	}
+	if res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+		t.Fatalf("git diff in non-git directory must be rejected by policy, got %+v", res)
+	}
+	if strings.Contains(res.Output, "alpha") || strings.Contains(res.Output, "beta") {
+		t.Fatalf("git diff in non-git directory executed implicit --no-index: %q", res.Output)
+	}
+
+	// Once initialized as a git repo, legitimate git diff succeeds.
+	initCmd := exec.Command("git", "init", "-q")
+	initCmd.Dir = grant
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v (%s)", err, out)
+	}
+	res2, err := Run(context.Background(), Request{
+		Command:   "git diff --stat",
+		GrantRoot: grant,
+		Timeout:   5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run after git init returned unexpected err: %v", err)
+	}
+	if !res2.Passed || res2.RejectedByPolicy || res2.ExitCode != 0 {
+		t.Fatalf("git diff --stat inside git repo failed unexpectedly: %+v", res2)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -247,14 +248,17 @@ func checkReadOnlySweepProtectedPaths(tool, inputJSON, workspace string) string 
 	}
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
-		return ""
+		return "malformed non-JSON tool input is forbidden in read_only_sweep mode"
+	}
+	if payload == nil {
+		return "malformed non-object tool input is forbidden in read_only_sweep mode"
 	}
 	isGlobTool := strings.EqualFold(tool, "glob") || strings.EqualFold(tool, "find_by_name")
 	var paths []string
 	collectSweepPaths(payload, isGlobTool, &paths)
 	for _, candidate := range paths {
-		if isSweepProtectedPath(candidate, workspace) {
-			return fmt.Sprintf("access to protected workspace path %q is forbidden in read_only_sweep mode", candidate)
+		if reason := confineSweepPath(candidate, workspace); reason != "" {
+			return reason
 		}
 	}
 	return ""
@@ -267,7 +271,7 @@ func collectSweepPaths(node any, includePattern bool, out *[]string) {
 	}
 	for k, v := range m {
 		lowerKey := strings.ToLower(strings.TrimSpace(k))
-		isPathKey := readOnlySweepPathKeys[lowerKey] || (includePattern && (lowerKey == "pattern" || lowerKey == "glob"))
+		isPathKey := readOnlySweepPathKeys[lowerKey] || lowerKey == "glob" || (includePattern && lowerKey == "pattern")
 		switch typed := v.(type) {
 		case string:
 			if isPathKey && strings.TrimSpace(typed) != "" {
@@ -288,6 +292,160 @@ func collectSweepPaths(node any, includePattern bool, out *[]string) {
 	}
 }
 
+func confineSweepPath(candidate, workspace string) string {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "null byte in path is forbidden in read_only_sweep mode"
+	}
+	if strings.HasPrefix(trimmed, "~") {
+		return fmt.Sprintf("home-relative path %q is forbidden in read_only_sweep mode", candidate)
+	}
+	if isSweepProtectedPath(trimmed, workspace) {
+		return fmt.Sprintf("access to protected workspace path %q is forbidden in read_only_sweep mode", candidate)
+	}
+
+	ws := strings.TrimSpace(workspace)
+	if ws == "" {
+		if LooksLikeExternalGitPath(trimmed) {
+			return fmt.Sprintf("external path %q is forbidden in read_only_sweep mode", candidate)
+		}
+		if realPath, err := filepath.EvalSymlinks(trimmed); err == nil {
+			if isSweepProtectedPath(realPath, "") {
+				return fmt.Sprintf("symlink target for %q points to protected path in read_only_sweep mode", candidate)
+			}
+			if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+				if resolvedCwd, resErr := filepath.EvalSymlinks(cwd); resErr == nil {
+					rel, relErr := filepath.Rel(filepath.Clean(resolvedCwd), filepath.Clean(realPath))
+					if relErr != nil || !isSweepWithinRel(rel) {
+						return fmt.Sprintf("symlink target for %q escapes working directory in read_only_sweep mode", candidate)
+					}
+					if rel != "." && IsProtectedWorkspacePath(rel) {
+						return fmt.Sprintf("symlink target for %q points to protected workspace path in read_only_sweep mode", candidate)
+					}
+				}
+			}
+		} else if info, lerr := os.Lstat(trimmed); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Sprintf("dangling symlink %q is forbidden in read_only_sweep mode", candidate)
+		}
+		return ""
+	}
+
+	absWS := filepath.Clean(ws)
+	if !filepath.IsAbs(absWS) {
+		if resolved, err := filepath.Abs(absWS); err == nil {
+			absWS = filepath.Clean(resolved)
+		}
+	}
+
+	var lexTarget string
+	switch {
+	case filepath.IsAbs(trimmed) || isWindowsDrivePath(trimmed):
+		lexTarget = filepath.Clean(trimmed)
+	case strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`):
+		return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
+	default:
+		lexTarget = filepath.Clean(filepath.Join(absWS, trimmed))
+	}
+
+	rel, err := filepath.Rel(absWS, lexTarget)
+	if err != nil || !isSweepWithinRel(rel) {
+		return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
+	}
+	if rel != "." && IsProtectedWorkspacePath(rel) {
+		return fmt.Sprintf("access to protected workspace path %q is forbidden in read_only_sweep mode", candidate)
+	}
+
+	// Resolve symlinks along the deepest existing prefix when the workspace exists
+	// on disk so symlinks escaping the workspace or targeting protected dotfiles
+	// cannot bypass lexical path checks.
+	if resolvedWS, wsErr := filepath.EvalSymlinks(absWS); wsErr == nil {
+		resolvedWS = filepath.Clean(resolvedWS)
+		targetForEval := lexTarget
+		if !filepath.IsAbs(trimmed) && !isWindowsDrivePath(trimmed) {
+			targetForEval = filepath.Clean(filepath.Join(resolvedWS, trimmed))
+		}
+		realPath, evalErr := evalSweepSymlinksWithMissingTail(targetForEval)
+		if evalErr != nil {
+			return fmt.Sprintf("path %q cannot be resolved safely inside workspace in read_only_sweep mode", candidate)
+		}
+		realRel, relErr := filepath.Rel(resolvedWS, realPath)
+		if relErr != nil || !isSweepWithinRel(realRel) {
+			return fmt.Sprintf("symlink path %q escapes workspace in read_only_sweep mode", candidate)
+		}
+		if realRel != "." && IsProtectedWorkspacePath(realRel) {
+			return fmt.Sprintf("symlink target for %q points to protected workspace path in read_only_sweep mode", candidate)
+		}
+	}
+	return ""
+}
+
+func isSweepWithinRel(rel string) bool {
+	if rel == "." {
+		return true
+	}
+	if filepath.IsAbs(rel) || rel == ".." {
+		return false
+	}
+	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return !slices.Contains(strings.Split(filepath.ToSlash(rel), "/"), "..")
+}
+
+func isSweepSymlinkPath(target string) bool {
+	info, err := os.Lstat(target)
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+func evalSweepSymlinksWithMissingTail(target string) (string, error) {
+	cleaned := filepath.Clean(target)
+	var missing []string
+	cur := cleaned
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			parts := make([]string, 0, len(missing)+1)
+			parts = append(parts, resolved)
+			for i := len(missing) - 1; i >= 0; i-- {
+				parts = append(parts, missing[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if isSweepSymlinkPath(cur) {
+			return "", errors.New("dangling symlink cannot be resolved safely")
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isProtectedHostSystemPath(slashed string) bool {
+	cleaned := strings.ToLower(path.Clean(slashed))
+	if cleaned == "/etc" || strings.HasPrefix(cleaned, "/etc/") ||
+		cleaned == "/private/etc" || strings.HasPrefix(cleaned, "/private/etc/") ||
+		cleaned == "/library/keychains" || strings.HasPrefix(cleaned, "/library/keychains/") {
+		return true
+	}
+	// Block macOS user Library directories (/Users/<user>/Library/...).
+	if strings.HasPrefix(cleaned, "/users/") {
+		parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+		if len(parts) >= 3 && parts[2] == "library" {
+			return true
+		}
+	}
+	return false
+}
+
 func isSweepProtectedPath(candidate, workspace string) bool {
 	trimmed := strings.TrimSpace(candidate)
 	if trimmed == "" {
@@ -300,7 +458,8 @@ func isSweepProtectedPath(candidate, workspace string) bool {
 		}
 	}
 	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
-		return hasProtectedSegment(strings.ReplaceAll(trimmed, `\`, "/"), false)
+		slashed := strings.ReplaceAll(trimmed, `\`, "/")
+		return isProtectedHostSystemPath(slashed) || hasProtectedSegment(slashed, false)
 	}
 	return IsProtectedWorkspacePath(trimmed)
 }
@@ -526,6 +685,10 @@ func validateAndParseReadOnlyGitInWorkspace(args []string, workspace string) (Re
 		return ReadOnlyGitInvocation{}, false, "git requires an allowlisted read-only subcommand"
 	}
 	var globalCDirs []string
+	effectiveDir := ""
+	if strings.TrimSpace(workspace) != "" {
+		effectiveDir = filepath.Clean(workspace)
+	}
 	idx := 0
 	for idx < len(args) && strings.HasPrefix(args[idx], "-") {
 		flag := args[idx]
@@ -536,10 +699,26 @@ func validateAndParseReadOnlyGitInWorkspace(args []string, workspace string) (Re
 			if idx+1 >= len(args) || strings.TrimSpace(args[idx+1]) == "" || strings.HasPrefix(args[idx+1], "-") {
 				return ReadOnlyGitInvocation{}, false, "git -C requires a repository directory path"
 			}
-			if isSweepProtectedPath(args[idx+1], workspace) {
-				return ReadOnlyGitInvocation{}, false, fmt.Sprintf("git -C protected path %q is forbidden in read_only_sweep mode", args[idx+1])
+			dir := args[idx+1]
+			if isGitExternalPathOperand(dir, workspace) {
+				return ReadOnlyGitInvocation{}, false, fmt.Sprintf("git -C external path %q is forbidden in read_only_sweep mode", dir)
 			}
-			globalCDirs = append(globalCDirs, args[idx+1])
+			if isSweepProtectedPath(dir, workspace) {
+				return ReadOnlyGitInvocation{}, false, fmt.Sprintf("git -C protected path %q is forbidden in read_only_sweep mode", dir)
+			}
+			candidateDir := dir
+			if effectiveDir != "" && !filepath.IsAbs(dir) && !isWindowsDrivePath(dir) {
+				candidateDir = filepath.Join(effectiveDir, dir)
+			}
+			if reason := confineSweepPath(candidateDir, workspace); reason != "" {
+				return ReadOnlyGitInvocation{}, false, fmt.Sprintf("git -C %s", reason)
+			}
+			if effectiveDir != "" {
+				effectiveDir = filepath.Clean(candidateDir)
+			} else {
+				effectiveDir = filepath.Clean(filepath.Join(effectiveDir, dir))
+			}
+			globalCDirs = append(globalCDirs, dir)
 			idx += 2
 		default:
 			return ReadOnlyGitInvocation{}, false, fmt.Sprintf("git global flag %q is forbidden in read_only_sweep mode", flag)
@@ -581,7 +760,7 @@ func validateAndParseReadOnlyGitInWorkspace(args []string, workspace string) (Re
 	case "status", "log", "show", "rev-parse", "ls-files", "ls-tree", "rev-list", "merge-base", "describe", "shortlog", "blame":
 		return inv, true, ""
 	case "diff":
-		if ok, reason := validateReadOnlyGitDiff(subArgs, workspace); !ok {
+		if ok, reason := validateReadOnlyGitDiff(subArgs, workspace, effectiveDir); !ok {
 			return ReadOnlyGitInvocation{}, false, reason
 		}
 		return inv, true, ""
@@ -605,8 +784,12 @@ func validateAndParseReadOnlyGitInWorkspace(args []string, workspace string) (Re
 	}
 }
 
-func validateReadOnlyGitDiff(subArgs []string, workspace string) (bool, string) {
+func validateReadOnlyGitDiff(subArgs []string, workspace, effectiveDir string) (bool, string) {
 	afterDoubleDash := false
+	baseDir := effectiveDir
+	if baseDir == "" {
+		baseDir = workspace
+	}
 	for i := 0; i < len(subArgs); i++ {
 		arg := subArgs[i]
 		if !afterDoubleDash && arg == "--" {
@@ -618,8 +801,13 @@ func validateReadOnlyGitDiff(subArgs []string, workspace string) (bool, string) 
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
 			if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
-				if (name == "--relative" || name == "--skip-to" || name == "--rotate-to") && isGitExternalPathOperand(eqVal, workspace) {
-					return false, fmt.Sprintf("git diff external path %q is forbidden in read_only_sweep mode", arg)
+				if name == "--relative" || name == "--skip-to" || name == "--rotate-to" {
+					if isGitExternalPathOperand(eqVal, workspace) {
+						return false, fmt.Sprintf("git diff external path %q is forbidden in read_only_sweep mode", arg)
+					}
+					if reason := confineGitOperand(eqVal, workspace, baseDir); reason != "" {
+						return false, fmt.Sprintf("git diff %s", reason)
+					}
 				}
 				continue
 			}
@@ -628,13 +816,45 @@ func validateReadOnlyGitDiff(subArgs []string, workspace string) (bool, string) 
 			}
 			continue
 		}
-		// Reject external path operands that trigger git diff's implicit --no-index
-		// mode to read arbitrary files outside the repository.
+		// Reject external path operands and symlink escapes that trigger git
+		// diff's implicit --no-index mode to read arbitrary files outside the
+		// workspace or protected workspace files.
 		if isGitExternalPathOperand(arg, workspace) {
 			return false, fmt.Sprintf("git diff external path %q is forbidden in read_only_sweep mode", arg)
 		}
+		if reason := confineGitOperand(arg, workspace, baseDir); reason != "" {
+			return false, fmt.Sprintf("git diff %s", reason)
+		}
 	}
 	return true, ""
+}
+
+func confineGitOperand(arg, workspace, baseDir string) string {
+	checkSingle := func(raw string) string {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return ""
+		}
+		candidate := trimmed
+		if baseDir != "" && !filepath.IsAbs(trimmed) && !isWindowsDrivePath(trimmed) && !strings.HasPrefix(trimmed, "~") {
+			candidate = filepath.Join(baseDir, trimmed)
+		}
+		return confineSweepPath(candidate, workspace)
+	}
+	if reason := checkSingle(arg); reason != "" {
+		return reason
+	}
+	for rest := arg; ; {
+		_, pathPart, ok := strings.Cut(rest, ":")
+		if !ok || pathPart == "" {
+			break
+		}
+		if reason := checkSingle(pathPart); reason != "" {
+			return reason
+		}
+		rest = pathPart
+	}
+	return ""
 }
 
 func isGitDiffNonPathValueFlag(flag string) bool {

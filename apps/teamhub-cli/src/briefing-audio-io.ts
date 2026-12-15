@@ -1,6 +1,6 @@
 import type { components as BriefingWireComponents } from "@linger/wire-contracts/teamhub-agent-api/types";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, readlink, realpath } from "node:fs/promises";
 import path from "node:path";
 import type {
   CommandArguments,
@@ -121,29 +121,138 @@ export function parseBriefingOutputOption(
   if (!trimmed) {
     throw invalidFlag(flag, "missing", "Output path must not be empty.");
   }
-  return reader.localPath(trimmed);
+  const resolved = reader.localPath(trimmed);
+  assertNoProtectedPathSegments(resolved, trimmed);
+  assertInsideWorkspace(resolved, reader.cwd, trimmed);
+  return resolved;
+}
+
+const EXTRA_PROTECTED_BRIEFING_SEGMENTS = new Set([
+  ".aws",
+  ".kube",
+  ".docker",
+  ".azure",
+  ".lingerx",
+]);
+
+function isProtectedBriefingSegment(segment: string): boolean {
+  if (isExcludedPublicationEntry(segment)) {
+    return true;
+  }
+  const normalized = segment
+    .trim()
+    .toLowerCase()
+    .replace(/[ .]+$/u, "");
+  return EXTRA_PROTECTED_BRIEFING_SEGMENTS.has(normalized);
 }
 
 function assertNoProtectedPathSegments(
   candidatePath: string,
   displayLabel: string,
 ): void {
-  const segments = path.resolve(candidatePath).split(/[\\/]/u);
-  if (segments.some(isExcludedPublicationEntry)) {
+  if (candidatePath.includes("\0")) {
     throw new CliError(
       "invalid_input",
-      `Refusing to write protected path ${displayLabel}; choose another path with -o.`,
+      `Refusing to access path containing NUL byte: ${displayLabel}.`,
+    );
+  }
+  const segments = path.resolve(candidatePath).split(/[\\/]/u);
+  if (segments.some(isProtectedBriefingSegment)) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to access protected path ${displayLabel}; choose another path inside the workspace.`,
     );
   }
 }
 
-async function ensureSafeAudioDirectory(dirPath: string): Promise<string> {
+function assertInsideWorkspace(
+  candidatePath: string,
+  workspaceRoot: string | undefined,
+  displayLabel: string,
+): void {
+  if (!workspaceRoot) return;
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const rel = path.relative(resolvedRoot, resolvedCandidate);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to access path outside workspace: ${displayLabel}.`,
+    );
+  }
+}
+
+async function isDarwinSystemRootSymlink(candidate: string): Promise<boolean> {
+  if (process.platform !== "darwin") return false;
+  const normalized = path.resolve(candidate);
+  if (normalized !== "/var" && normalized !== "/tmp" && normalized !== "/etc") {
+    return false;
+  }
+  try {
+    const target = await readlink(normalized);
+    return (
+      target === `private${normalized}` || target === `/private${normalized}`
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Walks every existing ancestor directory from workspaceRoot (or filesystem
+ * root when workspaceRoot is omitted) down to dirPath with lstat and refuses
+ * any symbolic link ancestor.
+ */
+async function assertNoSymlinkAncestors(
+  dirPath: string,
+  workspaceRoot?: string,
+): Promise<void> {
+  const resolvedDir = path.resolve(dirPath);
+  let startRoot: string;
+  if (workspaceRoot) {
+    const resolvedRoot = path.resolve(workspaceRoot);
+    assertInsideWorkspace(resolvedDir, resolvedRoot, dirPath);
+    startRoot = resolvedRoot;
+  } else {
+    startRoot = path.parse(resolvedDir).root;
+  }
+
+  const rel = path.relative(startRoot, resolvedDir);
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cursor = startRoot;
+  for (const seg of segments) {
+    cursor = path.join(cursor, seg);
+    const info = await lstat(cursor);
+    if (info.isSymbolicLink()) {
+      if (!workspaceRoot && (await isDarwinSystemRootSymlink(cursor))) {
+        continue;
+      }
+      throw new CliError(
+        "invalid_input",
+        `Refusing to traverse symbolic link directory: ${cursor}.`,
+      );
+    }
+    if (!info.isDirectory()) {
+      throw new CliError(
+        "invalid_input",
+        `Expected directory along path: ${cursor}.`,
+      );
+    }
+  }
+}
+
+async function ensureSafeAudioDirectory(
+  dirPath: string,
+  workspaceRoot?: string,
+): Promise<string> {
   const resolvedDir = path.resolve(dirPath);
   assertNoProtectedPathSegments(resolvedDir, dirPath);
+  assertInsideWorkspace(resolvedDir, workspaceRoot, dirPath);
 
   const missingSegments: string[] = [];
   let probe = resolvedDir;
-  while (true) {
+  let existingAncestor: string | undefined;
+  while (existingAncestor === undefined) {
     try {
       const info = await lstat(probe);
       if (info.isSymbolicLink()) {
@@ -158,7 +267,7 @@ async function ensureSafeAudioDirectory(dirPath: string): Promise<string> {
           `Expected directory along destination path: ${probe}.`,
         );
       }
-      break;
+      existingAncestor = probe;
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
         throw error;
@@ -175,9 +284,13 @@ async function ensureSafeAudioDirectory(dirPath: string): Promise<string> {
     }
   }
 
-  let cursor = probe;
+  // Verify every ancestor directory from workspace/filesystem root down to
+  // existingAncestor so a nested directory under a symlinked parent cannot escape.
+  await assertNoSymlinkAncestors(existingAncestor, workspaceRoot);
+
+  let cursor = existingAncestor;
   for (const seg of missingSegments) {
-    if (isExcludedPublicationEntry(seg)) {
+    if (isProtectedBriefingSegment(seg)) {
       throw new CliError(
         "invalid_input",
         `Refusing to create protected directory segment ${seg}.`,
@@ -208,14 +321,61 @@ async function ensureSafeAudioDirectory(dirPath: string): Promise<string> {
 
   const canonicalDir = await realpath(resolvedDir);
   assertNoProtectedPathSegments(canonicalDir, dirPath);
+  if (workspaceRoot) {
+    const canonicalRoot = await realpath(path.resolve(workspaceRoot));
+    assertInsideWorkspace(canonicalDir, canonicalRoot, dirPath);
+  }
   return canonicalDir;
 }
 
 export async function ensureBriefingOutputDirectory(
   requestedDir: string,
+  workspaceRoot?: string,
 ): Promise<string> {
-  await ensureSafeAudioDirectory(requestedDir);
+  await ensureSafeAudioDirectory(requestedDir, workspaceRoot);
   return path.resolve(requestedDir);
+}
+
+/**
+ * Validates that a briefing CLI input file path stays strictly inside the
+ * workspace, never targets protected dotfiles, and traverses zero symbolic links.
+ */
+export async function assertSafeBriefingInputPath(
+  rawSource: string,
+  reader: CommandInputReader,
+  flag: string,
+): Promise<string> {
+  const trimmed = rawSource.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw invalidFlag(flag, "invalid_value", "Input file path is invalid.");
+  }
+  if (trimmed === "-") {
+    return "-";
+  }
+  const resolved = reader.localPath(trimmed);
+  assertNoProtectedPathSegments(resolved, trimmed);
+  assertInsideWorkspace(resolved, reader.cwd, trimmed);
+  await assertNoSymlinkAncestors(path.dirname(resolved), reader.cwd);
+  let info;
+  try {
+    info = await lstat(resolved);
+  } catch {
+    throw new CliError(
+      "invalid_input",
+      `Input file was not found: ${trimmed}.`,
+    );
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new CliError(
+      "invalid_input",
+      `Input path must be a regular local file without symlinks: ${trimmed}.`,
+    );
+  }
+  const canonical = await realpath(resolved);
+  assertNoProtectedPathSegments(canonical, trimmed);
+  const canonicalRoot = await realpath(path.resolve(reader.cwd));
+  assertInsideWorkspace(canonical, canonicalRoot, trimmed);
+  return resolved;
 }
 
 /**
@@ -225,16 +385,18 @@ export async function ensureBriefingOutputDirectory(
 export async function saveBriefingAudioFile(
   requestedPath: string,
   bytes: Uint8Array,
+  workspaceRoot?: string,
 ): Promise<{ readonly outputPath: string; readonly bytesWritten: number }> {
   const resolvedTarget = path.resolve(requestedPath);
   assertNoProtectedPathSegments(resolvedTarget, requestedPath);
+  assertInsideWorkspace(resolvedTarget, workspaceRoot, requestedPath);
 
   const baseName = path.basename(resolvedTarget);
   if (
     !baseName ||
     baseName === "." ||
     baseName === ".." ||
-    isExcludedPublicationEntry(baseName)
+    isProtectedBriefingSegment(baseName)
   ) {
     throw new CliError(
       "invalid_input",
@@ -244,6 +406,7 @@ export async function saveBriefingAudioFile(
 
   const canonicalParent = await ensureSafeAudioDirectory(
     path.dirname(resolvedTarget),
+    workspaceRoot,
   );
   const canonicalTarget = path.join(canonicalParent, baseName);
   assertNoProtectedPathSegments(canonicalTarget, requestedPath);
@@ -282,12 +445,31 @@ export async function saveBriefingAudioFile(
   return { outputPath: resolvedTarget, bytesWritten: bytes.byteLength };
 }
 
+function assertWavHeader(bytes: Uint8Array, displayPath: string): void {
+  if (
+    bytes.byteLength < 12 ||
+    Buffer.from(bytes.subarray(0, 4)).toString("ascii") !== "RIFF" ||
+    Buffer.from(bytes.subarray(8, 12)).toString("ascii") !== "WAVE"
+  ) {
+    throw new CliError(
+      "invalid_input",
+      `Audio clip is not a valid WAV file (missing RIFF/WAVE header): ${displayPath}.`,
+    );
+  }
+}
+
 export async function readBriefingWavClip(
   resolvedPath: string,
+  workspaceRoot?: string,
 ): Promise<{ readonly base64: string; readonly byteLength: number }> {
+  const normalizedPath = path.resolve(resolvedPath);
+  assertNoProtectedPathSegments(normalizedPath, resolvedPath);
+  assertInsideWorkspace(normalizedPath, workspaceRoot, resolvedPath);
+  await assertNoSymlinkAncestors(path.dirname(normalizedPath), workspaceRoot);
+
   let info;
   try {
-    info = await lstat(resolvedPath);
+    info = await lstat(normalizedPath);
   } catch {
     throw new CliError(
       "invalid_input",
@@ -309,7 +491,36 @@ export async function readBriefingWavClip(
       `Audio clip must be between ${MIN_TRANSCRIBE_WAV_BYTES} bytes and 10 MiB.`,
     );
   }
-  const bytes = await readFile(resolvedPath);
+  const canonicalPath = await realpath(normalizedPath);
+  assertNoProtectedPathSegments(canonicalPath, resolvedPath);
+  if (workspaceRoot) {
+    const canonicalRoot = await realpath(path.resolve(workspaceRoot));
+    assertInsideWorkspace(canonicalPath, canonicalRoot, resolvedPath);
+  }
+
+  let handle;
+  let bytes: Buffer;
+  try {
+    handle = await open(
+      canonicalPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+    );
+    bytes = await handle.readFile();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") {
+      throw new CliError(
+        "invalid_input",
+        `Refusing to read audio clip through symbolic link: ${resolvedPath}.`,
+      );
+    }
+    throw new CliError(
+      "invalid_input",
+      `Could not read audio clip file: ${resolvedPath}.`,
+    );
+  } finally {
+    await handle?.close();
+  }
   if (
     bytes.byteLength < MIN_TRANSCRIBE_WAV_BYTES ||
     bytes.byteLength > MAX_TRANSCRIBE_WAV_BYTES
@@ -319,6 +530,7 @@ export async function readBriefingWavClip(
       `Audio clip must be between ${MIN_TRANSCRIBE_WAV_BYTES} bytes and 10 MiB.`,
     );
   }
+  assertWavHeader(bytes, resolvedPath);
   return {
     base64: bytes.toString("base64"),
     byteLength: bytes.byteLength,

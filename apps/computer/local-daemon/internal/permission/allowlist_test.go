@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -120,5 +121,58 @@ func TestTeamHubAllowedCommandsAllowsNothingItCannotRead(t *testing.T) {
 		if commands, err := TeamHubAllowedCommands(writeManifest(t, body)); err == nil {
 			t.Errorf("%s: accepted %v", name, commands)
 		}
+	}
+}
+
+func TestBriefingAllowlistAndShellInputFileConfinement(t *testing.T) {
+	briefingCommands := []TeamHubCommand{
+		{Path: []string{"briefing", "transcribe"}},
+		{Path: []string{"briefing", "barge-in"}},
+		{Path: []string{"briefing", "tts", "speak"}},
+		{Path: []string{"briefing", "generate"}},
+	}
+
+	// 1. ClaudeAllowRules and CodexRules must NEVER emit unconditional allow rules for briefing transcribe/barge-in.
+	for _, rule := range ClaudeAllowRules(briefingCommands) {
+		if strings.Contains(rule, "briefing transcribe") || strings.Contains(rule, "briefing barge-in") {
+			t.Fatalf("unexpected unconditional Claude allow rule: %q", rule)
+		}
+	}
+	codexRules := CodexRules(briefingCommands)
+	if strings.Contains(codexRules, `"transcribe"`) || strings.Contains(codexRules, `"barge-in"`) {
+		t.Fatalf("unexpected unconditional Codex allow rule:\n%s", codexRules)
+	}
+
+	// 2. Shell and ShellPowerShell must fail closed on out-of-workspace, .env, and symlink briefing input files.
+	ws, hasLink := shellWorkspace(t)
+	blocked := []string{
+		"teamhub briefing transcribe ../outside_marker.txt",
+		"teamhub briefing transcribe .env",
+		"teamhub briefing transcribe /tmp/outside.wav",
+		"teamhub briefing barge-in --briefing-id b1 --chapter c1 --utterance-file .env",
+		"teamhub briefing barge-in --briefing-id b1 --chapter c1 --utterance-file ../outside_marker.txt",
+		"teamhub briefing tts speak --text-file .env",
+		"teamhub briefing tts speak --text-file ../outside_marker.txt",
+		"teamhub briefing generate --input-file ../outside_marker.json",
+		"teamhub briefing generate --input-file .env",
+	}
+	if hasLink {
+		blocked = append(blocked,
+			"teamhub briefing transcribe outside/clip.wav",
+			"teamhub briefing tts speak --text-file outside/text.txt",
+		)
+	}
+	for _, cmd := range blocked {
+		if dec, _ := Shell(cmd, ws, ws, briefingCommands); dec != ShellReview {
+			t.Errorf("POSIX Shell(%q) = %d, want ShellReview", cmd, dec)
+		}
+		if dec, _ := ShellPowerShell(cmd, ws, ws, briefingCommands); dec != ShellReview {
+			t.Errorf("PowerShell ShellPowerShell(%q) = %d, want ShellReview", cmd, dec)
+		}
+	}
+
+	// Control: in-workspace non-protected briefing tts speak --text-file stays allowed.
+	if dec, _ := Shell("teamhub briefing tts speak --text-file notes/script.txt", ws, ws, briefingCommands); dec != ShellAllow {
+		t.Errorf("expected in-workspace --text-file to be ShellAllow, got %d", dec)
 	}
 }

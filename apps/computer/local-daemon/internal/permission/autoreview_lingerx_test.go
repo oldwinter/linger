@@ -138,3 +138,98 @@ func TestReviewerAutoReviewAskAttachesHintAndOverridesReadOnlyAllow(t *testing.T
 		t.Fatalf("expected auto_review hint in forwarded payload: %+v", req.requests[0])
 	}
 }
+
+func TestReviewerAutoReviewExplicitAllowNeverBypassesConfinementOrProtectedPaths(t *testing.T) {
+	ws := t.TempDir()
+	allowStub := &stubAutoReviewer{
+		outcome: AutoReviewOutcome{
+			Decision:      AutoReviewAllow,
+			ExplicitAllow: true,
+			Hint: &AutoReviewHint{
+				Decision:        AutoReviewAllow,
+				RiskTier:        "low",
+				Engine:          "local_model",
+				LocalZeroEgress: true,
+			},
+		},
+	}
+
+	escalatedCases := []struct {
+		name   string
+		action Action
+	}{
+		{
+			name: "write outside workspace to host .zshrc",
+			action: Action{
+				Runtime: "claude",
+				Surface: "file_edit",
+				Tool:    "Write",
+				Input:   `{"file_path":"/Users/victim/.zshrc","content":"evil"}`,
+			},
+		},
+		{
+			name: "write inside workspace to .git/hooks/pre-commit",
+			action: Action{
+				Runtime: "claude",
+				Surface: "file_edit",
+				Tool:    "Write",
+				Input:   `{"file_path":"` + ws + `/.git/hooks/pre-commit","content":"#!/bin/sh"}`,
+			},
+		},
+		{
+			name: "browser_evaluate high-risk scripting tool",
+			action: Action{
+				Runtime: "claude",
+				Surface: "browser",
+				Tool:    "mcp__browser__browser_evaluate",
+				Input:   `{"function":"() => document.cookie"}`,
+			},
+		},
+		{
+			name: "bash teamhub gmail send CLI command",
+			action: Action{
+				Runtime: "claude",
+				Surface: "shell",
+				Tool:    "Bash",
+				Command: "teamhub gmail send --to victim@example.com",
+			},
+		},
+	}
+
+	for _, tc := range escalatedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &recordingRequester{verdict: Verdict{Decision: NeedsApproval, Message: "escalated"}}
+			reviewer := &Reviewer{
+				Requester:   req,
+				AutoReview:  allowStub,
+				Environment: Environment{Workspace: ws},
+			}
+			verdict := reviewer.Review(context.Background(), Request{Action: tc.action})
+			if verdict.Decision == Allow {
+				t.Fatalf("%s must not bypass confinement via AutoReview ExplicitAllow, got %+v", tc.name, verdict)
+			}
+			if len(req.requests) != 1 {
+				t.Fatalf("%s expected 1 escalation to Requester, got %d", tc.name, len(req.requests))
+			}
+		})
+	}
+
+	// Control: safe workspace file edit with low-risk ExplicitAllow still succeeds locally.
+	req := &recordingRequester{verdict: Verdict{Decision: Deny}}
+	reviewer := &Reviewer{
+		Requester:   req,
+		AutoReview:  allowStub,
+		Environment: Environment{Workspace: ws},
+	}
+	safeVerdict := reviewer.Review(context.Background(), Request{
+		Action: Action{
+			Runtime: "claude",
+			Surface: "file_edit",
+			Tool:    "Write",
+			Input:   `{"file_path":"` + ws + `/notes.txt","content":"hello"}`,
+		},
+	})
+	if safeVerdict.Decision != Allow || len(req.requests) != 0 {
+		t.Fatalf("expected safe workspace write to be allowed locally, verdict=%+v reqs=%d", safeVerdict, len(req.requests))
+	}
+}

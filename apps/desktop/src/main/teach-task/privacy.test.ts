@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import vm from "node:vm";
+
+import { describe, expect, it, vi } from "vitest";
 
 import { TEACH_TASK_MASK_PLACEHOLDER } from "../../shared/teach-task.js";
+import {
+  buildBrowserDomObserverScript,
+  parseBrowserDomHookMessage,
+} from "./browser-dom-hook.js";
 import {
   classifyFieldMaskReason,
   containsSecretValuePattern,
@@ -147,5 +153,132 @@ describe("Local Teach-a-Task hard privacy masking", () => {
         rawValue: "INV-2026-04",
       }),
     ).toBeUndefined();
+  });
+
+  it("masks CSS text-security, data-testid, contenteditable, Shadow DOM, and 200+ char JWT in DOM hook (#1518)", () => {
+    const nonce = "a1b2c3d4e5f60718";
+    const script = buildBrowserDomObserverScript(nonce);
+    const listeners = new Map<string, (event: unknown) => void>();
+    const emitted: string[] = [];
+
+    const mockDocument = {
+      title: "Vault Demo",
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        listeners.set(type, fn);
+      },
+      removeEventListener: vi.fn(),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const mockWindow: Record<string, unknown> = {
+      getComputedStyle: (el: { computedStyle?: Record<string, string> }) => ({
+        webkitTextSecurity: el.computedStyle?.webkitTextSecurity ?? "none",
+        getPropertyValue: (prop: string) => el.computedStyle?.[prop] ?? "",
+      }),
+    };
+    const sandbox = {
+      window: mockWindow,
+      document: mockDocument,
+      location: { href: "https://portal.example.com/settings" },
+      console: {
+        debug: (msg: string) => emitted.push(msg),
+      },
+      setTimeout,
+      clearTimeout,
+      WeakMap,
+      Set,
+      CSS: { escape: (s: string) => s },
+    };
+
+    vm.runInNewContext(script, sandbox);
+    const onChange = listeners.get("change");
+    expect(onChange).toBeTypeOf("function");
+
+    const makeEl = (opts: {
+      tagName: string;
+      attrs?: Record<string, string>;
+      value?: string;
+      textContent?: string;
+      isContentEditable?: boolean;
+      computedStyle?: Record<string, string>;
+    }) => {
+      const attrs = opts.attrs ?? {};
+      return {
+        nodeType: 1,
+        tagName: opts.tagName.toUpperCase(),
+        id: attrs.id ?? "",
+        value: opts.value,
+        textContent: opts.textContent,
+        isContentEditable: opts.isContentEditable ?? false,
+        computedStyle: opts.computedStyle,
+        getAttribute: (name: string) => attrs[name] ?? null,
+        closest: () => null,
+      };
+    };
+
+    // 1) CSS -webkit-text-security: disc masked text input.
+    onChange!({
+      target: makeEl({
+        tagName: "input",
+        attrs: { type: "text", name: "fieldA" },
+        value: "SuperSecretViaCssMask",
+        computedStyle: { "-webkit-text-security": "disc" },
+      }),
+    });
+
+    // 2) data-testid="password-input" on plain input.
+    onChange!({
+      target: makeEl({
+        tagName: "input",
+        attrs: { type: "text", "data-testid": "password-input" },
+        value: "SuperSecretViaTestId",
+      }),
+    });
+
+    // 3) contenteditable secret input.
+    onChange!({
+      target: makeEl({
+        tagName: "div",
+        attrs: { contenteditable: "true", "aria-label": "API Secret" },
+        textContent: "SuperSecretViaContentEditable",
+        isContentEditable: true,
+      }),
+    });
+
+    // 4) Open Shadow DOM <input type="password"> resolved via composedPath()[0].
+    const shadowHost = makeEl({ tagName: "custom-login-card" });
+    const shadowPassword = makeEl({
+      tagName: "input",
+      attrs: { type: "password", name: "shadowPass" },
+      value: "SuperSecretInsideShadowDom",
+    });
+    onChange!({
+      target: shadowHost,
+      composedPath: () => [shadowPassword, shadowHost],
+    });
+
+    // 5) 220+ char JWT in plain text input must be masked BEFORE 160-char truncation.
+    const longJwt =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." +
+      "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIiwic2NvcGUiOiJhZG1pbiB3cml0ZSBkZWxldGUiLCJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJhdWQiOiJsaW5nZXIifQ." +
+      "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    expect(longJwt.length).toBeGreaterThan(200);
+    onChange!({
+      target: makeEl({
+        tagName: "input",
+        attrs: { type: "text", name: "notes" },
+        value: longJwt,
+      }),
+    });
+
+    expect(emitted).toHaveLength(5);
+    for (const rawMsg of emitted) {
+      const parsed = parseBrowserDomHookMessage(rawMsg, nonce);
+      expect(parsed).not.toBeNull();
+      expect(parsed!.preMasked).toBe(true);
+      expect(parsed!.value).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+      expect(rawMsg).not.toContain("SuperSecret");
+      expect(rawMsg).not.toContain("eyJhbGciOiJIUzI1Ni");
+    }
   });
 });

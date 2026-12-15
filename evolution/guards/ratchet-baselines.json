@@ -131,12 +131,6 @@
     "teachtask-desktop:isolated-world-dom-observer-no-window-nonce",
     "teachtask-web:skill-markdown-and-dryrun-fence-sanitization"
   ],
-  "openkitchen_concurrency_and_teachtask_privacy_legacy_gaps": [
-    "openkitchen-daemon:takeover-and-frame-state-machine",
-    "openkitchen-daemon:teardown-lock-and-cancellable-watcher",
-    "teachtask-desktop:dom-hook-shadow-dom-and-pretrim-redaction",
-    "teachtask-desktop:recording-status-and-selectedtext-capture-guard",
-    "teachtask-privacy:url-hash-query-and-nul-secret-scrub"
-  ],
+  "openkitchen_concurrency_and_teachtask_privacy_legacy_gaps": [],
   "wave4_web_null_and_enum_crash_legacy_gaps": []
 }

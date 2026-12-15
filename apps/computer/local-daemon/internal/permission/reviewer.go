@@ -228,9 +228,6 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 			return Verdict{Decision: Allow}
 		}
 	}
-	if !perAppComputerGate && hasAutoReview && autoReviewOutcome.Decision == AutoReviewAllow && autoReviewOutcome.ExplicitAllow {
-		return Verdict{Decision: Allow}
-	}
 	switch request.Action.Tool {
 	case "Bash":
 		herdrDelegations, herdrUnread := HerdrDelegations(request.Action.Command)
@@ -283,6 +280,9 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 	}
 	reuseKey, reusable := GUIReuseKey(request.Action.Tool, request.Action.Input)
 	if !perAppComputerGate && reusable && r.reused(reuseKey) {
+		return Verdict{Decision: Allow}
+	}
+	if !perAppComputerGate && hasAutoReview && canHonorAutoReviewExplicitAllow(request, r.Environment.Workspace, autoReviewOutcome) {
 		return Verdict{Decision: Allow}
 	}
 	if r.LocalEvidence != nil && request.Evidence == nil && (LocalWriteTool(request.Action.Tool, request.Action.Input) || perAppComputerGate) {

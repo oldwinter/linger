@@ -7,6 +7,7 @@ import {
 import { operationHeaders, teamHubData } from "./http-client.js";
 import { inputIssue, invalidFlag, invalidInput } from "./input-issues.js";
 import {
+  assertSafeBriefingInputPath,
   BRIEFING_MUTATION_UNAVAILABLE_IN_TASK,
   type BriefingSchemas,
   briefingLine,
@@ -879,6 +880,9 @@ export const briefingSpeechCommandDefinitions: readonly CommandDefinition[] = [
       const inlineText = option(args, "--text");
       const textFile = option(args, "--text-file");
       oneOf(args, ["--text", "--text-file"]);
+      if (textFile !== undefined) {
+        await assertSafeBriefingInputPath(textFile, reader, "--text-file");
+      }
       const text = (
         inlineText ?? (await reader.text(textFile!, "--text-file"))
       ).trim();

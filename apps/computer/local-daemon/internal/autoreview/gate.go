@@ -459,10 +459,15 @@ func (g *Gate) Evaluate(ctx context.Context, req EvalRequest) Verdict {
 	}
 
 	// 8. Local small-model Auto-review (strictly 0-byte loopback egress) when ready.
-	// Runs whenever prefer_local_model is enabled and a loopback model is ready,
-	// evaluating natural-language personal rules and subtle prompt injections.
-	if reviewer != nil && cfg.LocalModel.PreferLocalModel {
-		if modelVerdict, target, err := reviewer.Review(ctx, cfg.LocalModel, req, class, rules); err == nil {
+	// Runs whenever prefer_local_model is enabled (or enterprise policy requires
+	// a local model) and a loopback model is ready, evaluating natural-language
+	// personal rules and subtle prompt injections.
+	if reviewer != nil && (cfg.LocalModel.PreferLocalModel || lock.RequireLocalModel) {
+		effectiveLocalCfg := cfg.LocalModel
+		if lock.RequireLocalModel {
+			effectiveLocalCfg.PreferLocalModel = true
+		}
+		if modelVerdict, target, err := reviewer.Review(ctx, effectiveLocalCfg, req, class, rules); err == nil {
 			verdict.Engine = EngineLocalModel
 			verdict.LocalZeroEgress = true
 			verdict.ModelID = target.ModelID
@@ -500,19 +505,21 @@ func (g *Gate) Evaluate(ctx context.Context, req EvalRequest) Verdict {
 				verdict.Rationale = nonEmpty(modelVerdict.Rationale, "Blocked by local Auto-review model.")
 				return finalize(verdict)
 			case DecisionAsk:
-				if autonomyState.AutoAllowed &&
-					modelVerdict.RiskTier != RiskHigh &&
-					modelVerdict.RiskTier != RiskIrreversible {
-					verdict.Decision = DecisionAllow
-					verdict.ReasonCode = "graduated_autonomy_local_verified"
-					verdict.Rationale = "Verified safe by local model and allowed via remembered graduated-autonomy rule."
-					return finalize(verdict)
-				}
+				// Never let graduated autonomy override an explicit local-model Ask warning.
 				verdict.Decision = DecisionAsk
 				verdict.ReasonCode = nonEmpty(modelVerdict.ReasonCode, "local_model_ask")
 				verdict.Rationale = nonEmpty(modelVerdict.Rationale, "Local Auto-review model requests confirmation.")
 				return finalize(verdict)
 			case DecisionAllow:
+				if class.RiskTier == RiskHigh || class.RiskTier == RiskIrreversible ||
+					modelVerdict.RiskTier == RiskHigh || modelVerdict.RiskTier == RiskIrreversible {
+					verdict.Decision = DecisionAsk
+					verdict.CanRemember = false
+					verdict.SuggestAutoAllow = false
+					verdict.ReasonCode = "high_risk_requires_human_confirmation"
+					verdict.Rationale = nonEmpty(modelVerdict.Rationale, "High-risk or irreversible action cannot be auto-allowed by the local model.")
+					return finalize(verdict)
+				}
 				verdict.Decision = DecisionAllow
 				verdict.ReasonCode = nonEmpty(modelVerdict.ReasonCode, "local_model_allow")
 				verdict.Rationale = nonEmpty(modelVerdict.Rationale, "Approved locally by small Auto-review model with zero cloud egress.")
@@ -522,18 +529,32 @@ func (g *Gate) Evaluate(ctx context.Context, req EvalRequest) Verdict {
 	}
 
 	// 9. Graceful deterministic fallback when no local small model is ready:
-	// Apply personal allow_automatically rule or remembered 3-run graduated autonomy.
-	if ruleMatch.Matched && ruleMatch.Rule.Action == RuleAllowAutomatically {
-		verdict.Decision = DecisionAllow
-		verdict.ReasonCode = "personal_rule_allow_auto"
-		verdict.Rationale = "Allowed by personal auto-allow rule: " + ruleMatch.Rule.Instruction
+	// Enterprise RequireLocalModel always fails closed to Ask when local-model
+	// evaluation failed or was unavailable.
+	if lock.RequireLocalModel {
+		verdict.Decision = DecisionAsk
+		verdict.EnterpriseLocked = true
+		verdict.CanRemember = false
+		verdict.SuggestAutoAllow = false
+		verdict.ReasonCode = "enterprise_local_model_required"
+		verdict.Rationale = "Organization policy requires a verified local Auto-review model; falling back to confirmation."
 		return finalize(verdict)
 	}
-	if autonomyState.AutoAllowed {
-		verdict.Decision = DecisionAllow
-		verdict.ReasonCode = "graduated_autonomy_allowed"
-		verdict.Rationale = "Allowed automatically via remembered rule for this action category."
-		return finalize(verdict)
+	// Apply personal allow_automatically rule or remembered 3-run graduated autonomy
+	// only for non-high/non-irreversible actions.
+	if class.RiskTier != RiskHigh && class.RiskTier != RiskIrreversible {
+		if ruleMatch.Matched && ruleMatch.Rule.Action == RuleAllowAutomatically {
+			verdict.Decision = DecisionAllow
+			verdict.ReasonCode = "personal_rule_allow_auto"
+			verdict.Rationale = "Allowed by personal auto-allow rule: " + ruleMatch.Rule.Instruction
+			return finalize(verdict)
+		}
+		if autonomyState.AutoAllowed {
+			verdict.Decision = DecisionAllow
+			verdict.ReasonCode = "graduated_autonomy_allowed"
+			verdict.Rationale = "Allowed automatically via remembered rule for this action category."
+			return finalize(verdict)
+		}
 	}
 
 	return finalize(verdict)

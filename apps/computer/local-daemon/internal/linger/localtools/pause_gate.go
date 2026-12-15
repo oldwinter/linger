@@ -27,6 +27,7 @@ type pauseGate struct {
 	maxPause    time.Duration
 	now         func() time.Time
 	revision    atomic.Uint64
+	waiters     atomic.Int32
 }
 
 func newPauseGate(maxPause time.Duration) *pauseGate {
@@ -151,15 +152,18 @@ func (g *pauseGate) Wait(ctx context.Context) (time.Duration, bool, error) {
 			elapsedInPause = now.Sub(g.pausedAt)
 		}
 		remaining := g.maxPause - g.totalPaused - elapsedInPause
-		g.mu.Unlock()
-
 		if remaining <= 0 {
+			g.mu.Unlock()
 			return waited, false, errPauseBudgetExceeded
 		}
+		g.waiters.Add(1)
+		g.mu.Unlock()
+
 		start := g.now()
 		timer := time.NewTimer(remaining)
 		select {
 		case <-ch:
+			g.waiters.Add(-1)
 			timer.Stop()
 			if d := g.now().Sub(start); d > 0 {
 				waited += d
@@ -175,12 +179,14 @@ func (g *pauseGate) Wait(ctx context.Context) (time.Duration, bool, error) {
 			}
 			resumedAny = true
 		case <-ctx.Done():
+			g.waiters.Add(-1)
 			timer.Stop()
 			if d := g.now().Sub(start); d > 0 {
 				waited += d
 			}
 			return waited, false, ctx.Err()
 		case <-timer.C:
+			g.waiters.Add(-1)
 			if d := g.now().Sub(start); d > 0 {
 				waited += d
 			}

@@ -60,6 +60,7 @@ type LocalModelReviewer struct {
 // so an endpoint can never bounce a local review request to an external host.
 func NewLocalModelReviewer(resolver LocalModelResolver) *LocalModelReviewer {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	return &LocalModelReviewer{
 		HTTPClient: &http.Client{
 			Transport: transport,
@@ -224,7 +225,9 @@ func (r *LocalModelReviewer) resolveTarget(ctx context.Context, cfg LocalModelCo
 // when no Linger-managed oMLX/PolyStrata model is already loaded.
 func ProbeLoopbackOllama(ctx context.Context, client *http.Client) (LoopbackModelTarget, bool) {
 	if client == nil {
-		client = &http.Client{Timeout: 350 * time.Millisecond}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		client = &http.Client{Timeout: 350 * time.Millisecond, Transport: transport}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 	defer cancel()
