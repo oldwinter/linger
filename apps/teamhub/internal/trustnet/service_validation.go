@@ -54,13 +54,13 @@ func verifyCloudInviteClaim(kp StaticKeypair, peerPub []byte, inv InviteRecord, 
 	if err := json.Unmarshal(plainClaim, &cp); err != nil {
 		return "", false
 	}
-	if strings.ToLower(strings.TrimSpace(cp.HostID)) != strings.ToLower(strings.TrimSpace(remote.ClaimedByHostID)) {
+	if !strings.EqualFold(strings.TrimSpace(cp.HostID), strings.TrimSpace(remote.ClaimedByHostID)) {
 		return "", false
 	}
 	if strings.TrimSpace(cp.PublicKey) != strings.TrimSpace(remote.ClaimedPublicKey) {
 		return "", false
 	}
-	if strings.ToLower(strings.TrimSpace(cp.InviteDigest)) != strings.ToLower(strings.TrimSpace(inv.InviteCodeHash)) {
+	if !strings.EqualFold(strings.TrimSpace(cp.InviteDigest), strings.TrimSpace(inv.InviteCodeHash)) {
 		return "", false
 	}
 	peerName := strings.TrimSpace(cp.DisplayName)

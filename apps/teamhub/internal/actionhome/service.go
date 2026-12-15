@@ -462,21 +462,13 @@ func (s *Service) ActOnTrackingItem(
 		if current.Revision != req.ExpectedRevision {
 			return httpapi.ActionHomeTrackingActionResponse{}, ErrConflict
 		}
-		nextStatus := current.Status
+		nextStatus := "open"
 		nextDueAt := current.DueAt
 		nextDueText := current.DueText
-		if req.Action == httpapi.ActionHomeTrackingActionKindReschedule {
-			nextStatus = "open"
+		if req.Action == httpapi.ActionHomeTrackingActionKindReschedule || (req.DueAt != nil && !req.DueAt.IsZero()) {
 			dueUTC := req.DueAt.UTC()
 			nextDueAt = &dueUTC
 			nextDueText = nil
-		} else {
-			nextStatus = "open"
-			if req.DueAt != nil && !req.DueAt.IsZero() {
-				dueUTC := req.DueAt.UTC()
-				nextDueAt = &dueUTC
-				nextDueText = nil
-			}
 		}
 		update := reminder.TrackingUpdate{
 			TrackingFields: reminder.TrackingFields{
