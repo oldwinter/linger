@@ -167,16 +167,13 @@ func (d *Daemon) executeSessionCompact(ctx context.Context, runtimeType, instruc
 				if releaseLocalModel != nil {
 					releaseLocalModel()
 				}
-				releasePre := d.acquireLocalModelUse("pi", modelID)
+				var acquired bool
+				releaseLocalModel, acquired = d.acquireLocalModelUseChecked("pi", modelID)
 				_, err = d.ensureLocalModel(prepareCtx, "pi", modelID)
-				if err == nil {
-					releasePost := d.acquireLocalModelUse("pi", modelID)
-					releaseLocalModel = func() {
-						releasePost()
-						releasePre()
-					}
-				} else {
-					releasePre()
+				if err == nil && !acquired {
+					releaseLocalModel = d.acquireLocalModelUse("pi", modelID)
+				} else if err != nil {
+					releaseLocalModel()
 					releaseLocalModel = nil
 				}
 			}

@@ -281,6 +281,17 @@ func (d *Daemon) isLocalModelStandby(runtimeType, model string) bool {
 type localModelUnloadGuard interface {
 	HasPendingUnload() bool
 	WaitPendingUnloads(ctx context.Context) error
+	AcquireUseChecked(piModel string) (func(), bool)
+}
+
+func (d *Daemon) acquireLocalModelUseChecked(runtimeType, model string) (func(), bool) {
+	if d.localModels == nil || runtimeType != "pi" {
+		return func() {}, false
+	}
+	if guard, ok := d.localModels.(localModelUnloadGuard); ok {
+		return guard.AcquireUseChecked(model)
+	}
+	return d.localModels.AcquireUse(model), true
 }
 
 // isLocalModelLoadedHealthy reports whether a Pi Runtime model_invoke with

@@ -109,6 +109,13 @@ func (l *Library) WaitPendingUnloads(ctx context.Context) error {
 // The returned release function is idempotent and updates lastUsedAt when the
 // final active lease for a model is released.
 func (l *Library) AcquireUse(piModel string) func() {
+	release, _ := l.AcquireUseChecked(piModel)
+	return release
+}
+
+// AcquireUseChecked acquires an active use lease like AcquireUse and reports
+// whether at least one non-unloading model was actually leased.
+func (l *Library) AcquireUseChecked(piModel string) (func(), bool) {
 	l.mu.Lock()
 	var ids []string
 	if piModel == "" {
@@ -161,7 +168,7 @@ func (l *Library) AcquireUse(piModel string) func() {
 		cancel()
 	}
 	if len(leased) == 0 {
-		return func() {}
+		return func() {}, false
 	}
 
 	var once sync.Once
@@ -196,7 +203,7 @@ func (l *Library) AcquireUse(piModel string) func() {
 				l.launchDeferredEngineUpgrade(item.action, item.overlayID)
 			}
 		})
-	}
+	}, true
 }
 
 // IsStandbyModel reports whether piModel names a catalog-eligible local
