@@ -458,7 +458,9 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
           updated_at: "2026-12-14T00:00:00Z",
         },
       ]),
-      submitSecureForm: vi.fn(
+      submitSecureForm: vi.fn<
+        NonNullable<DesktopCredentialVaultBridge["submitSecureForm"]>
+      >(
         () =>
           new Promise((_, reject) => {
             rejectFill = reject;

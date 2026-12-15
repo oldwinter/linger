@@ -50,7 +50,8 @@ function makeRoutine(
     updated_at: "2026-12-10T00:00:00Z",
     cadence: {
       kind: "daily",
-      time_of_day: "09:00",
+      hour: 9,
+      minute: 0,
       timezone: "UTC",
     },
     next_run_at: "2026-12-16T09:00:00Z",
@@ -253,7 +254,7 @@ describe("Wave 5 Automations & Routines regressions (#1354, #1355, #1540, #1366)
         kind: "direct",
         name: "DM",
         direct_peer: agents[0]!.actor,
-      } as TeamHubRoomListItem,
+      } as unknown as TeamHubRoomListItem,
     ];
 
     wrap(
@@ -341,7 +342,7 @@ describe("Wave 5 Automations & Routines regressions (#1354, #1355, #1540, #1366)
         client={runtime.client}
         mentionOptions={[]}
         onClose={() => {}}
-        onSaved={() => {}}
+        onSaved={async () => {}}
         roomId={ROOM_ID}
         tenantId={TENANT_ID}
       />,
@@ -361,7 +362,7 @@ describe("Wave 5 Automations & Routines regressions (#1354, #1355, #1540, #1366)
         client={runtime.client}
         mentionOptions={[]}
         onClose={() => {}}
-        onSaved={() => {}}
+        onSaved={async () => {}}
         roomId={ROOM_ID}
         routine={existing}
         tenantId={TENANT_ID}

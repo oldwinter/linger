@@ -767,7 +767,6 @@ describe("HelperCreateEditDialog", () => {
             <HelperCreateEditDialog
               editTarget={{
                 actorId: "actor-conv-1",
-                archived: false,
                 configurationRevision: 2,
                 description: "Monitor release health daily",
                 expectation: "Daily digest at 09:00",
@@ -833,7 +832,6 @@ describe("HelperCreateEditDialog", () => {
                 },
               ]}
               onClose={() => {}}
-              onOpenHelper={() => {}}
               tenantId="t-1"
             />
           </MemoryRouter>

@@ -274,14 +274,13 @@ function AgentLookAroundFocusCard({
                 {agent.actor.display_name}
               </h3>
               {config ? (
-                <StatusPill
-                  className="shrink-0"
-                  tone={config.enabled ? "success" : "neutral"}
-                >
-                  {config.enabled
-                    ? t(m.lookAroundEnabledBadge)
-                    : t(m.lookAroundDisabledBadge)}
-                </StatusPill>
+                <span className="shrink-0">
+                  <StatusPill tone={config.enabled ? "success" : "neutral"}>
+                    {config.enabled
+                      ? t(m.lookAroundEnabledBadge)
+                      : t(m.lookAroundDisabledBadge)}
+                  </StatusPill>
+                </span>
               ) : null}
             </div>
             {config ? (

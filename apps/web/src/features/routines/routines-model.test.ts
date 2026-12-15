@@ -131,7 +131,7 @@ describe("routines-model", () => {
       id: "r-paused-listener",
       enabled: false,
       cadence: undefined,
-      listener: { app: "github" },
+      listener: { app: "slack" },
       next_run_at: undefined,
     });
     const activeListener = makeRoutine({

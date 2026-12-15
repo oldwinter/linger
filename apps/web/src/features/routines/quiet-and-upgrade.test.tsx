@@ -371,7 +371,7 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
       event_upgrade_suggestion: {
         ...SAMPLE_SUGGESTION,
         source_label: null as unknown as string,
-        matched_target: undefined,
+        matched_target: undefined as unknown as string,
         wait_event_key: null as unknown as string,
       },
     });
