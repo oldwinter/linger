@@ -121,12 +121,15 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 	return items, rows.Err()
 }
 
+func invalidOptionalParentID(parentID *string) bool {
+	return parentID != nil && (*parentID == "" || invalidDocumentText(*parentID))
+}
+
 func (s *Service) CreateSharedFolder(ctx context.Context, input SharedFolderInput) (Placement, error) {
 	input.Name = strings.TrimSpace(input.Name)
 	if input.AccountID == "" || input.TenantID == "" ||
 		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) ||
-		(input.ParentID != nil && (*input.ParentID == "" || invalidDocumentText(*input.ParentID))) ||
-		!validFolderName(input.Name) {
+		invalidOptionalParentID(input.ParentID) || !validFolderName(input.Name) {
 		return Placement{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -169,8 +172,8 @@ func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFold
 	input.Name = strings.TrimSpace(input.Name)
 	if input.AccountID == "" || input.TenantID == "" || input.FolderID == "" ||
 		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.FolderID) ||
-		(input.ParentID != nil && (*input.ParentID == "" || invalidDocumentText(*input.ParentID))) ||
-		!folderUpdateNameValid(input.Name) || (input.Name == "" && input.ParentID == nil && !input.MoveToRoot) || (input.ParentID != nil && input.MoveToRoot) {
+		invalidOptionalParentID(input.ParentID) || !folderUpdateNameValid(input.Name) ||
+		(input.Name == "" && input.ParentID == nil && !input.MoveToRoot) || (input.ParentID != nil && input.MoveToRoot) {
 		return Placement{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -257,7 +260,7 @@ func (s *Service) DeleteSharedFolder(ctx context.Context, input DeleteSharedFold
 func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocumentInput) (Placement, error) {
 	if input.AccountID == "" || input.TenantID == "" || input.DocumentID == "" ||
 		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.DocumentID) ||
-		(input.ParentID != nil && (*input.ParentID == "" || invalidDocumentText(*input.ParentID))) ||
+		invalidOptionalParentID(input.ParentID) ||
 		(input.ParentID == nil && !input.MoveToRoot) || (input.ParentID != nil && input.MoveToRoot) {
 		return Placement{}, ErrInvalidInput
 	}
