@@ -54,8 +54,23 @@ export function terminalCurrentCwd(terminal: HerdrCoreTerminal): string {
 }
 
 export function reportsCodingAssistant(terminal?: HerdrCoreTerminal) {
-  return ["claude", "claude code", "claude-code", "codex", "pi"].includes(
-    terminal?.status?.app?.toLowerCase() ?? "",
+  const app = terminal?.status?.app?.toLowerCase();
+  if (app)
+    return ["claude", "claude code", "claude-code", "codex", "pi"].includes(
+      app,
+    );
+  const foreground = terminal?.foreground;
+  if (!foreground) return false;
+  if (["claude", "codex", "pi"].includes(foreground.name ?? "")) return true;
+  // Before the first status, native Claude can report a version number
+  // and Pi can report Node. Only match our exact shell launch form.
+  const argv = terminal?.argv;
+  return Boolean(
+    foreground.pid &&
+    foreground.pid === terminal?.pid &&
+    argv?.length === 3 &&
+    argv[1] === "-c" &&
+    /^(?:claude|pi) --session-id [a-f0-9-]{36}$/u.test(argv[2] ?? ""),
   );
 }
 

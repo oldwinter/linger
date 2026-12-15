@@ -17,6 +17,7 @@ import {
   sampleTerminal,
 } from "./terminal-test-fixtures";
 import type { HerdrCoreConversation, HerdrCoreTerminal } from "./types";
+import { reportsCodingAssistant } from "./tree";
 
 afterEach(cleanup);
 
@@ -86,6 +87,32 @@ function mount(kind = "permission", write = true) {
 }
 
 describe("terminal coding assistant conversations", () => {
+  it("recognizes the running launcher before the first status without relying on a pane title", () => {
+    const terminal = sampleTerminal({
+      address: "t2",
+      pid: 123,
+      name: "Claude Code",
+      argv: [
+        "sh",
+        "-c",
+        "claude --session-id 1c53c11d-af66-4edb-9293-01f40dc8f341",
+      ],
+      foreground: { pid: 123, name: "2.1.347" },
+    });
+    expect(reportsCodingAssistant(terminal)).toBe(true);
+    expect(
+      reportsCodingAssistant({
+        ...terminal,
+        foreground: { pid: 222, name: "zsh" },
+      }),
+    ).toBe(false);
+    expect(
+      reportsCodingAssistant({
+        ...terminal,
+        foreground: { pid: 222, name: "codex" },
+      }),
+    ).toBe(true);
+  });
   it("shows only projected content, formats cards and preserves open tools during refresh", async () => {
     const { client, rerender } = mount();
     const list = await screen.findByRole("list", { name: "Conversation" });

@@ -124,7 +124,10 @@ func terminalAgent(term Terminal) (string, string) {
 				argv = fg.Argv
 			}
 			agent = name
-		} else if name != "node" && name != "bun" && (term.Status == nil || term.Status.App == "") {
+		} else if name != "node" && name != "bun" &&
+			(term.PID == nil || int64(*term.PID) != int64(fg.PID)) {
+			// Native Claude installations can report a version as the
+			// executable name. Trust the launch argv only for the same PID.
 			agent, argv = "", nil
 		}
 	}
@@ -216,6 +219,7 @@ func openRollout(ctx context.Context, dir string, pid int32) string {
 	switch runtime.GOOS {
 	case "darwin":
 		cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-p", process, "-F0n")
+		hideSubprocessWindow(cmd)
 		out, err := cmd.Output()
 		if err != nil {
 			return ""

@@ -41,6 +41,16 @@ func TestConversationClaude(t *testing.T) {
 	if strings.Contains(string(data), "private") {
 		t.Fatal("non-display content escaped projection")
 	}
+	pid := uint32(101)
+	term.PID = &pid
+	term.Foreground = &Foreground{PID: 101, Name: "2.1.347", Cwd: cwd}
+	if ReadConversation(t.Context(), home, term) == nil {
+		t.Fatal("missed the native Claude executable launched under a version name")
+	}
+	term.Foreground.PID++
+	if ReadConversation(t.Context(), home, term) != nil {
+		t.Fatal("reused the launch command for a different foreground program")
+	}
 	term.Argv = []string{"claude"}
 	term.Foreground = &Foreground{PID: 102, Name: "claude"}
 	if ReadConversation(t.Context(), home, term) != nil {
