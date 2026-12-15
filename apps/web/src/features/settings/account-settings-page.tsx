@@ -489,7 +489,7 @@ function LiveAtmosphereSettingRow() {
       description={
         <span className="flex flex-col gap-1">
           <span>{t(liveAtmosphereMessages.hint)}</span>
-          <span className="text-[11px] text-muted-foreground/85">
+          <span className="text-[11px] text-muted-foreground">
             {`${phaseLabel} · ${sourceCaption} · ${t(liveAtmosphereMessages.offlineNotice)}`}
           </span>
         </span>

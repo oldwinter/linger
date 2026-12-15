@@ -160,7 +160,7 @@ export function VoiceCallSummaryCard({
       </div>
 
       {/* Collapsible Full Transcript */}
-      <div className="rounded-xl border border-app-border/75 bg-app-surface-soft/50">
+      <div className="rounded-xl border border-app-border bg-app-surface-soft">
         <div className="flex items-center justify-between gap-2 px-3 py-2">
           <button
             aria-expanded={showTranscript}
@@ -196,7 +196,7 @@ export function VoiceCallSummaryCard({
         </div>
         {showTranscript ? (
           <div
-            className="max-h-56 space-y-2 overflow-y-auto border-t border-app-border/70 px-3 py-2.5 text-xs"
+            className="max-h-56 space-y-2 overflow-y-auto border-t border-app-border px-3 py-2.5 text-xs"
             data-testid="voice-call-transcript-list"
           >
             {summary.transcript.map((entry) => (

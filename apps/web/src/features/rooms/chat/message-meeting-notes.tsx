@@ -177,7 +177,7 @@ export function MessageMeetingNotes({
               </div>
             );
           })}
-          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-app-border/70 pt-2.5">
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-app-border pt-2.5">
             {livePageDocId ? (
               <Link
                 className="inline-flex items-center gap-1.5 rounded-lg border border-app-border bg-app-surface-soft px-2.5 py-1 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"

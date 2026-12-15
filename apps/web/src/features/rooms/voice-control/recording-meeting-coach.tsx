@@ -237,7 +237,7 @@ export function RecordingMeetingCoach({
     >
       {/* Silent Local Capture Shield + Audio Source Switcher */}
       <div
-        className="rounded-xl border border-app-border bg-app-surface-soft/65 p-2.5"
+        className="rounded-xl border border-app-border bg-app-surface-soft p-2.5"
         data-testid="meeting-companion-source-bar"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -305,10 +305,10 @@ export function RecordingMeetingCoach({
       </div>
 
       {/* Collapsible Live Transcript Drawer inside Companion View */}
-      <div className="rounded-xl border border-app-border bg-app-surface/75">
+      <div className="rounded-xl border border-app-border bg-app-surface">
         <button
           aria-expanded={transcriptOpen}
-          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-app-ink transition-colors hover:bg-app-surface-soft/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-testid="meeting-companion-transcript-toggle"
           data-voice-risk="never"
           onClick={() => setTranscriptOpen((prev) => !prev)}

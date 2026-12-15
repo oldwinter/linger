@@ -489,7 +489,7 @@ export function ReplyRhythmToggle() {
   return (
     <div
       aria-label={t(m.rhythmLabel)}
-      className="inline-flex items-center rounded-full border border-app-border bg-app-surface-soft/80 p-0.5 text-[11px]"
+      className="inline-flex items-center rounded-full border border-app-border bg-app-surface-soft p-0.5 text-[11px]"
       data-testid="simple-reply-rhythm-toggle"
       role="group"
     >

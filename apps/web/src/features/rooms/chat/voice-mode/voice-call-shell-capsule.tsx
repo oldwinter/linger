@@ -68,12 +68,12 @@ export default function VoiceCallShellCapsule({
   return (
     <div
       aria-label={t(m.capsuleRegionLabel)}
-      className="flex shrink-0 items-center justify-center border-b border-app-border/80 bg-app-surface/90 px-3 py-1.5 backdrop-blur-sm"
+      className="flex shrink-0 items-center justify-center border-b border-app-border bg-app-surface px-3 py-1.5 backdrop-blur-sm"
       data-desktop-no-drag=""
       data-testid="voice-call-shell-capsule"
       role="region"
     >
-      <div className="flex max-w-full items-center gap-2 rounded-full border border-app-border bg-app-canvas/95 py-1 pl-2 pr-1.5 shadow-xs">
+      <div className="flex max-w-full items-center gap-2 rounded-full border border-app-border bg-app-canvas py-1 pl-2 pr-1.5 shadow-xs">
         <span className="relative flex items-center">
           <ActorAvatar
             actorId={assistantActorId}

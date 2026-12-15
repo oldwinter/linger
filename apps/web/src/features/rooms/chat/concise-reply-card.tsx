@@ -197,13 +197,13 @@ export function ConciseReplyCard({
                     });
             return (
               <div
-                className="overflow-hidden rounded-xl border border-app-border bg-app-surface/80"
+                className="overflow-hidden rounded-xl border border-app-border bg-app-surface"
                 data-concise-visual-kind={card.kind}
                 key={card.id}
               >
                 <button
                   aria-expanded={isOpen}
-                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-app-ink transition-colors hover:bg-app-surface-soft/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-app-ink transition-colors hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                   data-voice-risk="never"
                   onClick={() => toggleVisual(card.id)}
                   type="button"
@@ -272,7 +272,7 @@ export function ConciseReplyCard({
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           <button
             aria-expanded={false}
-            className="inline-flex items-center gap-1.5 rounded-full border border-app-border bg-app-surface-soft/75 px-2.5 py-1 text-xs font-medium text-app-muted transition-colors duration-150 hover:border-app-border-strong hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+            className="inline-flex items-center gap-1.5 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-1 text-xs font-medium text-app-muted transition-colors duration-150 hover:border-app-border-strong hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
             data-testid="concise-expand-button"
             data-voice-risk="never"
             onClick={() => setExpandedFull(true)}

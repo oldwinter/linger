@@ -151,10 +151,10 @@ export function VoicePackInstallDialog({
       title={t(m.packDialogTitle)}
     >
       <div
-        className="flex flex-col gap-3.5"
+        className="flex flex-col gap-3.5 px-5 pb-5"
         data-testid="voice-pack-install-dialog"
       >
-        <div className="flex items-start gap-2.5 rounded-xl border border-app-border bg-app-surface-soft/75 px-3.5 py-3 text-xs text-app-muted">
+        <div className="flex items-start gap-2.5 rounded-xl border border-app-border bg-app-surface-soft px-3.5 py-3 text-xs text-app-muted">
           <Icon
             className="mt-0.5 shrink-0 text-app-ink"
             icon={Shield01Icon}

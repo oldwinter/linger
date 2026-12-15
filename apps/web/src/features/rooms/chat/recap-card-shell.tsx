@@ -126,7 +126,7 @@ export function RecapActionRow({
   readonly text: string;
 }) {
   return (
-    <li className="flex items-start gap-2 rounded-xl border border-app-border/70 bg-app-canvas/60 px-2.5 py-2">
+    <li className="flex items-start gap-2 rounded-xl border border-app-border bg-app-canvas px-2.5 py-2">
       <input
         checked={checked}
         className="mt-0.5 size-3.5 shrink-0 cursor-pointer accent-current"
