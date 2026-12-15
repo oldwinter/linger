@@ -64,6 +64,8 @@ type HerdrCoreAttachTokenClaims struct {
 	Rows         int    `json:"rows"`
 	Observe      bool   `json:"observe"`
 	History      int    `json:"history"`
+	ClientCredit bool   `json:"client_credit,omitempty"`
+	SizeControl  bool   `json:"size_control,omitempty"`
 	Resumed      bool   `json:"resumed,omitempty"`
 	Exp          int64  `json:"exp"`
 }
@@ -1035,6 +1037,8 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		Observe:      observe,
 		History:      history,
 		Resumed:      resumed,
+		ClientCredit: params.ClientCredit != nil && *params.ClientCredit,
+		SizeControl:  params.SizeControl != nil && *params.SizeControl,
 		Exp:          time.Now().UTC().Add(herdrCoreAttachTokenTTL).Unix(),
 	}
 	a.serveHerdrCoreStream(c, claims)

@@ -1,0 +1,72 @@
+import { expect, it, vi } from "vitest";
+import { terminalRenderer } from "./terminal-webgl";
+import { terminalOutput } from "./terminal-output";
+
+const addons = vi.hoisted(
+  () => [] as { dispose: () => void; lose: () => void }[],
+);
+vi.mock("@xterm/addon-webgl", () => ({
+  WebglAddon: class {
+    dispose = vi.fn();
+    lose = () => {};
+    onContextLoss(fn: () => void) {
+      this.lose = fn;
+    }
+    constructor() {
+      addons.push(this);
+    }
+  },
+}));
+
+it("limits contexts to visible panes, releases slots and recovers a lost renderer", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("WebGL2RenderingContext", class {});
+  vi.stubGlobal("IntersectionObserver", undefined);
+  const term = { loadAddon: vi.fn() };
+  const views = Array.from({ length: 6 }, (_, i) =>
+    terminalRenderer(document.createElement("div"), term, i !== 5),
+  );
+  try {
+    await vi.dynamicImportSettled();
+    expect(addons).toHaveLength(4);
+    views[0]!.show(false);
+    await vi.dynamicImportSettled();
+    expect(addons[0]!.dispose).toHaveBeenCalledOnce();
+    expect(addons).toHaveLength(5);
+    addons[1]!.lose();
+    expect(addons[1]!.dispose).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.dynamicImportSettled();
+    expect(addons).toHaveLength(6);
+    addons[2]!.lose();
+    views[2]!.show(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(addons).toHaveLength(6);
+  } finally {
+    views.forEach((v) => v.dispose());
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+  for (const addon of addons) expect(addon.dispose).toHaveBeenCalledOnce();
+});
+
+it("accounts for each byte of coalesced bursts and never returns credit after disposal", () => {
+  const callbacks: Array<() => void> = [];
+  const write = vi.fn((_data: Uint8Array, parsed?: () => void) =>
+    callbacks.push(parsed!),
+  );
+  const output = terminalOutput({ write, resize: vi.fn() }, () => false);
+  const ack = vi.fn();
+  output.enqueue(new Uint8Array(32000), ack);
+  output.enqueue(new Uint8Array(64000), ack);
+  output.drain();
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(ack).not.toHaveBeenCalled();
+  callbacks.shift()!();
+  expect(ack).toHaveBeenCalledWith(96000);
+  output.enqueue(new Uint8Array(2), ack);
+  output.drain();
+  output.dispose();
+  callbacks.shift()!();
+  expect(ack).toHaveBeenCalledTimes(1);
+});

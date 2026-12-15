@@ -27,6 +27,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -78,9 +79,36 @@ import {
 import { terminalDisplayName } from "./tree";
 import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 import type { DesktopHerdrCoreApi, HerdrCoreTerminal } from "./types";
+import { recoverKept, useWorkbenchLayout } from "./workbench-layout";
 import { WorktreeDiffStepInView } from "./worktree-diff-view";
 
 const Xterm = lazy(() => import("./lazy-xterm-view"));
+
+function KeepBadge() {
+  const t = useT();
+  const id = useId();
+  return (
+    <>
+      <button
+        type="button"
+        className="shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground hover:bg-accent"
+        popoverTarget={id}
+        aria-describedby={id}
+        title={t(m.keepRecoveryHint)}
+      >
+        {t(m.keepRecovery)}
+      </button>
+      <div
+        id={id}
+        popover="auto"
+        className="app-popover-card m-auto max-w-xs p-3 text-xs"
+      >
+        {t(m.keepRecoveryHint)}
+      </div>
+    </>
+  );
+}
+
 export interface ListSelection {
   onSelect: (address: string) => void;
   selectedAddress: string | null;
@@ -189,6 +217,21 @@ export function TerminalWorkspace({
   const [draggingSplit, setDraggingSplit] = useState(false);
   const draggingSplitRef = useRef(false);
   const latestLayoutRef = useRef(layout);
+  useWorkbenchLayout(
+    client,
+    key,
+    coreId,
+    layout,
+    setLayout,
+    dialogOpen,
+    draggingSplit,
+  );
+  useEffect(() => {
+    if (coreId && !draggingSplit) {
+      const next = recoverKept(layout, coreId, terminals);
+      if (next !== layout) setLayout(next);
+    }
+  }, [coreId, layout, terminals, draggingSplit]);
   const action = useRef(false);
   const root = useRef<HTMLDivElement>(null);
   const appliedTargetKeyRef = useRef<string | null>(null);
@@ -1026,6 +1069,7 @@ export function TerminalWorkspace({
                   >
                     {term ? terminalDisplayName(term) : pane.address}
                   </button>
+                  {term?.keep ? <KeepBadge /> : null}
                   {!isCompactPaneHeader && workItem && onOpenWorkItem ? (
                     <button
                       className="max-w-24 truncate text-xs hover:underline"

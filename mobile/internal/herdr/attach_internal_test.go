@@ -43,3 +43,16 @@ func TestAttachClientSetModeDoesNotMutateObserveOnWriteError(t *testing.T) {
 		t.Fatal("expected pendingObserve to be cleared after writeControl failure")
 	}
 }
+
+func TestNegotiatedPaintPreservesPhonePreference(t *testing.T) {
+	a := &AttachClient{opts: AttachOptions{Cols: 52, Rows: 20}}
+	a.handleTextFrame([]byte(`{"type":"attached","size_control":true,"cols":130,"rows":48}`))
+	a.handleTextFrame([]byte(`{"type":"size_control","leads":false,"cols":120,"rows":32}`))
+	if !a.sizeControl || a.opts.Cols != 52 || a.opts.Rows != 20 || a.paintRows != 32 {
+		t.Fatal("remote grid replaced the phone preference")
+	}
+	a.handleTextFrame([]byte(`{"type":"attached","cols":80,"rows":24}`))
+	if a.sizeControl || a.opts.Cols != 80 || a.opts.Rows != 24 {
+		t.Fatal("legacy grid not restored")
+	}
+}

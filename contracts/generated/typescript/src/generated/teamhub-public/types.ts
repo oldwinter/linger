@@ -7022,7 +7022,7 @@ export interface paths {
     };
     /**
      * Upgrade to a binary PTY WebSocket attached to one herdr-core terminal.
-     * @description Authenticates the owner session, mints a short-lived signed attach token, and bridges the WebSocket to Node Services' independent binary PTY relay (/v1/herdr-core/attach). Binary frames carry raw PTY bytes; text frames carry JSON control messages (resize, mode, put, ping / attached, resize, status, put_result, closed, error, pong). While observe is true, client binary input and resize frames are rejected server-side.
+     * @description Authenticates the owner session, mints a short-lived signed attach token, and bridges the WebSocket to Node Services' independent binary PTY relay (/v1/herdr-core/attach). Binary frames carry raw PTY bytes; text frames carry JSON controls. When attached returns a positive credit_epoch, a client returns {type: credit, epoch, bytes} only after parsing binary output. Each new epoch resets the count. When attached confirms size_control, send display facts (fg, bg, cursor, cell, size) instead of resize and apply ordered size_control (cols, rows, leads) before paint. Legacy controls include resize, mode, focus, put, ping, status, put_result, closed, error and pong. While observe is true, client binary input and resize frames are rejected server-side.
      */
     get: operations["attachHerdrCoreTerminal"];
     put?: never;
@@ -39405,6 +39405,8 @@ export interface operations {
         rows?: number;
         observe?: boolean;
         history?: number;
+        client_credit?: boolean;
+        size_control?: boolean;
         resumed?: boolean;
       };
       header?: never;

@@ -21,6 +21,7 @@ export const FrameKind = {
   FOCUS: 4,
   FACTS: 5,
   AUTOMATIC_INPUT: 6,
+  SIZE_CONTROL: 7,
 } as const;
 
 export type FrameKindValue = (typeof FrameKind)[keyof typeof FrameKind];

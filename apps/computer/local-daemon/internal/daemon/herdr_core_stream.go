@@ -36,6 +36,8 @@ var herdrCoreStreamCloseTimeout = 250 * time.Millisecond
 
 type herdrCoreAttachRequest struct {
 	Events              bool   `json:"events"`
+	ClientCredit        bool   `json:"client_credit"`
+	SizeControl         bool   `json:"size_control"`
 	SessionID           string `json:"session_id"`
 	StreamPath          string `json:"stream_path"`
 	Address             string `json:"address"`
@@ -48,6 +50,10 @@ type herdrCoreAttachRequest struct {
 }
 
 type herdrCoreAttachBridge struct {
+	sizeControl bool
+	// Protected by mu. Zero epoch selects legacy credit on socket flush.
+	creditEpoch         uint64
+	outstanding         uint64
 	daemon              *Daemon
 	sessionID           string
 	connectionEpoch     uint64
@@ -127,7 +133,9 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 	if req.ResizeNotifications != nil {
 		resizeNotifications = *req.ResizeNotifications
 	}
+	viewer := d.herdrCoreViewer.Load()
 	attachParams := herdrcore.TerminalAttachParams{
+		SizeControl:         viewer && req.SizeControl,
 		Terminal:            req.Address,
 		Cols:                uint16(req.Cols),
 		Rows:                uint16(req.Rows),
@@ -188,6 +196,7 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 
 	sessionCtx, sessionCancel := context.WithCancel(connectionCtx)
 	bridge := &herdrCoreAttachBridge{
+		sizeControl:         attachParams.SizeControl,
 		daemon:              d,
 		sessionID:           req.SessionID,
 		connectionEpoch:     connectionEpoch,
@@ -202,6 +211,10 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		observe:             req.Observe,
 		cols:                effectiveCols,
 		rows:                effectiveRows,
+	}
+
+	if viewer && req.ClientCredit {
+		bridge.creditEpoch = 1
 	}
 
 	// Hold admissionMu across the draining check and stream registration so a
@@ -242,6 +255,8 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		"resumed":              req.Resumed,
 		"resize_notifications": attachSession.Result.ResizeNotifications,
 		"automatic_input":      attachSession.Result.AutomaticInput,
+		"credit_epoch":         bridge.creditEpoch,
+		"size_control":         attachSession.Result.SizeControl,
 	}); err != nil {
 		bridge.teardown("ws_write_failed")
 		d.unregisterHerdrCoreStream(req.SessionID, bridge)
@@ -417,6 +432,13 @@ func (b *herdrCoreAttachBridge) pumpPTYToWS() {
 			reason := "pty_closed"
 			if !errors.Is(err, io.EOF) {
 				reason = "pty_error"
+			} else if ev.Kind == herdrcore.FrameClose {
+				var frame struct {
+					Reason string `json:"reason"`
+				}
+				if json.Unmarshal(ev.Data, &frame) == nil && frame.Reason == "size_control_lost" {
+					reason = frame.Reason
+				}
 			}
 			b.sendClosed(reason)
 			return
@@ -426,27 +448,12 @@ func (b *herdrCoreAttachBridge) pumpPTYToWS() {
 			if len(ev.Data) == 0 {
 				continue
 			}
-			if err := b.writeBinary(ev.Data); err != nil {
+			if err := b.writeBinary(sess, ev.Data); err != nil {
 				return
 			}
-			// ManualCredit: replenish upstream credit only after the WS frame
-			// has been flushed, preserving bounded memory under backpressure.
-			if err := sess.SendCredit(uint32(len(ev.Data))); err != nil && !b.isReplaced(sess) {
+		case herdrcore.FrameResize, herdrcore.FrameSizeControl:
+			if err := b.writeGrid(sess, ev); err != nil {
 				return
-			}
-		case herdrcore.FrameResize:
-			b.mu.Lock()
-			b.cols = ev.Cols
-			b.rows = ev.Rows
-			b.mu.Unlock()
-			if b.resizeNotifications {
-				if err := b.writeJSON(map[string]any{
-					"type": "resize",
-					"cols": ev.Cols,
-					"rows": ev.Rows,
-				}); err != nil {
-					return
-				}
 			}
 		case herdrcore.FrameFacts:
 			b.handleFactsFrame(ev.Data)
@@ -497,6 +504,10 @@ func (b *herdrCoreAttachBridge) handleClientControl(payload []byte) {
 		return
 	}
 	switch header.Type {
+	case "credit":
+		b.handleCredit(payload)
+	case "facts":
+		b.handleViewerFacts(payload)
 	case "ping":
 		_ = b.writeJSON(map[string]any{"type": "pong"})
 	case "resize":
@@ -526,6 +537,11 @@ func (b *herdrCoreAttachBridge) handleClientControl(payload []byte) {
 		}
 		cols := uint16(msg.Cols)
 		rows := uint16(msg.Rows)
+		if sess.Result.SizeControl {
+			// An old resize racing the attach must not steal the grid.
+			_ = sess.SendFacts(herdrcore.ViewerFacts{Size: &herdrcore.InitialSize{Cols: cols, Rows: rows}})
+			return
+		}
 		if err := sess.Resize(cols, rows); err != nil {
 			_ = b.writeJSON(map[string]any{
 				"type":    "error",
@@ -603,6 +619,8 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 		return
 	}
 	currentObserve := b.observe
+	epoch := b.creditEpoch
+	negotiated := b.attach != nil && b.attach.Result.SizeControl
 	cols := b.cols
 	rows := b.rows
 	if reqCols >= 1 && reqCols <= herdrCoreMaxCols && reqRows >= 1 && reqRows <= herdrCoreMaxRows {
@@ -620,6 +638,8 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 			"observe":              nextObserve,
 			"resumed":              true,
 			"resize_notifications": b.resizeNotifications,
+			"credit_epoch":         epoch,
+			"size_control":         negotiated,
 		})
 		return
 	}
@@ -628,6 +648,7 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 	defer cancel()
 	newSess, err := b.daemon.herdrCore.AttachWithOptions(reattachCtx, herdrcore.TerminalAttachParams{
 		Terminal:            b.address,
+		SizeControl:         b.sizeControl,
 		Cols:                cols,
 		Rows:                rows,
 		Observe:             nextObserve,
@@ -655,6 +676,11 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 	}
 	oldSess := b.attach
 	b.attach = newSess
+	if epoch != 0 {
+		epoch++
+		b.creditEpoch = epoch
+		b.outstanding = 0
+	}
 	b.attachGate = gate
 	b.observe = nextObserve
 	if newSess.Result.Terminal.Cols > 0 {
@@ -684,6 +710,8 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 		"resumed":              true,
 		"resize_notifications": newSess.Result.ResizeNotifications,
 		"automatic_input":      newSess.Result.AutomaticInput,
+		"credit_epoch":         epoch,
+		"size_control":         newSess.Result.SizeControl,
 	})
 	b.mu.Lock()
 	if b.attachGate == gate {
@@ -823,15 +851,34 @@ func (b *herdrCoreAttachBridge) releaseWrite() {
 	<-b.wsWriteSem
 }
 
-func (b *herdrCoreAttachBridge) writeBinary(data []byte) error {
+func (b *herdrCoreAttachBridge) writeBinary(sess *herdrcore.AttachSession, data []byte) error {
 	if !b.acquireWrite() {
 		return websocket.ErrCloseSent
 	}
 	defer b.releaseWrite()
+	// Serialize the session check with the attached marker on the socket.
+	b.mu.Lock()
+	if b.attach != sess {
+		b.mu.Unlock()
+		return nil
+	}
+	manual := b.creditEpoch != 0
+	if manual {
+		b.outstanding += uint64(len(data))
+	}
+	b.mu.Unlock()
 	if err := b.ws.SetWriteDeadline(time.Now().Add(herdrCoreStreamWriteTimeout)); err != nil {
 		return err
 	}
-	return b.ws.WriteMessage(websocket.BinaryMessage, data)
+	if err := b.ws.WriteMessage(websocket.BinaryMessage, data); err != nil {
+		return err
+	}
+	if !manual {
+		if err := sess.SendCredit(uint32(len(data))); err != nil && !b.isReplaced(sess) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *herdrCoreAttachBridge) writeJSON(value any) error {

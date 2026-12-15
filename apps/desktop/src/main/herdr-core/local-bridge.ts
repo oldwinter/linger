@@ -1,3 +1,7 @@
+import {
+  HerdrViewerCredit,
+  viewerFacts,
+} from "@linger/service-kit/herdr-viewer";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import http, {
   type IncomingMessage,
@@ -97,6 +101,7 @@ export interface HerdrCoreLocalBridgeOptions {
 }
 
 interface AttachRpcResult {
+  readonly size_control?: boolean;
   readonly channel: number;
   readonly terminal: HerdrCoreTerminal;
   readonly resize_notifications?: boolean;
@@ -2508,6 +2513,14 @@ export class HerdrCoreLocalBridge {
     let switchingMode = false;
     let attaching = false;
     let pendingCredit = 0;
+    const clientCredit = query.get("client_credit") === "true";
+    const credit = new HerdrViewerCredit();
+    let requestSizeControl = false;
+    let sizeControl = false;
+    const viewerFlags = () => ({
+      ...(clientCredit ? { credit_epoch: credit.epoch } : {}),
+      ...(requestSizeControl ? { size_control: sizeControl } : {}),
+    });
     let pendingFrameBytes = 0;
     let inflightWsPuts = 0;
     let unsubscribeDrain: (() => void) | undefined;
@@ -2558,14 +2571,26 @@ export class HerdrCoreLocalBridge {
             return;
           }
           const written = ws.sendBinary(frame.payload);
-          if (written) {
+          if (clientCredit) {
+            credit.outstanding += frame.payload.length;
+          } else if (written) {
             session.sendCredit(frame.channel, frame.payload.length);
           } else {
             // Defer credit until the TCP write buffer drains to backpressure herdr-core.
             pendingCredit += frame.payload.length;
           }
         }
-      } else if (frame.kind === FrameKind.RESIZE) {
+      } else if (frame.kind === FrameKind.SIZE_CONTROL && sizeControl) {
+        const grid = decodeResizePayload(frame.payload);
+        if (frame.payload.length !== 5 || !grid?.cols || !grid.rows) return;
+        ({ cols, rows } = grid);
+        sendWsJson({
+          type: "size_control",
+          cols,
+          rows,
+          leads: Boolean(frame.payload[4]! & 1),
+        });
+      } else if (frame.kind === FrameKind.RESIZE && !sizeControl) {
         const size = decodeResizePayload(frame.payload);
         if (size) {
           cols = size.cols;
@@ -2582,14 +2607,21 @@ export class HerdrCoreLocalBridge {
             string,
             unknown
           >;
-          sendWsJson({ type: "status", ...facts });
+          sendWsJson({ ...facts, type: "status" });
         } catch {
           // Ignore non-JSON facts payload.
         }
       } else if (frame.kind === FrameKind.CLOSE) {
         if (!switchingMode) {
           activeChannel = null;
-          sendWsJson({ type: "closed", reason: "terminal_closed" });
+          let reason = "terminal_closed";
+          try {
+            const close = JSON.parse(frame.payload.toString("utf8"));
+            if (close?.reason === "size_control_lost") reason = close.reason;
+          } catch {
+            // Plain CLOSE frames have no payload.
+          }
+          sendWsJson({ type: "closed", reason });
           teardown();
         }
       }
@@ -2617,12 +2649,15 @@ export class HerdrCoreLocalBridge {
           history: params.isResumed ? 0 : history,
           resumed: params.isResumed,
           resize_notifications: true,
+          ...(requestSizeControl ? { size_control: true } : {}),
         });
         if (tornDown) {
           session.sendCloseChannel(result.channel);
           return;
         }
         activeChannel = result.channel;
+        sizeControl = requestSizeControl && result.size_control === true;
+        if (clientCredit) credit.reset(credit.epoch + 1);
         observe = params.nextObserve;
         cols = result.terminal?.cols ?? params.nextCols;
         rows = result.terminal?.rows ?? params.nextRows;
@@ -2630,6 +2665,7 @@ export class HerdrCoreLocalBridge {
         sendWsJson({
           type: "attached",
           terminal: result.terminal,
+          ...viewerFlags(),
           cols,
           rows,
           observe,
@@ -2695,6 +2731,34 @@ export class HerdrCoreLocalBridge {
             return;
           }
 
+          if (type === "credit") {
+            if (framedSession && activeChannel !== null) {
+              const bytes = credit.acknowledge(message);
+              if (bytes) framedSession.sendCredit(activeChannel, bytes);
+            }
+            return;
+          }
+          if (
+            type === "facts" ||
+            (type === "resize" && sizeControl && !observe)
+          ) {
+            const facts = viewerFacts(
+              type === "resize" ? { size: message } : message,
+            );
+            if (
+              sizeControl &&
+              facts &&
+              framedSession &&
+              activeChannel !== null
+            ) {
+              framedSession.sendFrame(
+                activeChannel,
+                FrameKind.FACTS,
+                Buffer.from(JSON.stringify(facts)),
+              );
+            }
+            return;
+          }
           if (type === "focus") {
             if (typeof message.focused !== "boolean") {
               sendWsJson({
@@ -2771,7 +2835,13 @@ export class HerdrCoreLocalBridge {
               return;
             }
             if (nextObserve === observe) {
-              sendWsJson({ type: "attached", cols, rows, observe });
+              sendWsJson({
+                type: "attached",
+                cols,
+                rows,
+                observe,
+                ...viewerFlags(),
+              });
               return;
             }
             const session = framedSession;
@@ -2905,33 +2975,40 @@ export class HerdrCoreLocalBridge {
       try {
         const { target } = await this.#resolveDialTarget();
         if (tornDown) return;
-        const { session } = await HerdrCoreFramedSession.connect(target, {
-          onFrame: (frame) => {
-            if (tornDown) return;
-            if (attaching) {
-              if (
-                pendingFrames.length < MAX_PENDING_ATTACH_FRAMES &&
-                pendingFrameBytes + frame.payload.length <=
-                  MAX_PENDING_ATTACH_BYTES
-              ) {
-                pendingFrames.push(frame);
-                pendingFrameBytes += frame.payload.length;
+        const { session, hello } = await HerdrCoreFramedSession.connect(
+          target,
+          {
+            onFrame: (frame) => {
+              if (tornDown) return;
+              if (attaching) {
+                if (
+                  pendingFrames.length < MAX_PENDING_ATTACH_FRAMES &&
+                  pendingFrameBytes + frame.payload.length <=
+                    MAX_PENDING_ATTACH_BYTES
+                ) {
+                  pendingFrames.push(frame);
+                  pendingFrameBytes += frame.payload.length;
+                }
+                return;
               }
-              return;
-            }
-            handleChannelFrame(session, frame);
+              handleChannelFrame(session, frame);
+            },
+            onClose: () => {
+              if (!tornDown) {
+                sendWsJson({ type: "closed", reason: "core_disconnected" });
+                teardown();
+              }
+            },
           },
-          onClose: () => {
-            if (!tornDown) {
-              sendWsJson({ type: "closed", reason: "core_disconnected" });
-              teardown();
-            }
-          },
-        });
+        );
         if (tornDown) {
           session.close();
           return;
         }
+        requestSizeControl =
+          query.get("size_control") === "true" &&
+          Array.isArray(hello.features) &&
+          hello.features.includes("size_control");
         framedSession = session;
         await attachOnSession(session, {
           nextObserve: initialObserve,

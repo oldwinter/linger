@@ -293,140 +293,190 @@ describe("Independent binary PTY attach WS relay", () => {
     }
   });
 
-  it("bridges binary PTY bytes, enforces observe=true server-side, and allows interactive mode after toggle", async () => {
-    const { connection, wsBase, waitForAttachToolCall } = await startHarness();
-    const claims = nextClaims({ observe: true });
-    const token = signHerdrCoreAttachToken(claims, SIGNING_KEY);
+  it.each([true, false])(
+    "bridges PTY bytes and controls with viewer negotiation %s",
+    async (negotiated) => {
+      const { connection, wsBase, waitForAttachToolCall } =
+        await startHarness();
+      const claims = nextClaims({
+        observe: true,
+        client_credit: true,
+        size_control: true,
+      });
+      const token = signHerdrCoreAttachToken(claims, SIGNING_KEY);
 
-    const clientWs = new WebSocket(
-      `${wsBase}${HERDR_CORE_CLIENT_ATTACH_PATH}?token=${encodeURIComponent(token)}`,
-    );
-    cleanups.push(async () => clientWs.close());
-    const clientQueue = makeQueue(clientWs);
-    await new Promise<void>((resolve, reject) => {
-      clientWs.once("open", () => resolve());
-      clientWs.once("error", reject);
-    });
+      const clientWs = new WebSocket(
+        `${wsBase}${HERDR_CORE_CLIENT_ATTACH_PATH}?token=${encodeURIComponent(token)}`,
+      );
+      cleanups.push(async () => clientWs.close());
+      const clientQueue = makeQueue(clientWs);
+      await new Promise<void>((resolve, reject) => {
+        clientWs.once("open", () => resolve());
+        clientWs.once("error", reject);
+      });
 
-    const attachCall = await waitForAttachToolCall();
-    expect(attachCall.arguments).toMatchObject({
-      session_id: claims.session_id,
-      stream_path: HERDR_CORE_DAEMON_STREAM_PATH,
-      address: "vps/t7",
-      cols: 120,
-      rows: 36,
-      observe: true,
-      history: 200,
-    });
+      const attachCall = await waitForAttachToolCall();
+      expect(attachCall.arguments).toMatchObject({
+        session_id: claims.session_id,
+        stream_path: HERDR_CORE_DAEMON_STREAM_PATH,
+        address: "vps/t7",
+        cols: 120,
+        rows: 36,
+        observe: true,
+        history: 200,
+        client_credit: true,
+        size_control: true,
+      });
 
-    // Daemon answers computer_tool attach and dials the independent stream path.
-    await connection.receive({
-      type: "executed",
-      kind: "computer_tool",
-      protocol_version: "2",
-      command_id: attachCall.command_id,
-      runner_id: attachCall.runner_id,
-      connection_epoch: attachCall.connection_epoch,
-      tenant_id: attachCall.tenant_id,
-      owner_actor_id: attachCall.owner_actor_id,
-      agent_id: attachCall.agent_id,
-      result: { status: "accepted", session_id: claims.session_id },
-    });
+      // Daemon answers computer_tool attach and dials the independent stream path.
+      await connection.receive({
+        type: "executed",
+        kind: "computer_tool",
+        protocol_version: "2",
+        command_id: attachCall.command_id,
+        runner_id: attachCall.runner_id,
+        connection_epoch: attachCall.connection_epoch,
+        tenant_id: attachCall.tenant_id,
+        owner_actor_id: attachCall.owner_actor_id,
+        agent_id: attachCall.agent_id,
+        result: { status: "accepted", session_id: claims.session_id },
+      });
 
-    const daemonWs = new WebSocket(
-      `${wsBase}${HERDR_CORE_DAEMON_STREAM_PATH}?session_id=${encodeURIComponent(claims.session_id)}`,
-      { headers: { authorization: `Bearer ${RUNNER_TOKEN}` } },
-    );
-    cleanups.push(async () => daemonWs.close());
-    const daemonQueue = makeQueue(daemonWs);
-    await new Promise<void>((resolve, reject) => {
-      daemonWs.once("open", () => resolve());
-      daemonWs.once("error", reject);
-    });
+      const daemonWs = new WebSocket(
+        `${wsBase}${HERDR_CORE_DAEMON_STREAM_PATH}?session_id=${encodeURIComponent(claims.session_id)}`,
+        { headers: { authorization: `Bearer ${RUNNER_TOKEN}` } },
+      );
+      cleanups.push(async () => daemonWs.close());
+      const daemonQueue = makeQueue(daemonWs);
+      await new Promise<void>((resolve, reject) => {
+        daemonWs.once("open", () => resolve());
+        daemonWs.once("error", reject);
+      });
 
-    // Daemon sends attached control message and raw PTY binary bytes.
-    daemonWs.send(
-      JSON.stringify({
+      const viewer = negotiated ? { credit_epoch: 1, size_control: true } : {};
+      // Daemon sends attached control message and raw PTY binary bytes.
+      daemonWs.send(
+        JSON.stringify({
+          type: "attached",
+          ...viewer,
+          address: "vps/t7",
+          cols: 120,
+          rows: 36,
+          observe: true,
+          resumed: false,
+        }),
+      );
+      const attachedFrame = await clientQueue.next();
+      expect(attachedFrame.isBinary).toBe(false);
+      expect(JSON.parse(attachedFrame.data.toString("utf8"))).toEqual({
         type: "attached",
+        ...viewer,
         address: "vps/t7",
         cols: 120,
         rows: 36,
         observe: true,
         resumed: false,
-      }),
-    );
-    const attachedFrame = await clientQueue.next();
-    expect(attachedFrame.isBinary).toBe(false);
-    expect(JSON.parse(attachedFrame.data.toString("utf8"))).toEqual({
-      type: "attached",
-      address: "vps/t7",
-      cols: 120,
-      rows: 36,
-      observe: true,
-      resumed: false,
-    });
+      });
 
-    const ptyOutput = Buffer.from("\u001b[32mready>\u001b[0m ", "utf8");
-    daemonWs.send(ptyOutput, { binary: true });
-    const outputFrame = await clientQueue.next();
-    expect(outputFrame.isBinary).toBe(true);
-    expect(outputFrame.data.equals(ptyOutput)).toBe(true);
+      const ptyOutput = Buffer.from("\u001b[32mready>\u001b[0m ", "utf8");
+      daemonWs.send(ptyOutput, { binary: true });
+      const outputFrame = await clientQueue.next();
+      expect(outputFrame.isBinary).toBe(true);
+      expect(outputFrame.data.equals(ptyOutput)).toBe(true);
 
-    // While observe=true, binary input and resize are rejected server-side.
-    clientWs.send(Buffer.from("ls\n", "utf8"), { binary: true });
-    const rejectedInput = await clientQueue.next();
-    expect(JSON.parse(rejectedInput.data.toString("utf8"))).toMatchObject({
-      type: "error",
-      code: "OBSERVE_ONLY",
-    });
+      const ack = { type: "credit", epoch: 1, bytes: ptyOutput.length };
+      clientWs.send(JSON.stringify({ ...ack, bytes: ack.bytes + 1 }));
+      clientWs.send(JSON.stringify({ ...ack, epoch: 2 }));
+      clientWs.send(JSON.stringify(ack));
+      clientWs.send(JSON.stringify(ack));
+      const facts = {
+        type: "facts",
+        cell: [14, 28],
+        fg: "#ABCDEF",
+        bg: "#000000",
+        cursor: "#ffffff",
+        size: { cols: 120, rows: 36 },
+      };
+      clientWs.send(JSON.stringify({ ...facts, cell: [0, 1] }));
+      clientWs.send(JSON.stringify(facts));
+      if (negotiated) {
+        expect(JSON.parse((await daemonQueue.next()).data.toString())).toEqual(
+          ack,
+        );
+        expect(JSON.parse((await daemonQueue.next()).data.toString())).toEqual(
+          facts,
+        );
+        const grid = {
+          type: "size_control",
+          cols: 100,
+          rows: 34,
+          leads: false,
+        };
+        daemonWs.send(JSON.stringify(grid));
+        expect(JSON.parse((await clientQueue.next()).data.toString())).toEqual(
+          grid,
+        );
+      }
+      // While observe=true, binary input and resize are rejected server-side.
+      clientWs.send(Buffer.from("ls\n", "utf8"), { binary: true });
+      const rejectedInput = await clientQueue.next();
+      expect(JSON.parse(rejectedInput.data.toString("utf8"))).toMatchObject({
+        type: "error",
+        code: "OBSERVE_ONLY",
+      });
 
-    clientWs.send(JSON.stringify({ type: "resize", cols: 100, rows: 30 }));
-    const rejectedResize = await clientQueue.next();
-    expect(JSON.parse(rejectedResize.data.toString("utf8"))).toMatchObject({
-      type: "error",
-      code: "OBSERVE_ONLY",
-    });
-    expect(daemonQueue.pendingCount()).toBe(0);
+      clientWs.send(JSON.stringify({ type: "resize", cols: 100, rows: 30 }));
+      const rejectedResize = await clientQueue.next();
+      expect(JSON.parse(rejectedResize.data.toString("utf8"))).toMatchObject({
+        type: "error",
+        code: "OBSERVE_ONLY",
+      });
+      expect(daemonQueue.pendingCount()).toBe(0);
 
-    // Ping is answered directly with pong.
-    clientWs.send(JSON.stringify({ type: "ping" }));
-    const pong = await clientQueue.next();
-    expect(JSON.parse(pong.data.toString("utf8"))).toEqual({ type: "pong" });
+      // Ping is answered directly with pong.
+      clientWs.send(JSON.stringify({ type: "ping" }));
+      const pong = await clientQueue.next();
+      expect(JSON.parse(pong.data.toString("utf8"))).toEqual({ type: "pong" });
 
-    // Switch to interactive mode with explicit viewport dimensions; mode, focus, resize, and binary input forward to daemon.
-    clientWs.send(
-      JSON.stringify({ type: "mode", observe: false, cols: 112, rows: 34 }),
-    );
-    const daemonMode = await daemonQueue.next();
-    expect(daemonMode.isBinary).toBe(false);
-    expect(JSON.parse(daemonMode.data.toString("utf8"))).toEqual({
-      type: "mode",
-      observe: false,
-      cols: 112,
-      rows: 34,
-    });
+      // Switch to interactive mode with explicit viewport dimensions; mode, focus, resize, and binary input forward to daemon.
+      clientWs.send(
+        JSON.stringify({ type: "mode", observe: false, cols: 112, rows: 34 }),
+      );
+      const daemonMode = await daemonQueue.next();
+      expect(daemonMode.isBinary).toBe(false);
+      expect(JSON.parse(daemonMode.data.toString("utf8"))).toEqual({
+        type: "mode",
+        observe: false,
+        cols: 112,
+        rows: 34,
+      });
 
-    clientWs.send(JSON.stringify({ type: "focus", focused: true }));
-    const daemonFocus = await daemonQueue.next();
-    expect(JSON.parse(daemonFocus.data.toString("utf8"))).toEqual({
-      type: "focus",
-      focused: true,
-    });
+      clientWs.send(JSON.stringify({ type: "focus", focused: true }));
+      const daemonFocus = await daemonQueue.next();
+      expect(JSON.parse(daemonFocus.data.toString("utf8"))).toEqual({
+        type: "focus",
+        focused: true,
+      });
 
-    clientWs.send(JSON.stringify({ type: "resize", cols: 100, rows: 30 }));
-    const daemonResize = await daemonQueue.next();
-    expect(JSON.parse(daemonResize.data.toString("utf8"))).toEqual({
-      type: "resize",
-      cols: 100,
-      rows: 30,
-    });
+      clientWs.send(JSON.stringify({ type: "resize", cols: 100, rows: 30 }));
+      const daemonResize = await daemonQueue.next();
+      expect(JSON.parse(daemonResize.data.toString("utf8"))).toEqual(
+        negotiated
+          ? { type: "facts", size: { cols: 100, rows: 30 } }
+          : {
+              type: "resize",
+              cols: 100,
+              rows: 30,
+            },
+      );
 
-    const userInput = Buffer.from("echo ok\r", "utf8");
-    clientWs.send(userInput, { binary: true });
-    const daemonInput = await daemonQueue.next();
-    expect(daemonInput.isBinary).toBe(true);
-    expect(daemonInput.data.equals(userInput)).toBe(true);
-  });
+      const userInput = Buffer.from("echo ok\r", "utf8");
+      clientWs.send(userInput, { binary: true });
+      const daemonInput = await daemonQueue.next();
+      expect(daemonInput.isBinary).toBe(true);
+      expect(daemonInput.data.equals(userInput)).toBe(true);
+    },
+  );
 
   it("rejects replayed tokens and unknown upgrade paths with HTTP errors", async () => {
     const { wsBase } = await startHarness();

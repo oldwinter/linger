@@ -40,6 +40,7 @@ import {
 } from "./tree";
 import type { HerdrCoreStatusResponse, HerdrCoreTerminal } from "./types";
 
+const parseCallbacks = vi.hoisted(() => [] as Array<() => void>);
 const xtermFits = vi.hoisted(() => vi.fn());
 const xtermWrites = vi.hoisted(() => [] as (Uint8Array | string)[]);
 const xtermResizes = vi.hoisted(
@@ -71,7 +72,8 @@ vi.mock("@xterm/xterm", () => {
       };
     }
     open() {}
-    write(data: Uint8Array | string) {
+    write(data: Uint8Array | string, parsed?: () => void) {
+      if (parsed) parseCallbacks.push(parsed);
       xtermWrites.push(data);
     }
     resize(cols: number, rows: number) {
@@ -127,6 +129,7 @@ afterEach(() => {
   xtermThemes.length = 0;
   xtermOnDataCb = null;
   FakeWebSocket.instances = [];
+  parseCallbacks.length = 0;
   delete document.documentElement.dataset.theme;
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   vi.useRealTimers();
@@ -189,7 +192,7 @@ describe("herdr-core API client", () => {
       resumed: true,
     });
     expect(wsUrl).toBe(
-      "wss://linger.example.com/api/v1/computers/comp-1/herdr-core/attach?address=vps%2Ft2&cols=100&rows=32&observe=true&history=200&resumed=true",
+      "wss://linger.example.com/api/v1/computers/comp-1/herdr-core/attach?address=vps%2Ft2&client_credit=true&size_control=true&cols=100&rows=32&observe=true&history=200&resumed=true",
     );
   });
 
@@ -855,6 +858,70 @@ describe("HerdrCoreWorkbench UI", () => {
 });
 
 describe("LazyXtermView interactive PTY attach", () => {
+  it("ACKs exactly parsed bytes and applies size control in stream order without reconnecting", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    const client = createMockClient();
+    const { rerender } = render(<LazyXtermView address="t1" client={client} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    act(() => {
+      ws.emitOpen();
+      ws.emitMessage(
+        JSON.stringify({
+          type: "attached",
+          credit_epoch: 1,
+          size_control: true,
+          observe: true,
+        }),
+      );
+      ws.emitMessage(new Uint8Array([65, 66, 67]).buffer);
+      ws.emitMessage(
+        JSON.stringify({
+          type: "size_control",
+          leads: false,
+          cols: 115,
+          rows: 38,
+        }),
+      );
+      ws.emitMessage(new Uint8Array([68, 69]).buffer);
+    });
+    const credits = () =>
+      ws.sent
+        .filter((data) => typeof data === "string")
+        .map((data) => JSON.parse(data))
+        .filter((data) => data.type === "credit");
+    expect(credits()).toEqual([]);
+    expect(xtermResizes).toHaveLength(0);
+    act(() => parseCallbacks.shift()!());
+    expect(credits()).toEqual([{ type: "credit", epoch: 1, bytes: 3 }]);
+    expect(xtermResizes).toEqual([{ cols: 115, rows: 38 }]);
+    rerender(<LazyXtermView address="t1" client={client} visible={false} />);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    act(() => {
+      ws.emitMessage(
+        JSON.stringify({
+          type: "attached",
+          credit_epoch: 2,
+          size_control: true,
+          observe: false,
+        }),
+      );
+      parseCallbacks.shift()!();
+    });
+    expect(credits()).toHaveLength(1);
+    vi.useFakeTimers();
+    act(() =>
+      ws.emitMessage(
+        JSON.stringify({ type: "closed", reason: "size_control_lost" }),
+      ),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(1_100));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
   it("defaults to observe mode, blocks typing until Take Over, streams PTY bytes, reconnects with resumed=true, and handles terminal.put", async () => {
     defineGlobalProperty(globalThis, "WebSocket", {
       configurable: true,

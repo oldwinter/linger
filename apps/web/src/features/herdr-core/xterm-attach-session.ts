@@ -8,6 +8,8 @@ import {
   terminalIdentity,
   writePreference,
 } from "./terminal-project";
+import { terminalOutput } from "./terminal-output";
+import { terminalRenderer } from "./terminal-webgl";
 import type {
   HerdrCoreAttachClientMessage,
   HerdrCoreAttachServerMessage,
@@ -34,7 +36,7 @@ export interface XtermLike {
   onWriteParsed?(callback: () => void): { dispose(): void };
   scrollToLine?(line: number): void;
   open(container: HTMLElement): void;
-  write(data: Uint8Array | string): void;
+  write(data: Uint8Array | string, parsed?: () => void): void;
   resize(cols: number, rows: number): void;
   focus(): void;
   loadAddon(addon: unknown): void;
@@ -44,6 +46,18 @@ export interface XtermLike {
 
 export interface FitAddonLike {
   fit(): void;
+  proposeDimensions?(): { cols: number; rows: number } | undefined;
+}
+
+export function preferredGrid(
+  fit: FitAddonLike | null,
+  term: XtermLike | null,
+) {
+  const preferred = fit?.proposeDimensions?.();
+  const size = preferred?.cols && preferred.rows ? preferred : term;
+  return size
+    ? { cols: Math.min(size.cols, 500), rows: Math.min(size.rows, 200) }
+    : undefined;
 }
 
 export interface SearchAddonLike {
@@ -82,6 +96,8 @@ export interface StartXtermAttachSessionOptions {
   readonly wsRef: RefObject<WebSocket | null>;
   readonly termRef: RefObject<XtermLike | null>;
   readonly fitRef: RefObject<FitAddonLike | null>;
+  readonly rendererRef: RefObject<ReturnType<typeof terminalRenderer> | null>;
+  readonly visibleRef: RefObject<boolean>;
   readonly searchAddonRef: RefObject<SearchAddonLike | null>;
   readonly scrollKey?: string;
   readonly focusRef: RefObject<boolean>;
@@ -110,9 +126,6 @@ export interface StartXtermAttachSessionOptions {
 }
 
 const MAX_RECONNECT_ATTEMPTS = 5;
-const MAX_WRITE_BYTES_PER_FRAME = 131_072;
-const KEYSTROKE_ECHO_FAST_WINDOW_MS = 150;
-const KEYSTROKE_ECHO_FAST_MAX_BYTES = 16_384;
 const RESIZE_DEBOUNCE_MS = 50;
 const WAKE_CHECK_INTERVAL_MS = 5_000;
 const WAKE_JUMP_THRESHOLD_MS = 15_000;
@@ -138,6 +151,8 @@ export function startXtermAttachSession(
     wsRef,
     termRef,
     fitRef,
+    rendererRef,
+    visibleRef,
     searchAddonRef,
     observeRef,
     focusRef,
@@ -164,7 +179,6 @@ export function startXtermAttachSession(
   let wakeInterval: number | null = null;
   let resizeTimer: number | null = null;
   let resizeRafId: number | null = null;
-  let flushRafId: number | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let themeObserver: MutationObserver | null = null;
   let mediaQuery: MediaQueryList | null = null;
@@ -184,11 +198,11 @@ export function startXtermAttachSession(
   let writeSub: { dispose(): void } | undefined;
   let scrollTimer: number | undefined;
   let restoring = Number(readPreference(scrollKey)) || 0;
-  let lastTypedAt = 0;
-  let inFrameWindow = false;
-  let pendingChunks: Uint8Array[] = [];
-  let pendingBytes = 0;
   let wasHidden = false;
+  let lastTypedAt = 0;
+  let output: ReturnType<typeof terminalOutput> | undefined;
+  let sizeControl: boolean | undefined;
+  let lastFacts = "";
   const textEncoder = new TextEncoder();
   const isMac = isApplePlatform();
 
@@ -199,87 +213,41 @@ export function startXtermAttachSession(
     }
   }
 
-  function flushPendingOutput(flushAll = false) {
-    flushRafId = null;
-    if (disposed || !term || pendingChunks.length === 0) {
-      inFrameWindow = false;
-      pendingChunks = [];
-      pendingBytes = 0;
-      return;
-    }
-    let takenBytes = 0;
-    let takeCount = 0;
-    for (let i = 0; i < pendingChunks.length; i += 1) {
-      const chunkLen = pendingChunks[i]!.byteLength;
-      if (
-        !flushAll &&
-        takeCount > 0 &&
-        takenBytes + chunkLen > MAX_WRITE_BYTES_PER_FRAME
-      ) {
-        break;
-      }
-      takenBytes += chunkLen;
-      takeCount += 1;
-    }
-    const batch = pendingChunks.splice(0, takeCount);
-    pendingBytes = Math.max(0, pendingBytes - takenBytes);
-    if (batch.length === 1) {
-      term.write(batch[0]!);
-    } else if (batch.length > 1) {
-      const merged = new Uint8Array(takenBytes);
-      let offset = 0;
-      for (const part of batch) {
-        merged.set(part, offset);
-        offset += part.byteLength;
-      }
-      term.write(merged);
-    }
+  function sendFacts() {
+    const ws = wsRef.current;
     if (
-      !disposed &&
-      pendingChunks.length > 0 &&
-      typeof window !== "undefined" &&
-      typeof window.requestAnimationFrame === "function"
-    ) {
-      inFrameWindow = true;
-      flushRafId = window.requestAnimationFrame(() =>
-        flushPendingOutput(false),
-      );
-    } else {
-      inFrameWindow = false;
-    }
-  }
-
-  function enqueueOutput(chunk: Uint8Array) {
-    if (disposed || chunk.byteLength === 0) return;
-    const now =
-      typeof performance !== "undefined" ? performance.now() : Date.now();
-    const hasRaf =
-      typeof window !== "undefined" &&
-      typeof window.requestAnimationFrame === "function";
-    // Leading-edge immediate write for idle/interactive single chunks (0ms echo),
-    // then coalesce burst chunks arriving within the same frame on rAF.
-    if (
-      !hasRaf ||
-      (pendingBytes === 0 &&
-        chunk.byteLength <= KEYSTROKE_ECHO_FAST_MAX_BYTES &&
-        (!inFrameWindow || now - lastTypedAt < KEYSTROKE_ECHO_FAST_WINDOW_MS))
-    ) {
-      term?.write(chunk);
-      if (hasRaf && !inFrameWindow) {
-        inFrameWindow = true;
-        flushRafId = window.requestAnimationFrame(() =>
-          flushPendingOutput(false),
-        );
-      }
+      !sizeControl ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN ||
+      !term ||
+      !hostEl?.clientWidth ||
+      !hostEl.clientHeight
+    )
       return;
-    }
-    pendingChunks.push(chunk);
-    pendingBytes += chunk.byteLength;
-    if (flushRafId === null) {
-      inFrameWindow = true;
-      flushRafId = window.requestAnimationFrame(() =>
-        flushPendingOutput(false),
-      );
+    const { foreground: fg, background: bg, cursor } = resolveXtermTheme();
+    const screen = hostEl
+      .querySelector(".xterm-screen")
+      ?.getBoundingClientRect();
+    const fitted = preferredGrid(fitAddon, null);
+    const scale = window.devicePixelRatio || 1;
+    const message = JSON.stringify({
+      type: "facts",
+      fg,
+      bg,
+      cursor,
+      ...(screen?.width && screen.height
+        ? {
+            cell: [
+              Math.max(1, Math.round((screen.width * scale) / term.cols)),
+              Math.max(1, Math.round((screen.height * scale) / term.rows)),
+            ] as [number, number],
+          }
+        : {}),
+      ...(fitted ? { size: fitted } : {}),
+    } satisfies HerdrCoreAttachClientMessage);
+    if (message !== lastFacts) {
+      ws.send(message);
+      lastFacts = message;
     }
   }
 
@@ -297,6 +265,10 @@ export function startXtermAttachSession(
   function runFitAndSync() {
     if (disposed || !fitAddon || !term) return;
     if (!hostEl?.clientWidth || !hostEl.clientHeight) return;
+    if (sizeControl) {
+      sendFacts();
+      return;
+    }
     const prevCols = term.cols;
     const prevRows = term.rows;
     try {
@@ -305,6 +277,7 @@ export function startXtermAttachSession(
       return;
     }
     if (
+      sizeControl === false &&
       !observeRef.current &&
       (term.cols !== lastSentCols ||
         term.rows !== lastSentRows ||
@@ -394,8 +367,9 @@ export function startXtermAttachSession(
   };
 
   const connect = (resumed: boolean) => {
-    const cols = term?.cols ?? initialSizeRef.current.cols;
-    const rows = term?.rows ?? initialSizeRef.current.rows;
+    sizeControl = undefined;
+    const { cols, rows } =
+      preferredGrid(fitAddon, term) ?? initialSizeRef.current;
     const url = client.buildAttachWsUrl({
       address,
       cols,
@@ -408,6 +382,10 @@ export function startXtermAttachSession(
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
+    let creditEpoch = 0;
+    let acknowledge: ((bytes: number) => void) | undefined;
+    const enqueueOutput = (chunk: Uint8Array) =>
+      output?.enqueue(chunk, acknowledge);
 
     ws.addEventListener("open", () => {
       if (disposed || terminalClosed || wsRef.current !== ws) return;
@@ -454,6 +432,31 @@ export function startXtermAttachSession(
       }
       onStatusRef.current?.(parsed);
       if (parsed.type === "attached") {
+        const epoch = parsed.credit_epoch ?? 0;
+        if (epoch !== creditEpoch) {
+          creditEpoch = epoch;
+          acknowledge =
+            epoch > 0 && Number.isSafeInteger(epoch)
+              ? (bytes) => {
+                  if (
+                    disposed ||
+                    wsRef.current !== ws ||
+                    ws.readyState !== WebSocket.OPEN ||
+                    creditEpoch !== epoch
+                  )
+                    return;
+                  ws.send(
+                    JSON.stringify({
+                      type: "credit",
+                      epoch,
+                      bytes,
+                    } satisfies HerdrCoreAttachClientMessage),
+                  );
+                }
+              : undefined;
+        }
+        sizeControl = parsed.size_control === true;
+        lastFacts = "";
         attempt = 0;
         setPhase("connected");
         if (typeof parsed.observe === "boolean") {
@@ -469,12 +472,26 @@ export function startXtermAttachSession(
         if (
           typeof parsed.cols === "number" &&
           typeof parsed.rows === "number" &&
-          parsed.observe !== false
+          parsed.observe !== false &&
+          !sizeControl
         ) {
-          term?.resize(parsed.cols, parsed.rows);
+          output?.resize(parsed.cols, parsed.rows);
         }
-      } else if (parsed.type === "resize") {
-        term?.resize(parsed.cols, parsed.rows);
+        if (sizeControl) {
+          sendFacts();
+          // A focus that raced an async mode switch belonged to the old channel.
+          if (
+            !observeRef.current &&
+            term?.textarea === document.activeElement &&
+            document.hasFocus()
+          )
+            focusHandler?.();
+        } else if (!observeRef.current) runFitAndSync();
+      } else if (
+        (parsed.type === "size_control" && sizeControl) ||
+        (parsed.type === "resize" && !sizeControl)
+      ) {
+        output?.resize(parsed.cols, parsed.rows);
       } else if (parsed.type === "put_result") {
         setUploading(false);
         if (parsed.ok === false || !parsed.path) {
@@ -489,7 +506,7 @@ export function startXtermAttachSession(
         setUploading(false);
         setErrorText(parsed.message);
       } else if (parsed.type === "closed") {
-        flushPendingOutput(true);
+        output?.drain();
         terminalClosed =
           !parsed.reason ||
           parsed.reason === "terminal_closed" ||
@@ -511,6 +528,7 @@ export function startXtermAttachSession(
     ws.addEventListener("close", () => {
       if (disposed || wsRef.current !== ws) return;
       clearPingWatchdog();
+      output?.drain();
       wsRef.current = null;
       setUploading(false);
       if (terminalClosed) {
@@ -822,6 +840,16 @@ export function startXtermAttachSession(
       }
 
       term = instance;
+      output = terminalOutput(
+        instance,
+        () => performance.now() - lastTypedAt < 150,
+      );
+      if (hostEl)
+        rendererRef.current = terminalRenderer(
+          hostEl,
+          instance,
+          visibleRef.current,
+        );
       if (scrollKey) {
         scrollSub = instance.onScroll?.(() => {
           window.clearTimeout(scrollTimer);
@@ -840,7 +868,10 @@ export function startXtermAttachSession(
       }
       fitAddon = fit;
       termRef.current = instance;
-      fitRef.current = fit;
+      fitRef.current = {
+        fit: runFitAndSync,
+        proposeDimensions: () => fit.proposeDimensions?.(),
+      };
       lastSentCols = instance.cols;
       lastSentRows = instance.rows;
 
@@ -850,6 +881,7 @@ export function startXtermAttachSession(
         const nextTheme = resolveXtermTheme();
         term.options.theme = nextTheme;
         setSurfaceBg(nextTheme.background);
+        sendFacts();
       };
       if (
         typeof MutationObserver !== "undefined" &&
@@ -984,15 +1016,15 @@ export function startXtermAttachSession(
     if (wakeInterval !== null) window.clearInterval(wakeInterval);
     if (resizeTimer !== null) window.clearTimeout(resizeTimer);
     if (resizeRafId !== null) window.cancelAnimationFrame(resizeRafId);
-    if (flushRafId !== null) window.cancelAnimationFrame(flushRafId);
     if (typeof window !== "undefined") {
       window.removeEventListener("online", handleOnline);
     }
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     }
-    pendingChunks = [];
-    pendingBytes = 0;
+    output?.dispose();
+    rendererRef.current?.dispose();
+    rendererRef.current = null;
     resizeObserver?.disconnect();
     themeObserver?.disconnect();
     if (mediaQuery && mediaListener) {

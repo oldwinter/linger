@@ -294,6 +294,7 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
 
     const term = sampleTerminal({
       address: "live-shell",
+      keep: true,
       cwd: "/workspace/linger",
       pid: 77,
     });
@@ -339,6 +340,9 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     await waitFor(() =>
       expect(document.querySelector(".xterm-helper-textarea")).not.toBeNull(),
     );
+    expect(
+      screen.getByRole("button", { name: "Auto-restart" }),
+    ).toHaveAccessibleDescription(/restore_screen.*OSC 7577/);
     const xtermInput = document.querySelector<HTMLTextAreaElement>(
       ".xterm-helper-textarea",
     )!;

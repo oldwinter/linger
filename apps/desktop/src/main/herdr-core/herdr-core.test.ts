@@ -45,6 +45,7 @@ import {
 import { acceptWebSocket, isValidWireCloseCode } from "./ws-server.js";
 
 function createInMemoryHerdrCore(options: {
+  readonly features?: string[];
   readonly onRpc?: (method: string, params: Record<string, unknown>) => unknown;
   readonly onClientFrame?: (frame: HerdrCoreFrame) => void;
 }) {
@@ -81,6 +82,7 @@ function createInMemoryHerdrCore(options: {
             result: {
               generation: 1,
               framed: wantFramed,
+              features: options.features,
               version: "0.1.21",
               core: { id: "core-test-1", name: "test-host" },
             },
@@ -651,6 +653,108 @@ describe("HerdrCoreLocalBridge HTTP, put limits, observe enforcement, and Compan
       expect(tooLarge.status).toBe(413);
       expect(tooLarge.code).toBe("PAYLOAD_TOO_LARGE");
     }
+  });
+
+  it("holds core credit until the parser ACK and relays ordered grid changes without a resize claim", async () => {
+    let channel = 0;
+    const mock = createInMemoryHerdrCore({
+      features: ["size_control"],
+      onRpc: (method, params) => {
+        if (method === "terminal.attach")
+          return {
+            channel: ++channel,
+            size_control: params.size_control,
+            terminal: { cols: 80, rows: 24 },
+          };
+      },
+    });
+    const bridge = new HerdrCoreLocalBridge({
+      dialTargetOverride: () => ({ connectTransport: mock.connectTransport }),
+      log: silentLog,
+    });
+    const port = await bridge.start();
+    cleanups.push(() => bridge.stop());
+    const ws = await openRawWsClient({
+      port,
+      path: `/herdr-core/attach?address=t1&observe=false&client_credit=true&size_control=true&token=${encodeURIComponent(bridge.token())}`,
+    });
+    cleanups.push(async () => ws.close());
+    const control = async (key: string) =>
+      JSON.parse(
+        (
+          await ws.waitForMessage(
+            (m) => m.kind === "text" && m.data.toString().includes(key),
+          )
+        ).data.toString(),
+      );
+    expect(await control('"attached"')).toMatchObject({
+      credit_epoch: 1,
+      size_control: true,
+    });
+    mock.pushServerFrame(
+      1,
+      FrameKind.SIZE_CONTROL,
+      Buffer.from([44, 1, 27, 0, 1]),
+    );
+    mock.pushServerFrame(1, FrameKind.DATA, Buffer.from("abc"));
+    expect(await control('"leads"')).toEqual({
+      type: "size_control",
+      cols: 300,
+      rows: 27,
+      leads: true,
+    });
+    await ws.waitForMessage((m) => m.kind === "binary");
+    const send = (value: unknown) => ws.sendText(JSON.stringify(value));
+    send({ type: "credit", epoch: 1, bytes: 4 });
+    send({ type: "credit", epoch: 0, bytes: 3 });
+    send({ type: "facts", cell: [1, 0] });
+    const facts = {
+      fg: "#123456",
+      bg: "#abcdef",
+      cursor: "#000000",
+      cell: [10, 20],
+      size: { cols: 80, rows: 30 },
+    };
+    send({ type: "facts", ...facts });
+    await vi.waitFor(() =>
+      expect(mock.receivedFrames.some((f) => f.kind === FrameKind.FACTS)).toBe(
+        true,
+      ),
+    );
+    const credits = () =>
+      mock.receivedFrames.filter((f) => f.kind === FrameKind.CREDIT);
+    expect(credits()).toHaveLength(0);
+    expect(
+      mock.receivedFrames
+        .filter((f) => f.kind === FrameKind.FACTS)
+        .map((f) => JSON.parse(f.payload.toString())),
+    ).toEqual([facts]);
+    send({ type: "credit", epoch: 1, bytes: 3 });
+    send({ type: "credit", epoch: 1, bytes: 3 });
+    send({ type: "mode", observe: true });
+    expect(await control('"credit_epoch":2')).toMatchObject({
+      size_control: true,
+    });
+    mock.pushServerFrame(2, FrameKind.DATA, Buffer.from("xyz"));
+    send({ type: "credit", epoch: 1, bytes: 3 });
+    send({ type: "ping" });
+    await control('"pong"');
+    expect(
+      credits().map((f) => [f.channel, decodeCreditPayload(f.payload)]),
+    ).toEqual([[1, 3]]);
+    send({ type: "credit", epoch: 2, bytes: 3 });
+    await vi.waitFor(() => expect(credits()).toHaveLength(2));
+    mock.pushServerFrame(
+      2,
+      FrameKind.CLOSE,
+      Buffer.from('{"reason":"size_control_lost"}'),
+    );
+    expect(await control('"closed"')).toMatchObject({
+      reason: "size_control_lost",
+    });
+    expect(mock.receivedFrames.some((f) => f.kind === FrameKind.RESIZE)).toBe(
+      false,
+    );
   });
 
   it("serves authenticated REST APIs, enforces put limit, and enforces WS observe/take-over", async () => {

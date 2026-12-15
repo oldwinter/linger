@@ -2,8 +2,10 @@ package herdrcore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 )
 
@@ -20,10 +22,11 @@ type AttachOptions struct {
 
 // AttachEvent is one framed event received from a live attached terminal.
 type AttachEvent struct {
-	Kind FrameKind
-	Data []byte
-	Cols uint16
-	Rows uint16
+	Leads bool
+	Kind  FrameKind
+	Data  []byte
+	Cols  uint16
+	Rows  uint16
 }
 
 // AttachSession bridges bidirectional framed PTY I/O, resize, focus, flow
@@ -77,6 +80,7 @@ func (f *FramedConn) AttachWithOptions(ctx context.Context, params TerminalAttac
 	if params.Cols == 0 || params.Rows == 0 {
 		return nil, errors.New("attach cols and rows must be positive")
 	}
+	params.SizeControl = params.SizeControl && slices.Contains(f.hello.Features, "size_control")
 	var result AttachResult
 	if err := f.Call(ctx, "terminal.attach", params, &result); err != nil {
 		return nil, err
@@ -84,6 +88,7 @@ func (f *FramedConn) AttachWithOptions(ctx context.Context, params TerminalAttac
 	if result.Channel == ControlChannel {
 		return nil, errors.New("herdr-core returned control channel for attach")
 	}
+	result.SizeControl = params.SizeControl && result.SizeControl
 	channel := f.registerChannel(result.Channel)
 	return &AttachSession{
 		Result:     result,
@@ -151,6 +156,15 @@ func (s *AttachSession) decodeAttachFrame(frame Frame) (AttachEvent, error) {
 			_ = s.SendCredit(uint32(len(frame.Payload)))
 		}
 		return AttachEvent{Kind: FrameData, Data: frame.Payload}, nil
+	case FrameSizeControl:
+		if !s.Result.SizeControl || len(frame.Payload) != 5 {
+			return AttachEvent{}, errors.New("invalid size control frame")
+		}
+		cols, rows, _ := DecodeResize(frame.Payload[:4])
+		if cols == 0 || rows == 0 {
+			return AttachEvent{}, errors.New("invalid size control grid")
+		}
+		return AttachEvent{Kind: FrameSizeControl, Cols: cols, Rows: rows, Leads: frame.Payload[4]&1 != 0}, nil
 	case FrameResize:
 		cols, rows, err := DecodeResize(frame.Payload)
 		if err != nil {
@@ -254,6 +268,26 @@ func (s *AttachSession) Resize(cols, rows uint16) error {
 		Kind:    FrameResize,
 		Payload: EncodeResize(cols, rows),
 	})
+}
+
+// ViewerFacts carries display metrics and a non-claiming preferred grid.
+type ViewerFacts struct {
+	Display
+	Size *InitialSize `json:"size,omitempty"`
+}
+
+// SendFacts never claims leadership, unlike a legacy RESIZE frame.
+func (s *AttachSession) SendFacts(facts ViewerFacts) error {
+	select {
+	case <-s.closedChan:
+		return io.ErrClosedPipe
+	default:
+	}
+	payload, err := json.Marshal(facts)
+	if err != nil {
+		return err
+	}
+	return s.conn.WriteFrame(Frame{Channel: s.Result.Channel, Kind: FrameFacts, Payload: payload})
 }
 
 // SetFocus sends a FrameFocus notification to the attached terminal.

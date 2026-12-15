@@ -34300,12 +34300,14 @@ type sessionCookieContextKey string
 
 // AttachHerdrCoreTerminalParams defines parameters for AttachHerdrCoreTerminal.
 type AttachHerdrCoreTerminalParams struct {
-	Address string `form:"address" json:"address"`
-	Cols    *int   `form:"cols,omitempty" json:"cols,omitempty"`
-	Rows    *int   `form:"rows,omitempty" json:"rows,omitempty"`
-	Observe *bool  `form:"observe,omitempty" json:"observe,omitempty"`
-	History *int   `form:"history,omitempty" json:"history,omitempty"`
-	Resumed *bool  `form:"resumed,omitempty" json:"resumed,omitempty"`
+	Address      string `form:"address" json:"address"`
+	Cols         *int   `form:"cols,omitempty" json:"cols,omitempty"`
+	Rows         *int   `form:"rows,omitempty" json:"rows,omitempty"`
+	Observe      *bool  `form:"observe,omitempty" json:"observe,omitempty"`
+	History      *int   `form:"history,omitempty" json:"history,omitempty"`
+	ClientCredit *bool  `form:"client_credit,omitempty" json:"client_credit,omitempty"`
+	SizeControl  *bool  `form:"size_control,omitempty" json:"size_control,omitempty"`
+	Resumed      *bool  `form:"resumed,omitempty" json:"resumed,omitempty"`
 }
 
 // GetHerdrCoreDocParams defines parameters for GetHerdrCoreDoc.

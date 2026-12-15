@@ -36,6 +36,8 @@ const (
 	FrameFacts FrameKind = 5
 	// FrameAutomaticInput carries automated input bytes when AttachResult.AutomaticInput is true.
 	FrameAutomaticInput FrameKind = 6
+	// FrameSizeControl precedes paint and carries the effective grid and leadership bit.
+	FrameSizeControl FrameKind = 7
 )
 
 // Frame is one wire frame on a framed herdr-core connection.

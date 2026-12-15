@@ -99,6 +99,10 @@ info:
     daemon stream sessions initiated via computer_tool attach, bridged to
     /v1/herdr-core/attach for clients holding a TeamHub-signed attach token)
     so raw binary terminal throughput never stalls the control-plane channel.
+    With herdr_core_viewer_v1 in service_features, the daemon can confirm
+    client_credit with an attached credit_epoch and size_control after core
+    negotiation. Only these confirmed streams use post-parse credit ACKs
+    or viewer facts and ordered size_control markers, respectively.
     execute with kind local_models acts on the Computer's localmodels
     library (download, cancel, load with unload_first, unload, remove, or
     refresh). The Computer answers executed with outcome accepted or refused

@@ -366,6 +366,7 @@ type Daemon struct {
 	// herdrCoreStatusKind holds whether the current Agent Service declared
 	// serviceFeatureHerdrCoreStatusKind in its welcome.
 	herdrCoreStatusKind atomic.Bool
+	herdrCoreViewer     atomic.Bool
 	// windowsGitBashFeature holds whether the current Agent Service declared
 	// serviceFeatureWindowsGitBash in its welcome.
 	windowsGitBashFeature atomic.Bool

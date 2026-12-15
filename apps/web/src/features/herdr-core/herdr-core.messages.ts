@@ -1,6 +1,9 @@
 import { defineMessages } from "@/i18n/messages";
 
 export const herdrCoreMessages = defineMessages("herdrCore", {
+  keepRecovery: "Auto-restart",
+  keepRecoveryHint:
+    "Keep is on. Screen history returns when restore_screen is enabled. Supported agents can resume with OSC 7577.",
   newShell: "New shell tab (Ctrl+B, C)",
   sideBySide: "Split left and right (Ctrl+B, %)",
   stacked: 'Split top and bottom (Ctrl+B, ")',
