@@ -3,6 +3,7 @@ import {
   Clock01Icon,
   Layers01Icon,
   ListViewIcon,
+  MagicWand01Icon,
   PlusSignIcon,
   RefreshIcon,
   Search01Icon,
@@ -20,7 +21,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -55,6 +56,13 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { resolveHelperProfile } from "@/features/helpers/profile";
+import {
+  teachTaskEntryMessages,
+  useOptionalTeachTask,
+} from "@/features/teach-task/entry";
+import { consumeTeachTaskAutomationPrefill } from "@/features/teach-task/teach-task-storage";
+import { teachTaskMessages } from "@/features/teach-task/teach-task.messages";
+import type { TeachTaskAutomationPrefill } from "@/features/teach-task/types";
 import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
 import { RoutineListRow } from "./routine-list-row";
 import { RoutineRunsDrawer } from "./routine-runs-drawer";
@@ -92,7 +100,11 @@ const LazyAutomationsLookAroundTab = lazy(
 type DialogState =
   | null
   | { readonly kind: "pick-target" }
-  | { readonly kind: "create"; readonly room: TeamHubRoomListItem }
+  | {
+      readonly kind: "create";
+      readonly room: TeamHubRoomListItem;
+      readonly teachPrefill?: TeachTaskAutomationPrefill;
+    }
   | { readonly kind: "edit"; readonly routine: TeamHubScheduledRoutine };
 
 const UNDO_TOAST_DURATION_MS = 5_000;
@@ -139,6 +151,8 @@ function releaseRowLock(
 
 export function RoutinesPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const teachTask = useOptionalTeachTask();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const t = useT();
@@ -196,6 +210,51 @@ export function RoutinesPage() {
   const routinesQuery = useQuery(tenantRoutinesQueryOptions(client, tenantId));
   const roomsQuery = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
+
+  const teachPrefillFlag = searchParams.get("teachTaskPrefill");
+  const consumedTeachPrefillRef = useRef(false);
+  useEffect(() => {
+    if (!teachPrefillFlag) {
+      consumedTeachPrefillRef.current = false;
+      return;
+    }
+    if (consumedTeachPrefillRef.current || roomsQuery.isPending) return;
+    const availableRooms = selectableCreationRooms(
+      roomsQuery.data?.items ?? [],
+    );
+    if (availableRooms.length === 0) return;
+    const prefill = consumeTeachTaskAutomationPrefill(tenantId);
+    consumedTeachPrefillRef.current = true;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("teachTaskPrefill");
+    setSearchParams(nextParams, { replace: true });
+    if (!prefill) return;
+    const matchedRoom =
+      (prefill.preferredRoomId
+        ? availableRooms.find((room) => room.id === prefill.preferredRoomId)
+        : undefined) ??
+      (prefill.targetAgentActorId
+        ? availableRooms.find(
+            (room) =>
+              room.kind === "direct" &&
+              room.direct_peer?.id === prefill.targetAgentActorId,
+          )
+        : undefined) ??
+      availableRooms[0]!;
+    setSectionTab("automations");
+    setDialogState({
+      kind: "create",
+      room: matchedRoom,
+      teachPrefill: prefill,
+    });
+  }, [
+    roomsQuery.data?.items,
+    roomsQuery.isPending,
+    searchParams,
+    setSearchParams,
+    teachPrefillFlag,
+    tenantId,
+  ]);
 
   const routines = useMemo(
     () =>
@@ -629,6 +688,19 @@ export function RoutinesPage() {
                   size={14}
                 />
               </Button>
+              {teachTask ? (
+                <Button
+                  data-testid="teach-task-automations-entry"
+                  onClick={() => teachTask.openStudio({ entry: "automations" })}
+                  size="default"
+                  title={t(teachTaskEntryMessages.automationsEntryTooltip)}
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={MagicWand01Icon} size={14} />
+                  <span>{t(teachTaskEntryMessages.actionLabel)}</span>
+                </Button>
+              ) : null}
               <Button
                 data-testid="global-new-routine-button"
                 disabled={creationRooms.length === 0 && !roomsQuery.isPending}
@@ -965,10 +1037,40 @@ export function RoutinesPage() {
       {dialogState?.kind === "create" ? (
         <RoutineDialog
           client={client}
-          mentionActorId={
-            dialogState.room.kind === "direct"
-              ? dialogState.room.direct_peer?.id
+          initialPrefill={
+            dialogState.teachPrefill
+              ? {
+                  name: dialogState.teachPrefill.skillTitle,
+                  instruction: dialogState.teachPrefill.instruction,
+                  mode: dialogState.teachPrefill.recommendedMode,
+                  banner: (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        {t(teachTaskMessages.automationPrefillBanner, {
+                          passes: dialogState.teachPrefill.passedDryRunCount,
+                          title: dialogState.teachPrefill.skillTitle,
+                        })}
+                      </span>
+                      <button
+                        className="shrink-0 font-medium underline underline-offset-2 hover:text-foreground"
+                        onClick={() => {
+                          setDialogState(null);
+                          setSectionTab("webhooks");
+                        }}
+                        type="button"
+                      >
+                        {t(teachTaskMessages.automationPrefillOpenWebhooks)}
+                      </button>
+                    </div>
+                  ),
+                }
               : undefined
+          }
+          mentionActorId={
+            dialogState.teachPrefill?.targetAgentActorId ??
+            (dialogState.room.kind === "direct"
+              ? dialogState.room.direct_peer?.id
+              : undefined)
           }
           mentionOptions={dialogMentionOptions}
           onClose={() => setDialogState(null)}

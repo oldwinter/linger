@@ -1,6 +1,7 @@
 import {
   BubbleChatLockIcon,
   JudgeIcon,
+  MagicWand01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -35,7 +36,12 @@ import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { BrandMark } from "@/components/ui/brand-mark";
+import { Icon } from "@/components/ui/icon";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
+import {
+  teachTaskEntryMessages,
+  useOptionalTeachTask,
+} from "@/features/teach-task/entry";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
@@ -455,6 +461,20 @@ export function RoomChatComposerSection({
     void navigate(`/t/${encodeURIComponent(tenantId)}/settings/skills`);
   }, [navigate, tenantId]);
 
+  const teachTask = useOptionalTeachTask();
+  const openTeachTaskFromComposer = useCallback(
+    (entry: "composer_menu" | "composer_slash") => {
+      teachTask?.openStudio({
+        entry,
+        roomId,
+        ...(directAgentPeer?.id
+          ? { targetAgentActorId: directAgentPeer.id }
+          : {}),
+      });
+    },
+    [directAgentPeer?.id, roomId, teachTask],
+  );
+
   const [recentSkillsState, setRecentSkillsState] = useState<{
     readonly keys: string[];
     readonly tenantId: string;
@@ -537,6 +557,28 @@ export function RoomChatComposerSection({
             },
           ]
         : []),
+      ...(teachTask
+        ? [
+            {
+              id: "teach",
+              command: t(teachTaskEntryMessages.slashCommand),
+              title: t(teachTaskEntryMessages.slashTitle),
+              description: t(teachTaskEntryMessages.slashDescription),
+              hint: t(teachTaskEntryMessages.slashHint),
+              icon: MagicWand01Icon,
+              keywords: [
+                "teach",
+                "record",
+                "demo",
+                "show",
+                "skill",
+                "automation",
+                "workflow",
+              ],
+              onSelect: () => openTeachTaskFromComposer("composer_slash"),
+            },
+          ]
+        : []),
       {
         id: "skills",
         command: t(composerMessages.slashSkillsCommand),
@@ -555,7 +597,9 @@ export function RoomChatComposerSection({
       openBtwCabin,
       openJuryDialog,
       openManageSkills,
+      openTeachTaskFromComposer,
       t,
+      teachTask,
     ],
   );
 
@@ -1046,21 +1090,38 @@ export function RoomChatComposerSection({
         slashCommands={slashCommands}
         slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
         toolbarAddon={
-          <Suspense fallback={null}>
-            <ComposerPrivacyShield
-              agentWorking={agentWorking}
-              directAgentRuntime={directAgentRegistration?.runtime}
-              draftBody={deferredDraftBody}
-              onChannelSync={handleChannelSync}
-              onDraftCheckerSync={handleDraftCheckerSync}
-              onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
-              onOverviewSync={handleOverviewSync}
-              onReplaceDraftBody={handleReplaceDraftBody}
-              roomId={roomId}
-              teamHubClient={client}
-              tenantId={tenantId}
-            />
-          </Suspense>
+          <div className="flex items-center gap-1">
+            {teachTask ? (
+              <button
+                aria-label={t(teachTaskEntryMessages.actionLabel)}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-border/80 bg-app-surface-soft px-2 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                data-testid="teach-task-composer-entry"
+                onClick={() => openTeachTaskFromComposer("composer_menu")}
+                title={t(teachTaskEntryMessages.actionLabel)}
+                type="button"
+              >
+                <Icon icon={MagicWand01Icon} size={13} />
+                <span className="hidden sm:inline">
+                  {t(teachTaskEntryMessages.actionLabel)}
+                </span>
+              </button>
+            ) : null}
+            <Suspense fallback={null}>
+              <ComposerPrivacyShield
+                agentWorking={agentWorking}
+                directAgentRuntime={directAgentRegistration?.runtime}
+                draftBody={deferredDraftBody}
+                onChannelSync={handleChannelSync}
+                onDraftCheckerSync={handleDraftCheckerSync}
+                onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
+                onOverviewSync={handleOverviewSync}
+                onReplaceDraftBody={handleReplaceDraftBody}
+                roomId={roomId}
+                teamHubClient={client}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          </div>
         }
         onVoiceModePresentation={updateVoiceLiveDraft}
         onCancelAttachment={delivery.cancelAttachment}

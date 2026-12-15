@@ -79,6 +79,8 @@ const excluded: Readonly<Record<string, string>> = {
     "The task sidebar's width, layout state.",
   "features/rooms/voice-control/voice-control-storage.ts":
     "Voice control's device and session keys, owned by the microphone session and its own disconnect.",
+  "features/teach-task/teach-task-storage.ts":
+    "Per-Account and Tenant Local Teach-a-Task Skill drafts and safe dry-run pass counts (`lingerx.teach-task.drafts.v1:*`), cleared automatically on logout.",
   "features/voice-companion/meeting-coach-toggle.ts":
     "Briefing workspace Live Meeting Coach sidebar toggle (`linger.briefing.meeting_coach`), toggled inline in the Briefing header.",
   "features/wiki/wiki-display-state.ts":

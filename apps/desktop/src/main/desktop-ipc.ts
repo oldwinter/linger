@@ -36,6 +36,7 @@ import {
 } from "./desktop-ipc-deferred.js";
 import { registerAirgapAndCoreModulesIpc } from "./desktop-ipc-airgap.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
+import { registerTeachTaskIpc } from "./teach-task/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import {
@@ -1548,6 +1549,7 @@ export class DesktopIpcModule implements Module {
     registerOnboardingLxDesktopIpc(handle, ctx);
     registerPointChatDesktopIpc({ handle: handleMainFrame, ctx });
     this.#unsubscribe.push(
+      registerTeachTaskIpc(handleMainFrame, sendToWindow, ctx),
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
     );
   }

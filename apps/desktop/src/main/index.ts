@@ -119,6 +119,7 @@ import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
 import { createDesktopOptionalPacksRuntime } from "./optional-packs/index.js";
 import { wirePointChat } from "./point-chat/wire.js";
+import { wireTeachTask } from "./teach-task/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
@@ -1194,6 +1195,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       sessionCookie: webSessionCookie,
       permissions: desktopPermissions,
     }),
+    wireTeachTask({ here }),
     pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),

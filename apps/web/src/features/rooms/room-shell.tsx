@@ -49,6 +49,7 @@ import {
 } from "@/features/core-modules/core-modules-context";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
+import { TeachTaskProvider } from "@/features/teach-task/entry";
 import { isBriefingSourceRoomEligible } from "@/features/pinned-widgets/tear-off";
 
 const LazyAirgapCapsule = lazy(
@@ -1469,7 +1470,7 @@ function RoomShellContent({
           roomsLoaded={roomsLoaded}
           tenantId={tenantId}
         >
-          {shell}
+          <TeachTaskProvider>{shell}</TeachTaskProvider>
           <Suspense fallback={null}>
             <DeepLinkShellBridge tenantId={tenantId} />
           </Suspense>
