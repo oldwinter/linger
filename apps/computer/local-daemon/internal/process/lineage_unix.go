@@ -41,6 +41,19 @@ type lineageReapOps struct {
 	signalProc  func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool
 }
 
+// IsProcessGoneErr reports whether err indicates a target PID no longer exists
+// in procfs or the kernel process table.
+func IsProcessGoneErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH)
+}
+
+func probeProcessIdentity(pid int, expectedStartToken string) ProcessProbeStatus {
+	if pid <= 1 || expectedStartToken == "" {
+		return ProbeUnknown
+	}
+	return probeProcessIdentityPlatform(pid, expectedStartToken)
+}
+
 func defaultLineageReapOps() lineageReapOps {
 	return lineageReapOps{
 		selfPID:    os.Getpid(),
@@ -661,6 +674,19 @@ func expandDescendantsWith(
 	ancestors map[int]bool,
 	isAlive func(pid int, index map[int]lineageProcessInfo) bool,
 ) {
+	allowChild := func(p lineageProcessInfo) bool {
+		return !hasForeignOrMissingOwnerDaemonWith(p, selfPID, currentInstance, byPID, isAlive)
+	}
+	expandDescendantsFiltered(snapshot, matched, selfPID, ancestors, allowChild)
+}
+
+func expandDescendantsFiltered(
+	snapshot []lineageProcessInfo,
+	matched map[int]matchedLineageTarget,
+	selfPID int,
+	ancestors map[int]bool,
+	allowChild func(lineageProcessInfo) bool,
+) {
 	if len(matched) == 0 {
 		return
 	}
@@ -677,7 +703,7 @@ func expandDescendantsWith(
 			if !parentMatched || !IsKillableOwnership(parent.ownership) {
 				continue
 			}
-			if hasForeignOrMissingOwnerDaemonWith(p, selfPID, currentInstance, byPID, isAlive) {
+			if allowChild != nil && !allowChild(p) {
 				continue
 			}
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipDaemonDescendant}

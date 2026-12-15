@@ -199,10 +199,10 @@ func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
 	return info, true
 }
 
-func probeProcessIdentity(pid int, expectedStartToken string) ProcessProbeStatus {
-	if pid <= 1 || expectedStartToken == "" {
-		return ProbeUnknown
-	}
+func probeProcessIdentityPlatform(
+	pid int,
+	expectedStartToken string,
+) ProcessProbeStatus {
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil {
 		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT) {

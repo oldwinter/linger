@@ -166,20 +166,20 @@ func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
 	return info, true
 }
 
-func probeProcessIdentity(pid int, expectedStartToken string) ProcessProbeStatus {
-	if pid <= 1 || expectedStartToken == "" {
-		return ProbeUnknown
-	}
+func probeProcessIdentityPlatform(
+	pid int,
+	expectedStartToken string,
+) ProcessProbeStatus {
 	procDir := filepath.Join("/proc", strconv.Itoa(pid))
 	if _, err := os.Stat(procDir); err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+		if IsProcessGoneErr(err) {
 			return ProbeExited
 		}
 		return ProbeUnknown
 	}
 	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+		if IsProcessGoneErr(err) {
 			return ProbeExited
 		}
 		return ProbeUnknown

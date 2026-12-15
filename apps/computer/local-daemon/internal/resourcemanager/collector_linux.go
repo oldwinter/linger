@@ -345,14 +345,14 @@ func probeProcessIdentityPlatform(pid int, expectedStartNS int64) linproc.Proces
 	}
 	dir := filepath.Join("/proc", strconv.Itoa(pid))
 	if _, err := os.Stat(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+		if linproc.IsProcessGoneErr(err) {
 			return linproc.ProbeExited
 		}
 		return linproc.ProbeUnknown
 	}
 	statRaw, err := os.ReadFile(filepath.Join(dir, "stat"))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+		if linproc.IsProcessGoneErr(err) {
 			return linproc.ProbeExited
 		}
 		return linproc.ProbeUnknown

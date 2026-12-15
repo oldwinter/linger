@@ -350,29 +350,10 @@ func snapshotLineageDescendantsFromSnapshot(
 	}
 	// Expand descendants strictly within the target daemon's ownership boundary:
 	// never absorb a child tagged with a foreign daemon or missing ownerPID.
-	for {
-		added := false
-		for _, p := range snapshot {
-			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
-				continue
-			}
-			if _, exists := matched[p.PID]; exists {
-				continue
-			}
-			parent, parentMatched := matched[p.PPID]
-			if !parentMatched || !IsKillableOwnership(parent.ownership) {
-				continue
-			}
-			if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
-				continue
-			}
-			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipDaemonDescendant}
-			added = true
-		}
-		if !added {
-			break
-		}
+	allowChild := func(p lineageProcessInfo) bool {
+		return !processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID)
 	}
+	expandDescendantsFiltered(snapshot, matched, selfPID, ancestors, allowChild)
 	now := time.Now().UTC()
 	batch := make([]lineageRegistryEntry, 0, len(matched))
 	for _, target := range matched {
