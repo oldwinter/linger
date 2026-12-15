@@ -82,7 +82,9 @@ func (a *App) enforceEnterprisePublicRouteAccess(c *gin.Context, user principal)
 	return true
 }
 func isTenantAdminMutationPath(path string) bool {
-	if strings.HasPrefix(path, "/v0/mobile/relays") || path == "/v0/local/runtime-modules" {
+	if strings.HasPrefix(path, "/v0/mobile/relays") ||
+		path == "/v0/local/runtime-modules" ||
+		path == "/v0/local/airgap" {
 		return true
 	}
 	trimmed, ok := strings.CutPrefix(path, "/v0/tenants/")
@@ -95,6 +97,7 @@ func isTenantAdminMutationPath(path string) bool {
     "apps/teamhub/internal/app/routes_public.go": `package app
 func (a *App) publicRoutes() []contractRoute {
 	return []contractRoute{
+		route(http.MethodPut, "/v0/local/airgap", nil, localCtrl, a.setLocalAirgapStatus),
 		route(http.MethodPut, "/v0/local/runtime-modules", nil, localCtrl, a.setLocalRuntimeModules),
 		route(http.MethodPost, "/v0/mobile/relays", nil, sess, a.createMobileRelayNode),
 		route(http.MethodPatch, "/v0/mobile/relays", nil, sess, a.updateMobileRelays),
@@ -262,9 +265,71 @@ func isTenantAdminMutationPath(path string) bool {
         assert.equal(res.ok, false);
         assert.equal(
           res.measured.observedGaps.length,
-          8,
+          9,
           res.measured.observedGaps.join(", "),
         );
+        assert.ok(
+          res.measured.observedGaps.includes(
+            "enterprise-rbac:local-airgap-write",
+          ),
+        );
+      },
+    );
+
+    // #1442 adversarial mutations against Guard 37 (dead helper, no-op else, return-false branch).
+    withTempRepo(
+      makeGuard37Fixtures({
+        "apps/teamhub/internal/app/handlers_agent_messages.go": `package app
+func (a *App) agentHistoryReader(ctx *gin.Context) (agentmessages.Reader, bool) {
+	if p.ExternalNonOwner { return agentmessages.Reader{}, false }
+	return agentmessages.Reader{}, true
+}
+func (a *App) searchAgentHistoryMessages(ctx *gin.Context) { _, _ = a.authenticatePublicAgentFile(ctx) }
+func (a *App) readAgentHistoryMessages(ctx *gin.Context) { _, _ = a.authenticatePublicAgentFile(ctx) }
+`,
+        "apps/teamhub/internal/agentauth/run_policy.go": `package agentauth
+func enforceStage1LegacyRunBinding(c context.Context, db pgx.Tx, au *Authorization, act string, pol ActionPolicy) error {
+	if !policyStage1SensitiveWrite(c, act, pol) {
+		if !matched && !pol.ExternalNonOwnerAllowed && au.Target.Kind != "" {
+			return applyActiveRestrictedRunForTarget(c, db, au)
+		}
+		if false {
+		} else {
+			return nil
+		}
+	}
+	return nil
+}
+`,
+        "apps/teamhub/internal/app/feature_enterprise.go": `package app
+func isTenantAdminMutationPath(path string) bool {
+	if strings.HasPrefix(path, "/v0/mobile/relays") || path == "/v0/local/airgap" {
+		return false
+	}
+	if path == "/v0/local/runtime-modules" {
+		return true
+	}
+	return false
+}
+`,
+      }),
+      (dir) => {
+        const res = checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(dir, {
+          teamhub_taint_and_global_rbac_legacy_gaps: [
+            "agent-messages:external-non-owner-guard",
+            "agentauth:legacy-header-omission-non-stage1-taint",
+            "enterprise-rbac:local-airgap-write",
+            "enterprise-rbac:mobile-relays-global-write",
+          ],
+        });
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, [
+          "agent-messages:external-non-owner-guard",
+          "agentauth:legacy-header-omission-non-stage1-taint",
+          "enterprise-rbac:local-airgap-write",
+          "enterprise-rbac:mobile-relays-global-write",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
       },
     );
 
@@ -277,13 +342,14 @@ func isTenantAdminMutationPath(path string) bool {
           "agent-messages:external-non-owner-guard",
           "agent-skills:publish-external-non-owner-guard",
           "agentauth:legacy-header-omission-non-stage1-taint",
+          "enterprise-rbac:local-airgap-write",
           "enterprise-rbac:local-runtime-modules-write",
           "enterprise-rbac:mobile-relays-global-write",
         ],
       });
       assert.equal(res.ok, true, res.violations.join("\n"));
       assert.deepEqual(res.measured.observedGaps, []);
-      assert.equal(res.ratchetDownCandidates.length, 8);
+      assert.equal(res.ratchetDownCandidates.length, 9);
     });
   });
 
@@ -348,6 +414,67 @@ func (r *Runtime) dispatch(action string) (any, string, error) {
           5,
           res.measured.observedGaps.join(", "),
         );
+      },
+    );
+
+    // #1442 adversarial mutations against Guard 38 (compound -C case, unrelated realpath(cwd),
+    // renamed consumeResumeRoomId, unused val _ignored = biometricLocked).
+    withTempRepo(
+      makeGuard38Fixtures({
+        "apps/computer/local-daemon/internal/permission/read_only_sweep.go": `package permission
+func validateAndParseReadOnlyGitInWorkspace(argv []string, ws string) (ReadOnlyGitInvocation, bool, string) {
+	switch {
+	case flag == "-C" || flag == "--cwd":
+		idx += 2
+	default:
+		return ReadOnlyGitInvocation{}, false, "bad"
+	}
+	return ReadOnlyGitInvocation{}, true, ""
+}
+`,
+        "apps/teamhub-cli/src/document-image-commands.ts": `async function saveAsset(ctx: CommandExecutionContext, output: string): Promise<void> {
+  const _cwd = await realpath(process.cwd());
+  void _cwd;
+  if (path.resolve(output).split(/[\\\\/]/u).some(isExcludedPublicationEntry)) throw new Error("blocked");
+  await writeFile(output, bytes, { flag: "wx" });
+}
+`,
+        [`${ANDROID_CORE_DIR}/VoicePackInstallReceiver.kt`]: `package dev.oldwinter.lingerx.core
+class VoicePackInstallReceiver {
+  companion object {
+    fun readResumeRoomId(intent: Intent?): String? = intent?.getStringExtra(EXTRA_RESUME_VOICE_ROOM_ID)
+    private fun buildResumeActivityIntent(ctx: Context, roomId: String): Intent =
+      Intent(ctx, PushNotificationTrampolineActivity::class.java)
+  }
+}
+`,
+        [`${ANDROID_CORE_DIR}/LingerAppViewModel.kt`]: `package dev.oldwinter.lingerx.core
+class LingerAppViewModel {
+  fun openVoice(roomId: String) { val _ignored = _uiState.value.core.biometricLocked }
+  fun handleVoicePackResume(roomId: String? = null) { val _ignored = _uiState.value.core.biometricLocked }
+}
+`,
+      }),
+      (dir) => {
+        const res = checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary(
+          dir,
+          {
+            daemon_cli_mobile_confinement_legacy_gaps: [
+              "daemon-permission:git-dash-c-workspace-confinement",
+              "mobile-android:voice-biometric-lock-guard",
+              "mobile-android:voice-pack-resume-intent-auth",
+              "teamhub-cli:save-asset-realpath-symlink-guard",
+            ],
+          },
+        );
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, [
+          "daemon-permission:git-dash-c-workspace-confinement",
+          "mobile-android:voice-biometric-lock-guard",
+          "mobile-android:voice-pack-resume-intent-auth",
+          "teamhub-cli:save-asset-realpath-symlink-guard",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
       },
     );
 

@@ -110,7 +110,7 @@ export function readBalancedBraces(src, openBraceIdx) {
   return null;
 }
 
-function readKotlinFnBlocks(strippedKt, fnName) {
+export function readKotlinFnBlocks(strippedKt, fnName) {
   const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(`\\bfun\\s+${escaped}\\s*\\(`, "g");
   const blocks = [];
@@ -179,6 +179,20 @@ export function findTsBodyOpenBrace(src, afterParenIdx) {
     i += 1;
   }
   return -1;
+}
+
+export function kotlinBlockEnforcesBiometricLock(block) {
+  if (!block) return false;
+  const ifRe =
+    /\bif\s*\(([^)\n]*\bbiometricLocked\b[^)\n]*)\)\s*(\{|return\b)/g;
+  let m;
+  while ((m = ifRe.exec(block)) !== null) {
+    if (/!\s*[A-Za-z0-9_.?]*\bbiometricLocked\b/.test(m[1])) continue;
+    if (m[2] === "return") return true;
+    const branch = readBalancedBraces(block, m.index + m[0].length - 1);
+    if (branch && /\breturn\b/.test(branch)) return true;
+  }
+  return false;
 }
 
 export function readTsMethodBlock(strippedTs, methodName) {
@@ -531,7 +545,7 @@ export function checkMobilePushIntentAndCoreBridgePathBoundary(
   );
   if (
     notifyOpenedBlocks.length === 0 ||
-    !notifyOpenedBlocks.some((b) => /\bbiometricLocked\b/.test(b))
+    !notifyOpenedBlocks.every((b) => kotlinBlockEnforcesBiometricLock(b))
   ) {
     violations.push(
       `[${guardId}] notifyPushOpened in ${rels.viewModel} must abort when biometricLocked is true (#1325).`,

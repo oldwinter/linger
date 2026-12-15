@@ -62,6 +62,10 @@ import {
   checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary,
   checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac,
 } from "./wave2-taint-rbac-confinement-ratchet.mjs";
+import {
+  checkDaemonWorktreePrecheckAndSweepConfinementBoundary,
+  checkTeamHubEnterpriseOffboardingSuspensionAndSsoRedirectBoundary,
+} from "./wave2-worktree-sweep-offboarding-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -982,6 +986,11 @@ export function runAllAntiRegressionRatchets(
     ),
     checkDesktopKeychainAndCompanionLiveKitProxyBoundary(repoRoot, baseline),
     checkTeamHubCompanionSsrfDosAndEnterpriseDocIdorBoundary(
+      repoRoot,
+      baseline,
+    ),
+    checkDaemonWorktreePrecheckAndSweepConfinementBoundary(repoRoot, baseline),
+    checkTeamHubEnterpriseOffboardingSuspensionAndSsoRedirectBoundary(
       repoRoot,
       baseline,
     ),

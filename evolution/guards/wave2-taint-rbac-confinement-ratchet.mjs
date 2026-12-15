@@ -4,11 +4,11 @@
 // confinement, TeamHub CLI symlink realpath protection, and Mobile voice
 // biometric-lock boundaries:
 // - Guard 37: TeamHub ExternalNonOwner isolation (#1369 / #1370 / #1371) &
-//   Enterprise RoleMember global /v0/mobile/relays + /v0/local/runtime-modules
-//   RBAC (#1375)
+//   Enterprise RoleMember global /v0/mobile/relays, /v0/local/runtime-modules,
+//   and /v0/local/airgap RBAC (#1375 / #1442)
 // - Guard 38: Local-Daemon read_only_sweep git -C workspace confinement (#1372),
-//   TeamHub CLI saveAsset parent realpath symlink guard (#1380), and Mobile
-//   Android/CoreBridge voice resume Intent auth & biometric lock (#1379)
+//   TeamHub CLI saveAsset parent realpath symlink dataflow guard (#1380), and
+//   Mobile Android/CoreBridge voice resume Intent auth & biometric lock (#1379 / #1442)
 
 import fs from "node:fs";
 import path from "node:path";
@@ -18,6 +18,14 @@ import {
   readGoFnBlock,
   stripGoSourceComments,
 } from "./security-boundary-ratchet.mjs";
+import {
+  evaluateMonotonicGaps,
+  findTsBodyOpenBrace,
+  kotlinBlockEnforcesBiometricLock,
+  readBalancedBraces,
+  readKotlinFnBlocks,
+  stripCStyleComments,
+} from "./wave2-push-watermark-recovery-ratchet.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT_DEFAULT = path.resolve(GUARD_DIR, "../..");
@@ -36,84 +44,6 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function stripCStyleComments(source) {
-  let out = "";
-  for (let i = 0; i < source.length; ) {
-    const ch = source[i];
-    const next = i + 1 < source.length ? source[i + 1] : "";
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const quote = ch;
-      out += ch;
-      i += 1;
-      while (i < source.length) {
-        const cur = source[i];
-        out += cur;
-        if (cur === "\\" && i + 1 < source.length) {
-          i += 1;
-          out += source[i];
-          i += 1;
-          continue;
-        }
-        i += 1;
-        if (cur === quote) break;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== "\n") {
-        out += " ";
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      out += "  ";
-      i += 2;
-      while (i < source.length) {
-        if (source[i] === "*" && source[i + 1] === "/") {
-          out += "  ";
-          i += 2;
-          break;
-        }
-        out += source[i] === "\n" ? "\n" : " ";
-        i += 1;
-      }
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
-function readBalancedBraces(src, openBraceIdx) {
-  if (openBraceIdx < 0 || src[openBraceIdx] !== "{") return null;
-  let depth = 0;
-  let quote = null;
-  for (let i = openBraceIdx; i < src.length; i += 1) {
-    const ch = src[i];
-    if (quote) {
-      if (quote !== "`" && ch === "\\") {
-        i += 1;
-      } else if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return src.slice(openBraceIdx, i + 1);
-    }
-  }
-  return null;
-}
-
 function readGoMapEntryBlock(strippedGo, keyLiteral) {
   const escaped = escapeRegExp(keyLiteral);
   const entryRe = new RegExp(`"${escaped}"\\s*:\\s*\\{`, "m");
@@ -126,98 +56,42 @@ function readTsFnBody(strippedTs, fnName) {
   const escaped = escapeRegExp(fnName);
   const declRe = new RegExp(
     `(?:^|\\n)\\s*(?:export\\s+)?(?:async\\s+)?function\\s+${escaped}\\s*\\(`,
-    "m",
+    "gm",
   );
-  const match = declRe.exec(strippedTs);
-  if (!match) return null;
-  let idx = match.index + match[0].length - 1;
-  let parenDepth = 0;
-  let braceStart = -1;
-  for (; idx < strippedTs.length; idx += 1) {
-    const ch = strippedTs[idx];
-    if (ch === "(") parenDepth += 1;
-    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
-    else if (ch === "{" && parenDepth === 0) {
-      const prefix = strippedTs.slice(match.index, idx);
-      const angleOpen = (prefix.match(/</g) ?? []).length;
-      const angleClose = (prefix.match(/>/g) ?? []).length;
-      if (angleOpen <= angleClose) {
-        braceStart = idx;
-        break;
-      }
-    }
-  }
-  return readBalancedBraces(strippedTs, braceStart);
-}
-
-function readKotlinFnBlocks(strippedKt, fnName) {
-  const escaped = escapeRegExp(fnName);
-  const re = new RegExp(`\\bfun\\s+${escaped}\\s*\\(`, "g");
-  const blocks = [];
-  let m;
-  while ((m = re.exec(strippedKt)) !== null) {
-    let i = m.index + m[0].length;
+  let match;
+  while ((match = declRe.exec(strippedTs)) !== null) {
+    let i = match.index + match[0].length;
     let parenDepth = 1;
-    while (i < strippedKt.length && parenDepth > 0) {
-      if (strippedKt[i] === "(") parenDepth += 1;
-      else if (strippedKt[i] === ")") parenDepth -= 1;
+    while (i < strippedTs.length && parenDepth > 0) {
+      if (strippedTs[i] === "(") parenDepth += 1;
+      else if (strippedTs[i] === ")") parenDepth -= 1;
       i += 1;
     }
-    const braceIdx = strippedKt.indexOf("{", i);
-    const eqIdx = strippedKt.indexOf("=", i);
-    const nlIdx = strippedKt.indexOf("\n", i);
-    if (
-      eqIdx >= 0 &&
-      (braceIdx < 0 || eqIdx < braceIdx) &&
-      (nlIdx < 0 || eqIdx < nlIdx)
-    ) {
-      const end = strippedKt.indexOf("\n\n", eqIdx);
-      blocks.push(
-        strippedKt.slice(m.index, end >= 0 ? end : strippedKt.length),
-      );
-      continue;
-    }
-    if (braceIdx >= 0) {
-      const body = readBalancedBraces(strippedKt, braceIdx);
-      if (body) blocks.push(strippedKt.slice(m.index, braceIdx) + body);
-    }
+    const openIdx = findTsBodyOpenBrace(strippedTs, i);
+    if (openIdx < 0) continue;
+    const body = readBalancedBraces(strippedTs, openIdx);
+    if (body) return body;
   }
-  return blocks;
+  return null;
 }
 
-function evaluateMonotonicGaps({
-  guardId,
-  baselineKey,
-  observedGaps,
-  allowedLegacyGaps,
-  violationMessages,
-  ratchetReason,
-}) {
-  const allowedSet = new Set(allowedLegacyGaps ?? []);
-  const observedSet = new Set(observedGaps);
-  const violations = [];
-  const ratchetDownCandidates = [];
-
-  for (const gap of [...observedSet].sort()) {
-    if (!allowedSet.has(gap)) {
-      violations.push(
-        violationMessages[gap] ??
-          `[${guardId}] Unlisted regression gap detected: ${gap}.`,
-      );
+function goHandlerReachesTaintGuard(fnBody, fileGo, taintGuardRe, depth = 0) {
+  if (!fnBody || depth > 2) return false;
+  if (taintGuardRe.test(fnBody)) return true;
+  const callRe = /\b(?:a\.)?([A-Za-z_]\w*)\s*\(/g;
+  let cm;
+  while ((cm = callRe.exec(fnBody)) !== null) {
+    const callee = cm[1];
+    const calleeBody = readGoFnBlock(fileGo, callee);
+    if (
+      calleeBody &&
+      calleeBody !== fnBody &&
+      goHandlerReachesTaintGuard(calleeBody, fileGo, taintGuardRe, depth + 1)
+    ) {
+      return true;
     }
   }
-  for (const legacyGap of [...allowedSet].sort()) {
-    if (!observedSet.has(legacyGap)) {
-      ratchetDownCandidates.push({
-        guard: guardId,
-        file: baselineKey,
-        baseline: legacyGap,
-        actual: "fixed",
-        reason: ratchetReason(legacyGap),
-      });
-    }
-  }
-  return { violations, ratchetDownCandidates };
+  return false;
 }
 
 function extractRawPathRegion(fnBody, fallbackParam = "path") {
@@ -241,6 +115,71 @@ function extractRawPathRegion(fnBody, fallbackParam = "path") {
   };
 }
 
+function branchEnforcesRbacOutcome(branchBody, isBlockHandler) {
+  if (!branchBody) return false;
+  if (isBlockHandler) {
+    return (
+      (/\breturn\s+false\b/.test(branchBody) ||
+        /\bAbort\s*\(/.test(branchBody)) &&
+      !/\breturn\s+true\b/.test(branchBody)
+    );
+  }
+  return (
+    /\breturn\s+true\b/.test(branchBody) &&
+    !/\breturn\s+false\b/.test(branchBody)
+  );
+}
+
+export function extractSwitchCaseBodies(switchBody) {
+  const clauses = [];
+  let depth = 0;
+  let quote = null;
+  let curHeader = null;
+  let curBodyStart = -1;
+  for (let i = 1; i < switchBody.length - 1; i += 1) {
+    const ch = switchBody[i];
+    if (quote) {
+      if (quote !== "`" && ch === "\\") i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+      continue;
+    }
+    if (ch === "}") {
+      depth -= 1;
+      continue;
+    }
+    if (depth === 0) {
+      const rest = switchBody.slice(i);
+      const clauseMatch = /^(?:case\b[^:\n]*:|default\s*:)/.exec(rest);
+      if (clauseMatch) {
+        if (curHeader !== null) {
+          clauses.push({
+            header: curHeader,
+            body: switchBody.slice(curBodyStart, i),
+          });
+        }
+        curHeader = clauseMatch[0];
+        curBodyStart = i + clauseMatch[0].length;
+        i += clauseMatch[0].length - 1;
+      }
+    }
+  }
+  if (curHeader !== null) {
+    clauses.push({
+      header: curHeader,
+      body: switchBody.slice(curBodyStart, switchBody.length - 1),
+    });
+  }
+  return clauses;
+}
+
 function rawRegionMatchesGlobalPrefix(
   rawRegion,
   paramName,
@@ -251,32 +190,56 @@ function rawRegionMatchesGlobalPrefix(
   const cleanPrefix = prefixLiteral.replace(/^"+|"+$/g, "").replace(/\/+$/, "");
   const v = escapeRegExp(paramName);
   const p = escapeRegExp(cleanPrefix);
-  const hasPrefixRe = new RegExp(
-    `\\bstrings\\.HasPrefix\\s*\\(\\s*${v}\\s*,\\s*"${p}\\/?"\\s*\\)`,
+  const prefixCondRe = new RegExp(
+    `(?<!\\!\\s*)(?:\\bstrings\\.HasPrefix\\s*\\(\\s*${v}\\s*,\\s*"${p}\\/?"\\s*\\)|\\b${v}\\s*==\\s*"${p}\\/?"|"${p}\\/?"\\s*==\\s*${v}\\b)`,
   );
-  const eqRe = new RegExp(
-    `(?:\\b${v}\\s*==\\s*"${p}\\/?"|"${p}\\/?"\\s*==\\s*${v}\\b)`,
-  );
-  let matched = hasPrefixRe.test(rawRegion) || eqRe.test(rawRegion);
-  if (!matched) {
-    const switchRe = new RegExp(`\\bswitch\\s+${v}\\s*\\{`, "g");
-    let sw;
-    while ((sw = switchRe.exec(rawRegion)) !== null) {
-      const swBody = readBalancedBraces(rawRegion, sw.index + sw[0].length - 1);
-      if (swBody && new RegExp(`\\bcase\\b[^:\\n]*"${p}\\/?"`).test(swBody)) {
-        matched = true;
-        break;
+
+  // 1. Direct boolean return expression (e.g. `return strings.HasPrefix(path, "/v0/mobile/relays") || ...`)
+  if (!isBlockHandler) {
+    const retRe = /\breturn\s+([^;\n}]+(?:\n[ \t]*(?:\|\||&&)[^\n}]+)*)/g;
+    let rm;
+    while ((rm = retRe.exec(rawRegion)) !== null) {
+      if (prefixCondRe.test(rm[1])) {
+        return true;
       }
     }
   }
-  if (!matched) return false;
-  if (isBlockHandler) {
-    return /\breturn\s+false\b|\bAbort\s*\(/.test(rawRegion);
+
+  // 2. Branch-scoped `if <cond> { <body> }` where <cond> matches prefix and <body> enforces RBAC polarity.
+  const ifRe = /\bif\b/g;
+  let im;
+  while ((im = ifRe.exec(rawRegion)) !== null) {
+    const braceIdx = rawRegion.indexOf("{", im.index + 2);
+    if (braceIdx < 0) continue;
+    const cond = rawRegion.slice(im.index + 2, braceIdx);
+    if (!prefixCondRe.test(cond)) continue;
+    const branchBody = readBalancedBraces(rawRegion, braceIdx);
+    if (branchEnforcesRbacOutcome(branchBody, isBlockHandler)) {
+      return true;
+    }
   }
-  return (
-    /\breturn\s+true\b/.test(rawRegion) ||
-    new RegExp(`\\breturn\\b[^\\n]*${p}`).test(rawRegion)
-  );
+
+  // 3. Switch statement matching paramName or expression switch with case-scoped polarity check.
+  const switchRe = new RegExp(`\\bswitch(?:\\s+${v})?\\s*\\{`, "g");
+  let sw;
+  while ((sw = switchRe.exec(rawRegion)) !== null) {
+    const swBody = readBalancedBraces(rawRegion, sw.index + sw[0].length - 1);
+    if (!swBody) continue;
+    const isTagSwitch = new RegExp(`\\bswitch\\s+${v}\\s*\\{`).test(sw[0]);
+    for (const clause of extractSwitchCaseBodies(swBody)) {
+      const headerMatches = isTagSwitch
+        ? new RegExp(`\\bcase\\b[^:\\n]*"${p}\\/?"`).test(clause.header)
+        : prefixCondRe.test(clause.header);
+      if (
+        headerMatches &&
+        branchEnforcesRbacOutcome(clause.body, isBlockHandler)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 function extractRouteWriteHandlerName(routeLine) {
@@ -356,15 +319,110 @@ function globalRouteGuardedByEnterpriseRbac({
   return false;
 }
 
+function legacyHeaderOmissionIsGuarded(legacyRunFn) {
+  if (!legacyRunFn) return false;
+  const failClosedActionRe =
+    /\b(?:applyActiveRestrictedRunForTarget|ErrForbidden|hasActiveRestrictedRun|agent_local_runs|checkLegacyActiveRestrictedRun|requireNoActiveRestrictedRun|loadAnyActiveNonOwnerExternalLink)\b/;
+
+  const nonStage1Re =
+    /\bif\s+([^{]*!\s*policyStage1SensitiveWrite\s*\([^)]*\)[^{]*)\{/;
+  const m = nonStage1Re.exec(legacyRunFn);
+  if (!m) {
+    // If the early-return bypass block was removed altogether, verify Target.Kind == "" fails closed.
+    return (
+      /\w+\.Target\.Kind\s*==\s*""/.test(legacyRunFn) &&
+      failClosedActionRe.test(legacyRunFn)
+    );
+  }
+  const outerCond = m[1];
+  const openBraceIdx = m.index + m[0].length - 1;
+  const nonStage1Block = readBalancedBraces(legacyRunFn, openBraceIdx);
+  if (!nonStage1Block) return false;
+
+  // Case A: Outer condition itself excludes !ExternalNonOwnerAllowed so it falls through to Target.Kind == "" below.
+  if (
+    /(?<!!)\b\w+\.ExternalNonOwnerAllowed\b/.test(outerCond) &&
+    !/!\s*\w+\.ExternalNonOwnerAllowed\b/.test(outerCond)
+  ) {
+    const afterBlock = legacyRunFn.slice(openBraceIdx + nonStage1Block.length);
+    return (
+      /\w+\.Target\.Kind\s*==\s*""/.test(afterBlock) &&
+      failClosedActionRe.test(afterBlock)
+    );
+  }
+
+  // Case B: Inspect every `if` block inside `nonStage1Block` that guards `!ExternalNonOwnerAllowed`.
+  const innerIfRe = /\bif\b/g;
+  let im;
+  while ((im = innerIfRe.exec(nonStage1Block)) !== null) {
+    const braceIdx = nonStage1Block.indexOf("{", im.index + 2);
+    if (braceIdx < 0) continue;
+    const cond = nonStage1Block.slice(im.index + 2, braceIdx);
+    if (!/!\s*\w+\.ExternalNonOwnerAllowed\b/.test(cond)) continue;
+    const body = readBalancedBraces(nonStage1Block, braceIdx);
+    if (!body) continue;
+
+    const requiresNonEmptyTarget = /\w+\.Target\.Kind\s*!=\s*""/.test(cond);
+    if (requiresNonEmptyTarget) {
+      // Only accept an immediately attached `else` / `else if ... Target.Kind == ""` doing real fail-closed work.
+      const tail = nonStage1Block.slice(braceIdx + body.length);
+      const elseMatch = /^\s*else(?:\s+if\s+[^{]+)?\s*\{/.exec(tail);
+      if (elseMatch) {
+        const elseBody = readBalancedBraces(
+          tail,
+          elseMatch.index + elseMatch[0].length - 1,
+        );
+        if (elseBody && failClosedActionRe.test(elseBody)) {
+          return true;
+        }
+      }
+      continue;
+    }
+
+    // Condition handles `!ExternalNonOwnerAllowed` regardless of Target.Kind.
+    // Check if an explicit `Target.Kind == ""` branch exists inside body, and verify its body fails closed.
+    const emptyTargetIf = /\bif\s+[^{]*\w+\.Target\.Kind\s*==\s*""[^{]*\{/.exec(
+      body,
+    );
+    if (emptyTargetIf) {
+      const emptyBody = readBalancedBraces(
+        body,
+        emptyTargetIf.index + emptyTargetIf[0].length - 1,
+      );
+      if (emptyBody && failClosedActionRe.test(emptyBody)) {
+        return true;
+      }
+      continue;
+    }
+    if (failClosedActionRe.test(body)) {
+      return true;
+    }
+  }
+
+  // Case C: Direct `if ... !ExternalNonOwnerAllowed ... Target.Kind == ""` block inside nonStage1Block.
+  const directEmptyRe = /\bif\s+([^{]*\w+\.Target\.Kind\s*==\s*""[^{]*)\{/g;
+  while ((im = directEmptyRe.exec(nonStage1Block)) !== null) {
+    const emptyBody = readBalancedBraces(
+      nonStage1Block,
+      im.index + im[0].length - 1,
+    );
+    if (emptyBody && failClosedActionRe.test(emptyBody)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
- * Guard 37 (#1369 / #1370 / #1371 / #1375, monotonic subset):
+ * Guard 37 (#1369 / #1370 / #1371 / #1375 / #1442, monotonic subset):
  * Tracks P0/P1 ExternalNonOwner taint isolation and deployment-global
- * Enterprise RoleMember RBAC boundaries with strict function-body verification:
- * - #1369: Agent history read/search handlers enforce authorizeAgentAction / ExternalNonOwner rejection
- * - #1370: Agent skill package publish enforces authorizeAgentAction / ExternalNonOwner rejection
+ * Enterprise RoleMember RBAC boundaries with live call-graph and branch-exact verification:
+ * - #1369: searchAgentHistoryMessages & readAgentHistoryMessages live call graphs enforce taint guard
+ * - #1370: publishAgentSkillPackage enforces taint guard
  * - #1371: Webhook query ActionPolicyTable entries set ExternalNonOwnerAllowed: false, and
  *   enforceStage1LegacyRunBinding fails closed when legacy th_agent_* omits X-TeamHub-Context-Kind
- * - #1375: Global /v0/mobile/relays and /v0/local/runtime-modules writes reject Enterprise RoleMember
+ * - #1375: Global /v0/mobile/relays, /v0/local/runtime-modules, and /v0/local/airgap writes reject Enterprise RoleMember
  */
 export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
   repoRoot = REPO_ROOT_DEFAULT,
@@ -402,10 +460,9 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
 
   const observedGaps = [];
   const taintGuardRe =
-    /\b(?:authorizeAgentAction|agentauth\.Authorize|authenticateAndAuthorize|ExternalNonOwner|IsExternalNonOwner)\b/;
+    /\b(?:authorizeAgentAction|agentauth\.Authorize|authenticateAndAuthorize)\s*\(|\bif\b[^\n{]*\b(?:ExternalNonOwner|IsExternalNonOwner)\b/;
 
-  // 1. #1369: searchAgentHistoryMessages & readAgentHistoryMessages (or agentHistoryReader).
-  const readerFn = readGoFnBlock(loaded.agentMessages, "agentHistoryReader");
+  // 1. #1369: Live call-graph verification from BOTH searchAgentHistoryMessages and readAgentHistoryMessages.
   const searchMsgFn = readGoFnBlock(
     loaded.agentMessages,
     "searchAgentHistoryMessages",
@@ -414,21 +471,29 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
     loaded.agentMessages,
     "readAgentHistoryMessages",
   );
-  const readerGuardsTaint = Boolean(readerFn && taintGuardRe.test(readerFn));
   const messagesProtected =
-    Boolean(searchMsgFn && readMsgFn) &&
-    (readerGuardsTaint ||
-      (taintGuardRe.test(searchMsgFn) && taintGuardRe.test(readMsgFn)));
+    goHandlerReachesTaintGuard(
+      searchMsgFn,
+      loaded.agentMessages,
+      taintGuardRe,
+    ) &&
+    goHandlerReachesTaintGuard(readMsgFn, loaded.agentMessages, taintGuardRe);
   if (!messagesProtected) {
     observedGaps.push("agent-messages:external-non-owner-guard");
   }
 
-  // 2. #1370: publishAgentSkillPackage.
+  // 2. #1370: publishAgentSkillPackage live call-graph verification.
   const publishSkillFn = readGoFnBlock(
     loaded.skillPublish,
     "publishAgentSkillPackage",
   );
-  if (!publishSkillFn || !taintGuardRe.test(publishSkillFn)) {
+  if (
+    !goHandlerReachesTaintGuard(
+      publishSkillFn,
+      loaded.skillPublish,
+      taintGuardRe,
+    )
+  ) {
     observedGaps.push("agent-skills:publish-external-non-owner-guard");
   }
 
@@ -449,38 +514,11 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
     loaded.runPolicy,
     "enforceStage1LegacyRunBinding",
   );
-  let legacyHeaderOmissionGuarded = false;
-  if (legacyRunFn) {
-    const nonStage1Re =
-      /\bif\s+!\s*policyStage1SensitiveWrite\s*\([^)]*\)\s*\{/;
-    const m = nonStage1Re.exec(legacyRunFn);
-    if (m) {
-      const nonStage1Block = readBalancedBraces(
-        legacyRunFn,
-        m.index + m[0].length - 1,
-      );
-      if (nonStage1Block) {
-        const gatesOnlyWhenTargetPresent =
-          /!\w+\.ExternalNonOwnerAllowed\s*&&\s*\w+\.Target\.Kind\s*!=\s*""/.test(
-            nonStage1Block,
-          ) &&
-          !/\w+\.Target\.Kind\s*==\s*""/.test(nonStage1Block) &&
-          !/\belse\b/.test(nonStage1Block);
-        const handlesNonOwner =
-          /!\w+\.ExternalNonOwnerAllowed/.test(nonStage1Block) &&
-          /\b(?:applyActiveRestrictedRunForTarget|ErrForbidden|hasActiveRestrictedRun|agent_local_runs|checkLegacyActiveRestrictedRun|requireNoActiveRestrictedRun)\b/.test(
-            nonStage1Block,
-          );
-        legacyHeaderOmissionGuarded =
-          handlesNonOwner && !gatesOnlyWhenTargetPresent;
-      }
-    }
-  }
-  if (!legacyHeaderOmissionGuarded) {
+  if (!legacyHeaderOmissionIsGuarded(legacyRunFn)) {
     observedGaps.push("agentauth:legacy-header-omission-non-stage1-taint");
   }
 
-  // 5. #1375: Global /v0/mobile/relays & /v0/local/runtime-modules Enterprise RoleMember RBAC.
+  // 5. #1375: Global /v0/mobile/relays, /v0/local/runtime-modules & /v0/local/airgap Enterprise RoleMember RBAC.
   const enterpriseGuardRegions = [];
   const seenHelperNames = new Set();
   const collectHelperRawRegions = (sourceText) => {
@@ -559,6 +597,11 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
       prefixToken: '"/v0/local/runtime-modules"',
       handlerRel: "apps/teamhub/internal/app/feature_airgap.go",
     },
+    {
+      gap: "enterprise-rbac:local-airgap-write",
+      prefixToken: '"/v0/local/airgap"',
+      handlerRel: "apps/teamhub/internal/app/feature_airgap.go",
+    },
   ];
   for (const item of globalWriteChecks) {
     if (
@@ -588,8 +631,9 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
       "action-policy:get_webhook": `[${guardId}] ActionPolicyTable["get_webhook"] in ${rels.actionPolicy} must set ExternalNonOwnerAllowed: false (#1371).`,
       "action-policy:list_webhook_deliveries": `[${guardId}] ActionPolicyTable["list_webhook_deliveries"] in ${rels.actionPolicy} must set ExternalNonOwnerAllowed: false (#1371).`,
       "agentauth:legacy-header-omission-non-stage1-taint": `[${guardId}] enforceStage1LegacyRunBinding in ${rels.runPolicy} must fail closed for !ExternalNonOwnerAllowed actions even when legacy th_agent_* omits X-TeamHub-Context-Kind (#1371).`,
-      "enterprise-rbac:mobile-relays-global-write": `[${guardId}] Global /v0/mobile/relays write routes must reject Enterprise RoleMember via pre-CutPrefix isTenantAdminMutationPath() or per-route/per-handler RBAC (#1375).`,
-      "enterprise-rbac:local-runtime-modules-write": `[${guardId}] Global /v0/local/runtime-modules write route must reject Enterprise RoleMember via pre-CutPrefix isTenantAdminMutationPath() or per-route/per-handler RBAC (#1375).`,
+      "enterprise-rbac:mobile-relays-global-write": `[${guardId}] Global /v0/mobile/relays write routes must reject Enterprise RoleMember via branch-enforced pre-CutPrefix isTenantAdminMutationPath() or per-route/per-handler RBAC (#1375).`,
+      "enterprise-rbac:local-runtime-modules-write": `[${guardId}] Global /v0/local/runtime-modules write route must reject Enterprise RoleMember via branch-enforced pre-CutPrefix isTenantAdminMutationPath() or per-route/per-handler RBAC (#1375).`,
+      "enterprise-rbac:local-airgap-write": `[${guardId}] Global /v0/local/airgap write route must reject Enterprise RoleMember via branch-enforced pre-CutPrefix isTenantAdminMutationPath() or per-route/per-handler RBAC (#1375/#1442).`,
     },
     ratchetReason: (gap) =>
       `TeamHub taint/RBAC gap "${gap}" is now fixed; tighten teamhub_taint_and_global_rbac_legacy_gaps in ratchet-baselines.json (#1369/#1370/#1371/#1375).`,
@@ -607,16 +651,211 @@ export function checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(
   };
 }
 
+function gitDashCBranchConfinesOrRejects(branchBody) {
+  if (!branchBody) return false;
+  const confinesDir =
+    /\b(?:isGitExternalPathOperand|ConfinePath|isPathWithinWorkspace|confineGitDir|validateGitDirInWorkspace)\s*\(/.test(
+      branchBody,
+    ) ||
+    (branchBody.includes("filepath.Rel(") && branchBody.includes('".."'));
+  if (confinesDir) return true;
+  // Disallowing `-C` unconditionally (returns false without advancing idx or continuing) is also safe.
+  return (
+    /\breturn\b[^\n]*\bfalse\b/.test(branchBody) &&
+    !/\bidx\s*\+=|\bcontinue\b/.test(branchBody)
+  );
+}
+
+function validateGitDashCConfinement(gitValidateFn) {
+  if (!gitValidateFn) return false;
+  const dashCBranches = [];
+
+  // 1. Collect all switch case branches matching "-C" (including compound `case flag == "-C" || ...`).
+  const switchRe = /\bswitch(?:\s+[^{\n]+)?\s*\{/g;
+  let sw;
+  while ((sw = switchRe.exec(gitValidateFn)) !== null) {
+    const swBody = readBalancedBraces(
+      gitValidateFn,
+      sw.index + sw[0].length - 1,
+    );
+    if (!swBody) continue;
+    for (const clause of extractSwitchCaseBodies(swBody)) {
+      if (/["']-C["']/.test(clause.header)) {
+        dashCBranches.push(clause.body);
+      }
+    }
+  }
+
+  // 2. Collect any `if` branches handling "-C" (e.g. `if flag == "-C"` or `strings.HasPrefix(flag, "-C")`).
+  const ifRe = /\bif\b/g;
+  let im;
+  while ((im = ifRe.exec(gitValidateFn)) !== null) {
+    const braceIdx = gitValidateFn.indexOf("{", im.index + 2);
+    if (braceIdx < 0) continue;
+    const cond = gitValidateFn.slice(im.index + 2, braceIdx);
+    if (!/["']-C["']/.test(cond)) continue;
+    const body = readBalancedBraces(gitValidateFn, braceIdx);
+    if (body) dashCBranches.push(body);
+  }
+
+  if (dashCBranches.length === 0) {
+    // Only consider `-C` disallowed if no branch mentions `-C` AND unknown flags fail closed.
+    return (
+      !/["']-C["']/.test(gitValidateFn) &&
+      (/\bdefault\s*:[\s\S]*?\breturn\b[^\n]*\bfalse\b/.test(gitValidateFn) ||
+        /strings\.HasPrefix\s*\([^,\n]+,\s*"-"\s*\)/.test(gitValidateFn))
+    );
+  }
+  return dashCBranches.every((branch) =>
+    gitDashCBranchConfinesOrRejects(branch),
+  );
+}
+
+function saveAssetUsesCanonicalRealpathFlow(saveAssetFn) {
+  if (!saveAssetFn) return false;
+  const writeIdx = saveAssetFn.search(/\bwriteFile\s*\(/);
+  if (writeIdx < 0) return false;
+  const beforeWrite = saveAssetFn.slice(0, writeIdx);
+
+  // Pattern A: Direct assertPublicPath(<targetExpr>) call before writeFile (excluding process.cwd()).
+  const assertPubRe = /\bassertPublicPath\s*\(([^)\n]+)\)/g;
+  let am;
+  while ((am = assertPubRe.exec(beforeWrite)) !== null) {
+    if (!/\bprocess\.cwd\s*\(/.test(am[1])) {
+      return true;
+    }
+  }
+
+  // Pattern B: Track `const <v> = (await) realpath(Sync)(<arg>)` where <arg> is NOT process.cwd(),
+  // then propagate derived variables and verify one flows into isExcludedPublicationEntry.
+  const canonicalVars = new Set();
+  const realpathAssignRe =
+    /\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:await\s+)?(?:[A-Za-z_][\w.]*\.)?realpath(?:Sync)?\s*\(([^;]{1,240})\)/g;
+  let rm;
+  while ((rm = realpathAssignRe.exec(beforeWrite)) !== null) {
+    const varName = rm[1];
+    const argExpr = rm[2];
+    if (/\bprocess\.cwd\s*\(/.test(argExpr)) continue;
+    if (
+      /\b(?:output|target|dest|file|asset|dir|parent|resolved|path\.dirname|dirname)\b/i.test(
+        argExpr,
+      )
+    ) {
+      canonicalVars.add(varName);
+    }
+  }
+  if (canonicalVars.size === 0) return false;
+
+  // Propagate derived path variables (e.g. `const canonicalOut = path.join(canonicalParent, ...)`).
+  for (let pass = 0; pass < 3; pass += 1) {
+    const assignRe =
+      /\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*([^;]{1,240})/g;
+    let dm;
+    while ((dm = assignRe.exec(beforeWrite)) !== null) {
+      const lhs = dm[1];
+      const rhs = dm[2];
+      if (canonicalVars.has(lhs)) continue;
+      for (const cv of canonicalVars) {
+        if (new RegExp(`\\b${escapeRegExp(cv)}\\b`).test(rhs)) {
+          canonicalVars.add(lhs);
+          break;
+        }
+      }
+    }
+  }
+
+  // Check that at least one canonical variable flows into isExcludedPublicationEntry (supporting multi-line Prettier chains).
+  const statements = beforeWrite.split(/[;{}]/);
+  for (const stmt of statements) {
+    if (!stmt.includes("isExcludedPublicationEntry")) continue;
+    for (const cv of canonicalVars) {
+      if (new RegExp(`\\b${escapeRegExp(cv)}\\b`).test(stmt)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function voicePackReceiverIsAuthenticated(receiverKt) {
+  const consumeBlocks = readKotlinFnBlocks(receiverKt, "consumeResumeRoomId");
+  const buildResumeBlocks = readKotlinFnBlocks(
+    receiverKt,
+    "buildResumeActivityIntent",
+  );
+  const nonceRe = /\b(?:hasValidInternalTapNonce|EXTRA_INTERNAL_TAP_NONCE)\b/;
+  const trampolineOrAuthRe =
+    /\b(?:PushNotificationTrampolineActivity|buildAuthenticatedMainActivityIntent|EXTRA_INTERNAL_TAP_NONCE)\b/;
+
+  // Fail closed if consumeResumeRoomId was renamed/removed while EXTRA_RESUME_VOICE_ROOM_ID is still read unchecked.
+  const consumeSafe =
+    consumeBlocks.length > 0
+      ? consumeBlocks.every(
+          (b) => !b.includes("EXTRA_RESUME_VOICE_ROOM_ID") || nonceRe.test(b),
+        )
+      : !/\bgetStringExtra\s*\([^)]*EXTRA_RESUME_VOICE_ROOM_ID/.test(
+          receiverKt,
+        ) || nonceRe.test(receiverKt);
+
+  // Fail closed if buildResumeActivityIntent was renamed/removed while MainActivity is still targeted without nonce/trampoline.
+  const buildSafe =
+    buildResumeBlocks.length > 0
+      ? buildResumeBlocks.every(
+          (b) =>
+            !b.includes("MainActivity::class.java") ||
+            trampolineOrAuthRe.test(b),
+        )
+      : !receiverKt.includes("MainActivity::class.java") ||
+        trampolineOrAuthRe.test(receiverKt);
+
+  // If both expected entrypoints vanished completely without any nonce/trampoline reference, fail closed.
+  if (
+    consumeBlocks.length === 0 &&
+    buildResumeBlocks.length === 0 &&
+    !nonceRe.test(receiverKt) &&
+    !trampolineOrAuthRe.test(receiverKt)
+  ) {
+    return false;
+  }
+  return consumeSafe && buildSafe;
+}
+
+function kotlinViewModelMethodLocksBiometric(viewModelKt, fnName) {
+  const blocks = readKotlinFnBlocks(viewModelKt, fnName);
+  if (blocks.length === 0) return false;
+  return blocks.every((block) => {
+    if (kotlinBlockEnforcesBiometricLock(block)) return true;
+    const callRe = /\b([a-z][A-Za-z0-9_]*)\s*\(/g;
+    let cm;
+    while ((cm = callRe.exec(block)) !== null) {
+      const callee = cm[1];
+      if (
+        !/(?:biometric|lock|guard|voice)/i.test(callee) ||
+        callee === fnName
+      ) {
+        continue;
+      }
+      const helperBlocks = readKotlinFnBlocks(viewModelKt, callee);
+      if (
+        helperBlocks.length > 0 &&
+        helperBlocks.every((hb) => kotlinBlockEnforcesBiometricLock(hb))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
 /**
- * Guard 38 (#1372 / #1380 / #1379, monotonic subset):
+ * Guard 38 (#1372 / #1380 / #1379 / #1442, monotonic subset):
  * Tracks P0/P1 Local-Daemon git -C workspace confinement, TeamHub CLI
- * saveAsset parent realpath symlink checks, and Mobile voice resume Intent
- * authentication + biometric-lock enforcement with strict function-body and
- * source-order verification:
- * - #1372: `validateAndParseReadOnlyGitInWorkspace` confines `git -C <dir>` to workspace
- * - #1380: `saveAsset` resolves parent `realpath()` and validates excluded segments before `writeFile()`
- * - #1379: `VoicePackInstallReceiver` authenticates resume Intent (or drops external extra),
- *   `LingerAppViewModel` enforces `biometricLocked` in `handleVoicePackResume`/`openVoice`,
+ * saveAsset parent realpath symlink dataflow checks, and Mobile voice resume
+ * Intent authentication + conditional biometric-lock enforcement:
+ * - #1372: `validateAndParseReadOnlyGitInWorkspace` structurally confines/rejects every `-C` branch
+ * - #1380: `saveAsset` resolves target parent `realpath()` and feeds canonical path into `isExcludedPublicationEntry` before `writeFile()`
+ * - #1379: `VoicePackInstallReceiver` fails closed on unchecked resume extras/intents,
+ *   `LingerAppViewModel` conditionally aborts on `biometricLocked` in `handleVoicePackResume`/`openVoice`,
  *   and Go CoreBridge `voice.prepareSession` fails closed with `BIOMETRIC_LOCKED` before demo/API calls
  */
 export function checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary(
@@ -654,94 +893,34 @@ export function checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary(
 
   const observedGaps = [];
 
-  // 1. #1372: git -C <dir> workspace confinement inside validateAndParseReadOnlyGitInWorkspace.
+  // 1. #1372: Structural git -C <dir> workspace confinement inside validateAndParseReadOnlyGitInWorkspace.
   const sweepGo = stripGoSourceComments(raw.readOnlySweep);
   const gitValidateFn = readGoFnBlock(
     sweepGo,
     "validateAndParseReadOnlyGitInWorkspace",
   );
-  let gitDashCConfined = false;
-  if (gitValidateFn) {
-    const dashCIdx = gitValidateFn.indexOf('case flag == "-C":');
-    if (dashCIdx < 0) {
-      // Disallowing -C completely in read_only_sweep also eliminates the bypass.
-      gitDashCConfined = true;
-    } else {
-      const nextCaseIdx = gitValidateFn.indexOf("\n\t\tdefault:", dashCIdx + 1);
-      const altCaseIdx = gitValidateFn.indexOf("\n\t\tcase ", dashCIdx + 1);
-      const endIdx = [nextCaseIdx, altCaseIdx]
-        .filter((i) => i > dashCIdx)
-        .sort((a, b) => a - b)[0];
-      const dashCBranch = gitValidateFn.slice(
-        dashCIdx,
-        endIdx ?? dashCIdx + 600,
-      );
-      gitDashCConfined =
-        /\b(?:isGitExternalPathOperand|ConfinePath|isPathWithinWorkspace|confineGitDir|validateGitDirInWorkspace)\s*\(/.test(
-          dashCBranch,
-        ) ||
-        (dashCBranch.includes("filepath.Rel(") && dashCBranch.includes('".."'));
-    }
-  }
-  if (!gitDashCConfined) {
+  if (!validateGitDashCConfinement(gitValidateFn)) {
     observedGaps.push("daemon-permission:git-dash-c-workspace-confinement");
   }
 
-  // 2. #1380: TeamHub CLI saveAsset resolves parent realpath and checks excluded entries BEFORE writeFile.
+  // 2. #1380: TeamHub CLI saveAsset canonical realpath() -> isExcludedPublicationEntry dataflow before writeFile.
   const docImgTs = stripCStyleComments(raw.docImgCmds);
   const saveAssetFn = readTsFnBody(docImgTs, "saveAsset");
-  let saveAssetSymlinkGuarded = false;
-  if (saveAssetFn) {
-    const writeIdx = saveAssetFn.search(/\bwriteFile\s*\(/);
-    const beforeWrite =
-      writeIdx >= 0 ? saveAssetFn.slice(0, writeIdx) : saveAssetFn;
-    const realpathMatch =
-      /\b(?:realpath|realpathSync|assertPublicPath)\s*\(/.exec(beforeWrite);
-    const hasCanonicalExcludedCheck =
-      Boolean(realpathMatch) &&
-      (/\bassertPublicPath\s*\(/.test(beforeWrite) ||
-        beforeWrite
-          .slice(realpathMatch.index)
-          .includes("isExcludedPublicationEntry"));
-    saveAssetSymlinkGuarded = writeIdx >= 0 && hasCanonicalExcludedCheck;
-  }
-  if (!saveAssetSymlinkGuarded) {
+  if (!saveAssetUsesCanonicalRealpathFlow(saveAssetFn)) {
     observedGaps.push("teamhub-cli:save-asset-realpath-symlink-guard");
   }
 
-  // 3. #1379a: VoicePackInstallReceiver consumeResumeRoomId / buildResumeActivityIntent authentication.
+  // 3. #1379a: Fail-closed VoicePackInstallReceiver resume Intent authentication.
   const receiverKt = stripCStyleComments(raw.voiceReceiver);
-  const consumeBlocks = readKotlinFnBlocks(receiverKt, "consumeResumeRoomId");
-  const buildResumeBlocks = readKotlinFnBlocks(
-    receiverKt,
-    "buildResumeActivityIntent",
-  );
-  const consumeTrustsUncheckedExtra = consumeBlocks.some(
-    (b) =>
-      b.includes("EXTRA_RESUME_VOICE_ROOM_ID") &&
-      !/\b(?:hasValidInternalTapNonce|EXTRA_INTERNAL_TAP_NONCE)\b/.test(b),
-  );
-  const buildTargetsExportedMainWithoutNonce = buildResumeBlocks.some(
-    (b) =>
-      b.includes("MainActivity::class.java") &&
-      !b.includes("PushNotificationTrampolineActivity::class.java") &&
-      !/\b(?:buildAuthenticatedMainActivityIntent|EXTRA_INTERNAL_TAP_NONCE)\b/.test(
-        b,
-      ),
-  );
-  if (consumeTrustsUncheckedExtra || buildTargetsExportedMainWithoutNonce) {
+  if (!voicePackReceiverIsAuthenticated(receiverKt)) {
     observedGaps.push("mobile-android:voice-pack-resume-intent-auth");
   }
 
-  // 4. #1379b: LingerAppViewModel handleVoicePackResume & openVoice biometricLocked checks.
+  // 4. #1379b: Conditional biometricLocked abort in LingerAppViewModel handleVoicePackResume & openVoice.
   const viewModelKt = stripCStyleComments(raw.viewModel);
-  const resumeBlocks = readKotlinFnBlocks(viewModelKt, "handleVoicePackResume");
-  const openVoiceBlocks = readKotlinFnBlocks(viewModelKt, "openVoice");
   const androidVoiceBiometricGuarded =
-    resumeBlocks.length > 0 &&
-    openVoiceBlocks.length > 0 &&
-    resumeBlocks.some((b) => /\bbiometricLocked\b/.test(b)) &&
-    openVoiceBlocks.some((b) => /\bbiometricLocked\b/.test(b));
+    kotlinViewModelMethodLocksBiometric(viewModelKt, "handleVoicePackResume") &&
+    kotlinViewModelMethodLocksBiometric(viewModelKt, "openVoice");
   if (!androidVoiceBiometricGuarded) {
     observedGaps.push("mobile-android:voice-biometric-lock-guard");
   }
@@ -783,10 +962,10 @@ export function checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary(
     allowedLegacyGaps:
       effectiveBaseline.daemon_cli_mobile_confinement_legacy_gaps,
     violationMessages: {
-      "daemon-permission:git-dash-c-workspace-confinement": `[${guardId}] git -C handling in validateAndParseReadOnlyGitInWorkspace (${rels.readOnlySweep}) must confine target directory inside workspace to prevent implicit --no-index host reads (#1372).`,
-      "teamhub-cli:save-asset-realpath-symlink-guard": `[${guardId}] saveAsset in ${rels.docImgCmds} must resolve parent realpath() and reject excluded directories before writeFile() (#1380).`,
-      "mobile-android:voice-pack-resume-intent-auth": `[${guardId}] VoicePackInstallReceiver in ${rels.voiceReceiver} must authenticate resume Intent extras via trampoline/nonce or drop untrusted external EXTRA_RESUME_VOICE_ROOM_ID (#1379).`,
-      "mobile-android:voice-biometric-lock-guard": `[${guardId}] handleVoicePackResume and openVoice in ${rels.viewModel} must refuse entry when biometricLocked is true (#1379).`,
+      "daemon-permission:git-dash-c-workspace-confinement": `[${guardId}] Every git -C branch in validateAndParseReadOnlyGitInWorkspace (${rels.readOnlySweep}) must confine target directory inside workspace or reject -C (#1372/#1442).`,
+      "teamhub-cli:save-asset-realpath-symlink-guard": `[${guardId}] saveAsset in ${rels.docImgCmds} must resolve target parent realpath() and feed the canonical path into isExcludedPublicationEntry before writeFile() (#1380/#1442).`,
+      "mobile-android:voice-pack-resume-intent-auth": `[${guardId}] VoicePackInstallReceiver in ${rels.voiceReceiver} must fail closed and authenticate resume Intent extras via trampoline/nonce (#1379/#1442).`,
+      "mobile-android:voice-biometric-lock-guard": `[${guardId}] handleVoicePackResume and openVoice in ${rels.viewModel} must conditionally abort/return when biometricLocked is true (#1379/#1442).`,
       "mobile-corebridge:voice-prepare-session-biometric-lock": `[${guardId}] case "voice.prepareSession" in ${rels.bridge} must enforce IsBiometricLocked() returning BIOMETRIC_LOCKED before demo or API session creation (#1379).`,
     },
     ratchetReason: (gap) =>
@@ -809,22 +988,27 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const results = [
+  const checks = [
     checkTeamHubExternalNonOwnerAndEnterpriseGlobalRbac(),
     checkDaemonGitCwdCliSymlinkAndMobileVoiceBiometricBoundary(),
   ];
-  const ok = results.every((r) => r.ok);
+  const violations = checks.flatMap((c) => c.violations);
+  const ratchetDownCandidates = checks.flatMap((c) => c.ratchetDownCandidates);
+  const payload = {
+    ok: violations.length === 0,
+    checks,
+    violations,
+    ratchetDownCandidates,
+  };
   if (process.argv.includes("--json")) {
-    process.stdout.write(
-      `${JSON.stringify({ ok, checks: results }, null, 2)}\n`,
-    );
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   } else {
-    for (const r of results) {
-      process.stdout.write(`${r.ok ? "PASS" : "FAIL"} ${r.id}\n`);
-      for (const v of r.violations) {
-        process.stderr.write(`  - ${v}\n`);
-      }
+    for (const c of checks) {
+      process.stdout.write(`${c.ok ? "PASS" : "FAIL"} ${c.id}\n`);
+    }
+    for (const v of violations) {
+      process.stderr.write(`  - ${v}\n`);
     }
   }
-  process.exitCode = ok ? 0 : 1;
+  process.exitCode = payload.ok ? 0 : 1;
 }

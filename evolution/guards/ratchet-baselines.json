@@ -86,6 +86,7 @@
     "agent-messages:external-non-owner-guard",
     "agent-skills:publish-external-non-owner-guard",
     "agentauth:legacy-header-omission-non-stage1-taint",
+    "enterprise-rbac:local-airgap-write",
     "enterprise-rbac:local-runtime-modules-write",
     "enterprise-rbac:mobile-relays-global-write"
   ],
@@ -108,5 +109,19 @@
     "teamhub-doc-idor:go-current-actor-access-agent-blanket",
     "teamhub-doc-idor:go-current-actor-access-human-blanket",
     "teamhub-doc-idor:sql-resolve-human-document-access-v2"
+  ],
+  "daemon_worktree_precheck_sweep_legacy_gaps": [
+    "herdr-worktree:workspace-grant-and-symlink-confinement",
+    "precheck-git:positional-arg-confine-path",
+    "read-only-sweep:malformed-json-fail-closed",
+    "read-only-sweep:read-grep-symlink-and-workspace-confinement"
+  ],
+  "teamhub_enterprise_offboarding_sso_legacy_gaps": [
+    "enterprise-offboard:accept-invitation-block-offboarded-overwrite",
+    "enterprise-offboard:agentcredential-membership-check",
+    "enterprise-offboard:revoke-agent-credentials-tx",
+    "enterprise-offboard:revoke-pending-invitations",
+    "enterprise-sso:sanitize-post-login-path-control-chars",
+    "enterprise-suspend:revoke-sessions-and-sever-sse"
   ]
 }
