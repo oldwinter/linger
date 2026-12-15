@@ -53,6 +53,39 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   badgePrecheck: "Precheck",
   badgeDone: "Done",
   badgePaused: "Paused",
+  badgeQuiet: "Quiet",
+  lastQuietRunLabel: "Last quiet run",
+  eventUpgradeTitle:
+    "Upgrade to real-time event trigger (saves compute, instant response)",
+  eventUpgradeReassurance:
+    "Keeps your prompt, timezone, and quiet settings. You can switch back in one click.",
+  eventUpgradeReasonGithubPr:
+    "Polls connected GitHub PR/CI updates ({source}). Switching to event triggers saves ~{runs}/day and responds immediately.",
+  eventUpgradeReasonGithubRepo:
+    "Polls connected GitHub repository activity ({source}). Switching to event triggers saves ~{runs}/day and responds immediately.",
+  eventUpgradeReasonLinear:
+    "Polls connected Linear issues ({source}). Switching to event triggers saves ~{runs}/day and responds immediately.",
+  eventUpgradeReasonWebhook:
+    "Polls an endpoint already connected via inbound Webhook ({source}). Switching to event triggers saves ~{runs}/day and responds immediately.",
+  eventUpgradeReasonChannel:
+    "Polls a connected external channel ({source}). Switching to event triggers saves ~{runs}/day and responds immediately.",
+  eventUpgradeReasonGeneric:
+    "Polls a connected source ({source}). Switching to event triggers saves ~{runs}/day and responds immediately.",
+  eventUpgradeApplyAction: "Switch to event trigger",
+  eventUpgradeApplying: "Switching…",
+  eventUpgradeDismissAction: "Keep schedule, don't ask again",
+  eventUpgradeDismissing: "Saving…",
+  eventUpgradeRollbackAction: "Roll back to schedule",
+  eventUpgradeRollingBack: "Rolling back…",
+  eventUpgradeRollbackBadge: "Upgraded from schedule",
+  eventUpgradeAppliedToast: "Switched “{name}” to real-time event triggers.",
+  eventUpgradeDismissedToast:
+    "Kept “{name}” on its schedule and muted this suggestion.",
+  eventUpgradeRolledBackToast: "Restored “{name}” to its previous schedule.",
+  eventUpgradeApplyFailed: "Could not switch to event trigger.",
+  eventUpgradeDismissFailed: "Could not save suggestion preference.",
+  eventUpgradeRollbackFailed: "Could not roll back to the previous schedule.",
+  roomUpgradeBannerTarget: "Automation “{name}”",
   prWatchAttempts: "{pr} · {attempt}/{max}",
   prWatchAwaitingPush: "Awaiting push",
   prWatchPausedMerged: "Merged",

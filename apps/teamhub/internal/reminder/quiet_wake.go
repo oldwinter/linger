@@ -279,6 +279,41 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 			if err := queries.DeletePendingWake(ctx, item.ID); err != nil {
 				return false, err
 			}
+			if item.FiredRoutineID.Valid && strings.TrimSpace(item.FiredRoutineID.String) != "" {
+				routineRecord, loadErr := queries.GetRoomReminderByIDInTenant(ctx, store.GetRoomReminderByIDInTenantParams{
+					ID:       item.FiredRoutineID.String,
+					TenantID: item.TenantID,
+				})
+				if loadErr == nil && routineRecord.FailLoudOnMissingSource {
+					sourceLabel, reconnectHint := describeRevokedWakeAuthority(item)
+					detail := formatFireDetail(fmt.Sprintf("source %q disconnected or authorization revoked", sourceLabel))
+					if item.RoutineRunID.Valid && strings.TrimSpace(item.RoutineRunID.String) != "" {
+						if _, settleErr := queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
+							Status:       RunStatusFailedMissingSource,
+							FinishedAt:   requiredTimestamptz(now),
+							Summary:      detail,
+							ErrorMessage: detail,
+							ID:           item.RoutineRunID.String,
+							RoutineID:    routineRecord.ID,
+							TenantID:     item.TenantID,
+						}); settleErr != nil && !errors.Is(settleErr, pgx.ErrNoRows) {
+							return false, settleErr
+						}
+					}
+					if outcomeErr := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+						ID:             routineRecord.ID,
+						LastFireStatus: RunStatusFailedMissingSource,
+						LastFireAt:     requiredTimestamptz(now),
+						LastFireDetail: detail,
+					}); outcomeErr != nil {
+						return false, outcomeErr
+					}
+					if _, alertErr := postMissingSourceAlertTx(ctx, queries, routineRecord, sourceLabel, "authorization revoked or source disconnected", reconnectHint); alertErr != nil {
+						return false, alertErr
+					}
+					return false, nil
+				}
+			}
 			if item.RoutineRunID.Valid && strings.TrimSpace(item.RoutineRunID.String) != "" &&
 				item.FiredRoutineID.Valid && strings.TrimSpace(item.FiredRoutineID.String) != "" {
 				if _, settleErr := queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
@@ -444,4 +479,14 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 
 func wakeIsExternalTrigger(explicit bool, source, webhookEndpointID string) bool {
 	return explicit || source == SourceEvent || strings.TrimSpace(webhookEndpointID) != ""
+}
+
+func describeRevokedWakeAuthority(item store.ProactivePendingWake) (sourceLabel, reconnectHint string) {
+	if item.WebhookEndpointID.Valid && strings.TrimSpace(item.WebhookEndpointID.String) != "" {
+		return "Webhook endpoint", "Automations > Webhooks"
+	}
+	if item.LocalComputerID.Valid && strings.TrimSpace(item.LocalComputerID.String) != "" {
+		return "Local Computer", "Settings > Computers"
+	}
+	return "Connected App", "Settings > Connected Apps"
 }

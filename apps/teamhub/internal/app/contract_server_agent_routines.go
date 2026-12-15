@@ -67,6 +67,7 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 			ModelOverride: request.ModelOverride, ReasoningEffortOverride: effortOverride,
 			WorkItemID: request.WorkItemId, MissedRunGraceMinutes: request.MissedRunGraceMinutes,
 			RunsInMode: runsInMode, ResultsToMode: resultsToMode, PrecheckCommand: request.PrecheckCommand,
+			QuietWhenUnchanged: request.QuietWhenUnchanged, FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 			TrackingItemID: valueOrEmpty(request.TrackingItemId), TrackingPurpose: valueOrEmpty(request.TrackingPurpose),
 		})
 		if a.writeAgentRoutineError(c, err) {
@@ -89,6 +90,7 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 		ModelOverride: request.ModelOverride, ReasoningEffortOverride: effortOverride,
 		WorkItemID: request.WorkItemId, MissedRunGraceMinutes: request.MissedRunGraceMinutes,
 		RunsInMode: runsInMode, ResultsToMode: resultsToMode, PrecheckCommand: request.PrecheckCommand,
+		QuietWhenUnchanged: request.QuietWhenUnchanged, FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 		TrackingItemID: valueOrEmpty(request.TrackingItemId), TrackingPurpose: valueOrEmpty(request.TrackingPurpose),
 	})
 	if a.writeAgentRoutineError(c, err) {
@@ -773,6 +775,7 @@ func agentRoutineUpdateInput(request teamhubagentapi.AgentUpdateRoutineRequest, 
 	input := reminder.UpdateInput{
 		ExpectedRevision: request.ExpectedRevision, Name: request.Name,
 		Instruction: request.Instruction, Enabled: request.Enabled,
+		QuietWhenUnchanged: request.QuietWhenUnchanged, FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 	}
 	if request.Schedule != nil {
 		cadence, err := reminder.ParseSchedule(reminderSchedule(*request.Schedule))
@@ -1391,6 +1394,21 @@ func agentRoutineModelWithWebhookEncoder(value reminder.Reminder, encodeWebhook 
 		model.ResultsToMode = &resultsTo
 	}
 	model.PrecheckCommand = value.PrecheckCommand
+	quiet := value.QuietWhenUnchanged
+	model.QuietWhenUnchanged = &quiet
+	failLoud := value.FailLoudOnMissingSource
+	model.FailLoudOnMissingSource = &failLoud
+	if value.LastQuietRunAt != nil {
+		quietAt := value.LastQuietRunAt.UTC()
+		model.LastQuietRunAt = &quietAt
+	}
+	if value.EventUpgradeRollbackAvailable {
+		avail := true
+		model.EventUpgradeRollbackAvailable = &avail
+	}
+	if value.EventUpgradeSuggestion != nil {
+		model.EventUpgradeSuggestion = agentEventUpgradeSuggestionModel(value.EventUpgradeSuggestion)
+	}
 	if value.LastFireStatus != nil {
 		status := teamhubagentapi.AgentRoutineLastFireStatus(*value.LastFireStatus)
 		model.LastFireStatus = &status

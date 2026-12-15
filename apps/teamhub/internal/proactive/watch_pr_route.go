@@ -309,7 +309,7 @@ func BuildOnceWaitEvent(owner Owner, event Event) (reminder.OnceWaitEvent, bool)
 func BuildOnceWaitEvents(owner Owner, event Event) []reminder.OnceWaitEvent {
 	key, ok := matchableSubscriptionKey(event)
 	if !ok {
-		return nil
+		return appendChannelAndWebhookOnceWaitEvents(owner, event, nil)
 	}
 	var canonicalKinds []string
 	var conclusion string
@@ -340,7 +340,7 @@ func BuildOnceWaitEvents(owner Owner, event Event) []reminder.OnceWaitEvent {
 	}
 	out := []reminder.OnceWaitEvent{primary}
 	if key.SourceType != SubscriptionSourceGitHub || event.GitHub == nil {
-		return out
+		return appendChannelAndWebhookOnceWaitEvents(owner, event, out)
 	}
 
 	seenKeys := map[string]struct{}{
@@ -373,7 +373,7 @@ func BuildOnceWaitEvents(owner Owner, event Event) []reminder.OnceWaitEvent {
 	if repoKey, err := NormalizeGitHubRepoKey(event.GitHub.Owner, event.GitHub.Repo); err == nil {
 		addExtra(repoKey.NormalizedKey, event.Kind)
 	}
-	return out
+	return appendChannelAndWebhookOnceWaitEvents(owner, event, out)
 }
 
 func githubWorkflowRunKey(ref *GitHubRef) (SubscriptionKey, bool) {

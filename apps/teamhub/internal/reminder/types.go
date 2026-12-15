@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/eventupgrade"
 )
 
 const (
@@ -66,6 +67,12 @@ var (
 	ErrAppListener = errors.New("an app listener Routine can only be paused or resumed")
 	// ErrRoomArchived reports a Routine write or manual run against an archived Room.
 	ErrRoomArchived = errors.New("restore this Room before managing or running Routines")
+	// ErrNoEventUpgradeAvailable reports that a Routine is not eligible for an
+	// advised Schedule-to-Event upgrade against current connected sources.
+	ErrNoEventUpgradeAvailable = fmt.Errorf("%w: no eligible event upgrade available", ErrConflict)
+	// ErrNoEventUpgradeRollback reports that a Routine has no saved pre-upgrade
+	// polling cadence snapshot to roll back to.
+	ErrNoEventUpgradeRollback = fmt.Errorf("%w: no event upgrade rollback snapshot available", ErrConflict)
 )
 
 // Schedule is the Agent-facing Routine schedule shape.
@@ -165,15 +172,17 @@ const (
 
 // Supported Routine execution history statuses.
 const (
-	RunStatusRunning            = "running"
-	RunStatusSucceeded          = "succeeded"
-	RunStatusFailed             = "failed"
-	RunStatusSkippedPrecheck    = "skipped_precheck"
-	RunStatusSkippedOverlap     = "skipped_overlap"
-	RunStatusSkippedInactive    = "skipped_inactive"
-	RunStatusSkippedMissedGrace = "skipped_missed_grace"
-	RunStatusSkippedClosed      = "skipped_closed"
-	RunStatusCanceled           = "canceled"
+	RunStatusRunning             = "running"
+	RunStatusSucceeded           = "succeeded"
+	RunStatusFailed              = "failed"
+	RunStatusSkippedPrecheck     = "skipped_precheck"
+	RunStatusSkippedOverlap      = "skipped_overlap"
+	RunStatusSkippedInactive     = "skipped_inactive"
+	RunStatusSkippedMissedGrace  = "skipped_missed_grace"
+	RunStatusSkippedClosed       = "skipped_closed"
+	RunStatusSkippedQuiet        = "skipped_quiet"
+	RunStatusFailedMissingSource = "failed_missing_source"
+	RunStatusCanceled            = "canceled"
 )
 
 // RunCancelRequest identifies a live Agent Local Run associated with a running
@@ -230,33 +239,40 @@ type CancelRunResult struct {
 // Reminder is a Routine: it runs on Cadence, or, as an app listener, it has
 // Listener instead.
 type Reminder struct {
-	ID                      string        `json:"id"`
-	TenantID                string        `json:"-"`
-	RoomID                  string        `json:"room_id"`
-	CreatedByActorID        string        `json:"created_by_actor_id"`
-	EventOwnerActorID       string        `json:"event_owner_actor_id,omitempty"`
-	Name                    string        `json:"name"`
-	Instruction             string        `json:"instruction"`
-	MentionActorID          *string       `json:"mention_actor_id,omitempty"`
-	Cadence                 Cadence       `json:"cadence"`
-	Listener                *Listener     `json:"listener,omitempty"`
-	ModelOverride           *string       `json:"model_override,omitempty"`
-	ReasoningEffortOverride *string       `json:"reasoning_effort_override,omitempty"`
-	PrecheckCommand         *string       `json:"precheck_command,omitempty"`
-	WorkItemID              *string       `json:"work_item_id,omitempty"`
-	MissedRunGraceMinutes   *int          `json:"missed_run_grace_minutes,omitempty"`
-	RunsInMode              string        `json:"runs_in_mode"`
-	ResultsToMode           string        `json:"results_to_mode"`
-	LastFireStatus          *string       `json:"last_fire_status,omitempty"`
-	LastFireAt              *time.Time    `json:"last_fire_at,omitempty"`
-	LastFireDetail          string        `json:"last_fire_detail,omitempty"`
-	Enabled                 bool          `json:"enabled"`
-	NextRunAt               *time.Time    `json:"next_run_at,omitempty"`
-	TrackingItemID          *string       `json:"tracking_item_id,omitempty"`
-	WatchPR                 *WatchPRState `json:"watch_pr,omitempty"`
-	Revision                int64         `json:"revision"`
-	CreatedAt               time.Time     `json:"created_at"`
-	UpdatedAt               time.Time     `json:"updated_at"`
+	ID                            string                   `json:"id"`
+	TenantID                      string                   `json:"-"`
+	RoomID                        string                   `json:"room_id"`
+	CreatedByActorID              string                   `json:"created_by_actor_id"`
+	EventOwnerActorID             string                   `json:"event_owner_actor_id,omitempty"`
+	Name                          string                   `json:"name"`
+	Instruction                   string                   `json:"instruction"`
+	MentionActorID                *string                  `json:"mention_actor_id,omitempty"`
+	Cadence                       Cadence                  `json:"cadence"`
+	Listener                      *Listener                `json:"listener,omitempty"`
+	ModelOverride                 *string                  `json:"model_override,omitempty"`
+	ReasoningEffortOverride       *string                  `json:"reasoning_effort_override,omitempty"`
+	PrecheckCommand               *string                  `json:"precheck_command,omitempty"`
+	WorkItemID                    *string                  `json:"work_item_id,omitempty"`
+	MissedRunGraceMinutes         *int                     `json:"missed_run_grace_minutes,omitempty"`
+	RunsInMode                    string                   `json:"runs_in_mode"`
+	ResultsToMode                 string                   `json:"results_to_mode"`
+	QuietWhenUnchanged            bool                     `json:"quiet_when_unchanged"`
+	FailLoudOnMissingSource       bool                     `json:"fail_loud_on_missing_source"`
+	LastQuietRunAt                *time.Time               `json:"last_quiet_run_at,omitempty"`
+	EventUpgradeDismissedAt       *time.Time               `json:"event_upgrade_dismissed_at,omitempty"`
+	EventUpgradeRollbackAvailable bool                     `json:"event_upgrade_rollback_available,omitempty"`
+	EventUpgradePreviousCadence   *Cadence                 `json:"event_upgrade_previous_cadence,omitempty"`
+	EventUpgradeSuggestion        *eventupgrade.Suggestion `json:"event_upgrade_suggestion,omitempty"`
+	LastFireStatus                *string                  `json:"last_fire_status,omitempty"`
+	LastFireAt                    *time.Time               `json:"last_fire_at,omitempty"`
+	LastFireDetail                string                   `json:"last_fire_detail,omitempty"`
+	Enabled                       bool                     `json:"enabled"`
+	NextRunAt                     *time.Time               `json:"next_run_at,omitempty"`
+	TrackingItemID                *string                  `json:"tracking_item_id,omitempty"`
+	WatchPR                       *WatchPRState            `json:"watch_pr,omitempty"`
+	Revision                      int64                    `json:"revision"`
+	CreatedAt                     time.Time                `json:"created_at"`
+	UpdatedAt                     time.Time                `json:"updated_at"`
 }
 
 // Listener names the connected app an app listener Routine listens to.
@@ -277,6 +293,8 @@ type CreateInput struct {
 	MissedRunGraceMinutes   *int
 	RunsInMode              *string
 	ResultsToMode           *string
+	QuietWhenUnchanged      *bool
+	FailLoudOnMissingSource *bool
 	Enabled                 *bool
 	// TrackingItemID ties an Agent Routine to a Tracking Item of the Human it
 	// represents; Purpose says what the Routine does for that item.
@@ -298,6 +316,8 @@ type UpdateInput struct {
 	MissedRunGraceMinutes   **int
 	RunsInMode              *string
 	ResultsToMode           *string
+	QuietWhenUnchanged      *bool
+	FailLoudOnMissingSource *bool
 	Enabled                 *bool
 }
 

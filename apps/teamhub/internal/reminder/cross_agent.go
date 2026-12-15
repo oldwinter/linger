@@ -410,6 +410,8 @@ func (s *Service) CreateForTargetAgent(
 		MissedRunGraceMinutes:   optionalInt4(normalized.missedRunGraceMinutes),
 		RunsInMode:              normalized.runsInMode,
 		ResultsToMode:           normalized.resultsToMode,
+		QuietWhenUnchanged:      normalized.quietWhenUnchanged,
+		FailLoudOnMissingSource: normalized.failLoudOnMissingSource,
 	})
 	if err != nil {
 		return Result{}, err
@@ -421,6 +423,7 @@ func (s *Service) CreateForTargetAgent(
 	if err != nil {
 		return Result{}, err
 	}
+	s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, auth.TenantID, direct.Room.ID, resolved.sponsor.ID, &result.Value)
 	body, err := json.Marshal(result.Value)
 	if err != nil {
 		return Result{}, err

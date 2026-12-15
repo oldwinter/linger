@@ -337,6 +337,12 @@ internal fun WorkRoutineDetailSheet(
                                     resultsToText,
                                 ),
                             )
+                            if (routine.effectiveQuietWhenUnchanged) {
+                                TownBadge(label = stringResource(R.string.work_routines_badge_quiet_mode))
+                            }
+                            if (routine.effectiveFailLoudOnMissingSource) {
+                                TownBadge(label = stringResource(R.string.work_routines_badge_fail_loud))
+                            }
                         }
                     }
                     routine.precheckCommand?.takeIf { it.isNotBlank() }?.let { cmd ->
@@ -387,6 +393,14 @@ internal fun WorkRoutineDetailSheet(
                     routine.effectiveLastFireDetail?.let { detail ->
                         Text(
                             text = detail,
+                            style = TownTheme.typography.meta,
+                            color = colors.inkSecondary,
+                        )
+                    }
+                    routine.lastQuietRunAt?.takeIf { it.isNotBlank() }?.let { quietAt ->
+                        val quietTime = formatCompactTimestamp(quietAt, justNowLabel = justNowLabel)
+                        Text(
+                            text = stringResource(R.string.work_routines_last_quiet_run_label, quietTime),
                             style = TownTheme.typography.meta,
                             color = colors.inkSecondary,
                         )
@@ -677,6 +691,7 @@ internal fun waitEventSourceLabel(raw: String): String = when (raw.trim().lowerc
     "github" -> stringResource(R.string.work_routines_wait_source_github)
     "linear" -> stringResource(R.string.work_routines_wait_source_linear)
     "webhook" -> stringResource(R.string.work_routines_wait_source_webhook)
+    "channel" -> stringResource(R.string.work_routines_wait_source_channel)
     "quota_reset" -> stringResource(R.string.work_routines_wait_source_quota_reset)
     else -> raw.trim()
 }
@@ -689,6 +704,8 @@ internal fun fireStatusLabel(status: RoutineFireStatus): String = when (status) 
     RoutineFireStatus.SKIPPED_INACTIVE -> stringResource(R.string.work_routines_fire_skipped_inactive)
     RoutineFireStatus.SKIPPED_MISSED_GRACE -> stringResource(R.string.work_routines_fire_skipped_missed_grace)
     RoutineFireStatus.SKIPPED_CLOSED -> stringResource(R.string.work_routines_fire_skipped_closed)
+    RoutineFireStatus.SKIPPED_QUIET -> stringResource(R.string.work_routines_fire_skipped_quiet)
+    RoutineFireStatus.FAILED_MISSING_SOURCE -> stringResource(R.string.work_routines_fire_failed_missing_source)
     RoutineFireStatus.EVENT_TRIGGERED -> stringResource(R.string.work_routines_fire_event_triggered)
     RoutineFireStatus.DEADLINE_TRIGGERED -> stringResource(R.string.work_routines_fire_deadline_triggered)
 }
@@ -699,12 +716,14 @@ internal fun fireStatusDotColor(status: RoutineFireStatus): Color {
     return when (status) {
         RoutineFireStatus.FIRED, RoutineFireStatus.EVENT_TRIGGERED -> colors.successDot
         RoutineFireStatus.DEADLINE_TRIGGERED -> colors.infoDot
+        RoutineFireStatus.FAILED_MISSING_SOURCE -> colors.dangerDot
         RoutineFireStatus.SKIPPED_PRECHECK,
         RoutineFireStatus.SKIPPED_OVERLAP,
         RoutineFireStatus.SKIPPED_MISSED_GRACE,
         -> colors.warn
         RoutineFireStatus.SKIPPED_INACTIVE,
         RoutineFireStatus.SKIPPED_CLOSED,
+        RoutineFireStatus.SKIPPED_QUIET,
         -> colors.inkSubtle
     }
 }
@@ -739,11 +758,13 @@ internal fun routineRunStatusLabel(status: RoutineRunStatus): String = when (sta
     RoutineRunStatus.RUNNING -> stringResource(R.string.work_routines_run_status_running)
     RoutineRunStatus.SUCCEEDED -> stringResource(R.string.work_routines_run_status_succeeded)
     RoutineRunStatus.FAILED -> stringResource(R.string.work_routines_run_status_failed)
+    RoutineRunStatus.FAILED_MISSING_SOURCE -> stringResource(R.string.work_routines_run_status_failed_missing_source)
     RoutineRunStatus.SKIPPED_PRECHECK -> stringResource(R.string.work_routines_run_status_skipped_precheck)
     RoutineRunStatus.SKIPPED_OVERLAP -> stringResource(R.string.work_routines_run_status_skipped_overlap)
     RoutineRunStatus.SKIPPED_MISSED_GRACE -> stringResource(R.string.work_routines_run_status_skipped_missed_grace)
     RoutineRunStatus.SKIPPED_INACTIVE -> stringResource(R.string.work_routines_run_status_skipped_inactive)
     RoutineRunStatus.SKIPPED_CLOSED -> stringResource(R.string.work_routines_run_status_skipped_closed)
+    RoutineRunStatus.SKIPPED_QUIET -> stringResource(R.string.work_routines_run_status_skipped_quiet)
     RoutineRunStatus.CANCELED -> stringResource(R.string.work_routines_run_status_canceled)
     RoutineRunStatus.UNKNOWN -> stringResource(R.string.work_routines_run_status_unknown)
 }
@@ -754,13 +775,16 @@ internal fun routineRunStatusDotColor(status: RoutineRunStatus): Color {
     return when (status) {
         RoutineRunStatus.RUNNING -> colors.infoDot
         RoutineRunStatus.SUCCEEDED -> colors.successDot
-        RoutineRunStatus.FAILED -> colors.dangerDot
+        RoutineRunStatus.FAILED,
+        RoutineRunStatus.FAILED_MISSING_SOURCE,
+        -> colors.dangerDot
         RoutineRunStatus.SKIPPED_PRECHECK,
         RoutineRunStatus.SKIPPED_OVERLAP,
         RoutineRunStatus.SKIPPED_MISSED_GRACE,
         -> colors.warn
         RoutineRunStatus.SKIPPED_INACTIVE,
         RoutineRunStatus.SKIPPED_CLOSED,
+        RoutineRunStatus.SKIPPED_QUIET,
         RoutineRunStatus.CANCELED,
         RoutineRunStatus.UNKNOWN,
         -> colors.inkSubtle

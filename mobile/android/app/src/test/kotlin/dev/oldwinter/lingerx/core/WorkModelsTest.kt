@@ -1024,4 +1024,60 @@ class WorkModelsTest {
         assertTrue(asyncRun.isCancellationRequested)
         assertTrue(toasts.any { it.first == "Cancellation requested" && !it.second })
     }
+
+    @Test
+    fun `decodes quiet automation contract statuses channel source and event upgrade suggestion`() {
+        val raw = """
+            {
+              "id": "rt_quiet",
+              "room_id": "room_1",
+              "name": "Poll GitHub PR",
+              "instruction": "Check oldwinter/linger#42",
+              "enabled": true,
+              "revision": 4,
+              "cadence": {"kind":"every_n_minutes","timezone":"Asia/Shanghai","interval_minutes":10},
+              "quiet_when_unchanged": false,
+              "fail_loud_on_missing_source": true,
+              "last_quiet_run_at": "2026-12-14T07:30:00Z",
+              "last_fire_status": "failed_missing_source",
+              "event_upgrade_rollback_available": false,
+              "event_upgrade_suggestion": {
+                "reason_code": "github_pr_polling",
+                "source_kind": "github",
+                "source_label": "GitHub",
+                "matched_target": "oldwinter/linger#42",
+                "wait_event_source": "github",
+                "wait_event_key": "oldwinter/linger#42",
+                "wait_event_kinds": ["ci_failed"],
+                "estimated_daily_runs_saved": 144,
+                "recommended_event_rule": {
+                  "source": "github",
+                  "event": "ci_failed",
+                  "subject": "oldwinter/linger#42"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val rt = CoreBridgeJson.decodeFromString<RoutineRecordDto>(raw)
+        assertFalse(rt.effectiveQuietWhenUnchanged)
+        assertTrue(rt.effectiveFailLoudOnMissingSource)
+        assertEquals("2026-12-14T07:30:00Z", rt.lastQuietRunAt)
+        assertEquals(RoutineFireStatus.FAILED_MISSING_SOURCE, rt.parsedLastFireStatus())
+        assertEquals(RoutineFireStatus.SKIPPED_QUIET, RoutineFireStatus.fromApi("skipped_quiet"))
+        assertEquals(RoutineRunStatus.SKIPPED_QUIET, RoutineRunStatus.fromApi("skipped_quiet"))
+        assertEquals(RoutineRunStatus.FAILED_MISSING_SOURCE, RoutineRunStatus.fromApi("failed_missing_source"))
+        assertEquals(RoutineWaitEventSource.CHANNEL, RoutineWaitEventSource.fromApi("channel"))
+        assertNotNull(rt.eventUpgradeSuggestion)
+        assertEquals("github_pr_polling", rt.eventUpgradeSuggestion?.reasonCode)
+        assertEquals(144, rt.eventUpgradeSuggestion?.estimatedDailyRunsSaved)
+
+        val draft = RoutineCadenceCodec.fromRoutine(rt, deviceTz = "UTC")
+        assertFalse(draft.quietWhenUnchanged)
+        assertTrue(draft.failLoudOnMissingSource)
+        val updatePayload = RoutineCadenceCodec.buildUpdatePayload(draft.copy(quietWhenUnchanged = true))
+        assertNotNull(updatePayload)
+        assertEquals("true", updatePayload!!["quiet_when_unchanged"]?.jsonPrimitive?.content)
+        assertEquals("true", updatePayload["fail_loud_on_missing_source"]?.jsonPrimitive?.content)
+    }
 }

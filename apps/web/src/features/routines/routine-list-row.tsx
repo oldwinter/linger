@@ -1,4 +1,5 @@
 import {
+  Alert02Icon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   ArrowUpRight01Icon,
@@ -33,6 +34,7 @@ import {
   routineEventRules,
   waitEventSourceLabel,
 } from "@/features/rooms/task-sidebar/routine-cadence";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubRoomListItem,
   TeamHubRoutine,
@@ -43,6 +45,10 @@ import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  EventUpgradeAdvisorCard,
+  EventUpgradeRollbackStrip,
+} from "./event-upgrade-advisor-card";
 import {
   canRunRoutineNow,
   formatRelativeTimeDelta,
@@ -57,18 +63,21 @@ import { RoutineMonoChip, routinesMessages as rm } from "./routines-shared";
 
 function fireStatusTone(
   status: NonNullable<TeamHubRoutine["last_fire_status"]>,
-): "neutral" | "success" | "warning" {
+): "neutral" | "success" | "warning" | "danger" {
   switch (status) {
     case "fired":
     case "event_triggered":
     case "deadline_triggered":
       return "success";
+    case "failed_missing_source":
+      return "danger";
     case "skipped_precheck":
     case "skipped_overlap":
     case "skipped_inactive":
     case "skipped_missed_grace":
     case "skipped_closed":
       return "warning";
+    case "skipped_quiet":
     default:
       return "neutral";
   }
@@ -81,6 +90,8 @@ const KNOWN_FIRE_STATUSES = new Set<string>([
   "skipped_inactive",
   "skipped_missed_grace",
   "skipped_closed",
+  "skipped_quiet",
+  "failed_missing_source",
   "event_triggered",
   "deadline_triggered",
 ]);
@@ -190,6 +201,7 @@ function CompactRoomAvatar({ room }: { room?: TeamHubRoomListItem }) {
 }
 
 export interface RoutineListRowProps {
+  readonly client?: TeamHubClient;
   readonly context: RoutineRoomContext;
   readonly deleting: boolean;
   readonly nowMs: number;
@@ -206,6 +218,7 @@ export interface RoutineListRowProps {
 }
 
 export function RoutineListRow({
+  client,
   context,
   deleting,
   nowMs,
@@ -292,6 +305,11 @@ export function RoutineListRow({
   const lastFireAtFormatted = routine.last_fire_at
     ? formatTabularDateTime(routine.last_fire_at, locale)
     : null;
+  const lastQuietAtFormatted = routine.last_quiet_run_at
+    ? formatTabularDateTime(routine.last_quiet_run_at, locale)
+    : null;
+  const isMissingSource = routine.last_fire_status === "failed_missing_source";
+  const appsSettingsHref = `/t/${encodeURIComponent(tenantId)}/settings/apps`;
   const lastFireLabel =
     typeof routine.last_fire_status === "string" && routine.last_fire_status
       ? routineFireStatusLabel(routine.last_fire_status, t)
@@ -414,6 +432,12 @@ export function RoutineListRow({
                 >
                   <Icon icon={CommandLineIcon} size={11} />
                   <span>{t(m.badgePrecheck)}</span>
+                </span>
+              ) : null}
+
+              {scheduled && routine.quiet_when_unchanged !== false ? (
+                <span className="inline-flex items-center rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground">
+                  {t(m.badgeQuiet)}
                 </span>
               ) : null}
             </div>
@@ -545,9 +569,13 @@ export function RoutineListRow({
                       fireStatusTone(routine.last_fire_status) === "success"
                       ? "text-(--app-status-success-text)"
                       : routine.last_fire_status &&
-                          fireStatusTone(routine.last_fire_status) === "warning"
-                        ? "text-(--app-status-warning-text)"
-                        : "text-muted-foreground",
+                          fireStatusTone(routine.last_fire_status) === "danger"
+                        ? "text-destructive"
+                        : routine.last_fire_status &&
+                            fireStatusTone(routine.last_fire_status) ===
+                              "warning"
+                          ? "text-(--app-status-warning-text)"
+                          : "text-muted-foreground",
                   )}
                 >
                   {lastFireLabel}
@@ -559,6 +587,15 @@ export function RoutineListRow({
                   {lastFireAtFormatted}
                 </span>
               ) : null}
+            </div>
+          ) : null}
+          {lastQuietAtFormatted ? (
+            <div
+              className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
+              data-testid={`global-routine-last-quiet-${routine.id}`}
+            >
+              <span className="shrink-0">{t(m.lastQuietRunLabel)}</span>
+              <span>{lastQuietAtFormatted}</span>
             </div>
           ) : null}
         </div>
@@ -708,6 +745,52 @@ export function RoutineListRow({
           )}
         </div>
       </div>
+
+      {isMissingSource ? (
+        <div
+          className="mx-4 mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-(--app-status-danger-surface) px-3 py-2 text-xs text-destructive"
+          data-testid={`global-routine-missing-source-${routine.id}`}
+          role="alert"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              {routine.last_fire_detail || t(rm.missingSourceAlertSummary)}
+            </span>
+          </div>
+          <Link
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-destructive/30 bg-card px-2 py-1 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/10"
+            to={appsSettingsHref}
+          >
+            <span>{t(rm.sourceReconnectAction)}</span>
+            <Icon icon={ArrowUpRight01Icon} size={11} />
+          </Link>
+        </div>
+      ) : null}
+
+      {client &&
+      !archived &&
+      routine.enabled &&
+      routine.event_upgrade_suggestion ? (
+        <div className="px-4 pb-3">
+          <EventUpgradeAdvisorCard
+            client={client}
+            compact
+            routine={routine}
+            tenantId={tenantId}
+          />
+        </div>
+      ) : null}
+
+      {client && !archived && routine.event_upgrade_rollback_available ? (
+        <div className="px-4 pb-3">
+          <EventUpgradeRollbackStrip
+            client={client}
+            routine={routine}
+            tenantId={tenantId}
+          />
+        </div>
+      ) : null}
 
       {/* Expandable detail inspector */}
       {expanded ? (
@@ -933,6 +1016,42 @@ export function RoutineListRow({
                   {routine.last_fire_detail
                     ? ` — ${routine.last_fire_detail}`
                     : null}
+                </dd>
+              </>
+            ) : null}
+
+            {lastQuietAtFormatted ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailLastQuietRun)}
+                </dt>
+                <dd className="min-w-0 tabular-nums text-foreground">
+                  {lastQuietAtFormatted}
+                </dd>
+              </>
+            ) : null}
+
+            {scheduled ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailQuietMode)}
+                </dt>
+                <dd className="text-foreground">
+                  {t(
+                    routine.quiet_when_unchanged !== false
+                      ? rm.contractEnabledValue
+                      : rm.contractDisabledValue,
+                  )}
+                </dd>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailFailLoud)}
+                </dt>
+                <dd className="text-foreground">
+                  {t(
+                    routine.fail_loud_on_missing_source !== false
+                      ? rm.contractEnabledValue
+                      : rm.contractDisabledValue,
+                  )}
                 </dd>
               </>
             ) : null}

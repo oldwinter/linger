@@ -16,11 +16,14 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 199 {
-		t.Fatalf("expected 199 actions (185 prior + 14 Wave 1B briefing/speech/tts parity) in policy table, got %d", len(all))
+	if len(all) != 200 {
+		t.Fatalf("expected 200 actions (199 prior + 1 quiet automation report_routine_source_failure) in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("manage_event_listener_routine"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected manage_event_listener_routine policy: ok=%v policy=%+v", ok, policy)
+	}
+	if policy, ok := LookupActionPolicy("report_routine_source_failure"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
+		t.Fatalf("unexpected report_routine_source_failure policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("list_routine_runs"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
 		t.Fatalf("unexpected list_routine_runs policy: ok=%v policy=%+v", ok, policy)

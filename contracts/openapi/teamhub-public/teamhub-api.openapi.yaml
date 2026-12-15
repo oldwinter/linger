@@ -2922,6 +2922,18 @@ paths:
       - $ref: '#/components/parameters/RoutineId'
       - $ref: '#/components/parameters/RoutineRunId'
     $ref: '../paths/teamhub-public-routines.yaml#/routineRunCancel'
+  /v0/routines/{routineId}/event-upgrade/apply:
+    parameters:
+      - $ref: '#/components/parameters/RoutineId'
+    $ref: '../paths/teamhub-public-routines.yaml#/routineEventUpgradeApply'
+  /v0/routines/{routineId}/event-upgrade/dismiss:
+    parameters:
+      - $ref: '#/components/parameters/RoutineId'
+    $ref: '../paths/teamhub-public-routines.yaml#/routineEventUpgradeDismiss'
+  /v0/routines/{routineId}/event-upgrade/rollback:
+    parameters:
+      - $ref: '#/components/parameters/RoutineId'
+    $ref: '../paths/teamhub-public-routines.yaml#/routineEventUpgradeRollback'
   /v0/rooms/{roomId}/team-md:
     parameters:
       - $ref: '#/components/parameters/RoomId'

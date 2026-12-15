@@ -216,6 +216,7 @@
     <string name="work_routines_wait_source_github">GitHub</string>
     <string name="work_routines_wait_source_linear">Linear</string>
     <string name="work_routines_wait_source_webhook">Webhook</string>
+    <string name="work_routines_wait_source_channel">Connected channel</string>
     <string name="work_routines_wait_source_quota_reset">Quota reset</string>
     <string name="work_routines_wait_key_label">Event key</string>
     <string name="work_routines_wait_key_placeholder">e.g. owner/repo#123 or ENG-42</string>
@@ -318,6 +319,12 @@
     <string name="work_routines_badge_runs_in">Runs in: %1$s</string>
     <string name="work_routines_badge_results_to">Results to: %1$s</string>
     <string name="work_routines_badge_grace">Grace: %1$dm</string>
+    <string name="work_routines_badge_quiet_mode">Quiet mode</string>
+    <string name="work_routines_badge_fail_loud">Fail-loud guard</string>
+    <string name="work_routines_quiet_contract_label">Quiet &amp; reliability</string>
+    <string name="work_routines_quiet_when_unchanged_label">Quiet when unchanged</string>
+    <string name="work_routines_fail_loud_label">Alert on broken source</string>
+    <string name="work_routines_last_quiet_run_label">Last quiet run: %1$s</string>
 
     <string name="work_routines_fire_fired">Fired</string>
     <string name="work_routines_fire_skipped_precheck">Skipped (precheck)</string>
@@ -325,6 +332,8 @@
     <string name="work_routines_fire_skipped_inactive">Skipped (inactive)</string>
     <string name="work_routines_fire_skipped_missed_grace">Skipped (missed grace)</string>
     <string name="work_routines_fire_skipped_closed">Skipped (closed)</string>
+    <string name="work_routines_fire_skipped_quiet">Quiet (no change)</string>
+    <string name="work_routines_fire_failed_missing_source">Source disconnected</string>
     <string name="work_routines_fire_event_triggered">Event triggered</string>
     <string name="work_routines_fire_deadline_triggered">Deadline triggered</string>
     <string name="work_routines_last_fire_with_time">%1$s · %2$s</string>
@@ -363,11 +372,13 @@
     <string name="work_routines_run_status_running">Running</string>
     <string name="work_routines_run_status_succeeded">Succeeded</string>
     <string name="work_routines_run_status_failed">Failed</string>
+    <string name="work_routines_run_status_failed_missing_source">Source disconnected</string>
     <string name="work_routines_run_status_skipped_precheck">Skipped (precheck)</string>
     <string name="work_routines_run_status_skipped_overlap">Skipped (overlap)</string>
     <string name="work_routines_run_status_skipped_missed_grace">Skipped (missed grace)</string>
     <string name="work_routines_run_status_skipped_inactive">Skipped (inactive)</string>
     <string name="work_routines_run_status_skipped_closed">Skipped (closed)</string>
+    <string name="work_routines_run_status_skipped_quiet">Quiet (no change)</string>
     <string name="work_routines_run_status_canceled">Canceled</string>
     <string name="work_routines_run_status_unknown">Unknown</string>
     <string name="work_routines_trigger_scheduled">Scheduled</string>

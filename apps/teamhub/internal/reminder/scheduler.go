@@ -224,6 +224,39 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			}, false, tx.Commit(ctx)
 		}
 	}
+	// Fail loud before waking the Agent when a structured bound source is known
+	// to be disconnected, expired, or disabled so stale context is never reused.
+	if sourceIssue, checkErr := checkBoundSourceHealthTx(ctx, queries, record); checkErr == nil && sourceIssue != nil {
+		detail := formatFireDetail(fmt.Sprintf("source %q unavailable: %s", sourceIssue.sourceLabel, sourceIssue.reason))
+		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+			ID: record.ID, LastFireStatus: RunStatusFailedMissingSource, LastFireAt: requiredTimestamptz(now), LastFireDetail: detail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		alertMsgID, alertErr := postMissingSourceAlertTx(ctx, queries, record, sourceIssue.sourceLabel, sourceIssue.reason, sourceIssue.reconnectHint)
+		if alertErr != nil {
+			return ScheduleResult{}, false, alertErr
+		}
+		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:       record,
+			TriggerKind:  triggerKind,
+			Status:       RunStatusFailedMissingSource,
+			StartedAt:    now,
+			FinishedAt:   &now,
+			Summary:      detail,
+			ErrorMessage: detail,
+			MessageID:    alertMsgID,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		return ScheduleResult{
+			ReminderID: record.ID, MessageID: alertMsgID, ScheduledFor: dueAt, NextRunAt: nextRunAtTime,
+			RoomID: record.RoomID, FireStatus: RunStatusFailedMissingSource,
+		}, false, nil
+	}
 	// Automated quota_reset once_wait Routines directly resume their waiting
 	// Task atomically instead of posting a duplicate chat message.
 	quotaResumer := s.getQuotaTaskResumer()
@@ -574,7 +607,11 @@ func deliverReminderDetailed(ctx context.Context, tx pgx.Tx, queries *store.Quer
 	}
 	fallbackNote := strings.Join(fallbackNotes, "; ")
 
-	bodyInstruction := modeDirective + extraContext + wakeInstruction(record)
+	contractDirective := ""
+	if mention != nil {
+		contractDirective = quietAndSourceContractDirective(record)
+	}
+	bodyInstruction := modeDirective + contractDirective + extraContext + wakeInstruction(record)
 	origin := firedRoutineOrigin(record)
 	seq := func() (int64, error) {
 		return appendChangedWithName(ctx, queries, Authority{

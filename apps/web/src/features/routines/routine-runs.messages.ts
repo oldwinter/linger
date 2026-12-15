@@ -33,6 +33,8 @@ export const routineRunsMessages = defineMessages("routineRuns", {
   statusSkippedInactive: "Skipped (inactive)",
   statusSkippedMissedGrace: "Skipped (missed grace)",
   statusSkippedClosed: "Skipped (closed)",
+  statusSkippedQuiet: "Quiet (no change)",
+  statusFailedMissingSource: "Source disconnected",
   statusCanceled: "Canceled",
   statusUnknown: "Unknown",
   // Run metadata
@@ -47,6 +49,9 @@ export const routineRunsMessages = defineMessages("routineRuns", {
   triggerPayloadLabel: "Trigger",
   summaryLabel: "Summary",
   errorLabel: "Error",
+  lastQuietRunBanner:
+    "Last quiet run: {when} — ran normally with no chat notification.",
+  reconnectSourceLink: "Reconnect or troubleshoot source",
   // Cancel action
   cancelRunAction: "Cancel run",
   cancelingRun: "Canceling…",

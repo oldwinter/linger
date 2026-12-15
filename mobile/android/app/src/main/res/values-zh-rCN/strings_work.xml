@@ -216,6 +216,7 @@
     <string name="work_routines_wait_source_github">GitHub</string>
     <string name="work_routines_wait_source_linear">Linear</string>
     <string name="work_routines_wait_source_webhook">Webhook</string>
+    <string name="work_routines_wait_source_channel">已连接渠道</string>
     <string name="work_routines_wait_source_quota_reset">配额重置</string>
     <string name="work_routines_wait_key_label">事件键</string>
     <string name="work_routines_wait_key_placeholder">例如：owner/repo#123 或 ENG-42</string>
@@ -318,6 +319,12 @@
     <string name="work_routines_badge_runs_in">运行位置：%1$s</string>
     <string name="work_routines_badge_results_to">结果输出：%1$s</string>
     <string name="work_routines_badge_grace">宽限：%1$d 分钟</string>
+    <string name="work_routines_badge_quiet_mode">安静模式</string>
+    <string name="work_routines_badge_fail_loud">断源必报</string>
+    <string name="work_routines_quiet_contract_label">安静运行与断源护栏</string>
+    <string name="work_routines_quiet_when_unchanged_label">无变化时保持安静</string>
+    <string name="work_routines_fail_loud_label">外部源断连主动告警</string>
+    <string name="work_routines_last_quiet_run_label">最近安静运行：%1$s</string>
 
     <string name="work_routines_fire_fired">已触发</string>
     <string name="work_routines_fire_skipped_precheck">预检跳过</string>
@@ -325,6 +332,8 @@
     <string name="work_routines_fire_skipped_inactive">未启用跳过</string>
     <string name="work_routines_fire_skipped_missed_grace">超时跳过</string>
     <string name="work_routines_fire_skipped_closed">已关闭跳过</string>
+    <string name="work_routines_fire_skipped_quiet">安静跳过（无变化）</string>
+    <string name="work_routines_fire_failed_missing_source">数据源断连</string>
     <string name="work_routines_fire_event_triggered">事件触发</string>
     <string name="work_routines_fire_deadline_triggered">截止触发</string>
     <string name="work_routines_last_fire_with_time">%1$s · %2$s</string>
@@ -363,11 +372,13 @@
     <string name="work_routines_run_status_running">运行中</string>
     <string name="work_routines_run_status_succeeded">成功</string>
     <string name="work_routines_run_status_failed">失败</string>
+    <string name="work_routines_run_status_failed_missing_source">数据源断连</string>
     <string name="work_routines_run_status_skipped_precheck">预检跳过</string>
     <string name="work_routines_run_status_skipped_overlap">重叠跳过</string>
     <string name="work_routines_run_status_skipped_missed_grace">超时跳过</string>
     <string name="work_routines_run_status_skipped_inactive">未启用跳过</string>
     <string name="work_routines_run_status_skipped_closed">已关闭跳过</string>
+    <string name="work_routines_run_status_skipped_quiet">安静跳过（无变化）</string>
     <string name="work_routines_run_status_canceled">已取消</string>
     <string name="work_routines_run_status_unknown">未知</string>
     <string name="work_routines_trigger_scheduled">定时</string>

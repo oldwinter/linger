@@ -205,7 +205,7 @@ func NormalizeGitHubWorkflowRunKey(raw string) (string, bool) {
 func normalizeWaitEventSource(raw string, allowInternal bool) (string, error) {
 	source := strings.ToLower(strings.TrimSpace(raw))
 	switch source {
-	case "github", "linear", "webhook":
+	case "github", "linear", "webhook", "channel":
 		return source, nil
 	case QuotaWaitEventSource:
 		if allowInternal {

@@ -526,7 +526,7 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 			} else {
 				return FinishLocalRunResult{}, ErrConflict
 			}
-			if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, run.RunID, run.Status, run.Terminal); err != nil {
+			if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, contextRow.ContextKey, run.RunID, run.Status, run.Terminal); err != nil {
 				return FinishLocalRunResult{}, err
 			}
 			finishedAt = run.FinishedAt.Time
@@ -693,7 +693,7 @@ func PublicRoutineRunErrorFromTerminal(status string, rawTerminal json.RawMessag
 func completeRoutineRunsForTerminalLocalRunTx(
 	ctx context.Context,
 	queries *store.Queries,
-	tenantID, runID, status string,
+	tenantID, contextKey, runID, status string,
 	rawTerminal json.RawMessage,
 	extraMessageIDs ...string,
 ) error {
@@ -741,6 +741,22 @@ func completeRoutineRunsForTerminalLocalRunTx(
 			}
 			for _, id := range runInputMessageIDs(initial) {
 				addMsgID(id)
+			}
+		}
+	}
+	if status == "succeeded" && runID != "" && contextKey != "" {
+		replied, replyErr := queries.GetAgentLocalRunReplyDelivered(ctx, store.GetAgentLocalRunReplyDeliveredParams{
+			ContextKey: contextKey,
+			RunID:      runID,
+		})
+		if replyErr == nil && !replied {
+			if _, quietErr := queries.CompleteQuietRoutineRunsForLocalRun(ctx, store.CompleteQuietRoutineRunsForLocalRunParams{
+				TenantID:     tenantID,
+				RunSessionID: runID,
+				MessageIds:   msgIDs,
+				Summary:      summary,
+			}); quietErr != nil {
+				return quietErr
 			}
 		}
 	}

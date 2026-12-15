@@ -49,11 +49,11 @@ import {
   KNOWN_RUNS_IN_MODES,
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
+  resolveWatchPrDeadlineIso,
   type RoutineDraft,
   type RunsInModeValue,
   validateCronExpressionClient,
   validateOrchestrationModes,
-  type WatchPrDurationPreset,
 } from "./routine-cadence";
 import {
   DIALOG_FIELD_CLASS as FIELD,
@@ -66,6 +66,7 @@ import {
   WatchPrEditor,
 } from "./routine-dialog-editors";
 import { deleteRoomRoutine } from "./routine-mutations";
+import { RoutineQuietAndUpgradeSection } from "./routine-quiet-contract-fields";
 import { routinesMessages as m } from "./routines.messages";
 
 export interface RoutineDialogPrefill {
@@ -356,6 +357,8 @@ export default function RoutineDialogContent({
           pr: draft.watchPr.trim(),
           max_attempts: draft.watchPrMaxAttempts,
           timezone: trimmedTimezone,
+          quiet_when_unchanged: draft.quietWhenUnchanged,
+          fail_loud_on_missing_source: draft.failLoudOnMissingSource,
           ...(name.trim() ? { name: name.trim() } : {}),
           ...(draft.instruction.trim()
             ? { instruction: draft.instruction.trim() }
@@ -442,6 +445,14 @@ export default function RoutineDialogContent({
               (isEditingWatchPr ? routine.watch_pr?.work_item_id : "") ??
               "")
               ? { work_item_id: trimmedWorkItem || null }
+              : {}),
+            ...(draft.quietWhenUnchanged !==
+            (routine.quiet_when_unchanged ?? true)
+              ? { quiet_when_unchanged: draft.quietWhenUnchanged }
+              : {}),
+            ...(draft.failLoudOnMissingSource !==
+            (routine.fail_loud_on_missing_source ?? true)
+              ? { fail_loud_on_missing_source: draft.failLoudOnMissingSource }
               : {}),
           }
         : {};
@@ -553,6 +564,8 @@ export default function RoutineDialogContent({
             name: nextName,
             instruction: draft.instruction.trim(),
             cadence,
+            quiet_when_unchanged: draft.quietWhenUnchanged,
+            fail_loud_on_missing_source: draft.failLoudOnMissingSource,
             ...(mention ? { mention_actor_id: mention } : {}),
             ...(trimmedModel ? { model_override: trimmedModel } : {}),
             ...(draft.reasoningEffortOverride
@@ -1069,6 +1082,20 @@ export default function RoutineDialogContent({
             </div>
           ) : null}
 
+          <RoutineQuietAndUpgradeSection
+            client={client}
+            disabled={busy}
+            failLoudOnMissingSource={draft.failLoudOnMissingSource}
+            onChangeFailLoud={(next) =>
+              update({ failLoudOnMissingSource: next })
+            }
+            onChangeQuiet={(next) => update({ quietWhenUnchanged: next })}
+            onSaved={(saved) => void onSaved(saved)}
+            quietWhenUnchanged={draft.quietWhenUnchanged}
+            routine={routine}
+            tenantId={tenantId}
+          />
+
           {/* Collapsible Advanced options disclosure */}
           <div className="rounded-lg border border-border/80 bg-app-surface-soft/50">
             <button
@@ -1439,39 +1466,4 @@ export default function RoutineDialogContent({
       </form>
     </ModalDialog>
   );
-}
-
-function resolveWatchPrDeadlineIso(
-  preset: WatchPrDurationPreset,
-  runAt: string,
-  nowMs = Date.now(),
-  preserved?: { sourceRunAtIso?: string; sourceRunAtLocal?: string },
-): string {
-  const hoursByPreset: Record<
-    Exclude<WatchPrDurationPreset, "custom">,
-    number
-  > = {
-    "2h": 2,
-    "6h": 6,
-    "24h": 24,
-    "7d": 24 * 7,
-  };
-  if (preset === "custom") {
-    if (
-      preserved?.sourceRunAtIso &&
-      preserved.sourceRunAtLocal &&
-      runAt === preserved.sourceRunAtLocal
-    ) {
-      const parsedPreserved = Date.parse(preserved.sourceRunAtIso);
-      if (!Number.isNaN(parsedPreserved) && parsedPreserved > nowMs) {
-        return preserved.sourceRunAtIso;
-      }
-    }
-    const parsed = new Date(runAt);
-    if (!runAt || Number.isNaN(parsed.getTime()) || parsed.getTime() <= nowMs) {
-      throw new Error(translate(m.waitTimeoutPastError));
-    }
-    return parsed.toISOString();
-  }
-  return new Date(nowMs + hoursByPreset[preset] * 60 * 60 * 1000).toISOString();
 }

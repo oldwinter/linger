@@ -270,5 +270,113 @@ export function buildAutomationRunCommands(
     },
   };
 
-  return [runsCmd, cancelRunCmd];
+  const reportSourceFailureCmd: CommandDefinition = {
+    command: [group, "report-source-failure"],
+    toolName: "report_routine_source_failure",
+    tier: "B",
+    readOnly: false,
+    schema: true,
+    operationId: true,
+    compatibilityAlias: isAlias,
+    discoveryTags: isAlias
+      ? ["routine", "source-failure", "fail-loud"]
+      : [
+          "automation",
+          "source-failure",
+          "missing-source",
+          "fail-loud",
+          "alert",
+          "routine",
+        ],
+    discoveryAliases: isAlias
+      ? ["report routine source failure"]
+      : ["report automation source failure", "record missing source"],
+    description: `${aliasPrefix}Record a disconnected, expired, or unreachable external data source failure (failed_missing_source) for one ${noun}.`,
+    usage: [
+      `teamhub ${group} report-source-failure <${group}-id> --source <name> --reason <detail> [--target-agent-id <actor-id>]`,
+    ],
+    arguments: [`<${group}-id>  ${noun} ID from teamhub ${group} list.`],
+    options: {
+      "--source": flag(
+        "Name or identifier of the disconnected, expired, or failed external data source.",
+      ),
+      "--reason": flag(
+        "Concise error reason explaining why the external data source could not be read.",
+      ),
+      "--target-agent-id": flag(
+        "Optional active General Agent Actor ID owned by your Sponsor; targets runs in that Agent's Direct Room.",
+      ),
+    },
+    defaultTarget: "room-or-task",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["routine_id", "source", "reason"],
+      properties: {
+        routine_id: { type: "string", minLength: 1, maxLength: 64 },
+        source: { type: "string", minLength: 1, maxLength: 120 },
+        reason: { type: "string", minLength: 1, maxLength: 500 },
+        target_agent_id: { type: "string", minLength: 1, maxLength: 64 },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["run"],
+      properties: {
+        run: { type: "object" },
+      },
+    },
+    normalize: async (args) => {
+      assertPositionals(args, 1);
+      const routineId = args.positionals[0]!.trim();
+      if (!routineId) {
+        throw invalidFlag(
+          `<${group}-id>`,
+          "invalid_value",
+          "must not be empty.",
+        );
+      }
+      const source = requiredOption(args, "--source").trim();
+      if (!source || source.length > 120) {
+        throw invalidFlag(
+          "--source",
+          "out_of_range",
+          "must be 1 to 120 characters.",
+        );
+      }
+      const reason = requiredOption(args, "--reason").trim();
+      if (!reason || reason.length > 500) {
+        throw invalidFlag(
+          "--reason",
+          "out_of_range",
+          "must be 1 to 500 characters.",
+        );
+      }
+      return {
+        input: {
+          routine_id: routineId,
+          source,
+          reason,
+          ...optional("target_agent_id", option(args, "--target-agent-id")),
+        },
+      };
+    },
+    execute: async (input, context) =>
+      await teamHubData(
+        context.client.api.POST("/api/agent/v1/routines/runs/source-failure", {
+          body: {
+            ...input,
+            invocation_id: agentOperationInvocationId(context.operationId!),
+          } as never,
+          headers: operationHeaders(context.operationId),
+        }),
+      ),
+    render: (result) => {
+      const run = (result.run ?? {}) as Json;
+      return `Recorded missing-source failure on ${noun.toLowerCase()} run ${singleLineText(run.id)} (status=${singleLineText(run.status)})`;
+    },
+  };
+
+  return [runsCmd, cancelRunCmd, reportSourceFailureCmd];
 }

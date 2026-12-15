@@ -11477,16 +11477,72 @@ func (e RoutineEventRuleSource) Valid() bool {
 	}
 }
 
+// Defines values for RoutineEventUpgradeReasonCode.
+const (
+	RoutineEventUpgradeReasonCodeConnectedChannelPolling RoutineEventUpgradeReasonCode = "connected_channel_polling"
+	RoutineEventUpgradeReasonCodeGitHubCiPolling         RoutineEventUpgradeReasonCode = "github_ci_polling"
+	RoutineEventUpgradeReasonCodeGitHubPrPolling         RoutineEventUpgradeReasonCode = "github_pr_polling"
+	RoutineEventUpgradeReasonCodeGitHubRepoPolling       RoutineEventUpgradeReasonCode = "github_repo_polling"
+	RoutineEventUpgradeReasonCodeLinearIssuePolling      RoutineEventUpgradeReasonCode = "linear_issue_polling"
+	RoutineEventUpgradeReasonCodeWebhookSourcePolling    RoutineEventUpgradeReasonCode = "webhook_source_polling"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventUpgradeReasonCode enum.
+func (e RoutineEventUpgradeReasonCode) Valid() bool {
+	switch e {
+	case RoutineEventUpgradeReasonCodeConnectedChannelPolling:
+		return true
+	case RoutineEventUpgradeReasonCodeGitHubCiPolling:
+		return true
+	case RoutineEventUpgradeReasonCodeGitHubPrPolling:
+		return true
+	case RoutineEventUpgradeReasonCodeGitHubRepoPolling:
+		return true
+	case RoutineEventUpgradeReasonCodeLinearIssuePolling:
+		return true
+	case RoutineEventUpgradeReasonCodeWebhookSourcePolling:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineEventUpgradeSuggestionSourceKind.
+const (
+	RoutineEventUpgradeSourceKindChannel RoutineEventUpgradeSuggestionSourceKind = "channel"
+	RoutineEventUpgradeSourceKindGithub  RoutineEventUpgradeSuggestionSourceKind = "github"
+	RoutineEventUpgradeSourceKindLinear  RoutineEventUpgradeSuggestionSourceKind = "linear"
+	RoutineEventUpgradeSourceKindWebhook RoutineEventUpgradeSuggestionSourceKind = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventUpgradeSuggestionSourceKind enum.
+func (e RoutineEventUpgradeSuggestionSourceKind) Valid() bool {
+	switch e {
+	case RoutineEventUpgradeSourceKindChannel:
+		return true
+	case RoutineEventUpgradeSourceKindGithub:
+		return true
+	case RoutineEventUpgradeSourceKindLinear:
+		return true
+	case RoutineEventUpgradeSourceKindWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineFireStatus.
 const (
-	RoutineFireStatusDeadlineTriggered  RoutineFireStatus = "deadline_triggered"
-	RoutineFireStatusEventTriggered     RoutineFireStatus = "event_triggered"
-	RoutineFireStatusFired              RoutineFireStatus = "fired"
-	RoutineFireStatusSkippedClosed      RoutineFireStatus = "skipped_closed"
-	RoutineFireStatusSkippedInactive    RoutineFireStatus = "skipped_inactive"
-	RoutineFireStatusSkippedMissedGrace RoutineFireStatus = "skipped_missed_grace"
-	RoutineFireStatusSkippedOverlap     RoutineFireStatus = "skipped_overlap"
-	RoutineFireStatusSkippedPrecheck    RoutineFireStatus = "skipped_precheck"
+	RoutineFireStatusDeadlineTriggered   RoutineFireStatus = "deadline_triggered"
+	RoutineFireStatusEventTriggered      RoutineFireStatus = "event_triggered"
+	RoutineFireStatusFailedMissingSource RoutineFireStatus = "failed_missing_source"
+	RoutineFireStatusFired               RoutineFireStatus = "fired"
+	RoutineFireStatusSkippedClosed       RoutineFireStatus = "skipped_closed"
+	RoutineFireStatusSkippedInactive     RoutineFireStatus = "skipped_inactive"
+	RoutineFireStatusSkippedMissedGrace  RoutineFireStatus = "skipped_missed_grace"
+	RoutineFireStatusSkippedOverlap      RoutineFireStatus = "skipped_overlap"
+	RoutineFireStatusSkippedPrecheck     RoutineFireStatus = "skipped_precheck"
+	RoutineFireStatusSkippedQuiet        RoutineFireStatus = "skipped_quiet"
 )
 
 // Valid indicates whether the value is a known member of the RoutineFireStatus enum.
@@ -11495,6 +11551,8 @@ func (e RoutineFireStatus) Valid() bool {
 	case RoutineFireStatusDeadlineTriggered:
 		return true
 	case RoutineFireStatusEventTriggered:
+		return true
+	case RoutineFireStatusFailedMissingSource:
 		return true
 	case RoutineFireStatusFired:
 		return true
@@ -11507,6 +11565,8 @@ func (e RoutineFireStatus) Valid() bool {
 	case RoutineFireStatusSkippedOverlap:
 		return true
 	case RoutineFireStatusSkippedPrecheck:
+		return true
+	case RoutineFireStatusSkippedQuiet:
 		return true
 	default:
 		return false
@@ -11590,15 +11650,17 @@ func (e RoutineResultsToMode) Valid() bool {
 
 // Defines values for RoutineRunStatus.
 const (
-	RoutineRunStatusCanceled           RoutineRunStatus = "canceled"
-	RoutineRunStatusFailed             RoutineRunStatus = "failed"
-	RoutineRunStatusRunning            RoutineRunStatus = "running"
-	RoutineRunStatusSkippedClosed      RoutineRunStatus = "skipped_closed"
-	RoutineRunStatusSkippedInactive    RoutineRunStatus = "skipped_inactive"
-	RoutineRunStatusSkippedMissedGrace RoutineRunStatus = "skipped_missed_grace"
-	RoutineRunStatusSkippedOverlap     RoutineRunStatus = "skipped_overlap"
-	RoutineRunStatusSkippedPrecheck    RoutineRunStatus = "skipped_precheck"
-	RoutineRunStatusSucceeded          RoutineRunStatus = "succeeded"
+	RoutineRunStatusCanceled            RoutineRunStatus = "canceled"
+	RoutineRunStatusFailed              RoutineRunStatus = "failed"
+	RoutineRunStatusFailedMissingSource RoutineRunStatus = "failed_missing_source"
+	RoutineRunStatusRunning             RoutineRunStatus = "running"
+	RoutineRunStatusSkippedClosed       RoutineRunStatus = "skipped_closed"
+	RoutineRunStatusSkippedInactive     RoutineRunStatus = "skipped_inactive"
+	RoutineRunStatusSkippedMissedGrace  RoutineRunStatus = "skipped_missed_grace"
+	RoutineRunStatusSkippedOverlap      RoutineRunStatus = "skipped_overlap"
+	RoutineRunStatusSkippedPrecheck     RoutineRunStatus = "skipped_precheck"
+	RoutineRunStatusSkippedQuiet        RoutineRunStatus = "skipped_quiet"
+	RoutineRunStatusSucceeded           RoutineRunStatus = "succeeded"
 )
 
 // Valid indicates whether the value is a known member of the RoutineRunStatus enum.
@@ -11607,6 +11669,8 @@ func (e RoutineRunStatus) Valid() bool {
 	case RoutineRunStatusCanceled:
 		return true
 	case RoutineRunStatusFailed:
+		return true
+	case RoutineRunStatusFailedMissingSource:
 		return true
 	case RoutineRunStatusRunning:
 		return true
@@ -11619,6 +11683,8 @@ func (e RoutineRunStatus) Valid() bool {
 	case RoutineRunStatusSkippedOverlap:
 		return true
 	case RoutineRunStatusSkippedPrecheck:
+		return true
+	case RoutineRunStatusSkippedQuiet:
 		return true
 	case RoutineRunStatusSucceeded:
 		return true
@@ -11707,22 +11773,25 @@ func (e RoutineUpdateRequestReasoningEffortOverride) Valid() bool {
 
 // Defines values for RoutineWaitEventSource.
 const (
-	Github     RoutineWaitEventSource = "github"
-	Linear     RoutineWaitEventSource = "linear"
-	QuotaReset RoutineWaitEventSource = "quota_reset"
-	Webhook    RoutineWaitEventSource = "webhook"
+	RoutineWaitEventSourceChannel    RoutineWaitEventSource = "channel"
+	RoutineWaitEventSourceGithub     RoutineWaitEventSource = "github"
+	RoutineWaitEventSourceLinear     RoutineWaitEventSource = "linear"
+	RoutineWaitEventSourceQuotaReset RoutineWaitEventSource = "quota_reset"
+	RoutineWaitEventSourceWebhook    RoutineWaitEventSource = "webhook"
 )
 
 // Valid indicates whether the value is a known member of the RoutineWaitEventSource enum.
 func (e RoutineWaitEventSource) Valid() bool {
 	switch e {
-	case Github:
+	case RoutineWaitEventSourceChannel:
 		return true
-	case Linear:
+	case RoutineWaitEventSourceGithub:
 		return true
-	case QuotaReset:
+	case RoutineWaitEventSourceLinear:
 		return true
-	case Webhook:
+	case RoutineWaitEventSourceQuotaReset:
+		return true
+	case RoutineWaitEventSourceWebhook:
 		return true
 	default:
 		return false
@@ -29201,6 +29270,19 @@ type Routine struct {
 	CreatedByActorId Id   `json:"created_by_actor_id"`
 	Enabled          bool `json:"enabled"`
 
+	// EventUpgradeDismissedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	EventUpgradeDismissedAt     *Timestamp      `json:"event_upgrade_dismissed_at,omitempty"`
+	EventUpgradePreviousCadence *RoutineCadence `json:"event_upgrade_previous_cadence,omitempty"`
+
+	// EventUpgradeRollbackAvailable True when this Automation was upgraded from a polling schedule and can be rolled back in one click.
+	EventUpgradeRollbackAvailable *bool `json:"event_upgrade_rollback_available,omitempty"`
+
+	// EventUpgradeSuggestion Heuristic recommendation to upgrade a polling Automation to a real-time event trigger backed by an already-connected source.
+	EventUpgradeSuggestion *RoutineEventUpgradeSuggestion `json:"event_upgrade_suggestion,omitempty"`
+
+	// FailLoudOnMissingSource When true (default), disconnected sources, expired credentials, or fetch failures raise an explicit alert with a reconnect link instead of silently reusing stale data.
+	FailLoudOnMissingSource *bool `json:"fail_loud_on_missing_source,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id          Id     `json:"id"`
 	Instruction string `json:"instruction"`
@@ -29209,7 +29291,10 @@ type Routine struct {
 	LastFireAt     *Timestamp         `json:"last_fire_at,omitempty"`
 	LastFireDetail *string            `json:"last_fire_detail,omitempty"`
 	LastFireStatus *RoutineFireStatus `json:"last_fire_status,omitempty"`
-	Listener       *RoutineListener   `json:"listener,omitempty"`
+
+	// LastQuietRunAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastQuietRunAt *Timestamp       `json:"last_quiet_run_at,omitempty"`
+	Listener       *RoutineListener `json:"listener,omitempty"`
 
 	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	MentionActorId *Id `json:"mention_actor_id,omitempty"`
@@ -29225,7 +29310,10 @@ type Routine struct {
 	NextRunAt *Timestamp `json:"next_run_at,omitempty"`
 
 	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences.
-	PrecheckCommand         *string                 `json:"precheck_command,omitempty"`
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
+
+	// QuietWhenUnchanged When true (default), runs with no new changes or owner action stay silent without posting chat messages or unread badges and are logged as skipped_quiet.
+	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
 	Revision                int64                   `json:"revision"`
@@ -29304,8 +29392,11 @@ type RoutineCreateRequest struct {
 	Cadence RoutineCadence `json:"cadence"`
 
 	// Enabled Defaults to true when omitted.
-	Enabled     *bool  `json:"enabled,omitempty"`
-	Instruction string `json:"instruction"`
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// FailLoudOnMissingSource Defaults to true when omitted. Alert explicitly on disconnected or failed external data sources.
+	FailLoudOnMissingSource *bool  `json:"fail_loud_on_missing_source,omitempty"`
+	Instruction             string `json:"instruction"`
 
 	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	MentionActorId *Id `json:"mention_actor_id,omitempty"`
@@ -29318,7 +29409,10 @@ type RoutineCreateRequest struct {
 	Name          string  `json:"name"`
 
 	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences.
-	PrecheckCommand         *string                 `json:"precheck_command,omitempty"`
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
+
+	// QuietWhenUnchanged Defaults to true when omitted. Stay quiet without posting chat messages when unchanged.
+	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
 	RunsInMode              *RoutineRunsInMode      `json:"runs_in_mode,omitempty"`
@@ -29360,6 +29454,41 @@ type RoutineEventRule struct {
 
 // RoutineEventRuleSource defines model for RoutineEventRuleSource.
 type RoutineEventRuleSource string
+
+// RoutineEventUpgradeActionRequest defines model for RoutineEventUpgradeActionRequest.
+type RoutineEventUpgradeActionRequest struct {
+	ExpectedRevision int64 `json:"expected_revision"`
+}
+
+// RoutineEventUpgradeReasonCode defines model for RoutineEventUpgradeReasonCode.
+type RoutineEventUpgradeReasonCode string
+
+// RoutineEventUpgradeRuleDescriptor Wave 3A compatible persistent listener rule descriptor produced by the fork-exclusive event upgrade advisor.
+type RoutineEventUpgradeRuleDescriptor struct {
+	Event     string    `json:"event"`
+	In        *[]string `json:"in,omitempty"`
+	Source    string    `json:"source"`
+	Subject   *string   `json:"subject,omitempty"`
+	WebhookId *string   `json:"webhook_id,omitempty"`
+}
+
+// RoutineEventUpgradeSuggestion Heuristic recommendation to upgrade a polling Automation to a real-time event trigger backed by an already-connected source.
+type RoutineEventUpgradeSuggestion struct {
+	EstimatedDailyRunsSaved int                           `json:"estimated_daily_runs_saved"`
+	MatchedTarget           string                        `json:"matched_target"`
+	ReasonCode              RoutineEventUpgradeReasonCode `json:"reason_code"`
+
+	// RecommendedEventRule Wave 3A compatible persistent listener rule descriptor produced by the fork-exclusive event upgrade advisor.
+	RecommendedEventRule RoutineEventUpgradeRuleDescriptor       `json:"recommended_event_rule"`
+	SourceKind           RoutineEventUpgradeSuggestionSourceKind `json:"source_kind"`
+	SourceLabel          string                                  `json:"source_label"`
+	WaitEventKey         string                                  `json:"wait_event_key"`
+	WaitEventKinds       *[]string                               `json:"wait_event_kinds,omitempty"`
+	WaitEventSource      RoutineWaitEventSource                  `json:"wait_event_source"`
+}
+
+// RoutineEventUpgradeSuggestionSourceKind defines model for RoutineEventUpgradeSuggestion.SourceKind.
+type RoutineEventUpgradeSuggestionSourceKind string
 
 // RoutineFireStatus defines model for RoutineFireStatus.
 type RoutineFireStatus string
@@ -29447,7 +29576,10 @@ type RoutineUpdateRequest struct {
 	Cadence          *RoutineCadence `json:"cadence,omitempty"`
 	Enabled          *bool           `json:"enabled,omitempty"`
 	ExpectedRevision int64           `json:"expected_revision"`
-	Instruction      *string         `json:"instruction,omitempty"`
+
+	// FailLoudOnMissingSource Update whether missing or disconnected external sources raise an explicit alert.
+	FailLoudOnMissingSource *bool   `json:"fail_loud_on_missing_source,omitempty"`
+	Instruction             *string `json:"instruction,omitempty"`
 
 	// MentionActorId Set to an Agent Actor ID, or null to clear the mention.
 	MentionActorId *string `json:"mention_actor_id,omitempty"`
@@ -29461,6 +29593,9 @@ type RoutineUpdateRequest struct {
 
 	// PrecheckCommand Set a precheck command, or null to clear it. Not supported for event_listener cadences.
 	PrecheckCommand *string `json:"precheck_command,omitempty"`
+
+	// QuietWhenUnchanged Update whether unchanged runs stay quiet without posting chat messages.
+	QuietWhenUnchanged *bool `json:"quiet_when_unchanged,omitempty"`
 
 	// ReasoningEffortOverride Set a reasoning effort override, or null to clear it.
 	ReasoningEffortOverride *RoutineUpdateRequestReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
@@ -29482,6 +29617,9 @@ type RoutineWatchPrRequest struct {
 	// By Explicit RFC 3339 fallback deadline (at most 7 days ahead). Mutually exclusive with for_duration.
 	By *time.Time `json:"by,omitempty"`
 
+	// FailLoudOnMissingSource Defaults to true when omitted.
+	FailLoudOnMissingSource *bool `json:"fail_loud_on_missing_source,omitempty"`
+
 	// ForDuration Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by.
 	ForDuration *string `json:"for_duration,omitempty"`
 	HeadSha     *string `json:"head_sha,omitempty"`
@@ -29496,7 +29634,10 @@ type RoutineWatchPrRequest struct {
 	Name           *string `json:"name,omitempty"`
 
 	// Pr GitHub PR reference (owner/repo#n or full github.com pull request URL).
-	Pr                      string                  `json:"pr"`
+	Pr string `json:"pr"`
+
+	// QuietWhenUnchanged Defaults to true when omitted.
+	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
 	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -35248,6 +35389,15 @@ type CreateVoiceSessionJSONRequestBody = VoiceSessionCreateRequest
 
 // UpdateRoutineJSONRequestBody defines body for UpdateRoutine for application/json ContentType.
 type UpdateRoutineJSONRequestBody = RoutineUpdateRequest
+
+// ApplyRoutineEventUpgradeJSONRequestBody defines body for ApplyRoutineEventUpgrade for application/json ContentType.
+type ApplyRoutineEventUpgradeJSONRequestBody = RoutineEventUpgradeActionRequest
+
+// DismissRoutineEventUpgradeJSONRequestBody defines body for DismissRoutineEventUpgrade for application/json ContentType.
+type DismissRoutineEventUpgradeJSONRequestBody = RoutineEventUpgradeActionRequest
+
+// RollbackRoutineEventUpgradeJSONRequestBody defines body for RollbackRoutineEventUpgrade for application/json ContentType.
+type RollbackRoutineEventUpgradeJSONRequestBody = RoutineEventUpgradeActionRequest
 
 // ReadSharedLivePanelJSONRequestBody defines body for ReadSharedLivePanel for application/json ContentType.
 type ReadSharedLivePanelJSONRequestBody = ReadSharedLivePanelRequest

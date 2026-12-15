@@ -527,6 +527,38 @@ internal fun WorkRoutineFormSheet(
 
             if (!draft.isReadOnly) {
                 TownHairline(color = colors.borderHairline)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = stringResource(R.string.work_routines_quiet_contract_label),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TownFilterChip(
+                            label = stringResource(R.string.work_routines_quiet_when_unchanged_label),
+                            selected = draft.quietWhenUnchanged,
+                            onClick = {
+                                if (!saving) {
+                                    draft = draft.copy(quietWhenUnchanged = !draft.quietWhenUnchanged)
+                                }
+                            },
+                        )
+                        TownFilterChip(
+                            label = stringResource(R.string.work_routines_fail_loud_label),
+                            selected = draft.failLoudOnMissingSource,
+                            onClick = {
+                                if (!saving) {
+                                    draft = draft.copy(failLoudOnMissingSource = !draft.failLoudOnMissingSource)
+                                }
+                            },
+                        )
+                    }
+                }
+
+                TownHairline(color = colors.borderHairline)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

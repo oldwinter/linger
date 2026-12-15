@@ -281,11 +281,12 @@ enum class RoutineWaitEventSource(val apiValue: String) {
     GITHUB("github"),
     LINEAR("linear"),
     WEBHOOK("webhook"),
+    CHANNEL("channel"),
     QUOTA_RESET("quota_reset"),
     ;
 
     companion object {
-        val userCreatable: List<RoutineWaitEventSource> = listOf(GITHUB, LINEAR, WEBHOOK)
+        val userCreatable: List<RoutineWaitEventSource> = listOf(GITHUB, LINEAR, WEBHOOK, CHANNEL)
 
         fun fromApi(raw: String?): RoutineWaitEventSource? =
             entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
@@ -336,6 +337,8 @@ enum class RoutineFireStatus(val apiValue: String) {
     SKIPPED_INACTIVE("skipped_inactive"),
     SKIPPED_MISSED_GRACE("skipped_missed_grace"),
     SKIPPED_CLOSED("skipped_closed"),
+    SKIPPED_QUIET("skipped_quiet"),
+    FAILED_MISSING_SOURCE("failed_missing_source"),
     EVENT_TRIGGERED("event_triggered"),
     DEADLINE_TRIGGERED("deadline_triggered"),
     ;
@@ -350,11 +353,13 @@ enum class RoutineRunStatus(val apiValue: String) {
     RUNNING("running"),
     SUCCEEDED("succeeded"),
     FAILED("failed"),
+    FAILED_MISSING_SOURCE("failed_missing_source"),
     SKIPPED_PRECHECK("skipped_precheck"),
     SKIPPED_OVERLAP("skipped_overlap"),
     SKIPPED_INACTIVE("skipped_inactive"),
     SKIPPED_MISSED_GRACE("skipped_missed_grace"),
     SKIPPED_CLOSED("skipped_closed"),
+    SKIPPED_QUIET("skipped_quiet"),
     CANCELED("canceled"),
     UNKNOWN("unknown"),
     ;
@@ -420,6 +425,28 @@ data class RoutineCadenceDto(
 )
 
 @Serializable
+data class RoutineEventUpgradeRuleDescriptorDto(
+    val source: String = "",
+    val event: String = "",
+    val `in`: List<String> = emptyList(),
+    val subject: String? = null,
+    @SerialName("webhook_id") val webhookId: String? = null,
+)
+
+@Serializable
+data class RoutineEventUpgradeSuggestionDto(
+    @SerialName("reason_code") val reasonCode: String = "",
+    @SerialName("source_kind") val sourceKind: String = "",
+    @SerialName("source_label") val sourceLabel: String = "",
+    @SerialName("matched_target") val matchedTarget: String = "",
+    @SerialName("wait_event_source") val waitEventSource: String = "",
+    @SerialName("wait_event_key") val waitEventKey: String = "",
+    @SerialName("wait_event_kinds") val waitEventKinds: List<String> = emptyList(),
+    @SerialName("estimated_daily_runs_saved") val estimatedDailyRunsSaved: Int = 1,
+    @SerialName("recommended_event_rule") val recommendedEventRule: RoutineEventUpgradeRuleDescriptorDto = RoutineEventUpgradeRuleDescriptorDto(),
+)
+
+@Serializable
 data class RoutineRecordDto(
     val id: String = "",
     @SerialName("room_id") val roomId: String = "",
@@ -437,6 +464,13 @@ data class RoutineRecordDto(
     @SerialName("runs_in_mode") val runsInMode: String? = null,
     @SerialName("results_to_mode") val resultsToMode: String? = null,
     @SerialName("precheck_command") val precheckCommand: String? = null,
+    @SerialName("quiet_when_unchanged") val quietWhenUnchanged: Boolean? = null,
+    @SerialName("fail_loud_on_missing_source") val failLoudOnMissingSource: Boolean? = null,
+    @SerialName("last_quiet_run_at") val lastQuietRunAt: String? = null,
+    @SerialName("event_upgrade_dismissed_at") val eventUpgradeDismissedAt: String? = null,
+    @SerialName("event_upgrade_rollback_available") val eventUpgradeRollbackAvailable: Boolean? = null,
+    @SerialName("event_upgrade_previous_cadence") val eventUpgradePreviousCadence: JsonElement? = null,
+    @SerialName("event_upgrade_suggestion") val eventUpgradeSuggestion: RoutineEventUpgradeSuggestionDto? = null,
     @SerialName("last_fire_status") val lastFireStatus: String? = null,
     @SerialName("last_fire_at") val lastFireAt: String? = null,
     @SerialName("last_fire_detail") val lastFireDetail: String? = null,
@@ -463,6 +497,12 @@ data class RoutineRecordDto(
     val effectiveLastFireDetail: String?
         get() = lastFireDetail?.trim()?.takeIf { it.isNotEmpty() }
             ?: lastFireError?.trim()?.takeIf { it.isNotEmpty() }
+
+    val effectiveQuietWhenUnchanged: Boolean
+        get() = quietWhenUnchanged ?: true
+
+    val effectiveFailLoudOnMissingSource: Boolean
+        get() = failLoudOnMissingSource ?: true
 
     val unknownRunsInModeRaw: String?
         get() = runsInMode?.trim()?.takeIf { it.isNotEmpty() && RoutineRunsInMode.fromApi(it) == null }
@@ -657,6 +697,8 @@ data class RoutineFormDraft(
     val runsInMode: RoutineRunsInMode = RoutineRunsInMode.ROOM,
     val resultsToMode: RoutineResultsToMode = RoutineResultsToMode.ROOM,
     val precheckCommand: String = "",
+    val quietWhenUnchanged: Boolean = true,
+    val failLoudOnMissingSource: Boolean = true,
     val isWatchPr: Boolean = false,
     val isQuotaReset: Boolean = false,
     val watchPr: RoutineWatchPrStateDto? = null,
@@ -872,6 +914,8 @@ object RoutineCadenceCodec {
             runsInMode = runsIn,
             resultsToMode = resultsTo,
             precheckCommand = precheck,
+            quietWhenUnchanged = rt.effectiveQuietWhenUnchanged,
+            failLoudOnMissingSource = rt.effectiveFailLoudOnMissingSource,
             isWatchPr = rt.isWatchPr,
             isQuotaReset = rt.isQuotaReset,
             watchPr = rt.watchPr,
@@ -1102,6 +1146,8 @@ object RoutineCadenceCodec {
             put("runs_in_mode", draft.runsInMode.apiValue)
             put("results_to_mode", draft.resultsToMode.apiValue)
             draft.precheckCommand.trim().takeIf { it.isNotEmpty() }?.let { put("precheck_command", it) }
+            put("quiet_when_unchanged", draft.quietWhenUnchanged)
+            put("fail_loud_on_missing_source", draft.failLoudOnMissingSource)
         }
     }
 
@@ -1146,6 +1192,8 @@ object RoutineCadenceCodec {
                 precheck != null -> put("precheck_command", precheck)
                 draft.initialPrecheckCommand != null -> put("precheck_command", JsonNull)
             }
+            put("quiet_when_unchanged", draft.quietWhenUnchanged)
+            put("fail_loud_on_missing_source", draft.failLoudOnMissingSource)
         }
     }
 

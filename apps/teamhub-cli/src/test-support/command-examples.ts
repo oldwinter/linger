@@ -335,6 +335,13 @@ export const commandExamples: Record<string, string[]> = {
     "--run",
     "rrun_0123456789abcdef0123456789abcdef",
   ],
+  report_routine_source_failure: [
+    "routine_one",
+    "--source",
+    "GitHub",
+    "--reason",
+    "OAuth token expired",
+  ],
   watch_pr_routine: [
     "oldwinter/linger#42",
     "--for",

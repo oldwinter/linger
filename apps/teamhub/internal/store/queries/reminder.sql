@@ -30,7 +30,8 @@ INSERT INTO room_reminders (
     enabled, next_run_at, template_agent_actor_id, template_routine_key, "trigger",
     tracking_item_id, tracking_purpose,
     work_item_id, reasoning_effort_override, missed_run_grace_minutes,
-    runs_in_mode, results_to_mode
+    runs_in_mode, results_to_mode,
+    quiet_when_unchanged, fail_loud_on_missing_source
 ) VALUES (
     sqlc.arg(id), sqlc.arg(tenant_id), sqlc.arg(room_id), sqlc.arg(created_by_actor_id),
     sqlc.arg(name), sqlc.arg(instruction), sqlc.narg(mention_actor_id), sqlc.narg(cadence_kind), sqlc.arg(timezone),
@@ -42,7 +43,9 @@ INSERT INTO room_reminders (
     sqlc.narg(tracking_item_id), sqlc.narg(tracking_purpose),
     sqlc.narg(work_item_id), sqlc.narg(reasoning_effort_override), sqlc.narg(missed_run_grace_minutes),
     coalesce(nullif(sqlc.arg(runs_in_mode)::text, ''), 'room'),
-    coalesce(nullif(sqlc.arg(results_to_mode)::text, ''), 'room')
+    coalesce(nullif(sqlc.arg(results_to_mode)::text, ''), 'room'),
+    sqlc.arg(quiet_when_unchanged)::boolean,
+    sqlc.arg(fail_loud_on_missing_source)::boolean
 )
 RETURNING *;
 
@@ -162,6 +165,8 @@ SET name=sqlc.arg(name),
     missed_run_grace_minutes=sqlc.narg(missed_run_grace_minutes),
     runs_in_mode=coalesce(nullif(sqlc.arg(runs_in_mode)::text, ''), 'room'),
     results_to_mode=coalesce(nullif(sqlc.arg(results_to_mode)::text, ''), 'room'),
+    quiet_when_unchanged=sqlc.arg(quiet_when_unchanged)::boolean,
+    fail_loud_on_missing_source=sqlc.arg(fail_loud_on_missing_source)::boolean,
     enabled=sqlc.arg(enabled),
     next_run_at=sqlc.narg(next_run_at),
     revision=revision+1,
@@ -711,6 +716,8 @@ SET name = sqlc.arg(name)::text,
     reasoning_effort_override = sqlc.narg(reasoning_effort_override)::text,
     work_item_id = sqlc.narg(work_item_id)::text,
     wait_event_kinds = sqlc.arg(wait_event_kinds)::text[],
+    quiet_when_unchanged = sqlc.arg(quiet_when_unchanged)::boolean,
+    fail_loud_on_missing_source = sqlc.arg(fail_loud_on_missing_source)::boolean,
     enabled = true,
     revision = revision + 1,
     updated_at = clock_timestamp()
@@ -1573,3 +1580,142 @@ SELECT room_id
 FROM messages
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: GetRoomReminderByIDInTenant :one
+SELECT *
+FROM room_reminders
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: DismissRoomReminderEventUpgrade :one
+UPDATE room_reminders
+SET event_upgrade_dismissed_at = clock_timestamp(),
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND revision = sqlc.arg(expected_revision)::bigint
+RETURNING *;
+
+-- name: ApplyRoomReminderEventUpgrade :one
+UPDATE room_reminders
+SET cadence_kind = 'once_wait',
+    hour = NULL,
+    minute = NULL,
+    weekdays = NULL,
+    interval_minutes = NULL,
+    cron_expression = NULL,
+    run_at = sqlc.arg(run_at)::timestamptz,
+    wait_event_source = sqlc.arg(wait_event_source)::text,
+    wait_event_key = sqlc.arg(wait_event_key)::text,
+    wait_event_kinds = sqlc.narg(wait_event_kinds)::text[],
+    event_rules = NULL,
+    event_owner_actor_id = NULL,
+    next_run_at = sqlc.arg(next_run_at)::timestamptz,
+    event_upgrade_rollback_cadence = sqlc.arg(rollback_cadence)::jsonb,
+    event_upgrade_dismissed_at = NULL,
+    enabled = true,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND revision = sqlc.arg(expected_revision)::bigint
+RETURNING *;
+
+-- name: RollbackRoomReminderEventUpgrade :one
+UPDATE room_reminders
+SET cadence_kind = sqlc.arg(cadence_kind)::text,
+    timezone = sqlc.arg(timezone)::text,
+    hour = sqlc.narg(hour),
+    minute = sqlc.narg(minute),
+    weekdays = sqlc.narg(weekdays)::text[],
+    interval_minutes = sqlc.narg(interval_minutes),
+    run_at = sqlc.narg(run_at),
+    cron_expression = sqlc.narg(cron_expression),
+    wait_event_source = NULL,
+    wait_event_key = NULL,
+    wait_event_kinds = NULL,
+    event_rules = NULL,
+    event_owner_actor_id = NULL,
+    next_run_at = sqlc.narg(next_run_at),
+    event_upgrade_rollback_cadence = NULL,
+    enabled = true,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND revision = sqlc.arg(expected_revision)::bigint
+  AND event_upgrade_rollback_cadence IS NOT NULL
+RETURNING *;
+
+-- name: ListOwnerExternalConnectionsForEventAdvisor :many
+SELECT ec.id,
+       ec.provider,
+       ec.status,
+       coalesce(ec.identity_label, '')::text AS identity_label,
+       coalesce(ec.remote_team_name, '')::text AS remote_team_name,
+       coalesce(ec.status_error_code, '')::text AS status_error_code,
+       coalesce(ec.reauthorization_error_code, '')::text AS reauthorization_error_code
+FROM external_connections ec
+JOIN actors owner_actor
+  ON owner_actor.account_id = ec.account_id
+ AND owner_actor.tenant_id = sqlc.arg(tenant_id)::text
+ AND owner_actor.id = sqlc.arg(owner_actor_id)::text
+ AND owner_actor.kind = 'human'
+ORDER BY ec.updated_at DESC, ec.id ASC;
+
+-- name: ListOwnerWebhookEndpointsForEventAdvisor :many
+SELECT id, name, adapter, enabled
+FROM webhook_endpoints
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+ORDER BY created_at DESC, id ASC;
+
+-- name: ListOwnerIMChannelBindingsForEventAdvisor :many
+SELECT id,
+       provider,
+       enabled,
+       runtime_status,
+       coalesce(runtime_error_code, '')::text AS runtime_error_code
+FROM im_channel_bindings
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND human_actor_id = sqlc.arg(owner_actor_id)::text
+ORDER BY created_at DESC, id ASC;
+
+-- name: GetLatestRunningRoutineRun :one
+SELECT *
+FROM routine_runs
+WHERE routine_id = sqlc.arg(routine_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND status = 'running'
+ORDER BY started_at DESC, id DESC
+LIMIT 1
+FOR NO KEY UPDATE;
+
+-- name: RecordRoomReminderQuietRunOutcome :exec
+UPDATE room_reminders
+SET last_quiet_run_at = sqlc.arg(ran_at)::timestamptz,
+    last_fire_status = 'skipped_quiet',
+    last_fire_at = sqlc.arg(ran_at)::timestamptz,
+    last_fire_detail = sqlc.arg(detail)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: ListActivePollingRemindersForSweep :many
+SELECT rr.*
+FROM room_reminders rr
+JOIN rooms room
+  ON room.id = rr.room_id
+ AND room.tenant_id = rr.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE rr.enabled = true
+  AND rr.event_upgrade_dismissed_at IS NULL
+  AND rr.cadence_kind IN ('every_n_minutes', 'every_n_hours', 'cron', 'daily', 'weekly')
+ORDER BY rr.updated_at DESC, rr.id ASC
+LIMIT sqlc.arg(list_limit)::int;

@@ -73,6 +73,7 @@ func InstallListenerInTx(ctx context.Context, tx pgx.Tx, queries *store.Queries,
 		TemplateAgentActorID: optionalText(&agentID), TemplateRoutineKey: optionalText(&key),
 		Name: name, Instruction: instruction, MentionActorID: optionalText(&agentID),
 		Timezone: "UTC", Enabled: true, TriggerSpec: canonical,
+		QuietWhenUnchanged: true, FailLoudOnMissingSource: true,
 	})
 	if err != nil {
 		return err

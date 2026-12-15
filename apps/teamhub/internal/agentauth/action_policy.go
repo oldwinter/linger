@@ -305,6 +305,14 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
+	"report_routine_source_failure": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    false,
+	},
 
 	// Agent registry and Bot packages (pre-Wave-0 legacy).
 	"list_agent_templates": {

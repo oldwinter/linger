@@ -2197,6 +2197,61 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (run_session_id IS NULL OR run_session_id = sqlc.arg(run_session_id)::text);
 
+-- name: CompleteQuietRoutineRunsForLocalRun :many
+-- Settles running routine_runs linked to a quiet succeeded Local Run where the
+-- Agent intentionally posted no visible Room reply. Atomically updates each
+-- parent room_reminders row with last_quiet_run_at and last_fire_status.
+WITH target_runs AS (
+    SELECT rr_run.id AS run_id,
+           rr_run.routine_id,
+           rr_run.tenant_id
+    FROM routine_runs rr_run
+    JOIN room_reminders rem
+      ON rem.id = rr_run.routine_id
+     AND rem.tenant_id = rr_run.tenant_id
+    WHERE rr_run.tenant_id = sqlc.arg(tenant_id)::text
+      AND rr_run.status = 'running'
+      AND (rem.quiet_when_unchanged = true OR rem.results_to_mode = 'none')
+      AND (
+        (sqlc.arg(run_session_id)::text <> '' AND rr_run.run_session_id = sqlc.arg(run_session_id)::text)
+        OR (
+          cardinality(sqlc.arg(message_ids)::text[]) > 0
+          AND rr_run.message_id = ANY(sqlc.arg(message_ids)::text[])
+        )
+      )
+),
+settled_runs AS (
+    UPDATE routine_runs rr_run
+    SET status = 'skipped_quiet',
+        finished_at = clock_timestamp(),
+        summary = CASE
+            WHEN sqlc.arg(summary)::text <> '' THEN sqlc.arg(summary)::text
+            WHEN rr_run.summary <> '' THEN rr_run.summary
+            ELSE 'quiet run: no changes or owner action needed'
+        END,
+        updated_at = clock_timestamp()
+    FROM target_runs tr
+    WHERE rr_run.id = tr.run_id
+      AND rr_run.tenant_id = tr.tenant_id
+      AND rr_run.status = 'running'
+    RETURNING rr_run.id, rr_run.routine_id, rr_run.room_id, rr_run.tenant_id, rr_run.finished_at, rr_run.summary
+),
+updated_reminders AS (
+    UPDATE room_reminders rem
+    SET last_quiet_run_at = sr.finished_at,
+        last_fire_status = 'skipped_quiet',
+        last_fire_at = sr.finished_at,
+        last_fire_detail = sr.summary,
+        updated_at = clock_timestamp()
+    FROM settled_runs sr
+    WHERE rem.id = sr.routine_id
+      AND rem.tenant_id = sr.tenant_id
+    RETURNING rem.id
+)
+SELECT sr.id, sr.routine_id, sr.room_id
+FROM settled_runs sr
+LEFT JOIN updated_reminders ur ON ur.id = sr.routine_id;
+
 -- name: CompleteRoutineRunsForLocalRun :exec
 UPDATE routine_runs
 SET status = sqlc.arg(status)::text,

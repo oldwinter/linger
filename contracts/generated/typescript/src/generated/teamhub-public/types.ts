@@ -2773,6 +2773,72 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/routines/{routineId}/event-upgrade/apply": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Upgrade a polling Routine to a real-time event trigger with rollback snapshot.
+     * @description Atomically switches an eligible polling Routine to its advised real-time event trigger while preserving its instruction, timezone, quiet_when_unchanged, and fail_loud_on_missing_source settings, and saves the previous schedule for one-click rollback.
+     */
+    post: operations["applyRoutineEventUpgrade"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/routines/{routineId}/event-upgrade/dismiss": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Dismiss the Schedule-to-Event upgrade suggestion for a Routine.
+     * @description Records that the owner chose to keep the current polling schedule and suppresses future upgrade prompts for this Routine.
+     */
+    post: operations["dismissRoutineEventUpgrade"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/routines/{routineId}/event-upgrade/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Roll back an event-upgraded Routine to its previous polling schedule.
+     * @description Atomically restores the previously snapshotted polling cadence while keeping the Routine's instruction, quiet settings, and other metadata intact.
+     */
+    post: operations["rollbackRoutineEventUpgrade"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/team-md": {
     parameters: {
       query?: never;
@@ -12299,7 +12365,12 @@ export interface components {
       | "saturday"
       | "sunday";
     /** @enum {string} */
-    RoutineWaitEventSource: "github" | "linear" | "webhook" | "quota_reset";
+    RoutineWaitEventSource:
+      | "github"
+      | "linear"
+      | "webhook"
+      | "channel"
+      | "quota_reset";
     /** @enum {string} */
     RoutineEventRuleSource:
       | "github"
@@ -12381,6 +12452,35 @@ export interface components {
     /** @enum {string} */
     RoutineResultsToMode: "room" | "thread" | "none";
     /** @enum {string} */
+    RoutineEventUpgradeReasonCode:
+      | "github_pr_polling"
+      | "github_ci_polling"
+      | "github_repo_polling"
+      | "linear_issue_polling"
+      | "webhook_source_polling"
+      | "connected_channel_polling";
+    /** @description Wave 3A compatible persistent listener rule descriptor produced by the fork-exclusive event upgrade advisor. */
+    RoutineEventUpgradeRuleDescriptor: {
+      source: string;
+      event: string;
+      in?: string[];
+      subject?: string;
+      webhook_id?: string;
+    };
+    /** @description Heuristic recommendation to upgrade a polling Automation to a real-time event trigger backed by an already-connected source. */
+    RoutineEventUpgradeSuggestion: {
+      reason_code: components["schemas"]["RoutineEventUpgradeReasonCode"];
+      /** @enum {string} */
+      source_kind: "github" | "linear" | "webhook" | "channel";
+      source_label: string;
+      matched_target: string;
+      wait_event_source: components["schemas"]["RoutineWaitEventSource"];
+      wait_event_key: string;
+      wait_event_kinds?: string[];
+      estimated_daily_runs_saved: number;
+      recommended_event_rule: components["schemas"]["RoutineEventUpgradeRuleDescriptor"];
+    };
+    /** @enum {string} */
     RoutineFireStatus:
       | "fired"
       | "skipped_precheck"
@@ -12388,6 +12488,8 @@ export interface components {
       | "skipped_inactive"
       | "skipped_missed_grace"
       | "skipped_closed"
+      | "skipped_quiet"
+      | "failed_missing_source"
       | "event_triggered"
       | "deadline_triggered";
     RoutineWatchPrState: {
@@ -12430,6 +12532,18 @@ export interface components {
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences. */
       precheck_command?: string;
+      /** @description When true (default), runs with no new changes or owner action stay silent without posting chat messages or unread badges and are logged as skipped_quiet. */
+      quiet_when_unchanged?: boolean;
+      /** @description When true (default), disconnected sources, expired credentials, or fetch failures raise an explicit alert with a reconnect link instead of silently reusing stale data. */
+      fail_loud_on_missing_source?: boolean;
+      /** @description Timestamp of the most recent quiet run (skipped_quiet) confirming the Automation ran even when it stayed silent. */
+      last_quiet_run_at?: components["schemas"]["Timestamp"];
+      /** @description Timestamp when the owner dismissed the Schedule-to-Event upgrade suggestion for this Automation. */
+      event_upgrade_dismissed_at?: components["schemas"]["Timestamp"];
+      /** @description True when this Automation was upgraded from a polling schedule and can be rolled back in one click. */
+      event_upgrade_rollback_available?: boolean;
+      event_upgrade_previous_cadence?: components["schemas"]["RoutineCadence"];
+      event_upgrade_suggestion?: components["schemas"]["RoutineEventUpgradeSuggestion"];
       last_fire_status?: components["schemas"]["RoutineFireStatus"];
       last_fire_at?: components["schemas"]["Timestamp"];
       last_fire_detail?: string;
@@ -17477,6 +17591,10 @@ export interface components {
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences. */
       precheck_command?: string;
+      /** @description Defaults to true when omitted. Stay quiet without posting chat messages when unchanged. */
+      quiet_when_unchanged?: boolean;
+      /** @description Defaults to true when omitted. Alert explicitly on disconnected or failed external data sources. */
+      fail_loud_on_missing_source?: boolean;
       /** @description Defaults to true when omitted. */
       enabled?: boolean;
     };
@@ -17501,6 +17619,10 @@ export interface components {
       work_item_id?: components["schemas"]["Id"];
       task_id?: components["schemas"]["Id"];
       head_sha?: string;
+      /** @description Defaults to true when omitted. */
+      quiet_when_unchanged?: boolean;
+      /** @description Defaults to true when omitted. */
+      fail_loud_on_missing_source?: boolean;
     };
     RoutineWatchPrStopRequest: {
       pr: string;
@@ -17535,6 +17657,10 @@ export interface components {
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
       /** @description Set a precheck command, or null to clear it. Not supported for event_listener cadences. */
       precheck_command?: string | null;
+      /** @description Update whether unchanged runs stay quiet without posting chat messages. */
+      quiet_when_unchanged?: boolean;
+      /** @description Update whether missing or disconnected external sources raise an explicit alert. */
+      fail_loud_on_missing_source?: boolean;
       enabled?: boolean;
     };
     /** @enum {string} */
@@ -17556,6 +17682,8 @@ export interface components {
       | "skipped_inactive"
       | "skipped_missed_grace"
       | "skipped_closed"
+      | "skipped_quiet"
+      | "failed_missing_source"
       | "canceled";
     RoutineRun: {
       id: components["schemas"]["Id"];
@@ -17581,6 +17709,10 @@ export interface components {
     RoutineRunPage: {
       items: components["schemas"]["RoutineRun"][];
       page: components["schemas"]["PageMeta"];
+    };
+    RoutineEventUpgradeActionRequest: {
+      /** Format: int64 */
+      expected_revision: number;
     };
     /**
      * @description Collaboration pattern declared in the team.md frontmatter. TeamHub matches this value exactly; it does not normalize spelling, spacing, or case.
@@ -31457,6 +31589,99 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["RoutineRun"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  applyRoutineEventUpgrade: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoutineEventUpgradeActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Routine upgraded to event trigger. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Routine"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  dismissRoutineEventUpgrade: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoutineEventUpgradeActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Upgrade suggestion dismissed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Routine"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  rollbackRoutineEventUpgrade: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoutineEventUpgradeActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Routine rolled back to its previous schedule. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Routine"];
         };
       };
       400: components["responses"]["BadRequest"];

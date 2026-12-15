@@ -36,6 +36,8 @@ func (a *App) upsertRoomWatchPrRoutine(c *gin.Context) {
 		WorkItemID:              valueOrEmpty(request.WorkItemId),
 		TaskID:                  valueOrEmpty(request.TaskId),
 		HeadSHA:                 valueOrEmpty(request.HeadSha),
+		QuietWhenUnchanged:      request.QuietWhenUnchanged,
+		FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 	})
 	if a.writeReminderError(c, "upsert watch-pr Routine", err) {
 		return
@@ -108,6 +110,8 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 				WorkItemID:              valueOrEmpty(request.WorkItemId),
 				TaskID:                  valueOrEmpty(request.TaskId),
 				HeadSHA:                 valueOrEmpty(request.HeadSha),
+				QuietWhenUnchanged:      request.QuietWhenUnchanged,
+				FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 			},
 		)
 		if a.writeAgentRoutineError(c, err) {
@@ -145,6 +149,8 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 			WorkItemID:              valueOrEmpty(request.WorkItemId),
 			TaskID:                  valueOrEmpty(request.TaskId),
 			HeadSHA:                 valueOrEmpty(request.HeadSha),
+			QuietWhenUnchanged:      request.QuietWhenUnchanged,
+			FailLoudOnMissingSource: request.FailLoudOnMissingSource,
 		},
 	)
 	if a.writeAgentRoutineError(c, err) {

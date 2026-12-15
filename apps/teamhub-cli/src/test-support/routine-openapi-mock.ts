@@ -172,6 +172,24 @@ export function maybeRespondRoutineEndpoint(endpoint: string): Response | null {
       },
     });
   }
+  if (endpoint.endsWith("/routines/runs/source-failure")) {
+    return Response.json({
+      run: {
+        id: "rrun_0123456789abcdef0123456789abcdef",
+        tenant_id: "tenant_one",
+        room_id: "room_one",
+        routine_id: "routine_one",
+        trigger_kind: "scheduled",
+        status: "failed_missing_source",
+        started_at: "2026-12-14T00:00:00Z",
+        finished_at: "2026-12-14T00:00:03Z",
+        summary: 'source "GitHub" failed: OAuth token expired',
+        error_message: 'source "GitHub" failed: OAuth token expired',
+        created_at: "2026-12-14T00:00:00Z",
+        updated_at: "2026-12-14T00:00:03Z",
+      },
+    });
+  }
   if (endpoint.includes("/routines")) {
     const routine = {
       id: "routine_one",
