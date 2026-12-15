@@ -34,7 +34,10 @@ import {
   registerDeferredUpgradeIpc,
   runRollbackToPreviousVersion,
 } from "./desktop-ipc-deferred.js";
-import { registerAirgapAndCoreModulesIpc } from "./desktop-ipc-airgap.js";
+import {
+  registerAirgapAndCoreModulesIpc,
+  subscribeOptionalBusEvents,
+} from "./desktop-ipc-airgap.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
@@ -86,7 +89,7 @@ import {
   MAGPIE_RELEASES_URL,
 } from "./magpie-install-gate.js";
 import type { LocalServerModule } from "./local-server.js";
-import type { BusEvents, Module, ModuleContext } from "./modules.js";
+import type { Module, ModuleContext } from "./modules.js";
 import {
   DESKTOP_ABOUT_EXTERNAL_URLS,
   DESKTOP_ABOUT_LINK_TARGETS,
@@ -1489,13 +1492,6 @@ export class DesktopIpcModule implements Module {
     const pushSettings = (): void => {
       sendToWindow(IPC.settingsEvent, settings());
     };
-    const forwardOptional = (
-      enabled: unknown,
-      event: keyof BusEvents,
-      channel: string,
-      read: () => unknown,
-    ): (() => void)[] =>
-      enabled ? [ctx.bus.on(event, () => sendToWindow(channel, read()))] : [];
     this.#unsubscribe.push(
       ctx.bus.on("computer.connection", push),
       ctx.bus.on("runtime.state", push),
@@ -1514,36 +1510,38 @@ export class DesktopIpcModule implements Module {
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),
       ...registerAirgapAndCoreModulesIpc(ctx, handleMainFrame, sendToWindow),
-      ...forwardOptional(
-        globalShortcut,
-        "shortcuts.changed",
-        IPC.shortcutsEvent,
-        () => globalShortcut!.state(),
-      ),
-      ...forwardOptional(
-        driverUpdater,
-        "driver-update.changed",
-        IPC.driverUpdateInstallStateEvent,
-        () => driverUpdater!.installState(),
-      ),
-      ...forwardOptional(
-        mobileCompanion,
-        "mobile-companion.changed",
-        IPC.mobileCompanionStateEvent,
-        () => mobileCompanion!.state(),
-      ),
-      ...forwardOptional(
-        tailscaleMesh,
-        "tailscale-mesh.changed",
-        IPC.tailscaleMeshStateEvent,
-        () => tailscaleMesh!.state(),
-      ),
-      ...forwardOptional(
-        pinnedCards,
-        "pinned-cards.changed",
-        IPC.pinnedCardsStateEvent,
-        () => pinnedCards!.list(),
-      ),
+      ...subscribeOptionalBusEvents(ctx.bus, sendToWindow, [
+        [
+          Boolean(globalShortcut),
+          "shortcuts.changed",
+          IPC.shortcutsEvent,
+          () => globalShortcut!.state(),
+        ],
+        [
+          Boolean(driverUpdater),
+          "driver-update.changed",
+          IPC.driverUpdateInstallStateEvent,
+          () => driverUpdater!.installState(),
+        ],
+        [
+          Boolean(mobileCompanion),
+          "mobile-companion.changed",
+          IPC.mobileCompanionStateEvent,
+          () => mobileCompanion!.state(),
+        ],
+        [
+          Boolean(tailscaleMesh),
+          "tailscale-mesh.changed",
+          IPC.tailscaleMeshStateEvent,
+          () => tailscaleMesh!.state(),
+        ],
+        [
+          Boolean(pinnedCards),
+          "pinned-cards.changed",
+          IPC.pinnedCardsStateEvent,
+          () => pinnedCards!.list(),
+        ],
+      ]),
     );
     // LingerX onboarding-lx
     registerOnboardingLxDesktopIpc(handle, ctx);

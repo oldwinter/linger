@@ -1153,9 +1153,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       name: "BundledPiPrewarm",
       dependsOn: [],
       start: async () => {},
-      stop: async () => {
-        await piPrewarmer.stop();
-      },
+      stop: () => piPrewarmer.stop(),
     },
     bundleStore,
     healthWatchdog,
