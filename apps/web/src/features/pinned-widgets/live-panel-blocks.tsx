@@ -98,6 +98,16 @@ export interface LivePanelBlockRendererProps {
   readonly onDismissApproval?: () => void;
 }
 
+function filterObjects<T>(
+  raw: readonly (T | null | undefined)[] | null | undefined,
+): T[] {
+  return Array.isArray(raw)
+    ? raw.filter(
+        (entry): entry is T => Boolean(entry) && typeof entry === "object",
+      )
+    : [];
+}
+
 function priorityBadgeClasses(priority?: LivePanelTodoPriority): string {
   switch (priority) {
     case "high":
@@ -132,12 +142,7 @@ export function LivePanelBlockView({
   syncingTodoId,
 }: LivePanelBlockRendererProps) {
   const t = useT();
-  const replyCount = Array.isArray(block.replies)
-    ? block.replies.filter(
-        (entry): entry is LivePanelBlockReply =>
-          Boolean(entry) && typeof entry === "object",
-      ).length
-    : 0;
+  const replyCount = filterObjects<LivePanelBlockReply>(block.replies).length;
 
   return (
     <section
@@ -264,12 +269,7 @@ function TodoListBlockBody({
   const t = useT();
   const [draft, setDraft] = useState("");
   const [priority, setPriority] = useState<LivePanelTodoPriority>("medium");
-  const items = Array.isArray(block.items)
-    ? block.items.filter(
-        (item): item is LivePanelTodoItem =>
-          Boolean(item) && typeof item === "object",
-      )
-    : [];
+  const items = filterObjects<LivePanelTodoItem>(block.items);
   const doneCount = items.filter((item) => item.done).length;
   const pct =
     items.length > 0 ? Math.round((doneCount / items.length) * 100) : 0;
@@ -479,12 +479,7 @@ function HabitTrackerBlockBody({
   const [unitDraft, setUnitDraft] = useState(() =>
     t(m.habitDefaultUnitSessions),
   );
-  const habits = Array.isArray(block.habits)
-    ? block.habits.filter(
-        (habit): habit is LivePanelHabitItem =>
-          Boolean(habit) && typeof habit === "object",
-      )
-    : [];
+  const habits = filterObjects<LivePanelHabitItem>(block.habits);
 
   function handleCheckIn(habit: LivePanelHabitItem) {
     if (!onUpdateBlock) return;
@@ -498,12 +493,7 @@ function HabitTrackerBlockBody({
       ? habit.streak_days + 1
       : habit.streak_days;
     const nextBest = Math.max(habit.best_streak, nextStreak);
-    const existingHistory = Array.isArray(habit.history)
-      ? habit.history.filter(
-          (day): day is LivePanelHabitDay =>
-            Boolean(day) && typeof day === "object",
-        )
-      : [];
+    const existingHistory = filterObjects<LivePanelHabitDay>(habit.history);
     const todayIdx = existingHistory.findIndex((day) => day.date === today);
     const nextHistory =
       todayIdx >= 0
@@ -578,12 +568,7 @@ function HabitTrackerBlockBody({
               Math.round((habit.current_today / target) * 100),
             );
             const completed = habit.current_today >= target;
-            const history = Array.isArray(habit.history)
-              ? habit.history.filter(
-                  (day): day is LivePanelHabitDay =>
-                    Boolean(day) && typeof day === "object",
-                )
-              : [];
+            const history = filterObjects<LivePanelHabitDay>(habit.history);
             return (
               <div
                 className="space-y-2 rounded-lg border border-border/70 bg-card p-2.5 text-xs"
@@ -723,12 +708,7 @@ function MetricGridBlockBody({
   block: LivePanelBlock;
   compact: boolean;
 }) {
-  const metrics = Array.isArray(block.metrics)
-    ? block.metrics.filter(
-        (metric): metric is LivePanelMetric =>
-          Boolean(metric) && typeof metric === "object",
-      )
-    : [];
+  const metrics = filterObjects<LivePanelMetric>(block.metrics);
   return (
     <div
       className={cn(
@@ -791,12 +771,7 @@ function ChartBlockBody({
 
   const activeType: LivePanelChartType =
     localChartType ?? block.chart_type ?? "line";
-  const allPoints = Array.isArray(block.points)
-    ? block.points.filter(
-        (point): point is LivePanelChartPoint =>
-          Boolean(point) && typeof point === "object",
-      )
-    : [];
+  const allPoints = filterObjects<LivePanelChartPoint>(block.points);
   const categories = Array.from(
     new Set(
       allPoints
@@ -1139,33 +1114,13 @@ function ActionBarBlockBody({
     useState<LivePanelActionKind>("refresh_panel");
   const [routineId, setRoutineId] = useState("");
   const [skillId, setSkillId] = useState("");
-  const safeRooms = Array.isArray(rooms)
-    ? rooms.filter(
-        (room): room is TeamHubRoomListItem =>
-          Boolean(room) && typeof room === "object",
-      )
-    : [];
-  const safeRoutines = Array.isArray(routines)
-    ? routines.filter(
-        (routine): routine is TeamHubRoutine =>
-          Boolean(routine) && typeof routine === "object",
-      )
-    : [];
-  const safeSkills = Array.isArray(skills)
-    ? skills.filter(
-        (skill): skill is LivePanelSkillOption =>
-          Boolean(skill) && typeof skill === "object",
-      )
-    : [];
+  const safeRooms = filterObjects<TeamHubRoomListItem>(rooms);
+  const safeRoutines = filterObjects<TeamHubRoutine>(routines);
+  const safeSkills = filterObjects<LivePanelSkillOption>(skills);
   const [roomId, setRoomId] = useState(safeRooms[0]?.id ?? "");
   const [prompt, setPrompt] = useState("");
 
-  const actions = Array.isArray(block.actions)
-    ? block.actions.filter(
-        (action): action is LivePanelAction =>
-          Boolean(action) && typeof action === "object",
-      )
-    : [];
+  const actions = filterObjects<LivePanelAction>(block.actions);
 
   function handleSaveAction() {
     const trimmedLabel = label.trim();
