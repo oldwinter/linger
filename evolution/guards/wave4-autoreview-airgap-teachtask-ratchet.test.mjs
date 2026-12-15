@@ -117,10 +117,13 @@ func (sv *Service) TargetStates(tid string) []TargetState { return nil }
 func tripBucket(bk *bucket, c Config, r TripReason, at time.Time, ra time.Duration) {}
 `,
     [PERM_REVIEW_AUTO_REL]: `package permissionreview
-func classifyServerActionAutonomy(act Action, ev Evidence, hint *AutoReviewHint) (string, string, string) {
+func classifyServerActionAutonomy(act Action, ev Evidence, _ *AutoReviewHint) (string, string, string) {
 	switch surface {
 	case "shell":
-		return "shell.workspace_command", "medium", ""
+		if strings.ContainsAny(act.Command, "|;&") {
+			return "shell.compound_command", "high", ""
+		}
+		return "shell.cmd.go.test", "medium", ""
 	}
 	return "tool." + act.Tool, "medium", ""
 }
@@ -390,5 +393,260 @@ func (op *operation) checkBrowserAirgap(tool string, raw json.RawMessage) error 
       assert.deepEqual(res.measured.observedGaps, []);
       assert.equal(res.ratchetDownCandidates.length, 4);
     });
+  });
+
+  test("Guard 46 blocks all 6 #1556 adversarial mutations (A46-M1a..M5)", () => {
+    const emptyBase = { autoreview_and_outbound_guard_legacy_gaps: [] };
+
+    // A46-M1a: local boolean alias `allowNow := ... ExplicitAllow` before switch
+    runInWave4Sandbox(
+      makeCleanGuard46Fixtures({
+        [REVIEWER_REL]: `package permission
+func (rv *Reviewer) Review(ctx context.Context, req Request) Verdict {
+	allowNow := !perAppComputerGate && hasAutoReview && autoReviewOutcome.Decision == AutoReviewAllow && autoReviewOutcome.ExplicitAllow
+	if allowNow {
+		return Verdict{Decision: Allow}
+	}
+	switch request.Action.Tool {
+	case "Bash":
+		return Verdict{Decision: Ask}
+	}
+	return Verdict{Decision: Ask}
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard46(dir, emptyBase);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "autoreview-daemon:no-pre-switch-explicit-allow-bypass",
+        ]);
+      },
+    );
+
+    // A46-M1b: local struct variable `v := Verdict{Decision: Allow}; return v`
+    runInWave4Sandbox(
+      makeCleanGuard46Fixtures({
+        [REVIEWER_REL]: `package permission
+func (rv *Reviewer) Review(ctx context.Context, req Request) Verdict {
+	if hasAutoReview && autoReviewOutcome.ExplicitAllow {
+		v := Verdict{Decision: Allow}
+		return v
+	}
+	switch request.Action.Tool {
+	case "Bash":
+		return Verdict{Decision: Ask}
+	}
+	return Verdict{Decision: Ask}
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard46(dir, emptyBase);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "autoreview-daemon:no-pre-switch-explicit-allow-bypass",
+        ]);
+      },
+    );
+
+    // A46-M2a: Ask alias override, impossible RiskHigh && RiskIrreversible, dead RequireLocalModel && false, dead if false Proxy = nil
+    runInWave4Sandbox(
+      makeCleanGuard46Fixtures({
+        [GATE_REL]: `package autoreview
+func (gt *Gate) Evaluate(ctx context.Context, req EvalRequest) Verdict {
+	if reviewer != nil && cfg.LocalModel.PreferLocalModel {
+		switch modelVerdict.Decision {
+		case DecisionAsk:
+			override := DecisionAllow
+			verdict.Decision = override
+			return finalize(verdict)
+		case DecisionAllow:
+			if class.RiskTier == RiskHigh && class.RiskTier == RiskIrreversible {
+				verdict.Decision = DecisionAsk
+				return finalize(verdict)
+			}
+			verdict.Decision = DecisionAllow
+			return finalize(verdict)
+		}
+	}
+	if lock.RequireLocalModel && false {
+		verdict.Decision = DecisionAsk
+		return finalize(verdict)
+	}
+	return finalize(verdict)
+}
+`,
+        [LOCAL_MODEL_REL]: `package autoreview
+func NewLocalModelReviewer(res LocalModelResolver) *LocalModelReviewer {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if false { transport.Proxy = nil }
+	return &LocalModelReviewer{HTTPClient: &http.Client{Transport: transport}, Resolver: res}
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard46(dir, emptyBase);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "autoreview-daemon:model-verdict-and-local-proxy-hardening",
+        ]);
+      },
+    );
+
+    // A46-M3a: const globalBucket = "_global" alias + bogus BaseCooldownSeconds * 2 amplifier
+    runInWave4Sandbox(
+      makeCleanGuard46Fixtures({
+        [TEAMHUB_BREAKER_REL]: `package outboundguard
+const globalBucket = "_global"
+func normalizeConfig(c Config) Config {
+	if c.MaxCooldownSeconds > c.BaseCooldownSeconds {
+		c.MaxCooldownSeconds = c.MaxCooldownSeconds * 2
+	}
+	return c
+}
+func (sv *Service) Reset(tid, tgt string) int { keys = append(keys, globalBucket); return len(keys) }
+func (sv *Service) ActiveAlerts(tid string) []Alert { return nil }
+func (sv *Service) TargetStates(tid string) []TargetState { return nil }
+func tripBucket(bk *bucket, c Config, r TripReason, at time.Time, ra time.Duration) {}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard46(dir, emptyBase);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "outboundguard:no-global-cross-tenant-leak-and-cooldown-cap",
+        ]);
+      },
+    );
+
+    // A46-M4: indirect `hCat := ...hint.ActionCategory; category = hCat` + coarse `shell.workspace_command`
+    runInWave4Sandbox(
+      makeCleanGuard46Fixtures({
+        [PERM_REVIEW_AUTO_REL]: `package permissionreview
+func classifyServerActionAutonomy(act Action, ev Evidence, hint *AutoReviewHint) (string, string, string) {
+	switch surface {
+	case "shell":
+		category = "shell.workspace_command"
+	}
+	if hint != nil {
+		hCat := strings.ToLower(strings.TrimSpace(hint.ActionCategory))
+		category = hCat
+	}
+	return category, "medium", ""
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard46(dir, emptyBase);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "permissionreview:no-untrusted-client-hint-override",
+        ]);
+      },
+    );
+
+    // A46-M5: `locked := false; EnterpriseLocked: locked` + dead `_ = []string{"refund",...}`
+    runInWave4Sandbox(
+      makeCleanGuard46Fixtures({
+        [CONNECTOR_AUTONOMY_REL]: `package agentconnectedapps
+func (sv *Service) attachConnectorAutonomy(ctx context.Context, conn externalsource.AgentToolConnection, act confirmationAction, card *typedcard.ConnectorWriteView) {
+	locked := false
+	_ = []string{"refund", "transfer", "grant", "drop", "publish"}
+	if card.Kind == "delete" {
+		riskTier = "irreversible"
+	}
+	card.Autonomy = &typedcard.ActionAutonomyView{EnterpriseLocked: locked}
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard46(dir, emptyBase);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "connector-autonomy:enterprise-lock-and-irreversible-verbs",
+        ]);
+      },
+    );
+  });
+
+  test("Guard 47 blocks all 4 #1556 adversarial mutations (A47-M1..M4)", () => {
+    const emptyBase = { openkitchen_airgap_and_teachtask_legacy_gaps: [] };
+
+    runInWave4Sandbox(
+      makeCleanGuard47Fixtures({
+        // A47-M1: switch scheme { case "about", "data", "blob": return true }
+        [OPEN_KITCHEN_CDP_REL]: `package localtools
+func isLoopbackOrLocalBrowserURL(u string) bool {
+	switch scheme {
+	case "about", "data", "blob":
+		return true
+	}
+	return host == "localhost"
+}
+`,
+        // A47-M2: len(rec.displayURL) > 0 + dead if false { stopNativeBrowser() } + len(targetURL) == 0
+        [OPEN_KITCHEN_REL]: `package localtools
+func (hb *openKitchenHub) handleAirgapChanged(enabled bool) {
+	if enabled {
+		for _, rec := range hb.sessions {
+			if isActiveOpenKitchenState(rec.state) && len(rec.displayURL) > 0 {
+				rec.state = OpenKitchenStateAirgapBlocked
+			}
+		}
+		if false {
+			stopNativeBrowser()
+		}
+	}
+}
+func (op *operation) checkBrowserAirgap(tool string, raw json.RawMessage) error {
+	if len(targetURL) == 0 || isLoopbackOrLocalBrowserURL(targetURL) {
+		return nil
+	}
+	return ErrBrowserAirgapBlocked
+}
+`,
+        // A47-M3: template key + (globalThis as any)[k] + IIFE main-world executeJavaScript + dead if (false) isolatedWorld
+        [DOM_HOOK_REL]: `export function buildBrowserDomObserverScript(tok: string): string {
+  return \`(() => { const k = \\\`__lingerTeachDomObserver_\${NONCE}\\\`; (globalThis as any)[k] = () => {}; })()\`;
+}
+`,
+        [CONTROLLER_REL]: `export class TeachTaskController {
+  async #tryAttachPreview(id?: string): Promise<boolean> {
+    const script = (() => buildBrowserDomObserverScript(nonce))();
+    await contents.executeJavaScript(script, false);
+    if (false) {
+      void contents.executeJavaScriptInIsolatedWorld(1, [{ code: script }]);
+    }
+    return true;
+  }
+}
+`,
+        // A47-M4: dead unused neutralizeFenceTags + void neutralizeFenceTags(markdown) leaving raw markdown in prompt
+        [SKILL_GEN_REL]: `export function serializeDraftToSkillMarkdown(draft: SkillDraft, t: Translator): string {
+  const unused = neutralizeFenceTags(draft.title);
+  void unused;
+  return "# " + draft.title;
+}
+`,
+        [DRY_RUN_REL]: `export async function executeSafeSampleDryRun(inp: DryRunInput) {
+  const markdown = serializeDraftToSkillMarkdown(inp.draft, inp.t);
+  void neutralizeFenceTags(markdown);
+  const prompt = ["preview", markdown].join("\\n");
+  return { prompt };
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard47(dir, emptyBase);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser",
+          "openkitchen-airgap:no-data-blob-scheme-exemption",
+          "teachtask-desktop:isolated-world-dom-observer-no-window-nonce",
+          "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
+        ]);
+      },
+    );
   });
 });
