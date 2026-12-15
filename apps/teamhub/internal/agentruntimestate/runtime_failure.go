@@ -168,7 +168,7 @@ func PublicRuntimeFailureModel(failure *PublicRuntimeFailure) *httpapi.AgentRunt
 		o := failure.ExecutableOverride
 		model.ExecutableOverride = &o
 		if failure.ExecutableOverrideSource != "" {
-			src := httpapi.AgentRuntimeExecutionFailureExecutableOverrideSource(failure.ExecutableOverrideSource)
+			src := httpapi.ExecutableOverrideSource(failure.ExecutableOverrideSource)
 			if src.Valid() {
 				model.ExecutableOverrideSource = &src
 			}

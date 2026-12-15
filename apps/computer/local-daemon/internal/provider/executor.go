@@ -476,19 +476,26 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if execution := airgapBlockedExecution(spec); execution != nil {
 		return execution, nil
 	}
+	pinned := pinnedOperationIdentity{
+		quotaGeneration: e.QuotaCooldown.Generation(spec.Provider),
+	}
+	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
+		pinned.credFingerprint = strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment))
+		pinned.hostIdentity, pinned.hasHostIdentity = localworkspace.ReadAntigravityLocalPublicIdentity(spec.Environment)
+	}
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
-		if scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint()); cooling {
+		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithFingerprint(e.QuotaCooldown, spec, pinned.credFingerprint); cooling {
 			return buildQuotaCooldownBlockedExecution(e, spec, scopeKey, active), nil
 		}
 	}
-	exec, err := e.startSingle(ctx, spec, emit)
+	exec, err := e.startSingle(ctx, spec, emit, pinned)
 	if err == nil {
 		started = true
 	}
 	return exec, err
 }
 
-func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
+func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc, pinned pinnedOperationIdentity) (*Execution, error) {
 	var ownedPiOverlayDir string
 	var piExtGwOverlayDir string
 	var releaseGatewayOnce sync.Once
@@ -812,6 +819,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if runtimeHome != nil {
 		runtimeHomePathForProfile = runtimeHome.Path
 	}
+	pinned.accountEmail, pinned.overridePath, pinned.overrideSource = resolveOperationFailureIdentity(spec, runtimeHomePathForProfile, "", environment)
 	var sandboxCleanupsMu sync.Mutex
 	var sandboxCleanups []func()
 	registerSandboxCleanup := func(fn func()) {
@@ -1235,17 +1243,18 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			PreparedParked:     providerResult.Parked,
 		}
 		if result.Status != "completed" {
-			result.AccountEmail, result.ExecutableOverride, result.ExecutableOverrideSource = resolveOperationFailureIdentity(spec, runtimeHomePath, "", environment)
+			result.AccountEmail, result.ExecutableOverride, result.ExecutableOverrideSource = resolveCompletedOperationFailureIdentity(spec, runtimeHomePath, pinned)
 		}
 		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
+			isAntigravity := strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity")
 			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
+			credChanged := isAntigravity && strings.TrimSpace(e.antigravityCredentialFingerprint()(spec.Environment)) != pinned.credFingerprint
 			if result.Status == "completed" {
-				if useSingleAccountCooldown {
-					credFn := e.antigravityCredentialFingerprint()
+				if useSingleAccountCooldown && !credChanged {
 					bucket := quotaCooldownBucketForSpec(spec)
-					e.QuotaCooldown.Clear(quotaCooldownScopeKeyFor(spec, credFn, bucket))
-					if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && bucket != AntigravityQuotaBucketAll {
-						e.QuotaCooldown.Clear(quotaCooldownScopeKeyFor(spec, credFn, AntigravityQuotaBucketAll))
+					e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithFingerprint(spec, pinned.credFingerprint, bucket), spec.Provider, pinned.quotaGeneration)
+					if isAntigravity && bucket != AntigravityQuotaBucketAll {
+						e.QuotaCooldown.ClearIfGeneration(quotaCooldownScopeKeyWithFingerprint(spec, pinned.credFingerprint, AntigravityQuotaBucketAll), spec.Provider, pinned.quotaGeneration)
 					}
 				}
 			} else if event, isQuota := classifyQuotaFailure(spec.Provider, "", result, e.currentTime()); isQuota {
@@ -1257,9 +1266,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				if strings.TrimSpace(result.PublicDetail) == "" {
 					result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
 				}
-				if useSingleAccountCooldown {
-					scopeKey := quotaCooldownScopeKeyFor(spec, e.antigravityCredentialFingerprint(), bucket)
-					if entered, active := e.QuotaCooldown.Record(scopeKey, event); entered {
+				if useSingleAccountCooldown && !credChanged {
+					scopeKey := quotaCooldownScopeKeyWithFingerprint(spec, pinned.credFingerprint, bucket)
+					if entered, active, applied := e.QuotaCooldown.RecordIfGeneration(scopeKey, event, spec.Provider, pinned.quotaGeneration); applied && entered {
 						logger := e.Logger
 						if logger == nil {
 							logger = slog.Default()

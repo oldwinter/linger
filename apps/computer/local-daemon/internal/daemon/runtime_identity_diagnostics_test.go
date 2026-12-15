@@ -1,11 +1,15 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
@@ -174,4 +178,212 @@ func TestTerminalPayloadForWithQuotaCarriesIdentityOverrideAndDowngradesForOldGa
 			t.Fatalf("supported failure payload dropped %q: %s", kept, preserved)
 		}
 	}
+}
+
+func TestRuntimeIdentityDiagnosticsWelcomeGatingAndRegistrationFiltering(t *testing.T) {
+	initialDiag := provider.RuntimeDiagnostic{
+		Type:                     "antigravity",
+		Status:                   "ready",
+		Protocol:                 "acp",
+		Version:                  "1.5.26",
+		CheckedAt:                time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC),
+		AccountEmail:             "account-a@example.com",
+		ExecutableOverride:       "~/.lingerx/tools/agy-locked",
+		ExecutableOverrideSource: "env",
+		Models:                   []provider.RuntimeModel{{ID: "gemini-4-neon", Label: "Gemini 4 Neon", AllowedReasoningEffort: []string{"medium"}}},
+	}
+	initialDiagJSON, err := provider.DiagnosticsJSON([]provider.RuntimeDiagnostic{initialDiag})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSingleDiag, err := json.Marshal(initialDiag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialObservations := []transport.RegistrationObservation{{
+		TenantID:           "ten-1",
+		OwnerActorID:       "act-1",
+		ProviderType:       "antigravity",
+		Status:             "online",
+		Revision:           5,
+		Capabilities:       []string{"turn"},
+		RuntimeDiagnostics: rawSingleDiag,
+	}}
+	updatedDiag := initialDiag
+	updatedDiag.AccountEmail = "account-b@example.com"
+	updatedDiagJSON, err := provider.DiagnosticsJSON([]provider.RuntimeDiagnostic{updatedDiag})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertStripped := func(t *testing.T, label string, raw json.RawMessage) {
+		t.Helper()
+		text := string(raw)
+		for _, forbidden := range []string{"account_email", "executable_override", "executable_override_source", "account-a@example.com", "account-b@example.com", "agy-locked"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("%s leaked %q: %s", label, forbidden, text)
+			}
+		}
+	}
+
+	t.Run("welcome with runtime_identity_diagnostics strips hello and registrations then republishes", func(t *testing.T) {
+		device, err := transport.GenerateIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := make(chan struct{})
+		stream := &fakeStream{
+			commands: []protocol.Command{
+				{
+					Type:            protocol.CommandRunnerWelcome,
+					ConnectionEpoch: 1,
+					ServiceFeatures: []string{serviceFeatureRuntimeIdentityDiagnostics},
+				},
+				{
+					Type:            protocol.CommandRunnerReconciled,
+					RunnerID:        "computer-1",
+					ConnectionEpoch: 1,
+				},
+			},
+			wait: release,
+		}
+		cp := &recordingControlPlane{stream: stream}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:          "computer-1",
+			OperationResolver:   fakeOperationResolver{},
+			ControlPlane:        cp,
+			IdentityStore:       fakeStore{value: device},
+			Runtimes:            []string{"antigravity"},
+			RuntimeDiagnostics:  initialDiagJSON,
+			RuntimeObservations: initialObservations,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.daemonID = device.DaemonID
+
+		done := make(chan error, 1)
+		go func() { done <- d.runConnection(context.Background(), device) }()
+
+		waitForReconciled(t, d)
+		waitForEvents(t, stream, 2)
+
+		if len(cp.hellos) != 1 {
+			t.Fatalf("hello count = %d, want 1", len(cp.hellos))
+		}
+		assertStripped(t, "runner.hello.runtime_diagnostics", cp.hellos[0].RuntimeDiagnostics)
+		if len(cp.hellos[0].Registrations) != 1 {
+			t.Fatalf("runner.hello.registrations count = %d, want 1", len(cp.hellos[0].Registrations))
+		}
+		assertStripped(t, "runner.hello.registrations[0].runtime_diagnostics", cp.hellos[0].Registrations[0].RuntimeDiagnostics)
+
+		var postWelcomePayload string
+		for _, ev := range stream.snapshotEvents() {
+			if ev.Type == protocol.EventRuntimeDiagnostics {
+				postWelcomePayload = string(ev.Payload)
+			}
+		}
+		for _, want := range []string{
+			`"account_email":"account-a@example.com"`,
+			`"executable_override":"~/.lingerx/tools/agy-locked"`,
+			`"executable_override_source":"env"`,
+		} {
+			if !strings.Contains(postWelcomePayload, want) {
+				t.Fatalf("post-welcome runtime_diagnostics missing %q: %s", want, postWelcomePayload)
+			}
+		}
+
+		if err := d.UpdateRuntimeInventory(context.Background(), []string{"antigravity"}, updatedDiagJSON, nil); err != nil {
+			t.Fatalf("UpdateRuntimeInventory: %v", err)
+		}
+		waitForEvents(t, stream, 3)
+		var sawUpdated bool
+		for _, ev := range stream.snapshotEvents() {
+			if ev.Type == protocol.EventRuntimeDiagnostics && strings.Contains(string(ev.Payload), `"account_email":"account-b@example.com"`) {
+				sawUpdated = true
+				break
+			}
+		}
+		if !sawUpdated {
+			t.Fatalf("expected updated runtime_diagnostics with account-b@example.com, got %+v", stream.snapshotEvents())
+		}
+
+		close(release)
+		if err := <-done; !errors.Is(err, io.EOF) {
+			t.Fatalf("runConnection() = %v, want EOF", err)
+		}
+		if d.runtimeIdentityDiagnostics.Load() {
+			t.Fatal("runtimeIdentityDiagnostics flag must reset on disconnect")
+		}
+	})
+
+	t.Run("welcome without runtime_identity_diagnostics strips hello, registrations, and updates", func(t *testing.T) {
+		device, err := transport.GenerateIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := make(chan struct{})
+		stream := &fakeStream{
+			commands: []protocol.Command{
+				{
+					Type:            protocol.CommandRunnerWelcome,
+					ConnectionEpoch: 2,
+				},
+				{
+					Type:            protocol.CommandRunnerReconciled,
+					RunnerID:        "computer-1",
+					ConnectionEpoch: 2,
+				},
+			},
+			wait: release,
+		}
+		cp := &recordingControlPlane{stream: stream}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:          "computer-1",
+			OperationResolver:   fakeOperationResolver{},
+			ControlPlane:        cp,
+			IdentityStore:       fakeStore{value: device},
+			Runtimes:            []string{"antigravity"},
+			RuntimeDiagnostics:  initialDiagJSON,
+			RuntimeObservations: initialObservations,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.daemonID = device.DaemonID
+
+		done := make(chan error, 1)
+		go func() { done <- d.runConnection(context.Background(), device) }()
+
+		waitForReconciled(t, d)
+		waitForEvents(t, stream, 1)
+
+		assertStripped(t, "runner.hello.runtime_diagnostics", cp.hellos[0].RuntimeDiagnostics)
+		assertStripped(t, "runner.hello.registrations[0].runtime_diagnostics", cp.hellos[0].Registrations[0].RuntimeDiagnostics)
+		for _, ev := range stream.snapshotEvents() {
+			if ev.Type == protocol.EventRuntimeDiagnostics {
+				t.Fatalf("unexpected post-welcome runtime_diagnostics without feature: %+v", ev)
+			}
+		}
+
+		if err := d.UpdateRuntimeInventory(context.Background(), []string{"antigravity"}, updatedDiagJSON, nil); err != nil {
+			t.Fatalf("UpdateRuntimeInventory: %v", err)
+		}
+		waitForEvents(t, stream, 2)
+		var diagCount int
+		for _, ev := range stream.snapshotEvents() {
+			if ev.Type == protocol.EventRuntimeDiagnostics {
+				diagCount++
+				assertStripped(t, "post-update runtime_diagnostics without feature", ev.Payload)
+			}
+		}
+		if diagCount != 1 {
+			t.Fatalf("runtime_diagnostics count = %d, want 1", diagCount)
+		}
+
+		close(release)
+		if err := <-done; !errors.Is(err, io.EOF) {
+			t.Fatalf("runConnection() = %v, want EOF", err)
+		}
+	})
 }

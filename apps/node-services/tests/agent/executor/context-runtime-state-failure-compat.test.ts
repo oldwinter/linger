@@ -24,7 +24,7 @@ function compatContext(): RuntimeContext {
 }
 
 describe("TeamHub Context Runtime state failure payload compatibility", () => {
-  it("retries finishLocalRun without additive identity/override failure fields when older TeamHub rejects them with 400", async () => {
+  it("strips only the 3 additive identity/override fields first and preserves detail, quota_resets_at, and profile_id", async () => {
     const finishCalls: unknown[] = [];
     const client = createTeamHubRuntimeStateClientFake({
       getContext: async () => compatContext(),
@@ -73,6 +73,7 @@ describe("TeamHub Context Runtime state failure payload compatibility", () => {
           runtime_version: "1.5.16",
           detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
           quota_resets_at: "2026-12-20T01:10:23Z",
+          profile_id: "profile-work-1",
           account_email: "oldwinter9@gmail.com",
           executable_override: "~/.lingerx/tools/agy-locked",
           executable_override_source: "env",
@@ -83,12 +84,97 @@ describe("TeamHub Context Runtime state failure payload compatibility", () => {
         type: "failed",
         failure: {
           code: "rate_limited",
+          detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
+          quota_resets_at: "2026-12-20T01:10:23Z",
+          profile_id: "profile-work-1",
           account_email: "oldwinter9@gmail.com",
           executable_override: "~/.lingerx/tools/agy-locked",
           executable_override_source: "env",
         },
       });
       expect(finishCalls[1]).toEqual({
+        type: "failed",
+        error: "quota exceeded",
+        failure: {
+          code: "rate_limited",
+          runtime_type: "antigravity",
+          runtime_version: "1.5.16",
+          detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
+          quota_resets_at: "2026-12-20T01:10:23Z",
+          profile_id: "profile-work-1",
+        },
+      });
+    } finally {
+      await state.close();
+    }
+  });
+
+  it("falls back to stripping detail, quota_resets_at, and profile_id only when the second attempt also returns 400", async () => {
+    const finishCalls: unknown[] = [];
+    const client = createTeamHubRuntimeStateClientFake({
+      getContext: async () => compatContext(),
+      getSession: async () => ({ available: false }),
+      getWorkState: async () => ({
+        has_pending_work: false,
+        has_queued_runs: false,
+      }),
+      finishRun: async (input) => {
+        finishCalls.push(structuredClone(input.terminal));
+        if (finishCalls.length <= 2) {
+          throw new TeamHubRuntimeStateError(400, "json: unknown field");
+        }
+        return {
+          run: {
+            attempt_count: 1,
+            context_key: input.context_key,
+            initial_input_ids: ["input-compat-2"],
+            run_id: input.run_id,
+            status: "failed",
+            steer_input_ids: [],
+          },
+        };
+      },
+    });
+    const state = await createTeamHubContextRuntimeState({
+      client,
+      configurationRevision: "1",
+      providerKind: "antigravity",
+      ref: {
+        agentId: "agent-compat-reviewer",
+        kind: "meta",
+        roomId: "room-compat",
+      },
+    });
+    try {
+      await state.finishLocalRun("run-legacy-teamhub", {
+        type: "failed",
+        error: "quota exceeded",
+        failure: {
+          code: "rate_limited",
+          runtime_type: "antigravity",
+          runtime_version: "1.5.16",
+          detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
+          quota_resets_at: "2026-12-20T01:10:23Z",
+          profile_id: "profile-work-1",
+          account_email: "oldwinter9@gmail.com",
+          executable_override: "~/.lingerx/tools/agy-locked",
+          executable_override_source: "env",
+        },
+      });
+      expect(finishCalls).toHaveLength(3);
+      expect(finishCalls[1]).toEqual({
+        type: "failed",
+        error: "quota exceeded",
+        failure: {
+          code: "rate_limited",
+          runtime_type: "antigravity",
+          runtime_version: "1.5.16",
+          detail: "Antigravity quota resets at 2026-12-20T01:10:23Z",
+          quota_resets_at: "2026-12-20T01:10:23Z",
+          profile_id: "profile-work-1",
+        },
+      });
+      expect(finishCalls[2]).toEqual({
         type: "failed",
         error: "quota exceeded",
         failure: {

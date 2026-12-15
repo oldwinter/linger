@@ -148,10 +148,14 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	runtimes, runtimeDiagnostics, runtimeObservations, snapshotRev := d.runtimeInventoryWithRevision()
 	// runner.hello is sent before runner.welcome reveals service_features, so
 	// welcome-gated fields (non-legacy reasoning efforts, available_version,
-	// and explicit model concurrency) are stripped here and published right
-	// after welcome when supported.
+	// explicit model concurrency, and runtime identity/override diagnostics)
+	// are stripped from both top-level diagnostics and nested registration
+	// observations here, and republished right after welcome when supported.
 	helloDiagnostics, _ := filterGatewayDiagnosticsJSON(runtimeDiagnostics, false, false, false, false)
-	registrations := d.enabledRegistrationObservations(mergeRegistrationObservations(runtimeObservations, registrationObservations(knownRegistrations)))
+	registrations := filterGatewayRegistrationObservations(
+		d.enabledRegistrationObservations(mergeRegistrationObservations(runtimeObservations, registrationObservations(knownRegistrations))),
+		false, false, false, false,
+	)
 	helloRev = d.advanceDiagnosticsRevisionAbove(registrations, snapshotRev)
 	hello = transport.Hello{
 		ProtocolVersion:    d.protocolVersion,
@@ -1115,14 +1119,7 @@ func filterLegacyAgentRunnerEfforts(records []assignment.Record) []assignment.Re
 	return result
 }
 
-func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) (json.RawMessage, bool) {
-	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity) {
-		return raw, false
-	}
-	var diagnostics []provider.RuntimeDiagnostic
-	if json.Unmarshal(raw, &diagnostics) != nil {
-		return raw, false
-	}
+func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) ([]provider.RuntimeDiagnostic, bool) {
 	changed := false
 	if !allowDynamicEfforts {
 		var effortChanged bool
@@ -1144,6 +1141,18 @@ func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allo
 		diagnostics, identityChanged = provider.StripRuntimeIdentityDiagnostics(diagnostics)
 		changed = changed || identityChanged
 	}
+	return diagnostics, changed
+}
+
+func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) (json.RawMessage, bool) {
+	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity) {
+		return raw, false
+	}
+	var diagnostics []provider.RuntimeDiagnostic
+	if json.Unmarshal(raw, &diagnostics) != nil {
+		return raw, false
+	}
+	diagnostics, changed := filterGatewayDiagnosticSlice(diagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity)
 	if !changed {
 		return raw, false
 	}
@@ -1152,6 +1161,69 @@ func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allo
 		return raw, false
 	}
 	return encoded, true
+}
+
+func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) (json.RawMessage, bool) {
+	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity) {
+		return raw, false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) == 0 {
+		return raw, false
+	}
+	var diagnostic provider.RuntimeDiagnostic
+	if json.Unmarshal(raw, &diagnostic) == nil && diagnostic.Type != "" {
+		filtered, changed := filterGatewayDiagnosticSlice([]provider.RuntimeDiagnostic{diagnostic}, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity)
+		if !changed {
+			return raw, false
+		}
+		encoded, err := json.Marshal(filtered[0])
+		if err != nil {
+			return raw, false
+		}
+		return encoded, true
+	}
+	changed := false
+	if !allowAvailableVersion {
+		if _, exists := fields["available_version"]; exists {
+			delete(fields, "available_version")
+			changed = true
+		}
+	}
+	if !allowRuntimeIdentity {
+		for _, key := range []string{"account_email", "executable_override", "executable_override_source"} {
+			if _, exists := fields[key]; exists {
+				delete(fields, key)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return raw, false
+	}
+	return encoded, true
+}
+
+func filterGatewayRegistrationObservations(observations []transport.RegistrationObservation, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) []transport.RegistrationObservation {
+	if len(observations) == 0 {
+		return observations
+	}
+	filtered := make([]transport.RegistrationObservation, len(observations))
+	for i, observation := range observations {
+		filtered[i] = observation
+		filtered[i].RuntimeDiagnostics, _ = filterGatewayDiagnosticObjectJSON(
+			observation.RuntimeDiagnostics,
+			allowDynamicEfforts,
+			allowAvailableVersion,
+			allowByokConcurrency,
+			allowRuntimeIdentity,
+		)
+	}
+	return filtered
 }
 
 // deliverRecordedOperationEvent reports how long the delivery waited for the

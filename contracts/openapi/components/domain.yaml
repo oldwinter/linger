@@ -236,9 +236,7 @@ components:
           maxLength: 240
           description: Optional home-redacted executable path when this Runtime is launched through an explicit custom override.
         executable_override_source:
-          type: string
-          enum: [env, config]
-          description: Where an explicit custom executable override originated (environment variable or Computer config).
+          $ref: "#/components/schemas/ExecutableOverrideSource"
         error_code:
           $ref: "#/components/schemas/LocalRuntimeDiagnosticErrorCode"
         message:
@@ -250,6 +248,13 @@ components:
           maxItems: 100
           items:
             $ref: "#/components/schemas/AgentModel"
+    ExecutableOverrideSource:
+      type: string
+      enum: [env, config]
+      x-enum-varnames:
+        - ExecutableOverrideSourceEnv
+        - ExecutableOverrideSourceConfig
+      description: Where an explicit custom executable override originated (environment variable or Computer config).
     LocalRuntimeDiagnosticStatus:
       type: string
       enum:

@@ -425,12 +425,29 @@ export function MessageTimeline({
       return next;
     });
   }, []);
+  const pendingTurnIds = useMemo(
+    () => collectPendingVoiceTurnIds(safePendingMessages),
+    [safePendingMessages],
+  );
+  const {
+    entries: voiceLiveEntries,
+    hasLeadingReplies: hasLeadingLiveReplies,
+  } = useMemo(
+    () =>
+      buildVoiceLiveTimelineEntries({
+        draft: voiceLiveDraft,
+        pendingTurnIds,
+        replies: safeVoiceLiveReplies,
+      }),
+    [pendingTurnIds, safeVoiceLiveReplies, voiceLiveDraft],
+  );
   const anchoredTerminalRuns = useMemo(() => {
     if (terminalRunNotices.length === 0) {
       return anchorTerminalRunNotices<AgentRunStatusView>({
         blocks: [],
         pendingMessages: [],
         rows: terminalRunNotices,
+        voiceDrafts: [],
       });
     }
     const visibleBlocks = candidateMessages.flatMap((message, index) => {
@@ -443,10 +460,16 @@ export function MessageTimeline({
       }
       return [{ createdAt: message.created_at, index }];
     });
+    const timestampedVoiceDrafts = voiceLiveEntries.flatMap((entry) =>
+      entry.kind === "draft" && entry.draft.startedAt !== undefined
+        ? [{ createdAt: entry.draft.startedAt, key: entry.key }]
+        : [],
+    );
     return anchorTerminalRunNotices({
       blocks: visibleBlocks,
       pendingMessages: safePendingMessages,
       rows: terminalRunNotices,
+      voiceDrafts: timestampedVoiceDrafts,
     });
   }, [
     answerPairAt.covered,
@@ -455,6 +478,7 @@ export function MessageTimeline({
     momentStarts,
     safePendingMessages,
     terminalRunNotices,
+    voiceLiveEntries,
   ]);
   const renderTerminalNoticeSlot = (
     slot: readonly AnchoredTerminalRunNotice<AgentRunStatusView>[] | undefined,
@@ -478,22 +502,6 @@ export function MessageTimeline({
     safeVoiceLiveReplies.length ||
     terminalRunNotices.length ||
     terminalNotice,
-  );
-  const pendingTurnIds = useMemo(
-    () => collectPendingVoiceTurnIds(safePendingMessages),
-    [safePendingMessages],
-  );
-  const {
-    entries: voiceLiveEntries,
-    hasLeadingReplies: hasLeadingLiveReplies,
-  } = useMemo(
-    () =>
-      buildVoiceLiveTimelineEntries({
-        draft: voiceLiveDraft,
-        pendingTurnIds,
-        replies: safeVoiceLiveReplies,
-      }),
-    [pendingTurnIds, safeVoiceLiveReplies, voiceLiveDraft],
   );
   const draftStartsConversation = Boolean(
     voiceLiveDraft &&
@@ -896,11 +904,15 @@ export function MessageTimeline({
                     />
                   );
                 }
+                const leadingNotices =
+                  anchoredTerminalRuns.beforeVoiceDraft.get(entry.key);
+                const hasLeadingNotices = Boolean(leadingNotices?.length);
                 const showDivider =
                   entry.isFirstDraft &&
                   draftStartsConversation &&
                   entry.draft.startedAt !== undefined;
                 const startsGroup =
+                  hasLeadingNotices ||
                   showDivider ||
                   previousAuthorId !== entry.draft.actor.id ||
                   previousIsNotice;
@@ -908,6 +920,7 @@ export function MessageTimeline({
                 previousIsNotice = false;
                 return (
                   <Fragment key={entry.key}>
+                    {renderTerminalNoticeSlot(leadingNotices)}
                     {showDivider && entry.draft.startedAt !== undefined ? (
                       <div className="room-conversation-time text-center text-xs text-app-subtle">
                         <time

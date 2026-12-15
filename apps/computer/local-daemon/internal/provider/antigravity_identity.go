@@ -8,9 +8,22 @@ import (
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
-func resolveRuntimeAccountEmail(runtimeType, probedEmail string, environment map[string]string) string {
+type pinnedOperationIdentity struct {
+	credFingerprint string
+	quotaGeneration uint64
+	accountEmail    string
+	overridePath    string
+	overrideSource  string
+	hostIdentity    ws.AntigravityPublicIdentity
+	hasHostIdentity bool
+}
+
+func resolveRuntimeAccountEmail(runtimeType, probedEmail string, probedIdentityKnown bool, environment map[string]string) string {
 	accountEmail := SanitizePublicAccountEmail(probedEmail)
-	if accountEmail == "" && runtimeType == "antigravity" {
+	if accountEmail != "" || probedIdentityKnown {
+		return accountEmail
+	}
+	if runtimeType == "antigravity" {
 		if identity, ok := ws.ReadAntigravityLocalPublicIdentity(environment); ok {
 			accountEmail = SanitizePublicAccountEmail(identity.Email)
 		}
@@ -21,10 +34,17 @@ func resolveRuntimeAccountEmail(runtimeType, probedEmail string, environment map
 func resolveEffectiveOperationAccountEmail(spec OperationSpec, runtimeHomePath, cachedEmail string) string {
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
 		if runtimeHomePath != "" {
-			if identity, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
-				if email := SanitizePublicAccountEmail(identity.Email); email != "" {
+			if isolated, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
+				if email := SanitizePublicAccountEmail(isolated.Email); email != "" {
 					return email
 				}
+				if host, hostOK := ws.ReadAntigravityLocalPublicIdentity(spec.Environment); hostOK &&
+					ws.AntigravitySameAccount(isolated, host) {
+					if email := SanitizePublicAccountEmail(host.Email); email != "" {
+						return email
+					}
+				}
+				return ""
 			}
 		}
 		if email := SanitizePublicAccountEmail(cachedEmail); email != "" {
@@ -53,6 +73,31 @@ func resolveOperationFailureIdentity(spec OperationSpec, runtimeHomePath, cached
 		overrideSource = NormalizeExecutableOverrideSource(spec.ExecutableOverrideSource)
 	}
 	return accountEmail, overridePath, overrideSource
+}
+
+func resolveCompletedOperationFailureIdentity(spec OperationSpec, runtimeHomePath string, pinned pinnedOperationIdentity) (accountEmail, overridePath, overrideSource string) {
+	overridePath = pinned.overridePath
+	overrideSource = pinned.overrideSource
+	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
+		if isolated, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
+			if email := SanitizePublicAccountEmail(isolated.Email); email != "" {
+				return email, overridePath, overrideSource
+			}
+			if pinned.hasHostIdentity && ws.AntigravitySameAccount(isolated, pinned.hostIdentity) {
+				if email := SanitizePublicAccountEmail(pinned.hostIdentity.Email); email != "" {
+					return email, overridePath, overrideSource
+				}
+			}
+			return "", overridePath, overrideSource
+		}
+	}
+	return pinned.accountEmail, overridePath, overrideSource
+}
+
+func sameRuntimeDiagnosticIdentity(left, right RuntimeDiagnostic) bool {
+	return left.AccountEmail == right.AccountEmail &&
+		left.ExecutableOverride == right.ExecutableOverride &&
+		left.ExecutableOverrideSource == right.ExecutableOverrideSource
 }
 
 func appendOperationIdentityLogAttrs(attrs []any, accountEmail, overridePath string) []any {

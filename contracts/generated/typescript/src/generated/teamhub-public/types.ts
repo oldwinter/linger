@@ -12873,6 +12873,11 @@ export interface components {
       /** @description When changing helper_purpose away from ongoing_help (or changing ongoing_help cadence preference), pauses enabled Routines in the Helper's Direct Room. Defaults to true when leaving ongoing_help. */
       pause_routines_on_purpose_change?: boolean;
     };
+    /**
+     * @description Where an explicit custom executable override originated (environment variable or Computer config).
+     * @enum {string}
+     */
+    ExecutableOverrideSource: "env" | "config";
     AgentModel: {
       id: string;
       label: string;
@@ -12899,11 +12904,7 @@ export interface components {
       account_email?: string;
       /** @description Optional home-redacted executable path when this Runtime is launched through an explicit custom override. */
       executable_override?: string;
-      /**
-       * @description Where an explicit custom executable override originated (environment variable or Computer config).
-       * @enum {string}
-       */
-      executable_override_source?: "env" | "config";
+      executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
       error_code?: components["schemas"]["LocalRuntimeDiagnosticErrorCode"];
       message?: string;
       models: components["schemas"]["AgentModel"][];
@@ -17273,11 +17274,7 @@ export interface components {
       account_email?: string;
       /** @description Optional home-redacted executable path when the failing Runtime used an explicit custom override. */
       executable_override?: string;
-      /**
-       * @description Where an explicit custom executable override originated (environment variable or Computer config).
-       * @enum {string}
-       */
-      executable_override_source?: "env" | "config";
+      executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
     };
     TenantFailedRoomRun: {
       /** @description Visible parent Room ID that this failure belongs to (matching failed_room_ids). */

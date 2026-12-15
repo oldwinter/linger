@@ -155,4 +155,35 @@ describe("terminalRunAnchorTimestamp & anchorTerminalRunNotices", () => {
       "rs-c",
     ]);
   });
+
+  it("anchors an earlier failed run before a newer timestamped voice draft row", () => {
+    const oldFailure = makeRow({
+      finished_at: "2026-12-15T04:09:15Z",
+      id: "rs-old",
+    });
+    const newerFailure = makeRow({
+      finished_at: "2026-12-15T04:12:10Z",
+      id: "rs-newer",
+    });
+    const layout = anchorTerminalRunNotices({
+      blocks: [{ createdAt: "2026-12-15T04:09:10Z", index: 0 }],
+      rows: [oldFailure, newerFailure],
+      voiceDrafts: [
+        {
+          createdAt: Date.parse("2026-12-15T04:12:06Z"),
+          key: "voice-live-draft",
+        },
+      ],
+    });
+
+    expect(layout.beforeBlock.size).toBe(0);
+    expect(layout.beforePending.size).toBe(0);
+    const beforeDraft = layout.beforeVoiceDraft.get("voice-live-draft");
+    expect(beforeDraft).toHaveLength(1);
+    expect(beforeDraft?.[0]?.isHistorical).toBe(true);
+    expect(beforeDraft?.[0]?.row.runStatus.id).toBe("rs-old");
+    expect(layout.trailing.map((item) => item.row.runStatus.id)).toEqual([
+      "rs-newer",
+    ]);
+  });
 });

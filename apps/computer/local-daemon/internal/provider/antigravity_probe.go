@@ -61,9 +61,10 @@ func probeAntigravityAuthentication(ctx context.Context, executable string, envi
 		}
 	}
 	return runtimeProbeOutcome{
-		Status:       "ready",
-		accountEmail: probe.AccountEmail,
-		catalog:      &probe.Models,
+		Status:               "ready",
+		accountEmail:         probe.AccountEmail,
+		accountIdentityKnown: probe.AccountIdentityKnown,
+		catalog:              &probe.Models,
 	}
 }
 

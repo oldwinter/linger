@@ -13,6 +13,11 @@ export interface TimelineAnchorPending {
   createdAt: number;
 }
 
+export interface TimelineAnchorVoiceDraft {
+  key: string;
+  createdAt: number;
+}
+
 export interface AnchoredTerminalRunNotice<Row> {
   /** ISO timestamp when the terminal run finished, updated, or was created. */
   anchorIso?: string;
@@ -20,7 +25,7 @@ export interface AnchoredTerminalRunNotice<Row> {
   anchorMs?: number;
   /** Epoch ms of the next newer message after this notice, when anchored in history. */
   followingMessageMs?: number;
-  /** True when at least one newer committed or pending message follows this notice. */
+  /** True when at least one newer committed, pending, or voice-draft message follows this notice. */
   isHistorical: boolean;
   row: Row;
 }
@@ -28,6 +33,10 @@ export interface AnchoredTerminalRunNotice<Row> {
 export interface TerminalRunAnchorLayout<Row> {
   beforeBlock: ReadonlyMap<number, readonly AnchoredTerminalRunNotice<Row>[]>;
   beforePending: ReadonlyMap<string, readonly AnchoredTerminalRunNotice<Row>[]>;
+  beforeVoiceDraft: ReadonlyMap<
+    string,
+    readonly AnchoredTerminalRunNotice<Row>[]
+  >;
   trailing: readonly AnchoredTerminalRunNotice<Row>[];
 }
 
@@ -79,17 +88,20 @@ export function anchorTerminalRunNotices<
   blocks,
   pendingMessages = [],
   rows,
+  voiceDrafts = [],
 }: {
   blocks: readonly TimelineAnchorBlock[];
   pendingMessages?: readonly TimelineAnchorPending[];
   rows: readonly Row[];
+  voiceDrafts?: readonly TimelineAnchorVoiceDraft[];
 }): TerminalRunAnchorLayout<Row> {
   const beforeBlock = new Map<number, AnchoredTerminalRunNotice<Row>[]>();
   const beforePending = new Map<string, AnchoredTerminalRunNotice<Row>[]>();
+  const beforeVoiceDraft = new Map<string, AnchoredTerminalRunNotice<Row>[]>();
   const trailing: AnchoredTerminalRunNotice<Row>[] = [];
 
   if (rows.length === 0) {
-    return { beforeBlock, beforePending, trailing };
+    return { beforeBlock, beforePending, beforeVoiceDraft, trailing };
   }
 
   const parsedBlocks = blocks.map((block) => ({
@@ -99,6 +111,10 @@ export function anchorTerminalRunNotices<
   const parsedPending = pendingMessages.map((pending) => ({
     clientId: pending.clientId,
     ms: parseTimestampMs(pending.createdAt),
+  }));
+  const parsedVoiceDrafts = voiceDrafts.map((draft) => ({
+    key: draft.key,
+    ms: parseTimestampMs(draft.createdAt),
   }));
 
   const prepared = rows.map((row) => {
@@ -163,6 +179,22 @@ export function anchorTerminalRunNotices<
       continue;
     }
 
+    const nextVoiceDraft = parsedVoiceDrafts.find(
+      (draft) => draft.ms !== undefined && draft.ms > item.anchorMs!,
+    );
+    if (nextVoiceDraft && nextVoiceDraft.ms !== undefined) {
+      const bucket = beforeVoiceDraft.get(nextVoiceDraft.key) ?? [];
+      bucket.push({
+        anchorIso: item.anchorIso,
+        anchorMs: item.anchorMs,
+        followingMessageMs: nextVoiceDraft.ms,
+        isHistorical: true,
+        row: item.row,
+      });
+      beforeVoiceDraft.set(nextVoiceDraft.key, bucket);
+      continue;
+    }
+
     trailing.push({
       anchorIso: item.anchorIso,
       anchorMs: item.anchorMs,
@@ -171,7 +203,7 @@ export function anchorTerminalRunNotices<
     });
   }
 
-  return { beforeBlock, beforePending, trailing };
+  return { beforeBlock, beforePending, beforeVoiceDraft, trailing };
 }
 
 export function formatHistoricalTerminalRunTime(

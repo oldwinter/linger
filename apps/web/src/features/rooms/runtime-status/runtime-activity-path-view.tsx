@@ -27,7 +27,10 @@ import { cn } from "@/lib/cn";
 
 import { ActivityMessageOutput } from "./activity-message-output";
 import { ActivityThoughtBlock } from "./activity-thought-block";
-import { CopyDiagnosticsButton } from "./failure-diagnostics-card";
+import {
+  CopyDiagnosticsButton,
+  useQuotaResetRemaining,
+} from "./failure-diagnostics-card";
 import {
   activityStepTooltip,
   hasActivityDetails,
@@ -48,7 +51,6 @@ import {
 } from "./runtime-activity-path";
 import {
   formatFailureTimestamp,
-  formatQuotaResetRemaining,
   formatRuntimeFailureDiagnostics,
   runtimeExecutableOverrideHint,
   runtimeFailureDiagnostic,
@@ -887,7 +889,7 @@ function OutcomeRow({
     effectiveFailure?.quota_resets_at,
     locale,
   );
-  const quotaResetRemaining = formatQuotaResetRemaining(
+  const quotaResetRemaining = useQuotaResetRemaining(
     effectiveFailure?.quota_resets_at,
     t,
   );

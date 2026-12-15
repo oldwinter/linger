@@ -153,11 +153,15 @@ export function AntigravityAccountsCard({
   const runtimeAccountEmail = runtime?.account_email?.trim();
   const runtimeOverridePath = runtime?.executable_override?.trim();
   const runtimeOverrideSource = runtime?.executable_override_source;
+  const hasAnyActiveAccount = accounts.some((acct) => acct.is_active);
+  const displayedActiveAccount =
+    source === "orca"
+      ? (accounts.find((acct) => acct.is_active) ??
+        accounts.find((acct) => Boolean(acct.is_selected)))
+      : undefined;
   const displayedActiveEmail =
     source === "orca"
-      ? accounts
-          .find((acct) => acct.is_active || Boolean(acct.is_selected))
-          ?.email?.trim()
+      ? displayedActiveAccount?.email?.trim()
       : currentAccount?.email?.trim();
   const hasRuntimeAccountMismatch = Boolean(
     !runtimeOverridePath &&
@@ -165,11 +169,13 @@ export function AntigravityAccountsCard({
     displayedActiveEmail &&
     runtimeAccountEmail.toLowerCase() !== displayedActiveEmail.toLowerCase(),
   );
-  const currentPrimary =
-    currentAccount?.email?.trim() ||
-    currentAccount?.display_name?.trim() ||
-    runtimeAccountEmail ||
-    (currentAccount?.present ? t(m.antigravityCurrentUnknown) : null);
+  const hostSignedIn = Boolean(currentAccount?.present);
+  const currentPrimary = hostSignedIn
+    ? currentAccount?.email?.trim() ||
+      currentAccount?.display_name?.trim() ||
+      (!runtimeOverridePath ? runtimeAccountEmail : undefined) ||
+      t(m.antigravityCurrentUnknown)
+    : null;
 
   const description =
     source === "orca"
@@ -285,7 +291,9 @@ export function AntigravityAccountsCard({
                 ? acct.email.trim()
                 : null;
             const buckets = acct.quota_buckets ?? [];
-            const isCurrent = acct.is_active || Boolean(acct.is_selected);
+            const isCurrent = hasAnyActiveAccount
+              ? acct.is_active
+              : Boolean(acct.is_selected);
 
             return (
               <li
@@ -397,8 +405,7 @@ export function AntigravityAccountsCard({
           <p className="text-xs font-medium text-muted-foreground">
             {t(m.antigravityCurrentLabel)}
           </p>
-          {(currentAccount?.present || Boolean(runtimeAccountEmail)) &&
-          currentPrimary ? (
+          {hostSignedIn && currentPrimary ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-2">
               <span className="text-sm font-medium text-foreground">
                 {currentPrimary}

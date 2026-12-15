@@ -106,3 +106,97 @@ func TestReadAntigravityPublicIdentityInAppDataDirRejectsSymlink(t *testing.T) {
 		t.Fatalf("symlinked token file must be ignored, got %+v (ok=%v)", identity, ok)
 	}
 }
+
+func buildTestAntigravityTokenWithoutEmailJSON(t *testing.T, subject, accessToken, refreshToken string) []byte {
+	t.Helper()
+	payloadMap := map[string]string{
+		"access_token":  accessToken,
+		"refresh_token": refreshToken,
+		"token_type":    "Bearer",
+	}
+	if subject != "" {
+		header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+		claims, err := json.Marshal(map[string]string{"sub": subject})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payloadMap["id_token"] = header + "." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
+	}
+	raw, err := json.Marshal(payloadMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestReadAntigravityEffectivePublicIdentityDoesNotBorrowHostEmailForDistinctWrapperSubject(t *testing.T) {
+	home := t.TempDir()
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"APPDATA":         filepath.Join(home, "AppData", "Roaming"),
+	}
+
+	hostDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(hostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostToken := buildTestAntigravityTokenJSON(t, "host-a@example.com", "ya29.host-a", "1//host-a")
+	if err := os.WriteFile(filepath.Join(hostDir, antigravityOAuthTokenFile), hostToken, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Distinct wrapper subject without email must preserve empty email instead of borrowing host-a@example.com.
+	distinctSubHome := t.TempDir()
+	distinctSubDir := AntigravityAppDataDir(distinctSubHome)
+	if err := os.MkdirAll(distinctSubDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wrapperToken := buildTestAntigravityTokenWithoutEmailJSON(t, "sub-wrapper-b", "ya29.wrapper-b", "1//wrapper-b")
+	if err := os.WriteFile(filepath.Join(distinctSubDir, antigravityOAuthTokenFile), wrapperToken, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotDistinct, ok := ReadAntigravityEffectivePublicIdentity(distinctSubHome, env)
+	if !ok {
+		t.Fatal("expected distinct wrapper identity to be observed")
+	}
+	if gotDistinct.Email != "" {
+		t.Fatalf("distinct wrapper without email borrowed wrong email %q", gotDistinct.Email)
+	}
+	if gotDistinct.Subject != "sub-wrapper-b" {
+		t.Fatalf("Subject = %q, want sub-wrapper-b", gotDistinct.Subject)
+	}
+
+	// Distinct wrapper token with neither subject nor email (different refresh token hash) must also stay empty.
+	opaqueWrapperHome := t.TempDir()
+	opaqueWrapperDir := AntigravityAppDataDir(opaqueWrapperHome)
+	if err := os.MkdirAll(opaqueWrapperDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opaqueToken := buildTestAntigravityTokenWithoutEmailJSON(t, "", "ya29.opaque-b", "1//opaque-b")
+	if err := os.WriteFile(filepath.Join(opaqueWrapperDir, antigravityOAuthTokenFile), opaqueToken, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotOpaque, ok := ReadAntigravityEffectivePublicIdentity(opaqueWrapperHome, env)
+	if !ok {
+		t.Fatal("expected opaque wrapper identity to be observed")
+	}
+	if gotOpaque.Email != "" {
+		t.Fatalf("opaque wrapper without email borrowed wrong email %q", gotOpaque.Email)
+	}
+
+	// Confirmed same subject without email MAY safely borrow the host account's email.
+	sameSubHome := t.TempDir()
+	sameSubDir := AntigravityAppDataDir(sameSubHome)
+	if err := os.MkdirAll(sameSubDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sameSubToken := buildTestAntigravityTokenWithoutEmailJSON(t, "sub-host-a@example.com", "ya29.same-a", "1//same-a")
+	if err := os.WriteFile(filepath.Join(sameSubDir, antigravityOAuthTokenFile), sameSubToken, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotSame, ok := ReadAntigravityEffectivePublicIdentity(sameSubHome, env)
+	if !ok || gotSame.Email != "host-a@example.com" {
+		t.Fatalf("same-subject identity = %+v (ok=%v), want Email=host-a@example.com", gotSame, ok)
+	}
+}

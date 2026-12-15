@@ -634,7 +634,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	if outcome.Status == "ready" {
-		observation.AccountEmail = resolveRuntimeAccountEmail(kind, outcome.accountEmail, environment)
+		observation.AccountEmail = resolveRuntimeAccountEmail(kind, outcome.accountEmail, outcome.accountIdentityKnown, environment)
 	} else {
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}

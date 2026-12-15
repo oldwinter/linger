@@ -205,7 +205,7 @@ func projectStoredRuntimesWithLocalSnapshot(raw, localSnapshot []byte) ([]httpap
 		}
 		if override := strings.TrimSpace(diagnostic.ExecutableOverride); override != "" && utf8.RuneCountInString(override) <= 240 && !hasStoredControlChar(override) {
 			runtime.ExecutableOverride = &override
-			src := httpapi.LocalComputerRuntimeExecutableOverrideSource(strings.TrimSpace(diagnostic.ExecutableOverrideSource))
+			src := httpapi.ExecutableOverrideSource(strings.TrimSpace(diagnostic.ExecutableOverrideSource))
 			if src.Valid() {
 				runtime.ExecutableOverrideSource = &src
 			}

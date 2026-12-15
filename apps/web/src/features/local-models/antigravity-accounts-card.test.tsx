@@ -311,4 +311,124 @@ describe("AntigravityAccountsCard", () => {
     // Simple mode omits the technical env-var note paragraph.
     expect(zhCallout).not.toHaveTextContent("LINGER_ANTIGRAVITY_PATH");
   });
+
+  it("prefers the active account over an earlier selected account when checking runtime identity mismatch", async () => {
+    const view = renderCard({
+      response: {
+        accounts: [
+          {
+            display_name: "Selected Account A",
+            email: "selected-a@example.com",
+            id: "orca-a",
+            is_active: false,
+            is_selected: true,
+            quota_buckets: [],
+          },
+          {
+            display_name: "Active Account B",
+            email: "active-b@example.com",
+            id: "orca-b",
+            is_active: true,
+            is_selected: false,
+            quota_buckets: [],
+          },
+        ],
+        computer_id: computerId,
+        current_account: {
+          account_id: "orca-b",
+          display_name: "Active Account B",
+          email: "active-b@example.com",
+          present: true,
+          storage_mode: "orca",
+        },
+        orca_installed: true,
+        source: "orca",
+        storage_mode: "orca",
+        viewer_is_owner: true,
+      },
+      runtime: {
+        account_email: "active-b@example.com",
+      },
+    });
+
+    expect(await screen.findByText("Active Account B")).toBeVisible();
+    // Must not falsely trigger mismatch against selected-a@example.com when active-b matches.
+    expect(
+      view.container.querySelector("[data-antigravity-runtime-mismatch]"),
+    ).toBeNull();
+    view.unmount();
+
+    // When no account is marked is_active, fall back to is_selected for mismatch comparison.
+    const fallbackView = renderCard({
+      response: {
+        accounts: [
+          {
+            display_name: "Selected Account A",
+            email: "selected-a@example.com",
+            id: "orca-a",
+            is_active: false,
+            is_selected: true,
+            quota_buckets: [],
+          },
+        ],
+        computer_id: computerId,
+        current_account: {
+          account_id: "orca-a",
+          display_name: "Selected Account A",
+          email: "selected-a@example.com",
+          present: true,
+          storage_mode: "orca",
+        },
+        orca_installed: true,
+        source: "orca",
+        storage_mode: "orca",
+        viewer_is_owner: true,
+      },
+      runtime: {
+        account_email: "other-runtime@example.com",
+      },
+    });
+    expect(await screen.findByText("Selected Account A")).toBeVisible();
+    expect(
+      fallbackView.container.querySelector(
+        "[data-antigravity-runtime-mismatch]",
+      ),
+    ).toHaveTextContent("other-runtime@example.com");
+  });
+
+  it("does not mark the host as signed in when current_account.present is false even if a wrapper account is active", async () => {
+    const view = renderCard({
+      response: {
+        accounts: [],
+        computer_id: computerId,
+        current_account: {
+          present: false,
+          storage_mode: "file_store",
+        },
+        orca_installed: false,
+        source: "native_single",
+        storage_mode: "file_store",
+        viewer_is_owner: true,
+      },
+      runtime: {
+        account_email: "wrapper-only@example.com",
+        executable_override: "~/.lingerx/tools/agy-locked",
+        executable_override_source: "env",
+      },
+    });
+
+    expect(
+      await screen.findByText(/No active Antigravity login detected/u),
+    ).toBeVisible();
+    const overrideCallout = view.container.querySelector(
+      "[data-antigravity-runtime-override]",
+    );
+    expect(overrideCallout).toHaveTextContent("wrapper-only@example.com");
+    const hostSection = view.container.querySelector(
+      "[data-antigravity-current]",
+    );
+    expect(hostSection).not.toBeNull();
+    expect(hostSection).not.toHaveTextContent("wrapper-only@example.com");
+    expect(hostSection).not.toHaveTextContent("Signed in");
+  });
 });

@@ -1856,14 +1856,13 @@ func runtimeCredentialFiles(environment map[string]string) map[string]string {
 }
 
 func runtimeObservations(computer computerconfig.Config, diagnostics []provider.RuntimeDiagnostic, revision uint64) []transport.RegistrationObservation {
-	result := make([]transport.RegistrationObservation, 0, len(computer.Owners)*len(diagnostics))
+	helloDiagnostics, _ := provider.StripRuntimeIdentityDiagnostics(diagnostics)
+	result := make([]transport.RegistrationObservation, 0, len(computer.Owners)*len(helloDiagnostics))
 	for _, owner := range computer.Owners {
-		for _, diagnostic := range diagnostics {
-			status := "unavailable"
-			capabilities := []string{}
+		for _, diagnostic := range helloDiagnostics {
+			status, capabilities := "unavailable", []string{}
 			if diagnostic.Status == "ready" || diagnostic.Status == "authentication_required" {
-				status = "online"
-				capabilities = []string{"turn"}
+				status, capabilities = "online", []string{"turn"}
 			}
 			encoded, _ := json.Marshal(diagnostic)
 			result = append(result, transport.RegistrationObservation{

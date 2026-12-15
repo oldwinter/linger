@@ -8,7 +8,7 @@ import { Suspense, useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { getAirgapCloudBlockedCard } from "./airgap-blocked-slot";
 import type { TeamHubRunVisibilityKind } from "@/features/teamhub/teamhub-types";
-import { formatLocale } from "@/i18n/language";
+import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
@@ -28,6 +28,40 @@ import type { RuntimeExecutionFailure } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
 
 const COPY_FEEDBACK_MS = 2_000;
+const QUOTA_RESET_TICK_MS = 60_000;
+
+/**
+ * Returns a live-updating localized remaining-wait string until `iso` and
+ * automatically clears once the reset deadline passes. Schedules no timer when
+ * there is no valid future timestamp, and aligns each tick to the minute /
+ * exact deadline boundary.
+ */
+export function useQuotaResetRemaining(
+  iso: string | undefined,
+  t: Translate,
+): string | undefined {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const targetMs = iso ? Date.parse(iso) : Number.NaN;
+  const currentNowMs = Date.now();
+  const remaining = formatQuotaResetRemaining(iso, t, currentNowMs);
+
+  useEffect(() => {
+    if (!Number.isFinite(targetMs)) return;
+    const baselineMs = Date.now();
+    const diffMs = targetMs - (baselineMs > nowMs ? baselineMs : nowMs);
+    if (diffMs <= 0) return;
+    const delayMs =
+      diffMs <= QUOTA_RESET_TICK_MS
+        ? diffMs
+        : diffMs % QUOTA_RESET_TICK_MS || QUOTA_RESET_TICK_MS;
+    const timer = window.setTimeout(() => {
+      setNowMs(Date.now());
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [nowMs, targetMs]);
+
+  return remaining;
+}
 
 export function CopyDiagnosticsButton({
   className,
@@ -158,7 +192,7 @@ export function RuntimeFailureDiagnosticsDetails({
     failure?.quota_resets_at,
     locale,
   );
-  const quotaResetRemaining = formatQuotaResetRemaining(
+  const quotaResetRemaining = useQuotaResetRemaining(
     failure?.quota_resets_at,
     t,
   );

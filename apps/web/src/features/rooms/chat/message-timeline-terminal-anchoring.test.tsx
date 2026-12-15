@@ -56,6 +56,7 @@ function anchoredTimelineElement(
   props: {
     pendingMessages?: ComponentProps<typeof MessageTimeline>["pendingMessages"];
     runStatuses?: ComponentProps<typeof MessageTimeline>["runStatuses"];
+    voiceLiveDraft?: ComponentProps<typeof MessageTimeline>["voiceLiveDraft"];
   } = {},
 ) {
   const queryClient = new QueryClient({
@@ -82,6 +83,7 @@ function anchoredTimelineElement(
           presentations={{}}
           runStatuses={props.runStatuses}
           tenantId="tenant-1"
+          voiceLiveDraft={props.voiceLiveDraft}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -254,6 +256,84 @@ describe("Chronological anchoring of terminal run-status pills", () => {
     );
     expect(
       anchoredAbovePending.compareDocumentPosition(pendingEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("keeps an older failed run pill stably above a timestamped voice draft and through conversion to a pending message", () => {
+    const msg1 = timelineMessage(
+      "msg-1",
+      "Earlier message",
+      "2026-12-15T04:09:10Z",
+    );
+    const failedRun = terminalRunStatus({
+      agent: { display_name: "Codex", id: "agent-1", kind: "agent" },
+      created_at: "2026-12-15T04:09:11Z",
+      failure: { code: "rate_limited", runtime_type: "codex" },
+      finished_at: "2026-12-15T04:09:15Z",
+      id: "rs-before-voice",
+      run_id: "run-before-voice",
+      status: "aborted",
+      updated_at: "2026-12-15T04:09:15Z",
+    });
+    const voiceStartedAt = Date.parse("2026-12-15T04:12:06Z");
+
+    const view = render(
+      anchoredTimelineElement([msg1], {
+        runStatuses: [failedRun],
+        voiceLiveDraft: {
+          actor: {
+            display_name: "Alice",
+            id: "human-1",
+            kind: "human",
+            tenant_id: "tenant-1",
+          },
+          startedAt: voiceStartedAt,
+          statusLabel: "Listening",
+          text: "Speaking a new follow-up",
+        },
+      }),
+    );
+
+    const pillAboveDraft = view.container.querySelector(
+      '[data-run-status-id="rs-before-voice"]',
+    ) as HTMLElement;
+    const draftEl = screen.getByText("Speaking a new follow-up");
+    expect(pillAboveDraft).not.toBeNull();
+    expect(pillAboveDraft).toHaveAttribute(
+      "data-terminal-run-anchored",
+      "history",
+    );
+    expect(
+      pillAboveDraft.compareDocumentPosition(draftEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // When the voice draft converts into a pending message, the older pill remains stably above it.
+    view.rerender(
+      anchoredTimelineElement([msg1], {
+        pendingMessages: [
+          {
+            attachments: [],
+            body: "Speaking a new follow-up",
+            clientId: "pending-from-voice",
+            contextMessages: [],
+            createdAt: voiceStartedAt,
+            mentions: [],
+            status: "sending",
+          },
+        ],
+        runStatuses: [failedRun],
+      }),
+    );
+
+    const pillsAfterConvert = view.container.querySelectorAll(
+      '[data-run-status-id="rs-before-voice"]',
+    );
+    expect(pillsAfterConvert).toHaveLength(1);
+    const pendingEl = screen.getByText("Speaking a new follow-up");
+    expect(
+      (pillsAfterConvert[0] as HTMLElement).compareDocumentPosition(pendingEl) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });

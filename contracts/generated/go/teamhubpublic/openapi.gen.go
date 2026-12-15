@@ -292,16 +292,16 @@ func (e AgentLookAroundRunResponsePolicyMode) Valid() bool {
 
 // Defines values for AgentMcpSecretPreviewKind.
 const (
-	AgentMcpSecretPreviewKindEnv    AgentMcpSecretPreviewKind = "env"
-	AgentMcpSecretPreviewKindHeader AgentMcpSecretPreviewKind = "header"
+	Env    AgentMcpSecretPreviewKind = "env"
+	Header AgentMcpSecretPreviewKind = "header"
 )
 
 // Valid indicates whether the value is a known member of the AgentMcpSecretPreviewKind enum.
 func (e AgentMcpSecretPreviewKind) Valid() bool {
 	switch e {
-	case AgentMcpSecretPreviewKindEnv:
+	case Env:
 		return true
-	case AgentMcpSecretPreviewKindHeader:
+	case Header:
 		return true
 	default:
 		return false
@@ -926,24 +926,6 @@ func (e AgentRuntimeExecutionFailureCode) Valid() bool {
 	case AgentRuntimeExecutionFailureCodeTimeout:
 		return true
 	case AgentRuntimeExecutionFailureCodeUnclassified:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for AgentRuntimeExecutionFailureExecutableOverrideSource.
-const (
-	AgentRuntimeExecutionFailureExecutableOverrideSourceConfig AgentRuntimeExecutionFailureExecutableOverrideSource = "config"
-	AgentRuntimeExecutionFailureExecutableOverrideSourceEnv    AgentRuntimeExecutionFailureExecutableOverrideSource = "env"
-)
-
-// Valid indicates whether the value is a known member of the AgentRuntimeExecutionFailureExecutableOverrideSource enum.
-func (e AgentRuntimeExecutionFailureExecutableOverrideSource) Valid() bool {
-	switch e {
-	case AgentRuntimeExecutionFailureExecutableOverrideSourceConfig:
-		return true
-	case AgentRuntimeExecutionFailureExecutableOverrideSourceEnv:
 		return true
 	default:
 		return false
@@ -4304,6 +4286,24 @@ func (e EnterpriseSSOProtocol) Valid() bool {
 	}
 }
 
+// Defines values for ExecutableOverrideSource.
+const (
+	ExecutableOverrideSourceConfig ExecutableOverrideSource = "config"
+	ExecutableOverrideSourceEnv    ExecutableOverrideSource = "env"
+)
+
+// Valid indicates whether the value is a known member of the ExecutableOverrideSource enum.
+func (e ExecutableOverrideSource) Valid() bool {
+	switch e {
+	case ExecutableOverrideSourceConfig:
+		return true
+	case ExecutableOverrideSourceEnv:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExternalAccessRequestDecisionViewProvider.
 const (
 	ExternalAccessRequestDecisionViewProviderGithub ExternalAccessRequestDecisionViewProvider = "github"
@@ -6014,24 +6014,6 @@ func (e LocalComputerStatus) Valid() bool {
 	case LocalComputerStatusOffline:
 		return true
 	case LocalComputerStatusOnline:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for LocalComputerRuntimeExecutableOverrideSource.
-const (
-	Config LocalComputerRuntimeExecutableOverrideSource = "config"
-	Env    LocalComputerRuntimeExecutableOverrideSource = "env"
-)
-
-// Valid indicates whether the value is a known member of the LocalComputerRuntimeExecutableOverrideSource enum.
-func (e LocalComputerRuntimeExecutableOverrideSource) Valid() bool {
-	switch e {
-	case Config:
-		return true
-	case Env:
 		return true
 	default:
 		return false
@@ -16735,7 +16717,7 @@ type AgentRuntimeExecutionFailure struct {
 	ExecutableOverride *string `json:"executable_override,omitempty"`
 
 	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
-	ExecutableOverrideSource *AgentRuntimeExecutionFailureExecutableOverrideSource `json:"executable_override_source,omitempty"`
+	ExecutableOverrideSource *ExecutableOverrideSource `json:"executable_override_source,omitempty"`
 
 	// ProfileId Optional subscription account profile identifier associated with the failure.
 	ProfileId *string `json:"profile_id,omitempty"`
@@ -16748,9 +16730,6 @@ type AgentRuntimeExecutionFailure struct {
 
 // AgentRuntimeExecutionFailureCode defines model for AgentRuntimeExecutionFailure.Code.
 type AgentRuntimeExecutionFailureCode string
-
-// AgentRuntimeExecutionFailureExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
-type AgentRuntimeExecutionFailureExecutableOverrideSource string
 
 // AgentRuntimeInt64 defines model for AgentRuntimeInt64.
 type AgentRuntimeInt64 = string
@@ -20941,6 +20920,9 @@ type ErrorResponse struct {
 	Error Error `json:"error"`
 }
 
+// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+type ExecutableOverrideSource string
+
 // ExportEnterpriseAuditReportRequest defines model for ExportEnterpriseAuditReportRequest.
 type ExportEnterpriseAuditReportRequest struct {
 	FromSeq   *int64 `json:"from_seq,omitempty"`
@@ -23802,18 +23784,15 @@ type LocalComputerRuntime struct {
 	ExecutableOverride *string `json:"executable_override,omitempty"`
 
 	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
-	ExecutableOverrideSource *LocalComputerRuntimeExecutableOverrideSource `json:"executable_override_source,omitempty"`
-	Message                  *string                                       `json:"message,omitempty"`
-	Models                   []AgentModel                                  `json:"models"`
-	Status                   LocalRuntimeDiagnosticStatus                  `json:"status"`
-	Type                     LocalRuntimeType                              `json:"type"`
+	ExecutableOverrideSource *ExecutableOverrideSource    `json:"executable_override_source,omitempty"`
+	Message                  *string                      `json:"message,omitempty"`
+	Models                   []AgentModel                 `json:"models"`
+	Status                   LocalRuntimeDiagnosticStatus `json:"status"`
+	Type                     LocalRuntimeType             `json:"type"`
 
 	// Version Observed diagnostic value; never a compatibility gate.
 	Version *string `json:"version,omitempty"`
 }
-
-// LocalComputerRuntimeExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
-type LocalComputerRuntimeExecutableOverrideSource string
 
 // LocalComputerWorkspaceGrant defines model for LocalComputerWorkspaceGrant.
 type LocalComputerWorkspaceGrant struct {

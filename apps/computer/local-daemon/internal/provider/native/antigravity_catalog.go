@@ -40,6 +40,7 @@ type AntigravityProbe struct {
 	AuthenticationRequired bool
 	Models                 ModelList
 	AccountEmail           string
+	AccountIdentityKnown   bool
 }
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
@@ -194,9 +195,8 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		return nil
 	})
 	if err == nil && !result.AuthenticationRequired {
-		if identity, ok := localworkspace.ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok && strings.TrimSpace(identity.Email) != "" {
-			result.AccountEmail = strings.TrimSpace(identity.Email)
-		} else if identity, ok := localworkspace.ReadAntigravityLocalPublicIdentity(env); ok && strings.TrimSpace(identity.Email) != "" {
+		if identity, ok := localworkspace.ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, env); ok {
+			result.AccountIdentityKnown = true
 			result.AccountEmail = strings.TrimSpace(identity.Email)
 		}
 	}

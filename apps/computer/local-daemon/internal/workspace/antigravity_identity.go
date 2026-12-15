@@ -105,15 +105,54 @@ func ReadAntigravityRuntimeHomePublicIdentity(runtimeHome string) (AntigravityPu
 	return ReadAntigravityPublicIdentityInAppDataDir(AntigravityAppDataDir(trimmed))
 }
 
+// AntigravitySameAccount reports whether two non-secret Antigravity identities
+// are confirmed to represent the same account (matching OIDC subject, or
+// matching AccountKeyHash when neither identity carries a subject).
+func AntigravitySameAccount(left, right AntigravityPublicIdentity) bool {
+	leftSub, rightSub := strings.TrimSpace(left.Subject), strings.TrimSpace(right.Subject)
+	if leftSub != "" && rightSub != "" {
+		return leftSub == rightSub
+	}
+	if leftSub != "" || rightSub != "" {
+		return false
+	}
+	leftHash, rightHash := strings.TrimSpace(left.AccountKeyHash), strings.TrimSpace(right.AccountKeyHash)
+	return leftHash != "" && rightHash != "" && leftHash == rightHash
+}
+
+// ResolveAntigravityEffectivePublicIdentityInAppDataDir prefers the active
+// token observed inside appDataDir (which captures wrapper-enforced accounts).
+// When appDataDir holds a token without an email, the host identity's email is
+// borrowed only when both identities are confirmed to represent the same
+// account; a distinct wrapper account without an email preserves an empty
+// email rather than borrowing the host account's email.
+func ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir string, environment map[string]string) (AntigravityPublicIdentity, bool) {
+	if strings.TrimSpace(appDataDir) != "" {
+		if isolated, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
+			if strings.TrimSpace(isolated.Email) != "" {
+				return isolated, true
+			}
+			if host, hostOK := ReadAntigravityLocalPublicIdentity(environment); hostOK &&
+				strings.TrimSpace(host.Email) != "" &&
+				AntigravitySameAccount(isolated, host) {
+				isolated.Email = host.Email
+				if isolated.DisplayName == "" {
+					isolated.DisplayName = host.DisplayName
+				}
+			}
+			return isolated, true
+		}
+	}
+	return ReadAntigravityLocalPublicIdentity(environment)
+}
+
 // ReadAntigravityEffectivePublicIdentity prefers the active token actually
 // present inside runtimeHome (which captures accounts rewritten by wrapper
 // scripts such as agy-locked with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1) and
-// falls back to the host user app data store when absent or without an email.
+// borrows the host account's email only when confirmed to be the same account.
 func ReadAntigravityEffectivePublicIdentity(runtimeHome string, environment map[string]string) (AntigravityPublicIdentity, bool) {
-	if runtimeHome != "" {
-		if identity, ok := ReadAntigravityRuntimeHomePublicIdentity(runtimeHome); ok && strings.TrimSpace(identity.Email) != "" {
-			return identity, true
-		}
+	if trimmed := strings.TrimSpace(runtimeHome); trimmed != "" {
+		return ResolveAntigravityEffectivePublicIdentityInAppDataDir(AntigravityAppDataDir(trimmed), environment)
 	}
 	return ReadAntigravityLocalPublicIdentity(environment)
 }

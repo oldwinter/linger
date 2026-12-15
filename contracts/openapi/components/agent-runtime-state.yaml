@@ -1454,10 +1454,7 @@ components:
           description: >-
             Optional home-redacted executable path when the failing Runtime used an explicit custom override.
         executable_override_source:
-          type: string
-          enum: [env, config]
-          description: >-
-            Where an explicit custom executable override originated (environment variable or Computer config).
+          $ref: "./domain.yaml#/components/schemas/ExecutableOverrideSource"
     AgentRuntimeStoppedStatusChangedEvent:
       type: object
       additionalProperties: false

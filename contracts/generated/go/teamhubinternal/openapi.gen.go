@@ -491,24 +491,6 @@ func (e AgentRuntimeExecutionFailureCode) Valid() bool {
 	}
 }
 
-// Defines values for AgentRuntimeExecutionFailureExecutableOverrideSource.
-const (
-	Config AgentRuntimeExecutionFailureExecutableOverrideSource = "config"
-	Env    AgentRuntimeExecutionFailureExecutableOverrideSource = "env"
-)
-
-// Valid indicates whether the value is a known member of the AgentRuntimeExecutionFailureExecutableOverrideSource enum.
-func (e AgentRuntimeExecutionFailureExecutableOverrideSource) Valid() bool {
-	switch e {
-	case Config:
-		return true
-	case Env:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for AgentRuntimeInputSourceKind.
 const (
 	AgentRuntimeInputSourceKindInbox       AgentRuntimeInputSourceKind = "inbox"
@@ -1088,6 +1070,24 @@ func (e EnsureAgentExecutionContextRequestTargetResidency) Valid() bool {
 	case EnsureAgentExecutionContextRequestTargetResidencyActive:
 		return true
 	case EnsureAgentExecutionContextRequestTargetResidencySuspended:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ExecutableOverrideSource.
+const (
+	ExecutableOverrideSourceConfig ExecutableOverrideSource = "config"
+	ExecutableOverrideSourceEnv    ExecutableOverrideSource = "env"
+)
+
+// Valid indicates whether the value is a known member of the ExecutableOverrideSource enum.
+func (e ExecutableOverrideSource) Valid() bool {
+	switch e {
+	case ExecutableOverrideSourceConfig:
+		return true
+	case ExecutableOverrideSourceEnv:
 		return true
 	default:
 		return false
@@ -4566,7 +4566,7 @@ type AgentRuntimeExecutionFailure struct {
 	ExecutableOverride *string `json:"executable_override,omitempty"`
 
 	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
-	ExecutableOverrideSource *AgentRuntimeExecutionFailureExecutableOverrideSource `json:"executable_override_source,omitempty"`
+	ExecutableOverrideSource *ExecutableOverrideSource `json:"executable_override_source,omitempty"`
 
 	// ProfileId Optional subscription account profile identifier associated with the failure.
 	ProfileId *string `json:"profile_id,omitempty"`
@@ -4579,9 +4579,6 @@ type AgentRuntimeExecutionFailure struct {
 
 // AgentRuntimeExecutionFailureCode defines model for AgentRuntimeExecutionFailure.Code.
 type AgentRuntimeExecutionFailureCode string
-
-// AgentRuntimeExecutionFailureExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
-type AgentRuntimeExecutionFailureExecutableOverrideSource string
 
 // AgentRuntimeInput defines model for AgentRuntimeInput.
 type AgentRuntimeInput struct {
@@ -5412,6 +5409,9 @@ type ErrorDetail struct {
 type ErrorResponse struct {
 	Error Error `json:"error"`
 }
+
+// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+type ExecutableOverrideSource string
 
 // FinishAgentLocalRunRequest defines model for FinishAgentLocalRunRequest.
 type FinishAgentLocalRunRequest struct {
