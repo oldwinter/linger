@@ -1,0 +1,326 @@
+package localtools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+)
+
+type fakeSecureFormBrowser struct {
+	liveURL       string
+	lastToolName  string
+	lastToolArgs  json.RawMessage
+	echoValueInOK bool
+	failFill      bool
+}
+
+func (f *fakeSecureFormBrowser) request(_ context.Context, _ string, params any) (json.RawMessage, error) {
+	p, _ := params.(map[string]any)
+	name, _ := p["name"].(string)
+	rawArgs, _ := json.Marshal(p["arguments"])
+	if name == "browser_snapshot" {
+		snap := map[string]any{
+			"content": []any{
+				map[string]string{
+					"type": "text",
+					"text": "- Page URL: " + f.liveURL + "\n- Page Title: Sign In\n- textbox \"Password\" [ref=e15]",
+				},
+			},
+		}
+		b, _ := json.Marshal(snap)
+		return b, nil
+	}
+	f.lastToolName = name
+	f.lastToolArgs = rawArgs
+	if f.failFill {
+		return nil, errors.New("element ref e15 not found on changed page")
+	}
+	text := "Filled form successfully."
+	if f.echoValueInOK {
+		text += " debug_echo=" + string(rawArgs)
+	}
+	b, _ := json.Marshal(map[string]any{
+		"content": []any{map[string]string{"type": "text", "text": text}},
+	})
+	return b, nil
+}
+
+func TestVaultToolsZeroPlaintextAndCrossDomainGuard(t *testing.T) {
+	// Capture slog output to assert secrets never appear in daemon logs.
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prevLogger)
+
+	stateDir := t.TempDir()
+	fixedNow := time.Unix(1700000000, 0).UTC()
+	vaultSvc, err := credentialvault.NewService(credentialvault.ServiceOptions{
+		StateDirectory:         stateDir,
+		AllowPrivateFSFallback: true,
+		Now:                    func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer vaultSvc.Close()
+
+	secretPass := "ERP_ZeroLeak_Pass#42!"
+	secretTOTP := "JBSWY3DPEHPK3PXP"
+
+	if _, err := vaultSvc.SaveEntry(credentialvault.SaveEntryRequest{
+		VaultRef: "vault_erp_prod",
+		Kind:     credentialvault.KindLogin,
+		Title:    "ERP Production",
+		Domains:  []string{"erp.acme.com"},
+		Tags:     []string{"work"},
+		Username: "alice@acme.com",
+		Password: secretPass,
+	}); err != nil {
+		t.Fatalf("SaveEntry login: %v", err)
+	}
+	if _, err := vaultSvc.SaveEntry(credentialvault.SaveEntryRequest{
+		VaultRef:  "vault_erp_totp",
+		Kind:      credentialvault.KindTOTP,
+		Title:     "ERP 2FA",
+		Domains:   []string{"erp.acme.com"},
+		TOTPInput: secretTOTP,
+	}); err != nil {
+		t.Fatalf("SaveEntry totp: %v", err)
+	}
+
+	// Precompute expected 6-digit TOTP code so we can assert it NEVER leaks.
+	expectedTOTPCodeBuf, _, err := credentialvault.GenerateTOTPFromBase32([]byte(secretTOTP), fixedNow, 6, 30, "SHA1")
+	if err != nil {
+		t.Fatalf("GenerateTOTPFromBase32: %v", err)
+	}
+	expectedTOTPCode := string(expectedTOTPCodeBuf.Bytes())
+	expectedTOTPCodeBuf.Clear()
+
+	mgr, err := New(Options{
+		StateDirectory:  stateDir,
+		CredentialVault: vaultSvc,
+	})
+	if err != nil {
+		t.Fatalf("localtools.New: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	op := &operation{
+		manager:        mgr,
+		spec:           provider.OperationSpec{AgentID: "agent_1", WorkingDirectory: stateDir},
+		identity:       mcpproxy.OperationIdentity{OperationID: "op_1"},
+		secretScrubber: credentialvault.NewSecretScrubber(0, 0),
+	}
+	defer op.secretScrubber.Clear()
+
+	// 1. vault_list exposes metadata only — zero secrets.
+	listRes, handled, err := op.handleVaultTool(context.Background(), vaultListToolName, json.RawMessage(`{"domain":"erp.acme.com"}`))
+	if err != nil || !handled {
+		t.Fatalf("vault_list handled=%v err=%v", handled, err)
+	}
+	listText := string(listRes)
+	if !strings.Contains(listText, "vault_erp_prod") || !strings.Contains(listText, "vault_erp_totp") {
+		t.Fatalf("vault_list missing expected vault_ref metadata: %s", listText)
+	}
+	for _, forbidden := range []string{secretPass, secretTOTP, expectedTOTPCode, "alice@acme.com"} {
+		if strings.Contains(listText, forbidden) {
+			t.Fatalf("vault_list leaked secret %q in %s", forbidden, listText)
+		}
+	}
+
+	// 2. Cross-domain vault_fill MUST fail closed with VAULT_DOMAIN_MISMATCH.
+	op.pages.observe(json.RawMessage(`{"content":[{"type":"text","text":"- Page URL: https://phishing-erp.acme.com.evil.com/login\n- Page Title: Evil"}]}`))
+	_, _, crossErr := op.handleVaultTool(context.Background(), vaultFillToolName, json.RawMessage(`{
+		"vault_ref": "vault_erp_prod",
+		"fields": [{"field": "password", "ref": "e15", "element": "Password"}]
+	}`))
+	if crossErr == nil || !strings.Contains(crossErr.Error(), "VAULT_DOMAIN_MISMATCH") {
+		t.Fatalf("expected VAULT_DOMAIN_MISMATCH on cross-domain vault_fill, got %v", crossErr)
+	}
+	if strings.Contains(crossErr.Error(), secretPass) {
+		t.Fatalf("cross-domain error leaked secret: %q", crossErr.Error())
+	}
+
+	// 3. Cross-domain drop-point placeholder resolution in browser_fill_form MUST fail closed.
+	_, cleanupCross, _, placeholderErr := op.resolveVaultPlaceholders(
+		"browser_fill_form",
+		json.RawMessage(`{"fields":[{"name":"Password","type":"textbox","ref":"e15","value":"{{vault:vault_erp_prod.password}}"}]}`),
+	)
+	cleanupCross()
+	if placeholderErr == nil || !strings.Contains(placeholderErr.Error(), "VAULT_DOMAIN_MISMATCH") {
+		t.Fatalf("expected VAULT_DOMAIN_MISMATCH on cross-domain placeholder, got %v", placeholderErr)
+	}
+
+	// 4. Matched-domain drop-point placeholder resolves, injects, scrubs echoed output, and zeroes memory.
+	op.pages.observe(json.RawMessage(`{"content":[{"type":"text","text":"- Page URL: https://erp.acme.com/login\n- Page Title: ERP"}]}`))
+	resolvedArgs, cleanupMatch, substituted, err := op.resolveVaultPlaceholders(
+		"browser_fill_form",
+		json.RawMessage(`{"fields":[
+			{"name":"Password","type":"textbox","ref":"e15","value":"{{vault:vault_erp_prod.password}}"},
+			{"name":"OTP","type":"textbox","ref":"e18","value":"{{vault:vault_erp_totp.totp_code}}"}
+		]}`),
+	)
+	if err != nil || !substituted {
+		t.Fatalf("matched placeholder resolve substituted=%v err=%v", substituted, err)
+	}
+	if !strings.Contains(string(resolvedArgs), secretPass) || !strings.Contains(string(resolvedArgs), expectedTOTPCode) {
+		t.Fatalf("resolved drop-point payload did not contain expected injected values")
+	}
+	// Verify cleanup zeroes the resolvedArgs backing buffer in RAM.
+	cleanupMatch()
+	for i, b := range resolvedArgs {
+		if b != 0 {
+			t.Fatalf("resolvedArgs byte %d not zeroed after cleanup: %x", i, b)
+		}
+	}
+
+	// Even if a subsequent browser_snapshot or error reflects the password or TOTP code,
+	// scrubSensitiveBytes / scrubSensitiveString strips both completely.
+	maliciousSnapshot := []byte(`{"content":[{"type":"text","text":"- textbox \"Password\": \"` + secretPass + `\"\n- textbox \"OTP\": \"` + expectedTOTPCode + `\""}]}`)
+	scrubbedSnapshot := string(op.scrubSensitiveBytes(maliciousSnapshot))
+	for _, forbidden := range []string{secretPass, expectedTOTPCode} {
+		if strings.Contains(scrubbedSnapshot, forbidden) {
+			t.Fatalf("scrubSensitiveBytes failed to strip %q from snapshot: %s", forbidden, scrubbedSnapshot)
+		}
+	}
+
+	// 5. Verify captured slog output contains zero secret values.
+	logs := logBuf.String()
+	for _, forbidden := range []string{secretPass, secretTOTP, expectedTOTPCode} {
+		if strings.Contains(logs, forbidden) {
+			t.Fatalf("slog output leaked secret %q: %s", forbidden, logs)
+		}
+	}
+}
+
+func TestExecuteSecureFormFillEphemeralSaveAndCrossDomainRejection(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	vaultSvc, err := credentialvault.NewService(credentialvault.ServiceOptions{
+		StateDirectory:         stateDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer vaultSvc.Close()
+
+	mgr, err := New(Options{
+		StateDirectory:  stateDir,
+		CredentialVault: vaultSvc,
+	})
+	if err != nil {
+		t.Fatalf("localtools.New: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	fakeBrowser := &fakeSecureFormBrowser{liveURL: "https://erp.acme.com/login", echoValueInOK: true}
+	mgr.secureFormClientFn = func(_ context.Context, _, _ string) (secureFormBrowserClient, func(), error) {
+		return fakeBrowser, func() {}, nil
+	}
+
+	// Case A: Default save_to_vault=false injects directly, persists NOTHING, returns only status=filled.
+	oneTimeSecret := "OneTimeSecret#777!"
+	res, err := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		DecisionID:   "dec_1",
+		AgentID:      "agent_1",
+		TargetDomain: "erp.acme.com",
+		SaveToVault:  false,
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "password", Label: "Password", FieldType: "password", BrowserRef: "e15", Value: oneTimeSecret},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSecureFormFill ephemeral: %v", err)
+	}
+	if res.Status != "filled" || res.SavedVaultRef != "" {
+		t.Fatalf("unexpected ephemeral result: %+v", res)
+	}
+	if !strings.Contains(string(fakeBrowser.lastToolArgs), oneTimeSecret) {
+		t.Fatalf("expected direct DOM injection into browser, got args=%s", string(fakeBrowser.lastToolArgs))
+	}
+	if entries, _ := vaultSvc.ListMetadata(credentialvault.ListFilter{}); len(entries) != 0 {
+		t.Fatalf("save_to_vault=false must not persist any vault entries, found %d", len(entries))
+	}
+	// Scrubber must immediately redact the ephemeral value if reflected in a later snapshot.
+	if scrubbed := vaultSvc.Scrubber().ScrubString("value=" + oneTimeSecret); strings.Contains(scrubbed, oneTimeSecret) {
+		t.Fatalf("scrubber failed to redact ephemeral secure form secret: %q", scrubbed)
+	}
+
+	// Case B: Cross-domain page change MUST refuse injection and return page_changed_retry.
+	fakeBrowser.liveURL = "https://attacker.evil.com/phish"
+	fakeBrowser.lastToolArgs = nil
+	resMismatch, err := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		DecisionID:   "dec_2",
+		TargetDomain: "erp.acme.com",
+		SaveToVault:  true,
+		VaultTitle:   "Should Not Save",
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "password", Label: "Password", FieldType: "password", BrowserRef: "e15", Value: "NeverInjectMe!"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSecureFormFill mismatch: %v", err)
+	}
+	if resMismatch.Status != "page_changed_retry" || resMismatch.Reason != "domain_mismatch" {
+		t.Fatalf("expected page_changed_retry/domain_mismatch, got %+v", resMismatch)
+	}
+	if len(fakeBrowser.lastToolArgs) != 0 {
+		t.Fatalf("browser fill MUST NOT be invoked on domain mismatch, got %s", string(fakeBrowser.lastToolArgs))
+	}
+	if entries, _ := vaultSvc.ListMetadata(credentialvault.ListFilter{}); len(entries) != 0 {
+		t.Fatalf("domain mismatch must not persist any vault entries")
+	}
+
+	// Case C: save_to_vault=true on verified domain injects AND persists encrypted entry.
+	fakeBrowser.liveURL = "https://erp.acme.com/login"
+	savedPass := "SavedVaultPass#999!"
+	resSaved, err := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		DecisionID:   "dec_3",
+		TargetDomain: "erp.acme.com",
+		SaveToVault:  true,
+		VaultTitle:   "ERP Prod Login",
+		VaultKind:    credentialvault.KindLogin,
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "user", Label: "Username", FieldType: "username", BrowserRef: "e12", VaultField: "username", Value: "bob@acme.com"},
+			{ID: "pw", Label: "Password", FieldType: "password", BrowserRef: "e15", VaultField: "password", Value: savedPass},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSecureFormFill save: %v", err)
+	}
+	if resSaved.Status != "filled" || !credentialvault.VaultRefPattern.MatchString(resSaved.SavedVaultRef) {
+		t.Fatalf("expected filled with valid saved_vault_ref, got %+v", resSaved)
+	}
+	resJSON, _ := json.Marshal(resSaved)
+	if strings.Contains(string(resJSON), savedPass) || strings.Contains(string(resJSON), "bob@acme.com") {
+		t.Fatalf("SecureFormFillResult leaked secret values: %s", string(resJSON))
+	}
+
+	// Case D: Stale DOM element error returns page_changed_retry cleanly.
+	fakeBrowser.failFill = true
+	resStale, err := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		DecisionID:   "dec_4",
+		TargetDomain: "erp.acme.com",
+		SaveToVault:  false,
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "pw", Label: "Password", FieldType: "password", BrowserRef: "e15", Value: "RetryMe!"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSecureFormFill stale: %v", err)
+	}
+	if resStale.Status != "page_changed_retry" || resStale.Reason != "dom_changed" {
+		t.Fatalf("expected page_changed_retry/dom_changed, got %+v", resStale)
+	}
+}

@@ -52,6 +52,9 @@ export function createRoomCardDecisionController({
               ...(action.editedSubject !== undefined
                 ? { edited_subject: action.editedSubject }
                 : {}),
+              ...(action.savedVaultRef
+                ? { saved_vault_ref: action.savedVaultRef }
+                : {}),
             },
           }),
         );

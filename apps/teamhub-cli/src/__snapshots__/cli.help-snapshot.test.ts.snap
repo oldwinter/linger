@@ -1367,6 +1367,30 @@ When it posts the card, end your turn. The card result wakes you when the owner 
 {"command":["browser","connect"],"description":"Ask the owner of this Computer to connect their everyday Chrome: posts a browser connection card in this chat unless Chrome is already connected.","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["status"],"properties":{"status":{"enum":["ready","connection_requested"]},"message_id":{"type":"string"},"interaction_id":{"type":"string"}}},"cli":{"usage":["teamhub browser connect"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Run this when a browser tool returns BROWSER_CONNECTION_REQUIRED or BROWSER_CONNECTION_INVALID. Never ask for the extension token in a message.","When it posts the card, end your turn. The card result wakes you when the owner connects Chrome or declines."]}}
 ",
   },
+  "browser secure-form": {
+    "help": "exit 0
+teamhub browser secure-form --domain <host> --field <id:type:label[:ref[:vault_field]]> [--prompt <text>] [--vault-kind login|totp|contact] [--title <text>] [--no-save]
+Post a zero-plaintext inline Secure Form card in chat so the Computer owner can fill missing credentials or one-time sensitive fields directly into a verified site without exposing values to the assistant.
+
+Options:
+  --domain <value>  Target site hostname (e.g. erp.acme.com) verified before local DOM injection.
+  --origin <value>  Optional http(s) origin matching --domain.
+  --prompt <value>  Optional short instruction shown on the Secure Form card.
+  --field <value>  Repeatable field spec: id:type:label[:browser_ref[:vault_field]] where type is username|password|totp|email|phone|text|secret.
+  --vault-kind <value>  Optional suggested Local Vault category: login, totp, or contact.
+  --title <value>  Optional suggested title if the user chooses to save to Local Vault.
+  --no-save  Disable the 'Save securely to Local Vault' checkbox for strictly one-time fields.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Use this when vault_list has no matching credential for the active site or a one-time sensitive value (such as an SMS/TOTP code or security answer) is required. Never ask for passwords or secrets in plain chat messages.
+After posting the card, end your turn. The card settles with only a status (filled, page_changed_retry, or deny) and an optional opaque vault_ref—never raw field values.
+",
+    "schema": "exit 0
+{"command":["browser","secure-form"],"description":"Post a zero-plaintext inline Secure Form card in chat so the Computer owner can fill missing credentials or one-time sensitive fields directly into a verified site without exposing values to the assistant.","read_only":true,"input_schema":{"type":"object","required":["target_domain","fields"],"properties":{"target_domain":{"type":"string","minLength":1,"maxLength":255},"target_url_origin":{"type":"string","maxLength":512},"prompt":{"type":"string","minLength":1,"maxLength":500},"vault_kind":{"enum":["login","totp","contact"]},"suggested_vault_title":{"type":"string","maxLength":120},"allow_save_to_vault":{"type":"boolean"},"fields":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","required":["id","label","field_type"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"label":{"type":"string","minLength":1,"maxLength":120},"field_type":{"enum":["username","password","totp","email","phone","text","secret"]},"required":{"type":"boolean"},"browser_ref":{"type":"string","maxLength":128},"vault_field":{"type":"string","maxLength":48},"placeholder":{"type":"string","maxLength":160}},"additionalProperties":false}}},"additionalProperties":false},"output_schema":{"type":"object","required":["status","room_id","message_id","interaction_id"],"properties":{"status":{"enum":["secure_form_requested"]},"room_id":{"type":"string"},"message_id":{"type":"string"},"interaction_id":{"type":"string"}}},"cli":{"usage":["teamhub browser secure-form --domain <host> --field <id:type:label[:ref[:vault_field]]> [--prompt <text>] [--vault-kind login|totp|contact] [--title <text>] [--no-save]"],"arguments":[],"options":{"--domain":{"description":"Target site hostname (e.g. erp.acme.com) verified before local DOM injection."},"--origin":{"description":"Optional http(s) origin matching --domain."},"--prompt":{"description":"Optional short instruction shown on the Secure Form card."},"--field":{"description":"Repeatable field spec: id:type:label[:browser_ref[:vault_field]] where type is username|password|totp|email|phone|text|secret.","repeatable":true},"--vault-kind":{"description":"Optional suggested Local Vault category: login, totp, or contact."},"--title":{"description":"Optional suggested title if the user chooses to save to Local Vault."},"--no-save":{"description":"Disable the 'Save securely to Local Vault' checkbox for strictly one-time fields.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Use this when vault_list has no matching credential for the active site or a one-time sensitive value (such as an SMS/TOTP code or security answer) is required. Never ask for passwords or secrets in plain chat messages.","After posting the card, end your turn. The card settles with only a status (filled, page_changed_retry, or deny) and an optional opaque vault_ref—never raw field values."]}}
+",
+  },
   "capabilities search": {
     "help": "exit 0
 teamhub capabilities search <query> [flags]
@@ -9270,6 +9294,24 @@ Options:
   --schema  Show offline input and output schemas.
 Run this when a browser tool returns BROWSER_CONNECTION_REQUIRED or BROWSER_CONNECTION_INVALID. Never ask for the extension token in a message.
 When it posts the card, end your turn. The card result wakes you when the owner connects Chrome or declines.
+
+teamhub browser secure-form --domain <host> --field <id:type:label[:ref[:vault_field]]> [--prompt <text>] [--vault-kind login|totp|contact] [--title <text>] [--no-save]
+Post a zero-plaintext inline Secure Form card in chat so the Computer owner can fill missing credentials or one-time sensitive fields directly into a verified site without exposing values to the assistant.
+
+Options:
+  --domain <value>  Target site hostname (e.g. erp.acme.com) verified before local DOM injection.
+  --origin <value>  Optional http(s) origin matching --domain.
+  --prompt <value>  Optional short instruction shown on the Secure Form card.
+  --field <value>  Repeatable field spec: id:type:label[:browser_ref[:vault_field]] where type is username|password|totp|email|phone|text|secret.
+  --vault-kind <value>  Optional suggested Local Vault category: login, totp, or contact.
+  --title <value>  Optional suggested title if the user chooses to save to Local Vault.
+  --no-save  Disable the 'Save securely to Local Vault' checkbox for strictly one-time fields.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Use this when vault_list has no matching credential for the active site or a one-time sensitive value (such as an SMS/TOTP code or security answer) is required. Never ask for passwords or secrets in plain chat messages.
+After posting the card, end your turn. The card settles with only a status (filled, page_changed_retry, or deny) and an optional opaque vault_ref—never raw field values.
 ",
   "capabilities": "exit 0
 teamhub capabilities search <query> [flags]

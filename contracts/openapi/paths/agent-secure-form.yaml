@@ -1,0 +1,74 @@
+request:
+  post:
+    operationId: requestAgentSecureForm
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Request an inline zero-plaintext Secure Form card in chat so the owner can fill sensitive fields directly into a verified site.
+    description: >-
+      Posts a secure_form decision card @mentioning the owner of the Agent's
+      Local Computer. The card carries only field schemas and the target domain;
+      submitted field values are injected directly from LingerX Desktop to the
+      local browser DOM and never touch TeamHub, chat history, or the Agent.
+      Settlement returns only a status (filled, page_changed_retry, or deny)
+      and an optional opaque vault_ref if the user chose to save locally.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [target_domain, fields]
+            properties:
+              prompt:
+                type: string
+                minLength: 1
+                maxLength: 500
+              target_domain:
+                type: string
+                minLength: 1
+                maxLength: 255
+              target_url_origin:
+                type: string
+                maxLength: 512
+              vault_kind:
+                $ref: "../components/message-cards.yaml#/components/schemas/SecureFormVaultKind"
+              suggested_vault_title:
+                type: string
+                maxLength: 120
+              allow_save_to_vault:
+                type: boolean
+              fields:
+                type: array
+                minItems: 1
+                maxItems: 12
+                items:
+                  $ref: "../components/message-cards.yaml#/components/schemas/SecureFormFieldSchema"
+    responses:
+      "200":
+        description: The posted inline secure form card reference.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [status, room_id, message_id, interaction_id]
+              properties:
+                status:
+                  type: string
+                  enum: [secure_form_requested]
+                room_id: { type: string }
+                message_id: { type: string }
+                interaction_id: { type: string }
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

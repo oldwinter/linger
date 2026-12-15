@@ -407,6 +407,18 @@ const api: LingerDesktopApi = {
     getCliStatus: () => ipcRenderer.invoke(IPC.localVaultsCliStatus),
     installCli: () => ipcRenderer.invoke(IPC.localVaultsCliInstall),
   },
+  credentialVault: {
+    status: () => ipcRenderer.invoke(IPC.credentialVaultStatus),
+    list: (filter) => ipcRenderer.invoke(IPC.credentialVaultList, filter),
+    save: (input) => ipcRenderer.invoke(IPC.credentialVaultSave, input),
+    reveal: (vaultRef) =>
+      ipcRenderer.invoke(IPC.credentialVaultReveal, vaultRef),
+    delete: (vaultRef) =>
+      ipcRenderer.invoke(IPC.credentialVaultDelete, vaultRef),
+    clearAll: () => ipcRenderer.invoke(IPC.credentialVaultClearAll),
+    submitSecureForm: (request) =>
+      ipcRenderer.invoke(IPC.credentialVaultSubmitSecureForm, request),
+  },
   deepLink: {
     consumePending: () => ipcRenderer.invoke(IPC.deepLinkConsumePending),
     onEvent: (callback) => {

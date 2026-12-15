@@ -49,6 +49,7 @@ const (
 	DecisionKindSearchKey             = "search_key"
 	DecisionKindExternalAccessRequest = "external_access_request"
 	DecisionKindCliActionConfirmation = "cli_action_confirmation"
+	DecisionKindSecureForm            = "secure_form"
 )
 
 // decisionTTL bounds how long a Connector write or Agent change waits for its
@@ -91,6 +92,7 @@ type DecisionCommand struct {
 	ComputerPermission    *ComputerPermissionDecision
 	SearchKey             *SearchKeyDecision
 	CliActionConfirmation *CliActionConfirmationDecision
+	SecureForm            *SecureFormDecision
 }
 
 // decisionDraft is a command's card before it is stored.
@@ -112,7 +114,7 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 	for _, present := range []bool{command.ConnectorWrite != nil, command.AgentChange != nil, command.Question != nil,
 		command.RuntimePermission != nil, command.ConnectionAuth != nil, command.ProviderKey != nil,
 		command.BrowserConnection != nil, command.ComputerPermission != nil, command.SearchKey != nil,
-		command.CliActionConfirmation != nil} {
+		command.CliActionConfirmation != nil, command.SecureForm != nil} {
 		if present {
 			set++
 		}
@@ -166,6 +168,8 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 		return command.SearchKey.draft()
 	case command.CliActionConfirmation != nil:
 		return command.CliActionConfirmation.draft()
+	case command.SecureForm != nil:
+		return command.SecureForm.draft()
 	default:
 		permission := command.RuntimePermission
 		if permission.ContextKey == "" || permission.ActionDigest == "" || len(permission.Runtime) == 0 || strings.TrimSpace(permission.Card.Title) == "" {
@@ -450,6 +454,7 @@ type DecisionAnswerCommand struct {
 	Answers               map[string]any
 	Links                 []string
 	AttachmentUploadIDs   []string
+	SavedVaultRef         string
 	ExpectedPayloadDigest string
 	EditedBody            *string
 	EditedSubject         *string
@@ -465,6 +470,7 @@ type decisionAnswer struct {
 	Remember              bool           `json:"remember,omitempty"`
 	ApprovalScope         string         `json:"approval_scope,omitempty"`
 	Backend               string         `json:"backend,omitempty"`
+	SavedVaultRef         string         `json:"saved_vault_ref,omitempty"`
 	Answers               map[string]any `json:"answers,omitempty"`
 	Links                 []string       `json:"links,omitempty"`
 	AttachmentUploadIDs   []string       `json:"attachment_upload_ids,omitempty"`
@@ -481,6 +487,7 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 		kind != DecisionKindConnectionAuth && command.ConnectionID != "" ||
 		kind != DecisionKindConnectorWrite && kind != DecisionKindRuntimePermission && command.Remember ||
 		kind != DecisionKindRuntimePermission && command.ApprovalScope != "" ||
+		kind != DecisionKindSecureForm && strings.TrimSpace(command.SavedVaultRef) != "" ||
 		kind != DecisionKindProfileSetupSources && (len(command.Links) > 0 || len(command.AttachmentUploadIDs) > 0) {
 		return decisionAnswer{}, "", ErrInvalid
 	}
@@ -535,6 +542,8 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 		default:
 			return decisionAnswer{}, "", ErrInvalid
 		}
+	case DecisionKindSecureForm:
+		return normalizeSecureFormAnswer(command)
 	case DecisionKindProviderKey, DecisionKindComputerPermission, DecisionKindSearchKey:
 		// Only a saved Composio or web search key, or the Computer's report
 		// that every permission is granted answers the card otherwise.
@@ -1235,6 +1244,8 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 			return "", err
 		}
 		return cliActionConfirmationNoticeText(decisionID, view, decision.Status, answer.Comment, result), nil
+	case DecisionKindSecureForm:
+		return secureFormNoticeText(decisionID, decision.View, decision.Status, answer, decision.AlterEgoTaskID.Valid), nil
 	case DecisionKindProfileSetupApps, DecisionKindProfileSetupSources, DecisionKindRoomCreation, DecisionKindExternalAccessRequest:
 		return "", nil
 	default:
@@ -1283,6 +1294,7 @@ type decisionCard struct {
 	SearchKey             json.RawMessage `json:"search_key,omitempty"`
 	ExternalAccessRequest json.RawMessage `json:"external_access_request,omitempty"`
 	CliActionConfirmation json.RawMessage `json:"cli_action_confirmation,omitempty"`
+	SecureForm            json.RawMessage `json:"secure_form,omitempty"`
 }
 
 // encodeDecisionCard projects one decision card. decidedBy is the Human who
@@ -1392,6 +1404,10 @@ func encodeDecisionCard(
 		}
 		card.Title = cliActionConfirmationTitle(view)
 		card.CliActionConfirmation = decision.View
+	case DecisionKindSecureForm:
+		if card.Title, card.SecureForm, err = secureFormCardView(decision.View); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("unsupported decision kind %q", decision.Kind)
 	}

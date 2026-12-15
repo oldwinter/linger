@@ -1458,16 +1458,6 @@ export class DesktopIpcModule implements Module {
       return false;
     };
 
-    this.#unsubscribe.push(
-      registerLocalVaultsIpcHandlers(
-        handleMainFrame,
-        sendToWindow,
-        rejectForbiddenKeys,
-        this.#localVaultsHost,
-        () => windows.webContents(),
-      ),
-    );
-
     if (this.#imessage) {
       const imessage = ctx.get<IMessageModule>("IMessage");
       handleMainFrame(IPC.imessageStatus, () => imessage.refresh());
@@ -1547,6 +1537,14 @@ export class DesktopIpcModule implements Module {
     registerOnboardingLxDesktopIpc(handle, ctx);
     registerPointChatDesktopIpc({ handle: handleMainFrame, ctx });
     this.#unsubscribe.push(
+      registerLocalVaultsIpcHandlers(
+        handleMainFrame,
+        sendToWindow,
+        rejectForbiddenKeys,
+        this.#localVaultsHost,
+        () => windows.webContents(),
+        () => safeStorage,
+      ),
       registerTeachTaskIpc(handleMainFrame, sendToWindow, ctx),
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
     );

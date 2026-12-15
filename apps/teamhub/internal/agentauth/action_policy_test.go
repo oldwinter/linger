@@ -16,14 +16,17 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 203 {
-		t.Fatalf("expected 203 actions (200 prior + read_agent_messages, search_agent_messages, publish_agent_skill_package) in policy table, got %d", len(all))
+	if len(all) != 204 {
+		t.Fatalf("expected 204 actions (203 prior + 1 local vault secure form) in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("manage_event_listener_routine"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected manage_event_listener_routine policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("report_routine_source_failure"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
 		t.Fatalf("unexpected report_routine_source_failure policy: ok=%v policy=%+v", ok, policy)
+	}
+	if policy, ok := LookupActionPolicy("request_secure_form"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
+		t.Fatalf("unexpected request_secure_form policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("list_routine_runs"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
 		t.Fatalf("unexpected list_routine_runs policy: ok=%v policy=%+v", ok, policy)

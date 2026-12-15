@@ -1151,7 +1151,7 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 		hub.RecordStepStart(op, name, args)
 	}
 
-	result, err := op.nativeBrowserCall(ctx, name, args)
+	result, err := op.nativeBrowserCallWithVaultPlaceholders(ctx, name, args)
 	if err != nil {
 		if op.openKitchenStopped.Load() {
 			return nil, ErrOpenKitchenStopped

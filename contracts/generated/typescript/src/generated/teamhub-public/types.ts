@@ -16522,7 +16522,8 @@ export interface components {
       | "computer_permission"
       | "search_key"
       | "external_access_request"
-      | "cli_action_confirmation";
+      | "cli_action_confirmation"
+      | "secure_form";
     /**
      * @description For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
      * @enum {string}
@@ -16571,7 +16572,9 @@ export interface components {
         | "skipped"
         | "done"
         | "granted"
-        | "configured";
+        | "configured"
+        | "filled"
+        | "page_changed_retry";
       /** @description The reason given with a denial, or a note with a question's answers. */
       comment?: string;
       /** @description The Connection a connection_auth approval chose. */
@@ -16581,6 +16584,8 @@ export interface components {
       approval_scope?: components["schemas"]["DecisionApprovalScope"];
       /** @description The web search backend whose key was saved, on a configured search_key answer; it may differ from the backend the card showed. */
       backend?: components["schemas"]["WebSearchKeyBackend"];
+      /** @description Opaque local credential vault reference returned when the user chose to save a secure_form entry locally. Never contains secret plaintext. */
+      saved_vault_ref?: string;
       /** @description Map of question id to the Human's answer; only with submit. */
       answers?: {
         [key: string]: components["schemas"]["DecisionAnswerValue"];
@@ -16829,6 +16834,38 @@ export interface components {
       command_preview?: string;
       risk_flags?: components["schemas"]["CliActionRiskFlag"][];
     };
+    /** @enum {string} */
+    SecureFormVaultKind: "login" | "totp" | "contact";
+    /** @enum {string} */
+    SecureFormFieldType:
+      | "username"
+      | "password"
+      | "totp"
+      | "email"
+      | "phone"
+      | "text"
+      | "secret";
+    /** @description Metadata schema for one field rendered in an inline Secure Form card. Carries no field value. */
+    SecureFormFieldSchema: {
+      id: string;
+      label: string;
+      field_type: components["schemas"]["SecureFormFieldType"];
+      required?: boolean;
+      browser_ref?: string;
+      vault_field?: string;
+      placeholder?: string;
+    };
+    /** @description View of a secure_form decision card. Carries only domain binding and field schemas; submitted secret values flow directly from Desktop to local-daemon and never touch TeamHub. */
+    SecureFormDecisionView: {
+      computer_id: string;
+      agent_id?: string;
+      target_domain: string;
+      target_url_origin?: string;
+      vault_kind?: components["schemas"]["SecureFormVaultKind"];
+      suggested_vault_title?: string;
+      allow_save_to_vault: boolean;
+      fields: components["schemas"]["SecureFormFieldSchema"][];
+    };
     /** @description A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; both AnotherMe setup kinds use profile_setup. */
     DecisionRequestedMessageCard: {
       /** @constant */
@@ -16870,6 +16907,7 @@ export interface components {
       search_key?: components["schemas"]["SearchKeyDecisionView"];
       external_access_request?: components["schemas"]["ExternalAccessRequestDecisionView"];
       cli_action_confirmation?: components["schemas"]["CliActionConfirmationDecisionView"];
+      secure_form?: components["schemas"]["SecureFormDecisionView"];
     };
     /** @description The Message author, an Agent, created this General Agent. Without approved_by it was created here and joined this Room; with approved_by it was created after that Human approved the confirmation card and joined no Room. */
     AgentCreatedNotice: {
@@ -17940,7 +17978,9 @@ export interface components {
         | "submit"
         | "connected"
         | "skipped"
-        | "done";
+        | "done"
+        | "filled"
+        | "page_changed_retry";
       /** @description A reason with deny (required for room_creation), or a note with submit. */
       comment?: string;
       /** @description The Connection a connection_auth approval chose; only with its approve. */
@@ -17959,6 +17999,8 @@ export interface components {
       edited_body?: string;
       /** @description Optional Sponsor-edited subject or title for an editable connector_write message approval. */
       edited_subject?: string;
+      /** @description Opaque local credential vault reference recorded when settling a secure_form card with decision=filled after saving locally. */
+      saved_vault_ref?: string;
     };
     /**
      * @description error.code returned when forwarding a browser connection action (including skipping a browser_connection decision card) to a Local Computer fails. LOCAL_COMPUTER_NOT_FOUND (404): the Computer is not found for this owner. BROWSER_CONNECTION_UNSUPPORTED (409): the Computer must be upgraded before browser connection management works. BROWSER_CONNECTION_FAILED (502): the Computer could not complete or save the browser preference; known Computer failure codes (BROWSER_TOKEN_REJECTED, BROWSER_EXTENSION_UNAVAILABLE, BROWSER_UNAVAILABLE, BROWSER_BUSY, BROWSER_CONNECTION_INVALID, INVALID_BROWSER_TOKEN) are also returned with 502. LOCAL_COMPUTER_OFFLINE, BROWSER_CONNECTION_TIMEOUT, and BROWSER_CONNECTION_UNAVAILABLE are returned with 503.

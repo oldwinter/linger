@@ -493,11 +493,11 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	localVaults, err := openLocalVaults(computer.StateDirectory)
+	localVaults, credentialVault, closeVaults, err := openDaemonVaults(computer.StateDirectory)
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, localVaults.Close()) }()
+	defer func() { resultErr = errors.Join(resultErr, closeVaults()) }()
 	managedServices, err := localprocess.NewManagedServiceRegistry(computer.StateDirectory, providerEnvironment)
 	if err != nil {
 		return err
@@ -586,7 +586,8 @@ func run(args []string) (resultErr error) {
 			ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 			NativeHostExecutable: localtools.ResolveNativeHostExecutable(executable),
 			CuaEmbedded:          computer.Desktop.EmbeddedCua(), CuaSocket: computer.Desktop.CuaSocketPath(),
-			UIFeatures: &uiFeatures,
+			UIFeatures:      &uiFeatures,
+			CredentialVault: credentialVault,
 		})
 		if err != nil {
 			return err
@@ -1107,7 +1108,7 @@ func run(args []string) (resultErr error) {
 		localModelsStateDir: localModelsStateDir,
 		kitUpdater:          kitUpdater,
 	}
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault)
 	if err != nil {
 		return err
 	}

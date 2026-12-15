@@ -601,6 +601,13 @@ async function respond(request: Request): Promise<Response> {
       message_id: "message_card",
       interaction_id: "interaction_one",
     });
+  if (endpoint.endsWith("/computer/secure-form"))
+    return Response.json({
+      status: "secure_form_requested",
+      room_id: "room_one",
+      message_id: "message_card",
+      interaction_id: "interaction_one",
+    });
   if (endpoint.endsWith("/computer/herdr/ask"))
     return Response.json({
       status: "asked",

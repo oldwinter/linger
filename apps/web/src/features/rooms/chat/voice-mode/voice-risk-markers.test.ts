@@ -97,6 +97,12 @@ const notActions: Record<string, string> = {
     "toggles whether external Channel Rooms are excluded from the Surprise me pool; it closes nothing",
   "/src/features/rooms/surprise-room-page.tsx: roomDeck.filterExcludeAnotherMe":
     "toggles whether the Another Me Room is excluded from the Surprise me pool; it closes nothing",
+  "/src/features/credential-vault/credential-vault-entry-dialog.tsx: credentialVault.hideValueAria":
+    "shows or hides the secret input in place; it closes nothing",
+  "/src/features/credential-vault/local-credential-vault-section.tsx: credentialVault.hideAction":
+    "hides the locally revealed vault secret in place; it closes nothing",
+  "/src/features/rooms/cards/decision-secure-form-view.tsx: secureForm.hideValueAria":
+    "shows or hides the secure form secret input in place; it closes nothing",
 };
 
 type Need = "confirm" | "never" | "close";

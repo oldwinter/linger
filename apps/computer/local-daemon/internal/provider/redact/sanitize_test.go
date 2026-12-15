@@ -170,3 +170,49 @@ func TestOAuthTokenFieldRedactionIncludesIDToken(t *testing.T) {
 		}
 	}
 }
+
+func TestCredentialVaultAndTOTPRedaction(t *testing.T) {
+	uri := "otpauth://totp/Acme:alice%40acme.com?secret=JBSWY3DPEHPK3PXP&issuer=Acme"
+	cases := []struct {
+		input  string
+		absent string
+	}{
+		{"enrolled " + uri + " ok", "JBSWY3DPEHPK3PXP"},
+		{`{"totp_secret":"JBSWY3DPEHPK3PXP","totp_input":"JBSWY3DPEHPK3PXP","totp_code":"942870"}`, "JBSWY3DPEHPK3PXP"},
+		{`{"totp_code":"942870"}`, "942870"},
+		{`{"vault_master_key":"base64masterkeyfixture","master_key_base64":"base64masterkeyfixture"}`, "base64masterkeyfixture"},
+		{`MY_TOTP_SECRET=JBSWY3DPEHPK3PXP VAULT_MASTER_KEY=secretmaster ok=1`, "secretmaster"},
+	}
+	for _, tc := range cases {
+		got := Text(tc.input)
+		if strings.Contains(got, tc.absent) {
+			t.Errorf("Text(%q) leaked %q: %q", tc.input, tc.absent, got)
+		}
+		if Text(got) != got {
+			t.Errorf("Text not idempotent: %q -> %q", got, Text(got))
+		}
+	}
+
+	mapped := InputMap(map[string]any{
+		"totp_secret":       "JBSWY3DPEHPK3PXP",
+		"totp_input":        uri,
+		"totp_code":         "942870",
+		"vault_master_key":  "secretmaster",
+		"master_key_base64": "secretmaster2",
+		"vault_ref":         "vault_erp_prod",
+	})
+	for _, key := range []string{"totp_secret", "totp_code", "vault_master_key", "master_key_base64"} {
+		if mapped[key] != hidden {
+			t.Fatalf("InputMap[%q] = %q, want %q", key, mapped[key], hidden)
+		}
+	}
+	if mapped["totp_input"] != "[REDACTED TOTP URI]" {
+		t.Fatalf("InputMap[%q] = %q, want [REDACTED TOTP URI]", "totp_input", mapped["totp_input"])
+	}
+	if rawMapped := InputMap(map[string]any{"totp_input": "JBSWY3DPEHPK3PXP"}); rawMapped["totp_input"] != hidden {
+		t.Fatalf("InputMap raw totp_input = %q, want %q", rawMapped["totp_input"], hidden)
+	}
+	if mapped["vault_ref"] != "vault_erp_prod" {
+		t.Fatalf("ordinary vault_ref should remain visible: got %q", mapped["vault_ref"])
+	}
+}

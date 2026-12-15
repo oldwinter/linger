@@ -828,7 +828,7 @@ func (op *operation) requestBrowserTimed(ctx context.Context, name string, args 
 		timing.inlineSkippedDisk = !hadLink
 	}
 	op.pages.observe(result)
-	return result, nil
+	return op.scrubSensitiveBytes(result), nil
 }
 
 // inlineSnapshot replaces a snapshot link with the file's text and removes

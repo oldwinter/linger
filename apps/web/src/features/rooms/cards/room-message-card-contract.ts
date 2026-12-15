@@ -10,7 +10,15 @@ export interface RoomCardDecision {
   connectionId?: string;
   answers?: Record<string, string | string[]>;
   attachmentUploadIds?: string[];
-  decision: "approve" | "connected" | "deny" | "done" | "skipped" | "submit";
+  decision:
+    | "approve"
+    | "connected"
+    | "deny"
+    | "done"
+    | "filled"
+    | "page_changed_retry"
+    | "skipped"
+    | "submit";
   editedBody?: string;
   editedSubject?: string;
   expectedPayloadDigest?: string;
@@ -21,4 +29,6 @@ export interface RoomCardDecision {
   remember?: boolean;
   /** The decision the card names. */
   requestId: string;
+  /** Opaque local vault reference recorded when a secure_form entry is saved locally. */
+  savedVaultRef?: string;
 }

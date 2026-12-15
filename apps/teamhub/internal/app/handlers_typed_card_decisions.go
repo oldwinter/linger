@@ -57,6 +57,9 @@ func (a *App) decideDecision(c *gin.Context) {
 		subject := *request.EditedSubject
 		command.EditedSubject = &subject
 	}
+	if request.SavedVaultRef != nil {
+		command.SavedVaultRef = *request.SavedVaultRef
+	}
 	result, err := a.typedCards.DecideDecision(c.Request.Context(), currentPrincipal(c).Session.AccountID,
 		c.Param("decisionId"), command)
 	if a.writeTypedCardError(c, err) {
