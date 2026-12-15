@@ -288,9 +288,25 @@ func (a *App) diagnoseAgentCliCrew(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req httpapi.CrewDiagnoseRequest
-	if !a.decodeOptionalAgentRequest(c, &req) {
+	var agentReq api.AgentCrewDiagnoseRequest
+	if !a.decodeOptionalAgentRequest(c, &agentReq) {
 		return
+	}
+	req := httpapi.CrewDiagnoseRequest{
+		FocusPrompt:        agentReq.FocusPrompt,
+		ReopenSuggestionId: agentReq.ReopenSuggestionId,
+		WindowDays:         agentReq.WindowDays,
+	}
+	if agentReq.TemplateLens != nil {
+		lens := httpapi.CrewTemplateLens(*agentReq.TemplateLens)
+		req.TemplateLens = &lens
+	}
+	if agentReq.FocusAreas != nil {
+		areas := make([]httpapi.CrewLifeWheelArea, 0, len(*agentReq.FocusAreas))
+		for _, area := range *agentReq.FocusAreas {
+			areas = append(areas, httpapi.CrewLifeWheelArea(area))
+		}
+		req.FocusAreas = &areas
 	}
 	resp, err := a.crew.DiagnoseForOwner(c.Request.Context(), tenantID, ownerActorID, httpapi.CrewSuggestionOriginManual, req)
 	if a.writeCrewAgentError(c, "diagnose agent crew", err) {
@@ -433,7 +449,7 @@ func (a *App) writeCrewAgentError(c *gin.Context, operation string, err error) b
 	case errors.Is(err, crew.ErrNotFound), errors.Is(err, crew.ErrSuggestionNotFound), errors.Is(err, crew.ErrScenarioNotFound):
 		a.writeAgentAPIError(c, http.StatusNotFound, api.AgentApiErrorCodeNotFound, msg)
 	case errors.Is(err, crew.ErrVersionConflict), errors.Is(err, crew.ErrSuggestionExpired), errors.Is(err, crew.ErrSuggestionStale),
-		errors.Is(err, crew.ErrHelperArchived), errors.Is(err, crew.ErrHelperUnavailable):
+		errors.Is(err, crew.ErrHelperArchived), errors.Is(err, crew.ErrHelperUnavailable), errors.Is(err, crew.ErrDiagnosisCancelled):
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeVersionConflict, msg)
 	case errors.Is(err, crew.ErrInvalidModelOutput):
 		a.writeAgentAPIError(c, http.StatusBadGateway, api.AgentApiErrorCodeIncompleteResponse, "Crew diagnosis output failed evidence verification")

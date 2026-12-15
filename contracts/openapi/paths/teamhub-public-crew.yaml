@@ -61,6 +61,8 @@ crewDiagnose:
         $ref: "../components/common.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
       "502":
         $ref: "../components/common.yaml#/components/responses/BadGateway"
       "503":

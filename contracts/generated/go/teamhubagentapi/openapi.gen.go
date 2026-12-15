@@ -6317,6 +6317,18 @@ type AgentCreationMessageSegment struct {
 // AgentCreationMessageSegments Ordered text or Actor-reference segments for the first message created after approval. Copy one of these JSON shapes: {"type":"text","content":"..."} or {"type":"reference","content":"...","target":"actor_...","target_type":"agent"}. Every item needs its type discriminator; combined content must be non-blank and no longer than 50,000 Unicode characters.
 type AgentCreationMessageSegments = []AgentCreationMessageSegment
 
+// AgentCrewDiagnoseRequest defines model for AgentCrewDiagnoseRequest.
+type AgentCrewDiagnoseRequest struct {
+	// FocusAreas Optional structured life-domain areas selected for synchronous Agent API diagnosis.
+	FocusAreas  *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
+	FocusPrompt *string              `json:"focus_prompt,omitempty"`
+
+	// ReopenSuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ReopenSuggestionId *Id               `json:"reopen_suggestion_id,omitempty"`
+	TemplateLens       *CrewTemplateLens `json:"template_lens,omitempty"`
+	WindowDays         *int              `json:"window_days,omitempty"`
+}
+
 // AgentCurrentDocumentProjection Host-only canonical Markdown for the committed Revision. The Agent CLI must write these exact bytes to the active read-only latest Document projection and omit them from the model-visible Tool result.
 type AgentCurrentDocumentProjection struct {
 	ContentBase64 []byte `json:"content_base64"`
@@ -10374,21 +10386,6 @@ type CrewBottleneck struct {
 	Summary        string   `json:"summary"`
 }
 
-// CrewDiagnoseRequest defines model for CrewDiagnoseRequest.
-type CrewDiagnoseRequest struct {
-	// Async When true, starts or joins a background crew diagnosis job decoupled from the HTTP connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false preserves synchronous 200 OK behavior.
-	Async *bool `json:"async,omitempty"`
-
-	// FocusAreas Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side.
-	FocusAreas  *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
-	FocusPrompt *string              `json:"focus_prompt,omitempty"`
-
-	// ReopenSuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ReopenSuggestionId *Id               `json:"reopen_suggestion_id,omitempty"`
-	TemplateLens       *CrewTemplateLens `json:"template_lens,omitempty"`
-	WindowDays         *int              `json:"window_days,omitempty"`
-}
-
 // CrewDiagnoseResponse defines model for CrewDiagnoseResponse.
 type CrewDiagnoseResponse struct {
 	CrewStateVersion int64          `json:"crew_state_version"`
@@ -12838,7 +12835,7 @@ type GetAgentComputerPermissionsJSONRequestBody = GetAgentComputerPermissionsJSO
 type SubmitAgentCreationApprovalRequestJSONRequestBody = AgentRoomCreationApprovalRequest
 
 // DiagnoseAgentCliCrewJSONRequestBody defines body for DiagnoseAgentCliCrew for application/json ContentType.
-type DiagnoseAgentCliCrewJSONRequestBody = CrewDiagnoseRequest
+type DiagnoseAgentCliCrewJSONRequestBody = AgentCrewDiagnoseRequest
 
 // DryRunAgentCliCrewJSONRequestBody defines body for DryRunAgentCliCrew for application/json ContentType.
 type DryRunAgentCliCrewJSONRequestBody = CrewDryRunRequest

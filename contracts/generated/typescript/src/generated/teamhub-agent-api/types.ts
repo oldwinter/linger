@@ -8292,15 +8292,13 @@ export interface components {
       another_me_room_id?: components["schemas"]["Id"];
       diagnosis_job?: components["schemas"]["CrewDiagnosisJob"];
     };
-    CrewDiagnoseRequest: {
+    AgentCrewDiagnoseRequest: {
       template_lens?: components["schemas"]["CrewTemplateLens"];
-      /** @description Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side. */
+      /** @description Optional structured life-domain areas selected for synchronous Agent API diagnosis. */
       focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
       focus_prompt?: string;
       window_days?: number;
       reopen_suggestion_id?: components["schemas"]["Id"];
-      /** @description When true, starts or joins a background crew diagnosis job decoupled from the HTTP connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false preserves synchronous 200 OK behavior. */
-      async?: boolean;
     };
     CrewDiagnoseResponse: {
       suggestion: components["schemas"]["CrewSuggestion"];
@@ -14590,7 +14588,7 @@ export interface operations {
     };
     requestBody?: {
       content: {
-        "application/json": components["schemas"]["CrewDiagnoseRequest"];
+        "application/json": components["schemas"]["AgentCrewDiagnoseRequest"];
       };
     };
     responses: {
@@ -14607,6 +14605,7 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
     };

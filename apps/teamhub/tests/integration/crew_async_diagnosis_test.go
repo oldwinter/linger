@@ -371,4 +371,103 @@ func TestCrewAsyncDiagnosis_DedupDisconnectCancelReplaceAndSyncCompat(t *testing
 	if syncResp.Suggestion.Id == "" || syncResp.Suggestion.TemplateLens != httpapi.CrewTemplateLensLifeAssistant {
 		t.Fatalf("unexpected sync diagnose response: %+v", syncResp)
 	}
+
+	// 7. P2-3: Explicit blank/whitespace job_id returns 400 INVALID_REQUEST without cancelling active job.
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose/cancel", map[string]any{
+		"job_id": "   ",
+	}, "")
+	if status != http.StatusBadRequest {
+		t.Fatalf("blank job_id cancel status=%d want 400 body=%s", status, body)
+	}
+
+	// 8. P1-2: Diagnoser panic inside detached goroutine is recovered cleanly as failed job without crashing server.
+	diag.mu.Lock()
+	diag.handler = func(ctx context.Context, call int, input crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+		panic("simulated diagnoser panic with secret_token_xyz")
+	}
+	diag.mu.Unlock()
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{
+		"async":         true,
+		"template_lens": "by_purpose",
+	}, "")
+	if status != http.StatusAccepted {
+		t.Fatalf("start panicking diagnosis status=%d body=%s", status, body)
+	}
+	var panicAccepted httpapi.CrewDiagnoseAcceptedResponse
+	decode(t, body, &panicAccepted)
+	panicOv := waitForOverviewDiagnosisJob(t, env, alice, func(ov httpapi.CrewOverview) bool {
+		return ov.DiagnosisJob != nil &&
+			ov.DiagnosisJob.JobId == panicAccepted.DiagnosisJob.JobId &&
+			ov.DiagnosisJob.Status == httpapi.CrewDiagnosisJobStatusFailed
+	})
+	if panicOv.DiagnosisJob.ErrorCode == nil || *panicOv.DiagnosisJob.ErrorCode != "INTERNAL_ERROR" {
+		t.Fatalf("expected INTERNAL_ERROR on panicked job, got %+v", panicOv.DiagnosisJob)
+	}
+
+	// 9. P1-3: GET /overview never returns completed(S2) paired with older active_suggestion(S1).
+	prevSugID := syncResp.Suggestion.Id
+	diag.mu.Lock()
+	diag.handler = func(ctx context.Context, call int, input crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+		mode.Store(2)
+		return origHandler(ctx, call, input)
+	}
+	diag.mu.Unlock()
+	stopPoll := make(chan struct{})
+	raceErrCh := make(chan string, 1)
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+			}
+			st, _, raw := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/crew/overview", nil, "")
+			if st != http.StatusOK {
+				continue
+			}
+			var ov httpapi.CrewOverview
+			decode(t, raw, &ov)
+			if ov.DiagnosisJob != nil &&
+				ov.DiagnosisJob.Status == httpapi.CrewDiagnosisJobStatusCompleted &&
+				ov.DiagnosisJob.SuggestionId != nil &&
+				*ov.DiagnosisJob.SuggestionId != prevSugID &&
+				ov.ActiveSuggestion != nil &&
+				ov.ActiveSuggestion.Id == prevSugID {
+				select {
+				case raceErrCh <- "observed completed(S2) paired with stale active_suggestion(S1)":
+				default:
+				}
+				return
+			}
+		}
+	}()
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{
+		"async":         true,
+		"template_lens": "expert_panel",
+	}, "")
+	if status != http.StatusAccepted {
+		close(stopPoll)
+		pollWG.Wait()
+		t.Fatalf("start race check diagnosis status=%d body=%s", status, body)
+	}
+	var raceAccepted httpapi.CrewDiagnoseAcceptedResponse
+	decode(t, body, &raceAccepted)
+	raceDoneOv := waitForOverviewDiagnosisJob(t, env, alice, func(ov httpapi.CrewOverview) bool {
+		return ov.DiagnosisJob != nil &&
+			ov.DiagnosisJob.JobId == raceAccepted.DiagnosisJob.JobId &&
+			ov.DiagnosisJob.Status == httpapi.CrewDiagnosisJobStatusCompleted
+	})
+	close(stopPoll)
+	pollWG.Wait()
+	select {
+	case msg := <-raceErrCh:
+		t.Fatal(msg)
+	default:
+	}
+	if raceDoneOv.ActiveSuggestion == nil || raceDoneOv.DiagnosisJob.SuggestionId == nil || raceDoneOv.ActiveSuggestion.Id != *raceDoneOv.DiagnosisJob.SuggestionId {
+		t.Fatalf("expected overview active_suggestion to match completed job suggestion_id, job=%+v active=%+v", raceDoneOv.DiagnosisJob, raceDoneOv.ActiveSuggestion)
+	}
 }

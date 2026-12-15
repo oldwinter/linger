@@ -16884,7 +16884,7 @@ type CrewDiagnoseCancelResponse struct {
 
 // CrewDiagnoseRequest defines model for CrewDiagnoseRequest.
 type CrewDiagnoseRequest struct {
-	// Async When true, starts or joins a background crew diagnosis job decoupled from the HTTP connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false preserves synchronous 200 OK behavior.
+	// Async Public API only: when true, starts or joins a background crew diagnosis job decoupled from the HTTP connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false preserves synchronous 200 OK behavior.
 	Async *bool `json:"async,omitempty"`
 
 	// FocusAreas Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side.

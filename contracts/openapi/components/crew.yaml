@@ -1212,6 +1212,30 @@ components:
         diagnosis_job:
           $ref: "#/components/schemas/CrewDiagnosisJob"
 
+    AgentCrewDiagnoseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        template_lens:
+          $ref: "#/components/schemas/CrewTemplateLens"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+          description: >-
+            Optional structured life-domain areas selected for synchronous Agent API diagnosis.
+        focus_prompt:
+          type: string
+          maxLength: 400
+        window_days:
+          type: integer
+          minimum: 7
+          maximum: 90
+        reopen_suggestion_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
     CrewDiagnoseRequest:
       type: object
       additionalProperties: false
@@ -1246,9 +1270,9 @@ components:
         async:
           type: boolean
           description: >-
-            When true, starts or joins a background crew diagnosis job decoupled from the HTTP
-            connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false
-            preserves synchronous 200 OK behavior.
+            Public API only: when true, starts or joins a background crew diagnosis job decoupled
+            from the HTTP connection and returns 202 Accepted with diagnosis_job immediately.
+            Omitted or false preserves synchronous 200 OK behavior.
 
     CrewDiagnoseResponse:
       type: object

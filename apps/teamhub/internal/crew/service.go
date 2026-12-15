@@ -31,10 +31,13 @@ type Service struct {
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
 	jobsMu          sync.Mutex
+	closed          bool
 	diagnosisJobs   map[diagnosisOwnerKey]*diagnosisJobRecord
 	jobsWG          sync.WaitGroup
 	jobRetentionTTL time.Duration
 	jobHardTimeout  time.Duration
+	maxActiveJobs   int
+	pruneTimer      *time.Timer
 	detachSyncJobs  bool
 }
 
@@ -55,6 +58,7 @@ func New(pool *pgxpool.Pool, workItems *workitem.Service, diagnoser Diagnoser, l
 		diagnosisJobs:   make(map[diagnosisOwnerKey]*diagnosisJobRecord),
 		jobRetentionTTL: defaultDiagnosisJobRetentionTTL,
 		jobHardTimeout:  defaultDiagnosisJobHardTimeout,
+		maxActiveJobs:   defaultMaxActiveDiagnosisJobs,
 	}
 }
 
@@ -83,14 +87,27 @@ func (s *Service) EnableDetachedSyncDiagnosis() {
 // SetDiagnosisJobTTL overrides how long terminal diagnosis job snapshots stay readable in memory.
 func (s *Service) SetDiagnosisJobTTL(ttl time.Duration) {
 	if s != nil && ttl > 0 {
+		s.jobsMu.Lock()
 		s.jobRetentionTTL = ttl
+		s.jobsMu.Unlock()
 	}
 }
 
 // SetDiagnosisJobTimeout overrides the hard execution timeout for tracked diagnosis jobs.
 func (s *Service) SetDiagnosisJobTimeout(timeout time.Duration) {
 	if s != nil && timeout > 0 {
+		s.jobsMu.Lock()
 		s.jobHardTimeout = timeout
+		s.jobsMu.Unlock()
+	}
+}
+
+// SetMaxActiveDiagnosisJobs overrides the maximum number of concurrent running diagnosis jobs.
+func (s *Service) SetMaxActiveDiagnosisJobs(limit int) {
+	if s != nil && limit > 0 {
+		s.jobsMu.Lock()
+		s.maxActiveJobs = limit
+		s.jobsMu.Unlock()
 	}
 }
 
@@ -112,11 +129,33 @@ func (s *Service) Close() {
 	if s == nil {
 		return
 	}
+	s.jobsMu.Lock()
+	if s.closed {
+		s.jobsMu.Unlock()
+		s.jobsWG.Wait()
+		return
+	}
+	s.closed = true
+	if s.pruneTimer != nil {
+		s.pruneTimer.Stop()
+		s.pruneTimer = nil
+	}
+	var cancels []context.CancelFunc
+	for _, rec := range s.diagnosisJobs {
+		if rec != nil && rec.job.Status == httpapi.CrewDiagnosisJobStatusRunning && rec.cancel != nil {
+			cancels = append(cancels, rec.cancel)
+		}
+	}
+	s.jobsMu.Unlock()
+
 	s.lifecycleMu.Lock()
 	cancel := s.lifecycleCancel
 	s.lifecycleMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	for _, cancelFn := range cancels {
+		cancelFn()
 	}
 	s.jobsWG.Wait()
 }
@@ -160,6 +199,11 @@ func (s *Service) GetOverviewForOwner(ctx context.Context, tenantID, ownerActorI
 	}); err != nil {
 		return httpapi.CrewOverview{}, err
 	}
+	// Snapshot the in-memory diagnosis job BEFORE reading PostgreSQL suggestions so a
+	// job that commits mid-request can never appear as completed(S2) alongside an older
+	// active_suggestion(S1) read earlier.
+	diagnosisJob := s.currentDiagnosisJob(tenantID, ownerActorID)
+
 	ownerState, err := getOwnerState(ctx, queries, tenantID, ownerActorID)
 	if err != nil {
 		return httpapi.CrewOverview{}, err
@@ -231,25 +275,56 @@ func (s *Service) GetOverviewForOwner(ctx context.Context, tenantID, ownerActorI
 	}
 
 	now := s.clockNow()
-	sugRows, err := queries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID,
-	})
+	loadSuggestions := func(stateVersion int64) (*httpapi.CrewSuggestion, []httpapi.CrewSuggestion, error) {
+		sugRows, listErr := queries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
+			TenantID: tenantID, OwnerActorID: ownerActorID,
+		})
+		if listErr != nil {
+			return nil, nil, listErr
+		}
+		var active *httpapi.CrewSuggestion
+		recent := make([]httpapi.CrewSuggestion, 0, len(sugRows))
+		for _, row := range sugRows {
+			sug, decErr := decodeSuggestionRow(row, stateVersion, helperMap, now)
+			if decErr != nil {
+				continue
+			}
+			markSuggestionStaleFromScenarios(&sug, groups, scenarios, helperMap)
+			if active == nil && sug.Status == httpapi.CrewSuggestionStatusProposed {
+				cp := sug
+				active = &cp
+			}
+			recent = append(recent, sug)
+		}
+		return active, recent, nil
+	}
+	activeSuggestion, recentSuggestions, err := loadSuggestions(ownerState.StateVersion)
 	if err != nil {
 		return httpapi.CrewOverview{}, err
 	}
-	var activeSuggestion *httpapi.CrewSuggestion
-	recentSuggestions := make([]httpapi.CrewSuggestion, 0, len(sugRows))
-	for _, row := range sugRows {
-		sug, decErr := decodeSuggestionRow(row, ownerState.StateVersion, helperMap, now)
-		if decErr != nil {
-			continue
+	if diagnosisJob != nil &&
+		diagnosisJob.Status == httpapi.CrewDiagnosisJobStatusCompleted &&
+		diagnosisJob.SuggestionId != nil &&
+		*diagnosisJob.SuggestionId != "" {
+		targetID := *diagnosisJob.SuggestionId
+		found := activeSuggestion != nil && activeSuggestion.Id == targetID
+		if !found {
+			for _, sug := range recentSuggestions {
+				if sug.Id == targetID {
+					found = true
+					break
+				}
+			}
 		}
-		markSuggestionStaleFromScenarios(&sug, groups, scenarios, helperMap)
-		if activeSuggestion == nil && sug.Status == httpapi.CrewSuggestionStatusProposed {
-			cp := sug
-			activeSuggestion = &cp
+		if !found {
+			if freshOwner, stateErr := getOwnerState(ctx, queries, tenantID, ownerActorID); stateErr == nil {
+				ownerState = freshOwner
+			}
+			if freshActive, freshRecent, reloadErr := loadSuggestions(ownerState.StateVersion); reloadErr == nil {
+				activeSuggestion = freshActive
+				recentSuggestions = freshRecent
+			}
 		}
-		recentSuggestions = append(recentSuggestions, sug)
 	}
 
 	revRows, err := queries.ListCrewRevisionsByOwner(ctx, store.ListCrewRevisionsByOwnerParams{
@@ -292,7 +367,7 @@ func (s *Service) GetOverviewForOwner(ctx context.Context, tenantID, ownerActorI
 		RecentSuggestions: recentSuggestions,
 		RecentRevisions:   recentRevisions,
 		AnotherMeRoomId:   anotherMeRoomID,
-		DiagnosisJob:      s.currentDiagnosisJob(tenantID, ownerActorID),
+		DiagnosisJob:      diagnosisJob,
 	}, nil
 }
 
@@ -399,7 +474,7 @@ func (s *Service) persistValidatedSuggestionTx(
 	focusAreas []httpapi.CrewLifeWheelArea,
 	draft DiagnosisDraft,
 	beforeCommit func() error,
-	afterCommit func(),
+	onCommitResult func(committed bool, sugID string),
 ) (store.CrewSuggestion, map[string]HelperRecord, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -459,9 +534,17 @@ func (s *Service) persistValidatedSuggestionTx(
 		if err := beforeCommit(); err != nil {
 			return store.CrewSuggestion{}, nil, err
 		}
-		if afterCommit != nil {
-			defer afterCommit()
+		committed := false
+		defer func() {
+			if onCommitResult != nil {
+				onCommitResult(committed, sugRow.ID)
+			}
+		}()
+		if err := tx.Commit(ctx); err != nil {
+			return store.CrewSuggestion{}, nil, err
 		}
+		committed = true
+		return sugRow, liveAllHelpers, nil
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return store.CrewSuggestion{}, nil, err

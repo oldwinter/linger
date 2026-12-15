@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -17,8 +17,13 @@ import (
 const (
 	defaultDiagnosisJobRetentionTTL = 10 * time.Minute
 	defaultDiagnosisJobHardTimeout  = 180 * time.Second
+	defaultMaxActiveDiagnosisJobs   = 256
 	maxTrackedDiagnosisJobs         = 4096
+	maxCrewIDRunes                  = 64
+	minPruneTimerDelay              = 10 * time.Millisecond
 )
+
+var errDiagnosisPanicked = errors.New("crew diagnosis job panicked")
 
 type diagnosisOwnerKey struct {
 	tenantID     string
@@ -35,6 +40,11 @@ type parsedDiagnoseParams struct {
 	paramsKey          string
 }
 
+type diagnosisSyncOutcome struct {
+	resp httpapi.CrewDiagnoseResponse
+	err  error
+}
+
 type diagnosisJobRecord struct {
 	key       diagnosisOwnerKey
 	paramsKey string
@@ -43,13 +53,13 @@ type diagnosisJobRecord struct {
 	done      chan struct{}
 
 	// state flags guarded by Service.jobsMu
-	cancelled  bool
-	superseded bool
-	committing bool
-
-	// completion payload written before closing done
-	resp httpapi.CrewDiagnoseResponse
-	err  error
+	cancelled      bool
+	superseded     bool
+	committing     bool
+	committed      bool
+	committedSugID string
+	commitSettled  chan struct{}
+	syncWaiters    []chan diagnosisSyncOutcome
 }
 
 func cloneDiagnosisJob(job httpapi.CrewDiagnosisJob) httpapi.CrewDiagnosisJob {
@@ -120,6 +130,9 @@ func parseDiagnoseRequest(req httpapi.CrewDiagnoseRequest) (parsedDiagnoseParams
 			return parsedDiagnoseParams{}, ErrInvalid
 		}
 		reopenSuggestionID = strings.TrimSpace(*req.ReopenSuggestionId)
+		if reopenSuggestionID == "" || len([]rune(reopenSuggestionID)) > maxCrewIDRunes || len(reopenSuggestionID) > maxCrewIDRunes {
+			return parsedDiagnoseParams{}, ErrInvalid
+		}
 	}
 	var templateIDs []httpapi.CrewTemplateKind
 	if lens != httpapi.CrewTemplateLensAuto {
@@ -134,7 +147,7 @@ func parseDiagnoseRequest(req httpapi.CrewDiagnoseRequest) (parsedDiagnoseParams
 		windowDays,
 		strings.Join(focusAreaStrings(focusAreas), ","),
 		shortDigest(focusPrompt),
-		reopenSuggestionID,
+		shortDigest(reopenSuggestionID),
 	)
 	return parsedDiagnoseParams{
 		lens:               lens,
@@ -147,22 +160,29 @@ func parseDiagnoseRequest(req httpapi.CrewDiagnoseRequest) (parsedDiagnoseParams
 	}, nil
 }
 
-func (s *Service) diagnosisJobRetentionTTL() time.Duration {
+func (s *Service) diagnosisJobRetentionTTLLocked() time.Duration {
 	if s != nil && s.jobRetentionTTL > 0 {
 		return s.jobRetentionTTL
 	}
 	return defaultDiagnosisJobRetentionTTL
 }
 
-func (s *Service) diagnosisJobHardTimeout() time.Duration {
+func (s *Service) diagnosisJobHardTimeoutLocked() time.Duration {
 	if s != nil && s.jobHardTimeout > 0 {
 		return s.jobHardTimeout
 	}
 	return defaultDiagnosisJobHardTimeout
 }
 
+func (s *Service) maxActiveDiagnosisJobsLocked() int {
+	if s != nil && s.maxActiveJobs > 0 {
+		return s.maxActiveJobs
+	}
+	return defaultMaxActiveDiagnosisJobs
+}
+
 func (s *Service) pruneExpiredDiagnosisJobsLocked(now time.Time) {
-	ttl := s.diagnosisJobRetentionTTL()
+	ttl := s.diagnosisJobRetentionTTLLocked()
 	for k, rec := range s.diagnosisJobs {
 		if rec == nil {
 			delete(s.diagnosisJobs, k)
@@ -175,17 +195,71 @@ func (s *Service) pruneExpiredDiagnosisJobsLocked(now time.Time) {
 			delete(s.diagnosisJobs, k)
 		}
 	}
-	// Bound total memory if a huge number of distinct owners accumulated terminal jobs.
+	// Bound total memory deterministically by evicting the oldest terminal records first.
 	if len(s.diagnosisJobs) > maxTrackedDiagnosisJobs {
+		type terminalEntry struct {
+			key       diagnosisOwnerKey
+			updatedAt time.Time
+		}
+		terminals := make([]terminalEntry, 0, len(s.diagnosisJobs))
 		for k, rec := range s.diagnosisJobs {
 			if rec != nil && rec.job.Status != httpapi.CrewDiagnosisJobStatusRunning {
-				delete(s.diagnosisJobs, k)
-				if len(s.diagnosisJobs) <= maxTrackedDiagnosisJobs {
-					break
-				}
+				terminals = append(terminals, terminalEntry{key: k, updatedAt: rec.job.UpdatedAt})
 			}
 		}
+		sort.Slice(terminals, func(i, j int) bool {
+			return terminals[i].updatedAt.Before(terminals[j].updatedAt)
+		})
+		for _, entry := range terminals {
+			if len(s.diagnosisJobs) <= maxTrackedDiagnosisJobs {
+				break
+			}
+			delete(s.diagnosisJobs, entry.key)
+		}
 	}
+}
+
+func (s *Service) schedulePruneTimerLocked(now time.Time) {
+	if s == nil || s.closed || s.pruneTimer != nil {
+		return
+	}
+	ttl := s.diagnosisJobRetentionTTLLocked()
+	var earliestExpiry time.Time
+	hasTerminal := false
+	for _, rec := range s.diagnosisJobs {
+		if rec == nil || rec.job.Status == httpapi.CrewDiagnosisJobStatusRunning {
+			continue
+		}
+		exp := rec.job.UpdatedAt.Add(ttl)
+		if !hasTerminal || exp.Before(earliestExpiry) {
+			earliestExpiry = exp
+			hasTerminal = true
+		}
+	}
+	if !hasTerminal {
+		return
+	}
+	delay := earliestExpiry.Sub(now)
+	if delay < minPruneTimerDelay {
+		delay = minPruneTimerDelay
+	}
+	s.pruneTimer = time.AfterFunc(delay, s.onPruneTimer)
+}
+
+func (s *Service) onPruneTimer() {
+	if s == nil {
+		return
+	}
+	now := s.clockNow()
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
+	if s.closed {
+		s.pruneTimer = nil
+		return
+	}
+	s.pruneTimer = nil
+	s.pruneExpiredDiagnosisJobsLocked(now)
+	s.schedulePruneTimerLocked(now)
 }
 
 func (s *Service) currentDiagnosisJob(tenantID, ownerActorID string) *httpapi.CrewDiagnosisJob {
@@ -265,16 +339,43 @@ func (s *Service) tryBeginJobCommit(rec *diagnosisJobRecord) error {
 		return ErrDiagnosisCancelled
 	}
 	rec.committing = true
+	if rec.commitSettled == nil {
+		rec.commitSettled = make(chan struct{})
+	}
 	return nil
 }
 
-func (s *Service) endJobCommit(rec *diagnosisJobRecord) {
+func (s *Service) releaseJobCommitLocked(rec *diagnosisJobRecord) {
+	if rec == nil {
+		return
+	}
+	rec.committing = false
+	if rec.commitSettled != nil {
+		close(rec.commitSettled)
+		rec.commitSettled = nil
+	}
+}
+
+func (s *Service) publishCommittedJob(rec *diagnosisJobRecord, sugID string) {
 	if s == nil || rec == nil {
 		return
 	}
+	now := s.clockNow()
 	s.jobsMu.Lock()
-	defer s.jobsMu.Unlock()
-	rec.committing = false
+	rec.committed = true
+	rec.committedSugID = sugID
+	rec.job.Status = httpapi.CrewDiagnosisJobStatusCompleted
+	rec.job.Stage = httpapi.CrewDiagnosisStageSavingSuggestion
+	if sugID != "" {
+		idCopy := sugID
+		rec.job.SuggestionId = &idCopy
+	}
+	rec.job.ErrorCode = nil
+	rec.job.ErrorMessage = nil
+	rec.job.UpdatedAt = now
+	s.releaseJobCommitLocked(rec)
+	s.schedulePruneTimerLocked(now)
+	s.jobsMu.Unlock()
 }
 
 func (s *Service) finishDiagnosisJob(rec *diagnosisJobRecord, resp httpapi.CrewDiagnoseResponse, runErr error) {
@@ -283,35 +384,68 @@ func (s *Service) finishDiagnosisJob(rec *diagnosisJobRecord, resp httpapi.CrewD
 	}
 	now := s.clockNow()
 	s.jobsMu.Lock()
-	rec.committing = false
+	s.releaseJobCommitLocked(rec)
+	waiters := rec.syncWaiters
+	rec.syncWaiters = nil
+	rec.cancel = nil
+	rec.paramsKey = ""
+
+	var outcome diagnosisSyncOutcome
 	switch {
+	case rec.committed:
+		// Once SQL COMMIT succeeded, the job is irreversibly completed and can never
+		// be rolled back to cancelled or failed.
+		sugID := rec.committedSugID
+		if resp.Suggestion.Id != "" {
+			sugID = resp.Suggestion.Id
+		}
+		if rec.job.Status != httpapi.CrewDiagnosisJobStatusCompleted {
+			rec.job.Status = httpapi.CrewDiagnosisJobStatusCompleted
+			rec.job.Stage = httpapi.CrewDiagnosisStageSavingSuggestion
+			if sugID != "" {
+				idCopy := sugID
+				rec.job.SuggestionId = &idCopy
+			}
+			rec.job.ErrorCode = nil
+			rec.job.ErrorMessage = nil
+			rec.job.UpdatedAt = now
+		}
+		outcome = diagnosisSyncOutcome{resp: resp, err: runErr}
 	case rec.cancelled:
 		rec.job.Status = httpapi.CrewDiagnosisJobStatusCancelled
 		rec.job.UpdatedAt = now
-		rec.err = ErrDiagnosisCancelled
+		outcome = diagnosisSyncOutcome{err: ErrDiagnosisCancelled}
 	case rec.superseded:
 		rec.job.Status = httpapi.CrewDiagnosisJobStatusCancelled
 		rec.job.UpdatedAt = now
-		rec.err = wrapConflict(ErrSuggestionStale, "a newer diagnosis started while this diagnosis was running; rerun diagnosis")
+		outcome = diagnosisSyncOutcome{err: wrapConflict(ErrSuggestionStale, "a newer diagnosis started while this diagnosis was running; rerun diagnosis")}
 	case runErr == nil:
 		sugID := resp.Suggestion.Id
 		rec.job.Status = httpapi.CrewDiagnosisJobStatusCompleted
 		rec.job.Stage = httpapi.CrewDiagnosisStageSavingSuggestion
-		rec.job.SuggestionId = &sugID
+		if sugID != "" {
+			idCopy := sugID
+			rec.job.SuggestionId = &idCopy
+		}
 		rec.job.ErrorCode = nil
 		rec.job.ErrorMessage = nil
 		rec.job.UpdatedAt = now
-		rec.resp = resp
-		rec.err = nil
+		outcome = diagnosisSyncOutcome{resp: resp, err: nil}
 	default:
 		code, msg := sanitizeDiagnosisJobError(runErr)
 		rec.job.Status = httpapi.CrewDiagnosisJobStatusFailed
 		rec.job.ErrorCode = &code
 		rec.job.ErrorMessage = &msg
 		rec.job.UpdatedAt = now
-		rec.err = runErr
+		outcome = diagnosisSyncOutcome{err: runErr}
 	}
+	s.schedulePruneTimerLocked(now)
 	s.jobsMu.Unlock()
+
+	for _, ch := range waiters {
+		ch <- outcome
+		close(ch)
+	}
 }
 
 func sanitizeDiagnosisJobError(err error) (string, string) {
@@ -342,75 +476,141 @@ func sanitizeDiagnosisJobError(err error) (string, string) {
 }
 
 func (s *Service) launchOrJoinDiagnosisJob(
+	ctx context.Context,
 	tenantID, ownerActorID string,
 	origin httpapi.CrewSuggestionOrigin,
 	parsed parsedDiagnoseParams,
-) (*diagnosisJobRecord, bool) {
-	parentCtx := s.baseLifecycleContext()
+	wantSync bool,
+) (*diagnosisJobRecord, <-chan diagnosisSyncOutcome, bool, error) {
 	key := diagnosisOwnerKey{tenantID: tenantID, ownerActorID: ownerActorID}
-	now := s.clockNow()
 
-	s.jobsMu.Lock()
-	if s.diagnosisJobs == nil {
-		s.diagnosisJobs = make(map[diagnosisOwnerKey]*diagnosisJobRecord)
-	}
-	s.pruneExpiredDiagnosisJobsLocked(now)
+	for {
+		parentCtx := s.baseLifecycleContext()
+		now := s.clockNow()
 
-	if existing := s.diagnosisJobs[key]; existing != nil && existing.job.Status == httpapi.CrewDiagnosisJobStatusRunning {
-		if existing.paramsKey == parsed.paramsKey {
+		s.jobsMu.Lock()
+		if s.closed {
 			s.jobsMu.Unlock()
-			return existing, true
+			return nil, nil, false, ErrRuntimeUnavailable
 		}
-		// New parameters replace the older in-flight job cleanly so stale results never land.
-		existing.superseded = true
-		existing.job.Status = httpapi.CrewDiagnosisJobStatusCancelled
-		existing.job.UpdatedAt = now
-		if existing.cancel != nil {
-			existing.cancel()
+		if s.diagnosisJobs == nil {
+			s.diagnosisJobs = make(map[diagnosisOwnerKey]*diagnosisJobRecord)
 		}
-	}
+		s.pruneExpiredDiagnosisJobsLocked(now)
 
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	runCtx, cancel := context.WithTimeout(parentCtx, s.diagnosisJobHardTimeout())
-	job := httpapi.CrewDiagnosisJob{
-		JobId:        idgen.New("cdjg"),
-		Status:       httpapi.CrewDiagnosisJobStatusRunning,
-		Stage:        httpapi.CrewDiagnosisStageCollectingEvidence,
-		StartedAt:    now,
-		UpdatedAt:    now,
-		TemplateLens: parsed.lens,
-	}
-	if len(parsed.templateIDs) > 0 {
-		tids := append([]httpapi.CrewTemplateKind{}, parsed.templateIDs...)
-		job.TemplateIds = &tids
-	}
-	if len(parsed.focusAreas) > 0 {
-		areas := append([]httpapi.CrewLifeWheelArea{}, parsed.focusAreas...)
-		job.FocusAreas = &areas
-	}
-	rec := &diagnosisJobRecord{
-		key:       key,
-		paramsKey: parsed.paramsKey,
-		job:       job,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-	}
-	s.diagnosisJobs[key] = rec
-	s.jobsWG.Add(1)
-	s.jobsMu.Unlock()
+		var oldCancel context.CancelFunc
+		if existing := s.diagnosisJobs[key]; existing != nil && existing.job.Status == httpapi.CrewDiagnosisJobStatusRunning {
+			if existing.paramsKey == parsed.paramsKey {
+				var syncCh chan diagnosisSyncOutcome
+				if wantSync {
+					syncCh = make(chan diagnosisSyncOutcome, 1)
+					existing.syncWaiters = append(existing.syncWaiters, syncCh)
+				}
+				s.jobsMu.Unlock()
+				return existing, syncCh, true, nil
+			}
+			if existing.committing {
+				if existing.commitSettled == nil {
+					existing.commitSettled = make(chan struct{})
+				}
+				waitCh := existing.commitSettled
+				s.jobsMu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, false, ctx.Err()
+				}
+			}
+			// New parameters replace the older in-flight job cleanly before its commit fence.
+			existing.superseded = true
+			existing.job.Status = httpapi.CrewDiagnosisJobStatusCancelled
+			existing.job.UpdatedAt = now
+			oldCancel = existing.cancel
+			existing.cancel = nil
+		} else {
+			activeRunning := 0
+			for k, r := range s.diagnosisJobs {
+				if r != nil && r.job.Status == httpapi.CrewDiagnosisJobStatusRunning && k != key {
+					activeRunning++
+				}
+			}
+			if activeRunning >= s.maxActiveDiagnosisJobsLocked() {
+				s.jobsMu.Unlock()
+				return nil, nil, false, fmt.Errorf("%w: too many active crew diagnosis jobs", ErrRuntimeUnavailable)
+			}
+		}
 
-	go func() {
-		defer s.jobsWG.Done()
-		defer cancel()
-		defer close(rec.done)
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		runCtx, cancel := context.WithTimeout(parentCtx, s.diagnosisJobHardTimeoutLocked())
+		job := httpapi.CrewDiagnosisJob{
+			JobId:        idgen.New("cdjg"),
+			Status:       httpapi.CrewDiagnosisJobStatusRunning,
+			Stage:        httpapi.CrewDiagnosisStageCollectingEvidence,
+			StartedAt:    now,
+			UpdatedAt:    now,
+			TemplateLens: parsed.lens,
+		}
+		if len(parsed.templateIDs) > 0 {
+			tids := append([]httpapi.CrewTemplateKind{}, parsed.templateIDs...)
+			job.TemplateIds = &tids
+		}
+		if len(parsed.focusAreas) > 0 {
+			areas := append([]httpapi.CrewLifeWheelArea{}, parsed.focusAreas...)
+			job.FocusAreas = &areas
+		}
+		var syncCh chan diagnosisSyncOutcome
+		var waiters []chan diagnosisSyncOutcome
+		if wantSync {
+			syncCh = make(chan diagnosisSyncOutcome, 1)
+			waiters = []chan diagnosisSyncOutcome{syncCh}
+		}
+		rec := &diagnosisJobRecord{
+			key:         key,
+			paramsKey:   parsed.paramsKey,
+			job:         job,
+			cancel:      cancel,
+			done:        make(chan struct{}),
+			syncWaiters: waiters,
+		}
+		s.diagnosisJobs[key] = rec
+		s.jobsWG.Add(1)
+		s.jobsMu.Unlock()
 
-		resp, err := s.executeDiagnosisPipeline(runCtx, tenantID, ownerActorID, origin, parsed, rec)
-		s.finishDiagnosisJob(rec, resp, err)
-	}()
+		if oldCancel != nil {
+			oldCancel()
+		}
 
-	return rec, false
+		go func() {
+			defer s.jobsWG.Done()
+			defer cancel()
+			defer close(rec.done)
+
+			var (
+				resp httpapi.CrewDiagnoseResponse
+				err  error
+			)
+			defer func() {
+				if r := recover(); r != nil {
+					if s.logger != nil {
+						s.logger.Error(
+							"crew diagnosis job panicked",
+							"job_id", rec.job.JobId,
+							"panic_type", fmt.Sprintf("%T", r),
+						)
+					}
+					err = errDiagnosisPanicked
+				}
+				s.finishDiagnosisJob(rec, resp, err)
+			}()
+
+			resp, err = s.executeDiagnosisPipeline(runCtx, tenantID, ownerActorID, origin, parsed, rec)
+		}()
+
+		return rec, syncCh, false, nil
+	}
 }
 
 // StartDiagnosisForOwner starts or joins a background crew diagnosis job decoupled
@@ -439,7 +639,10 @@ func (s *Service) StartDiagnosisForOwner(
 		return httpapi.CrewDiagnoseAcceptedResponse{}, err
 	}
 
-	rec, _ := s.launchOrJoinDiagnosisJob(tenantID, ownerActorID, origin, parsed)
+	rec, _, _, err := s.launchOrJoinDiagnosisJob(ctx, tenantID, ownerActorID, origin, parsed, false)
+	if err != nil {
+		return httpapi.CrewDiagnoseAcceptedResponse{}, err
+	}
 	s.jobsMu.Lock()
 	snapshot := cloneDiagnosisJob(rec.job)
 	s.jobsMu.Unlock()
@@ -456,10 +659,13 @@ func (s *Service) waitForDetachedDiagnosisJob(
 	origin httpapi.CrewSuggestionOrigin,
 	parsed parsedDiagnoseParams,
 ) (httpapi.CrewDiagnoseResponse, error) {
-	rec, _ := s.launchOrJoinDiagnosisJob(tenantID, ownerActorID, origin, parsed)
+	_, syncCh, _, err := s.launchOrJoinDiagnosisJob(ctx, tenantID, ownerActorID, origin, parsed, true)
+	if err != nil {
+		return httpapi.CrewDiagnoseResponse{}, err
+	}
 	select {
-	case <-rec.done:
-		return rec.resp, rec.err
+	case outcome := <-syncCh:
+		return outcome.resp, outcome.err
 	case <-ctx.Done():
 		return httpapi.CrewDiagnoseResponse{}, ctx.Err()
 	}
@@ -478,7 +684,7 @@ func (s *Service) CancelDiagnosisForOwner(
 			return httpapi.CrewDiagnoseCancelResponse{}, ErrInvalid
 		}
 		targetJobID = strings.TrimSpace(*req.JobId)
-		if len([]rune(targetJobID)) > 64 {
+		if targetJobID == "" || len([]rune(targetJobID)) > maxCrewIDRunes || len(targetJobID) > maxCrewIDRunes {
 			return httpapi.CrewDiagnoseCancelResponse{}, ErrInvalid
 		}
 	}
@@ -500,7 +706,7 @@ func (s *Service) CancelDiagnosisForOwner(
 		s.jobsMu.Unlock()
 		return httpapi.CrewDiagnoseCancelResponse{Cancelled: false, DiagnosisJob: &cp}, nil
 	}
-	if rec.job.Status != httpapi.CrewDiagnosisJobStatusRunning || rec.committing {
+	if rec.job.Status != httpapi.CrewDiagnosisJobStatusRunning || rec.committing || rec.committed {
 		cp := cloneDiagnosisJob(rec.job)
 		s.jobsMu.Unlock()
 		return httpapi.CrewDiagnoseCancelResponse{Cancelled: false, DiagnosisJob: &cp}, nil
@@ -510,7 +716,9 @@ func (s *Service) CancelDiagnosisForOwner(
 	rec.job.Status = httpapi.CrewDiagnosisJobStatusCancelled
 	rec.job.UpdatedAt = now
 	cancelFn := rec.cancel
+	rec.cancel = nil
 	cp := cloneDiagnosisJob(rec.job)
+	s.schedulePruneTimerLocked(now)
 	s.jobsMu.Unlock()
 
 	if cancelFn != nil {
@@ -647,16 +855,15 @@ func (s *Service) executeDiagnosisPipeline(
 	}
 
 	var beforeCommit func() error
-	var afterCommit func()
+	var onCommitResult func(committed bool, committedSugID string)
 	if rec != nil {
-		var endOnce sync.Once
 		beforeCommit = func() error {
 			return s.tryBeginJobCommit(rec)
 		}
-		afterCommit = func() {
-			endOnce.Do(func() {
-				s.endJobCommit(rec)
-			})
+		onCommitResult = func(committed bool, committedSugID string) {
+			if committed {
+				s.publishCommittedJob(rec, committedSugID)
+			}
 		}
 	}
 
@@ -676,7 +883,7 @@ func (s *Service) executeDiagnosisPipeline(
 		ModelUsed:           draft.ModelUsed,
 		PayloadJson:         payloadJSON,
 		ExpiresAt:           pgtype.Timestamptz{Time: expiresAt, Valid: true},
-	}, ownerState.StateVersion, tokenRow.Token, baselineLegacy, parsed.focusAreas, draft, beforeCommit, afterCommit)
+	}, ownerState.StateVersion, tokenRow.Token, baselineLegacy, parsed.focusAreas, draft, beforeCommit, onCommitResult)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}

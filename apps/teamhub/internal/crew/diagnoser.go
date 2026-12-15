@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -118,8 +119,9 @@ type Diagnoser interface {
 
 // ModelDiagnoser runs Another Me's structured crew diagnosis through TeamHub's ModelCallClient.
 type ModelDiagnoser struct {
-	models  *roomagent.ModelCallClient
-	timeout time.Duration
+	models        *roomagent.ModelCallClient
+	timeout       time.Duration
+	repairTimeout time.Duration
 }
 
 // NewModelDiagnoser builds a ModelDiagnoser backed by the owner's configured Agent Service ModelCallClient.
@@ -127,7 +129,18 @@ func NewModelDiagnoser(models *roomagent.ModelCallClient, timeout time.Duration)
 	if timeout <= 0 {
 		timeout = defaultDiagnosisTimeout
 	}
-	return &ModelDiagnoser{models: models, timeout: timeout}
+	return &ModelDiagnoser{
+		models:        models,
+		timeout:       timeout,
+		repairTimeout: maxDiagnosisRepairTimeout,
+	}
+}
+
+func (d *ModelDiagnoser) effectiveRepairTimeout() time.Duration {
+	if d != nil && d.repairTimeout > 0 {
+		return d.repairTimeout
+	}
+	return maxDiagnosisRepairTimeout
 }
 
 // Diagnose sends strictly structured private metadata to the owner's Another Me model
@@ -161,11 +174,19 @@ func (d *ModelDiagnoser) Diagnose(ctx context.Context, input DiagnosisInput) (Di
 				input.OnStage(httpapi.CrewDiagnosisStageRepairingProposal)
 			}
 		}
+		attemptCtx := ctx
+		var cancelAttempt context.CancelFunc
 		attemptTimeout := d.timeout
-		if attempt > 0 && attemptTimeout > maxDiagnosisRepairTimeout {
-			attemptTimeout = maxDiagnosisRepairTimeout
+		if attempt > 0 {
+			repairBudget := d.effectiveRepairTimeout()
+			if attemptTimeout > repairBudget {
+				attemptTimeout = repairBudget
+			}
+			// Bound the entire repair round (including any internal insight retries)
+			// under a hard child context timeout capped at maxDiagnosisRepairTimeout.
+			attemptCtx, cancelAttempt = context.WithTimeout(ctx, attemptTimeout)
 		}
-		raw, modelUsed, err := d.models.Structured(ctx, roomagent.ModelCallRequest{
+		raw, modelUsed, err := d.models.Structured(attemptCtx, roomagent.ModelCallRequest{
 			Kind: roomagent.KindInsight,
 			Key:  attemptKey,
 			Owner: roomagent.ModelCallOwner{
@@ -177,6 +198,9 @@ func (d *ModelDiagnoser) Diagnose(ctx context.Context, input DiagnosisInput) (Di
 			Input:        promptInput,
 			Timeout:      attemptTimeout,
 		}, "anotherme_crew_diagnosis", schema)
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
 		if err != nil {
 			return DiagnosisDraft{}, mapModelCallError(err)
 		}
@@ -249,12 +273,15 @@ func mapModelCallError(err error) error {
 		switch strings.ToUpper(statusErr.Code) {
 		case "LOCAL_COMPUTER_OFFLINE":
 			return ErrComputerOffline
-		case "MODEL_CALL_TIMEOUT", "TIMEOUT", "DEADLINE_EXCEEDED":
+		case "MODEL_CALL_TIMED_OUT", "MODEL_CALL_TIMEOUT", "TIMEOUT", "DEADLINE_EXCEEDED":
 			return fmt.Errorf("%w: %w", ErrDiagnosisTimeout, err)
-		case "RUNTIME_UNAVAILABLE", "OWNER_UNRESOLVED":
+		case "RUNTIME_UNAVAILABLE", "LOCAL_RUNTIME_UNAVAILABLE", "OWNER_UNRESOLVED", "MODEL_OWNER_UNRESOLVED":
 			return ErrRuntimeUnavailable
 		case "MODEL_CALL_UNCONFIGURED":
 			return ErrModelUnconfigured
+		}
+		if statusErr.Status == http.StatusGatewayTimeout {
+			return fmt.Errorf("%w: %w", ErrDiagnosisTimeout, err)
 		}
 	}
 	return fmt.Errorf("%w: %w", ErrRuntimeUnavailable, err)
@@ -953,8 +980,12 @@ func renderDiagnosisPromptInput(input DiagnosisInput) (string, error) {
 	// Project groups, scenarios, evidence, feedback, and suppressions into compact
 	// LLM-relevant records (omitting DB IDs, revision numbers, and repeated timestamps)
 	// to reduce prompt token latency without dropping any semantic or safety signal.
+	groupKeyByID := make(map[string]string, len(input.Groups))
 	compactGroups := make([]map[string]any, 0, len(input.Groups))
 	for _, g := range input.Groups {
+		if g.Id != "" && g.GroupKey != "" {
+			groupKeyByID[g.Id] = g.GroupKey
+		}
 		item := map[string]any{
 			"group_key":        g.GroupKey,
 			"name":             g.Name,
@@ -988,6 +1019,11 @@ func renderDiagnosisPromptInput(input DiagnosisInput) (string, error) {
 			"template_kind":        sc.TemplateKind,
 			"entry_agent_actor_id": sc.EntryAgentActorId,
 			"roles":                roles,
+		}
+		if sc.GroupId != nil && *sc.GroupId != "" {
+			if gk, ok := groupKeyByID[*sc.GroupId]; ok {
+				item["group_key"] = gk
+			}
 		}
 		if sc.FocusArea != nil {
 			item["focus_area"] = *sc.FocusArea

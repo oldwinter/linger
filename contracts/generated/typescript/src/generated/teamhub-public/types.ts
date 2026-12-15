@@ -23017,7 +23017,7 @@ export interface components {
       focus_prompt?: string;
       window_days?: number;
       reopen_suggestion_id?: components["schemas"]["Id"];
-      /** @description When true, starts or joins a background crew diagnosis job decoupled from the HTTP connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false preserves synchronous 200 OK behavior. */
+      /** @description Public API only: when true, starts or joins a background crew diagnosis job decoupled from the HTTP connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false preserves synchronous 200 OK behavior. */
       async?: boolean;
     };
     CrewDiagnoseResponse: {
@@ -39917,6 +39917,7 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
     };
