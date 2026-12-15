@@ -4,6 +4,17 @@ import type { WebglAddon } from "@xterm/addon-webgl";
 const MAX_RENDERERS = 4;
 const waiting = new Set<() => void>();
 let active = 0;
+let webgl: Promise<typeof import("@xterm/addon-webgl")> | undefined;
+
+// Restoring a workspace mounts several panes in the same tick. Resolve one
+// lazy import for the entire pool, then instantiate one addon per live lease.
+function loadWebgl() {
+  webgl ??= import("@xterm/addon-webgl").catch((error: unknown) => {
+    webgl = undefined;
+    throw error;
+  });
+  return webgl;
+}
 
 function allocate() {
   for (const start of waiting) {
@@ -47,7 +58,7 @@ export function terminalRenderer(
   function start() {
     const current: { addon?: WebglAddon } = {};
     lease = current;
-    void import("@xterm/addon-webgl")
+    void loadWebgl()
       .then(({ WebglAddon }) => {
         if (lease !== current) return;
         const addon = new WebglAddon();
