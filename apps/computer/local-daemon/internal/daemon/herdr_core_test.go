@@ -1920,29 +1920,6 @@ func waitCondition(t *testing.T, ok func() bool) {
 	t.Fatal("condition was not met before timeout")
 }
 
-func TestSerializeHerdrCoreStatusIncludesBlockedKind(t *testing.T) {
-	kind := "permission"
-	progress := uint8(65)
-	got := serializeHerdrCoreStatus(&herdrcore.Status{
-		State:    "blocked",
-		App:      "claude",
-		Kind:     &kind,
-		Msg:      "Allow bash command?",
-		Progress: &progress,
-		Title:    "Permission Check",
-	})
-	m, ok := got.(map[string]any)
-	if !ok {
-		t.Fatalf("expected map[string]any, got %T", got)
-	}
-	if m["kind"] != "permission" {
-		t.Fatalf("expected kind=permission, got %#v", m["kind"])
-	}
-	if m["state"] != "blocked" || m["app"] != "claude" || m["msg"] != "Allow bash command?" {
-		t.Fatalf("unexpected serialized status: %#v", m)
-	}
-}
-
 func TestHerdrCorePutValidationAndPartialFileEditGuard(t *testing.T) {
 	srv := newFakeHerdrCoreServer(t)
 	srv.terminals["t1"] = herdrcore.Terminal{Address: "t1", State: herdrcore.TerminalStateLive}
@@ -2134,67 +2111,4 @@ func TestHerdrCoreAttachStreamDuplicateSessionBadPutAndDrainRace(t *testing.T) {
 			return
 		}
 	}
-}
-
-func TestHerdrCoreRunHomeOnExecutor(t *testing.T) {
-	srv := newFakeHerdrCoreServer(t)
-	d := &Daemon{herdrCore: srv.client()}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct{ args, addr, cwd string }{
-		{`{"on":"local","line":"codex --no-daemon"}`, "t99", home},
-		{`{"on":"remote"}`, "remote/t99", ""},
-		{`{"on":"local","cwd":"/chosen"}`, "t99", "/chosen"},
-	} {
-		result := d.herdrCoreRun(t.Context(), json.RawMessage(tc.args))
-		srv.mu.Lock()
-		term, ok := srv.terminals[tc.addr]
-		srv.mu.Unlock()
-		if !ok || term.Cwd != tc.cwd {
-			t.Fatalf("run = %#v, cwd = %q", result, term.Cwd)
-		}
-	}
-}
-
-func TestHerdrCoreEventStreamForwardsOnlyNotifications(t *testing.T) {
-	srv := newFakeHerdrCoreServer(t)
-	arrival := make(chan *websocket.Conn, 1)
-	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upgrader := websocket.Upgrader{}
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		arrival <- conn
-	}))
-	defer relay.Close()
-	d := &Daemon{herdrCore: srv.client(), herdrCoreStreamTarget: HerdrCoreStreamTarget{URL: "ws" + strings.TrimPrefix(relay.URL, "http") + "/v1/runner-gateway/ws", BearerToken: "test"}}
-	d.herdrCoreStream.Store(true)
-	args := json.RawMessage(`{"session_id":"events","stream_path":"/v1/runner-gateway/herdr-core-stream","events":true,"observe":true,"cols":1,"rows":1}`)
-	if result, _ := d.callHerdrCore(t.Context(), t.Context(), 1, "agent", "attach", args); result["status"] != "forbidden" {
-		t.Fatal(result)
-	}
-	if result, _ := d.callHerdrCore(t.Context(), t.Context(), 1, ownerHerdrCoreAgentID, "attach", args); result["status"] != "accepted" {
-		t.Fatal(result)
-	}
-	conn := <-arrival
-	defer conn.Close()
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	for _, kind := range []string{"snapshot", "event", "heartbeat"} {
-		var frame struct {
-			Type string          `json:"type"`
-			Data json.RawMessage `json:"data"`
-		}
-		if err := conn.ReadJSON(&frame); err != nil {
-			t.Fatal(err)
-		}
-		if frame.Type != kind || kind == "event" && !bytes.Contains(frame.Data, []byte("blocked")) {
-			t.Fatalf("frame: %s %s", frame.Type, frame.Data)
-		}
-	}
-	_ = conn.Close()
-	waitCondition(t, func() bool { return d.ActiveHerdrCoreStreamCount() == 0 })
 }

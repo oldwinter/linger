@@ -11,6 +11,76 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 )
 
+func (a *App) serveHerdrCoreStream(c *gin.Context, claims HerdrCoreAttachTokenClaims) {
+	if a.cfg.NodeServicesURL == "" || a.cfg.NodeServicesInternalToken == "" {
+		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Node Services PTY relay is unavailable")
+		return
+	}
+	if !a.trackActiveStream() {
+		a.writeError(c, http.StatusServiceUnavailable, "DRAINING", "Terminal streaming is shutting down")
+		return
+	}
+	defer a.untrackActiveStream()
+	streamCtx, cancelStream := a.streamContext(c.Request.Context())
+	defer cancelStream()
+	p := currentPrincipal(c)
+	watch := a.watchSessionRevocation(p.Token, p.Session.AccountID)
+	defer watch.Close()
+	opts := a.herdrCoreWSOptions(p, watch).withDefaults()
+	token, err := SignHerdrCoreAttachToken(claims, a.cfg.NodeServicesInternalToken)
+	if err != nil {
+		a.internalError(c, "sign herdr-core attach token", err)
+		return
+	}
+	upstreamURL, err := herdrCoreAttachUpstreamURL(a.cfg.NodeServicesURL)
+	if err != nil {
+		a.internalError(c, "build herdr-core attach URL", err)
+		return
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	upstreamHeaders := http.Header{
+		"Authorization": []string{"Bearer " + token},
+	}
+	upstreamConn, upstreamResp, err := dialer.DialContext(streamCtx, upstreamURL, upstreamHeaders)
+	if err != nil {
+		if upstreamResp != nil {
+			_ = upstreamResp.Body.Close()
+			switch upstreamResp.StatusCode {
+			case http.StatusConflict:
+				a.writeError(c, http.StatusConflict, "HERDR_CORE_ATTACH_UNAVAILABLE", "Computer is offline or does not support herdr-core attach")
+				return
+			case http.StatusUnauthorized, http.StatusForbidden:
+				if claims.Events {
+					a.writeError(c, http.StatusNotImplemented, "HERDR_CORE_UNSUPPORTED", "Relay does not support terminal events")
+					return
+				}
+				a.writeError(c, http.StatusBadGateway, "HERDR_CORE_ATTACH_REJECTED", "Upstream relay rejected attach token")
+				return
+			}
+		}
+		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Could not connect to PTY attach relay")
+		return
+	}
+	defer func() { _ = upstreamConn.Close() }()
+
+	if claims.Events {
+		a.forwardHerdrCoreEvents(streamCtx, c, upstreamConn, opts)
+		return
+	}
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  32 * 1024,
+		WriteBufferSize: 32 * 1024,
+		CheckOrigin:     a.allowHerdrCoreWSOrigin,
+	}
+	clientConn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = clientConn.Close() }()
+
+	proxyWebSocketsWithOptions(streamCtx, clientConn, upstreamConn, opts)
+}
+
 func (a *App) streamHerdrCoreEvents(c *gin.Context) {
 	tenant, owner, computer, ok := a.herdrCoreComputerOwner(c)
 	if !ok {
@@ -30,12 +100,8 @@ type herdrCoreEventFrame struct {
 	Data json.RawMessage `json:"data"`
 }
 
-func (a *App) forwardHerdrCoreEvents(c *gin.Context, ctx context.Context, conn *websocket.Conn) {
-	p := currentPrincipal(c)
-	watch := a.watchSessionRevocation(p.Token, p.Session.AccountID)
-	defer watch.Close()
-	token, account := watch.Channels()
-	opts := a.herdrCoreWSOptions(p, watch).withDefaults()
+func (a *App) forwardHerdrCoreEvents(ctx context.Context, c *gin.Context, conn *websocket.Conn, opts wsProxyOptions) {
+	token, account := opts.sessionRevoked.Channels()
 	checks := time.NewTicker(opts.sessionCheckInterval)
 	defer checks.Stop()
 	var expiry <-chan time.Time
