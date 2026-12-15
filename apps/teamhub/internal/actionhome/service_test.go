@@ -538,3 +538,69 @@ func TestActionHomeRescheduleDoneReopensAndIrreversibleDisablesQuickApprove(t *t
 		t.Fatalf("expected irreversible decision to disable quick approve, got %+v", feed.Items)
 	}
 }
+
+func TestActionHomeOverdueTrackingItemPreservesRealRevision1524(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	svc := New(Config{Now: func() time.Time { return fixedNow }})
+	owner := Owner{TenantID: "ten_1", ActorID: "act_1"}
+	overdueDue := fixedNow.Add(-2 * time.Hour)
+
+	// Simulate feature_action_home.go calling tracking.List(..., includeClosed=false),
+	// which excludes overdue items from SourcesInput.TrackingItems while
+	// NeedsYou.DueTrackingItems carries the overdue item with DB revision=2.
+	feed, err := svc.BuildFeed(owner, SourcesInput{
+		NeedsYou: needsyouinbox.Inbox{
+			DueTrackingItems: []needsyouinbox.TrackingItemEntry{{
+				ID:        "trk_overdue_rev2",
+				Kind:      "todo",
+				Content:   "Submit quarterly filing",
+				DueAt:     overdueDue,
+				SourceRef: "chat:42",
+				Revision:  2,
+				Overdue:   true,
+				CreatedAt: overdueDue.Add(-24 * time.Hour),
+				UpdatedAt: overdueDue.Add(-1 * time.Hour),
+			}},
+		},
+		TrackingItems: []reminder.TrackingItem{},
+	}, 20)
+	if err != nil {
+		t.Fatalf("BuildFeed: %v", err)
+	}
+	if len(feed.Items) != 1 || feed.Items[0].TrackingItem == nil {
+		t.Fatalf("expected 1 overdue tracking item in feed, got %+v", feed.Items)
+	}
+	gotRev := feed.Items[0].TrackingItem.Revision
+	if gotRev != 2 {
+		t.Fatalf("overdue feed tracking revision = %d, want 2 (regression #1524)", gotRev)
+	}
+
+	// Completing the overdue item using the revision surfaced in the feed succeeds (no 409 loop).
+	backend := &fakeTrackingBackend{
+		items: map[string]reminder.TrackingItem{
+			"trk_overdue_rev2": {
+				ID:       "trk_overdue_rev2",
+				Status:   "open",
+				Revision: 2,
+				TrackingFields: reminder.TrackingFields{
+					Kind:      "todo",
+					Content:   "Submit quarterly filing",
+					DueAt:     &overdueDue,
+					SourceRef: "chat:42",
+				},
+			},
+		},
+	}
+	res, err := svc.ActOnTrackingItem(t.Context(), backend, owner, "trk_overdue_rev2", httpapi.ActionHomeTrackingActionRequest{
+		Action:           httpapi.ActionHomeTrackingActionKindComplete,
+		ExpectedRevision: gotRev,
+	})
+	if err != nil {
+		t.Fatalf("ActOnTrackingItem complete with feed revision %d failed: %v", gotRev, err)
+	}
+	if res.Status != "done" || res.Revision != 3 {
+		t.Fatalf("unexpected complete result: %+v", res)
+	}
+}

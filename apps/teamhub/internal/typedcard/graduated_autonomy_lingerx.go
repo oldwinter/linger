@@ -164,8 +164,21 @@ func (s *Service) RuntimeCategoryAutonomyStatus(
 	return summary, nil
 }
 
+func connectorAppKeyFromCategory(cat string) (appKey string, isConnector bool) {
+	if !strings.HasPrefix(cat, "connected_app.") {
+		return "", false
+	}
+	parts := strings.Split(cat, ".")
+	if len(parts) >= 3 && strings.TrimSpace(parts[1]) != "" {
+		return strings.TrimSpace(parts[1]), true
+	}
+	return "", true
+}
+
 // RevokeRuntimeCategoryAutonomy revokes remembered automatic approval and
 // breaks the current clean-approval streak for actionCategory in PostgreSQL.
+// For connector categories, it also resets matching active connector grants
+// from write_policy='always_allow' back to 'auto'.
 func (s *Service) RevokeRuntimeCategoryAutonomy(
 	ctx context.Context,
 	tenantID, deciderActorID, actionCategory string,
@@ -177,7 +190,13 @@ func (s *Service) RevokeRuntimeCategoryAutonomy(
 	if s == nil || s.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deciderActorID) == "" {
 		return 0, nil
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE decisions
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `UPDATE decisions
 		SET answer = coalesce(answer, '{}'::jsonb) || '{"remember_revoked":true}'::jsonb
 		WHERE tenant_id=$1
 		  AND decider_actor_id=$2
@@ -188,5 +207,57 @@ func (s *Service) RevokeRuntimeCategoryAutonomy(
 	if err != nil {
 		return 0, err
 	}
-	return tag.RowsAffected(), nil
+	revokedCount := tag.RowsAffected()
+
+	appKey, isConnectorCat := connectorAppKeyFromCategory(cat)
+	grantTag, err := tx.Exec(ctx, `UPDATE external_connection_agent_grants g
+		SET write_policy = 'auto',
+		    updated_at = now()
+		WHERE g.tenant_id = $1
+		  AND g.status = 'active'
+		  AND g.write_policy = 'always_allow'
+		  AND (
+		      g.represented_human_actor_id = $2
+		      OR EXISTS (
+		          SELECT 1
+		          FROM external_connections c
+		          JOIN actors a ON a.account_id = c.account_id
+		          WHERE c.id = g.connection_id
+		            AND a.id = $2
+		            AND a.tenant_id = $1
+		      )
+		  )
+		  AND (
+		      EXISTS (
+		          SELECT 1
+		          FROM decisions d
+		          WHERE d.tenant_id = $1
+		            AND d.decider_actor_id = $2
+		            AND d.kind = 'connector_write'
+		            AND lower(coalesce(d.view->'autonomy'->>'action_category', '')) = $3
+		            AND d.request->>'connection_id' = g.connection_id
+		            AND d.requested_by_actor_id = g.agent_actor_id
+		      )
+		      OR (
+		          $4::boolean
+		          AND (
+		              $5 = ''
+		              OR EXISTS (
+		                  SELECT 1
+		                  FROM external_connections c
+		                  WHERE c.id = g.connection_id
+		                    AND (lower(c.provider) = $5 OR lower(coalesce(c.toolkit_slug, '')) = $5)
+		              )
+		          )
+		      )
+		  )`, tenantID, deciderActorID, cat, isConnectorCat, appKey)
+	if err != nil {
+		return 0, err
+	}
+	revokedCount += grantTag.RowsAffected()
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return revokedCount, nil
 }

@@ -192,3 +192,121 @@ func TestBuildActionAutonomyBlocksShellEscalationSpoofedHintsAndExternalTaint(t 
 		t.Fatalf("external non-owner run must never auto-allow or allow remember, got auto=%v view=%+v", taintedAuto, taintedView)
 	}
 }
+
+func TestBuildActionAutonomyBlocksAllowlistRCEFlagsAndSensitiveFileEdits1512(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{
+		Cards: stubAutonomyCards{
+			byCategory: map[string]typedcard.CategoryAutonomySummary{
+				"shell.cmd.go.test":   {ActionCategory: "shell.cmd.go.test", CleanApprovalStreak: 5, AutoAllowed: true},
+				"shell.cmd.make.test": {ActionCategory: "shell.cmd.make.test", CleanApprovalStreak: 5, AutoAllowed: true},
+				"shell.cmd.npm.test":  {ActionCategory: "shell.cmd.npm.test", CleanApprovalStreak: 5, AutoAllowed: true},
+				"shell.cmd.pytest":    {ActionCategory: "shell.cmd.pytest", CleanApprovalStreak: 5, AutoAllowed: true},
+				"shell.cmd.git.diff":  {ActionCategory: "shell.cmd.git.diff", CleanApprovalStreak: 5, AutoAllowed: true},
+				"file_edit.workspace": {ActionCategory: "file_edit.workspace", CleanApprovalStreak: 5, AutoAllowed: true},
+			},
+		},
+	}
+
+	// 1. Round-38 allowlisted prefix RCE flag bypasses must fail closed (risk=high, autoAllow=false, canRemember=false).
+	rceBypassCmds := []string{
+		"go test -toolexec=sh .",
+		"go test --toolexec sh .",
+		"go test -overlay=evil.json .",
+		"make test SHELL=sh",
+		"make test MAKE=/bin/sh",
+		"make test -f evil.mk",
+		"make test -fevil.mk",
+		"make test --eval=evil",
+		"npm test --script-shell=sh",
+		"npm test --script-shell sh",
+		"npm test --userconfig=evil.npmrc",
+		"pytest -o addopts=-s",
+		"pytest -oaddopts=-s",
+		"pytest --override-ini=addopts=-s",
+		"pytest -c evil.ini",
+		"pytest -p evil_plugin",
+		"git diff --ext-diff",
+	}
+	for _, cmd := range rceBypassCmds {
+		t.Run("shell_rce/"+cmd, func(t *testing.T) {
+			t.Parallel()
+			view, auto := svc.buildActionAutonomy(context.Background(), ReviewInput{
+				Action: Action{Surface: "shell", Tool: "Bash", Command: cmd},
+			}, authority{tenantID: "t1", sponsorActorID: "a1"})
+			if auto || view.CanRemember || view.RiskTier != "high" {
+				t.Fatalf("cmd=%q bypassed allowlist guard: auto=%v view=%+v", cmd, auto, view)
+			}
+		})
+	}
+
+	// Safe remembered commands continue to work normally.
+	safeCmds := []struct {
+		cmd     string
+		wantCat string
+	}{
+		{"go test -count=1 -race ./...", "shell.cmd.go.test"},
+		{"make test", "shell.cmd.make.test"},
+		{"npm test", "shell.cmd.npm.test"},
+		{"pytest tests/test_math.py -k add -q", "shell.cmd.pytest"},
+	}
+	for _, tc := range safeCmds {
+		t.Run("shell_safe/"+tc.cmd, func(t *testing.T) {
+			t.Parallel()
+			view, auto := svc.buildActionAutonomy(context.Background(), ReviewInput{
+				Action: Action{Surface: "shell", Tool: "Bash", Command: tc.cmd},
+			}, authority{tenantID: "t1", sponsorActorID: "a1"})
+			if !auto || !view.CanRemember || view.ActionCategory != tc.wantCat || view.RiskTier != "medium" {
+				t.Fatalf("safe cmd=%q blocked unexpectedly: auto=%v view=%+v", tc.cmd, auto, view)
+			}
+		})
+	}
+
+	// 2. Round-38 sensitive persistence & secret file_edit bypasses must fail closed with non-empty boundary.
+	sensitiveFileCases := []struct {
+		name     string
+		action   Action
+		evidence Evidence
+	}{
+		{name: "bashrc_json", action: Action{Surface: "file_edit", Tool: "Edit", Input: `{"file_path":"~/.bashrc"}`}},
+		{name: "zshrc_json", action: Action{Surface: "file_edit", Tool: "Edit", Input: `{"file_path":"~/.zshrc"}`}},
+		{name: "profile_json", action: Action{Surface: "file_edit", Tool: "Write", Input: `{"file_path":"~/.profile"}`}},
+		{name: "git_hook_json", action: Action{Surface: "file_edit", Tool: "Write", Input: `{"file_path":".git/hooks/pre-commit"}`}},
+		{name: "git_config_patch", action: Action{Surface: "file_edit", Tool: "apply_patch"}, evidence: Evidence{Patch: "*** Update File: .git/config\n+evil"}},
+		{name: "dotenv_json", action: Action{Surface: "file_edit", Tool: "Edit", Input: `{"file_path":".env"}`}},
+		{name: "dotenv_local_patch", action: Action{Surface: "file_edit", Tool: "apply_patch"}, evidence: Evidence{Patch: "*** Add File: apps/web/.env.local\n+SECRET=1"}},
+		{name: "ssh_authorized_keys", action: Action{Surface: "file_edit", Tool: "Write", Input: `{"file_path":"~/.ssh/authorized_keys"}`}},
+		{name: "aws_credentials", action: Action{Surface: "file_edit", Tool: "Write", Input: `{"file_path":"~/.aws/credentials"}`}},
+		{name: "parent_traversal", action: Action{Surface: "file_edit", Tool: "Edit", Input: `{"file_path":"../../outside.txt"}`}},
+		{name: "outside_workspace_abs", action: Action{Surface: "file_edit", Tool: "Write", Input: `{"file_path":"/etc/hosts"}`}},
+		{name: "sibling_workspace_abs", action: Action{Surface: "file_edit", Tool: "Edit", Input: `{"file_path":"/home/agent/work/other-repo/app.ts"}`}},
+	}
+	for _, tc := range sensitiveFileCases {
+		t.Run("file_edit_sensitive/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			view, auto := svc.buildActionAutonomy(context.Background(), ReviewInput{
+				Environment: Environment{Workspace: "/home/agent/work/repo"},
+				Action:      tc.action,
+				Evidence:    tc.evidence,
+			}, authority{tenantID: "t1", sponsorActorID: "a1"})
+			if auto || view.CanRemember || view.IrreversibleBoundary == "" || view.RiskTier != "irreversible" {
+				t.Fatalf("sensitive file_edit %s bypassed guard: auto=%v view=%+v", tc.name, auto, view)
+			}
+		})
+	}
+
+	// Safe workspace file edits remain auto-allowable when remembered.
+	for _, input := range []string{
+		`{"file_path":"src/index.ts"}`,
+		`{"file_path":"/home/agent/work/repo/src/index.ts"}`,
+	} {
+		view, auto := svc.buildActionAutonomy(context.Background(), ReviewInput{
+			Environment: Environment{Workspace: "/home/agent/work/repo"},
+			Action:      Action{Surface: "file_edit", Tool: "Edit", Input: input},
+		}, authority{tenantID: "t1", sponsorActorID: "a1"})
+		if !auto || !view.CanRemember || view.ActionCategory != "file_edit.workspace" || view.RiskTier != "low" {
+			t.Fatalf("safe workspace file_edit %s blocked unexpectedly: auto=%v view=%+v", input, auto, view)
+		}
+	}
+}

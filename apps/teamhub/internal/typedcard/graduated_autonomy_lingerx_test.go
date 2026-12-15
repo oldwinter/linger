@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestValidateRememberForRuntimePermissionRespectsIrreversibleAndEnterpriseLocks(t *testing.T) {
@@ -100,5 +104,85 @@ func TestRuntimeCategoryAutonomyRejectsNULAndControlBytes(t *testing.T) {
 	}
 	if _, err := svc.RevokeRuntimeCategoryAutonomy(context.Background(), "t1", "a1", "shell.cmd.pnpm.test"); err != nil {
 		t.Fatalf("valid revoke failed: %v", err)
+	}
+}
+
+func TestConnectorAppKeyFromCategory1512(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		cat    string
+		appKey string
+		isConn bool
+	}{
+		{"connected_app.notion.workspace_write", "notion", true},
+		{"connected_app.github.workspace_write", "github", true},
+		{"connected_app.workspace_write", "", true},
+		{"shell.cmd.pnpm.test", "", false},
+		{"file_edit.workspace", "", false},
+	}
+	for _, tc := range cases {
+		gotKey, gotIsConn := connectorAppKeyFromCategory(tc.cat)
+		if gotKey != tc.appKey || gotIsConn != tc.isConn {
+			t.Fatalf("connectorAppKeyFromCategory(%q) = (%q, %v), want (%q, %v)", tc.cat, gotKey, gotIsConn, tc.appKey, tc.isConn)
+		}
+	}
+}
+
+func TestRevokeRuntimeCategoryAutonomyResetsConnectorWritePolicyPostgres1512(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dbURL == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	tenantID := "ten_1512_" + suffix
+	accID := "acc_1512_" + suffix
+	humanID := "act_1512_h_" + suffix
+	agentID := "act_1512_a_" + suffix
+	connID := "conn_1512_" + suffix
+	grantID := "grant_1512_" + suffix
+
+	t.Cleanup(func() {
+		cleanCtx := context.Background()
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM external_connection_agent_grants WHERE id = $1`, grantID)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM external_connections WHERE id = $1`, connID)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM actors WHERE tenant_id = $1`, tenantID)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM accounts WHERE id = $1`, accID)
+	})
+
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO accounts(id, email, password_hash) VALUES ($1, $2, 'hash')`, []any{accID, "u1512_" + suffix + "@example.com"}},
+		{`INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle) VALUES ($1, $3, 'human', 'Alice', $2, NULL), ($4, $3, 'agent', 'Bot', NULL, $5)`, []any{humanID, accID, tenantID, agentID, "bot1512_" + suffix}},
+		{`INSERT INTO external_connections(id, account_id, provider, upstream_connection_id, status, toolkit_slug, default_write_policy) VALUES ($1, $2, 'notion', $3, 'active', 'notion', 'auto')`, []any{connID, accID, "up_" + suffix}},
+		{`INSERT INTO external_connection_agent_grants(id, connection_id, tenant_id, agent_actor_id, represented_human_actor_id, status, write_policy) VALUES ($1, $2, $3, $4, $5, 'active', 'always_allow')`, []any{grantID, connID, tenantID, agentID, humanID}},
+	} {
+		if _, err := pool.Exec(ctx, stmt.sql, stmt.args...); err != nil {
+			t.Fatalf("seed SQL %q: %v", stmt.sql, err)
+		}
+	}
+
+	svc := New(pool)
+	revoked, err := svc.RevokeRuntimeCategoryAutonomy(ctx, tenantID, humanID, "connected_app.notion.workspace_write")
+	if err != nil {
+		t.Fatalf("RevokeRuntimeCategoryAutonomy: %v", err)
+	}
+	if revoked < 1 {
+		t.Fatalf("expected revoked >= 1, got %d", revoked)
+	}
+	var policy string
+	if err := pool.QueryRow(ctx, `SELECT write_policy FROM external_connection_agent_grants WHERE id = $1`, grantID).Scan(&policy); err != nil {
+		t.Fatalf("query write_policy: %v", err)
+	}
+	if policy != "auto" {
+		t.Fatalf("external_connection_agent_grants.write_policy = %q, want auto", policy)
 	}
 }

@@ -206,14 +206,16 @@ func (s *Service) GetInbox(
 	if err != nil {
 		return Inbox{}, err
 	}
-	trackingRows, err := queries.ListDueTrackingItemsForHuman(ctx, store.ListDueTrackingItemsForHumanParams{
-		CallerActorID:  actor.ID,
-		TenantID:       tenantID,
-		DueBefore:      dueBeforeTS,
-		IncludeSnoozed: includeSnoozed,
-		Now:            nowTS,
-		PageLimit:      limit,
-	})
+	trackingRows, err := listDueTrackingItemsForHumanWithRevision(
+		ctx,
+		s.pool,
+		actor.ID,
+		tenantID,
+		dueBeforeTS,
+		nowTS,
+		includeSnoozed,
+		limit,
+	)
 	if err != nil {
 		return Inbox{}, err
 	}

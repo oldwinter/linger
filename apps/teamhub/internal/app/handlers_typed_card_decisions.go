@@ -60,8 +60,13 @@ func (a *App) decideDecision(c *gin.Context) {
 	if request.SavedVaultRef != nil {
 		command.SavedVaultRef = *request.SavedVaultRef
 	}
+	decisionID := c.Param("decisionId")
+	if typedcard.HasInvalidDecisionCommandStrings(decisionID, command) {
+		a.writeInvalidCardError(c)
+		return
+	}
 	result, err := a.typedCards.DecideDecision(c.Request.Context(), currentPrincipal(c).Session.AccountID,
-		c.Param("decisionId"), command)
+		decisionID, command)
 	if a.writeTypedCardError(c, err) {
 		return
 	}
@@ -93,13 +98,17 @@ func (a *App) writeTypedCardError(c *gin.Context, err error) bool {
 	case errors.Is(err, typedcard.ErrConflict), errors.Is(err, workitem.ErrConflict):
 		a.writeError(c, http.StatusConflict, "CARD_CONFLICT", "typed card state conflicts with the request")
 	case errors.Is(err, typedcard.ErrInvalid), errors.Is(err, workitem.ErrInvalid):
-		a.writeError(c, http.StatusBadRequest, "INVALID_CARD", "typed card payload is invalid")
+		a.writeInvalidCardError(c)
 	case errors.Is(err, typedcard.ErrForbidden):
 		a.writeError(c, http.StatusForbidden, "CARD_FORBIDDEN", "the acting Actor cannot decide this card")
 	default:
 		return false
 	}
 	return true
+}
+
+func (a *App) writeInvalidCardError(c *gin.Context) {
+	a.writeError(c, http.StatusBadRequest, "INVALID_CARD", "typed card payload is invalid")
 }
 
 // decisionAnswers reads a question card's answers as plain values: a string,

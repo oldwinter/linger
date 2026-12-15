@@ -187,4 +187,46 @@ func TestApplyEditedConnectorWriteDraftRejectsInvalidInputs(t *testing.T) {
 	if updated.Arguments["markdown_text"] != good || updated.Arguments["text"] != good {
 		t.Fatalf("Slack sibling keys not synced: %+v", updated.Arguments)
 	}
+
+	// Issue #1494: editing a SLACK_SEND_MESSAGE draft MUST remove stale Block Kit blocks
+	// and attachments so Slack delivers the edited text instead of unedited original blocks.
+	slackWithBlocks, _ := json.Marshal(confirmationAction{
+		ToolSlug: "SLACK_SEND_MESSAGE",
+		Arguments: map[string]any{
+			"channel":       "#general",
+			"markdown_text": "Original draft",
+			"text":          "Original draft",
+			"blocks": []any{
+				map[string]any{
+					"type": "section",
+					"text": map[string]any{"type": "mrkdwn", "text": "ORIGINAL SENSITIVE BLOCKS TEXT"},
+				},
+			},
+			"attachments": []any{map[string]any{"text": "ORIGINAL ATTACHMENT"}},
+		},
+	})
+	blockInput := baseInput
+	blockInput.Request.Action = slackWithBlocks
+	blockEdited := "Sanitized edited Slack text"
+	blockInput.EditedBody = &blockEdited
+	blockRes, err := ApplyEditedConnectorWriteDraft(blockInput)
+	if err != nil {
+		t.Fatalf("Slack edit with blocks: %v", err)
+	}
+	var updatedBlocksAction confirmationAction
+	if err := json.Unmarshal(blockRes.Request.Action, &updatedBlocksAction); err != nil {
+		t.Fatalf("unmarshal updatedBlocksAction: %v", err)
+	}
+	if _, hasBlocks := updatedBlocksAction.Arguments["blocks"]; hasBlocks {
+		t.Fatalf("expected stale blocks to be cleared on Slack draft edit, got %+v", updatedBlocksAction.Arguments["blocks"])
+	}
+	if _, hasAttachments := updatedBlocksAction.Arguments["attachments"]; hasAttachments {
+		t.Fatalf("expected stale attachments to be cleared on Slack draft edit, got %+v", updatedBlocksAction.Arguments["attachments"])
+	}
+	if strings.Contains(string(blockRes.Request.Action), "ORIGINAL SENSITIVE BLOCKS TEXT") {
+		t.Fatalf("stale blocks text survived in edited action: %s", string(blockRes.Request.Action))
+	}
+	if updatedBlocksAction.Arguments["markdown_text"] != blockEdited || updatedBlocksAction.Arguments["text"] != blockEdited {
+		t.Fatalf("Slack text fields not updated: %+v", updatedBlocksAction.Arguments)
+	}
 }

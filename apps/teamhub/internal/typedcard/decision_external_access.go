@@ -152,6 +152,10 @@ func (s *Service) OpenExternalAccessRequest(
 	if err != nil {
 		return CreateResult{}, err
 	}
+	requestJSON, _, err = sealDecisionRequestEnvelope(DecisionKindExternalAccessRequest, viewJSON, requestJSON, TriggerSourceForeground)
+	if err != nil {
+		return CreateResult{}, err
+	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

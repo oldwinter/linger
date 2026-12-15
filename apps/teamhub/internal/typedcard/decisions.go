@@ -459,6 +459,7 @@ type DecisionAnswerCommand struct {
 	EditedBody            *string
 	EditedSubject         *string
 	ViaEmojiReaction      bool
+	ViaIMChannel          bool
 }
 
 // decisionAnswer is the stored answer. Backend is the web search backend
@@ -481,6 +482,9 @@ type decisionAnswer struct {
 // normalizeDecisionAnswer checks an answer against its kind and names the
 // status it records.
 func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCommand) (decisionAnswer, string, error) {
+	if HasInvalidDecisionCommandStrings("", command) {
+		return decisionAnswer{}, "", ErrInvalid
+	}
 	command.Comment = strings.TrimSpace(command.Comment)
 	if utf8.RuneCountInString(command.Comment) > 10000 ||
 		kind != DecisionKindQuestion && len(command.Answers) > 0 ||
@@ -640,7 +644,7 @@ func (s *Service) DecideDecisionWithTxGuard(
 	if strings.TrimSpace(accountID) == "" {
 		return CreateResult{}, ErrForbidden
 	}
-	if strings.TrimSpace(decisionID) == "" || command.ExpectedVersion < 1 {
+	if strings.TrimSpace(decisionID) == "" || command.ExpectedVersion < 1 || HasInvalidDecisionCommandStrings(decisionID, command) {
 		return CreateResult{}, ErrInvalid
 	}
 	if command.Decision == "skipped" && s.browserConnectionSkipper() != nil {

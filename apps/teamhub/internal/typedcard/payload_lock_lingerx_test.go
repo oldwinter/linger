@@ -345,6 +345,22 @@ func TestEmojiReactionNormalizationBlocksCliActionAndRequiresDigest(t *testing.T
 	}); err != nil || status != "approved" {
 		t.Fatalf("emoji approve with digest: status=%q err=%v", status, err)
 	}
+
+	// Tier C CLI action cannot be approved via ANY IM channel source (even text_reply / omitted source).
+	if _, _, err := normalizeDecisionAnswer(DecisionKindCliActionConfirmation, nil, DecisionAnswerCommand{
+		Decision:     "approve",
+		ViaIMChannel: true,
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("IM channel approve on cli_action_confirmation = %v, want ErrForbidden", err)
+	}
+
+	// IM channel approve on payload-locked kind without payload_digest fails closed.
+	if _, _, err := normalizeDecisionAnswer(DecisionKindConnectorWrite, nil, DecisionAnswerCommand{
+		Decision:     "approve",
+		ViaIMChannel: true,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("IM channel approve without digest = %v, want ErrInvalid", err)
+	}
 }
 
 func TestEncodeDecisionCardProjectsPayloadDigestAndTriggerSource(t *testing.T) {
@@ -399,4 +415,142 @@ type visibilityLookupFakeTx struct {
 
 func (f *visibilityLookupFakeTx) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row {
 	return fakeRow{vals: []any{f.visibilityKind}}
+}
+
+func TestPayloadHashLockHardening1494(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing or malformed payload_digest fails closed and blocks DecideDecision", func(t *testing.T) {
+		t.Parallel()
+		viewJSON, _ := json.Marshal(ConnectorWriteView{
+			Kind:         "message",
+			App:          "gmail",
+			Title:        "Send email",
+			Tool:         "GMAIL_SEND_EMAIL",
+			Input:        `{"body":"hello"}`,
+			EditableBody: true,
+			Message:      &ConnectorWriteMessage{To: []string{"bob@example.com"}, Body: "hello", Format: "text"},
+		})
+		for _, tc := range []struct {
+			name string
+			req  string
+		}{
+			{"missing_digest", `{"connection_id":"conn_1","action_digest":"sha256:1","action":{"tool_slug":"GMAIL_SEND_EMAIL"}}`},
+			{"empty_digest", `{"connection_id":"conn_1","action_digest":"sha256:1","payload_digest":"","action":{"tool_slug":"GMAIL_SEND_EMAIL"}}`},
+			{"corrupted_digest", `{"connection_id":"conn_1","action_digest":"sha256:1","payload_digest":"not-a-valid-sha256","action":{"tool_slug":"GMAIL_SEND_EMAIL"}}`},
+			{"non_string_digest", `{"connection_id":"conn_1","action_digest":"sha256:1","payload_digest":12345,"action":{"tool_slug":"GMAIL_SEND_EMAIL"}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if err := VerifyDecisionPayloadLock(DecisionKindConnectorWrite, viewJSON, []byte(tc.req), nil); !errors.Is(err, ErrPayloadDigestMismatch) {
+					t.Fatalf("%s: VerifyDecisionPayloadLock err=%v, want ErrPayloadDigestMismatch", tc.name, err)
+				}
+				db := newLockOrderFakeDB(t, &fakeDecisionState{
+					id:               "dec_corrupt",
+					tenantID:         "tenant_acme",
+					roomID:           "room_1",
+					messageID:        "msg_1",
+					kind:             DecisionKindConnectorWrite,
+					requestedByID:    "actor_nova",
+					deciderID:        "actor_alice",
+					deciderAccountID: "account_alice",
+					agentMgmtID:      "agent_nova",
+					status:           "pending",
+					cardVersion:      1,
+					roomLive:         true,
+					request:          []byte(tc.req),
+					view:             viewJSON,
+				})
+				svc := &Service{txBeginner: db.begin}
+				if _, err := svc.DecideDecision(t.Context(), "account_alice", "dec_corrupt", DecisionAnswerCommand{
+					ExpectedVersion: 1,
+					Decision:        "approve",
+				}); !errors.Is(err, ErrPayloadDigestMismatch) {
+					t.Fatalf("%s: DecideDecision err=%v, want ErrPayloadDigestMismatch", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("connector_write digest covers CanRemember, EditableBody, and ActionDigest", func(t *testing.T) {
+		t.Parallel()
+		baseView := ConnectorWriteView{
+			Kind:         "message",
+			App:          "slack",
+			Title:        "Post",
+			Tool:         "SLACK_SEND_MESSAGE",
+			Input:        `{"text":"hi"}`,
+			CanRemember:  false,
+			EditableBody: false,
+			Message:      &ConnectorWriteMessage{Body: "hi", Format: "markdown"},
+		}
+		baseReq := []byte(`{"connection_id":"conn_1","action_digest":"sha256:orig","action":{"tool_slug":"SLACK_SEND_MESSAGE"}}`)
+		baseViewJSON, _ := json.Marshal(baseView)
+		baseDigest, err := ComputeDecisionPayloadDigest(DecisionKindConnectorWrite, baseViewJSON, baseReq)
+		if err != nil {
+			t.Fatalf("base digest: %v", err)
+		}
+
+		vRemember := baseView
+		vRemember.CanRemember = true
+		vRememberJSON, _ := json.Marshal(vRemember)
+		dRemember, _ := ComputeDecisionPayloadDigest(DecisionKindConnectorWrite, vRememberJSON, baseReq)
+		if dRemember == baseDigest {
+			t.Fatal("connector_write digest ignored CanRemember")
+		}
+
+		vEditable := baseView
+		vEditable.EditableBody = true
+		vEditableJSON, _ := json.Marshal(vEditable)
+		dEditable, _ := ComputeDecisionPayloadDigest(DecisionKindConnectorWrite, vEditableJSON, baseReq)
+		if dEditable == baseDigest {
+			t.Fatal("connector_write digest ignored EditableBody")
+		}
+
+		reqDiffActionDigest := []byte(`{"connection_id":"conn_1","action_digest":"sha256:tampered","action":{"tool_slug":"SLACK_SEND_MESSAGE"}}`)
+		dActionDigest, _ := ComputeDecisionPayloadDigest(DecisionKindConnectorWrite, baseViewJSON, reqDiffActionDigest)
+		if dActionDigest == baseDigest {
+			t.Fatal("connector_write digest ignored ActionDigest")
+		}
+	})
+
+	t.Run("runtime_permission digest covers runtime.execution_run_ref", func(t *testing.T) {
+		t.Parallel()
+		viewJSON, _ := json.Marshal(RuntimePermissionCard{
+			Kind:        "gui",
+			Title:       "Click OK",
+			Tool:        "computer",
+			Input:       `{"app":"Safari"}`,
+			ComputerApp: &RuntimePermissionComputerApp{BundleID: "com.apple.Safari", AppName: "Safari"},
+		})
+		reqA := []byte(`{"context_key":"room:r1","action_digest":"sha256:abc","runtime":{"execution_run_ref":"run_1"}}`)
+		reqB := []byte(`{"context_key":"room:r1","action_digest":"sha256:abc","runtime":{"execution_run_ref":"run_2"}}`)
+		digA, err := ComputeDecisionPayloadDigest(DecisionKindRuntimePermission, viewJSON, reqA)
+		if err != nil {
+			t.Fatalf("digA: %v", err)
+		}
+		digB, err := ComputeDecisionPayloadDigest(DecisionKindRuntimePermission, viewJSON, reqB)
+		if err != nil {
+			t.Fatalf("digB: %v", err)
+		}
+		if digA == digB {
+			t.Fatal("runtime_permission digest ignored runtime.execution_run_ref")
+		}
+	})
+
+	t.Run("external_access_request sealing and tamper detection", func(t *testing.T) {
+		t.Parallel()
+		reqJSON := []byte(`{"provider":"slack","workspace_id":"T1","external_user_id":"U1","agent_actor_id":"act_a"}`)
+		viewJSON := []byte(`{"prompt":"Allow U1?"}`)
+		if err := VerifyDecisionPayloadLock(DecisionKindExternalAccessRequest, viewJSON, reqJSON, nil); !errors.Is(err, ErrPayloadDigestMismatch) {
+			t.Fatalf("unsealed external_access_request err=%v, want ErrPayloadDigestMismatch", err)
+		}
+		sealed, digest, err := sealDecisionRequestEnvelope(DecisionKindExternalAccessRequest, viewJSON, reqJSON, TriggerSourceForeground)
+		if err != nil || !IsValidPayloadDigest(digest) {
+			t.Fatalf("seal external_access_request: digest=%q err=%v", digest, err)
+		}
+		if err := VerifyDecisionPayloadLock(DecisionKindExternalAccessRequest, viewJSON, sealed, nil); err != nil {
+			t.Fatalf("VerifyDecisionPayloadLock sealed external_access_request: %v", err)
+		}
+	})
 }

@@ -2,6 +2,7 @@ package teambot
 
 import (
 	"fmt"
+	"html"
 	"strings"
 	"sync"
 	"testing"
@@ -216,5 +217,76 @@ func TestHasDistinctiveIdentifierHintZeroFalseNegatives(t *testing.T) {
 		if reMatched != tc.wantMatch {
 			t.Fatalf("sample %q regex match=%v, want %v", tc.text, reMatched, tc.wantMatch)
 		}
+	}
+}
+
+func TestRedactAndAuditRedactsUnicodeWhitespaceAndHTMLNBSP1491(t *testing.T) {
+	t.Parallel()
+
+	secretPhrase := "project phoenix executive compensation review board"
+	corpora := []MemberPrivateCorpus{{
+		MemberAccountID: "acc_exec",
+		ChatBodies:      []string{"Strictly private: " + secretPhrase},
+	}}
+
+	cases := []struct {
+		name      string
+		candidate string
+	}{
+		{
+			name:      "nbsp_u00a0",
+			candidate: "Leak: project\u00a0phoenix\u00a0executive\u00a0compensation\u00a0review\u00a0board approved.",
+		},
+		{
+			name:      "ideographic_space_u3000",
+			candidate: "Leak: project\u3000phoenix\u3000executive\u3000compensation\u3000review\u3000board approved.",
+		},
+		{
+			name:      "mixed_unicode_spaces_and_case",
+			candidate: "Leak: Project\u00a0\u3000PHOENIX\u2009Executive\u00a0Compensation\u3000Review\u00a0Board!",
+		},
+		{
+			name:      "html_nbsp_unescaped_fragment",
+			candidate: html.UnescapeString("<p>Quarterly update: project&nbsp;phoenix&nbsp;executive&nbsp;compensation&nbsp;review&nbsp;board approved.</p>"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := EvaluatePublicChannelLeak(LeakGuardInput{
+				CandidateBody:  tc.candidate,
+				Mode:           LeakGuardRedactAndAudit,
+				PrivateCorpora: corpora,
+			})
+			if !res.Allowed || res.Action != LeakActionRedacted {
+				t.Fatalf("%s: expected Allowed=true Action=redacted, got %+v", tc.name, res)
+			}
+			if !strings.Contains(res.SanitizedBody, redactedPlaceholder) {
+				t.Fatalf("%s: expected redacted placeholder in %q", tc.name, res.SanitizedBody)
+			}
+			normSanitized := strings.ToLower(collapseSpaces(res.SanitizedBody))
+			if strings.Contains(normSanitized, "phoenix") || strings.Contains(normSanitized, "compensation") {
+				t.Fatalf("%s: secret leaked unredacted in sanitized body: %q", tc.name, res.SanitizedBody)
+			}
+		})
+	}
+
+	// Verify replaceCaseInsensitiveRegexFallback also matches \u00a0 and \u3000 (including Kelvin fold fallback).
+	fallbackIn := "Leak: \u212aey\u00a0secret\u3000phrase"
+	gotFast := replaceCaseInsensitive(fallbackIn, "key secret phrase", redactedPlaceholder)
+	gotRegex := replaceCaseInsensitiveRegexFallback(fallbackIn, "key secret phrase", redactedPlaceholder)
+	if !strings.Contains(gotFast, redactedPlaceholder) || strings.Contains(strings.ToLower(gotFast), "secret") {
+		t.Fatalf("replaceCaseInsensitive unicode whitespace fallback failed: %q", gotFast)
+	}
+	if gotFast != gotRegex {
+		t.Fatalf("fast=%q != regex=%q", gotFast, gotRegex)
+	}
+
+	// Post-redaction fail-closed check: raw HTML with &nbsp; entities around a secret
+	// must NOT pass redactedBodyCleared if raw entity form still unescapes to a secret.
+	rawHTMLWithEntities := "<p>Quarterly update: project&nbsp;phoenix&nbsp;executive&nbsp;compensation&nbsp;review&nbsp;board approved.</p>"
+	if redactedBodyCleared(LeakGuardInput{PrivateCorpora: corpora}, rawHTMLWithEntities) {
+		t.Fatal("redactedBodyCleared unexpectedly accepted unredacted HTML &nbsp; entity leak")
 	}
 }

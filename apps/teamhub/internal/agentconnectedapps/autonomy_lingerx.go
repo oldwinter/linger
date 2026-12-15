@@ -8,14 +8,28 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
+type skipAutonomyStreakQueryKey struct{}
+
+func withSkipAutonomyStreakQuery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipAutonomyStreakQueryKey{}, true)
+}
+
+func skipAutonomyStreakQuery(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(skipAutonomyStreakQueryKey{}).(bool)
+	return skip
+}
+
 func (s *Service) attachConnectorAutonomy(
 	ctx context.Context,
 	connection externalsource.AgentToolConnection,
 	action confirmationAction,
 	card *typedcard.ConnectorWriteView,
-) {
+) (enterpriseLocked, disableAutonomy bool) {
 	if card == nil {
-		return
+		return false, false
 	}
 	slugLower := strings.ToLower(strings.TrimSpace(action.ToolSlug))
 	appLower := strings.ToLower(strings.TrimSpace(connection.AppKey))
@@ -23,8 +37,8 @@ func (s *Service) attachConnectorAutonomy(
 		appLower = "app"
 	}
 
-	boundary := ""
 	riskTier := "medium"
+	boundary := ""
 	category := "connected_app." + appLower + ".workspace_write"
 
 	switch {
@@ -47,9 +61,7 @@ func (s *Service) attachConnectorAutonomy(
 	}
 
 	tenantID := routeTenantID(ctx)
-	enterpriseLocked := false
-	disableAutonomy := false
-	if s != nil && s.enterpriseAutoReviewLock != nil && tenantID != "" {
+	if s != nil && s.enterpriseAutoReviewLock != nil {
 		enterpriseLocked, disableAutonomy = s.enterpriseAutoReviewLock(ctx, tenantID, category)
 	}
 	locked := enterpriseLocked || disableAutonomy
@@ -58,7 +70,7 @@ func (s *Service) attachConnectorAutonomy(
 	}
 
 	streak := 0
-	if s != nil && s.pool != nil && tenantID != "" {
+	if !skipAutonomyStreakQuery(ctx) && s != nil && s.pool != nil && tenantID != "" {
 		deciderActorID := s.resolveConnectorDeciderActorID(ctx, tenantID, connection)
 		if deciderActorID != "" {
 			streak = s.queryCleanApprovalStreak(ctx, tenantID, deciderActorID, category)
@@ -78,6 +90,24 @@ func (s *Service) attachConnectorAutonomy(
 		ReviewEngine:         "deterministic_fallback",
 		LocalZeroEgress:      true,
 	}
+	return enterpriseLocked, disableAutonomy
+}
+
+func (s *Service) evaluateConnectorAutonomyBeforeExecute(
+	ctx context.Context,
+	connection externalsource.AgentToolConnection,
+	action confirmationAction,
+	canRemember bool,
+) (irreversible, enterpriseLocked, disableAutonomy bool) {
+	probe := &typedcard.ConnectorWriteView{CanRemember: canRemember}
+	enterpriseLocked, disableAutonomy = s.attachConnectorAutonomy(
+		withSkipAutonomyStreakQuery(ctx),
+		connection,
+		action,
+		probe,
+	)
+	irreversible = probe.Autonomy != nil && probe.Autonomy.IrreversibleBoundary != ""
+	return irreversible, enterpriseLocked, disableAutonomy
 }
 
 func (s *Service) resolveConnectorDeciderActorID(ctx context.Context, tenantID string, connection externalsource.AgentToolConnection) string {

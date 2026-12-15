@@ -842,6 +842,24 @@ func (s *Service) executeWithAttribution(
 		hold = true
 		canRemember = false
 	}
+	if tier != tierReadOnly {
+		irreversible, catLocked, disableAutonomy := s.evaluateConnectorAutonomyBeforeExecute(
+			ctx,
+			connection,
+			confirmationAction{ToolSlug: input.ToolSlug, ToolVersion: input.ToolVersion, Arguments: input.Arguments},
+			canRemember,
+		)
+		if irreversible {
+			hold = true
+			canRemember = false
+		}
+		if catLocked || disableAutonomy {
+			if catLocked || tier != tierDirectWrite || writePolicy == externalsource.WritePolicyAlwaysAllow {
+				hold = true
+			}
+			canRemember = false
+		}
+	}
 	if hold {
 		return s.prepareConfirmation(ctx, connection, confirmationAction{
 			ToolSlug: input.ToolSlug, ToolVersion: input.ToolVersion, Arguments: input.Arguments,

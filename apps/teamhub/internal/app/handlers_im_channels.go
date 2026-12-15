@@ -315,7 +315,13 @@ func (a *App) ingestInternalIMChannelInbound(c *gin.Context) {
 }
 
 func (a *App) getInternalIMChannelDecisionState(c *gin.Context) {
-	open, err := a.imChannels.CheckDecisionOpen(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"))
+	bindingID := c.Param("bindingId")
+	decisionID := c.Param("decisionId")
+	if typedcard.HasInvalidNULOrUTF8(bindingID) || typedcard.HasInvalidNULOrUTF8(decisionID) {
+		a.writeInvalidCardError(c)
+		return
+	}
+	open, err := a.imChannels.CheckDecisionOpen(c.Request.Context(), bindingID, decisionID)
 	if a.writeIMChannelError(c, "check IM channel decision state", err) {
 		return
 	}
@@ -323,6 +329,12 @@ func (a *App) getInternalIMChannelDecisionState(c *gin.Context) {
 }
 
 func (a *App) decideInternalIMChannelDecision(c *gin.Context) {
+	bindingID := c.Param("bindingId")
+	decisionID := c.Param("decisionId")
+	if typedcard.HasInvalidNULOrUTF8(bindingID) || typedcard.HasInvalidNULOrUTF8(decisionID) {
+		a.writeInvalidCardError(c)
+		return
+	}
 	var request teamhubinternal.InternalIMChannelDecisionRequest
 	if err := decodeJSON(c, &request); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "IM channel decision request is invalid")
@@ -345,16 +357,15 @@ func (a *App) decideInternalIMChannelDecision(c *gin.Context) {
 	if request.Source != nil {
 		source = strings.TrimSpace(string(*request.Source))
 	}
-	var err error
-	if source != "" || cmd.ExpectedPayloadDigest != "" {
-		err = a.imChannels.DecideCardVerified(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"), imchannel.VerifiedDecisionInput{
-			SenderExternalID: senderExternalID,
-			Source:           source,
-			Command:          cmd,
-		})
-	} else {
-		err = a.imChannels.DecideCard(c.Request.Context(), c.Param("bindingId"), c.Param("decisionId"), senderExternalID, cmd)
+	if typedcard.HasInvalidNULOrUTF8(senderExternalID) || typedcard.HasInvalidNULOrUTF8(source) || typedcard.HasInvalidDecisionCommandStrings(decisionID, cmd) {
+		a.writeInvalidCardError(c)
+		return
 	}
+	err := a.imChannels.DecideCardVerified(c.Request.Context(), bindingID, decisionID, imchannel.VerifiedDecisionInput{
+		SenderExternalID: senderExternalID,
+		Source:           source,
+		Command:          cmd,
+	})
 	if a.writeIMChannelError(c, "decide IM channel card", err) {
 		return
 	}

@@ -809,6 +809,15 @@ export async function deliverChannelEvent(
   const sendAuth: OutboundSendAuth = { ctx, eventRoomId };
   const startChunk = progress ? progress.sentChunks : 0;
   let lastExternalMessageId: string | undefined;
+  const outboundExternalMessageIds: string[] = [];
+  const recordOutboundMessageId = (id: string | undefined): void => {
+    const trimmed = id?.trim();
+    if (!trimmed) return;
+    lastExternalMessageId = trimmed;
+    if (!outboundExternalMessageIds.includes(trimmed)) {
+      outboundExternalMessageIds.push(trimmed);
+    }
+  };
   if (!skipCardSend) {
     for (let i = startChunk; i < chunks.length; i += 1) {
       if (nextPendingCard && (i >= firstCardChunkIndex || i === startChunk)) {
@@ -831,7 +840,7 @@ export async function deliverChannelEvent(
         return reportFailureAndPause(outcome);
       }
       if (outcome.externalMessageId) {
-        lastExternalMessageId = outcome.externalMessageId;
+        recordOutboundMessageId(outcome.externalMessageId);
       }
       mergeAdapterStatePatch(stripActiveCardRef(outcome.adapterStatePatch));
       if (progress) {
@@ -888,7 +897,7 @@ export async function deliverChannelEvent(
       return reportFailureAndPause(cardOutcome);
     }
     if (cardOutcome.externalMessageId) {
-      lastExternalMessageId = cardOutcome.externalMessageId;
+      recordOutboundMessageId(cardOutcome.externalMessageId);
     }
     if (cardOutcome.sentAtMs !== undefined) {
       nextPendingCard = {
@@ -927,9 +936,17 @@ export async function deliverChannelEvent(
     runner.outboundProgress = progress;
   }
 
-  if (nextPendingCard && lastExternalMessageId) {
+  if (
+    nextPendingCard &&
+    (lastExternalMessageId || outboundExternalMessageIds.length > 0)
+  ) {
     nextPendingCard = attachPendingApprovalReactionMeta(nextPendingCard, {
-      outboundExternalMessageId: lastExternalMessageId,
+      ...(lastExternalMessageId
+        ? { outboundExternalMessageId: lastExternalMessageId }
+        : {}),
+      ...(outboundExternalMessageIds.length > 0
+        ? { outboundExternalMessageIds }
+        : {}),
     });
   }
 

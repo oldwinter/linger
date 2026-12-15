@@ -1,9 +1,11 @@
 package needsyouinbox
 
 import (
+	"context"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -22,6 +24,7 @@ type TrackingItemEntry struct {
 	DueAt        time.Time
 	DueText      *string
 	SourceRef    string
+	Revision     int64
 	Overdue      bool
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
@@ -29,8 +32,89 @@ type TrackingItemEntry struct {
 	Snoozed      bool
 }
 
+type dueTrackingItemRow struct {
+	ID           string
+	Kind         string
+	Content      string
+	DueAt        pgtype.Timestamptz
+	DueText      pgtype.Text
+	SourceRef    string
+	Revision     int64
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
+	SnoozedUntil pgtype.Timestamptz
+}
+
+func listDueTrackingItemsForHumanWithRevision(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	callerActorID, tenantID string,
+	dueBefore, now pgtype.Timestamptz,
+	includeSnoozed bool,
+	pageLimit int32,
+) ([]dueTrackingItemRow, error) {
+	rows, err := pool.Query(ctx, `
+SELECT ti.id,
+       ti.kind,
+       ti.content,
+       ti.due_at,
+       ti.due_text,
+       ti.source_ref,
+       ti.revision,
+       ti.created_at,
+       ti.updated_at,
+       snooze.snoozed_until
+FROM memory_index.tracking_items ti
+LEFT JOIN needs_you_inbox_snoozes snooze
+  ON snooze.tenant_id = ti.tenant_id
+ AND snooze.actor_id = $1::text
+ AND snooze.item_kind = 'tracking_item'
+ AND snooze.item_id = ti.id
+WHERE ti.tenant_id = $2::text
+  AND ti.owner_actor_id = $1::text
+  AND ti.status = 'open'
+  AND ti.due_at IS NOT NULL
+  AND ti.due_at <= $3::timestamptz
+  AND (
+      $4::boolean
+      OR snooze.snoozed_until IS NULL
+      OR snooze.snoozed_until <= $5::timestamptz
+  )
+ORDER BY ti.due_at ASC, ti.id ASC
+LIMIT $6::int`,
+		callerActorID, tenantID, dueBefore, includeSnoozed, now, pageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]dueTrackingItemRow, 0)
+	for rows.Next() {
+		var r dueTrackingItemRow
+		if err := rows.Scan(
+			&r.ID,
+			&r.Kind,
+			&r.Content,
+			&r.DueAt,
+			&r.DueText,
+			&r.SourceRef,
+			&r.Revision,
+			&r.CreatedAt,
+			&r.UpdatedAt,
+			&r.SnoozedUntil,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func buildTrackingItemEntries(
-	rows []store.ListDueTrackingItemsForHumanRow,
+	rows []dueTrackingItemRow,
 	now time.Time,
 	includeSnoozed bool,
 ) []TrackingItemEntry {
@@ -46,6 +130,10 @@ func buildTrackingItemEntries(
 			dueText = &val
 		}
 		dueAt := row.DueAt.Time.UTC()
+		rev := row.Revision
+		if rev < 1 {
+			rev = 1
+		}
 		entries = append(entries, TrackingItemEntry{
 			ID:           row.ID,
 			Kind:         row.Kind,
@@ -53,6 +141,7 @@ func buildTrackingItemEntries(
 			DueAt:        dueAt,
 			DueText:      dueText,
 			SourceRef:    row.SourceRef,
+			Revision:     rev,
 			Overdue:      !dueAt.After(now),
 			CreatedAt:    row.CreatedAt.Time.UTC(),
 			UpdatedAt:    row.UpdatedAt.Time.UTC(),

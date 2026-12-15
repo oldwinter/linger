@@ -249,6 +249,7 @@ describe("ChannelSupervisor", () => {
           decision: "submit",
           answers: { q1: "opt_tyo", q2: "7 days" },
           sender_external_id: "u@im.wechat",
+          source: "text_reply",
         },
       },
     ]);
@@ -1510,15 +1511,15 @@ describe("ChannelSupervisor", () => {
     // Answer Q1 and Q2 so both external IDs are persisted in handledExternalIds.
     const q1Persisted = await adapter.ctx!.onInbound({
       externalId: "ext_q1",
-      senderExternalId: "u1@im.wechat",
+      senderExternalId: "u@im.wechat",
       text: "1",
       receivedAtMs: Date.now(),
-      adapterStatePatch: { remote_user_id: "u1@im.wechat" },
+      adapterStatePatch: { remote_user_id: "u@im.wechat" },
     });
     expect(q1Persisted).toBe(true);
     const q2Persisted = await adapter.ctx!.onInbound({
       externalId: "ext_q2",
-      senderExternalId: "u1@im.wechat",
+      senderExternalId: "u@im.wechat",
       text: "1",
       receivedAtMs: Date.now(),
     });
@@ -1529,8 +1530,7 @@ describe("ChannelSupervisor", () => {
       .at(-1);
     expect(savedQ3Card?.handledExternalIds).toEqual(["ext_q1", "ext_q2"]);
 
-    // Simulate process restart loading persisted pending_card with handledExternalIds:
-    // replaying ext_q1 must be skipped instead of answering Q3.
+    // Restart with persisted handledExternalIds; replaying ext_q1 skips Q3.
     await supervisor.stop();
     const restartedAdapter = new FakeAdapter();
     const restartedSupervisor = new ChannelSupervisor({
@@ -1547,7 +1547,7 @@ describe("ChannelSupervisor", () => {
 
     await restartedAdapter.ctx!.onInbound({
       externalId: "ext_q1",
-      senderExternalId: "u1@im.wechat",
+      senderExternalId: "u@im.wechat",
       text: "1",
       receivedAtMs: Date.now(),
     });
@@ -1555,14 +1555,14 @@ describe("ChannelSupervisor", () => {
     decideOutcome = "conflict";
     await restartedAdapter.ctx!.onInbound({
       externalId: "ext_q3",
-      senderExternalId: "u1@im.wechat",
+      senderExternalId: "u@im.wechat",
       text: "1",
       receivedAtMs: Date.now(),
     });
     ingestMode = "ok";
     await restartedAdapter.ctx!.onInbound({
       externalId: "ext_q3",
-      senderExternalId: "u1@im.wechat",
+      senderExternalId: "u@im.wechat",
       text: "1",
       receivedAtMs: Date.now(),
     });
@@ -1573,27 +1573,27 @@ describe("ChannelSupervisor", () => {
     expect(
       await restartedAdapter.ctx!.onInbound({
         externalId: "ext_bad",
-        senderExternalId: "u1@im.wechat",
+        senderExternalId: "u@im.wechat",
         text: "bad",
         receivedAtMs: Date.now(),
-        adapterStatePatch: { remote_user_id: "u1@im.wechat" },
+        adapterStatePatch: { remote_user_id: "u@im.wechat" },
       }),
     ).toBe(false);
     ingestMode = "no_another_me";
     expect(
       await restartedAdapter.ctx!.onInbound({
         externalId: "ext_no_am",
-        senderExternalId: "u1@im.wechat",
+        senderExternalId: "u@im.wechat",
         text: "hi",
         receivedAtMs: Date.now(),
-        adapterStatePatch: { remote_user_id: "u1@im.wechat" },
+        adapterStatePatch: { remote_user_id: "u@im.wechat" },
       }),
     ).toBe(true);
     expect(
       reports.some(
         (r) =>
           r.runtime_error_code === "NO_ANOTHER_ME" &&
-          r.adapter_state_patch?.remote_user_id === "u1@im.wechat",
+          r.adapter_state_patch?.remote_user_id === "u@im.wechat",
       ),
     ).toBe(true);
 

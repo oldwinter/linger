@@ -56,6 +56,7 @@ export interface PendingApprovalReactionMeta {
   readonly payloadDigest?: string;
   readonly expiresAt?: string;
   readonly outboundExternalMessageId?: string;
+  readonly outboundExternalMessageIds?: readonly string[];
 }
 
 export type PendingApprovalCardWithMeta = PendingApprovalCardState &
@@ -161,6 +162,31 @@ export function extractPendingApprovalReactionMeta(
   };
 }
 
+function collectTrackedOutboundMessageIds(
+  meta: Pick<
+    PendingApprovalReactionMeta,
+    "outboundExternalMessageId" | "outboundExternalMessageIds"
+  >,
+): string[] {
+  const ids: string[] = [];
+  if (Array.isArray(meta.outboundExternalMessageIds)) {
+    for (const entry of meta.outboundExternalMessageIds) {
+      if (typeof entry !== "string") continue;
+      const trimmed = entry.trim();
+      if (trimmed && !ids.includes(trimmed)) {
+        ids.push(trimmed);
+      }
+    }
+  }
+  if (typeof meta.outboundExternalMessageId === "string") {
+    const trimmed = meta.outboundExternalMessageId.trim();
+    if (trimmed && !ids.includes(trimmed)) {
+      ids.push(trimmed);
+    }
+  }
+  return ids;
+}
+
 /** Reads persisted reaction approval metadata from binding.pending_card JSON. */
 export function parsePendingApprovalReactionMeta(
   raw: Record<string, unknown> | undefined,
@@ -173,15 +199,29 @@ export function parsePendingApprovalReactionMeta(
     typeof raw.expiresAt === "string" && raw.expiresAt.trim()
       ? raw.expiresAt.trim()
       : undefined;
-  const outboundExternalMessageId =
+  const rawSingular =
     typeof raw.outboundExternalMessageId === "string" &&
     raw.outboundExternalMessageId.trim()
       ? raw.outboundExternalMessageId.trim()
       : undefined;
+  const rawList = Array.isArray(raw.outboundExternalMessageIds)
+    ? raw.outboundExternalMessageIds.filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      )
+    : undefined;
+  const trackedIds = collectTrackedOutboundMessageIds({
+    ...(rawSingular ? { outboundExternalMessageId: rawSingular } : {}),
+    ...(rawList ? { outboundExternalMessageIds: rawList } : {}),
+  });
+  const outboundExternalMessageId =
+    rawSingular ?? trackedIds[trackedIds.length - 1];
   return {
     ...(payloadDigest ? { payloadDigest } : {}),
     ...(expiresAt ? { expiresAt } : {}),
     ...(outboundExternalMessageId ? { outboundExternalMessageId } : {}),
+    ...(trackedIds.length > 0
+      ? { outboundExternalMessageIds: trackedIds }
+      : {}),
   };
 }
 
@@ -191,12 +231,30 @@ export function attachPendingApprovalReactionMeta(
   meta: PendingApprovalReactionMeta,
 ): PendingCardState {
   if (card.kind !== "approval") return card;
+  const existing = readPendingApprovalReactionMeta(card);
+  const trackedIds = collectTrackedOutboundMessageIds({
+    outboundExternalMessageIds: [
+      ...(existing.outboundExternalMessageIds ?? []),
+      ...(existing.outboundExternalMessageId
+        ? [existing.outboundExternalMessageId]
+        : []),
+      ...(meta.outboundExternalMessageIds ?? []),
+      ...(meta.outboundExternalMessageId
+        ? [meta.outboundExternalMessageId]
+        : []),
+    ],
+  });
+  const lastId =
+    meta.outboundExternalMessageId?.trim() ||
+    trackedIds[trackedIds.length - 1] ||
+    existing.outboundExternalMessageId;
   const enriched: PendingApprovalCardWithMeta = {
     ...card,
     ...(meta.payloadDigest ? { payloadDigest: meta.payloadDigest } : {}),
     ...(meta.expiresAt ? { expiresAt: meta.expiresAt } : {}),
-    ...(meta.outboundExternalMessageId
-      ? { outboundExternalMessageId: meta.outboundExternalMessageId }
+    ...(lastId ? { outboundExternalMessageId: lastId } : {}),
+    ...(trackedIds.length > 0
+      ? { outboundExternalMessageIds: trackedIds }
       : {}),
   };
   return enriched;
@@ -285,22 +343,34 @@ export class ChannelReactionApprovalHook {
     }
 
     const meta = readPendingApprovalReactionMeta(card);
+    const trackedOutboundIds = collectTrackedOutboundMessageIds(meta);
+    const targetDecisionId = reaction.targetDecisionId?.trim() ?? "";
+    const targetExternalMessageId =
+      reaction.targetExternalMessageId?.trim() ?? "";
 
-    // Gate 3: Target correlation check when reaction identifies a message or decision.
-    if (
-      reaction.targetDecisionId?.trim() &&
-      reaction.targetDecisionId.trim() !== card.decisionId
-    ) {
+    // Gate 3: Target correlation check (fail closed when tracked outbound IDs are absent).
+    if (targetDecisionId && targetDecisionId !== card.decisionId) {
       return {
         handled: false,
         patchPersisted: false,
         outcome: "rejected_target_mismatch",
       };
     }
-    if (
-      reaction.targetExternalMessageId?.trim() &&
-      meta.outboundExternalMessageId &&
-      reaction.targetExternalMessageId.trim() !== meta.outboundExternalMessageId
+    if (targetExternalMessageId) {
+      if (
+        trackedOutboundIds.length === 0 ||
+        !trackedOutboundIds.includes(targetExternalMessageId)
+      ) {
+        return {
+          handled: false,
+          patchPersisted: false,
+          outcome: "rejected_target_mismatch",
+        };
+      }
+    } else if (
+      options.allowShortcodes &&
+      !targetDecisionId &&
+      trackedOutboundIds.length === 0
     ) {
       return {
         handled: false,
@@ -386,6 +456,18 @@ export class ChannelReactionApprovalHook {
 
     if (submitOutcome === "error") {
       throw new Error("Could not submit IM reaction approval decision");
+    }
+
+    if (submitOutcome === "forbidden") {
+      this.#logger.log("warn", "channels.reaction_approval_forbidden", {
+        binding_id: runner.bindingId,
+        decision_id: card.decisionId,
+      });
+      return {
+        handled: true,
+        patchPersisted: false,
+        outcome: "forbidden",
+      };
     }
 
     if (runner.pendingCard?.decisionId === card.decisionId) {

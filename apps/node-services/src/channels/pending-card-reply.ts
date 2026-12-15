@@ -28,7 +28,10 @@ import {
   type PendingQuestionDeliveryProgress,
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
-import { readPendingApprovalReactionMeta } from "./reaction-approval-lingerx.js";
+import {
+  constantTimeStringEqual,
+  readPendingApprovalReactionMeta,
+} from "./reaction-approval-lingerx.js";
 import {
   findSupersedingQuestionWalForCard,
   isPendingCardSuperseded,
@@ -37,12 +40,14 @@ import {
 import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 export interface PendingCardReplyRunner extends OutboundRunnerState {
+  ownerExternalId?: string | undefined;
   pendingQuestionDelivery: PendingQuestionDeliveryProgress | undefined;
 }
 
 export interface PendingCardReplyContext {
   readonly teamHub: ChannelsTeamHubClient;
   readonly logger: JsonLogger;
+  readonly enforceOwnerMatch?: boolean;
   readonly rememberHandledCard: (externalId: string) => void;
   readonly sendNotice: (text: string) => Promise<void>;
   readonly setTypingBestEffort: (active: boolean) => void;
@@ -202,6 +207,20 @@ export async function handlePendingCardReply(
     return expectedTarget
       ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
       : { handled: false, patchPersisted: false };
+  }
+  const shouldVerifyOwner =
+    ctx.enforceOwnerMatch === true || runner.ownerExternalId !== undefined;
+  if (shouldVerifyOwner) {
+    const ownerId = runner.ownerExternalId?.trim() ?? "";
+    const senderId = senderExternalId.trim();
+    if (!ownerId || !senderId || !constantTimeStringEqual(ownerId, senderId)) {
+      ctx.logger.log("warn", "channels.pending_card_reply_owner_mismatch", {
+        binding_id: runner.bindingId,
+        provider: runner.adapter.provider,
+        external_id: externalId,
+      });
+      return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
+    }
   }
   const cardOrigin = readPendingCardOriginMeta(card);
   const cardRoomId =
@@ -999,21 +1018,30 @@ export async function handlePendingCardReply(
           decision: "submit",
           answers: step.answers,
           sender_external_id: cleanSender,
+          source: "text_reply",
         })
       : await ctx.teamHub.decideCard(runner.bindingId, step.decisionId, {
           expected_version: step.version,
           decision: step.decision,
           sender_external_id: cleanSender,
+          source: "text_reply",
           ...(approvalMeta.payloadDigest
             ? {
                 expected_payload_digest: approvalMeta.payloadDigest,
-                source: "text_reply" as const,
               }
             : {}),
         });
 
   if (outcome === "error") {
     throw new Error("Could not submit pending card decision");
+  }
+
+  if (outcome === "forbidden") {
+    ctx.logger.log("warn", "channels.pending_card_decision_forbidden", {
+      binding_id: runner.bindingId,
+      decision_id: step.decisionId,
+    });
+    return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
   }
 
   if (runner.pendingCard?.decisionId === step.decisionId) {

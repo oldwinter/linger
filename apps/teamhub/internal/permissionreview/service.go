@@ -609,6 +609,12 @@ func (s *Service) reviewComputerApp(ctx context.Context, input ReviewInput, a au
 		// Run. Bind an approved "task" decision to the first Run that claims it
 		// so the resumed Run succeeds without leaking to later unrelated Runs.
 		claimed, err := s.Cards.ClaimRuntimeComputerTaskApproval(ctx, input.ContextKey, bundleID, input.RunID)
+		if errors.Is(err, typedcard.ErrPayloadDigestMismatch) {
+			return Outcome{
+				Decision: DecisionDeny,
+				Message:  "PAYLOAD_DIGEST_MISMATCH: the approved action payload changed before execution, so this call was rejected. Request a fresh approval.",
+			}, nil
+		}
 		if err != nil {
 			return Outcome{}, err
 		}

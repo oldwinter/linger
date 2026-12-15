@@ -158,4 +158,53 @@ func TestDecideCardVerifiedEmojiReactionOwnerAndDigestGates(t *testing.T) {
 			t.Fatalf("unexpected deny cmd: %+v", dec.lastCmd)
 		}
 	})
+
+	t.Run("text_reply and empty source require non-empty bound owner and set ViaIMChannel", func(t *testing.T) {
+		t.Parallel()
+		for _, src := range []string{DecisionSourceTextReply, ""} {
+			svc, _, dec := setup("owner_wx_1", nil)
+			if err := svc.DecideCardVerified(context.Background(), "bind_1", "dec_1", VerifiedDecisionInput{
+				SenderExternalID: "",
+				Source:           src,
+				Command: typedcard.DecisionAnswerCommand{
+					ExpectedVersion: 1,
+					Decision:        "approve",
+				},
+			}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("source=%q empty sender err=%v, want ErrForbidden", src, err)
+			}
+			if dec.lastID != "" {
+				t.Fatalf("source=%q empty sender unexpectedly called DecideDecision", src)
+			}
+
+			if err := svc.DecideCardVerified(context.Background(), "bind_1", "dec_1", VerifiedDecisionInput{
+				SenderExternalID: "stranger_wx_99",
+				Source:           src,
+				Command: typedcard.DecisionAnswerCommand{
+					ExpectedVersion: 1,
+					Decision:        "approve",
+				},
+			}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("source=%q wrong sender err=%v, want ErrForbidden", src, err)
+			}
+			if dec.lastID != "" {
+				t.Fatalf("source=%q wrong sender unexpectedly called DecideDecision", src)
+			}
+
+			if err := svc.DecideCardVerified(context.Background(), "bind_1", "dec_1", VerifiedDecisionInput{
+				SenderExternalID: "owner_wx_1",
+				Source:           src,
+				Command: typedcard.DecisionAnswerCommand{
+					ExpectedVersion:       1,
+					Decision:              "approve",
+					ExpectedPayloadDigest: validDigest,
+				},
+			}); err != nil {
+				t.Fatalf("source=%q valid owner err=%v", src, err)
+			}
+			if !dec.lastCmd.ViaIMChannel {
+				t.Fatalf("source=%q expected ViaIMChannel=true on forwarded command", src)
+			}
+		}
+	})
 }
