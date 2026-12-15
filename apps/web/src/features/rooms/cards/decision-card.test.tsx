@@ -1063,4 +1063,93 @@ describe("DecisionCard", () => {
     expect(screen.getByText("Page")).toBeInTheDocument();
     expect(screen.getByText("Notes")).toBeInTheDocument();
   });
+
+  it("renders 3-tier runtime permission choices, 3-run autonomy upgrade prompt, and locks irreversible boundaries (T07)", () => {
+    const eligibleCard: DecisionMessageCard = {
+      card_type: "personal_notice",
+      decision_id: "decision_t07_1",
+      decision_owner: sponsor,
+      intent: "decision_requested",
+      kind: "runtime_permission",
+      requester: agent,
+      runtime_permission: {
+        autonomy: {
+          action_category: "shell:git_status",
+          can_remember: true,
+          clean_approval_streak: 3,
+          enterprise_locked: false,
+          local_zero_egress: true,
+          required_streak: 3,
+          review_engine: "local_model",
+          risk_tier: "low",
+          suggest_auto_allow: true,
+        },
+        input: '{"command":"git status"}',
+        kind: "code",
+        rationale: "Local Auto-review paused before running command.",
+        title: "Run git status",
+        tool: "Bash",
+      },
+      status: "pending",
+      title: "Run git status",
+      version: 1,
+    };
+
+    const { onDecision, unmount } = renderCard(eligibleCard);
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Remember rule for this type" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeVisible();
+    expect(
+      screen.getByTestId("graduated-autonomy-suggestion"),
+    ).toHaveTextContent(
+      "This type of action has completed safely 3 times in a row. Upgrade it to automatic approval?",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remember rule for this type" }),
+    );
+    expect(onDecision).toHaveBeenCalledWith({
+      approvalScope: undefined,
+      decision: "approve",
+      expectedVersion: 1,
+      feedback: undefined,
+      messageId: "message_1",
+      remember: true,
+      requestId: "decision_t07_1",
+    });
+    unmount();
+
+    const lockedDeleteCard: DecisionMessageCard = {
+      ...eligibleCard,
+      decision_id: "decision_t07_2",
+      runtime_permission: {
+        ...eligibleCard.runtime_permission!,
+        autonomy: {
+          action_category: "shell:destructive_delete",
+          can_remember: false,
+          clean_approval_streak: 5,
+          enterprise_locked: false,
+          irreversible_boundary: "destructive_delete",
+          local_zero_egress: true,
+          required_streak: 3,
+          review_engine: "deterministic_fallback",
+          risk_tier: "irreversible",
+          suggest_auto_allow: true,
+        },
+        title: "Delete production files",
+      },
+      title: "Delete production files",
+    };
+
+    renderCard(lockedDeleteCard);
+    expect(screen.getByTestId("irreversible-boundary-pill")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Remember rule for this type" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("graduated-autonomy-suggestion"),
+    ).not.toBeInTheDocument();
+  });
 });

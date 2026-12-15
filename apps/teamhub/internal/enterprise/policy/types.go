@@ -214,6 +214,7 @@ type OrgSecurityPolicy struct {
 	AllowWebSearch                 bool              `json:"allow_web_search"`
 	AllowLocalVaultMounts          bool              `json:"allow_local_vault_mounts"`
 	ModelSourcePolicy              ModelSourcePolicy `json:"model_source_policy"`
+	AutoReviewLock                 AutoReviewLock    `json:"autoreview_lock,omitempty"`
 }
 
 // PersonalSecurityPolicy holds a member's own security preferences prior to
@@ -264,6 +265,7 @@ type EffectivePolicy struct {
 	AllowWebSearch               bool              `json:"allow_web_search"`
 	AllowLocalVaultMounts        bool              `json:"allow_local_vault_mounts"`
 	ModelSourcePolicy            ModelSourcePolicy `json:"model_source_policy"`
+	AutoReviewLock               AutoReviewLock    `json:"autoreview_lock,omitempty"`
 	LockedFields                 []LockedField     `json:"locked_fields"`
 }
 

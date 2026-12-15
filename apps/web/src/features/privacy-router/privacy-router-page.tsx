@@ -28,6 +28,7 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { AirlockDryRunTester } from "./airlock-dry-run-tester";
+import { AutoreviewConsoleSection } from "@/features/autoreview/autoreview-console-section";
 import {
   createPrivacyRouterClient,
   type DecisionChoice,
@@ -506,6 +507,13 @@ export function PrivacyRouterPage({
             onRunTest={handleRunDryRun}
             policy={overview.policy}
           />
+
+          {teamHubRuntime && resolvedTenantId && computerId ? (
+            <AutoreviewConsoleSection
+              computerId={computerId}
+              tenantId={resolvedTenantId}
+            />
+          ) : null}
 
           <div className="flex flex-col gap-2">
             {presetHref ? (

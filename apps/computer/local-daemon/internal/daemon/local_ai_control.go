@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/autoreview"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
@@ -169,6 +170,7 @@ type LocalAiController struct {
 	systemTelemetry       SystemTelemetryProvider
 	p2                    *localAiControlP2
 	enterprise            *localAiControlEnterprise
+	autoReview            *autoreview.Gate
 	foregroundProbe       func(ctx context.Context) computemesh.ForegroundContext
 	onYieldAction         func(computemesh.YieldAction)
 	meshLoopInterval      time.Duration
@@ -224,6 +226,10 @@ func NewLocalAiController(computerID string) *LocalAiController {
 	}
 	ctrl.l2Classifier = &hotOMLXClassifier{controller: ctrl}
 	ctrl.classifierRouter = privacy.NewClassifierRouter(privacy.ClassifierEngineL1Only, ctrl.l2Classifier)
+	ctrl.autoReview = autoreview.NewGate(autoreview.GateOptions{
+		ModelResolver: ctrl.resolveLocalAutoReviewModel,
+		Now:           nowFn,
+	})
 	return ctrl
 }
 
@@ -352,6 +358,7 @@ func (c *LocalAiController) SetStateDir(stateDir string) {
 	}
 	c.loadPersistedAirlockConfig(trimmed)
 	c.loadPersistedOrgPolicy(trimmed)
+	c.reloadAutoReviewStateDir(trimmed)
 }
 
 func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {

@@ -1250,6 +1250,156 @@ func (e AntigravityStorageMode) Valid() bool {
 	}
 }
 
+// Defines values for AutoReviewBreakerAlertReason.
+const (
+	AutoReviewBreakerReasonConsecutiveHttp     AutoReviewBreakerAlertReason = "consecutive_429_403"
+	AutoReviewBreakerReasonHourQuota           AutoReviewBreakerAlertReason = "hour_quota_exceeded"
+	AutoReviewBreakerReasonMinuteQuota         AutoReviewBreakerAlertReason = "minute_quota_exceeded"
+	AutoReviewBreakerReasonUpstreamRateLimited AutoReviewBreakerAlertReason = "upstream_rate_limited"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewBreakerAlertReason enum.
+func (e AutoReviewBreakerAlertReason) Valid() bool {
+	switch e {
+	case AutoReviewBreakerReasonConsecutiveHttp:
+		return true
+	case AutoReviewBreakerReasonHourQuota:
+		return true
+	case AutoReviewBreakerReasonMinuteQuota:
+		return true
+	case AutoReviewBreakerReasonUpstreamRateLimited:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewBreakerTargetStateState.
+const (
+	AutoReviewBreakerStateClosed AutoReviewBreakerTargetStateState = "closed"
+	AutoReviewBreakerStateOpen   AutoReviewBreakerTargetStateState = "open"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewBreakerTargetStateState enum.
+func (e AutoReviewBreakerTargetStateState) Valid() bool {
+	switch e {
+	case AutoReviewBreakerStateClosed:
+		return true
+	case AutoReviewBreakerStateOpen:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewDecision.
+const (
+	AutoReviewDecisionAllow AutoReviewDecision = "allow"
+	AutoReviewDecisionAsk   AutoReviewDecision = "ask"
+	AutoReviewDecisionBlock AutoReviewDecision = "block"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewDecision enum.
+func (e AutoReviewDecision) Valid() bool {
+	switch e {
+	case AutoReviewDecisionAllow:
+		return true
+	case AutoReviewDecisionAsk:
+		return true
+	case AutoReviewDecisionBlock:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewEngine.
+const (
+	AutoReviewEngineCloudJudge            AutoReviewEngine = "cloud_judge"
+	AutoReviewEngineDeterministicFallback AutoReviewEngine = "deterministic_fallback"
+	AutoReviewEngineLocalModel            AutoReviewEngine = "local_model"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewEngine enum.
+func (e AutoReviewEngine) Valid() bool {
+	switch e {
+	case AutoReviewEngineCloudJudge:
+		return true
+	case AutoReviewEngineDeterministicFallback:
+		return true
+	case AutoReviewEngineLocalModel:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewIrreversibleBoundary.
+const (
+	AutoReviewBoundaryDestructiveDelete      AutoReviewIrreversibleBoundary = "destructive_delete"
+	AutoReviewBoundaryOutboundSend           AutoReviewIrreversibleBoundary = "outbound_send"
+	AutoReviewBoundaryPaymentSpend           AutoReviewIrreversibleBoundary = "payment_spend"
+	AutoReviewBoundarySecurityPolicyMutation AutoReviewIrreversibleBoundary = "security_policy_mutation"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewIrreversibleBoundary enum.
+func (e AutoReviewIrreversibleBoundary) Valid() bool {
+	switch e {
+	case AutoReviewBoundaryDestructiveDelete:
+		return true
+	case AutoReviewBoundaryOutboundSend:
+		return true
+	case AutoReviewBoundaryPaymentSpend:
+		return true
+	case AutoReviewBoundarySecurityPolicyMutation:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewRiskTier.
+const (
+	AutoReviewRiskTierHigh         AutoReviewRiskTier = "high"
+	AutoReviewRiskTierIrreversible AutoReviewRiskTier = "irreversible"
+	AutoReviewRiskTierLow          AutoReviewRiskTier = "low"
+	AutoReviewRiskTierMedium       AutoReviewRiskTier = "medium"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewRiskTier enum.
+func (e AutoReviewRiskTier) Valid() bool {
+	switch e {
+	case AutoReviewRiskTierHigh:
+		return true
+	case AutoReviewRiskTierIrreversible:
+		return true
+	case AutoReviewRiskTierLow:
+		return true
+	case AutoReviewRiskTierMedium:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewRuleAction.
+const (
+	AutoReviewRuleActionAllowAutomatically AutoReviewRuleAction = "allow_automatically"
+	AutoReviewRuleActionAskFirst           AutoReviewRuleAction = "ask_first"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewRuleAction enum.
+func (e AutoReviewRuleAction) Valid() bool {
+	switch e {
+	case AutoReviewRuleActionAllowAutomatically:
+		return true
+	case AutoReviewRuleActionAskFirst:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for BenchmarkAxis.
 const (
 	BenchmarkAxisAgent      BenchmarkAxis = "agent"
@@ -15030,6 +15180,20 @@ type AccountProfileUpdateRequest struct {
 	Organization    *string `json:"organization,omitempty"`
 }
 
+// ActionAutonomyView Graduated autonomy and local Auto-review metadata attached to an approval card (LingerX Track T07). Orthogonal to payload hash locks.
+type ActionAutonomyView struct {
+	ActionCategory       string                          `json:"action_category"`
+	CanRemember          bool                            `json:"can_remember"`
+	CleanApprovalStreak  int                             `json:"clean_approval_streak"`
+	EnterpriseLocked     *bool                           `json:"enterprise_locked,omitempty"`
+	IrreversibleBoundary *AutoReviewIrreversibleBoundary `json:"irreversible_boundary,omitempty"`
+	LocalZeroEgress      *bool                           `json:"local_zero_egress,omitempty"`
+	RequiredStreak       int                             `json:"required_streak"`
+	ReviewEngine         *AutoReviewEngine               `json:"review_engine,omitempty"`
+	RiskTier             AutoReviewRiskTier              `json:"risk_tier"`
+	SuggestAutoAllow     bool                            `json:"suggest_auto_allow"`
+}
+
 // Actor defines model for Actor.
 type Actor struct {
 	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -16623,6 +16787,276 @@ type AskSharedWikiGardenResponse struct {
 // AttachmentUploadToken Service-signed upload credential. It names the uploading Human, the Room, and the stored file, and it expires at the upload's expires_at; clients must not construct or parse it.
 type AttachmentUploadToken = string
 
+// AutoReviewAuditRecord defines model for AutoReviewAuditRecord.
+type AutoReviewAuditRecord struct {
+	ActionCategory       string             `json:"action_category"`
+	Decision             AutoReviewDecision `json:"decision"`
+	Engine               AutoReviewEngine   `json:"engine"`
+	Id                   string             `json:"id"`
+	InjectionDetected    *bool              `json:"injection_detected,omitempty"`
+	IrreversibleBoundary *string            `json:"irreversible_boundary,omitempty"`
+	LatencyMs            int64              `json:"latency_ms"`
+	ReasonCode           string             `json:"reason_code"`
+	RiskTier             AutoReviewRiskTier `json:"risk_tier"`
+	Surface              string             `json:"surface"`
+	TargetDomain         *string            `json:"target_domain,omitempty"`
+	Timestamp            string             `json:"timestamp"`
+	Tool                 string             `json:"tool"`
+}
+
+// AutoReviewAutonomyCategoryState defines model for AutoReviewAutonomyCategoryState.
+type AutoReviewAutonomyCategoryState struct {
+	AutoAllowed          bool               `json:"auto_allowed"`
+	Category             string             `json:"category"`
+	CleanApprovalStreak  int                `json:"clean_approval_streak"`
+	IrreversibleBoundary *string            `json:"irreversible_boundary,omitempty"`
+	LastApprovedAt       *string            `json:"last_approved_at,omitempty"`
+	LastDeniedAt         *string            `json:"last_denied_at,omitempty"`
+	LockedAskFirst       bool               `json:"locked_ask_first"`
+	PromotedAt           *string            `json:"promoted_at,omitempty"`
+	RequiredStreak       int                `json:"required_streak"`
+	RiskTier             AutoReviewRiskTier `json:"risk_tier"`
+	SuggestAutoAllow     bool               `json:"suggest_auto_allow"`
+}
+
+// AutoReviewAutonomyRevokeRequest defines model for AutoReviewAutonomyRevokeRequest.
+type AutoReviewAutonomyRevokeRequest struct {
+	Category string `json:"category"`
+}
+
+// AutoReviewAutonomyRevokeResponse defines model for AutoReviewAutonomyRevokeResponse.
+type AutoReviewAutonomyRevokeResponse struct {
+	AutonomyCategories []AutoReviewAutonomyCategoryState `json:"autonomy_categories"`
+	Category           string                            `json:"category"`
+	Revoked            bool                              `json:"revoked"`
+}
+
+// AutoReviewBreakerAlert defines model for AutoReviewBreakerAlert.
+type AutoReviewBreakerAlert struct {
+	CanManualReset     bool                         `json:"can_manual_reset"`
+	ConsecutiveErrors  int                          `json:"consecutive_errors"`
+	CooldownUntil      string                       `json:"cooldown_until"`
+	LastStatusCode     *int                         `json:"last_status_code,omitempty"`
+	LimitPerHour       int                          `json:"limit_per_hour"`
+	LimitPerMinute     int                          `json:"limit_per_minute"`
+	Reason             AutoReviewBreakerAlertReason `json:"reason"`
+	RequestsLastHour   int                          `json:"requests_last_hour"`
+	RequestsLastMinute int                          `json:"requests_last_minute"`
+	Source             *string                      `json:"source,omitempty"`
+	Target             string                       `json:"target"`
+	TrippedAt          string                       `json:"tripped_at"`
+}
+
+// AutoReviewBreakerAlertReason defines model for AutoReviewBreakerAlert.Reason.
+type AutoReviewBreakerAlertReason string
+
+// AutoReviewBreakerResetRequest defines model for AutoReviewBreakerResetRequest.
+type AutoReviewBreakerResetRequest struct {
+	// Target Domain or service target to recover, or "*" / omitted to reset all tripped targets.
+	Target *string `json:"target,omitempty"`
+}
+
+// AutoReviewBreakerResetResponse defines model for AutoReviewBreakerResetResponse.
+type AutoReviewBreakerResetResponse struct {
+	CircuitBreakerAlerts  []AutoReviewBreakerAlert       `json:"circuit_breaker_alerts"`
+	CircuitBreakerTargets []AutoReviewBreakerTargetState `json:"circuit_breaker_targets"`
+	Cleared               int                            `json:"cleared"`
+	Target                *string                        `json:"target,omitempty"`
+}
+
+// AutoReviewBreakerTargetState defines model for AutoReviewBreakerTargetState.
+type AutoReviewBreakerTargetState struct {
+	ConsecutiveErrors  int                               `json:"consecutive_errors"`
+	CooldownUntil      *string                           `json:"cooldown_until,omitempty"`
+	LastRequestAt      *string                           `json:"last_request_at,omitempty"`
+	LastStatusCode     *int                              `json:"last_status_code,omitempty"`
+	RequestsLastHour   int                               `json:"requests_last_hour"`
+	RequestsLastMinute int                               `json:"requests_last_minute"`
+	Source             *string                           `json:"source,omitempty"`
+	State              AutoReviewBreakerTargetStateState `json:"state"`
+	Target             string                            `json:"target"`
+	TripCount          int                               `json:"trip_count"`
+	TripReason         *string                           `json:"trip_reason,omitempty"`
+	TrippedAt          *string                           `json:"tripped_at,omitempty"`
+}
+
+// AutoReviewBreakerTargetStateState defines model for AutoReviewBreakerTargetState.State.
+type AutoReviewBreakerTargetStateState string
+
+// AutoReviewCircuitBreakerConfig defines model for AutoReviewCircuitBreakerConfig.
+type AutoReviewCircuitBreakerConfig struct {
+	BaseCooldownSeconds       int  `json:"base_cooldown_seconds"`
+	ConsecutiveErrorThreshold int  `json:"consecutive_error_threshold"`
+	Enabled                   bool `json:"enabled"`
+	MaxCooldownSeconds        int  `json:"max_cooldown_seconds"`
+	MaxRequestsPerHour        int  `json:"max_requests_per_hour"`
+	MaxRequestsPerMinute      int  `json:"max_requests_per_minute"`
+}
+
+// AutoReviewConfigPatchRequest defines model for AutoReviewConfigPatchRequest.
+type AutoReviewConfigPatchRequest struct {
+	CircuitBreaker *struct {
+		BaseCooldownSeconds       *int  `json:"base_cooldown_seconds,omitempty"`
+		ConsecutiveErrorThreshold *int  `json:"consecutive_error_threshold,omitempty"`
+		Enabled                   *bool `json:"enabled,omitempty"`
+		MaxCooldownSeconds        *int  `json:"max_cooldown_seconds,omitempty"`
+		MaxRequestsPerHour        *int  `json:"max_requests_per_hour,omitempty"`
+		MaxRequestsPerMinute      *int  `json:"max_requests_per_minute,omitempty"`
+	} `json:"circuit_breaker,omitempty"`
+	Enabled    *bool `json:"enabled,omitempty"`
+	LocalModel *struct {
+		EndpointUrl      *string `json:"endpoint_url,omitempty"`
+		ModelId          *string `json:"model_id,omitempty"`
+		PreferLocalModel *bool   `json:"prefer_local_model,omitempty"`
+		TimeoutMs        *int    `json:"timeout_ms,omitempty"`
+	} `json:"local_model,omitempty"`
+}
+
+// AutoReviewDecision defines model for AutoReviewDecision.
+type AutoReviewDecision string
+
+// AutoReviewEngine defines model for AutoReviewEngine.
+type AutoReviewEngine string
+
+// AutoReviewEnterpriseLock defines model for AutoReviewEnterpriseLock.
+type AutoReviewEnterpriseLock struct {
+	DisableGraduatedAutonomy     *bool     `json:"disable_graduated_autonomy,omitempty"`
+	Locked                       bool      `json:"locked"`
+	LockedAskFirstCategories     *[]string `json:"locked_ask_first_categories,omitempty"`
+	LockedBlockCategories        *[]string `json:"locked_block_categories,omitempty"`
+	MaxConsecutiveErrors         *int      `json:"max_consecutive_errors,omitempty"`
+	MaxOutboundRequestsPerHour   *int      `json:"max_outbound_requests_per_hour,omitempty"`
+	MaxOutboundRequestsPerMinute *int      `json:"max_outbound_requests_per_minute,omitempty"`
+	PolicyVersion                *string   `json:"policy_version,omitempty"`
+	RequireLocalModel            *bool     `json:"require_local_model,omitempty"`
+}
+
+// AutoReviewEvaluateRequest defines model for AutoReviewEvaluateRequest.
+type AutoReviewEvaluateRequest struct {
+	Command      *string `json:"command,omitempty"`
+	Input        *string `json:"input,omitempty"`
+	Surface      string  `json:"surface"`
+	TargetDomain *string `json:"target_domain,omitempty"`
+	TargetName   *string `json:"target_name,omitempty"`
+	TargetRole   *string `json:"target_role,omitempty"`
+	TargetUrl    *string `json:"target_url,omitempty"`
+	Tool         string  `json:"tool"`
+}
+
+// AutoReviewEvaluateResponse defines model for AutoReviewEvaluateResponse.
+type AutoReviewEvaluateResponse struct {
+	ActionCategory        string             `json:"action_category"`
+	CanRemember           bool               `json:"can_remember"`
+	CircuitBreakerRetryAt *string            `json:"circuit_breaker_retry_at,omitempty"`
+	CircuitBreakerTarget  *string            `json:"circuit_breaker_target,omitempty"`
+	CircuitBreakerTripped *bool              `json:"circuit_breaker_tripped,omitempty"`
+	CleanApprovalStreak   int                `json:"clean_approval_streak"`
+	Decision              AutoReviewDecision `json:"decision"`
+	Engine                AutoReviewEngine   `json:"engine"`
+	EnterpriseLocked      *bool              `json:"enterprise_locked,omitempty"`
+	InjectionDetected     *bool              `json:"injection_detected,omitempty"`
+	InjectionSignals      *[]string          `json:"injection_signals,omitempty"`
+	IrreversibleBoundary  *string            `json:"irreversible_boundary,omitempty"`
+	LatencyMs             int64              `json:"latency_ms"`
+	LocalZeroEgress       bool               `json:"local_zero_egress"`
+	MatchedRuleAction     *string            `json:"matched_rule_action,omitempty"`
+	MatchedRuleId         *string            `json:"matched_rule_id,omitempty"`
+	ModelId               *string            `json:"model_id,omitempty"`
+	Rationale             string             `json:"rationale"`
+	ReasonCode            string             `json:"reason_code"`
+	RiskTier              AutoReviewRiskTier `json:"risk_tier"`
+	SuggestAutoAllow      bool               `json:"suggest_auto_allow"`
+}
+
+// AutoReviewGateConfig defines model for AutoReviewGateConfig.
+type AutoReviewGateConfig struct {
+	CircuitBreaker AutoReviewCircuitBreakerConfig `json:"circuit_breaker"`
+	Enabled        bool                           `json:"enabled"`
+	LocalModel     AutoReviewLocalModelConfig     `json:"local_model"`
+}
+
+// AutoReviewIrreversibleBoundary defines model for AutoReviewIrreversibleBoundary.
+type AutoReviewIrreversibleBoundary string
+
+// AutoReviewLocalModelConfig defines model for AutoReviewLocalModelConfig.
+type AutoReviewLocalModelConfig struct {
+	EndpointUrl      *string `json:"endpoint_url,omitempty"`
+	ModelId          *string `json:"model_id,omitempty"`
+	PreferLocalModel bool    `json:"prefer_local_model"`
+	TimeoutMs        *int    `json:"timeout_ms,omitempty"`
+}
+
+// AutoReviewLocalModelStatus defines model for AutoReviewLocalModelStatus.
+type AutoReviewLocalModelStatus struct {
+	EndpointUrl        *string `json:"endpoint_url,omitempty"`
+	FallbackReason     *string `json:"fallback_reason,omitempty"`
+	ModelId            *string `json:"model_id,omitempty"`
+	Provider           *string `json:"provider,omitempty"`
+	Ready              bool    `json:"ready"`
+	ZeroEgressVerified bool    `json:"zero_egress_verified"`
+}
+
+// AutoReviewOverviewResponse defines model for AutoReviewOverviewResponse.
+type AutoReviewOverviewResponse struct {
+	AutonomyCategories    []AutoReviewAutonomyCategoryState `json:"autonomy_categories"`
+	CircuitBreakerAlerts  []AutoReviewBreakerAlert          `json:"circuit_breaker_alerts"`
+	CircuitBreakerTargets []AutoReviewBreakerTargetState    `json:"circuit_breaker_targets"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId             Id                               `json:"computer_id"`
+	Config                 AutoReviewGateConfig             `json:"config"`
+	EnterpriseLock         AutoReviewEnterpriseLock         `json:"enterprise_lock"`
+	IrreversibleBoundaries []AutoReviewIrreversibleBoundary `json:"irreversible_boundaries"`
+	LocalModelStatus       AutoReviewLocalModelStatus       `json:"local_model_status"`
+	Online                 bool                             `json:"online"`
+	PersonalRules          []AutoReviewPersonalRule         `json:"personal_rules"`
+	RecentAudits           []AutoReviewAuditRecord          `json:"recent_audits"`
+	Supported              bool                             `json:"supported"`
+}
+
+// AutoReviewPersonalRule defines model for AutoReviewPersonalRule.
+type AutoReviewPersonalRule struct {
+	Action      AutoReviewRuleAction `json:"action"`
+	Categories  *[]string            `json:"categories,omitempty"`
+	CreatedAt   *string              `json:"created_at,omitempty"`
+	Domains     *[]string            `json:"domains,omitempty"`
+	Enabled     bool                 `json:"enabled"`
+	Id          string               `json:"id"`
+	Instruction string               `json:"instruction"`
+	Label       *string              `json:"label,omitempty"`
+	Source      *string              `json:"source,omitempty"`
+	Surfaces    *[]string            `json:"surfaces,omitempty"`
+	Tools       *[]string            `json:"tools,omitempty"`
+	UpdatedAt   *string              `json:"updated_at,omitempty"`
+}
+
+// AutoReviewPersonalRuleInput defines model for AutoReviewPersonalRuleInput.
+type AutoReviewPersonalRuleInput struct {
+	Action      AutoReviewRuleAction `json:"action"`
+	Categories  *[]string            `json:"categories,omitempty"`
+	Domains     *[]string            `json:"domains,omitempty"`
+	Enabled     bool                 `json:"enabled"`
+	Id          *string              `json:"id,omitempty"`
+	Instruction string               `json:"instruction"`
+	Label       *string              `json:"label,omitempty"`
+	Surfaces    *[]string            `json:"surfaces,omitempty"`
+	Tools       *[]string            `json:"tools,omitempty"`
+}
+
+// AutoReviewRiskTier defines model for AutoReviewRiskTier.
+type AutoReviewRiskTier string
+
+// AutoReviewRuleAction defines model for AutoReviewRuleAction.
+type AutoReviewRuleAction string
+
+// AutoReviewRuleMutationResponse defines model for AutoReviewRuleMutationResponse.
+type AutoReviewRuleMutationResponse struct {
+	Deleted       *bool                    `json:"deleted,omitempty"`
+	PersonalRules []AutoReviewPersonalRule `json:"personal_rules"`
+	Rule          *AutoReviewPersonalRule  `json:"rule,omitempty"`
+	RuleId        *string                  `json:"rule_id,omitempty"`
+}
+
 // BenchmarkAxis defines model for BenchmarkAxis.
 type BenchmarkAxis string
 
@@ -17501,6 +17935,9 @@ type ConnectorWriteDecisionView struct {
 
 	// App Connected application key, such as gmail or slack.
 	App string `json:"app"`
+
+	// Autonomy Graduated autonomy and local Auto-review metadata attached to an approval card (LingerX Track T07). Orthogonal to payload hash locks.
+	Autonomy *ActionAutonomyView `json:"autonomy,omitempty"`
 
 	// CanRemember Whether approving this write may also remember "Always allow" for non-destructive workspace writes on this connection.
 	CanRemember *bool `json:"can_remember,omitempty"`
@@ -18513,7 +18950,7 @@ type DecisionRequest struct {
 	ExpectedVersion       int64     `json:"expected_version"`
 	Links                 *[]string `json:"links,omitempty"`
 
-	// Remember Save "always_allow" for non-destructive writes on this connection; only valid with approve on a connector_write card with can_remember=true.
+	// Remember Save "always_allow" or remember the eligible action category rule; only valid with approve on cards where remembering is permitted and not locked by irreversible boundaries or enterprise policy.
 	Remember *bool `json:"remember,omitempty"`
 }
 
@@ -28843,6 +29280,9 @@ type RuntimePermissionComputerApp struct {
 
 // RuntimePermissionDecisionView The view of a runtime_permission decision: a tool call that needs the sponsor's approval. title is built by rules from the call and host evidence, never by the judge model; tool and input are the full call.
 type RuntimePermissionDecisionView struct {
+	// Autonomy Graduated autonomy and local Auto-review metadata attached to an approval card (LingerX Track T07). Orthogonal to payload hash locks.
+	Autonomy *ActionAutonomyView `json:"autonomy,omitempty"`
+
 	// ComputerApp Per-app desktop control approval metadata when a runtime_permission card grants window-scoped control of one macOS application.
 	ComputerApp *RuntimePermissionComputerApp `json:"computer_app,omitempty"`
 
@@ -34730,6 +35170,21 @@ type ApplyLifeAlchemyUndercurrentActionJSONRequestBody = LifeUndercurrentActionR
 
 // CreateLocalComputerEnrollmentJSONRequestBody defines body for CreateLocalComputerEnrollment for application/json ContentType.
 type CreateLocalComputerEnrollmentJSONRequestBody = LocalComputerEnrollmentCreateRequest
+
+// RevokeAutoReviewAutonomyJSONRequestBody defines body for RevokeAutoReviewAutonomy for application/json ContentType.
+type RevokeAutoReviewAutonomyJSONRequestBody = AutoReviewAutonomyRevokeRequest
+
+// ResetAutoReviewCircuitBreakerJSONRequestBody defines body for ResetAutoReviewCircuitBreaker for application/json ContentType.
+type ResetAutoReviewCircuitBreakerJSONRequestBody = AutoReviewBreakerResetRequest
+
+// UpdateAutoReviewConfigJSONRequestBody defines body for UpdateAutoReviewConfig for application/json ContentType.
+type UpdateAutoReviewConfigJSONRequestBody = AutoReviewConfigPatchRequest
+
+// EvaluateAutoReviewDryRunJSONRequestBody defines body for EvaluateAutoReviewDryRun for application/json ContentType.
+type EvaluateAutoReviewDryRunJSONRequestBody = AutoReviewEvaluateRequest
+
+// UpsertAutoReviewRuleJSONRequestBody defines body for UpsertAutoReviewRule for application/json ContentType.
+type UpsertAutoReviewRuleJSONRequestBody = AutoReviewPersonalRuleInput
 
 // PutLocalComputerBrowserConnectionJSONRequestBody defines body for PutLocalComputerBrowserConnection for application/json ContentType.
 type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigureRequest

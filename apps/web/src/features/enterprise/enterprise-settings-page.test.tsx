@@ -913,6 +913,40 @@ describe("Enterprise low-intrusion integration points", () => {
       "/v0/tenants/{tenantId}/enterprise/security-policy",
       () => makePolicy(),
     );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview",
+      () => ({
+        autonomy_categories: [],
+        circuit_breaker_alerts: [],
+        circuit_breaker_targets: [],
+        computer_id: "comp-1",
+        config: {
+          circuit_breaker: {
+            base_cooldown_seconds: 900,
+            consecutive_error_threshold: 3,
+            enabled: true,
+            max_cooldown_seconds: 7200,
+            max_requests_per_hour: 80,
+            max_requests_per_minute: 15,
+          },
+          enabled: true,
+          local_model: { prefer_local_model: true },
+        },
+        enterprise_lock: { locked: true, policy_version: "pol-v1" },
+        irreversible_boundaries: [
+          "outbound_send",
+          "destructive_delete",
+          "payment_spend",
+          "security_policy_mutation",
+        ],
+        local_model_status: { ready: false, zero_egress_verified: true },
+        online: true,
+        personal_rules: [],
+        recent_audits: [],
+        supported: true,
+      }),
+    );
 
     const overview: PrivacyRouterOverview = {
       computer_id: "comp-1",

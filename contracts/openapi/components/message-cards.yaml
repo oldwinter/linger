@@ -180,6 +180,48 @@ components:
           $ref: "#/components/schemas/RuntimePermissionScreenshot"
         computer_app:
           $ref: "#/components/schemas/RuntimePermissionComputerApp"
+        autonomy:
+          $ref: "#/components/schemas/ActionAutonomyView"
+    ActionAutonomyView:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          action_category,
+          risk_tier,
+          can_remember,
+          clean_approval_streak,
+          required_streak,
+          suggest_auto_allow,
+        ]
+      description: >-
+        Graduated autonomy and local Auto-review metadata attached to an
+        approval card (LingerX Track T07). Orthogonal to payload hash locks.
+      properties:
+        action_category:
+          type: string
+          minLength: 1
+          maxLength: 160
+        risk_tier:
+          $ref: "./autoreview.yaml#/components/schemas/AutoReviewRiskTier"
+        irreversible_boundary:
+          $ref: "./autoreview.yaml#/components/schemas/AutoReviewIrreversibleBoundary"
+        can_remember:
+          type: boolean
+        clean_approval_streak:
+          type: integer
+          minimum: 0
+        required_streak:
+          type: integer
+          minimum: 1
+        suggest_auto_allow:
+          type: boolean
+        enterprise_locked:
+          type: boolean
+        review_engine:
+          $ref: "./autoreview.yaml#/components/schemas/AutoReviewEngine"
+        local_zero_egress:
+          type: boolean
     RuntimePermissionComputerApp:
       type: object
       additionalProperties: false
@@ -334,6 +376,8 @@ components:
         editable_body:
           type: boolean
           description: Whether the Sponsor may edit the outbound message body or subject in-place before sending; TeamHub re-hashes the edited payload before execution.
+        autonomy:
+          $ref: "#/components/schemas/ActionAutonomyView"
     AgentChangeDecisionView:
       type: object
       additionalProperties: false
@@ -1027,7 +1071,7 @@ components:
           description: The Connection a connection_auth approval chose; only with its approve.
         remember:
           type: boolean
-          description: Save "always_allow" for non-destructive writes on this connection; only valid with approve on a connector_write card with can_remember=true.
+          description: Save "always_allow" or remember the eligible action category rule; only valid with approve on cards where remembering is permitted and not locked by irreversible boundaries or enterprise policy.
         approval_scope:
           $ref: "#/components/schemas/DecisionApprovalScope"
         answers:

@@ -7546,6 +7546,20 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterDecision'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterReferenceModel'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview:
+    $ref: '../paths/teamhub-public-autoreview.yaml#/autoReviewOverview'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/config:
+    $ref: '../paths/teamhub-public-autoreview.yaml#/autoReviewConfig'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/rules:
+    $ref: '../paths/teamhub-public-autoreview.yaml#/autoReviewRules'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/rules/{ruleId}:
+    $ref: '../paths/teamhub-public-autoreview.yaml#/autoReviewRuleById'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/circuit-breaker/reset:
+    $ref: '../paths/teamhub-public-autoreview.yaml#/autoReviewBreakerReset'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/autonomy/revoke:
+    $ref: '../paths/teamhub-public-autoreview.yaml#/autoReviewAutonomyRevoke'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/evaluate:
+    $ref: '../paths/teamhub-public-autoreview.yaml#/autoReviewEvaluate'
   /v0/local-arena/guard:
     $ref: '../paths/teamhub-public-jury-verdict.yaml#/arenaGuard'
   /v0/local-arena/debates:

@@ -58,6 +58,10 @@ type Reviewer struct {
 	// PolicyModeReadOnlySweep, Review enforces deterministic code-level
 	// read-only restrictions without consulting Requester or prompt rules.
 	Mode PolicyMode
+	// AutoReview attaches LingerX's local small-model Auto-review Gate and
+	// outbound circuit breaker (Track T07). When nil, upstream review behavior
+	// runs unchanged.
+	AutoReview AutoReviewer
 
 	mu sync.Mutex
 	// reuse holds the desktop navigation shapes (GUIReuseKey) the judge
@@ -177,11 +181,55 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 	}
 	// When per-app macOS gating is active, an unresolved app target must fail
 	// closed to TeamHub review rather than falling through to read-only allows.
-	if !perAppComputerGate {
+	var autoReviewOutcome AutoReviewOutcome
+	var hasAutoReview bool
+	if r.AutoReview != nil {
+		// Always preserve OS SystemPrivacyUI bans on Bash/PowerShell before Auto-review.
+		switch request.Action.Tool {
+		case "Bash":
+			herdrDels, _ := HerdrDelegations(request.Action.Command)
+			hcDels, _ := HerdrCoreDelegations(request.Action.Command)
+			if SystemPrivacyUI(request.Action.Command) || slices.ContainsFunc(slices.Concat(herdrDels, hcDels), func(d Delegation) bool {
+				return SystemPrivacyUI(d.Text)
+			}) {
+				return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
+			}
+		case "PowerShell":
+			herdrDels, _ := HerdrPowerShellDelegations(request.Action.Command)
+			hcDels, _ := HerdrCorePowerShellDelegations(request.Action.Command)
+			if SystemPrivacyUI(request.Action.Command) || slices.ContainsFunc(slices.Concat(herdrDels, hcDels), func(d Delegation) bool {
+				return SystemPrivacyUI(d.Text)
+			}) {
+				return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
+			}
+		}
+		if r.LocalEvidence != nil && request.Evidence == nil && (LocalWriteTool(request.Action.Tool, request.Action.Input) || perAppComputerGate) {
+			request.Evidence = r.LocalEvidence(ctx, request.Action.Tool, request.Action.Input)
+		}
+		autoReviewOutcome, hasAutoReview = r.runAutoReview(ctx, &request)
+		if hasAutoReview && autoReviewOutcome.Decision == AutoReviewBlock {
+			msg := strings.TrimSpace(autoReviewOutcome.Message)
+			if msg == "" {
+				msg = "Blocked by local Auto-review security policy."
+			}
+			return Verdict{Decision: Deny, Message: msg}
+		}
+	}
+	autoReviewForcesAsk := hasAutoReview && autoReviewOutcome.Decision == AutoReviewAsk &&
+		autoReviewOutcome.Hint != nil &&
+		(autoReviewOutcome.Hint.InjectionDetected ||
+			autoReviewOutcome.Hint.EnterpriseLocked ||
+			autoReviewOutcome.Hint.IrreversibleBoundary != "" ||
+			autoReviewOutcome.Hint.ReasonCode == "personal_rule_ask_first" ||
+			autoReviewOutcome.Hint.ReasonCode == "local_model_rule_ask_first")
+	if !perAppComputerGate && !autoReviewForcesAsk {
 		if ReadOnlyLocalTool(request.Action.Tool, request.Action.Input) ||
 			r.LocalAllowed != nil && r.LocalAllowed(request.Action.Tool, request.Action.Input) {
 			return Verdict{Decision: Allow}
 		}
+	}
+	if !perAppComputerGate && hasAutoReview && autoReviewOutcome.Decision == AutoReviewAllow && autoReviewOutcome.ExplicitAllow {
+		return Verdict{Decision: Allow}
 	}
 	switch request.Action.Tool {
 	case "Bash":
@@ -203,7 +251,9 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 		}
 		switch decision, confirm := Shell(request.Action.Command, cwd, r.Environment.Workspace, r.TeamHubCommands); decision {
 		case ShellAllow:
-			return Verdict{Decision: Allow}
+			if !autoReviewForcesAsk {
+				return Verdict{Decision: Allow}
+			}
 		case ShellRunAlone:
 			return Verdict{Decision: Deny, Message: RunAloneMessage(confirm)}
 		}
@@ -223,7 +273,9 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 		}
 		switch decision, confirm := ShellPowerShell(request.Action.Command, cwd, r.Environment.Workspace, r.TeamHubCommands); decision {
 		case ShellAllow:
-			return Verdict{Decision: Allow}
+			if !autoReviewForcesAsk {
+				return Verdict{Decision: Allow}
+			}
 		case ShellRunAlone:
 			return Verdict{Decision: Deny, Message: RunAloneMessage(confirm)}
 		}

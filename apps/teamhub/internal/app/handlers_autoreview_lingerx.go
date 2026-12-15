@@ -1,0 +1,529 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+func (a *App) outboundGuardService() *outboundguard.Service {
+	if a == nil {
+		return nil
+	}
+	if a.outboundGuard == nil {
+		a.outboundGuard = outboundguard.New(nil)
+	}
+	return a.outboundGuard
+}
+
+func (a *App) resolveEnterpriseAutoReviewLock(ctx context.Context, tenantID string) policy.AutoReviewLock {
+	if a == nil || !a.cfg.Enterprise.Mode || a.enterprise == nil || strings.TrimSpace(tenantID) == "" {
+		return policy.AutoReviewLock{}
+	}
+	eff, locked, err := a.enterprise.EffectivePolicy(ctx, tenantID, policy.PersonalSecurityPolicy{})
+	if err != nil || !locked {
+		return policy.AutoReviewLock{}
+	}
+	lock := eff.AutoReviewLock
+	if lock.PolicyVersion == "" {
+		lock.PolicyVersion = eff.OrgPolicyVersion
+	}
+	return lock
+}
+
+func (a *App) enterpriseAutoReviewLockChecker() func(ctx context.Context, tenantID, actionCategory string) (bool, bool) {
+	return func(ctx context.Context, tenantID, actionCategory string) (bool, bool) {
+		lock := a.resolveEnterpriseAutoReviewLock(ctx, tenantID)
+		if !lock.Locked {
+			return false, false
+		}
+		return lock.IsCategoryLocked(actionCategory), lock.DisableGraduatedAutonomy
+	}
+}
+
+func defaultAutoReviewOverview(computerID string, online, supported bool, entLock policy.AutoReviewLock) map[string]any {
+	return map[string]any{
+		"computer_id": computerID,
+		"online":      online,
+		"supported":   supported,
+		"config": map[string]any{
+			"enabled": true,
+			"local_model": map[string]any{
+				"prefer_local_model": true,
+				"timeout_ms":         2500,
+			},
+			"circuit_breaker": map[string]any{
+				"enabled":                     true,
+				"max_requests_per_minute":     15,
+				"max_requests_per_hour":       80,
+				"consecutive_error_threshold": 3,
+				"base_cooldown_seconds":       900,
+				"max_cooldown_seconds":        7200,
+			},
+		},
+		"local_model_status": map[string]any{
+			"ready":                false,
+			"zero_egress_verified": true,
+			"fallback_reason":      "computer_offline",
+		},
+		"enterprise_lock":         entLock,
+		"personal_rules":          []any{},
+		"circuit_breaker_alerts":  []any{},
+		"circuit_breaker_targets": []any{},
+		"autonomy_categories":     []any{},
+		"irreversible_boundaries": []string{
+			"outbound_send",
+			"destructive_delete",
+			"payment_spend",
+			"security_policy_mutation",
+		},
+		"recent_audits": []any{},
+	}
+}
+
+func (a *App) mergeTeamHubOutboundGuardIntoOverview(tenantID string, overview map[string]any) {
+	guard := a.outboundGuardService()
+	if guard == nil || overview == nil {
+		return
+	}
+	thAlerts := guard.ActiveAlerts(tenantID)
+	thTargets := guard.TargetStates(tenantID)
+
+	mergedAlerts := extractMapSlice(overview["circuit_breaker_alerts"])
+	seenAlertTargets := map[string]bool{}
+	for _, item := range mergedAlerts {
+		if target, ok := item["target"].(string); ok {
+			seenAlertTargets[strings.ToLower(strings.TrimSpace(target))] = true
+		}
+	}
+	for _, alert := range thAlerts {
+		key := strings.ToLower(strings.TrimSpace(alert.Target))
+		if seenAlertTargets[key] {
+			continue
+		}
+		seenAlertTargets[key] = true
+		if encoded, err := convertJSON[map[string]any](alert); err == nil {
+			mergedAlerts = append(mergedAlerts, encoded)
+		}
+	}
+	sort.Slice(mergedAlerts, func(i, j int) bool {
+		ti, _ := mergedAlerts[i]["target"].(string)
+		tj, _ := mergedAlerts[j]["target"].(string)
+		return ti < tj
+	})
+	overview["circuit_breaker_alerts"] = mergedAlerts
+
+	mergedTargets := extractMapSlice(overview["circuit_breaker_targets"])
+	seenTargets := map[string]bool{}
+	for _, item := range mergedTargets {
+		if target, ok := item["target"].(string); ok {
+			seenTargets[strings.ToLower(strings.TrimSpace(target))] = true
+		}
+	}
+	for _, ts := range thTargets {
+		key := strings.ToLower(strings.TrimSpace(ts.Target))
+		if seenTargets[key] {
+			continue
+		}
+		seenTargets[key] = true
+		if encoded, err := convertJSON[map[string]any](ts); err == nil {
+			mergedTargets = append(mergedTargets, encoded)
+		}
+	}
+	sort.Slice(mergedTargets, func(i, j int) bool {
+		si, _ := mergedTargets[i]["state"].(string)
+		sj, _ := mergedTargets[j]["state"].(string)
+		if si != sj {
+			return si == "open"
+		}
+		ti, _ := mergedTargets[i]["target"].(string)
+		tj, _ := mergedTargets[j]["target"].(string)
+		return ti < tj
+	})
+	overview["circuit_breaker_targets"] = mergedTargets
+}
+
+func extractMapSlice(raw any) []map[string]any {
+	if raw == nil {
+		return []map[string]any{}
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		if typed, ok := raw.([]map[string]any); ok {
+			return slices.Clone(typed)
+		}
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (a *App) getAutoReviewOverview(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	entLock := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	overview := defaultAutoReviewOverview(computer.ComputerID, online, true, entLock)
+
+	if online {
+		raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_status", nil)
+		if err == nil {
+			for k, v := range raw {
+				overview[k] = v
+			}
+			overview["computer_id"] = computer.ComputerID
+			overview["online"] = true
+			overview["supported"] = true
+			if entLock.Locked {
+				overview["enterprise_lock"] = entLock
+			}
+		} else if isUnsupportedAutoReviewDaemonError(err) {
+			overview["supported"] = false
+		}
+	}
+
+	a.mergeTeamHubOutboundGuardIntoOverview(tenantID, overview)
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, overview)
+}
+
+func (a *App) updateAutoReviewConfig(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req httpapi.AutoReviewConfigPatchRequest
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid Auto-review config patch.") {
+		return
+	}
+
+	entLock := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	preferLocal := true
+	if req.LocalModel != nil && req.LocalModel.PreferLocalModel != nil {
+		preferLocal = *req.LocalModel.PreferLocalModel
+	}
+	breakerEnabled := true
+	maxRPM := 15
+	maxRPH := 80
+	maxConsec := 3
+	baseCooldown := 900
+	maxCooldown := 7200
+	if req.CircuitBreaker != nil {
+		if req.CircuitBreaker.Enabled != nil {
+			breakerEnabled = *req.CircuitBreaker.Enabled
+		}
+		if req.CircuitBreaker.MaxRequestsPerMinute != nil {
+			maxRPM = *req.CircuitBreaker.MaxRequestsPerMinute
+		}
+		if req.CircuitBreaker.MaxRequestsPerHour != nil {
+			maxRPH = *req.CircuitBreaker.MaxRequestsPerHour
+		}
+		if req.CircuitBreaker.ConsecutiveErrorThreshold != nil {
+			maxConsec = *req.CircuitBreaker.ConsecutiveErrorThreshold
+		}
+		if req.CircuitBreaker.BaseCooldownSeconds != nil {
+			baseCooldown = *req.CircuitBreaker.BaseCooldownSeconds
+		}
+		if req.CircuitBreaker.MaxCooldownSeconds != nil {
+			maxCooldown = *req.CircuitBreaker.MaxCooldownSeconds
+		}
+	}
+	if err := policy.ValidateAutoReviewConfigUpdate(entLock, enabled, preferLocal, breakerEnabled, maxRPM, maxRPH, maxConsec); err != nil {
+		a.writeError(c, http.StatusForbidden, policy.ErrorCodePolicyLocked, err.Error())
+		return
+	}
+
+	// Update TeamHub-side outbound guard limits immediately for connectors & web search.
+	a.outboundGuardService().UpdateTenantConfig(tenantID, outboundguard.Config{
+		Enabled:                   breakerEnabled,
+		MaxRequestsPerMinute:      maxRPM,
+		MaxRequestsPerHour:        maxRPH,
+		ConsecutiveErrorThreshold: maxConsec,
+		BaseCooldownSeconds:       baseCooldown,
+		MaxCooldownSeconds:        maxCooldown,
+	})
+
+	if online {
+		payload, _ := convertJSON[map[string]any](req)
+		if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_update_config", payload); err != nil {
+			if a.writeAutoReviewDaemonError(c, err) {
+				return
+			}
+			a.writeError(c, http.StatusServiceUnavailable, "AUTOREVIEW_DAEMON_SYNC_FAILED", "Failed to update Auto-review configuration on the Local Computer.")
+			return
+		}
+	}
+
+	a.getAutoReviewOverview(c)
+}
+
+func (a *App) upsertAutoReviewRule(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req httpapi.AutoReviewPersonalRuleInput
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid Auto-review rule payload.") {
+		return
+	}
+	if strings.TrimSpace(req.Instruction) == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "instruction is required")
+		return
+	}
+
+	entLock := a.resolveEnterpriseAutoReviewLock(c.Request.Context(), tenantID)
+	if req.Action == httpapi.AutoReviewRuleActionAllowAutomatically && req.Categories != nil {
+		for _, cat := range *req.Categories {
+			if entLock.IsCategoryLocked(cat) {
+				a.writeError(c, http.StatusForbidden, policy.ErrorCodePolicyLocked, "Organization security policy locks this category to Ask First.")
+				return
+			}
+		}
+	}
+
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Connect your Local Computer to manage personal Auto-review rules.")
+		return
+	}
+	payload, _ := convertJSON[map[string]any](req)
+	res, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_upsert_rule", payload)
+	if err != nil {
+		if a.writeAutoReviewDaemonError(c, err) {
+			return
+		}
+		a.writeError(c, http.StatusServiceUnavailable, "AUTOREVIEW_RULE_SAVE_FAILED", "Unable to save the personal Auto-review rule.")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, res)
+}
+
+func (a *App) deleteAutoReviewRule(c *gin.Context) {
+	tenantID, computerID, ruleID := c.Param("tenantId"), c.Param("computerId"), strings.TrimSpace(c.Param("ruleId"))
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	if !isSafeLocalAiPathSegment(ruleID) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "ruleId is invalid")
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Connect your Local Computer to delete personal Auto-review rules.")
+		return
+	}
+	res, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_delete_rule", map[string]any{
+		"rule_id": ruleID,
+	})
+	if err != nil {
+		if a.writeAutoReviewDaemonError(c, err) {
+			return
+		}
+		a.writeError(c, http.StatusServiceUnavailable, "AUTOREVIEW_RULE_DELETE_FAILED", "Unable to delete the personal Auto-review rule.")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, res)
+}
+
+func (a *App) resetAutoReviewCircuitBreaker(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req httpapi.AutoReviewBreakerResetRequest
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if err := decodeJSON(c, &req); err != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid circuit breaker reset payload.")
+			return
+		}
+	}
+	target := ""
+	if req.Target != nil {
+		target = strings.TrimSpace(*req.Target)
+	}
+
+	cleared := a.outboundGuardService().Reset(tenantID, target)
+	resp := map[string]any{
+		"cleared":                 cleared,
+		"target":                  target,
+		"circuit_breaker_alerts":  []any{},
+		"circuit_breaker_targets": []any{},
+	}
+	if online {
+		if daemonRes, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_reset_breaker", map[string]any{
+			"target": target,
+		}); err == nil {
+			if daemonCleared, ok := daemonRes["cleared"].(float64); ok {
+				cleared += int(daemonCleared)
+			}
+			resp["cleared"] = cleared
+			resp["circuit_breaker_alerts"] = daemonRes["circuit_breaker_alerts"]
+			resp["circuit_breaker_targets"] = daemonRes["circuit_breaker_targets"]
+		}
+	}
+	a.mergeTeamHubOutboundGuardIntoOverview(tenantID, resp)
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) revokeAutoReviewAutonomy(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	human, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req httpapi.AutoReviewAutonomyRevokeRequest
+	if !a.decodeLocalAiLabJSON(c, &req, "category is required") {
+		return
+	}
+	category := strings.ToLower(strings.TrimSpace(req.Category))
+	if category == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "category is required")
+		return
+	}
+
+	revoked := false
+	if a.typedCards != nil {
+		if count, err := a.typedCards.RevokeRuntimeCategoryAutonomy(c.Request.Context(), tenantID, human, category); err == nil && count > 0 {
+			revoked = true
+		}
+	}
+	resp := map[string]any{
+		"revoked":             revoked,
+		"category":            category,
+		"autonomy_categories": []any{},
+	}
+	if online {
+		if daemonRes, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_revoke_autonomy", map[string]any{
+			"category": category,
+		}); err == nil {
+			if dr, ok := daemonRes["revoked"].(bool); ok && dr {
+				resp["revoked"] = true
+			}
+			resp["autonomy_categories"] = daemonRes["autonomy_categories"]
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) evaluateAutoReviewDryRun(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req httpapi.AutoReviewEvaluateRequest
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid Auto-review dry-run request.") {
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Connect your Local Computer to dry-run Auto-review evaluation.")
+		return
+	}
+	payload, _ := convertJSON[map[string]any](req)
+	res, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_evaluate", payload)
+	if err != nil {
+		if a.writeAutoReviewDaemonError(c, err) {
+			return
+		}
+		a.writeError(c, http.StatusServiceUnavailable, "AUTOREVIEW_EVALUATE_FAILED", "Unable to dry-run Auto-review evaluation on the Local Computer.")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, res)
+}
+
+func (a *App) writeAutoReviewDaemonError(c *gin.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	rawErr := err.Error()
+	var upErr *localGatewayUpstreamError
+	if errors.As(err, &upErr) {
+		switch upErr.Code {
+		case policy.ErrorCodePolicyLocked:
+			a.writeError(c, http.StatusForbidden, policy.ErrorCodePolicyLocked, upErr.Message)
+			return true
+		case "AUTOREVIEW_NON_LOOPBACK_ENDPOINT", "AUTOREVIEW_INVALID":
+			a.writeError(c, http.StatusBadRequest, upErr.Code, upErr.Message)
+			return true
+		}
+	}
+	if strings.Contains(rawErr, policy.ErrorCodePolicyLocked) {
+		a.writeError(c, http.StatusForbidden, policy.ErrorCodePolicyLocked, rawErr)
+		return true
+	}
+	if strings.Contains(rawErr, "AUTOREVIEW_NON_LOOPBACK_ENDPOINT") {
+		a.writeError(c, http.StatusBadRequest, "AUTOREVIEW_NON_LOOPBACK_ENDPOINT", "Local Auto-review model endpoint must be a loopback address.")
+		return true
+	}
+	var bodyErr struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(rawErr), &bodyErr) == nil && bodyErr.Error.Code == policy.ErrorCodePolicyLocked {
+		a.writeError(c, http.StatusForbidden, policy.ErrorCodePolicyLocked, bodyErr.Error.Message)
+		return true
+	}
+	return false
+}
+
+func isUnsupportedAutoReviewDaemonError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var upErr *localGatewayUpstreamError
+	if errors.As(err, &upErr) {
+		return isUnsupportedLocalGatewayDaemonError(upErr)
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "unsupported local_ai_control action")
+}

@@ -2197,6 +2197,27 @@ export interface components {
         height: number;
       };
     };
+    RuntimePermissionAutoReviewHint: {
+      /** @enum {string} */
+      decision: "allow" | "ask" | "block";
+      risk_tier?: string;
+      action_category?: string;
+      irreversible_boundary?: string;
+      reason_code?: string;
+      rationale?: string;
+      engine?: string;
+      local_zero_egress?: boolean;
+      model_id?: string;
+      injection_detected?: boolean;
+      injection_signals?: string[];
+      enterprise_locked?: boolean;
+      can_remember?: boolean;
+      clean_approval_streak?: number;
+      suggest_auto_allow?: boolean;
+      circuit_breaker_tripped?: boolean;
+      circuit_breaker_target?: string;
+      circuit_breaker_retry_at?: string;
+    };
     CreateRuntimePermissionReviewRequest: {
       context_key: string;
       execution_run_ref: string;
@@ -2207,6 +2228,7 @@ export interface components {
       /** @description Daemon-trimmed recent assistant messages and tool calls/results from the Runtime session file. Untrusted evidence; Runtime user turns are excluded. */
       transcript?: components["schemas"]["RuntimePermissionTranscriptEntry"][];
       evidence?: components["schemas"]["RuntimePermissionEvidence"];
+      auto_review?: components["schemas"]["RuntimePermissionAutoReviewHint"];
     };
     RuntimePermissionReviewResult: {
       /**

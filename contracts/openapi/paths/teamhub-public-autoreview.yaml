@@ -1,0 +1,250 @@
+autoReviewOverview:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local AI Lab]
+    operationId: getAutoReviewOverview
+    summary: Read Local Auto-review Gate status, personal rules, Enterprise Policy Locks, Outbound Circuit Breaker alerts, and 3-run Graduated Autonomy streaks.
+    responses:
+      "200":
+        description: Combined local Auto-review, outbound circuit breaker, and graduated autonomy overview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewOverviewResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+autoReviewConfig:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Local AI Lab]
+    operationId: updateAutoReviewConfig
+    summary: Update Local Auto-review and Outbound Rate-Limit Circuit Breaker thresholds (enforcing Enterprise Policy Lock ceilings).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewConfigPatchRequest"
+    responses:
+      "200":
+        description: Updated Auto-review overview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewOverviewResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+autoReviewRules:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [Local AI Lab]
+    operationId: upsertAutoReviewRule
+    summary: Create or update a personal natural-language Auto-review rule (Ask first always overrides Allow automatically).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewPersonalRuleInput"
+    responses:
+      "200":
+        description: Saved personal Auto-review rule and full list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewRuleMutationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+autoReviewRuleById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: ruleId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  delete:
+    tags: [Local AI Lab]
+    operationId: deleteAutoReviewRule
+    summary: Delete a personal Auto-review rule by ID (organization-locked rules cannot be deleted).
+    responses:
+      "200":
+        description: Deletion receipt and updated rule list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewRuleMutationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+autoReviewBreakerReset:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: resetAutoReviewCircuitBreaker
+    summary: Manually reset a tripped Outbound Rate-Limit Circuit Breaker for one external domain/service or all tripped targets.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewBreakerResetRequest"
+    responses:
+      "200":
+        description: Updated circuit breaker alerts and targets.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewBreakerResetResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+autoReviewAutonomyRevoke:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: revokeAutoReviewAutonomy
+    summary: Revoke graduated automatic approval for an action category and reset its clean-approval streak.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewAutonomyRevokeRequest"
+    responses:
+      "200":
+        description: Revocation result and updated autonomy categories.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewAutonomyRevokeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+autoReviewEvaluate:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: evaluateAutoReviewDryRun
+    summary: Dry-run a sample tool invocation through the local Auto-review Gate without consuming quotas or executing any tool.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewEvaluateRequest"
+    responses:
+      "200":
+        description: Dry-run Auto-review verdict.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/autoreview.yaml#/components/schemas/AutoReviewEvaluateResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

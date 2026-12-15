@@ -128,6 +128,33 @@ func permissionReviewInput(input teamhubinternal.CreateRuntimePermissionReviewRe
 			}
 		}
 	}
+	if ar := input.AutoReview; ar != nil {
+		hint := &permissionreview.AutoReviewHint{
+			Decision:              string(ar.Decision),
+			RiskTier:              text(ar.RiskTier),
+			ActionCategory:        text(ar.ActionCategory),
+			IrreversibleBoundary:  text(ar.IrreversibleBoundary),
+			ReasonCode:            text(ar.ReasonCode),
+			Rationale:             text(ar.Rationale),
+			Engine:                text(ar.Engine),
+			LocalZeroEgress:       ar.LocalZeroEgress != nil && *ar.LocalZeroEgress,
+			ModelID:               text(ar.ModelId),
+			InjectionDetected:     ar.InjectionDetected != nil && *ar.InjectionDetected,
+			EnterpriseLocked:      ar.EnterpriseLocked != nil && *ar.EnterpriseLocked,
+			CanRemember:           ar.CanRemember != nil && *ar.CanRemember,
+			SuggestAutoAllow:      ar.SuggestAutoAllow != nil && *ar.SuggestAutoAllow,
+			CircuitBreakerTripped: ar.CircuitBreakerTripped != nil && *ar.CircuitBreakerTripped,
+			CircuitBreakerTarget:  text(ar.CircuitBreakerTarget),
+			CircuitBreakerRetryAt: text(ar.CircuitBreakerRetryAt),
+		}
+		if ar.CleanApprovalStreak != nil {
+			hint.CleanApprovalStreak = *ar.CleanApprovalStreak
+		}
+		if ar.InjectionSignals != nil {
+			hint.InjectionSignals = *ar.InjectionSignals
+		}
+		review.AutoReview = hint
+	}
 	return review
 }
 

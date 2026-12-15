@@ -76,6 +76,11 @@ import {
   DraftOutboundEditor,
   supportsEditableDraftSubject,
 } from "./draft-outbound-card";
+import {
+  type CardActionAutonomy,
+  GraduatedAutonomyBanner,
+} from "./graduated-autonomy-banner";
+import { graduatedAutonomyMessages } from "./graduated-autonomy.messages";
 import type {
   DecisionMessageCard,
   RoomCardDecision,
@@ -297,6 +302,8 @@ function ApprovalDecision({
   const roomCreation = card.kind === "room_creation";
   const write = card.connector_write;
   const computerApp = card.runtime_permission?.computer_app;
+  const autonomy: CardActionAutonomy | undefined =
+    card.runtime_permission?.autonomy ?? write?.autonomy;
   const email =
     write?.kind === "message" &&
     (write.app === "gmail" ||
@@ -536,6 +543,20 @@ function ApprovalDecision({
             {card.runtime_permission.rationale}
           </p>
         ) : null}
+        {autonomy && !isCliAction ? (
+          <GraduatedAutonomyBanner
+            autonomy={autonomy}
+            canDecide={canDecide}
+            disabled={submitting}
+            onUpgradeAutoAllow={
+              autonomy.can_remember &&
+              !autonomy.irreversible_boundary &&
+              !autonomy.enterprise_locked
+                ? () => void decide("approve", undefined, { remember: true })
+                : undefined
+            }
+          />
+        ) : null}
         {!isCliAction &&
         backgroundRemainingMinutes === undefined &&
         expiringMinutes !== undefined ? (
@@ -637,6 +658,7 @@ function ApprovalDecision({
             </CardActions>
           ) : (
             <ApprovalDecisionActions
+              autonomy={autonomy}
               cliActionPresentation={cliActionPresentation}
               computerApp={computerApp}
               decide={decide}
@@ -668,6 +690,7 @@ function ApprovalDecision({
 }
 
 function ApprovalDecisionActions({
+  autonomy,
   cliActionPresentation,
   computerApp,
   decide,
@@ -678,6 +701,7 @@ function ApprovalDecisionActions({
   words,
   write,
 }: {
+  autonomy?: CardActionAutonomy;
   cliActionPresentation?: ReturnType<typeof resolveCliActionPresentation>;
   computerApp:
     | NonNullable<DecisionMessageCard["runtime_permission"]>["computer_app"]
@@ -698,6 +722,20 @@ function ApprovalDecisionActions({
   write: DecisionMessageCard["connector_write"];
 }) {
   const { t } = useTranslation();
+  const canRememberRuntimeRule =
+    !isCliAction &&
+    !computerApp &&
+    !write?.can_remember &&
+    Boolean(
+      autonomy?.can_remember &&
+      !autonomy.irreversible_boundary &&
+      !autonomy.enterprise_locked,
+    );
+  const canRememberConnectorWrite =
+    !isCliAction &&
+    Boolean(write?.can_remember) &&
+    !autonomy?.irreversible_boundary &&
+    !autonomy?.enterprise_locked;
   return (
     <CardActions>
       {email ? (
@@ -748,21 +786,24 @@ function ApprovalDecisionActions({
           onApproveRemember={
             isCliAction
               ? undefined
-              : write?.can_remember
+              : canRememberConnectorWrite
                 ? () => void decide("approve", undefined, { remember: true })
                 : computerApp?.can_remember
                   ? () =>
                       void decide("approve", undefined, {
                         approvalScope: "always",
                       })
-                  : undefined
+                  : canRememberRuntimeRule
+                    ? () =>
+                        void decide("approve", undefined, { remember: true })
+                    : undefined
           }
           onDeny={(reason) => void decide("deny", reason)}
           reasonRequired={roomCreation}
           rememberLabel={
             isCliAction
               ? undefined
-              : write?.can_remember
+              : canRememberConnectorWrite && write
                 ? t(cardsMessages.alwaysAllowApp, {
                     app: connectedAppDisplayName(write.app),
                   })
@@ -770,7 +811,9 @@ function ApprovalDecisionActions({
                   ? t(cardsMessages.alwaysAllowApp, {
                       app: computerApp.app_name || computerApp.bundle_id,
                     })
-                  : undefined
+                  : canRememberRuntimeRule
+                    ? t(graduatedAutonomyMessages.rememberRuleForType)
+                    : undefined
           }
           requireSecondConfirm={
             isCliAction
@@ -911,9 +954,13 @@ function approvalWords(
     };
   if (card.runtime_permission)
     return {
-      approve: cardsMessages.allowOnce,
+      approve: card.runtime_permission.autonomy
+        ? graduatedAutonomyMessages.allowOnceAction
+        : cardsMessages.allowOnce,
       approved: cardsMessages.allowedOnce,
-      deny: cardsMessages.dontAllow,
+      deny: card.runtime_permission.autonomy
+        ? graduatedAutonomyMessages.denyAction
+        : cardsMessages.dontAllow,
       denied: cardsMessages.notAllowed,
       running: cardsMessages.running,
     };

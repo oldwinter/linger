@@ -27,6 +27,7 @@ func (a *App) registerWebSearch(cfg config.Config, deps Deps) error {
 		return err
 	}
 	a.webSearch = websearch.New(a.queries, box, deps.WebSearch, a.logger)
+	a.webSearch.SetOutboundGuard(a.outboundGuardService())
 	return nil
 }
 

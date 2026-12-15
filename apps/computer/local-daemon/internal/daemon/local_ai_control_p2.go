@@ -89,6 +89,15 @@ func (c *LocalAiController) executeP2Action(ctx context.Context, action string, 
 		return c.executeLocalHealthAction(ctx, action, rawPayload)
 	case "local_vault_list", "local_vault_status", "local_vault_reindex", "local_vault_search", "local_vault_update_access":
 		return c.executeLocalVaultAction(ctx, action, rawPayload)
+	case actionAutoReviewStatus,
+		actionAutoReviewUpdateConfig,
+		actionAutoReviewUpsertRule,
+		actionAutoReviewDeleteRule,
+		actionAutoReviewResetBreaker,
+		actionAutoReviewRecordApproval,
+		actionAutoReviewRevokeAutonomy,
+		actionAutoReviewEvaluate:
+		return c.executeAutoReviewAction(ctx, action, rawPayload)
 	default:
 		return nil, errors.New("unsupported local_ai_control action")
 	}
@@ -115,6 +124,9 @@ func classifyLocalAiControlError(err error) (code, message string, retryable boo
 		return code, msg, false
 	}
 	if code, msg, ok := classifyLocalVaultError(err); ok {
+		return code, msg, false
+	}
+	if code, msg, ok := classifyAutoReviewError(err); ok {
 		return code, msg, false
 	}
 	return "LOCAL_AI_CONTROL_INVALID", err.Error(), false

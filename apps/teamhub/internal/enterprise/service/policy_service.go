@@ -492,6 +492,22 @@ func ToOrgSecurityPolicy(p SecurityPolicy) (policy.OrgSecurityPolicy, error) {
 		orgPol.ModelSourcePolicy = policy.ModelSourceAny
 	}
 
+	// Auto-review & Outbound Circuit Breaker admin policy lock (Track T07).
+	autoReviewLocked := customRuleBool(p.CustomRules, "autoreview_locked", false) ||
+		hasLockedField(p.LockedFields, "autoreview") ||
+		hasLockedField(p.LockedFields, "autoreview_locked")
+	orgPol.AutoReviewLock = policy.NormalizeAutoReviewLock(policy.AutoReviewLock{
+		Locked:                   autoReviewLocked,
+		PolicyVersion:            orgPol.Version,
+		AskFirstCategories:       customRuleStrings(p.CustomRules, "autoreview_locked_ask_first_categories"),
+		LockedBlockCategories:    customRuleStrings(p.CustomRules, "autoreview_locked_block_categories"),
+		DisableGraduatedAutonomy: customRuleBool(p.CustomRules, "autoreview_disable_graduated_autonomy", false),
+		RequireLocalModel:        customRuleBool(p.CustomRules, "autoreview_require_local_model", false),
+		MaxOutboundRPM:           customRuleInt(p.CustomRules, "autoreview_max_outbound_rpm", 0),
+		MaxOutboundRPH:           customRuleInt(p.CustomRules, "autoreview_max_outbound_rph", 0),
+		MaxConsecutiveErrors:     customRuleInt(p.CustomRules, "autoreview_max_consecutive_errors", 0),
+	})
+
 	return orgPol, nil
 }
 
@@ -521,6 +537,22 @@ func customRuleBool(rules map[string]any, key string, fallback bool) bool {
 		return fallback
 	}
 	return v
+}
+
+func customRuleInt(rules map[string]any, key string, fallback int) int {
+	if rules == nil {
+		return fallback
+	}
+	switch v := rules[key].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return fallback
+	}
 }
 
 func customRuleStrings(rules map[string]any, key string) []string {

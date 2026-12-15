@@ -23,6 +23,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -289,15 +290,25 @@ type Store interface {
 
 // Service runs searches and manages the saved keys.
 type Service struct {
-	store     Store
-	box       *secretbox.Box
-	providers *providers
-	logger    *slog.Logger
+	store         Store
+	box           *secretbox.Box
+	providers     *providers
+	logger        *slog.Logger
+	outboundGuard *outboundguard.Service
 
 	mu sync.Mutex
 	// unreadable is the digest of the last row per backend that would not
 	// open, so its warning is logged once.
 	unreadable map[Backend]string
+}
+
+// SetOutboundGuard installs TeamHub's outbound rate-limit circuit breaker
+// for external web search and page-open calls (LingerX Track T07).
+func (s *Service) SetOutboundGuard(guard *outboundguard.Service) {
+	if s == nil {
+		return
+	}
+	s.outboundGuard = guard
 }
 
 // New returns a Service. A nil box means keys can be neither saved nor read;
@@ -793,6 +804,21 @@ func (s *Service) Run(ctx context.Context, request Request) (Outcome, error) {
 	}
 	var outcome Outcome
 	var observed *Quota
+	guardTarget := "service:websearch:" + string(b)
+	if request.Command == CommandOpen && strings.TrimSpace(request.URL) != "" {
+		if norm := outboundguard.NormalizeTarget(request.URL); norm != "" {
+			guardTarget = norm
+		}
+	}
+	if s.outboundGuard != nil {
+		if check := s.outboundGuard.CheckAndConsume("", guardTarget); !check.Allowed {
+			return Outcome{}, &Failure{
+				Code:       CodeRateLimited,
+				Backend:    b,
+				RetryAfter: check.RetryAfter,
+			}
+		}
+	}
 	ctx = providerContext(ctx, request.Command)
 	switch {
 	case b == DuckDuckGo:
@@ -803,6 +829,13 @@ func (s *Service) Run(ctx context.Context, request Request) (Outcome, error) {
 		outcome, observed, err = s.providers.run(ctx, b, ring[b].key, request)
 	}
 	var failure *Failure
+	if s.outboundGuard != nil {
+		if err == nil {
+			s.outboundGuard.RecordOutcome("", guardTarget, 200, 0)
+		} else if errors.As(err, &failure) && failure.Code == CodeRateLimited {
+			s.outboundGuard.RecordOutcome("", guardTarget, 429, failure.RetryAfter)
+		}
+	}
 	switch {
 	case err == nil:
 		if !keyless {

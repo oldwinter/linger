@@ -1,0 +1,709 @@
+components:
+  schemas:
+    AutoReviewDecision:
+      type: string
+      enum: [allow, ask, block]
+      x-enum-varnames:
+        [
+          AutoReviewDecisionAllow,
+          AutoReviewDecisionAsk,
+          AutoReviewDecisionBlock,
+        ]
+    AutoReviewRiskTier:
+      type: string
+      enum: [low, medium, high, irreversible]
+      x-enum-varnames:
+        [
+          AutoReviewRiskTierLow,
+          AutoReviewRiskTierMedium,
+          AutoReviewRiskTierHigh,
+          AutoReviewRiskTierIrreversible,
+        ]
+    AutoReviewIrreversibleBoundary:
+      type: string
+      enum:
+        [
+          outbound_send,
+          destructive_delete,
+          payment_spend,
+          security_policy_mutation,
+        ]
+      x-enum-varnames:
+        [
+          AutoReviewBoundaryOutboundSend,
+          AutoReviewBoundaryDestructiveDelete,
+          AutoReviewBoundaryPaymentSpend,
+          AutoReviewBoundarySecurityPolicyMutation,
+        ]
+    AutoReviewEngine:
+      type: string
+      enum: [local_model, deterministic_fallback, cloud_judge]
+      x-enum-varnames:
+        [
+          AutoReviewEngineLocalModel,
+          AutoReviewEngineDeterministicFallback,
+          AutoReviewEngineCloudJudge,
+        ]
+    AutoReviewRuleAction:
+      type: string
+      enum: [ask_first, allow_automatically]
+      x-enum-varnames:
+        [AutoReviewRuleActionAskFirst, AutoReviewRuleActionAllowAutomatically]
+    AutoReviewLocalModelConfig:
+      type: object
+      additionalProperties: false
+      required: [prefer_local_model]
+      properties:
+        prefer_local_model:
+          type: boolean
+        endpoint_url:
+          type: string
+          maxLength: 512
+        model_id:
+          type: string
+          maxLength: 160
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 5000
+    AutoReviewLocalModelStatus:
+      type: object
+      additionalProperties: false
+      required: [ready, zero_egress_verified]
+      properties:
+        ready:
+          type: boolean
+        provider:
+          type: string
+          maxLength: 64
+        model_id:
+          type: string
+          maxLength: 160
+        endpoint_url:
+          type: string
+          maxLength: 512
+        zero_egress_verified:
+          type: boolean
+        fallback_reason:
+          type: string
+          maxLength: 120
+    AutoReviewCircuitBreakerConfig:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          enabled,
+          max_requests_per_minute,
+          max_requests_per_hour,
+          consecutive_error_threshold,
+          base_cooldown_seconds,
+          max_cooldown_seconds,
+        ]
+      properties:
+        enabled:
+          type: boolean
+        max_requests_per_minute:
+          type: integer
+          minimum: 1
+          maximum: 600
+        max_requests_per_hour:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        consecutive_error_threshold:
+          type: integer
+          minimum: 1
+          maximum: 20
+        base_cooldown_seconds:
+          type: integer
+          minimum: 30
+          maximum: 86400
+        max_cooldown_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+    AutoReviewGateConfig:
+      type: object
+      additionalProperties: false
+      required: [enabled, local_model, circuit_breaker]
+      properties:
+        enabled:
+          type: boolean
+        local_model:
+          $ref: "#/components/schemas/AutoReviewLocalModelConfig"
+        circuit_breaker:
+          $ref: "#/components/schemas/AutoReviewCircuitBreakerConfig"
+    AutoReviewEnterpriseLock:
+      type: object
+      additionalProperties: false
+      required: [locked]
+      properties:
+        locked:
+          type: boolean
+        policy_version:
+          type: string
+          maxLength: 64
+        locked_ask_first_categories:
+          type: array
+          items:
+            type: string
+            maxLength: 128
+        locked_block_categories:
+          type: array
+          items:
+            type: string
+            maxLength: 128
+        disable_graduated_autonomy:
+          type: boolean
+        require_local_model:
+          type: boolean
+        max_outbound_requests_per_minute:
+          type: integer
+          minimum: 0
+        max_outbound_requests_per_hour:
+          type: integer
+          minimum: 0
+        max_consecutive_errors:
+          type: integer
+          minimum: 0
+    AutoReviewPersonalRule:
+      type: object
+      additionalProperties: false
+      required: [id, instruction, action, enabled]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        label:
+          type: string
+          maxLength: 120
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 500
+        action:
+          $ref: "#/components/schemas/AutoReviewRuleAction"
+        surfaces:
+          type: array
+          items:
+            type: string
+            maxLength: 64
+        categories:
+          type: array
+          items:
+            type: string
+            maxLength: 128
+        domains:
+          type: array
+          items:
+            type: string
+            maxLength: 253
+        tools:
+          type: array
+          items:
+            type: string
+            maxLength: 160
+        enabled:
+          type: boolean
+        source:
+          type: string
+          maxLength: 64
+        created_at:
+          type: string
+        updated_at:
+          type: string
+    AutoReviewPersonalRuleInput:
+      type: object
+      additionalProperties: false
+      required: [instruction, action, enabled]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        label:
+          type: string
+          maxLength: 120
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 500
+        action:
+          $ref: "#/components/schemas/AutoReviewRuleAction"
+        surfaces:
+          type: array
+          items:
+            type: string
+            maxLength: 64
+        categories:
+          type: array
+          items:
+            type: string
+            maxLength: 128
+        domains:
+          type: array
+          items:
+            type: string
+            maxLength: 253
+        tools:
+          type: array
+          items:
+            type: string
+            maxLength: 160
+        enabled:
+          type: boolean
+    AutoReviewBreakerAlert:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          target,
+          reason,
+          requests_last_minute,
+          requests_last_hour,
+          limit_per_minute,
+          limit_per_hour,
+          consecutive_errors,
+          tripped_at,
+          cooldown_until,
+          can_manual_reset,
+        ]
+      properties:
+        target:
+          type: string
+          maxLength: 253
+        reason:
+          type: string
+          enum:
+            [
+              minute_quota_exceeded,
+              hour_quota_exceeded,
+              consecutive_429_403,
+              upstream_rate_limited,
+            ]
+          x-enum-varnames:
+            [
+              AutoReviewBreakerReasonMinuteQuota,
+              AutoReviewBreakerReasonHourQuota,
+              AutoReviewBreakerReasonConsecutiveHttp,
+              AutoReviewBreakerReasonUpstreamRateLimited,
+            ]
+        requests_last_minute:
+          type: integer
+          minimum: 0
+        requests_last_hour:
+          type: integer
+          minimum: 0
+        limit_per_minute:
+          type: integer
+          minimum: 0
+        limit_per_hour:
+          type: integer
+          minimum: 0
+        consecutive_errors:
+          type: integer
+          minimum: 0
+        last_status_code:
+          type: integer
+          minimum: 0
+        tripped_at:
+          type: string
+        cooldown_until:
+          type: string
+        can_manual_reset:
+          type: boolean
+        source:
+          type: string
+          maxLength: 32
+    AutoReviewBreakerTargetState:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          target,
+          state,
+          requests_last_minute,
+          requests_last_hour,
+          consecutive_errors,
+          trip_count,
+        ]
+      properties:
+        target:
+          type: string
+          maxLength: 253
+        state:
+          type: string
+          enum: [closed, open]
+          x-enum-varnames:
+            [AutoReviewBreakerStateClosed, AutoReviewBreakerStateOpen]
+        requests_last_minute:
+          type: integer
+          minimum: 0
+        requests_last_hour:
+          type: integer
+          minimum: 0
+        consecutive_errors:
+          type: integer
+          minimum: 0
+        last_status_code:
+          type: integer
+          minimum: 0
+        trip_count:
+          type: integer
+          minimum: 0
+        trip_reason:
+          type: string
+          maxLength: 64
+        tripped_at:
+          type: string
+        cooldown_until:
+          type: string
+        last_request_at:
+          type: string
+        source:
+          type: string
+          maxLength: 32
+    AutoReviewAutonomyCategoryState:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          category,
+          risk_tier,
+          clean_approval_streak,
+          required_streak,
+          suggest_auto_allow,
+          auto_allowed,
+          locked_ask_first,
+        ]
+      properties:
+        category:
+          type: string
+          maxLength: 160
+        risk_tier:
+          $ref: "#/components/schemas/AutoReviewRiskTier"
+        irreversible_boundary:
+          type: string
+          maxLength: 64
+        clean_approval_streak:
+          type: integer
+          minimum: 0
+        required_streak:
+          type: integer
+          minimum: 1
+        suggest_auto_allow:
+          type: boolean
+        auto_allowed:
+          type: boolean
+        locked_ask_first:
+          type: boolean
+        last_approved_at:
+          type: string
+        last_denied_at:
+          type: string
+        promoted_at:
+          type: string
+    AutoReviewAuditRecord:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          timestamp,
+          surface,
+          tool,
+          action_category,
+          decision,
+          risk_tier,
+          engine,
+          reason_code,
+          latency_ms,
+        ]
+      properties:
+        id:
+          type: string
+        timestamp:
+          type: string
+        surface:
+          type: string
+        tool:
+          type: string
+        action_category:
+          type: string
+        decision:
+          $ref: "#/components/schemas/AutoReviewDecision"
+        risk_tier:
+          $ref: "#/components/schemas/AutoReviewRiskTier"
+        irreversible_boundary:
+          type: string
+        engine:
+          $ref: "#/components/schemas/AutoReviewEngine"
+        reason_code:
+          type: string
+        target_domain:
+          type: string
+        injection_detected:
+          type: boolean
+        latency_ms:
+          type: integer
+          format: int64
+    AutoReviewOverviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          computer_id,
+          online,
+          supported,
+          config,
+          local_model_status,
+          enterprise_lock,
+          personal_rules,
+          circuit_breaker_alerts,
+          circuit_breaker_targets,
+          autonomy_categories,
+          irreversible_boundaries,
+          recent_audits,
+        ]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        config:
+          $ref: "#/components/schemas/AutoReviewGateConfig"
+        local_model_status:
+          $ref: "#/components/schemas/AutoReviewLocalModelStatus"
+        enterprise_lock:
+          $ref: "#/components/schemas/AutoReviewEnterpriseLock"
+        personal_rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewPersonalRule"
+        circuit_breaker_alerts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewBreakerAlert"
+        circuit_breaker_targets:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewBreakerTargetState"
+        autonomy_categories:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewAutonomyCategoryState"
+        irreversible_boundaries:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewIrreversibleBoundary"
+        recent_audits:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewAuditRecord"
+    AutoReviewConfigPatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+        local_model:
+          type: object
+          additionalProperties: false
+          properties:
+            prefer_local_model:
+              type: boolean
+            endpoint_url:
+              type: string
+              maxLength: 512
+            model_id:
+              type: string
+              maxLength: 160
+            timeout_ms:
+              type: integer
+              minimum: 100
+              maximum: 5000
+        circuit_breaker:
+          type: object
+          additionalProperties: false
+          properties:
+            enabled:
+              type: boolean
+            max_requests_per_minute:
+              type: integer
+              minimum: 1
+              maximum: 600
+            max_requests_per_hour:
+              type: integer
+              minimum: 1
+              maximum: 10000
+            consecutive_error_threshold:
+              type: integer
+              minimum: 1
+              maximum: 20
+            base_cooldown_seconds:
+              type: integer
+              minimum: 30
+              maximum: 86400
+            max_cooldown_seconds:
+              type: integer
+              minimum: 60
+              maximum: 86400
+    AutoReviewBreakerResetRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        target:
+          type: string
+          maxLength: 253
+          description: Domain or service target to recover, or "*" / omitted to reset all tripped targets.
+    AutoReviewBreakerResetResponse:
+      type: object
+      additionalProperties: false
+      required: [cleared, circuit_breaker_alerts, circuit_breaker_targets]
+      properties:
+        cleared:
+          type: integer
+          minimum: 0
+        target:
+          type: string
+        circuit_breaker_alerts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewBreakerAlert"
+        circuit_breaker_targets:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewBreakerTargetState"
+    AutoReviewAutonomyRevokeRequest:
+      type: object
+      additionalProperties: false
+      required: [category]
+      properties:
+        category:
+          type: string
+          minLength: 1
+          maxLength: 160
+    AutoReviewAutonomyRevokeResponse:
+      type: object
+      additionalProperties: false
+      required: [revoked, category, autonomy_categories]
+      properties:
+        revoked:
+          type: boolean
+        category:
+          type: string
+        autonomy_categories:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewAutonomyCategoryState"
+    AutoReviewRuleMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [personal_rules]
+      properties:
+        rule:
+          $ref: "#/components/schemas/AutoReviewPersonalRule"
+        deleted:
+          type: boolean
+        rule_id:
+          type: string
+        personal_rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoReviewPersonalRule"
+    AutoReviewEvaluateRequest:
+      type: object
+      additionalProperties: false
+      required: [surface, tool]
+      properties:
+        surface:
+          type: string
+          minLength: 1
+          maxLength: 64
+        tool:
+          type: string
+          minLength: 1
+          maxLength: 200
+        command:
+          type: string
+          maxLength: 4000
+        input:
+          type: string
+          maxLength: 4000
+        target_url:
+          type: string
+          maxLength: 2048
+        target_domain:
+          type: string
+          maxLength: 253
+        target_role:
+          type: string
+          maxLength: 64
+        target_name:
+          type: string
+          maxLength: 200
+    AutoReviewEvaluateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          decision,
+          risk_tier,
+          action_category,
+          reason_code,
+          rationale,
+          engine,
+          local_zero_egress,
+          can_remember,
+          clean_approval_streak,
+          suggest_auto_allow,
+          latency_ms,
+        ]
+      properties:
+        decision:
+          $ref: "#/components/schemas/AutoReviewDecision"
+        risk_tier:
+          $ref: "#/components/schemas/AutoReviewRiskTier"
+        action_category:
+          type: string
+        irreversible_boundary:
+          type: string
+        reason_code:
+          type: string
+        rationale:
+          type: string
+        engine:
+          $ref: "#/components/schemas/AutoReviewEngine"
+        local_zero_egress:
+          type: boolean
+        model_id:
+          type: string
+        injection_detected:
+          type: boolean
+        injection_signals:
+          type: array
+          items:
+            type: string
+        matched_rule_id:
+          type: string
+        matched_rule_action:
+          type: string
+        enterprise_locked:
+          type: boolean
+        can_remember:
+          type: boolean
+        clean_approval_streak:
+          type: integer
+          minimum: 0
+        suggest_auto_allow:
+          type: boolean
+        circuit_breaker_tripped:
+          type: boolean
+        circuit_breaker_target:
+          type: string
+        circuit_breaker_retry_at:
+          type: string
+        latency_ms:
+          type: integer
+          format: int64

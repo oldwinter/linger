@@ -63,7 +63,7 @@ type browserCallTiming struct {
 // the owner's connected Chrome. It never depends on the desktop driver and
 // runs in its Agent's browser lane, beside desktop input and other Agents'
 // browser calls.
-func (op *operation) nativeBrowserCall(ctx context.Context, name string, args json.RawMessage) (output json.RawMessage, callErr error) {
+func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string, args json.RawMessage) (output json.RawMessage, callErr error) {
 	started := time.Now()
 	reused := false
 	isUserChrome := false

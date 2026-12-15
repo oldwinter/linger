@@ -14,6 +14,7 @@ type Request struct {
 	Environment Environment       `json:"environment,omitzero"`
 	Transcript  []TranscriptEntry `json:"transcript,omitempty"`
 	Evidence    *Evidence         `json:"evidence,omitempty"`
+	AutoReview  *AutoReviewHint   `json:"auto_review,omitempty"`
 }
 
 type Action struct {

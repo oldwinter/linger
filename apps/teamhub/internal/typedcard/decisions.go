@@ -479,7 +479,7 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 	if utf8.RuneCountInString(command.Comment) > 10000 ||
 		kind != DecisionKindQuestion && len(command.Answers) > 0 ||
 		kind != DecisionKindConnectionAuth && command.ConnectionID != "" ||
-		kind != DecisionKindConnectorWrite && command.Remember ||
+		kind != DecisionKindConnectorWrite && kind != DecisionKindRuntimePermission && command.Remember ||
 		kind != DecisionKindRuntimePermission && command.ApprovalScope != "" ||
 		kind != DecisionKindProfileSetupSources && (len(command.Links) > 0 || len(command.AttachmentUploadIDs) > 0) {
 		return decisionAnswer{}, "", ErrInvalid
@@ -575,11 +575,7 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 			return decisionAnswer{}, "", ErrInvalid
 		}
 		if command.Remember {
-			if kind != DecisionKindConnectorWrite || command.Decision != "approve" {
-				return decisionAnswer{}, "", ErrInvalid
-			}
-			var stored ConnectorWriteView
-			if err := json.Unmarshal(view, &stored); err != nil || !stored.CanRemember {
+			if !validateRememberForDecision(kind, view, command.Decision) {
 				return decisionAnswer{}, "", ErrInvalid
 			}
 		}

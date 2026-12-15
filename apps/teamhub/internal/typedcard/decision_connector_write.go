@@ -33,6 +33,9 @@ type ConnectorWriteView struct {
 	// EditableBody is true when the Sponsor may edit the outbound message body
 	// or subject in-place before sending, re-hashing the approved payload.
 	EditableBody bool `json:"editable_body,omitempty"`
+	// Autonomy carries LingerX 3-run graduated autonomy and irreversible
+	// boundary lock metadata (Track T07).
+	Autonomy *ActionAutonomyView `json:"autonomy,omitempty"`
 }
 
 // ConnectorWriteMessage is the mail or chat message a write sends, exactly

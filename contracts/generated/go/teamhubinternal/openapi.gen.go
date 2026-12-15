@@ -2912,6 +2912,27 @@ func (e RuntimePermissionActionSurface) Valid() bool {
 	}
 }
 
+// Defines values for RuntimePermissionAutoReviewHintDecision.
+const (
+	Allow RuntimePermissionAutoReviewHintDecision = "allow"
+	Ask   RuntimePermissionAutoReviewHintDecision = "ask"
+	Block RuntimePermissionAutoReviewHintDecision = "block"
+)
+
+// Valid indicates whether the value is a known member of the RuntimePermissionAutoReviewHintDecision enum.
+func (e RuntimePermissionAutoReviewHintDecision) Valid() bool {
+	switch e {
+	case Allow:
+		return true
+	case Ask:
+		return true
+	case Block:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RuntimePermissionEvidenceDelegationsKind.
 const (
 	AgentPrompt   RuntimePermissionEvidenceDelegationsKind = "agent_prompt"
@@ -5211,13 +5232,14 @@ type CreateRuntimeHumanInteractionRequest struct {
 
 // CreateRuntimePermissionReviewRequest defines model for CreateRuntimePermissionReviewRequest.
 type CreateRuntimePermissionReviewRequest struct {
-	Action          RuntimePermissionAction       `json:"action"`
-	ContextKey      string                        `json:"context_key"`
-	Environment     *RuntimePermissionEnvironment `json:"environment,omitempty"`
-	Evidence        *RuntimePermissionEvidence    `json:"evidence,omitempty"`
-	ExecutionRunRef string                        `json:"execution_run_ref"`
-	OperationId     string                        `json:"operation_id"`
-	RequestId       string                        `json:"request_id"`
+	Action          RuntimePermissionAction          `json:"action"`
+	AutoReview      *RuntimePermissionAutoReviewHint `json:"auto_review,omitempty"`
+	ContextKey      string                           `json:"context_key"`
+	Environment     *RuntimePermissionEnvironment    `json:"environment,omitempty"`
+	Evidence        *RuntimePermissionEvidence       `json:"evidence,omitempty"`
+	ExecutionRunRef string                           `json:"execution_run_ref"`
+	OperationId     string                           `json:"operation_id"`
+	RequestId       string                           `json:"request_id"`
 
 	// Transcript Daemon-trimmed recent assistant messages and tool calls/results from the Runtime session file. Untrusted evidence; Runtime user turns are excluded.
 	Transcript *[]RuntimePermissionTranscriptEntry `json:"transcript,omitempty"`
@@ -6962,6 +6984,31 @@ type RuntimePermissionActionRuntime string
 
 // RuntimePermissionActionSurface defines model for RuntimePermissionAction.Surface.
 type RuntimePermissionActionSurface string
+
+// RuntimePermissionAutoReviewHint defines model for RuntimePermissionAutoReviewHint.
+type RuntimePermissionAutoReviewHint struct {
+	ActionCategory        *string                                 `json:"action_category,omitempty"`
+	CanRemember           *bool                                   `json:"can_remember,omitempty"`
+	CircuitBreakerRetryAt *string                                 `json:"circuit_breaker_retry_at,omitempty"`
+	CircuitBreakerTarget  *string                                 `json:"circuit_breaker_target,omitempty"`
+	CircuitBreakerTripped *bool                                   `json:"circuit_breaker_tripped,omitempty"`
+	CleanApprovalStreak   *int                                    `json:"clean_approval_streak,omitempty"`
+	Decision              RuntimePermissionAutoReviewHintDecision `json:"decision"`
+	Engine                *string                                 `json:"engine,omitempty"`
+	EnterpriseLocked      *bool                                   `json:"enterprise_locked,omitempty"`
+	InjectionDetected     *bool                                   `json:"injection_detected,omitempty"`
+	InjectionSignals      *[]string                               `json:"injection_signals,omitempty"`
+	IrreversibleBoundary  *string                                 `json:"irreversible_boundary,omitempty"`
+	LocalZeroEgress       *bool                                   `json:"local_zero_egress,omitempty"`
+	ModelId               *string                                 `json:"model_id,omitempty"`
+	Rationale             *string                                 `json:"rationale,omitempty"`
+	ReasonCode            *string                                 `json:"reason_code,omitempty"`
+	RiskTier              *string                                 `json:"risk_tier,omitempty"`
+	SuggestAutoAllow      *bool                                   `json:"suggest_auto_allow,omitempty"`
+}
+
+// RuntimePermissionAutoReviewHintDecision defines model for RuntimePermissionAutoReviewHint.Decision.
+type RuntimePermissionAutoReviewHintDecision string
 
 // RuntimePermissionEnvironment defines model for RuntimePermissionEnvironment.
 type RuntimePermissionEnvironment struct {

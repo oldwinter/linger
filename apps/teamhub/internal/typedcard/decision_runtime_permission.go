@@ -63,6 +63,9 @@ type RuntimePermissionCard struct {
 	// ComputerApp is set when the card approves window-scoped control of one
 	// macOS desktop application rather than a single tool call.
 	ComputerApp *RuntimePermissionComputerApp `json:"computer_app,omitempty"`
+	// Autonomy carries LingerX 3-tier approval and 3-run graduated autonomy
+	// metadata (Track T07), strictly orthogonal to T01 payload hash locks.
+	Autonomy *ActionAutonomyView `json:"autonomy,omitempty"`
 }
 
 // RuntimePermissionComputerApp identifies the desktop application a per-app

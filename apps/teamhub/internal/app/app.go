@@ -63,6 +63,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilerelay"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/needsyouinbox"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/permissionreview"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/personalinsight"
@@ -188,6 +189,7 @@ type App struct {
 	restartResume                  *restartresume.Service
 	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
 	permissionReviews              *permissionreview.Service
+	outboundGuard                  *outboundguard.Service
 	proactive                      *proactive.Service
 	crew                           *crew.Service
 	webhooks                       *webhook.Service
@@ -672,6 +674,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		localSessionNonces:     localidentity.NewNonceCache(),
 		benchmarkHandler:       benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries))),
 		localAiLab:             localailab.NewService(queries),
+		outboundGuard:          outboundguard.New(nil),
 		cliActions:             NewCliActionRegistry(),
 	}
 	application.registerW1ACliActionHandlers()
