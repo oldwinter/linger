@@ -67,10 +67,11 @@ var ActionPolicyTable = map[string]ActionPolicy{
 }
 `,
     [GUARD52_FILES.eventUpgrade]: `package reminder
-func (s *Service) ReportSourceFailure(ctx Context) error {
+func (s *Service) ReportSourceFailure(ctx Context, idempotencyKey string) error {
   if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }
   if err := guardEventListenerAgentMutationTx(ctx); err != nil { return err }
   if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }
+  _ = claimIdempotency(ctx, idempotencyKey)
   return nil
 }
 func checkBoundSourceHealthTx(ctx Context, source string) (*boundSourceIssue, error) {
@@ -116,6 +117,12 @@ SET cadence_kind = $2
 WHERE id = $1;
 `,
     [GUARD52_FILES.cadence]: `package reminder
+func validatePrecheckReadOnlyPolicy(cmd string) error {
+  if strings.ContainsAny(cmd, "\\"|") {
+    return ErrPrecheckInvalid
+  }
+  return nil
+}
 func normalizePrecheckCommand(raw *string) (*string, error) {
   trimmed := strings.TrimSpace(*raw)
   if err := validatePrecheckReadOnlyPolicy(trimmed); err != nil {
@@ -404,6 +411,73 @@ func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
         assert.equal(res.ok, false);
         assert.deepEqual(res.measured.observedGaps, [
           "event-listener-edit:no-redacted-event-rules-overwrite",
+        ]);
+      },
+    );
+  });
+
+  test("Round 39 (#1613) rejects G52-S1 unconsumed idempotency, G52-S2 SQL concat once_wait + 1+1==3, and G52-S3a empty validatePrecheckPolicy stub", () => {
+    // G52-S1: handler passes idemKey to only one branch or service ignores idempotencyKey
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.eventUpgrade]: mustReplace(
+          makeHardenedGuard52Fixture()[GUARD52_FILES.eventUpgrade],
+          "func (s *Service) ReportSourceFailure(ctx Context, idempotencyKey string) error {\n  if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }\n  if err := guardEventListenerAgentMutationTx(ctx); err != nil { return err }\n  if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }\n  _ = claimIdempotency(ctx, idempotencyKey)",
+          "func (s *Service) ReportSourceFailure(ctx Context) error {\n  if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }\n  if err := guardEventListenerAgentMutationTx(ctx); err != nil { return err }\n  if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }",
+        ),
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "report-source-failure:stage1-authz-guards-and-idempotency",
+        ]);
+      },
+    );
+
+    // G52-S2: SQL string concatenation `'once_' || 'wait'` and `1 + 1 == 3` dead branch
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.reminderSql]: `-- name: ApplyRoomReminderEventUpgrade :one
+UPDATE room_reminders
+SET cadence_kind = 'once_' || 'wait'
+WHERE id = $1;
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
+        ]);
+      },
+    );
+
+    // G52-S3a: empty stub `func validatePrecheckPolicy(string) error { return nil }`
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.cadence]: `package reminder
+func validatePrecheckPolicy(string) error { return nil }
+func normalizePrecheckCommand(raw *string) (*string, error) {
+  trimmed := strings.TrimSpace(*raw)
+  if err := validatePrecheckPolicy(trimmed); err != nil {
+    return nil, ErrPrecheckInvalid
+  }
+  return &trimmed, nil
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "precheck-command:write-side-lexical-policy-validation",
         ]);
       },
     );

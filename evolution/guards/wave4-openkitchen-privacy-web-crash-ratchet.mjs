@@ -39,6 +39,7 @@ import { stripStringLiterals as maskQuoted } from "./wave2-routine-taint-dedupe-
 import {
   REPO_ROOT_DEFAULT,
   collectGoDirectAliases,
+  collectTsDestructuredMemberAliases,
   collectTsDirectAliases,
   escapeRegex,
   findGoIfOpenBrace,
@@ -170,7 +171,8 @@ function allFieldAccessesHoldMutex(code, fieldRe, lockRe, unlockRe) {
 
 function sessionAccesses(code, receiver) {
   const aliases = collectGoDirectAliases(code, [receiver]);
-  const op = `\\b(?:${[...aliases].join("|")})\\s*\\.\\s*`;
+  // Match both `op.agentBrowserSession` and dereferenced `(*op).agentBrowserSession` (#1590).
+  const op = `(?:\\(\\s*\\*\\s*)?\\b(?:${[...aliases].join("|")})\\b(?:\\s*\\))?\\s*\\.\\s*`;
   const mutex = op + "(?:mu|browserMu|sessionMu)\\.";
   return {
     ...allFieldAccessesHoldMutex(
@@ -649,11 +651,45 @@ function collectFrameDataUrlValidatorNames(files) {
       }
     }
     const bodyValidatesRaster = (body) => {
-      if (rasterRe.test(body) && /\.test\s*\(/.test(body)) return true;
-      for (const reName of regexConsts) {
-        if (new RegExp(`\\b${reName}\\.test\\s*\\(`).test(body)) return true;
-      }
-      return false;
+      const liveBody = stripDeadFalseBranches(body);
+      const testPatterns = [
+        rasterRe.test(liveBody)
+          ? /\/[^/\n]*data:image[^/\n]*\/[a-z]*\.test\s*\([^)]+\)/
+          : null,
+        ...[...regexConsts].map(
+          (reName) =>
+            new RegExp(`\\b${escapeRegex(reName)}\\.test\\s*\\([^)]+\\)`),
+        ),
+      ].filter(Boolean);
+      return testPatterns.some((testRe) => {
+        const tm = testRe.exec(liveBody);
+        if (!tm) return false;
+        const before = liveBody.slice(0, tm.index);
+        const after = liveBody.slice(tm.index + tm[0].length);
+        // Case 1: ternary `RE.test(x) ? x : undefined|null|""`
+        if (/^\s*\?[^:;]+:\s*(?:undefined|null|""|'')\b/.test(after)) {
+          return true;
+        }
+        // Case 2: `if (!RE.test(x)) return undefined|null|""`
+        if (
+          /\bif\s*\(\s*!\s*$/.test(before) &&
+          /^\s*\)\s*(?:\{[^}]*)?\breturn\s+(?:undefined|null|""|'')\b/.test(
+            after,
+          )
+        ) {
+          return true;
+        }
+        // Case 3: `if (RE.test(x)) { return x; } return undefined|null|""`
+        if (
+          /\bif\s*\(\s*$/.test(before) &&
+          /^\s*\)\s*(?:\{[^}]*\breturn\b[^}]*\}|\breturn\b[^;]+;)\s*(?:else\s*\{?\s*)?return\s+(?:undefined|null|""|'')\b/.test(
+            after,
+          )
+        ) {
+          return true;
+        }
+        return false;
+      });
     };
 
     const fnRe = /\bfunction\s+([A-Za-z_]\w*)\s*\(/g;
@@ -875,12 +911,10 @@ function autoReviewBoundaryEnumHasFallbacks(consoleTsx, bannerTsx) {
   );
 }
 
-// Expand aliases one property at a time, so both "ov.config" and
-// "const cfg = ov.config" are checked without folding normalized arrays.
+// Expand aliases one property at a time, including idiomatic JS/TS object destructuring
+// (`const { config, personal_rules } = overview`, #1590 R39-G49-M2/M3/M4).
 function memberAliases(code, roots, property) {
-  const receivers = collectTsDirectAliases(code, roots);
-  const fields = [...receivers].map((name) => `${name}.${property}`);
-  return collectTsDirectAliases(code, fields);
+  return collectTsDestructuredMemberAliases(code, roots, property);
 }
 
 function dereferences(code, names, members) {
@@ -971,6 +1005,7 @@ function openKitchenNullSessionsAndSitesNormalized(
     return hasRealNonNullFilterCall(
       sectionFn,
       filtersSites.index + filtersSites[0].length - 1,
+      sessionsSectionTsx,
     );
   return usedCall(
     sectionCode,
@@ -1021,6 +1056,7 @@ function actionHomeIconFallbackAndNullMuteGuards(cardTsx, modelTs, queriesTs) {
     return hasRealNonNullFilterCall(
       mutesQueryFn,
       filter.index + filter[0].length - 1,
+      queriesTs,
     );
   return /\breturn\s+normalize\w*Mute\w*\s*\(\s*raw(?:\?\.items)?\s*\)/.test(
     query,
@@ -1066,11 +1102,47 @@ function storageHydrationGuardsArrayFields(storeTs, requiredFields) {
   );
   if (!result) return false;
 
+  // Reject trailing raw-object spread (`{ transcript: ..., ...entry }`, #1590 R39-G49-M5-spread-overwrite)
+  // that overwrites validated array fields, while permitting safe single-key conditional spreads like
+  // `...(typeof raw.livePageDocumentId === "string" ? { livePageDocumentId: raw.livePageDocumentId } : {})`.
+  let lastOverwriteSpreadIdx = -1;
+  {
+    let depth = 0;
+    for (let i = 1; i < result.length - 1; i += 1) {
+      const ch = result[i];
+      if (ch === "{" || ch === "(" || ch === "[") depth += 1;
+      else if (ch === "}" || ch === ")" || ch === "]") depth -= 1;
+      else if (depth === 0 && result.startsWith("...", i)) {
+        const afterDots = result.slice(i + 3).trimStart();
+        let isSafeSingleFieldSpread = false;
+        if (afterDots.startsWith("(")) {
+          const parens = scanBalancedParens(afterDots, 0);
+          if (parens) {
+            const inner = parens.slice(1, -1);
+            const ternaryArms = /\?\s*(\{[^}]*\})\s*:\s*(\{[^}]*\})\s*$/.exec(
+              inner,
+            );
+            if (ternaryArms) {
+              const armText = `${ternaryArms[1]} ${ternaryArms[2]}`;
+              const touchesRequired = requiredFields.some((f) =>
+                new RegExp(`\\b${escapeRegex(f)}\\b`).test(armText),
+              );
+              if (!touchesRequired) isSafeSingleFieldSpread = true;
+            }
+          }
+        }
+        if (!isSafeSingleFieldSpread) {
+          lastOverwriteSpreadIdx = i;
+        }
+      }
+    }
+  }
+
   return requiredFields.every((field) => {
     const property = new RegExp(
       `(?:^|[,{])\\s*${field}\\s*(?::\\s*([^,}]+))?(?=[,}])`,
     ).exec(result);
-    if (!property) return false;
+    if (!property || property.index < lastOverwriteSpreadIdx) return false;
     let value = property[1]?.trim() ?? field;
     if (/^\w+$/.test(value)) {
       const initializer = new RegExp(

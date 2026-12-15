@@ -1,13 +1,16 @@
 // Shared pure-Node static-analysis primitives for Wave 4/5 anti-regression guards
-// (#1556, #1590): constant-false dead-branch stripping, Go raw-string & alias
-// tracking, TypeScript direct-alias/nullish-binding/discarded-call detection,
-// and non-vacuous .filter() predicate verification.
+// (#1556, #1590, #1613): constant-arithmetic/tautology folding, constant-false
+// dead-branch stripping, Go raw-string/alias/helper tracking, TypeScript direct-alias,
+// destructuring & discarded-call detection, and verified .filter() predicate checks.
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { stripGoSourceComments } from "./security-boundary-ratchet.mjs";
+import {
+  readGoFnBlock,
+  stripGoSourceComments,
+} from "./security-boundary-ratchet.mjs";
 import {
   readBalancedBraces,
   stripCStyleComments,
@@ -107,9 +110,57 @@ export function splitTopLevelOp(expr, op) {
   return parts;
 }
 
-// Only fold simple, unambiguous scalars. Unknown operands stay unknown.
-function scalar(expr) {
+function findTopLevelBinaryOp(expr, ops) {
+  let depth = 0;
+  let quote = null;
+  let lastMatch = null;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (quote) {
+      if (quote !== "`" && ch === "\\") i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+      continue;
+    }
+    if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) {
+      depth -= 1;
+      continue;
+    }
+    if (depth !== 0 || !ops.includes(ch)) continue;
+    // Skip unary +/- at start or immediately after another operator, and skip ++/--/+=/-=/==.
+    const prev = expr.slice(0, i).trimEnd();
+    const next = expr[i + 1] ?? "";
+    if (
+      (ch === "+" || ch === "-") &&
+      (prev === "" || /[+\-*/%=<>!&|,([]$/.test(prev))
+    ) {
+      continue;
+    }
+    if (
+      next === "=" ||
+      (ch === "+" && next === "+") ||
+      (ch === "-" && next === "-")
+    ) {
+      continue;
+    }
+    lastMatch = { idx: i, op: ch };
+  }
+  return lastMatch;
+}
+
+// Fold unambiguous scalar literals, unary signs, constant arithmetic (+, -, *, /, %),
+// and constant string concatenation (+). Unknown operands stay undefined.
+function scalar(expr, depth = 0) {
+  if (depth > 12) return undefined;
   const value = unwrapOuterParens(expr);
+  if (!value) return undefined;
   if (value === "true" || value === "false") return value === "true";
   if (
     /^[+-]?\d+(?:\.\d+)?$/.test(value) &&
@@ -122,6 +173,49 @@ function scalar(expr) {
     !value.includes("${")
   ) {
     return value.slice(1, -1);
+  }
+  const addSub = findTopLevelBinaryOp(value, ["+", "-"]);
+  if (addSub) {
+    const left = scalar(value.slice(0, addSub.idx), depth + 1);
+    const right = scalar(value.slice(addSub.idx + 1), depth + 1);
+    if (typeof left === "number" && typeof right === "number") {
+      const res = addSub.op === "+" ? left + right : left - right;
+      return Number.isFinite(res) && Math.abs(res) <= Number.MAX_SAFE_INTEGER
+        ? res
+        : undefined;
+    }
+    if (
+      addSub.op === "+" &&
+      typeof left === "string" &&
+      typeof right === "string"
+    ) {
+      return left + right;
+    }
+    return undefined;
+  }
+  const mulDiv = findTopLevelBinaryOp(value, ["*", "/", "%"]);
+  if (mulDiv) {
+    const left = scalar(value.slice(0, mulDiv.idx), depth + 1);
+    const right = scalar(value.slice(mulDiv.idx + 1), depth + 1);
+    if (typeof left !== "number" || typeof right !== "number") return undefined;
+    if ((mulDiv.op === "/" || mulDiv.op === "%") && right === 0) {
+      return undefined;
+    }
+    const res =
+      mulDiv.op === "*"
+        ? left * right
+        : mulDiv.op === "/"
+          ? left / right
+          : left % right;
+    return Number.isFinite(res) && Math.abs(res) <= Number.MAX_SAFE_INTEGER
+      ? res
+      : undefined;
+  }
+  if ((value.startsWith("-") || value.startsWith("+")) && value.length > 1) {
+    const inner = scalar(value.slice(1), depth + 1);
+    if (typeof inner === "number") {
+      return value.startsWith("-") ? -inner : inner;
+    }
   }
   return undefined;
 }
@@ -160,6 +254,36 @@ function splitTopLevelComparison(expr) {
   return null;
 }
 
+function canonicalTermPair(expr) {
+  const atom = unwrapOuterParens(expr).replace(/\s+/g, " ");
+  if (atom.startsWith("!")) {
+    return {
+      key: unwrapOuterParens(atom.slice(1)).replace(/\s+/g, " "),
+      negated: true,
+    };
+  }
+  const cmp = splitTopLevelComparison(atom);
+  if (cmp && ["===", "==", "!==", "!="].includes(cmp[1])) {
+    const a = unwrapOuterParens(cmp[0]).replace(/\s+/g, " ");
+    const b = unwrapOuterParens(cmp[2]).replace(/\s+/g, " ");
+    const sorted = a <= b ? `${a}==${b}` : `${b}==${a}`;
+    return { key: sorted, negated: cmp[1].startsWith("!") };
+  }
+  return { key: atom, negated: false };
+}
+
+function hasComplementaryTerms(terms) {
+  const seen = new Map();
+  for (const term of terms) {
+    const { key, negated } = canonicalTermPair(term);
+    if (!key) continue;
+    const prev = seen.get(key);
+    if (prev !== undefined && prev !== negated) return true;
+    seen.set(key, negated);
+  }
+  return false;
+}
+
 function constantTruth(expr, depth = 0) {
   if (depth > 12) return undefined;
   const atom = unwrapOuterParens(expr);
@@ -169,12 +293,13 @@ function constantTruth(expr, depth = 0) {
     const values = terms.map((term) => constantTruth(term, depth + 1));
     const decisive = op === "||";
     if (values.includes(decisive)) return decisive;
+    if (hasComplementaryTerms(terms)) return decisive;
     return values.includes(undefined) ? undefined : !decisive;
   }
   const comparison = splitTopLevelComparison(atom);
   if (comparison) {
-    const left = scalar(comparison[0]);
-    const right = scalar(comparison[2]);
+    const left = scalar(comparison[0], depth + 1);
+    const right = scalar(comparison[2], depth + 1);
     if (left === undefined || typeof left !== typeof right) return undefined;
     switch (comparison[1]) {
       case "===":
@@ -197,7 +322,7 @@ function constantTruth(expr, depth = 0) {
     const value = constantTruth(atom.slice(1), depth + 1);
     return value === undefined ? undefined : !value;
   }
-  const value = scalar(atom);
+  const value = scalar(atom, depth + 1);
   return value === undefined ? undefined : Boolean(value);
 }
 
@@ -434,18 +559,212 @@ export function hasNonNullishTsReturn(block, scope) {
   );
 }
 
-export function hasRealNonNullFilterCall(code, open) {
+export function collectTsDestructuredMemberAliases(code, roots, property) {
+  const receivers = collectTsDirectAliases(code, roots);
+  const fields = [...receivers].map((name) => `${name}.${property}`);
+  const aliases = collectTsDirectAliases(code, fields);
+  const escProp = escapeRegex(property);
+  const destructRe = /\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*([^;\n]+)/g;
+  for (const [, bindingList, rhsRaw] of code.matchAll(destructRe)) {
+    const rhs = stripTsTypeAssertions(rhsRaw);
+    if (!receivers.has(rhs)) continue;
+    for (const part of bindingList.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed.includes("=")) continue;
+      const renamed = new RegExp(`^${escProp}\\s*:\\s*(\\w+)$`).exec(trimmed);
+      if (renamed) aliases.add(renamed[1]);
+      else if (trimmed === property) aliases.add(property);
+    }
+  }
+  return collectTsDirectAliases(code, [...aliases]);
+}
+
+const GO_CALL_KEYWORDS = new Set([
+  "if",
+  "for",
+  "switch",
+  "select",
+  "return",
+  "func",
+  "go",
+  "defer",
+  "make",
+  "new",
+  "len",
+  "cap",
+  "append",
+  "copy",
+  "delete",
+  "close",
+  "panic",
+  "recover",
+  "string",
+  "bool",
+  "int",
+  "int64",
+  "uint",
+  "byte",
+  "rune",
+  "any",
+  "error",
+]);
+
+// Recursively collects bodies of same-file Go helper functions/methods invoked by `snippet`.
+export function collectCalledGoHelperBodies(fileSrc, snippet, maxDepth = 2) {
+  const visited = new Set();
+  const bodies = [];
+  const walk = (chunk, depth) => {
+    if (depth > maxDepth || !chunk) return;
+    const callRe = /\b([A-Za-z_]\w*)\s*\(/g;
+    for (const [, name] of chunk.matchAll(callRe)) {
+      if (GO_CALL_KEYWORDS.has(name) || visited.has(name)) continue;
+      visited.add(name);
+      const body = readGoFnBlock(fileSrc, name);
+      if (!body) continue;
+      const live = stripDeadFalseBranches(body);
+      bodies.push({ name, body: live });
+      walk(live, depth + 1);
+    }
+  };
+  walk(snippet, 1);
+  return bodies;
+}
+
+function findLocalTsCallbackSpec(scope, fnName) {
+  const esc = escapeRegex(fnName);
+  const fnDecl = new RegExp(
+    `\\bfunction\\s+${esc}\\s*\\(([^)]*)\\)[^{]*\\{`,
+  ).exec(scope);
+  if (fnDecl) {
+    const openBrace = fnDecl.index + fnDecl[0].length - 1;
+    const body = readBalancedBraces(scope, openBrace);
+    if (body) {
+      const param = /^\s*(\w+)/.exec(fnDecl[1])?.[1] ?? "";
+      return { param, body: stripDeadFalseBranches(body) };
+    }
+  }
+  const varDecl = new RegExp(
+    `\\b(?:const|let|var)\\s+${esc}(?:\\s*:[^=]+)?\\s*=\\s*([^;]+);`,
+  ).exec(scope);
+  if (varDecl) {
+    const rhs = varDecl[1].trim();
+    const arrow =
+      /^(?:\(\s*(\w+)?[^)]*\)|(\w+))\s*(?::[^=]+)?=>\s*([\s\S]+)$/.exec(rhs);
+    if (arrow) {
+      return {
+        param: arrow[1] || arrow[2] || "",
+        body: stripDeadFalseBranches(arrow[3].trim()),
+      };
+    }
+    const fnExpr = /^function(?:\s+\w+)?\s*\(([^)]*)\)[^{]*\{/.exec(rhs);
+    if (fnExpr) {
+      const body = readBalancedBraces(rhs, fnExpr[0].length - 1);
+      if (body) {
+        const param = /^\s*(\w+)/.exec(fnExpr[1])?.[1] ?? "";
+        return { param, body: stripDeadFalseBranches(body) };
+      }
+    }
+  }
+  return null;
+}
+
+function isVerifiedNonNullPredicateBody(arg, rawBody, scope, depth = 0) {
+  if (depth > 3 || !arg) return false;
+  const liveBody = stripDeadFalseBranches(rawBody).trim();
+  let expr = liveBody;
+  if (liveBody.startsWith("{")) {
+    const retMatches = [...liveBody.matchAll(/\breturn\s+([^;}\n]+)/g)];
+    if (retMatches.length === 0) return false;
+    // Every non-trivial return must reject null (a single early `if (!arg) return false; return true;` is valid).
+    const earlyRejectNull = new RegExp(
+      `\\bif\\s*\\([^)]*(?:!\\s*${arg}\\b|\\b${arg}\\s*===?\\s*null\\b|\\btypeof\\s+${arg}\\s*!==?\\s*["']object["'])[^)]*\\)\\s*(?:\\{[^}]*)?\\breturn\\s+false\\b`,
+    ).test(liveBody);
+    if (earlyRejectNull) return true;
+    if (retMatches.length !== 1) return false;
+    expr = retMatches[0][1].trim();
+  }
+  if (constantTruth(expr) !== undefined) return false;
+  // Reject any top-level `||` disjunct that is always true or admits null (`arg === null` / `!arg`).
+  const disjuncts = splitTopLevelOp(unwrapOuterParens(expr), "||");
+  if (
+    disjuncts.some((d) => {
+      const u = unwrapOuterParens(d);
+      return (
+        constantTruth(u) === true ||
+        new RegExp(
+          `^(?:!\\s*${arg}|${arg}\\s*===?\\s*null|null\\s*===?\\s*${arg})$`,
+        ).test(u)
+      );
+    })
+  ) {
+    return false;
+  }
+  const directCheck = new RegExp(
+    `\\bBoolean\\s*\\(\\s*${arg}\\s*\\)|\\b${arg}\\s*(?:!==?\\s*null\\b|&&)|\\bnull\\s*!==?\\s*${arg}\\b|\\btypeof\\s+${arg}\\s*===?\\s*["']object["']|!!\\s*${arg}\\b`,
+  );
+  if (directCheck.test(expr)) return true;
+  const helperCall = new RegExp(
+    `\\b((?:is|has)[A-Z]\\w*)\\s*\\(\\s*${arg}\\b`,
+  ).exec(expr);
+  if (helperCall) {
+    const spec = findLocalTsCallbackSpec(scope, helperCall[1]);
+    if (spec) {
+      return isVerifiedNonNullPredicateBody(
+        spec.param,
+        spec.body,
+        scope,
+        depth + 1,
+      );
+    }
+    return /^(?:isRecord|isNonNull\w*|isDefined|isNotNull\w*)$/.test(
+      helperCall[1],
+    );
+  }
+  return false;
+}
+
+export function hasRealNonNullFilterCall(code, open, fullScope = code) {
   const args = readBalancedParens(code, open);
   if (!args) return false;
   const predicate = args.slice(1, -1).trim().replace(/,$/, "").trim();
-  if (/^(?:Boolean|(?:is|has)[A-Z]\w*)$/.test(predicate)) return true;
+  if (predicate === "Boolean") return true;
+  if (/^[A-Za-z_]\w*$/.test(predicate)) {
+    const spec = findLocalTsCallbackSpec(fullScope, predicate);
+    if (spec) {
+      return isVerifiedNonNullPredicateBody(
+        spec.param,
+        spec.body,
+        fullScope,
+        1,
+      );
+    }
+    // Only allow verified imported type-guard names (never unverified local/unknown stubs).
+    const importedRe = new RegExp(
+      `\\bimport\\s+[^;]*\\b${escapeRegex(predicate)}\\b`,
+    );
+    return (
+      /^(?:isRecord|isNonNull\w*|isDefined|isNotNull\w*)$/.test(predicate) &&
+      importedRe.test(fullScope)
+    );
+  }
   const arrow =
-    /^(?:\(\s*(\w+)[^)]*\)|(\w+))\s*(?::[^=]+)?=>\s*([\s\S]+)$/.exec(predicate);
-  if (!arrow) return false;
-  const arg = arrow[1] || arrow[2];
-  const body = arrow[3].replace(/^\{\s*return\s+([\s\S]*?);?\s*\}$/, "$1");
-  if (constantTruth(body) !== undefined) return false;
-  return new RegExp(
-    `\\b(?:Boolean|(?:is|has)[A-Z]\\w*)\\s*\\(\\s*${arg}\\b|\\b${arg}\\s*(?:!==?\\s*null\\b|&&)|\\btypeof\\s+${arg}\\s*===?\\s*["']object["']|!!\\s*${arg}\\b`,
-  ).test(body);
+    /^(?:\(\s*(\w+)?[^)]*\)|(\w+))\s*(?::[^=]+)?=>\s*([\s\S]+)$/.exec(
+      predicate,
+    );
+  if (arrow) {
+    return isVerifiedNonNullPredicateBody(
+      arrow[1] || arrow[2] || "",
+      arrow[3],
+      fullScope,
+    );
+  }
+  const fnExpr = /^function(?:\s+\w+)?\s*\(([^)]*)\)[^{]*\{/.exec(predicate);
+  if (fnExpr) {
+    const body = readBalancedBraces(predicate, fnExpr[0].length - 1);
+    if (body) {
+      const param = /^\s*(\w+)/.exec(fnExpr[1])?.[1] ?? "";
+      return isVerifiedNonNullPredicateBody(param, body, fullScope);
+    }
+  }
+  return false;
 }

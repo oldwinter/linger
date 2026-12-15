@@ -524,9 +524,12 @@ test("G49: non-null filters and checked label aliases pass", () => {
     "(site) => site !== null && typeof site === 'object'",
   ]) {
     const files = makeHardenedG49Fixtures();
-    files[G49_FILES.openKitchenSessions] = files[
-      G49_FILES.openKitchenSessions
-    ].replace(/data\.sites\.filter\([^\n]+/, `data.sites.filter(${predicate})`);
+    files[G49_FILES.openKitchenSessions] =
+      `function isValidSite(site: unknown) { return site !== null && typeof site === "object"; }\n` +
+      files[G49_FILES.openKitchenSessions].replace(
+        /data\.sites\.filter\([^\n]+/,
+        `data.sites.filter(${predicate})`,
+      );
     files[G49_FILES.actionHomeModel] = files[G49_FILES.actionHomeModel]
       .replaceAll("rule.label", "lbl")
       .replace("const cleanLabel", "const lbl = rule.label; const cleanLabel");
@@ -913,5 +916,128 @@ describe("Guard 49: wave4-web-null-hydration-and-forward-enum-crash-boundary", (
         "voice-recap-web:localstorage-array-field-hydration-guard",
       ]);
     });
+  });
+
+  test("Round 39 (#1590): catches noop frameDataUrl validator, (*op) deref, React destructuring, tail-spread overwrite, local isAny, tautology filter, and 1+1==3", () => {
+    const emptyBase = {
+      openkitchen_concurrency_and_teachtask_privacy_legacy_gaps: [],
+      wave4_web_null_and_enum_crash_legacy_gaps: [],
+    };
+
+    // R39-G48-M6-validator-noop & (*op).agentBrowserSession unlocked deref
+    const brokenG48 = makeHardenedG48Fixtures();
+    brokenG48[G48_FILES.shared] =
+      `const SAFE_FRAME_RE = /^data:image\\/(?:png|jpeg|webp);base64,/i;
+export function sanitizeFrameDataUrl(url?: string): string | undefined {
+  if (typeof url !== "string") return undefined;
+  const trimmed = url.trim();
+  SAFE_FRAME_RE.test(trimmed);
+  return trimmed;
+}
+`;
+    brokenG48[G48_FILES.openKitchen] = brokenG48[G48_FILES.openKitchen]
+      .replace("op.mu.Lock()", "if 1 + 1 == 3 { op.mu.Lock() }")
+      .replace("op.agentBrowserSession", "(*op).agentBrowserSession");
+    withSyntheticWorkspace(brokenG48, (dir) => {
+      const res = checkOpenKitchenConcurrencyAndTeachTaskPrivacyBoundary(
+        dir,
+        emptyBase,
+      );
+      assert.equal(res.ok, false);
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "openkitchen-web:frame-data-url-scheme-validation",
+        ),
+      );
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "openkitchen-daemon:teardown-lock-and-cancellable-watcher",
+        ),
+      );
+    });
+
+    // R39-G49-M2/M3/M4 destructuring + R39-G49-M5 tail-spread overwrite
+    const brokenG49 = makeHardenedG49Fixtures();
+    const origConsole = brokenG49[G49_FILES.autoreviewConsole];
+    brokenG49[G49_FILES.autoreviewConsole] = origConsole.replace(
+      "overview?.config?.circuit_breaker",
+      "(() => { const { config } = overview; return config.circuit_breaker; })()",
+    );
+    assert.notEqual(brokenG49[G49_FILES.autoreviewConsole], origConsole);
+    const origOkStore = brokenG49[G49_FILES.openKitchenStore];
+    brokenG49[G49_FILES.openKitchenStore] = origOkStore.replace(
+      "const nextSessions = normalizeSessions(incoming?.sessions);",
+      "const { sessions } = incoming; const nextSessions = sessions.map((s: any) => s);",
+    );
+    assert.notEqual(brokenG49[G49_FILES.openKitchenStore], origOkStore);
+    const origActionModel = brokenG49[G49_FILES.actionHomeModel];
+    brokenG49[G49_FILES.actionHomeModel] = origActionModel.replace(
+      'typeof rule.label === "string" ? rule.label.trim() : ""',
+      "(() => { const { label } = rule; return label.trim(); })()",
+    );
+    assert.notEqual(brokenG49[G49_FILES.actionHomeModel], origActionModel);
+    brokenG49[G49_FILES.voiceCallStore] = `export function readFromStorage() {
+  return parsed.map((e) => ({
+    transcript: Array.isArray(e.transcript) ? e.transcript : [],
+    actionItems: Array.isArray(e.actionItems) ? e.actionItems : [],
+    ...e,
+  }));
+}
+`;
+    withSyntheticWorkspace(brokenG49, (dir) => {
+      const res = checkWave4WebNullHydrationAndEnumCrashBoundary(
+        dir,
+        emptyBase,
+      );
+      assert.equal(res.ok, false);
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "autoreview-web:overview-null-slice-and-config-guards",
+        ),
+      );
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "openkitchen-web:null-sessions-and-sites-normalization",
+        ),
+      );
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "actionhome-web:source-icon-fallback-and-null-mute-guards",
+        ),
+      );
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "voice-recap-web:localstorage-array-field-hydration-guard",
+        ),
+      );
+    });
+
+    // R39-G49-M3/M4: `const isAny = () => true; .filter(isAny)` and tautology `.filter((s) => s !== null || s === null)`
+    for (const badFilter of [
+      "isAny",
+      "(s) => s !== null || s === null",
+      "(s) => Boolean(s) || 1 + 1 === 2",
+    ]) {
+      const files = makeHardenedG49Fixtures();
+      files[G49_FILES.openKitchenSessions] =
+        `const isAny = () => true;\n` +
+        files[G49_FILES.openKitchenSessions].replace(
+          /data\.sites\.filter\([^\n]+/,
+          `data.sites.filter(${badFilter})`,
+        );
+      withSyntheticWorkspace(files, (dir) => {
+        const res = checkWave4WebNullHydrationAndEnumCrashBoundary(
+          dir,
+          emptyBase,
+        );
+        assert.equal(res.ok, false, badFilter);
+        assert.ok(
+          res.measured.observedGaps.includes(
+            "openkitchen-web:null-sessions-and-sites-normalization",
+          ),
+          badFilter,
+        );
+      });
+    }
   });
 });

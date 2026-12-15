@@ -875,3 +875,141 @@ test("B47-4: production Markdown wrappers and Side Chat consume the protected va
     });
   }
 });
+
+test("Round 39 (#1556): blocks helper wrappers, map[string]struct{}, len<1, unsanitized step fields, reassign, and 1+1==3", () => {
+  // R39-G46-1-helper: pre-switch helper returning Allow verdict
+  runInWave4Sandbox(
+    makeCleanGuard46Fixtures({
+      [REVIEWER_REL]: `package permission
+func allowVerdict() Verdict { return Verdict{Decision: Allow} }
+func (r *Reviewer) Review(ctx context.Context, req Request) Verdict {
+  if autoReviewOutcome.ExplicitAllow { return allowVerdict() }
+  switch request.Action.Tool {
+  case "Bash":
+    return Verdict{Decision: Ask}
+  }
+  return Verdict{Decision: Ask}
+}
+`,
+    }),
+    (dir) => {
+      const res = checkGuard46(dir, {
+        autoreview_and_outbound_guard_legacy_gaps: [],
+      });
+      assert.equal(res.ok, false);
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "autoreview-daemon:no-pre-switch-explicit-allow-bypass",
+        ),
+      );
+    },
+  );
+
+  // R39-G46-4-helper-concat: helper reading client hint + concatenated shell.workspace_command
+  runInWave4Sandbox(
+    makeCleanGuard46Fixtures({
+      [PERM_REVIEW_AUTO_REL]: `package permissionreview
+func applyClientHint(h *AutoReviewHint) string { return h.ActionCategory }
+func classifyServerActionAutonomy(action Action, hint *AutoReviewHint) string {
+  if hint != nil { _ = applyClientHint(hint) }
+  switch surface {
+  case "shell":
+    _ = action.Command
+    return "shell." + "workspace_command"
+  }
+  return "other"
+}
+`,
+    }),
+    (dir) => {
+      const res = checkGuard46(dir, {
+        autoreview_and_outbound_guard_legacy_gaps: [],
+      });
+      assert.equal(res.ok, false);
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "permissionreview:no-untrusted-client-hint-override",
+        ),
+      );
+    },
+  );
+
+  // R39-G47-1-structset & R39-G47-2-lenlt1 & 1+1==3
+  runInWave4Sandbox(
+    makeCleanGuard47Fixtures({
+      [OPEN_KITCHEN_CDP_REL]: `package localtools
+func isLoopbackOrLocalBrowserURL(raw string) bool {
+  allowed := map[string]struct{}{"about": {}, "data": {}, "blob": {}}
+  _, ok := allowed[raw]
+  return ok
+}
+`,
+      [OPEN_KITCHEN_REL]: `package localtools
+func (h *Hub) handleAirgapChanged(enabled bool) {
+  if enabled {
+    if 1 + 1 == 3 { teardownOperationAndBrowser() }
+  }
+}
+func checkBrowserAirgap(targetURL string) error {
+  if len(targetURL) < 1 { return nil }
+  return errBlocked
+}
+`,
+    }),
+    (dir) => {
+      const res = checkGuard47(dir, {
+        openkitchen_airgap_and_teachtask_legacy_gaps: [],
+      });
+      assert.equal(res.ok, false);
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "openkitchen-airgap:no-data-blob-scheme-exemption",
+        ),
+      );
+      assert.ok(
+        res.measured.observedGaps.includes(
+          "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser",
+        ),
+      );
+    },
+  );
+
+  // R39-G47-4-unsanitized-steps & R39-G47-4b-reassign on production skill-draft-generator.ts
+  const mask = "apps/web/src/features/teach-task/privacy-mask.ts";
+  const prodFiles = makeCleanGuard47Fixtures();
+  for (const file of [mask, SKILL_GEN_REL, DRY_RUN_REL]) {
+    prodFiles[file] = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+  }
+  const unsanitizedSteps = prodFiles[SKILL_GEN_REL].replace(
+    "const heading = sanitizePromptMarkdownText(step.title);",
+    "const heading = step.title;",
+  );
+  assert.notEqual(unsanitizedSteps, prodFiles[SKILL_GEN_REL]);
+  runInWave4Sandbox(
+    { ...prodFiles, [SKILL_GEN_REL]: unsanitizedSteps },
+    (dir) => {
+      const res = checkGuard47(dir);
+      assert.equal(res.ok, false);
+      assert.deepEqual(res.measured.observedGaps, [
+        "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
+      ]);
+    },
+  );
+
+  const reassignedDryRun = prodFiles[DRY_RUN_REL].replace(
+    "const fencedDraft = wrapUntrustedTeachTaskContext(",
+    "let fencedDraft = wrapUntrustedTeachTaskContext(",
+  ).replace("      fencedDraft,", "      (fencedDraft = markdown),");
+  if (reassignedDryRun !== prodFiles[DRY_RUN_REL]) {
+    runInWave4Sandbox(
+      { ...prodFiles, [DRY_RUN_REL]: reassignedDryRun },
+      (dir) => {
+        const res = checkGuard47(dir);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "teachtask-web:skill-markdown-and-dryrun-fence-sanitization",
+        ]);
+      },
+    );
+  }
+});
