@@ -42,18 +42,12 @@ export async function readTerminalScreen(
     : screen;
 }
 
-export async function matchesBlockedPrompt(
-  target: HerdrCoreDialTarget,
-  address: string,
+export function matchesBlockedPrompt(
+  current: HerdrCoreTerminal,
   expected: unknown,
 ) {
   if (!expected || typeof expected !== "object") return false;
   const guard = expected as Record<string, unknown>;
-  const current = await callHerdrCoreRpc<HerdrCoreTerminal>(
-    target,
-    "terminal.get",
-    { terminal: address },
-  );
   return (
     current.state === "live" &&
     terminalStatusWord(current) === "blocked" &&

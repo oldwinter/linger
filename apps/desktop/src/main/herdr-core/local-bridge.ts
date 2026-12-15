@@ -1496,6 +1496,16 @@ export class HerdrCoreLocalBridge {
         };
         const rawIf =
           typeof body.data.if === "string" ? body.data.if.trim() : "";
+        if (body.data.blocked !== undefined && rawIf !== "blocked") {
+          writeError(
+            res,
+            400,
+            "INVALID_REQUEST",
+            "A blocked guard requires if=blocked.",
+            extraHeaders,
+          );
+          return;
+        }
         if (rawIf === "idle" || rawIf === "working") {
           params.if = rawIf;
         } else if (
@@ -1548,6 +1558,19 @@ export class HerdrCoreLocalBridge {
             );
             return;
           }
+          if (
+            body.data.blocked !== undefined &&
+            !matchesBlockedPrompt(current, body.data.blocked)
+          ) {
+            writeError(
+              res,
+              409,
+              "CONFLICT",
+              "The blocked prompt changed.",
+              extraHeaders,
+            );
+            return;
+          }
           if (rawIf === "blocked" && body.data.force === undefined) {
             params.force = true;
           }
@@ -1596,18 +1619,22 @@ export class HerdrCoreLocalBridge {
           );
           return;
         }
-        if (
-          body.data.blocked !== undefined &&
-          !(await matchesBlockedPrompt(target, address, body.data.blocked))
-        ) {
-          writeError(
-            res,
-            409,
-            "CONFLICT",
-            "The blocked prompt changed.",
-            extraHeaders,
+        if (body.data.blocked !== undefined) {
+          const current = await callHerdrCoreRpc<HerdrCoreTerminal>(
+            target,
+            "terminal.get",
+            { terminal: address },
           );
-          return;
+          if (!matchesBlockedPrompt(current, body.data.blocked)) {
+            writeError(
+              res,
+              409,
+              "CONFLICT",
+              "The blocked prompt changed.",
+              extraHeaders,
+            );
+            return;
+          }
         }
         const result = await callHerdrCoreRpc(target, "terminal.keys", {
           terminal: address,

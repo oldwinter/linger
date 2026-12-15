@@ -1026,7 +1026,7 @@ func (f *fakeOwnerHerdrCoreCaller) CallLocalComputerHerdrCore(_ context.Context,
 	return map[string]any{"terminal": map[string]any{"address": call.Arguments["address"]}}, nil
 }
 
-func TestHerdrCoreConversationReadAndGuardedKeys(t *testing.T) {
+func TestHerdrCoreConversationReadAndGuardedInput(t *testing.T) {
 	now := time.Now().UTC()
 	caller := &fakeOwnerHerdrCoreCaller{result: map[string]any{"text": "screen", "conversation": map[string]any{"agent": "pi"}}}
 	a := &App{
@@ -1043,6 +1043,7 @@ func TestHerdrCoreConversationReadAndGuardedKeys(t *testing.T) {
 		c.Set(principalKey, testPrincipal("acct_hc", "tenant_hc", "actor_hc", "tok_hc_read", now.Add(time.Hour)))
 	})
 	engine.GET("/:computerId/read", a.readHerdrCoreTerminal)
+	engine.POST("/:computerId/send", a.sendHerdrCoreTerminalText)
 	engine.POST("/:computerId/keys", a.sendHerdrCoreTerminalKeys)
 	rec := httptest.NewRecorder()
 	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/comp-1/read?address=t1&conversation_for=314", nil))
@@ -1055,6 +1056,18 @@ func TestHerdrCoreConversationReadAndGuardedKeys(t *testing.T) {
 	engine.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || caller.lastCall.ToolName != "keys" || caller.lastCall.Arguments["blocked"] == nil {
 		t.Fatalf("keys %d %s %+v", rec.Code, rec.Body.String(), caller.lastCall)
+	}
+	caller.err = &roomagent.LocalComputerToolError{Code: "terminal_not_blocked", Message: "prompt changed"}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/comp-1/send", strings.NewReader(`{"address":"t1","text":"yes","if":"blocked","turn":2,"blocked":{"created_ms":314,"turn":2,"status_ms":900}}`))
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	guard, ok := caller.lastCall.Arguments["blocked"].(*httpapi.HerdrCoreBlockedPrompt)
+	if rec.Code != http.StatusConflict || caller.lastCall.ToolName != "send" || !ok || guard.CreatedMs != 314 || guard.Turn != 2 || guard.StatusMs != 900 {
+		t.Fatalf("send %d %s %+v", rec.Code, rec.Body.String(), caller.lastCall)
+	}
+	if _, _, reason := buildHerdrCoreSendArgs(httpapi.HerdrCoreTerminalSendRequest{Address: "t1", Text: "yes", Blocked: guard}); reason == "" {
+		t.Fatal("accepted a blocked guard without if=blocked")
 	}
 }
 

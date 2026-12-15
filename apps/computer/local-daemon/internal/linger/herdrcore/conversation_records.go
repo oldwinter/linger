@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 )
 
 type transcriptObject map[string]any
@@ -33,6 +35,8 @@ func projectConversation(ctx context.Context, agent string, data []byte, offset 
 		if ctx.Err() != nil {
 			return nil
 		}
+		// bytes.Lines includes the original LF or CRLF. Count even skipped
+		// records so IDs keep the same file position as the tail advances.
 		t.offset, t.part = offset, 0
 		offset += int64(len(line))
 		var record transcriptObject
@@ -70,7 +74,47 @@ func (t *timeline) add(kind, text, name string) {
 	}
 	id := strconv.FormatInt(t.offset, 10) + "." + strconv.Itoa(t.part)
 	t.part++
-	t.items = append(t.items, ConversationEntry{ID: id, Kind: kind, Text: Redact(text), Name: clip(RedactSecrets(name), 120)})
+	item := ConversationEntry{ID: id, Kind: kind, Name: clip(RedactSecrets(name), 120)}
+	item.Text = item.boundedText(text)
+	t.items = append(t.items, item)
+}
+
+func (entry *ConversationEntry) boundedText(text string) string {
+	clean := RedactSecrets(text)
+	if len(clean) > maxTailBytes {
+		entry.Truncated = true
+	}
+	return redact.Tail(clean, maxTailBytes)
+}
+
+func editDiff(input transcriptObject) string {
+	edits, _ := input["edits"].([]any)
+	if len(edits) == 0 {
+		edits = []any{map[string]any(input)}
+	}
+	var hunks []string
+	for _, value := range edits {
+		raw, _ := value.(map[string]any)
+		edit := transcriptObject(raw)
+		before := firstNonEmpty(edit.text("old_string"), edit.text("oldText"))
+		after := firstNonEmpty(edit.text("new_string"), edit.text("newText"))
+		if before != "" || after != "" {
+			hunks = append(hunks, "-"+strings.ReplaceAll(before, "\n", "\n-")+"\n+"+strings.ReplaceAll(after, "\n", "\n+"))
+		}
+	}
+	return strings.Join(hunks, "\n")
+}
+
+func patchFiles(patch string) string {
+	var files []string
+	for line := range strings.Lines(patch) {
+		for _, header := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: "} {
+			if file, ok := strings.CutPrefix(line, header); ok {
+				files = append(files, strings.TrimSpace(file))
+			}
+		}
+	}
+	return strings.Join(files, ", ")
 }
 
 func (t *timeline) tool(id, name string, input transcriptObject) {
@@ -82,18 +126,19 @@ func (t *timeline) tool(id, name string, input transcriptObject) {
 	}
 	path := firstNonEmpty(input.text("file_path"), input.text("path"))
 	command := firstNonEmpty(input.text("command"), input.text("cmd"))
+	var patch string
+	if name == "apply_patch" {
+		patch = firstNonEmpty(input.text("patch"), input.text("input"))
+		path = firstNonEmpty(path, patchFiles(patch))
+	}
 	t.add("tool", firstNonEmpty(command, path, input.text("pattern"), input.text("query")), name)
 	switch name {
-	case "Edit", "edit":
-		before := firstNonEmpty(input.text("old_string"), input.text("oldText"))
-		after := firstNonEmpty(input.text("new_string"), input.text("newText"))
-		if before != "" || after != "" {
-			t.add("diff", "-"+strings.ReplaceAll(before, "\n", "\n-")+"\n+"+strings.ReplaceAll(after, "\n", "\n+"), path)
-		}
+	case "Edit", "edit", "MultiEdit":
+		t.add("diff", editDiff(input), path)
 	case "Write", "write":
 		t.add("code", input.text("content"), path)
 	case "apply_patch":
-		t.add("diff", input.text("patch"), path)
+		t.add("diff", patch, path)
 	}
 }
 
@@ -104,7 +149,7 @@ func (t *timeline) result(id string, content any) {
 	}
 	delete(t.calls, id)
 	if text, ok := content.(string); ok {
-		t.items[index].Result = Redact(text)
+		t.items[index].Result = t.items[index].boundedText(text)
 		return
 	}
 	var lines []string
@@ -115,7 +160,7 @@ func (t *timeline) result(id string, content any) {
 			lines = append(lines, transcriptObject(block).text("text"))
 		}
 	}
-	t.items[index].Result = Redact(strings.Join(lines, "\n"))
+	t.items[index].Result = t.items[index].boundedText(strings.Join(lines, "\n"))
 }
 
 func (t *timeline) claude(record transcriptObject) {

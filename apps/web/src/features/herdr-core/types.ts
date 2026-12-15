@@ -36,6 +36,7 @@ export interface HerdrCoreTerminal {
   readonly state: string;
   readonly cwd: string;
   readonly foreground_cwd?: string | null;
+  readonly coding_assistant?: boolean;
   readonly argv?: readonly string[];
   readonly labels: Readonly<Record<string, string>>;
   readonly parent?: string | null;
@@ -294,6 +295,7 @@ export interface HerdrCoreLaunchRequest {
 }
 
 export interface HerdrCoreSendRequest {
+  readonly blocked?: components["schemas"]["HerdrCoreBlockedPrompt"];
   readonly address: string;
   readonly text: string;
   readonly if?: "idle" | "working" | "done" | "blocked" | "error";
@@ -310,7 +312,7 @@ export interface HerdrCoreSendResponse {
 }
 
 export interface HerdrCoreKeysRequest {
-  readonly blocked?: components["schemas"]["HerdrCoreTerminalKeysRequest"]["blocked"];
+  readonly blocked?: components["schemas"]["HerdrCoreBlockedPrompt"];
   readonly address: string;
   readonly keys: readonly string[];
 }

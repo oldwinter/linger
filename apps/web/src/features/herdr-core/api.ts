@@ -520,6 +520,7 @@ export function createHerdrCoreClient(
                       ? input.if
                       : undefined,
                   turn: input.turn,
+                  blocked: input.blocked,
                   force: input.force,
                   wait: input.wait,
                   timeout: input.timeout,

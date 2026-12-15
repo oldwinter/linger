@@ -59,9 +59,12 @@ export function reportsCodingAssistant(terminal?: HerdrCoreTerminal) {
     return ["claude", "claude code", "claude-code", "codex", "pi"].includes(
       app,
     );
+  if (terminal?.coding_assistant !== undefined)
+    return terminal.coding_assistant;
   const foreground = terminal?.foreground;
   if (!foreground) return false;
-  if (["claude", "codex", "pi"].includes(foreground.name ?? "")) return true;
+  const name = foreground.name?.toLowerCase().replace(/\.exe$/u, "");
+  if (["claude", "codex", "pi"].includes(name ?? "")) return true;
   // Before the first status, native Claude can report a version number
   // and Pi can report Node. Only match our exact shell launch form.
   const argv = terminal?.argv;

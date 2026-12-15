@@ -15,6 +15,26 @@ import type { HerdrCoreConversation } from "./types";
 
 const agentNames = { claude: "Claude Code", codex: "Codex", pi: "Pi" };
 
+function toolLabel(name?: string) {
+  switch (name?.toLowerCase()) {
+    case "bash":
+    case "exec_command":
+      return m.conversationToolRun;
+    case "write_stdin":
+      return m.conversationToolInput;
+    case "read":
+    case "read_file":
+      return m.conversationToolRead;
+    case "edit":
+    case "multiedit":
+      return m.conversationToolEdit;
+    case "write":
+      return m.conversationToolWrite;
+    case "apply_patch":
+      return m.conversationToolPatch;
+  }
+}
+
 export function TerminalConversation({
   conversation,
 }: {
@@ -27,8 +47,14 @@ export function TerminalConversation({
       className="mx-auto flex w-full max-w-3xl flex-col gap-3 text-sm leading-relaxed [overflow-wrap:anywhere]"
     >
       {conversation.entries.map((entry) => {
+        const notice = entry.truncated ? (
+          <span className="block text-xs text-muted-foreground">
+            {t(m.conversationTruncated)}
+          </span>
+        ) : null;
         switch (entry.kind) {
-          case "tool":
+          case "tool": {
+            const label = toolLabel(entry.name);
             return (
               <li key={entry.id}>
                 <details className="group rounded-xl border border-border bg-card">
@@ -38,7 +64,9 @@ export function TerminalConversation({
                       icon={CommandLineIcon}
                       size={15}
                     />
-                    <span className="font-medium">{entry.name}</span>
+                    <span className="font-medium">
+                      {label ? t(label) : entry.name}
+                    </span>
                     <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
                       {entry.text}
                     </span>
@@ -49,6 +77,7 @@ export function TerminalConversation({
                     />
                   </summary>
                   <div className="max-h-64 overflow-auto border-t border-border px-3 py-2 font-mono text-xs">
+                    {notice}
                     {entry.text ? (
                       <pre className="whitespace-pre-wrap">{entry.text}</pre>
                     ) : null}
@@ -59,10 +88,12 @@ export function TerminalConversation({
                 </details>
               </li>
             );
+          }
           case "code":
           case "diff":
             return (
               <li key={entry.id}>
+                {notice}
                 <CodeCard
                   diff={entry.kind === "diff"}
                   name={entry.name}
@@ -91,6 +122,7 @@ export function TerminalConversation({
                     </>
                   )}
                 </span>
+                {notice}
                 <MessageBody text={entry.text} />
               </li>
             );

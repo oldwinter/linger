@@ -104,6 +104,13 @@ export function TerminalLightView({
     terminal.status?.kind,
   ]);
   const alreadyAnswered = answered === blockedIdentity;
+  // Suppress double submits, but let the user try again if the CLI stays
+  // blocked (for example, Esc can dismiss just a submenu).
+  useEffect(() => {
+    if (answered === null) return;
+    const timer = window.setTimeout(() => setAnswered(null), 1_500);
+    return () => window.clearTimeout(timer);
+  }, [answered]);
   const promptCheck = useRef<AbortSignal | null>(null);
   useLayoutEffect(() => {
     const controller = new AbortController();
@@ -119,6 +126,17 @@ export function TerminalLightView({
     blockedIdentity,
   ]);
 
+  const assistant = reportsCodingAssistant(terminal);
+  // Older relays omit the foreground hint. Keep discovery available for them.
+  const conversationFor =
+    terminal.address.includes("/") ||
+    (!assistant &&
+      (terminal.coding_assistant === false ||
+        /^(?:bash|zsh|sh|fish|cmd|pwsh|powershell)(?:\.exe)?$/iu.test(
+          terminal.foreground?.name ?? "",
+        )))
+      ? undefined
+      : terminal.created_ms;
   const readQuery = useQuery({
     queryKey: [
       "herdr-core",
@@ -128,16 +146,19 @@ export function TerminalLightView({
       terminal.address,
       terminal.created_ms,
       terminal.pid,
+      conversationFor,
       lines,
     ],
     queryFn: ({ signal }) =>
-      client.readTerminal(
-        terminal.address,
-        lines,
-        signal,
-        terminal.address.includes("/") ? undefined : terminal.created_ms,
-      ),
-    refetchInterval: autoRefresh && isLive ? 2_500 : false,
+      client.readTerminal(terminal.address, lines, signal, conversationFor),
+    refetchInterval: (query) => {
+      if (!autoRefresh || !isLive) return false;
+      // Codex resolution can spawn lsof. Space out background probes instead
+      // of trusting a cached PID-to-file mapping after a session switch.
+      return query.state.data?.conversation?.agent === "codex" && !isBlocked
+        ? 5_000
+        : 2_500;
+    },
     retry: false,
   });
 
@@ -156,7 +177,7 @@ export function TerminalLightView({
     : null;
   const assistantPrompt =
     isBlocked &&
-    (conversation || reportsCodingAssistant(terminal)) &&
+    (conversation || assistant) &&
     (terminal.status?.kind === "question" ||
       terminal.status?.kind === "permission");
   const replyLocked = Boolean(
@@ -238,6 +259,7 @@ export function TerminalLightView({
         error instanceof HerdrCoreApiError &&
         (error.kind === "conflict" || error.kind === "blocked")
       ) {
+        if (error.kind === "conflict") onRefreshList();
         showTransientFeedback({
           tone: "warning",
           text:
@@ -256,34 +278,59 @@ export function TerminalLightView({
   }
 
   async function verifyPrompt() {
-    // A second prompt can appear in the same turn. Recheck the exact status
-    // before the bridge's own blocked + turn check, including on older cores.
-    if (conversation || assistantPrompt) {
-      const signal = promptCheck.current;
-      if (!signal) throw new Error(t(m.staleTurnConflict));
-      const { terminal: current } = await client.getTerminal(
+    if (!conversation && !assistantPrompt) return;
+    // A second prompt can appear in the same turn. Recheck here even
+    // when a mixed-version bridge may not understand the full guard.
+    const signal = promptCheck.current;
+    const stale = new HerdrCoreApiError({
+      status: 409,
+      kind: "conflict",
+      message: t(m.staleTurnConflict),
+    });
+    if (!signal || signal.aborted) throw stale;
+    let current: HerdrCoreTerminal;
+    try {
+      ({ terminal: current } = await client.getTerminal(
         terminal.address,
         signal,
-      );
+      ));
+    } catch (error) {
       if (
         signal.aborted ||
-        current.state !== "live" ||
-        terminalStatusWord(current) !== "blocked" ||
-        current.address !== terminal.address ||
-        current.created_ms !== terminal.created_ms ||
-        current.pid !== terminal.pid ||
-        current.turn !== terminal.turn ||
-        current.status_ms !== terminal.status_ms ||
-        current.status?.kind !== terminal.status?.kind
-      ) {
-        onRefreshList();
-        throw new HerdrCoreApiError({
-          status: 409,
-          kind: "conflict",
-          message: t(m.staleTurnConflict),
-        });
-      }
+        (error instanceof Error && error.name === "AbortError")
+      )
+        throw stale;
+      throw error;
     }
+    if (
+      signal.aborted ||
+      current.state !== "live" ||
+      terminalStatusWord(current) !== "blocked" ||
+      current.address !== terminal.address ||
+      current.created_ms !== terminal.created_ms ||
+      current.pid !== terminal.pid ||
+      current.turn !== terminal.turn ||
+      current.status_ms !== terminal.status_ms ||
+      current.status?.kind !== terminal.status?.kind
+    )
+      throw stale;
+    if (
+      typeof terminal.status_ms !== "number" ||
+      terminal.status_ms <= 0 ||
+      typeof terminal.turn !== "number"
+    ) {
+      onRefreshList();
+      throw new HerdrCoreApiError({
+        status: 409,
+        kind: "blocked",
+        message: t(m.conversationUnverified),
+      });
+    }
+    return {
+      created_ms: terminal.created_ms,
+      turn: terminal.turn,
+      status_ms: terminal.status_ms,
+    };
   }
 
   function selectChoice(key: "up" | "down" | "enter" | "esc") {
@@ -294,20 +341,11 @@ export function TerminalLightView({
     void runAction(
       "choice",
       async () => {
-        await verifyPrompt();
+        const blocked = await verifyPrompt();
         await client.sendKeys({
           address: terminal.address,
           keys: [key],
-          ...(typeof terminal.status_ms === "number" &&
-          typeof terminal.turn === "number"
-            ? {
-                blocked: {
-                  created_ms: terminal.created_ms,
-                  turn: terminal.turn,
-                  status_ms: terminal.status_ms,
-                },
-              }
-            : {}),
+          blocked,
         });
         if (final) setAnswered(blockedIdentity);
       },
@@ -318,11 +356,12 @@ export function TerminalLightView({
   }
 
   async function answerBlocked(text: string) {
-    await verifyPrompt();
+    const blocked = await verifyPrompt();
     await client.sendPrompt({
       address: terminal.address,
       text,
       if: "blocked",
+      blocked,
       ...(typeof terminal.turn === "number" ? { turn: terminal.turn } : {}),
     });
     if (conversation || assistantPrompt) setAnswered(blockedIdentity);
@@ -720,29 +759,30 @@ export function TerminalLightView({
               {terminal.status.msg}
             </p>
           ) : null}
-          {assistantPrompt && conversation && readQuery.data?.text ? (
+          {assistantPrompt && readQuery.data?.text ? (
             <details
               className="min-w-0"
               key={blockedIdentity}
               ref={promptDetailsRef}
+              onToggle={(event) => {
+                const preview = event.currentTarget.querySelector("pre");
+                if (event.currentTarget.open && preview)
+                  preview.scrollTop = preview.scrollHeight;
+              }}
             >
               <summary className="cursor-pointer py-1 font-medium text-muted-foreground hover:text-foreground">
                 {t(m.conversationPrompt)}
               </summary>
               <pre className="max-h-24 overflow-auto whitespace-pre-wrap rounded-md bg-card p-2 font-mono leading-relaxed [overflow-wrap:anywhere]">
-                {readQuery.data.text
-                  .trimEnd()
-                  .split("\n")
-                  .slice(-16)
-                  .join("\n")}
+                {readQuery.data.text.trimEnd()}
               </pre>
             </details>
           ) : null}
-          {assistantPrompt && canWrite && !alreadyAnswered ? (
+          {assistantPrompt && canWrite ? (
             <div className="mt-1 flex flex-wrap items-center gap-1.5">
               {terminal.status?.kind === "question" ? (
                 <Button
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || alreadyAnswered}
                   onClick={() => replyRef.current?.focus()}
                   size="compact"
                   tone="secondary"
@@ -760,12 +800,14 @@ export function TerminalLightView({
                     esc: m.conversationCancel,
                   }[key],
                 );
+                // OSC 7501 exposes no option IDs to read back for voice
+                // confirmation. Require a direct gesture on the visible prompt.
                 return (
                   <Button
                     aria-label={label}
                     title={label}
                     data-voice-risk="never"
-                    disabled={busyAction !== null}
+                    disabled={busyAction !== null || alreadyAnswered}
                     key={key}
                     onClick={() => selectChoice(key)}
                     size={

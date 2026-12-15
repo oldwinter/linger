@@ -89,6 +89,9 @@ components:
         cwd:
           type: string
           maxLength: 4096
+        coding_assistant:
+          type: boolean
+          description: Whether this terminal reports a supported coding assistant, without forwarding process arguments.
         foreground_cwd:
           type: string
           maxLength: 4096
@@ -305,6 +308,9 @@ components:
                 type: string
               result:
                 type: string
+              truncated:
+                type: boolean
+                description: Only the tail of the text or tool output is shown.
     HerdrCoreCreateTerminalRequest:
       type: object
       additionalProperties: false
@@ -351,6 +357,24 @@ components:
           description: Initial PTY size, such as COLSxROWS string (for example 120x36) or {cols, rows}.
         worktree:
           $ref: "#/components/schemas/HerdrCoreWorktreeCreateSpec"
+    HerdrCoreBlockedPrompt:
+      type: object
+      description: Verify this exact live blocked prompt immediately before sending input.
+      additionalProperties: false
+      required: [created_ms, turn, status_ms]
+      properties:
+        created_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        turn:
+          type: integer
+          format: int64
+          minimum: 0
+        status_ms:
+          type: integer
+          format: int64
+          minimum: 0
     HerdrCoreTerminalSendRequest:
       type: object
       additionalProperties: false
@@ -378,6 +402,8 @@ components:
           format: int64
           minimum: 0
           description: Optional expected terminal turn checked by the Daemon when if="blocked".
+        blocked:
+          $ref: "#/components/schemas/HerdrCoreBlockedPrompt"
         force:
           type: boolean
         wait:
@@ -418,20 +444,7 @@ components:
             minLength: 1
             maxLength: 64
         blocked:
-          description: Verify the same live blocked prompt before pressing a selection key.
-          type: object
-          additionalProperties: false
-          required: [created_ms, turn, status_ms]
-          properties:
-            created_ms:
-              type: integer
-              format: int64
-            turn:
-              type: integer
-              format: int64
-            status_ms:
-              type: integer
-              format: int64
+          $ref: "#/components/schemas/HerdrCoreBlockedPrompt"
     HerdrCoreTerminalKeysResponse:
       type: object
       additionalProperties: false

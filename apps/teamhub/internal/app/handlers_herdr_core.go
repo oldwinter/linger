@@ -512,9 +512,15 @@ func buildHerdrCoreSendArgs(request httpapi.HerdrCoreTerminalSendRequest) (map[s
 		}
 		// herdr-core v0.1.21 terminal.send accepts only "idle" and "working" in
 		// its own "if" parameter; passing "blocked" here routes to the Daemon,
-		// which performs terminal.get CAS (live + blocked + optional turn) and
+		// which checks the live prompt via terminal.get and
 		// invokes terminal.send with force=true and no "if" field.
 		args["if"] = string(*request.If)
+	}
+	if request.Blocked != nil {
+		if request.If == nil || *request.If != httpapi.HerdrCoreTerminalSendRequestIfBlocked {
+			return nil, 0, "blocked guard requires if=blocked"
+		}
+		args["blocked"] = request.Blocked
 	}
 	if request.Turn != nil {
 		if *request.Turn < 0 {

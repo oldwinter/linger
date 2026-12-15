@@ -629,14 +629,15 @@ func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments jso
 
 func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) map[string]any {
 	var req struct {
-		Address  string   `json:"address"`
-		Terminal string   `json:"terminal"`
-		Text     string   `json:"text"`
-		If       string   `json:"if"`
-		Turn     *uint64  `json:"turn"`
-		Force    bool     `json:"force"`
-		Wait     bool     `json:"wait"`
-		Timeout  *float64 `json:"timeout"`
+		Blocked  *herdrcore.BlockedPrompt `json:"blocked"`
+		Address  string                   `json:"address"`
+		Terminal string                   `json:"terminal"`
+		Text     string                   `json:"text"`
+		If       string                   `json:"if"`
+		Turn     *uint64                  `json:"turn"`
+		Force    bool                     `json:"force"`
+		Wait     bool                     `json:"wait"`
+		Timeout  *float64                 `json:"timeout"`
 	}
 	if !decodes(arguments, &req) {
 		return map[string]any{"status": "invalid_arguments", "detail": "Invalid send arguments"}
@@ -652,6 +653,9 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 		Wait:     req.Wait,
 		Timeout:  normalizeHerdrCoreTimeoutSeconds(req.Timeout),
 	}
+	if req.Blocked != nil && strings.TrimSpace(req.If) != herdrcore.StatusBlocked {
+		return map[string]any{"status": "invalid_arguments", "detail": "blocked guard requires if=blocked"}
+	}
 	switch strings.TrimSpace(req.If) {
 	case "":
 	case string(herdrcore.SendIfIdle):
@@ -662,7 +666,7 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 		params.If = &cond
 	case herdrcore.StatusBlocked:
 		// herdr-core v0.1.21 rejects if="blocked" with invalid_params.
-		// Perform terminal.get CAS (live + blocked + optional turn) first, then
+		// Check liveness, turn and any supplied prompt identity first, then
 		// dispatch terminal.send with force=true and no "if" field.
 		term, err := d.herdrCore.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: address})
 		if err != nil {
@@ -676,6 +680,9 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 		}
 		if req.Turn != nil && term.Turn != *req.Turn {
 			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "Terminal turn has moved on"}
+		}
+		if req.Blocked != nil && !req.Blocked.Matches(term) {
+			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "The blocked prompt changed"}
 		}
 		params.Force = true
 		params.If = nil
@@ -1354,27 +1361,28 @@ func serializeHerdrCoreTerminal(t herdrcore.Terminal) map[string]any {
 		statusMS = *t.StatusMS
 	}
 	return map[string]any{
-		"address":        t.Address,
-		"machine":        machineFromAddress(t.Address),
-		"name":           derefString(t.Name),
-		"state":          t.State,
-		"status":         serializeHerdrCoreStatus(t.Status),
-		"turn":           t.Turn,
-		"status_ms":      statusMS,
-		"cwd":            t.Cwd,
-		"foreground_cwd": fgCwd,
-		"title":          t.Title,
-		"template":       derefString(t.Template),
-		"parent":         derefString(t.Parent),
-		"keep":           t.Keep,
-		"labels":         labels,
-		"cols":           t.Cols,
-		"rows":           t.Rows,
-		"created_ms":     t.CreatedMS,
-		"pid":            t.PID,
-		"reported":       t.Reported,
-		"finished_ms":    t.FinishedMS,
-		"exit_code":      t.ExitCode,
+		"address":          t.Address,
+		"machine":          machineFromAddress(t.Address),
+		"name":             derefString(t.Name),
+		"state":            t.State,
+		"status":           serializeHerdrCoreStatus(t.Status),
+		"turn":             t.Turn,
+		"status_ms":        statusMS,
+		"cwd":              t.Cwd,
+		"foreground_cwd":   fgCwd,
+		"coding_assistant": herdrcore.ReportsCodingAssistant(t),
+		"title":            t.Title,
+		"template":         derefString(t.Template),
+		"parent":           derefString(t.Parent),
+		"keep":             t.Keep,
+		"labels":           labels,
+		"cols":             t.Cols,
+		"rows":             t.Rows,
+		"created_ms":       t.CreatedMS,
+		"pid":              t.PID,
+		"reported":         t.Reported,
+		"finished_ms":      t.FinishedMS,
+		"exit_code":        t.ExitCode,
 	}
 }
 

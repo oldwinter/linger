@@ -22079,6 +22079,13 @@ type HelperSimilarMatch struct {
 // HelperSimilarMatchMatchReason defines model for HelperSimilarMatch.MatchReason.
 type HelperSimilarMatchMatchReason string
 
+// HerdrCoreBlockedPrompt Verify this exact live blocked prompt immediately before sending input.
+type HerdrCoreBlockedPrompt struct {
+	CreatedMs int64 `json:"created_ms"`
+	StatusMs  int64 `json:"status_ms"`
+	Turn      int64 `json:"turn"`
+}
+
 // HerdrCoreConversation defines model for HerdrCoreConversation.
 type HerdrCoreConversation struct {
 	Agent   HerdrCoreConversationAgent `json:"agent"`
@@ -22088,6 +22095,9 @@ type HerdrCoreConversation struct {
 		Name   *string                          `json:"name,omitempty"`
 		Result *string                          `json:"result,omitempty"`
 		Text   string                           `json:"text"`
+
+		// Truncated Only the tail of the text or tool output is shown.
+		Truncated *bool `json:"truncated,omitempty"`
 	} `json:"entries"`
 }
 
@@ -22202,15 +22212,18 @@ type HerdrCoreTemplatesResponse struct {
 // HerdrCoreTerminal Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab.
 type HerdrCoreTerminal struct {
 	// Address Local address (for example t7) or remote address (for example vps/t7).
-	Address       string            `json:"address"`
-	Cols          int               `json:"cols"`
-	CreatedMs     int64             `json:"created_ms"`
-	Cwd           string            `json:"cwd"`
-	ExitCode      *int              `json:"exit_code"`
-	FinishedMs    *int64            `json:"finished_ms"`
-	ForegroundCwd string            `json:"foreground_cwd"`
-	Keep          bool              `json:"keep"`
-	Labels        map[string]string `json:"labels"`
+	Address string `json:"address"`
+
+	// CodingAssistant Whether this terminal reports a supported coding assistant, without forwarding process arguments.
+	CodingAssistant *bool             `json:"coding_assistant,omitempty"`
+	Cols            int               `json:"cols"`
+	CreatedMs       int64             `json:"created_ms"`
+	Cwd             string            `json:"cwd"`
+	ExitCode        *int              `json:"exit_code"`
+	FinishedMs      *int64            `json:"finished_ms"`
+	ForegroundCwd   string            `json:"foreground_cwd"`
+	Keep            bool              `json:"keep"`
+	Labels          map[string]string `json:"labels"`
 
 	// Machine Remote machine name, or empty string for the local machine.
 	Machine  string                   `json:"machine"`
@@ -22249,13 +22262,9 @@ type HerdrCoreTerminalInterruptResponse struct {
 type HerdrCoreTerminalKeysRequest struct {
 	Address string `json:"address"`
 
-	// Blocked Verify the same live blocked prompt before pressing a selection key.
-	Blocked *struct {
-		CreatedMs int64 `json:"created_ms"`
-		StatusMs  int64 `json:"status_ms"`
-		Turn      int64 `json:"turn"`
-	} `json:"blocked,omitempty"`
-	Keys []string `json:"keys"`
+	// Blocked Verify this exact live blocked prompt immediately before sending input.
+	Blocked *HerdrCoreBlockedPrompt `json:"blocked,omitempty"`
+	Keys    []string                `json:"keys"`
 }
 
 // HerdrCoreTerminalKeysResponse defines model for HerdrCoreTerminalKeysResponse.
@@ -22312,7 +22321,10 @@ type HerdrCoreTerminalResponse struct {
 // HerdrCoreTerminalSendRequest defines model for HerdrCoreTerminalSendRequest.
 type HerdrCoreTerminalSendRequest struct {
 	Address string `json:"address"`
-	Force   *bool  `json:"force,omitempty"`
+
+	// Blocked Verify this exact live blocked prompt immediately before sending input.
+	Blocked *HerdrCoreBlockedPrompt `json:"blocked,omitempty"`
+	Force   *bool                   `json:"force,omitempty"`
 
 	// If Optional precondition state guard. herdr-core v0.1.21 terminal.send accepts only "idle" and "working" directly; when "blocked" is requested, the Local Computer Daemon performs a terminal.get CAS check (state == "live", status.state == "blocked", and matching turn when provided) and calls terminal.send with force: true and no "if" field rather than forwarding if="blocked" to herdr-core.
 	If      *HerdrCoreTerminalSendRequestIf `json:"if,omitempty"`

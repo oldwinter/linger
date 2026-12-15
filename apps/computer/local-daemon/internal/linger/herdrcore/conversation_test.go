@@ -159,3 +159,77 @@ func TestConversationBoundedTail(t *testing.T) {
 		}
 	}
 }
+
+func TestConversationEditCards(t *testing.T) {
+	for _, tc := range []struct {
+		agent, record, want string
+	}{
+		{"pi", `{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"e","name":"edit","arguments":{"path":"a.ts","edits":[{"oldText":"a\nb","newText":"c"},null,{"oldText":"d","newText":"e\nf"}]}}]}}`, "-a\n-b\n+c\n-d\n+e\n+f"},
+		{"pi", `{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"e","name":"edit","arguments":{"path":"a.ts","oldText":"a","newText":"b"}}]}}`, "-a\n+b"},
+		{"claude", `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e","name":"MultiEdit","input":{"file_path":"a.ts","edits":[{"old_string":"foo","new_string":"bar"},{"old_string":"baz","new_string":""}]}}]}}`, "-foo\n+bar\n-baz\n+"},
+	} {
+		got := projectConversation(t.Context(), tc.agent, []byte(tc.record), 0)
+		if got == nil || len(got.Entries) != 2 || got.Entries[0].Kind != "tool" || got.Entries[1].Kind != "diff" ||
+			got.Entries[1].Name != "a.ts" || got.Entries[1].Text != tc.want || got.Entries[1].Truncated {
+			t.Fatalf("%s edit: %+v, want %q", tc.agent, got, tc.want)
+		}
+	}
+}
+
+func TestConversationSlidingWindowIDs(t *testing.T) {
+	home := t.TempDir()
+	cwd := filepath.VolumeName(home) + "/repo"
+	file := filepath.Join(home, ".claude", "projects", claudeProjectUnsafe.ReplaceAllString(cwd, "-"), fixtureSession+".jsonl")
+	term := Terminal{Address: "t4", Cwd: cwd, Argv: []string{"claude", "--session-id", fixtureSession}}
+	prefix := "outside\n"
+	first := `{"type":"user","message":{"content":"edge"}}` + "\r\n"
+	tool := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e","name":"Edit","input":{"old_string":"a","new_string":"b"}}]}}` + "\r\n"
+	filler := strings.Repeat("x", conversationTail-len(first)-len(tool)-1) + "\n"
+	sessionFixture(t, file, prefix+first+filler+tool)
+	before := ReadConversation(t.Context(), home, term)
+	if before == nil || len(before.Entries) != 3 || before.Entries[0].Text != "edge" {
+		t.Fatalf("dropped complete record at window boundary: %+v", before)
+	}
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e","content":"done"}]}}` + "\n")
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		t.Fatalf("append: %v, close: %v", err, closeErr)
+	}
+	after := ReadConversation(t.Context(), home, term)
+	if after == nil || len(after.Entries) != 2 || after.Entries[0].Result != "done" ||
+		before.Entries[1].ID != after.Entries[0].ID || before.Entries[2].ID != after.Entries[1].ID ||
+		after.Entries[0].ID == after.Entries[1].ID {
+		t.Fatalf("overlapping tool or diff changed identity: before %+v, after %+v", before, after)
+	}
+}
+
+func TestConversationPatchFilesAndTruncation(t *testing.T) {
+	data := `{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"a","input":"*** Begin Patch\n*** Update File: a.ts\n-old\n+new\n*** Add File: b.ts\n+hello"}}
+{"type":"response_item","payload":{"type":"function_call","name":"apply_patch","call_id":"b","arguments":"{\"input\":\"*** Begin Patch\\n*** Delete File: c.ts\"}"}}`
+	got := projectConversation(t.Context(), "codex", []byte(data), 0)
+	if got == nil || len(got.Entries) != 4 || got.Entries[0].Text != "a.ts, b.ts" || got.Entries[1].Name != "a.ts, b.ts" ||
+		got.Entries[3].Name != "c.ts" || got.Entries[3].Kind != "diff" || !strings.Contains(got.Entries[3].Text, "Delete File") {
+		t.Fatalf("patch projection: %+v", got)
+	}
+	long := strings.Repeat("x", maxTailBytes+1) + "\nvisible"
+	timeline := timeline{calls: make(map[string]int)}
+	timeline.tool("p", "apply_patch", transcriptObject{"patch": long})
+	timeline.result("p", long)
+	timeline.add("assistant", long, "")
+	timeline.add("code", long, "")
+	for _, entry := range timeline.items {
+		if !entry.Truncated || firstNonEmpty(entry.Result, entry.Text) != "visible" {
+			t.Fatalf("missing tail marker on %s", entry.Kind)
+		}
+	}
+}
+
+func TestConversationLsofPaths(t *testing.T) {
+	got := lsofPaths("p123\x00\nf5\x00n/tmp/a b/rollout-1.jsonl\x00\nf6\x00npipe\x00\nf7\x00n/tmp/c\x00\n")
+	if len(got) != 2 || got[0] != "/tmp/a b/rollout-1.jsonl" || got[1] != "/tmp/c" {
+		t.Fatalf("unexpected paths: %q", got)
+	}
+}

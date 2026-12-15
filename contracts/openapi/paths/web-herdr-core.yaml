@@ -348,7 +348,8 @@ terminalSend:
     description: >-
       Forwards text input to the Local Computer Daemon's herdr_core send tool.
       When if="blocked" is specified, the Daemon validates liveness, blocked
-      status, and optional turn via terminal.get and invokes terminal.send with
+      status, optional turn, and optional blocked prompt identity via terminal.get.
+      The blocked guard requires if="blocked". The Daemon invokes terminal.send with
       force: true and no "if" field, because herdr-core v0.1.21 terminal.send
       only accepts "idle" and "working" in its own "if" parameter.
     requestBody:

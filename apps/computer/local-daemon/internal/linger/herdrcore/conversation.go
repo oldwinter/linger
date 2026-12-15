@@ -28,11 +28,12 @@ type Conversation struct {
 // ConversationEntry is a visible message, tool invocation, code snippet or
 // patch. ID is stable across reads while the session file is append-only.
 type ConversationEntry struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Text   string `json:"text"`
-	Name   string `json:"name,omitempty"`
-	Result string `json:"result,omitempty"`
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Text      string `json:"text"`
+	Name      string `json:"name,omitempty"`
+	Result    string `json:"result,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 // BlockedPrompt identifies a single question, including when a second
@@ -106,12 +107,14 @@ func ReadConversation(ctx context.Context, home string, term Terminal) *Conversa
 		return nil
 	}
 	// Read a fixed snapshot; a writer may be appending a partial last record.
-	start := max(0, info.Size()-conversationTail)
+	// Include the preceding byte so a record starting exactly at the
+	// window boundary survives. Pass its absolute byte position to the parser.
+	start := max(0, info.Size()-conversationTail-1)
 	tail, err := io.ReadAll(io.NewSectionReader(f, start, info.Size()-start))
 	if err != nil {
 		return nil
 	}
-	if start > 0 {
+	if info.Size() > conversationTail {
 		_, rest, found := bytes.Cut(tail, []byte{'\n'})
 		if !found {
 			return nil
@@ -120,6 +123,13 @@ func ReadConversation(ctx context.Context, home string, term Terminal) *Conversa
 		tail = rest
 	}
 	return projectConversation(ctx, agent, tail, start)
+}
+
+// ReportsCodingAssistant gives relay clients the launch/foreground hint
+// without exposing the command line or session ID.
+func ReportsCodingAssistant(term Terminal) bool {
+	agent, _ := terminalAgent(term)
+	return agent == "claude" || agent == "codex" || agent == "pi"
 }
 
 func terminalAgent(term Terminal) (string, string) {
@@ -243,11 +253,7 @@ func openRollout(ctx context.Context, dir string, pid int32) string {
 		if process.Run(ctx, cmd, 250*time.Millisecond) != nil {
 			return ""
 		}
-		for _, field := range strings.Split(output.String(), "\x00") {
-			if name, ok := strings.CutPrefix(field, "n/"); ok {
-				paths = append(paths, "/"+name)
-			}
-		}
+		paths = lsofPaths(output.String())
 	case "linux":
 		fdDir := filepath.Join("/proc", pidText, "fd")
 		files, err := os.ReadDir(fdDir)
@@ -278,4 +284,14 @@ func openRollout(ctx context.Context, dir string, pid int32) string {
 		match = name
 	}
 	return match
+}
+
+func lsofPaths(output string) []string {
+	var paths []string
+	for field := range strings.SplitSeq(output, "\x00") {
+		if name, ok := strings.CutPrefix(field, "n/"); ok {
+			paths = append(paths, "/"+name)
+		}
+	}
+	return paths
 }

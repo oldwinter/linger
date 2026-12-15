@@ -672,6 +672,30 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
 });
 
 describe("Launcher and attach regressions", () => {
+  it.each(["claude", "pi"])(
+    "keeps the original %s command without randomUUID",
+    (line) => {
+      defineGlobalProperty(globalThis.crypto, "randomUUID", {
+        value: undefined,
+      });
+      const launch = vi.fn();
+      renderWithQuery(
+        <LaunchTerminalDialog
+          inline
+          machines={[]}
+          templates={[]}
+          onClose={vi.fn()}
+          onLaunch={launch}
+        />,
+      );
+      fireEvent.click(screen.getByTestId(`launcher-agent-${line}`));
+      expect(launch).toHaveBeenCalledWith(
+        { line, on: "local" },
+        { interactive: true },
+      );
+    },
+  );
+
   it.each([
     ["launcher-open-terminal", undefined],
     ["launcher-agent-claude", "claude"],
