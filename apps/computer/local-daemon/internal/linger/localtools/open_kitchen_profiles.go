@@ -592,39 +592,43 @@ func containsManagedDomainReference(data []byte, domain string) bool {
 	return false
 }
 
+func fileReferencesManagedDomain(path, domain string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxOfflineStorageScanBytes))
+	if err != nil {
+		return false
+	}
+	return containsManagedDomainReference(raw, domain)
+}
+
 func dirReferencesManagedDomain(dir, domain string) bool {
-	found := false
-	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || found {
-			return nil
+	stack := []string{dir}
+	for len(stack) > 0 {
+		current := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		entries, err := os.ReadDir(current)
+		if err != nil {
+			continue
 		}
-		if d.IsDir() {
-			if _, host := extractOriginFromStorageEntryName(d.Name()); host != "" && hostMatchesManagedDomain(host, domain) {
-				found = true
-				return filepath.SkipAll
+		for _, entry := range entries {
+			if _, host := extractOriginFromStorageEntryName(entry.Name()); host != "" && hostMatchesManagedDomain(host, domain) {
+				return true
 			}
-			return nil
+			fullPath := filepath.Join(current, entry.Name())
+			if entry.IsDir() {
+				stack = append(stack, fullPath)
+				continue
+			}
+			if entry.Type().IsRegular() && fileReferencesManagedDomain(fullPath, domain) {
+				return true
+			}
 		}
-		if _, host := extractOriginFromStorageEntryName(d.Name()); host != "" && hostMatchesManagedDomain(host, domain) {
-			found = true
-			return filepath.SkipAll
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		f, openErr := os.Open(p)
-		if openErr != nil {
-			return nil
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(f, maxOfflineStorageScanBytes))
-		_ = f.Close()
-		if readErr == nil && containsManagedDomainReference(raw, domain) {
-			found = true
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	return found
+	}
+	return false
 }
 
 // clearOfflineProfileSiteStorage removes domain-scoped SPA storage artifacts
