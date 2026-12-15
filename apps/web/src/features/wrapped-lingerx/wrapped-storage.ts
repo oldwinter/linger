@@ -87,8 +87,8 @@ export function writeWrappedPrefs(
 }
 
 /**
- * Returns whether the lightweight year-end / milestone gift banner is eligible
- * to appear: shown in December or when the user has unlocked milestone activity.
+ * Returns whether the lightweight year-end gift banner is inside its seasonal
+ * window: December 1 through January 15 (local time).
  */
 export function isWrappedBannerSeason(now: Date = new Date()): boolean {
   // Month is 0-indexed: 11 = December, 0 = early January wrap window (days 1..15).

@@ -15,23 +15,22 @@ import {
 import { wrappedLingerxMessages as m } from "./wrapped.messages";
 
 /**
- * Lightweight, non-intrusive dismissible year-end / milestone gift banner.
- * Appears during the year-end season (Dec / early Jan) or when milestone
- * room activity exists, and persists dismissal cleanly in browser storage.
+ * Lightweight, non-intrusive dismissible year-end gift banner.
+ * Appears strictly during the seasonal window (Dec 1 – Jan 15 local time)
+ * and persists dismissal cleanly in browser storage. Permanent entry points
+ * (Avatar menu, Cmd+K, Settings › About) stay available year-round.
  */
 export function WrappedGiftBanner({
   tenantId,
-  milestoneActive = false,
   now,
 }: {
   readonly tenantId: string;
-  readonly milestoneActive?: boolean;
   readonly now?: Date;
 }) {
   const t = useT();
   const navigate = useNavigate();
   const year = targetWrappedBannerYear(now);
-  const eligible = isWrappedBannerSeason(now) || milestoneActive;
+  const eligible = isWrappedBannerSeason(now);
 
   const dismissed = useSyncExternalStore(
     subscribeWrappedBannerChange,

@@ -3,6 +3,7 @@ package wrappedlingerx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -27,15 +28,14 @@ func (s *stubReader) ReadSnapshot(_ context.Context, input QueryInput, bounds Wi
 func TestNormalizeWindowValidationAndTimezone(t *testing.T) {
 	nowUTC := time.Date(2026, 12, 16, 1, 30, 0, 0, time.UTC)
 
-	t.Run("default year with UTC+8 (-480)", func(t *testing.T) {
+	t.Run("default year with legacy UTC+8 (-480)", func(t *testing.T) {
 		b, err := NormalizeWindow(nowUTC, QueryInput{TZOffsetMinutes: -480})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if b.Period != PeriodYear || b.Year != 2026 || b.TZOffsetMinutes != -480 {
+		if b.Period != PeriodYear || b.Year != 2026 || b.TZOffsetMinutes != -480 || b.TimeZone != "" {
 			t.Fatalf("unexpected bounds: %+v", b)
 		}
-		// 2026-01-01 00:00+08:00 == 2025-12-31 16:00:00Z
 		wantStart := time.Date(2025, 12, 31, 16, 0, 0, 0, time.UTC)
 		wantEnd := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
 		if !b.StartUTC.Equal(wantStart) || !b.EndUTC.Equal(wantEnd) {
@@ -43,8 +43,44 @@ func TestNormalizeWindowValidationAndTimezone(t *testing.T) {
 		}
 	})
 
+	t.Run("IANA timezone handles DST transitions accurately", func(t *testing.T) {
+		// America/New_York: 2026-01-01 00:00 EST == 2026-01-01 05:00Z
+		// 2026-11-01 is DST fall-back; 2026-11-15 12:00 EST -> trailing 30d crosses DST boundary!
+		dstNowUTC := time.Date(2026, 11, 15, 17, 0, 0, 0, time.UTC) // Nov 15 12:00 EST
+		bYear, err := NormalizeWindow(dstNowUTC, QueryInput{Period: PeriodYear, Year: 2026, HasExplicitYear: true, TimeZone: "America/New_York"})
+		if err != nil {
+			t.Fatalf("unexpected year error: %v", err)
+		}
+		if bYear.TimeZone != "America/New_York" || bYear.Location == nil {
+			t.Fatalf("expected loaded IANA location, got %+v", bYear)
+		}
+		wantYearStart := time.Date(2026, 1, 1, 5, 0, 0, 0, time.UTC)
+		wantYearEnd := time.Date(2027, 1, 1, 5, 0, 0, 0, time.UTC)
+		if !bYear.StartUTC.Equal(wantYearStart) || !bYear.EndUTC.Equal(wantYearEnd) {
+			t.Fatalf("year UTC bounds = [%s, %s), want [%s, %s)", bYear.StartUTC, bYear.EndUTC, wantYearStart, wantYearEnd)
+		}
+
+		// Trailing 30 days ending Nov 15 EST starts Oct 17 EDT (UTC-4 -> 04:00Z), ends Nov 16 EST (UTC-5 -> 05:00Z).
+		b30, err := NormalizeWindow(dstNowUTC, QueryInput{Period: Period30d, TimeZone: "America/New_York"})
+		if err != nil {
+			t.Fatalf("unexpected 30d error: %v", err)
+		}
+		want30Start := time.Date(2026, 10, 17, 4, 0, 0, 0, time.UTC)
+		want30End := time.Date(2026, 11, 16, 5, 0, 0, 0, time.UTC)
+		if !b30.StartUTC.Equal(want30Start) || !b30.EndUTC.Equal(want30End) {
+			t.Fatalf("30d DST UTC bounds = [%s, %s), want [%s, %s)", b30.StartUTC, b30.EndUTC, want30Start, want30End)
+		}
+	})
+
+	t.Run("rejects invalid and Local IANA timezone names", func(t *testing.T) {
+		for _, bad := range []string{"Mars/Olympus", "Local", "local", "America/New York"} {
+			if _, err := NormalizeWindow(nowUTC, QueryInput{TimeZone: bad}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("tz=%q expected ErrInvalidInput, got %v", bad, err)
+			}
+		}
+	})
+
 	t.Run("30d window with UTC-5 (+300)", func(t *testing.T) {
-		// 2026-12-16 01:30Z in UTC-5 is 2026-12-15 20:30 local
 		b, err := NormalizeWindow(nowUTC, QueryInput{Period: Period30d, TZOffsetMinutes: 300})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -71,20 +107,14 @@ func TestNormalizeWindowValidationAndTimezone(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects invalid period", func(t *testing.T) {
-		_, err := NormalizeWindow(nowUTC, QueryInput{Period: "weekly"})
-		if !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("expected ErrInvalidInput, got %v", err)
+	t.Run("rejects invalid period and out-of-range year", func(t *testing.T) {
+		if _, err := NormalizeWindow(nowUTC, QueryInput{Period: "weekly"}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for period, got %v", err)
 		}
-	})
-
-	t.Run("rejects out-of-range year", func(t *testing.T) {
-		_, err := NormalizeWindow(nowUTC, QueryInput{Period: PeriodYear, HasExplicitYear: true, Year: 2020})
-		if !errors.Is(err, ErrInvalidInput) {
+		if _, err := NormalizeWindow(nowUTC, QueryInput{Period: PeriodYear, HasExplicitYear: true, Year: 2020}); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("expected ErrInvalidInput for 2020, got %v", err)
 		}
-		_, err = NormalizeWindow(nowUTC, QueryInput{Period: PeriodYear, HasExplicitYear: true, Year: 2030})
-		if !errors.Is(err, ErrInvalidInput) {
+		if _, err := NormalizeWindow(nowUTC, QueryInput{Period: PeriodYear, HasExplicitYear: true, Year: 2030}); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("expected ErrInvalidInput for 2030, got %v", err)
 		}
 	})
@@ -108,6 +138,9 @@ func TestComputeSummaryEmptySparseZeroSafe(t *testing.T) {
 	if sum.Meta.TotalEvents != 0 || sum.Meta.ActiveDays != 0 || sum.Meta.LongestStreakDays != 0 {
 		t.Fatalf("expected zero counts, got %+v", sum.Meta)
 	}
+	if sum.LocalAutonomy.AutomationSuccessRate != nil {
+		t.Fatalf("expected nil AutomationSuccessRate on empty DB, got %v", *sum.LocalAutonomy.AutomationSuccessRate)
+	}
 	if len(sum.Rhythm.HourlyActivity) != 24 {
 		t.Fatalf("expected 24 hourly buckets, got %d", len(sum.Rhythm.HourlyActivity))
 	}
@@ -129,15 +162,168 @@ func TestComputeSummaryEmptySparseZeroSafe(t *testing.T) {
 	}
 }
 
+func TestComputeSummaryCorrectnessP1Invariants(t *testing.T) {
+	nowUTC := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("P1-1: never fabricates runs=1 and totals all >20 models before top-5 slice", func(t *testing.T) {
+		models := make([]ModelUsageFact, 0, 26)
+		// 24 cloud models with 2 runs each = 48 cloud runs
+		for i := 1; i <= 24; i++ {
+			models = append(models, ModelUsageFact{
+				Provider: "anthropic", Model: fmt.Sprintf("cloud-model-%02d", i),
+				RunCount: 2, CloudTokens: 1000, TotalTokens: 1000,
+			})
+		}
+		// 1 local model with 52 runs
+		models = append(models, ModelUsageFact{
+			Provider: "omlx", Model: "omlx/qwen3-32b",
+			RunCount: 52, LocalTokens: 50000, TotalTokens: 50000,
+		})
+		// 1 secondary local model with RunCount=0 and TotalTokens=90000 (must NOT fabricate runs=1)
+		models = append(models, ModelUsageFact{
+			Provider: "omlx", Model: "omlx/secondary-zero-run",
+			RunCount: 0, LocalTokens: 90000, TotalTokens: 90000,
+		})
+
+		svc := NewWithReader(&stubReader{snap: RawSnapshot{ModelUsage: models}}, nil, func() time.Time { return nowUTC })
+		sum, err := svc.GetSummary(context.Background(), QueryInput{TenantID: "ten_1", HumanActorID: "act_1", Period: PeriodYear, Year: 2026, HasExplicitYear: true})
+		if err != nil {
+			t.Fatalf("GetSummary: %v", err)
+		}
+		if sum.LocalAutonomy.LocalRuns != 52 || sum.LocalAutonomy.CloudRuns != 48 {
+			t.Fatalf("local/cloud runs = %d/%d, want 52/48 (must sum all 26 rows and never fabricate runs=1)", sum.LocalAutonomy.LocalRuns, sum.LocalAutonomy.CloudRuns)
+		}
+		if math.Abs(sum.LocalAutonomy.LocalRatio-0.52) > 0.001 {
+			t.Fatalf("localRatio = %f, want 0.52", sum.LocalAutonomy.LocalRatio)
+		}
+		if len(sum.LocalAutonomy.TopModels) != 5 {
+			t.Fatalf("len(topModels) = %d, want 5", len(sum.LocalAutonomy.TopModels))
+		}
+		if !sum.Meta.Coverage.HasModelUsage {
+			t.Fatal("expected HasModelUsage=true")
+		}
+
+		// When ONLY a zero-run token-bearing row exists, runs remain 0 and localRatio falls back cleanly to token share.
+		onlyZeroRun := RawSnapshot{
+			ModelUsage: []ModelUsageFact{
+				{Provider: "omlx", Model: "omlx/embed", RunCount: 0, LocalTokens: 8000, TotalTokens: 8000},
+				{Provider: "openai", Model: "gpt-5", RunCount: 0, CloudTokens: 2000, TotalTokens: 2000},
+			},
+		}
+		svc2 := NewWithReader(&stubReader{snap: onlyZeroRun}, nil, func() time.Time { return nowUTC })
+		sum2, err := svc2.GetSummary(context.Background(), QueryInput{TenantID: "ten_1", HumanActorID: "act_1"})
+		if err != nil {
+			t.Fatalf("GetSummary zero-run: %v", err)
+		}
+		if sum2.LocalAutonomy.LocalRuns != 0 || sum2.LocalAutonomy.CloudRuns != 0 {
+			t.Fatalf("expected 0/0 runs when RunCount==0, got %d/%d", sum2.LocalAutonomy.LocalRuns, sum2.LocalAutonomy.CloudRuns)
+		}
+		if math.Abs(sum2.LocalAutonomy.LocalRatio-0.8) > 0.001 {
+			t.Fatalf("token fallback localRatio = %f, want 0.8", sum2.LocalAutonomy.LocalRatio)
+		}
+		for _, tm := range sum2.LocalAutonomy.TopModels {
+			if tm.Count != 0 {
+				t.Fatalf("topModel %q Count = %d, want 0 (never fabricate 1)", tm.Name, tm.Count)
+			}
+		}
+	})
+
+	t.Run("P1-2: excludes skipped_* and omits automationSuccessRate when only legacy/running exist", func(t *testing.T) {
+		baseTS := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+		snapLegacyOnly := RawSnapshot{
+			AutomationRuns: []AutomationRunFact{
+				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_precheck", StartedAt: baseTS},
+				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_overlap", StartedAt: baseTS},
+				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_inactive", StartedAt: baseTS},
+				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_missed_grace", StartedAt: baseTS},
+				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_closed", StartedAt: baseTS},
+				{RoutineID: "r1", RoutineName: "Nightly", Status: "legacy_triggered", StartedAt: baseTS},
+				{RoutineID: "r1", RoutineName: "Nightly", Status: "running", StartedAt: baseTS},
+			},
+		}
+		svc := NewWithReader(&stubReader{snap: snapLegacyOnly}, nil, func() time.Time { return nowUTC })
+		sum, err := svc.GetSummary(context.Background(), QueryInput{TenantID: "ten_1", HumanActorID: "act_1"})
+		if err != nil {
+			t.Fatalf("GetSummary: %v", err)
+		}
+		if sum.LocalAutonomy.AutomationsExecuted != 2 {
+			t.Fatalf("AutomationsExecuted = %d, want 2 (exclude all skipped_*)", sum.LocalAutonomy.AutomationsExecuted)
+		}
+		if sum.LocalAutonomy.AutomationsSucceeded != 0 {
+			t.Fatalf("AutomationsSucceeded = %d, want 0 (never assume legacy/running succeeded)", sum.LocalAutonomy.AutomationsSucceeded)
+		}
+		if sum.LocalAutonomy.AutomationSuccessRate != nil {
+			t.Fatalf("AutomationSuccessRate = %v, want nil when no terminal outcome records exist", *sum.LocalAutonomy.AutomationSuccessRate)
+		}
+	})
+
+	t.Run("P1-3: conversation-only, caller-scoped user speech, and enabled skills excluded from historical totals", func(t *testing.T) {
+		ts := time.Date(2026, 5, 10, 14, 0, 0, 0, time.UTC)
+		snap := RawSnapshot{
+			Messages: []MessageFact{
+				{RoomID: "r1", RoomTitle: "Team", AuthorActorID: "act_alice", AuthorKind: "human", MessageKind: "conversation", CreatedAt: ts},
+				{RoomID: "r1", RoomTitle: "Team", AuthorActorID: "act_bob", AuthorKind: "human", MessageKind: "conversation", CreatedAt: ts.Add(time.Minute)},
+				{RoomID: "r1", RoomTitle: "Team", AuthorActorID: "act_alice", AuthorKind: "human", MessageKind: "room_notice", CreatedAt: ts.Add(2 * time.Minute)},
+				{RoomID: "r1", RoomTitle: "Team", AuthorActorID: "act_agent", AuthorKind: "agent", MessageKind: "task_terminal_notice", CreatedAt: ts.Add(3 * time.Minute)},
+			},
+			Knowledge:          KnowledgeGrowthFacts{MemoriesAdded: 2, RulesAdded: 1, DocsCreated: 3, LivePanelsCreated: 1},
+			EnabledSkillsCount: 15,
+		}
+		svc := NewWithReader(&stubReader{snap: snap}, nil, func() time.Time { return nowUTC })
+		sum, err := svc.GetSummary(context.Background(), QueryInput{TenantID: "ten_1", HumanActorID: "act_alice"})
+		if err != nil {
+			t.Fatalf("GetSummary: %v", err)
+		}
+		if sum.Rhythm.TotalMessages != 2 {
+			t.Fatalf("TotalMessages = %d, want 2 (exclude room_notice & task_terminal_notice)", sum.Rhythm.TotalMessages)
+		}
+		if sum.Rhythm.TotalUserMessages != 1 {
+			t.Fatalf("TotalUserMessages = %d, want 1 (only act_alice, not act_bob)", sum.Rhythm.TotalUserMessages)
+		}
+		if sum.LocalAutonomy.EnabledSkillsCount != 15 {
+			t.Fatalf("EnabledSkillsCount = %d, want 15", sum.LocalAutonomy.EnabledSkillsCount)
+		}
+		// TotalEvents = 2 conversation messages + (2+1+3+1=7) historical knowledge = 9 (NOT +15 skills!).
+		if sum.Meta.TotalEvents != 9 {
+			t.Fatalf("TotalEvents = %d, want 9 (must exclude EnabledSkillsCount=15)", sum.Meta.TotalEvents)
+		}
+	})
+
+	t.Run("P2-2: IANA DST bucketing places winter EST and summer EDT timestamps in accurate local hours", func(t *testing.T) {
+		snap := RawSnapshot{
+			Messages: []MessageFact{
+				// Winter EST (UTC-5): 2026-01-15 03:30Z -> 2026-01-14 22:30 local (NOT after-hours)
+				{RoomID: "r1", RoomTitle: "DST", AuthorActorID: "act_ag", AuthorKind: "agent", MessageKind: "conversation", CreatedAt: time.Date(2026, 1, 15, 3, 30, 0, 0, time.UTC)},
+				// Summer EDT (UTC-4): 2026-07-15 03:30Z -> 2026-07-14 23:30 local (after-hours!)
+				{RoomID: "r1", RoomTitle: "DST", AuthorActorID: "act_ag", AuthorKind: "agent", MessageKind: "conversation", CreatedAt: time.Date(2026, 7, 15, 3, 30, 0, 0, time.UTC)},
+			},
+		}
+		svc := NewWithReader(&stubReader{snap: snap}, nil, func() time.Time { return nowUTC })
+		sum, err := svc.GetSummary(context.Background(), QueryInput{
+			TenantID:        "ten_1",
+			HumanActorID:    "act_alice",
+			Period:          PeriodYear,
+			Year:            2026,
+			HasExplicitYear: true,
+			TimeZone:        "America/New_York",
+		})
+		if err != nil {
+			t.Fatalf("GetSummary DST: %v", err)
+		}
+		if sum.Rhythm.HourlyActivity[22] != 1 || sum.Rhythm.HourlyActivity[23] != 1 {
+			t.Fatalf("expected hourly[22]=1 (EST) and hourly[23]=1 (EDT), got [22]=%d [23]=%d",
+				sum.Rhythm.HourlyActivity[22], sum.Rhythm.HourlyActivity[23])
+		}
+		if sum.Rhythm.AfterHoursAutonomyCount != 1 {
+			t.Fatalf("AfterHoursAutonomyCount = %d, want 1 (only summer 23:30 EDT)", sum.Rhythm.AfterHoursAutonomyCount)
+		}
+	})
+}
+
 func TestComputeSummaryTimezoneBucketingAfterHoursStreaksAndPair(t *testing.T) {
 	nowUTC := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	installed := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
 
-	// In UTC+8 (tzOffsetMinutes = -480):
-	// 2026-11-10 15:30Z -> 2026-11-10 23:30 local (Tuesday, after-hours!)
-	// 2026-11-11 16:15Z -> 2026-11-12 00:15 local (Thursday, after-hours!)
-	// 2026-11-11 02:00Z -> 2026-11-11 10:00 local (Wednesday, daytime)
-	// Consecutive local active days: Nov 10, Nov 11, Nov 12 => streak = 3!
 	snap := RawSnapshot{
 		InstalledAt:    &installed,
 		AvailableYears: []int{2025, 2026},
@@ -145,43 +331,43 @@ func TestComputeSummaryTimezoneBucketingAfterHoursStreaksAndPair(t *testing.T) {
 			{
 				RoomID: "room_1", RoomTitle: "Release War Room",
 				AuthorActorID: "act_human", AuthorKind: "human", AuthorName: "Alex",
-				CreatedAt: time.Date(2026, 11, 10, 15, 30, 0, 0, time.UTC), // local Nov 10 23:30 (Tue)
+				CreatedAt: time.Date(2026, 11, 10, 15, 30, 0, 0, time.UTC),
 			},
 			{
 				RoomID: "room_1", RoomTitle: "Release War Room",
 				AuthorActorID: "act_am", AuthorKind: "agent", AuthorName: "Another Me", AgentType: "anotherme",
-				CreatedAt: time.Date(2026, 11, 10, 15, 32, 0, 0, time.UTC), // local Nov 10 23:32 (Tue, after-hours)
+				CreatedAt: time.Date(2026, 11, 10, 15, 32, 0, 0, time.UTC),
 			},
 			{
 				RoomID: "room_1", RoomTitle: "Release War Room",
 				AuthorActorID: "act_codex", AuthorKind: "agent", AuthorName: "Codex Reviewer", AgentType: "general",
-				CreatedAt: time.Date(2026, 11, 11, 2, 0, 0, 0, time.UTC), // local Nov 11 10:00 (Wed)
+				CreatedAt: time.Date(2026, 11, 11, 2, 0, 0, 0, time.UTC),
 			},
 			{
 				RoomID: "room_1", RoomTitle: "Release War Room",
 				AuthorActorID: "act_am", AuthorKind: "agent", AuthorName: "Another Me", AgentType: "anotherme",
-				CreatedAt: time.Date(2026, 11, 11, 16, 15, 0, 0, time.UTC), // local Nov 12 00:15 (Thu, after-hours)
+				CreatedAt: time.Date(2026, 11, 11, 16, 15, 0, 0, time.UTC),
 			},
 			{
 				RoomID: "room_2", RoomTitle: "Morning Brief",
 				AuthorActorID: "act_codex", AuthorKind: "agent", AuthorName: "Codex Reviewer", AgentType: "general",
-				CreatedAt: time.Date(2026, 11, 11, 16, 20, 0, 0, time.UTC), // local Nov 12 00:20 (Thu, after-hours)
+				CreatedAt: time.Date(2026, 11, 11, 16, 20, 0, 0, time.UTC),
 			},
 		},
 		AgentRuns: []AgentRunFact{
 			{
 				AgentActorID: "act_am", AgentName: "Another Me", AgentType: "anotherme", ContextKind: "meta",
-				Status: "succeeded", CreatedAt: time.Date(2026, 11, 11, 16, 16, 0, 0, time.UTC), // local Nov 12 00:16 (after-hours)
+				Status: "succeeded", CreatedAt: time.Date(2026, 11, 11, 16, 16, 0, 0, time.UTC),
 			},
 		},
 		AutomationRuns: []AutomationRunFact{
 			{
 				RoutineID: "rem_1", RoutineName: "Nightly Security Sweep", Status: "succeeded",
-				StartedAt: time.Date(2026, 11, 11, 16, 30, 0, 0, time.UTC), // local Nov 12 00:30 (after-hours)
+				StartedAt: time.Date(2026, 11, 11, 16, 30, 0, 0, time.UTC),
 			},
 			{
 				RoutineID: "rem_1", RoutineName: "Nightly Security Sweep", Status: "failed",
-				StartedAt: time.Date(2026, 11, 11, 3, 0, 0, 0, time.UTC), // local Nov 11 11:00
+				StartedAt: time.Date(2026, 11, 11, 3, 0, 0, 0, time.UTC),
 			},
 		},
 		ModelUsage: []ModelUsageFact{
@@ -191,12 +377,12 @@ func TestComputeSummaryTimezoneBucketingAfterHoursStreaksAndPair(t *testing.T) {
 		Knowledge: KnowledgeGrowthFacts{
 			MemoriesAdded:     14,
 			RulesAdded:        5,
-			SkillsUsed:        8,
 			DocsCreated:       9,
 			LivePanelsCreated: 3,
 			WorkItemsCreated:  4,
 			VoiceSessions:     2,
 		},
+		EnabledSkillsCount: 8,
 		Channels: []ChannelFact{
 			{ID: "telegram", Label: "Telegram", Active: true},
 			{ID: "mobile_app", Label: "Mobile App", Active: true},
@@ -219,24 +405,15 @@ func TestComputeSummaryTimezoneBucketingAfterHoursStreaksAndPair(t *testing.T) {
 	if sum.Meta.IsSparse {
 		t.Fatal("expected IsSparse=false for populated snapshot")
 	}
-	if sum.Meta.ActiveDays != 3 {
-		t.Fatalf("activeDays = %d, want 3", sum.Meta.ActiveDays)
+	if sum.Meta.ActiveDays != 3 || sum.Meta.LongestStreakDays != 3 {
+		t.Fatalf("activeDays=%d longestStreakDays=%d, want 3/3", sum.Meta.ActiveDays, sum.Meta.LongestStreakDays)
 	}
-	if sum.Meta.LongestStreakDays != 3 {
-		t.Fatalf("longestStreakDays = %d, want 3", sum.Meta.LongestStreakDays)
+	if sum.Rhythm.HourlyActivity[0] != 4 || sum.Rhythm.HourlyActivity[23] != 2 || sum.Rhythm.PeakHour != 0 {
+		t.Fatalf("unexpected hourly buckets: [0]=%d [23]=%d peak=%d", sum.Rhythm.HourlyActivity[0], sum.Rhythm.HourlyActivity[23], sum.Rhythm.PeakHour)
 	}
-	// Hour 0 (00:00 local) has 4 events (00:15, 00:16, 00:20, 00:30); hour 23 has 2 events (23:30, 23:32).
-	if sum.Rhythm.HourlyActivity[0] != 4 || sum.Rhythm.HourlyActivity[23] != 2 {
-		t.Fatalf("hourly[0]=%d hourly[23]=%d, want 4 and 2", sum.Rhythm.HourlyActivity[0], sum.Rhythm.HourlyActivity[23])
-	}
-	if sum.Rhythm.PeakHour != 0 {
-		t.Fatalf("peakHour = %d, want 0", sum.Rhythm.PeakHour)
-	}
-	// Thursday (Nov 12 local) has 4 events -> Weekday 4.
 	if sum.Rhythm.PeakWeekday != int(time.Thursday) {
 		t.Fatalf("peakWeekday = %d, want %d (Thursday)", sum.Rhythm.PeakWeekday, time.Thursday)
 	}
-	// After-hours autonomous events: 3 agent messages (23:32, 00:15, 00:20) + 1 agent run (00:16) + 1 automation (00:30) = 5 out of 7 autonomous events.
 	if sum.Rhythm.AfterHoursAutonomyCount != 5 {
 		t.Fatalf("afterHoursAutonomyCount = %d, want 5", sum.Rhythm.AfterHoursAutonomyCount)
 	}
@@ -246,26 +423,23 @@ func TestComputeSummaryTimezoneBucketingAfterHoursStreaksAndPair(t *testing.T) {
 	if sum.Crew.TopPair == nil || sum.Crew.TopPair.AgentA != "Another Me" || sum.Crew.TopPair.AgentB != "Codex Reviewer" || sum.Crew.TopPair.Count != 1 {
 		t.Fatalf("unexpected topPair: %+v", sum.Crew.TopPair)
 	}
-	if sum.LocalAutonomy.LocalRuns != 18 || sum.LocalAutonomy.CloudRuns != 6 {
-		t.Fatalf("local/cloud runs = %d/%d, want 18/6", sum.LocalAutonomy.LocalRuns, sum.LocalAutonomy.CloudRuns)
+	if sum.LocalAutonomy.LocalRuns != 18 || sum.LocalAutonomy.CloudRuns != 6 || math.Abs(sum.LocalAutonomy.LocalRatio-0.75) > 0.001 {
+		t.Fatalf("unexpected model stats: %+v", sum.LocalAutonomy)
 	}
-	if math.Abs(sum.LocalAutonomy.LocalRatio-0.75) > 0.001 {
-		t.Fatalf("localRatio = %f, want 0.75", sum.LocalAutonomy.LocalRatio)
-	}
-	if sum.LocalAutonomy.AutomationsExecuted != 2 || sum.LocalAutonomy.AutomationsSucceeded != 1 || math.Abs(sum.LocalAutonomy.AutomationSuccessRate-0.5) > 0.001 {
+	if sum.LocalAutonomy.AutomationsExecuted != 2 || sum.LocalAutonomy.AutomationsSucceeded != 1 ||
+		sum.LocalAutonomy.AutomationSuccessRate == nil || math.Abs(*sum.LocalAutonomy.AutomationSuccessRate-0.5) > 0.001 {
 		t.Fatalf("unexpected automation stats: %+v", sum.LocalAutonomy)
 	}
-	// 6 of 8 events occur between 23:30 and 00:30 local time (NightOwl = 1.0 > LocalPurity = 0.75)
-	// so the deterministic archetype is night_architect with crimson palette!
+	if sum.LocalAutonomy.EnabledSkillsCount != 8 {
+		t.Fatalf("EnabledSkillsCount = %d, want 8", sum.LocalAutonomy.EnabledSkillsCount)
+	}
 	if sum.Crew.Archetype.ID != "night_architect" || sum.Fingerprint.RecommendedPalette != "crimson" {
 		t.Fatalf("archetype=%s palette=%s, want night_architect/crimson (axes=%+v)", sum.Crew.Archetype.ID, sum.Fingerprint.RecommendedPalette, sum.Crew.Archetype.ScoreAxes)
 	}
-	// Peak month is November -> index 10.
 	if sum.Crew.PeakTimelineIndex != 10 {
 		t.Fatalf("peakTimelineIndex = %d, want 10 (November)", sum.Crew.PeakTimelineIndex)
 	}
 
-	// Determinism check: identical inputs produce identical fingerprint seed & axes.
 	sum2, err := svc.GetSummary(context.Background(), QueryInput{
 		TenantID:        "ten_1",
 		HumanActorID:    "act_human",

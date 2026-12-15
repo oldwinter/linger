@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -12,25 +13,39 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { AboutWrappedButton } from "./about-wrapped-button";
+import { WrappedBanner } from "./wrapped-banner-slot";
+import { exportSummarySnapshot } from "./wrapped-exporter";
 import { WrappedGiftBanner } from "./wrapped-gift-banner";
 import {
   buildSampleWrappedSummary,
   computeDailyPace,
   deriveWallpaperShaderConfig,
   formatHourLabel,
+  formatInstalledDisplayText,
+  formatLocalPurityDisplay,
+  formatPeakHourDisplay,
+  formatPeakWeekdayDisplay,
+  formatPeriodPillText,
   normalizeWrappedSummary,
   redactText,
   type WrappedSummary,
 } from "./wrapped-model";
 import { WrappedLingerxPage } from "./wrapped-page";
+import {
+  FlutedRibbonRenderer,
+  SHADER_PRESETS,
+  renderFlutedWallpaperDataURL,
+} from "./wrapped-shaders";
 
 function LocationEcho() {
   const loc = useLocation();
   return <div data-testid="location-echo">{loc.pathname}</div>;
 }
 
-function makeRichLiveSummary(): WrappedSummary {
-  return {
+function makeRichLiveSummary(
+  overrides?: Partial<WrappedSummary>,
+): WrappedSummary {
+  const base: WrappedSummary = {
     meta: {
       period: "year",
       year: 2026,
@@ -152,10 +167,10 @@ function makeRichLiveSummary(): WrappedSummary {
       knowledgeGrowth: {
         memoriesAdded: 22,
         rulesAdded: 7,
-        skillsUsed: 6,
         docsCreated: 18,
         livePanelsCreated: 4,
       },
+      enabledSkillsCount: 6,
       channelsUsed: [
         { id: "desktop_web", label: "LingerX", active: true },
         { id: "telegram", label: "Telegram", active: true },
@@ -170,10 +185,44 @@ function makeRichLiveSummary(): WrappedSummary {
       recommendedPalette: "emerald",
     },
   };
+  return { ...base, ...overrides };
 }
 
-describe("wrapped-model pure adapters", () => {
-  it("normalizes empty/sparse payloads safely without NaN or undefined arrays", () => {
+function createMockCanvas2DContext(drawnTexts: string[]) {
+  const gradient = { addColorStop: vi.fn() };
+  return {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "",
+    textAlign: "left",
+    fillRect: vi.fn(),
+    strokeRect: vi.fn(),
+    clearRect: vi.fn(),
+    beginPath: vi.fn(),
+    moveTo: vi.fn(),
+    lineTo: vi.fn(),
+    arc: vi.fn(),
+    arcTo: vi.fn(),
+    closePath: vi.fn(),
+    fill: vi.fn(),
+    stroke: vi.fn(),
+    save: vi.fn(),
+    restore: vi.fn(),
+    translate: vi.fn(),
+    rotate: vi.fn(),
+    drawImage: vi.fn(),
+    createLinearGradient: vi.fn(() => gradient),
+    createRadialGradient: vi.fn(() => gradient),
+    measureText: vi.fn((text: string) => ({ width: text.length * 14 })),
+    fillText: vi.fn((text: string) => {
+      drawnTexts.push(String(text));
+    }),
+  } as unknown as CanvasRenderingContext2D;
+}
+
+describe("wrapped-model pure adapters & shared formatters", () => {
+  it("normalizes empty/sparse payloads safely without NaN, preserving nullable automationSuccessRate and separate enabledSkillsCount", () => {
     const empty = normalizeWrappedSummary(undefined, 2026, "year");
     expect(empty.meta.isSparse).toBe(true);
     expect(empty.meta.totalEvents).toBe(0);
@@ -181,6 +230,50 @@ describe("wrapped-model pure adapters", () => {
     expect(empty.crew.timelineLabels).toHaveLength(12);
     expect(empty.crew.topAgents).toEqual([]);
     expect(empty.localAutonomy.topModels).toEqual([]);
+    expect(empty.localAutonomy.automationSuccessRate).toBeNull();
+    expect(empty.localAutonomy.enabledSkillsCount).toBe(0);
+  });
+
+  it("shares display formatting between UI and exporter: never substitutes activeDays for missing installedAt and preserves run-only peaks", () => {
+    const runOnly = makeRichLiveSummary({
+      meta: {
+        ...makeRichLiveSummary().meta,
+        installedAt: undefined,
+        activeDays: 17,
+        coverage: {
+          hasMessages: false,
+          hasAgentRuns: true,
+          hasAutomations: false,
+          hasModelUsage: true,
+          hasKnowledgeGrowth: false,
+          hasChannels: false,
+        },
+      },
+      rhythm: {
+        ...makeRichLiveSummary().rhythm,
+        totalMessages: 0,
+        peakHour: 22,
+        peakWeekday: 2,
+        hourlyActivity: Array.from({ length: 24 }, (_, h) =>
+          h === 22 ? 9 : 0,
+        ),
+      },
+    });
+
+    expect(
+      formatInstalledDisplayText(runOnly, "en", false, "Active Space"),
+    ).toBe("Active Space");
+    expect(
+      formatInstalledDisplayText(runOnly, "en", true, "Active Space"),
+    ).toBe("•••• ••");
+    expect(formatPeakHourDisplay(runOnly, "en", false)).toBe("10 PM");
+    expect(formatPeakHourDisplay(runOnly, "en", true)).toBe("••");
+    expect(formatPeakWeekdayDisplay(runOnly, "Tuesday", false)).toBe("Tuesday");
+    expect(formatPeakWeekdayDisplay(runOnly, "Tuesday", true)).toBe("•••");
+    expect(formatLocalPurityDisplay(runOnly, false)).toBe("84%");
+    expect(formatLocalPurityDisplay(runOnly, true)).toBe("••%");
+    expect(formatPeriodPillText("30d", 2026, "30 DAYS")).toBe("30 DAYS");
+    expect(formatPeriodPillText("year", 2026, "30 DAYS")).toBe("2026");
   });
 
   it("derives deterministic wallpaper shader uniforms from fingerprint axes", () => {
@@ -217,6 +310,278 @@ describe("wrapped-model pure adapters", () => {
   });
 });
 
+describe("WebGL shaders, reduced motion, context loss & 2D fallback invariants", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("synchronously paints updated target palette under immediate mode, cleans up GL buffers/programs, and handles context loss/restore", () => {
+    const loseContext = vi.fn();
+    const deleteBuffer = vi.fn();
+    const deleteProgram = vi.fn();
+    const deleteShader = vi.fn();
+    const uniform3fv = vi.fn();
+    const drawArrays = vi.fn();
+    const fakeGL = {
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      LINK_STATUS: 35714,
+      ARRAY_BUFFER: 34962,
+      STATIC_DRAW: 35044,
+      FLOAT: 5126,
+      TRIANGLE_STRIP: 5,
+      createShader: vi.fn(() => ({})),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: vi.fn(() => true),
+      deleteShader,
+      createProgram: vi.fn(() => ({})),
+      attachShader: vi.fn(),
+      detachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: vi.fn(() => true),
+      deleteProgram,
+      createBuffer: vi.fn(() => ({})),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      deleteBuffer,
+      getAttribLocation: vi.fn(() => 0),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      getUniformLocation: vi.fn((_p: unknown, name: string) => name),
+      viewport: vi.fn(),
+      useProgram: vi.fn(),
+      uniform1f: vi.fn(),
+      uniform2f: vi.fn(),
+      uniform3fv,
+      drawArrays,
+      isContextLost: vi.fn(() => false),
+      getExtension: vi.fn(() => ({ loseContext })),
+    } as unknown as WebGLRenderingContext;
+
+    const canvas = document.createElement("canvas");
+    vi.spyOn(canvas, "getContext").mockImplementation((kind: string) =>
+      kind === "webgl" ? fakeGL : null,
+    );
+
+    const renderer = new FlutedRibbonRenderer(canvas, SHADER_PRESETS.rhythm);
+    expect(renderer.needs2DFallback()).toBe(false);
+    // Shaders deleted immediately after linking.
+    expect(deleteShader).toHaveBeenCalledTimes(2);
+
+    // P1-7: immediate config update (prefers-reduced-motion) immediately syncs and renders target colorA.
+    renderer.setConfig(SHADER_PRESETS.local, true);
+    expect(uniform3fv).toHaveBeenCalledWith(
+      "uColorA",
+      SHADER_PRESETS.local.colorA,
+    );
+    expect(drawArrays).toHaveBeenCalledTimes(1);
+
+    // P1-8: webglcontextlost calls preventDefault and pauses draws until webglcontextrestored.
+    const lostEvent = new Event("webglcontextlost", { cancelable: true });
+    canvas.dispatchEvent(lostEvent);
+    expect(lostEvent.defaultPrevented).toBe(true);
+    renderer.render(0.016);
+    expect(drawArrays).toHaveBeenCalledTimes(1);
+
+    canvas.dispatchEvent(new Event("webglcontextrestored"));
+    expect(drawArrays).toHaveBeenCalledTimes(2);
+
+    renderer.dispose();
+    expect(deleteBuffer).toHaveBeenCalledTimes(1);
+    expect(deleteProgram).toHaveBeenCalledTimes(1);
+    expect(loseContext).toHaveBeenCalledTimes(1);
+  });
+
+  it("never calls getContext('2d') on a WebGL-bound canvas after shader compile failure and outputs exact 2560x1440 fallback PNG", () => {
+    const loseContext = vi.fn();
+    const brokenGL = {
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      createShader: vi.fn(() => ({})),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: vi.fn(() => false),
+      deleteShader: vi.fn(),
+      bindBuffer: vi.fn(),
+      useProgram: vi.fn(),
+      isContextLost: vi.fn(() => false),
+      getExtension: vi.fn(() => ({ loseContext })),
+    } as unknown as WebGLRenderingContext;
+
+    // 1. Live renderer flags needs2DFallback() without requesting 2d on the same canvas.
+    const liveCanvas = document.createElement("canvas");
+    const liveGetContext = vi
+      .spyOn(liveCanvas, "getContext")
+      .mockImplementation((kind: string) =>
+        kind === "webgl" ? brokenGL : null,
+      );
+    const liveRenderer = new FlutedRibbonRenderer(
+      liveCanvas,
+      SHADER_PRESETS.intro,
+    );
+    expect(liveRenderer.needs2DFallback()).toBe(true);
+    expect(liveGetContext).toHaveBeenCalledWith("webgl", expect.any(Object));
+    expect(liveGetContext).not.toHaveBeenCalledWith("2d");
+    liveRenderer.dispose();
+
+    // 2. Offscreen wallpaper export allocates a brand-new 2560x1440 canvas for 2D fallback.
+    const createdCanvases: HTMLCanvasElement[] = [];
+    const origCreateElement = document.createElement.bind(document);
+    const drawnTexts: string[] = [];
+    vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
+      const el = origCreateElement(tag);
+      if (tag === "canvas") {
+        const c = el as HTMLCanvasElement;
+        createdCanvases.push(c);
+        const idx = createdCanvases.length;
+        vi.spyOn(c, "getContext").mockImplementation((kind: string) => {
+          if (idx === 1 && kind === "webgl") return brokenGL;
+          if (idx === 1 && kind === "2d") {
+            throw new Error("Must never request 2d on WebGL-bound canvas");
+          }
+          if (idx === 2 && kind === "2d") {
+            return createMockCanvas2DContext(drawnTexts);
+          }
+          return null;
+        });
+        vi.spyOn(c, "toDataURL").mockReturnValue(
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+        );
+      }
+      return el;
+    });
+
+    const dataUrl = renderFlutedWallpaperDataURL(
+      SHADER_PRESETS.summary,
+      2560,
+      1440,
+    );
+    expect(dataUrl).toBe("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==");
+    expect(createdCanvases).toHaveLength(2);
+    expect(createdCanvases[1]!.width).toBe(2560);
+    expect(createdCanvases[1]!.height).toBe(1440);
+  });
+});
+
+describe("Summary PNG exporter watermark, privacy masking & error propagation", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("draws SAMPLE PREVIEW watermark, masks all sensitive values under Privacy Blur, and throws cleanly when 2D context fails", async () => {
+    const drawnTexts: string[] = [];
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
+      const el = origCreateElement(tag);
+      if (tag === "canvas") {
+        const c = el as HTMLCanvasElement;
+        vi.spyOn(c, "getContext").mockReturnValue(
+          createMockCanvas2DContext(drawnTexts),
+        );
+        vi.spyOn(c, "toBlob").mockImplementation((cb) => cb(null));
+        vi.spyOn(c, "toDataURL").mockReturnValue(
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+        );
+      }
+      return el;
+    });
+
+    const summary = makeRichLiveSummary();
+    const outcome = await exportSummarySnapshot({
+      summary,
+      privacy: true,
+      isSamplePreview: true,
+      shaderCanvas: null,
+      labels: {
+        wrappedWord: "Wrapped",
+        periodPill30d: "30 DAYS",
+        samplePreviewWatermark: "SAMPLE PREVIEW",
+        installedEyebrow: "WORKSPACE SINCE",
+        installedUnknown: "Active Space",
+        messagesLabel: "Messages exchanged",
+        automationsLabel: "Automations",
+        collaborationsLabel: "Agent collaborations",
+        peakHourLabel: "Most active hour",
+        peakDayLabel: "Most productive day",
+        topAgentEyebrow: "Top agent",
+        topRoomShort: "Top thread",
+        activeDaysLabel: "Active days",
+        localPurityLabel: "Local-first",
+        dailyPaceLabel: "Events / active day",
+        nightWatchLabel: "Night watch",
+        archetypeEyebrow: "WORKFLOW ARCHETYPE",
+        archetypeTitle: "Local Sovereign",
+        archetypeDesc: "Private hardware",
+        peakWeekdayText: "Thursday",
+        redactedAgent: "Agent",
+        redactedRoom: "Private thread",
+        redactedDate: "•••• ••",
+        locale: "en",
+      },
+    });
+
+    expect(outcome).toBe("downloaded");
+    expect(drawnTexts).toContain("SAMPLE PREVIEW");
+    expect(drawnTexts).toContain("•••• ••");
+    expect(drawnTexts).toContain("Agent");
+    expect(drawnTexts).toContain("Top thread: Private thread");
+    expect(drawnTexts).not.toContain("Another Me");
+    expect(drawnTexts).not.toContain("Core Architecture Review");
+    expect(drawnTexts).not.toContain("420");
+    expect(drawnTexts).not.toContain("11 PM");
+    expect(drawnTexts).not.toContain("Thursday");
+    expect(drawnTexts).not.toContain("84%");
+
+    // When 2D context is unavailable, export MUST reject instead of silently claiming success.
+    vi.restoreAllMocks();
+    vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
+      const el = origCreateElement(tag);
+      if (tag === "canvas") {
+        vi.spyOn(el as HTMLCanvasElement, "getContext").mockReturnValue(null);
+      }
+      return el;
+    });
+
+    await expect(
+      exportSummarySnapshot({
+        summary,
+        privacy: false,
+        isSamplePreview: false,
+        shaderCanvas: null,
+        labels: {
+          wrappedWord: "Wrapped",
+          periodPill30d: "30 DAYS",
+          samplePreviewWatermark: "SAMPLE PREVIEW",
+          installedEyebrow: "WORKSPACE SINCE",
+          installedUnknown: "Active Space",
+          messagesLabel: "Messages",
+          automationsLabel: "Automations",
+          collaborationsLabel: "Collabs",
+          peakHourLabel: "Peak hour",
+          peakDayLabel: "Peak day",
+          topAgentEyebrow: "Top agent",
+          topRoomShort: "Top thread",
+          activeDaysLabel: "Active days",
+          localPurityLabel: "Local-first",
+          dailyPaceLabel: "Pace",
+          nightWatchLabel: "Night",
+          archetypeEyebrow: "Archetype",
+          archetypeTitle: "Local Sovereign",
+          archetypeDesc: "Private",
+          peakWeekdayText: "Thursday",
+          redactedAgent: "Agent",
+          redactedRoom: "Private thread",
+          redactedDate: "•••• ••",
+          locale: "en",
+        },
+      }),
+    ).rejects.toThrow(/Canvas 2D context unavailable/i);
+  });
+});
+
 function createMemoryStorage(): Storage {
   const data = new Map<string, string>();
   return {
@@ -248,26 +613,52 @@ describe("WrappedLingerxPage & entry components", () => {
     vi.restoreAllMocks();
   });
 
-  function renderWrappedPage(summaryResponse: WrappedSummary) {
+  function renderWrappedPage(options: {
+    summaryResponse?: WrappedSummary;
+    wrappedHandler?: (ctx: {
+      request: Request;
+      url: URL;
+    }) => WrappedSummary | Response | Promise<WrappedSummary | Response>;
+    airgapResponse?: unknown;
+    networkActivityResponse?:
+      | Record<string, unknown>
+      | (() => Record<string, unknown> | Response);
+  }) {
     const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/wrapped", (ctx) => {
+      if (options.wrappedHandler) {
+        return options.wrappedHandler({
+          request: ctx.request,
+          url: new URL(ctx.request.url),
+        });
+      }
+      return options.summaryResponse ?? makeRichLiveSummary();
+    });
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/wrapped",
-      () => summaryResponse,
+      "/v0/local/airgap",
+      () =>
+        options.airgapResponse ?? {
+          enabled: false,
+          locked_by_enterprise: false,
+        },
     );
-    runtime.server.on("GET", "/v0/local/airgap", () => ({
-      enabled: false,
-      locked_by_enterprise: false,
-    }));
-    runtime.server.on("GET", "/v0/local/network-activity", () => ({
-      enabled: true,
-      events: [],
-    }));
+    runtime.server.on("GET", "/v0/local/network-activity", () => {
+      if (typeof options.networkActivityResponse === "function") {
+        return options.networkActivityResponse();
+      }
+      return (
+        options.networkActivityResponse ?? {
+          enabled: true,
+          events: [],
+        }
+      );
+    });
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
 
-    return render(
+    const rendered = render(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
           <MemoryRouter initialEntries={["/t/ten_1/wrapped"]}>
@@ -280,50 +671,209 @@ describe("WrappedLingerxPage & entry components", () => {
                 element={<LocationEcho />}
                 path="/t/:tenantId/rooms/:roomId"
               />
+              <Route element={<LocationEcho />} path="/t/:tenantId/rooms" />
               <Route element={<LocationEcho />} path="/t/:tenantId" />
             </Routes>
           </MemoryRouter>
         </TeamHubRuntimeProvider>
       </QueryClientProvider>,
     );
+    return { ...rendered, runtime, queryClient };
   }
 
-  it("shows sparse honesty notice for empty workspace and allows switching into Sample Preview", async () => {
+  it("shows sparse honesty notice for empty workspace and places Sample Preview in dedicated non-overlapping strip", async () => {
     const empty = normalizeWrappedSummary(undefined, 2026, "year");
-    renderWrappedPage(empty);
+    renderWrappedPage({ summaryResponse: empty });
 
     expect(await screen.findByTestId("wrapped-sparse-notice")).toBeVisible();
     fireEvent.click(screen.getByTestId("wrapped-enable-sample-cta"));
-    expect(await screen.findByTestId("wrapped-sample-pill")).toBeVisible();
+    const strip = await screen.findByTestId("wrapped-sample-strip");
+    expect(strip).toBeVisible();
+    expect(within(strip).getByTestId("wrapped-sample-pill")).toBeVisible();
   });
 
-  it("navigates all 5 acts, respects privacy blur, and opens the real highlight room thread", async () => {
-    renderWrappedPage(makeRichLiveSummary());
+  it("sends IANA tz, navigates all 5 acts with active-only canvases, enforces full Privacy Blur across every act, and opens highlight room", async () => {
+    const observedUrls: URL[] = [];
+    const summaryWithNullAutoRate = makeRichLiveSummary({
+      localAutonomy: {
+        ...makeRichLiveSummary().localAutonomy,
+        automationSuccessRate: null,
+        enabledSkillsCount: 9,
+      },
+    });
+    renderWrappedPage({
+      summaryResponse: summaryWithNullAutoRate,
+      wrappedHandler: ({ url }) => {
+        observedUrls.push(url);
+        return summaryWithNullAutoRate;
+      },
+      networkActivityResponse: {
+        enabled: true,
+        events: [
+          // Duplicate request id across active + complete MUST merge into 1 local request.
+          {
+            id: "req-local-1",
+            at: 1_700_000_001_000,
+            source: "daemon",
+            kind: "model",
+            target: "127.0.0.1",
+            state: "active",
+            boundary: "local",
+            sent: 120,
+            received: 0,
+            estimated: false,
+          },
+          {
+            id: "req-local-1",
+            at: 1_700_000_002_000,
+            source: "daemon",
+            kind: "model",
+            target: "127.0.0.1",
+            state: "complete",
+            boundary: "local",
+            sent: 0,
+            received: 840,
+            estimated: false,
+          },
+          // Internet external request.
+          {
+            id: "req-internet-1",
+            at: 1_700_000_003_000,
+            source: "daemon",
+            kind: "model",
+            target: "api.openai.com",
+            state: "complete",
+            boundary: "internet",
+            sent: 240,
+            received: 600,
+            estimated: false,
+          },
+          // Proxy and unknown MUST NOT be misclassified as local!
+          {
+            id: "req-proxy-1",
+            at: 1_700_000_004_000,
+            source: "daemon",
+            kind: "http",
+            target: "proxy.corp",
+            state: "complete",
+            boundary: "proxy",
+            sent: 100,
+            received: 100,
+            estimated: false,
+          },
+          {
+            id: "req-unknown-1",
+            at: 1_700_000_005_000,
+            source: "daemon",
+            kind: "http",
+            target: "…",
+            state: "complete",
+            boundary: "unknown",
+            sent: 50,
+            received: 50,
+            estimated: true,
+          },
+        ],
+      },
+    });
 
     const startBtn = await screen.findByTestId("wrapped-get-started");
     await waitFor(() => expect(startBtn).not.toBeDisabled());
+    expect(observedUrls[0]?.searchParams.get("tz")).toBeTruthy();
+
+    // Active-only shader mount on Intro: only Intro canvas exists (not 7 resident WebGL contexts).
+    expect(document.querySelectorAll(".lxw-intro-shader-canvas")).toHaveLength(
+      1,
+    );
+    expect(document.querySelectorAll(".lxw-hero-shader-canvas")).toHaveLength(
+      0,
+    );
+
     fireEvent.click(startBtn);
 
     // Act 1
     const act1 = screen.getByTestId("wrapped-stage-rhythm");
     expect(act1).toHaveClass("is-active");
     expect(within(act1).getByText("420")).toBeVisible();
+    expect(within(act1).getByText("11 PM")).toBeVisible();
+    // Intro canvas unmounted, only Act 1 hero canvas mounted.
+    expect(document.querySelectorAll(".lxw-intro-shader-canvas")).toHaveLength(
+      0,
+    );
+    expect(document.querySelectorAll(".lxw-hero-shader-canvas")).toHaveLength(
+      1,
+    );
 
-    // Jump to Act 2 via progress pill
+    // Act 2
     fireEvent.click(screen.getByTestId("wrapped-pill-2"));
     const act2 = screen.getByTestId("wrapped-stage-crew");
     expect(act2).toHaveClass("is-active");
     expect(within(act2).getByText("Core Architecture Review")).toBeVisible();
+    expect(
+      within(act2).getByText(/3 active agents in this window/i),
+    ).toBeVisible();
 
-    // Toggle Privacy Blur via Popover
+    // Act 3: nullable automationSuccessRate, separate enabled skills, deduplicated daemon telemetry
+    fireEvent.click(screen.getByTestId("wrapped-pill-3"));
+    const act3 = screen.getByTestId("wrapped-stage-local");
+    expect(act3).toHaveClass("is-active");
+    expect(
+      within(act3).getByText("Outcome history not recorded"),
+    ).toBeVisible();
+    expect(within(act3).queryByText(/0% succeeded/i)).toBeNull();
+    expect(
+      within(act3).getByTestId("wrapped-enabled-skills-config"),
+    ).toHaveTextContent(/Enabled skills \(current workspace\).*9/);
+    const daemonPill = await within(act3).findByTestId(
+      "wrapped-daemon-telemetry-pill",
+    );
+    expect(daemonPill).toHaveTextContent(
+      "Live runtime · 1 local · 1 external · 2 proxy/unknown",
+    );
+
+    // Enable Privacy Blur via Popover and audit Acts 3 -> 4 -> 5 -> 2 -> 1
     fireEvent.click(screen.getByTestId("wrapped-privacy-btn"));
     fireEvent.click(screen.getByTestId("wrapped-toggle-privacy"));
     expect(screen.getByTestId("wrapped-lingerx-page")).toHaveClass(
       "is-privacy",
     );
+
+    // Act 3 masked: daemon request counts & enabled skills & purity masked
+    expect(daemonPill).not.toHaveTextContent("1 local");
+    expect(
+      within(act3).getByTestId("wrapped-enabled-skills-config"),
+    ).not.toHaveTextContent("9");
+    expect(within(act3).queryByText("84%")).toBeNull();
+
+    // Act 4 masked: ALL 6 synthesis telemetry rows masked
+    fireEvent.click(screen.getByTestId("wrapped-pill-4"));
+    const act4 = screen.getByTestId("wrapped-stage-wallpaper");
+    expect(act4).toHaveClass("is-active");
+    expect(within(act4).queryByText("62%")).toBeNull();
+    expect(within(act4).queryByText("84%")).toBeNull();
+    expect(within(act4).queryByText("#3.142")).toBeNull();
+    expect(within(act4).queryByText("612")).toBeNull();
+
+    // Act 5 masked: peak hour, weekday, agent, room, local purity, streak, totals masked
+    fireEvent.click(screen.getByTestId("wrapped-pill-5"));
+    const act5 = screen.getByTestId("wrapped-stage-summary");
+    expect(act5).toHaveClass("is-active");
+    expect(within(act5).queryByText("Another Me")).toBeNull();
+    expect(within(act5).queryByText("Core Architecture Review")).toBeNull();
+    expect(within(act5).queryByText("11 PM")).toBeNull();
+    expect(within(act5).queryByText("Thursday")).toBeNull();
+    expect(within(act5).queryByText("84%")).toBeNull();
+
+    // Act 2 masked: active agents count & peak timeline label masked
+    fireEvent.click(screen.getByTestId("wrapped-pill-2"));
     expect(within(act2).queryByText("Core Architecture Review")).toBeNull();
+    expect(
+      within(act2).queryByText(/3 active agents in this window/i),
+    ).toBeNull();
+    expect(within(act2).queryByText("Nov")).toBeNull();
 
     // Turn Privacy Blur off and click Open Thread -> navigates to real room
+    fireEvent.click(screen.getByTestId("wrapped-privacy-btn"));
     fireEvent.click(screen.getByTestId("wrapped-toggle-privacy"));
     fireEvent.click(screen.getByTestId("wrapped-open-highlight-room"));
     expect(await screen.findByTestId("location-echo")).toHaveTextContent(
@@ -331,31 +881,207 @@ describe("WrappedLingerxPage & entry components", () => {
     );
   });
 
-  it("renders Set as Wallpaper on Desktop bridge and invokes wrapped:setWallpaper IPC", async () => {
-    const setWallpaper = vi.fn(async () => ({
-      ok: true,
-      path: "/tmp/wallpapers/test.png",
-    }));
+  it("never claims zero external egress when daemon network-activity fails or has no events while airgap is off", async () => {
+    renderWrappedPage({
+      summaryResponse: makeRichLiveSummary(),
+      networkActivityResponse: () =>
+        new Response("daemon down", { status: 503 }),
+    });
+
+    const startBtn = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+    fireEvent.click(startBtn);
+    fireEvent.click(screen.getByTestId("wrapped-pill-3"));
+
+    const pill = await screen.findByTestId("wrapped-daemon-telemetry-pill");
+    expect(pill).toHaveTextContent(
+      "Live runtime · Network telemetry unavailable",
+    );
+    expect(pill).not.toHaveTextContent(/Zero external egress/i);
+  });
+
+  it("aborts superseded period requests, shows no stale cross-period data, gates navigation on query failure, and recovers on Retry", async () => {
+    let callCount = 0;
+    const signals: AbortSignal[] = [];
+    let releaseSlow30d!: () => void;
+
+    renderWrappedPage({
+      wrappedHandler: ({ request, url }) => {
+        callCount += 1;
+        signals.push(request.signal);
+        const period = url.searchParams.get("period");
+        if (callCount === 1) {
+          return new Response("backend unavailable", { status: 500 });
+        }
+        if (period === "30d" && callCount === 3) {
+          return new Promise<WrappedSummary>((resolve) => {
+            releaseSlow30d = () =>
+              resolve(
+                makeRichLiveSummary({
+                  meta: { ...makeRichLiveSummary().meta, period: "30d" },
+                  rhythm: {
+                    ...makeRichLiveSummary().rhythm,
+                    totalMessages: 77,
+                  },
+                }),
+              );
+          });
+        }
+        return makeRichLiveSummary();
+      },
+    });
+
+    // Call 1 failed -> error card + Retry visible, keyboard navigation blocked.
+    expect(await screen.findByTestId("wrapped-error-card")).toBeVisible();
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    fireEvent.keyDown(window, { key: "2" });
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
+
+    // Click Retry -> Call 2 succeeds.
+    fireEvent.click(screen.getByTestId("wrapped-retry-btn"));
+    const startBtn = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+    fireEvent.click(startBtn);
+    expect(screen.getByTestId("wrapped-stage-rhythm")).toHaveClass("is-active");
+    expect(
+      within(screen.getByTestId("wrapped-stage-rhythm")).getByText("420"),
+    ).toBeVisible();
+
+    // Switch period to 30d inside popover -> Call 3 hangs; stage MUST show loading guard (NEVER stale 420 from year!).
+    fireEvent.click(screen.getByTestId("wrapped-privacy-btn"));
+    fireEvent.click(screen.getByTestId("wrapped-popover-period-30d"));
+    expect(await screen.findByTestId("wrapped-stage-loading")).toBeVisible();
+    expect(screen.queryByText("420")).toBeNull();
+    expect(screen.getByTestId("wrapped-nav-continue")).toBeDisabled();
+
+    // Rapidly switch back to year -> Call 3's AbortSignal fires cleanly!
+    fireEvent.click(screen.getByTestId("wrapped-popover-period-year"));
+    await waitFor(() => expect(signals[2]?.aborted).toBe(true));
+    act(() => releaseSlow30d?.());
+  });
+
+  it("invokes Desktop wrapped:setWallpaper IPC and displays both apply failure error and saved path", async () => {
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
+      const el = origCreateElement(tag);
+      if (tag === "canvas") {
+        const c = el as HTMLCanvasElement;
+        vi.spyOn(c, "getContext").mockImplementation((kind: string) =>
+          kind === "2d" ? createMockCanvas2DContext([]) : null,
+        );
+        vi.spyOn(c, "toDataURL").mockReturnValue(
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+        );
+      }
+      return el;
+    });
+
+    const setWallpaper = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        path: "/tmp/wallpapers/applied.png",
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        path: "/tmp/wallpapers/fallback.png",
+        error: "osascript permission denied",
+      });
+
     (window as { lingerDesktop?: unknown }).lingerDesktop = {
       wrapped: { setWallpaper },
     };
 
-    renderWrappedPage(makeRichLiveSummary());
+    renderWrappedPage({ summaryResponse: makeRichLiveSummary() });
     const startBtn = await screen.findByTestId("wrapped-get-started");
     await waitFor(() => expect(startBtn).not.toBeDisabled());
     fireEvent.click(startBtn);
 
-    // Jump directly to Act 4 (Wallpaper) and skip orb ceremony
+    // Jump to Act 4 (Wallpaper) and skip orb ceremony
     fireEvent.click(screen.getByTestId("wrapped-pill-4"));
     fireEvent.click(screen.getByTestId("wrapped-nav-continue"));
 
     const setBtn = await screen.findByTestId("wrapped-set-wallpaper");
     expect(setBtn).toBeVisible();
     expect(screen.queryByTestId("wrapped-preview-desktop")).toBeNull();
+
+    // 1st click -> succeeds
+    fireEvent.click(setBtn);
+    await waitFor(() => expect(setWallpaper).toHaveBeenCalledTimes(1));
+    expect(setWallpaper).toHaveBeenCalledWith({
+      dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+      filenameHint: "lingerx-wrapped-2026-emerald",
+    });
+    expect(await screen.findByTestId("wrapped-toast")).toHaveTextContent(
+      "Wallpaper applied to your desktop",
+    );
+
+    // 2nd click -> saved to disk, OS apply failed -> MUST show BOTH error and saved path
+    fireEvent.click(setBtn);
+    await waitFor(() => expect(setWallpaper).toHaveBeenCalledTimes(2));
+    const toast = await screen.findByTestId("wrapped-toast");
+    expect(toast).toHaveTextContent("osascript permission denied");
+    expect(toast).toHaveTextContent("/tmp/wallpapers/fallback.png");
   });
 
-  it("renders and persists dismissal on WrappedGiftBanner and navigates from AboutWrappedButton", async () => {
-    render(
+  it("navigates safely to /rooms on close without in-app history and ignores modified or button-focused shortcuts", async () => {
+    window.history.replaceState(null, "");
+    renderWrappedPage({ summaryResponse: makeRichLiveSummary() });
+
+    const startBtn = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+
+    // Modified shortcuts (Cmd+P, Ctrl+1, Alt+ArrowRight) MUST be ignored.
+    fireEvent.keyDown(window, { key: "p", metaKey: true });
+    expect(screen.getByTestId("wrapped-lingerx-page")).not.toHaveClass(
+      "is-privacy",
+    );
+    fireEvent.keyDown(window, { key: "1", ctrlKey: true });
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
+
+    // Space / shortcut keys when focus is inside a button MUST be ignored.
+    startBtn.focus();
+    fireEvent.keyDown(startBtn, { key: " " });
+    fireEvent.keyDown(startBtn, { key: "2" });
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
+
+    // Closing with no in-app history falls back to /t/ten_1/rooms (not bare /t/ten_1).
+    fireEvent.click(screen.getByTestId("wrapped-close-btn"));
+    expect(await screen.findByTestId("location-echo")).toHaveTextContent(
+      "/t/ten_1/rooms",
+    );
+  });
+
+  it("gates WrappedGiftBanner strictly to Dec 1–Jan 15 while keeping Settings About entry available year-round", async () => {
+    const { rerender } = render(
+      <MemoryRouter initialEntries={["/t/ten_1/settings/about"]}>
+        <Routes>
+          <Route
+            element={
+              <div>
+                <WrappedBanner now={new Date("2026-06-15T12:00:00Z")} />
+                <WrappedGiftBanner
+                  now={new Date("2026-06-15T12:00:00Z")}
+                  tenantId="ten_1"
+                />
+                <AboutWrappedButton />
+              </div>
+            }
+            path="/t/:tenantId/settings/about"
+          />
+          <Route element={<LocationEcho />} path="/t/:tenantId/wrapped" />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    // Outside season (June 15): gift banner MUST NOT render; permanent Settings › About button stays visible.
+    expect(screen.queryByTestId("wrapped-gift-banner")).toBeNull();
+    expect(screen.getByTestId("about-open-wrapped")).toBeVisible();
+
+    // Inside season (Dec 16): gift banner renders and persists dismissal.
+    rerender(
       <MemoryRouter initialEntries={["/t/ten_1/settings/about"]}>
         <Routes>
           <Route

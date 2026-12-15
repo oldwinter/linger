@@ -347,16 +347,12 @@ components:
     WrappedKnowledgeGrowth:
       type: object
       additionalProperties: false
-      required:
-        [memoriesAdded, rulesAdded, skillsUsed, docsCreated, livePanelsCreated]
+      required: [memoriesAdded, rulesAdded, docsCreated, livePanelsCreated]
       properties:
         memoriesAdded:
           type: integer
           minimum: 0
         rulesAdded:
-          type: integer
-          minimum: 0
-        skillsUsed:
           type: integer
           minimum: 0
         docsCreated:
@@ -388,9 +384,9 @@ components:
         - topModels
         - automationsExecuted
         - automationsSucceeded
-        - automationSuccessRate
         - topAutomations
         - knowledgeGrowth
+        - enabledSkillsCount
         - channelsUsed
       properties:
         localRuns:
@@ -419,12 +415,18 @@ components:
           format: double
           minimum: 0
           maximum: 1
+          nullable: true
+          description: Success ratio over executed automation runs that recorded a terminal outcome; omitted/null when no terminal outcome records exist.
         topAutomations:
           type: array
           items:
             $ref: "#/components/schemas/WrappedTopAutomation"
         knowledgeGrowth:
           $ref: "#/components/schemas/WrappedKnowledgeGrowth"
+        enabledSkillsCount:
+          type: integer
+          minimum: 0
+          description: Current point-in-time count of enabled agent skills in this workspace; strictly excluded from historical period event totals.
         channelsUsed:
           type: array
           items:

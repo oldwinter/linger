@@ -1,25 +1,37 @@
 // High-resolution PNG snapshot (2560x1412) & wallpaper (2560x1440) exporter.
-// Zero external dependencies; respects Privacy Blur mode in exported PNGs.
+// Zero external dependencies; respects Privacy Blur mode, marks Sample Preview
+// exports clearly, shares display rules with the UI, and propagates real errors.
 
 import {
   computeDailyPace,
-  formatHourLabel,
-  formatInstalledDate,
+  formatInstalledDisplayText,
+  formatLocalPurityDisplay,
+  formatPeakHourDisplay,
+  formatPeakWeekdayDisplay,
+  formatPeriodPillText,
   redactText,
+  type FlutedShaderConfig,
   type WrappedPaletteId,
   type WrappedSummary,
 } from "./wrapped-model";
-import type { FlutedRibbonRenderer } from "./wrapped-shaders";
+import {
+  FlutedRibbonRenderer,
+  renderFlutedWallpaperDataURL,
+} from "./wrapped-shaders";
 
 export interface SummaryExportLabels {
   readonly wrappedWord: string;
+  readonly periodPill30d: string;
+  readonly samplePreviewWatermark: string;
   readonly installedEyebrow: string;
+  readonly installedUnknown: string;
   readonly messagesLabel: string;
   readonly automationsLabel: string;
   readonly collaborationsLabel: string;
   readonly peakHourLabel: string;
   readonly peakDayLabel: string;
   readonly topAgentEyebrow: string;
+  readonly topRoomShort: string;
   readonly activeDaysLabel: string;
   readonly localPurityLabel: string;
   readonly dailyPaceLabel: string;
@@ -29,6 +41,7 @@ export interface SummaryExportLabels {
   readonly archetypeDesc: string;
   readonly peakWeekdayText: string;
   readonly redactedAgent: string;
+  readonly redactedRoom: string;
   readonly redactedDate: string;
   readonly locale: string;
 }
@@ -43,19 +56,22 @@ export function triggerPngDownload(dataUrl: string, filename: string): void {
 }
 
 export function renderWallpaperPngDataUrl(
-  renderer: FlutedRibbonRenderer,
+  source: FlutedShaderConfig | FlutedRibbonRenderer,
   width = 2560,
   height = 1440,
 ): string {
-  return renderer.renderHighResDataURL(width, height);
+  if (source instanceof FlutedRibbonRenderer) {
+    return source.renderHighResDataURL(width, height);
+  }
+  return renderFlutedWallpaperDataURL(source, width, height);
 }
 
 export function downloadWallpaperPng(
-  renderer: FlutedRibbonRenderer,
+  source: FlutedShaderConfig | FlutedRibbonRenderer,
   year: number,
   paletteId: WrappedPaletteId,
 ): string {
-  const dataUrl = renderWallpaperPngDataUrl(renderer, 2560, 1440);
+  const dataUrl = renderWallpaperPngDataUrl(source, 2560, 1440);
   triggerPngDownload(
     dataUrl,
     `lingerx-wrapped-${year}-wallpaper-${paletteId}.png`,
@@ -102,15 +118,16 @@ async function copyOrDownloadCanvas(
   canvas: HTMLCanvasElement,
   filename: string,
 ): Promise<"copied" | "downloaded"> {
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, "image/png"),
-  );
-  if (!blob) {
-    triggerPngDownload(canvas.toDataURL("image/png"), filename);
-    return "downloaded";
-  }
+  const blob = await new Promise<Blob | null>((resolve) => {
+    try {
+      canvas.toBlob(resolve, "image/png");
+    } catch {
+      resolve(null);
+    }
+  });
 
   if (
+    blob &&
     typeof navigator !== "undefined" &&
     navigator.clipboard &&
     typeof window !== "undefined" &&
@@ -122,10 +139,15 @@ async function copyOrDownloadCanvas(
       ]);
       return "copied";
     } catch {
-      // Clipboard write unavailable; fall back to direct download.
+      // Clipboard write unavailable; fall back to direct PNG download.
     }
   }
-  triggerPngDownload(canvas.toDataURL("image/png"), filename);
+
+  const dataUrl = canvas.toDataURL("image/png");
+  if (!dataUrl || !dataUrl.startsWith("data:image/png;")) {
+    throw new Error("Failed to encode summary PNG");
+  }
+  triggerPngDownload(dataUrl, filename);
   return "downloaded";
 }
 
@@ -133,11 +155,13 @@ export async function exportSummarySnapshot({
   summary,
   labels,
   privacy,
+  isSamplePreview = false,
   shaderCanvas,
 }: {
   readonly summary: WrappedSummary;
   readonly labels: SummaryExportLabels;
   readonly privacy: boolean;
+  readonly isSamplePreview?: boolean;
   readonly shaderCanvas: HTMLCanvasElement | null;
 }): Promise<"copied" | "downloaded"> {
   const W = 2560;
@@ -146,7 +170,9 @@ export async function exportSummarySnapshot({
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext("2d");
-  if (!ctx) return "downloaded";
+  if (!ctx) {
+    throw new Error("Canvas 2D context unavailable for summary export");
+  }
 
   ctx.fillStyle = "#08080A";
   ctx.fillRect(0, 0, W, H);
@@ -196,6 +222,31 @@ export async function exportSummarySnapshot({
   ctx.lineTo(colW * 4, rowH * 3);
   ctx.stroke();
 
+  // Sample Preview watermark badge when exporting synthetic sample data
+  if (isSamplePreview) {
+    ctx.save();
+    ctx.font = "700 22px ui-monospace, SFMono-Regular, monospace";
+    const watermark = labels.samplePreviewWatermark;
+    const textWidth = Math.max(
+      220,
+      Math.ceil(ctx.measureText(watermark).width),
+    );
+    const badgeW = textWidth + 48;
+    const badgeH = 52;
+    const badgeX = 48;
+    const badgeY = 40;
+    ctx.fillStyle = "rgba(253, 230, 138, 0.14)";
+    drawRoundedRect(ctx, badgeX, badgeY, badgeW, badgeH, 26);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 196, 92, 0.72)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = "#FDE68A";
+    ctx.textAlign = "left";
+    ctx.fillText(watermark, badgeX + 24, badgeY + 34, badgeW - 48);
+    ctx.restore();
+  }
+
   // Center Medallion Copy
   ctx.textAlign = "center";
   ctx.fillStyle = "#FFFFFF";
@@ -205,25 +256,26 @@ export async function exportSummarySnapshot({
   ctx.fillStyle = "#C2C3CC";
   ctx.fillText(labels.wrappedWord, W / 2, rowH * 2 + 96);
   ctx.fillStyle = "rgba(255,255,255,0.16)";
-  drawRoundedRect(ctx, W / 2 - 72, rowH * 2 + 132, 144, 46, 23);
+  drawRoundedRect(ctx, W / 2 - 86, rowH * 2 + 132, 172, 46, 23);
   ctx.fill();
   ctx.fillStyle = "#F5F5F7";
   ctx.font = "600 22px ui-monospace, SFMono-Regular, monospace";
-  const periodPill =
-    summary.meta.period === "30d" ? "30 DAYS" : String(summary.meta.year);
-  ctx.fillText(periodPill, W / 2, rowH * 2 + 163);
+  const periodPill = formatPeriodPillText(
+    summary.meta.period,
+    summary.meta.year,
+    labels.periodPill30d,
+  );
+  ctx.fillText(periodPill, W / 2, rowH * 2 + 163, 152);
   ctx.textAlign = "left";
 
-  // Top-left Installed Date block
-  const installed = formatInstalledDate(
-    summary.meta.installedAt ?? undefined,
+  // Top-left Installed Date block (never substitutes activeDays when installedAt is absent)
+  const installedStr = formatInstalledDisplayText(
+    summary,
     labels.locale,
+    privacy,
+    labels.installedUnknown,
+    labels.redactedDate,
   );
-  const installedStr = privacy
-    ? labels.redactedDate
-    : installed
-      ? `${installed.primary} ${installed.secondary}`
-      : `${summary.meta.activeDays}`;
   ctx.fillStyle = "#7A7C84";
   ctx.font = "600 20px ui-monospace, SFMono-Regular, monospace";
   ctx.fillText(labels.installedEyebrow, 48, rowH * 2 - 150);
@@ -264,9 +316,7 @@ export async function exportSummarySnapshot({
     ctx,
     colW * 5 + 40,
     rowH - 80,
-    summary.meta.coverage.hasMessages
-      ? formatHourLabel(summary.rhythm.peakHour, labels.locale)
-      : "—",
+    formatPeakHourDisplay(summary, labels.locale, privacy),
     labels.peakHourLabel,
     colW - 80,
   );
@@ -276,25 +326,39 @@ export async function exportSummarySnapshot({
     ctx,
     colW * 4 + 48,
     rowH * 2 - 80,
-    summary.meta.coverage.hasMessages ? labels.peakWeekdayText : "—",
+    formatPeakWeekdayDisplay(summary, labels.peakWeekdayText, privacy),
     labels.peakDayLabel,
     colW * 2 - 96,
   );
 
-  // Mid-left Top Agent
+  // Mid-left Top Agent & Highlight Thread
   const topAgentName = summary.crew.topAgents[0]?.name ?? "—";
   ctx.fillStyle = "#7A7C84";
   ctx.font = "600 20px ui-monospace, SFMono-Regular, monospace";
-  ctx.fillText(labels.topAgentEyebrow, 48, rowH * 3 - 148);
+  ctx.fillText(labels.topAgentEyebrow, 48, rowH * 3 - 156);
   ctx.fillStyle = "#F5F5F7";
   ctx.font =
     '600 52px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
   ctx.fillText(
     privacy && topAgentName !== "—" ? labels.redactedAgent : topAgentName,
     48,
-    rowH * 3 - 86,
+    rowH * 3 - 94,
     colW * 2 - 96,
   );
+  if (summary.crew.highlightRoom) {
+    const roomTitle = privacy
+      ? labels.redactedRoom
+      : summary.crew.highlightRoom.title;
+    ctx.fillStyle = "#8E9098";
+    ctx.font =
+      '400 22px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
+    ctx.fillText(
+      `${labels.topRoomShort}: ${roomTitle}`,
+      48,
+      rowH * 3 - 48,
+      colW * 2 - 96,
+    );
+  }
 
   // Bottom row 4 compact KPI tiles
   drawMetric(
@@ -309,9 +373,7 @@ export async function exportSummarySnapshot({
     ctx,
     colW + 40,
     rowH * 4 - 80,
-    summary.meta.coverage.hasModelUsage
-      ? `${Math.round(summary.localAutonomy.localRatio * 100)}%`
-      : "—",
+    formatLocalPurityDisplay(summary, privacy),
     labels.localPurityLabel,
     colW - 80,
   );

@@ -3,9 +3,11 @@ import { ArrowUpRight01Icon, SparklesIcon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import {
-  formatHourLabel,
   formatInstalledDate,
+  formatPeakHourDisplay,
+  formatPeakWeekdayDisplay,
   formatTimelineLabel,
+  hasSummaryActivity,
   redactText,
   type WrappedArchetypeId,
   type WrappedPaletteId,
@@ -200,7 +202,7 @@ export function IntroStage({
 
   return (
     <section
-      aria-label="LingerX Wrapped Intro"
+      aria-label={t(m.introAria)}
       className={`lxw-stage lxw-stage-intro ${active ? "is-active" : ""}`}
       data-testid="wrapped-stage-intro"
     >
@@ -281,11 +283,16 @@ export function IntroStage({
         </div>
 
         {hasError && !sampleMode ? (
-          <div className="lxw-sparse-card" role="alert">
+          <div
+            className="lxw-sparse-card"
+            data-testid="wrapped-error-card"
+            role="alert"
+          >
             <span>{t(m.loadFailedTitle)}</span>
             <div className="lxw-sparse-actions">
               <button
                 className="lxw-sparse-btn"
+                data-testid="wrapped-retry-btn"
                 onClick={onRetry}
                 type="button"
               >
@@ -293,6 +300,7 @@ export function IntroStage({
               </button>
               <button
                 className="lxw-sparse-btn is-accent"
+                data-testid="wrapped-enable-sample-cta"
                 onClick={onEnableSample}
                 type="button"
               >
@@ -370,7 +378,7 @@ export function Act1RhythmStage({
   const afterHoursPct = Math.round(
     summary.rhythm.afterHoursAutonomyRatio * 100,
   );
-  const hasHourly = summary.rhythm.hourlyActivity.some((v) => v > 0);
+  const hasHourly = hasSummaryActivity(summary);
 
   return (
     <section
@@ -422,9 +430,11 @@ export function Act1RhythmStage({
               )}
             </div>
             <div className="lxw-metric-label">{t(m.act1AfterHoursTitle)}</div>
-            <div className="lxw-metric-sub">
+            <div className="lxw-metric-sub lxw-sensitive">
               {summary.rhythm.afterHoursAutonomyCount > 0
-                ? t(m.act1AfterHoursSub, { percent: afterHoursPct })
+                ? t(m.act1AfterHoursSub, {
+                    percent: redactText(String(afterHoursPct), privacy, "••"),
+                  })
                 : t(m.act1AfterHoursEmpty)}
             </div>
           </div>
@@ -444,10 +454,8 @@ export function Act1RhythmStage({
             />
           </div>
           <div className="lxw-metric-block">
-            <div className="lxw-metric-value">
-              {hasHourly
-                ? formatHourLabel(summary.rhythm.peakHour, language)
-                : "—"}
+            <div className="lxw-metric-value lxw-sensitive">
+              {formatPeakHourDisplay(summary, language, privacy)}
             </div>
             <div className="lxw-metric-label">
               {hasHourly ? t(m.act1PeakHourLabel) : t(m.act1PeakHourEmpty)}
@@ -479,7 +487,7 @@ export function Act1RhythmStage({
                 t(m.act1InstalledUnknown)
               )}
             </div>
-            <div className="lxw-metric-label">
+            <div className="lxw-metric-label lxw-sensitive">
               {t(m.act1DaysActiveLine, {
                 activeDays: redactText(
                   String(summary.meta.activeDays),
@@ -526,10 +534,17 @@ export function Act1RhythmStage({
           className="lxw-cell lxw-anim r-day"
           style={{ "--cell-delay": "260ms" } as React.CSSProperties}
         >
-          <WeekdayKeyboardMatrix weekday={summary.rhythm.peakWeekday} />
+          <WeekdayKeyboardMatrix
+            privacy={privacy}
+            weekday={summary.rhythm.peakWeekday}
+          />
           <div className="lxw-metric-block">
-            <div className="lxw-metric-value">
-              {hasHourly ? weekdayLabel(summary.rhythm.peakWeekday) : "—"}
+            <div className="lxw-metric-value lxw-sensitive">
+              {formatPeakWeekdayDisplay(
+                summary,
+                weekdayLabel(summary.rhythm.peakWeekday),
+                privacy,
+              )}
             </div>
             <div className="lxw-metric-label">
               {hasHourly
@@ -656,9 +671,12 @@ export function Act2CrewStage({
               <div className="lxw-metric-label">
                 {t(m.act2CollaborationsLabel)}
               </div>
-              <div className="lxw-metric-sub">
+              <div className="lxw-metric-sub lxw-sensitive">
                 {t(m.act2ActiveAgentsSub, {
-                  count: summary.crew.activeAgentsCount,
+                  count: redactText(
+                    String(summary.crew.activeAgentsCount),
+                    privacy,
+                  ),
                 })}
               </div>
             </div>
@@ -680,7 +698,9 @@ export function Act2CrewStage({
               />
             </div>
             <div className="lxw-metric-block">
-              <div className="lxw-metric-value">{peakTimelineLabel}</div>
+              <div className="lxw-metric-value lxw-sensitive">
+                {hasTimeline && privacy ? "••••" : peakTimelineLabel}
+              </div>
               <div className="lxw-metric-label">
                 {!hasTimeline
                   ? t(m.act2TimelineEmpty)

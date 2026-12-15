@@ -56,9 +56,35 @@ export function LingerXEmblem({
   );
 }
 
+function readPrefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
+  );
+}
+
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState<boolean>(readPrefersReducedMotion);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => setReduced(mq.matches);
+    update();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+    return undefined;
+  }, []);
+
+  return reduced;
+}
+
 /**
- * Managed WebGL fluted metallic glass canvas with clean context disposal on unmount
- * and optional callback exposing the renderer/canvas for high-res PNG exports.
+ * Managed WebGL fluted metallic glass canvas mounted ONLY while its act is active
+ * (preventing multiple resident WebGL contexts), with fresh-canvas 2D fallback on
+ * shader failure and synchronous uniform updates under prefers-reduced-motion.
  */
 export function FlutedCanvas({
   config,
@@ -75,6 +101,8 @@ export function FlutedCanvas({
   const rendererRef = useRef<FlutedRibbonRenderer | null>(null);
   const configRef = useRef<FlutedShaderConfig>(config);
   const callbackRef = useRef(onRendererReady);
+  const [force2D, setForce2D] = useState(false);
+  const reduceMotion = usePrefersReducedMotion();
 
   useEffect(() => {
     callbackRef.current = onRendererReady;
@@ -82,18 +110,29 @@ export function FlutedCanvas({
 
   useEffect(() => {
     configRef.current = config;
-    rendererRef.current?.setConfig(config, false);
-  }, [config]);
+    rendererRef.current?.setConfig(config, reduceMotion);
+  }, [config, reduceMotion]);
 
   useEffect(() => {
+    if (!active) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const renderer = new FlutedRibbonRenderer(canvas, configRef.current);
+    const renderer = new FlutedRibbonRenderer(canvas, configRef.current, {
+      force2D,
+      onFallback2DNeeded: () => setForce2D(true),
+    });
+    if (renderer.needs2DFallback()) {
+      renderer.dispose();
+      setForce2D(true);
+      return;
+    }
+
     rendererRef.current = renderer;
     callbackRef.current?.(renderer);
-    renderer.render(0.016);
+    renderer.render(reduceMotion ? 0 : 0.016);
 
     const handleMove = (event: PointerEvent) => {
+      if (reduceMotion) return;
       if (window.innerWidth > 0 && window.innerHeight > 0) {
         renderer.setMouse(
           event.clientX / window.innerWidth,
@@ -103,41 +142,42 @@ export function FlutedCanvas({
     };
     window.addEventListener("pointermove", handleMove, { passive: true });
 
+    let rafId = 0;
+    if (!reduceMotion) {
+      let last = performance.now();
+      const tick = (now: number) => {
+        const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+        last = now;
+        renderer.render(dt);
+        rafId = window.requestAnimationFrame(tick);
+      };
+      rafId = window.requestAnimationFrame(tick);
+    }
+
     return () => {
+      window.cancelAnimationFrame(rafId);
       window.removeEventListener("pointermove", handleMove);
       callbackRef.current?.(null);
       renderer.dispose();
       rendererRef.current = null;
     };
-  }, []);
+  }, [active, force2D, reduceMotion]);
 
-  useEffect(() => {
-    if (!active) return;
-    let rafId = 0;
-    let last = performance.now();
-    const reduceMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  if (!active) return null;
 
-    const tick = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
-      last = now;
-      rendererRef.current?.render(reduceMotion ? 0 : dt);
-      if (!reduceMotion) {
-        rafId = window.requestAnimationFrame(tick);
-      }
-    };
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [active]);
-
-  return <canvas aria-hidden="true" className={className} ref={canvasRef} />;
+  return (
+    <canvas
+      aria-hidden="true"
+      className={className}
+      key={force2D ? "2d" : "webgl"}
+      ref={canvasRef}
+    />
+  );
 }
 
 /**
  * Managed WebGL 3D liquid-obsidian Fresnel orb canvas for Act 4 Phase A synthesis.
+ * Mounted strictly while active and torn down immediately once revealed or hidden.
  */
 export function FresnelOrbCanvas({
   active,
@@ -152,46 +192,71 @@ export function FresnelOrbCanvas({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<FresnelOrbRenderer | null>(null);
+  const morphRef = useRef(morph);
+  const [force2D, setForce2D] = useState(false);
+  const reduceMotion = usePrefersReducedMotion();
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const renderer = new FresnelOrbRenderer(canvas);
-    rendererRef.current = renderer;
-    renderer.render(0.016);
-    return () => {
-      renderer.dispose();
-      rendererRef.current = null;
-    };
-  }, []);
+    morphRef.current = morph;
+    rendererRef.current?.setMorph(morph, reduceMotion);
+  }, [morph, reduceMotion]);
 
   useEffect(() => {
     if (pulseSeq > 0) {
       rendererRef.current?.triggerPulse();
+      if (reduceMotion) {
+        rendererRef.current?.render(0);
+      }
     }
-  }, [pulseSeq]);
-
-  useEffect(() => {
-    rendererRef.current?.setMorph(morph);
-  }, [morph]);
+  }, [pulseSeq, reduceMotion]);
 
   useEffect(() => {
     if (!active) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const renderer = new FresnelOrbRenderer(canvas, {
+      force2D,
+      onFallback2DNeeded: () => setForce2D(true),
+    });
+    if (renderer.needs2DFallback()) {
+      renderer.dispose();
+      setForce2D(true);
+      return;
+    }
+
+    rendererRef.current = renderer;
+    renderer.setMorph(morphRef.current, false);
+    renderer.render(reduceMotion ? 0 : 0.016);
+
     let rafId = 0;
-    let last = performance.now();
-    const tick = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
-      last = now;
-      rendererRef.current?.render(dt);
+    if (!reduceMotion) {
+      let last = performance.now();
+      const tick = (now: number) => {
+        const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+        last = now;
+        renderer.render(dt);
+        rafId = window.requestAnimationFrame(tick);
+      };
       rafId = window.requestAnimationFrame(tick);
-    };
-    rafId = window.requestAnimationFrame(tick);
+    }
+
     return () => {
       window.cancelAnimationFrame(rafId);
+      renderer.dispose();
+      rendererRef.current = null;
     };
-  }, [active]);
+  }, [active, force2D, reduceMotion]);
 
-  return <canvas aria-hidden="true" className={className} ref={canvasRef} />;
+  if (!active) return null;
+
+  return (
+    <canvas
+      aria-hidden="true"
+      className={className}
+      key={force2D ? "2d" : "webgl"}
+      ref={canvasRef}
+    />
+  );
 }
 
 interface Particle {
@@ -516,12 +581,12 @@ export function HourlyDotMatrixChart({
       <div className="lxw-dot-matrix-plot">
         {hovered ? (
           <div
-            className="lxw-chart-tooltip"
+            className={`lxw-chart-tooltip ${privacy ? "lxw-sensitive" : ""}`}
             style={{
               left: `${Math.min(88, Math.max(12, ((hovered.hour + 0.5) / 24) * 100))}%`,
             }}
           >
-            {formatHourLabel(hovered.hour, locale)} ·{" "}
+            {privacy ? "••:••" : formatHourLabel(hovered.hour, locale)} ·{" "}
             {redactText(String(hovered.value), privacy)}
           </div>
         ) : null}
@@ -564,9 +629,9 @@ export function HourlyDotMatrixChart({
           })}
         </div>
         <div aria-hidden="true" className="lxw-dot-matrix-xaxis">
-          <span>00:00</span>
-          <span>12:00</span>
-          <span>23:00</span>
+          <span>{privacy ? "••:••" : "00:00"}</span>
+          <span>{privacy ? "••:••" : "12:00"}</span>
+          <span>{privacy ? "••:••" : "23:00"}</span>
         </div>
       </div>
     </div>
@@ -575,10 +640,12 @@ export function HourlyDotMatrixChart({
 
 export function WeekdayKeyboardMatrix({
   weekday,
+  privacy = false,
 }: {
   readonly weekday: number;
+  readonly privacy?: boolean;
 }) {
-  const letters = weekdayLetters(weekday);
+  const letters = privacy ? ["•", "•", "•"] : weekdayLetters(weekday);
   const totalCols = 11;
   const totalRows = 5;
   const midRow = 2;
@@ -715,12 +782,13 @@ export function TimelineBarChart({
     <div className="lxw-month-chart">
       {hovered ? (
         <div
-          className="lxw-chart-tooltip is-orchid"
+          className={`lxw-chart-tooltip is-orchid ${privacy ? "lxw-sensitive" : ""}`}
           style={{
             left: `${Math.min(88, Math.max(12, ((hovered.index + 0.5) / Math.max(counts.length, 1)) * 100))}%`,
           }}
         >
-          {hovered.label} · {redactText(String(hovered.value), privacy)}
+          {privacy ? "••••" : hovered.label} ·{" "}
+          {redactText(String(hovered.value), privacy)}
         </div>
       ) : null}
       <div className="lxw-month-bars">
@@ -758,8 +826,10 @@ export function TimelineBarChart({
                   }
                 />
               </div>
-              <span className="lxw-month-label">
-                {showTickLabel ? displayLabel : ""}
+              <span
+                className={`lxw-month-label ${privacy ? "lxw-sensitive" : ""}`}
+              >
+                {showTickLabel ? (privacy ? "••" : displayLabel) : ""}
               </span>
             </div>
           );
@@ -897,9 +967,15 @@ export function LocalPurityDotBar({
   );
 }
 
-export function LiveAnalogClock({ peakHour }: { readonly peakHour: number }) {
+export function LiveAnalogClock({
+  peakHour,
+  privacy = false,
+}: {
+  readonly peakHour: number;
+  readonly privacy?: boolean;
+}) {
   const uid = useId().replace(/:/gu, "");
-  const hourAngle = ((peakHour % 12) / 12) * 360;
+  const hourAngle = privacy ? 0 : ((peakHour % 12) / 12) * 360;
   const ticks = Array.from({ length: 60 }, (_, idx) => idx);
 
   return (

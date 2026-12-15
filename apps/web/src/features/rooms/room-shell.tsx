@@ -242,15 +242,20 @@ function RoomShellReady({
     }
   }, [anotherMeRoomId, hasBackgroundFailure, tenantId]);
   // The gate lands the Human in the Another Me Chat it waited for, once they
-  // are back from Settings.
+  // are back from Settings or Wrapped.
   useEffect(() => {
     if (gated) {
       wasGated.current = true;
-    } else if (wasGated.current && anotherMeRoomId && !onSettings) {
+    } else if (
+      wasGated.current &&
+      anotherMeRoomId &&
+      !onSettings &&
+      !onWrapped
+    ) {
       wasGated.current = false;
       void navigate(`/t/${tenantId}/rooms/${anotherMeRoomId}/chat`);
     }
-  }, [anotherMeRoomId, gated, navigate, onSettings, tenantId]);
+  }, [anotherMeRoomId, gated, navigate, onSettings, onWrapped, tenantId]);
 
   const openRoom = useCallback(
     (roomId: string, messageId?: string) => {
@@ -1260,7 +1265,7 @@ function RoomShellContent({
                     SimpleNonChatBar on /settings/* to avoid stacking two return bars. */}
                   {settingsOpen ? null : <SimpleNonChatBar />}
                   <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
-                  <WrappedBanner rooms={rooms.length} />
+                  <WrappedBanner />
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"

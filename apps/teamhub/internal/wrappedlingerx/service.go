@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -61,8 +62,29 @@ func (s *Service) GetSummary(ctx context.Context, input QueryInput) (Summary, er
 	return ComputeSummary(nowUTC, bounds, snap), nil
 }
 
-// NormalizeWindow validates period and year, clamps tzOffsetMinutes to [-840, 840],
-// and computes exact half-open UTC boundaries for the caller's local calendar.
+func loadValidatedTimeZone(raw string) (*time.Location, string, error) {
+	tz := strings.TrimSpace(raw)
+	if tz == "" {
+		return nil, "", nil
+	}
+	if len(tz) > MaxTimeZoneNameLen || strings.EqualFold(tz, "local") {
+		return nil, "", fmt.Errorf("%w: invalid timezone %q", ErrInvalidInput, tz)
+	}
+	for _, r := range tz {
+		if r <= 0x20 || r == 0x7f {
+			return nil, "", fmt.Errorf("%w: invalid timezone %q", ErrInvalidInput, tz)
+		}
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: invalid timezone %q", ErrInvalidInput, tz)
+	}
+	return loc, tz, nil
+}
+
+// NormalizeWindow validates period, year, and IANA timezone (with legacy
+// tzOffsetMinutes fallback clamped to [-840, 840]) and computes exact half-open
+// UTC boundaries for the caller's local calendar across DST transitions.
 func NormalizeWindow(nowUTC time.Time, input QueryInput) (WindowBounds, error) {
 	period := strings.TrimSpace(input.Period)
 	if period == "" {
@@ -79,7 +101,16 @@ func NormalizeWindow(nowUTC time.Time, input QueryInput) (WindowBounds, error) {
 		tzOffset = MaxTZOffsetMinutes
 	}
 
-	localNow := toLocalClock(nowUTC, tzOffset)
+	loc, tzName, err := loadValidatedTimeZone(input.TimeZone)
+	if err != nil {
+		return WindowBounds{}, err
+	}
+	if loc == nil {
+		// ECMAScript getTimezoneOffset() returns UTC - local in minutes (e.g. -480 for UTC+8).
+		loc = time.FixedZone("", -tzOffset*60)
+	}
+
+	localNow := nowUTC.UTC().In(loc)
 	currentLocalYear := localNow.Year()
 	maxYear := currentLocalYear + 1
 
@@ -91,54 +122,80 @@ func NormalizeWindow(nowUTC time.Time, input QueryInput) (WindowBounds, error) {
 		year = input.Year
 	}
 
-	offsetDur := time.Duration(tzOffset) * time.Minute
 	if period == PeriodYear {
-		startLocal := time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
-		endLocalExclusive := time.Date(year+1, time.January, 1, 0, 0, 0, 0, time.UTC)
+		startLocal := time.Date(year, time.January, 1, 0, 0, 0, 0, loc)
+		endLocalExclusive := time.Date(year+1, time.January, 1, 0, 0, 0, 0, loc)
 		return WindowBounds{
 			Period:          PeriodYear,
 			Year:            year,
+			HumanActorID:    strings.TrimSpace(input.HumanActorID),
+			TimeZone:        tzName,
 			TZOffsetMinutes: tzOffset,
-			StartUTC:        startLocal.Add(offsetDur),
-			EndUTC:          endLocalExclusive.Add(offsetDur),
-			StartLocalDate:  startLocal,
-			EndLocalDate:    endLocalExclusive.AddDate(0, 0, -1),
+			Location:        loc,
+			StartUTC:        startLocal.UTC(),
+			EndUTC:          endLocalExclusive.UTC(),
+			StartLocalDate:  time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC),
+			EndLocalDate:    time.Date(year, time.December, 31, 0, 0, 0, 0, time.UTC),
 		}, nil
 	}
 
-	// Trailing 30 local calendar days ending today (inclusive).
-	todayLocal := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, time.UTC)
-	startLocal := todayLocal.AddDate(0, 0, -29)
-	endLocalExclusive := todayLocal.AddDate(0, 0, 1)
+	// Trailing 30 local calendar days ending today (inclusive), honoring DST transitions.
+	todayMidnight := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	startLocal := todayMidnight.AddDate(0, 0, -29)
+	endLocalExclusive := todayMidnight.AddDate(0, 0, 1)
 	return WindowBounds{
 		Period:          Period30d,
 		Year:            currentLocalYear,
+		HumanActorID:    strings.TrimSpace(input.HumanActorID),
+		TimeZone:        tzName,
 		TZOffsetMinutes: tzOffset,
-		StartUTC:        startLocal.Add(offsetDur),
-		EndUTC:          endLocalExclusive.Add(offsetDur),
-		StartLocalDate:  startLocal,
-		EndLocalDate:    todayLocal,
+		Location:        loc,
+		StartUTC:        startLocal.UTC(),
+		EndUTC:          endLocalExclusive.UTC(),
+		StartLocalDate:  time.Date(startLocal.Year(), startLocal.Month(), startLocal.Day(), 0, 0, 0, 0, time.UTC),
+		EndLocalDate:    time.Date(todayMidnight.Year(), todayMidnight.Month(), todayMidnight.Day(), 0, 0, 0, 0, time.UTC),
 	}, nil
 }
 
-// toLocalClock shifts a UTC timestamp into a synthetic UTC-typed local wall clock
-// according to ECMAScript getTimezoneOffset() (UTC - local in minutes).
-func toLocalClock(ts time.Time, tzOffsetMinutes int) time.Time {
-	return ts.UTC().Add(-time.Duration(tzOffsetMinutes) * time.Minute)
+func resolveLocation(bounds WindowBounds) *time.Location {
+	if bounds.Location != nil {
+		return bounds.Location
+	}
+	if bounds.TimeZone != "" {
+		if loc, err := time.LoadLocation(bounds.TimeZone); err == nil {
+			return loc
+		}
+	}
+	return time.FixedZone("", -bounds.TZOffsetMinutes*60)
 }
 
 func isAfterHours(localHour int) bool {
 	return localHour == 23 || (localHour >= 0 && localHour < 7)
 }
 
-func dateKey(localTS time.Time) string {
-	return localTS.Format("2006-01-02")
+func isSkippedAutomationStatus(status string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(status)), "skipped_")
 }
 
-// ComputeSummary deterministically transforms raw tenant facts into a complete,
-// non-nil, zero-safe Wrapped Summary.
+func isTerminalAutomationOutcome(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "succeeded", "failed", "canceled", "cancelled", "timed_out":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSucceededAutomationStatus(status string) bool {
+	return strings.ToLower(strings.TrimSpace(status)) == "succeeded"
+}
+
+// ComputeSummary deterministically transforms raw or SQL-aggregated tenant facts
+// into a complete, non-nil, zero-safe Wrapped Summary.
 func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Summary {
-	localNow := toLocalClock(nowUTC, bounds.TZOffsetMinutes)
+	loc := resolveLocation(bounds)
+	localNow := nowUTC.UTC().In(loc)
+	callerActorID := strings.TrimSpace(bounds.HumanActorID)
 
 	hourly := make([]int, 24)
 	weekdayCounts := make([]int, 7)
@@ -164,36 +221,46 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		}
 	}
 
+	recordLocalBucket := func(dk string, h, count int) {
+		if count <= 0 || dk == "" {
+			return
+		}
+		parsedDate, err := time.Parse("2006-01-02", dk)
+		if err != nil {
+			return
+		}
+		if h >= 0 && h < 24 {
+			hourly[h] += count
+		}
+		wd := int(parsedDate.Weekday())
+		if wd >= 0 && wd < 7 {
+			weekdayCounts[wd] += count
+		}
+		activeDaySet[dk] = struct{}{}
+		if bounds.Period == PeriodYear {
+			if parsedDate.Year() == bounds.Year {
+				mIdx := int(parsedDate.Month()) - 1
+				if mIdx >= 0 && mIdx < 12 {
+					timelineCounts[mIdx] += count
+				}
+			}
+		} else if idx, ok := dateToTimelineIdx[dk]; ok {
+			timelineCounts[idx] += count
+		}
+	}
+
 	recordActivityTime := func(ts time.Time) {
 		if ts.IsZero() {
 			return
 		}
-		loc := toLocalClock(ts, bounds.TZOffsetMinutes)
-		h := loc.Hour()
-		if h >= 0 && h < 24 {
-			hourly[h]++
-		}
-		wd := int(loc.Weekday())
-		if wd >= 0 && wd < 7 {
-			weekdayCounts[wd]++
-		}
-		dk := dateKey(loc)
-		activeDaySet[dk] = struct{}{}
-		if bounds.Period == PeriodYear {
-			if loc.Year() == bounds.Year {
-				mIdx := int(loc.Month()) - 1
-				if mIdx >= 0 && mIdx < 12 {
-					timelineCounts[mIdx]++
-				}
-			}
-		} else if idx, ok := dateToTimelineIdx[dk]; ok {
-			timelineCounts[idx]++
-		}
+		localTS := ts.UTC().In(loc)
+		recordLocalBucket(localTS.Format("2006-01-02"), localTS.Hour(), 1)
 	}
 
 	totalMessages := 0
 	totalUserMessages := 0
 	totalAgentMessages := 0
+	totalAgentRuns := 0
 	afterHoursAutonomy := 0
 	totalAutonomyEvents := 0
 
@@ -242,21 +309,106 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		agentNames   map[string]string
 	}
 	roomMap := make(map[string]*roomAgg)
+	ensureRoom := func(id, title string) *roomAgg {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil
+		}
+		ra, ok := roomMap[id]
+		if !ok {
+			trimmedTitle := strings.TrimSpace(title)
+			if trimmedTitle == "" {
+				trimmedTitle = "Conversation"
+			}
+			ra = &roomAgg{
+				id:          id,
+				title:       trimmedTitle,
+				agentCounts: make(map[string]int),
+				agentNames:  make(map[string]string),
+			}
+			roomMap[id] = ra
+		}
+		return ra
+	}
 
 	directCount := 0
 	delegatedCount := 0
 
+	// 1a. Fold SQL-aggregated activity buckets (produced by postgresReader).
+	for _, b := range snap.ActivityBuckets {
+		totalMessages += max(b.TotalMessages, 0)
+		totalUserMessages += max(b.UserMessages, 0)
+		totalAgentMessages += max(b.AgentMessages, 0)
+		totalAgentRuns += max(b.AgentRuns, 0)
+		autonomy := max(b.AutonomyEvents, 0)
+		totalAutonomyEvents += autonomy
+		if isAfterHours(b.LocalHour) {
+			afterHoursAutonomy += autonomy
+		}
+		bucketEvents := max(b.TotalMessages, 0) + max(b.AgentRuns, 0) + max(b.AutomationsExecuted, 0)
+		recordLocalBucket(b.LocalDate, b.LocalHour, bucketEvents)
+	}
+
+	// 1b. Fold SQL-aggregated agent, room, and room-agent counts.
+	for _, ag := range snap.AgentCounts {
+		direct := max(ag.DirectCount, 0)
+		delegated := max(ag.DelegatedCount, 0)
+		total := direct + delegated
+		if total <= 0 {
+			continue
+		}
+		role := ag.AgentType
+		if role == "" {
+			role = "general"
+		}
+		if agg := ensureAgent(ag.AgentActorID, ag.AgentName, ag.AgentAvatar, role); agg != nil {
+			agg.count += total
+		}
+		directCount += direct
+		delegatedCount += delegated
+	}
+
+	for _, rm := range snap.RoomSummaries {
+		if rm.MessageCount <= 0 {
+			continue
+		}
+		if ra := ensureRoom(rm.RoomID, rm.RoomTitle); ra != nil {
+			ra.messageCount += rm.MessageCount
+		}
+	}
+
+	for _, rma := range snap.RoomAgentCounts {
+		if rma.Count <= 0 || strings.TrimSpace(rma.AgentActorID) == "" {
+			continue
+		}
+		if ra := ensureRoom(rma.RoomID, ""); ra != nil {
+			ra.agentCounts[rma.AgentActorID] += rma.Count
+			if strings.TrimSpace(rma.AgentName) != "" {
+				ra.agentNames[rma.AgentActorID] = rma.AgentName
+			} else if ra.agentNames[rma.AgentActorID] == "" {
+				ra.agentNames[rma.AgentActorID] = rma.AgentActorID
+			}
+		}
+	}
+
+	// 2a. Fold raw MessageFact rows (unit test path & defense-in-depth).
 	for _, msg := range snap.Messages {
+		// Strictly exclude non-conversation notices (room_notice, task_terminal_notice, agent_runtime).
+		if msg.MessageKind != "" && msg.MessageKind != "conversation" {
+			continue
+		}
 		totalMessages++
 		recordActivityTime(msg.CreatedAt)
 
 		if msg.AuthorKind == "human" {
-			totalUserMessages++
+			// Count personal user-authored speech strictly for the requesting actor.
+			if callerActorID == "" || strings.TrimSpace(msg.AuthorActorID) == callerActorID {
+				totalUserMessages++
+			}
 		} else if msg.AuthorKind == "agent" {
 			totalAgentMessages++
 			totalAutonomyEvents++
-			loc := toLocalClock(msg.CreatedAt, bounds.TZOffsetMinutes)
-			if isAfterHours(loc.Hour()) {
+			if isAfterHours(msg.CreatedAt.UTC().In(loc).Hour()) {
 				afterHoursAutonomy++
 			}
 			role := msg.AgentType
@@ -273,21 +425,7 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 			}
 		}
 
-		if strings.TrimSpace(msg.RoomID) != "" {
-			ra, ok := roomMap[msg.RoomID]
-			if !ok {
-				title := strings.TrimSpace(msg.RoomTitle)
-				if title == "" {
-					title = "Conversation"
-				}
-				ra = &roomAgg{
-					id:          msg.RoomID,
-					title:       title,
-					agentCounts: make(map[string]int),
-					agentNames:  make(map[string]string),
-				}
-				roomMap[msg.RoomID] = ra
-			}
+		if ra := ensureRoom(msg.RoomID, msg.RoomTitle); ra != nil {
 			ra.messageCount++
 			if msg.AuthorKind == "agent" && strings.TrimSpace(msg.AuthorActorID) != "" {
 				ra.agentCounts[msg.AuthorActorID]++
@@ -300,13 +438,12 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		}
 	}
 
-	totalAgentRuns := 0
+	// 2b. Fold raw AgentRunFact rows.
 	for _, run := range snap.AgentRuns {
 		totalAgentRuns++
 		totalAutonomyEvents++
 		recordActivityTime(run.CreatedAt)
-		loc := toLocalClock(run.CreatedAt, bounds.TZOffsetMinutes)
-		if isAfterHours(loc.Hour()) {
+		if isAfterHours(run.CreatedAt.UTC().In(loc).Hour()) {
 			afterHoursAutonomy++
 		}
 		role := run.AgentType
@@ -323,25 +460,28 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		}
 	}
 
+	// 3. Fold automation runs (SQL-aggregated + raw), strictly excluding skipped_*
+	//    and never assuming legacy/running entries succeeded.
 	automationsExecuted := 0
 	automationsSucceeded := 0
+	automationsWithOutcome := 0
 	autoCountMap := make(map[string]*TopAutomation)
-	for _, auto := range snap.AutomationRuns {
-		automationsExecuted++
-		totalAutonomyEvents++
-		if auto.Status == "succeeded" || auto.Status == "fired" {
-			automationsSucceeded++
+	recordAutomation := func(routineID, routineName, status string, count int) {
+		if count <= 0 || isSkippedAutomationStatus(status) {
+			return
 		}
-		recordActivityTime(auto.StartedAt)
-		loc := toLocalClock(auto.StartedAt, bounds.TZOffsetMinutes)
-		if isAfterHours(loc.Hour()) {
-			afterHoursAutonomy++
+		automationsExecuted += count
+		if isTerminalAutomationOutcome(status) {
+			automationsWithOutcome += count
+			if isSucceededAutomationStatus(status) {
+				automationsSucceeded += count
+			}
 		}
-		id := strings.TrimSpace(auto.RoutineID)
+		id := strings.TrimSpace(routineID)
 		if id == "" {
 			id = "automation"
 		}
-		name := strings.TrimSpace(auto.RoutineName)
+		name := strings.TrimSpace(routineName)
 		if name == "" {
 			name = "Automation"
 		}
@@ -350,7 +490,22 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 			item = &TopAutomation{ID: id, Name: name}
 			autoCountMap[id] = item
 		}
-		item.Count++
+		item.Count += count
+	}
+
+	for _, st := range snap.AutomationStats {
+		recordAutomation(st.RoutineID, st.RoutineName, st.Status, st.Count)
+	}
+	for _, auto := range snap.AutomationRuns {
+		if isSkippedAutomationStatus(auto.Status) {
+			continue
+		}
+		recordAutomation(auto.RoutineID, auto.RoutineName, auto.Status, 1)
+		totalAutonomyEvents++
+		recordActivityTime(auto.StartedAt)
+		if isAfterHours(auto.StartedAt.UTC().In(loc).Hour()) {
+			afterHoursAutonomy++
+		}
 	}
 
 	// Top automations sorted descending by count then name.
@@ -430,7 +585,6 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 			(ra.messageCount == bestRoom.messageCount && ra.id < bestRoom.id) {
 			bestRoom = ra
 		}
-		// Compute co-occurring distinct agent pairs inside this room.
 		if len(ra.agentCounts) >= 2 {
 			ids := make([]string, 0, len(ra.agentCounts))
 			for id := range ra.agentCounts {
@@ -487,7 +641,8 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		}
 	}
 
-	// Local vs Cloud model breakdown.
+	// Local vs Cloud model breakdown across ALL matching model rows before top-N slicing.
+	// Never fabricate runs=1 when RunCount==0 and TotalTokens>0.
 	localRuns := 0
 	cloudRuns := 0
 	var totalLocalTokens, totalCloudTokens int64
@@ -497,23 +652,20 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 			continue
 		}
 		isLocal := ClassifyLocalModel(mu.Provider, mu.Model, mu.LocalTokens, mu.CloudTokens)
-		runs := mu.RunCount
-		if runs <= 0 && mu.TotalTokens > 0 {
-			runs = 1
-		}
+		runs := max(mu.RunCount, 0)
 		if isLocal {
 			localRuns += runs
 		} else {
 			cloudRuns += runs
 		}
-		totalLocalTokens += mu.LocalTokens
-		totalCloudTokens += mu.CloudTokens
+		totalLocalTokens += max(mu.LocalTokens, 0)
+		totalCloudTokens += max(mu.CloudTokens, 0)
 		topModels = append(topModels, TopModel{
 			Name:     mu.Model,
 			Provider: mu.Provider,
 			IsLocal:  isLocal,
 			Count:    runs,
-			Tokens:   mu.TotalTokens,
+			Tokens:   max(mu.TotalTokens, 0),
 		})
 	}
 	sort.Slice(topModels, func(i, j int) bool {
@@ -541,12 +693,13 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 		afterHoursRatio = float64(afterHoursAutonomy) / float64(totalAutonomyEvents)
 	}
 
-	automationSuccessRate := 0.0
-	if automationsExecuted > 0 {
-		automationSuccessRate = float64(automationsSucceeded) / float64(automationsExecuted)
+	var automationSuccessRate *float64
+	if automationsWithOutcome > 0 {
+		rate := round3(float64(automationsSucceeded) / float64(automationsWithOutcome))
+		automationSuccessRate = &rate
 	}
 
-	// Build honest Top Actions list from real activity categories.
+	// Build honest Top Actions list from real period-scoped activity categories.
 	actionCandidates := []TopAction{
 		{ID: "agent_replies", Label: "Agent Replies", Category: "crew", Count: totalAgentMessages},
 		{ID: "automations", Label: "Automations", Category: "automation", Count: automationsExecuted},
@@ -622,7 +775,8 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	sort.Ints(availableYears)
 
 	totalCollaborations := totalAgentRuns + totalAgentMessages + snap.Knowledge.WorkItemsCreated
-	knowledgeTotal := snap.Knowledge.MemoriesAdded + snap.Knowledge.RulesAdded + snap.Knowledge.SkillsUsed + snap.Knowledge.DocsCreated + snap.Knowledge.LivePanelsCreated
+	// Strictly period-scoped historical knowledge events (excludes point-in-time EnabledSkillsCount).
+	knowledgeTotal := snap.Knowledge.MemoriesAdded + snap.Knowledge.RulesAdded + snap.Knowledge.DocsCreated + snap.Knowledge.LivePanelsCreated
 	totalEvents := totalMessages + totalAgentRuns + automationsExecuted + knowledgeTotal
 
 	coverage := Coverage{
@@ -716,16 +870,16 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 			TopModels:             topModels,
 			AutomationsExecuted:   automationsExecuted,
 			AutomationsSucceeded:  automationsSucceeded,
-			AutomationSuccessRate: round3(automationSuccessRate),
+			AutomationSuccessRate: automationSuccessRate,
 			TopAutomations:        topAutomations,
 			KnowledgeGrowth: KnowledgeGrowth{
 				MemoriesAdded:     snap.Knowledge.MemoriesAdded,
 				RulesAdded:        snap.Knowledge.RulesAdded,
-				SkillsUsed:        snap.Knowledge.SkillsUsed,
 				DocsCreated:       snap.Knowledge.DocsCreated,
 				LivePanelsCreated: snap.Knowledge.LivePanelsCreated,
 			},
-			ChannelsUsed: channels,
+			EnabledSkillsCount: max(snap.EnabledSkillsCount, 0),
+			ChannelsUsed:       channels,
 		},
 		Fingerprint: Fingerprint{
 			NightOwl:           axes.NightOwl,

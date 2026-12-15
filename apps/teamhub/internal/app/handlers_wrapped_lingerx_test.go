@@ -67,7 +67,8 @@ func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	period := httpapi.WrappedPeriod30d
 	year := 2026
-	tz := -480
+	tzName := "America/New_York"
+	tz := 300
 
 	stub := &stubWrappedLingerXService{
 		summary: wrappedlingerx.Summary{
@@ -94,9 +95,11 @@ func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
 				Archetype:         wrappedlingerx.Archetype{ID: "night_architect"},
 			},
 			LocalAutonomy: wrappedlingerx.LocalAutonomy{
-				TopModels:      []wrappedlingerx.TopModel{},
-				TopAutomations: []wrappedlingerx.TopAutomation{},
-				ChannelsUsed:   []wrappedlingerx.ChannelFact{},
+				TopModels:             []wrappedlingerx.TopModel{},
+				TopAutomations:        []wrappedlingerx.TopAutomation{},
+				AutomationSuccessRate: nil,
+				EnabledSkillsCount:    5,
+				ChannelsUsed:          []wrappedlingerx.ChannelFact{},
 			},
 			Fingerprint: wrappedlingerx.Fingerprint{
 				Seed:               2.345,
@@ -107,9 +110,9 @@ func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
 	a := &App{wrappedLingerX: stub}
 
 	c, rec := newWrappedTestContext(
-		"/v0/tenants/ten_1/wrapped?period=30d&year=2026&tzOffsetMinutes=-480",
+		"/v0/tenants/ten_1/wrapped?period=30d&year=2026&tz=America/New_York&tzOffsetMinutes=300",
 		"ten_1", "ten_1", "act_human",
-		httpapi.GetTenantWrappedSummaryParams{Period: &period, Year: &year, TzOffsetMinutes: &tz},
+		httpapi.GetTenantWrappedSummaryParams{Period: &period, Year: &year, Tz: &tzName, TzOffsetMinutes: &tz},
 	)
 	a.getTenantWrappedSummary(c)
 
@@ -119,7 +122,10 @@ func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
 	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
-	if stub.lastInput.TenantID != "ten_1" || stub.lastInput.Period != "30d" || stub.lastInput.TZOffsetMinutes != -480 {
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if stub.lastInput.TenantID != "ten_1" || stub.lastInput.Period != "30d" || stub.lastInput.TimeZone != "America/New_York" || stub.lastInput.TZOffsetMinutes != 300 {
 		t.Fatalf("unexpected forwarded input: %+v", stub.lastInput)
 	}
 
@@ -129,6 +135,12 @@ func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
 	}
 	if decoded.Meta.ActiveDays != 12 || decoded.Crew.ActiveAgentsCount != 2 || len(decoded.Rhythm.HourlyActivity) != 24 {
 		t.Fatalf("unexpected decoded payload: %+v", decoded)
+	}
+	if decoded.LocalAutonomy.AutomationSuccessRate != nil {
+		t.Fatalf("expected nil automationSuccessRate when no terminal outcomes exist, got %v", *decoded.LocalAutonomy.AutomationSuccessRate)
+	}
+	if decoded.LocalAutonomy.EnabledSkillsCount != 5 {
+		t.Fatalf("enabledSkillsCount = %d, want 5", decoded.LocalAutonomy.EnabledSkillsCount)
 	}
 }
 

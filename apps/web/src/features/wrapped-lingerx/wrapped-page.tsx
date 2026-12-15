@@ -14,7 +14,7 @@ import {
   VolumeMute01Icon,
 } from "@hugeicons/core-free-icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useLocation, useNavigate, useParams } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { useTranslation } from "@/i18n/use-translation";
@@ -27,6 +27,7 @@ import {
 import {
   WRAPPED_STAGES,
   buildSampleWrappedSummary,
+  deriveWallpaperShaderConfig,
   normalizeWrappedSummary,
   type WrappedPaletteId,
   type WrappedPeriod,
@@ -78,19 +79,60 @@ function getDesktopWrappedBridge(): DesktopWrappedHost["wrapped"] | undefined {
   return (window as WindowWithWrappedHost).lingerDesktop?.wrapped;
 }
 
+function hasInAppHistory(locationKey: string): boolean {
+  const index = (window.history.state as { idx?: unknown } | null)?.idx;
+  if (typeof index === "number") return index > 0;
+  return locationKey !== "default";
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return (
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT" ||
+    (target instanceof HTMLElement && target.isContentEditable) ||
+    target.closest('[contenteditable="true"], [contenteditable=""]') !== null
+  );
+}
+
+function isInteractiveControl(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (isEditableElement(target)) return true;
+  return (
+    target.closest(
+      'button, a, input, select, textarea, [role="button"], [role="switch"]',
+    ) !== null
+  );
+}
+
+function resolveBrowserTimeZone(): string | undefined {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return tz && tz.trim().length > 0 ? tz.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function WrappedLingerxPage() {
   const { tenantId = "" } = useParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const { language, t } = useTranslation();
   const archetypeCopy = useArchetypeCopy();
 
   const defaultYear = useMemo(() => targetWrappedBannerYear(), []);
   const tzOffsetMinutes = useMemo(() => new Date().getTimezoneOffset(), []);
+  const timeZone = useMemo(() => resolveBrowserTimeZone(), []);
 
   const [period, setPeriod] = useState<WrappedPeriod>("year");
   const [selectedYear, setSelectedYear] = useState<number>(defaultYear);
   const [stageIndex, setStageIndex] = useState<number>(0);
   const [sampleMode, setSampleMode] = useState<boolean>(false);
+  const [knownAvailableYears, setKnownAvailableYears] = useState<
+    readonly number[]
+  >([defaultYear]);
 
   const initialPrefs = useMemo(() => readWrappedPrefs(), []);
   const [privacyBlur, setPrivacyBlur] = useState<boolean>(
@@ -118,18 +160,33 @@ export function WrappedLingerxPage() {
   const summaryRendererRef = useRef<FlutedRibbonRenderer | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
+  useEffect(() => {
+    setKnownAvailableYears([defaultYear]);
+  }, [defaultYear, tenantId]);
+
   const summaryQuery = useWrappedSummaryQuery({
     tenantId,
     period,
     year: selectedYear,
+    tz: timeZone,
     tzOffsetMinutes,
     enabled: !sampleMode,
   });
+
+  useEffect(() => {
+    const years = summaryQuery.data?.meta.availableYears;
+    if (years && years.length > 0) {
+      setKnownAvailableYears(years);
+    }
+  }, [summaryQuery.data]);
 
   const localTelemetryQuery = useWrappedLocalTelemetryQuery(
     tenantId,
     !sampleMode,
   );
+
+  const isLiveReady = summaryQuery.isSuccess && Boolean(summaryQuery.data);
+  const isReady = sampleMode || isLiveReady;
 
   const summary = useMemo(() => {
     if (sampleMode) {
@@ -141,9 +198,27 @@ export function WrappedLingerxPage() {
     return normalizeWrappedSummary(undefined, selectedYear, period);
   }, [sampleMode, selectedYear, period, summaryQuery.data]);
 
+  const availableYears = useMemo(() => {
+    if (sampleMode) return summary.meta.availableYears;
+    const base = summaryQuery.data?.meta.availableYears ?? knownAvailableYears;
+    return base.includes(selectedYear)
+      ? base
+      : [...base, selectedYear].sort((a, b) => a - b);
+  }, [
+    knownAvailableYears,
+    sampleMode,
+    selectedYear,
+    summary.meta.availableYears,
+    summaryQuery.data,
+  ]);
+
   const activeStage: WrappedStageId = WRAPPED_STAGES[stageIndex] ?? "intro";
   const paletteId: WrappedPaletteId =
     paletteOverride ?? summary.fingerprint.recommendedPalette;
+  const wallpaperShaderConfig = useMemo(
+    () => deriveWallpaperShaderConfig(summary.fingerprint, paletteId),
+    [paletteId, summary.fingerprint],
+  );
   const desktopBridge = getDesktopWrappedBridge();
 
   // Initialize & dispose Web Audio engine strictly once on mount/unmount.
@@ -173,25 +248,29 @@ export function WrappedLingerxPage() {
     };
   }, []);
 
-  const showToast = useCallback((message: string) => {
+  const showToast = useCallback((message: string, durationMs = 2800) => {
     setToastMessage(message);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToastMessage(null);
-    }, 2800);
+    }, durationMs);
   }, []);
 
   const handleClose = useCallback(() => {
-    if (window.history.length > 1) {
+    if (hasInAppHistory(location.key)) {
       void navigate(-1);
-    } else if (tenantId) {
-      void navigate(`/t/${encodeURIComponent(tenantId)}`);
-    } else {
-      void navigate("/");
+      return;
     }
-  }, [navigate, tenantId]);
+    if (tenantId) {
+      void navigate(`/t/${encodeURIComponent(tenantId)}/rooms`, {
+        replace: true,
+      });
+      return;
+    }
+    void navigate("/", { replace: true });
+  }, [location.key, navigate, tenantId]);
 
   const handleOpenRoom = useCallback(
     (roomId: string) => {
@@ -209,6 +288,8 @@ export function WrappedLingerxPage() {
         0,
         Math.min(WRAPPED_STAGES.length - 1, nextIndex),
       );
+      // Gate navigation into Acts 1-5 strictly on verified ready data or Sample Preview.
+      if (clamped > 0 && !isReady) return;
       setPopoverOpen(false);
       if (clamped === stageIndex) return;
       if (stageIndex === 0 && clamped > 0) {
@@ -218,12 +299,12 @@ export function WrappedLingerxPage() {
       }
       setStageIndex(clamped);
     },
-    [stageIndex],
+    [isReady, stageIndex],
   );
 
   // Act 4 Orb synthesis ceremony -> smooth wallpaper reveal.
   useEffect(() => {
-    if (activeStage !== "wallpaper") {
+    if (activeStage !== "wallpaper" || !isReady) {
       return;
     }
     if (wallpaperRevealed) return;
@@ -268,7 +349,7 @@ export function WrappedLingerxPage() {
     return () => {
       timers.forEach((id) => window.clearTimeout(id));
     };
-  }, [activeStage, wallpaperRevealed]);
+  }, [activeStage, isReady, wallpaperRevealed]);
 
   // Reset synthesis reveal whenever re-entering intro or switching period/sample.
   const handleReplay = useCallback(() => {
@@ -279,24 +360,21 @@ export function WrappedLingerxPage() {
   }, [goToStage]);
 
   const handleSkipOrb = useCallback(() => {
-    if (wallpaperRevealed) return;
+    if (!isReady || wallpaperRevealed) return;
     setTelemetryStep(6);
     setOrbMorph(1);
     setWallpaperRevealed(true);
     audioRef.current?.playReveal();
-  }, [wallpaperRevealed]);
+  }, [isReady, wallpaperRevealed]);
 
   // Global keyboard shortcuts: Enter, Space, ←, →, 1-5, Esc, M, P
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+      const target = event.target;
+      if (isEditableElement(target)) {
         return;
       }
 
@@ -314,8 +392,14 @@ export function WrappedLingerxPage() {
 
       if (desktopModalOpen) return;
 
+      // Never hijack Space / shortcut keys when focus is inside interactive controls.
+      if (isInteractiveControl(target)) {
+        return;
+      }
+
       if (event.key === "ArrowRight" || event.key === " ") {
         event.preventDefault();
+        if (!isReady) return;
         if (activeStage === "wallpaper" && !wallpaperRevealed) {
           handleSkipOrb();
         } else if (stageIndex < WRAPPED_STAGES.length - 1) {
@@ -325,8 +409,8 @@ export function WrappedLingerxPage() {
       }
 
       if (event.key === "Enter") {
-        if (target?.tagName === "BUTTON") return;
         event.preventDefault();
+        if (!isReady) return;
         if (activeStage === "wallpaper" && !wallpaperRevealed) {
           handleSkipOrb();
         } else if (stageIndex < WRAPPED_STAGES.length - 1) {
@@ -345,6 +429,7 @@ export function WrappedLingerxPage() {
 
       if (event.key >= "1" && event.key <= "5") {
         event.preventDefault();
+        if (!isReady) return;
         goToStage(Number(event.key));
         return;
       }
@@ -369,26 +454,45 @@ export function WrappedLingerxPage() {
     goToStage,
     handleClose,
     handleSkipOrb,
+    isReady,
     popoverOpen,
     stageIndex,
     wallpaperRevealed,
   ]);
 
   const handleSaveWallpaper = useCallback(() => {
-    const renderer = wallpaperRendererRef.current;
-    if (!renderer) return;
+    if (!isReady) return;
     audioRef.current?.playShutter();
-    downloadWallpaperPng(renderer, summary.meta.year, paletteId);
-    showToast(t(m.toastWallpaperDownloaded));
-  }, [paletteId, showToast, summary.meta.year, t]);
+    try {
+      downloadWallpaperPng(wallpaperShaderConfig, summary.meta.year, paletteId);
+      showToast(t(m.toastWallpaperDownloaded));
+    } catch (err) {
+      showToast(
+        t(m.toastExportFailed, {
+          error: err instanceof Error ? err.message : t(m.unknownError),
+        }),
+        4200,
+      );
+    }
+  }, [
+    isReady,
+    paletteId,
+    showToast,
+    summary.meta.year,
+    t,
+    wallpaperShaderConfig,
+  ]);
 
   const handleSetDesktopWallpaper = useCallback(async () => {
-    const renderer = wallpaperRendererRef.current;
-    if (!renderer || !desktopBridge || settingWallpaper) return;
+    if (!isReady || !desktopBridge || settingWallpaper) return;
     setSettingWallpaper(true);
     audioRef.current?.playShutter();
     try {
-      const dataUrl = renderWallpaperPngDataUrl(renderer, 2560, 1440);
+      const dataUrl = renderWallpaperPngDataUrl(
+        wallpaperShaderConfig,
+        2560,
+        1440,
+      );
       const res = await desktopBridge.setWallpaper({
         dataUrl,
         filenameHint: `lingerx-wrapped-${summary.meta.year}-${paletteId}`,
@@ -396,53 +500,82 @@ export function WrappedLingerxPage() {
       if (res.ok) {
         showToast(t(m.toastWallpaperApplied));
       } else if (res.path) {
-        showToast(t(m.toastWallpaperSavedOnly, { path: res.path }));
+        showToast(
+          t(m.toastWallpaperSavedOnly, {
+            error: res.error?.trim() || t(m.unknownError),
+            path: res.path,
+          }),
+          5500,
+        );
       } else {
         showToast(
-          t(m.toastWallpaperFailed, { error: res.error ?? "Unknown error" }),
+          t(m.toastWallpaperFailed, {
+            error: res.error?.trim() || t(m.unknownError),
+          }),
+          4200,
         );
       }
     } catch (err) {
       showToast(
         t(m.toastWallpaperFailed, {
-          error: err instanceof Error ? err.message : "Unknown error",
+          error: err instanceof Error ? err.message : t(m.unknownError),
         }),
+        4200,
       );
     } finally {
       setSettingWallpaper(false);
     }
   }, [
     desktopBridge,
+    isReady,
     paletteId,
     settingWallpaper,
     showToast,
     summary.meta.year,
     t,
+    wallpaperShaderConfig,
   ]);
 
   const handleOpenDesktopPreview = useCallback(() => {
-    const renderer = wallpaperRendererRef.current;
-    if (renderer) {
-      setDesktopPreviewUrl(renderWallpaperPngDataUrl(renderer, 1600, 1000));
+    if (!isReady) return;
+    try {
+      setDesktopPreviewUrl(
+        renderWallpaperPngDataUrl(wallpaperShaderConfig, 1600, 1000),
+      );
+      setDesktopModalOpen(true);
+    } catch (err) {
+      showToast(
+        t(m.toastExportFailed, {
+          error: err instanceof Error ? err.message : t(m.unknownError),
+        }),
+        4200,
+      );
     }
-    setDesktopModalOpen(true);
-  }, []);
+  }, [isReady, showToast, t, wallpaperShaderConfig]);
 
   const handleSelectPalette = useCallback(
     (next: WrappedPaletteId) => {
       setPaletteOverride(next);
       audioRef.current?.playTick(680);
-      if (desktopModalOpen && wallpaperRendererRef.current) {
-        const cfg = wallpaperRendererRef.current;
-        window.setTimeout(() => {
-          setDesktopPreviewUrl(renderWallpaperPngDataUrl(cfg, 1600, 1000));
-        }, 60);
+      if (desktopModalOpen && isReady) {
+        const nextConfig = deriveWallpaperShaderConfig(
+          summary.fingerprint,
+          next,
+        );
+        try {
+          setDesktopPreviewUrl(
+            renderWallpaperPngDataUrl(nextConfig, 1600, 1000),
+          );
+        } catch {
+          // Keep existing preview if offscreen render is unavailable.
+        }
       }
     },
-    [desktopModalOpen],
+    [desktopModalOpen, isReady, summary.fingerprint],
   );
 
   const handleCopySummaryImage = useCallback(async () => {
+    if (!isReady) return;
     audioRef.current?.playShutter();
     const arch = archetypeCopy(summary.crew.archetype.id);
     const weekdayNames = [
@@ -454,37 +587,63 @@ export function WrappedLingerxPage() {
       t(m.weekdayFri),
       t(m.weekdaySat),
     ];
-    const outcome = await exportSummarySnapshot({
-      summary,
-      privacy: privacyBlur,
-      shaderCanvas: summaryRendererRef.current?.canvas ?? null,
-      labels: {
-        wrappedWord: t(m.act5MedallionWrapped),
-        installedEyebrow: t(m.act1InstalledEyebrow),
-        messagesLabel: t(m.act1MessagesAwakened),
-        automationsLabel: t(m.act5AutomationsShort),
-        collaborationsLabel: t(m.act2CollaborationsLabel),
-        peakHourLabel: t(m.act1PeakHourLabel),
-        peakDayLabel: t(m.act1PeakWeekdayLabel),
-        topAgentEyebrow: t(m.act5TopAgentShort),
-        activeDaysLabel: t(m.act5ActiveDaysShort),
-        localPurityLabel: t(m.act5LocalPurityShort),
-        dailyPaceLabel: t(m.act5DailyPaceShort),
-        nightWatchLabel: t(m.act5AfterHoursShort),
-        archetypeEyebrow: t(m.act2ArchetypeEyebrow),
-        archetypeTitle: arch.title,
-        archetypeDesc: arch.desc,
-        peakWeekdayText:
-          weekdayNames[summary.rhythm.peakWeekday] ?? weekdayNames[0]!,
-        redactedAgent: t(m.redactedAgent),
-        redactedDate: "•••• ••",
-        locale: language,
-      },
-    });
-    showToast(
-      outcome === "copied" ? t(m.toastImageCopied) : t(m.toastImageDownloaded),
-    );
-  }, [archetypeCopy, language, privacyBlur, showToast, summary, t]);
+    try {
+      const outcome = await exportSummarySnapshot({
+        summary,
+        privacy: privacyBlur,
+        isSamplePreview: sampleMode,
+        shaderCanvas: summaryRendererRef.current?.canvas ?? null,
+        labels: {
+          wrappedWord: t(m.act5MedallionWrapped),
+          periodPill30d: t(m.act5PeriodPill30d),
+          samplePreviewWatermark: t(m.samplePill),
+          installedEyebrow: t(m.act1InstalledEyebrow),
+          installedUnknown: t(m.act1InstalledUnknown),
+          messagesLabel: t(m.act1MessagesAwakened),
+          automationsLabel: t(m.act5AutomationsShort),
+          collaborationsLabel: t(m.act2CollaborationsLabel),
+          peakHourLabel: t(m.act1PeakHourLabel),
+          peakDayLabel: t(m.act1PeakWeekdayLabel),
+          topAgentEyebrow: t(m.act5TopAgentShort),
+          topRoomShort: t(m.act5TopRoomShort),
+          activeDaysLabel: t(m.act5ActiveDaysShort),
+          localPurityLabel: t(m.act5LocalPurityShort),
+          dailyPaceLabel: t(m.act5DailyPaceShort),
+          nightWatchLabel: t(m.act5AfterHoursShort),
+          archetypeEyebrow: t(m.act2ArchetypeEyebrow),
+          archetypeTitle: arch.title,
+          archetypeDesc: arch.desc,
+          peakWeekdayText:
+            weekdayNames[summary.rhythm.peakWeekday] ?? weekdayNames[0]!,
+          redactedAgent: t(m.redactedAgent),
+          redactedRoom: t(m.redactedRoom),
+          redactedDate: "•••• ••",
+          locale: language,
+        },
+      });
+      showToast(
+        outcome === "copied"
+          ? t(m.toastImageCopied)
+          : t(m.toastImageDownloaded),
+      );
+    } catch (err) {
+      showToast(
+        t(m.toastExportFailed, {
+          error: err instanceof Error ? err.message : t(m.unknownError),
+        }),
+        4200,
+      );
+    }
+  }, [
+    archetypeCopy,
+    isReady,
+    language,
+    privacyBlur,
+    sampleMode,
+    showToast,
+    summary,
+    t,
+  ]);
 
   const chapterLabel = (() => {
     switch (activeStage) {
@@ -504,25 +663,33 @@ export function WrappedLingerxPage() {
   })();
 
   const hasBottomBar = stageIndex > 0;
+  const stageBlockedByLiveState = stageIndex > 0 && !isReady;
 
   return (
     <div
-      className={`lxw-root ${hasBottomBar ? "has-bar" : ""} ${privacyBlur ? "is-privacy" : ""}`}
+      className={`lxw-root ${hasBottomBar ? "has-bar" : ""} ${privacyBlur ? "is-privacy" : ""} ${sampleMode ? "has-sample-strip" : ""}`}
       data-stage={activeStage}
       data-testid="wrapped-lingerx-page"
     >
-      {/* Unobtrusive Sample Preview indicator pill when Sample Mode is active */}
+      {/* Dedicated non-overlapping top strip when Sample Preview Mode is active */}
       {sampleMode ? (
-        <div className="lxw-sample-pill" data-testid="wrapped-sample-pill">
-          <Icon icon={SparklesIcon} size={12} />
-          <span>{t(m.samplePill)}</span>
-          <button
-            className="lxw-sample-exit-btn"
-            onClick={() => setSampleMode(false)}
-            type="button"
-          >
-            {t(m.exitSample)}
-          </button>
+        <div
+          className="lxw-sample-strip"
+          data-testid="wrapped-sample-strip"
+          role="status"
+        >
+          <div className="lxw-sample-pill" data-testid="wrapped-sample-pill">
+            <Icon icon={SparklesIcon} size={12} />
+            <span>{t(m.samplePill)}</span>
+            <button
+              className="lxw-sample-exit-btn"
+              data-testid="wrapped-sample-exit-btn"
+              onClick={() => setSampleMode(false)}
+              type="button"
+            >
+              {t(m.exitSample)}
+            </button>
+          </div>
         </div>
       ) : null}
 
@@ -530,9 +697,9 @@ export function WrappedLingerxPage() {
       <div className="lxw-stage-viewport">
         <IntroStage
           active={activeStage === "intro"}
-          availableYears={summary.meta.availableYears}
+          availableYears={availableYears}
           hasError={summaryQuery.isError}
-          isLoading={summaryQuery.isLoading}
+          isLoading={summaryQuery.isPending}
           isSparse={summary.meta.isSparse}
           onEnableSample={() => setSampleMode(true)}
           onRetry={() => void summaryQuery.refetch()}
@@ -550,54 +717,96 @@ export function WrappedLingerxPage() {
           year={selectedYear}
         />
 
-        <Act1RhythmStage
-          active={activeStage === "rhythm"}
-          onHoverTick={() => audioRef.current?.playTick(740)}
-          privacy={privacyBlur}
-          summary={summary}
-        />
+        {stageBlockedByLiveState ? (
+          <div
+            className="lxw-stage-guard-overlay"
+            data-testid={
+              summaryQuery.isError
+                ? "wrapped-stage-error"
+                : "wrapped-stage-loading"
+            }
+            role={summaryQuery.isError ? "alert" : "status"}
+          >
+            {summaryQuery.isError ? (
+              <div className="lxw-sparse-card">
+                <span>{t(m.loadFailedTitle)}</span>
+                <div className="lxw-sparse-actions">
+                  <button
+                    className="lxw-sparse-btn"
+                    data-testid="wrapped-retry-btn"
+                    onClick={() => void summaryQuery.refetch()}
+                    type="button"
+                  >
+                    {t(m.loadFailedRetry)}
+                  </button>
+                  <button
+                    className="lxw-sparse-btn is-accent"
+                    data-testid="wrapped-enable-sample-cta"
+                    onClick={() => setSampleMode(true)}
+                    type="button"
+                  >
+                    {t(m.sparseSwitchToSample)}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="lxw-sparse-card">
+                <span>{t(m.loadingSummary)}</span>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            <Act1RhythmStage
+              active={activeStage === "rhythm"}
+              onHoverTick={() => audioRef.current?.playTick(740)}
+              privacy={privacyBlur}
+              summary={summary}
+            />
 
-        <Act2CrewStage
-          active={activeStage === "crew"}
-          onHoverTick={() => audioRef.current?.playTick(680)}
-          onOpenRoom={handleOpenRoom}
-          privacy={privacyBlur}
-          summary={summary}
-        />
+            <Act2CrewStage
+              active={activeStage === "crew"}
+              onHoverTick={() => audioRef.current?.playTick(680)}
+              onOpenRoom={handleOpenRoom}
+              privacy={privacyBlur}
+              summary={summary}
+            />
 
-        <Act3LocalAutonomyStage
-          active={activeStage === "local"}
-          localTelemetry={
-            sampleMode ? null : (localTelemetryQuery.data ?? null)
-          }
-          privacy={privacyBlur}
-          summary={summary}
-        />
+            <Act3LocalAutonomyStage
+              active={activeStage === "local"}
+              localTelemetry={
+                sampleMode ? null : (localTelemetryQuery.data ?? null)
+              }
+              privacy={privacyBlur}
+              summary={summary}
+            />
 
-        <Act4WallpaperStage
-          active={activeStage === "wallpaper"}
-          onSelectPalette={handleSelectPalette}
-          onSkipOrb={handleSkipOrb}
-          onWallpaperRendererReady={(r) => {
-            wallpaperRendererRef.current = r;
-          }}
-          orbMorph={orbMorph}
-          orbPulseSeq={orbPulseSeq}
-          paletteId={paletteId}
-          privacy={privacyBlur}
-          revealed={wallpaperRevealed}
-          summary={summary}
-          telemetryStep={telemetryStep}
-        />
+            <Act4WallpaperStage
+              active={activeStage === "wallpaper"}
+              onSelectPalette={handleSelectPalette}
+              onSkipOrb={handleSkipOrb}
+              onWallpaperRendererReady={(r) => {
+                wallpaperRendererRef.current = r;
+              }}
+              orbMorph={orbMorph}
+              orbPulseSeq={orbPulseSeq}
+              paletteId={paletteId}
+              privacy={privacyBlur}
+              revealed={wallpaperRevealed}
+              summary={summary}
+              telemetryStep={telemetryStep}
+            />
 
-        <Act5SummaryStage
-          active={activeStage === "summary"}
-          onSummaryRendererReady={(r) => {
-            summaryRendererRef.current = r;
-          }}
-          privacy={privacyBlur}
-          summary={summary}
-        />
+            <Act5SummaryStage
+              active={activeStage === "summary"}
+              onSummaryRendererReady={(r) => {
+                summaryRendererRef.current = r;
+              }}
+              privacy={privacyBlur}
+              summary={summary}
+            />
+          </>
+        )}
       </div>
 
       {/* Bottom 5-Act Theatrical Control Bar */}
@@ -618,7 +827,7 @@ export function WrappedLingerxPage() {
 
           {/* 5-segment morphing progress pills */}
           <nav
-            aria-label="Acts"
+            aria-label={t(m.navActsAria)}
             className="lxw-page-pills"
             data-testid="wrapped-progress-pills"
           >
@@ -629,9 +838,12 @@ export function WrappedLingerxPage() {
               return (
                 <button
                   aria-current={isCurrent ? "step" : undefined}
-                  aria-label={`Act ${targetIdx}`}
+                  aria-label={t(m.navActItemAria, {
+                    number: String(targetIdx),
+                  })}
                   className={`lxw-page-pill is-${stage} ${isCurrent ? "is-active" : ""} ${isVisited ? "is-visited" : ""}`}
                   data-testid={`wrapped-pill-${targetIdx}`}
+                  disabled={!isReady}
                   key={stage}
                   onClick={() => goToStage(targetIdx)}
                   type="button"
@@ -648,7 +860,7 @@ export function WrappedLingerxPage() {
                   <button
                     className="lxw-ctrl-btn is-primary"
                     data-testid="wrapped-set-wallpaper"
-                    disabled={settingWallpaper}
+                    disabled={!isReady || settingWallpaper}
                     onClick={() => void handleSetDesktopWallpaper()}
                     type="button"
                   >
@@ -663,6 +875,7 @@ export function WrappedLingerxPage() {
                   <button
                     className="lxw-ctrl-btn"
                     data-testid="wrapped-preview-desktop"
+                    disabled={!isReady}
                     onClick={handleOpenDesktopPreview}
                     type="button"
                   >
@@ -675,6 +888,7 @@ export function WrappedLingerxPage() {
                 <button
                   className="lxw-ctrl-btn"
                   data-testid="wrapped-save-wallpaper"
+                  disabled={!isReady}
                   onClick={handleSaveWallpaper}
                   type="button"
                 >
@@ -684,6 +898,7 @@ export function WrappedLingerxPage() {
                 <button
                   className="lxw-ctrl-btn is-primary"
                   data-testid="wrapped-nav-continue"
+                  disabled={!isReady}
                   onClick={() => goToStage(stageIndex + 1)}
                   type="button"
                 >
@@ -696,6 +911,7 @@ export function WrappedLingerxPage() {
                 <button
                   className="lxw-ctrl-btn is-primary"
                   data-testid="wrapped-copy-image"
+                  disabled={!isReady}
                   onClick={() => void handleCopySummaryImage()}
                   type="button"
                 >
@@ -716,6 +932,7 @@ export function WrappedLingerxPage() {
               <button
                 className="lxw-ctrl-btn is-primary"
                 data-testid="wrapped-nav-continue"
+                disabled={!isReady}
                 onClick={() =>
                   activeStage === "wallpaper" && !wallpaperRevealed
                     ? handleSkipOrb()
@@ -821,14 +1038,22 @@ export function WrappedLingerxPage() {
             <div className="lxw-lang-segmented">
               <button
                 className={`lxw-lang-opt ${period === "year" ? "is-active" : ""}`}
-                onClick={() => setPeriod("year")}
+                data-testid="wrapped-popover-period-year"
+                onClick={() => {
+                  setPeriod("year");
+                  setWallpaperRevealed(false);
+                }}
                 type="button"
               >
                 {t(m.periodFullYear, { year: String(selectedYear) })}
               </button>
               <button
                 className={`lxw-lang-opt ${period === "30d" ? "is-active" : ""}`}
-                onClick={() => setPeriod("30d")}
+                data-testid="wrapped-popover-period-30d"
+                onClick={() => {
+                  setPeriod("30d");
+                  setWallpaperRevealed(false);
+                }}
                 type="button"
               >
                 {t(m.periodLast30Days)}
@@ -852,7 +1077,11 @@ export function WrappedLingerxPage() {
 
       {/* Toast Notification */}
       {toastMessage ? (
-        <div className="lxw-toast is-shown" role="status">
+        <div
+          className="lxw-toast is-shown"
+          data-testid="wrapped-toast"
+          role="status"
+        >
           {toastMessage}
         </div>
       ) : null}

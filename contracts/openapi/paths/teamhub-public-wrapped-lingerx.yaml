@@ -12,9 +12,12 @@ tenantWrappedSummary:
     description: >-
       Computes read-only aggregated metrics strictly scoped to the authenticated
       Human's tenant for either a calendar year or the trailing 30 local days.
-      Never exposes message bodies or cross-tenant data. Query tzOffsetMinutes
-      follows ECMAScript Date.prototype.getTimezoneOffset() (UTC minus local in
-      minutes, e.g. -480 for UTC+8) and is validated within [-840, 840].
+      Never exposes message bodies or cross-tenant data. Query tz accepts an
+      IANA timezone identifier (e.g. America/Los_Angeles, Asia/Shanghai, UTC)
+      for DST-accurate calendar bucketing. Legacy tzOffsetMinutes follows
+      ECMAScript Date.prototype.getTimezoneOffset() (UTC minus local in minutes,
+      e.g. -480 for UTC+8) and is validated within [-840, 840] when tz is
+      omitted.
     parameters:
       - name: period
         in: query
@@ -28,6 +31,13 @@ tenantWrappedSummary:
           type: integer
           minimum: 2024
           maximum: 2100
+      - name: tz
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
       - name: tzOffsetMinutes
         in: query
         required: false

@@ -1,5 +1,9 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
+import {
+  offDevice,
+  requests,
+} from "@/features/system-monitor/network-activity";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import {
   isLocalClient,
@@ -28,13 +32,14 @@ export function wrappedSummaryQueryKey(
   tenantId: string,
   period: WrappedPeriod,
   year: number,
+  tz: string | undefined,
   tzOffsetMinutes: number,
 ) {
   return [
     "wrapped-lingerx",
     "summary",
     tenantId,
-    { period, year, tzOffsetMinutes },
+    { period, year, tz: tz ?? "", tzOffsetMinutes },
   ] as const;
 }
 
@@ -42,24 +47,31 @@ export function useWrappedSummaryQuery({
   tenantId,
   period,
   year,
+  tz,
   tzOffsetMinutes,
   enabled = true,
 }: {
   readonly tenantId: string;
   readonly period: WrappedPeriod;
   readonly year: number;
+  readonly tz?: string;
   readonly tzOffsetMinutes: number;
   readonly enabled?: boolean;
 }) {
   const runtime = useOptionalTeamHubRuntime();
   return useQuery<WrappedSummary>({
-    queryKey: wrappedSummaryQueryKey(tenantId, period, year, tzOffsetMinutes),
+    queryKey: wrappedSummaryQueryKey(
+      tenantId,
+      period,
+      year,
+      tz,
+      tzOffsetMinutes,
+    ),
     enabled: Boolean(enabled && runtime && tenantId),
-    placeholderData: keepPreviousData,
     staleTime: 60_000,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!runtime) {
-        return normalizeWrappedSummary(undefined, year, period);
+        throw new Error("TeamHub runtime is unavailable.");
       }
       const data = await teamHubData(
         runtime.client.api.GET("/v0/tenants/{tenantId}/wrapped", {
@@ -68,9 +80,11 @@ export function useWrappedSummaryQuery({
             query: {
               period,
               year,
+              ...(tz ? { tz } : {}),
               tzOffsetMinutes,
             },
           },
+          signal,
         }),
       );
       return normalizeWrappedSummary(data, year, period);
@@ -78,12 +92,69 @@ export function useWrappedSummaryQuery({
   });
 }
 
-function isOffDeviceBoundary(boundary: string | undefined): boolean {
-  return boundary === "internet" || boundary === "lan";
+export function summarizeLocalDaemonTelemetry({
+  airgapKnown,
+  airGapped,
+  activityAvailable,
+  rawEvents,
+}: {
+  readonly airgapKnown: boolean;
+  readonly airGapped: boolean;
+  readonly activityAvailable: boolean;
+  readonly rawEvents: readonly ActivityEvent[];
+}): WrappedLocalDaemonTelemetry | null {
+  if (!airgapKnown && !activityAvailable) {
+    return null;
+  }
+
+  // Deduplicate/merge by request id using the canonical System Monitor semantics.
+  const merged = activityAvailable ? requests([...rawEvents]) : [];
+
+  let localCount = 0;
+  let offDeviceCount = 0;
+  let unknownOrProxyCount = 0;
+  let blockedCount = 0;
+
+  for (const evt of merged) {
+    if (evt.boundary === "local") {
+      localCount++;
+    } else if (offDevice(evt)) {
+      offDeviceCount++;
+    } else if (evt.boundary === "unknown" || evt.boundary === "proxy") {
+      // Never classify unknown or proxy targets as local.
+      unknownOrProxyCount++;
+    } else if (evt.boundary === "blocked") {
+      blockedCount++;
+    } else {
+      unknownOrProxyCount++;
+    }
+  }
+
+  const totalObservedRequests = merged.length;
+  // Never claim zero external egress unless live activity telemetry succeeded,
+  // observed at least one request, and recorded zero external or proxy/unknown targets.
+  const zeroEgressObserved =
+    activityAvailable &&
+    totalObservedRequests > 0 &&
+    offDeviceCount === 0 &&
+    unknownOrProxyCount === 0;
+
+  return {
+    reachable: true,
+    airgapKnown,
+    airGapped,
+    activityAvailable,
+    localRequestCount: localCount,
+    offDeviceRequestCount: offDeviceCount,
+    unknownOrProxyRequestCount: unknownOrProxyCount,
+    blockedRequestCount: blockedCount,
+    totalObservedRequests,
+    zeroEgressObserved,
+  };
 }
 
 /**
- * Safely probes local-daemon air-gap & network transparency telemetry when running
+ * Safely probes live local-daemon air-gap & network transparency telemetry when running
  * against a local TeamHub or Desktop shell. Silently resolves to null on remote/Web-only sessions.
  */
 export function useWrappedLocalTelemetryQuery(
@@ -98,75 +169,73 @@ export function useWrappedLocalTelemetryQuery(
     enabled: Boolean(enabled && runtime && tenantId && local),
     retry: false,
     staleTime: 60_000,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!runtime) return null;
 
+      let airgapKnown = false;
       let airGapped = false;
-      let reachable = false;
       try {
         const airgap = await teamHubData(
-          runtime.client.api.GET("/v0/local/airgap"),
+          runtime.client.api.GET("/v0/local/airgap", { signal }),
         );
         if (airgap && typeof airgap.enabled === "boolean") {
+          airgapKnown = true;
           airGapped = airgap.enabled;
-          reachable = true;
         }
       } catch {
-        // Optional endpoint; ignore when unavailable.
+        if (signal.aborted) throw signal.reason;
       }
 
-      const events: ActivityEvent[] = [];
+      const rawEvents: ActivityEvent[] = [];
+      let serverActivityOk = false;
       try {
         const net = await teamHubData(
-          runtime.client.api.GET("/v0/local/network-activity"),
+          runtime.client.api.GET("/v0/local/network-activity", { signal }),
         );
         if (net && Array.isArray(net.events)) {
-          events.push(...(net.events as ActivityEvent[]));
-          reachable = true;
+          rawEvents.push(...(net.events as ActivityEvent[]));
+          serverActivityOk = true;
         }
       } catch {
-        // Optional endpoint; ignore when unavailable.
+        if (signal.aborted) throw signal.reason;
       }
 
+      let desktopPresent = false;
+      let daemonActivityOk = false;
       if (typeof window !== "undefined") {
         const desktop = (window as WindowWithDesktopBridge).lingerDesktop;
         if (desktop?.networkActivity) {
+          desktopPresent = true;
           try {
             const snap = await desktop.networkActivity(false);
             if (snap) {
               if (Array.isArray(snap.daemon)) {
-                events.push(...snap.daemon);
-                reachable = true;
+                rawEvents.push(...snap.daemon);
+                daemonActivityOk = true;
               }
               if (Array.isArray(snap.updates)) {
-                events.push(...snap.updates);
+                rawEvents.push(...snap.updates);
               }
             }
           } catch {
-            // Optional desktop bridge.
+            // Optional desktop bridge failure leaves daemonActivityOk = false.
           }
         }
       }
 
-      if (!reachable) return null;
+      signal.throwIfAborted();
 
-      let localCount = 0;
-      let offDeviceCount = 0;
-      for (const evt of events) {
-        if (isOffDeviceBoundary(evt.boundary)) {
-          offDeviceCount++;
-        } else {
-          localCount++;
-        }
-      }
+      // On Desktop, require both server and daemon activity snapshots so an
+      // interrupted daemon bridge never masquerades as zero external egress.
+      const activityAvailable =
+        serverActivityOk && (!desktopPresent || daemonActivityOk);
 
-      return {
-        reachable: true,
+      return summarizeLocalDaemonTelemetry({
+        airgapKnown,
         airGapped,
-        localRequestCount: localCount,
-        offDeviceRequestCount: offDeviceCount,
-        zeroEgressObserved: offDeviceCount === 0,
-      };
+        activityAvailable,
+        rawEvents,
+      });
     },
   });
 }

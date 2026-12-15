@@ -91,27 +91,47 @@
     visibility 0s linear 0s;
 }
 
-/* Sample Preview Unobtrusive Indicator */
+/* Sample Preview Dedicated Top Strip (never overlaps Act 5 tiles or mobile scroll) */
+.lxw-sample-strip {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 8px 16px;
+  background: rgba(12, 12, 16, 0.96);
+  border-bottom: 1px solid rgba(255, 196, 92, 0.24);
+  z-index: 30;
+}
+
 .lxw-sample-pill {
-  position: fixed;
-  top: 14px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 70;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 10px 5px 12px;
+  padding: 4px 10px 4px 12px;
   border-radius: 999px;
-  background: rgba(18, 18, 24, 0.86);
-  border: 1px solid rgba(255, 196, 92, 0.38);
-  backdrop-filter: blur(14px);
+  background: rgba(24, 22, 18, 0.92);
+  border: 1px solid rgba(255, 196, 92, 0.42);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.06em;
   color: #fde68a;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+.lxw-stage-guard-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: radial-gradient(
+    circle at 50% 40%,
+    rgba(24, 24, 30, 0.92),
+    rgba(7, 7, 9, 0.98)
+  );
 }
 
 .lxw-sample-exit-btn {
@@ -987,9 +1007,35 @@
 
 .lxw-knowledge-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 12px;
   width: 100%;
+}
+
+.lxw-workspace-config-row {
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.22);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.lxw-workspace-config-lbl {
+  font-size: 12px;
+  color: #a7f3d0;
+}
+
+.lxw-workspace-config-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: #ecfdf5;
+  font-variant-numeric: tabular-nums;
 }
 
 .lxw-knowledge-stat {
@@ -2160,6 +2206,12 @@
   background: #ececf1;
 }
 
+.lxw-ctrl-btn:disabled,
+.lxw-page-pill:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 .lxw-utility-dock {
   position: fixed;
   right: 18px;
@@ -2598,9 +2650,14 @@
   }
 
   .lxw-bottom-bar {
-    grid-template-columns: auto 1fr auto;
-    padding: 0 10px;
-    gap: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    height: auto;
+    min-height: 52px;
+    padding: 8px 110px 8px 10px;
+    gap: 6px 8px;
   }
 
   .lxw-bar-left {
@@ -2629,14 +2686,24 @@
   }
 
   .lxw-bar-right {
-    padding-right: 104px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    padding-right: 0;
     gap: 6px;
+    max-width: 100%;
   }
 
-  .lxw-pill-btn {
+  .lxw-ctrl-btn {
     height: 30px;
-    padding: 0 11px;
+    padding: 0 10px;
     font-size: 12px;
+    gap: 5px;
+  }
+
+  .lxw-ctrl-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .lxw-hide-sm {
@@ -2645,12 +2712,23 @@
 
   .lxw-utility-dock {
     right: 10px;
+    bottom: 11px;
     gap: 5px;
   }
 
   .lxw-icon-btn {
     width: 30px;
     height: 30px;
+  }
+
+  .lxw-sample-strip {
+    padding: 6px 10px;
+  }
+
+  .lxw-sample-pill {
+    font-size: 10px;
+    padding: 3px 8px 3px 10px;
+    gap: 6px;
   }
 }
 

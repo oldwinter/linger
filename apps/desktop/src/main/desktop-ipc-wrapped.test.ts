@@ -1,9 +1,17 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  MAX_RETAINED_WALLPAPER_FILES,
   MAX_WALLPAPER_PNG_BYTES,
   decodeValidatedPngPayload,
   sanitizeWallpaperSlug,
@@ -61,7 +69,60 @@ describe("desktop-ipc-wrapped", () => {
     expect(applyPlatformWallpaper).toHaveBeenCalledWith(result.path, "darwin");
   });
 
-  it("rejects non-PNG magic bytes (e.g. JPEG or HTML disguised as PNG data URL)", async () => {
+  it("rotates generated PNGs with a bounded cap of at most 2 files on disk", async () => {
+    const userDataDir = await makeTempUserData();
+    const applyPlatformWallpaper = vi.fn(async () => {});
+    const wallpapersDir = path.resolve(userDataDir, "wallpapers");
+
+    const timestamps = [1001, 1002, 1003, 1004, 1005];
+    let lastPath = "";
+    for (const ts of timestamps) {
+      const res = await setWrappedWallpaper(
+        {
+          dataUrl: VALID_PNG_DATA_URL,
+          filenameHint: "lingerx-wrapped-2026-crimson",
+        },
+        {
+          userDataDir,
+          platform: "darwin",
+          now: () => ts,
+          applyPlatformWallpaper,
+        },
+      );
+      expect(res.ok).toBe(true);
+      lastPath = res.path!;
+    }
+
+    const entries = await readdir(wallpapersDir);
+    expect(entries.length).toBeLessThanOrEqual(MAX_RETAINED_WALLPAPER_FILES);
+    expect(entries).toContain(path.basename(lastPath));
+  });
+
+  it("deletes temporary PNG files immediately when write fails", async () => {
+    const userDataDir = await makeTempUserData();
+    const wallpapersDir = path.resolve(userDataDir, "wallpapers");
+
+    const result = await setWrappedWallpaper(
+      { dataUrl: VALID_PNG_DATA_URL, filenameHint: "broken" },
+      {
+        userDataDir,
+        platform: "darwin",
+        now: () => 55555,
+        writeTempFile: async (tmpPath, data) => {
+          await writeFile(tmpPath, data.subarray(0, 4));
+          throw new Error("ENOSPC: no space left on device");
+        },
+      },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.path).toBeUndefined();
+    expect(result.error).toMatch(/ENOSPC|Failed to save/i);
+    const entries = await readdir(wallpapersDir);
+    expect(entries).toEqual([]);
+  });
+
+  it("rejects non-PNG magic bytes and non-PNG data URL schemes", async () => {
     const userDataDir = await makeTempUserData();
     const fakeJpeg = Buffer.from([
       0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46,
@@ -72,13 +133,19 @@ describe("desktop-ipc-wrapped", () => {
       { dataUrl: `data:image/png;base64,${fakeJpeg}` },
       { userDataDir, platform: "darwin", applyPlatformWallpaper },
     );
-
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/PNG header/i);
     expect(applyPlatformWallpaper).not.toHaveBeenCalled();
+
+    const wrongMime = await setWrappedWallpaper(
+      { dataUrl: `data:image/jpeg;base64,${VALID_1X1_PNG_BASE64}` },
+      { userDataDir, platform: "darwin", applyPlatformWallpaper },
+    );
+    expect(wrongMime.ok).toBe(false);
+    expect(wrongMime.error).toMatch(/image\/png/i);
   });
 
-  it("rejects payloads exceeding the 15 MB size limit", async () => {
+  it("rejects oversized base64 strings before decoding and payloads over 15 MB", async () => {
     const userDataDir = await makeTempUserData();
     const oversized = Buffer.alloc(MAX_WALLPAPER_PNG_BYTES + 32, 0);
     oversized.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
@@ -90,27 +157,78 @@ describe("desktop-ipc-wrapped", () => {
 
     expect(result.ok).toBe(false);
     expect(result.error).toBeTruthy();
+
+    // Direct pre-decode length check on decodeValidatedPngPayload
+    const hugeBase64 = "A".repeat(
+      Math.ceil(MAX_WALLPAPER_PNG_BYTES / 3) * 4 + 8,
+    );
+    expect(() =>
+      decodeValidatedPngPayload(`data:image/png;base64,${hugeBase64}`),
+    ).toThrow(/15 MB/i);
   });
 
-  it("returns saved path and structured error when platform wallpaper call fails", async () => {
+  it("rejects unknown extra fields, forbidden prototype keys, and symlinked wallpapersDir", async () => {
     const userDataDir = await makeTempUserData();
+    const outsideDir = await makeTempUserData();
+
+    const extraField = await setWrappedWallpaper(
+      { dataUrl: VALID_PNG_DATA_URL, unexpected: true },
+      { userDataDir, platform: "darwin" },
+    );
+    expect(extraField.ok).toBe(false);
+
+    const polluted = JSON.parse(
+      `{"dataUrl":"${VALID_PNG_DATA_URL}","__proto__":{"polluted":true}}`,
+    ) as unknown;
+    const pollutedRes = await setWrappedWallpaper(polluted, {
+      userDataDir,
+      platform: "darwin",
+    });
+    expect(pollutedRes.ok).toBe(false);
+
+    await symlink(outsideDir, path.join(userDataDir, "wallpapers"));
+    const escapeRes = await setWrappedWallpaper(
+      { dataUrl: VALID_PNG_DATA_URL, filenameHint: "escape" },
+      { userDataDir, platform: "darwin" },
+    );
+    expect(escapeRes.ok).toBe(false);
+    expect(escapeRes.error).toMatch(/escapes userData/i);
+  });
+
+  it("returns saved path and structured error when platform wallpaper call fails while keeping rotation bounded", async () => {
+    const userDataDir = await makeTempUserData();
+    const wallpapersDir = path.resolve(userDataDir, "wallpapers");
     const applyPlatformWallpaper = vi.fn(async () => {
       throw new Error("Permission denied by System Events");
     });
 
-    const result = await setWrappedWallpaper(
+    let lastResult = await setWrappedWallpaper(
       { dataUrl: VALID_PNG_DATA_URL, filenameHint: "emerald" },
       {
         userDataDir,
         platform: "darwin",
-        now: () => 12345,
+        now: () => 12341,
         applyPlatformWallpaper,
       },
     );
+    for (const ts of [12342, 12343, 12345]) {
+      lastResult = await setWrappedWallpaper(
+        { dataUrl: VALID_PNG_DATA_URL, filenameHint: "emerald" },
+        {
+          userDataDir,
+          platform: "darwin",
+          now: () => ts,
+          applyPlatformWallpaper,
+        },
+      );
+    }
 
-    expect(result.ok).toBe(false);
-    expect(result.path).toContain("emerald-12345.png");
-    expect(result.error).toContain("System Events");
+    expect(lastResult.ok).toBe(false);
+    expect(lastResult.path).toContain("emerald-12345.png");
+    expect(lastResult.error).toContain("System Events");
+    const entries = await readdir(wallpapersDir);
+    expect(entries.length).toBeLessThanOrEqual(MAX_RETAINED_WALLPAPER_FILES);
+    expect(entries).toContain("emerald-12345.png");
   });
 
   it("sanitizes filenames and rejects invalid base64", () => {

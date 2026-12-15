@@ -34401,21 +34401,24 @@ type WrappedKnowledgeGrowth struct {
 	LivePanelsCreated int `json:"livePanelsCreated"`
 	MemoriesAdded     int `json:"memoriesAdded"`
 	RulesAdded        int `json:"rulesAdded"`
-	SkillsUsed        int `json:"skillsUsed"`
 }
 
 // WrappedLocalAutonomy defines model for WrappedLocalAutonomy.
 type WrappedLocalAutonomy struct {
-	AutomationSuccessRate float64                `json:"automationSuccessRate"`
-	AutomationsExecuted   int                    `json:"automationsExecuted"`
-	AutomationsSucceeded  int                    `json:"automationsSucceeded"`
-	ChannelsUsed          []WrappedChannelUsed   `json:"channelsUsed"`
-	CloudRuns             int                    `json:"cloudRuns"`
-	KnowledgeGrowth       WrappedKnowledgeGrowth `json:"knowledgeGrowth"`
-	LocalRatio            float64                `json:"localRatio"`
-	LocalRuns             int                    `json:"localRuns"`
-	TopAutomations        []WrappedTopAutomation `json:"topAutomations"`
-	TopModels             []WrappedTopModel      `json:"topModels"`
+	// AutomationSuccessRate Success ratio over executed automation runs that recorded a terminal outcome; omitted/null when no terminal outcome records exist.
+	AutomationSuccessRate *float64             `json:"automationSuccessRate,omitempty"`
+	AutomationsExecuted   int                  `json:"automationsExecuted"`
+	AutomationsSucceeded  int                  `json:"automationsSucceeded"`
+	ChannelsUsed          []WrappedChannelUsed `json:"channelsUsed"`
+	CloudRuns             int                  `json:"cloudRuns"`
+
+	// EnabledSkillsCount Current point-in-time count of enabled agent skills in this workspace; strictly excluded from historical period event totals.
+	EnabledSkillsCount int                    `json:"enabledSkillsCount"`
+	KnowledgeGrowth    WrappedKnowledgeGrowth `json:"knowledgeGrowth"`
+	LocalRatio         float64                `json:"localRatio"`
+	LocalRuns          int                    `json:"localRuns"`
+	TopAutomations     []WrappedTopAutomation `json:"topAutomations"`
+	TopModels          []WrappedTopModel      `json:"topModels"`
 }
 
 // WrappedMeta defines model for WrappedMeta.
@@ -35510,6 +35513,7 @@ type CreateWorkItemParams struct {
 type GetTenantWrappedSummaryParams struct {
 	Period          *WrappedPeriod `form:"period,omitempty" json:"period,omitempty"`
 	Year            *int           `form:"year,omitempty" json:"year,omitempty"`
+	Tz              *string        `form:"tz,omitempty" json:"tz,omitempty"`
 	TzOffsetMinutes *int           `form:"tzOffsetMinutes,omitempty" json:"tzOffsetMinutes,omitempty"`
 }
 

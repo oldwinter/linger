@@ -14,8 +14,11 @@ import {
   WRAPPED_PALETTES,
   computeDailyPace,
   deriveWallpaperShaderConfig,
-  formatHourLabel,
-  formatInstalledDate,
+  formatInstalledDisplayText,
+  formatLocalPurityDisplay,
+  formatPeakHourDisplay,
+  formatPeakWeekdayDisplay,
+  formatPeriodPillText,
   redactText,
   type WrappedLocalDaemonTelemetry,
   type WrappedPaletteId,
@@ -64,8 +67,54 @@ export function Act3LocalAutonomyStage({
   const stampLabel =
     summary.meta.period === "30d" ? "[30D]" : `[${summary.meta.year}]`;
   const hasModels = summary.meta.coverage.hasModelUsage;
-  const localPct = Math.round(la.localRatio * 100);
-  const autoRate = Math.round(la.automationSuccessRate * 100);
+  const autoRate =
+    typeof la.automationSuccessRate === "number"
+      ? Math.round(la.automationSuccessRate * 100)
+      : null;
+
+  const daemonPillText = (() => {
+    if (!localTelemetry?.reachable) return null;
+    if (localTelemetry.airGapped) {
+      return t(m.act3DaemonAirgap);
+    }
+    if (!localTelemetry.activityAvailable) {
+      return t(m.act3DaemonUnavailable);
+    }
+    if (localTelemetry.totalObservedRequests === 0) {
+      return t(m.act3DaemonNoActivity);
+    }
+    if (localTelemetry.zeroEgressObserved) {
+      return t(m.act3DaemonZeroEgress, {
+        localCount: redactText(
+          String(localTelemetry.localRequestCount),
+          privacy,
+        ),
+      });
+    }
+    if (localTelemetry.unknownOrProxyRequestCount > 0) {
+      return t(m.act3DaemonObservedWithUnclassified, {
+        localCount: redactText(
+          String(localTelemetry.localRequestCount),
+          privacy,
+        ),
+        offDeviceCount: redactText(
+          String(localTelemetry.offDeviceRequestCount),
+          privacy,
+        ),
+        unclassifiedCount: redactText(
+          String(localTelemetry.unknownOrProxyRequestCount),
+          privacy,
+        ),
+      });
+    }
+    return t(m.act3DaemonObserved, {
+      localCount: redactText(String(localTelemetry.localRequestCount), privacy),
+      offDeviceCount: redactText(
+        String(localTelemetry.offDeviceRequestCount),
+        privacy,
+      ),
+    });
+  })();
 
   return (
     <section
@@ -81,7 +130,7 @@ export function Act3LocalAutonomyStage({
         >
           <div className="lxw-purity-head">
             <LocalPurityDotBar hasData={hasModels} ratio={la.localRatio} />
-            {localTelemetry?.reachable ? (
+            {localTelemetry?.reachable && daemonPillText ? (
               <div
                 className="lxw-daemon-pill"
                 data-testid="wrapped-daemon-telemetry-pill"
@@ -90,22 +139,15 @@ export function Act3LocalAutonomyStage({
                   icon={localTelemetry.airGapped ? LockIcon : ShieldCheckIcon}
                   size={13}
                 />
-                <span>
-                  {localTelemetry.airGapped
-                    ? t(m.act3DaemonAirgap)
-                    : localTelemetry.zeroEgressObserved
-                      ? t(m.act3DaemonZeroEgress)
-                      : t(m.act3DaemonObserved, {
-                          localCount: localTelemetry.localRequestCount,
-                          offDeviceCount: localTelemetry.offDeviceRequestCount,
-                        })}
+                <span className={privacy ? "lxw-sensitive" : ""}>
+                  {daemonPillText}
                 </span>
               </div>
             ) : null}
           </div>
           <div className="lxw-metric-block">
-            <div className="lxw-metric-value">
-              {hasModels ? `${localPct}%` : "—"}
+            <div className="lxw-metric-value lxw-sensitive">
+              {formatLocalPurityDisplay(summary, privacy)}
             </div>
             <div className="lxw-metric-label">{t(m.act3LocalPurityLabel)}</div>
             <div className="lxw-metric-sub lxw-sensitive">
@@ -134,10 +176,14 @@ export function Act3LocalAutonomyStage({
               {redactText(la.automationsExecuted.toLocaleString(), privacy)}
             </div>
             <div className="lxw-metric-label">{t(m.act3AutomationsLabel)}</div>
-            <div className="lxw-metric-sub">
-              {la.automationsExecuted > 0
-                ? t(m.act3AutomationSuccessRate, { percent: autoRate })
-                : t(m.act3AutomationsEmpty)}
+            <div className="lxw-metric-sub lxw-sensitive">
+              {la.automationsExecuted === 0
+                ? t(m.act3AutomationsEmpty)
+                : autoRate !== null
+                  ? t(m.act3AutomationSuccessRate, {
+                      percent: redactText(String(autoRate), privacy, "••"),
+                    })
+                  : t(m.act3AutomationNoOutcome)}
             </div>
           </div>
           {la.topAutomations.length > 0 ? (
@@ -264,7 +310,7 @@ export function Act3LocalAutonomyStage({
           </div>
         </article>
 
-        {/* Col 2-3 Row 3: Knowledge & Evolution Vault Breakdown Strip */}
+        {/* Col 2-3 Row 3: Period Knowledge Vault + Separate Current Workspace Skills */}
         <article
           className="lxw-cell lxw-anim l-knowledge"
           style={{ "--cell-delay": "270ms" } as React.CSSProperties}
@@ -273,7 +319,6 @@ export function Act3LocalAutonomyStage({
             {[
               { label: t(m.act3KnowledgeMemories), value: kg.memoriesAdded },
               { label: t(m.act3KnowledgeRules), value: kg.rulesAdded },
-              { label: t(m.act3KnowledgeSkills), value: kg.skillsUsed },
               { label: t(m.act3KnowledgeDocs), value: kg.docsCreated },
               { label: t(m.act3KnowledgePanels), value: kg.livePanelsCreated },
             ].map((item) => (
@@ -284,6 +329,17 @@ export function Act3LocalAutonomyStage({
                 <div className="lxw-knowledge-lbl">{item.label}</div>
               </div>
             ))}
+          </div>
+          <div
+            className="lxw-workspace-config-row"
+            data-testid="wrapped-enabled-skills-config"
+          >
+            <span className="lxw-workspace-config-lbl">
+              {t(m.act3EnabledSkillsCurrent)}
+            </span>
+            <strong className="lxw-workspace-config-val lxw-sensitive">
+              {redactText(la.enabledSkillsCount.toLocaleString(), privacy)}
+            </strong>
           </div>
         </article>
       </div>
@@ -336,15 +392,19 @@ export function Act4WallpaperStage({
     },
     {
       label: t(m.act4TelemetryNight),
-      value: `${Math.round(summary.fingerprint.nightOwl * 100)}%`,
+      value: privacy
+        ? "••%"
+        : `${Math.round(summary.fingerprint.nightOwl * 100)}%`,
     },
     {
       label: t(m.act4TelemetryLocal),
-      value: `${Math.round(summary.fingerprint.localPurity * 100)}%`,
+      value: privacy
+        ? "••%"
+        : `${Math.round(summary.fingerprint.localPurity * 100)}%`,
     },
     {
       label: t(m.act4TelemetryCrew),
-      value: `${summary.crew.activeAgentsCount}`,
+      value: redactText(String(summary.crew.activeAgentsCount), privacy),
     },
     {
       label: t(m.act4TelemetryAutos),
@@ -355,7 +415,7 @@ export function Act4WallpaperStage({
     },
     {
       label: t(m.act4TelemetrySeed),
-      value: `#${summary.fingerprint.seed.toFixed(3)}`,
+      value: privacy ? "#•.•••" : `#${summary.fingerprint.seed.toFixed(3)}`,
     },
   ];
 
@@ -408,7 +468,7 @@ export function Act4WallpaperStage({
             }`}
             key={row.label}
           >
-            <span className="lxw-telemetry-val">{row.value}</span>
+            <span className="lxw-telemetry-val lxw-sensitive">{row.value}</span>
             <span className="lxw-telemetry-lbl">{row.label}</span>
           </div>
         ))}
@@ -416,7 +476,7 @@ export function Act4WallpaperStage({
 
       {/* Spectral Tint Swatches */}
       <div
-        aria-label="Wallpaper palette"
+        aria-label={t(m.act4PaletteAria)}
         className="lxw-wallpaper-swatches"
         data-testid="wrapped-wallpaper-swatches"
       >
@@ -464,18 +524,22 @@ export function Act5SummaryStage({
   const weekdayLabel = useWeekdayLabel();
   const archetypeCopy = useArchetypeCopy();
   const arch = archetypeCopy(summary.crew.archetype.id);
-  const installed = formatInstalledDate(
-    summary.meta.installedAt ?? undefined,
+  const installedDisplay = formatInstalledDisplayText(
+    summary,
     language,
+    privacy,
+    t(m.act1InstalledUnknown),
   );
   const pace = computeDailyPace(
     summary.meta.totalEvents,
     summary.meta.activeDays,
   );
   const topAgent = summary.crew.topAgents[0];
-  const hasHourly = summary.rhythm.hourlyActivity.some((v) => v > 0);
-  const pillText =
-    summary.meta.period === "30d" ? "30 DAYS" : String(summary.meta.year);
+  const pillText = formatPeriodPillText(
+    summary.meta.period,
+    summary.meta.year,
+    t(m.act5PeriodPill30d),
+  );
 
   return (
     <section
@@ -495,11 +559,7 @@ export function Act5SummaryStage({
               {t(m.act1InstalledEyebrow)}
             </div>
             <div className="lxw-metric-value lxw-sensitive">
-              {privacy
-                ? "•••• ••"
-                : installed
-                  ? `${installed.primary} ${installed.secondary}`
-                  : t(m.act1InstalledUnknown)}
+              {installedDisplay}
             </div>
             <div className="lxw-metric-label">
               {t(m.act5ActiveDaysShort)}:{" "}
@@ -566,12 +626,13 @@ export function Act5SummaryStage({
           className="lxw-cell lxw-anim s-hour"
           style={{ "--cell-delay": "210ms" } as React.CSSProperties}
         >
-          <LiveAnalogClock peakHour={summary.rhythm.peakHour} />
+          <LiveAnalogClock
+            peakHour={summary.rhythm.peakHour}
+            privacy={privacy}
+          />
           <div className="lxw-metric-block">
-            <div className="lxw-metric-value">
-              {hasHourly
-                ? formatHourLabel(summary.rhythm.peakHour, language)
-                : "—"}
+            <div className="lxw-metric-value lxw-sensitive">
+              {formatPeakHourDisplay(summary, language, privacy)}
             </div>
             <div className="lxw-metric-label">{t(m.act1PeakHourLabel)}</div>
           </div>
@@ -605,10 +666,17 @@ export function Act5SummaryStage({
           className="lxw-cell lxw-anim s-day"
           style={{ "--cell-delay": "230ms" } as React.CSSProperties}
         >
-          <WeekdayKeyboardMatrix weekday={summary.rhythm.peakWeekday} />
+          <WeekdayKeyboardMatrix
+            privacy={privacy}
+            weekday={summary.rhythm.peakWeekday}
+          />
           <div className="lxw-metric-block">
-            <div className="lxw-metric-value">
-              {hasHourly ? weekdayLabel(summary.rhythm.peakWeekday) : "—"}
+            <div className="lxw-metric-value lxw-sensitive">
+              {formatPeakWeekdayDisplay(
+                summary,
+                weekdayLabel(summary.rhythm.peakWeekday),
+                privacy,
+              )}
             </div>
             <div className="lxw-metric-label">{t(m.act1PeakWeekdayLabel)}</div>
           </div>
@@ -658,10 +726,8 @@ export function Act5SummaryStage({
           style={{ "--cell-delay": "300ms" } as React.CSSProperties}
         >
           <div className="lxw-metric-block">
-            <div className="lxw-metric-value">
-              {summary.meta.coverage.hasModelUsage
-                ? `${Math.round(summary.localAutonomy.localRatio * 100)}%`
-                : "—"}
+            <div className="lxw-metric-value lxw-sensitive">
+              {formatLocalPurityDisplay(summary, privacy)}
             </div>
             <div className="lxw-metric-label">{t(m.act5LocalPurityShort)}</div>
           </div>

@@ -33,6 +33,9 @@ func (a *App) getTenantWrappedSummary(c *gin.Context) {
 		input.Year = *params.Year
 		input.HasExplicitYear = true
 	}
+	if params.Tz != nil {
+		input.TimeZone = *params.Tz
+	}
 	if params.TzOffsetMinutes != nil {
 		input.TZOffsetMinutes = *params.TzOffsetMinutes
 	}
@@ -214,11 +217,11 @@ func toPublicWrappedSummary(s wrappedlingerx.Summary) httpapi.WrappedSummaryResp
 			KnowledgeGrowth: httpapi.WrappedKnowledgeGrowth{
 				MemoriesAdded:     s.LocalAutonomy.KnowledgeGrowth.MemoriesAdded,
 				RulesAdded:        s.LocalAutonomy.KnowledgeGrowth.RulesAdded,
-				SkillsUsed:        s.LocalAutonomy.KnowledgeGrowth.SkillsUsed,
 				DocsCreated:       s.LocalAutonomy.KnowledgeGrowth.DocsCreated,
 				LivePanelsCreated: s.LocalAutonomy.KnowledgeGrowth.LivePanelsCreated,
 			},
-			ChannelsUsed: channels,
+			EnabledSkillsCount: s.LocalAutonomy.EnabledSkillsCount,
+			ChannelsUsed:       channels,
 		},
 		Fingerprint: httpapi.WrappedFingerprint{
 			NightOwl:           s.Fingerprint.NightOwl,

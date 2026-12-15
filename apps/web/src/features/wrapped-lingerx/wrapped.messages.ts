@@ -12,6 +12,7 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
   bannerDismiss: "Dismiss",
 
   // Stage 0: Intro
+  introAria: "LingerX Wrapped Intro",
   introTitleTopA: "Your",
   introTitleTopBYear: "{year}",
   introTitleTopB30d: "30-Day",
@@ -32,6 +33,7 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
   sparseSwitchToSample: "Preview Sample",
   samplePill: "SAMPLE PREVIEW",
   exitSample: "Live Data",
+  unknownError: "Unknown error",
 
   // Chapter labels & nav
   chapterIntro: "Prologue",
@@ -40,6 +42,8 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
   chapterLocal: "03 · Local-First & Autonomy",
   chapterWallpaper: "04 · Fingerprint Wallpaper",
   chapterSummary: "05 · Grand Archive",
+  navActsAria: "Acts",
+  navActItemAria: "Act {number}",
   navContinue: "Continue",
   navBack: "Back",
   navReplay: "Replay",
@@ -128,18 +132,25 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
   act3LocalPurityLabel: "Local-first purity",
   act3LocalVsCloud: "{local} local · {cloud} cloud runs",
   act3LocalEmpty: "No model runs recorded yet",
-  act3DaemonAirgap: "Air-gapped mode active",
-  act3DaemonZeroEgress: "Zero external egress observed",
-  act3DaemonObserved: "{localCount} local · {offDeviceCount} external requests",
+  act3DaemonAirgap: "Live runtime · Air-gapped mode active",
+  act3DaemonZeroEgress:
+    "Live runtime · Zero external egress ({localCount} local)",
+  act3DaemonObserved:
+    "Live runtime · {localCount} local · {offDeviceCount} external",
+  act3DaemonObservedWithUnclassified:
+    "Live runtime · {localCount} local · {offDeviceCount} external · {unclassifiedCount} proxy/unknown",
+  act3DaemonUnavailable: "Live runtime · Network telemetry unavailable",
+  act3DaemonNoActivity: "Live runtime · No network requests observed yet",
   act3AutomationsLabel: "Automations executed",
   act3AutomationSuccessRate: "{percent}% succeeded",
+  act3AutomationNoOutcome: "Outcome history not recorded",
   act3AutomationsEmpty: "No automations executed in this window",
   act3KnowledgeEyebrow: "KNOWLEDGE & EVOLUTION VAULT",
   act3KnowledgeMemories: "Memories",
   act3KnowledgeRules: "Rules",
-  act3KnowledgeSkills: "Skills",
   act3KnowledgeDocs: "Docs",
   act3KnowledgePanels: "Live Panels",
+  act3EnabledSkillsCurrent: "Enabled skills (current workspace)",
   act3ModelsAndChannelsLabel: "Top models & active channels",
   act3ModelTagLocal: "Local",
   act3ModelTagCloud: "Cloud",
@@ -156,6 +167,7 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
   act4TelemetryCrew: "ACTIVE CREW",
   act4TelemetryAutos: "AUTOMATIONS",
   act4TelemetrySeed: "FINGERPRINT SEED",
+  act4PaletteAria: "Wallpaper palette",
   act4Title: "Your Fingerprint Wallpaper",
   act4Sub:
     "Deterministically woven from your night rhythm, local purity, crew breadth, and autonomy density.",
@@ -172,12 +184,15 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
     "Preview how your 2560×1440 generative fluted wallpaper sits behind your workspace.",
   desktopSpotlightPlaceholder: "Ask LingerX anything…",
   toastWallpaperApplied: "Wallpaper applied to your desktop",
-  toastWallpaperSavedOnly: "Wallpaper saved to {path}",
+  toastWallpaperSavedOnly:
+    "Could not apply wallpaper ({error}). Saved to {path}",
   toastWallpaperFailed: "Could not apply wallpaper: {error}",
   toastWallpaperDownloaded: "Saved 2560×1440 PNG wallpaper",
+  toastExportFailed: "Could not export image: {error}",
 
   // Act 5: Grand Summary Archive
   act5MedallionWrapped: "Wrapped",
+  act5PeriodPill30d: "30 DAYS",
   act5ActiveDaysShort: "Active days",
   act5DailyPaceShort: "Events / active day",
   act5TopAgentShort: "Top agent",

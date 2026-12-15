@@ -8839,7 +8839,7 @@ export interface paths {
     };
     /**
      * Read the signed-in Human's tenant-scoped LingerX Wrapped annual or 30-day review summary.
-     * @description Computes read-only aggregated metrics strictly scoped to the authenticated Human's tenant for either a calendar year or the trailing 30 local days. Never exposes message bodies or cross-tenant data. Query tzOffsetMinutes follows ECMAScript Date.prototype.getTimezoneOffset() (UTC minus local in minutes, e.g. -480 for UTC+8) and is validated within [-840, 840].
+     * @description Computes read-only aggregated metrics strictly scoped to the authenticated Human's tenant for either a calendar year or the trailing 30 local days. Never exposes message bodies or cross-tenant data. Query tz accepts an IANA timezone identifier (e.g. America/Los_Angeles, Asia/Shanghai, UTC) for DST-accurate calendar bucketing. Legacy tzOffsetMinutes follows ECMAScript Date.prototype.getTimezoneOffset() (UTC minus local in minutes, e.g. -480 for UTC+8) and is validated within [-840, 840] when tz is omitted.
      */
     get: operations["getTenantWrappedSummary"];
     put?: never;
@@ -24469,7 +24469,6 @@ export interface components {
     WrappedKnowledgeGrowth: {
       memoriesAdded: number;
       rulesAdded: number;
-      skillsUsed: number;
       docsCreated: number;
       livePanelsCreated: number;
     };
@@ -24486,10 +24485,15 @@ export interface components {
       topModels: components["schemas"]["WrappedTopModel"][];
       automationsExecuted: number;
       automationsSucceeded: number;
-      /** Format: double */
-      automationSuccessRate: number;
+      /**
+       * Format: double
+       * @description Success ratio over executed automation runs that recorded a terminal outcome; omitted/null when no terminal outcome records exist.
+       */
+      automationSuccessRate?: number | null;
       topAutomations: components["schemas"]["WrappedTopAutomation"][];
       knowledgeGrowth: components["schemas"]["WrappedKnowledgeGrowth"];
+      /** @description Current point-in-time count of enabled agent skills in this workspace; strictly excluded from historical period event totals. */
+      enabledSkillsCount: number;
       channelsUsed: components["schemas"]["WrappedChannelUsed"][];
     };
     /**
@@ -42861,6 +42865,7 @@ export interface operations {
       query?: {
         period?: components["schemas"]["WrappedPeriod"];
         year?: number;
+        tz?: string;
         tzOffsetMinutes?: number;
       };
       header?: never;

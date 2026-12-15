@@ -1,6 +1,7 @@
 // Real-time WebGL fluted metallic glass & liquid-obsidian Fresnel orb shaders.
 // Uses preserveDrawingBuffer: true for crisp 2560x1440 wallpaper and summary PNG exports,
-// falls back gracefully to Canvas2D when WebGL is unavailable, and calls WEBGL_lose_context on dispose.
+// handles webglcontextlost/webglcontextrestored recovery, avoids requesting 2D on a
+// WebGL-bound canvas, and explicitly deletes buffers, shaders, and programs on dispose.
 
 import type { FlutedShaderConfig } from "./wrapped-model";
 
@@ -292,6 +293,11 @@ export const SHADER_PRESETS: Readonly<
   },
 };
 
+export interface ShaderRendererOptions {
+  readonly force2D?: boolean;
+  readonly onFallback2DNeeded?: () => void;
+}
+
 function compileShader(
   gl: WebGLRenderingContext,
   type: number,
@@ -315,17 +321,49 @@ function createProgram(
 ): WebGLProgram | null {
   const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
   const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
-  if (!vs || !fs) return null;
+  if (!vs || !fs) {
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
+    return null;
+  }
   const program = gl.createProgram();
-  if (!program) return null;
+  if (!program) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return null;
+  }
   gl.attachShader(program, vs);
   gl.attachShader(program, fs);
   gl.linkProgram(program);
+  // Shaders are already linked into the program and can be freed immediately.
+  gl.detachShader(program, vs);
+  gl.detachShader(program, fs);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
     gl.deleteProgram(program);
     return null;
   }
   return program;
+}
+
+function releaseWebGLResources(
+  gl: WebGLRenderingContext,
+  program: WebGLProgram | null,
+  buffer: WebGLBuffer | null,
+  loseContext: boolean,
+): void {
+  const alreadyLost =
+    typeof gl.isContextLost === "function" && gl.isContextLost();
+  if (!alreadyLost) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    gl.useProgram(null);
+    if (buffer) gl.deleteBuffer(buffer);
+    if (program) gl.deleteProgram(program);
+    if (loseContext) {
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+  }
 }
 
 function lerp(a: number, b: number, t: number): number {
@@ -384,23 +422,192 @@ function cloneConfig(cfg: FlutedShaderConfig): MutableFlutedState {
   };
 }
 
+function renderFlutedFallback2D(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  c: MutableFlutedState,
+): void {
+  const rgbA = `rgb(${Math.round(c.colorA[0] * 255)}, ${Math.round(c.colorA[1] * 255)}, ${Math.round(c.colorA[2] * 255)})`;
+  const rgbB = `rgb(${Math.round(c.colorB[0] * 255)}, ${Math.round(c.colorB[1] * 255)}, ${Math.round(c.colorB[2] * 255)})`;
+  const rgbAccent = `rgb(${Math.round(c.accent[0] * 255)}, ${Math.round(c.accent[1] * 255)}, ${Math.round(c.accent[2] * 255)})`;
+
+  ctx.fillStyle = "#070709";
+  ctx.fillRect(0, 0, w, h);
+  ctx.save();
+  ctx.translate(w / 2, h / 2);
+  ctx.rotate(0.76);
+  const bandW = Math.max(w, h) / Math.max(c.ribs, 2);
+  for (let i = -7; i <= 7; i++) {
+    const x = i * bandW;
+    const g = ctx.createLinearGradient(x, 0, x + bandW, 0);
+    g.addColorStop(0, "#050507");
+    g.addColorStop(0.18, rgbAccent);
+    g.addColorStop(0.38, rgbA);
+    g.addColorStop(0.74, rgbB);
+    g.addColorStop(1, "#040406");
+    ctx.fillStyle = g;
+    ctx.fillRect(x, -h * 1.5, bandW * 0.96, h * 3.0);
+  }
+  ctx.restore();
+
+  if (c.chiaroscuro > 0.1) {
+    const vig = ctx.createRadialGradient(
+      w * (0.5 + c.focusOffset[0] * 0.4),
+      h * (0.5 - c.focusOffset[1] * 0.4),
+      Math.min(w, h) * 0.12,
+      w * 0.5,
+      h * 0.5,
+      Math.max(w, h) * 0.72,
+    );
+    vig.addColorStop(0, "rgba(7,7,9,0)");
+    vig.addColorStop(1, `rgba(7,7,9,${(c.chiaroscuro * 0.9).toFixed(2)})`);
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, h);
+  }
+}
+
+/**
+ * Deterministically renders a fluted metallic wallpaper PNG data URL directly
+ * from a target shader configuration at exact target dimensions (default 2560x1440).
+ * Never reuses a WebGL-bound canvas for Canvas2D fallback (HTML spec returns null).
+ */
+export function renderFlutedWallpaperDataURL(
+  config: FlutedShaderConfig,
+  width = 2560,
+  height = 1440,
+  time = 0,
+): string {
+  const c = cloneConfig(config);
+  const off = document.createElement("canvas");
+  off.width = width;
+  off.height = height;
+
+  const gl = (() => {
+    try {
+      return off.getContext("webgl", {
+        antialias: true,
+        alpha: false,
+        preserveDrawingBuffer: true,
+      });
+    } catch {
+      return null;
+    }
+  })();
+
+  if (gl) {
+    const program = createProgram(gl, QUAD_VS, FLUTED_FS);
+    if (program) {
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+        gl.STATIC_DRAW,
+      );
+      const loc = gl.getAttribLocation(program, "aPos");
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+      gl.viewport(0, 0, width, height);
+      gl.useProgram(program);
+      gl.uniform2f(gl.getUniformLocation(program, "uRes"), width, height);
+      gl.uniform1f(gl.getUniformLocation(program, "uTime"), time);
+      gl.uniform2f(gl.getUniformLocation(program, "uMouse"), 0.5, 0.5);
+      gl.uniform3fv(gl.getUniformLocation(program, "uColorA"), c.colorA);
+      gl.uniform3fv(gl.getUniformLocation(program, "uColorB"), c.colorB);
+      gl.uniform3fv(gl.getUniformLocation(program, "uAccent"), c.accent);
+      gl.uniform1f(gl.getUniformLocation(program, "uRibs"), c.ribs);
+      gl.uniform1f(gl.getUniformLocation(program, "uSpotlight"), c.spotlight);
+      gl.uniform1f(
+        gl.getUniformLocation(program, "uChiaroscuro"),
+        c.chiaroscuro,
+      );
+      gl.uniform1f(gl.getUniformLocation(program, "uGrain"), c.grain);
+      gl.uniform1f(gl.getUniformLocation(program, "uSeed"), c.seed);
+      gl.uniform1f(gl.getUniformLocation(program, "uBrightness"), c.brightness);
+      gl.uniform2f(
+        gl.getUniformLocation(program, "uFocusOffset"),
+        c.focusOffset[0],
+        c.focusOffset[1],
+      );
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      const url = off.toDataURL("image/png");
+      releaseWebGLResources(gl, program, buf, true);
+      if (url.startsWith("data:image/png;")) {
+        return url;
+      }
+      throw new Error("WebGL canvas failed to encode PNG data URL");
+    }
+    // WebGL context is permanently bound to `off`; release it and allocate a fresh canvas for 2D.
+    releaseWebGLResources(gl, null, null, true);
+  }
+
+  const fallbackCanvas = gl ? document.createElement("canvas") : off;
+  fallbackCanvas.width = width;
+  fallbackCanvas.height = height;
+  const ctx2d = fallbackCanvas.getContext("2d");
+  if (!ctx2d) {
+    throw new Error("Canvas 2D context unavailable for wallpaper export");
+  }
+  renderFlutedFallback2D(ctx2d, width, height, c);
+  const url = fallbackCanvas.toDataURL("image/png");
+  if (!url.startsWith("data:image/png;")) {
+    throw new Error("Canvas 2D failed to encode PNG data URL");
+  }
+  return url;
+}
+
 export class FlutedRibbonRenderer {
   readonly canvas: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
   private fallback2d: CanvasRenderingContext2D | null = null;
   private program: WebGLProgram | null = null;
+  private buffer: WebGLBuffer | null = null;
   private uniforms: FlutedUniforms | null = null;
   private target: MutableFlutedState;
   private current: MutableFlutedState;
   private mouse: [number, number] = [0.5, 0.5];
   private targetMouse: [number, number] = [0.5, 0.5];
   private time = 0;
+  private contextLost = false;
+  private requires2DFallback = false;
   private disposed = false;
+  private readonly onFallback2DNeeded?: () => void;
 
-  constructor(canvas: HTMLCanvasElement, config: FlutedShaderConfig) {
+  private readonly handleContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.contextLost = true;
+    this.program = null;
+    this.buffer = null;
+    this.uniforms = null;
+  };
+
+  private readonly handleContextRestored = (): void => {
+    if (this.disposed || !this.gl) return;
+    this.contextLost = false;
+    if (this.initGL()) {
+      this.render(0);
+      return;
+    }
+    this.failOverToFresh2DCanvas();
+  };
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    config: FlutedShaderConfig,
+    options: ShaderRendererOptions = {},
+  ) {
     this.canvas = canvas;
     this.target = cloneConfig(config);
     this.current = cloneConfig(config);
+    this.onFallback2DNeeded = options.onFallback2DNeeded;
+
+    if (options.force2D) {
+      this.fallback2d = canvas.getContext("2d");
+      this.resize();
+      return;
+    }
 
     try {
       this.gl = canvas.getContext("webgl", {
@@ -414,54 +621,89 @@ export class FlutedRibbonRenderer {
     }
 
     if (this.gl) {
-      this.initGL();
+      this.canvas.addEventListener("webglcontextlost", this.handleContextLost);
+      this.canvas.addEventListener(
+        "webglcontextrestored",
+        this.handleContextRestored,
+      );
+      if (!this.initGL()) {
+        this.failOverToFresh2DCanvas();
+      }
     } else {
+      // Safe because no WebGL context was bound to this canvas element.
       this.fallback2d = canvas.getContext("2d");
     }
     this.resize();
   }
 
-  private initGL(): void {
-    const gl = this.gl;
-    if (!gl) return;
-    this.program = createProgram(gl, QUAD_VS, FLUTED_FS);
-    if (!this.program) {
+  needs2DFallback(): boolean {
+    return this.requires2DFallback;
+  }
+
+  private failOverToFresh2DCanvas(): void {
+    this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
+    this.canvas.removeEventListener(
+      "webglcontextrestored",
+      this.handleContextRestored,
+    );
+    if (this.gl) {
+      releaseWebGLResources(this.gl, this.program, this.buffer, true);
       this.gl = null;
-      this.fallback2d = this.canvas.getContext("2d");
-      return;
+    }
+    this.program = null;
+    this.buffer = null;
+    this.uniforms = null;
+    this.requires2DFallback = true;
+    this.onFallback2DNeeded?.();
+  }
+
+  private initGL(): boolean {
+    const gl = this.gl;
+    if (!gl) return false;
+    const program = createProgram(gl, QUAD_VS, FLUTED_FS);
+    if (!program) {
+      return false;
     }
     const buf = gl.createBuffer();
+    if (!buf) {
+      gl.deleteProgram(program);
+      return false;
+    }
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(
       gl.ARRAY_BUFFER,
       new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
       gl.STATIC_DRAW,
     );
-    const loc = gl.getAttribLocation(this.program, "aPos");
+    const loc = gl.getAttribLocation(program, "aPos");
     gl.enableVertexAttribArray(loc);
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
+    this.program = program;
+    this.buffer = buf;
     this.uniforms = {
-      uRes: gl.getUniformLocation(this.program, "uRes"),
-      uTime: gl.getUniformLocation(this.program, "uTime"),
-      uMouse: gl.getUniformLocation(this.program, "uMouse"),
-      uColorA: gl.getUniformLocation(this.program, "uColorA"),
-      uColorB: gl.getUniformLocation(this.program, "uColorB"),
-      uAccent: gl.getUniformLocation(this.program, "uAccent"),
-      uRibs: gl.getUniformLocation(this.program, "uRibs"),
-      uSpotlight: gl.getUniformLocation(this.program, "uSpotlight"),
-      uChiaroscuro: gl.getUniformLocation(this.program, "uChiaroscuro"),
-      uGrain: gl.getUniformLocation(this.program, "uGrain"),
-      uSeed: gl.getUniformLocation(this.program, "uSeed"),
-      uBrightness: gl.getUniformLocation(this.program, "uBrightness"),
-      uFocusOffset: gl.getUniformLocation(this.program, "uFocusOffset"),
+      uRes: gl.getUniformLocation(program, "uRes"),
+      uTime: gl.getUniformLocation(program, "uTime"),
+      uMouse: gl.getUniformLocation(program, "uMouse"),
+      uColorA: gl.getUniformLocation(program, "uColorA"),
+      uColorB: gl.getUniformLocation(program, "uColorB"),
+      uAccent: gl.getUniformLocation(program, "uAccent"),
+      uRibs: gl.getUniformLocation(program, "uRibs"),
+      uSpotlight: gl.getUniformLocation(program, "uSpotlight"),
+      uChiaroscuro: gl.getUniformLocation(program, "uChiaroscuro"),
+      uGrain: gl.getUniformLocation(program, "uGrain"),
+      uSeed: gl.getUniformLocation(program, "uSeed"),
+      uBrightness: gl.getUniformLocation(program, "uBrightness"),
+      uFocusOffset: gl.getUniformLocation(program, "uFocusOffset"),
     };
+    return true;
   }
 
   setConfig(config: FlutedShaderConfig, immediate = false): void {
     this.target = cloneConfig(config);
     if (immediate) {
       this.current = cloneConfig(config);
+      this.render(0);
     }
   }
 
@@ -491,29 +733,32 @@ export class FlutedRibbonRenderer {
   render(dt = 0.016): void {
     if (this.disposed) return;
     this.resize();
-    this.time += dt;
-    const ease = Math.min(1, dt * 4.5);
+    if (dt > 0) {
+      this.time += dt;
+      const ease = Math.min(1, dt * 4.5);
 
-    this.mouse[0] = lerp(this.mouse[0], this.targetMouse[0], ease * 0.9);
-    this.mouse[1] = lerp(this.mouse[1], this.targetMouse[1], ease * 0.9);
+      this.mouse[0] = lerp(this.mouse[0], this.targetMouse[0], ease * 0.9);
+      this.mouse[1] = lerp(this.mouse[1], this.targetMouse[1], ease * 0.9);
+
+      const c = this.current;
+      const t = this.target;
+      c.colorA = lerpVec3(c.colorA, t.colorA, ease);
+      c.colorB = lerpVec3(c.colorB, t.colorB, ease);
+      c.accent = lerpVec3(c.accent, t.accent, ease);
+      c.ribs = lerp(c.ribs, t.ribs, ease);
+      c.spotlight = lerp(c.spotlight, t.spotlight, ease);
+      c.chiaroscuro = lerp(c.chiaroscuro, t.chiaroscuro, ease);
+      c.grain = lerp(c.grain, t.grain, ease);
+      c.seed = lerp(c.seed, t.seed, ease);
+      c.brightness = lerp(c.brightness, t.brightness, ease);
+      c.focusOffset = [
+        lerp(c.focusOffset[0], t.focusOffset[0], ease),
+        lerp(c.focusOffset[1], t.focusOffset[1], ease),
+      ];
+    }
 
     const c = this.current;
-    const t = this.target;
-    c.colorA = lerpVec3(c.colorA, t.colorA, ease);
-    c.colorB = lerpVec3(c.colorB, t.colorB, ease);
-    c.accent = lerpVec3(c.accent, t.accent, ease);
-    c.ribs = lerp(c.ribs, t.ribs, ease);
-    c.spotlight = lerp(c.spotlight, t.spotlight, ease);
-    c.chiaroscuro = lerp(c.chiaroscuro, t.chiaroscuro, ease);
-    c.grain = lerp(c.grain, t.grain, ease);
-    c.seed = lerp(c.seed, t.seed, ease);
-    c.brightness = lerp(c.brightness, t.brightness, ease);
-    c.focusOffset = [
-      lerp(c.focusOffset[0], t.focusOffset[0], ease),
-      lerp(c.focusOffset[1], t.focusOffset[1], ease),
-    ];
-
-    if (this.gl && this.program && this.uniforms) {
+    if (this.gl && !this.contextLost && this.program && this.uniforms) {
       const gl = this.gl;
       const u = this.uniforms;
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -533,7 +778,7 @@ export class FlutedRibbonRenderer {
       gl.uniform2f(u.uFocusOffset, c.focusOffset[0], c.focusOffset[1]);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     } else if (this.fallback2d) {
-      this.renderFallback2D(
+      renderFlutedFallback2D(
         this.fallback2d,
         this.canvas.width,
         this.canvas.height,
@@ -542,136 +787,26 @@ export class FlutedRibbonRenderer {
     }
   }
 
-  private renderFallback2D(
-    ctx: CanvasRenderingContext2D,
-    w: number,
-    h: number,
-    c: MutableFlutedState,
-  ): void {
-    const rgbA = `rgb(${Math.round(c.colorA[0] * 255)}, ${Math.round(c.colorA[1] * 255)}, ${Math.round(c.colorA[2] * 255)})`;
-    const rgbB = `rgb(${Math.round(c.colorB[0] * 255)}, ${Math.round(c.colorB[1] * 255)}, ${Math.round(c.colorB[2] * 255)})`;
-    const rgbAccent = `rgb(${Math.round(c.accent[0] * 255)}, ${Math.round(c.accent[1] * 255)}, ${Math.round(c.accent[2] * 255)})`;
-
-    ctx.fillStyle = "#070709";
-    ctx.fillRect(0, 0, w, h);
-    ctx.save();
-    ctx.translate(w / 2, h / 2);
-    ctx.rotate(0.76);
-    const bandW = Math.max(w, h) / Math.max(c.ribs, 2);
-    for (let i = -7; i <= 7; i++) {
-      const x = i * bandW;
-      const g = ctx.createLinearGradient(x, 0, x + bandW, 0);
-      g.addColorStop(0, "#050507");
-      g.addColorStop(0.18, rgbAccent);
-      g.addColorStop(0.38, rgbA);
-      g.addColorStop(0.74, rgbB);
-      g.addColorStop(1, "#040406");
-      ctx.fillStyle = g;
-      ctx.fillRect(x, -h * 1.5, bandW * 0.96, h * 3.0);
-    }
-    ctx.restore();
-
-    // Chiaroscuro radial shade
-    if (c.chiaroscuro > 0.1) {
-      const vig = ctx.createRadialGradient(
-        w * (0.5 + c.focusOffset[0] * 0.4),
-        h * (0.5 - c.focusOffset[1] * 0.4),
-        Math.min(w, h) * 0.12,
-        w * 0.5,
-        h * 0.5,
-        Math.max(w, h) * 0.72,
-      );
-      vig.addColorStop(0, "rgba(7,7,9,0)");
-      vig.addColorStop(1, `rgba(7,7,9,${(c.chiaroscuro * 0.9).toFixed(2)})`);
-      ctx.fillStyle = vig;
-      ctx.fillRect(0, 0, w, h);
-    }
-  }
-
   renderHighResDataURL(width = 2560, height = 1440): string {
-    const off = document.createElement("canvas");
-    off.width = width;
-    off.height = height;
-    const c = this.current;
-
-    const gl = (() => {
-      try {
-        return off.getContext("webgl", {
-          antialias: true,
-          alpha: false,
-          preserveDrawingBuffer: true,
-        });
-      } catch {
-        return null;
-      }
-    })();
-
-    if (gl) {
-      const program = createProgram(gl, QUAD_VS, FLUTED_FS);
-      if (program) {
-        const buf = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.bufferData(
-          gl.ARRAY_BUFFER,
-          new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-          gl.STATIC_DRAW,
-        );
-        const loc = gl.getAttribLocation(program, "aPos");
-        gl.enableVertexAttribArray(loc);
-        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-
-        gl.viewport(0, 0, width, height);
-        gl.useProgram(program);
-        gl.uniform2f(gl.getUniformLocation(program, "uRes"), width, height);
-        gl.uniform1f(gl.getUniformLocation(program, "uTime"), this.time);
-        gl.uniform2f(gl.getUniformLocation(program, "uMouse"), 0.5, 0.5);
-        gl.uniform3fv(gl.getUniformLocation(program, "uColorA"), c.colorA);
-        gl.uniform3fv(gl.getUniformLocation(program, "uColorB"), c.colorB);
-        gl.uniform3fv(gl.getUniformLocation(program, "uAccent"), c.accent);
-        gl.uniform1f(gl.getUniformLocation(program, "uRibs"), c.ribs);
-        gl.uniform1f(gl.getUniformLocation(program, "uSpotlight"), c.spotlight);
-        gl.uniform1f(
-          gl.getUniformLocation(program, "uChiaroscuro"),
-          c.chiaroscuro,
-        );
-        gl.uniform1f(gl.getUniformLocation(program, "uGrain"), c.grain);
-        gl.uniform1f(gl.getUniformLocation(program, "uSeed"), c.seed);
-        gl.uniform1f(
-          gl.getUniformLocation(program, "uBrightness"),
-          c.brightness,
-        );
-        gl.uniform2f(
-          gl.getUniformLocation(program, "uFocusOffset"),
-          c.focusOffset[0],
-          c.focusOffset[1],
-        );
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-        const url = off.toDataURL("image/png");
-        gl.getExtension("WEBGL_lose_context")?.loseContext();
-        return url;
-      }
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
-    }
-
-    const ctx2d = off.getContext("2d");
-    if (ctx2d) {
-      this.renderFallback2D(ctx2d, width, height, c);
-      return off.toDataURL("image/png");
-    }
-    return this.canvas.toDataURL("image/png");
+    // Always export exact target configuration (never stale interpolated current).
+    return renderFlutedWallpaperDataURL(this.target, width, height, this.time);
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
+    this.canvas.removeEventListener(
+      "webglcontextrestored",
+      this.handleContextRestored,
+    );
     if (this.gl) {
-      if (this.program) {
-        this.gl.deleteProgram(this.program);
-        this.program = null;
-      }
-      this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+      releaseWebGLResources(this.gl, this.program, this.buffer, true);
       this.gl = null;
     }
+    this.program = null;
+    this.buffer = null;
+    this.uniforms = null;
     this.fallback2d = null;
   }
 }
@@ -688,14 +823,44 @@ export class FresnelOrbRenderer {
   private gl: WebGLRenderingContext | null = null;
   private fallback2d: CanvasRenderingContext2D | null = null;
   private program: WebGLProgram | null = null;
+  private buffer: WebGLBuffer | null = null;
   private uniforms: OrbUniforms | null = null;
   private time = 0;
   private pulse = 0;
   private morph = 0;
+  private contextLost = false;
+  private requires2DFallback = false;
   private disposed = false;
+  private readonly onFallback2DNeeded?: () => void;
 
-  constructor(canvas: HTMLCanvasElement) {
+  private readonly handleContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.contextLost = true;
+    this.program = null;
+    this.buffer = null;
+    this.uniforms = null;
+  };
+
+  private readonly handleContextRestored = (): void => {
+    if (this.disposed || !this.gl) return;
+    this.contextLost = false;
+    if (this.initGL()) {
+      this.render(0);
+      return;
+    }
+    this.failOverToFresh2DCanvas();
+  };
+
+  constructor(canvas: HTMLCanvasElement, options: ShaderRendererOptions = {}) {
     this.canvas = canvas;
+    this.onFallback2DNeeded = options.onFallback2DNeeded;
+
+    if (options.force2D) {
+      this.fallback2d = canvas.getContext("2d");
+      this.resize();
+      return;
+    }
+
     try {
       this.gl = canvas.getContext("webgl", {
         antialias: true,
@@ -707,32 +872,70 @@ export class FresnelOrbRenderer {
     }
 
     if (this.gl) {
-      this.program = createProgram(this.gl, QUAD_VS, ORB_FS);
-      if (this.program) {
-        const buf = this.gl.createBuffer();
-        this.gl.bindBuffer(this.gl.ARRAY_BUFFER, buf);
-        this.gl.bufferData(
-          this.gl.ARRAY_BUFFER,
-          new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-          this.gl.STATIC_DRAW,
-        );
-        const loc = this.gl.getAttribLocation(this.program, "aPos");
-        this.gl.enableVertexAttribArray(loc);
-        this.gl.vertexAttribPointer(loc, 2, this.gl.FLOAT, false, 0, 0);
-        this.uniforms = {
-          uRes: this.gl.getUniformLocation(this.program, "uRes"),
-          uTime: this.gl.getUniformLocation(this.program, "uTime"),
-          uPulse: this.gl.getUniformLocation(this.program, "uPulse"),
-          uMorph: this.gl.getUniformLocation(this.program, "uMorph"),
-        };
-      } else {
-        this.gl = null;
-        this.fallback2d = canvas.getContext("2d");
+      this.canvas.addEventListener("webglcontextlost", this.handleContextLost);
+      this.canvas.addEventListener(
+        "webglcontextrestored",
+        this.handleContextRestored,
+      );
+      if (!this.initGL()) {
+        this.failOverToFresh2DCanvas();
       }
     } else {
       this.fallback2d = canvas.getContext("2d");
     }
     this.resize();
+  }
+
+  needs2DFallback(): boolean {
+    return this.requires2DFallback;
+  }
+
+  private failOverToFresh2DCanvas(): void {
+    this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
+    this.canvas.removeEventListener(
+      "webglcontextrestored",
+      this.handleContextRestored,
+    );
+    if (this.gl) {
+      releaseWebGLResources(this.gl, this.program, this.buffer, true);
+      this.gl = null;
+    }
+    this.program = null;
+    this.buffer = null;
+    this.uniforms = null;
+    this.requires2DFallback = true;
+    this.onFallback2DNeeded?.();
+  }
+
+  private initGL(): boolean {
+    const gl = this.gl;
+    if (!gl) return false;
+    const program = createProgram(gl, QUAD_VS, ORB_FS);
+    if (!program) return false;
+    const buf = gl.createBuffer();
+    if (!buf) {
+      gl.deleteProgram(program);
+      return false;
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+      gl.STATIC_DRAW,
+    );
+    const loc = gl.getAttribLocation(program, "aPos");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    this.program = program;
+    this.buffer = buf;
+    this.uniforms = {
+      uRes: gl.getUniformLocation(program, "uRes"),
+      uTime: gl.getUniformLocation(program, "uTime"),
+      uPulse: gl.getUniformLocation(program, "uPulse"),
+      uMorph: gl.getUniformLocation(program, "uMorph"),
+    };
+    return true;
   }
 
   resize(): void {
@@ -751,17 +954,22 @@ export class FresnelOrbRenderer {
     this.pulse = 1.0;
   }
 
-  setMorph(value: number): void {
+  setMorph(value: number, immediate = false): void {
     this.morph = value;
+    if (immediate) {
+      this.render(0);
+    }
   }
 
   render(dt = 0.016): void {
     if (this.disposed) return;
     this.resize();
-    this.time += dt;
-    this.pulse = Math.max(0, this.pulse - dt * 2.4);
+    if (dt > 0) {
+      this.time += dt;
+      this.pulse = Math.max(0, this.pulse - dt * 2.4);
+    }
 
-    if (this.gl && this.program && this.uniforms) {
+    if (this.gl && !this.contextLost && this.program && this.uniforms) {
       const gl = this.gl;
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
       gl.useProgram(this.program);
@@ -798,14 +1006,18 @@ export class FresnelOrbRenderer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
+    this.canvas.removeEventListener(
+      "webglcontextrestored",
+      this.handleContextRestored,
+    );
     if (this.gl) {
-      if (this.program) {
-        this.gl.deleteProgram(this.program);
-        this.program = null;
-      }
-      this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+      releaseWebGLResources(this.gl, this.program, this.buffer, true);
       this.gl = null;
     }
+    this.program = null;
+    this.buffer = null;
+    this.uniforms = null;
     this.fallback2d = null;
   }
 }

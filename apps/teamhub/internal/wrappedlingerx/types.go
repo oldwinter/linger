@@ -14,10 +14,11 @@ const (
 	MinYear            = 2024
 	MinTZOffsetMinutes = -840
 	MaxTZOffsetMinutes = 840
+	MaxTimeZoneNameLen = 64
 )
 
 var (
-	// ErrInvalidInput indicates malformed query parameters (period or year).
+	// ErrInvalidInput indicates malformed query parameters (period, year, or tz).
 	ErrInvalidInput = errors.New("invalid wrapped query parameters")
 )
 
@@ -27,9 +28,10 @@ type QueryInput struct {
 	AccountID       string
 	HumanActorID    string
 	Period          string
-	Year            int  // 0 means default to current local year
-	TZOffsetMinutes int  // ECMAScript getTimezoneOffset() (UTC - local, e.g. -480 for UTC+8)
-	HasExplicitYear bool // true when caller supplied ?year=
+	Year            int    // 0 means default to current local year
+	TimeZone        string // Optional IANA timezone (e.g. America/Los_Angeles, Asia/Shanghai, UTC)
+	TZOffsetMinutes int    // Legacy ECMAScript getTimezoneOffset() fallback (UTC - local, e.g. -480 for UTC+8)
+	HasExplicitYear bool   // true when caller supplied ?year=
 }
 
 // WindowBounds specifies the half-open UTC interval [StartUTC, EndUTC) and
@@ -37,14 +39,18 @@ type QueryInput struct {
 type WindowBounds struct {
 	Period          string
 	Year            int
-	TZOffsetMinutes int
+	HumanActorID    string
+	TimeZone        string         // Validated IANA timezone name when supplied; empty for fixed offset fallback
+	TZOffsetMinutes int            // Clamped legacy offset (used only when TimeZone == "")
+	Location        *time.Location // Resolved timezone location (IANA or FixedZone)
 	StartUTC        time.Time
 	EndUTC          time.Time
-	StartLocalDate  time.Time // midnight local represented as UTC date (YYYY-MM-DD 00:00:00Z)
+	StartLocalDate  time.Time // midnight local date represented as UTC date (YYYY-MM-DD 00:00:00Z)
 	EndLocalDate    time.Time // inclusive last local date represented as UTC date
 }
 
 // MessageFact is a metadata-only message record (never contains message body).
+// Primarily used by unit tests; postgresReader populates SQL-aggregated facts.
 type MessageFact struct {
 	RoomID        string
 	RoomTitle     string
@@ -53,6 +59,7 @@ type MessageFact struct {
 	AuthorName    string
 	AuthorAvatar  string
 	AgentType     string // "anotherme" | "general" | ""
+	MessageKind   string // "conversation" (empty treated as conversation in unit tests)
 	IsDirectRoom  bool
 	FiredRoutine  bool
 	CreatedAt     time.Time
@@ -69,12 +76,57 @@ type AgentRunFact struct {
 	CreatedAt    time.Time
 }
 
-// AutomationRunFact records a single executed automation run.
+// AutomationRunFact records a single automation run fact.
 type AutomationRunFact struct {
 	RoutineID   string
 	RoutineName string
-	Status      string // "succeeded" | "failed" | ...
+	Status      string // "succeeded" | "failed" | "canceled" | "running" | "skipped_*" | "legacy_triggered"
 	StartedAt   time.Time
+}
+
+// ActivityBucketFact holds SQL-aggregated counts for a single (local_date, local_hour) bucket.
+type ActivityBucketFact struct {
+	LocalDate           string // YYYY-MM-DD in caller's local timezone
+	LocalHour           int    // 0..23 in caller's local timezone
+	TotalMessages       int
+	UserMessages        int
+	AgentMessages       int
+	AgentRuns           int
+	AutomationsExecuted int
+	AutonomyEvents      int // agent messages + agent runs + executed automations
+}
+
+// AgentActivityFact holds SQL-aggregated direct/delegated counts for one agent.
+type AgentActivityFact struct {
+	AgentActorID   string
+	AgentName      string
+	AgentAvatar    string
+	AgentType      string
+	DirectCount    int
+	DelegatedCount int
+}
+
+// RoomActivityFact holds SQL-aggregated conversation message totals for one accessible room.
+type RoomActivityFact struct {
+	RoomID       string
+	RoomTitle    string
+	MessageCount int
+}
+
+// RoomAgentActivityFact holds SQL-aggregated agent message counts within an accessible room.
+type RoomAgentActivityFact struct {
+	RoomID       string
+	AgentActorID string
+	AgentName    string
+	Count        int
+}
+
+// AutomationSummaryFact holds SQL-aggregated counts per (routine_id, routine_name, status).
+type AutomationSummaryFact struct {
+	RoutineID   string
+	RoutineName string
+	Status      string
+	Count       int
 }
 
 // ModelUsageFact summarizes runs and tokens for a (provider, model) pair.
@@ -87,11 +139,10 @@ type ModelUsageFact struct {
 	TotalTokens int64
 }
 
-// KnowledgeGrowthFacts captures new knowledge records in the window.
+// KnowledgeGrowthFacts captures new period-scoped knowledge records in the window.
 type KnowledgeGrowthFacts struct {
 	MemoriesAdded     int
 	RulesAdded        int
-	SkillsUsed        int
 	DocsCreated       int
 	LivePanelsCreated int
 	WorkItemsCreated  int
@@ -106,15 +157,23 @@ type ChannelFact struct {
 }
 
 // RawSnapshot contains all read-only metadata fetched for a single tenant window.
+// Callers may populate either the SQL-aggregated slices (used by postgresReader)
+// or the raw per-event slices (used by unit tests).
 type RawSnapshot struct {
-	InstalledAt    *time.Time
-	AvailableYears []int
-	Messages       []MessageFact
-	AgentRuns      []AgentRunFact
-	AutomationRuns []AutomationRunFact
-	ModelUsage     []ModelUsageFact
-	Knowledge      KnowledgeGrowthFacts
-	Channels       []ChannelFact
+	InstalledAt        *time.Time
+	AvailableYears     []int
+	Messages           []MessageFact
+	AgentRuns          []AgentRunFact
+	AutomationRuns     []AutomationRunFact
+	ActivityBuckets    []ActivityBucketFact
+	AgentCounts        []AgentActivityFact
+	RoomSummaries      []RoomActivityFact
+	RoomAgentCounts    []RoomAgentActivityFact
+	AutomationStats    []AutomationSummaryFact
+	ModelUsage         []ModelUsageFact
+	Knowledge          KnowledgeGrowthFacts
+	EnabledSkillsCount int // Current point-in-time workspace config; excluded from historical period totals
+	Channels           []ChannelFact
 }
 
 // Reader loads tenant-scoped raw facts from persistent storage.
@@ -242,11 +301,10 @@ type TopAutomation struct {
 	Count int
 }
 
-// KnowledgeGrowth holds Act 3 knowledge vault expansion metrics.
+// KnowledgeGrowth holds Act 3 historical period knowledge vault expansion metrics.
 type KnowledgeGrowth struct {
 	MemoriesAdded     int
 	RulesAdded        int
-	SkillsUsed        int
 	DocsCreated       int
 	LivePanelsCreated int
 }
@@ -259,9 +317,10 @@ type LocalAutonomy struct {
 	TopModels             []TopModel
 	AutomationsExecuted   int
 	AutomationsSucceeded  int
-	AutomationSuccessRate float64
+	AutomationSuccessRate *float64 // nil when no executed runs have recorded terminal outcomes
 	TopAutomations        []TopAutomation
 	KnowledgeGrowth       KnowledgeGrowth
+	EnabledSkillsCount    int // Point-in-time enabled skills config; excluded from historical period totals
 	ChannelsUsed          []ChannelFact
 }
 

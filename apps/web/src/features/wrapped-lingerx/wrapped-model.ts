@@ -32,9 +32,14 @@ export const WRAPPED_PALETTES: readonly WrappedPaletteId[] = [
 
 export interface WrappedLocalDaemonTelemetry {
   readonly reachable: boolean;
+  readonly airgapKnown: boolean;
   readonly airGapped: boolean;
+  readonly activityAvailable: boolean;
   readonly localRequestCount: number;
   readonly offDeviceRequestCount: number;
+  readonly unknownOrProxyRequestCount: number;
+  readonly blockedRequestCount: number;
+  readonly totalObservedRequests: number;
   readonly zeroEgressObserved: boolean;
 }
 
@@ -330,9 +335,11 @@ export function normalizeWrappedSummary(
         0,
         Math.round(finiteNum(raw?.localAutonomy?.automationsSucceeded, 0)),
       ),
-      automationSuccessRate: clamp01(
-        finiteNum(raw?.localAutonomy?.automationSuccessRate, 0),
-      ),
+      automationSuccessRate:
+        typeof raw?.localAutonomy?.automationSuccessRate === "number" &&
+        Number.isFinite(raw.localAutonomy.automationSuccessRate)
+          ? clamp01(raw.localAutonomy.automationSuccessRate)
+          : null,
       topAutomations: Array.isArray(raw?.localAutonomy?.topAutomations)
         ? raw.localAutonomy.topAutomations.map((auto) => ({
             id: String(auto.id),
@@ -353,12 +360,6 @@ export function normalizeWrappedSummary(
             finiteNum(raw?.localAutonomy?.knowledgeGrowth?.rulesAdded, 0),
           ),
         ),
-        skillsUsed: Math.max(
-          0,
-          Math.round(
-            finiteNum(raw?.localAutonomy?.knowledgeGrowth?.skillsUsed, 0),
-          ),
-        ),
         docsCreated: Math.max(
           0,
           Math.round(
@@ -375,6 +376,10 @@ export function normalizeWrappedSummary(
           ),
         ),
       },
+      enabledSkillsCount: Math.max(
+        0,
+        Math.round(finiteNum(raw?.localAutonomy?.enabledSkillsCount, 0)),
+      ),
       channelsUsed: Array.isArray(raw?.localAutonomy?.channelsUsed)
         ? raw.localAutonomy.channelsUsed.map((ch) => ({
             id: String(ch.id),
@@ -609,10 +614,10 @@ export function buildSampleWrappedSummary(
       knowledgeGrowth: {
         memoriesAdded: scaled(94),
         rulesAdded: scaled(24),
-        skillsUsed: 11,
         docsCreated: scaled(128),
         livePanelsCreated: scaled(19),
       },
+      enabledSkillsCount: 11,
       channelsUsed: [
         { id: "desktop_web", label: "LingerX", active: true },
         { id: "mobile_app", label: "Mobile App", active: true },
@@ -719,6 +724,63 @@ export function computeDailyPace(
 ): string {
   if (activeDays <= 0 || totalEvents <= 0) return "0.0";
   return (totalEvents / activeDays).toFixed(1);
+}
+
+export function hasSummaryActivity(summary: WrappedSummary): boolean {
+  return summary.rhythm.hourlyActivity.some((value) => value > 0);
+}
+
+export function formatInstalledDisplayText(
+  summary: WrappedSummary,
+  locale: string,
+  privacy: boolean,
+  unknownLabel: string,
+  redactedDate = "•••• ••",
+): string {
+  if (privacy) return redactedDate;
+  const installed = formatInstalledDate(
+    summary.meta.installedAt ?? undefined,
+    locale,
+  );
+  if (!installed) return unknownLabel;
+  return `${installed.primary} ${installed.secondary}`;
+}
+
+export function formatPeakHourDisplay(
+  summary: WrappedSummary,
+  locale: string,
+  privacy: boolean,
+): string {
+  if (!hasSummaryActivity(summary)) return "—";
+  if (privacy) return "••";
+  return formatHourLabel(summary.rhythm.peakHour, locale);
+}
+
+export function formatPeakWeekdayDisplay(
+  summary: WrappedSummary,
+  weekdayText: string,
+  privacy: boolean,
+): string {
+  if (!hasSummaryActivity(summary)) return "—";
+  if (privacy) return "•••";
+  return weekdayText;
+}
+
+export function formatLocalPurityDisplay(
+  summary: WrappedSummary,
+  privacy: boolean,
+): string {
+  if (!summary.meta.coverage.hasModelUsage) return "—";
+  if (privacy) return "••%";
+  return `${Math.round(summary.localAutonomy.localRatio * 100)}%`;
+}
+
+export function formatPeriodPillText(
+  period: WrappedPeriod,
+  year: number,
+  period30dLabel: string,
+): string {
+  return period === "30d" ? period30dLabel : String(year);
 }
 
 export function redactText(
