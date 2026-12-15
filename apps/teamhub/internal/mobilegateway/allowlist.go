@@ -150,6 +150,7 @@ var mobileRoutes = []struct {
 	{"DELETE", "/v0/routines/:"},
 	{"POST", "/v0/routines/:/run"},
 	{"GET", "/v0/routines/:/runs"},
+	{"POST", "/v0/routines/:/runs/:/cancel"},
 	{"GET", "/v0/external-apps"},
 	{"GET", "/v0/external-connections"},
 	{"GET", "/v0/external-connections/:/agent-grants"},
