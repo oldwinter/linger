@@ -12,6 +12,7 @@ import type { Logger } from "../log.js";
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { ALLOWED_V0_ROUTE_SPECS } from "./allowed-routes.js";
 import {
+  LiveKitCredentialRegistry,
   handleLiveKitHttpProxy,
   handleLiveKitUpgrade,
   isVoiceCredentialsRoute,
@@ -663,6 +664,7 @@ export class CompanionGateway {
   readonly #pairRateBuckets = new Map<string, number[]>();
   readonly #connections = new Map<number, ActiveConnection>();
   readonly #sockets = new Set<Duplex>();
+  readonly #livekitCredentials = new LiveKitCredentialRegistry();
   #nextConnectionId = 1;
   #server: http.Server | https.Server | undefined;
   #listenPort: number | undefined;
@@ -723,6 +725,7 @@ export class CompanionGateway {
   }
 
   revokeDeviceConnections(deviceId: string): void {
+    this.#livekitCredentials.revokeDevice(deviceId);
     const victims: ActiveConnection[] = [];
     for (const conn of this.#connections.values()) {
       if (conn.deviceId === deviceId) victims.push(conn);
@@ -843,6 +846,7 @@ export class CompanionGateway {
     this.#server = undefined;
     this.#listenPort = undefined;
     this.#pairRateBuckets.clear();
+    this.#livekitCredentials.clear();
 
     const hadConnections = this.#connections.size > 0;
     for (const conn of [...this.#connections.values()]) {
@@ -1757,6 +1761,7 @@ export class CompanionGateway {
           req.headers.host,
           cleanup,
           this.#livekitProxyDeps(),
+          deviceId,
         );
         return;
       }
@@ -2073,6 +2078,18 @@ export class CompanionGateway {
         if (!device) return undefined;
         this.#options.pairing.touchDevice(device.device_id);
         return device.device_id;
+      },
+      registerIssuedCredential: (credential, deviceId) => {
+        this.#livekitCredentials.register(credential, deviceId);
+      },
+      verifyAccessToken: (token) => {
+        const deviceId = this.#livekitCredentials.verify(token, (id) =>
+          Boolean(this.#options.pairing.getDevice(id)),
+        );
+        if (deviceId) {
+          this.#options.pairing.touchDevice(deviceId);
+        }
+        return deviceId;
       },
       buildUpstreamHeaders,
       trackConnection: (conn) => this.#trackConnection(conn),

@@ -5,7 +5,10 @@ import {
   TEACH_TASK_MASK_PLACEHOLDER,
 } from "../../shared/teach-task.js";
 import { EventBus, type ModuleContext } from "../modules.js";
-import type { PointNativeBridge } from "../point-chat/native-bridge-types.js";
+import type {
+  NativePointInspectResult,
+  PointNativeBridge,
+} from "../point-chat/native-bridge-types.js";
 import { BROWSER_DOM_HOOK_PREFIX } from "./browser-dom-hook.js";
 import {
   TeachTaskController,
@@ -382,6 +385,125 @@ describe("TeachTaskController integration", () => {
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect(preview.webContents.capturePage).toHaveBeenCalledTimes(1);
 
+    await controller.stop();
+  });
+
+  it("prevents cross-session TOCTOU pollution, rejects idle attachPreviewView, and tightens IPC schemas (#1527)", async () => {
+    let resolveInspect!: (value: NativePointInspectResult | null) => void;
+    const inspect = vi.fn<PointNativeBridge["inspect"]>(
+      () =>
+        new Promise<NativePointInspectResult | null>((resolve) => {
+          resolveInspect = resolve;
+        }),
+    );
+    const nativeBridge: PointNativeBridge = {
+      hitTest: vi.fn(async () => null),
+      adjustScope: vi.fn(async () => null),
+      inspect,
+    };
+    const captureRegionAnchor = vi.fn(async () => ({
+      dataUrl: "data:image/jpeg;base64,ANCHOR",
+      width: 400,
+      height: 200,
+      capturedAtMs: 100,
+    }));
+    const preview = createFakePreviewWebContents(
+      "https://portal.example.com/home",
+    );
+    const controller = new TeachTaskController({
+      nativeBridge,
+      captureRegionAnchor,
+      previewHost: {
+        getPreviewWebContents: () => ({
+          id: "p1",
+          webContents: preview.webContents,
+        }),
+      },
+    });
+    const ctx = createModuleContext();
+    await controller.start(ctx);
+
+    // 1) Idle attachPreviewView must fail cleanly without mutating attachedPreviewId or listeners.
+    const idleAttach = await controller.attachPreviewView("p1");
+    expect(idleAttach.ok).toBe(false);
+    expect(idleAttach.snapshot.attachedPreviewId).toBeNull();
+    expect(preview.listenerCount("console-message")).toBe(0);
+
+    // 2) Cross-session TOCTOU: in-flight captureNativePoint from session 1 must NOT pollute session 2.
+    await controller.startSession({ mode: "native_ax" });
+    const session1Id = controller.getState().sessionId;
+    const inflightCapture = controller.captureNativePoint({ x: 100, y: 100 });
+
+    await controller.discardSession();
+    await controller.startSession({ mode: "native_ax" });
+    const session2Id = controller.getState().sessionId;
+    expect(session2Id).not.toBe(session1Id);
+
+    resolveInspect({
+      found: true,
+      bounds: { x: 10, y: 20, width: 120, height: 32 },
+      appName: "StaleAppFromSession1",
+      windowTitle: "Stale",
+      role: "AXButton",
+      label: "Stale Button",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 1,
+    });
+
+    const staleRes = await inflightCapture;
+    expect(staleRes.ok).toBe(false);
+    expect(captureRegionAnchor).not.toHaveBeenCalled();
+    expect(controller.getState().sessionId).toBe(session2Id);
+    expect(controller.getState().steps).toHaveLength(0);
+
+    // 3) Stopped session also rejects attachPreviewView.
+    await controller.stopSession();
+    const stoppedAttach = await controller.attachPreviewView("p1");
+    expect(stoppedAttach.ok).toBe(false);
+    expect(preview.listenerCount("console-message")).toBe(0);
+
+    // 4) IPC schema validation rejects out-of-range coordinates, NUL bytes, and non-http(s) URLs.
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const cleanup = registerTeachTaskDesktopIpc({
+      handle: (channel, handler) => handlers.set(channel, handler),
+      sendToWindow: () => undefined,
+      ctx,
+      host: controller,
+    });
+
+    const capturePointHandler = handlers.get(
+      TEACH_TASK_IPC.captureNativePoint,
+    )!;
+    expect(() => capturePointHandler({ x: 1e300, y: -1e300 })).toThrow();
+    expect(() => capturePointHandler({ x: 100_001, y: 0 })).toThrow();
+
+    const manualStepHandler = handlers.get(TEACH_TASK_IPC.recordManualStep)!;
+    expect(() =>
+      manualStepHandler({
+        kind: "click",
+        targetLabel: "Bad\u0000Label",
+      }),
+    ).toThrow();
+    expect(() =>
+      manualStepHandler({
+        kind: "navigate",
+        targetLabel: "XSS",
+        url: "javascript:alert(1)",
+      }),
+    ).toThrow();
+    expect(() =>
+      manualStepHandler({
+        kind: "navigate",
+        targetLabel: "Local File",
+        url: "file:///etc/passwd",
+      }),
+    ).toThrow();
+
+    const startHandler = handlers.get(TEACH_TASK_IPC.startSession)!;
+    expect(() => startHandler({ initialUrl: "javascript:alert(1)" })).toThrow();
+
+    cleanup();
     await controller.stop();
   });
 });

@@ -263,7 +263,27 @@ export class RuntimeRecoveryCoordinator {
       }
       return;
     }
-    const mode = await this.hooks.resolveActivationMode();
+    let mode: "start" | "resume";
+    try {
+      mode = await this.hooks.resolveActivationMode();
+    } catch (error) {
+      if (
+        !this.hooks.canContinue() ||
+        this.hooks.isActivationCancelled(error)
+      ) {
+        return;
+      }
+      this.hooks.log("error", "runtime.recovery.resolve_mode_failed", {
+        error,
+      });
+      try {
+        await this.hooks.failQueuedRun(error);
+      } finally {
+        this.#recordTerminalFailure(error);
+        this.#resetAfterTerminalFailure();
+      }
+      return;
+    }
     const activationOptions = request.wakeLocalModel
       ? { wakeLocalModel: true as const }
       : undefined;
@@ -287,8 +307,16 @@ export class RuntimeRecoveryCoordinator {
           return;
         }
         if (error instanceof ContextRuntimeCleanupError) {
-          this.#recordTerminalFailure(error);
-          this.#resetAfterTerminalFailure();
+          this.hooks.log("error", "runtime.recovery.cleanup_failed", {
+            attempt,
+            error,
+          });
+          try {
+            await this.hooks.failQueuedRun(error);
+          } finally {
+            this.#recordTerminalFailure(error);
+            this.#resetAfterTerminalFailure();
+          }
           return;
         }
         this.hooks.log(

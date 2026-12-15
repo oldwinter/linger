@@ -45,6 +45,24 @@ type OpenKitchenCursor struct {
 
 const maxOpenKitchenPathLen = 96
 
+func formatOriginHostPort(scheme, host, port string) string {
+	if port == "" || port == "0" || (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		return host
+	}
+	return host + ":" + port
+}
+
+func truncateRunesWithEllipsis(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes-1]) + "\u2026"
+}
+
 var (
 	pageTitleLinePattern = regexp.MustCompile(`(?m)^- Page Title:\s*(.+)$`)
 	snapshotPasswordLine = regexp.MustCompile(`(?i)\b(?:type="password"|password\s+field|textbox\s+"[^"]*password[^"]*")`)
@@ -84,13 +102,8 @@ func SanitizeOpenKitchenDisplayURL(rawURL string) (displayURL string, domain str
 	if cleanPath == "/" {
 		cleanPath = ""
 	}
-	if len(cleanPath) > maxOpenKitchenPathLen {
-		cleanPath = cleanPath[:maxOpenKitchenPathLen-1] + "…"
-	}
-	hostPort := host
-	if port := parsed.Port(); port != "" && !((scheme == "http" && port == "80") || (scheme == "https" && port == "443")) {
-		hostPort = host + ":" + port
-	}
+	cleanPath = truncateRunesWithEllipsis(cleanPath, maxOpenKitchenPathLen)
+	hostPort := formatOriginHostPort(scheme, host, parsed.Port())
 	return scheme + "://" + hostPort + cleanPath, domain
 }
 
@@ -106,10 +119,7 @@ func extractPageURLAndTitle(text string) (rawURL string, title string) {
 		rawURL = strings.TrimSpace(match[1])
 	}
 	if match := pageTitleLinePattern.FindStringSubmatch(text); match != nil {
-		title = strings.TrimSpace(match[1])
-		if len(title) > 120 {
-			title = title[:119] + "…"
-		}
+		title = truncateRunesWithEllipsis(strings.TrimSpace(match[1]), 120)
 	}
 	return rawURL, title
 }
@@ -545,8 +555,5 @@ func cleanHumanElementLabel(raw string) string {
 	}
 	trimmed = strings.ReplaceAll(trimmed, "\n", " ")
 	trimmed = strings.Join(strings.Fields(trimmed), " ")
-	if len(trimmed) > 48 {
-		trimmed = trimmed[:47] + "…"
-	}
-	return trimmed
+	return truncateRunesWithEllipsis(trimmed, 48)
 }

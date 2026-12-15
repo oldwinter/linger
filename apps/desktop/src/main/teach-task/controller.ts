@@ -155,18 +155,38 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     return this.#recorder.getSnapshot();
   }
 
+  #isActiveRecordingSession(sessionId: string | null | undefined): boolean {
+    if (!sessionId) return false;
+    const snap = this.#recorder.getSnapshot();
+    return snap.status === "recording" && snap.sessionId === sessionId;
+  }
+
+  #isAttachableSession(sessionId?: string | null): boolean {
+    const snap = this.#recorder.getSnapshot();
+    if (snap.status !== "recording" && snap.status !== "paused") {
+      return false;
+    }
+    if (sessionId !== undefined && snap.sessionId !== sessionId) {
+      return false;
+    }
+    return true;
+  }
+
   async startSession(
     options: TeachTaskStartOptions = {},
   ): Promise<TeachTaskActionResult> {
     await this.#detachPreview();
     this.#lastPreviewAnchorAtMs = 0;
     const snapshot = this.#recorder.start(options);
+    const sessionId = snapshot.sessionId;
     if (options.mode !== "native_ax") {
-      await this.#tryAttachPreview(options.previewId);
+      await this.#tryAttachPreview(options.previewId, sessionId);
     }
     if (options.mode !== "isolated_browser") {
       const bridge = await this.#ensureNativeBridge();
-      void bridge?.warmup?.().catch(() => undefined);
+      if (this.#isActiveRecordingSession(sessionId)) {
+        void bridge?.warmup?.().catch(() => undefined);
+      }
     }
     return { ok: true, snapshot: this.#recorder.getSnapshot() ?? snapshot };
   }
@@ -183,7 +203,10 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       snapshot.attachedPreviewId &&
       !this.#attachedPreview
     ) {
-      await this.#tryAttachPreview(snapshot.attachedPreviewId);
+      await this.#tryAttachPreview(
+        snapshot.attachedPreviewId,
+        snapshot.sessionId,
+      );
     }
     return { ok: true, snapshot: this.#recorder.getSnapshot() };
   }
@@ -204,10 +227,22 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     previewId: string | null,
   ): Promise<TeachTaskActionResult> {
     await this.#detachPreview();
+    const current = this.#recorder.getSnapshot();
     if (!previewId) {
+      if (current.attachedPreviewId === null) {
+        return { ok: true, snapshot: current };
+      }
       return { ok: true, snapshot: this.#recorder.setAttachedPreview(null) };
     }
-    const attached = await this.#tryAttachPreview(previewId);
+    if (current.status !== "recording" && current.status !== "paused") {
+      return {
+        ok: false,
+        snapshot: current,
+        error:
+          "Recording session must be active or paused to attach a preview.",
+      };
+    }
+    const attached = await this.#tryAttachPreview(previewId, current.sessionId);
     return {
       ok: attached,
       snapshot: this.#recorder.getSnapshot(),
@@ -221,19 +256,27 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     point: TeachTaskNativePointInput,
   ): Promise<TeachTaskActionResult> {
     const current = this.#recorder.getSnapshot();
-    if (current.status !== "recording") {
+    if (current.status !== "recording" || !current.sessionId) {
       return {
         ok: false,
         snapshot: current,
         error: "Recording is not active.",
       };
     }
+    const expectedSessionId = current.sessionId;
 
     const bridge = await this.#ensureNativeBridge();
+    if (!this.#isActiveRecordingSession(expectedSessionId)) {
+      return {
+        ok: false,
+        snapshot: this.#recorder.getSnapshot(),
+        error: "Recording session is no longer active.",
+      };
+    }
     if (!bridge) {
       return {
         ok: false,
-        snapshot: current,
+        snapshot: this.#recorder.getSnapshot(),
         error: "Native accessibility pickup is unavailable on this computer.",
       };
     }
@@ -245,6 +288,14 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
         excludePid: this.#options.nativeBridgeOptions?.excludePid,
       })
       .catch(() => null);
+
+    if (!this.#isActiveRecordingSession(expectedSessionId)) {
+      return {
+        ok: false,
+        snapshot: this.#recorder.getSnapshot(),
+        error: "Recording session is no longer active.",
+      };
+    }
 
     if (!inspected || !inspected.found) {
       return {
@@ -271,14 +322,6 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       windowTitle: inspected.windowTitle,
     });
 
-    if (this.#recorder.getSnapshot().status !== "recording") {
-      return {
-        ok: false,
-        snapshot: this.#recorder.getSnapshot(),
-        error: "Recording is not active.",
-      };
-    }
-
     let screenshotAnchor: TeachTaskScreenshotAnchor | undefined;
     if (
       !maskReason &&
@@ -288,6 +331,14 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       screenshotAnchor = await this.#options
         .captureRegionAnchor(inspected.bounds)
         .catch(() => undefined);
+    }
+
+    if (!this.#isActiveRecordingSession(expectedSessionId)) {
+      return {
+        ok: false,
+        snapshot: this.#recorder.getSnapshot(),
+        error: "Recording session is no longer active.",
+      };
     }
 
     const snapshot = this.#recorder.appendStep({
@@ -363,7 +414,13 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     return undefined;
   }
 
-  async #tryAttachPreview(previewId?: string): Promise<boolean> {
+  async #tryAttachPreview(
+    previewId?: string,
+    expectedSessionId?: string | null,
+  ): Promise<boolean> {
+    if (!this.#isAttachableSession(expectedSessionId)) {
+      return false;
+    }
     const host = this.#resolvePreviewHost();
     const target = host?.getPreviewWebContents(previewId);
     if (!target || target.webContents.isDestroyed()) {
@@ -473,12 +530,18 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
   async #capturePreviewAnchor(
     contents: PreviewWebContentsLike,
     context: {
+      readonly expectedSessionId?: string | null;
       readonly url?: string;
       readonly windowTitle?: string;
       readonly pageHasPasswordInput?: boolean;
     } = {},
   ): Promise<TeachTaskScreenshotAnchor | undefined> {
-    if (this.#recorder.getSnapshot().status !== "recording") {
+    const stillActive = (): boolean =>
+      context.expectedSessionId !== undefined
+        ? this.#isActiveRecordingSession(context.expectedSessionId)
+        : this.#recorder.getSnapshot().status === "recording";
+
+    if (!stillActive()) {
       return undefined;
     }
     if (contents.isDestroyed() || typeof contents.capturePage !== "function") {
@@ -495,10 +558,7 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     if (await this.#pageHasPasswordInput(contents)) {
       return undefined;
     }
-    if (
-      this.#recorder.getSnapshot().status !== "recording" ||
-      contents.isDestroyed()
-    ) {
+    if (!stillActive() || contents.isDestroyed()) {
       return undefined;
     }
     const now = this.#now();
@@ -508,6 +568,7 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     this.#lastPreviewAnchorAtMs = now;
     try {
       const image = await contents.capturePage();
+      if (!stillActive()) return undefined;
       if (!image || image.isEmpty?.()) return undefined;
       const size = image.getSize();
       if (size.width <= 0 || size.height <= 0) return undefined;
@@ -533,9 +594,11 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     url: string,
     title?: string,
   ): Promise<void> {
-    if (this.#recorder.getSnapshot().status !== "recording") {
+    const initial = this.#recorder.getSnapshot();
+    if (initial.status !== "recording" || !initial.sessionId) {
       return;
     }
+    const expectedSessionId = initial.sessionId;
     const safeUrl = scrubTeachTaskUrl(url);
     const maskReason = classifyFieldMaskReason({
       appName: "Isolated Browser",
@@ -547,10 +610,11 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       maskReason || sensitiveAuthPage
         ? undefined
         : await this.#capturePreviewAnchor(contents, {
+            expectedSessionId,
             url,
             windowTitle: title,
           });
-    if (this.#recorder.getSnapshot().status !== "recording") {
+    if (!this.#isActiveRecordingSession(expectedSessionId)) {
       return;
     }
     this.#recorder.appendStep({
@@ -568,9 +632,11 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     contents: PreviewWebContentsLike,
     event: NonNullable<ReturnType<typeof parseBrowserDomHookMessage>>,
   ): Promise<void> {
-    if (this.#recorder.getSnapshot().status !== "recording") {
+    const initial = this.#recorder.getSnapshot();
+    if (initial.status !== "recording" || !initial.sessionId) {
       return;
     }
+    const expectedSessionId = initial.sessionId;
     const maskReason = classifyFieldMaskReason({
       appName: "Isolated Browser",
       windowTitle: event.windowTitle,
@@ -597,11 +663,12 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       sensitiveAuthPage
         ? undefined
         : await this.#capturePreviewAnchor(contents, {
+            expectedSessionId,
             url: event.url,
             windowTitle: event.windowTitle,
             pageHasPasswordInput: event.pageHasPasswordInput,
           });
-    if (this.#recorder.getSnapshot().status !== "recording") {
+    if (!this.#isActiveRecordingSession(expectedSessionId)) {
       return;
     }
 

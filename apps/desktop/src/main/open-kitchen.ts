@@ -43,7 +43,7 @@ const VALID_BLOCKERS = new Set<OpenKitchenBlockerKind>([
 
 const SSE_RECONNECT_BASE_MS = 1_500;
 const SSE_RECONNECT_MAX_MS = 15_000;
-const SSE_MAX_BUFFER_BYTES = 1024 * 1024;
+const SSE_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 
 export interface OpenKitchenBridgeOptions {
   readonly requestDaemon: DaemonControlRequester;
@@ -251,6 +251,8 @@ export class OpenKitchenBridge {
   #sseDeliver: ((snapshot: OpenKitchenSnapshot) => boolean) | undefined;
   #sseActive = false;
   #sseAttempt = 0;
+  #sseBlockSeq = 0;
+  #sseDeliveredSeq = 0;
 
   constructor(options: OpenKitchenBridgeOptions) {
     this.#options = options;
@@ -438,6 +440,8 @@ export class OpenKitchenBridge {
   stopEventStream(): void {
     this.#sseActive = false;
     this.#sseDeliver = undefined;
+    this.#sseBlockSeq += 1;
+    this.#sseDeliveredSeq = this.#sseBlockSeq;
     if (this.#sseReconnectTimer) {
       clearTimeout(this.#sseReconnectTimer);
       this.#sseReconnectTimer = undefined;
@@ -481,6 +485,9 @@ export class OpenKitchenBridge {
           buffer += chunk;
           if (buffer.length > SSE_MAX_BUFFER_BYTES) {
             buffer = "";
+            if (this.#sseRequest === req) this.#sseRequest = undefined;
+            req.destroy();
+            this.#scheduleReconnect();
             return;
           }
           let sepIdx = buffer.indexOf("\n\n");
@@ -524,8 +531,11 @@ export class OpenKitchenBridge {
     } catch {
       return;
     }
+    const seq = ++this.#sseBlockSeq;
     void this.#enrichment().then((enrichment) => {
       if (!this.#sseActive || !this.#sseDeliver) return;
+      if (seq < this.#sseDeliveredSeq) return;
+      this.#sseDeliveredSeq = seq;
       const snapshot = normalizeOpenKitchenSnapshot(parsed, enrichment);
       this.#sseDeliver(snapshot);
     });

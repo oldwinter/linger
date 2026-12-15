@@ -178,6 +178,7 @@ export function registerLocalVaultsIpcHandlers(
     sendToWindow,
     rejectForbiddenKeys,
     host.openKitchen,
+    getWebContents,
   );
 }
 

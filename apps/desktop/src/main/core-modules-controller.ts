@@ -48,6 +48,9 @@ export interface CoreModulesTargets {
     setModuleSuspended(suspended: boolean): void;
     isRunning(): boolean;
   };
+  readonly externalConnectors?: {
+    isRunning(): boolean;
+  };
   readonly daemon?: {
     setRuntimeModule(
       moduleId: string,
@@ -103,6 +106,7 @@ export class CoreModulesController implements Module {
   #ctx: ModuleContext | undefined;
   #updatedAt: string | undefined;
   #syncError: string | undefined;
+  #externalConnectorsActive = false;
   #unsubscribeAirgap: (() => void) | undefined;
   #syncChain: Promise<unknown> = Promise.resolve();
 
@@ -144,8 +148,16 @@ export class CoreModulesController implements Module {
     }
 
     this.#unsubscribeAirgap = ctx.bus.on("airgap.changed", () => {
-      ctx.bus.emit("core-modules.changed");
+      if (isDesktopAirgapEnabled()) {
+        this.#externalConnectorsActive = false;
+        ctx.bus.emit("core-modules.changed");
+      } else {
+        ctx.bus.emit("core-modules.changed");
+        void this.refreshExternalConnectorsStatus();
+      }
     });
+
+    void this.refreshExternalConnectorsStatus();
   }
 
   async stop(): Promise<void> {
@@ -218,6 +230,13 @@ export class CoreModulesController implements Module {
       this.#persist();
       await this.#applyModuleLifecycle(moduleId, enabled);
       await this.#syncTeamHubRuntimeModules();
+      if (moduleId === "external-connectors") {
+        if (!enabled) {
+          this.#externalConnectorsActive = false;
+        } else {
+          await this.refreshExternalConnectorsStatus();
+        }
+      }
       this.#ctx?.bus.emit("core-modules.changed");
       return this.getState();
     });
@@ -235,6 +254,7 @@ export class CoreModulesController implements Module {
         await this.#applyModuleLifecycle(id, true);
       }
       await this.#syncTeamHubRuntimeModules();
+      await this.refreshExternalConnectorsStatus();
       this.#ctx?.bus.emit("core-modules.changed");
       return this.getState();
     });
@@ -348,6 +368,107 @@ export class CoreModulesController implements Module {
     }
   }
 
+  /**
+   * Probes TeamHub's session-authenticated IM channels and external connections
+   * so the "External Connectors & IM Channels" module status reflects active
+   * WeChat / Telegram / Discord / Feishu bindings and third-party connectors
+   * across all platforms rather than relying solely on macOS iMessage.
+   */
+  async refreshExternalConnectorsStatus(): Promise<boolean> {
+    const updateActive = (next: boolean): boolean => {
+      if (this.#externalConnectorsActive !== next) {
+        this.#externalConnectorsActive = next;
+        this.#ctx?.bus.emit("core-modules.changed");
+      }
+      return next;
+    };
+
+    if (
+      isDesktopAirgapEnabled() ||
+      this.#disabled.has("external-connectors") ||
+      !this.#options.resolveSessionCookie
+    ) {
+      return updateActive(false);
+    }
+
+    const serverUrl = this.#resolveServerUrl();
+    if (!serverUrl || !isAirgapPermittedUrl(serverUrl)) {
+      return updateActive(false);
+    }
+
+    const cookie = await this.#options
+      .resolveSessionCookie(serverUrl)
+      .catch(() => undefined);
+    if (!cookie) {
+      return updateActive(false);
+    }
+
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      Cookie: cookie,
+    };
+    const fetchFn = this.#options.fetchImpl ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2_000);
+    timer.unref?.();
+
+    try {
+      const [channelsRes, connectionsRes] = await Promise.allSettled([
+        fetchFn(new URL("/v0/channels", serverUrl).toString(), {
+          method: "GET",
+          headers,
+          signal: controller.signal,
+        }),
+        fetchFn(new URL("/v0/external-connections", serverUrl).toString(), {
+          method: "GET",
+          headers,
+          signal: controller.signal,
+        }),
+      ]);
+
+      let active = false;
+      if (channelsRes.status === "fulfilled" && channelsRes.value.ok) {
+        const data = (await channelsRes.value.json().catch(() => null)) as {
+          bindings?: Array<{ enabled?: boolean; runtime_status?: string }>;
+        } | null;
+        if (
+          Array.isArray(data?.bindings) &&
+          data.bindings.some(
+            (b) =>
+              b?.enabled === true &&
+              (b.runtime_status === "connected" ||
+                b.runtime_status === "starting" ||
+                b.runtime_status === "running"),
+          )
+        ) {
+          active = true;
+        }
+      }
+
+      if (
+        !active &&
+        connectionsRes.status === "fulfilled" &&
+        connectionsRes.value.ok
+      ) {
+        const data = (await connectionsRes.value.json().catch(() => null)) as {
+          connections?: Array<{ status?: string }>;
+        } | null;
+        if (
+          Array.isArray(data?.connections) &&
+          data.connections.some((c) => c?.status === "active")
+        ) {
+          active = true;
+        }
+      }
+
+      return updateActive(active);
+    } catch {
+      return this.#externalConnectorsActive;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   #computeActiveStatus(
     moduleId: CoreModuleId,
     targets: CoreModulesTargets,
@@ -368,7 +489,11 @@ export class CoreModulesController implements Module {
           ? "running"
           : "standby";
       case "external-connectors":
-        return targets.imessage?.isRunning() ? "running" : "standby";
+        return targets.imessage?.isRunning() ||
+          targets.externalConnectors?.isRunning() ||
+          this.#externalConnectorsActive
+          ? "running"
+          : "standby";
       case "voice-transcription":
         return targets.windowManager?.hasVoiceWindow() ? "running" : "standby";
       default:

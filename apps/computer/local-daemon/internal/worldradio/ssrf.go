@@ -32,13 +32,16 @@ var (
 	ErrSSRFBlocked = errors.New("radio stream target blocked by SSRF public-IP policy")
 	// ErrTooManyRedirects indicates upstream redirects exceeded the configured hop limit.
 	ErrTooManyRedirects = errors.New("too many radio stream redirects")
+
+	tunFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
 )
 
 type netIPLookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
 // SSRFClientOptions configures the SSRF-hardened upstream HTTP client.
-// Leave DialContext, LookupNetIP, and ValidateAddr nil in production to
-// enforce strict netguard.IsPublicIP checks on every dial and redirect hop.
+// Leave DialContext, LookupNetIP, ValidateAddr, and HasTUNFakeIPInterface nil
+// in production to enforce strict netguard.IsPublicIP checks (plus narrow
+// active-TUN Fake-IP support for public domains) on every dial and redirect hop.
 type SSRFClientOptions struct {
 	DialTimeout           time.Duration
 	ResponseHeaderTimeout time.Duration
@@ -46,9 +49,10 @@ type SSRFClientOptions struct {
 	AirGap                AirGapChecker
 
 	// Test hooks for loopback httptest.Server coverage without weakening production defaults.
-	DialContext  func(ctx context.Context, network, address string) (net.Conn, error)
-	LookupNetIP  netIPLookupFunc
-	ValidateAddr func(addr netip.Addr) error
+	DialContext           func(ctx context.Context, network, address string) (net.Conn, error)
+	LookupNetIP           netIPLookupFunc
+	ValidateAddr          func(addr netip.Addr) error
+	HasTUNFakeIPInterface func() bool
 }
 
 // UpstreamGuard validates radio stream URLs and constructs SSRF-hardened HTTP
@@ -61,6 +65,7 @@ type UpstreamGuard struct {
 	dialContextOverride   func(ctx context.Context, network, address string) (net.Conn, error)
 	lookupNetIP           netIPLookupFunc
 	validateAddr          func(addr netip.Addr) error
+	hasTUNFakeIPInterface func() bool
 }
 
 // NewUpstreamGuard constructs a fail-closed public-IP UpstreamGuard.
@@ -81,6 +86,10 @@ func NewUpstreamGuard(opts SSRFClientOptions) *UpstreamGuard {
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupNetIP
 	}
+	hasTUN := opts.HasTUNFakeIPInterface
+	if hasTUN == nil {
+		hasTUN = hasActiveTUNFakeIPInterface
+	}
 	return &UpstreamGuard{
 		dialTimeout:           dialTimeout,
 		responseHeaderTimeout: headerTimeout,
@@ -89,6 +98,7 @@ func NewUpstreamGuard(opts SSRFClientOptions) *UpstreamGuard {
 		dialContextOverride:   opts.DialContext,
 		lookupNetIP:           lookup,
 		validateAddr:          opts.ValidateAddr,
+		hasTUNFakeIPInterface: hasTUN,
 	}
 }
 
@@ -176,13 +186,7 @@ func (g *UpstreamGuard) dialContext() func(ctx context.Context, network, address
 		KeepAlive: 30 * time.Second,
 	}
 	if g.validateAddr == nil {
-		baseDialer.Control = func(_, address string, _ syscall.RawConn) error {
-			addrPort, err := netip.ParseAddrPort(address)
-			if err != nil {
-				return fmt.Errorf("%w: invalid socket address", ErrSSRFBlocked)
-			}
-			return validatePublicIP(addrPort.Addr())
-		}
+		baseDialer.Control = dialControlForAllowedFakeIPs(nil)
 	}
 
 	rawDial := baseDialer.DialContext
@@ -219,16 +223,49 @@ func (g *UpstreamGuard) dialContext() func(ctx context.Context, network, address
 		if len(ips) == 0 {
 			return nil, fmt.Errorf("%w: no IP addresses resolved for %s", ErrSSRFBlocked, host)
 		}
+		var checkedTUN, tunActive bool
+		hasTUN := func() bool {
+			if !checkedTUN {
+				checkedTUN = true
+				tunActive = g.hasTUNFakeIPInterface()
+			}
+			return tunActive
+		}
+
 		validated := make([]netip.Addr, 0, len(ips))
+		var allowedFakeIPs map[netip.Addr]struct{}
 		for _, ip := range ips {
 			if err := g.checkResolvedIP(ip); err != nil {
+				// Narrow TUN Fake-IP allowance: only for public hostnames resolved via
+				// DNS when this host has an UP non-loopback 198.18.0.0/15 interface and
+				// Air-Gap mode is disabled.
+				if g.validateAddr == nil && isTUNFakeIP(ip) && hasTUN() {
+					unmapped := ip.Unmap()
+					if allowedFakeIPs == nil {
+						allowedFakeIPs = make(map[netip.Addr]struct{}, len(ips))
+					}
+					allowedFakeIPs[unmapped] = struct{}{}
+					validated = append(validated, unmapped)
+					continue
+				}
 				return nil, err
 			}
 			validated = append(validated, ip.Unmap())
 		}
+
+		dialFn := rawDial
+		if g.dialContextOverride == nil && g.validateAddr == nil && len(allowedFakeIPs) > 0 {
+			perDial := &net.Dialer{
+				Timeout:   g.dialTimeout,
+				KeepAlive: 30 * time.Second,
+				Control:   dialControlForAllowedFakeIPs(allowedFakeIPs),
+			}
+			dialFn = perDial.DialContext
+		}
+
 		var lastErr error
 		for _, ip := range netaddr.PreferIPv4(validated) {
-			conn, dialErr := rawDial(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -236,6 +273,69 @@ func (g *UpstreamGuard) dialContext() func(ctx context.Context, network, address
 		}
 		return nil, lastErr
 	}
+}
+
+func dialControlForAllowedFakeIPs(allowedFakeIPs map[netip.Addr]struct{}) func(string, string, syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		addrPort, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return fmt.Errorf("%w: invalid socket address", ErrSSRFBlocked)
+		}
+		addr := addrPort.Addr()
+		if err := validatePublicIP(addr); err != nil {
+			if len(allowedFakeIPs) > 0 && isTUNFakeIP(addr) {
+				if _, ok := allowedFakeIPs[addr.Unmap()]; ok {
+					return nil
+				}
+			}
+			return err
+		}
+		return nil
+	}
+}
+
+func isTUNFakeIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	unmapped := addr.Unmap()
+	return unmapped.Is4() && tunFakeIPPrefix.Contains(unmapped)
+}
+
+// hasActiveTUNFakeIPInterface reports whether this machine currently has an UP,
+// non-loopback network interface holding an address in 198.18.0.0/15 (Clash /
+// FlClash / Mihomo / Surge TUN Fake-IP pool) using Go stdlib with zero
+// subprocesses.
+func hasActiveTUNFakeIPInterface() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, rawAddr := range addrs {
+			var ip net.IP
+			switch v := rawAddr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil {
+				continue
+			}
+			if addr, ok := netip.AddrFromSlice(ip); ok && isTUNFakeIP(addr) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *UpstreamGuard) checkResolvedIP(ip netip.Addr) error {

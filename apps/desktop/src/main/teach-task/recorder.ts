@@ -281,14 +281,22 @@ export class TeachTaskRecorder {
       nowMs - last.timestampMs <= INPUT_COALESCE_WINDOW_MS
     ) {
       const mergedMasked = last.masked || sanitized.masked;
+      const isMaskedInputKind = (
+        kind: TeachTaskRecordedStep["inputKind"],
+      ): boolean => kind === "secret_masked" || kind === "otp_masked";
+      const mergedInputKind = mergedMasked
+        ? isMaskedInputKind(sanitized.inputKind)
+          ? sanitized.inputKind
+          : isMaskedInputKind(last.inputKind)
+            ? last.inputKind
+            : "secret_masked"
+        : sanitized.inputKind;
       const mergedFlags = new Set([...last.riskFlags, ...sanitized.riskFlags]);
       this.#steps[this.#steps.length - 1] = {
         ...last,
         timestampMs: nowMs,
         elapsedMs,
-        inputKind: mergedMasked
-          ? (sanitized.inputKind ?? last.inputKind)
-          : sanitized.inputKind,
+        inputKind: mergedInputKind,
         valueSummary: mergedMasked
           ? sanitized.masked
             ? sanitized.valueSummary
