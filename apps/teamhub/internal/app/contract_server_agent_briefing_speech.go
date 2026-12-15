@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
@@ -205,6 +206,10 @@ func (a *App) actAgentBriefingAsr(c *gin.Context) {
 		KeepLoadedSeconds: req.KeepLoadedSeconds,
 		Language:          req.Language,
 		IncludeGpuEngine:  req.IncludeGpuEngine,
+	}
+	if !validBriefingSpeechStrings(req.OperationId, req.ModelId, req.Language, req.Rationale) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Local ASR action contains disallowed NUL bytes or invalid UTF-8")
+		return
 	}
 	if !validLocalSpeechAction(pubReq) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Local ASR action parameters are invalid")
@@ -406,6 +411,10 @@ func (a *App) actAgentBriefingTts(c *gin.Context) {
 		KeepLoadedSeconds: req.KeepLoadedSeconds,
 		Language:          req.Language,
 		IncludeGpuEngine:  req.IncludeGpuEngine,
+	}
+	if !validBriefingSpeechStrings(req.OperationId, req.ModelId, req.Voice, req.Language, req.Rationale) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Local TTS action contains disallowed NUL bytes or invalid UTF-8")
+		return
 	}
 	if !validLocalTtsAction(pubReq) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Local TTS action parameters are invalid")
@@ -879,4 +888,16 @@ func projectAgentBriefingTtsStatus(view httpapi.LocalTtsView) teamhubagentapi.Ag
 		}
 	}
 	return out
+}
+
+func validBriefingSpeechStrings(values ...*string) bool {
+	for _, ptr := range values {
+		if ptr == nil {
+			continue
+		}
+		if !utf8.ValidString(*ptr) || strings.ContainsRune(*ptr, 0) {
+			return false
+		}
+	}
+	return true
 }

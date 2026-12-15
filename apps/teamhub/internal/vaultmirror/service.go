@@ -1075,7 +1075,11 @@ func (s *Service) renderWorkspace(ws WorkspaceSnapshotData) (map[string]Rendered
 	}
 
 	// profile/style-profile.md (owner-local writing style profile, zero SQL migrations)
-	if styleBody, styleUpdated, hasStyle := s.loadStyleProfileLocked(ws.Owner); hasStyle {
+	styleBody, styleUpdated, hasStyle, styleErr := s.loadStyleProfileLocked(ws.Owner)
+	if styleErr != nil {
+		return nil, nil, nil, styleErr
+	}
+	if hasStyle {
 		styleDoc, err := RenderStyleProfile(ws.Owner.OwnerActorID, styleBody, styleUpdated)
 		if err != nil {
 			return nil, nil, nil, err

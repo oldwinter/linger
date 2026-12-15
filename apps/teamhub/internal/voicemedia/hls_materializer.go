@@ -102,9 +102,6 @@ func runBoundedStdout(ctx context.Context, fallbackTimeout time.Duration, maxStd
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
-// FFmpeg 6 defaults to one demuxed packet, causing excessive thread handoffs on long audio.
-const voiceMediaPacketQueueSize = "1024"
-
 const salvagedPlaylistSuffix = "#salvaged"
 
 var segmentIndexPattern = regexp.MustCompile(`(?:^|[-_/])(\d+)\.(?:aac|ts)$`)
@@ -496,7 +493,7 @@ func (m *HLSMaterializer) joinSegments(
 	}
 	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
 		"-hide_banner", "-loglevel", "error", "-y",
-		"-thread_queue_size", voiceMediaPacketQueueSize, "-f", inputFormat, "-i", transportPath,
+		"-f", inputFormat, "-i", transportPath,
 		"-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart", outputPath,
 	); commandErr != nil {
 		return fmt.Errorf("materialize LiveKit voice media: %w: %s", commandErr, strings.TrimSpace(string(output)))
@@ -550,7 +547,7 @@ func (m *HLSMaterializer) excludeMediaRanges(ctx context.Context, inputPath, tem
 	}
 	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
 		"-hide_banner", "-loglevel", "error", "-y",
-		"-thread_queue_size", voiceMediaPacketQueueSize, "-i", inputPath, "-map", "0:a:0", "-c:a", "copy", "-bsf:a", bitstream,
+		"-i", inputPath, "-map", "0:a:0", "-c:a", "copy", "-bsf:a", bitstream,
 		"-movflags", "+faststart", outputPath,
 	); commandErr != nil {
 		return "", fmt.Errorf("exclude Voice media audio: %w: %s", commandErr, strings.TrimSpace(string(output)))
@@ -577,7 +574,7 @@ func (m *HLSMaterializer) trimToRange(
 	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-ss", fmt.Sprintf("%.3f", float64(startMS)/1000),
-		"-thread_queue_size", voiceMediaPacketQueueSize, "-i", joinedPath, "-t", fmt.Sprintf("%.3f", float64(durationMS)/1000),
+		"-i", joinedPath, "-t", fmt.Sprintf("%.3f", float64(durationMS)/1000),
 		"-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart", outputPath,
 	); commandErr != nil {
 		return "", fmt.Errorf("trim LiveKit voice media: %w: %s", commandErr, strings.TrimSpace(string(output)))

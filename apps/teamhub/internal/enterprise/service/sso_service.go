@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/account"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
@@ -123,8 +125,28 @@ func (s *Service) CreateSSOProvider(ctx context.Context, tenantID string, in Cre
 		return SSOProvider{}, fmt.Errorf("%w: slug must match ^[a-z0-9][a-z0-9_-]{1,62}$", ErrInvalidInput)
 	}
 	displayName := strings.TrimSpace(in.DisplayName)
-	if displayName == "" || len([]rune(displayName)) > 120 {
-		return SSOProvider{}, fmt.Errorf("%w: display_name must be 1..120 characters", ErrInvalidInput)
+	if displayName == "" || len([]rune(displayName)) > 120 || !isValidEnterpriseText(displayName) {
+		return SSOProvider{}, fmt.Errorf("%w: display_name must be 1..120 valid UTF-8 characters without NUL bytes", ErrInvalidInput)
+	}
+	if err := validateEnterpriseStrings(
+		in.IssuerURL, in.AuthorizationEndpoint, in.TokenEndpoint,
+		in.UserinfoEndpoint, in.JWKSUri, in.ClientID, in.ClientSecret, in.RoleClaimName,
+	); err != nil {
+		return SSOProvider{}, err
+	}
+	if err := validateEnterpriseStrings(in.Scopes...); err != nil {
+		return SSOProvider{}, err
+	}
+	if err := validateEnterpriseStrings(in.AllowedEmailDomains...); err != nil {
+		return SSOProvider{}, err
+	}
+	for k, v := range in.RoleMapping {
+		if err := validateEnterpriseStrings(k, v); err != nil {
+			return SSOProvider{}, err
+		}
+	}
+	if err := validateEnterpriseJSONValues(in.ExtraConfig); err != nil {
+		return SSOProvider{}, err
 	}
 	protocol := strings.TrimSpace(in.Protocol)
 	switch protocol {
@@ -230,6 +252,9 @@ func (s *Service) UpdateSSOProvider(ctx context.Context, tenantID, providerID st
 	if err := decision.CheckAction(license.ActionAdminWrite); err != nil {
 		return SSOProvider{}, mapLicenseActionError(err)
 	}
+	if !isValidEnterpriseText(providerID) {
+		return SSOProvider{}, fmt.Errorf("%w: provider_id contains invalid characters", ErrInvalidInput)
+	}
 	cur, err := s.repo.GetSSOProviderByID(ctx, org.ID, providerID)
 	if err != nil {
 		return SSOProvider{}, err
@@ -244,10 +269,40 @@ func (s *Service) UpdateSSOProvider(ctx context.Context, tenantID, providerID st
 
 	if in.DisplayName != nil {
 		name := strings.TrimSpace(*in.DisplayName)
-		if name == "" || len([]rune(name)) > 120 {
-			return SSOProvider{}, fmt.Errorf("%w: display_name must be 1..120 characters", ErrInvalidInput)
+		if name == "" || len([]rune(name)) > 120 || !isValidEnterpriseText(name) {
+			return SSOProvider{}, fmt.Errorf("%w: display_name must be 1..120 valid UTF-8 characters without NUL bytes", ErrInvalidInput)
 		}
 		cur.DisplayName = name
+	}
+	for _, opt := range []*string{
+		in.IssuerURL, in.AuthorizationEndpoint, in.TokenEndpoint,
+		in.UserinfoEndpoint, in.JWKSUri, in.ClientID, in.ClientSecret, in.RoleClaimName,
+	} {
+		if opt != nil && !isValidEnterpriseText(*opt) {
+			return SSOProvider{}, fmt.Errorf("%w: SSO provider fields cannot contain NUL bytes or invalid UTF-8", ErrInvalidInput)
+		}
+	}
+	if in.Scopes != nil {
+		if err := validateEnterpriseStrings(*in.Scopes...); err != nil {
+			return SSOProvider{}, err
+		}
+	}
+	if in.AllowedEmailDomains != nil {
+		if err := validateEnterpriseStrings(*in.AllowedEmailDomains...); err != nil {
+			return SSOProvider{}, err
+		}
+	}
+	if in.RoleMapping != nil {
+		for k, v := range *in.RoleMapping {
+			if err := validateEnterpriseStrings(k, v); err != nil {
+				return SSOProvider{}, err
+			}
+		}
+	}
+	if in.ExtraConfig != nil {
+		if err := validateEnterpriseJSONValues(*in.ExtraConfig); err != nil {
+			return SSOProvider{}, err
+		}
 	}
 	if in.Enabled != nil {
 		cur.Enabled = *in.Enabled
@@ -341,6 +396,9 @@ func (s *Service) UpdateSSOProvider(ctx context.Context, tenantID, providerID st
 
 // DeleteSSOProvider deletes an enterprise SSO provider.
 func (s *Service) DeleteSSOProvider(ctx context.Context, tenantID, providerID string, actor AuditActor) error {
+	if !isValidEnterpriseText(providerID) {
+		return fmt.Errorf("%w: provider_id contains invalid characters", ErrInvalidInput)
+	}
 	org, err := s.EnsureOrganization(ctx, tenantID)
 	if err != nil {
 		return err
@@ -376,6 +434,9 @@ func (s *Service) DeleteSSOProvider(ctx context.Context, tenantID, providerID st
 // StartOIDCLogin initiates an OIDC PKCE S256 login flow, storing encrypted
 // PKCE verifier and binding cookie digest in enterprise_oidc_states.
 func (s *Service) StartOIDCLogin(ctx context.Context, in StartOIDCLoginInput) (StartOIDCLoginResult, error) {
+	if err := validateEnterpriseStrings(in.ProviderSlugOrID, in.RedirectURI, in.PostLoginPath, in.ClientIP); err != nil {
+		return StartOIDCLoginResult{}, err
+	}
 	provider, err := s.resolveEnabledSSOProvider(ctx, in.ProviderSlugOrID)
 	if err != nil {
 		return StartOIDCLoginResult{}, err
@@ -459,6 +520,9 @@ func (s *Service) StartOIDCLogin(ctx context.Context, in StartOIDCLoginInput) (S
 // seat-cap policies, provisions or updates the member, and issues a TeamHub
 // auth_sessions cookie token.
 func (s *Service) CompleteOIDCCallback(ctx context.Context, in CompleteOIDCCallbackInput) (AuthSessionResult, error) {
+	if err := validateEnterpriseStrings(in.ProviderSlugOrID, in.State, in.Code, in.Error, in.ErrorDescription, in.ClientIP, in.UserAgent); err != nil {
+		return AuthSessionResult{}, err
+	}
 	provider, err := s.resolveEnabledSSOProvider(ctx, in.ProviderSlugOrID)
 	if err != nil {
 		return AuthSessionResult{}, err
@@ -669,7 +733,7 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, in CompleteOIDCCallb
 		return AuthSessionResult{}, err
 	}
 	res.RawToken = rawSessionToken
-	res.PostLoginPath = stateRow.PostLoginPath
+	res.PostLoginPath = sanitizePostLoginPath(stateRow.PostLoginPath)
 	return res, nil
 }
 
@@ -802,12 +866,64 @@ func sanitizeRoleMapping(in map[string]string) map[string]string {
 	return out
 }
 
+func isValidEnterpriseText(raw string) bool {
+	return utf8.ValidString(raw) && !strings.ContainsRune(raw, 0)
+}
+
+func validateEnterpriseStrings(values ...string) error {
+	for _, val := range values {
+		if !isValidEnterpriseText(val) {
+			return fmt.Errorf("%w: input contains invalid UTF-8 or NUL byte", ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
+func validateEnterpriseJSONValues(val any) error {
+	switch typed := val.(type) {
+	case string:
+		if !isValidEnterpriseText(typed) {
+			return fmt.Errorf("%w: metadata contains invalid UTF-8 or NUL byte", ErrInvalidInput)
+		}
+	case []string:
+		return validateEnterpriseStrings(typed...)
+	case []any:
+		for _, item := range typed {
+			if err := validateEnterpriseJSONValues(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for k, v := range typed {
+			if !isValidEnterpriseText(k) {
+				return fmt.Errorf("%w: metadata key contains invalid UTF-8 or NUL byte", ErrInvalidInput)
+			}
+			if err := validateEnterpriseJSONValues(v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func sanitizePostLoginPath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") || strings.ContainsAny(trimmed, "\r\n\\") {
+	if trimmed == "" || len(trimmed) > 1024 || !utf8.ValidString(trimmed) {
 		return "/"
 	}
-	if len(trimmed) > 1024 {
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\\' {
+			return "/"
+		}
+	}
+	if !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") {
+		return "/"
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil {
+		return "/"
+	}
+	if !strings.HasPrefix(parsed.Path, "/") || strings.HasPrefix(parsed.Path, "//") {
 		return "/"
 	}
 	return trimmed

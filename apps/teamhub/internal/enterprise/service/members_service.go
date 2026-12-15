@@ -28,6 +28,9 @@ type MemberListResult struct {
 
 // ListMembers lists memberships in tenantID with optional status/role filters.
 func (s *Service) ListMembers(ctx context.Context, tenantID, statusFilter, roleFilter string, limit, offset int) (MemberListResult, error) {
+	if err := validateEnterpriseStrings(statusFilter, roleFilter); err != nil {
+		return MemberListResult{}, err
+	}
 	org, err := s.EnsureOrganization(ctx, tenantID)
 	if err != nil {
 		return MemberListResult{}, err
@@ -78,6 +81,12 @@ type UpdateMemberInput struct {
 // department with license check, role hierarchy guard, last-owner protection,
 // seat-cap enforcement, and tamper-evident audit logging.
 func (s *Service) UpdateMember(ctx context.Context, tenantID, memberID string, in UpdateMemberInput, actor AuditActor) (Member, error) {
+	if !isValidEnterpriseText(memberID) {
+		return Member{}, fmt.Errorf("%w: member_id contains invalid characters", ErrInvalidInput)
+	}
+	if in.Department != nil && !isValidEnterpriseText(*in.Department) {
+		return Member{}, fmt.Errorf("%w: department contains invalid UTF-8 or NUL byte", ErrInvalidInput)
+	}
 	org, err := s.EnsureOrganization(ctx, tenantID)
 	if err != nil {
 		return Member{}, err
@@ -216,6 +225,9 @@ func (s *Service) UpdateMember(ctx context.Context, tenantID, memberID string, i
 // member.offboarded in the hash-chained audit log), then notifies the SSE
 // broker to immediately sever active event streams.
 func (s *Service) OffboardMember(ctx context.Context, tenantID, memberID, reason string, actor AuditActor) (OffboardResult, error) {
+	if err := validateEnterpriseStrings(memberID, reason); err != nil {
+		return OffboardResult{}, err
+	}
 	org, err := s.EnsureOrganization(ctx, tenantID)
 	if err != nil {
 		return OffboardResult{}, err
@@ -290,6 +302,9 @@ func (s *Service) OffboardMember(ctx context.Context, tenantID, memberID, reason
 
 // ListInvitations lists member invitations in tenantID.
 func (s *Service) ListInvitations(ctx context.Context, tenantID, statusFilter string, limit int) ([]Invitation, error) {
+	if err := validateEnterpriseStrings(statusFilter); err != nil {
+		return nil, err
+	}
 	org, err := s.EnsureOrganization(ctx, tenantID)
 	if err != nil {
 		return nil, err
@@ -326,7 +341,7 @@ func (s *Service) CreateInvitation(ctx context.Context, tenantID string, in Crea
 	}
 
 	email := normalizeEmail(in.Email)
-	if email == "" || !strings.Contains(email, "@") || len(email) > 320 {
+	if email == "" || !strings.Contains(email, "@") || len(email) > 320 || !isValidEnterpriseText(email) {
 		return CreatedInvitation{}, fmt.Errorf("%w: valid email is required", ErrInvalidInput)
 	}
 	role := strings.TrimSpace(in.Role)
@@ -391,6 +406,9 @@ func (s *Service) CreateInvitation(ctx context.Context, tenantID string, in Crea
 
 // RevokeInvitation revokes a pending organization invitation.
 func (s *Service) RevokeInvitation(ctx context.Context, tenantID, invitationID string, actor AuditActor) error {
+	if !isValidEnterpriseText(invitationID) {
+		return fmt.Errorf("%w: invitation_id contains invalid characters", ErrInvalidInput)
+	}
 	org, err := s.EnsureOrganization(ctx, tenantID)
 	if err != nil {
 		return err
@@ -430,6 +448,13 @@ type AcceptInvitationInput struct {
 // AcceptInvitation redeems a pending invitation token, enforcing license seat
 // cap and provisioning the member into the organization's shared Tenant Space.
 func (s *Service) AcceptInvitation(ctx context.Context, in AcceptInvitationInput, actor AuditActor) (AcceptInvitationTxResult, error) {
+	if err := validateEnterpriseStrings(in.InviteToken, in.DisplayName, in.Password); err != nil {
+		return AcceptInvitationTxResult{}, err
+	}
+	displayName := strings.TrimSpace(in.DisplayName)
+	if len([]rune(displayName)) > 120 {
+		return AcceptInvitationTxResult{}, fmt.Errorf("%w: display_name exceeds 120 characters", ErrInvalidInput)
+	}
 	rawToken := strings.TrimSpace(in.InviteToken)
 	if rawToken == "" {
 		return AcceptInvitationTxResult{}, ErrInvalidInviteToken
@@ -468,7 +493,7 @@ func (s *Service) AcceptInvitation(ctx context.Context, in AcceptInvitationInput
 
 	return s.repo.AcceptInvitationTx(ctx, AcceptInvitationTxParams{
 		TokenHash:    tokenHash,
-		DisplayName:  strings.TrimSpace(in.DisplayName),
+		DisplayName:  displayName,
 		PasswordHash: passwordHash,
 		SeatCap:      decision.EffectiveSeatCap,
 		Audit: AppendAuditInput{

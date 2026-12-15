@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -151,6 +153,9 @@ func RejectForbiddenCalendarFields(raw []byte) error {
 
 // ValidateSchedulePayload validates a title-free schedule availability payload and returns a normalized copy.
 func ValidateSchedulePayload(in ScheduleAvailabilityPayload) (ScheduleAvailabilityPayload, error) {
+	if !isValidTrustText(in.Timezone) || !isValidTrustText(in.Decision) || !isValidTrustText(in.RequestID) {
+		return ScheduleAvailabilityPayload{}, ErrInvalidInput
+	}
 	tz := strings.TrimSpace(in.Timezone)
 	if tz == "" || len(tz) > 64 {
 		return ScheduleAvailabilityPayload{}, ErrInvalidInput
@@ -200,18 +205,46 @@ func ValidateSchedulePayload(in ScheduleAvailabilityPayload) (ScheduleAvailabili
 	}, nil
 }
 
+func validateFileTransferMetadata(fileName, mediaType, note string) (string, string, string, error) {
+	if !isValidTrustText(fileName) || !isValidTrustText(mediaType) || !isValidTrustText(note) {
+		return "", "", "", ErrInvalidInput
+	}
+	cleanName := strings.TrimSpace(fileName)
+	if cleanName == "" || utf8.RuneCountInString(cleanName) > 255 ||
+		strings.ContainsAny(cleanName, `/\`) ||
+		filepath.Base(cleanName) != cleanName ||
+		cleanName == "." || cleanName == ".." {
+		return "", "", "", ErrInvalidInput
+	}
+	for _, r := range cleanName {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return "", "", "", ErrInvalidInput
+		}
+	}
+	cleanMedia := strings.TrimSpace(mediaType)
+	if cleanMedia == "" || utf8.RuneCountInString(cleanMedia) > 128 || strings.ContainsAny(cleanMedia, "\r\n") {
+		return "", "", "", ErrInvalidInput
+	}
+	for _, r := range cleanMedia {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return "", "", "", ErrInvalidInput
+		}
+	}
+	cleanNote := strings.TrimSpace(note)
+	if utf8.RuneCountInString(cleanNote) > 240 {
+		return "", "", "", ErrInvalidInput
+	}
+	return cleanName, cleanMedia, cleanNote, nil
+}
+
 // ValidateFileTransferPayload validates filename safety, size cap, SHA-256 integrity,
 // and runs a secret pre-scan to prevent accidental credential exfiltration.
 func ValidateFileTransferPayload(fileName, mediaType, contentBase64, note string) (FileTransferPayload, []byte, error) {
-	cleanName := strings.TrimSpace(fileName)
-	if cleanName == "" || len(cleanName) > 255 ||
-		strings.ContainsAny(cleanName, "/\\\x00") ||
-		filepath.Base(cleanName) != cleanName ||
-		cleanName == "." || cleanName == ".." {
-		return FileTransferPayload{}, nil, ErrInvalidInput
+	cleanName, cleanMedia, cleanNote, err := validateFileTransferMetadata(fileName, mediaType, note)
+	if err != nil {
+		return FileTransferPayload{}, nil, err
 	}
-	cleanMedia := strings.TrimSpace(mediaType)
-	if cleanMedia == "" || len(cleanMedia) > 128 || strings.ContainsAny(cleanMedia, "\r\n\x00") {
+	if !isValidTrustText(contentBase64) {
 		return FileTransferPayload{}, nil, ErrInvalidInput
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(contentBase64))
@@ -227,14 +260,10 @@ func ValidateFileTransferPayload(fileName, mediaType, contentBase64, note string
 	if len(raw) > MaxFileTransferBytes {
 		return FileTransferPayload{}, nil, ErrPayloadTooLarge
 	}
-	if ContainsPotentialSecret(raw) || ContainsPotentialSecret([]byte(note)) {
+	if ContainsPotentialSecret(raw) || ContainsPotentialSecret([]byte(cleanNote)) {
 		return FileTransferPayload{}, nil, ErrSecretScanBlocked
 	}
 	sum := sha256.Sum256(raw)
-	cleanNote := strings.TrimSpace(note)
-	if len(cleanNote) > 240 {
-		return FileTransferPayload{}, nil, ErrInvalidInput
-	}
 	return FileTransferPayload{
 		FileName:      cleanName,
 		MediaType:     cleanMedia,
@@ -245,8 +274,12 @@ func ValidateFileTransferPayload(fileName, mediaType, contentBase64, note string
 	}, raw, nil
 }
 
-// VerifyFileTransferIntegrity checks that a decrypted FileTransferPayload's bytes match its SHA-256 digest.
+// VerifyFileTransferIntegrity validates inbound file metadata (rejecting path traversal
+// and control characters) and checks that the decrypted bytes match their SHA-256 digest.
 func VerifyFileTransferIntegrity(p FileTransferPayload) error {
+	if _, _, _, err := validateFileTransferMetadata(p.FileName, p.MediaType, p.Note); err != nil {
+		return err
+	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.ContentBase64))
 	if err != nil || len(raw) == 0 || int64(len(raw)) != p.SizeBytes || len(raw) > MaxFileTransferBytes {
 		return ErrDecryptFailed
@@ -260,10 +293,14 @@ func VerifyFileTransferIntegrity(p FileTransferPayload) error {
 
 // ValidateTaskSyncPayload validates collaborative item status sync fields.
 func ValidateTaskSyncPayload(in TaskSyncPayload) (TaskSyncPayload, error) {
+	if !isValidTrustText(in.CollabItemID) || !isValidTrustText(in.Title) || !isValidTrustText(in.CheckpointNote) ||
+		!isValidTrustText(in.Status) || !isValidTrustText(in.OwnerSide) {
+		return TaskSyncPayload{}, ErrInvalidInput
+	}
 	itemID := strings.TrimSpace(in.CollabItemID)
 	title := strings.TrimSpace(in.Title)
 	note := strings.TrimSpace(in.CheckpointNote)
-	if itemID == "" || len(itemID) > 128 || title == "" || len(title) > 160 || len(note) > 500 || in.Revision < 1 {
+	if itemID == "" || utf8.RuneCountInString(itemID) > 128 || title == "" || utf8.RuneCountInString(title) > 160 || utf8.RuneCountInString(note) > 500 || in.Revision < 1 {
 		return TaskSyncPayload{}, ErrInvalidInput
 	}
 	switch in.Status {
@@ -295,20 +332,32 @@ func ValidateTaskSyncPayload(in TaskSyncPayload) (TaskSyncPayload, error) {
 	}, nil
 }
 
-// ContainsPotentialSecret checks whether raw bytes appear to contain raw private keys
-// or cloud/API secret tokens so they cannot be inadvertently exfiltrated over peer A2A.
+// ContainsPotentialSecret scans the entire byte slice in overlapping windows
+// so raw private keys or API secret tokens at any offset (including past 512 KiB)
+// cannot be inadvertently exfiltrated over peer A2A.
 func ContainsPotentialSecret(raw []byte) bool {
 	if len(raw) == 0 {
 		return false
 	}
-	sample := raw
-	if len(sample) > 512*1024 {
-		sample = sample[:512*1024]
-	}
-	for _, pat := range secretPatterns {
-		if pat.Match(sample) {
-			return true
+	const (
+		chunkSize = 256 * 1024
+		overlap   = 512
+	)
+	for start := 0; start < len(raw); {
+		end := start + chunkSize
+		if end > len(raw) {
+			end = len(raw)
 		}
+		window := raw[start:end]
+		for _, pat := range secretPatterns {
+			if pat.Match(window) {
+				return true
+			}
+		}
+		if end == len(raw) {
+			break
+		}
+		start = end - overlap
 	}
 	return false
 }

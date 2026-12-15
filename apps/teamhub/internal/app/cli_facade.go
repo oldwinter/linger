@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -21,6 +23,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
+
+var cliOperationIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 var (
 	// ErrCliComputerNotBound reports that the authenticated Agent is not placed
@@ -415,6 +419,10 @@ func (a *App) createAndWriteCliConfirmation(
 	key := strings.TrimSpace(spec.OperationID)
 	if key == "" {
 		key = strings.TrimSpace(c.GetHeader("X-TeamHub-Operation-Id"))
+	}
+	if key != "" && (!utf8.ValidString(key) || !cliOperationIDPattern.MatchString(key)) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "operation_id must be 1 to 128 ASCII identifier characters without NUL or control bytes")
+		return false
 	}
 	if key == "" {
 		key = "cli-action-confirmation-" + idgen.New("request")

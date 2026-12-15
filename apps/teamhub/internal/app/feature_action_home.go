@@ -25,6 +25,8 @@ func (a *App) registerActionHome() {
 	var baseDataDir string
 	if strings.TrimSpace(a.cfg.ArtifactStorageRoot) != "" {
 		baseDataDir = filepath.Dir(filepath.Clean(a.cfg.ArtifactStorageRoot))
+	} else if dir, err := os.MkdirTemp("", "linger-action-home-*"); err == nil {
+		baseDataDir = dir
 	} else {
 		baseDataDir = filepath.Join(os.TempDir(), "linger-action-home-data")
 	}
@@ -239,12 +241,23 @@ func defaultLoadActionHomeSources(
 	}
 	if a.tracking != nil {
 		spawn(func() {
-			page, err := a.tracking.List(ctx, reminder.TrackingOwner{TenantID: tenantID, ActorID: humanActorID}, "", 50, true)
-			if err == nil {
-				sources.TrackingItems = page.Items
-			} else if a.logger != nil {
-				a.logger.Warn("action_home.tracking_items_failed", "tenant_id", tenantID, "error", err)
+			var openItems []reminder.TrackingItem
+			cursor := ""
+			for pageNum := 0; pageNum < 5; pageNum++ {
+				page, err := a.tracking.List(ctx, reminder.TrackingOwner{TenantID: tenantID, ActorID: humanActorID}, cursor, 200, false)
+				if err != nil {
+					if a.logger != nil {
+						a.logger.Warn("action_home.tracking_items_failed", "tenant_id", tenantID, "error", err)
+					}
+					break
+				}
+				openItems = append(openItems, page.Items...)
+				if page.NextCursor == "" {
+					break
+				}
+				cursor = page.NextCursor
 			}
+			sources.TrackingItems = openItems
 		})
 	}
 

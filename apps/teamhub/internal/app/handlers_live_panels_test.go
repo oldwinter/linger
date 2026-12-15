@@ -537,4 +537,8 @@ func TestLivePanelRunRoutineRequiresApprovalAndApprovedPromptNormalizesSegments(
 			t.Fatalf("expected succeeded for approved %s, got %+v", actionID, execResp)
 		}
 	}
+
+	if got := sanitizeLivePanelTodoText("Line one\nLine two\r\n\tLine\x00three", 240); got != "Line one Line two Line three" {
+		t.Fatalf("sanitizeLivePanelTodoText = %q, want %q", got, "Line one Line two Line three")
+	}
 }

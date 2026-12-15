@@ -163,3 +163,36 @@ func TestStyleProfile_SaveMirrorApplyAndTimeMachineRollback(t *testing.T) {
 		t.Fatalf("expected external edit applied, got:\n%s", afterApply.Markdown)
 	}
 }
+
+func TestStyleProfile_ExactMaxBytesPreservedAndNULRejected(t *testing.T) {
+	now := time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC)
+	backend := newFakeWorkspace()
+	svc, _, _ := newTestService(t, backend, func() time.Time { return now })
+	ctx := context.Background()
+
+	// Exact 16,000-byte style profile must survive PUT, GET, and mirror without silent loss.
+	exactMax := strings.Repeat("a", MaxStyleProfileBytes)
+	putRec, err := svc.PutStyleProfile(ctx, "acc_owner", "ten_demo", exactMax)
+	if err != nil {
+		t.Fatalf("PutStyleProfile exact max bytes: %v", err)
+	}
+	if !putRec.Exists || len(putRec.Markdown) != MaxStyleProfileBytes {
+		t.Fatalf("expected PUT to preserve exact %d bytes, got exists=%v len=%d", MaxStyleProfileBytes, putRec.Exists, len(putRec.Markdown))
+	}
+	getRec, err := svc.GetStyleProfile(ctx, "acc_owner", "ten_demo")
+	if err != nil {
+		t.Fatalf("GetStyleProfile exact max bytes: %v", err)
+	}
+	if !getRec.Exists || len(getRec.Markdown) != MaxStyleProfileBytes {
+		t.Fatalf("expected GET to preserve exact %d bytes, got exists=%v len=%d", MaxStyleProfileBytes, getRec.Exists, len(getRec.Markdown))
+	}
+	mirrorPath := filepath.Join(svc.MirrorDirForOwner("ten_demo", "act_owner"), filepath.FromSlash(StyleProfileRelativePath))
+	if _, statErr := os.Stat(mirrorPath); statErr != nil {
+		t.Fatalf("expected exact 16,000B style-profile.md mirrored on disk: %v", statErr)
+	}
+
+	// NUL bytes must be rejected before touching disk.
+	if _, err := svc.PutStyleProfile(ctx, "acc_owner", "ten_demo", "tone: concise\x00evil"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on NUL byte in style-profile.md, got %v", err)
+	}
+}

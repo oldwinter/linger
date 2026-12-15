@@ -5,9 +5,12 @@ package actionhome
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -33,6 +36,7 @@ const (
 
 	maxMuteRulesPerOwner = 100
 	maxMuteRuleKeyLen    = 120
+	maxMuteFileBytes     = 256 * 1024
 	maxMuteCategoryRunes = 80
 	maxMuteLabelRunes    = 160
 	maxFactRunes         = 360
@@ -136,7 +140,7 @@ func (s *Service) UpsertMute(owner Owner, req httpapi.ActionHomeMuteCreateReques
 		return httpapi.ActionHomeMuteRule{}, nil, err
 	}
 	ruleKey := strings.TrimSpace(req.RuleKey)
-	if !ruleKeyPattern.MatchString(ruleKey) {
+	if !isValidMuteRuleKey(ruleKey) {
 		return httpapi.ActionHomeMuteRule{}, nil, ErrInvalid
 	}
 	if !validSource(req.Source) {
@@ -198,7 +202,7 @@ func (s *Service) DeleteMute(owner Owner, ruleKey string) ([]httpapi.ActionHomeM
 		return nil, err
 	}
 	ruleKey = strings.TrimSpace(ruleKey)
-	if !ruleKeyPattern.MatchString(ruleKey) {
+	if !isValidMuteRuleKey(ruleKey) {
 		return nil, ErrInvalid
 	}
 	s.mu.Lock()
@@ -306,12 +310,20 @@ func (s *Service) BuildFeed(owner Owner, input SourcesInput, limit int) (httpapi
 		if entry.Snoozed {
 			continue
 		}
-		seenTrackingItems[entry.ID] = struct{}{}
-		revision := int64(1)
-		if full, ok := trackingByID[entry.ID]; ok && full.Revision > 0 {
-			revision = full.Revision
+		if full, ok := trackingByID[entry.ID]; ok {
+			if full.Status != "open" {
+				continue
+			}
+			seenTrackingItems[entry.ID] = struct{}{}
+			revision := full.Revision
+			if revision < 1 {
+				revision = 1
+			}
+			candidates = append(candidates, buildDueTrackingActionItem(entry, revision))
+			continue
 		}
-		candidates = append(candidates, buildDueTrackingActionItem(entry, revision))
+		seenTrackingItems[entry.ID] = struct{}{}
+		candidates = append(candidates, buildDueTrackingActionItem(entry, 1))
 	}
 	for _, item := range input.TrackingItems {
 		if item.Status != "open" || item.DueAt == nil {
@@ -450,20 +462,13 @@ func (s *Service) ActOnTrackingItem(
 		if current.Revision != req.ExpectedRevision {
 			return httpapi.ActionHomeTrackingActionResponse{}, ErrConflict
 		}
-		nextStatus := current.Status
+		nextStatus := "open"
 		nextDueAt := current.DueAt
 		nextDueText := current.DueText
-		if req.Action == httpapi.ActionHomeTrackingActionKindReschedule {
+		if req.Action == httpapi.ActionHomeTrackingActionKindReschedule || (req.DueAt != nil && !req.DueAt.IsZero()) {
 			dueUTC := req.DueAt.UTC()
 			nextDueAt = &dueUTC
 			nextDueText = nil
-		} else {
-			nextStatus = "open"
-			if req.DueAt != nil && !req.DueAt.IsZero() {
-				dueUTC := req.DueAt.UTC()
-				nextDueAt = &dueUTC
-				nextDueText = nil
-			}
 		}
 		update := reminder.TrackingUpdate{
 			TrackingFields: reminder.TrackingFields{
@@ -581,6 +586,10 @@ func buildDecisionActionItem(decision needsyouinbox.DecisionItem) (httpapi.Actio
 	default:
 		verbKind = httpapi.ActionHomeVerbKindReview
 		canQuickApprove = false
+	}
+	if canQuickApprove && decisionCardRequiresExplicitReview(decision.CardJSON) {
+		canQuickApprove = false
+		verbKind = httpapi.ActionHomeVerbKindReview
 	}
 
 	fact := sanitizeFact(card.Title, maxFactRunes)
@@ -944,25 +953,90 @@ func sourceRank(src httpapi.ActionHomeSource) int {
 }
 
 func (s *Service) ownerStorageKey(owner Owner) string {
-	return owner.TenantID + ":" + owner.ActorID
+	return owner.TenantID + "\x00" + owner.ActorID
 }
 
-func (s *Service) ownerMuteFilePath(owner Owner) (string, error) {
-	if s.storageRoot == "" {
-		return "", nil
+func ownerHashSegment(scope, raw string) string {
+	sum := sha256.Sum256([]byte(scope + "\x00" + raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func isValidMuteRuleKey(key string) bool {
+	if !ruleKeyPattern.MatchString(key) {
+		return false
 	}
-	root := filepath.Clean(s.storageRoot)
-	tenantSeg := sanitizePathSegment(owner.TenantID)
-	actorSeg := sanitizePathSegment(owner.ActorID)
-	if tenantSeg == "" || actorSeg == "" {
-		return "", ErrInvalid
+	if key == "." || key == ".." || strings.Contains(key, "..") || strings.HasPrefix(key, ".") {
+		return false
 	}
-	target := filepath.Join(root, tenantSeg, actorSeg+".json")
-	rel, err := filepath.Rel(root, target)
-	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return "", ErrInvalid
+	return true
+}
+
+func decisionCardRequiresExplicitReview(cardJSON []byte) bool {
+	var meta struct {
+		PayloadDigest         string `json:"payload_digest"`
+		ExpectedPayloadDigest string `json:"expected_payload_digest"`
+		ConnectorWrite        *struct {
+			PayloadDigest string `json:"payload_digest"`
+			Autonomy      *struct {
+				RiskTier             string `json:"risk_tier"`
+				IrreversibleBoundary string `json:"irreversible_boundary"`
+				EnterpriseLocked     bool   `json:"enterprise_locked"`
+			} `json:"autonomy"`
+		} `json:"connector_write"`
+		RuntimePermission *struct {
+			PayloadDigest string `json:"payload_digest"`
+			Autonomy      *struct {
+				RiskTier             string `json:"risk_tier"`
+				IrreversibleBoundary string `json:"irreversible_boundary"`
+				EnterpriseLocked     bool   `json:"enterprise_locked"`
+			} `json:"autonomy"`
+		} `json:"runtime_permission"`
+		ExternalAccessRequest *struct {
+			PayloadDigest string `json:"payload_digest"`
+		} `json:"external_access_request"`
 	}
-	return target, nil
+	if json.Unmarshal(cardJSON, &meta) != nil {
+		return true
+	}
+	if strings.TrimSpace(meta.PayloadDigest) != "" || strings.TrimSpace(meta.ExpectedPayloadDigest) != "" {
+		return true
+	}
+	if meta.ConnectorWrite != nil {
+		if strings.TrimSpace(meta.ConnectorWrite.PayloadDigest) != "" {
+			return true
+		}
+		if a := meta.ConnectorWrite.Autonomy; a != nil {
+			if strings.TrimSpace(a.IrreversibleBoundary) != "" || a.EnterpriseLocked ||
+				strings.EqualFold(strings.TrimSpace(a.RiskTier), "irreversible") {
+				return true
+			}
+		}
+	}
+	if meta.RuntimePermission != nil {
+		if strings.TrimSpace(meta.RuntimePermission.PayloadDigest) != "" {
+			return true
+		}
+		if a := meta.RuntimePermission.Autonomy; a != nil {
+			tier := strings.ToLower(strings.TrimSpace(a.RiskTier))
+			if strings.TrimSpace(a.IrreversibleBoundary) != "" || a.EnterpriseLocked ||
+				tier == "irreversible" || tier == "high" {
+				return true
+			}
+		}
+	}
+	if meta.ExternalAccessRequest != nil && strings.TrimSpace(meta.ExternalAccessRequest.PayloadDigest) != "" {
+		return true
+	}
+	return false
+}
+
+func (s *Service) ownerMuteRelativePath(owner Owner) (string, string, error) {
+	if err := validateOwner(owner); err != nil {
+		return "", "", err
+	}
+	tenantDir := ownerHashSegment("tenant", owner.TenantID)
+	fileName := ownerHashSegment("actor", owner.ActorID) + ".json"
+	return tenantDir, filepath.Join(tenantDir, fileName), nil
 }
 
 type muteFilePayload struct {
@@ -974,16 +1048,47 @@ func (s *Service) loadMutesLocked(owner Owner) ([]httpapi.ActionHomeMuteRule, er
 	if s.storageRoot == "" {
 		return cloneAndSortMutes(s.memory[s.ownerStorageKey(owner)]), nil
 	}
-	path, err := s.ownerMuteFilePath(owner)
+	_, relPath, err := s.ownerMuteRelativePath(owner)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(path)
+	rootInfo, statErr := os.Lstat(s.storageRoot)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return []httpapi.ActionHomeMuteRule{}, nil
+	}
+	if statErr != nil {
+		return nil, statErr
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return nil, ErrInvalid
+	}
+	root, err := os.OpenRoot(s.storageRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(relPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return []httpapi.ActionHomeMuteRule{}, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, ErrInvalid
+	}
+	f, err := root.Open(relPath)
+	if err != nil {
+		return nil, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxMuteFileBytes+1))
+	_ = f.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if len(raw) > maxMuteFileBytes {
+		return nil, ErrInvalid
 	}
 	var payload muteFilePayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
@@ -1000,18 +1105,49 @@ func (s *Service) saveMutesLocked(owner Owner, rules []httpapi.ActionHomeMuteRul
 		s.memory[s.ownerStorageKey(owner)] = sorted
 		return nil
 	}
-	path, err := s.ownerMuteFilePath(owner)
+	tenantDir, relPath, err := s.ownerMuteRelativePath(owner)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(s.storageRoot, 0o700); err != nil {
 		return err
 	}
+	rootInfo, err := os.Lstat(s.storageRoot)
+	if err != nil {
+		return err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return ErrInvalid
+	}
+	root, err := os.OpenRoot(s.storageRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	if mkErr := root.Mkdir(tenantDir, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		return mkErr
+	}
+	dirInfo, err := root.Lstat(tenantDir)
+	if err != nil {
+		return err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return ErrInvalid
+	}
+	if targetStat, statErr := root.Lstat(relPath); statErr == nil {
+		if targetStat.Mode()&os.ModeSymlink != 0 || !targetStat.Mode().IsRegular() {
+			return ErrInvalid
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+
 	encoded, err := json.MarshalIndent(muteFilePayload{Version: 1, Items: sorted}, "", "  ")
 	if err != nil {
 		return err
 	}
+	dir := filepath.Join(filepath.Clean(s.storageRoot), tenantDir)
 	tmpFile, err := os.CreateTemp(dir, ".mutes-*.tmp")
 	if err != nil {
 		return err
@@ -1034,7 +1170,8 @@ func (s *Service) saveMutesLocked(owner Owner, rules []httpapi.ActionHomeMuteRul
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	target := filepath.Join(filepath.Clean(s.storageRoot), relPath)
+	if err := os.Rename(tmpPath, target); err != nil {
 		return err
 	}
 	cleanup = false
@@ -1085,24 +1222,6 @@ func validSource(src httpapi.ActionHomeSource) bool {
 	default:
 		return false
 	}
-}
-
-func sanitizePathSegment(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "." || trimmed == ".." {
-		return ""
-	}
-	var b strings.Builder
-	for _, r := range trimmed {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			b.WriteRune(r)
-		}
-	}
-	out := b.String()
-	if out == "" || out == "." || out == ".." {
-		return ""
-	}
-	return out
 }
 
 func sanitizeKeySegment(raw string) string {

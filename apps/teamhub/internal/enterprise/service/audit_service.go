@@ -309,6 +309,9 @@ func (s *Service) IngestDaemonAuditEvents(ctx context.Context, tenantID string, 
 // ListAuditEvents returns a filtered page of enterprise audit events.
 // Always remains accessible in expired_readonly license state.
 func (s *Service) ListAuditEvents(ctx context.Context, tenantID string, filter AuditListFilter) (AuditListResult, error) {
+	if err := validateEnterpriseStrings(filter.Category, filter.Action, filter.Outcome, filter.ActorAccountID); err != nil {
+		return AuditListResult{}, err
+	}
 	org, err := s.EnsureOrganization(ctx, tenantID)
 	if err != nil {
 		return AuditListResult{}, err

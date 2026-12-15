@@ -829,6 +829,9 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 			templateKind = nextNormalizedSpec.TemplateKind
 			panelSpecBytes = nextPanelSpecBytes
 			htmlFragment = RenderPanelSpecHTML(title, nextNormalizedSpec)
+			if _, err := validateHTMLFragment(htmlFragment); err != nil {
+				return err
+			}
 			if input.Summary == nil {
 				derived := BuildSummaryFromPanelSpec(nextNormalizedSpec, w.LastRefreshedAt)
 				if b, sErr := encodeAndValidateSummary(&derived); sErr == nil {
@@ -837,6 +840,9 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 			}
 		} else if panelKind == PanelKindLivePanel && input.Title != nil && w.PanelSpec != nil {
 			htmlFragment = RenderPanelSpecHTML(title, w.PanelSpec)
+			if _, err := validateHTMLFragment(htmlFragment); err != nil {
+				return err
+			}
 		}
 		if input.Summary != nil {
 			summaryBytes = nextSummaryBytes

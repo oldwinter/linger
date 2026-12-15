@@ -612,7 +612,14 @@ func sanitizeSingleLineHeader(raw string, maxRunes int) string {
 			b.WriteRune(r)
 		}
 	}
-	return truncateRunes(fence.NeutralizeTags(strings.TrimSpace(b.String())), maxRunes)
+	out := strings.TrimSpace(b.String())
+	for {
+		truncated := truncateRunes(fence.NeutralizeTags(out), maxRunes)
+		if truncated == out {
+			return out
+		}
+		out = truncated
+	}
 }
 
 func formatSubscribedEventInput(

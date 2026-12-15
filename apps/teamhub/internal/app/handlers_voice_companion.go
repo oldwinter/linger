@@ -141,30 +141,12 @@ func (a *App) submitVoiceCompanionBargeIn(c *gin.Context) {
 		return
 	}
 
-	briefingID := strings.TrimSpace(req.BriefingId)
-	chapterTitle := strings.TrimSpace(req.ChapterTitle)
-	utterance := strings.TrimSpace(req.Utterance)
-	if briefingID == "" || len(briefingID) > 128 {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "briefing_id must be between 1 and 128 characters")
+	bargeIn, validationErr := validateVoiceBargeInPayload(req.BriefingId, req.ChapterTitle, req.Utterance, req.TargetActorId)
+	if validationErr != "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", validationErr)
 		return
 	}
-	if chapterTitle == "" || utf8.RuneCountInString(chapterTitle) > 240 {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "chapter_title must be between 1 and 240 characters")
-		return
-	}
-	if utterance == "" || utf8.RuneCountInString(utterance) > 4000 {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "utterance must be between 1 and 4000 characters")
-		return
-	}
-
-	targetActorID := ""
-	if req.TargetActorId != nil {
-		targetActorID = strings.TrimSpace(*req.TargetActorId)
-		if targetActorID == "" {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "target_actor_id must not be empty when provided")
-			return
-		}
-	}
+	briefingID, chapterTitle, utterance, targetActorID := bargeIn.briefingID, bargeIn.chapterTitle, bargeIn.utterance, bargeIn.targetActorID
 
 	ctx := c.Request.Context()
 	roomID, err := resolveVoiceCompanionBargeInRoom(ctx, a, session.AccountID, tenantID, targetActorID)
@@ -479,13 +461,20 @@ func defaultCommitVoiceCompanionBargeInMsg(
 	a *App,
 	accountID, roomID, rawMessage, idempotencyKey string,
 ) (voiceCompanionBargeInCommit, error) {
-	if a.collaboration == nil {
-		return voiceCompanionBargeInCommit{}, errVoiceCompanionServiceUnavailable
+	var textSeg httpapi.MessageSegment
+	if err := textSeg.FromTextSegment(httpapi.TextSegment{Type: "text", Content: rawMessage}); err != nil {
+		return voiceCompanionBargeInCommit{}, err
 	}
-	msgReq := httpapi.MessageCreateRequest{RawMessage: rawMessage}
+	msgReq := httpapi.MessageCreateRequest{
+		RawMessage: rawMessage,
+		Segments:   []httpapi.MessageSegment{textSeg},
+	}
 	content, err := collaboration.NormalizeMessageCreateRequest(msgReq)
 	if err != nil {
 		return voiceCompanionBargeInCommit{}, err
+	}
+	if a.collaboration == nil {
+		return voiceCompanionBargeInCommit{}, errVoiceCompanionServiceUnavailable
 	}
 	result, err := a.collaboration.CreateMessage(ctx, accountID, roomID, msgReq, content, idempotencyKey)
 	if err != nil {
@@ -968,4 +957,38 @@ func nonEmptyOrDefault(value, fallback string) string {
 		return trimmed
 	}
 	return fallback
+}
+
+type voiceBargeInFields struct {
+	briefingID    string
+	chapterTitle  string
+	utterance     string
+	targetActorID string
+}
+
+func validateVoiceBargeInPayload(
+	rawBriefingID, rawChapterTitle, rawUtterance string,
+	rawTargetActorID *string,
+) (voiceBargeInFields, string) {
+	out := voiceBargeInFields{
+		briefingID:   strings.TrimSpace(rawBriefingID),
+		chapterTitle: strings.TrimSpace(rawChapterTitle),
+		utterance:    strings.TrimSpace(rawUtterance),
+	}
+	if out.briefingID == "" || len(out.briefingID) > 128 || !utf8.ValidString(out.briefingID) || strings.ContainsRune(out.briefingID, 0) {
+		return voiceBargeInFields{}, "briefing_id must be between 1 and 128 valid UTF-8 characters"
+	}
+	if out.chapterTitle == "" || utf8.RuneCountInString(out.chapterTitle) > 240 || !utf8.ValidString(out.chapterTitle) || strings.ContainsRune(out.chapterTitle, 0) {
+		return voiceBargeInFields{}, "chapter_title must be between 1 and 240 valid UTF-8 characters"
+	}
+	if out.utterance == "" || utf8.RuneCountInString(out.utterance) > 4000 || !utf8.ValidString(out.utterance) || strings.ContainsRune(out.utterance, 0) {
+		return voiceBargeInFields{}, "utterance must be between 1 and 4000 valid UTF-8 characters"
+	}
+	if rawTargetActorID != nil {
+		out.targetActorID = strings.TrimSpace(*rawTargetActorID)
+		if out.targetActorID == "" || len(out.targetActorID) > 128 || !utf8.ValidString(out.targetActorID) || strings.ContainsRune(out.targetActorID, 0) {
+			return voiceBargeInFields{}, "target_actor_id must be valid UTF-8 without NUL bytes"
+		}
+	}
+	return out, ""
 }

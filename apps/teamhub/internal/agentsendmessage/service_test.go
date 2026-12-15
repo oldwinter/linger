@@ -1,6 +1,7 @@
 package agentsendmessage
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"strings"
@@ -202,5 +203,54 @@ func TestCanonicalRequestHashIncludesInboxAndOrderedNormalizedSegments(t *testin
 	sourceNormalized, _ := normalizeInput(changedSource)
 	if sourceNormalized.canonicalRequestHash == hash {
 		t.Fatal("source Inbox provenance is missing from canonical request hash")
+	}
+}
+
+func TestApplyPublicChannelGuardScansHTMLFragmentBodiesAndSplitTags(t *testing.T) {
+	ctx := context.Background()
+	var seen []string
+	strictGuard := func(_ context.Context, _, _, _, candidate string) (string, bool, bool, error) {
+		seen = append(seen, candidate)
+		if strings.Contains(candidate, "OMEGA-77312") {
+			return "", false, true, nil
+		}
+		return candidate, false, false, nil
+	}
+
+	// Raw HTML fragment containing a secret token must be blocked even when RawMessage title is benign.
+	content := messagecreation.Content{
+		RawMessage: "Weekly Summary",
+		Segments: []messagecreation.Segment{
+			{Type: "html_fragment", Content: "Weekly Summary", Html: "<section><h1>Status</h1><p>Secret OMEGA-77312 details</p></section>"},
+		},
+	}
+	if _, err := applyPublicChannelGuard(ctx, strictGuard, "tenant_acme", "actor_bot", "room_pub", content); !errors.Is(err, ErrPublicChannelLeakBlocked) {
+		t.Fatalf("html_fragment raw secret = %v, want ErrPublicChannelLeakBlocked (seen=%q)", err, seen)
+	}
+
+	// Inline tags splitting a secret token must be caught via tag-stripped text scanning.
+	splitContent := messagecreation.Content{
+		RawMessage: "Weekly Summary",
+		Segments: []messagecreation.Segment{
+			{Type: "html_fragment", Content: "Weekly Summary", Html: "<p><strong>OMEGA</strong>-<span>77312</span></p>"},
+		},
+	}
+	if _, err := applyPublicChannelGuard(ctx, strictGuard, "tenant_acme", "actor_bot", "room_pub", splitContent); !errors.Is(err, ErrPublicChannelLeakBlocked) {
+		t.Fatalf("html_fragment tag-split secret = %v, want ErrPublicChannelLeakBlocked", err)
+	}
+
+	// Redact mode must update Html in place instead of leaking original fragment markup.
+	redactGuard := func(_ context.Context, _, _, _, candidate string) (string, bool, bool, error) {
+		if strings.Contains(candidate, "OMEGA-77312") {
+			return strings.ReplaceAll(candidate, "OMEGA-77312", "[REDACTED]"), true, false, nil
+		}
+		return candidate, false, false, nil
+	}
+	redacted, err := applyPublicChannelGuard(ctx, redactGuard, "tenant_acme", "actor_bot", "room_pub", splitContent)
+	if err != nil {
+		t.Fatalf("redact mode error: %v", err)
+	}
+	if strings.Contains(redacted.Segments[0].Html, "OMEGA") || !strings.Contains(redacted.Segments[0].Html, "[REDACTED]") {
+		t.Fatalf("expected redacted html_fragment, got %q", redacted.Segments[0].Html)
 	}
 }

@@ -17,7 +17,7 @@ type pinnedWidgetService interface {
 	Delete(ctx context.Context, tenantID, ownerActorID, widgetID string, expected *time.Time) error
 	Outline(ctx context.Context, tenant, owner, id string, expected time.Time, preview *pinnedwidget.Briefing) ([]string, error)
 	ReplyBlock(ctx context.Context, tenantID, ownerActorID, widgetID string, input pinnedwidget.BlockReplyInput, completer agentpackage.PreviewCompleter) (pinnedwidget.Widget, pinnedwidget.LivePanelBlockReply, bool, error)
-	MarkRefreshed(ctx context.Context, tenantID, ownerActorID, widgetID string, status, errCode string, updatedSpec *pinnedwidget.LivePanelSpec) (pinnedwidget.Widget, error)
+	MarkRefreshed(ctx context.Context, tenantID, ownerActorID, widgetID string, expectedUpdatedAt time.Time, status, errCode string, updatedSpec *pinnedwidget.LivePanelSpec) (pinnedwidget.Widget, error)
 	CreateShare(ctx context.Context, tenantID, ownerActorID, widgetID string, input pinnedwidget.CreateShareInput) (pinnedwidget.PanelShare, error)
 	ListShares(ctx context.Context, tenantID, ownerActorID, widgetID string) ([]pinnedwidget.PanelShare, error)
 	RevokeShare(ctx context.Context, tenantID, ownerActorID, widgetID, shareID string) error

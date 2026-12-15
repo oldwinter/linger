@@ -1,6 +1,11 @@
 package teambot
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+const leakGuardPerMemberLimit = 200
 
 // Repository persists Enterprise Team Bots, strictly private per-member contexts,
 // knowledge contributions, approved shared knowledge, and zero-plaintext leak audits.
@@ -33,6 +38,10 @@ type Repository interface {
 	GetKnowledgeContribution(ctx context.Context, tenantID, botID, contributionID string) (KnowledgeContribution, bool, error)
 	ListKnowledgeContributions(ctx context.Context, tenantID, botID string) ([]KnowledgeContribution, error)
 	UpdateKnowledgeContribution(ctx context.Context, c KnowledgeContribution) error
+	// ReviewKnowledgeContributionAtomic atomically transitions a pending_approval
+	// contribution to approved/rejected and (when shared != nil) inserts the shared
+	// knowledge row and increments team_bots.knowledge_revision in one transaction.
+	ReviewKnowledgeContributionAtomic(ctx context.Context, c KnowledgeContribution, shared *SharedKnowledge, actorAccountID string, now time.Time) (int64, error)
 
 	CreateSharedKnowledge(ctx context.Context, k SharedKnowledge) error
 	ListSharedKnowledge(ctx context.Context, tenantID, botID string) ([]SharedKnowledge, error)

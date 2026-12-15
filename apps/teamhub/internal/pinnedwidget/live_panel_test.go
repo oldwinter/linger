@@ -299,3 +299,78 @@ func TestShareSanitizationSecretScanningAndXSSSafety(t *testing.T) {
 		t.Fatalf("expected secret scanner to block panel_spec, got %v", err)
 	}
 }
+
+func TestLivePanelPGHardeningAndConcurrencyInvariants(t *testing.T) {
+	svc, _ := newTestService()
+	ctx := context.Background()
+
+	// 1. RevokeShare rejects NUL / control bytes with ErrInvalidInput (400), never reaching PG 22021.
+	if err := svc.RevokeShare(ctx, "ten_1", "actor_a", "pw_1", "lpshare_\x00bad"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RevokeShare NUL shareID err=%v want ErrInvalidInput", err)
+	}
+	if err := svc.RevokeShare(ctx, "ten_1", "actor_a", "pw_\x00bad", "lpshare_1"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RevokeShare NUL widgetID err=%v want ErrInvalidInput", err)
+	}
+
+	// 2. JSONB text expansion check catches compact JSON < 65536B whose PG jsonb::text exceeds 65536B.
+	compact := []byte(`{"a":1,"b":2,"c":[1,2,3]}`)
+	// Structural ':' (3) + ',' (4) => +7 spaces
+	if got := estimatePGJSONBTextBytes(compact); got != len(compact)+7 {
+		t.Fatalf("estimatePGJSONBTextBytes=%d want %d", got, len(compact)+7)
+	}
+
+	// 3. Rendered HTML > 128 KiB rejected cleanly with ErrPayloadTooLarge on Update (not PG 500).
+	panelKind := PanelKindLivePanel
+	created, err := svc.Create(ctx, "ten_1", "actor_a", CreateInput{
+		Title:     "Small Panel",
+		PanelKind: &panelKind,
+		PanelSpec: BuildTemplateSpec(TemplateKindDailyTodo, "", time.Now()),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// Single-quote expansion (' -> &#39;, 5x expansion) builds >128 KiB HTML from a <64 KiB spec.
+	quoteBlocks := make([]LivePanelBlock, 0, MaxBlocksPerPanel)
+	for i := 0; i < MaxBlocksPerPanel; i++ {
+		quoteBlocks = append(quoteBlocks, LivePanelBlock{
+			ID:    "blk_" + string(rune('a'+i)),
+			Kind:  BlockKindMarkdownNote,
+			Title: "Quotes",
+			Body:  strings.Repeat("'", 2600),
+		})
+	}
+	hugeHTMLSpec := &LivePanelSpec{Version: 1, TemplateKind: TemplateKindCustom, Blocks: quoteBlocks}
+	if _, err := svc.Update(ctx, "ten_1", "actor_a", created.ID, UpdateInput{
+		ExpectedUpdatedAt: &created.UpdatedAt,
+		PanelSpec:         hugeHTMLSpec,
+	}); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("Update with >128KiB rendered HTML err=%v want ErrPayloadTooLarge", err)
+	}
+
+	// 4. MarkRefreshed enforces expectedUpdatedAt optimistic locking so slow refresh cannot overwrite concurrent edits.
+	baseUpdatedAt := created.UpdatedAt
+	nextTitle := "User Concurrent Edit"
+	edited, err := svc.Update(ctx, "ten_1", "actor_a", created.ID, UpdateInput{
+		ExpectedUpdatedAt: &baseUpdatedAt,
+		Title:             &nextTitle,
+	})
+	if err != nil {
+		t.Fatalf("concurrent edit Update: %v", err)
+	}
+	if _, err := svc.MarkRefreshed(ctx, "ten_1", "actor_a", created.ID, baseUpdatedAt, RefreshStatusSucceeded, "", created.PanelSpec); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale MarkRefreshed err=%v want ErrConflict", err)
+	}
+	if _, err := svc.MarkRefreshed(ctx, "ten_1", "actor_a", created.ID, edited.UpdatedAt, RefreshStatusSucceeded, "", edited.PanelSpec); err != nil {
+		t.Fatalf("fresh MarkRefreshed err=%v want nil", err)
+	}
+
+	// 5. Active shares capped at MaxActiveSharesPerWidget (20) so ListShares never hides ghost shares.
+	for i := 0; i < MaxActiveSharesPerWidget; i++ {
+		if _, err := svc.CreateShare(ctx, "ten_1", "actor_a", created.ID, CreateShareInput{Title: "Share"}); err != nil {
+			t.Fatalf("CreateShare #%d: %v", i+1, err)
+		}
+	}
+	if _, err := svc.CreateShare(ctx, "ten_1", "actor_a", created.ID, CreateShareInput{Title: "Share 21"}); !errors.Is(err, ErrShareLimitReached) {
+		t.Fatalf("21st CreateShare err=%v want ErrShareLimitReached", err)
+	}
+}

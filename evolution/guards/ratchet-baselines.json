@@ -102,9 +102,7 @@
     "read-only-sweep:malformed-json-fail-closed",
     "read-only-sweep:read-grep-symlink-and-workspace-confinement"
   ],
-  "teamhub_enterprise_offboarding_sso_legacy_gaps": [
-    "enterprise-sso:sanitize-post-login-path-control-chars"
-  ],
+  "teamhub_enterprise_offboarding_sso_legacy_gaps": [],
   "teamhub_routine_taint_and_dedupe_legacy_gaps": [
     "agent-routines:external-non-owner-event-rules-redaction",
     "event-listener:receipt-stable-event-id-utf8-nul-guard",

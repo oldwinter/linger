@@ -7,9 +7,24 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pgutil"
 )
+
+func mapTeamBotPGError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "22021", "23514":
+			return ErrInvalidInput
+		}
+	}
+	return err
+}
 
 // PostgresRepository persists Enterprise Team Bots and strictly isolated private contexts in PostgreSQL.
 type PostgresRepository struct {
@@ -107,7 +122,7 @@ INSERT INTO public.team_bots (
 		if pgutil.IsUniqueViolation(err, "") {
 			return ErrConflict
 		}
-		return err
+		return mapTeamBotPGError(err)
 	}
 	return nil
 }
@@ -119,25 +134,26 @@ func (r *PostgresRepository) GetBot(ctx context.Context, tenantID, botID string)
 		return TeamBot{}, false, nil
 	}
 	if err != nil {
-		return TeamBot{}, false, err
+		return TeamBot{}, false, mapTeamBotPGError(err)
 	}
 	return b, true, nil
 }
 
 // GetBotBySourceAgent executes GetBotBySourceAgent against the PostgreSQL Team Bot repository.
+// Archived bots remain eligible so an active source agent cannot bypass the anti-leak guard.
 func (r *PostgresRepository) GetBotBySourceAgent(ctx context.Context, tenantID, sourceAgentActorID string) (TeamBot, bool, error) {
 	if strings.TrimSpace(sourceAgentActorID) == "" {
 		return TeamBot{}, false, nil
 	}
 	b, err := scanBot(r.pool.QueryRow(ctx,
-		selectBotColumns+` WHERE b.tenant_id = $1 AND b.source_agent_actor_id = $2 AND b.status = 'active' LIMIT 1`,
+		selectBotColumns+` WHERE b.tenant_id = $1 AND b.source_agent_actor_id = $2 ORDER BY (b.status = 'active') DESC, b.updated_at DESC, b.id DESC LIMIT 1`,
 		tenantID, sourceAgentActorID,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TeamBot{}, false, nil
 	}
 	if err != nil {
-		return TeamBot{}, false, err
+		return TeamBot{}, false, mapTeamBotPGError(err)
 	}
 	return b, true, nil
 }
@@ -186,7 +202,7 @@ WHERE tenant_id = $1 AND id = $2`,
 		bot.LeakGuardMode, bot.KnowledgeRevision, bot.Status, nullableText(bot.UpdatedByAccountID), bot.UpdatedAt,
 	)
 	if err != nil {
-		return err
+		return mapTeamBotPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
@@ -207,7 +223,7 @@ RETURNING id, team_bot_id, tenant_id, member_account_id, created_at, updated_at`
 		newID("tbsess"), botID, tenantID, memberAccountID, now,
 	).Scan(&s.ID, &s.TeamBotID, &s.TenantID, &s.MemberAccountID, &s.CreatedAt, &s.UpdatedAt)
 	if err != nil {
-		return PrivateSession{}, err
+		return PrivateSession{}, mapTeamBotPGError(err)
 	}
 	return s, nil
 }
@@ -225,7 +241,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND id = $3`,
 		return PrivateSession{}, false, nil
 	}
 	if err != nil {
-		return PrivateSession{}, false, err
+		return PrivateSession{}, false, mapTeamBotPGError(err)
 	}
 	return s, true, nil
 }
@@ -271,16 +287,23 @@ ORDER BY created_at ASC, id ASC`,
 }
 
 // ListAllPrivateMessagesForLeakGuard executes ListAllPrivateMessagesForLeakGuard against the PostgreSQL Team Bot repository.
+// Rows are partitioned per member and restricted to sender_role = 'member' so one high-volume
+// member (and bot reply noise) cannot evict another colleague's private 1:1 context.
 func (r *PostgresRepository) ListAllPrivateMessagesForLeakGuard(ctx context.Context, tenantID, botID string) ([]PrivateMessage, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, session_id, team_bot_id, tenant_id, member_account_id, sender_role, body_sealed, created_at
-FROM public.team_bot_private_messages
-WHERE tenant_id = $1 AND team_bot_id = $2
-ORDER BY created_at DESC LIMIT 500`,
-		tenantID, botID,
+FROM (
+    SELECT id, session_id, team_bot_id, tenant_id, member_account_id, sender_role, body_sealed, created_at,
+           ROW_NUMBER() OVER (PARTITION BY member_account_id ORDER BY created_at DESC, id DESC) AS rn
+    FROM public.team_bot_private_messages
+    WHERE tenant_id = $1 AND team_bot_id = $2 AND sender_role = 'member'
+) ranked
+WHERE rn <= $3
+ORDER BY created_at DESC, id DESC`,
+		tenantID, botID, leakGuardPerMemberLimit,
 	)
 	if err != nil {
-		return nil, err
+		return nil, mapTeamBotPGError(err)
 	}
 	defer rows.Close()
 
@@ -308,7 +331,7 @@ RETURNING id, team_bot_id, tenant_id, member_account_id, memory_key, content_sea
 		mem.ID, mem.TeamBotID, mem.TenantID, mem.MemberAccountID, mem.MemoryKey, mem.ContentSealed, mem.CreatedAt, mem.UpdatedAt,
 	).Scan(&out.ID, &out.TeamBotID, &out.TenantID, &out.MemberAccountID, &out.MemoryKey, &out.ContentSealed, &out.CreatedAt, &out.UpdatedAt)
 	if err != nil {
-		return PrivateMemory{}, err
+		return PrivateMemory{}, mapTeamBotPGError(err)
 	}
 	return out, nil
 }
@@ -321,7 +344,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND member_account_id = $3 AND id = $4
 		tenantID, botID, memberAccountID, memoryID,
 	)
 	if err != nil {
-		return err
+		return mapTeamBotPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
@@ -339,7 +362,7 @@ ORDER BY updated_at DESC, id DESC`,
 		tenantID, botID, memberAccountID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, mapTeamBotPGError(err)
 	}
 	defer rows.Close()
 
@@ -358,13 +381,18 @@ ORDER BY updated_at DESC, id DESC`,
 func (r *PostgresRepository) ListAllPrivateMemoriesForLeakGuard(ctx context.Context, tenantID, botID string) ([]PrivateMemory, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, team_bot_id, tenant_id, member_account_id, memory_key, content_sealed, created_at, updated_at
-FROM public.team_bot_private_memories
-WHERE tenant_id = $1 AND team_bot_id = $2
-ORDER BY updated_at DESC LIMIT 500`,
-		tenantID, botID,
+FROM (
+    SELECT id, team_bot_id, tenant_id, member_account_id, memory_key, content_sealed, created_at, updated_at,
+           ROW_NUMBER() OVER (PARTITION BY member_account_id ORDER BY updated_at DESC, id DESC) AS rn
+    FROM public.team_bot_private_memories
+    WHERE tenant_id = $1 AND team_bot_id = $2
+) ranked
+WHERE rn <= $3
+ORDER BY updated_at DESC, id DESC`,
+		tenantID, botID, leakGuardPerMemberLimit,
 	)
 	if err != nil {
-		return nil, err
+		return nil, mapTeamBotPGError(err)
 	}
 	defer rows.Close()
 
@@ -392,7 +420,7 @@ RETURNING id, team_bot_id, tenant_id, member_account_id, connector_id, connector
 		conn.ID, conn.TeamBotID, conn.TenantID, conn.MemberAccountID, conn.ConnectorID, conn.ConnectorLabel, nonNilSlice(conn.Scopes), conn.CreatedAt, conn.UpdatedAt,
 	).Scan(&out.ID, &out.TeamBotID, &out.TenantID, &out.MemberAccountID, &out.ConnectorID, &out.ConnectorLabel, &out.Scopes, &out.CreatedAt, &out.UpdatedAt)
 	if err != nil {
-		return PrivateConnector{}, err
+		return PrivateConnector{}, mapTeamBotPGError(err)
 	}
 	out.Scopes = nonNilSlice(out.Scopes)
 	return out, nil
@@ -406,7 +434,7 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND member_account_id = $3 AND (id = $
 		tenantID, botID, memberAccountID, connectorID,
 	)
 	if err != nil {
-		return err
+		return mapTeamBotPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
@@ -481,7 +509,7 @@ INSERT INTO public.team_bot_knowledge_contributions (
 		nonNilSlice(c.Tags), c.Status, c.PrivacyPrecheckPassed, nonNilSlice(c.PrivacyPrecheckWarnings),
 		nullableText(c.ReviewedByAccountID), c.ReviewNote, c.ReviewedAt, c.CreatedAt, c.UpdatedAt,
 	)
-	return err
+	return mapTeamBotPGError(err)
 }
 
 func scanContribution(row pgx.Row) (KnowledgeContribution, error) {
@@ -558,12 +586,110 @@ WHERE tenant_id = $1 AND team_bot_id = $2 AND id = $3`,
 		c.TenantID, c.TeamBotID, c.ID, c.Status, nullableText(c.ReviewedByAccountID), c.ReviewNote, c.ReviewedAt, c.UpdatedAt,
 	)
 	if err != nil {
-		return err
+		return mapTeamBotPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ReviewKnowledgeContributionAtomic atomically transitions a pending contribution
+// and optionally inserts the promoted shared knowledge row and increments knowledge_revision.
+func (r *PostgresRepository) ReviewKnowledgeContributionAtomic(
+	ctx context.Context,
+	c KnowledgeContribution,
+	shared *SharedKnowledge,
+	actorAccountID string,
+	now time.Time,
+) (int64, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+UPDATE public.team_bot_knowledge_contributions
+SET status = $4,
+    reviewed_by_account_id = $5,
+    review_note = $6,
+    reviewed_at = $7,
+    updated_at = $8
+WHERE tenant_id = $1 AND team_bot_id = $2 AND id = $3 AND status = 'pending_approval'`,
+		c.TenantID, c.TeamBotID, c.ID, c.Status, nullableText(c.ReviewedByAccountID), c.ReviewNote, c.ReviewedAt, c.UpdatedAt,
+	)
+	if err != nil {
+		return 0, mapTeamBotPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		var exists bool
+		if err := tx.QueryRow(ctx, `
+SELECT EXISTS (
+    SELECT 1 FROM public.team_bot_knowledge_contributions
+    WHERE tenant_id = $1 AND team_bot_id = $2 AND id = $3
+)`, c.TenantID, c.TeamBotID, c.ID).Scan(&exists); err != nil {
+			return 0, mapTeamBotPGError(err)
+		}
+		if exists {
+			return 0, ErrConflict
+		}
+		return 0, ErrNotFound
+	}
+
+	var revision int64
+	if shared != nil {
+		var alreadyPromoted bool
+		if err := tx.QueryRow(ctx, `
+SELECT EXISTS (
+    SELECT 1 FROM public.team_bot_shared_knowledge
+    WHERE tenant_id = $1 AND team_bot_id = $2 AND source_contribution_id = $3
+)`, shared.TenantID, shared.TeamBotID, shared.SourceContributionID).Scan(&alreadyPromoted); err != nil {
+			return 0, mapTeamBotPGError(err)
+		}
+		if alreadyPromoted {
+			return 0, ErrConflict
+		}
+		if _, err := tx.Exec(ctx, `
+INSERT INTO public.team_bot_shared_knowledge (
+    id, team_bot_id, tenant_id, source_contribution_id, title, summary, content_markdown,
+    tags, approved_by_account_id, approved_at, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+			shared.ID, shared.TeamBotID, shared.TenantID, nullableText(shared.SourceContributionID),
+			shared.Title, shared.Summary, shared.ContentMarkdown, nonNilSlice(shared.Tags),
+			shared.ApprovedByAccountID, shared.ApprovedAt, shared.CreatedAt,
+		); err != nil {
+			if pgutil.IsUniqueViolation(err, "") {
+				return 0, ErrConflict
+			}
+			return 0, mapTeamBotPGError(err)
+		}
+		if err := tx.QueryRow(ctx, `
+UPDATE public.team_bots
+SET knowledge_revision = knowledge_revision + 1,
+    updated_by_account_id = $3,
+    updated_at = $4
+WHERE tenant_id = $1 AND id = $2
+RETURNING knowledge_revision`,
+			c.TenantID, c.TeamBotID, nullableText(actorAccountID), now,
+		).Scan(&revision); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return 0, ErrNotFound
+			}
+			return 0, mapTeamBotPGError(err)
+		}
+	} else {
+		if err := tx.QueryRow(ctx, `
+SELECT knowledge_revision FROM public.team_bots WHERE tenant_id = $1 AND id = $2`,
+			c.TenantID, c.TeamBotID,
+		).Scan(&revision); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return 0, mapTeamBotPGError(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, mapTeamBotPGError(err)
+	}
+	return revision, nil
 }
 
 // CreateSharedKnowledge executes CreateSharedKnowledge against the PostgreSQL Team Bot repository.
@@ -629,7 +755,7 @@ ORDER BY occurred_at DESC, id DESC LIMIT 200`,
 		tenantID, botID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, mapTeamBotPGError(err)
 	}
 	defer rows.Close()
 

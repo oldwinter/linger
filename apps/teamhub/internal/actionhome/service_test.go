@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -400,17 +401,140 @@ func TestActOnTrackingItemCompleteRescheduleReopenAndConflict(t *testing.T) {
 }
 
 func TestMuteValidationRejectsInvalidKeysAndTraversal(t *testing.T) {
-	svc := New(Config{StorageRoot: filepath.Join(t.TempDir(), "mutes")})
+	storageRoot := filepath.Join(t.TempDir(), "mutes")
+	svc := New(Config{StorageRoot: storageRoot})
 	owner := Owner{TenantID: "ten_1", ActorID: "act_1"}
 
-	if _, _, err := svc.UpsertMute(owner, httpapi.ActionHomeMuteCreateRequest{
-		RuleKey:  "../escape",
-		Source:   httpapi.ActionHomeSourceLookAround,
-		Category: "general",
-	}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("expected ErrInvalid for traversal rule key, got %v", err)
+	for _, badKey := range []string{".", "..", "../escape", "a..b", ".hidden"} {
+		if _, _, err := svc.UpsertMute(owner, httpapi.ActionHomeMuteCreateRequest{
+			RuleKey:  badKey,
+			Source:   httpapi.ActionHomeSourceLookAround,
+			Category: "general",
+		}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for rule key %q, got %v", badKey, err)
+		}
 	}
 	if _, err := svc.DeleteMute(owner, "bad/key"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for slash rule key, got %v", err)
+	}
+	if _, err := svc.DeleteMute(owner, ".."); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for '..' delete key, got %v", err)
+	}
+
+	// Cross-tenant collision & case-insensitive collision isolation (#1524).
+	ownerDot := Owner{TenantID: "ten.1", ActorID: "act.1"}
+	ownerPlain := Owner{TenantID: "ten1", ActorID: "act1"}
+	ownerUpper := Owner{TenantID: "TEN1", ActorID: "ACT1"}
+	if _, _, err := svc.UpsertMute(ownerDot, httpapi.ActionHomeMuteCreateRequest{
+		RuleKey:  "look_around.general",
+		Source:   httpapi.ActionHomeSourceLookAround,
+		Category: "general",
+	}); err != nil {
+		t.Fatalf("UpsertMute ownerDot: %v", err)
+	}
+	for _, other := range []Owner{ownerPlain, ownerUpper} {
+		list, err := svc.ListMutes(other)
+		if err != nil {
+			t.Fatalf("ListMutes(%+v): %v", other, err)
+		}
+		if len(list) != 0 {
+			t.Fatalf("cross-owner collision for %+v: got %+v", other, list)
+		}
+	}
+
+	// Symlink escape refusal in storageRoot (#1524).
+	planted := filepath.Join(t.TempDir(), "planted.json")
+	if err := os.WriteFile(planted, []byte(`{"version":1,"items":[{"rule_key":"planted.rule","source":"look_around","category":"general","label":"x"}]}`), 0o600); err != nil {
+		t.Fatalf("write planted: %v", err)
+	}
+	victim := Owner{TenantID: "ten_sym", ActorID: "act_sym"}
+	tenantDir, relPath, err := svc.ownerMuteRelativePath(victim)
+	if err != nil {
+		t.Fatalf("ownerMuteRelativePath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(storageRoot, tenantDir), 0o700); err != nil {
+		t.Fatalf("mkdir tenantDir: %v", err)
+	}
+	if err := os.Symlink(planted, filepath.Join(storageRoot, relPath)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := svc.ListMutes(victim); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on symlinked mute file, got %v", err)
+	}
+}
+
+func TestActionHomeRescheduleDoneReopensAndIrreversibleDisablesQuickApprove(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	svc := New(Config{Now: func() time.Time { return fixedNow }})
+	owner := Owner{TenantID: "ten_1", ActorID: "act_1"}
+
+	// Rescheduling a done tracking item must transition status back to "open".
+	due := fixedNow.Add(4 * time.Hour)
+	backend := &fakeTrackingBackend{
+		items: map[string]reminder.TrackingItem{
+			"trk_done": {
+				ID:       "trk_done",
+				Status:   "done",
+				Revision: 2,
+				TrackingFields: reminder.TrackingFields{
+					Kind:      "todo",
+					Content:   "Follow up with partner",
+					DueAt:     &due,
+					SourceRef: "chat:1",
+				},
+			},
+		},
+	}
+	nextDue := fixedNow.Add(24 * time.Hour)
+	resp, err := svc.ActOnTrackingItem(t.Context(), backend, owner, "trk_done", httpapi.ActionHomeTrackingActionRequest{
+		Action:           httpapi.ActionHomeTrackingActionKindReschedule,
+		ExpectedRevision: 2,
+		DueAt:            &nextDue,
+	})
+	if err != nil {
+		t.Fatalf("reschedule done item: %v", err)
+	}
+	if resp.Status != "open" || resp.Revision != 3 {
+		t.Fatalf("expected rescheduled done item to reopen to status=open rev=3, got %+v", resp)
+	}
+
+	// Irreversible boundary decision cards must disable CanQuickApprove and require review.
+	irrevCardJSON, _ := json.Marshal(map[string]any{
+		"card_type":   "personal_notice",
+		"intent":      "decision_requested",
+		"version":     1,
+		"decision_id": "dec_irrev",
+		"kind":        "connector_write",
+		"title":       "Wire transfer $5000",
+		"status":      "pending",
+		"requester":   map[string]any{"id": "act_agent", "display_name": "Helper"},
+		"connector_write": map[string]any{
+			"app":     "stripe",
+			"account": "acct",
+			"kind":    "action",
+			"title":   "Wire transfer $5000",
+			"autonomy": map[string]any{
+				"risk_tier":             "irreversible",
+				"irreversible_boundary": "payment_spend",
+			},
+		},
+	})
+	feed, err := svc.BuildFeed(owner, SourcesInput{
+		NeedsYou: needsyouinbox.Inbox{
+			Decisions: []needsyouinbox.DecisionItem{{
+				DecisionID: "dec_irrev",
+				MessageID:  "msg_1",
+				RoomID:     "room_1",
+				RoomName:   "Desk",
+				CreatedAt:  fixedNow,
+				CardJSON:   irrevCardJSON,
+			}},
+		},
+	}, 20)
+	if err != nil {
+		t.Fatalf("BuildFeed: %v", err)
+	}
+	if len(feed.Items) != 1 || feed.Items[0].Decision == nil || feed.Items[0].Decision.CanQuickApprove || feed.Items[0].VerbKind != httpapi.ActionHomeVerbKindReview {
+		t.Fatalf("expected irreversible decision to disable quick approve, got %+v", feed.Items)
 	}
 }

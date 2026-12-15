@@ -21,9 +21,15 @@ type CreateGroupInput struct {
 // It permanently locks allow_personal_memory=false, allow_local_vault=false,
 // allow_personal_connectors=false, and isolation_mode="strict_ephemeral".
 func (s *Service) CreateGroupContext(ctx context.Context, tenantID, accountID string, in CreateGroupInput) (GroupContextRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, in.Title, in.Purpose); err != nil {
+		return GroupContextRecord{}, err
+	}
+	if err := validateTrustStringSlice(in.MemberPeerIDs); err != nil {
+		return GroupContextRecord{}, err
+	}
 	title := strings.TrimSpace(in.Title)
 	purpose := strings.TrimSpace(in.Purpose)
-	if title == "" || len(title) > 120 || len(purpose) > 500 || len(in.MemberPeerIDs) == 0 || len(in.MemberPeerIDs) > 20 {
+	if title == "" || len([]rune(title)) > 120 || len([]rune(purpose)) > 500 || len(in.MemberPeerIDs) == 0 || len(in.MemberPeerIDs) > 20 {
 		return GroupContextRecord{}, ErrInvalidInput
 	}
 	uniqueMembers := make([]string, 0, len(in.MemberPeerIDs))
@@ -110,6 +116,9 @@ func (s *Service) ListGroupContexts(ctx context.Context, tenantID, accountID str
 
 // ListGroupMessages returns the isolated group record and messages strictly belonging to that group.
 func (s *Service) ListGroupMessages(ctx context.Context, tenantID, accountID, groupID string) (GroupContextRecord, []GroupMessageRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, groupID); err != nil {
+		return GroupContextRecord{}, nil, err
+	}
 	grp, found, err := s.repo.GetGroupContext(ctx, tenantID, accountID, groupID)
 	if err != nil {
 		return GroupContextRecord{}, nil, err
@@ -126,6 +135,9 @@ func (s *Service) ListGroupMessages(ctx context.Context, tenantID, accountID, gr
 
 // PostGroupMessage appends one message strictly inside an active isolated group context.
 func (s *Service) PostGroupMessage(ctx context.Context, tenantID, accountID, groupID, senderLabel, body string) (GroupMessageRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, groupID, senderLabel, body); err != nil {
+		return GroupMessageRecord{}, err
+	}
 	grp, found, err := s.repo.GetGroupContext(ctx, tenantID, accountID, groupID)
 	if err != nil {
 		return GroupMessageRecord{}, err
@@ -138,7 +150,7 @@ func (s *Service) PostGroupMessage(ctx context.Context, tenantID, accountID, gro
 		return GroupMessageRecord{}, err
 	}
 	cleanBody := strings.TrimSpace(body)
-	if cleanBody == "" || len(cleanBody) > 16000 {
+	if cleanBody == "" || len([]rune(cleanBody)) > 16000 {
 		return GroupMessageRecord{}, ErrInvalidInput
 	}
 	if ContainsPotentialSecret([]byte(cleanBody)) {
@@ -148,7 +160,7 @@ func (s *Service) PostGroupMessage(ctx context.Context, tenantID, accountID, gro
 	if label == "" {
 		label = "You"
 	}
-	if len(label) > 120 {
+	if len([]rune(label)) > 120 {
 		return GroupMessageRecord{}, ErrInvalidInput
 	}
 	msg := GroupMessageRecord{
@@ -168,6 +180,9 @@ func (s *Service) PostGroupMessage(ctx context.Context, tenantID, accountID, gro
 
 // CloseGroupContext immediately terminates an ephemeral group assistant context.
 func (s *Service) CloseGroupContext(ctx context.Context, tenantID, accountID, groupID string) (GroupContextRecord, error) {
+	if err := validateTrustStrings(tenantID, accountID, groupID); err != nil {
+		return GroupContextRecord{}, err
+	}
 	grp, found, err := s.repo.GetGroupContext(ctx, tenantID, accountID, groupID)
 	if err != nil {
 		return GroupContextRecord{}, err

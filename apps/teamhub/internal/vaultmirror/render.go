@@ -531,8 +531,8 @@ func RenderStyleProfile(ownerActorID, markdown string, updatedAt time.Time) (str
 // ParseStyleProfile validates UTF-8 and strips managed YAML frontmatter from
 // profile/style-profile.md.
 func ParseStyleProfile(raw string) (string, error) {
-	if !utf8.ValidString(raw) {
-		return "", fmt.Errorf("%w: style-profile.md must be valid UTF-8", ErrInvalid)
+	if !utf8.ValidString(raw) || strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: style-profile.md must be valid UTF-8 without NUL bytes", ErrInvalid)
 	}
 	if len(raw) > MaxStyleProfileBytes {
 		return "", fmt.Errorf("%w: style-profile.md exceeds %d bytes", ErrInvalid, MaxStyleProfileBytes)

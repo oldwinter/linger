@@ -189,6 +189,8 @@ func (a *App) writePinnedWidgetError(c *gin.Context, action string, err error) b
 		a.writeError(c, http.StatusNotFound, "LIVE_PANEL_ACTION_NOT_FOUND", "Target Live Panel action was not found")
 	case errors.Is(err, pinnedwidget.ErrShareNotFound):
 		a.writeError(c, http.StatusNotFound, "LIVE_PANEL_SHARE_NOT_FOUND", "Live Panel share was not found or has been revoked")
+	case errors.Is(err, pinnedwidget.ErrShareLimitReached):
+		a.writeError(c, http.StatusConflict, "LIVE_PANEL_SHARE_LIMIT_REACHED", "You can keep at most 20 active shares per Live Panel; revoke one before creating another")
 	case errors.Is(err, pinnedwidget.ErrLiveRefreshForbidden):
 		a.writeError(c, http.StatusForbidden, "LIVE_REFRESH_FORBIDDEN", "Live refresh is available only to authorized members of this workspace")
 	case errors.Is(err, pinnedwidget.ErrNotFound):
