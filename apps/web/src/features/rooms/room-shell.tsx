@@ -95,9 +95,11 @@ import {
   OPEN_ACTION_CENTER_EVENT,
   parseActionCenterTab,
   parseDesktopActionCenterPath,
+  type ActionCenterShellState,
+  type ActionCenterShellTabRequest,
   type OpenActionCenterEventDetail,
+  type OpenActionCenterFn,
 } from "./action-center/action-center-events";
-import type { ActionCenterTab } from "./action-center/action-center-summary";
 import {
   needsYouInboxCount,
   useNeedsYouInbox,
@@ -287,22 +289,18 @@ function RoomShellReady({
     anotherMeRoomId,
     rooms: roomsQuery.data?.items,
   });
-  const [actionCenterState, setActionCenterState] = useState<{
-    open: boolean;
-    seq: number;
-    tab?: ActionCenterTab;
-  }>(() => {
-    if (!onRoomRoute) return { open: false, seq: 0, tab: undefined };
-    const params = new URLSearchParams(location.search);
-    if (params.get("sidebar") === "activity") {
-      return {
-        open: true,
-        seq: 1,
-        tab: parseActionCenterTab(params.get("tab") ?? undefined),
-      };
-    }
-    return { open: false, seq: 0, tab: undefined };
-  });
+  const [actionCenterState, setActionCenterState] =
+    useState<ActionCenterShellState>(() => {
+      if (!onRoomRoute) return { open: false, seq: 0 };
+      const params = new URLSearchParams(location.search);
+      return params.get("sidebar") === "activity"
+        ? {
+            open: true,
+            seq: 1,
+            tab: parseActionCenterTab(params.get("tab") ?? undefined),
+          }
+        : { open: false, seq: 0 };
+    });
   const resolveRoomReturnPath = useCallback(() => {
     const items = roomsQuery.data?.items ?? EMPTY_ROOMS;
     const nonArchivedRoomIds = items
@@ -332,29 +330,27 @@ function RoomShellReady({
     }
     return `/t/${encodeURIComponent(tenantId)}/rooms`;
   }, [anotherMeRoomId, identity.account.id, roomsQuery.data?.items, tenantId]);
-  const openActionCenter = useCallback(
-    (tab?: ActionCenterTab) => {
-      setActionCenterState((current) => ({
+  const openActionCenter = useCallback<OpenActionCenterFn>(
+    (tab, options) => {
+      const overlay = Boolean(options?.overlay && !onRoomRoute);
+      setActionCenterState((c) => ({
         open: true,
-        seq: current.seq + 1,
+        overlay,
+        seq: c.seq + 1,
         tab,
       }));
-      if (!onRoomRoute) {
-        void navigate(resolveRoomReturnPath());
-      }
+      if (!onRoomRoute && !overlay) void navigate(resolveRoomReturnPath());
     },
     [navigate, onRoomRoute, resolveRoomReturnPath],
   );
   const setActionCenterOpen = useCallback(
     (open: boolean) => {
-      setActionCenterState((current) =>
+      setActionCenterState((c) =>
         open
-          ? { open: true, seq: current.seq + 1, tab: undefined }
-          : { ...current, open: false, tab: undefined },
+          ? { open: true, overlay: false, seq: c.seq + 1 }
+          : { ...c, open: false, overlay: false, tab: undefined },
       );
-      if (open && !onRoomRoute) {
-        void navigate(resolveRoomReturnPath());
-      }
+      if (open && !onRoomRoute) void navigate(resolveRoomReturnPath());
     },
     [navigate, onRoomRoute, resolveRoomReturnPath],
   );
@@ -378,8 +374,8 @@ function RoomShellReady({
       actionCenterRouteSync.pathname !== location.pathname;
     setActionCenterRouteSync({ onRoomRoute, pathname: location.pathname });
     if ((leftRooms || movedBetweenNonRoomRoutes) && actionCenterState.open) {
-      setActionCenterState((current) =>
-        current.open ? { ...current, open: false, tab: undefined } : current,
+      setActionCenterState((c) =>
+        c.open ? { ...c, open: false, overlay: false, tab: undefined } : c,
       );
     }
   }
@@ -403,9 +399,13 @@ function RoomShellReady({
     () => openActionCenter("needs-you"),
     [openActionCenter],
   );
-  const actionCenterTabRequest = useMemo(
-    () => ({ seq: actionCenterState.seq, tab: actionCenterState.tab }),
-    [actionCenterState.seq, actionCenterState.tab],
+  const actionCenterTabRequest = useMemo<ActionCenterShellTabRequest>(
+    () => ({
+      overlay: actionCenterState.overlay,
+      seq: actionCenterState.seq,
+      tab: actionCenterState.tab,
+    }),
+    [actionCenterState.overlay, actionCenterState.seq, actionCenterState.tab],
   );
   const needsYouInbox = useNeedsYouInbox(tenantId, Boolean(tenantId));
   useRoomMentionNotifications({
@@ -606,13 +606,13 @@ function RoomShellContent({
   tenantId,
 }: {
   actionCenterOpen: boolean;
-  actionCenterTabRequest: { seq: number; tab?: ActionCenterTab };
+  actionCenterTabRequest: ActionCenterShellTabRequest;
   inert: boolean;
   logout: ReturnType<typeof useLogout>;
   needsYouCount: number;
   onActionCenterOpenChange: (open: boolean) => void;
   onConnectComputer?: () => void;
-  onOpenActionCenter: (tab?: ActionCenterTab) => void;
+  onOpenActionCenter: OpenActionCenterFn;
   anotherMeActorId?: string;
   anotherMeRoomId?: string;
   rooms: TeamHubRoomListItem[];
@@ -970,10 +970,11 @@ function RoomShellContent({
     const handleOpenActionCenter = (event: Event) => {
       if (inert) return;
       const detail = (event as CustomEvent<OpenActionCenterEventDetail>).detail;
+      const overlay = detail?.presentation === "overlay";
       requestPocketNoteClose();
       closeGlobalSearch();
-      syncMobileDrawerForActionCenter();
-      onOpenActionCenter(parseActionCenterTab(detail?.tab));
+      if (!overlay) syncMobileDrawerForActionCenter();
+      onOpenActionCenter(parseActionCenterTab(detail?.tab), { overlay });
     };
     window.addEventListener(OPEN_ACTION_CENTER_EVENT, handleOpenActionCenter);
     return () =>

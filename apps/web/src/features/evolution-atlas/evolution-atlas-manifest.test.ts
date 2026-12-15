@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { EXPERIMENTAL_FEATURE_IDS } from "@/features/labs/experimental-features";
 
+import { buildSpineTicks } from "./evolution-genesis-strip";
 import {
   EVOLUTION_ATLAS_SCHEMA_VERSION,
   EVOLUTION_EPOCHS,
@@ -12,15 +13,18 @@ import {
   EVOLUTION_LINEAGES,
   EVOLUTION_LINEAGE_IDS,
   EVOLUTION_NODES,
+  FORMAL_SPINE_RELEASES,
   GENESIS_TELEMETRY,
   NODE_BY_ID,
   buildLineageTrail,
   computeCausalClosure,
+  deriveFormalSpineReleases,
   resolveCurrentVersionTag,
 } from "./evolution-manifest";
 import {
   epochSubtitleMessage,
   epochTitleMessage,
+  evolutionAtlasMessages,
   getNodeMessages,
   lineageTaglineMessage,
   lineageTitleMessage,
@@ -66,9 +70,11 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
     if (
       [
         "general",
+        "data",
         "my-rules",
         "skills",
         "shortcuts",
+        "recovery",
         "computers",
         "channels",
         "companion",
@@ -79,6 +85,10 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
         "voice",
         "system",
         "privacy-router",
+        "knowledge-vaults",
+        "team-bots",
+        "enterprise",
+        "trust-network",
         "labs",
         "about",
       ].includes(raw)
@@ -90,18 +100,43 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
 }
 
 describe("evolution-atlas manifest invariants", () => {
-  it("keeps schema version, epochs, lineages, and node IDs well-formed and unique", () => {
+  it("keeps schema version, v0.8.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
     expect(EVOLUTION_ATLAS_SCHEMA_VERSION).toBe(1);
-    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.6.0");
-    expect(resolveCurrentVersionTag(undefined)).toBe("v0.6.0");
-    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.6.0");
-    expect(resolveCurrentVersionTag("0.6.0")).toBe("v0.6.0");
+    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.8.0");
+    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-15");
+    expect(GENESIS_TELEMETRY.formalReleases).toBe(24);
+    expect(GENESIS_TELEMETRY.evolutionDays).toBe(33);
+    expect(resolveCurrentVersionTag(undefined)).toBe("v0.8.0");
+    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.8.0");
+    expect(resolveCurrentVersionTag("0.8.0")).toBe("v0.8.0");
     expect(resolveCurrentVersionTag("0.7.1")).toBe("v0.7.1");
-    expect(resolveCurrentVersionTag("v0.8.0-beta.1")).toBe("v0.8.0-beta.1");
-    expect(NODE_BY_ID["horizon-my-helpers"]?.status).toBe("released");
-    expect(NODE_BY_ID["horizon-my-helpers"]?.version).toBe("v0.6.0");
-    expect(NODE_BY_ID["airgap-core-modules"]?.version).toBe("v0.6.0");
-    expect(NODE_BY_ID["companion-cloud-e2ee"]?.version).toBe("v0.6.0");
+    expect(resolveCurrentVersionTag("v0.9.0-beta.1")).toBe("v0.9.0-beta.1");
+
+    // Promoted v0.7.0 and new v0.7.x / v0.8.0 milestones
+    expect(NODE_BY_ID["horizon-restart-resume-l2"]?.status).toBe("released");
+    expect(NODE_BY_ID["horizon-restart-resume-l2"]?.version).toBe("v0.7.0");
+    expect(NODE_BY_ID["horizon-another-me-crew"]?.status).toBe("released");
+    expect(NODE_BY_ID["horizon-another-me-crew"]?.version).toBe("v0.7.0");
+    expect(NODE_BY_ID["horizon-another-me-crew"]?.epochId).toBe("craft");
+    expect(NODE_BY_ID["point-chat-screen-pointer"]?.version).toBe("v0.7.0");
+    expect(NODE_BY_ID["voice-cloning-memory-hardening"]?.version).toBe(
+      "v0.7.1",
+    );
+    expect(NODE_BY_ID["automation-wave2-events"]?.version).toBe("v0.8.0");
+    expect(NODE_BY_ID["decision-receipts-workspace-polish"]?.version).toBe(
+      "v0.8.0",
+    );
+    expect(NODE_BY_ID["cross-platform-resilience-v08"]?.version).toBe("v0.8.0");
+
+    // Recent pulse highlights only v0.7.x and v0.8.0 milestones (not stale v0.5/v0.6)
+    const recentVersions = EVOLUTION_NODES.filter((n) => n.recentDelta).map(
+      (n) => n.version,
+    );
+    expect(recentVersions.length).toBeGreaterThanOrEqual(7);
+    for (const ver of recentVersions) {
+      expect(ver).toMatch(/^v0\.[78]\./u);
+    }
+
     expect(EVOLUTION_EPOCHS.map((epoch) => epoch.id)).toEqual([
       ...EVOLUTION_EPOCH_IDS,
     ]);
@@ -129,7 +164,55 @@ describe("evolution-atlas manifest invariants", () => {
     }
   });
 
+  it("never skips v0.6.0, v0.7.0, or v0.8.0 on the Genesis spine ruler and auto-derives future minors", () => {
+    const labels = buildSpineTicks("v0.8.0").map((tick) => tick.label);
+    expect(labels).toEqual([
+      "PR #4",
+      "v0.1.0",
+      "v0.2.0",
+      "v0.3.3",
+      "v0.4.0",
+      "v0.5.0",
+      "v0.6.0",
+      "v0.7.0",
+      "v0.8.0",
+    ]);
+    expect(buildSpineTicks("v0.8.0").find((t) => t.isNow)?.label).toBe(
+      "v0.8.0",
+    );
+
+    // Running on a newer future version preserves every prior minor tick
+    const futureLabels = buildSpineTicks("0.9.0").map((tick) => tick.label);
+    expect(futureLabels).toContain("v0.6.0");
+    expect(futureLabels).toContain("v0.7.0");
+    expect(futureLabels).toContain("v0.8.0");
+    expect(futureLabels[futureLabels.length - 1]).toBe("v0.9.0");
+
+    // Auto-derivation picks up new minor versions added to nodes without duplicating existing ones
+    const synthetic = deriveFormalSpineReleases([
+      ...EVOLUTION_NODES,
+      {
+        ...EVOLUTION_NODES[0]!,
+        id: "synthetic-v090",
+        version: "v0.9.0",
+        epochId: "craft",
+        status: "released",
+      },
+    ]);
+    expect(synthetic.map((r) => r.label)).toContain("v0.9.0");
+    expect(FORMAL_SPINE_RELEASES.every((r) => Boolean(r.focusNodeId))).toBe(
+      true,
+    );
+    for (const release of FORMAL_SPINE_RELEASES) {
+      if (release.focusNodeId) {
+        expect(NODE_BY_ID[release.focusNodeId]).toBeDefined();
+      }
+    }
+  });
+
   it("strictly isolates open Horizon PRs inside the Horizon epoch", () => {
+    const horizonNodes = EVOLUTION_NODES.filter((n) => n.status === "horizon");
+    expect(horizonNodes.length).toBeGreaterThanOrEqual(2);
     for (const node of EVOLUTION_NODES) {
       if (node.status === "horizon") {
         expect(node.epochId, `${node.id} must stay in horizon epoch`).toBe(
@@ -180,7 +263,6 @@ describe("evolution-atlas manifest invariants", () => {
       visit(node.id);
     }
 
-    // Spot-check causal closure & trail ordering on an anchor milestone.
     const closure = computeCausalClosure("network-activity-telemetry");
     expect(closure.ancestors.has("privacy-airlock-magpie")).toBe(true);
     expect(closure.ancestors.has("omlx-silicon-24gb")).toBe(true);
@@ -197,7 +279,7 @@ describe("evolution-atlas manifest invariants", () => {
     );
   });
 
-  it("verifies every in-app route target exists in router.tsx and every Lab ID exists in experimental-features.ts", () => {
+  it("verifies every primary and secondary in-app route target exists in router.tsx and calibrated CTAs match destinations", () => {
     const validRoutes = extractDeclaredTenantRoutes();
     const validLabIds = new Set<string>(EXPERIMENTAL_FEATURE_IDS);
 
@@ -215,17 +297,25 @@ describe("evolution-atlas manifest invariants", () => {
           `route ${basePath} on ${node.id} not found in router.tsx`,
         ).toBe(true);
       }
+      if (node.action.kind === "route" && node.action.labelKey) {
+        expect(
+          evolutionAtlasMessages[node.action.labelKey]?.source,
+        ).toBeTruthy();
+      }
+      if (node.secondaryAction) {
+        expect(
+          evolutionAtlasMessages[node.secondaryAction.labelKey]?.source,
+        ).toBeTruthy();
+        if (node.secondaryAction.kind === "route") {
+          const basePath = node.secondaryAction.pathSuffix.split("?")[0]!;
+          expect(
+            validRoutes.has(basePath),
+            `secondary route ${basePath} on ${node.id} not found in router.tsx`,
+          ).toBe(true);
+        }
+      }
       if (node.action.kind === "lab-route") {
         expect(validLabIds.has(node.action.featureId)).toBe(true);
-      }
-      if (node.id === "world-radio-compact-tabs") {
-        expect(node.tier).toBe("labs");
-        expect(node.labFeatureId).toBe("voice-companion-bot-fm");
-        expect(node.action).toEqual({
-          kind: "lab-route",
-          featureId: "voice-companion-bot-fm",
-          pathSuffix: "/radio",
-        });
       }
       if (
         node.action.kind === "desktop-shortcut" &&
@@ -235,6 +325,49 @@ describe("evolution-atlas manifest invariants", () => {
         expect(validRoutes.has(basePath)).toBe(true);
       }
     }
+
+    // Calibrated CTA destination contracts
+    expect(NODE_BY_ID["horizon-agent-migration"]?.action).toEqual({
+      kind: "route",
+      pathSuffix: "/settings/data",
+    });
+    expect(NODE_BY_ID["local-vaults-health-checkup"]?.action).toEqual({
+      kind: "route",
+      pathSuffix: "/settings/knowledge-vaults",
+      labelKey: "actionOpenKnowledgeVaults",
+    });
+    expect(NODE_BY_ID["local-vaults-health-checkup"]?.secondaryAction).toEqual({
+      kind: "route",
+      pathSuffix: "/settings/models?checkup=open",
+      labelKey: "actionOpenModelCheckup",
+    });
+    expect(NODE_BY_ID["custom-rail-town-polish"]?.action).toEqual({
+      kind: "route",
+      pathSuffix: "/settings/general",
+    });
+    expect(NODE_BY_ID["specialist-mobilization"]?.action).toEqual({
+      kind: "route",
+      pathSuffix: "/settings/data",
+    });
+    expect(NODE_BY_ID["cli-parity-tierc"]?.action).toEqual({
+      kind: "terminal",
+    });
+    expect(NODE_BY_ID["horizon-my-helpers"]?.action).toEqual({
+      kind: "helpers",
+    });
+    expect(NODE_BY_ID["horizon-restart-resume-l2"]?.action).toEqual({
+      kind: "route",
+      pathSuffix: "/settings/general",
+    });
+    expect(NODE_BY_ID["horizon-another-me-crew"]?.action).toEqual({
+      kind: "route",
+      pathSuffix: "/settings/my-rules",
+    });
+    expect(NODE_BY_ID["world-radio-compact-tabs"]?.action).toEqual({
+      kind: "lab-route",
+      featureId: "voice-companion-bot-fm",
+      pathSuffix: "/radio",
+    });
   });
 
   it("provides complete localized message definitions for every epoch, lineage, and node", () => {

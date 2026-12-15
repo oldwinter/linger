@@ -3,9 +3,28 @@ import type { ActionCenterTab } from "./action-center-summary";
 /** Window custom event for opening Action Center (optionally targeting a tab). */
 export const OPEN_ACTION_CENTER_EVENT = "linger:open-action-center";
 
+export type ActionCenterPresentation = "default" | "overlay";
+
 export interface OpenActionCenterEventDetail {
   tab?: ActionCenterTab;
+  /** Opens the overlay ActionCenterDrawer in-place without navigating away from non-Room routes. */
+  presentation?: ActionCenterPresentation;
 }
+
+export interface ActionCenterShellTabRequest {
+  readonly overlay?: boolean;
+  readonly seq: number;
+  readonly tab?: ActionCenterTab;
+}
+
+export interface ActionCenterShellState extends ActionCenterShellTabRequest {
+  readonly open: boolean;
+}
+
+export type OpenActionCenterFn = (
+  tab?: ActionCenterTab,
+  options?: { readonly overlay?: boolean },
+) => void;
 
 const VALID_ACTION_CENTER_TABS: ReadonlySet<string> = new Set<ActionCenterTab>([
   "needs-you",

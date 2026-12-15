@@ -9,6 +9,8 @@ import {
   GitBranchIcon,
   Globe02Icon,
   LaptopIcon,
+  PinIcon,
+  PinOffIcon,
   SmartPhone01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
@@ -35,18 +37,32 @@ import {
   EPOCH_BY_ID,
   LINEAGE_BY_ID,
   buildLineageTrail,
+  type EvolutionActionLabelKey,
   type EvolutionNodeDefinition,
+  type EvolutionNodeSecondaryAction,
   type EvolutionPlatform,
   type ExperimentalFeatureId,
 } from "./evolution-manifest";
+
+function actionLabelMessage(key: EvolutionActionLabelKey) {
+  return m[key];
+}
 
 export interface EvolutionSpecimenInspectorProps {
   readonly node: EvolutionNodeDefinition | null;
   readonly awakening: NodeAwakeningStatus;
   readonly isSimpleMode: boolean;
   readonly isLabEnabled: (id: ExperimentalFeatureId) => boolean;
+  readonly desktopOpen: boolean;
+  readonly pinned: boolean;
+  readonly onTogglePinned: () => void;
+  readonly onCloseDesktop: () => void;
   readonly onSelectNode: (nodeId: string) => void;
   readonly onTriggerAction: (node: EvolutionNodeDefinition) => void;
+  readonly onTriggerSecondaryAction?: (
+    node: EvolutionNodeDefinition,
+    action: EvolutionNodeSecondaryAction,
+  ) => void;
   readonly onToggleExplored: (
     nodeId: string,
     currentlyExplored: boolean,
@@ -56,17 +72,23 @@ export interface EvolutionSpecimenInspectorProps {
 }
 
 /**
- * Raycast-grade Specimen Inspector: renders the focused evolutionary milestone's
- * Before -> After delta, navigable ancestor/descendant lineage trail, verified
- * PR/commit provenance, awakening signal, and one-click experience CTA.
+ * Raycast-grade Specimen Inspector: starts collapsed on desktop so all 6
+ * lineages breathe edge-to-edge, opens smoothly on card click or toggle,
+ * supports optional pinning across visits, and closes the discovery-to-action
+ * loop with calibrated primary & secondary CTAs.
  */
 export function EvolutionSpecimenInspector({
   node,
   awakening,
   isSimpleMode,
   isLabEnabled,
+  desktopOpen,
+  pinned,
+  onTogglePinned,
+  onCloseDesktop,
   onSelectNode,
   onTriggerAction,
+  onTriggerSecondaryAction,
   onToggleExplored,
   mobileOpen = false,
   onCloseMobile,
@@ -79,10 +101,14 @@ export function EvolutionSpecimenInspector({
       isLabEnabled={isLabEnabled}
       isSimpleMode={isSimpleMode}
       node={node}
+      onCloseDesktop={onCloseDesktop}
       onCloseMobile={onCloseMobile}
       onSelectNode={onSelectNode}
       onToggleExplored={onToggleExplored}
+      onTogglePinned={onTogglePinned}
       onTriggerAction={onTriggerAction}
+      onTriggerSecondaryAction={onTriggerSecondaryAction}
+      pinned={pinned}
     />
   ) : (
     <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
@@ -92,14 +118,17 @@ export function EvolutionSpecimenInspector({
 
   return (
     <>
-      {/* Desktop persistent right-hand inspector */}
-      <aside
-        aria-label={t(m.pageTitle)}
-        className="hidden w-80 shrink-0 flex-col border-l border-border bg-card lg:flex xl:w-96"
-        data-testid="evolution-specimen-inspector"
-      >
-        {content}
-      </aside>
+      {/* Collapsible & pinnable desktop right-hand inspector */}
+      {desktopOpen ? (
+        <aside
+          aria-label={t(m.pageTitle)}
+          className="hidden w-80 shrink-0 flex-col border-l border-border bg-card lg:flex xl:w-[348px]"
+          data-pinned={pinned ? "true" : "false"}
+          data-testid="evolution-specimen-inspector"
+        >
+          {content}
+        </aside>
+      ) : null}
 
       {/* Narrow-screen modal sheet */}
       {mobileOpen && node && onCloseMobile ? (
@@ -123,8 +152,12 @@ function SpecimenInspectorBody({
   awakening,
   isSimpleMode,
   isLabEnabled,
+  pinned,
+  onTogglePinned,
+  onCloseDesktop,
   onSelectNode,
   onTriggerAction,
+  onTriggerSecondaryAction,
   onToggleExplored,
   onCloseMobile,
 }: {
@@ -132,8 +165,15 @@ function SpecimenInspectorBody({
   readonly awakening: NodeAwakeningStatus;
   readonly isSimpleMode: boolean;
   readonly isLabEnabled: (id: ExperimentalFeatureId) => boolean;
+  readonly pinned: boolean;
+  readonly onTogglePinned: () => void;
+  readonly onCloseDesktop: () => void;
   readonly onSelectNode: (nodeId: string) => void;
   readonly onTriggerAction: (node: EvolutionNodeDefinition) => void;
+  readonly onTriggerSecondaryAction?: (
+    node: EvolutionNodeDefinition,
+    action: EvolutionNodeSecondaryAction,
+  ) => void;
   readonly onToggleExplored: (
     nodeId: string,
     currentlyExplored: boolean,
@@ -185,7 +225,9 @@ function SpecimenInspectorBody({
     switch (action.kind) {
       case "route":
         return {
-          label: t(m.actionOpenFeature),
+          label: action.labelKey
+            ? t(actionLabelMessage(action.labelKey))
+            : t(m.actionOpenFeature),
           icon: ArrowRight01Icon,
           external: false,
         };
@@ -233,20 +275,42 @@ function SpecimenInspectorBody({
           icon: ArrowRight01Icon,
           external: false,
         };
+      case "helpers":
+        return isSimpleMode
+          ? {
+              label: t(m.actionOpenMyHelpers),
+              icon: ArrowRight01Icon,
+              external: false,
+            }
+          : {
+              label: t(m.actionCreateHelper),
+              icon: SparklesIcon,
+              external: false,
+            };
       case "external-pr":
         return {
-          label: t(m.actionViewPrOnGitHub, { number: action.prNumber }),
+          label: t(m.actionViewPrOnGitHub, {
+            number: String(action.prNumber),
+          }),
           icon: ArrowUpRight01Icon,
           external: true,
         };
       case "info":
         return {
-          label: t(m.actionOpenReferencePr, { number: action.prNumber }),
+          label: t(m.actionOpenReferencePr, {
+            number: String(action.prNumber),
+          }),
           icon: ArrowUpRight01Icon,
           external: true,
         };
     }
   })();
+
+  const showSecondaryAction = Boolean(
+    node.secondaryAction &&
+    onTriggerSecondaryAction &&
+    !(node.action.kind === "helpers" && isSimpleMode),
+  );
 
   return (
     <div
@@ -255,7 +319,7 @@ function SpecimenInspectorBody({
     >
       {/* Scrollable Specimen Body */}
       <div className="workspace-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
-        {/* Top badges & close */}
+        {/* Top badges & inspector controls */}
         <div className="flex items-start justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-secondary-foreground">
@@ -290,6 +354,40 @@ function SpecimenInspectorBody({
             ) : null}
           </div>
 
+          {/* Desktop Pin & Collapse controls */}
+          <div className="hidden shrink-0 items-center gap-1 lg:inline-flex">
+            <button
+              aria-label={
+                pinned ? t(m.inspectorUnpinLabel) : t(m.inspectorPinLabel)
+              }
+              aria-pressed={pinned}
+              className={cn(
+                "inline-flex size-7 cursor-pointer items-center justify-center rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
+                pinned
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
+              )}
+              data-testid="evolution-inspector-pin"
+              onClick={onTogglePinned}
+              title={pinned ? t(m.inspectorUnpinLabel) : t(m.inspectorPinLabel)}
+              type="button"
+            >
+              <Icon icon={pinned ? PinIcon : PinOffIcon} size={13} />
+            </button>
+            <button
+              aria-label={t(m.inspectorHideLabel)}
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none"
+              data-testid="evolution-inspector-close"
+              data-voice-close
+              onClick={onCloseDesktop}
+              title={t(m.inspectorHideLabel)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={14} />
+            </button>
+          </div>
+
+          {/* Mobile modal close button */}
           {onCloseMobile ? (
             <button
               aria-label={t(m.closeInspector)}
@@ -473,6 +571,15 @@ function SpecimenInspectorBody({
           </p>
         ) : null}
 
+        {node.action.kind === "helpers" && !isSimpleMode ? (
+          <p
+            className="rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs leading-relaxed text-secondary-foreground"
+            data-testid="evolution-expert-helpers-note"
+          >
+            {t(m.actionExpertHelpersNote)}
+          </p>
+        ) : null}
+
         {node.action.kind === "desktop-shortcut" && !desktopHost ? (
           <p
             className="rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs leading-relaxed text-secondary-foreground"
@@ -520,6 +627,29 @@ function SpecimenInspectorBody({
           <span>{ctaSpec.label}</span>
           <Icon icon={ctaSpec.icon} size={14} />
         </Button>
+
+        {/* Optional Secondary Action CTA (e.g. dual-entry Vaults + Model Checkup) */}
+        {showSecondaryAction && node.secondaryAction ? (
+          <Button
+            className="w-full justify-center"
+            data-testid="evolution-secondary-cta"
+            onClick={() =>
+              onTriggerSecondaryAction?.(node, node.secondaryAction!)
+            }
+            size="compact"
+            tone="secondary"
+          >
+            <span>{t(actionLabelMessage(node.secondaryAction.labelKey))}</span>
+            <Icon
+              icon={
+                node.secondaryAction.kind === "terminal"
+                  ? ComputerTerminal01Icon
+                  : ArrowRight01Icon
+              }
+              size={13}
+            />
+          </Button>
+        ) : null}
       </div>
     </div>
   );
@@ -542,6 +672,7 @@ function TrailPill({
           ? "border-dashed border-app-border-strong bg-card"
           : "border-border bg-background",
       )}
+      data-testid={`evolution-trail-pill-${node.id}`}
       onClick={onClick}
       type="button"
     >
