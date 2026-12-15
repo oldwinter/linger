@@ -11,7 +11,7 @@
 --
 -- Goose runs this migration in a single transaction, so new or modified CHECK
 -- and FOREIGN KEY constraints on existing tables are added NOT VALID here and
--- validated in 01014_automation_p2_connectors_delivery_rrule_validate.sql in a
+-- validated in 01017_automation_p2_connectors_delivery_rrule_validate.sql in a
 -- separate transaction.
 
 ALTER TABLE public.room_reminders
@@ -272,6 +272,48 @@ ALTER TABLE public.room_reminders
         )
     ) NOT VALID;
 
+-- Backfill verified Human creator or active Agent Sponsor ownership onto
+-- pre-existing non-quota_reset once_wait / watch-pr routines so upgrading
+-- preserves owner-scoped event matching and blocks cross-member replacement
+-- or stopping. Rows whose creator cannot be verified remain NULL and fail
+-- closed at runtime.
+UPDATE public.room_reminders rem
+SET event_owner_actor_id = resolved.owner_actor_id
+FROM (
+    SELECT r.id,
+           r.tenant_id,
+           CASE
+               WHEN creator.kind = 'human' THEN creator.id
+               WHEN creator.kind = 'agent'
+                    AND sponsor.id IS NOT NULL
+                    AND sponsor.kind = 'human'
+               THEN sponsor.id
+               ELSE NULL
+           END AS owner_actor_id
+    FROM public.room_reminders r
+    JOIN public.actors creator
+      ON creator.id = r.created_by_actor_id
+     AND creator.tenant_id = r.tenant_id
+    LEFT JOIN public.agent_registrations reg
+      ON creator.kind = 'agent'
+     AND reg.actor_id = r.created_by_actor_id
+     AND reg.tenant_id = r.tenant_id
+     AND reg.status = 'active'
+    LEFT JOIN public.actors sponsor
+      ON sponsor.tenant_id = r.tenant_id
+     AND sponsor.id = CASE
+         WHEN reg.agent_type = 'anotherme' THEN reg.represented_human_actor_id
+         ELSE reg.created_by_actor_id
+     END
+     AND sponsor.kind = 'human'
+    WHERE r.cadence_kind = 'once_wait'
+      AND r.event_owner_actor_id IS NULL
+      AND lower(btrim(coalesce(r.wait_event_source, ''))) <> 'quota_reset'
+) resolved
+WHERE rem.id = resolved.id
+  AND rem.tenant_id = resolved.tenant_id
+  AND resolved.owner_actor_id IS NOT NULL;
+
 ALTER TABLE public.routine_runs
     ADD COLUMN IF NOT EXISTS results_to_mode text NULL,
     ADD COLUMN IF NOT EXISTS results_to_target text NULL,
@@ -418,7 +460,8 @@ CREATE TABLE IF NOT EXISTS public.managed_oauth_webhook_provisions (
     webhook_endpoint_id text NOT NULL REFERENCES public.webhook_endpoints(id) ON DELETE CASCADE,
     provider text NOT NULL CHECK (provider IN ('github', 'linear')),
     target_scope text NOT NULL CHECK (char_length(target_scope) BETWEEN 1 AND 256),
-    status text NOT NULL DEFAULT 'in_flight' CHECK (status IN ('in_flight', 'completed', 'aborted')),
+    callback_url text NOT NULL DEFAULT '' CHECK (char_length(callback_url) <= 512),
+    status text NOT NULL DEFAULT 'in_flight' CHECK (status IN ('in_flight', 'uncertain', 'completed', 'aborted')),
     created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
     expires_at timestamp with time zone NOT NULL,
     updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -427,7 +470,7 @@ CREATE TABLE IF NOT EXISTS public.managed_oauth_webhook_provisions (
 
 CREATE INDEX IF NOT EXISTS idx_managed_oauth_webhook_provisions_inflight
     ON public.managed_oauth_webhook_provisions (upstream_connection_id, external_connection_id)
-    WHERE status = 'in_flight';
+    WHERE status IN ('in_flight', 'uncertain');
 
 CREATE TABLE IF NOT EXISTS public.routine_external_deliveries (
     id text PRIMARY KEY,
@@ -809,7 +852,7 @@ BEGIN
         IN ACCESS EXCLUSIVE MODE;
 
     IF EXISTS (SELECT 1 FROM public.room_reminders WHERE cadence_kind = 'rrule') THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while rrule room_reminders exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while rrule room_reminders exist';
     END IF;
     IF EXISTS (
         SELECT 1
@@ -819,17 +862,17 @@ BEGIN
            OR results_to_owner_actor_id IS NOT NULL
            OR results_to_binding_snapshot IS NOT NULL
     ) THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while external results_to room_reminders exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while external results_to room_reminders exist';
     END IF;
     IF EXISTS (SELECT 1 FROM public.room_reminders WHERE last_fire_status = 'rrule_completed') THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while rrule_completed last_fire_status rows exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while rrule_completed last_fire_status rows exist';
     END IF;
     IF EXISTS (
         SELECT 1
         FROM public.room_reminders
         WHERE cadence_kind = 'once_wait' AND event_owner_actor_id IS NOT NULL
     ) THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while once_wait routines with event_owner_actor_id exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while once_wait routines with event_owner_actor_id exist';
     END IF;
     IF EXISTS (
         SELECT 1
@@ -841,20 +884,20 @@ BEGIN
            OR external_delivery_status IS NOT NULL
            OR external_delivery_detail <> ''
     ) THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while routine_runs with external delivery state exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while routine_runs with external delivery state exist';
     END IF;
     IF EXISTS (SELECT 1 FROM public.routine_external_deliveries) THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while routine_external_deliveries rows exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while routine_external_deliveries rows exist';
     END IF;
     IF EXISTS (SELECT 1 FROM public.managed_oauth_webhooks)
        OR EXISTS (SELECT 1 FROM public.webhook_endpoints WHERE managed = true) THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while managed OAuth webhooks exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while managed OAuth webhooks exist';
     END IF;
     IF EXISTS (SELECT 1 FROM public.managed_oauth_webhook_cleanups WHERE status <> 'completed') THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while pending or failed managed_oauth_webhook_cleanups exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while pending or failed managed_oauth_webhook_cleanups exist';
     END IF;
-    IF EXISTS (SELECT 1 FROM public.managed_oauth_webhook_provisions WHERE status = 'in_flight') THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while in_flight managed_oauth_webhook_provisions exist';
+    IF EXISTS (SELECT 1 FROM public.managed_oauth_webhook_provisions WHERE status IN ('in_flight', 'uncertain')) THEN
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while in_flight or uncertain managed_oauth_webhook_provisions exist';
     END IF;
     IF EXISTS (
         SELECT 1
@@ -862,7 +905,7 @@ BEGIN
         JOIN public.webhook_endpoints ep ON ep.id = rr.webhook_endpoint_id
         WHERE rr.status = 'running' AND ep.managed = true
     ) THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while running routine_runs for managed webhooks exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while running routine_runs for managed webhooks exist';
     END IF;
     IF EXISTS (
         SELECT 1
@@ -878,7 +921,7 @@ BEGIN
               OR run.external_delivery_status IS NOT NULL
           )
     ) THEN
-        RAISE EXCEPTION 'cannot roll back 01013_automation_p2_connectors_delivery_rrule while undelivered pending wakes for managed webhooks or external delivery runs exist';
+        RAISE EXCEPTION 'cannot roll back 01016_automation_p2_connectors_delivery_rrule while undelivered pending wakes for managed webhooks or external delivery runs exist';
     END IF;
 END
 $$;

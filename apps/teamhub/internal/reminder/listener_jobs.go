@@ -70,11 +70,12 @@ type slackPollCursor struct {
 // advancing cursor.Channels never causes delayed reactions or thread replies
 // to be missed or replayed.
 type slackAuxPollCursor struct {
-	ChannelID            string                       `json:"channel_id,omitempty"`
-	BootstrappedChannels map[string]bool              `json:"bootstrapped_channels,omitempty"`
-	ThreadCursors        map[string]map[string]string `json:"thread_cursors,omitempty"`
-	SeenReactions        map[string]bool              `json:"seen_reactions,omitempty"`
-	TrackedMessages      map[string][]string          `json:"tracked_messages,omitempty"`
+	ChannelID             string                       `json:"channel_id,omitempty"`
+	BootstrappedChannels  map[string]bool              `json:"bootstrapped_channels,omitempty"`
+	ThreadCursors         map[string]map[string]string `json:"thread_cursors,omitempty"`
+	SeenReactions         map[string]bool              `json:"seen_reactions,omitempty"`
+	TrackedMessages       map[string][]string          `json:"tracked_messages,omitempty"`
+	StagedTrackedMessages map[string][]string          `json:"staged_tracked_messages,omitempty"`
 }
 
 func cloneSlackAuxCursor(src *slackAuxPollCursor) *slackAuxPollCursor {
@@ -96,6 +97,12 @@ func cloneSlackAuxCursor(src *slackAuxPollCursor) *slackAuxPollCursor {
 		dst.TrackedMessages = make(map[string][]string, len(src.TrackedMessages))
 		for ch, msgs := range src.TrackedMessages {
 			dst.TrackedMessages[ch] = slices.Clone(msgs)
+		}
+	}
+	if src.StagedTrackedMessages != nil {
+		dst.StagedTrackedMessages = make(map[string][]string, len(src.StagedTrackedMessages))
+		for ch, msgs := range src.StagedTrackedMessages {
+			dst.StagedTrackedMessages[ch] = slices.Clone(msgs)
 		}
 	}
 	return dst

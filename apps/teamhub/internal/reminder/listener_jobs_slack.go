@@ -14,6 +14,7 @@ const (
 	slackAuxRecentHistoryLimit = 25
 	slackAuxThreadRepliesLimit = 25
 	slackAuxMaxTrackedPerChan  = 48
+	slackAuxMaxStagedPerChan   = 256
 	slackAuxMaxThreadsPerChan  = 64
 	slackAuxMaxSeenReactions   = 500
 	slackAuxMaxThreadPages     = 4
@@ -49,6 +50,9 @@ func fetchSlackReactionsAndThreads(
 	if aux.TrackedMessages == nil {
 		aux.TrackedMessages = map[string][]string{}
 	}
+	if aux.StagedTrackedMessages == nil {
+		aux.StagedTrackedMessages = map[string][]string{}
+	}
 
 	identity, err := provider.IdentifySlack(ctx, ca)
 	if err != nil {
@@ -70,10 +74,11 @@ func fetchSlackReactionsAndThreads(
 	nextChannel := channels[(index+1)%len(channels)].ID
 	bootstrapped := aux.BootstrappedChannels[channel.ID]
 
-	// Snapshot previously tracked messages and stored active thread roots for
-	// this channel BEFORE merging incremental or recent messages so pruning
-	// never evicts older timestamps before they are polled.
+	// Snapshot previously tracked messages and staged incremental additions for
+	// this channel BEFORE merging or pruning so polling other channels never
+	// evicts older tracked timestamps before this channel completes its pass.
 	previouslyTracked := slices.Clone(aux.TrackedMessages[channel.ID])
+	stagedForChan := slices.Clone(aux.StagedTrackedMessages[channel.ID])
 	var incrementalChanTs []string
 	for _, ev := range incrementalEvents {
 		if ev.EventKind == "reaction" && ev.EventID != "" {
@@ -83,7 +88,7 @@ func fetchSlackReactionsAndThreads(
 			if ev.ChannelID == channel.ID {
 				incrementalChanTs = append(incrementalChanTs, ev.MessageID)
 			} else {
-				aux.TrackedMessages[ev.ChannelID] = appendTrackedSlackMessage(aux.TrackedMessages[ev.ChannelID], ev.MessageID)
+				aux.StagedTrackedMessages[ev.ChannelID] = appendStagedSlackMessage(aux.StagedTrackedMessages[ev.ChannelID], ev.MessageID)
 			}
 		}
 	}
@@ -237,11 +242,11 @@ func fetchSlackReactionsAndThreads(
 	deletedTracked := map[string]struct{}{}
 	polledHistoricalThreads := map[string]struct{}{}
 
-	// Step 1: Independently poll delayed reactions on previously tracked (and
-	// older incremental) messages that already scrolled past recentPage.Messages
-	// BEFORE merging or pruning TrackedMessages.
+	// Step 1: Independently poll delayed reactions on previously tracked,
+	// staged, and older incremental messages that already scrolled past
+	// recentPage.Messages BEFORE merging or pruning TrackedMessages.
 	if bootstrapped {
-		historicalCandidates := mergeUniqueSortedStrings(previouslyTracked, incrementalChanTs)
+		historicalCandidates := mergeUniqueSortedStrings(previouslyTracked, stagedForChan, incrementalChanTs)
 		for _, trackedTs := range historicalCandidates {
 			if _, inRecent := seenRecentTs[trackedTs]; inRecent {
 				continue
@@ -300,8 +305,9 @@ func fetchSlackReactionsAndThreads(
 		}
 	}
 
-	// Step 4: Merge new timestamps and apply controlled pruning AFTER polling.
-	merged := mergeUniqueSortedStrings(previouslyTracked, incrementalChanTs, recentTracked)
+	// Step 4: Merge staged + incremental + recent timestamps and apply
+	// controlled pruning ONLY AFTER this channel completed its own aux poll.
+	merged := mergeUniqueSortedStrings(previouslyTracked, stagedForChan, incrementalChanTs, recentTracked)
 	filtered := merged[:0]
 	for _, ts := range merged {
 		if _, removed := deletedTracked[ts]; removed {
@@ -313,6 +319,7 @@ func fetchSlackReactionsAndThreads(
 		filtered = filtered[len(filtered)-slackAuxMaxTrackedPerChan:]
 	}
 	aux.TrackedMessages[channel.ID] = filtered
+	delete(aux.StagedTrackedMessages, channel.ID)
 
 	aux.BootstrappedChannels[channel.ID] = true
 	aux.ChannelID = nextChannel
@@ -341,7 +348,7 @@ func mergeUniqueSortedStrings(slicesList ...[]string) []string {
 	return out
 }
 
-func appendTrackedSlackMessage(existing []string, ts string) []string {
+func appendStagedSlackMessage(existing []string, ts string) []string {
 	ts = strings.TrimSpace(ts)
 	if ts == "" {
 		return existing
@@ -351,8 +358,8 @@ func appendTrackedSlackMessage(existing []string, ts string) []string {
 	}
 	out := append(slices.Clone(existing), ts)
 	sort.Strings(out)
-	if len(out) > slackAuxMaxTrackedPerChan {
-		out = out[len(out)-slackAuxMaxTrackedPerChan:]
+	if len(out) > slackAuxMaxStagedPerChan {
+		out = out[len(out)-slackAuxMaxStagedPerChan:]
 	}
 	return out
 }

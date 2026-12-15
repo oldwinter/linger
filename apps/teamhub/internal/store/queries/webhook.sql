@@ -155,6 +155,42 @@ WHERE e.id = sqlc.arg(id)::text
   AND e.tenant_id = sqlc.arg(tenant_id)::text
   AND e.owner_actor_id = sqlc.arg(owner_actor_id)::text;
 
+-- name: LockWebhookEndpointAuthorizedForShare :one
+-- Verifies endpoint authorization while holding FOR SHARE on webhook_endpoints
+-- so concurrent Disconnect/Delete settlement (which takes FOR UPDATE before
+-- scanning wakes and running routine_runs) never misses an uncommitted Run or
+-- deletes the endpoint out from under an in-flight routing transaction.
+SELECT (
+    e.enabled
+    AND (
+        NOT e.managed
+        OR EXISTS (
+            SELECT 1
+            FROM managed_oauth_webhooks m
+            JOIN external_connections c
+              ON c.id = m.external_connection_id
+             AND c.status = 'active'
+             AND c.revision = m.connection_revision
+            WHERE m.webhook_endpoint_id = e.id
+              AND m.tenant_id = e.tenant_id
+              AND m.owner_actor_id = e.owner_actor_id
+              AND m.status = 'active'
+        )
+    )
+)::boolean
+FROM webhook_endpoints e
+WHERE e.id = sqlc.arg(id)::text
+  AND e.tenant_id = sqlc.arg(tenant_id)::text
+  AND e.owner_actor_id = sqlc.arg(owner_actor_id)::text
+FOR SHARE OF e;
+
+-- name: LockWebhookEndpointsForUpdate :many
+SELECT id
+FROM webhook_endpoints
+WHERE id = ANY(sqlc.arg(ids)::text[])
+ORDER BY id ASC
+FOR UPDATE;
+
 -- name: CountWebhookDeliveriesInWindow :one
 SELECT count(*)::bigint
 FROM webhook_deliveries
@@ -375,7 +411,7 @@ ORDER BY created_at ASC, id ASC;
 INSERT INTO managed_oauth_webhook_provisions (
     id, tenant_id, owner_actor_id, external_connection_id, connection_revision,
     upstream_connection_id, webhook_endpoint_id, provider, target_scope,
-    status, expires_at
+    callback_url, status, expires_at
 ) VALUES (
     sqlc.arg(id)::text,
     sqlc.arg(tenant_id)::text,
@@ -386,6 +422,7 @@ INSERT INTO managed_oauth_webhook_provisions (
     sqlc.arg(webhook_endpoint_id)::text,
     lower(sqlc.arg(provider)::text),
     lower(sqlc.arg(target_scope)::text),
+    sqlc.arg(callback_url)::text,
     'in_flight',
     sqlc.arg(expires_at)::timestamptz
 )
@@ -397,6 +434,12 @@ SET status = sqlc.arg(status)::text,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text;
 
+-- name: LockManagedOAuthWebhookProvisionForUpdate :one
+SELECT *
+FROM managed_oauth_webhook_provisions
+WHERE id = sqlc.arg(id)::text
+FOR UPDATE;
+
 -- name: HasInflightManagedOAuthWebhookProvision :one
 SELECT EXISTS (
     SELECT 1
@@ -405,6 +448,30 @@ SELECT EXISTS (
       AND expires_at > clock_timestamp()
       AND upstream_connection_id = sqlc.arg(upstream_connection_id)::text
 )::boolean;
+
+-- name: ListUnreconciledManagedOAuthWebhookProvisionsByUpstream :many
+-- Lists uncertain or expired in_flight OAuth webhook provisions whose remote
+-- creation outcome is unknown and must be reconciled by callback URL before
+-- revoking upstream_connection_id.
+SELECT *
+FROM managed_oauth_webhook_provisions
+WHERE upstream_connection_id = sqlc.arg(upstream_connection_id)::text
+  AND (
+      status = 'uncertain'
+      OR (status = 'in_flight' AND expires_at <= clock_timestamp())
+  )
+ORDER BY created_at ASC, id ASC;
+
+-- name: DeleteStagedDisabledManagedWebhookEndpoint :execrows
+DELETE FROM webhook_endpoints e
+WHERE e.id = sqlc.arg(id)::text
+  AND e.managed = true
+  AND e.enabled = false
+  AND NOT EXISTS (
+      SELECT 1
+      FROM managed_oauth_webhooks m
+      WHERE m.webhook_endpoint_id = e.id
+  );
 
 -- name: GetManagedOAuthWebhookByScope :one
 SELECT m.id,

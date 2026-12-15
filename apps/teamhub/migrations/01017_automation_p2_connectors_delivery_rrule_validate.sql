@@ -1,7 +1,7 @@
 -- +goose Up
--- Validate NOT VALID check and foreign key constraints added by 01013 in a
+-- Validate NOT VALID check and foreign key constraints added by 01016 in a
 -- separate transaction so validation runs under SHARE UPDATE EXCLUSIVE without
--- extending 01013's ACCESS EXCLUSIVE lock across table scans.
+-- extending 01016's ACCESS EXCLUSIVE lock across table scans.
 
 ALTER TABLE public.room_reminders
     VALIDATE CONSTRAINT room_reminders_results_to_owner_actor_fk,
@@ -25,5 +25,5 @@ ALTER TABLE public.external_channel_bindings
 
 -- +goose Down
 -- Constraint validation is a non-destructive metadata transition; rolling back
--- 01014 leaves constraints valid until 01013's Down migration drops them.
+-- 01017 leaves constraints valid until 01016's Down migration drops them.
 SELECT 1;

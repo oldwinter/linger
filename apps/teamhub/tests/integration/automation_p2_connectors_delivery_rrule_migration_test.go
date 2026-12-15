@@ -13,13 +13,13 @@ import (
 )
 
 // TestAutomationP2ConnectorsDeliveryRRuleMigrationDownGuards verifies migration
-// 01013 + 01014 Up/Down semantics against real PostgreSQL 17:
-//   - 01013 Down fails closed when active managed OAuth webhooks, pending
+// 01016 + 01017 Up/Down semantics against real PostgreSQL 17:
+//   - 01016 Down fails closed when active managed OAuth webhooks, pending
 //     cleanups, external delivery rows, undelivered pending wakes, or
 //     routine_runs with external delivery state remain (even after the parent
 //     room_reminders row was edited back to local room delivery).
-//   - Once all P2 artifacts are drained, 01014 + 01013 Down succeeds cleanly
-//     and re-applying 01013 + 01014 Up succeeds cleanly.
+//   - Once all P2 artifacts are drained, 01017 + 01016 Down succeeds cleanly
+//     and re-applying 01016 + 01017 Up succeeds cleanly.
 func TestAutomationP2ConnectorsDeliveryRRuleMigrationDownGuards(t *testing.T) {
 	ctx := context.Background()
 	databaseURL := newEmptyDatabase(t, "auto_p2_rrule_down_guard")
@@ -28,8 +28,8 @@ func TestAutomationP2ConnectorsDeliveryRRuleMigrationDownGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.UpTo(ctx, 1014); err != nil {
-		t.Fatalf("goose UpTo 1014: %v", err)
+	if _, err := provider.UpTo(ctx, 1017); err != nil {
+		t.Fatalf("goose UpTo 1017: %v", err)
 	}
 
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -61,16 +61,16 @@ func TestAutomationP2ConnectorsDeliveryRRuleMigrationDownGuards(t *testing.T) {
 
 	assertDownBlocked := func(label, wantErrSubstr string) {
 		t.Helper()
-		_, err := provider.DownTo(ctx, 1012)
+		_, err := provider.DownTo(ctx, 1015)
 		if err == nil {
-			t.Fatalf("%s: expected 01013 Down to fail closed, but it succeeded", label)
+			t.Fatalf("%s: expected 01016 Down to fail closed, but it succeeded", label)
 		}
 		if !strings.Contains(err.Error(), wantErrSubstr) {
 			t.Fatalf("%s: unexpected Down error %v, want substring %q", label, err, wantErrSubstr)
 		}
-		// Re-ensure 01014 is up because DownTo may have stepped down 01014 before 01013 failed.
-		if _, err := provider.UpTo(ctx, 1014); err != nil {
-			t.Fatalf("%s: restore UpTo 1014: %v", label, err)
+		// Re-ensure 01017 is up because DownTo may have stepped down 01017 before 01016 failed.
+		if _, err := provider.UpTo(ctx, 1017); err != nil {
+			t.Fatalf("%s: restore UpTo 1017: %v", label, err)
 		}
 	}
 
@@ -129,37 +129,38 @@ func TestAutomationP2ConnectorsDeliveryRRuleMigrationDownGuards(t *testing.T) {
 	}
 	assertDownBlocked("routine_external_deliveries rows", "routine_external_deliveries rows exist")
 
-	// Drain remaining P2 rows: DownTo 1012 MUST now succeed cleanly, and UpTo 1014 reapplies cleanly!
+	// Drain remaining P2 rows: DownTo 1015 MUST now succeed cleanly, and UpTo 1017 reapplies cleanly!
 	if _, err := pool.Exec(ctx, `DELETE FROM public.routine_external_deliveries WHERE id = 'red_mig1009'`); err != nil {
 		t.Fatalf("drain routine_external_deliveries: %v", err)
 	}
-	if _, err := provider.DownTo(ctx, 1012); err != nil {
-		t.Fatalf("goose DownTo 1012 after draining P2 data: %v", err)
+	if _, err := provider.DownTo(ctx, 1015); err != nil {
+		t.Fatalf("goose DownTo 1015 after draining P2 data: %v", err)
 	}
 	var tableExists bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.managed_oauth_webhooks') IS NOT NULL`).Scan(&tableExists); err != nil {
 		t.Fatalf("check table dropped: %v", err)
 	}
 	if tableExists {
-		t.Fatal("expected managed_oauth_webhooks to be dropped after DownTo 1012")
+		t.Fatal("expected managed_oauth_webhooks to be dropped after DownTo 1015")
 	}
 
-	if _, err := provider.UpTo(ctx, 1014); err != nil {
-		t.Fatalf("reapply goose UpTo 1014: %v", err)
+	if _, err := provider.UpTo(ctx, 1017); err != nil {
+		t.Fatalf("reapply goose UpTo 1017: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.managed_oauth_webhooks') IS NOT NULL`).Scan(&tableExists); err != nil {
 		t.Fatalf("check table recreated: %v", err)
 	}
 	if !tableExists {
-		t.Fatal("expected managed_oauth_webhooks to exist after reapply UpTo 1014")
+		t.Fatal("expected managed_oauth_webhooks to exist after reapply UpTo 1017")
 	}
 }
 
 // TestAutomationP2MigrationBackfillsRoutineRunsResultsToMode verifies R2-P1-1
-// against real PostgreSQL 17: upgrading from 01012 to 01014 preserves every
-// pre-existing routine_runs row's true non-external results_to_mode ('none',
-// 'thread', 'room') from its parent room_reminders row instead of coercing
-// quiet ('none') runs into 'room'.
+// and R3-P1-2 against real PostgreSQL 17: upgrading from 01015 to 01017
+// preserves every pre-existing routine_runs row's true non-external
+// results_to_mode ('none', 'thread', 'room') and backfills verified
+// event_owner_actor_id onto pre-existing non-quota_reset once_wait / watch-pr
+// rows while leaving quota_reset and unresolvable rows NULL.
 func TestAutomationP2MigrationBackfillsRoutineRunsResultsToMode(t *testing.T) {
 	ctx := context.Background()
 	databaseURL := newEmptyDatabase(t, "auto_p2_rrule_backfill_r2p11")
@@ -168,8 +169,8 @@ func TestAutomationP2MigrationBackfillsRoutineRunsResultsToMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.UpTo(ctx, 1012); err != nil {
-		t.Fatalf("goose UpTo 1012: %v", err)
+	if _, err := provider.UpTo(ctx, 1015); err != nil {
+		t.Fatalf("goose UpTo 1015: %v", err)
 	}
 
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -184,7 +185,14 @@ func TestAutomationP2MigrationBackfillsRoutineRunsResultsToMode(t *testing.T) {
 		INSERT INTO public.actors (id, tenant_id, kind, display_name, account_id, handle)
 		VALUES
 		  ('act_bf1', 'ten_bf1', 'human', 'BF Human', 'acc_bf1', NULL),
-		  ('act_bf_agent', 'ten_bf1', 'agent', 'BF Agent', NULL, 'bf-agent');
+		  ('act_bf_agent', 'ten_bf1', 'agent', 'BF Agent', NULL, 'bf-agent'),
+		  ('act_bf_retired_agent', 'ten_bf1', 'agent', 'BF Retired Agent', NULL, 'bf-retired');
+		INSERT INTO public.agent_registrations (
+			actor_id, tenant_id, agent_management_id, status, instructions, runtime_model,
+			created_by_actor_id, computer_id, local_runtime_type, workspace_grant_id, agent_type
+		) VALUES
+		  ('act_bf_agent', 'ten_bf1', 'am_bf_active', 'active', 'Assist the team', 'gpt-5', 'act_bf1', 'comp_bf1', 'codex', 'wg_bf1', 'general'),
+		  ('act_bf_retired_agent', 'ten_bf1', 'am_bf_revoked', 'revoked', 'Retired agent', 'gpt-5', 'act_bf1', NULL, NULL, NULL, 'general');
 		INSERT INTO public.rooms (id, tenant_id, name, created_by_actor_id)
 		VALUES ('room_bf1', 'ten_bf1', 'BF Room', 'act_bf1');
 		INSERT INTO public.room_reminders (
@@ -194,6 +202,14 @@ func TestAutomationP2MigrationBackfillsRoutineRunsResultsToMode(t *testing.T) {
 		  ('rem_bf_none',   'ten_bf1', 'room_bf1', 'Quiet None',  'Stay silent', 'daily', 'UTC', 9, 0, true, now() + interval '1 hour', 'act_bf1', 'act_bf_agent', 'room',       'none'),
 		  ('rem_bf_thread', 'ten_bf1', 'room_bf1', 'Thread Mode', 'Reply thread','daily', 'UTC', 9, 0, true, now() + interval '1 hour', 'act_bf1', 'act_bf_agent', 'new_thread', 'thread'),
 		  ('rem_bf_room',   'ten_bf1', 'room_bf1', 'Room Mode',   'Post room',   'daily', 'UTC', 9, 0, true, now() + interval '1 hour', 'act_bf1', 'act_bf_agent', 'room',       'room');
+		INSERT INTO public.room_reminders (
+			id, tenant_id, room_id, name, instruction, cadence_kind, timezone,
+			run_at, wait_event_source, wait_event_key, enabled, next_run_at, created_by_actor_id
+		) VALUES
+		  ('rem_bf_wait_human',   'ten_bf1', 'room_bf1', 'Legacy Human Wait',   'Wait for PR 1',    'once_wait', 'UTC', now() + interval '2 hours', 'github',      'acme/repo#1', true, now() + interval '2 hours', 'act_bf1'),
+		  ('rem_bf_wait_agent',   'ten_bf1', 'room_bf1', 'Legacy Agent Watch',  'Wait for PR 2',    'once_wait', 'UTC', now() + interval '2 hours', 'github',      'acme/repo#2', true, now() + interval '2 hours', 'act_bf_agent'),
+		  ('rem_bf_wait_retired', 'ten_bf1', 'room_bf1', 'Legacy Retired Wait', 'Wait for PR 3',    'once_wait', 'UTC', now() + interval '2 hours', 'github',      'acme/repo#3', true, now() + interval '2 hours', 'act_bf_retired_agent'),
+		  ('rem_bf_wait_quota',   'ten_bf1', 'room_bf1', 'Legacy Quota Reset',  'Resume on quota',  'once_wait', 'UTC', now() + interval '2 hours', 'quota_reset', 'task_quota_1', true, now() + interval '2 hours', 'act_bf1');
 		INSERT INTO public.routine_runs (
 			id, tenant_id, room_id, routine_id, trigger_kind, status
 		) VALUES
@@ -201,11 +217,32 @@ func TestAutomationP2MigrationBackfillsRoutineRunsResultsToMode(t *testing.T) {
 		  ('rrun_bf_thread', 'ten_bf1', 'room_bf1', 'rem_bf_thread', 'scheduled', 'running'),
 		  ('rrun_bf_room',   'ten_bf1', 'room_bf1', 'rem_bf_room',   'scheduled', 'running');
 	`); err != nil {
-		t.Fatalf("seed pre-01013 routines and runs: %v", err)
+		t.Fatalf("seed pre-01016 routines and runs: %v", err)
 	}
 
-	if _, err := provider.UpTo(ctx, 1014); err != nil {
-		t.Fatalf("goose UpTo 1014: %v", err)
+	if _, err := provider.UpTo(ctx, 1017); err != nil {
+		t.Fatalf("goose UpTo 1017: %v", err)
+	}
+
+	// Verify R3-P1-2 once_wait event_owner_actor_id backfill semantics.
+	actBF1 := "act_bf1"
+	wantOwners := map[string]*string{
+		"rem_bf_wait_human":   &actBF1,
+		"rem_bf_wait_agent":   &actBF1,
+		"rem_bf_wait_retired": nil,
+		"rem_bf_wait_quota":   nil,
+	}
+	for remID, want := range wantOwners {
+		var got *string
+		if err := pool.QueryRow(ctx, `SELECT event_owner_actor_id FROM public.room_reminders WHERE id = $1`, remID).Scan(&got); err != nil {
+			t.Fatalf("query backfilled event_owner_actor_id for %s: %v", remID, err)
+		}
+		switch {
+		case want == nil && got != nil:
+			t.Fatalf("R3-P1-2 VIOLATION: %s backfilled event_owner_actor_id = %q, want NULL", remID, *got)
+		case want != nil && (got == nil || *got != *want):
+			t.Fatalf("R3-P1-2 VIOLATION: %s backfilled event_owner_actor_id = %v, want %q", remID, got, *want)
+		}
 	}
 
 	wantModes := map[string]string{

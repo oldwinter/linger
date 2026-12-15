@@ -1991,6 +1991,7 @@ type ManagedOauthWebhookProvision struct {
 	WebhookEndpointID    string             `json:"webhook_endpoint_id"`
 	Provider             string             `json:"provider"`
 	TargetScope          string             `json:"target_scope"`
+	CallbackUrl          string             `json:"callback_url"`
 	Status               string             `json:"status"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	ExpiresAt            pgtype.Timestamptz `json:"expires_at"`

@@ -249,6 +249,10 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 	}
 	var outcome FastRouteOutcome
 	onceWaitDispatch, err := s.routeOnceWaitEvent(ctx, owner, event)
+	if revoked(err) {
+		outcome.Revoked = true
+		return outcome, nil
+	}
 	if err != nil {
 		return FastRouteOutcome{}, err
 	}
@@ -325,6 +329,9 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		}
 	}
 	onceWaitDispatch, waitErr := s.routeOnceWaitEvent(ctx, owner, event)
+	if revoked(waitErr) {
+		return Outcome{Candidate: candidate, Skipped: "authorization_revoked"}, nil
+	}
 	if waitErr != nil {
 		return Outcome{}, waitErr
 	}
@@ -628,6 +635,11 @@ func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, bo
 	human, err := queries.GetActor(ctx, store.GetActorParams{ID: owner.ActorID, TenantID: owner.TenantID})
 	if err != nil {
 		return err
+	}
+	if hookID := strings.TrimSpace(event.WebhookEndpointID); hookID != "" {
+		if err := reminder.CheckWebhookEndpointLocked(ctx, queries, owner.TenantID, owner.ActorID, hookID); err != nil {
+			return err
+		}
 	}
 	if err := reminder.EnqueueTx(ctx, tx, reminder.Wake{
 		Grant: event.Grant, ComputerID: event.ComputerID, WebhookEndpointID: event.WebhookEndpointID, Source: reminder.SourceEvent, TenantID: owner.TenantID, RoomID: chat.RoomID.String,

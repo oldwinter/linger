@@ -115,6 +115,9 @@ func upstreamGone(err error) bool {
 	if feishuUpstreamGone(err) {
 		return true
 	}
+	if src, ok := composio.ErrorSourceOf(err); ok && src == composio.ErrorSourceProvider {
+		return false
+	}
 	status, ok := composio.ErrorStatus(err)
 	return ok && (status == http.StatusNotFound || status == http.StatusGone)
 }
@@ -157,15 +160,21 @@ func (s *Service) runCleanupJob(ctx context.Context, args CleanupArgs) error {
 	if adapterErr != nil {
 		return retry("provider_revoke_unavailable", adapterErr)
 	}
-	// Wait for any in-flight managed OAuth webhook provisioning on this upstream
-	// to commit its handoff into managed_oauth_webhook_cleanups BEFORE draining
-	// cleanups and revoking the upstream OAuth token.
+	// Wait for any live in-flight managed OAuth webhook provisioning on this
+	// upstream to commit its handoff into managed_oauth_webhook_cleanups BEFORE
+	// reconciling uncertain creates, draining cleanups, and revoking OAuth.
 	hasInflight, inflightErr := s.hasInflightManagedWebhookProvisions(ctx, upstreamID)
 	if inflightErr != nil {
 		return retry("remote_webhook_cleanup_failed", inflightErr)
 	}
 	if hasInflight {
 		return retryWithDelay("remote_webhook_provision_inflight", errInflightManagedWebhookProvision, inflightCleanupRetryDelay)
+	}
+	// Reconcile any uncertain (response-lost/timed-out) or expired in-flight
+	// OAuth webhook provisions against the remote provider by callback URL
+	// BEFORE revoking the upstream OAuth token so no remote orphan hook survives.
+	if err = s.reconcileUncertainManagedWebhookProvisions(ctx, connectionID, upstreamID); err != nil {
+		return retry("remote_webhook_cleanup_failed", err)
 	}
 	// Drain any pending managed OAuth remote GitHub/Linear webhooks BEFORE
 	// revoking the upstream OAuth token so remote hooks are deleted cleanly
@@ -195,6 +204,174 @@ func (s *Service) hasInflightManagedWebhookProvisions(ctx context.Context, upstr
 	return store.New(s.pool).HasInflightManagedOAuthWebhookProvision(ctx, upstreamID)
 }
 
+func (s *Service) reconcileUncertainManagedWebhookProvisions(ctx context.Context, _, upstreamID string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(upstreamID) == "" {
+		return nil
+	}
+	queries := store.New(s.pool)
+	unreconciled, err := queries.ListUnreconciledManagedOAuthWebhookProvisionsByUpstream(ctx, upstreamID)
+	if err != nil || len(unreconciled) == 0 {
+		return err
+	}
+	if airgap.Enabled() {
+		return airgap.ErrBlocked
+	}
+	cleaner := s.effectiveRemoteWebhookCleaner()
+	if cleaner == nil {
+		return errors.New("remote webhook cleaner unavailable")
+	}
+	for _, row := range unreconciled {
+		activeUpstream := ""
+		if strings.TrimSpace(row.ExternalConnectionID) != "" {
+			if candidate, uerr := queries.GetActiveConnectionUpstreamByID(ctx, row.ExternalConnectionID); uerr == nil &&
+				strings.TrimSpace(candidate) != "" &&
+				strings.TrimSpace(candidate) != row.UpstreamConnectionID {
+				activeUpstream = strings.TrimSpace(candidate)
+			}
+		}
+		matchedIDs, listErr := findRemoteOrphanWebhooksByCallback(ctx, cleaner, row, activeUpstream)
+		if listErr != nil {
+			if !composio.IsProviderNotFoundError(listErr) && !composio.IsRemoteWebhookPermissionError(listErr) {
+				return listErr
+			}
+			matchedIDs = nil
+		}
+		for _, remoteID := range matchedIDs {
+			if derr := deleteRemoteWebhookWithActiveFallback(ctx, cleaner, row.Provider, row.TargetScope, remoteID, row.UpstreamConnectionID, activeUpstream); derr != nil {
+				return derr
+			}
+		}
+		if err := s.settleReconciledManagedWebhookProvision(ctx, row.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func matchesManagedWebhookCallbackURL(remoteURL, recordedCallbackURL, endpointID string) bool {
+	remote := strings.TrimSpace(remoteURL)
+	if remote == "" {
+		return false
+	}
+	if recorded := strings.TrimSpace(recordedCallbackURL); recorded != "" {
+		return strings.EqualFold(remote, recorded)
+	}
+	if epID := strings.TrimSpace(endpointID); epID != "" {
+		return strings.HasSuffix(strings.ToLower(remote), "/hooks/v1/"+strings.ToLower(epID))
+	}
+	return false
+}
+
+func findRemoteOrphanWebhooksByCallback(
+	ctx context.Context,
+	cleaner RemoteWebhookCleaner,
+	row store.ManagedOauthWebhookProvision,
+	activeUpstream string,
+) ([]string, error) {
+	listWithUpstream := func(targetUpstream string) ([]string, error) {
+		switch strings.ToLower(strings.TrimSpace(row.Provider)) {
+		case "github":
+			owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(row.TargetScope)), "/")
+			if !ok || owner == "" || repo == "" {
+				return nil, nil
+			}
+			hooks, err := cleaner.ListGitHubRepoWebhooks(ctx, targetUpstream, owner, repo)
+			if err != nil {
+				return nil, err
+			}
+			var ids []string
+			for _, h := range hooks {
+				if matchesManagedWebhookCallbackURL(h.ConfigURL, row.CallbackUrl, row.WebhookEndpointID) {
+					ids = append(ids, h.ID)
+				}
+			}
+			return ids, nil
+		case "linear":
+			hooks, err := cleaner.ListLinearWebhooks(ctx, targetUpstream)
+			if err != nil {
+				return nil, err
+			}
+			var ids []string
+			for _, h := range hooks {
+				if matchesManagedWebhookCallbackURL(h.URL, row.CallbackUrl, row.WebhookEndpointID) {
+					ids = append(ids, h.ID)
+				}
+			}
+			return ids, nil
+		default:
+			return nil, nil
+		}
+	}
+	matched, err := listWithUpstream(row.UpstreamConnectionID)
+	if err != nil && !composio.IsProviderNotFoundError(err) && activeUpstream != "" {
+		fallbackMatched, fallbackErr := listWithUpstream(activeUpstream)
+		if fallbackErr == nil {
+			return fallbackMatched, nil
+		}
+		return nil, fallbackErr
+	}
+	return matched, err
+}
+
+func deleteRemoteWebhookWithActiveFallback(
+	ctx context.Context,
+	cleaner RemoteWebhookCleaner,
+	provider, targetScope, remoteWebhookID, primaryUpstream, activeUpstream string,
+) error {
+	deleteWithUpstream := func(targetUpstream string) error {
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "github":
+			if owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(targetScope)), "/"); ok && owner != "" && repo != "" {
+				return cleaner.DeleteGitHubRepoWebhook(ctx, targetUpstream, owner, repo, remoteWebhookID)
+			}
+		case "linear":
+			return cleaner.DeleteLinearWebhook(ctx, targetUpstream, remoteWebhookID)
+		}
+		return nil
+	}
+	delErr := deleteWithUpstream(primaryUpstream)
+	if delErr != nil && !composio.IsProviderNotFoundError(delErr) && activeUpstream != "" {
+		fallbackErr := deleteWithUpstream(activeUpstream)
+		if fallbackErr == nil || composio.IsProviderNotFoundError(fallbackErr) {
+			return nil
+		}
+		return fallbackErr
+	}
+	if delErr != nil && composio.IsProviderNotFoundError(delErr) {
+		return nil
+	}
+	return delErr
+}
+
+func (s *Service) settleReconciledManagedWebhookProvision(ctx context.Context, provisionID string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	locked, err := q.LockManagedOAuthWebhookProvisionForUpdate(ctx, provisionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if locked.Status != "in_flight" && locked.Status != "uncertain" {
+		return nil
+	}
+	if err := q.UpdateManagedOAuthWebhookProvisionStatus(ctx, store.UpdateManagedOAuthWebhookProvisionStatusParams{
+		Status: "aborted",
+		ID:     locked.ID,
+	}); err != nil {
+		return err
+	}
+	if _, err := q.DeleteStagedDisabledManagedWebhookEndpoint(ctx, locked.WebhookEndpointID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (s *Service) drainManagedWebhookCleanups(ctx context.Context, _, upstreamID string) error {
 	if s == nil || s.pool == nil || strings.TrimSpace(upstreamID) == "" {
 		return nil
@@ -212,40 +389,19 @@ func (s *Service) drainManagedWebhookCleanups(ctx context.Context, _, upstreamID
 		return errors.New("remote webhook cleaner unavailable")
 	}
 	for _, row := range pending {
-		deleteWithUpstream := func(targetUpstream string) error {
-			switch strings.ToLower(strings.TrimSpace(row.Provider)) {
-			case "github":
-				if owner, repo, ok := strings.Cut(strings.ToLower(strings.TrimSpace(row.TargetScope)), "/"); ok && owner != "" && repo != "" {
-					return cleaner.DeleteGitHubRepoWebhook(ctx, targetUpstream, owner, repo, row.RemoteWebhookID)
-				}
-			case "linear":
-				return cleaner.DeleteLinearWebhook(ctx, targetUpstream, row.RemoteWebhookID)
-			}
-			return nil
-		}
-		delErr := deleteWithUpstream(row.UpstreamConnectionID)
-		if delErr != nil && !composio.IsLinearNotFoundError(delErr) &&
-			row.ExternalConnectionID.Valid && strings.TrimSpace(row.ExternalConnectionID.String) != "" {
-			// During reauthorization the outgoing upstream may already be expired or
-			// deleted in Composio while the remote webhook still exists; fall back to
-			// the Connection's active reauthorized upstream for the same principal so
-			// the old remote webhook is still deleted cleanly.
-			if activeUpstream, uerr := queries.GetActiveConnectionUpstreamByID(ctx, row.ExternalConnectionID.String); uerr == nil &&
-				strings.TrimSpace(activeUpstream) != "" &&
-				activeUpstream != row.UpstreamConnectionID {
-				fallbackErr := deleteWithUpstream(activeUpstream)
-				if fallbackErr == nil || upstreamGone(fallbackErr) || composio.IsLinearNotFoundError(fallbackErr) {
-					delErr = nil
-				} else {
-					delErr = fallbackErr
-				}
+		activeUpstream := ""
+		if row.ExternalConnectionID.Valid && strings.TrimSpace(row.ExternalConnectionID.String) != "" {
+			// During reauthorization or duplicate-principal recovery the outgoing
+			// upstream may already be expired or deleted in Composio while the
+			// remote webhook still exists; fall back to the Connection's active
+			// upstream for the same principal so the old remote hook is deleted.
+			if candidate, uerr := queries.GetActiveConnectionUpstreamByID(ctx, row.ExternalConnectionID.String); uerr == nil &&
+				strings.TrimSpace(candidate) != "" &&
+				strings.TrimSpace(candidate) != row.UpstreamConnectionID {
+				activeUpstream = strings.TrimSpace(candidate)
 			}
 		}
-		if delErr != nil {
-			if upstreamGone(delErr) || composio.IsLinearNotFoundError(delErr) {
-				delErr = nil
-			}
-		}
+		delErr := deleteRemoteWebhookWithActiveFallback(ctx, cleaner, row.Provider, row.TargetScope, row.RemoteWebhookID, row.UpstreamConnectionID, activeUpstream)
 		if delErr == nil {
 			if merr := queries.MarkManagedOAuthWebhookCleanupCompleted(ctx, row.ID); merr != nil {
 				return merr

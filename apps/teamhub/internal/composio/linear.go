@@ -9,10 +9,24 @@ import (
 	"strings"
 )
 
-// RemoteWebhookDeleter removes provider-hosted GitHub or Linear webhooks.
+// RemoteWebhookDeleter lists and removes provider-hosted GitHub or Linear webhooks.
 type RemoteWebhookDeleter interface {
+	ListGitHubRepoWebhooks(ctx context.Context, connectedAccountID, owner, repo string) ([]GitHubRepoWebhook, error)
 	DeleteGitHubRepoWebhook(ctx context.Context, connectedAccountID, owner, repo, remoteWebhookID string) error
+	ListLinearWebhooks(ctx context.Context, connectedAccountID string) ([]LinearWebhook, error)
 	DeleteLinearWebhook(ctx context.Context, connectedAccountID, remoteWebhookID string) error
+}
+
+// IsProviderNotFoundError reports whether an upstream provider behind
+// Composio's proxy explicitly confirmed that a remote resource does not exist
+// (provider HTTP 404/410 or structured Linear entity-not-found). Errors from
+// Composio's own API (e.g. missing connected account) return false.
+func IsProviderNotFoundError(err error) bool {
+	if status, ok := ErrorStatus(err); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+		src, hasSrc := ErrorSourceOf(err)
+		return hasSrc && src == ErrorSourceProvider
+	}
+	return isLinearGraphQLNotFoundError(err)
 }
 
 var jsonContentTypeHeaders = []proxyParameter{{Name: "Content-Type", Value: "application/json", Type: "header"}}
@@ -173,11 +187,7 @@ func IsLinearPermissionError(err error) bool {
 	return false
 }
 
-// IsLinearNotFoundError reports whether err is a structured Linear entity-not-found error.
-func IsLinearNotFoundError(err error) bool {
-	if status, ok := ErrorStatus(err); ok && (status == http.StatusNotFound || status == http.StatusGone) {
-		return true
-	}
+func isLinearGraphQLNotFoundError(err error) bool {
 	var gqlErr *LinearGraphQLError
 	if errors.As(err, &gqlErr) {
 		if gqlErr.StatusCode == http.StatusNotFound || gqlErr.StatusCode == http.StatusGone {
@@ -193,6 +203,17 @@ func IsLinearNotFoundError(err error) bool {
 		}
 	}
 	return false
+}
+
+// IsLinearNotFoundError reports whether err is a structured Linear
+// entity-not-found error from the Linear provider itself (never a Composio
+// API missing-connected-account 404/410).
+func IsLinearNotFoundError(err error) bool {
+	if status, ok := ErrorStatus(err); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+		src, hasSrc := ErrorSourceOf(err)
+		return hasSrc && src == ErrorSourceProvider
+	}
+	return isLinearGraphQLNotFoundError(err)
 }
 
 func extractLinearGraphQLError(extensions map[string]any) *LinearGraphQLError {
@@ -388,7 +409,70 @@ func (c *Client) CreateLinearWebhook(
 	return out, nil
 }
 
+// ListLinearWebhooks lists webhooks registered in the connected Linear
+// workspace via GraphQL so uncertain creates can be reconciled by callback URL.
+func (c *Client) ListLinearWebhooks(ctx context.Context, connectedAccountID string) ([]LinearWebhook, error) {
+	const (
+		maxPages = 5
+		query    = `query ListWebhooks($after: String) {
+  webhooks(first: 100, after: $after) {
+    nodes { id label url enabled team { id } }
+    pageInfo { hasNextPage endCursor }
+  }
+}`
+	)
+	var out []LinearWebhook
+	var afterCursor string
+	for page := 0; page < maxPages; page++ {
+		var vars map[string]any
+		if afterCursor != "" {
+			vars = map[string]any{"after": afterCursor}
+		}
+		var data struct {
+			Webhooks struct {
+				Nodes []struct {
+					ID      string `json:"id"`
+					Label   string `json:"label"`
+					URL     string `json:"url"`
+					Enabled bool   `json:"enabled"`
+					Team    *struct {
+						ID string `json:"id"`
+					} `json:"team"`
+				} `json:"nodes"`
+				PageInfo struct {
+					HasNextPage bool   `json:"hasNextPage"`
+					EndCursor   string `json:"endCursor"`
+				} `json:"pageInfo"`
+			} `json:"webhooks"`
+		}
+		if err := c.linearGraphQL(ctx, connectedAccountID, query, vars, &data, "list Linear webhooks"); err != nil {
+			return nil, err
+		}
+		for _, node := range data.Webhooks.Nodes {
+			if strings.TrimSpace(node.ID) == "" {
+				continue
+			}
+			item := LinearWebhook{
+				ID:      strings.TrimSpace(node.ID),
+				Label:   strings.TrimSpace(node.Label),
+				URL:     strings.TrimSpace(node.URL),
+				Enabled: node.Enabled,
+			}
+			if node.Team != nil {
+				item.TeamID = strings.TrimSpace(node.Team.ID)
+			}
+			out = append(out, item)
+		}
+		if !data.Webhooks.PageInfo.HasNextPage || strings.TrimSpace(data.Webhooks.PageInfo.EndCursor) == "" {
+			break
+		}
+		afterCursor = strings.TrimSpace(data.Webhooks.PageInfo.EndCursor)
+	}
+	return out, nil
+}
+
 // DeleteLinearWebhook removes a managed Linear webhook via GraphQL webhookDelete.
+// Only provider-confirmed entity-not-found errors are treated as already removed.
 func (c *Client) DeleteLinearWebhook(ctx context.Context, connectedAccountID, remoteWebhookID string) error {
 	remoteWebhookID = strings.TrimSpace(remoteWebhookID)
 	if remoteWebhookID == "" {
@@ -401,7 +485,7 @@ func (c *Client) DeleteLinearWebhook(ctx context.Context, connectedAccountID, re
 		} `json:"webhookDelete"`
 	}
 	err := c.linearGraphQL(ctx, connectedAccountID, mutation, map[string]any{"id": remoteWebhookID}, &data, "delete Linear webhook")
-	if IsLinearNotFoundError(err) {
+	if IsProviderNotFoundError(err) {
 		return nil
 	}
 	if err != nil {

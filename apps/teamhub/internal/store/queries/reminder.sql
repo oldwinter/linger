@@ -2077,6 +2077,32 @@ WHERE status = 'dispatching'
 ORDER BY coalesce(dispatched_at, updated_at) ASC, id ASC
 LIMIT sqlc.arg(list_limit)::int;
 
+-- name: ListStrandedPendingExternalDeliveries :many
+SELECT d.*
+FROM routine_external_deliveries d
+WHERE d.status = 'pending'
+  AND d.updated_at <= sqlc.arg(cutoff)::timestamptz
+  AND NOT EXISTS (
+      SELECT 1
+      FROM river_job j
+      WHERE j.kind = 'reminder.external_delivery'
+        AND j.finalized_at IS NULL
+        AND j.args->>'routine_run_id' = d.routine_run_id
+        AND j.args->>'tenant_id' = d.tenant_id
+  )
+ORDER BY d.updated_at ASC, d.id ASC
+LIMIT sqlc.arg(list_limit)::int;
+
+-- name: HasActiveExternalDeliveryRiverJob :one
+SELECT EXISTS (
+    SELECT 1
+    FROM river_job j
+    WHERE j.kind = 'reminder.external_delivery'
+      AND j.finalized_at IS NULL
+      AND j.args->>'routine_run_id' = sqlc.arg(routine_run_id)::text
+      AND j.args->>'tenant_id' = sqlc.arg(tenant_id)::text
+)::boolean;
+
 -- name: HasRoutineExternalDeliveryReceipt :one
 -- Anti-loop check: reports whether an inbound Slack message ts or Linear
 -- comment ID was written by LingerX external results_to delivery, matching the

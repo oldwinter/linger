@@ -546,6 +546,13 @@ func (s *Service) reconcileDuplicateConnection(ctx context.Context, connection C
 		if canonicalUpdate.RowsAffected() != 1 {
 			return duplicateConnectionNone, ErrStaleRevision
 		}
+		// Retire managed OAuth webhooks bound to the previous revision BEFORE
+		// activating and revoking duplicate.upstream so old local endpoints are
+		// settled and old remote webhook IDs are durably queued for deletion
+		// under duplicate.upstream instead of being orphaned on recovery.
+		if err = retireManagedOAuthWebhooksTx(ctx, tx, duplicateID, duplicate.upstream, "canceled: external OAuth connection recovered", "external OAuth connection recovered"); err != nil {
+			return duplicateConnectionNone, err
+		}
 		if err = s.connectionActivatedTx(ctx, tx, connection.AccountID, duplicateID, duplicate.status); err != nil {
 			return duplicateConnectionNone, err
 		}

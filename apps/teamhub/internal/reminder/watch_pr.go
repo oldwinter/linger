@@ -255,7 +255,10 @@ func (s *Service) upsertWatchPRTx(
 	if ownerErr != nil {
 		return Result{}, ownerErr
 	}
-	matching := matchingActiveWatchPRs(active, normalized.mentionID, eventOwnerActorID, true)
+	matching, matchErr := matchingActiveWatchPRsTx(ctx, queries, authority.TenantID, active, normalized.mentionID, eventOwnerActorID, true)
+	if matchErr != nil {
+		return Result{}, matchErr
+	}
 	if len(matching) > 0 {
 		primary := matching[0]
 		updated, err := queries.ReplaceWatchPRReminder(ctx, store.ReplaceWatchPRReminderParams{
@@ -385,7 +388,10 @@ func (s *Service) stopWatchPRTx(
 	if ownerErr != nil {
 		return Result{}, ownerErr
 	}
-	matching := matchingActiveWatchPRs(active, mention, eventOwnerActorID, mention != nil)
+	matching, matchErr := matchingActiveWatchPRsTx(ctx, queries, authority.TenantID, active, mention, eventOwnerActorID, mention != nil)
+	if matchErr != nil {
+		return Result{}, matchErr
+	}
 	if len(matching) == 0 {
 		return Result{Status: http.StatusOK}, nil
 	}
@@ -435,22 +441,33 @@ func watchPRStopResultFromReminderResult(prSubject string, res Result) WatchPRSt
 	return out
 }
 
-func matchingActiveWatchPRs(rows []store.RoomReminder, mention *string, ownerActorID string, requireExactMention bool) []store.RoomReminder {
+func matchingActiveWatchPRsTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	rows []store.RoomReminder,
+	mention *string,
+	ownerActorID string,
+	requireExactMention bool,
+) ([]store.RoomReminder, error) {
 	out := make([]store.RoomReminder, 0, len(rows))
 	for _, row := range rows {
 		if _, isWatchPR := ParseWatchPRState(row.Instruction); !isWatchPR {
 			continue
 		}
-		if ownerActorID != "" && row.EventOwnerActorID.Valid && strings.TrimSpace(row.EventOwnerActorID.String) != "" &&
-			strings.TrimSpace(row.EventOwnerActorID.String) != ownerActorID {
+		if requireExactMention && !sameMentionTarget(row.MentionActorID, mention) {
 			continue
 		}
-		if requireExactMention && !sameMentionTarget(row.MentionActorID, mention) {
+		rowOwnerID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, tenantID, row)
+		if err != nil {
+			return nil, err
+		}
+		if ownerActorID != "" && rowOwnerID != ownerActorID {
 			continue
 		}
 		out = append(out, row)
 	}
-	return out
+	return out, nil
 }
 
 func sameMentionTarget(stored pgtype.Text, requested *string) bool {
@@ -539,6 +556,9 @@ func (s *Service) fireWatchPRByEvent(
 		!matchesEventOwner(record.EventOwnerActorID, event.OwnerActorID) ||
 		!matchesWaitEventKind(record.WaitEventKinds, eventKind) {
 		return OnceWaitTriggerResult{}, false, false, nil
+	}
+	if err := checkOptionalWebhookEndpointLocked(ctx, queries, event.TenantID, event.OwnerActorID, watchEv.WebhookEndpoint); err != nil {
+		return OnceWaitTriggerResult{}, false, false, err
 	}
 	state, ok := ParseWatchPRState(record.Instruction)
 	if !ok {

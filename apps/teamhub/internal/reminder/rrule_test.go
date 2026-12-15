@@ -568,4 +568,108 @@ func TestRRuleRound2Regressions(t *testing.T) {
 			t.Fatalf("Lord_Howe BYMINUTE=30 landed at %s, want 02:30+11:00", local30.Format(time.RFC3339))
 		}
 	})
+
+	t.Run("R3-P2-3 AdvanceThrough counts exact 100801 occurrences across 700 UTC days every 10 minutes without truncating", func(t *testing.T) {
+		infiniteRule, err := ParseRRule("FREQ=HOURLY;BYMINUTE=0,10,20,30,40,50")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dtstart := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+		now := dtstart.Add(700 * 24 * time.Hour)
+
+		res, err := infiniteRule.AdvanceThrough(dtstart, now, dtstart, time.UTC, 0)
+		if err != nil {
+			t.Fatalf("AdvanceThrough infinite 700d: %v", err)
+		}
+		if res.Exhausted || res.Consumed != 100801 {
+			t.Fatalf("R3-P2-3 VIOLATION: infinite 700d Consumed=%d Exhausted=%v, want Consumed=100801 Exhausted=false", res.Consumed, res.Exhausted)
+		}
+		wantNext := now.Add(10 * time.Minute)
+		if !res.NextRunAt.Equal(wantNext) {
+			t.Fatalf("infinite 700d NextRunAt=%s, want %s", res.NextRunAt.Format(time.RFC3339), wantNext.Format(time.RFC3339))
+		}
+
+		// UNTIL after now must also count exact 100,801 occurrences without truncating at 100,000.
+		untilAfterRule, err := ParseRRule("FREQ=HOURLY;BYMINUTE=0,10,20,30,40,50;UNTIL=20280101T000000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		untilRes, err := untilAfterRule.AdvanceThrough(dtstart, now, dtstart, time.UTC, 0)
+		if err != nil {
+			t.Fatalf("AdvanceThrough UNTIL 700d: %v", err)
+		}
+		if untilRes.Exhausted || untilRes.Consumed != 100801 || !untilRes.NextRunAt.Equal(wantNext) {
+			t.Fatalf("R3-P2-3 VIOLATION: UNTIL 700d got %+v, want Consumed=100801 NextRunAt=%s", untilRes, wantNext.Format(time.RFC3339))
+		}
+
+		// UNTIL terminating at day 700 00:00Z with now later must report Exhausted=true and exact Consumed=100801.
+		untilExactRule, err := ParseRRule("FREQ=HOURLY;BYMINUTE=0,10,20,30,40,50;UNTIL=20271202T000000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		exactRes, err := untilExactRule.AdvanceThrough(dtstart, now.Add(24*time.Hour), dtstart, time.UTC, 0)
+		if err != nil {
+			t.Fatalf("AdvanceThrough UNTIL exhausted 700d: %v", err)
+		}
+		if !exactRes.Exhausted || exactRes.Consumed != 100801 {
+			t.Fatalf("R3-P2-3 VIOLATION: UNTIL exhausted got %+v, want Exhausted=true Consumed=100801", exactRes)
+		}
+	})
+
+	t.Run("R3-P2-4 COUNT=5001 stops at exact lifetime end and 00:02 HOURLY BYMINUTE=0,5 COUNT=2 validates after anchor resolution", func(t *testing.T) {
+		ny, err := time.LoadLocation("America/New_York")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Wall-clock odd hours with BYMINUTE=0,15,30,45,55 fire 60 times/day (gaps 15,15,15,10,65m).
+		// On NY spring-forward day, 01:55 EST -> 03:00 EDT is only 5m (<10m).
+		// Starting 2026-03-09 (after March 8 spring-forward), 5001 fires finish around May 31, 2026
+		// — completely before March 2027 spring-forward — so COUNT=5001 MUST be accepted!
+		count5001Rule := "FREQ=HOURLY;BYHOUR=1,3,5,7,9,11,13,15,17,19,21,23;BYMINUTE=0,15,30,45,55;COUNT=5001"
+		count5001, err := ParseRRule(count5001Rule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterSpring2026 := time.Date(2026, time.March, 9, 1, 0, 0, 0, ny).UTC()
+		if count5001.ViolatesMinInterval(10, afterSpring2026, ny) {
+			t.Fatal("R3-P2-4 VIOLATION: COUNT=5001 ending before next DST spring-forward must NOT be rejected")
+		}
+		if _, err := validateCadence(Cadence{
+			Kind:         "rrule",
+			Timezone:     "America/New_York",
+			RRule:        count5001Rule,
+			RRuleDTStart: &afterSpring2026,
+		}); err != nil {
+			t.Fatalf("R3-P2-4 VIOLATION: validateCadence(COUNT=5001 outside DST) = %v, want nil", err)
+		}
+
+		// Starting 2026-03-01 crosses March 8, 2026 spring-forward (01:55 EST -> 03:00 EDT = 5m) and MUST be rejected.
+		beforeSpring2026 := time.Date(2026, time.March, 1, 1, 0, 0, 0, ny).UTC()
+		if !count5001.ViolatesMinInterval(10, beforeSpring2026, ny) {
+			t.Fatal("COUNT=5001 spanning March 2026 NY spring-forward MUST be rejected")
+		}
+
+		// FREQ=HOURLY;BYMINUTE=0,5;COUNT=2 MUST NOT be prematurely rejected by ParseSchedule
+		// before the real clock anchor is resolved.
+		parsedSched, err := ParseSchedule(Schedule{
+			Kind:     "rrule",
+			Timezone: "UTC",
+			RRule:    "FREQ=HOURLY;BYMINUTE=0,5;COUNT=2",
+		})
+		if err != nil {
+			t.Fatalf("R3-P2-4 VIOLATION: ParseSchedule(HOURLY;BYMINUTE=0,5;COUNT=2) = %v, want nil before dtstart resolution", err)
+		}
+		// Anchored at 00:02 UTC: actual fires are 00:05 and 01:00 (55m apart >= 10m) -> MUST pass!
+		anchor0002 := time.Date(2026, time.May, 1, 0, 2, 0, 0, time.UTC)
+		parsedSched.RRuleDTStart = &anchor0002
+		if _, err := validateCadence(parsedSched); err != nil {
+			t.Fatalf("R3-P2-4 VIOLATION: 00:02 anchored HOURLY;BYMINUTE=0,5;COUNT=2 rejected: %v", err)
+		}
+		// Anchored at 00:00 UTC: actual fires are 00:00 and 00:05 (5m apart < 10m) -> MUST be rejected!
+		anchor0000 := time.Date(2026, time.May, 1, 0, 0, 0, 0, time.UTC)
+		parsedSched.RRuleDTStart = &anchor0000
+		if _, err := validateCadence(parsedSched); !errors.Is(err, ErrRRuleInvalid) {
+			t.Fatalf("00:00 anchored HOURLY;BYMINUTE=0,5;COUNT=2 err=%v, want ErrRRuleInvalid", err)
+		}
+	})
 }

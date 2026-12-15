@@ -2645,6 +2645,29 @@ func (q *Queries) HasActiveExternalConversationLinkForBindingChannel(ctx context
 	return column_1, err
 }
 
+const hasActiveExternalDeliveryRiverJob = `-- name: HasActiveExternalDeliveryRiverJob :one
+SELECT EXISTS (
+    SELECT 1
+    FROM river_job j
+    WHERE j.kind = 'reminder.external_delivery'
+      AND j.finalized_at IS NULL
+      AND j.args->>'routine_run_id' = $1::text
+      AND j.args->>'tenant_id' = $2::text
+)::boolean
+`
+
+type HasActiveExternalDeliveryRiverJobParams struct {
+	RoutineRunID string `json:"routine_run_id"`
+	TenantID     string `json:"tenant_id"`
+}
+
+func (q *Queries) HasActiveExternalDeliveryRiverJob(ctx context.Context, arg HasActiveExternalDeliveryRiverJobParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasActiveExternalDeliveryRiverJob, arg.RoutineRunID, arg.TenantID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const hasFoldCapSkipForActiveRun = `-- name: HasFoldCapSkipForActiveRun :one
 SELECT EXISTS (
     SELECT 1
@@ -5113,6 +5136,69 @@ type ListStrandedDispatchingExternalDeliveriesParams struct {
 
 func (q *Queries) ListStrandedDispatchingExternalDeliveries(ctx context.Context, arg ListStrandedDispatchingExternalDeliveriesParams) ([]RoutineExternalDelivery, error) {
 	rows, err := q.db.Query(ctx, listStrandedDispatchingExternalDeliveries, arg.Cutoff, arg.ListLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RoutineExternalDelivery{}
+	for rows.Next() {
+		var i RoutineExternalDelivery
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.RoutineID,
+			&i.RoutineRunID,
+			&i.OwnerActorID,
+			&i.DeliveryMode,
+			&i.TargetRef,
+			&i.Provider,
+			&i.WorkspaceID,
+			&i.ExternalChannelID,
+			&i.ExternalMessageID,
+			&i.BotActorID,
+			&i.BindingSnapshot,
+			&i.IdempotencyKey,
+			&i.DispatchAttempts,
+			&i.DispatchedAt,
+			&i.Status,
+			&i.ErrorDetail,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStrandedPendingExternalDeliveries = `-- name: ListStrandedPendingExternalDeliveries :many
+SELECT d.id, d.tenant_id, d.routine_id, d.routine_run_id, d.owner_actor_id, d.delivery_mode, d.target_ref, d.provider, d.workspace_id, d.external_channel_id, d.external_message_id, d.bot_actor_id, d.binding_snapshot, d.idempotency_key, d.dispatch_attempts, d.dispatched_at, d.status, d.error_detail, d.created_at, d.updated_at
+FROM routine_external_deliveries d
+WHERE d.status = 'pending'
+  AND d.updated_at <= $1::timestamptz
+  AND NOT EXISTS (
+      SELECT 1
+      FROM river_job j
+      WHERE j.kind = 'reminder.external_delivery'
+        AND j.finalized_at IS NULL
+        AND j.args->>'routine_run_id' = d.routine_run_id
+        AND j.args->>'tenant_id' = d.tenant_id
+  )
+ORDER BY d.updated_at ASC, d.id ASC
+LIMIT $2::int
+`
+
+type ListStrandedPendingExternalDeliveriesParams struct {
+	Cutoff    pgtype.Timestamptz `json:"cutoff"`
+	ListLimit int32              `json:"list_limit"`
+}
+
+func (q *Queries) ListStrandedPendingExternalDeliveries(ctx context.Context, arg ListStrandedPendingExternalDeliveriesParams) ([]RoutineExternalDelivery, error) {
+	rows, err := q.db.Query(ctx, listStrandedPendingExternalDeliveries, arg.Cutoff, arg.ListLimit)
 	if err != nil {
 		return nil, err
 	}

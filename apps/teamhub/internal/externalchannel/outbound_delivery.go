@@ -96,6 +96,12 @@ func (s *Service) outboundHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout:   20 * time.Second,
 		Transport: networkactivity.ServerTransport(http.DefaultTransport, networkactivity.SourceSync, "routine_external_delivery"),
+		// Disable automatic HTTP redirects (especially 307/308 POST redirects)
+		// so outbound writes never replay requests or forward bot Bearer tokens
+		// without re-running per-request authorization checks.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 

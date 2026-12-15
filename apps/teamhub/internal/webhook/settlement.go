@@ -15,10 +15,10 @@ import (
 
 // SettleEndpointsTx cancels undelivered pending wakes and any linked running
 // routine_runs (plus queued/running agent_local_runs) in canonical
-// deadlock-free lock order (LockWebhookReceive ASC -> LockRoomPendingWakes ASC
-// -> Meta contexts ASC -> Local Runs -> routine_runs) before deleting
-// webhook_endpoints rows. When lockReceive is false, callers must already hold
-// LockWebhookReceive in ascending hookID order.
+// deadlock-free lock order (LockWebhookReceive ASC -> webhook_endpoints FOR
+// UPDATE ASC -> LockRoomPendingWakes ASC -> Meta contexts ASC -> Local Runs ->
+// routine_runs) before deleting webhook_endpoints rows. When lockReceive is
+// false, callers must already hold LockWebhookReceive in ascending hookID order.
 func SettleEndpointsTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -30,14 +30,24 @@ func SettleEndpointsTx(
 	if len(hookIDs) == 0 {
 		return nil
 	}
+	sortedHookIDs := append([]string(nil), hookIDs...)
+	sort.Strings(sortedHookIDs)
 	if lockReceive {
-		for _, hookID := range hookIDs {
+		for _, hookID := range sortedHookIDs {
 			if err := queries.LockWebhookReceive(ctx, hookID); err != nil {
 				return err
 			}
 		}
 	}
-	roomIDs, err := queries.ListUndeliveredWakeRoomIDsForWebhookEndpoints(ctx, hookIDs)
+	// Lock webhook_endpoints rows FOR UPDATE in ascending ID order BEFORE
+	// scanning undelivered wakes or running routine_runs so any concurrent
+	// webhook routing transaction holding FOR SHARE on the endpoint either
+	// commits first (and its collaboration Room Run is seen and canceled below)
+	// or waits until after commit/deletion and fails closed with ErrWebhookRevoked.
+	if _, err := queries.LockWebhookEndpointsForUpdate(ctx, sortedHookIDs); err != nil {
+		return err
+	}
+	roomIDs, err := queries.ListUndeliveredWakeRoomIDsForWebhookEndpoints(ctx, sortedHookIDs)
 	if err != nil {
 		return err
 	}
@@ -47,12 +57,12 @@ func SettleEndpointsTx(
 		}
 	}
 	if err := queries.CancelUndeliveredWakesForWebhookEndpoints(ctx, store.CancelUndeliveredWakesForWebhookEndpointsParams{
-		WebhookEndpointIds: hookIDs,
+		WebhookEndpointIds: sortedHookIDs,
 		Summary:            summary,
 	}); err != nil {
 		return err
 	}
-	runningRuns, err := queries.ListRunningRoutineRunsForWebhookEndpoints(ctx, hookIDs)
+	runningRuns, err := queries.ListRunningRoutineRunsForWebhookEndpoints(ctx, sortedHookIDs)
 	if err != nil || len(runningRuns) == 0 {
 		return err
 	}

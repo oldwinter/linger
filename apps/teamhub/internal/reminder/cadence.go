@@ -420,16 +420,6 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 			if parsed.ViolatesMinInterval(minIntervalMinutes, dtstart, loc) {
 				return Cadence{}, fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
 			}
-		} else if parsed.Count == nil || *parsed.Count > 1 {
-			// Bounded RRULE validated without a concrete DTSTART (e.g. ParseSchedule
-			// before Service.Create/Update resolves the clock anchor): reject
-			// unconditional single-hour BYMINUTE violations immediately and defer
-			// calendar/DST lifetime spacing checks to validateCadence with DTSTART.
-			for i := 1; i < len(parsed.ByMinute); i++ {
-				if parsed.ByMinute[i]-parsed.ByMinute[i-1] < minIntervalMinutes {
-					return Cadence{}, fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
-				}
-			}
 		}
 		out := Cadence{
 			Kind:           kind,

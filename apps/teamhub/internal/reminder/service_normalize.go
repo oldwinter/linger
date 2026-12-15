@@ -2,17 +2,195 @@ package reminder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 func matchesEventOwner(stored pgtype.Text, ownerActorID string) bool {
 	return stored.Valid && stored.String == ownerActorID
+}
+
+func isOwnedOnceWaitRoutine(current store.RoomReminder) bool {
+	return current.CadenceKind.String == "once_wait" && !isInternalQuotaResetRoutine(current)
+}
+
+func isOwnedOnceWaitCadence(cadence Cadence) bool {
+	return cadence.Kind == "once_wait" && !strings.EqualFold(strings.TrimSpace(cadence.WaitEventSource), QuotaWaitEventSource)
+}
+
+func resolveVerifiedCreatorHumanOwnerTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, actorID string,
+) (string, error) {
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		return "", fmt.Errorf("%w: routine owner could not be verified", ErrForbidden)
+	}
+	creator, err := queries.GetActor(ctx, store.GetActorParams{
+		ID:       actorID,
+		TenantID: tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("%w: routine creator actor could not be verified", ErrForbidden)
+	}
+	if err != nil {
+		return "", err
+	}
+	switch creator.Kind {
+	case "human":
+		return creator.ID, nil
+	case "agent":
+		sponsorID, spErr := resolveActiveAgentSponsorHumanTx(ctx, queries, tenantID, creator.ID, "creator Agent has no active Human Sponsor", "creator Agent Sponsor could not be verified")
+		if spErr != nil {
+			return "", spErr
+		}
+		return sponsorID, nil
+	default:
+		return "", fmt.Errorf("%w: routine creator cannot own event-driven routines", ErrForbidden)
+	}
+}
+
+func resolveActiveAgentSponsorHumanTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, agentActorID, missingSponsorMsg, invalidSponsorMsg string,
+) (string, error) {
+	sponsor, spErr := queries.ResolveReminderAgentSponsor(ctx, store.ResolveReminderAgentSponsorParams{
+		AgentActorID: agentActorID,
+		TenantID:     tenantID,
+	})
+	if errors.Is(spErr, pgx.ErrNoRows) || (spErr == nil && strings.TrimSpace(sponsor.SponsorHumanActorID) == "") {
+		return "", fmt.Errorf("%w: %s", ErrForbidden, missingSponsorMsg)
+	}
+	if spErr != nil {
+		return "", spErr
+	}
+	sponsorActor, actErr := queries.GetActor(ctx, store.GetActorParams{
+		ID:       strings.TrimSpace(sponsor.SponsorHumanActorID),
+		TenantID: tenantID,
+	})
+	if errors.Is(actErr, pgx.ErrNoRows) || (actErr == nil && sponsorActor.Kind != "human") {
+		if invalidSponsorMsg != "" {
+			return "", fmt.Errorf("%w: %s", ErrForbidden, invalidSponsorMsg)
+		}
+		return "", ErrForbidden
+	}
+	if actErr != nil {
+		return "", actErr
+	}
+	return sponsorActor.ID, nil
+}
+
+func resolveExistingEventOwnedRoutineOwnerTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	current store.RoomReminder,
+) (string, error) {
+	if current.EventOwnerActorID.Valid && strings.TrimSpace(current.EventOwnerActorID.String) != "" {
+		return strings.TrimSpace(current.EventOwnerActorID.String), nil
+	}
+	ownerID, err := resolveVerifiedCreatorHumanOwnerTx(ctx, queries, tenantID, current.CreatedByActorID)
+	if err == nil {
+		return ownerID, nil
+	}
+	if errors.Is(err, ErrForbidden) &&
+		current.TemplateRoutineKey.Valid &&
+		current.TemplateAgentActorID.Valid &&
+		current.CadenceKind.String != "event_listener" &&
+		!isOwnedOnceWaitRoutine(current) {
+		return resolveVerifiedCreatorHumanOwnerTx(ctx, queries, tenantID, current.TemplateAgentActorID.String)
+	}
+	return "", err
+}
+
+func verifyEventCreatorMatchesOwnerTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, createdByActorID, ownerActorID string,
+) error {
+	creatorOwnerID, err := resolveVerifiedCreatorHumanOwnerTx(ctx, queries, tenantID, createdByActorID)
+	if err != nil {
+		return err
+	}
+	if creatorOwnerID != ownerActorID {
+		return fmt.Errorf("%w: only the routine creator or the matching Sponsor of its creator Agent can convert this routine into an event-driven routine", ErrForbidden)
+	}
+	return nil
+}
+
+func authorizeOwnedOnceWaitOwnerTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	current store.RoomReminder,
+) (string, error) {
+	if !isOwnedOnceWaitRoutine(current) {
+		return "", nil
+	}
+	ownerID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, authority.TenantID, current)
+	if err != nil {
+		return "", err
+	}
+	callerOwnerID, err := resolveRequiredEventOwnerTx(ctx, queries, authority)
+	if err != nil {
+		return "", err
+	}
+	if callerOwnerID != ownerID {
+		return "", fmt.Errorf("%w: only the routine owner or their sponsored Agent can manage this once_wait routine", ErrForbidden)
+	}
+	return ownerID, nil
+}
+
+func authorizeEventListenerOwnerTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	current store.RoomReminder,
+) error {
+	if current.CadenceKind.String != "event_listener" {
+		return nil
+	}
+	ownerID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, authority.TenantID, current)
+	if err != nil {
+		return err
+	}
+	callerOwnerID, err := resolveEventListenerOwnerTx(ctx, queries, authority)
+	if err != nil {
+		return err
+	}
+	if callerOwnerID != ownerID {
+		return fmt.Errorf("%w: only the event listener owner or their sponsored Agent can manage this listener", ErrForbidden)
+	}
+	return nil
+}
+
+func authorizeCadenceKindChangeTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	current store.RoomReminder,
+) error {
+	ownerID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, authority.TenantID, current)
+	if err != nil {
+		return err
+	}
+	callerOwnerID, err := resolveEventListenerOwnerTx(ctx, queries, authority)
+	if err != nil {
+		return err
+	}
+	if callerOwnerID != ownerID {
+		return fmt.Errorf("%w: only the routine owner or their sponsored Agent can change cadence kind", ErrForbidden)
+	}
+	return nil
 }
 
 func hasAuthorityNonOwnerExternalLinkTx(ctx context.Context, queries *store.Queries, authority Authority) (bool, error) {

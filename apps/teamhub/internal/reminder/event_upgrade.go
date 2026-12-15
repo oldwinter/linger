@@ -234,8 +234,16 @@ func (s *Service) ApplyEventUpgrade(
 		if len(current.Trigger) > 0 {
 			return Result{}, ErrAppListener
 		}
+		if isOwnedOnceWaitRoutine(current) {
+			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
+				return Result{}, ownerErr
+			}
+		}
 		upgradeOwnerID, err := resolveRequiredEventOwnerTx(ctx, queries, authority)
 		if err != nil {
+			return Result{}, err
+		}
+		if err := verifyEventCreatorMatchesOwnerTx(ctx, queries, authority.TenantID, current.CreatedByActorID, upgradeOwnerID); err != nil {
 			return Result{}, err
 		}
 		sources, err := loadOwnerConnectedSources(ctx, queries, authority.TenantID, upgradeOwnerID)
@@ -308,6 +316,11 @@ func (s *Service) DismissEventUpgrade(
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
+		if isOwnedOnceWaitRoutine(current) {
+			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
+				return Result{}, ownerErr
+			}
+		}
 		if current.Revision != expectedRevision {
 			return Result{}, ErrConflict
 		}
@@ -347,6 +360,11 @@ func (s *Service) RollbackEventUpgrade(
 	) (Result, error) {
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
+		}
+		if isOwnedOnceWaitRoutine(current) {
+			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
+				return Result{}, ownerErr
+			}
 		}
 		if current.Revision != expectedRevision {
 			return Result{}, ErrConflict

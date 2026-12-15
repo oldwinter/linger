@@ -347,13 +347,15 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		}, created.Endpoint.ID)
 	}
 
+	callbackURL := callbackOrigin + "/hooks/v1/" + created.Endpoint.ID
+
 	// Step 2b: Atomically lock external_connections (FOR UPDATE) -> scope lock,
 	// verify the connection is still active at expected revision, re-check
 	// idempotent reuse, and durably register an in-flight provisioning ledger
-	// entry BEFORE issuing any remote GitHub/Linear HTTP create request.
-	// Concurrent Disconnect/Reauth cleanup jobs wait until all in-flight rows
-	// for this upstream settle (and land any created remote webhook IDs in
-	// managed_oauth_webhook_cleanups) before revoking the OAuth token.
+	// entry (including callbackURL) BEFORE issuing any remote GitHub/Linear HTTP
+	// create request. Concurrent Disconnect/Reauth cleanup jobs wait until all
+	// in-flight rows settle and reconcile uncertain/expired provisions by
+	// callbackURL before revoking the OAuth token.
 	provisionID, reusedBeforeHTTP, connStaleBeforeHTTP, regErr := s.registerInflightManagedWebhookProvision(
 		ctx,
 		req.TenantID,
@@ -365,6 +367,7 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		created.Endpoint.ID,
 		provider,
 		targetScope,
+		callbackURL,
 	)
 	if regErr != nil {
 		cleanupLocal()
@@ -379,16 +382,16 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		return makeSummary(ProvisionStatusReused, fmt.Sprintf("Reusing active managed %s OAuth webhook for %s.", providerDisplayName(provider), safeTarget))
 	}
 
-	abortInflight := func() {
-		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	setProvisionStatus := func(status string) {
+		statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = store.New(s.pool).UpdateManagedOAuthWebhookProvisionStatus(abortCtx, store.UpdateManagedOAuthWebhookProvisionStatusParams{
-			Status: "aborted",
+		_ = store.New(s.pool).UpdateManagedOAuthWebhookProvisionStatus(statusCtx, store.UpdateManagedOAuthWebhookProvisionStatusParams{
+			Status: status,
 			ID:     provisionID,
 		})
 	}
-
-	callbackURL := callbackOrigin + "/hooks/v1/" + created.Endpoint.ID
+	abortInflight := func() { setProvisionStatus("aborted") }
+	markUncertain := func() { setProvisionStatus("uncertain") }
 
 	// Attach network activity owner scope for transparent outbound logging.
 	callCtx := ctx
@@ -404,8 +407,15 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		owner, repo, _ := splitGitHubRepoScope(targetScope)
 		hook, provErr := oauthClient.CreateGitHubRepoWebhook(callCtx, conn.UpstreamConnectionID, owner, repo, callbackURL, created.Secret, composio.DefaultGitHubManagedWebhookEvents)
 		if provErr != nil {
-			abortInflight()
-			cleanupLocal()
+			if isDefiniteRemoteWebhookCreateRejection(provErr) {
+				abortInflight()
+				cleanupLocal()
+			} else {
+				// Lost response / timeout / 5xx: preserve uncertain provision
+				// ledger row and disabled local endpoint so cleanup reconciles
+				// any remote orphan hook by callback URL before revoking OAuth.
+				markUncertain()
+			}
 			if errors.Is(provErr, airgap.ErrBlocked) {
 				return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode blocked outbound GitHub webhook registration.")
 			}
@@ -434,8 +444,15 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 		}
 		hook, provErr := oauthClient.CreateLinearWebhook(callCtx, conn.UpstreamConnectionID, callbackURL, created.Secret, managedWebhookDisplayName("linear", safeTarget), linearTeamID, composio.DefaultLinearManagedWebhookResources)
 		if provErr != nil {
-			abortInflight()
-			cleanupLocal()
+			if isDefiniteRemoteWebhookCreateRejection(provErr) {
+				abortInflight()
+				cleanupLocal()
+			} else {
+				// Lost response / timeout / 5xx: preserve uncertain provision
+				// ledger row and disabled local endpoint so cleanup reconciles
+				// any remote orphan hook by callback URL before revoking OAuth.
+				markUncertain()
+			}
 			if errors.Is(provErr, airgap.ErrBlocked) {
 				return makeSummary(ProvisionStatusAirGappedBlocked, "Air-Gapped Mode blocked outbound Linear webhook registration.")
 			}
@@ -526,13 +543,40 @@ func (s *Service) hasActiveManagedWebhook(ctx context.Context, tenantID, ownerAc
 	return true, nil
 }
 
+func isDefiniteRemoteWebhookCreateRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, airgap.ErrBlocked) || errors.Is(err, composio.ErrNotConfigured) || errors.Is(err, composio.ErrConnectionScope) {
+		return true
+	}
+	var rateErr *composio.RateLimitError
+	if errors.As(err, &rateErr) {
+		return true
+	}
+	if status, ok := composio.ErrorStatus(err); ok {
+		return status >= 400 && status < 500 && status != http.StatusRequestTimeout
+	}
+	var gqlErr *composio.LinearGraphQLError
+	if errors.As(err, &gqlErr) {
+		if gqlErr.StatusCode >= 400 && gqlErr.StatusCode < 500 && gqlErr.StatusCode != http.StatusRequestTimeout {
+			return true
+		}
+		switch composio.SafeLinearErrorCode(gqlErr.Code, gqlErr.Type) {
+		case "provider_permission_denied", "provider_target_not_found", "provider_rate_limited", "linear_invalid_input", "linear_conflict":
+			return true
+		}
+	}
+	return false
+}
+
 const inflightManagedWebhookProvisionTTL = 2 * time.Minute
 
 func (s *Service) registerInflightManagedWebhookProvision(
 	ctx context.Context,
 	tenantID, ownerActorID, expectedAccountID, connID string,
 	expectedRevision int64,
-	expectedUpstream, endpointID, provider, targetScope string,
+	expectedUpstream, endpointID, provider, targetScope, callbackURL string,
 ) (provisionID string, reused bool, connStale bool, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -591,6 +635,7 @@ func (s *Service) registerInflightManagedWebhookProvision(
 		WebhookEndpointID:    endpointID,
 		Provider:             provider,
 		TargetScope:          targetScope,
+		CallbackUrl:          callbackURL,
 		ExpiresAt:            pgtype.Timestamptz{Time: time.Now().UTC().Add(inflightManagedWebhookProvisionTTL), Valid: true},
 	}); err != nil {
 		return "", false, false, err
@@ -912,25 +957,21 @@ func (s *Service) ProcessManagedWebhookCleanup(ctx context.Context, cleanupID st
 		return nil
 	}
 	delErr := deleteWithUpstream(row.UpstreamConnectionID)
-	if delErr != nil && row.ExternalConnectionID.Valid && strings.TrimSpace(row.ExternalConnectionID.String) != "" {
+	if delErr != nil && !composio.IsProviderNotFoundError(delErr) &&
+		row.ExternalConnectionID.Valid && strings.TrimSpace(row.ExternalConnectionID.String) != "" {
 		if activeUpstream, uerr := store.New(s.pool).GetActiveConnectionUpstreamByID(callCtx, row.ExternalConnectionID.String); uerr == nil &&
 			strings.TrimSpace(activeUpstream) != "" &&
 			activeUpstream != row.UpstreamConnectionID {
-			if fallbackErr := deleteWithUpstream(activeUpstream); fallbackErr == nil {
+			fallbackErr := deleteWithUpstream(activeUpstream)
+			if fallbackErr == nil || composio.IsProviderNotFoundError(fallbackErr) {
 				delErr = nil
-			} else if status, ok := composio.ErrorStatus(fallbackErr); ok && (status == http.StatusNotFound || status == http.StatusGone) {
-				delErr = nil
-			} else if composio.IsLinearNotFoundError(fallbackErr) {
-				delErr = nil
+			} else {
+				delErr = fallbackErr
 			}
 		}
 	}
-	if delErr != nil {
-		if status, ok := composio.ErrorStatus(delErr); ok && (status == http.StatusNotFound || status == http.StatusGone) {
-			delErr = nil
-		} else if composio.IsLinearNotFoundError(delErr) {
-			delErr = nil
-		}
+	if delErr != nil && composio.IsProviderNotFoundError(delErr) {
+		delErr = nil
 	}
 	if delErr == nil {
 		return store.New(s.pool).MarkManagedOAuthWebhookCleanupCompleted(ctx, cleanupID)

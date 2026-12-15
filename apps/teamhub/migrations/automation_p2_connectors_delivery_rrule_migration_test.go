@@ -9,16 +9,16 @@ import (
 func TestAutomationP2ConnectorsDeliveryRRuleMigrationUpAndDown(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("01013_automation_p2_connectors_delivery_rrule.sql")
+	raw, err := os.ReadFile("01016_automation_p2_connectors_delivery_rrule.sql")
 	if err != nil {
-		t.Fatalf("read 01013_automation_p2_connectors_delivery_rrule.sql: %v", err)
+		t.Fatalf("read 01016_automation_p2_connectors_delivery_rrule.sql: %v", err)
 	}
 	upPart, downPart, ok := strings.Cut(string(raw), "-- +goose Down")
 	if !ok {
-		t.Fatal("01013 missing -- +goose Down section")
+		t.Fatal("01016 missing -- +goose Down section")
 	}
 	if !strings.Contains(upPart, "-- +goose Up") {
-		t.Fatal("01013 missing -- +goose Up header")
+		t.Fatal("01016 missing -- +goose Up header")
 	}
 	for _, needle := range []string{
 		"ADD COLUMN IF NOT EXISTS rrule text NULL",
@@ -44,13 +44,16 @@ func TestAutomationP2ConnectorsDeliveryRRuleMigrationUpAndDown(t *testing.T) {
 		"CREATE TABLE IF NOT EXISTS public.managed_oauth_webhooks",
 		"CREATE TABLE IF NOT EXISTS public.managed_oauth_webhook_cleanups",
 		"CREATE TABLE IF NOT EXISTS public.managed_oauth_webhook_provisions",
+		"callback_url text NOT NULL DEFAULT ''",
+		"'uncertain'",
+		"UPDATE public.room_reminders rem",
 		"CREATE TABLE IF NOT EXISTS public.routine_external_deliveries",
 		"idx_routine_external_deliveries_receipt",
 		"CREATE OR REPLACE FUNCTION place_agent_inbox_input",
 		"NOT VALID",
 	} {
 		if !strings.Contains(upPart, needle) {
-			t.Errorf("01013 up migration missing %q", needle)
+			t.Errorf("01016 up migration missing %q", needle)
 		}
 	}
 	var nonCommentLines []string
@@ -62,16 +65,16 @@ func TestAutomationP2ConnectorsDeliveryRRuleMigrationUpAndDown(t *testing.T) {
 		nonCommentLines = append(nonCommentLines, trimmed)
 	}
 	if strings.Contains(strings.ToUpper(strings.Join(nonCommentLines, "\n")), "VALIDATE CONSTRAINT") {
-		t.Errorf("01013 up migration must NOT run VALIDATE CONSTRAINT in the same transaction as ALTER TABLE ADD CONSTRAINT")
+		t.Errorf("01016 up migration must NOT run VALIDATE CONSTRAINT in the same transaction as ALTER TABLE ADD CONSTRAINT")
 	}
 
-	rawValidate, err := os.ReadFile("01014_automation_p2_connectors_delivery_rrule_validate.sql")
+	rawValidate, err := os.ReadFile("01017_automation_p2_connectors_delivery_rrule_validate.sql")
 	if err != nil {
-		t.Fatalf("read 01014_automation_p2_connectors_delivery_rrule_validate.sql: %v", err)
+		t.Fatalf("read 01017_automation_p2_connectors_delivery_rrule_validate.sql: %v", err)
 	}
 	validateUp, validateDown, ok := strings.Cut(string(rawValidate), "-- +goose Down")
 	if !ok || !strings.Contains(validateUp, "-- +goose Up") || strings.TrimSpace(validateDown) == "" {
-		t.Fatal("01014 missing -- +goose Up or -- +goose Down section")
+		t.Fatal("01017 missing -- +goose Up or -- +goose Down section")
 	}
 	for _, needle := range []string{
 		"VALIDATE CONSTRAINT room_reminders_results_to_owner_actor_fk",
@@ -90,7 +93,7 @@ func TestAutomationP2ConnectorsDeliveryRRuleMigrationUpAndDown(t *testing.T) {
 		"VALIDATE CONSTRAINT external_channel_bindings_revision_check",
 	} {
 		if !strings.Contains(validateUp, needle) {
-			t.Errorf("01014 up migration missing %q", needle)
+			t.Errorf("01017 up migration missing %q", needle)
 		}
 	}
 
@@ -117,10 +120,10 @@ func TestAutomationP2ConnectorsDeliveryRRuleMigrationUpAndDown(t *testing.T) {
 		"DROP COLUMN IF EXISTS rrule",
 	} {
 		if !strings.Contains(downPart, needle) {
-			t.Errorf("01013 down migration missing %q", needle)
+			t.Errorf("01016 down migration missing %q", needle)
 		}
 	}
 	if strings.Contains(downPart, "DELETE FROM public.room_reminders") || strings.Contains(downPart, "DELETE FROM public.routine_runs") {
-		t.Errorf("01013 down migration must fail closed instead of destructively deleting historical routines or runs")
+		t.Errorf("01016 down migration must fail closed instead of destructively deleting historical routines or runs")
 	}
 }

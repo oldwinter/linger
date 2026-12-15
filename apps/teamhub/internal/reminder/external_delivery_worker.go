@@ -112,6 +112,33 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		return tx.Commit(persistCtx)
 	}
 
+	failPendingOnFinalAttempt := func(cause error) error {
+		if attempt < maxAttempts {
+			return cause
+		}
+		_, safeDetail, _, _ := classifyExternalDeliveryError(cause)
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), externalDeliveryPersistTimeout)
+		defer cancelPersist()
+		ftx, berr := s.pool.Begin(persistCtx)
+		if berr != nil {
+			return cause
+		}
+		defer func() { _ = ftx.Rollback(persistCtx) }()
+		fq := store.New(ftx)
+		locked, lerr := fq.LockRoutineExternalDeliveryByRunID(persistCtx, store.LockRoutineExternalDeliveryByRunIDParams{
+			RoutineRunID: routineRunID,
+			TenantID:     tenantID,
+		})
+		if lerr != nil || locked.Status != ExternalDeliveryPending {
+			return cause
+		}
+		if rerr := recordOutcomeInTx(persistCtx, fq, locked, locked.Provider, locked.WorkspaceID, locked.ExternalChannelID, "", locked.BotActorID, ExternalDeliveryFailed, safeDetail); rerr != nil {
+			return cause
+		}
+		_ = ftx.Commit(persistCtx)
+		return cause
+	}
+
 	dispatcher, ledger := s.getExternalDeliveryDeps()
 
 	// Phase A: lock delivery row, verify Run snapshot, verify routine config did
@@ -131,7 +158,7 @@ func (s *Service) DeliverExternalResultWithAttempt(
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return failPendingOnFinalAttempt(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	txQueries := store.New(tx)
@@ -144,7 +171,8 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		return nil
 	}
 	if err != nil {
-		return err
+		_ = tx.Rollback(ctx)
+		return failPendingOnFinalAttempt(err)
 	}
 	switch delivery.Status {
 	case ExternalDeliveryDelivered, ExternalDeliveryBlockedAirgap, ExternalDeliveryBlockedForbidden, ExternalDeliveryFailed:
@@ -157,12 +185,17 @@ func (s *Service) DeliverExternalResultWithAttempt(
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, delivery.Provider, delivery.WorkspaceID, delivery.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine run no longer exists"); rerr != nil {
-			return rerr
+			_ = tx.Rollback(ctx)
+			return failPendingOnFinalAttempt(rerr)
 		}
-		return tx.Commit(ctx)
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return failPendingOnFinalAttempt(cerr)
+		}
+		return nil
 	}
 	if err != nil {
-		return err
+		_ = tx.Rollback(ctx)
+		return failPendingOnFinalAttempt(err)
 	}
 
 	// Verify Run-level snapshot integrity.
@@ -196,16 +229,21 @@ func (s *Service) DeliverExternalResultWithAttempt(
 		return tx.Commit(ctx)
 	}
 	if err != nil {
-		return err
+		_ = tx.Rollback(ctx)
+		return failPendingOnFinalAttempt(err)
 	}
 	if routine.ResultsToMode != run.ResultsToMode.String ||
 		!routine.ResultsToTarget.Valid || routine.ResultsToTarget.String != run.ResultsToTarget.String ||
 		!routine.ResultsToOwnerActorID.Valid || routine.ResultsToOwnerActorID.String != run.ResultsToOwnerActorID.String ||
 		!sameJSONObjectBytes(routine.ResultsToBindingSnapshot, run.ResultsToBindingSnapshot) {
 		if rerr := recordOutcomeInTx(ctx, txQueries, delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "routine external delivery target, owner, or binding changed before dispatch"); rerr != nil {
-			return rerr
+			_ = tx.Rollback(ctx)
+			return failPendingOnFinalAttempt(rerr)
 		}
-		return tx.Commit(ctx)
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return failPendingOnFinalAttempt(cerr)
+		}
+		return nil
 	}
 
 	// Stage-2 exact binding + workspace + grant + revision + target uniqueness re-verification.
@@ -213,11 +251,16 @@ func (s *Service) DeliverExternalResultWithAttempt(
 	if verifyErr != nil {
 		if errors.Is(verifyErr, ErrExternalDeliveryForbidden) || errors.Is(verifyErr, ErrExternalDeliveryInvalid) || errors.Is(verifyErr, ErrOrchestrationModeInvalid) {
 			if rerr := recordOutcomeInTx(ctx, txQueries, delivery, snap.Provider, snap.WorkspaceID, snap.ExternalChannelID, "", "", ExternalDeliveryBlockedForbidden, "pinned external channel, workspace, or Linear grant is no longer active for routine owner"); rerr != nil {
-				return rerr
+				_ = tx.Rollback(ctx)
+				return failPendingOnFinalAttempt(rerr)
 			}
-			return tx.Commit(ctx)
+			if cerr := tx.Commit(ctx); cerr != nil {
+				return failPendingOnFinalAttempt(cerr)
+			}
+			return nil
 		}
-		return verifyErr
+		_ = tx.Rollback(ctx)
+		return failPendingOnFinalAttempt(verifyErr)
 	}
 	route.IdempotencyKey = delivery.IdempotencyKey
 
@@ -227,11 +270,16 @@ func (s *Service) DeliverExternalResultWithAttempt(
 	if provErr != nil {
 		if errors.Is(provErr, ErrExternalDeliveryForbidden) {
 			if rerr := recordOutcomeInTx(ctx, txQueries, delivery, route.Provider, route.WorkspaceID, route.ExternalChannelID, "", route.BotActorID, ExternalDeliveryBlockedForbidden, "external delivery blocked: local run output provenance is not exclusively owned by this routine run"); rerr != nil {
-				return rerr
+				_ = tx.Rollback(ctx)
+				return failPendingOnFinalAttempt(rerr)
 			}
-			return tx.Commit(ctx)
+			if cerr := tx.Commit(ctx); cerr != nil {
+				return failPendingOnFinalAttempt(cerr)
+			}
+			return nil
 		}
-		return provErr
+		_ = tx.Rollback(ctx)
+		return failPendingOnFinalAttempt(provErr)
 	}
 	summaryText = extractedBody
 
@@ -304,11 +352,12 @@ func (s *Service) DeliverExternalResultWithAttempt(
 			return nil
 		}
 		if merr != nil {
-			return merr
+			_ = tx.Rollback(ctx)
+			return failPendingOnFinalAttempt(merr)
 		}
 		delivery = updated
 		if cerr := tx.Commit(ctx); cerr != nil {
-			return cerr
+			return failPendingOnFinalAttempt(cerr)
 		}
 		readyForHTTP = true
 	}
@@ -502,9 +551,9 @@ func (s *Service) verifyLiveExternalDeliveryAuthorization(
 
 // SweepStrandedExternalDeliveries scans routine_external_deliveries rows stuck
 // in "dispatching" older than staleAfter (for example after a crash or canceled
-// attempt context) and settles each row by reconciling via ExternalDeliveryReconciler
-// when available, or failing closed as "ambiguous_dispatch_outcome". It NEVER
-// blindly re-sends outbound messages.
+// attempt context) as well as abandoned "pending" rows older than staleAfter
+// with no active River job (e.g. discarded after a final-attempt lock timeout),
+// settling each row cleanly. It NEVER blindly re-sends outbound messages.
 func (s *Service) SweepStrandedExternalDeliveries(ctx context.Context, staleAfter time.Duration) (int, error) {
 	if s == nil || s.pool == nil {
 		return 0, nil
@@ -513,16 +562,18 @@ func (s *Service) SweepStrandedExternalDeliveries(ctx context.Context, staleAfte
 		staleAfter = DefaultStrandedExternalDeliveryStaleAfter
 	}
 	cutoff := s.currentTime().UTC().Add(-staleAfter)
-	rows, err := store.New(s.pool).ListStrandedDispatchingExternalDeliveries(ctx, store.ListStrandedDispatchingExternalDeliveriesParams{
+	queries := store.New(s.pool)
+	settled := 0
+	var errs []error
+
+	dispatchingRows, err := queries.ListStrandedDispatchingExternalDeliveries(ctx, store.ListStrandedDispatchingExternalDeliveriesParams{
 		Cutoff:    requiredTimestamptz(cutoff),
 		ListLimit: maxStrandedExternalDeliveriesPerSweep,
 	})
-	if err != nil || len(rows) == 0 {
+	if err != nil {
 		return 0, err
 	}
-	settled := 0
-	var errs []error
-	for _, row := range rows {
+	for _, row := range dispatchingRows {
 		if ctx.Err() != nil {
 			errs = append(errs, ctx.Err())
 			break
@@ -536,7 +587,96 @@ func (s *Service) SweepStrandedExternalDeliveries(ctx context.Context, staleAfte
 			settled++
 		}
 	}
+
+	if ctx.Err() == nil {
+		pendingRows, perr := queries.ListStrandedPendingExternalDeliveries(ctx, store.ListStrandedPendingExternalDeliveriesParams{
+			Cutoff:    requiredTimestamptz(cutoff),
+			ListLimit: maxStrandedExternalDeliveriesPerSweep,
+		})
+		if perr != nil {
+			errs = append(errs, perr)
+		} else {
+			for _, row := range pendingRows {
+				if ctx.Err() != nil {
+					errs = append(errs, ctx.Err())
+					break
+				}
+				ok, serr := s.settleStrandedPendingExternalDelivery(ctx, row.TenantID, row.RoutineRunID, cutoff)
+				if serr != nil {
+					errs = append(errs, serr)
+					continue
+				}
+				if ok {
+					settled++
+				}
+			}
+		}
+	}
 	return settled, errors.Join(errs...)
+}
+
+func (s *Service) settleStrandedPendingExternalDelivery(
+	ctx context.Context,
+	tenantID, routineRunID string,
+	cutoff time.Time,
+) (bool, error) {
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), externalDeliveryPersistTimeout)
+	defer cancelPersist()
+	tx, err := s.pool.Begin(persistCtx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(persistCtx) }()
+	q := store.New(tx)
+	locked, err := q.LockRoutineExternalDeliveryByRunID(persistCtx, store.LockRoutineExternalDeliveryByRunIDParams{
+		RoutineRunID: routineRunID,
+		TenantID:     tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if locked.Status != ExternalDeliveryPending || locked.UpdatedAt.Time.After(cutoff) {
+		return false, nil
+	}
+	hasActiveJob, err := q.HasActiveExternalDeliveryRiverJob(persistCtx, store.HasActiveExternalDeliveryRiverJobParams{
+		RoutineRunID: routineRunID,
+		TenantID:     tenantID,
+	})
+	if err != nil {
+		return false, err
+	}
+	if hasActiveJob {
+		return false, nil
+	}
+	safeDetail := truncateExternalDetail("external delivery failed (stranded_pending_delivery): delivery job terminated before dispatch")
+	if _, err := q.UpdateRoutineExternalDeliveryOutcome(persistCtx, store.UpdateRoutineExternalDeliveryOutcomeParams{
+		ID:                locked.ID,
+		TenantID:          tenantID,
+		Provider:          locked.Provider,
+		WorkspaceID:       locked.WorkspaceID,
+		ExternalChannelID: locked.ExternalChannelID,
+		ExternalMessageID: "",
+		BotActorID:        locked.BotActorID,
+		Status:            ExternalDeliveryFailed,
+		ErrorDetail:       safeDetail,
+	}); err != nil {
+		return false, err
+	}
+	if err := q.UpdateRoutineRunExternalDeliveryStatus(persistCtx, store.UpdateRoutineRunExternalDeliveryStatusParams{
+		ID:                     routineRunID,
+		TenantID:               tenantID,
+		ExternalDeliveryStatus: ExternalDeliveryFailed,
+		ExternalDeliveryDetail: safeDetail,
+	}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(persistCtx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Service) settleStrandedExternalDelivery(

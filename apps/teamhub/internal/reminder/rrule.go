@@ -247,41 +247,11 @@ func (r RRuleSchedule) ViolatesMinInterval(minMinutes int, dtstart time.Time, lo
 
 	const maxExactFiniteCheck = 5000
 
-	// For finite COUNT rules, enumerate real localized occurrences up to *r.Count
-	// so rules that naturally exhaust before a DST transition (e.g. Jan COUNT=2
-	// before March spring-forward) are never falsely rejected.
+	// For finite COUNT rules, evaluate real localized occurrences strictly up to
+	// *r.Count (never falling back to unbounded probes after 5000) so out-of-
+	// lifetime DST transitions are never falsely rejected.
 	if r.Count != nil {
-		prev, err := r.Next(dtstart.Add(-time.Second), dtstart, loc)
-		if err != nil {
-			return false
-		}
-		limit := min(*r.Count, maxExactFiniteCheck)
-		count := 1
-		for count < limit {
-			next, err := r.Next(prev, dtstart, loc)
-			if err != nil {
-				return false
-			}
-			if next.Sub(prev) < minGap {
-				return true
-			}
-			prev = next
-			count++
-		}
-		if count >= *r.Count {
-			return false
-		}
-		// Large COUNT (> 5000): fall through to analytical + bounded DST/calendar probes
-		// starting from the last checked occurrence.
-		if len(r.ByMinute) >= 2 {
-			for i := 1; i < len(r.ByMinute); i++ {
-				if r.ByMinute[i]-r.ByMinute[i-1] < minMinutes {
-					return true
-				}
-			}
-		}
-		probeSched := r.unboundedCopy()
-		return probeSched.violatesMinIntervalProbes(minGap, minMinutes, dtstart, prev, time.Time{}, loc)
+		return r.violatesMinIntervalExactCount(minGap, minMinutes, dtstart, loc, *r.Count)
 	}
 
 	// For UNTIL rules, honor r's exact UNTIL boundary directly (never strip UNTIL).
@@ -389,19 +359,7 @@ func findDSTTransitionDays(start time.Time, loc *time.Location, years int) []tim
 	if loc == nil || loc == time.UTC || years <= 0 {
 		return nil
 	}
-	localStart := start.In(loc)
-	day := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), 12, 0, 0, 0, loc)
-	end := day.AddDate(years, 0, 2)
-	_, prevOffset := day.Zone()
-	var transitions []time.Time
-	for cur := day.AddDate(0, 0, 1); !cur.After(end); cur = cur.AddDate(0, 0, 1) {
-		_, off := cur.Zone()
-		if off != prevOffset {
-			transitions = append(transitions, cur.UTC())
-			prevOffset = off
-		}
-	}
-	return transitions
+	return findDSTTransitionDaysBetween(start, start.AddDate(years, 0, 2), loc)
 }
 
 // DefaultDTStart chooses a valid default DTSTART at or after now in loc so
@@ -472,38 +430,7 @@ func (r RRuleSchedule) AdvanceThrough(
 		return RRuleAdvanceResult{Consumed: consumed, NextRunAt: next}, nil
 	}
 
-	cursor := dueAt
-	for {
-		cand, err := r.Next(cursor, dtstart, loc)
-		if errors.Is(err, ErrRRuleExhausted) {
-			return RRuleAdvanceResult{Consumed: consumed, Exhausted: true}, nil
-		}
-		if err != nil {
-			return RRuleAdvanceResult{}, err
-		}
-		if cand.After(now) {
-			return RRuleAdvanceResult{Consumed: consumed, NextRunAt: cand}, nil
-		}
-		consumed++
-		if r.Count != nil && currentFireCount+consumed >= *r.Count {
-			return RRuleAdvanceResult{
-				Consumed:         consumed,
-				Exhausted:        true,
-				ExhaustedByCount: true,
-			}, nil
-		}
-		cursor = cand
-		if r.Count == nil && consumed >= maxRRuleCount {
-			next, nextErr := r.Next(now, dtstart, loc)
-			if errors.Is(nextErr, ErrRRuleExhausted) {
-				return RRuleAdvanceResult{Consumed: consumed, Exhausted: true}, nil
-			}
-			if nextErr != nil {
-				return RRuleAdvanceResult{}, nextErr
-			}
-			return RRuleAdvanceResult{Consumed: consumed, NextRunAt: next}, nil
-		}
-	}
+	return r.advanceThroughRange(dueAt, now, dtstart, loc, currentFireCount)
 }
 
 // Next returns the first occurrence strictly after after (and on or after
@@ -616,32 +543,7 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 			if hourUTC.After(horizon.Add(time.Hour)) {
 				break
 			}
-			localHour := hourUTC.In(loc)
-			for _, m := range minutes {
-				var cand time.Time
-				if localHour.Minute() == 0 {
-					cand = hourUTC.Add(time.Duration(m) * time.Minute)
-					candLocal := cand.In(loc)
-					if candLocal.Year() != localHour.Year() ||
-						candLocal.Month() != localHour.Month() ||
-						candLocal.Day() != localHour.Day() ||
-						candLocal.Hour() != localHour.Hour() ||
-						candLocal.Minute() != m {
-						continue
-					}
-				} else if localHour.Minute() == m {
-					cand = hourUTC
-				} else {
-					candLocal := time.Date(localHour.Year(), localHour.Month(), localHour.Day(), localHour.Hour(), m, 0, 0, loc)
-					if candLocal.Year() != localHour.Year() ||
-						candLocal.Month() != localHour.Month() ||
-						candLocal.Day() != localHour.Day() ||
-						candLocal.Hour() != localHour.Hour() ||
-						candLocal.Minute() != m {
-						continue
-					}
-					cand = candLocal.UTC()
-				}
+			for _, cand := range hourlyHourSlots(hourUTC, minutes, loc) {
 				if cand.Before(dtstartUTC) || !cand.After(afterUTC) {
 					continue
 				}
@@ -686,12 +588,8 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 			if cand.Before(dtstartUTC) || !cand.After(afterUTC) {
 				continue
 			}
-			if r.Interval > 1 {
-				candLocal := cand.In(loc)
-				civilHours := int64(calendarDaysBetween(dtstartDay, day)*24 + (candLocal.Hour() - anchorHour))
-				if civilHours < 0 || civilHours%int64(r.Interval) != 0 {
-					continue
-				}
+			if !r.matchesHourlyInterval(dtstartDay, day, anchorHour, cand, loc) {
+				continue
 			}
 			if cand.After(horizon) {
 				if r.HasUntil {
@@ -776,14 +674,7 @@ func (r RRuleSchedule) nextWeekly(afterUTC, dtstartUTC, horizon time.Time, loc *
 	afterWeekStart := startOfWeek(calendarDateOf(afterUTC.In(loc)), r.Wkst)
 	horizonDay := calendarDateOf(horizon.In(loc)).AddDate(0, 0, 1)
 
-	k := 0
-	if diffDays := calendarDaysBetween(anchorWeekStart, afterWeekStart); diffDays > 0 {
-		stepDays := r.Interval * 7
-		k = diffDays/stepDays - 1
-		if k < 0 {
-			k = 0
-		}
-	}
+	k := rruleWeeklyInitialStep(anchorWeekStart, afterWeekStart, r.Interval)
 
 	for {
 		weekStart := anchorWeekStart.AddDate(0, 0, k*r.Interval*7)
@@ -795,7 +686,7 @@ func (r RRuleSchedule) nextWeekly(afterUTC, dtstartUTC, horizon time.Time, loc *
 			if day.After(horizonDay) {
 				continue
 			}
-			if len(r.ByMonthDay) > 0 && !matchesByMonthDay(day.Year(), day.Month(), day.Day(), r.ByMonthDay) {
+			if !r.matchesMonthDayFilter(day) {
 				continue
 			}
 			slots := expandDaySlots(day.Year(), day.Month(), day.Day(), hours, minutes, loc)
@@ -949,6 +840,31 @@ func (r RRuleSchedule) matchingDaysInMonth(year int, month time.Month, defaultDa
 	}
 	slices.Sort(result)
 	return result
+}
+
+func (r RRuleSchedule) matchesHourlyInterval(dtstartDay, day time.Time, anchorHour int, cand time.Time, loc *time.Location) bool {
+	if r.Interval <= 1 {
+		return true
+	}
+	civilHours := int64(calendarDaysBetween(dtstartDay, day)*24 + (cand.In(loc).Hour() - anchorHour))
+	return civilHours >= 0 && civilHours%int64(r.Interval) == 0
+}
+
+func rruleWeeklyInitialStep(anchorWeekStart, afterWeekStart time.Time, interval int) int {
+	diffDays := calendarDaysBetween(anchorWeekStart, afterWeekStart)
+	if diffDays <= 0 {
+		return 0
+	}
+	stepDays := interval * 7
+	k := diffDays/stepDays - 1
+	if k < 0 {
+		return 0
+	}
+	return k
+}
+
+func (r RRuleSchedule) matchesMonthDayFilter(day time.Time) bool {
+	return len(r.ByMonthDay) == 0 || matchesByMonthDay(day.Year(), day.Month(), day.Day(), r.ByMonthDay)
 }
 
 func (r RRuleSchedule) matchesDayFilters(year int, month time.Month, day int, wd time.Weekday) bool {

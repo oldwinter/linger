@@ -481,6 +481,28 @@ func (s *Service) applyUpdateTx(
 			return Result{}, err
 		}
 	}
+	existingOnceWaitOwnerID := ""
+	if isOwnedOnceWaitRoutine(current) {
+		var ownerErr error
+		existingOnceWaitOwnerID, ownerErr = authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current)
+		if ownerErr != nil {
+			return Result{}, ownerErr
+		}
+	}
+	if input.Cadence != nil && normalized.cadence.Kind != current.CadenceKind.String {
+		if err := authorizeCadenceKindChangeTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+	}
+	if input.Cadence != nil && isOwnedOnceWaitCadence(normalized.cadence) && !isOwnedOnceWaitRoutine(current) {
+		callerOwnerID, ownerErr := resolveRequiredEventOwnerTx(ctx, queries, authority)
+		if ownerErr != nil {
+			return Result{}, ownerErr
+		}
+		if err := verifyEventCreatorMatchesOwnerTx(ctx, queries, authority.TenantID, current.CreatedByActorID, callerOwnerID); err != nil {
+			return Result{}, err
+		}
+	}
 	if input.ExpectedRevision != 0 && current.Revision != input.ExpectedRevision {
 		return Result{}, ErrConflict
 	}
@@ -688,17 +710,20 @@ func (s *Service) applyUpdateTx(
 				return Result{}, err
 			}
 		}
-	} else if !listener && value.Cadence.Kind == "once_wait" && !strings.EqualFold(value.Cadence.WaitEventSource, "quota_reset") {
+	} else if !listener && isOwnedOnceWaitCadence(value.Cadence) {
 		callerOwnerID, ownerErr := resolveRequiredEventOwnerTx(ctx, queries, authority)
 		if ownerErr != nil {
 			return Result{}, ownerErr
 		}
-		if current.CadenceKind.String == "once_wait" && current.EventOwnerActorID.Valid && strings.TrimSpace(current.EventOwnerActorID.String) != "" {
-			if strings.TrimSpace(current.EventOwnerActorID.String) != callerOwnerID {
+		if existingOnceWaitOwnerID != "" {
+			if existingOnceWaitOwnerID != callerOwnerID {
 				return Result{}, fmt.Errorf("%w: only the routine owner or their sponsored Agent can manage this once_wait routine", ErrForbidden)
 			}
-			eventOwnerActorID = current.EventOwnerActorID.String
+			eventOwnerActorID = existingOnceWaitOwnerID
 		} else {
+			if err := verifyEventCreatorMatchesOwnerTx(ctx, queries, authority.TenantID, current.CreatedByActorID, callerOwnerID); err != nil {
+				return Result{}, err
+			}
 			eventOwnerActorID = callerOwnerID
 		}
 	}
@@ -798,6 +823,11 @@ func (s *Service) applyDeleteTx(
 			return Result{}, err
 		}
 	}
+	if isOwnedOnceWaitRoutine(current) {
+		if _, err := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+	}
 	if expectedRevision != 0 && current.Revision != expectedRevision {
 		return Result{}, ErrConflict
 	}
@@ -842,6 +872,11 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 			return Result{}, err
 		}
 		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, record); err != nil {
+			return Result{}, err
+		}
+	}
+	if isOwnedOnceWaitRoutine(record) {
+		if _, err := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, record); err != nil {
 			return Result{}, err
 		}
 	}
@@ -1080,6 +1115,11 @@ func checkMutableRoutineForAuthorityTx(
 			return err
 		}
 	}
+	if isOwnedOnceWaitRoutine(record) {
+		if _, err := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, record); err != nil {
+			return err
+		}
+	}
 	return guardInternalQuotaResetMutationTx(ctx, queries, authority, record)
 }
 
@@ -1110,17 +1150,12 @@ func resolveEventListenerOwnerTx(
 		}
 		return caller.ID, nil
 	case "agent":
-		sponsor, spErr := queries.ResolveReminderAgentSponsor(ctx, store.ResolveReminderAgentSponsorParams{
-			AgentActorID: caller.ID, TenantID: authority.TenantID,
-		})
-		if errors.Is(spErr, pgx.ErrNoRows) || (spErr == nil && strings.TrimSpace(sponsor.SponsorHumanActorID) == "") {
-			return "", fmt.Errorf("%w: calling Agent has no active Human Sponsor", ErrForbidden)
-		}
+		sponsorID, spErr := resolveActiveAgentSponsorHumanTx(ctx, queries, authority.TenantID, caller.ID, "calling Agent has no active Human Sponsor", "")
 		if spErr != nil {
 			return "", spErr
 		}
 		member, memErr := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
-			RoomID: authority.RoomID, TenantID: authority.TenantID, ActorID: sponsor.SponsorHumanActorID,
+			RoomID: authority.RoomID, TenantID: authority.TenantID, ActorID: sponsorID,
 		})
 		if memErr != nil {
 			return "", memErr
@@ -1128,42 +1163,10 @@ func resolveEventListenerOwnerTx(
 		if !member {
 			return "", fmt.Errorf("%w: your Sponsor must be an active member of this Room to manage a persistent event listener", ErrForbidden)
 		}
-		sponsorActor, actErr := queries.GetActor(ctx, store.GetActorParams{
-			ID: sponsor.SponsorHumanActorID, TenantID: authority.TenantID,
-		})
-		if errors.Is(actErr, pgx.ErrNoRows) || (actErr == nil && sponsorActor.Kind != "human") {
-			return "", ErrForbidden
-		}
-		if actErr != nil {
-			return "", actErr
-		}
-		return sponsorActor.ID, nil
+		return sponsorID, nil
 	default:
 		return "", ErrForbidden
 	}
-}
-
-func authorizeEventListenerOwnerTx(
-	ctx context.Context,
-	queries *store.Queries,
-	authority Authority,
-	current store.RoomReminder,
-) error {
-	if current.CadenceKind.String != "event_listener" {
-		return nil
-	}
-	ownerID := strings.TrimSpace(current.EventOwnerActorID.String)
-	if ownerID == "" {
-		ownerID = current.CreatedByActorID
-	}
-	callerOwnerID, err := resolveEventListenerOwnerTx(ctx, queries, authority)
-	if err != nil {
-		return err
-	}
-	if callerOwnerID != ownerID {
-		return fmt.Errorf("%w: only the event listener owner or their sponsored Agent can manage this listener", ErrForbidden)
-	}
-	return nil
 }
 
 func guardEventListenerAgentMutationTx(
@@ -1224,7 +1227,9 @@ func touchesProtectedRoutineFieldsForRecord(current store.RoomReminder, input Up
 	if touchesProtectedRoutineFields(input) {
 		return true
 	}
-	if input.Cadence != nil && (current.CadenceKind.String == "event_listener" || normalized.cadence.Kind == "event_listener") {
+	if input.Cadence != nil && (current.CadenceKind.String == "event_listener" || normalized.cadence.Kind == "event_listener" ||
+		isOwnedOnceWaitRoutine(current) || isOwnedOnceWaitCadence(normalized.cadence) ||
+		normalized.cadence.Kind != current.CadenceKind.String) {
 		return true
 	}
 	if input.ResultsToMode != nil || input.ResultsToTarget != nil {

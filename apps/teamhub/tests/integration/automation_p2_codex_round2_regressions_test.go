@@ -20,7 +20,7 @@ import (
 )
 
 // TestAutomationP2Round2OldWriterQuietModeAndRRuleCompletedProtection verifies:
-//   - R2-P1-1: Pre-01013 rolling writers that leave routine_runs.results_to_mode
+//   - R2-P1-1: Pre-01016 rolling writers that leave routine_runs.results_to_mode
 //     NULL still inherit their parent routine's non-external 'none' quiet mode
 //     in ListMessagesRoutineModelOverrides and CompleteQuietRoutineRunsForLocalRun.
 //   - R2-P1-10: Quiet completion on a COUNT=1 RRULE's final occurrence preserves
