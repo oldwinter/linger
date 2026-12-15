@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"runtime"
@@ -217,6 +218,7 @@ func scanHostProcessesPlatform() ([]rawOSProcess, error) {
 			PGID:        int(kp.Eproc.Pgid),
 			UID:         uid,
 			StartTimeNS: startNS,
+			StartToken:  fmt.Sprintf("%d.%06d", kp.Proc.P_starttime.Sec, kp.Proc.P_starttime.Usec),
 			Name:        darwinProcName(kp.Proc.P_comm),
 		}
 		procArgsRaw, argsErr := unix.SysctlRaw("kern.procargs2", pid)
@@ -288,6 +290,36 @@ func isTrackedEnvKey(name string) bool {
 	return macproc.IsLineageEnvKey(name) || strings.EqualFold(strings.TrimSpace(name), "PWD")
 }
 
+func isPIDAlivePlatform(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return !errors.Is(err, syscall.ESRCH)
+}
+
+func lookupSingleProcessBasicPlatform(pid int) (int64, int64, bool) {
+	if pid <= 1 {
+		return 0, 0, false
+	}
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp == nil {
+		return 0, 0, false
+	}
+	if kp.Proc.P_stat == macProcZombie || int(kp.Proc.P_pid) != pid {
+		return 0, 0, false
+	}
+	if kp.Eproc.Ucred.Uid != uint32(os.Getuid()) {
+		return 0, 0, false
+	}
+	startNS := darwinStartTimeNS(kp.Proc.P_starttime)
+	if startNS <= 0 {
+		return 0, 0, false
+	}
+	memBytes, _ := readDarwinProcRusage(pid)
+	return startNS, memBytes, true
+}
+
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	if pid <= 1 || expectedStartNS <= 0 {
 		return false
@@ -303,6 +335,18 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 		return false
 	}
 	return darwinStartTimeNS(kp.Proc.P_starttime) == expectedStartNS
+}
+
+func signalVerifiedProcessPlatform(pid int, startNS int64, force bool) error {
+	if pid <= 1 || startNS <= 0 {
+		return errors.New("refusing to signal invalid pid or start time")
+	}
+	// Re-verify PID + UID + non-zombie + exact birth time immediately before
+	// delivering the signal to minimize any PID-reuse TOCTOU window on macOS.
+	if !verifyProcessIdentityPlatform(pid, startNS) {
+		return ErrIdentityMismatch
+	}
+	return signalProcessPlatform(pid, force)
 }
 
 func signalProcessPlatform(pid int, force bool) error {

@@ -57,8 +57,9 @@ func TestEvictIdleResidentsRetiresParkedWithoutBlockingFutureParks(t *testing.T)
 	if count != 2 {
 		t.Fatalf("retireIdle count = %d, want 2", count)
 	}
-	if err := wait(); err != nil {
-		t.Fatalf("retireIdle wait: %v", err)
+	confirmed, err := wait()
+	if err != nil || confirmed != 2 {
+		t.Fatalf("retireIdle wait: confirmed=%d err=%v", confirmed, err)
 	}
 	if !p1.dead.Load() || !p2.dead.Load() {
 		t.Fatal("expected both idle residents evicted")
@@ -73,5 +74,102 @@ func TestEvictIdleResidentsRetiresParkedWithoutBlockingFutureParks(t *testing.T)
 	}
 	if got, _, err := table.take("after-pressure", compatible, quietLogger(), nil); got != p3 || err != nil {
 		t.Fatalf("take after pressure = %v %v", got, err)
+	}
+}
+
+func TestShorteningParkedIdleTTLConvergesExistingEntriesImmediately(t *testing.T) {
+	table := newFakeTable(4)
+	table.setParkedIdle(30 * time.Minute)
+
+	overdue := newFakeResident("overdue", nil)
+	if !table.park(overdue, fakeFence(), false, quietLogger(), nil) {
+		t.Fatal("park overdue refused")
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	// Shorten TTL below already-elapsed idle duration -> overdue entry reclaims immediately.
+	table.setParkedIdle(20 * time.Millisecond)
+	awaitTrue(t, "overdue resident evicted on TTL reduction", 2*time.Second, func() bool {
+		return overdue.dead.Load()
+	})
+
+	// Fresh entry parked under long TTL then shortened to remaining > 0 reschedules cleanly.
+	table.setParkedIdle(30 * time.Minute)
+	rescheduled := newFakeResident("rescheduled", nil)
+	if !table.park(rescheduled, fakeFence(), false, quietLogger(), nil) {
+		t.Fatal("park rescheduled refused")
+	}
+	table.setParkedIdle(50 * time.Millisecond)
+	awaitTrue(t, "rescheduled resident evicted under shortened TTL", 2*time.Second, func() bool {
+		return rescheduled.dead.Load()
+	})
+}
+
+func TestLoweringSharedResidentCapEvictsExcessImmediately(t *testing.T) {
+	tableA := newFakeTable(6)
+	tableB := newFakeTable(6)
+
+	a1 := newFakeResident("cap-a1", nil)
+	a2 := newFakeResident("cap-a2", nil)
+	b1 := newFakeResident("cap-b1", nil)
+	tableA.park(a1, fakeFence(), false, quietLogger(), nil)
+	tableB.park(b1, fakeFence(), true, quietLogger(), nil)
+	tableA.park(a2, fakeFence(), false, quietLogger(), nil)
+
+	// Lowering cap from 6 -> 1 with no justParked entry evicts prestart b1 and oldest a1 immediately.
+	enforceSharedResidentIdleCapAcross([]residentStore{tableA, tableB}, 1, nil, "")
+	awaitTrue(t, "b1 evicted immediately", 2*time.Second, func() bool { return b1.dead.Load() })
+	awaitTrue(t, "a1 evicted immediately", 2*time.Second, func() bool { return a1.dead.Load() })
+	if a2.dead.Load() {
+		t.Fatal("expected newest resident a2 to survive cap=1")
+	}
+
+	// Lowering cap to 0 evicts the last remaining parked resident immediately.
+	enforceSharedResidentIdleCapAcross([]residentStore{tableA, tableB}, 0, nil, "")
+	awaitTrue(t, "a2 evicted immediately at cap=0", 2*time.Second, func() bool { return a2.dead.Load() })
+}
+
+func TestLiveResidentSnapshotsTracksReusedResidentAcrossOperations(t *testing.T) {
+	table := newFakeTable(4)
+	p := newFakeResident("reuse-key", nil)
+	originProf := Profile{TaskID: "op-origin-A", AgentID: "agent-1", ContextKey: "ctx-1"}
+	p.res.bind("reuse-key", originProf)
+	p.res.bindProcess(424242, "codex", p.alive)
+	t.Cleanup(func() {
+		p.stop()
+		table.forget(p)
+	})
+
+	if !table.park(p, captureReleaseFence(originProf), false, quietLogger(), nil) {
+		t.Fatal("park failed")
+	}
+	if !HasLiveResidentWithLineageOpID("op-origin-A") {
+		t.Fatal("expected parked resident to protect op-origin-A")
+	}
+
+	taken, _, err := table.take("reuse-key", compatible, quietLogger(), nil)
+	if err != nil || taken != p {
+		t.Fatalf("take failed: proc=%v err=%v", taken, err)
+	}
+	taken.res.bindConsumer(Profile{TaskID: "op-consumer-B"})
+
+	if !HasLiveResidentWithLineageOpID("op-origin-A") {
+		t.Fatal("expected taken resident to still protect origin lineage op-origin-A")
+	}
+	if !HasLiveResidentWithLineageOpID("op-consumer-B") {
+		t.Fatal("expected taken resident to protect active consumer op-consumer-B")
+	}
+
+	found := false
+	for _, snap := range LiveResidentSnapshots() {
+		if snap.PID == 424242 {
+			found = true
+			if snap.Parked || snap.LineageOpID != "op-origin-A" || snap.ConsumerOpID != "op-consumer-B" {
+				t.Fatalf("unexpected live resident snapshot: %+v", snap)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected taken resident PID 424242 in LiveResidentSnapshots")
 	}
 }

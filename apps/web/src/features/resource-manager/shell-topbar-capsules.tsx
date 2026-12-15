@@ -20,6 +20,20 @@ export function ShellMemoryPressureBanner({
   );
 }
 
+export function RoomResourceCapsule({
+  compact = false,
+  tenantId,
+}: {
+  readonly compact?: boolean;
+  readonly tenantId: string;
+}) {
+  return (
+    <Suspense fallback={null}>
+      <LazyResourceHealthCapsule compact={compact} tenantId={tenantId} />
+    </Suspense>
+  );
+}
+
 export function ShellTopbarCapsules({
   compact = false,
   tenantId,

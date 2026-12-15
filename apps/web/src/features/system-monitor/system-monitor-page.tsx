@@ -103,18 +103,24 @@ export interface SystemMonitorPageProps {
 }
 
 /**
- * Settings › System (`settings/system?computer=<id>`): live hardware and
- * local LLM inference telemetry cockpit (Magpie Cockpit).
+ * Hardware telemetry view that depends on the TeamHub computer inventory.
+ * Isolated from `SystemMonitorPage` so opening `/settings/resources` or
+ * `?tab=resources` mounts the direct local Desktop IPC Resource Manager
+ * immediately without blocking on TeamHub queries or network failures.
  */
-export function SystemMonitorPage({
-  defaultTab = "hardware",
+function HardwareMonitorTab({
   eventSourceFactory,
   herdrCoreClient,
   streamBaseUrl,
-}: SystemMonitorPageProps = {}) {
+  tenantId,
+}: {
+  readonly eventSourceFactory?: EventSourceFactory;
+  readonly herdrCoreClient?: HerdrCoreClient;
+  readonly streamBaseUrl?: string;
+  readonly tenantId: string;
+}) {
   const t = useT();
   const { client } = useTeamHubRuntime();
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const { data: inventory } = useSuspenseQuery(
     localComputersQueryOptions(client, tenantId),
   );
@@ -160,6 +166,74 @@ export function SystemMonitorPage({
   }
 
   const desktopComputerId = desktop?.status?.computerId;
+
+  if (sharedId) {
+    return (
+      <ComputerSystemMonitor
+        computerId={sharedId}
+        eventSourceFactory={eventSourceFactory}
+        herdrCoreClient={herdrCoreClient}
+        isDesktopLocalComputer={desktopComputerId === sharedId}
+        key={sharedId}
+        onSelectComputer={select}
+        ownedComputers={computers}
+        streamBaseUrl={streamBaseUrl}
+        tenantId={tenantId}
+      />
+    );
+  }
+  if (computer) {
+    return (
+      <ComputerSystemMonitor
+        computer={computer}
+        computerId={computer.computer_id}
+        displayName={computer.display_name}
+        eventSourceFactory={eventSourceFactory}
+        herdrCoreClient={herdrCoreClient}
+        isDesktopLocalComputer={desktopComputerId === computer.computer_id}
+        key={computer.computer_id}
+        onSelectComputer={select}
+        ownedComputers={computers}
+        streamBaseUrl={streamBaseUrl}
+        tenantId={tenantId}
+      />
+    );
+  }
+  return (
+    <>
+      <div className="flex flex-col gap-1">
+        <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
+        <p className="text-sm text-muted-foreground">{t(m.subtitle)}</p>
+      </div>
+      <EmptyState title={t(m.noComputersTitle)}>
+        <RichMessage
+          message={m.noComputersBody}
+          tags={{
+            link: (text) => (
+              <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
+            ),
+          }}
+        />
+      </EmptyState>
+    </>
+  );
+}
+
+/**
+ * Settings › System (`settings/system?computer=<id>`): live hardware and
+ * local LLM inference telemetry cockpit (Magpie Cockpit).
+ */
+export function SystemMonitorPage({
+  defaultTab = "hardware",
+  eventSourceFactory,
+  herdrCoreClient,
+  streamBaseUrl,
+}: SystemMonitorPageProps = {}) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const [searchParams, setSearchParams] = useSearchParams();
+
   const tabParam = searchParams.get("tab");
   const activeSurfaceTab: SystemMonitorSurfaceTab =
     tabParam === "network"
@@ -213,49 +287,13 @@ export function SystemMonitorPage({
         </Suspense>
       ) : activeSurfaceTab === "usage" ? (
         <UsageTelemetryView tenantId={tenantId} />
-      ) : sharedId ? (
-        <ComputerSystemMonitor
-          computerId={sharedId}
-          eventSourceFactory={eventSourceFactory}
-          herdrCoreClient={herdrCoreClient}
-          isDesktopLocalComputer={desktopComputerId === sharedId}
-          key={sharedId}
-          onSelectComputer={select}
-          ownedComputers={computers}
-          streamBaseUrl={streamBaseUrl}
-          tenantId={tenantId}
-        />
-      ) : computer ? (
-        <ComputerSystemMonitor
-          computer={computer}
-          computerId={computer.computer_id}
-          displayName={computer.display_name}
-          eventSourceFactory={eventSourceFactory}
-          herdrCoreClient={herdrCoreClient}
-          isDesktopLocalComputer={desktopComputerId === computer.computer_id}
-          key={computer.computer_id}
-          onSelectComputer={select}
-          ownedComputers={computers}
-          streamBaseUrl={streamBaseUrl}
-          tenantId={tenantId}
-        />
       ) : (
-        <>
-          <div className="flex flex-col gap-1">
-            <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
-            <p className="text-sm text-muted-foreground">{t(m.subtitle)}</p>
-          </div>
-          <EmptyState title={t(m.noComputersTitle)}>
-            <RichMessage
-              message={m.noComputersBody}
-              tags={{
-                link: (text) => (
-                  <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
-                ),
-              }}
-            />
-          </EmptyState>
-        </>
+        <HardwareMonitorTab
+          eventSourceFactory={eventSourceFactory}
+          herdrCoreClient={herdrCoreClient}
+          streamBaseUrl={streamBaseUrl}
+          tenantId={tenantId}
+        />
       )}
     </div>
   );

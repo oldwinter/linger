@@ -306,3 +306,21 @@ func snapshotOperationLineagePlatform(opID string) {
 		OperationID:    opID,
 	})
 }
+
+func snapshotTrackedLineageEntriesPlatform() []TrackedLineageEntry {
+	raw := lineageRegistry.snapshotEntries()
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]TrackedLineageEntry, 0, len(raw))
+	for _, entry := range raw {
+		out = append(out, TrackedLineageEntry{
+			PID:            entry.PID,
+			StartToken:     entry.StartToken,
+			OperationID:    entry.OperationID,
+			DaemonInstance: entry.DaemonInstance,
+			DaemonPID:      entry.DaemonPID,
+		})
+	}
+	return out
+}

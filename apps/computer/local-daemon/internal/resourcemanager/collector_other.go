@@ -15,8 +15,20 @@ func scanHostProcessesPlatform() ([]rawOSProcess, error) {
 	return nil, nil
 }
 
+func isPIDAlivePlatform(int) bool {
+	return true
+}
+
+func lookupSingleProcessBasicPlatform(int) (int64, int64, bool) {
+	return 0, 0, false
+}
+
 func verifyProcessIdentityPlatform(_ int, _ int64) bool {
 	return false
+}
+
+func signalVerifiedProcessPlatform(_ int, _ int64, _ bool) error {
+	return errors.New("process signaling is unsupported on this platform")
 }
 
 func signalProcessPlatform(_ int, _ bool) error {

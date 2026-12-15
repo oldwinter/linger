@@ -12,6 +12,11 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   daemonOfflineNotice:
     "Local background helper is reconnecting. Desktop shell status is still available, and you can restart the local helper below.",
   loading: "Checking computer memory…",
+  loadFailedTitle: "Could not load computer memory status",
+  loadFailedBody:
+    "The local desktop bridge did not respond in time. Try again to reconnect.",
+  retry: "Retry",
+  metricUnavailable: "Unavailable",
   statusHealthy: "Running Smoothly",
   statusBusy: "Memory Busy",
   statusCritical: "Memory High",
@@ -25,8 +30,38 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   oneClickReliefDone: "Freed about {size} without interrupting active chats.",
   oneClickReliefNothing: "Memory is already tidy.",
   actionFailed: "Could not complete that action. Please try again.",
+  actionPartialSummary:
+    "Completed {confirmed} item(s), while {failed} could not be cleared.",
+  actionStopTaskDone: "Stopped the running task.",
+  actionStopTaskNotFound: "That task had already finished.",
+  actionTerminateDone: "Sent graceful stop signal to the process tree.",
+  actionKillDone: "Force-stopped the process tree.",
+  actionResidentsEvicted: "Recycled {count} idle standby runtime(s).",
+  actionModelsUnloaded: "Unloaded {count} idle local model(s).",
+  actionRestartServiceDone: "Restarted {service}.",
+  actionErrorDaemonUnreachable:
+    "Local background helper is unreachable right now.",
+  actionErrorForbiddenService:
+    "That core service cannot be restarted from Resource Manager.",
+  actionErrorIdentityMismatch:
+    "The process changed before the action ran. Refresh and verify before retrying.",
+  actionErrorTargetNotKillable:
+    "That process is protected or not owned by LingerX, so it was skipped.",
+  actionErrorModelBusy:
+    "That model is currently in use or pinned and was not unloaded.",
   showTechnicalDetails: "Show Technical Details",
   returnToSimpleView: "Simple View",
+  // Core service localized labels
+  coreServiceElectronMain: "LingerX Desktop Shell",
+  coreServiceElectronGpu: "LingerX Graphics Helper",
+  coreServiceElectronRenderer: "LingerX Window Renderer",
+  coreServiceElectronUtility: "LingerX Utility Helper",
+  coreServiceElectronUtilityNamed: "LingerX Helper ({name})",
+  coreServiceComputerDaemon: "Local Computer Helper",
+  coreServiceTeamhub: "Local Workspace Server",
+  coreServiceNodeServices: "Assistant & Workflow Runtime",
+  coreServiceWeb: "Local Web Interface",
+  coreServicePostgres: "Local Database",
   // Simple view 4 humanized groups (strictly zero developer jargon)
   orphansCardTitle: "Background Leftovers",
   orphansCardSubtitle:
@@ -68,6 +103,7 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   popoverTitle: "Memory Health",
   popoverTopConsumers: "Top Memory Consumers",
   popoverTopEmpty: "No heavy LingerX workloads active.",
+  popoverLeftoversItem: "Background Leftovers ({count})",
   popoverViewAll: "View All",
   bannerCriticalText:
     "Computer memory is running low ({used} / {total}). Free idle background memory without affecting active chats.",
@@ -75,6 +111,13 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
     "{count} background leftover item(s) are using {size}. Clean them up safely in one click.",
   bannerDismiss: "Dismiss",
   // Expert mode (Orca Resource Manager parity)
+  expertPressureNormal: "NORMAL",
+  expertPressureWarning: "WARNING",
+  expertPressureCritical: "CRITICAL",
+  expertHostMeta: "{platform} · {cores} cores · LingerX",
+  expertHostAvail: "Avail {size}",
+  expertHostGuard: "Guard: {mode}",
+  expertHostIdleCap: "Idle cap: {cap} · {minutes}m",
   expertHostPhysical: "Physical RAM",
   expertHostCompressed: "Compressed",
   expertHostSwap: "Swap",
@@ -117,6 +160,8 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   expertActionTerminate: "Terminate (SIGTERM)",
   expertActionForceKill: "Force Kill (SIGKILL)",
   expertConfirmForceKill: "Confirm SIGKILL",
+  expertConfirmProcessChanged:
+    "Confirmation cancelled because process PID {pid} exited or changed.",
   expertCancel: "Cancel",
   expertEmptyFiltered: "No LingerX processes match the current filter.",
   expertEvictResidents: "Evict Idle Residents",
@@ -125,6 +170,9 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   policyDrawerTitle: "Resource Governance Policy",
   policyDrawerDescription:
     "Tune local child-process limits, high-pressure staggering, and idle resident recycling. Changes apply immediately.",
+  policyExternalUpdateNotice:
+    "The active policy changed outside this drawer while you were editing.",
+  policyReloadLatest: "Reload Latest Policy",
   policyGuardLabel: "Child Process Resource Guard",
   policyGuardHint:
     "Injects gentle memory and CPU caps into newly spawned task subprocesses.",
@@ -145,5 +193,5 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   policySaved: "Policy applied and persisted locally.",
   policyResetDefaults: "Reset Defaults",
   policyValidationError:
-    "Check threshold ordering: Critical Swap must exceed Warning Swap, and Critical RAM % must be below Warning RAM %.",
+    "Check threshold ordering and bounds: Critical Swap must exceed Warning Swap after rounding, and Critical RAM % must be below Warning RAM %.",
 });

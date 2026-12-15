@@ -20,26 +20,125 @@ function isDocumentVisible(): boolean {
   return document.visibilityState !== "hidden";
 }
 
+interface SharedHealthChannel {
+  health: ResourceHealth | null;
+  loaded: boolean;
+  inFlight: Promise<ResourceHealth | null> | null;
+  timer: number | null;
+  visibilityHandler: (() => void) | null;
+  readonly subscribers: Set<() => void>;
+}
+
+const sharedHealthChannels = new WeakMap<
+  WebDesktopResourcesApi,
+  SharedHealthChannel
+>();
+
+function getSharedHealthChannel(
+  api: WebDesktopResourcesApi,
+): SharedHealthChannel {
+  let channel = sharedHealthChannels.get(api);
+  if (!channel) {
+    channel = {
+      health: null,
+      loaded: false,
+      inFlight: null,
+      timer: null,
+      visibilityHandler: null,
+      subscribers: new Set(),
+    };
+    sharedHealthChannels.set(api, channel);
+  }
+  return channel;
+}
+
+function notifyHealthSubscribers(channel: SharedHealthChannel): void {
+  for (const listener of channel.subscribers) {
+    listener();
+  }
+}
+
+function fetchSharedHealth(
+  api: WebDesktopResourcesApi,
+  channel: SharedHealthChannel,
+  force: boolean,
+): Promise<ResourceHealth | null> {
+  if (!force && !isDocumentVisible()) {
+    return Promise.resolve(channel.health);
+  }
+  if (channel.inFlight) {
+    return channel.inFlight;
+  }
+  const promise = api
+    .getHealth()
+    .then((next) => {
+      channel.health = next;
+      channel.loaded = true;
+      notifyHealthSubscribers(channel);
+      return next;
+    })
+    .catch(() => {
+      channel.loaded = true;
+      notifyHealthSubscribers(channel);
+      return null;
+    })
+    .finally(() => {
+      channel.inFlight = null;
+    });
+  channel.inFlight = promise;
+  return promise;
+}
+
+function startSharedHealthChannel(
+  api: WebDesktopResourcesApi,
+  channel: SharedHealthChannel,
+): void {
+  if (channel.timer !== null) return;
+  void fetchSharedHealth(api, channel, false);
+  channel.timer = window.setInterval(() => {
+    void fetchSharedHealth(api, channel, false);
+  }, HEALTH_POLL_INTERVAL_MS);
+  const onVisibility = () => {
+    if (isDocumentVisible()) {
+      void fetchSharedHealth(api, channel, false);
+    }
+  };
+  channel.visibilityHandler = onVisibility;
+  document.addEventListener("visibilitychange", onVisibility);
+}
+
+function stopSharedHealthChannel(channel: SharedHealthChannel): void {
+  if (channel.timer !== null) {
+    window.clearInterval(channel.timer);
+    channel.timer = null;
+  }
+  if (channel.visibilityHandler) {
+    document.removeEventListener("visibilitychange", channel.visibilityHandler);
+    channel.visibilityHandler = null;
+  }
+}
+
 export function useResourceHealth(options?: {
   readonly client?: WebDesktopResourcesApi;
   readonly enabled?: boolean;
 }) {
   const api = options?.client ?? getDesktopResourcesApi();
   const enabled = (options?.enabled ?? true) && Boolean(api);
-  const [health, setHealth] = useState<ResourceHealth | null>(null);
-  const [loading, setLoading] = useState(enabled);
+  const initialChannel = api ? getSharedHealthChannel(api) : null;
+  const [health, setHealth] = useState<ResourceHealth | null>(
+    () => initialChannel?.health ?? null,
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => enabled && !(initialChannel?.loaded ?? false),
+  );
 
   const refresh = useCallback(async () => {
     if (!api) return null;
-    try {
-      const next = await api.getHealth();
-      setHealth(next);
-      return next;
-    } catch {
-      return null;
-    } finally {
-      setLoading(false);
-    }
+    const channel = getSharedHealthChannel(api);
+    const next = await fetchSharedHealth(api, channel, true);
+    setHealth(channel.health);
+    setLoading(false);
+    return next;
   }, [api]);
 
   useEffect(() => {
@@ -47,36 +146,22 @@ export function useResourceHealth(options?: {
       setLoading(false);
       return;
     }
-    let cancelled = false;
-    const poll = async () => {
-      if (cancelled || !isDocumentVisible()) return;
-      try {
-        const next = await api.getHealth();
-        if (!cancelled) {
-          setHealth(next);
-          setLoading(false);
-        }
-      } catch {
-        if (!cancelled) setLoading(false);
+    const channel = getSharedHealthChannel(api);
+    const sync = () => {
+      setHealth(channel.health);
+      if (channel.loaded) {
+        setLoading(false);
       }
     };
-
-    void poll();
-    const timer = window.setInterval(() => {
-      void poll();
-    }, HEALTH_POLL_INTERVAL_MS);
-
-    const onVisibility = () => {
-      if (isDocumentVisible()) {
-        void poll();
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibility);
+    channel.subscribers.add(sync);
+    sync();
+    startSharedHealthChannel(api, channel);
 
     return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
+      channel.subscribers.delete(sync);
+      if (channel.subscribers.size === 0) {
+        stopSharedHealthChannel(channel);
+      }
     };
   }, [api, enabled]);
 
@@ -183,6 +268,7 @@ export function useResourceSnapshot(options?: {
           affectedCount: 0,
           reclaimedBytesEstimate: 0,
           errorCode: "UNAVAILABLE",
+          messageKey: "action_failed",
         };
       }
       setBusyKey(key ?? request.action);
@@ -190,6 +276,16 @@ export function useResourceSnapshot(options?: {
         const res = await api.runAction(request);
         await refresh();
         return res;
+      } catch (err) {
+        return {
+          ok: false,
+          action: request.action,
+          affectedCount: 0,
+          reclaimedBytesEstimate: 0,
+          errorCode: "IPC_ERROR",
+          messageKey: "action_failed",
+          message: err instanceof Error ? err.message : undefined,
+        };
       } finally {
         setBusyKey(null);
       }
@@ -218,6 +314,12 @@ export function useResourceSnapshot(options?: {
       setBusyKey("export");
       try {
         return await api.exportSnapshot();
+      } catch (err) {
+        return {
+          ok: false,
+          code: "EXPORT_FAILED",
+          message: err instanceof Error ? err.message : undefined,
+        };
       } finally {
         setBusyKey(null);
       }

@@ -11,7 +11,7 @@ import {
   SlidersHorizontalIcon,
   StopCircleIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -24,6 +24,7 @@ import {
   formatElapsedTime,
   formatResourceMemory,
   formatShortGigabytes,
+  isValidStartTimeNs,
   resourceStatusToneClass,
   type ResourceActionHandler,
   type ResourceCategory,
@@ -31,6 +32,11 @@ import {
   type ResourceProcessNode,
   type ResourceSnapshot,
 } from "./resource-manager-client";
+import {
+  formatCoreServiceLabel,
+  formatGuardModeLabel,
+  formatPressureLabel,
+} from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
 
 type FilterCategory = "all" | ResourceCategory;
@@ -159,6 +165,25 @@ function roleBadgeStyle(
   }
 }
 
+function findProcessNodeByPid(
+  nodes: readonly ResourceProcessNode[],
+  pid: number,
+): ResourceProcessNode | undefined {
+  for (const node of nodes) {
+    if (node.pid === pid) return node;
+    if (node.children && node.children.length > 0) {
+      const found = findProcessNodeByPid(node.children, pid);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+interface ConfirmKillTarget {
+  readonly pid: number;
+  readonly startTimeNs: string;
+}
+
 export interface ExpertProcessTreeProps {
   readonly busyKey: string | null;
   readonly feedback: ResourceFeedback | null;
@@ -189,9 +214,32 @@ export function ExpertProcessTree({
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<SortKey>("memory");
   const [collapsed, setCollapsed] = useState<Set<number>>(() => new Set());
-  const [confirmKillPid, setConfirmKillPid] = useState<number | null>(null);
+  const [confirmKillTarget, setConfirmKillTarget] =
+    useState<ConfirmKillTarget | null>(null);
+  const [confirmResetNotice, setConfirmResetNotice] = useState<string | null>(
+    null,
+  );
 
   const { host, summary, coreServices, processes } = snapshot;
+
+  // Bind SIGKILL confirmation strictly to (pid, startTimeNs). If the process
+  // exits or its PID is reused with a new startTimeNs across 2s polls, cancel
+  // confirmation immediately and warn the user.
+  useEffect(() => {
+    if (!confirmKillTarget) return;
+    const current = findProcessNodeByPid(processes, confirmKillTarget.pid);
+    if (
+      !current ||
+      current.startTimeNs !== confirmKillTarget.startTimeNs ||
+      !current.canKill
+    ) {
+      const changedPid = confirmKillTarget.pid;
+      setConfirmKillTarget(null);
+      setConfirmResetNotice(
+        t(m.expertConfirmProcessChanged, { pid: changedPid }),
+      );
+    }
+  }, [confirmKillTarget, processes, t]);
   const ramPct = computeUsagePct(host.ramUsedBytes, host.ramTotalBytes);
   const swapPct = computeUsagePct(host.swapUsedBytes, host.swapTotalBytes);
 
@@ -269,10 +317,13 @@ export function ExpertProcessTree({
                 pressureBadgeClass,
               )}
             >
-              {host.memoryPressure}
+              {formatPressureLabel(host.memoryPressure, t)}
             </span>
             <span className="text-xs text-muted-foreground tabular-nums">
-              {host.platform} · {host.cpuCores} cores · LingerX{" "}
+              {t(m.expertHostMeta, {
+                platform: host.platform,
+                cores: host.cpuCores,
+              })}{" "}
               <strong className="font-semibold text-foreground">
                 {formatResourceMemory(summary.totalLingerXMemoryBytes)}
               </strong>
@@ -377,7 +428,9 @@ export function ExpertProcessTree({
               {formatResourceMemory(host.compressedBytes)}
             </div>
             <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              Avail {formatShortGigabytes(host.ramAvailableBytes)}
+              {t(m.expertHostAvail, {
+                size: formatShortGigabytes(host.ramAvailableBytes),
+              })}
             </div>
           </div>
 
@@ -407,7 +460,12 @@ export function ExpertProcessTree({
               {host.loadAvg.map((v) => v.toFixed(2)).join(" · ")}
             </div>
             <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              Guard: {snapshot.policy.childResourceGuard}
+              {t(m.expertHostGuard, {
+                mode: formatGuardModeLabel(
+                  snapshot.policy.childResourceGuard,
+                  t,
+                ),
+              })}
             </div>
           </div>
 
@@ -421,11 +479,26 @@ export function ExpertProcessTree({
                 : t(m.expertBackpressureIdle)}
             </div>
             <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              Idle cap: {snapshot.policy.sharedResidentIdleCap ?? 6} ·{" "}
-              {snapshot.policy.residentIdleTtlMinutes ?? 15}m
+              {t(m.expertHostIdleCap, {
+                cap: snapshot.policy.sharedResidentIdleCap ?? 6,
+                minutes: snapshot.policy.residentIdleTtlMinutes ?? 15,
+              })}
             </div>
           </div>
         </div>
+
+        {confirmResetNotice ? (
+          <div
+            className={cn(
+              "mt-3 rounded-lg border px-3 py-2 text-xs",
+              resourceStatusToneClass("warning"),
+            )}
+            data-testid="confirm-kill-reset-notice"
+            role="status"
+          >
+            {confirmResetNotice}
+          </div>
+        ) : null}
 
         {feedback ? (
           <div
@@ -510,12 +583,15 @@ export function ExpertProcessTree({
                         )}
                       />
                       <span className="truncate text-xs font-medium text-foreground">
-                        {svc.label}
+                        {formatCoreServiceLabel(svc, t)}
                       </span>
                     </div>
                     <div className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
                       {svc.pid ? `PID ${svc.pid} · ` : ""}
-                      {formatResourceMemory(svc.memoryBytes)} ·{" "}
+                      {svc.memoryBytes === null
+                        ? t(m.metricUnavailable)
+                        : formatResourceMemory(svc.memoryBytes)}{" "}
+                      ·{" "}
                       {svc.running
                         ? t(m.expertServiceRunning)
                         : t(m.expertServiceStopped)}
@@ -648,7 +724,10 @@ export function ExpertProcessTree({
               ) : (
                 rows.map(({ depth, hasChildren, node }) => {
                   const isCollapsed = collapsed.has(node.pid);
-                  const confirmingKill = confirmKillPid === node.pid;
+                  const confirmingKill =
+                    confirmKillTarget !== null &&
+                    confirmKillTarget.pid === node.pid &&
+                    confirmKillTarget.startTimeNs === node.startTimeNs;
                   return (
                     <tr
                       className={cn(
@@ -725,18 +804,28 @@ export function ExpertProcessTree({
                       </td>
 
                       <td className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums">
-                        <div className="font-semibold text-foreground">
-                          {formatResourceMemory(node.subtreeMemoryBytes)}
-                        </div>
-                        {node.subtreeMemoryBytes !== node.memoryBytes ? (
-                          <div className="text-[10px] text-muted-foreground">
-                            {formatResourceMemory(node.memoryBytes)}
+                        {node.metricsAvailable === false ? (
+                          <div className="text-muted-foreground">
+                            {t(m.metricUnavailable)}
                           </div>
-                        ) : null}
+                        ) : (
+                          <>
+                            <div className="font-semibold text-foreground">
+                              {formatResourceMemory(node.subtreeMemoryBytes)}
+                            </div>
+                            {node.subtreeMemoryBytes !== node.memoryBytes ? (
+                              <div className="text-[10px] text-muted-foreground">
+                                {formatResourceMemory(node.memoryBytes)}
+                              </div>
+                            ) : null}
+                          </>
+                        )}
                       </td>
 
                       <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-foreground tabular-nums">
-                        {node.cpuPct.toFixed(1)}%
+                        {node.metricsAvailable === false
+                          ? t(m.metricUnavailable)
+                          : `${node.cpuPct.toFixed(1)}%`}
                       </td>
 
                       <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-muted-foreground tabular-nums">
@@ -766,21 +855,24 @@ export function ExpertProcessTree({
                             </Button>
                           ) : null}
 
-                          {node.canKill && node.startTimeNs > 0 ? (
+                          {node.canKill &&
+                          isValidStartTimeNs(node.startTimeNs) ? (
                             confirmingKill ? (
                               <>
                                 <Button
                                   data-testid={`confirm-kill-${node.pid}`}
                                   disabled={busyKey !== null}
                                   onClick={() => {
-                                    setConfirmKillPid(null);
+                                    const locked = confirmKillTarget;
+                                    setConfirmKillTarget(null);
+                                    if (!locked) return;
                                     void onRunAction(
                                       {
                                         action: "kill_tree",
-                                        pid: node.pid,
-                                        startTimeNs: node.startTimeNs,
+                                        pid: locked.pid,
+                                        startTimeNs: locked.startTimeNs,
                                       },
-                                      `kill:${node.pid}`,
+                                      `kill:${locked.pid}`,
                                     );
                                   }}
                                   size="compact"
@@ -789,7 +881,7 @@ export function ExpertProcessTree({
                                   {t(m.expertConfirmForceKill)}
                                 </Button>
                                 <Button
-                                  onClick={() => setConfirmKillPid(null)}
+                                  onClick={() => setConfirmKillTarget(null)}
                                   size="compact"
                                   tone="ghost"
                                 >
@@ -820,7 +912,13 @@ export function ExpertProcessTree({
                                 <Button
                                   data-testid={`force-kill-${node.pid}`}
                                   disabled={busyKey !== null}
-                                  onClick={() => setConfirmKillPid(node.pid)}
+                                  onClick={() => {
+                                    setConfirmResetNotice(null);
+                                    setConfirmKillTarget({
+                                      pid: node.pid,
+                                      startTimeNs: node.startTimeNs,
+                                    });
+                                  }}
                                   size="compact"
                                   tone="ghost"
                                   title={t(m.expertActionForceKill)}

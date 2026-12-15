@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseEnv } from "node:util";
 
@@ -37,6 +38,39 @@ function readUserEnvironment(
   }
 }
 
+async function readUserEnvironmentAsync(
+  home: string,
+  instance: string,
+): Promise<Record<string, string | undefined>> {
+  try {
+    return parseEnv(
+      await readFile(userEnvironmentFile(home, instance), "utf8"),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function extractSecretValues(
+  saved: Record<string, string | undefined>,
+): string[] {
+  const explicitKeys = new Set<string>([
+    ...Object.values(PROVIDER_KEYS),
+    ...HAND_EDITED_KEYS,
+  ]);
+  const values = new Set<string>();
+  for (const [name, raw] of Object.entries(saved)) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    if (explicitKeys.has(name)) {
+      values.add(trimmed);
+    } else if (trimmed.length >= 4 && SECRET_ENV_NAME_RE.test(name)) {
+      values.add(trimmed);
+    }
+  }
+  return [...values];
+}
+
 // The keys saved in `home`, by provider.
 export function savedProviderKeys(
   home: string,
@@ -54,22 +88,15 @@ const SECRET_ENV_NAME_RE =
 
 // Every key value user.env in `home` holds, for redaction.
 export function savedSecretValues(home: string, instance: string): string[] {
-  const saved = readUserEnvironment(home, instance);
-  const explicitKeys = new Set<string>([
-    ...Object.values(PROVIDER_KEYS),
-    ...HAND_EDITED_KEYS,
-  ]);
-  const values = new Set<string>();
-  for (const [name, raw] of Object.entries(saved)) {
-    const trimmed = raw?.trim();
-    if (!trimmed) continue;
-    if (explicitKeys.has(name)) {
-      values.add(trimmed);
-    } else if (trimmed.length >= 4 && SECRET_ENV_NAME_RE.test(name)) {
-      values.add(trimmed);
-    }
-  }
-  return [...values];
+  return extractSecretValues(readUserEnvironment(home, instance));
+}
+
+// Async variant of savedSecretValues avoiding main-thread sync disk I/O.
+export async function savedSecretValuesAsync(
+  home: string,
+  instance: string,
+): Promise<string[]> {
+  return extractSecretValues(await readUserEnvironmentAsync(home, instance));
 }
 
 // The installer's own input for the same edits.

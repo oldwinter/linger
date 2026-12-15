@@ -328,6 +328,7 @@ func startPiModelSession(
 	proc.providerEndpoints = piLoadProviderEndpoints(piAgentDirFromEnv(childEnvironment(env)))
 	proc.strataPinActive = strings.TrimSpace(env[piStrataPinEnvKey]) != ""
 	proc.res.bind(opTemp.Path, profile)
+	proc.res.bindProcess(proc.pid, "pi", proc.alive)
 	proc.run()
 
 	sess := &piModelSession{

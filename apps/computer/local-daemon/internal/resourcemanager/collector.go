@@ -4,7 +4,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -18,10 +17,7 @@ import (
 
 const (
 	orphanSettlementGrace = 5 * time.Second
-	maxCommandSummaryLen  = 160
 )
-
-var secretRedactRe = regexp.MustCompile(`(?i)(bearer\s+[a-z0-9._~+/=-]+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|(?:api[_-]?key|token|secret|password|passwd|authorization)\s*[:=]\s*\S+)`)
 
 type cpuSampleKey struct {
 	pid         int
@@ -33,23 +29,35 @@ type cpuSamplePoint struct {
 	sampledAt time.Time
 }
 
+type trackedOrphan struct {
+	pid         int
+	startTimeNS int64
+	memoryBytes int64
+	observedAt  time.Time
+}
+
 // Service owns Resource Manager sampling, attribution, policy, and safe actions.
 type Service struct {
 	deps Dependencies
 
-	policyMu sync.RWMutex
-	policy   ResourcePolicy
+	policyMu        sync.RWMutex
+	policy          ResourcePolicy
+	policyPersisted bool
 
 	stateMu         sync.Mutex
 	prevCPU         map[cpuSampleKey]cpuSamplePoint
+	knownOrphans    map[int]trackedOrphan
 	lastOrphanCount int
 	lastOrphanBytes int64
 	homeDir         string
 }
 
 // NewService creates a Resource Manager service, loads persisted policy if any,
-// and applies live defaults immediately.
+// and applies live overrides ONLY when a persisted policy file exists so
+// existing daemon environment defaults (e.g. LINGERX_CHILD_RESOURCE_GUARD) are
+// preserved until the user explicitly saves a policy.
 func NewService(deps Dependencies) *Service {
+	usingPlatformScanner := deps.ScanHostProcesses == nil
 	if deps.DaemonPID <= 0 {
 		deps.DaemonPID = os.Getpid()
 	}
@@ -68,11 +76,24 @@ func NewService(deps Dependencies) *Service {
 	if deps.ReapStaleOrphans == nil {
 		deps.ReapStaleOrphans = colproc.ReapStaleOrphans
 	}
+	if deps.TrackedLineageEntries == nil && usingPlatformScanner {
+		deps.TrackedLineageEntries = colproc.SnapshotTrackedLineageEntries
+	}
+	if deps.IsPIDAlive == nil {
+		if usingPlatformScanner {
+			deps.IsPIDAlive = isPIDAlivePlatform
+		} else {
+			deps.IsPIDAlive = func(int) bool { return false }
+		}
+	}
 	if deps.VerifyProcessIdentity == nil {
 		deps.VerifyProcessIdentity = verifyProcessIdentityPlatform
 	}
 	if deps.SignalProcess == nil {
 		deps.SignalProcess = signalProcessPlatform
+	}
+	if deps.SignalVerifiedProcess == nil && usingPlatformScanner {
+		deps.SignalVerifiedProcess = signalVerifiedProcessPlatform
 	}
 	if deps.SignalProcessGroup == nil {
 		deps.SignalProcessGroup = signalProcessGroupPlatform
@@ -83,12 +104,17 @@ func NewService(deps Dependencies) *Service {
 
 	homeDir, _ := os.UserHomeDir()
 	svc := &Service{
-		deps:    deps,
-		prevCPU: make(map[cpuSampleKey]cpuSamplePoint),
-		homeDir: strings.TrimRight(homeDir, string(os.PathSeparator)),
+		deps:         deps,
+		prevCPU:      make(map[cpuSampleKey]cpuSamplePoint),
+		knownOrphans: make(map[int]trackedOrphan),
+		homeDir:      strings.TrimRight(homeDir, string(os.PathSeparator)),
 	}
-	svc.policy = svc.loadPolicyFromDisk()
-	svc.applyLivePolicy(svc.policy)
+	loaded, persisted := svc.loadPolicyFromDisk()
+	svc.policy = loaded
+	svc.policyPersisted = persisted
+	if persisted {
+		svc.applyLivePolicy(svc.policy)
+	}
 	return svc
 }
 
@@ -99,7 +125,109 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
-// Health returns a lightweight zero-fork, zero-process-scan host health summary.
+// RecordOperationHygieneReport updates lightweight tracked orphan state when an
+// operation finishes and leaves surviving processes behind, allowing /health to
+// surface leftovers immediately without running full-host process scans.
+func (s *Service) RecordOperationHygieneReport(_ string, report colproc.ReapReport) {
+	if report.Remaining <= 0 {
+		return
+	}
+	now := s.now()
+	liveResPIDs := s.liveResidentPIDSet()
+
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	for _, surv := range report.Survivors {
+		if surv.PID <= 1 || liveResPIDs[surv.PID] {
+			continue
+		}
+		startNS, memBytes, ok := lookupSingleProcessBasicPlatform(surv.PID)
+		if !ok {
+			continue
+		}
+		s.knownOrphans[surv.PID] = trackedOrphan{
+			pid:         surv.PID,
+			startTimeNS: startNS,
+			memoryBytes: memBytes,
+			observedAt:  now,
+		}
+	}
+	s.recomputeOrphanCacheLocked()
+}
+
+// RecordObservedOrphan registers one verified orphan PID into the lightweight
+// health cache (primarily for lifecycle hooks and unit tests).
+func (s *Service) RecordObservedOrphan(pid int, startTimeNS, memoryBytes int64) {
+	if pid <= 1 || startTimeNS <= 0 {
+		return
+	}
+	s.stateMu.Lock()
+	s.knownOrphans[pid] = trackedOrphan{
+		pid:         pid,
+		startTimeNS: startTimeNS,
+		memoryBytes: max(memoryBytes, 0),
+		observedAt:  s.now(),
+	}
+	s.recomputeOrphanCacheLocked()
+	s.stateMu.Unlock()
+}
+
+func (s *Service) recomputeOrphanCacheLocked() {
+	count := len(s.knownOrphans)
+	var totalBytes int64
+	for _, entry := range s.knownOrphans {
+		totalBytes += max(entry.memoryBytes, 0)
+	}
+	s.lastOrphanCount = count
+	s.lastOrphanBytes = totalBytes
+}
+
+func (s *Service) liveResidentPIDSet() map[int]bool {
+	residents := s.collectLiveResidents()
+	if len(residents) == 0 {
+		return nil
+	}
+	out := make(map[int]bool, len(residents))
+	for _, res := range residents {
+		if res.PID > 1 {
+			out[res.PID] = true
+		}
+	}
+	return out
+}
+
+func (s *Service) collectLiveResidents() []LiveResident {
+	if s.deps.LiveResidents != nil {
+		return s.deps.LiveResidents()
+	}
+	// Legacy fallback when unit tests only supply ParkedResidentOpIDs/Homes.
+	var out []LiveResident
+	if s.deps.ParkedResidentOpIDs != nil {
+		for opID, parked := range s.deps.ParkedResidentOpIDs() {
+			if parked && strings.TrimSpace(opID) != "" {
+				out = append(out, LiveResident{
+					LineageOpID: strings.TrimSpace(opID),
+					Parked:      true,
+				})
+			}
+		}
+	}
+	if s.deps.ParkedResidentHomes != nil {
+		for _, home := range s.deps.ParkedResidentHomes() {
+			if strings.TrimSpace(home) != "" {
+				out = append(out, LiveResident{
+					RuntimeHome: strings.TrimSpace(home),
+					Parked:      true,
+				})
+			}
+		}
+	}
+	return out
+}
+
+// Health returns a lightweight zero-fork, zero-full-scan host health summary.
+// Previously observed orphan PIDs are pruned via O(k) single-PID kernel identity
+// checks so resolved leftovers clear automatically without scanning the host.
 func (s *Service) Health() HealthSummary {
 	now := s.now()
 	host := s.collectHostMetrics()
@@ -110,6 +238,12 @@ func (s *Service) Health() HealthSummary {
 	parkedCount := 0
 	if s.deps.ParkedResidentCount != nil {
 		parkedCount = s.deps.ParkedResidentCount()
+	} else if s.deps.LiveResidents != nil {
+		for _, res := range s.deps.LiveResidents() {
+			if res.Parked {
+				parkedCount++
+			}
+		}
 	}
 	var models []LoadedModel
 	if s.deps.LoadedModels != nil {
@@ -122,7 +256,16 @@ func (s *Service) Health() HealthSummary {
 		}
 	}
 
+	liveResPIDs := s.liveResidentPIDSet()
 	s.stateMu.Lock()
+	if len(s.knownOrphans) > 0 {
+		for pid, entry := range s.knownOrphans {
+			if liveResPIDs[pid] || !s.deps.VerifyProcessIdentity(pid, entry.startTimeNS) {
+				delete(s.knownOrphans, pid)
+			}
+		}
+		s.recomputeOrphanCacheLocked()
+	}
 	orphanCount := s.lastOrphanCount
 	orphanBytes := s.lastOrphanBytes
 	s.stateMu.Unlock()
@@ -164,9 +307,9 @@ func (s *Service) collectHostMetrics() HostMetrics {
 	}
 	const gib = float64(1 << 30)
 	if policy.PressureStaggerEnabled {
-		if snap.HasSwap && snap.SwapUsedBytes >= int64(policy.SwapCriticalGB*gib) {
+		if snap.HasSwap && snap.SwapUsedBytes >= int64(math.Round(policy.SwapCriticalGB*gib)) {
 			pressure = "critical"
-		} else if snap.HasSwap && snap.SwapUsedBytes >= int64(policy.SwapWarningGB*gib) && pressure == "normal" {
+		} else if snap.HasSwap && snap.SwapUsedBytes >= int64(math.Round(policy.SwapWarningGB*gib)) && pressure == "normal" {
 			pressure = "warning"
 		}
 		if snap.HasRAMTotal && snap.HasRAMAvailable && snap.RAMTotalBytes > 0 {
@@ -207,6 +350,7 @@ type attributedProcess struct {
 	category        string
 	role            string
 	tier            int
+	ownershipSource colproc.OwnershipSource
 	operationID     string
 	agentID         string
 	workitemID      string
@@ -219,6 +363,13 @@ type attributedProcess struct {
 
 // Snapshot performs an on-demand 4-tier LingerX process attribution pass.
 func (s *Service) Snapshot() (ResourceSnapshot, error) {
+	return s.SnapshotWithExtraPIDs(nil)
+}
+
+// SnapshotWithExtraPIDs performs an on-demand attribution pass and additionally
+// returns live memory and CPU usage for requested same-UID PIDs (such as local
+// core services) from the exact same OS scan without extra forks.
+func (s *Service) SnapshotWithExtraPIDs(extraPIDs []int) (ResourceSnapshot, error) {
 	now := s.now()
 	host := s.collectHostMetrics()
 	policy := s.GetPolicy()
@@ -228,8 +379,25 @@ func (s *Service) Snapshot() (ResourceSnapshot, error) {
 		return ResourceSnapshot{}, err
 	}
 
+	byPID := make(map[int]rawOSProcess, len(rawProcs))
+	for _, p := range rawProcs {
+		byPID[p.PID] = p
+	}
+
 	attributed, activeOps := s.attributeProcesses(rawProcs, now)
-	cpuByPID := s.computeCPUPercent(attributed, now, host.CPUCores)
+
+	// Build unified CPU sample map covering both attributed nodes and requested
+	// extra core service PIDs so delta CPU% is tracked cleanly across snapshots.
+	cpuTargets := make(map[int]rawOSProcess, len(attributed)+len(extraPIDs))
+	for pid, ap := range attributed {
+		cpuTargets[pid] = ap.raw
+	}
+	for _, pid := range extraPIDs {
+		if raw, ok := byPID[pid]; ok {
+			cpuTargets[pid] = raw
+		}
+	}
+	cpuByPID := s.computeCPUPercentRaw(cpuTargets, now, host.CPUCores)
 
 	roots, flatNodes := s.buildProcessTree(attributed, cpuByPID, now)
 	models := []LoadedModel{}
@@ -241,21 +409,145 @@ func (s *Service) Snapshot() (ResourceSnapshot, error) {
 	tasks := buildTaskSummaries(activeOps, flatNodes, host.BackpressureActive)
 	summary, groups := computeSummaryAndGroups(flatNodes, models, activeOps)
 
-	s.stateMu.Lock()
-	s.lastOrphanCount = summary.OrphanCount
-	s.lastOrphanBytes = summary.OrphanBytes
-	s.stateMu.Unlock()
+	var extraMetrics map[string]PIDMetric
+	if len(extraPIDs) > 0 {
+		nowNS := now.UnixNano()
+		for _, pid := range extraPIDs {
+			raw, ok := byPID[pid]
+			if !ok {
+				continue
+			}
+			if extraMetrics == nil {
+				extraMetrics = make(map[string]PIDMetric, len(extraPIDs))
+			}
+			elapsedMs := int64(0)
+			if raw.StartTimeNS > 0 && nowNS > raw.StartTimeNS {
+				elapsedMs = (nowNS - raw.StartTimeNS) / int64(time.Millisecond)
+			}
+			extraMetrics[strconv.Itoa(pid)] = PIDMetric{
+				PID:         pid,
+				StartTimeNS: raw.StartTimeNS,
+				MemoryBytes: raw.MemoryBytes,
+				CPUPct:      cpuByPID[pid],
+				ElapsedMs:   elapsedMs,
+			}
+		}
+	}
+
+	s.syncKnownOrphansFromAttributed(attributed, now)
 
 	return ResourceSnapshot{
-		SampledAtMs: now.UnixMilli(),
-		Host:        host,
-		Summary:     summary,
-		Groups:      groups,
-		Tasks:       tasks,
-		Models:      models,
-		Processes:   roots,
-		Policy:      policy,
+		SampledAtMs:     now.UnixMilli(),
+		Host:            host,
+		Summary:         summary,
+		Groups:          groups,
+		Tasks:           tasks,
+		Models:          models,
+		Processes:       roots,
+		Policy:          policy,
+		ExtraPIDMetrics: extraMetrics,
 	}, nil
+}
+
+func (s *Service) syncKnownOrphansFromAttributed(attributed map[int]*attributedProcess, now time.Time) {
+	s.stateMu.Lock()
+	next := make(map[int]trackedOrphan)
+	for pid, ap := range attributed {
+		if ap.isOrphan && ap.canKill && !ap.isForeignDaemon && colproc.IsKillableOwnership(ap.ownershipSource) {
+			next[pid] = trackedOrphan{
+				pid:         pid,
+				startTimeNS: ap.raw.StartTimeNS,
+				memoryBytes: ap.raw.MemoryBytes,
+				observedAt:  now,
+			}
+		}
+	}
+	s.knownOrphans = next
+	s.recomputeOrphanCacheLocked()
+	s.stateMu.Unlock()
+}
+
+type liveResidentIndex struct {
+	byPID            map[int]LiveResident
+	byLineageOp      map[string][]LiveResident
+	activeHomes      []string
+	parkedHomes      []string
+	activeByHome     map[string]LiveResident
+	parkedByHome     map[string]LiveResident
+	allLiveResidents []LiveResident
+}
+
+func buildLiveResidentIndex(residents []LiveResident) liveResidentIndex {
+	idx := liveResidentIndex{
+		byPID:            make(map[int]LiveResident, len(residents)),
+		byLineageOp:      make(map[string][]LiveResident),
+		activeByHome:     make(map[string]LiveResident),
+		parkedByHome:     make(map[string]LiveResident),
+		allLiveResidents: residents,
+	}
+	for _, r := range residents {
+		if r.PID > 1 {
+			idx.byPID[r.PID] = r
+		}
+		if r.LineageOpID != "" {
+			idx.byLineageOp[r.LineageOpID] = append(idx.byLineageOp[r.LineageOpID], r)
+		}
+		if r.RuntimeHome != "" {
+			clean := filepath.Clean(r.RuntimeHome)
+			if r.Parked {
+				idx.parkedHomes = append(idx.parkedHomes, clean)
+				idx.parkedByHome[clean] = r
+			} else {
+				idx.activeHomes = append(idx.activeHomes, clean)
+				idx.activeByHome[clean] = r
+			}
+		}
+	}
+	return idx
+}
+
+func (idx liveResidentIndex) matchProcess(p rawOSProcess, opID string) (LiveResident, bool) {
+	if r, ok := idx.byPID[p.PID]; ok {
+		return r, true
+	}
+	if opID != "" {
+		if list := idx.byLineageOp[opID]; len(list) > 0 {
+			// Prefer an actively leased (non-parked) resident if any shares this lineage op.
+			for _, r := range list {
+				if !r.Parked {
+					return r, true
+				}
+			}
+			return list[0], true
+		}
+	}
+	for _, home := range idx.activeHomes {
+		if targetsDirectory(p, home) {
+			return idx.activeByHome[home], true
+		}
+	}
+	for _, home := range idx.parkedHomes {
+		if targetsDirectory(p, home) {
+			return idx.parkedByHome[home], true
+		}
+	}
+	return LiveResident{}, false
+}
+
+func (s *Service) isForeignDaemonAlive(ownerPID int, byPID map[int]rawOSProcess) bool {
+	// Conservatively treat missing/invalid owner PID on a foreign daemon tag as
+	// alive so incomplete enumeration or metadata loss never causes hot-update
+	// sibling processes to be reaped.
+	if ownerPID <= 1 {
+		return true
+	}
+	if _, ok := byPID[ownerPID]; ok {
+		return true
+	}
+	if s.deps.IsPIDAlive != nil {
+		return s.deps.IsPIDAlive(ownerPID)
+	}
+	return true
 }
 
 func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (map[int]*attributedProcess, map[string]ActiveOperation) {
@@ -282,15 +574,15 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			}
 		}
 	}
-	parkedOpIDs := map[string]bool{}
-	if s.deps.ParkedResidentOpIDs != nil {
-		if m := s.deps.ParkedResidentOpIDs(); m != nil {
-			parkedOpIDs = m
+	resIdx := buildLiveResidentIndex(s.collectLiveResidents())
+
+	trackedByPID := make(map[int]colproc.TrackedLineageEntry)
+	if s.deps.TrackedLineageEntries != nil {
+		for _, entry := range s.deps.TrackedLineageEntries() {
+			if entry.PID > 1 && entry.StartToken != "" {
+				trackedByPID[entry.PID] = entry
+			}
 		}
-	}
-	var parkedHomes []string
-	if s.deps.ParkedResidentHomes != nil {
-		parkedHomes = s.deps.ParkedResidentHomes()
 	}
 
 	taskWorkspacesRoot := ""
@@ -307,18 +599,82 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 	// Daemon core self node (never killable via process tree kill).
 	if selfProc, ok := byPID[selfPID]; ok {
 		attributed[selfPID] = &attributedProcess{
-			raw:       selfProc,
-			category:  CategoryCoreEngine,
-			role:      RoleCore,
-			tier:      1,
-			canKill:   false,
-			killScope: KillScopeNone,
+			raw:             selfProc,
+			category:        CategoryCoreEngine,
+			role:            RoleCore,
+			tier:            1,
+			ownershipSource: colproc.OwnershipDaemonDescendant,
+			canKill:         false,
+			killScope:       KillScopeNone,
+		}
+	}
+
+	classifyResident := func(p rawOSProcess, res LiveResident, fallbackWorkitem string) *attributedProcess {
+		ap := &attributedProcess{
+			raw:             p,
+			tier:            1,
+			ownershipSource: colproc.OwnershipNativeLease,
+			agentID:         res.AgentID,
+			workitemID:      fallbackWorkitem,
+			runtimeType:     res.Provider,
+		}
+		if !res.Parked {
+			// Active reused resident: attribute to its current consumer operation
+			// (never orphan, never directly killable via tree kill/reap_orphans).
+			ap.category = CategoryActiveTasks
+			ap.role = classifyProcessRole(p, CategoryActiveTasks)
+			ap.isOrphan = false
+			ap.canKill = false
+			consumerOp := strings.TrimSpace(res.ConsumerOpID)
+			if consumerOp != "" {
+				ap.operationID = consumerOp
+				if op, ok := activeOps[consumerOp]; ok {
+					if ap.agentID == "" {
+						ap.agentID = op.AgentID
+					}
+					if op.RuntimeType != "" {
+						ap.runtimeType = op.RuntimeType
+					}
+					ap.killScope = KillScopeOperation
+				} else {
+					ap.killScope = KillScopeNone
+				}
+			} else {
+				ap.killScope = KillScopeNone
+			}
+			return ap
+		}
+		ap.category = CategoryParkedResidents
+		ap.role = RoleResident
+		ap.operationID = res.LineageOpID
+		ap.isOrphan = false
+		ap.canKill = true
+		ap.killScope = KillScopeTree
+		return ap
+	}
+
+	// Tier 0: Exact PID match against live provider resident leases (covers both
+	// parked and actively reused residents even if envp is stripped or holds an
+	// earlier operation's LINGERX_OP_ID).
+	for _, p := range rawProcs {
+		if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
+			continue
+		}
+		if res, ok := resIdx.byPID[p.PID]; ok {
+			workitemID := envVal(p, colproc.EnvWorkitemID)
+			if workitemID == "" {
+				workitemID = colproc.ExtractWorkitemID(p.CWD, envVal(p, "PWD"))
+			}
+			attributed[p.PID] = classifyResident(p, res, workitemID)
 		}
 	}
 
 	// Tier 1: Deterministic LINGERX_MANAGED=1 lineage environment tags.
 	for _, p := range rawProcs {
 		if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
+			continue
+		}
+		if _, already := attributed[p.PID]; already {
 			continue
 		}
 		if !isEnvManaged(p) {
@@ -333,26 +689,21 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			workitemID = colproc.ExtractWorkitemID(p.CWD, envVal(p, "PWD"))
 		}
 
-		ap := &attributedProcess{
-			raw:         p,
-			tier:        1,
-			operationID: opID,
-			agentID:     agentID,
-			workitemID:  workitemID,
-		}
-		if op, ok := activeOps[opID]; ok {
-			if ap.agentID == "" {
-				ap.agentID = op.AgentID
-			}
-			ap.runtimeType = op.RuntimeType
-		}
-
-		// Check foreign daemon instance ownership (L1 keep-alive hot update safety).
+		// Foreign daemon instance ownership (L1 keep-alive hot update safety).
 		if ownerInst != "" && currentInstance != "" && ownerInst != currentInstance {
-			if ownerPID > 1 && ownerPID != selfPID && isPIDAlive(ownerPID, byPID) {
+			ap := &attributedProcess{
+				raw:             p,
+				tier:            1,
+				ownershipSource: colproc.OwnershipManagedEnv,
+				operationID:     opID,
+				agentID:         agentID,
+				workitemID:      workitemID,
+			}
+			if ownerPID != selfPID && s.isForeignDaemonAlive(ownerPID, byPID) {
 				ap.category = CategoryCoreEngine
 				ap.role = RoleHelper
 				ap.isForeignDaemon = true
+				ap.isOrphan = false
 				ap.canKill = false
 				ap.killScope = KillScopeNone
 				attributed[p.PID] = ap
@@ -367,32 +718,81 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			continue
 		}
 
-		if ownerPID > 1 && ownerPID != selfPID && !isPIDAlive(ownerPID, byPID) {
-			ap.category = CategoryOrphans
-			ap.role = RoleOrphan
-			ap.isOrphan = true
-			ap.canKill = true
-			ap.killScope = KillScopeTree
+		if ownerPID > 1 && ownerPID != selfPID {
+			if s.isForeignDaemonAlive(ownerPID, byPID) {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryCoreEngine,
+					role:            RoleHelper,
+					tier:            1,
+					ownershipSource: colproc.OwnershipManagedEnv,
+					operationID:     opID,
+					agentID:         agentID,
+					workitemID:      workitemID,
+					isForeignDaemon: true,
+					isOrphan:        false,
+					canKill:         false,
+					killScope:       KillScopeNone,
+				}
+				continue
+			}
+			attributed[p.PID] = &attributedProcess{
+				raw:             p,
+				category:        CategoryOrphans,
+				role:            RoleOrphan,
+				tier:            1,
+				ownershipSource: colproc.OwnershipManagedEnv,
+				operationID:     opID,
+				agentID:         agentID,
+				workitemID:      workitemID,
+				isOrphan:        true,
+				canKill:         true,
+				killScope:       KillScopeTree,
+			}
+			continue
+		}
+
+		// Protect any process belonging to a live (parked OR actively reused)
+		// resident BEFORE checking whether its launch-time LINGERX_OP_ID ended.
+		if res, ok := resIdx.matchProcess(p, opID); ok {
+			ap := classifyResident(p, res, workitemID)
+			if ap.agentID == "" {
+				ap.agentID = agentID
+			}
 			attributed[p.PID] = ap
 			continue
+		}
+
+		ap := &attributedProcess{
+			raw:             p,
+			tier:            1,
+			ownershipSource: colproc.OwnershipManagedEnv,
+			operationID:     opID,
+			agentID:         agentID,
+			workitemID:      workitemID,
+		}
+		if op, ok := activeOps[opID]; ok {
+			if ap.agentID == "" {
+				ap.agentID = op.AgentID
+			}
+			ap.runtimeType = op.RuntimeType
 		}
 
 		if opID != "" {
 			if _, active := activeOps[opID]; active {
 				ap.category = CategoryActiveTasks
 				ap.role = classifyProcessRole(p, CategoryActiveTasks)
-				ap.canKill = true
+				ap.isOrphan = false
+				// Active operations are stopped gracefully via stop_operation rather
+				// than bypassing runner lifecycle with raw tree signals.
+				ap.canKill = false
 				ap.killScope = KillScopeOperation
-			} else if parkedOpIDs[opID] || matchesAnyRoot(p, parkedHomes) {
-				ap.category = CategoryParkedResidents
-				ap.role = RoleResident
-				ap.canKill = true
-				ap.killScope = KillScopeTree
 			} else if s.deps.IsRecentlyFinishedOp != nil && s.deps.IsRecentlyFinishedOp(opID, now, orphanSettlementGrace) {
 				ap.category = CategoryActiveTasks
 				ap.role = classifyProcessRole(p, CategoryActiveTasks)
-				ap.canKill = true
-				ap.killScope = KillScopeTree
+				ap.isOrphan = false
+				ap.canKill = false
+				ap.killScope = KillScopeNone
 			} else {
 				ap.category = CategoryOrphans
 				ap.role = RoleOrphan
@@ -400,11 +800,6 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 				ap.canKill = true
 				ap.killScope = KillScopeTree
 			}
-		} else if matchesAnyRoot(p, parkedHomes) {
-			ap.category = CategoryParkedResidents
-			ap.role = RoleResident
-			ap.canKill = true
-			ap.killScope = KillScopeTree
 		} else {
 			ap.category = classifyManagedCategory(p, localModelsRoot)
 			ap.role = classifyProcessRole(p, ap.category)
@@ -418,6 +813,104 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 		attributed[p.PID] = ap
 	}
 
+	// Tier 1b: Persisted lineage registry entries (verified PID+StartToken) for
+	// SIP-stripped system binaries spawned by LingerX.
+	for _, p := range rawProcs {
+		if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
+			continue
+		}
+		if _, already := attributed[p.PID]; already {
+			continue
+		}
+		entry, ok := trackedByPID[p.PID]
+		if !ok || p.StartToken == "" || entry.StartToken != p.StartToken {
+			continue
+		}
+		workitemID := colproc.ExtractWorkitemID(p.CWD, envVal(p, "PWD"))
+		if res, okRes := resIdx.matchProcess(p, entry.OperationID); okRes {
+			attributed[p.PID] = classifyResident(p, res, workitemID)
+			continue
+		}
+		isForeign := entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance != currentInstance
+		if isForeign {
+			if entry.DaemonPID != selfPID && s.isForeignDaemonAlive(entry.DaemonPID, byPID) {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryCoreEngine,
+					role:            RoleHelper,
+					tier:            1,
+					ownershipSource: colproc.OwnershipNativeLease,
+					operationID:     entry.OperationID,
+					workitemID:      workitemID,
+					isForeignDaemon: true,
+					isOrphan:        false,
+					canKill:         false,
+					killScope:       KillScopeNone,
+				}
+				continue
+			}
+			attributed[p.PID] = &attributedProcess{
+				raw:             p,
+				category:        CategoryOrphans,
+				role:            RoleOrphan,
+				tier:            1,
+				ownershipSource: colproc.OwnershipNativeLease,
+				operationID:     entry.OperationID,
+				workitemID:      workitemID,
+				isOrphan:        true,
+				canKill:         true,
+				killScope:       KillScopeTree,
+			}
+			continue
+		}
+		if entry.OperationID != "" {
+			if op, active := activeOps[entry.OperationID]; active {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryActiveTasks,
+					role:            classifyProcessRole(p, CategoryActiveTasks),
+					tier:            1,
+					ownershipSource: colproc.OwnershipNativeLease,
+					operationID:     entry.OperationID,
+					agentID:         op.AgentID,
+					workitemID:      workitemID,
+					runtimeType:     op.RuntimeType,
+					isOrphan:        false,
+					canKill:         false,
+					killScope:       KillScopeOperation,
+				}
+				continue
+			}
+			if s.deps.IsRecentlyFinishedOp != nil && s.deps.IsRecentlyFinishedOp(entry.OperationID, now, orphanSettlementGrace) {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryActiveTasks,
+					role:            classifyProcessRole(p, CategoryActiveTasks),
+					tier:            1,
+					ownershipSource: colproc.OwnershipNativeLease,
+					operationID:     entry.OperationID,
+					workitemID:      workitemID,
+					isOrphan:        false,
+					canKill:         false,
+					killScope:       KillScopeNone,
+				}
+				continue
+			}
+		}
+		attributed[p.PID] = &attributedProcess{
+			raw:             p,
+			category:        CategoryOrphans,
+			role:            RoleOrphan,
+			tier:            1,
+			ownershipSource: colproc.OwnershipNativeLease,
+			operationID:     entry.OperationID,
+			workitemID:      workitemID,
+			isOrphan:        true,
+			canKill:         true,
+			killScope:       KillScopeTree,
+		}
+	}
+
 	// Direct children of current daemon that lack LINGERX_MANAGED=1 (local model servers, voice engines, MCP helpers).
 	for _, p := range rawProcs {
 		if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
@@ -427,34 +920,44 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			continue
 		}
 		if p.PPID == selfPID {
-			cat := classifyManagedCategory(p, localModelsRoot)
-			if matchesAnyRoot(p, parkedHomes) {
-				cat = CategoryParkedResidents
+			if res, okRes := resIdx.matchProcess(p, ""); okRes {
+				attributed[p.PID] = classifyResident(p, res, colproc.ExtractWorkitemID(p.CWD, envVal(p, "PWD")))
+				continue
 			}
+			cat := classifyManagedCategory(p, localModelsRoot)
 			canKill := cat != CategoryCoreEngine
 			scope := KillScopeNone
 			if canKill {
 				scope = KillScopeTree
 			}
 			attributed[p.PID] = &attributedProcess{
-				raw:       p,
-				category:  cat,
-				role:      classifyProcessRole(p, cat),
-				tier:      2,
-				canKill:   canKill,
-				killScope: scope,
+				raw:             p,
+				category:        cat,
+				role:            classifyProcessRole(p, cat),
+				tier:            2,
+				ownershipSource: colproc.OwnershipDaemonDescendant,
+				canKill:         canKill,
+				killScope:       scope,
 			}
 		}
 	}
 
-	// Tier 2: PPID & PGID transitive closure (catches env-scrubbed and SIP-stripped children).
+	// Tier 2a: Verifiable PPID transitive closure ONLY (preserves killable
+	// ownership only along verified parent-child chains).
+	expandPPIDClosure(rawProcs, attributed, selfPID, ancestors)
+
+	// Tier 2b: Display-only PGID association hint (STRICTLY non-killable,
+	// never orphan, never auto-reaped).
 	ownPGID := 0
 	if selfProc, ok := byPID[selfPID]; ok {
 		ownPGID = selfProc.PGID
 	}
-	expandTier2Closure(rawProcs, attributed, selfPID, ownPGID, ancestors)
+	attachPGIDDisplayHints(rawProcs, attributed, selfPID, ownPGID, ancestors)
 
-	// Tier 3: PPID == 1 CWD/argv fallback inside isolated workitem worktrees or runtime-homes.
+	// Tier 3: Display-only path correlation hints for PPID == 1 processes inside
+	// task-workspaces or runtime-homes that lack explicit LingerX ownership.
+	// STRICTLY can_kill=false, is_orphan=false, kill_scope=none so user editors
+	// or terminals opened inside a worktree are NEVER marked killable or reaped.
 	if taskWorkspacesRoot != "" || runtimeHomesRoot != "" {
 		for _, p := range rawProcs {
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
@@ -474,46 +977,35 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			if len(otherLiveDaemons) > 0 {
 				continue
 			}
-			isParked := inRuntimeHome && matchesAnyRoot(p, parkedHomes)
-			cat := CategoryOrphans
-			role := RoleOrphan
-			isOrphan := true
-			if isParked {
-				cat = CategoryParkedResidents
-				role = RoleResident
-				isOrphan = false
-			}
 			attributed[p.PID] = &attributedProcess{
-				raw:        p,
-				category:   cat,
-				role:       role,
-				tier:       3,
-				workitemID: colproc.ExtractWorkitemID(p.CWD, envVal(p, "PWD")),
-				isOrphan:   isOrphan,
-				canKill:    true,
-				killScope:  KillScopeTree,
+				raw:             p,
+				category:        CategoryCoreEngine,
+				role:            RoleHelper,
+				tier:            3,
+				ownershipSource: colproc.OwnershipPathHint,
+				workitemID:      colproc.ExtractWorkitemID(p.CWD, envVal(p, "PWD")),
+				isOrphan:        false,
+				canKill:         false,
+				killScope:       KillScopeNone,
 			}
 		}
-		expandTier2Closure(rawProcs, attributed, selfPID, ownPGID, ancestors)
+	}
+
+	// Final hard invariant: display-only hints can NEVER be killable or orphans.
+	for _, ap := range attributed {
+		if !colproc.IsKillableOwnership(ap.ownershipSource) {
+			ap.canKill = false
+			ap.killScope = KillScopeNone
+			ap.isOrphan = false
+		}
 	}
 
 	return attributed, activeOps
 }
 
-func expandTier2Closure(rawProcs []rawOSProcess, attributed map[int]*attributedProcess, selfPID, ownPGID int, ancestors map[int]bool) {
+func expandPPIDClosure(rawProcs []rawOSProcess, attributed map[int]*attributedProcess, selfPID int, ancestors map[int]bool) {
 	for {
 		added := false
-		pgidOwner := make(map[int]*attributedProcess)
-		for _, ap := range attributed {
-			if ap.raw.PID == selfPID || ap.isForeignDaemon {
-				continue
-			}
-			if ap.raw.PGID > 1 && ap.raw.PGID != ownPGID {
-				if _, exists := pgidOwner[ap.raw.PGID]; !exists {
-					pgidOwner[ap.raw.PGID] = ap
-				}
-			}
-		}
 		for _, p := range rawProcs {
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
 				continue
@@ -521,20 +1013,17 @@ func expandTier2Closure(rawProcs []rawOSProcess, attributed map[int]*attributedP
 			if _, exists := attributed[p.PID]; exists {
 				continue
 			}
-			var parent *attributedProcess
-			if pp, ok := attributed[p.PPID]; ok && pp.raw.PID != selfPID {
-				parent = pp
-			} else if p.PGID > 1 && p.PGID != ownPGID {
-				if gp, ok := pgidOwner[p.PGID]; ok {
-					parent = gp
-				}
-			}
-			if parent == nil {
+			parent, ok := attributed[p.PPID]
+			if !ok || parent.raw.PID == selfPID {
 				continue
 			}
-			canKill := parent.canKill && !parent.isForeignDaemon
+			ownership := parent.ownershipSource
+			if colproc.IsKillableOwnership(ownership) {
+				ownership = colproc.OwnershipDaemonDescendant
+			}
+			canKill := parent.canKill && !parent.isForeignDaemon && colproc.IsKillableOwnership(ownership)
 			scope := parent.killScope
-			if !canKill {
+			if !canKill && scope != KillScopeOperation {
 				scope = KillScopeNone
 			}
 			attributed[p.PID] = &attributedProcess{
@@ -542,11 +1031,12 @@ func expandTier2Closure(rawProcs []rawOSProcess, attributed map[int]*attributedP
 				category:        parent.category,
 				role:            classifyProcessRole(p, parent.category),
 				tier:            2,
+				ownershipSource: ownership,
 				operationID:     parent.operationID,
 				agentID:         parent.agentID,
 				workitemID:      parent.workitemID,
 				runtimeType:     parent.runtimeType,
-				isOrphan:        parent.isOrphan,
+				isOrphan:        parent.isOrphan && colproc.IsKillableOwnership(ownership),
 				isForeignDaemon: parent.isForeignDaemon,
 				canKill:         canKill,
 				killScope:       scope,
@@ -559,17 +1049,64 @@ func expandTier2Closure(rawProcs []rawOSProcess, attributed map[int]*attributedP
 	}
 }
 
-func (s *Service) computeCPUPercent(attributed map[int]*attributedProcess, now time.Time, cpuCores int) map[int]float64 {
+func attachPGIDDisplayHints(rawProcs []rawOSProcess, attributed map[int]*attributedProcess, selfPID, ownPGID int, ancestors map[int]bool) {
+	pgidOwner := make(map[int]*attributedProcess)
+	for _, ap := range attributed {
+		if ap.raw.PID == selfPID || ap.isForeignDaemon || !colproc.IsKillableOwnership(ap.ownershipSource) {
+			continue
+		}
+		if ap.raw.PGID > 1 && ap.raw.PGID != ownPGID {
+			if _, exists := pgidOwner[ap.raw.PGID]; !exists {
+				pgidOwner[ap.raw.PGID] = ap
+			}
+		}
+	}
+	if len(pgidOwner) == 0 {
+		return
+	}
+	for _, p := range rawProcs {
+		if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
+			continue
+		}
+		if _, exists := attributed[p.PID]; exists {
+			continue
+		}
+		if p.PGID <= 1 || p.PGID == ownPGID {
+			continue
+		}
+		owner, ok := pgidOwner[p.PGID]
+		if !ok {
+			continue
+		}
+		attributed[p.PID] = &attributedProcess{
+			raw:             p,
+			category:        owner.category,
+			role:            RoleHelper,
+			tier:            2,
+			ownershipSource: colproc.OwnershipPGIDHint,
+			operationID:     owner.operationID,
+			agentID:         owner.agentID,
+			workitemID:      owner.workitemID,
+			runtimeType:     owner.runtimeType,
+			isOrphan:        false,
+			isForeignDaemon: false,
+			canKill:         false,
+			killScope:       KillScopeNone,
+		}
+	}
+}
+
+func (s *Service) computeCPUPercentRaw(procs map[int]rawOSProcess, now time.Time, cpuCores int) map[int]float64 {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 
 	maxPct := float64(max(cpuCores, 1)) * 100.0
-	out := make(map[int]float64, len(attributed))
-	nextPrev := make(map[cpuSampleKey]cpuSamplePoint, len(attributed))
+	out := make(map[int]float64, len(procs))
+	nextPrev := make(map[cpuSampleKey]cpuSamplePoint, len(procs))
 
-	for pid, ap := range attributed {
-		key := cpuSampleKey{pid: pid, startTimeNS: ap.raw.StartTimeNS}
-		cur := cpuSamplePoint{cpuNS: ap.raw.CPUTimeNS, sampledAt: now}
+	for pid, raw := range procs {
+		key := cpuSampleKey{pid: pid, startTimeNS: raw.StartTimeNS}
+		cur := cpuSamplePoint{cpuNS: raw.CPUTimeNS, sampledAt: now}
 		nextPrev[key] = cur
 		prev, ok := s.prevCPU[key]
 		if !ok || !now.After(prev.sampledAt) || cur.cpuNS < prev.cpuNS {
@@ -615,6 +1152,7 @@ func (s *Service) buildProcessTree(attributed map[int]*attributedProcess, cpuByP
 			Role:               ap.role,
 			Category:           ap.category,
 			AttributionTier:    ap.tier,
+			OwnershipSource:    string(ap.ownershipSource),
 			CommandSummary:     s.sanitizeCommandSummary(ap.raw),
 			OperationID:        ap.operationID,
 			AgentID:            ap.agentID,
@@ -809,26 +1347,6 @@ func computeSummaryAndGroups(flatNodes map[int]*ProcessNode, models []LoadedMode
 	return summary, groups
 }
 
-func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
-	var raw string
-	if len(p.Args) > 0 {
-		raw = strings.Join(p.Args, " ")
-	} else if p.ExecPath != "" {
-		raw = p.ExecPath
-	} else {
-		raw = p.Name
-	}
-	cleaned := secretRedactRe.ReplaceAllString(raw, "[REDACTED]")
-	if s.homeDir != "" {
-		cleaned = strings.ReplaceAll(cleaned, s.homeDir, "~")
-	}
-	cleaned = strings.Join(strings.Fields(cleaned), " ")
-	if len(cleaned) > maxCommandSummaryLen {
-		return cleaned[:maxCommandSummaryLen-1] + "…"
-	}
-	return cleaned
-}
-
 func collectAncestors(selfPID int, byPID map[int]rawOSProcess) map[int]bool {
 	ancestors := make(map[int]bool)
 	cur := selfPID
@@ -841,14 +1359,6 @@ func collectAncestors(selfPID int, byPID map[int]rawOSProcess) map[int]bool {
 		cur = p.PPID
 	}
 	return ancestors
-}
-
-func isPIDAlive(pid int, byPID map[int]rawOSProcess) bool {
-	if pid <= 1 {
-		return false
-	}
-	_, ok := byPID[pid]
-	return ok
 }
 
 func isEnvManaged(p rawOSProcess) bool {
@@ -876,143 +1386,6 @@ func isDaemonProcess(p rawOSProcess) bool {
 	if p.ExecPath == "" {
 		base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Name))), ".exe")
 		return base == "linger-computer-" || base == "linger-computer"
-	}
-	return false
-}
-
-func classifyManagedCategory(p rawOSProcess, localModelsRoot string) string {
-	joined := strings.ToLower(p.Name + " " + p.ExecPath + " " + strings.Join(p.Args, " "))
-	if localModelsRoot != "" && targetsDirectory(p, localModelsRoot) {
-		return CategoryLocalModels
-	}
-	for _, marker := range []string{"omlx", "llama-server", "llama.cpp", "mlx_lm", "whisper", "kokoro", "sherpa", "local-speech", "local-tts"} {
-		if strings.Contains(joined, marker) {
-			return CategoryLocalModels
-		}
-	}
-	return CategoryCoreEngine
-}
-
-func classifyProcessRole(p rawOSProcess, category string) string {
-	if category == CategoryOrphans {
-		return RoleOrphan
-	}
-	if category == CategoryLocalModels {
-		return RoleModel
-	}
-	if category == CategoryParkedResidents {
-		return RoleResident
-	}
-	name := strings.ToLower(p.Name)
-	joined := strings.ToLower(p.Name + " " + p.ExecPath + " " + strings.Join(p.Args, " "))
-	switch {
-	case strings.Contains(joined, "chromium") || strings.Contains(joined, "chrome") || strings.Contains(joined, "playwright") || strings.Contains(joined, "webkit"):
-		return RoleBrowser
-	case strings.Contains(joined, "claude") || strings.Contains(joined, "codex") || strings.Contains(joined, "antigravity") || strings.Contains(joined, "pi-coding"):
-		return RoleHarness
-	case name == "sh" || name == "zsh" || name == "bash" || name == "fish" || name == "cmd.exe" || name == "pwsh":
-		return RoleShell
-	case strings.Contains(joined, "vite") || strings.Contains(joined, "tsc") || strings.Contains(joined, "esbuild") || strings.Contains(joined, "webpack") || strings.Contains(joined, "cargo") || strings.Contains(joined, "go test") || strings.Contains(joined, "vitest") || strings.Contains(joined, "jest") || strings.Contains(joined, "rustc"):
-		return RoleBuild
-	case category == CategoryActiveTasks:
-		return RoleAgent
-	default:
-		return RoleHelper
-	}
-}
-
-func targetsDirectory(p rawOSProcess, root string) bool {
-	if strings.TrimSpace(root) == "" {
-		return false
-	}
-	check := func(candidate string) bool {
-		return isWithinDir(candidate, root)
-	}
-	if check(p.CWD) || check(envVal(p, "PWD")) || check(p.ExecPath) {
-		return true
-	}
-	for _, arg := range p.Args {
-		if check(arg) {
-			return true
-		}
-		if _, rhs, ok := strings.Cut(arg, "="); ok && check(rhs) {
-			return true
-		}
-	}
-	return false
-}
-
-func targetsWorkitemWorktree(p rawOSProcess, root string) bool {
-	if strings.TrimSpace(root) == "" {
-		return false
-	}
-	check := func(candidate string) bool {
-		if !isWithinDir(candidate, root) {
-			return false
-		}
-		parts := strings.Split(filepath.ToSlash(filepath.Clean(candidate)), "/")
-		for i := 0; i+1 < len(parts); i++ {
-			seg := parts[i]
-			if strings.HasPrefix(seg, "workitem_") &&
-				len(seg) > len("workitem_") &&
-				parts[i+1] == "wt" {
-				return true
-			}
-		}
-		return false
-	}
-	if check(p.CWD) || check(envVal(p, "PWD")) || check(p.ExecPath) {
-		return true
-	}
-	for _, arg := range p.Args {
-		if check(arg) {
-			return true
-		}
-		if _, rhs, ok := strings.Cut(arg, "="); ok && check(rhs) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesAnyRoot(p rawOSProcess, roots []string) bool {
-	for _, root := range roots {
-		if root != "" && targetsDirectory(p, root) {
-			return true
-		}
-	}
-	return false
-}
-
-func isWithinDir(candidate, root string) bool {
-	candidate = strings.TrimSpace(candidate)
-	root = strings.TrimSpace(root)
-	if candidate == "" || root == "" {
-		return false
-	}
-	cleanRoot := filepath.Clean(root)
-	roots := []string{cleanRoot}
-	if resolved, err := filepath.EvalSymlinks(cleanRoot); err == nil && resolved != "" && filepath.Clean(resolved) != cleanRoot {
-		roots = append(roots, filepath.Clean(resolved))
-	}
-	cleanCand := filepath.Clean(candidate)
-	cands := []string{cleanCand}
-	if resolved, err := filepath.EvalSymlinks(cleanCand); err == nil && resolved != "" && filepath.Clean(resolved) != cleanCand {
-		cands = append(cands, filepath.Clean(resolved))
-	}
-	for _, r := range roots {
-		for _, c := range cands {
-			rel, err := filepath.Rel(r, c)
-			if err != nil {
-				continue
-			}
-			if rel == "." {
-				return true
-			}
-			if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return true
-			}
-		}
 	}
 	return false
 }

@@ -132,6 +132,7 @@ func (r *claudeRuntime) Start(ctx context.Context, prompt string, spec RunSpec) 
 			return nil, err
 		}
 		if proc != nil {
+			proc.res.bindConsumer(r.profile)
 			if err := r.attach(ctx, proc, spec, launch, adopted); err != nil {
 				logger.Warn("Claude process attachment failed", "pid", proc.pid, "adopted", adopted, "error", err)
 				claudeResidents.note(logger, proc, "recycled", "attach_failed", nil, false)
@@ -227,6 +228,7 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 	proc.lineageOpID = lineageOpIDFromEnvMap(r.profile.Env)
 	proc.workDir = spec.Dir
 	proc.res.bind(launch.root, r.profile)
+	proc.res.bindProcess(proc.pid, "claude", proc.alive)
 	proc.res.bindRuntimeHome(claudeRuntimeHomePath(spec.RuntimeHome, launch.root))
 	proc.startOwned(cmd)
 	return proc, nil

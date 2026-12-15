@@ -204,6 +204,7 @@ func (p *piProcess) resetStderr() {
 }
 
 func (p *piProcess) residency() *residency { return &p.res }
+func (p *piProcess) residentPID() int      { return p.pid }
 
 func (p *piProcess) residentAttrs() []any {
 	return []any{"pid", p.pid, "session_id", p.sessionID}

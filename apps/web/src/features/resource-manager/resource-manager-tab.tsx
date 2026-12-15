@@ -1,7 +1,12 @@
-import { Alert02Icon, ComputerIcon } from "@hugeicons/core-free-icons";
+import {
+  Alert02Icon,
+  ComputerIcon,
+  RefreshIcon,
+} from "@hugeicons/core-free-icons";
 import { useState } from "react";
 import { Link } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useInterfaceMode as useResourceTabInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
@@ -11,11 +16,12 @@ import { ExpertPolicyDrawer } from "./expert-policy-drawer";
 import { ExpertProcessTree } from "./expert-process-tree";
 import { MinimalResourceView } from "./minimal-resource-view";
 import {
-  formatResourceMemory,
   type ResourceActionRequest,
+  type ResourceFeedback,
   type ResourcePolicy,
   type WebDesktopResourcesApi,
 } from "./resource-manager-client";
+import { formatActionFeedback } from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
 import { useResourceSnapshot } from "./use-resource-manager";
 
@@ -40,14 +46,12 @@ export function ResourceManagerTab({
   const [expandedTechnical, setExpandedTechnical] = useState(!defaultIsSimple);
   const [paused, setPaused] = useState(false);
   const [policyOpen, setPolicyOpen] = useState(false);
-  const [feedback, setFeedback] = useState<{
-    readonly tone: "success" | "danger";
-    readonly text: string;
-  } | null>(null);
+  const [feedback, setFeedback] = useState<ResourceFeedback | null>(null);
 
   const {
     available,
     busyKey,
+    error,
     exportSnapshot,
     loading,
     refresh,
@@ -91,6 +95,34 @@ export function ResourceManagerTab({
   }
 
   if (!snapshot) {
+    if (error) {
+      return (
+        <section
+          className="flex flex-col items-center gap-3 rounded-xl border border-[var(--app-status-danger-border)] bg-app-surface px-6 py-10 text-center"
+          data-testid="resource-manager-error-state"
+          role="alert"
+        >
+          <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]">
+            <Icon icon={Alert02Icon} size={20} />
+          </div>
+          <h2 className="text-base font-semibold text-foreground">
+            {t(m.loadFailedTitle)}
+          </h2>
+          <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+            {t(m.loadFailedBody)}
+          </p>
+          <Button
+            data-testid="resource-manager-retry"
+            onClick={() => void refresh()}
+            size="compact"
+            tone="primary"
+          >
+            <Icon icon={RefreshIcon} size={13} />
+            {t(m.retry)}
+          </Button>
+        </section>
+      );
+    }
     return (
       <div className="rounded-xl border border-border/80 bg-app-surface p-6 text-center text-sm text-muted-foreground">
         {t(m.loading)}
@@ -104,38 +136,7 @@ export function ResourceManagerTab({
   ): Promise<void> {
     setFeedback(null);
     const result = await runAction(request, key);
-    if (!result.ok) {
-      setFeedback({
-        tone: "danger",
-        text: result.message || t(m.actionFailed),
-      });
-      return;
-    }
-    if (request.action === "one_click_relief") {
-      setFeedback({
-        tone: "success",
-        text:
-          result.reclaimedBytesEstimate > 0 || result.affectedCount > 0
-            ? t(m.oneClickReliefDone, {
-                size: formatResourceMemory(result.reclaimedBytesEstimate),
-              })
-            : t(m.oneClickReliefNothing),
-      });
-      return;
-    }
-    if (request.action === "reap_orphans") {
-      setFeedback({
-        tone: "success",
-        text: t(m.orphansCleaned, {
-          count: result.orphansReaped ?? result.affectedCount,
-        }),
-      });
-      return;
-    }
-    setFeedback({
-      tone: "success",
-      text: result.message || t(m.oneClickReliefNothing),
-    });
+    setFeedback(formatActionFeedback(request, result, t));
   }
 
   async function handleExport(): Promise<void> {
@@ -149,7 +150,7 @@ export function ResourceManagerTab({
     } else if (res.code !== "CANCELLED") {
       setFeedback({
         tone: "danger",
-        text: res.message || t(m.actionFailed),
+        text: t(m.actionFailed),
       });
     }
   }

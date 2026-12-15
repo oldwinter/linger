@@ -8,6 +8,7 @@ import { inspectNativeProcesses } from "@linger/local-installation/native-proces
 import {
   ALLOWED_RESTART_CORE_SERVICES,
   type DesktopCoreServiceRestartId,
+  type DesktopResourceActionFailure,
   type DesktopResourceActionRequest,
   type DesktopResourceActionResult,
   type DesktopResourceCategory,
@@ -16,6 +17,7 @@ import {
   type DesktopResourceGroupSummary,
   type DesktopResourceHealth,
   type DesktopResourceModelEntry,
+  type DesktopResourceOwnershipSource,
   type DesktopResourcePolicy,
   type DesktopResourcePressure,
   type DesktopResourceProcessNode,
@@ -23,10 +25,9 @@ import {
   type DesktopResourceSnapshot,
   type DesktopResourceTaskEntry,
 } from "../shared/resource-manager-api.js";
-import { homeRedactor, redactDiagnostics } from "./diagnostics.js";
+import { redactDiagnosticPayloadText } from "./diagnostics.js";
 import type { DaemonControlRequester } from "./local-vaults.js";
 import { LOCAL_INSTANCE } from "./modules.js";
-import { savedSecretValues } from "./provider-keys.js";
 
 const NATIVE_SERVICES = [
   "postgres",
@@ -39,13 +40,28 @@ const RESTARTABLE_LOCAL_SERVICES = new Set<string>([
   "teamhub",
 ]);
 
-const NATIVE_SERVICE_LABELS: Readonly<
-  Record<(typeof NATIVE_SERVICES)[number], string>
+const NATIVE_SERVICE_META: Readonly<
+  Record<
+    (typeof NATIVE_SERVICES)[number],
+    { readonly label: string; readonly labelKey: string }
+  >
 > = {
-  postgres: "Local Database (PostgreSQL)",
-  teamhub: "TeamHub Core Server",
-  "node-services": "Agent & Workflow Runtime",
-  web: "Local Web Server",
+  postgres: {
+    label: "Local Database (PostgreSQL)",
+    labelKey: "core_service.postgres",
+  },
+  teamhub: {
+    label: "TeamHub Core Server",
+    labelKey: "core_service.teamhub",
+  },
+  "node-services": {
+    label: "Agent & Workflow Runtime",
+    labelKey: "core_service.node_services",
+  },
+  web: {
+    label: "Local Web Server",
+    labelKey: "core_service.web",
+  },
 };
 
 const DEFAULT_POLICY: DesktopResourcePolicy = {
@@ -58,6 +74,7 @@ const DEFAULT_POLICY: DesktopResourcePolicy = {
   residentIdleTtlMinutes: 15,
   sharedResidentIdleCap: 6,
   updatedAtMs: 0,
+  policySource: "default",
 };
 
 export interface ElectronProcessMetricLike {
@@ -77,12 +94,14 @@ export interface NativeServiceMetric {
   readonly pid?: number;
   readonly running: boolean;
   readonly memoryBytes?: number;
+  readonly cpuPct?: number;
 }
 
 export interface ResourceManagerBridgeOptions {
   readonly requestDaemon: DaemonControlRequester;
   readonly getAppMetrics: () => readonly ElectronProcessMetricLike[];
   readonly resolveLocalServerHome?: () => string | undefined;
+  readonly resolveDiagnosticHomes?: () => readonly string[];
   readonly inspectLocalServices?: (
     home: string,
   ) => Promise<readonly NativeServiceMetric[]>;
@@ -94,6 +113,7 @@ export interface ResourceManagerBridgeOptions {
     content: string,
   ) => Promise<DesktopResourceExportResult>;
   readonly homeDir: string;
+  readonly extraRedactionSecrets?: () => readonly string[];
   readonly onHealthUpdated?: (health: DesktopResourceHealth) => void;
   readonly now?: () => number;
 }
@@ -118,15 +138,24 @@ interface RawDaemonHealth {
   daemon_pid?: number;
 }
 
+interface RawDaemonPIDMetric {
+  pid?: number;
+  start_time_ns?: string | number;
+  memory_bytes?: number;
+  cpu_pct?: number;
+  elapsed_ms?: number;
+}
+
 interface RawDaemonProcessNode {
   pid?: number;
   ppid?: number;
   pgid?: number;
-  start_time_ns?: number;
+  start_time_ns?: string | number;
   name?: string;
   role?: string;
   category?: string;
   attribution_tier?: number;
+  ownership_source?: string;
   command_summary?: string;
   operation_id?: string;
   agent_id?: string;
@@ -152,6 +181,7 @@ interface RawDaemonPolicy {
   resident_idle_ttl_minutes?: number;
   shared_resident_idle_cap?: number;
   updated_at_ms?: number;
+  policy_source?: string;
 }
 
 interface RawDaemonSnapshot {
@@ -212,6 +242,7 @@ interface RawDaemonSnapshot {
   }>;
   processes?: RawDaemonProcessNode[];
   policy?: RawDaemonPolicy;
+  extra_pid_metrics?: Record<string, RawDaemonPIDMetric>;
 }
 
 function asPressure(raw: unknown): DesktopResourcePressure {
@@ -223,6 +254,32 @@ function asNonNeg(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? value
     : 0;
+}
+
+function asStartTimeNsString(raw: unknown): string {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return /^[1-9]\d{0,19}$/.test(trimmed) ? trimmed : "";
+  }
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) {
+    return String(raw);
+  }
+  return "";
+}
+
+function asOwnershipSource(
+  raw: unknown,
+): DesktopResourceOwnershipSource | undefined {
+  if (
+    raw === "managed_env" ||
+    raw === "native_lease" ||
+    raw === "daemon_descendant" ||
+    raw === "pgid_hint" ||
+    raw === "path_hint"
+  ) {
+    return raw;
+  }
+  return undefined;
 }
 
 function asLoadAvg(raw: unknown): readonly [number, number, number] {
@@ -250,18 +307,22 @@ function mapPolicyFromDaemon(
     raw.child_resource_guard === "off"
       ? raw.child_resource_guard
       : "balanced";
+  const policySource =
+    raw.policy_source === "env" || raw.policy_source === "file"
+      ? raw.policy_source
+      : "default";
   return {
     childResourceGuard: guard,
     pressureStaggerEnabled: raw.pressure_stagger_enabled ?? true,
     swapWarningGb:
       typeof raw.swap_warning_gb === "number" &&
       Number.isFinite(raw.swap_warning_gb)
-        ? raw.swap_warning_gb
+        ? Math.round(raw.swap_warning_gb * 10) / 10
         : 4,
     swapCriticalGb:
       typeof raw.swap_critical_gb === "number" &&
       Number.isFinite(raw.swap_critical_gb)
-        ? raw.swap_critical_gb
+        ? Math.round(raw.swap_critical_gb * 10) / 10
         : 8,
     ramWarningAvailPct:
       typeof raw.ram_warning_avail_pct === "number"
@@ -280,6 +341,7 @@ function mapPolicyFromDaemon(
         ? Math.round(raw.shared_resident_idle_cap)
         : 6,
     updatedAtMs: asNonNeg(raw.updated_at_ms),
+    policySource,
   };
 }
 
@@ -287,12 +349,12 @@ function mapPolicyToDaemon(policy: DesktopResourcePolicy): RawDaemonPolicy {
   return {
     child_resource_guard: policy.childResourceGuard,
     pressure_stagger_enabled: policy.pressureStaggerEnabled,
-    swap_warning_gb: policy.swapWarningGb,
-    swap_critical_gb: policy.swapCriticalGb,
-    ram_warning_avail_pct: policy.ramWarningAvailPct,
-    ram_critical_avail_pct: policy.ramCriticalAvailPct,
-    resident_idle_ttl_minutes: policy.residentIdleTtlMinutes,
-    shared_resident_idle_cap: policy.sharedResidentIdleCap,
+    swap_warning_gb: Math.round(policy.swapWarningGb * 10) / 10,
+    swap_critical_gb: Math.round(policy.swapCriticalGb * 10) / 10,
+    ram_warning_avail_pct: Math.round(policy.ramWarningAvailPct),
+    ram_critical_avail_pct: Math.round(policy.ramCriticalAvailPct),
+    resident_idle_ttl_minutes: Math.round(policy.residentIdleTtlMinutes),
+    shared_resident_idle_cap: Math.round(policy.sharedResidentIdleCap),
   };
 }
 
@@ -322,15 +384,17 @@ function mapProcessNode(raw: RawDaemonProcessNode): DesktopResourceProcessNode {
     raw.kill_scope === "model"
       ? raw.kill_scope
       : "none";
+  const ownershipSource = asOwnershipSource(raw.ownership_source);
   return {
     pid: Math.max(0, Math.round(raw.pid ?? 0)),
     ppid: Math.max(0, Math.round(raw.ppid ?? 0)),
     pgid: Math.max(0, Math.round(raw.pgid ?? 0)),
-    startTimeNs: asNonNeg(raw.start_time_ns),
+    startTimeNs: asStartTimeNsString(raw.start_time_ns),
     name: typeof raw.name === "string" ? raw.name : "process",
     role,
     category,
     attributionTier: Math.max(1, Math.round(raw.attribution_tier ?? 1)),
+    ...(ownershipSource ? { ownershipSource } : {}),
     commandSummary:
       typeof raw.command_summary === "string" ? raw.command_summary : "",
     source: "daemon",
@@ -341,6 +405,7 @@ function mapProcessNode(raw: RawDaemonProcessNode): DesktopResourceProcessNode {
     memoryBytes: asNonNeg(raw.memory_bytes),
     subtreeMemoryBytes: asNonNeg(raw.subtree_memory_bytes ?? raw.memory_bytes),
     cpuPct: Math.round(asNonNeg(raw.cpu_pct) * 10) / 10,
+    metricsAvailable: true,
     elapsedMs: asNonNeg(raw.elapsed_ms),
     isOrphan: Boolean(raw.is_orphan),
     canKill: Boolean(raw.can_kill),
@@ -351,21 +416,45 @@ function mapProcessNode(raw: RawDaemonProcessNode): DesktopResourceProcessNode {
   };
 }
 
+function indexProcessNodesByPid(
+  nodes: readonly DesktopResourceProcessNode[],
+  out: Map<number, DesktopResourceProcessNode> = new Map(),
+): Map<number, DesktopResourceProcessNode> {
+  for (const node of nodes) {
+    out.set(node.pid, node);
+    if (node.children && node.children.length > 0) {
+      indexProcessNodesByPid(node.children, out);
+    }
+  }
+  return out;
+}
+
 function classifyElectronMetric(metric: ElectronProcessMetricLike): {
   id: string;
   label: string;
+  labelKey: string;
+  serviceDetail?: string;
 } {
   const kind = metric.type.toLowerCase();
   if (kind === "browser") {
-    return { id: `electron-main-${metric.pid}`, label: "Desktop Shell (Main)" };
+    return {
+      id: `electron-main-${metric.pid}`,
+      label: "Desktop Shell (Main)",
+      labelKey: "core_service.electron_main",
+    };
   }
   if (kind === "gpu") {
-    return { id: `electron-gpu-${metric.pid}`, label: "Desktop GPU Process" };
+    return {
+      id: `electron-gpu-${metric.pid}`,
+      label: "Desktop GPU Process",
+      labelKey: "core_service.electron_gpu",
+    };
   }
   if (kind === "tab") {
     return {
       id: `electron-renderer-${metric.pid}`,
       label: "Desktop Renderer",
+      labelKey: "core_service.electron_renderer",
     };
   }
   return {
@@ -373,6 +462,8 @@ function classifyElectronMetric(metric: ElectronProcessMetricLike): {
     label: metric.serviceName
       ? `Desktop Utility (${metric.serviceName})`
       : "Desktop Utility",
+    labelKey: "core_service.electron_utility",
+    ...(metric.serviceName ? { serviceDetail: metric.serviceName } : {}),
   };
 }
 
@@ -410,6 +501,84 @@ export function isAllowlistedRestartService(
   );
 }
 
+function actionDedupeKey(request: DesktopResourceActionRequest): string {
+  switch (request.action) {
+    case "one_click_relief":
+    case "reap_orphans":
+    case "evict_idle_residents":
+      return request.action;
+    case "unload_idle_models":
+      return `unload_idle_models:${request.modelId ?? "*"}`;
+    case "stop_operation":
+      return `stop_operation:${request.operationId}`;
+    case "terminate_tree":
+    case "kill_tree":
+      return `${request.action}:${String(request.pid)}:${request.startTimeNs}`;
+    case "restart_core_service":
+      return `restart_core_service:${request.serviceId}`;
+  }
+}
+
+interface ExportProcessNode {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly pgid: number;
+  readonly name: string;
+  readonly role: DesktopResourceRole;
+  readonly category: DesktopResourceCategory;
+  readonly attributionTier: number;
+  readonly ownershipSource?: DesktopResourceOwnershipSource;
+  readonly source: "daemon" | "electron" | "local-server";
+  readonly operationId?: string;
+  readonly workitemId?: string;
+  readonly runtimeType?: string;
+  readonly memoryBytes: number;
+  readonly subtreeMemoryBytes: number;
+  readonly cpuPct: number;
+  readonly metricsAvailable?: boolean;
+  readonly elapsedMs: number;
+  readonly isOrphan: boolean;
+  readonly canKill: boolean;
+  readonly killScope: DesktopResourceProcessNode["killScope"];
+  readonly children?: readonly ExportProcessNode[];
+}
+
+/**
+ * Strips free-form command lines (`commandSummary`) from exported diagnostics
+ * by default so arbitrary process arguments can never leak into support bundles.
+ */
+function stripCommandLineForExport(
+  node: DesktopResourceProcessNode,
+): ExportProcessNode {
+  return {
+    pid: node.pid,
+    ppid: node.ppid,
+    pgid: node.pgid,
+    name: node.name,
+    role: node.role,
+    category: node.category,
+    attributionTier: node.attributionTier,
+    ...(node.ownershipSource ? { ownershipSource: node.ownershipSource } : {}),
+    source: node.source,
+    ...(node.operationId ? { operationId: node.operationId } : {}),
+    ...(node.workitemId ? { workitemId: node.workitemId } : {}),
+    ...(node.runtimeType ? { runtimeType: node.runtimeType } : {}),
+    memoryBytes: node.memoryBytes,
+    subtreeMemoryBytes: node.subtreeMemoryBytes,
+    cpuPct: node.cpuPct,
+    ...(node.metricsAvailable !== undefined
+      ? { metricsAvailable: node.metricsAvailable }
+      : {}),
+    elapsedMs: node.elapsedMs,
+    isOrphan: node.isOrphan,
+    canKill: node.canKill,
+    killScope: node.killScope,
+    ...(node.children && node.children.length > 0
+      ? { children: node.children.map(stripCommandLineForExport) }
+      : {}),
+  };
+}
+
 /**
  * Aggregates live Electron shell metrics, local-server native services, and
  * direct Local Computer Daemon `/v1/resources/*` socket telemetry so Resource
@@ -417,7 +586,12 @@ export function isAllowlistedRestartService(
  */
 export class ResourceManagerBridge {
   readonly #options: ResourceManagerBridgeOptions;
+  readonly #inFlightActions = new Map<
+    string,
+    Promise<DesktopResourceActionResult>
+  >();
   #cachedHealth: DesktopResourceHealth | undefined;
+  #lastNativeServicesBytes = 0;
 
   constructor(options: ResourceManagerBridgeOptions) {
     this.#options = options;
@@ -451,10 +625,13 @@ export class ResourceManagerBridge {
       const cpuPct =
         Math.round(asNonNeg(metric.cpu?.percentCPUUsage) * 10) / 10;
       totalBytes += memBytes;
-      const { id, label } = classifyElectronMetric(metric);
+      const { id, label, labelKey, serviceDetail } =
+        classifyElectronMetric(metric);
       services.push({
         id,
         label,
+        labelKey,
+        ...(serviceDetail ? { serviceDetail } : {}),
         source: "electron",
         pid: metric.pid,
         memoryBytes: memBytes,
@@ -466,7 +643,7 @@ export class ResourceManagerBridge {
         pid: metric.pid,
         ppid: metric.type.toLowerCase() === "browser" ? 1 : process.pid,
         pgid: 0,
-        startTimeNs: 0,
+        startTimeNs: "",
         name: label,
         role: "core",
         category: "core_engine",
@@ -476,6 +653,7 @@ export class ResourceManagerBridge {
         memoryBytes: memBytes,
         subtreeMemoryBytes: memBytes,
         cpuPct,
+        metricsAvailable: true,
         elapsedMs: 0,
         isOrphan: false,
         canKill: false,
@@ -485,54 +663,119 @@ export class ResourceManagerBridge {
     return { services, nodes, totalBytes };
   }
 
-  async #collectLocalServices(): Promise<{
+  async #inspectRawLocalServices(): Promise<readonly NativeServiceMetric[]> {
+    const home = this.#options.resolveLocalServerHome?.();
+    if (!home) return [];
+    const inspector =
+      this.#options.inspectLocalServices ?? defaultInspectLocalServices;
+    return inspector(home).catch(() => []);
+  }
+
+  #buildLocalServicesFromMetrics(
+    raw: readonly NativeServiceMetric[],
+    extraPidMetrics: Readonly<Record<string, RawDaemonPIDMetric>> | undefined,
+    daemonNodeByPid: ReadonlyMap<number, DesktopResourceProcessNode>,
+  ): {
     readonly services: DesktopResourceCoreService[];
     readonly nodes: DesktopResourceProcessNode[];
     readonly totalBytes: number;
-  }> {
-    const home = this.#options.resolveLocalServerHome?.();
-    if (!home) return { services: [], nodes: [], totalBytes: 0 };
-    const inspector =
-      this.#options.inspectLocalServices ?? defaultInspectLocalServices;
-    const raw = await inspector(home).catch(() => []);
+  } {
     const services: DesktopResourceCoreService[] = [];
     const nodes: DesktopResourceProcessNode[] = [];
     let totalBytes = 0;
 
     for (const item of raw) {
-      const memBytes = asNonNeg(item.memoryBytes);
-      totalBytes += memBytes;
+      const pid =
+        typeof item.pid === "number" && item.pid > 1 ? item.pid : undefined;
+      const extra =
+        pid !== undefined ? extraPidMetrics?.[String(pid)] : undefined;
+      const daemonMatch =
+        pid !== undefined ? daemonNodeByPid.get(pid) : undefined;
+
+      let memBytes: number | null = null;
+      let cpuPct: number | null = null;
+      let elapsedMs = 0;
+
+      if (item.running) {
+        if (
+          typeof item.memoryBytes === "number" &&
+          Number.isFinite(item.memoryBytes)
+        ) {
+          memBytes = Math.max(0, item.memoryBytes);
+        } else if (
+          extra &&
+          typeof extra.memory_bytes === "number" &&
+          Number.isFinite(extra.memory_bytes)
+        ) {
+          memBytes = Math.max(0, extra.memory_bytes);
+        } else if (daemonMatch) {
+          memBytes = daemonMatch.memoryBytes;
+        }
+
+        if (typeof item.cpuPct === "number" && Number.isFinite(item.cpuPct)) {
+          cpuPct = Math.round(Math.max(0, item.cpuPct) * 10) / 10;
+        } else if (
+          extra &&
+          typeof extra.cpu_pct === "number" &&
+          Number.isFinite(extra.cpu_pct)
+        ) {
+          cpuPct = Math.round(Math.max(0, extra.cpu_pct) * 10) / 10;
+        } else if (daemonMatch) {
+          cpuPct = daemonMatch.cpuPct;
+        }
+
+        if (
+          extra &&
+          typeof extra.elapsed_ms === "number" &&
+          Number.isFinite(extra.elapsed_ms)
+        ) {
+          elapsedMs = Math.max(0, extra.elapsed_ms);
+        } else if (daemonMatch) {
+          elapsedMs = daemonMatch.elapsedMs;
+        }
+      }
+
+      if (memBytes !== null) {
+        totalBytes += memBytes;
+      }
+
       const restartable = RESTARTABLE_LOCAL_SERVICES.has(item.id);
-      const label = NATIVE_SERVICE_LABELS[item.id] ?? item.id;
+      const meta = NATIVE_SERVICE_META[item.id] ?? {
+        label: item.id,
+        labelKey: `core_service.${item.id}`,
+      };
       services.push({
         id: item.id,
-        label,
+        label: meta.label,
+        labelKey: meta.labelKey,
         source: "local-server",
-        ...(typeof item.pid === "number" ? { pid: item.pid } : {}),
+        ...(pid !== undefined ? { pid } : {}),
         memoryBytes: memBytes,
-        cpuPct: 0,
+        cpuPct,
         running: item.running,
         canRestart: restartable,
         ...(restartable
           ? { restartServiceId: item.id as DesktopCoreServiceRestartId }
           : {}),
       });
-      if (item.running && typeof item.pid === "number" && item.pid > 1) {
+      if (item.running && pid !== undefined) {
+        const hasMetrics = memBytes !== null;
         nodes.push({
-          pid: item.pid,
+          pid,
           ppid: 1,
           pgid: 0,
-          startTimeNs: 0,
+          startTimeNs: extra ? asStartTimeNsString(extra.start_time_ns) : "",
           name: item.id,
           role: "core",
           category: "core_engine",
           attributionTier: 1,
-          commandSummary: label,
+          commandSummary: meta.label,
           source: "local-server",
-          memoryBytes: memBytes,
-          subtreeMemoryBytes: memBytes,
-          cpuPct: 0,
-          elapsedMs: 0,
+          memoryBytes: memBytes ?? 0,
+          subtreeMemoryBytes: memBytes ?? 0,
+          cpuPct: cpuPct ?? 0,
+          metricsAvailable: hasMetrics,
+          elapsedMs,
           isOrphan: false,
           canKill: false,
           killScope: "none",
@@ -579,6 +822,7 @@ export class ResourceManagerBridge {
 
     const knownOrphanBytes = asNonNeg(daemonBody?.known_orphan_bytes);
     const reclaimable = asNonNeg(daemonBody?.reclaimable_estimate_bytes);
+    const nativeBytes = this.#lastNativeServicesBytes;
     const health: DesktopResourceHealth = {
       sampledAtMs: daemonBody?.sampled_at_ms ?? now,
       daemonReachable,
@@ -604,8 +848,9 @@ export class ResourceManagerBridge {
       reclaimableEstimateBytes: reclaimable,
       backpressureActive: Boolean(daemonBody?.backpressure_active),
       electronMemoryBytes: electron.totalBytes,
-      nativeServicesMemoryBytes: 0,
-      totalLingerXMemoryBytes: electron.totalBytes + knownOrphanBytes,
+      nativeServicesMemoryBytes: nativeBytes,
+      totalLingerXMemoryBytes:
+        electron.totalBytes + nativeBytes + knownOrphanBytes,
     };
     this.#cachedHealth = health;
     this.#options.onHealthUpdated?.(health);
@@ -614,18 +859,30 @@ export class ResourceManagerBridge {
 
   async getSnapshot(): Promise<DesktopResourceSnapshot> {
     const now = this.#now();
-    const [electron, nativeServices] = await Promise.all([
+    const [electron, rawNativeServices] = await Promise.all([
       Promise.resolve(this.#collectElectronMetrics()),
-      this.#collectLocalServices(),
+      this.#inspectRawLocalServices(),
     ]);
+
+    const extraPids = rawNativeServices
+      .filter(
+        (svc) =>
+          svc.running &&
+          typeof svc.pid === "number" &&
+          svc.pid > 1 &&
+          svc.memoryBytes === undefined,
+      )
+      .map((svc) => svc.pid as number);
+
+    const snapshotPath =
+      extraPids.length > 0
+        ? `/v1/resources/snapshot?extra_pids=${extraPids.join(",")}`
+        : "/v1/resources/snapshot";
 
     let daemonSnap: RawDaemonSnapshot | undefined;
     let daemonReachable = false;
     try {
-      const res = await this.#options.requestDaemon(
-        "GET",
-        "/v1/resources/snapshot",
-      );
+      const res = await this.#options.requestDaemon("GET", snapshotPath);
       if (
         res.status >= 200 &&
         res.status < 300 &&
@@ -652,17 +909,27 @@ export class ResourceManagerBridge {
           : "normal";
 
     const daemonProcesses = (daemonSnap?.processes ?? []).map(mapProcessNode);
+    const daemonNodeByPid = indexProcessNodesByPid(daemonProcesses);
     const daemonCoreNode = daemonProcesses.find(
       (node) => node.category === "core_engine" && node.role === "core",
     );
 
+    const nativeServices = this.#buildLocalServicesFromMetrics(
+      rawNativeServices,
+      daemonSnap?.extra_pid_metrics,
+      daemonNodeByPid,
+    );
+    this.#lastNativeServicesBytes = nativeServices.totalBytes;
+
     const daemonServiceEntry: DesktopResourceCoreService = {
       id: "computer-daemon",
       label: "Local Computer Daemon",
+      labelKey: "core_service.computer_daemon",
       source: "daemon",
       ...(daemonCoreNode?.pid ? { pid: daemonCoreNode.pid } : {}),
-      memoryBytes: daemonCoreNode?.memoryBytes ?? 0,
-      cpuPct: daemonCoreNode?.cpuPct ?? 0,
+      memoryBytes:
+        daemonReachable && daemonCoreNode ? daemonCoreNode.memoryBytes : null,
+      cpuPct: daemonReachable && daemonCoreNode ? daemonCoreNode.cpuPct : null,
       running: daemonReachable,
       canRestart: true,
       restartServiceId: "computer-daemon",
@@ -674,12 +941,15 @@ export class ResourceManagerBridge {
       ...electron.services,
     ];
 
-    const seenPids = new Set<number>(daemonProcesses.map((p) => p.pid));
-    const extraCoreNodes = [...electron.nodes, ...nativeServices.nodes].filter(
-      (node) => !seenPids.has(node.pid),
-    );
+    const seenPids = new Set<number>(daemonNodeByPid.keys());
+    const extraCoreNodes: DesktopResourceProcessNode[] = [];
+    for (const node of [...electron.nodes, ...nativeServices.nodes]) {
+      if (seenPids.has(node.pid)) continue;
+      seenPids.add(node.pid);
+      extraCoreNodes.push(node);
+    }
     const extraCoreBytes = extraCoreNodes.reduce(
-      (acc, n) => acc + n.memoryBytes,
+      (acc, n) => acc + (n.metricsAvailable === false ? 0 : n.memoryBytes),
       0,
     );
 
@@ -839,7 +1109,24 @@ export class ResourceManagerBridge {
     return snapshot;
   }
 
-  async runAction(
+  runAction(
+    request: DesktopResourceActionRequest,
+  ): Promise<DesktopResourceActionResult> {
+    const key = actionDedupeKey(request);
+    const existing = this.#inFlightActions.get(key);
+    if (existing) {
+      return existing;
+    }
+    const task = this.#runActionInner(request).finally(() => {
+      if (this.#inFlightActions.get(key) === task) {
+        this.#inFlightActions.delete(key);
+      }
+    });
+    this.#inFlightActions.set(key, task);
+    return task;
+  }
+
+  async #runActionInner(
     request: DesktopResourceActionRequest,
   ): Promise<DesktopResourceActionResult> {
     if (request.action === "restart_core_service") {
@@ -849,8 +1136,9 @@ export class ResourceManagerBridge {
           action: "restart_core_service",
           affectedCount: 0,
           reclaimedBytesEstimate: 0,
+          serviceId: request.serviceId,
           errorCode: "FORBIDDEN_SERVICE",
-          message: "Restart is restricted to allowlisted LingerX core services",
+          messageKey: "action_failed",
         };
       }
       if (!this.#options.restartCoreService) {
@@ -859,18 +1147,43 @@ export class ResourceManagerBridge {
           action: "restart_core_service",
           affectedCount: 0,
           reclaimedBytesEstimate: 0,
+          serviceId: request.serviceId,
           errorCode: "UNAVAILABLE",
-          message: "Service restart handler is unavailable",
+          messageKey: "action_failed",
         };
       }
-      await this.#options.restartCoreService(request.serviceId);
-      return {
-        ok: true,
-        action: "restart_core_service",
-        affectedCount: 1,
-        reclaimedBytesEstimate: 0,
-        message: `Restarted ${request.serviceId}`,
-      };
+      try {
+        await this.#options.restartCoreService(request.serviceId);
+        void this.getHealth().catch(() => undefined);
+        return {
+          ok: true,
+          action: "restart_core_service",
+          requestedCount: 1,
+          confirmedCount: 1,
+          failedCount: 0,
+          affectedCount: 1,
+          reclaimedBytesEstimate: 0,
+          serviceId: request.serviceId,
+          messageKey: "restart_core_service_ok",
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          action: "restart_core_service",
+          requestedCount: 1,
+          confirmedCount: 0,
+          failedCount: 1,
+          affectedCount: 0,
+          reclaimedBytesEstimate: 0,
+          serviceId: request.serviceId,
+          errorCode: "RESTART_FAILED",
+          messageKey: "action_failed",
+          message:
+            error instanceof Error
+              ? error.message
+              : "Failed to restart core service",
+        };
+      }
     }
 
     const daemonPayload = toDaemonActionPayload(request);
@@ -892,25 +1205,55 @@ export class ResourceManagerBridge {
           affectedCount: 0,
           reclaimedBytesEstimate: 0,
           errorCode: errObj?.code ?? `HTTP_${String(res.status)}`,
-          message:
-            errObj?.message ??
-            `Local Daemon rejected action with HTTP ${String(res.status)}`,
+          messageKey: "action_failed",
+          ...(typeof errObj?.message === "string"
+            ? { message: errObj.message }
+            : {}),
         };
       }
       const body = (res.body ?? {}) as {
         ok?: boolean;
+        partial?: boolean;
         action?: string;
+        requested_count?: number;
+        confirmed_count?: number;
+        failed_count?: number;
         affected_count?: number;
         reclaimed_bytes_estimate?: number;
         orphans_reaped?: number;
         residents_evicted?: number;
         models_unloaded?: number;
+        message_key?: string;
         message?: string;
+        error_code?: string;
+        failures?: Array<{ target?: string; code?: string; reason?: string }>;
       };
       void this.getHealth().catch(() => undefined);
+      const failures: DesktopResourceActionFailure[] | undefined =
+        Array.isArray(body.failures) && body.failures.length > 0
+          ? body.failures.map((item) => ({
+              ...(typeof item.target === "string"
+                ? { target: item.target }
+                : {}),
+              code: typeof item.code === "string" ? item.code : "action_failed",
+              ...(typeof item.reason === "string"
+                ? { reason: item.reason }
+                : {}),
+            }))
+          : undefined;
       return {
         ok: body.ok !== false,
+        ...(body.partial ? { partial: true } : {}),
         action: body.action ?? request.action,
+        ...(typeof body.requested_count === "number"
+          ? { requestedCount: Math.round(asNonNeg(body.requested_count)) }
+          : {}),
+        ...(typeof body.confirmed_count === "number"
+          ? { confirmedCount: Math.round(asNonNeg(body.confirmed_count)) }
+          : {}),
+        ...(typeof body.failed_count === "number"
+          ? { failedCount: Math.round(asNonNeg(body.failed_count)) }
+          : {}),
         affectedCount: Math.round(asNonNeg(body.affected_count)),
         reclaimedBytesEstimate: asNonNeg(body.reclaimed_bytes_estimate),
         ...(typeof body.orphans_reaped === "number"
@@ -922,7 +1265,14 @@ export class ResourceManagerBridge {
         ...(typeof body.models_unloaded === "number"
           ? { modelsUnloaded: body.models_unloaded }
           : {}),
+        ...(typeof body.message_key === "string"
+          ? { messageKey: body.message_key }
+          : {}),
         ...(typeof body.message === "string" ? { message: body.message } : {}),
+        ...(typeof body.error_code === "string"
+          ? { errorCode: body.error_code }
+          : {}),
+        ...(failures ? { failures } : {}),
       };
     } catch (error) {
       return {
@@ -931,6 +1281,7 @@ export class ResourceManagerBridge {
         affectedCount: 0,
         reclaimedBytesEstimate: 0,
         errorCode: "DAEMON_UNREACHABLE",
+        messageKey: "action_failed",
         message:
           error instanceof Error
             ? error.message
@@ -979,26 +1330,37 @@ export class ResourceManagerBridge {
 
   async exportSnapshot(): Promise<DesktopResourceExportResult> {
     const snapshot = await this.getSnapshot();
+    const sanitizedSnapshot = {
+      sampledAtMs: snapshot.sampledAtMs,
+      daemonReachable: snapshot.daemonReachable,
+      host: snapshot.host,
+      summary: snapshot.summary,
+      groups: snapshot.groups,
+      coreServices: snapshot.coreServices,
+      tasks: snapshot.tasks,
+      models: snapshot.models,
+      processes: snapshot.processes.map(stripCommandLineForExport),
+      policy: snapshot.policy,
+    };
     const rawJson = JSON.stringify(
       {
         schema: "lingerx.resource-diagnostics/v1",
         exportedAt: new Date(this.#now()).toISOString(),
-        snapshot,
+        snapshot: sanitizedSnapshot,
       },
       null,
       2,
     );
     const localHome = this.#options.resolveLocalServerHome?.();
-    const secrets = localHome
-      ? savedSecretValues(localHome, LOCAL_INSTANCE)
-      : [];
-    const redactHome = homeRedactor(this.#options.homeDir);
-    let safeText = redactDiagnostics(redactHome(rawJson));
-    for (const secret of secrets) {
-      if (secret.length >= 6) {
-        safeText = safeText.split(secret).join("[REDACTED]");
-      }
-    }
+    const homes = [
+      ...(this.#options.resolveDiagnosticHomes?.() ?? []),
+      ...(localHome ? [localHome] : []),
+    ];
+    const safeText = await redactDiagnosticPayloadText(rawJson, {
+      homes,
+      userHome: this.#options.homeDir,
+      extraSecrets: this.#options.extraRedactionSecrets?.() ?? [],
+    });
 
     const stamp = new Date(this.#now())
       .toISOString()

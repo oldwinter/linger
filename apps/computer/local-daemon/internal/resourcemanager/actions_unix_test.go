@@ -42,8 +42,11 @@ func TestLiveUnixScanAndSafeBirthTimeTermination(t *testing.T) {
 		t.Fatalf("start child: %v", err)
 	}
 	childPID := cmd.Process.Pid
-	doneCh := make(chan error, 1)
-	go func() { doneCh <- cmd.Wait() }()
+	doneCh := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(doneCh)
+	}()
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
 		select {

@@ -170,6 +170,7 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	proc.providerEndpoints = piLoadProviderEndpoints(piAgentDirFromEnv(childEnvironment(env)))
 	proc.strataPinActive = strings.TrimSpace(env[piStrataPinEnvKey]) != ""
 	proc.res.bind(residencyKey, profile)
+	proc.res.bindProcess(proc.pid, "pi", proc.alive)
 	proc.run()
 	defer func() {
 		confirmed := proc.stop()

@@ -1,9 +1,20 @@
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { IPC } from "../shared/api.js";
 import type { DesktopResourceHealth } from "../shared/resource-manager-api.js";
 import { translator } from "../i18n/language.js";
-import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
+import {
+  parseResourceActionRequest,
+  parseResourcePolicy,
+  registerResourceManagerIpcHandlers,
+} from "./desktop-ipc-resource-manager.js";
+import { resolveDaemonControlSocketPathAsync } from "./local-vaults.js";
+import { executeRestartCoreService } from "./local-server-restart.js";
+import { LocalServerModule } from "./local-server.js";
 import {
   ResourceManagerBridge,
   isAllowlistedRestartService,
@@ -119,7 +130,7 @@ describe("ResourceManagerBridge", () => {
                 pid: 2000,
                 ppid: 1001,
                 pgid: 2000,
-                start_time_ns: 999_001,
+                start_time_ns: "1797331200123456789",
                 name: "linger-computer-daemon",
                 role: "core",
                 category: "core_engine",
@@ -250,58 +261,118 @@ describe("ResourceManagerBridge", () => {
     expect(restarted).toEqual(["node-services"]);
   });
 
-  it("redacts secrets and user home paths during exportSnapshot", async () => {
-    let exportedText = "";
-    const bridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async () => ({
-        status: 200,
-        body: {
-          processes: [
-            {
-              pid: 2222,
-              ppid: 1,
-              pgid: 2222,
-              start_time_ns: 123456,
-              name: "worker",
-              role: "agent",
-              category: "active_tasks",
-              command_summary:
-                "node /Users/secretuser/work/app.js --header Authorization: Bearer tok_super_secret_1234567890",
-              memory_bytes: 1024,
-              subtree_memory_bytes: 1024,
-              cpu_pct: 1,
-              elapsed_ms: 1000,
-              is_orphan: false,
-              can_kill: true,
-              kill_scope: "tree",
-            },
-          ],
-        },
-      })),
-      getAppMetrics: () => [],
-      homeDir: "/Users/secretuser",
-      saveExportFile: async (filename, content) => {
-        exportedText = content;
-        return {
-          ok: true,
-          path: `/tmp/${filename}`,
-          filename,
-          sizeBytes: Buffer.byteLength(content, "utf8"),
-        };
-      },
-    });
+  it("strips commandSummary and redacts local model keys, provider keys, URL creds, and non-home paths during exportSnapshot", async () => {
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), "linger-rm-redact-"));
+    try {
+      const instDir = path.join(tmpHome, "instances", "desktop");
+      const deploymentDir = path.join(
+        tmpHome,
+        "runtime",
+        "localmodels",
+        "models",
+        "deployments",
+        "qwen3",
+      );
+      const localmodelsStateDir = path.join(
+        tmpHome,
+        "runtime",
+        "localmodels",
+        "state",
+      );
+      await mkdir(instDir, { recursive: true });
+      await mkdir(deploymentDir, { recursive: true });
+      await mkdir(localmodelsStateDir, { recursive: true });
+      await writeFile(
+        path.join(instDir, "user.env"),
+        "COMPOSIO_API_KEY=comp_live_provider_secret_987654\n",
+        "utf8",
+      );
+      await writeFile(
+        path.join(deploymentDir, "api-key"),
+        "lm_local_model_secret_654321\n",
+        "utf8",
+      );
+      await writeFile(
+        path.join(localmodelsStateDir, "byok.json"),
+        JSON.stringify({ api_key: "byok_secret_key_777888" }),
+        "utf8",
+      );
 
-    const result = await bridge.exportSnapshot();
-    expect(result.ok).toBe(true);
-    expect(exportedText).not.toContain("/Users/secretuser");
-    expect(exportedText).not.toContain("tok_super_secret_1234567890");
-    expect(exportedText).toContain("lingerx.resource-diagnostics/v1");
+      let exportedText = "";
+      const bridge = new ResourceManagerBridge({
+        requestDaemon: vi.fn(async () => ({
+          status: 200,
+          body: {
+            processes: [
+              {
+                pid: 2222,
+                ppid: 1,
+                pgid: 2222,
+                start_time_ns: "1797331200123456789",
+                name: "worker",
+                role: "agent",
+                category: "active_tasks",
+                command_summary:
+                  "node /Users/secretuser/work/app.js --token secret_abc -H Authorization: Bearer tok_super_secret_1234567890",
+                operation_id:
+                  "op-https://alice:pass_xyz@host.internal/api-comp_live_provider_secret_987654-lm_local_model_secret_654321-byok_secret_key_777888",
+                workitem_id: "/opt/corp-private/secrets/vault.json",
+                memory_bytes: 1024,
+                subtree_memory_bytes: 1024,
+                cpu_pct: 1,
+                elapsed_ms: 1000,
+                is_orphan: false,
+                can_kill: true,
+                kill_scope: "tree",
+              },
+            ],
+          },
+        })),
+        getAppMetrics: () => [],
+        resolveLocalServerHome: () => tmpHome,
+        homeDir: "/Users/secretuser",
+        saveExportFile: async (filename, content) => {
+          exportedText = content;
+          return {
+            ok: true,
+            path: `/tmp/${filename}`,
+            filename,
+            sizeBytes: Buffer.byteLength(content, "utf8"),
+          };
+        },
+      });
+
+      const result = await bridge.exportSnapshot();
+      expect(result.ok).toBe(true);
+      expect(exportedText).toContain("lingerx.resource-diagnostics/v1");
+      // Free-form commandSummary is stripped by default from exported diagnostics.
+      expect(exportedText).not.toContain('"commandSummary"');
+      // Zero plaintext secrets or sensitive paths may remain.
+      for (const secret of [
+        "/Users/secretuser",
+        "secret_abc",
+        "tok_super_secret_1234567890",
+        "comp_live_provider_secret_987654",
+        "lm_local_model_secret_654321",
+        "byok_secret_key_777888",
+        "pass_xyz",
+        "/opt/corp-private/secrets",
+      ]) {
+        expect(exportedText).not.toContain(secret);
+      }
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
   });
 
-  it("validates IPC arguments with strict zod schemas", async () => {
+  it("validates IPC arguments with strict zod schemas including real-machine nanosecond string startTimeNs", async () => {
     const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const requestDaemon = vi.fn(async () => ({
+      status: 200,
+      body: { ok: true, affected_count: 1 },
+    }));
     const bridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async () => ({ status: 200, body: { ok: true } })),
+      requestDaemon,
       getAppMetrics: () => [],
       homeDir: "/Users/alice",
     });
@@ -313,11 +384,66 @@ describe("ResourceManagerBridge", () => {
     );
 
     const runAction = handlers.get(IPC.resourcesRunAction)!;
+    // Real-machine nanosecond timestamp (> Number.MAX_SAFE_INTEGER) passes as decimal string.
+    const realNs = "1797331200123456789";
+    expect(
+      parseResourceActionRequest({
+        action: "terminate_tree",
+        pid: 4242,
+        startTimeNs: realNs,
+      }),
+    ).toEqual({
+      action: "terminate_tree",
+      pid: 4242,
+      startTimeNs: realNs,
+    });
+    await runAction({
+      action: "kill_tree",
+      pid: 4242,
+      startTimeNs: realNs,
+    });
+    expect(requestDaemon).toHaveBeenCalledWith(
+      "POST",
+      "/v1/resources/actions",
+      {
+        action: "kill_tree",
+        pid: 4242,
+        start_time_ns: realNs,
+      },
+    );
+
+    // JS numbers, non-numeric strings, zero, and pid <= 1 are strictly rejected.
     expect(() =>
-      runAction({ action: "kill_tree", pid: 1, startTimeNs: 100 }),
+      runAction({ action: "kill_tree", pid: 1, startTimeNs: realNs }),
+    ).toThrow();
+    expect(() =>
+      runAction({ action: "kill_tree", pid: 4242, startTimeNs: 12345 }),
+    ).toThrow();
+    expect(() =>
+      runAction({ action: "terminate_tree", pid: 4242, startTimeNs: "abc" }),
+    ).toThrow();
+    expect(() =>
+      runAction({ action: "terminate_tree", pid: 4242, startTimeNs: "0" }),
     ).toThrow();
     expect(() =>
       runAction({ action: "restart_core_service", serviceId: "postgres" }),
+    ).toThrow();
+    expect(() =>
+      runAction({ action: "restart_core_service", serviceId: "web" }),
+    ).toThrow();
+
+    // Rounding conflict (4.01 vs 4.04 both round to 4.0) MUST be rejected before saving.
+    expect(() =>
+      parseResourcePolicy({
+        childResourceGuard: "balanced",
+        pressureStaggerEnabled: true,
+        swapWarningGb: 4.01,
+        swapCriticalGb: 4.04,
+        ramWarningAvailPct: 15,
+        ramCriticalAvailPct: 8,
+        residentIdleTtlMinutes: 15,
+        sharedResidentIdleCap: 6,
+      }),
     ).toThrow();
 
     const setPolicy = handlers.get(IPC.resourcesSetPolicy)!;
@@ -333,6 +459,196 @@ describe("ResourceManagerBridge", () => {
         sharedResidentIdleCap: 6,
       }),
     ).toThrow();
+  });
+
+  it("correlates real local core service memory via extra_pids and reports null when unavailable", async () => {
+    const requestedPaths: string[] = [];
+    const bridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+        requestedPaths.push(reqPath);
+        return {
+          status: 200,
+          body: {
+            sampled_at_ms: 1_700_000_000_000,
+            summary: {
+              total_lingerx_memory_bytes: 100 * 1024 ** 2,
+              core_engine_bytes: 100 * 1024 ** 2,
+              total_process_count: 1,
+            },
+            groups: [
+              {
+                id: "core_engine",
+                memory_bytes: 100 * 1024 ** 2,
+                process_count: 1,
+                orphan_count: 0,
+              },
+            ],
+            processes: [
+              {
+                pid: 2000,
+                ppid: 1,
+                pgid: 2000,
+                start_time_ns: "1797331200000000000",
+                name: "linger-computer-daemon",
+                role: "core",
+                category: "core_engine",
+                memory_bytes: 100 * 1024 ** 2,
+                subtree_memory_bytes: 100 * 1024 ** 2,
+                cpu_pct: 1.5,
+              },
+            ],
+            extra_pid_metrics: {
+              "3002": {
+                pid: 3002,
+                start_time_ns: "1797331200000000001",
+                memory_bytes: 180 * 1024 ** 2,
+                cpu_pct: 4.2,
+                elapsed_ms: 60_000,
+              },
+              // PID 3003 intentionally omitted to verify unavailable -> null (not 0).
+            },
+          },
+        };
+      }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => "/Users/alice/.linger",
+      inspectLocalServices: async () => [
+        { id: "teamhub", pid: 3002, running: true },
+        { id: "node-services", pid: 3003, running: true },
+      ],
+      homeDir: "/Users/alice",
+    });
+
+    const snap = await bridge.getSnapshot();
+    expect(requestedPaths[0]).toBe(
+      "/v1/resources/snapshot?extra_pids=3002,3003",
+    );
+    const teamhub = snap.coreServices.find((s) => s.id === "teamhub");
+    const ns = snap.coreServices.find((s) => s.id === "node-services");
+    expect(teamhub?.memoryBytes).toBe(180 * 1024 ** 2);
+    expect(teamhub?.cpuPct).toBe(4.2);
+    expect(ns?.memoryBytes).toBeNull();
+    expect(ns?.cpuPct).toBeNull();
+    expect(snap.summary.coreEngineBytes).toBe(280 * 1024 ** 2);
+  });
+
+  it("deduplicates concurrent in-flight actions from multiple triggers (tray + UI)", async () => {
+    let resolveDaemon!: (v: { status: number; body: unknown }) => void;
+    const requestDaemon = vi.fn(
+      () =>
+        new Promise<{ status: number; body: unknown }>((resolve) => {
+          resolveDaemon = resolve;
+        }),
+    );
+    const bridge = new ResourceManagerBridge({
+      requestDaemon,
+      getAppMetrics: () => [],
+      homeDir: "/Users/alice",
+    });
+
+    const p1 = bridge.runAction({ action: "one_click_relief" });
+    const p2 = bridge.runAction({ action: "one_click_relief" });
+    expect(requestDaemon).toHaveBeenCalledTimes(1);
+
+    resolveDaemon({
+      status: 200,
+      body: { ok: true, affected_count: 2, orphans_reaped: 2 },
+    });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual(r2);
+    expect(r1.ok).toBe(true);
+    expect(r1.orphansReaped).toBe(2);
+  });
+
+  it("restarts targeted local core service without switching a remote-connected user's server and waits for readiness", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "linger-rm-restart-"));
+    try {
+      const home = path.join(tmpRoot, "home");
+      await mkdir(path.join(home, "desktop"), { recursive: true });
+      await mkdir(path.join(home, "state"), { recursive: true });
+      await writeFile(
+        path.join(home, "desktop", "local-server.json"),
+        JSON.stringify({
+          home,
+          repo: tmpRoot,
+          origin: "http://127.0.0.1:4173",
+          version: "0.8.5",
+        }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(home, "state", "current.json"),
+        JSON.stringify({ appVersion: "0.8.5" }),
+        "utf8",
+      );
+
+      const switchRelease = vi.fn(async () => undefined);
+      const signIn = vi.fn(async () => undefined);
+      const localServer = new LocalServerModule({
+        home,
+        version: "0.8.5",
+        installerDirectory: tmpRoot,
+        signIn,
+        fetch: vi.fn(async () => new Response("ok", { status: 200 })),
+      });
+      localServer.switchRelease = switchRelease;
+
+      // Restart targeted service with explicit targetRelease — never skips for
+      // same-origin and never calls WindowManager.setServer, config.update, or signIn.
+      await executeRestartCoreService("node-services", localServer, {
+        targetRelease: "0.8.5",
+        healthTimeoutMs: 2_000,
+        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+        inspectService: async () => ({ running: true }),
+      });
+
+      expect(switchRelease).toHaveBeenCalledWith(
+        "0.8.5",
+        expect.objectContaining({ services: ["node-services"] }),
+      );
+      expect(signIn).not.toHaveBeenCalled();
+
+      // Same-origin restart also executes targeted switchRelease (no early skip).
+      await executeRestartCoreService("teamhub", localServer, {
+        healthTimeoutMs: 2_000,
+        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+        inspectService: async () => ({ running: true }),
+      });
+      expect(switchRelease).toHaveBeenCalledWith(
+        "0.8.5",
+        expect.objectContaining({ services: ["teamhub"] }),
+      );
+      expect(signIn).not.toHaveBeenCalled();
+
+      // Verify readiness wait rejects when the service fails to come back up
+      // within the timeout window (never reports false success).
+      await expect(
+        executeRestartCoreService("node-services", localServer, {
+          targetRelease: "0.8.5",
+          healthTimeoutMs: 300,
+          fetchImpl: vi.fn(async () => new Response("down", { status: 503 })),
+          inspectService: async () => ({ running: false }),
+        }),
+      ).rejects.toThrow(/Timed out waiting for node-services/i);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves Windows daemon control pipe path asynchronously without sync I/O", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "linger-win-pipe-"));
+    try {
+      await mkdir(path.join(tmpDir, "daemon.lock"), { recursive: true });
+      await writeFile(
+        path.join(tmpDir, "daemon.lock", "owner.json"),
+        JSON.stringify({ nonce: "test-nonce-async-123" }),
+        "utf8",
+      );
+      const pipe = await resolveDaemonControlSocketPathAsync(tmpDir, "win32");
+      expect(pipe).toMatch(/^\\\\\.\\pipe\\linger-computer-[0-9a-f]{64}$/);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("renders Resource Manager submenu beside Privacy & Network in tray menu", () => {

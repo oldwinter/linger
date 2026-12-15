@@ -534,13 +534,14 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		}
 	case event.Type == protocol.EventRunnerHeartbeat:
 		var payload struct {
-			ActiveOperationIDs    []string              `json:"active_operation_ids"`
-			ManagedServices       []wire.ManagedService `json:"managed_services"`
-			Draining              *bool                 `json:"draining,omitempty"`
-			HostMemoryPressure    string                `json:"host_memory_pressure,omitempty"`
-			HostSwapUsedBytes     *uint64               `json:"host_swap_used_bytes,omitempty"`
-			HostRAMTotalBytes     *uint64               `json:"host_ram_total_bytes,omitempty"`
-			HostRAMAvailableBytes *uint64               `json:"host_ram_available_bytes,omitempty"`
+			ActiveOperationIDs       []string                       `json:"active_operation_ids"`
+			ManagedServices          []wire.ManagedService          `json:"managed_services"`
+			Draining                 *bool                          `json:"draining,omitempty"`
+			HostMemoryPressure       string                         `json:"host_memory_pressure,omitempty"`
+			HostSwapUsedBytes        *uint64                        `json:"host_swap_used_bytes,omitempty"`
+			HostRAMTotalBytes        *uint64                        `json:"host_ram_total_bytes,omitempty"`
+			HostRAMAvailableBytes    *uint64                        `json:"host_ram_available_bytes,omitempty"`
+			HostMemoryPressurePolicy *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
 		}
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			return fmt.Errorf("decode Runner heartbeat payload: %w", err)
@@ -552,11 +553,12 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Type: wire.TypeRunnerHeartbeat, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			ActiveOperationIDs: payload.ActiveOperationIDs, ManagedServices: payload.ManagedServices,
-			Draining:              payload.Draining,
-			HostMemoryPressure:    payload.HostMemoryPressure,
-			HostSwapUsedBytes:     payload.HostSwapUsedBytes,
-			HostRamTotalBytes:     payload.HostRAMTotalBytes,
-			HostRamAvailableBytes: payload.HostRAMAvailableBytes,
+			Draining:                 payload.Draining,
+			HostMemoryPressure:       payload.HostMemoryPressure,
+			HostSwapUsedBytes:        payload.HostSwapUsedBytes,
+			HostRamTotalBytes:        payload.HostRAMTotalBytes,
+			HostRamAvailableBytes:    payload.HostRAMAvailableBytes,
+			HostMemoryPressurePolicy: payload.HostMemoryPressurePolicy,
 		}
 	case replyShapes[event.Type] != nil:
 		frame, err := replyFrame(event)

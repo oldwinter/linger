@@ -410,7 +410,8 @@
         "model_invoke_failure_code",
         "local_health_tuning",
         "host_memory_pressure",
-        "runtime_identity_diagnostics"
+        "runtime_identity_diagnostics",
+        "host_memory_pressure_policy"
       ]
     },
     "ReasoningEffort": {
@@ -670,6 +671,65 @@
       "maxItems": 100,
       "items": {
         "$ref": "#/$defs/ManagedService"
+      }
+    },
+    "HostMemoryPressurePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stagger_enabled"],
+      "properties": {
+        "stagger_enabled": {
+          "description": "Whether host memory and swap pressure staggering is enabled for this Computer.",
+          "type": "boolean"
+        },
+        "swap_warning_bytes": {
+          "description": "Swap usage threshold in bytes to enter warning pressure.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "swap_warning_exit_bytes": {
+          "description": "Swap usage threshold in bytes below which warning pressure can relax to normal.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "swap_critical_bytes": {
+          "description": "Swap usage threshold in bytes to enter critical pressure.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "swap_critical_exit_bytes": {
+          "description": "Swap usage threshold in bytes below which critical pressure can relax to warning.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "ram_warning_avail_pct": {
+          "description": "Available host RAM percentage below which warning pressure enters.",
+          "type": "number",
+          "minimum": 1,
+          "maximum": 99
+        },
+        "ram_warning_exit_avail_pct": {
+          "description": "Available host RAM percentage at or above which warning pressure can relax to normal.",
+          "type": "number",
+          "minimum": 1,
+          "maximum": 99
+        },
+        "ram_critical_avail_pct": {
+          "description": "Available host RAM percentage below which critical pressure enters.",
+          "type": "number",
+          "minimum": 1,
+          "maximum": 99
+        },
+        "ram_critical_exit_avail_pct": {
+          "description": "Available host RAM percentage at or above which critical pressure can relax to warning.",
+          "type": "number",
+          "minimum": 1,
+          "maximum": 99
+        }
       }
     },
     "RuntimeRegistrationObservation": {
@@ -7903,6 +7963,10 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        },
+        "host_memory_pressure_policy": {
+          "description": "Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.",
+          "$ref": "#/$defs/HostMemoryPressurePolicy"
         }
       }
     },

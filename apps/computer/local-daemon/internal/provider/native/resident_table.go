@@ -12,21 +12,23 @@ import (
 )
 
 var (
-	liveResidentLineageMu  sync.Mutex
-	liveResidentLineageOps = map[string]int{}
+	liveResidentMu      sync.Mutex
+	liveResidentEntries = map[*residency]struct{}{}
 )
 
-// HasLiveResidentWithLineageOpID reports whether any live (parked or active)
-// resident process was launched under lineageOpID.
+// HasLiveResidentWithLineageOpID reports whether any live (parked or actively
+// reused) resident process was launched under or is currently serving opID.
 func HasLiveResidentWithLineageOpID(opID string) bool {
 	opID = strings.TrimSpace(opID)
 	if opID == "" {
 		return false
 	}
-	liveResidentLineageMu.Lock()
-	count := liveResidentLineageOps[opID]
-	liveResidentLineageMu.Unlock()
-	return count > 0
+	for _, snap := range LiveResidentSnapshots() {
+		if snap.LineageOpID == opID || snap.ConsumerOpID == opID {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -73,11 +75,16 @@ func init() {
 	sharedResidentIdleTTL.Store(int64(DefaultResidentIdleTTL))
 }
 
-// SetSharedResidentIdleCap updates the daemon-wide idle parked resident soft
-// cap across providers and returns the previous value. A non-positive value
-// disables the shared cap.
+// SetSharedResidentIdleCap updates the daemon-wide idle parked resident cap
+// across providers, immediately trims any currently parked entries exceeding
+// limit, and returns the previous value. A negative value disables the shared
+// cap; 0 evicts all parked idle residents and prevents new idle parking.
 func SetSharedResidentIdleCap(limit int) int {
-	return int(sharedResidentIdleCap.Swap(int64(limit)))
+	prev := int(sharedResidentIdleCap.Swap(int64(limit)))
+	if limit >= 0 {
+		enforceSharedResidentIdleCap(nil, "")
+	}
+	return prev
 }
 
 // SharedResidentIdleCap returns the active daemon-wide idle parked resident cap.
@@ -120,6 +127,11 @@ type residency struct {
 	// prestart marks a process a provider prepare parked that no Run has
 	// taken yet. Only adoption and the idle reclaim treat it differently.
 	prestart          bool
+	parked            bool
+	pid               int
+	provider          string
+	consumerOpID      string
+	aliveFn           func() bool
 	owner             *slog.Logger
 	lineageRegistered bool
 
@@ -146,23 +158,90 @@ func (r *residency) bind(key string, profile Profile) {
 		opID = strings.TrimSpace(profile.TaskID)
 	}
 	r.lineageOpID = opID
-	if opID != "" {
-		r.registerLineageOp(opID)
+	r.mu.Lock()
+	r.consumerOpID = opID
+	r.parked = false
+	r.mu.Unlock()
+	r.registerLive()
+}
+
+// bindProcess records the OS PID, provider label, and liveness probe for this
+// resident so Resource Manager and operation hygiene protect both parked and
+// actively reused residents by exact PID and consumer operation.
+func (r *residency) bindProcess(pid int, provider string, aliveFn func() bool) {
+	r.mu.Lock()
+	if pid > 1 {
+		r.pid = pid
+	}
+	if strings.TrimSpace(provider) != "" {
+		r.provider = strings.TrimSpace(provider)
+	}
+	if aliveFn != nil {
+		r.aliveFn = aliveFn
+	}
+	r.mu.Unlock()
+	if !r.isConfirmedStopped() {
+		r.registerLive()
 	}
 }
 
-func (r *residency) registerLineageOp(opID string) {
+// bindConsumer updates the active consumer operation ID when an existing
+// parked resident is taken and reused by a subsequent Operation.
+func (r *residency) bindConsumer(profile Profile) {
+	opID := lineageOpIDFromEnvMap(profile.Env)
+	if opID == "" {
+		opID = strings.TrimSpace(profile.TaskID)
+	}
+	r.setConsumerOpID(opID)
+}
+
+func (r *residency) setConsumerOpID(opID string) {
 	r.mu.Lock()
-	if r.lineageRegistered || opID == "" {
+	r.consumerOpID = strings.TrimSpace(opID)
+	r.parked = false
+	r.mu.Unlock()
+	if !r.isConfirmedStopped() {
+		r.registerLive()
+	}
+}
+
+func (r *residency) markParked(provider string, pid int, aliveFn func() bool) {
+	r.mu.Lock()
+	r.parked = true
+	r.consumerOpID = ""
+	if r.provider == "" && provider != "" {
+		r.provider = provider
+	}
+	if r.pid <= 1 && pid > 1 {
+		r.pid = pid
+	}
+	if r.aliveFn == nil && aliveFn != nil {
+		r.aliveFn = aliveFn
+	}
+	r.mu.Unlock()
+	if !r.isConfirmedStopped() {
+		r.registerLive()
+	}
+}
+
+func (r *residency) markTaken() {
+	r.mu.Lock()
+	r.parked = false
+	r.mu.Unlock()
+}
+
+func (r *residency) registerLive() {
+	r.mu.Lock()
+	if r.lineageRegistered {
 		r.mu.Unlock()
 		return
 	}
 	r.lineageRegistered = true
 	r.mu.Unlock()
 
-	liveResidentLineageMu.Lock()
-	liveResidentLineageOps[opID]++
-	liveResidentLineageMu.Unlock()
+	liveResidentMu.Lock()
+	liveResidentEntries[r] = struct{}{}
+	liveResidentMu.Unlock()
 }
 
 func (r *residency) unregisterLineageOp() {
@@ -172,19 +251,13 @@ func (r *residency) unregisterLineageOp() {
 		return
 	}
 	r.lineageRegistered = false
-	opID := r.lineageOpID
+	r.parked = false
+	r.consumerOpID = ""
 	r.mu.Unlock()
 
-	if opID == "" {
-		return
-	}
-	liveResidentLineageMu.Lock()
-	if cur := liveResidentLineageOps[opID]; cur <= 1 {
-		delete(liveResidentLineageOps, opID)
-	} else {
-		liveResidentLineageOps[opID] = cur - 1
-	}
-	liveResidentLineageMu.Unlock()
+	liveResidentMu.Lock()
+	delete(liveResidentEntries, r)
+	liveResidentMu.Unlock()
 }
 
 // bindRuntimeHome records the isolated Runtime home directory the process uses
@@ -321,6 +394,7 @@ type residentEntry[P residentProcess] struct {
 	proc            P
 	parkSeq         uint64
 	globalParkSeq   uint64
+	parkedAt        time.Time
 	idleSeq         uint64
 	idleTimer       *time.Timer
 	parkedIdleSeq   uint64
@@ -378,12 +452,49 @@ func (t *residentTable[P]) setIdle(idle time.Duration) time.Duration {
 	return previous
 }
 
-// setParkedIdle replaces the run-parked idle TTL and returns the previous one.
+// setParkedIdle replaces the run-parked idle TTL, immediately reschedules all
+// currently parked non-prestart entries against their original idle start time
+// (reclaiming overdue entries immediately), and returns the previous TTL.
 func (t *residentTable[P]) setParkedIdle(idle time.Duration) time.Duration {
+	now := time.Now()
+	var overdue []P
+
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	previous := t.parkedIdle
 	t.parkedIdle = idle
+	for _, entry := range t.entries {
+		if entry.retiring || entry.proc.residency().isPrestart() {
+			continue
+		}
+		if entry.parkedIdleTimer != nil {
+			entry.parkedIdleTimer.Stop()
+			entry.parkedIdleTimer = nil
+		}
+		entry.parkedIdleSeq++
+		if idle <= 0 {
+			continue
+		}
+		parkedAt := entry.parkedAt
+		if parkedAt.IsZero() {
+			parkedAt = now
+			entry.parkedAt = now
+		}
+		remaining := idle - now.Sub(parkedAt)
+		if remaining <= 0 {
+			entry.stopIdleTimerLocked()
+			entry.retiring = true
+			overdue = append(overdue, entry.proc)
+			continue
+		}
+		p, parkSeq, parkedSeq := entry.proc, entry.parkSeq, entry.parkedIdleSeq
+		entry.parkedIdleTimer = time.AfterFunc(remaining, func() { t.reclaimParkedIdle(p, parkSeq, parkedSeq) })
+	}
+	t.mu.Unlock()
+
+	for _, p := range overdue {
+		t.noteUnowned(p, "idle")
+		go t.retire(p)
+	}
 	return previous
 }
 
@@ -475,6 +586,7 @@ func (t *residentTable[P]) touch(key string) bool {
 	if entry == nil || entry.retiring || !t.live(entry.proc) {
 		return false
 	}
+	entry.parkedAt = time.Now()
 	t.armIdleTimerLocked(entry)
 	return true
 }
@@ -532,6 +644,7 @@ func (t *residentTable[P]) take(key string, mismatch func(P) []string, logger *s
 			delete(t.entries, key)
 			res.mu.Lock()
 			adopted, res.prestart = res.prestart, false
+			res.parked = false
 			res.mu.Unlock()
 			t.mu.Unlock()
 			if adopted {
@@ -577,6 +690,7 @@ func (t *residentTable[P]) takeContext(contextKey string, logger *slog.Logger) (
 		fence = captureReleaseFence(Profile{ContextKey: res.contextKey, AgentID: res.agentID})
 		entry.stopIdleTimerLocked()
 		delete(t.entries, key)
+		res.markTaken()
 		res.setOwner(logger)
 		t.note(logger, entry.proc, "taken", "compaction", nil, false)
 		return entry.proc, fence, true
@@ -588,11 +702,21 @@ func (t *residentTable[P]) invalidatedLocked(res *residency) bool {
 	return (res.hasEpoch && res.epoch != t.epoch) || (res.credential != "" && res.credential == t.retiredCredential)
 }
 
+func residentPIDOf(p any) int {
+	if getter, ok := p.(interface{ residentPID() int }); ok {
+		return getter.residentPID()
+	}
+	return 0
+}
+
 // park registers p under its key for a later take. prestart marks a process
 // a provider prepare parked; only such a process is reclaimed when idle.
 func (t *residentTable[P]) park(p P, fence releaseFence, prestart bool, logger *slog.Logger, counters *ReadinessCounters) bool {
 	res := p.residency()
 	if res.key == "" || !t.enabled() || !t.live(p) {
+		return false
+	}
+	if isRegisteredResidentStore(t) && SharedResidentIdleCap() == 0 {
 		return false
 	}
 	retainedNow := res.retainRuntimeHome()
@@ -644,13 +768,14 @@ func (t *residentTable[P]) park(p P, fence releaseFence, prestart bool, logger *
 		res.owner = logger
 	}
 	res.mu.Unlock()
+	res.markParked(t.provider, residentPIDOf(p), p.alive)
 	t.seq++
 	parkSeq := t.seq
 	globalSeq := globalResidentParkSeq.Add(1)
 	if prev := t.entries[res.key]; prev != nil {
 		prev.stopIdleTimerLocked()
 	}
-	entry := &residentEntry[P]{proc: p, parkSeq: parkSeq, globalParkSeq: globalSeq}
+	entry := &residentEntry[P]{proc: p, parkSeq: parkSeq, globalParkSeq: globalSeq, parkedAt: time.Now()}
 	t.entries[res.key] = entry
 	victims := t.capVictimsLocked(p)
 	t.armIdleTimerLocked(entry)
@@ -812,25 +937,35 @@ func (t *residentTable[P]) markWhere(reason string, match func(P) bool, fallback
 	return marked
 }
 
-// retireAll retires every process concurrently. It fails with the shared
-// recycle error when any stop was unconfirmed.
-func (t *residentTable[P]) retireAll(procs []P) error {
+// retireAllCount retires every process concurrently, returning the number of
+// confirmed stops plus the shared recycle error if any stop was unconfirmed.
+func (t *residentTable[P]) retireAllCount(procs []P) (int, error) {
 	var wg sync.WaitGroup
+	var confirmed atomic.Int64
 	var unconfirmed atomic.Bool
 	for _, p := range procs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if !t.retire(p) {
+			if t.retire(p) {
+				confirmed.Add(1)
+			} else {
 				unconfirmed.Store(true)
 			}
 		}()
 	}
 	wg.Wait()
 	if unconfirmed.Load() {
-		return errResidentRecycleUnconfirmed
+		return int(confirmed.Load()), errResidentRecycleUnconfirmed
 	}
-	return nil
+	return int(confirmed.Load()), nil
+}
+
+// retireAll retires every process concurrently. It fails with the shared
+// recycle error when any stop was unconfirmed.
+func (t *residentTable[P]) retireAll(procs []P) error {
+	_, err := t.retireAllCount(procs)
+	return err
 }
 
 // stopWhere marks and retires every matching entry and returns the count.
@@ -884,7 +1019,7 @@ func (t *residentTable[P]) retireHome(reason, homePath string) (int, func() erro
 
 // retireIdle implements residentStore, evicting all currently parked idle
 // residents without touching active turns or advancing global release fences.
-func (t *residentTable[P]) retireIdle(reason string) (int, func() error) {
+func (t *residentTable[P]) retireIdle(reason string) (int, func() (int, error)) {
 	t.mu.Lock()
 	var marked []P
 	for _, entry := range t.entries {
@@ -899,7 +1034,7 @@ func (t *residentTable[P]) retireIdle(reason string) (int, func() error) {
 	for _, p := range marked {
 		t.noteUnowned(p, reason)
 	}
-	return len(marked), func() error { return t.retireAll(marked) }
+	return len(marked), func() (int, error) { return t.retireAllCount(marked) }
 }
 
 // hasResidentForHome implements residentStore.
@@ -989,6 +1124,7 @@ func (t *residentTable[P]) touchParkedFor(contextKey string) bool {
 			continue
 		}
 		found = true
+		entry.parkedAt = time.Now()
 		t.armIdleTimerLocked(entry)
 	}
 	return found

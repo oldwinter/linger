@@ -32,6 +32,21 @@ func scanHostProcessesPlatform() ([]rawOSProcess, error) {
 	}, nil
 }
 
+func isPIDAlivePlatform(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	return err == nil && proc != nil
+}
+
+func lookupSingleProcessBasicPlatform(pid int) (int64, int64, bool) {
+	if pid == os.Getpid() {
+		return windowsDaemonStartedNS, 0, true
+	}
+	return 0, 0, false
+}
+
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	if pid <= 1 || expectedStartNS <= 0 {
 		return false
@@ -41,6 +56,13 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	}
 	proc, err := os.FindProcess(pid)
 	return err == nil && proc != nil
+}
+
+func signalVerifiedProcessPlatform(pid int, startNS int64, force bool) error {
+	if !verifyProcessIdentityPlatform(pid, startNS) {
+		return ErrIdentityMismatch
+	}
+	return signalProcessPlatform(pid, force)
 }
 
 func signalProcessPlatform(pid int, _ bool) error {

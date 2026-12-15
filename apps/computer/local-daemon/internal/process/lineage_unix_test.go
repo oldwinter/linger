@@ -518,3 +518,50 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 		t.Fatal("ReapStaleOrphans killed live foreign daemon's tracked /bin/sleep")
 	}
 }
+
+func TestReapStaleOrphansNeverKillsUntaggedWorktreeUserProcess(t *testing.T) {
+	taskWorkspacesRoot := filepath.Join(t.TempDir(), "task-workspaces")
+	wtDir := filepath.Join(taskWorkspacesRoot, "tenant-a", "agent-a", "workitem_888", "wt")
+	if err := os.MkdirAll(wtDir, 0o750); err != nil {
+		t.Fatalf("mkdir worktree: %v", err)
+	}
+
+	// Spawn a detached (PPID=1 via launcher exit) untagged user process anchored
+	// inside task-workspaces/.../workitem_888/wt without LINGERX_MANAGED=1 or
+	// lineage registry ownership.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	launcher := exec.Command(exe, "-test.run=^TestLineageHelperProcess$")
+	launcher.Dir = wtDir
+	launcher.Env = append(os.Environ(), "LINGERX_TEST_LINEAGE_HELPER=spawn-escaped")
+	out, err := launcher.CombinedOutput()
+	if err != nil {
+		t.Fatalf("launcher failed: %v\noutput: %s", err, string(out))
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) != 2 {
+		t.Fatalf("unexpected launcher output %q", string(out))
+	}
+	escapedPID, err1 := strconv.Atoi(fields[0])
+	grandchildPID, err2 := strconv.Atoi(fields[1])
+	if err1 != nil || err2 != nil {
+		t.Fatalf("parse pids from %q: %v %v", string(out), err1, err2)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-escapedPID, syscall.SIGKILL)
+		_ = syscall.Kill(escapedPID, syscall.SIGKILL)
+		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
+	})
+
+	time.Sleep(50 * time.Millisecond)
+
+	report := ReapStaleOrphans(CurrentDaemonInstanceID(), os.Getpid(), taskWorkspacesRoot)
+	if report.Matched != 0 || report.Signaled != 0 {
+		t.Fatalf("expected ReapStaleOrphans to skip untagged path-only process, got %+v", report)
+	}
+	if !pidIsAlive(escapedPID) || !pidIsAlive(grandchildPID) {
+		t.Fatalf("ReapStaleOrphans killed untagged worktree user process (escaped=%d grandchild=%d)", escapedPID, grandchildPID)
+	}
+}

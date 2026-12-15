@@ -232,6 +232,7 @@ func (p *acpProcess) noteTranscriptPath(req AntigravityHookRequest) {
 }
 
 func (p *acpProcess) residency() *residency { return &p.res }
+func (p *acpProcess) residentPID() int      { return p.pid }
 
 func (p *acpProcess) residentAttrs() []any {
 	p.mu.Lock()

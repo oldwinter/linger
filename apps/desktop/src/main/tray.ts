@@ -922,6 +922,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       case "run-resource-relief":
         void this.#resourceManager
           ?.runAction({ action: "one_click_relief" })
+          .catch(() => undefined)
           .finally(() => this.#refresh());
         break;
       case "open-local-model-checkup":

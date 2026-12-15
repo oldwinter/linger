@@ -429,9 +429,12 @@ type Daemon struct {
 	// hostMemoryPressureFeature holds whether the current Agent Service declared
 	// serviceFeatureHostMemoryPressure in its welcome.
 	hostMemoryPressureFeature atomic.Bool
-	lastHostMemoryPressure    atomic.Value // string ("normal" | "warning" | "critical")
-	idleEvictInFlight         atomic.Bool
-	sampleHostMemory          func() telemetry.HostMemorySnapshot
+	// hostMemoryPressurePolicyFeature holds whether the current Agent Service
+	// accepts host_memory_pressure_policy in runner.heartbeat.
+	hostMemoryPressurePolicyFeature atomic.Bool
+	lastHostMemoryPressure          atomic.Value // string ("normal" | "warning" | "critical")
+	idleEvictInFlight               atomic.Bool
+	sampleHostMemory                func() telemetry.HostMemorySnapshot
 	// routinePrecheck holds whether the current Agent Service declared
 	// serviceFeatureRoutinePrecheck in its welcome.
 	routinePrecheck atomic.Bool

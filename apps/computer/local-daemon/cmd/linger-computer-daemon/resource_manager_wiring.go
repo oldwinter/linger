@@ -21,7 +21,7 @@ func newDaemonResourceManager(
 	localSpeech *rmmodels.SpeechLibrary,
 	localTts *rmmodels.TtsLibrary,
 ) *resourcemanager.Service {
-	return resourcemanager.NewService(resourcemanager.Dependencies{
+	svc := resourcemanager.NewService(resourcemanager.Dependencies{
 		StateDirectory:       stateDir,
 		DaemonPID:            os.Getpid(),
 		DaemonInstanceID:     rmwireproc.CurrentDaemonInstanceID(),
@@ -53,32 +53,34 @@ func newDaemonResourceManager(
 		LoadedModels: func() []resourcemanager.LoadedModel {
 			return collectLoadedModels(localModels, localSpeech, localTts)
 		},
-		UnloadIdleModels: func(ctx context.Context, modelID string) (int, int64, error) {
+		UnloadIdleModelsDetailed: func(ctx context.Context, modelID string) resourcemanager.ModelUnloadReport {
 			return unloadDaemonModels(ctx, localModels, localSpeech, localTts, modelID)
 		},
-		EvictIdleResidents: rmnative.EvictIdleResidents,
+		EvictIdleResidents:         rmnative.EvictIdleResidents,
+		EvictIdleResidentsDetailed: rmnative.EvictIdleResidentsDetailed,
 		ParkedResidentCount: func() int {
 			return len(rmnative.ParkedResidentSnapshots())
 		},
-		ParkedResidentOpIDs: func() map[string]bool {
-			snaps := rmnative.ParkedResidentSnapshots()
-			out := make(map[string]bool, len(snaps))
+		LiveResidents: func() []resourcemanager.LiveResident {
+			snaps := rmnative.LiveResidentSnapshots()
+			out := make([]resourcemanager.LiveResident, 0, len(snaps))
 			for _, snap := range snaps {
-				if snap.LineageOpID != "" {
-					out[snap.LineageOpID] = true
-				}
+				out = append(out, resourcemanager.LiveResident{
+					PID:          snap.PID,
+					Provider:     snap.Provider,
+					AgentID:      snap.AgentID,
+					ContextKey:   snap.ContextKey,
+					LineageOpID:  snap.LineageOpID,
+					ConsumerOpID: snap.ConsumerOpID,
+					RuntimeHome:  snap.RuntimeHome,
+					Parked:       snap.Parked,
+					Prestart:     snap.Prestart,
+				})
 			}
 			return out
 		},
-		ParkedResidentHomes: func() []string {
-			snaps := rmnative.ParkedResidentSnapshots()
-			out := make([]string, 0, len(snaps))
-			for _, snap := range snaps {
-				if snap.RuntimeHome != "" {
-					out = append(out, snap.RuntimeHome)
-				}
-			}
-			return out
+		ResolveDefaultChildGuard: func() string {
+			return rmnative.ResolveChildResourceGuardMode(nil)
 		},
 		ApplyChildGuardPolicy: rmnative.SetChildResourceGuardOverride,
 		ApplyResidentTTL:      rmnative.SetResidentIdleTTL,
@@ -93,8 +95,13 @@ func newDaemonResourceManager(
 				RAMWarningAvailPct:  ramWarnPct,
 				RAMCriticalAvailPct: ramCritPct,
 			})
+			if localDaemon != nil {
+				localDaemon.NotifyHeartbeat()
+			}
 		},
 	})
+	daemon.SetOperationHygieneObserver(svc.RecordOperationHygieneReport)
+	return svc
 }
 
 func collectLoadedModels(
@@ -121,7 +128,7 @@ func collectLoadedModels(
 					Engine:      engine,
 					MemoryBytes: mem,
 					State:       m.State,
-					CanUnload:   m.State == "loaded",
+					CanUnload:   localModels.CanUnloadIdle(m.ID),
 				})
 			}
 		}
@@ -136,7 +143,7 @@ func collectLoadedModels(
 				Engine:      "local-speech",
 				MemoryBytes: mem,
 				State:       "loaded",
-				CanUnload:   true,
+				CanUnload:   !localSpeech.IsBusy(),
 			})
 		}
 	}
@@ -150,7 +157,7 @@ func collectLoadedModels(
 				Engine:      "local-tts",
 				MemoryBytes: mem,
 				State:       "loaded",
-				CanUnload:   true,
+				CanUnload:   !localTts.IsBusy(),
 			})
 		}
 	}
@@ -163,70 +170,203 @@ func unloadDaemonModels(
 	localSpeech *rmmodels.SpeechLibrary,
 	localTts *rmmodels.TtsLibrary,
 	targetID string,
-) (int, int64, error) {
-	before := collectLoadedModels(localModels, localSpeech, localTts)
-	if len(before) == 0 {
-		return 0, 0, nil
-	}
+) resourcemanager.ModelUnloadReport {
+	var report resourcemanager.ModelUnloadReport
+	targetID = strings.TrimSpace(targetID)
 	deadline := time.Now().Add(15 * time.Second)
-	unloaded := 0
-	var reclaimed int64
+
+	unloadSpeech := func(exactModel string) {
+		if localSpeech == nil {
+			if exactModel != "" {
+				report.Requested++
+				report.Failed++
+				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+					Target: "speech:" + exactModel,
+					Code:   "model_not_found",
+					Reason: "Local speech runtime is unavailable",
+				})
+			}
+			return
+		}
+		snap := localSpeech.Snapshot()
+		if snap == nil || snap.Runtime == nil || snap.Runtime.ActiveModel == "" {
+			if exactModel != "" {
+				report.Requested++
+				report.Failed++
+				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+					Target: "speech:" + exactModel,
+					Code:   "model_not_found",
+					Reason: "Target local speech model is not loaded",
+				})
+			}
+			return
+		}
+		if exactModel != "" && snap.Runtime.ActiveModel != exactModel {
+			report.Requested++
+			report.Failed++
+			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+				Target: "speech:" + exactModel,
+				Code:   "model_not_found",
+				Reason: "Target local speech model does not match active model",
+			})
+			return
+		}
+		report.Requested++
+		if localSpeech.IsBusy() {
+			report.SkippedBusy++
+			if exactModel != "" {
+				report.Failed++
+				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+					Target: "speech:" + snap.Runtime.ActiveModel,
+					Code:   "model_busy",
+					Reason: "Local speech model is currently busy",
+				})
+			}
+			return
+		}
+		memBytes := uint64ToInt64(snap.Runtime.VramUsedBytes + snap.Runtime.RamUsedBytes)
+		refusal, answered := localSpeech.Act(ctx, rmmodels.SpeechAction{Name: rmmodels.SpeechActionUnload}, deadline)
+		if !answered || refusal != nil {
+			report.Failed++
+			code := "model_unload_failed"
+			reason := "Local speech unload failed or timed out"
+			if refusal != nil {
+				if refusal.Code != "" {
+					code = refusal.Code
+				}
+				if strings.TrimSpace(refusal.Detail) != "" {
+					reason = strings.TrimSpace(refusal.Detail)
+				}
+			}
+			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+				Target: "speech:" + snap.Runtime.ActiveModel,
+				Code:   code,
+				Reason: reason,
+			})
+			return
+		}
+		report.Confirmed++
+		report.ReclaimedBytes += memBytes
+	}
+
+	unloadTts := func(exactModel string) {
+		if localTts == nil {
+			if exactModel != "" {
+				report.Requested++
+				report.Failed++
+				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+					Target: "tts:" + exactModel,
+					Code:   "model_not_found",
+					Reason: "Local TTS runtime is unavailable",
+				})
+			}
+			return
+		}
+		snap := localTts.Snapshot()
+		if snap == nil || snap.Runtime == nil || snap.Runtime.ActiveModel == "" {
+			if exactModel != "" {
+				report.Requested++
+				report.Failed++
+				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+					Target: "tts:" + exactModel,
+					Code:   "model_not_found",
+					Reason: "Target local TTS model is not loaded",
+				})
+			}
+			return
+		}
+		if exactModel != "" && snap.Runtime.ActiveModel != exactModel {
+			report.Requested++
+			report.Failed++
+			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+				Target: "tts:" + exactModel,
+				Code:   "model_not_found",
+				Reason: "Target local TTS model does not match active model",
+			})
+			return
+		}
+		report.Requested++
+		if localTts.IsBusy() {
+			report.SkippedBusy++
+			if exactModel != "" {
+				report.Failed++
+				report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+					Target: "tts:" + snap.Runtime.ActiveModel,
+					Code:   "model_busy",
+					Reason: "Local TTS model is currently busy",
+				})
+			}
+			return
+		}
+		memBytes := uint64ToInt64(snap.Runtime.VramUsedBytes + snap.Runtime.RamUsedBytes)
+		refusal, answered := localTts.Act(ctx, rmmodels.TtsAction{Name: rmmodels.TtsActionUnload}, deadline)
+		if !answered || refusal != nil {
+			report.Failed++
+			code := "model_unload_failed"
+			reason := "Local TTS unload failed or timed out"
+			if refusal != nil {
+				if refusal.Code != "" {
+					code = refusal.Code
+				}
+				if strings.TrimSpace(refusal.Detail) != "" {
+					reason = strings.TrimSpace(refusal.Detail)
+				}
+			}
+			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+				Target: "tts:" + snap.Runtime.ActiveModel,
+				Code:   code,
+				Reason: reason,
+			})
+			return
+		}
+		report.Confirmed++
+		report.ReclaimedBytes += memBytes
+	}
+
+	mergeLLMReport := func(llmRep rmmodels.IdleModelUnloadReport) {
+		report.Requested += llmRep.Requested
+		report.Confirmed += llmRep.Confirmed
+		report.SkippedBusy += llmRep.SkippedBusy
+		report.Failed += llmRep.Failed
+		report.ReclaimedBytes += llmRep.ReclaimedBytes
+		for _, f := range llmRep.Failures {
+			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+				Target: f.ModelID,
+				Code:   f.Code,
+				Reason: f.Reason,
+			})
+		}
+	}
 
 	if targetID != "" {
-		if strings.HasPrefix(targetID, "speech:") {
-			if localSpeech != nil {
-				_, _ = localSpeech.Act(ctx, rmmodels.SpeechAction{Name: rmmodels.SpeechActionUnload}, deadline)
-				unloaded = 1
-			}
-		} else if strings.HasPrefix(targetID, "tts:") {
-			if localTts != nil {
-				_, _ = localTts.Act(ctx, rmmodels.TtsAction{Name: rmmodels.TtsActionUnload}, deadline)
-				unloaded = 1
-			}
-		} else if localModels != nil {
-			_, _ = localModels.Act(ctx, rmmodels.Action{Name: rmmodels.ActionUnload, Model: targetID}, deadline)
-			unloaded = 1
+		if exactSpeech, ok := strings.CutPrefix(targetID, "speech:"); ok {
+			unloadSpeech(exactSpeech)
+			return report
 		}
-		for _, m := range before {
-			if m.ModelID == targetID {
-				reclaimed += m.MemoryBytes
-			}
+		if exactTts, ok := strings.CutPrefix(targetID, "tts:"); ok {
+			unloadTts(exactTts)
+			return report
 		}
-		return unloaded, reclaimed, nil
+		if localModels != nil {
+			mergeLLMReport(localModels.UnloadIdleModels(ctx, targetID))
+		} else {
+			report.Requested = 1
+			report.Failed = 1
+			report.Failures = append(report.Failures, resourcemanager.ActionFailure{
+				Target: targetID,
+				Code:   "model_not_found",
+				Reason: "Local model library is unavailable",
+			})
+		}
+		return report
 	}
 
 	if localModels != nil {
-		llmCount := 0
-		for _, m := range before {
-			if m.Kind == "llm" && m.CanUnload {
-				llmCount++
-				reclaimed += m.MemoryBytes
-			}
-		}
-		if llmCount > 0 {
-			localModels.UnloadAllLoaded(ctx)
-			unloaded += llmCount
-		}
+		mergeLLMReport(localModels.UnloadIdleModels(ctx, ""))
 	}
-	if localSpeech != nil {
-		for _, m := range before {
-			if m.Kind == "stt" && m.CanUnload {
-				_, _ = localSpeech.Act(ctx, rmmodels.SpeechAction{Name: rmmodels.SpeechActionUnload}, deadline)
-				unloaded++
-				reclaimed += m.MemoryBytes
-			}
-		}
-	}
-	if localTts != nil {
-		for _, m := range before {
-			if m.Kind == "tts" && m.CanUnload {
-				_, _ = localTts.Act(ctx, rmmodels.TtsAction{Name: rmmodels.TtsActionUnload}, deadline)
-				unloaded++
-				reclaimed += m.MemoryBytes
-			}
-		}
-	}
-	return unloaded, reclaimed, nil
+	unloadSpeech("")
+	unloadTts("")
+	return report
 }
 
 func uint64ToInt64(v uint64) int64 {

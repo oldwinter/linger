@@ -14,6 +14,10 @@ func snapshotLineageDescendantsPlatform(int, LineageTags) {}
 
 func snapshotOperationLineagePlatform(string) {}
 
+func snapshotTrackedLineageEntriesPlatform() []TrackedLineageEntry {
+	return nil
+}
+
 func reapOperationLineagePlatform(string, string) ReapReport {
 	return ReapReport{}
 }

@@ -5,9 +5,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 )
 
-const maxRequestBodyBytes = 16 * 1024
+const (
+	maxRequestBodyBytes = 16 * 1024
+	maxExtraPIDsQuery   = 32
+)
 
 // HTTPHandler returns an http.Handler exposing the owner-only /v1/resources/*
 // control endpoints.
@@ -32,7 +37,8 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 			return
 		}
-		snap, err := s.Snapshot()
+		extraPIDs := parseExtraPIDsQuery(r.URL.Query().Get("extra_pids"))
+		snap, err := s.SnapshotWithExtraPIDs(extraPIDs)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "snapshot_failed", "Failed to collect resource snapshot")
 			return
@@ -54,6 +60,8 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusBadRequest, "invalid_action", err.Error())
 			case errors.Is(err, ErrForbiddenTarget):
 				writeJSONError(w, http.StatusForbidden, "forbidden_target", err.Error())
+			case errors.Is(err, ErrOperationNotFound):
+				writeJSONError(w, http.StatusNotFound, "operation_not_found", err.Error())
 			case errors.Is(err, ErrIdentityMismatch):
 				writeJSONError(w, http.StatusConflict, "pid_identity_mismatch", err.Error())
 			default:
@@ -87,6 +95,28 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSONError(w, http.StatusNotFound, "not_found", "Resource manager route not found")
 	}
+}
+
+func parseExtraPIDsQuery(raw string) []int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[int]bool, len(parts))
+	out := make([]int, 0, min(len(parts), maxExtraPIDsQuery))
+	for _, part := range parts {
+		if len(out) >= maxExtraPIDsQuery {
+			break
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || pid <= 1 || seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		out = append(out, pid)
+	}
+	return out
 }
 
 func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {

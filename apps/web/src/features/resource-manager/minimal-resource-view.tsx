@@ -28,6 +28,7 @@ import {
   type ResourceModelEntry,
   type ResourceSnapshot,
 } from "./resource-manager-client";
+import { formatCoreServiceLabel } from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
 
 function friendlyAssistantLabel(agentId: string, fallback: string): string {
@@ -549,9 +550,13 @@ export function MinimalResourceView({
                 className="flex items-center justify-between gap-2 py-2 text-xs"
                 key={svc.id}
               >
-                <span className="truncate text-foreground">{svc.label}</span>
+                <span className="truncate text-foreground">
+                  {formatCoreServiceLabel(svc, t)}
+                </span>
                 <span className="shrink-0 font-medium text-muted-foreground tabular-nums">
-                  {formatResourceMemory(svc.memoryBytes)}
+                  {svc.memoryBytes === null
+                    ? t(m.metricUnavailable)
+                    : formatResourceMemory(svc.memoryBytes)}
                 </span>
               </div>
             ))}

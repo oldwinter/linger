@@ -19,6 +19,7 @@ import { useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useInterfaceMode as useCapsuleInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import type { Translation } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -78,13 +79,18 @@ interface TopConsumer {
   readonly isOrphan?: boolean;
 }
 
-function extractTopConsumers(snapshot: ResourceSnapshot | null): TopConsumer[] {
+function extractTopConsumers(
+  snapshot: ResourceSnapshot | null,
+  t: Translation["t"],
+): TopConsumer[] {
   if (!snapshot) return [];
   const items: TopConsumer[] = [];
   if (snapshot.summary.orphanCount > 0 && snapshot.summary.orphanBytes > 0) {
     items.push({
       id: "orphans",
-      label: `Background Leftovers (${snapshot.summary.orphanCount})`,
+      label: t(m.popoverLeftoversItem, {
+        count: snapshot.summary.orphanCount,
+      }),
       memoryBytes: snapshot.summary.orphanBytes,
       isOrphan: true,
     });
@@ -92,7 +98,7 @@ function extractTopConsumers(snapshot: ResourceSnapshot | null): TopConsumer[] {
   for (const task of snapshot.tasks) {
     items.push({
       id: `task-${task.operationId}`,
-      label: task.agentId || task.runtimeType || "Assistant Task",
+      label: task.agentId || task.runtimeType || t(m.activeTaskHelperFallback),
       memoryBytes: task.subtreeMemoryBytes,
     });
   }
@@ -106,7 +112,7 @@ function extractTopConsumers(snapshot: ResourceSnapshot | null): TopConsumer[] {
   if (items.length < 3 && snapshot.summary.coreEngineBytes > 0) {
     items.push({
       id: "core-engine",
-      label: "LingerX Core Engine",
+      label: t(m.coreEngineTitle),
       memoryBytes: snapshot.summary.coreEngineBytes,
     });
   }
@@ -139,6 +145,7 @@ function ResourceCapsulePopover({
   const navigate = useNavigate();
   const [snapshot, setSnapshot] = useState<ResourceSnapshot | null>(null);
   const [relieving, setRelieving] = useState(false);
+  const [reliefError, setReliefError] = useState<string | null>(null);
   const [coords, setCoords] = useState<PopoverCoords>(() =>
     computeCapsulePopoverCoords(anchorRef.current),
   );
@@ -171,18 +178,24 @@ function ResourceCapsulePopover({
     return () => window.removeEventListener("resize", update);
   }, [anchorRef, popoverRef]);
 
-  const consumers = extractTopConsumers(snapshot);
+  const consumers = extractTopConsumers(snapshot, t);
   const reclaimBytes =
     snapshot?.summary.reclaimableEstimateBytes ??
     health.reclaimableEstimateBytes;
 
   async function handleRelief() {
     setRelieving(true);
+    setReliefError(null);
     try {
-      await client.runAction({ action: "one_click_relief" });
+      const res = await client.runAction({ action: "one_click_relief" });
+      if (!res.ok) {
+        setReliefError(t(m.actionFailed));
+      }
       await onReliefDone();
       const updated = await client.getSnapshot().catch(() => null);
       if (updated) setSnapshot(updated);
+    } catch {
+      setReliefError(t(m.actionFailed));
     } finally {
       setRelieving(false);
     }
@@ -244,6 +257,19 @@ function ResourceCapsulePopover({
           </div>
         )}
       </div>
+
+      {reliefError ? (
+        <div
+          className={cn(
+            "mt-2.5 rounded-lg border px-2.5 py-1.5 text-[11px]",
+            resourceStatusToneClass("danger"),
+          )}
+          data-testid="popover-relief-error"
+          role="alert"
+        >
+          {reliefError}
+        </div>
+      ) : null}
 
       <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
         <Button

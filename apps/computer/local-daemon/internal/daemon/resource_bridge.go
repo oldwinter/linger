@@ -6,6 +6,7 @@ import (
 
 	bridgeproc "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	bridgenative "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 // ActiveOperationSummary exposes read-only metadata for a currently running
@@ -73,32 +74,39 @@ func (d *Daemon) CancelOperationByID(opID, reason string) (bool, bridgeproc.Reap
 	}
 	d.activeMu.Unlock()
 
-	if found {
-		payload, _ := json.Marshal(map[string]string{"reason": reason})
-		cmd := protocol.Command{
-			Type:               protocol.CommandOperationCancel,
-			ProtocolVersion:    identity.ProtocolVersion,
-			HostAccess:         identity.HostAccess,
-			TenantID:           identity.TenantID,
-			RunnerID:           identity.RunnerID,
-			OwnerActorID:       identity.OwnerActorID,
-			RegistrationID:     identity.RegistrationID,
-			AssignmentRevision: identity.AssignmentRevision,
-			AgentID:            identity.AgentID,
-			OperationID:        identity.OperationID,
-			ConnectionEpoch:    identity.ConnectionEpoch,
-			RunnerRevision:     identity.RunnerRevision,
-			Generation:         identity.Generation,
-			ExecutionLeaseID:   identity.ExecutionLeaseID,
-			WorkspaceGrantID:   identity.WorkspaceGrantID,
-			RuntimeType:        identity.RuntimeType,
-			Payload:            payload,
-		}
-		if err := d.handleOperationCancel(cmd); err != nil {
-			return true, bridgeproc.ReapReport{}, err
-		}
+	if !found {
+		// Stale stop_operation for an already-finished or unknown operation must
+		// return not-found without reaping process lineage (which could belong to
+		// a resident process reused by a newer active operation).
+		return false, bridgeproc.ReapReport{}, nil
 	}
 
+	payload, _ := json.Marshal(map[string]string{"reason": reason})
+	cmd := protocol.Command{
+		Type:               protocol.CommandOperationCancel,
+		ProtocolVersion:    identity.ProtocolVersion,
+		HostAccess:         identity.HostAccess,
+		TenantID:           identity.TenantID,
+		RunnerID:           identity.RunnerID,
+		OwnerActorID:       identity.OwnerActorID,
+		RegistrationID:     identity.RegistrationID,
+		AssignmentRevision: identity.AssignmentRevision,
+		AgentID:            identity.AgentID,
+		OperationID:        identity.OperationID,
+		ConnectionEpoch:    identity.ConnectionEpoch,
+		RunnerRevision:     identity.RunnerRevision,
+		Generation:         identity.Generation,
+		ExecutionLeaseID:   identity.ExecutionLeaseID,
+		WorkspaceGrantID:   identity.WorkspaceGrantID,
+		RuntimeType:        identity.RuntimeType,
+		Payload:            payload,
+	}
+	if err := d.handleOperationCancel(cmd); err != nil {
+		return true, bridgeproc.ReapReport{}, err
+	}
+	if bridgenative.HasLiveResidentWithLineageOpID(opID) {
+		return true, bridgeproc.ReapReport{}, nil
+	}
 	reap := bridgeproc.ReapOperationLineage(opID, "")
-	return found || reap.Matched > 0, reap, nil
+	return true, reap, nil
 }

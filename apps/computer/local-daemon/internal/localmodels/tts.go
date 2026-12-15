@@ -231,6 +231,7 @@ type TtsLibrary struct {
 	sidecarKeyFile     string
 	lastLoadedModel    string
 	activeLoad         *runningTtsLoad
+	activeSynthesizes  int
 	lastEffectiveDev   string
 	lastFallbackRsn    string
 	synthesizeFailing  bool
@@ -329,36 +330,6 @@ func (t *TtsLibrary) ResetKitCaches() {
 	t.voicesCacheVersion = ""
 	t.voicesCache = make(map[string][]wire.LocalTtsVoice)
 	t.mu.Unlock()
-}
-
-// ActiveJobCount reports the number of active TTS CLI download, load, or
-// adopted jobs. Active loopback synthesis requests are intentionally excluded.
-func (t *TtsLibrary) ActiveJobCount() int {
-	if t == nil {
-		return 0
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	count := 0
-	for _, active := range t.jobs {
-		if active > 0 {
-			count += active
-		}
-	}
-	if t.activeLoad != nil && t.jobs[t.activeLoad.model] == 0 {
-		count++
-	}
-	if t.current != nil && t.current.Available {
-		for _, model := range t.current.Models {
-			if model.State != "downloading" && model.State != "loading" {
-				continue
-			}
-			if t.jobs[model.ID] == 0 {
-				count++
-			}
-		}
-	}
-	return count
 }
 
 // Close stops background supervision goroutines; detached jobs continue.
@@ -1509,6 +1480,7 @@ func (t *TtsLibrary) Synthesize(ctx context.Context, req TtsSynthesizeRequest) (
 			Message: "input text is required",
 		}
 	}
+	defer t.trackActiveSynthesize()()
 	result, err := t.synthesizeOnSidecar(ctx, req)
 	if err != nil {
 		if ttsFailureChangesRuntime(err) && t.setSynthesizeFailing(true) {
@@ -1573,6 +1545,7 @@ func (t *TtsLibrary) SynthesizeStream(
 			Message: "stream chunk callback is required",
 		}
 	}
+	defer t.trackActiveSynthesize()()
 	result, err := t.synthesizeStreamOnSidecar(ctx, req, onChunk)
 	if err != nil {
 		if ctx.Err() == nil && ttsFailureChangesRuntime(err) && t.setSynthesizeFailing(true) {

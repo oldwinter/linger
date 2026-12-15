@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"math"
 	"sync/atomic"
 
 	hosttelemetry "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 const (
@@ -50,6 +52,68 @@ func SetMemoryPressurePolicy(policy MemoryPressurePolicy) {
 	}
 	copied := policy
 	globalMemoryPressurePolicy.Store(&copied)
+}
+
+// ToWire builds the backward-compatible runner.heartbeat policy object with
+// consistent enter and exit hysteresis thresholds. For default inputs
+// (4 GiB / 8 GiB swap, 15% / 8% RAM) this matches the Phase 1 constants
+// (3 GiB / 6 GiB swap exit, 20% / 12% RAM exit).
+func (p MemoryPressurePolicy) ToWire() *wire.HostMemoryPressurePolicy {
+	warnSwap := max(p.SwapWarningBytes, 0)
+	critSwap := max(p.SwapCriticalBytes, warnSwap+1)
+	warnSwapExit := int64(math.Round(float64(warnSwap) * 0.75))
+	if warnSwapExit >= warnSwap && warnSwap > 0 {
+		warnSwapExit = warnSwap - 1
+	}
+	critSwapExit := int64(math.Round(float64(critSwap) * 0.75))
+	if critSwapExit <= warnSwapExit {
+		critSwapExit = warnSwap + (critSwap-warnSwap)/2
+	}
+	if critSwapExit >= critSwap {
+		critSwapExit = critSwap - 1
+	}
+
+	ramWarn := p.RAMWarningAvailPct
+	if ramWarn < 1 || ramWarn > 98 {
+		ramWarn = 15
+	}
+	ramCrit := p.RAMCriticalAvailPct
+	if ramCrit < 1 || ramCrit >= ramWarn {
+		ramCrit = max(1, ramWarn-1)
+	}
+	ramWarnExit := min(99.0, ramWarn+5.0)
+	ramCritExit := min(ramWarnExit-0.5, ramCrit+4.0)
+	if ramCritExit <= ramCrit {
+		ramCritExit = min(ramWarnExit, ramCrit+(ramWarn-ramCrit)/2)
+	}
+
+	uWarn := uint64(warnSwap)
+	uWarnExit := uint64(max(warnSwapExit, 0))
+	uCrit := uint64(critSwap)
+	uCritExit := uint64(max(critSwapExit, 0))
+	return &wire.HostMemoryPressurePolicy{
+		StaggerEnabled:          p.StaggerEnabled,
+		SwapWarningBytes:        &uWarn,
+		SwapWarningExitBytes:    &uWarnExit,
+		SwapCriticalBytes:       &uCrit,
+		SwapCriticalExitBytes:   &uCritExit,
+		RamWarningAvailPct:      &ramWarn,
+		RamWarningExitAvailPct:  &ramWarnExit,
+		RamCriticalAvailPct:     &ramCrit,
+		RamCriticalExitAvailPct: &ramCritExit,
+	}
+}
+
+// NotifyHeartbeat wakes the active heartbeat loop (non-blocking) so live
+// policy changes reach the Agent Service immediately.
+func (d *Daemon) NotifyHeartbeat() {
+	if d == nil || d.heartbeatNotify == nil {
+		return
+	}
+	select {
+	case d.heartbeatNotify <- struct{}{}:
+	default:
+	}
 }
 
 // CurrentMemoryPressurePolicy returns the active memory pressure thresholds.

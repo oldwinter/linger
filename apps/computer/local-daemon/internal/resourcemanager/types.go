@@ -62,6 +62,20 @@ type ActiveOperation struct {
 	QueueWaitMs uint64
 }
 
+// LiveResident describes any live provider resident process (either parked idle
+// or currently leased to an active Operation).
+type LiveResident struct {
+	PID          int
+	Provider     string
+	AgentID      string
+	ContextKey   string
+	LineageOpID  string
+	ConsumerOpID string
+	RuntimeHome  string
+	Parked       bool
+	Prestart     bool
+}
+
 // LoadedModel describes a loaded local LLM, speech, or TTS model engine.
 type LoadedModel struct {
 	ModelID     string `json:"model_id"`
@@ -73,35 +87,52 @@ type LoadedModel struct {
 	CanUnload   bool   `json:"can_unload"`
 }
 
+// ModelUnloadReport summarizes a safe idle model unload execution.
+type ModelUnloadReport struct {
+	Requested      int
+	Confirmed      int
+	SkippedBusy    int
+	Failed         int
+	ReclaimedBytes int64
+	Failures       []ActionFailure
+}
+
 // HostMemoryPolicyHook applies pressure policy updates to the running Daemon.
 type HostMemoryPolicyHook func(staggerEnabled bool, swapWarnBytes, swapCritBytes int64, ramWarnPct, ramCritPct float64)
 
 // Dependencies wires Resource Manager to the enclosing Daemon and OS hooks.
 type Dependencies struct {
-	StateDirectory        string
-	DaemonPID             int
-	DaemonInstanceID      string
-	SampleHostMemory      func() rmtel.HostMemorySnapshot
-	SampleHostExtras      func() hostExtras
-	ActiveOperations      func() []ActiveOperation
-	IsRecentlyFinishedOp  func(opID string, now time.Time, grace time.Duration) bool
-	CancelOperation       func(opID, reason string) (bool, rmproc.ReapReport, error)
-	LoadedModels          func() []LoadedModel
-	UnloadIdleModels      func(ctx context.Context, modelID string) (int, int64, error)
-	EvictIdleResidents    func(reason string) (int, error)
-	ParkedResidentCount   func() int
-	ParkedResidentOpIDs   func() map[string]bool
-	ParkedResidentHomes   func() []string
-	ApplyChildGuardPolicy func(mode string)
-	ApplyResidentTTL      func(ttl time.Duration)
-	ApplyResidentCap      func(limit int)
-	ApplyPressurePolicy   HostMemoryPolicyHook
-	ScanHostProcesses     func() ([]rawOSProcess, error)
-	ReapStaleOrphans      func(currentInstance string, currentPID int, taskWorkspacesRoot string) rmproc.ReapReport
-	VerifyProcessIdentity func(pid int, startTimeNS int64) bool
-	SignalProcess         func(pid int, force bool) error
-	SignalProcessGroup    func(pgid int, force bool) error
-	Now                   func() time.Time
+	StateDirectory             string
+	DaemonPID                  int
+	DaemonInstanceID           string
+	SampleHostMemory           func() rmtel.HostMemorySnapshot
+	SampleHostExtras           func() hostExtras
+	ActiveOperations           func() []ActiveOperation
+	IsRecentlyFinishedOp       func(opID string, now time.Time, grace time.Duration) bool
+	CancelOperation            func(opID, reason string) (bool, rmproc.ReapReport, error)
+	LoadedModels               func() []LoadedModel
+	UnloadIdleModels           func(ctx context.Context, modelID string) (int, int64, error)
+	UnloadIdleModelsDetailed   func(ctx context.Context, modelID string) ModelUnloadReport
+	EvictIdleResidents         func(reason string) (int, error)
+	EvictIdleResidentsDetailed func(reason string) (requested int, confirmed int, err error)
+	ParkedResidentCount        func() int
+	ParkedResidentOpIDs        func() map[string]bool
+	ParkedResidentHomes        func() []string
+	LiveResidents              func() []LiveResident
+	TrackedLineageEntries      func() []rmproc.TrackedLineageEntry
+	ResolveDefaultChildGuard   func() string
+	ApplyChildGuardPolicy      func(mode string)
+	ApplyResidentTTL           func(ttl time.Duration)
+	ApplyResidentCap           func(limit int)
+	ApplyPressurePolicy        HostMemoryPolicyHook
+	ScanHostProcesses          func() ([]rawOSProcess, error)
+	ReapStaleOrphans           func(currentInstance string, currentPID int, taskWorkspacesRoot string) rmproc.ReapReport
+	IsPIDAlive                 func(pid int) bool
+	VerifyProcessIdentity      func(pid int, startTimeNS int64) bool
+	SignalProcess              func(pid int, force bool) error
+	SignalVerifiedProcess      func(pid int, startTimeNS int64, force bool) error
+	SignalProcessGroup         func(pgid int, force bool) error
+	Now                        func() time.Time
 }
 
 type hostExtras struct {
@@ -186,16 +217,27 @@ type TaskResourceEntry struct {
 	Staggered          bool    `json:"staggered"`
 }
 
+// PIDMetric reports live OS memory and CPU usage for a requested same-UID PID
+// (such as a local core service managed outside the daemon tree).
+type PIDMetric struct {
+	PID         int     `json:"pid"`
+	StartTimeNS int64   `json:"start_time_ns,string"`
+	MemoryBytes int64   `json:"memory_bytes"`
+	CPUPct      float64 `json:"cpu_pct"`
+	ElapsedMs   int64   `json:"elapsed_ms"`
+}
+
 // ProcessNode represents one attributed LingerX-owned OS process in the tree.
 type ProcessNode struct {
 	PID                int           `json:"pid"`
 	PPID               int           `json:"ppid"`
 	PGID               int           `json:"pgid"`
-	StartTimeNS        int64         `json:"start_time_ns"`
+	StartTimeNS        int64         `json:"start_time_ns,string"`
 	Name               string        `json:"name"`
 	Role               string        `json:"role"`
 	Category           string        `json:"category"`
 	AttributionTier    int           `json:"attribution_tier"`
+	OwnershipSource    string        `json:"ownership_source,omitempty"`
 	CommandSummary     string        `json:"command_summary"`
 	OperationID        string        `json:"operation_id,omitempty"`
 	AgentID            string        `json:"agent_id,omitempty"`
@@ -213,14 +255,15 @@ type ProcessNode struct {
 
 // ResourceSnapshot is returned by GET /v1/resources/snapshot on demand.
 type ResourceSnapshot struct {
-	SampledAtMs int64               `json:"sampled_at_ms"`
-	Host        HostMetrics         `json:"host"`
-	Summary     SnapshotSummary     `json:"summary"`
-	Groups      []ResourceGroup     `json:"groups"`
-	Tasks       []TaskResourceEntry `json:"tasks"`
-	Models      []LoadedModel       `json:"models"`
-	Processes   []ProcessNode       `json:"processes"`
-	Policy      ResourcePolicy      `json:"policy"`
+	SampledAtMs     int64                `json:"sampled_at_ms"`
+	Host            HostMetrics          `json:"host"`
+	Summary         SnapshotSummary      `json:"summary"`
+	Groups          []ResourceGroup      `json:"groups"`
+	Tasks           []TaskResourceEntry  `json:"tasks"`
+	Models          []LoadedModel        `json:"models"`
+	Processes       []ProcessNode        `json:"processes"`
+	Policy          ResourcePolicy       `json:"policy"`
+	ExtraPIDMetrics map[string]PIDMetric `json:"extra_pid_metrics,omitempty"`
 }
 
 // ResourcePolicy stores user-tunable Phase 1 + Phase 2 governance knobs.
@@ -234,6 +277,7 @@ type ResourcePolicy struct {
 	ResidentIdleTTLMinutes int     `json:"resident_idle_ttl_minutes"`
 	SharedResidentIdleCap  int     `json:"shared_resident_idle_cap"`
 	UpdatedAtMs            int64   `json:"updated_at_ms"`
+	PolicySource           string  `json:"policy_source,omitempty"` // "default" | "env" | "file"
 }
 
 // ActionRequest configures POST /v1/resources/actions.
@@ -241,20 +285,34 @@ type ActionRequest struct {
 	Action      string `json:"action"`
 	OperationID string `json:"operation_id,omitempty"`
 	PID         int    `json:"pid,omitempty"`
-	StartTimeNS int64  `json:"start_time_ns,omitempty"`
+	StartTimeNS int64  `json:"start_time_ns,string,omitempty"`
 	ModelID     string `json:"model_id,omitempty"`
+}
+
+// ActionFailure details why one target failed inside an action execution.
+type ActionFailure struct {
+	Target string `json:"target,omitempty"`
+	Code   string `json:"code"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // ActionResult reports the outcome of POST /v1/resources/actions.
 type ActionResult struct {
-	OK                     bool   `json:"ok"`
-	Action                 string `json:"action"`
-	AffectedCount          int    `json:"affected_count"`
-	ReclaimedBytesEstimate int64  `json:"reclaimed_bytes_estimate"`
-	OrphansReaped          int    `json:"orphans_reaped,omitempty"`
-	ResidentsEvicted       int    `json:"residents_evicted,omitempty"`
-	ModelsUnloaded         int    `json:"models_unloaded,omitempty"`
-	Message                string `json:"message,omitempty"`
+	OK                     bool            `json:"ok"`
+	Partial                bool            `json:"partial,omitempty"`
+	Action                 string          `json:"action"`
+	RequestedCount         int             `json:"requested_count"`
+	ConfirmedCount         int             `json:"confirmed_count"`
+	FailedCount            int             `json:"failed_count"`
+	AffectedCount          int             `json:"affected_count"`
+	ReclaimedBytesEstimate int64           `json:"reclaimed_bytes_estimate"`
+	OrphansReaped          int             `json:"orphans_reaped,omitempty"`
+	ResidentsEvicted       int             `json:"residents_evicted,omitempty"`
+	ModelsUnloaded         int             `json:"models_unloaded,omitempty"`
+	MessageKey             string          `json:"message_key,omitempty"`
+	Message                string          `json:"message,omitempty"`
+	ErrorCode              string          `json:"error_code,omitempty"`
+	Failures               []ActionFailure `json:"failures,omitempty"`
 }
 
 type rawOSProcess struct {
@@ -263,6 +321,7 @@ type rawOSProcess struct {
 	PGID        int
 	UID         uint32
 	StartTimeNS int64
+	StartToken  string
 	Name        string
 	ExecPath    string
 	Args        []string

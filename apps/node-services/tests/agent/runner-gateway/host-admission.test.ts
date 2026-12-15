@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   HOST_SWAP_CRITICAL_BYTES,
   HOST_SWAP_NORMAL_EXIT_BYTES,
   HOST_SWAP_WARNING_BYTES,
   HostAdmissionController,
+  observeHostHeartbeat,
 } from "../../../src/agent/runner-gateway/host-admission.js";
 import { ModelQueue } from "../../../src/agent/runner-gateway/model-queue.js";
 import { runPriorities } from "../../../src/model-tasks.js";
@@ -371,5 +372,133 @@ describe("ModelQueue with HostAdmissionController", () => {
     const task2 = await task2Promise;
     expect(task2Admitted).toBe(true);
     task2.release({ outcome: "completed" });
+  });
+
+  it("disables staggering immediately when heartbeat policy sets staggerEnabled=false even under high swap", () => {
+    let now = 5_000;
+    const controller = new HostAdmissionController(() => now);
+    const refreshComputer = vi.fn();
+
+    // First enter critical pressure with default thresholds (8 GiB swap).
+    observeHostHeartbeat(
+      {
+        hostAdmission: () => controller,
+        queue: () => ({ refreshComputer }),
+      },
+      "comp-policy",
+      {
+        host_memory_pressure: "critical",
+        host_swap_used_bytes: 10 * GIB,
+        host_ram_total_bytes: TOTAL_24G,
+        host_ram_available_bytes: 1.5 * GIB,
+      },
+    );
+    expect(controller.effectiveTier("comp-policy", now)).toBe("critical");
+
+    // User turns off pressure_stagger_enabled in Resource Manager while swap is still 10 GiB.
+    now += 2_000;
+    observeHostHeartbeat(
+      {
+        hostAdmission: () => controller,
+        queue: () => ({ refreshComputer }),
+      },
+      "comp-policy",
+      {
+        host_memory_pressure: "critical",
+        host_swap_used_bytes: 10 * GIB,
+        host_ram_total_bytes: TOTAL_24G,
+        host_ram_available_bytes: 1.5 * GIB,
+        host_memory_pressure_policy: {
+          stagger_enabled: false,
+          swap_warning_bytes: 4 * GIB,
+          swap_critical_bytes: 8 * GIB,
+          ram_warning_avail_pct: 15,
+          ram_critical_avail_pct: 8,
+        },
+      },
+    );
+
+    expect(controller.effectiveTier("comp-policy", now)).toBe("normal");
+    expect(refreshComputer).toHaveBeenCalledWith("comp-policy");
+    expect(
+      controller.canAdmit(
+        "comp-policy",
+        { kind: "task", priority: runPriorities.task, isResume: false },
+        { active: 6, suspended: 2, activeInteractive: 0 },
+        now,
+      ),
+    ).toEqual({ allowed: true });
+  });
+
+  it("applies custom heartbeat policy thresholds while preserving legacy defaults when omitted", () => {
+    let now = 10_000;
+    const controller = new HostAdmissionController(() => now);
+    const customPolicy = {
+      staggerEnabled: true,
+      swapWarningBytes: 10 * GIB,
+      swapWarningExitBytes: 7.5 * GIB,
+      swapCriticalBytes: 16 * GIB,
+      swapCriticalExitBytes: 12 * GIB,
+      ramWarningAvailPct: 10,
+      ramWarningExitAvailPct: 15,
+      ramCriticalAvailPct: 5,
+      ramCriticalExitAvailPct: 9,
+    } as const;
+
+    // 8 GiB swap would trigger default critical, but stays normal under custom 10/16 GiB thresholds.
+    controller.observeHeartbeat(
+      "comp-custom",
+      {
+        pressure: "normal",
+        swapUsedBytes: 8 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 4 * GIB, // 16.7% > 10%
+        policy: customPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-custom", now)).toBe("normal");
+
+    // 11 GiB enters warning, 16 GiB enters critical.
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-custom",
+      {
+        pressure: "normal",
+        swapUsedBytes: 11 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 4 * GIB,
+        policy: customPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-custom", now)).toBe("warning");
+
+    now += 2_000;
+    controller.observeHeartbeat(
+      "comp-custom",
+      {
+        pressure: "normal",
+        swapUsedBytes: 16 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 4 * GIB,
+        policy: customPolicy,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-custom", now)).toBe("critical");
+
+    // Legacy daemon without policy still hits critical at 8 GiB swap.
+    controller.observeHeartbeat(
+      "comp-legacy",
+      {
+        pressure: "normal",
+        swapUsedBytes: 8 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 8 * GIB,
+      },
+      now,
+    );
+    expect(controller.effectiveTier("comp-legacy", now)).toBe("critical");
   });
 });

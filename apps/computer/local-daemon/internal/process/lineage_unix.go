@@ -36,7 +36,7 @@ func reapOperationLineagePlatform(opID, worktreePath string) ReapReport {
 			ownerInst := p.envValue(EnvDaemonInstance)
 			ownerPID, _ := strconv.Atoi(p.envValue(EnvDaemonPID))
 			if ownerInst != "" && ownerInst != currentInstance && ownerPID > 1 && ownerPID != selfPID {
-				if ownerProc, alive := byPID[ownerPID]; alive && ownerProc.PID == ownerPID {
+				if isProcessAliveInHost(ownerPID, byPID) {
 					skipped++
 					continue
 				}
@@ -201,13 +201,10 @@ func reapStaleOrphansPlatform(currentInstance string, currentPID int, taskWorksp
 				}
 				continue
 			}
-
-			// Untagged historical orphan fallback: strictly require PPID == 1,
-			// no other live daemon instance, and explicit placement inside
-			// <taskWorkspacesRoot>/.../workitem_*/wt.
-			if p.PPID == 1 && len(otherLiveDaemons) == 0 && processTargetsManagedWorktree(p, taskWorkspacesRoot) {
-				matched[p.PID] = p
-			}
+			// Path-only correlation without explicit LINGERX_MANAGED=1 or a verified
+			// lineage registry record does NOT prove LingerX ownership (could be a
+			// user editor/terminal opened inside task-workspaces/) and must never be
+			// reaped automatically.
 		}
 		// Match persisted PID+StartToken registry entries left behind by dead
 		// daemon instances (survives macOS SIP envp stripping across restarts).
@@ -285,7 +282,7 @@ func isProcessAliveInHost(pid int, byPID map[int]lineageProcessInfo) bool {
 		return true
 	}
 	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	return !errors.Is(err, syscall.ESRCH)
 }
 
 func buildAncestors(selfPID int, byPID map[int]lineageProcessInfo) map[int]bool {
@@ -383,6 +380,10 @@ func runLineageReap(selector lineageSelector) ReapReport {
 		for pid, info := range survivors {
 			if verifyProcessIdentity(pid, info.StartToken) {
 				report.Remaining++
+				report.Survivors = append(report.Survivors, ReapSurvivor{
+					PID:        pid,
+					StartToken: info.StartToken,
+				})
 			}
 		}
 	}

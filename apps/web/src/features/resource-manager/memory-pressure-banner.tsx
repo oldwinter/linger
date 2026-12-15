@@ -42,6 +42,7 @@ export function MemoryPressureBanner({
   });
   const [dismissedAt, setDismissedAt] = useState<number>(0);
   const [relieving, setRelieving] = useState(false);
+  const [reliefFailed, setReliefFailed] = useState(false);
 
   if (onResourcesView || !available || !api || !health) return null;
 
@@ -57,9 +58,15 @@ export function MemoryPressureBanner({
   async function handleRelief() {
     if (!api) return;
     setRelieving(true);
+    setReliefFailed(false);
     try {
-      await api.runAction({ action: "one_click_relief" });
+      const res = await api.runAction({ action: "one_click_relief" });
+      if (!res.ok) {
+        setReliefFailed(true);
+      }
       await refresh();
+    } catch {
+      setReliefFailed(true);
     } finally {
       setRelieving(false);
     }
@@ -77,15 +84,17 @@ export function MemoryPressureBanner({
       <div className="flex min-w-0 items-center gap-2">
         <Icon icon={Alert02Icon} size={14} />
         <span className="min-w-0 truncate tabular-nums">
-          {showCritical
-            ? t(m.bannerCriticalText, {
-                used: formatShortGigabytes(health.hostRamUsedBytes),
-                total: formatShortGigabytes(health.hostRamTotalBytes),
-              })
-            : t(m.bannerOrphanText, {
-                count: health.knownOrphanCount,
-                size: formatResourceMemory(health.knownOrphanBytes),
-              })}
+          {reliefFailed
+            ? t(m.actionFailed)
+            : showCritical
+              ? t(m.bannerCriticalText, {
+                  used: formatShortGigabytes(health.hostRamUsedBytes),
+                  total: formatShortGigabytes(health.hostRamTotalBytes),
+                })
+              : t(m.bannerOrphanText, {
+                  count: health.knownOrphanCount,
+                  size: formatResourceMemory(health.knownOrphanBytes),
+                })}
         </span>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">

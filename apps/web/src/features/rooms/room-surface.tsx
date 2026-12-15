@@ -146,11 +146,8 @@ import {
 import { useRoomBtwCabin } from "./side-chat/use-room-btw-cabin";
 import { useSideChatShortcut } from "./side-chat/side-chat-shortcut";
 import { steerRunPath } from "./steer-run";
+import { RoomResourceCapsule } from "@/features/resource-manager/shell-topbar-capsules";
 import { useRoomActivity } from "./use-room-activity";
-
-const LazyRoomResourceCapsule = lazy(
-  () => import("@/features/resource-manager/resource-health-capsule"),
-);
 
 // Share the after-chat warmup and immediate-open import. A warmed module renders
 // directly, avoiding React.lazy's first-render Suspense delay.
@@ -1386,9 +1383,7 @@ function RoomHeader({
           compact ? "gap-1" : "gap-3",
         )}
       >
-        <Suspense fallback={null}>
-          <LazyRoomResourceCapsule compact={compact} tenantId={tenantId} />
-        </Suspense>
+        <RoomResourceCapsule compact={compact} tenantId={tenantId} />
         {!simple && showHeaderSideChatButton ? (
           <SideChatHeaderButton
             compact={compact}

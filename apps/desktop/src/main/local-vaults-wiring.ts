@@ -16,6 +16,10 @@ import type { DesktopCoreServiceRestartId } from "../shared/resource-manager-api
 import type { DesktopAboutHost } from "./desktop-ipc.js";
 import type { DesktopLocalVaultsIpcHost } from "./desktop-ipc-local-vaults.js";
 import {
+  executeRestartCoreService,
+  type RestartCoreServiceHost,
+} from "./local-server-restart.js";
+import {
   LocalVaultsBridge,
   createDaemonControlRequester,
   openObsidianUriOnLinux,
@@ -170,12 +174,9 @@ export function createDesktopLocalVaultsHost(options: {
   };
   readonly resourceDeps?: {
     readonly daemon?: { rotateToExpectedBinaryNow: () => Promise<void> };
-    readonly localServer?: {
-      readonly home: string;
-      stopServices: (
-        services: readonly ("teamhub" | "node-services" | "web")[],
-      ) => Promise<void>;
-      switchToLocalServer: () => Promise<string>;
+    readonly localServer?: RestartCoreServiceHost;
+    readonly bundleStore?: {
+      readCurrent: () => Promise<{ readonly appVersion?: string } | undefined>;
     };
     readonly tray?: {
       setResourceManager?: (bridge: ResourceManagerBridge) => void;
@@ -249,6 +250,10 @@ export function createDesktopLocalVaultsHost(options: {
     requestDaemon,
     getAppMetrics: () => electronApp.getAppMetrics?.() ?? [],
     resolveLocalServerHome: () => options.resourceDeps?.localServer?.home,
+    resolveDiagnosticHomes: () =>
+      [options.home, options.resourceDeps?.localServer?.home].filter(
+        (entry): entry is string => Boolean(entry),
+      ),
     restartCoreService: async (serviceId: DesktopCoreServiceRestartId) => {
       if (serviceId === "computer-daemon") {
         await options.resourceDeps?.daemon?.rotateToExpectedBinaryNow();
@@ -258,8 +263,15 @@ export function createDesktopLocalVaultsHost(options: {
       if (!localServer) {
         throw new Error("Local server manager is unavailable");
       }
-      await localServer.stopServices([serviceId]);
-      await localServer.switchToLocalServer();
+      const activeRelease = (
+        await options.resourceDeps?.bundleStore
+          ?.readCurrent()
+          .catch(() => undefined)
+      )?.appVersion;
+      await executeRestartCoreService(serviceId, localServer, {
+        ...(activeRelease ? { targetRelease: activeRelease } : {}),
+        log: options.log,
+      });
     },
     saveExportFile: async (defaultFilename, content) => {
       const defaultDir = electronApp.getPath("downloads");

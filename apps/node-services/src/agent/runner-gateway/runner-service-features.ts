@@ -58,6 +58,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "local_health_tuning",
     "host_memory_pressure",
     "runtime_identity_diagnostics",
+    "host_memory_pressure_policy",
   ];
 
 export function buildWelcomeServiceFeatures(

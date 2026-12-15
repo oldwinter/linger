@@ -118,6 +118,56 @@ func ExtractWorkitemID(candidates ...string) string {
 	return ""
 }
 
+// OwnershipSource identifies how LingerX established association with a process.
+// Only OwnershipManagedEnv, OwnershipNativeLease, and OwnershipDaemonDescendant
+// constitute killable ownership; OwnershipPathHint and OwnershipPGIDHint are
+// display-only and MUST NOT be killed or auto-reaped.
+type OwnershipSource string
+
+// OwnershipSource values distinguishing killable LingerX ownership from
+// display-only correlation hints.
+const (
+	OwnershipNone             OwnershipSource = ""
+	OwnershipManagedEnv       OwnershipSource = "managed_env"
+	OwnershipNativeLease      OwnershipSource = "native_lease"
+	OwnershipDaemonDescendant OwnershipSource = "daemon_descendant"
+	OwnershipPGIDHint         OwnershipSource = "pgid_hint"
+	OwnershipPathHint         OwnershipSource = "path_hint"
+)
+
+// IsKillableOwnership reports whether source proves explicit LingerX-managed
+// ownership rather than display-only path or process-group correlation.
+func IsKillableOwnership(source OwnershipSource) bool {
+	switch source {
+	case OwnershipManagedEnv, OwnershipNativeLease, OwnershipDaemonDescendant:
+		return true
+	default:
+		return false
+	}
+}
+
+// TrackedLineageEntry exposes a persisted PID+StartToken ownership record from
+// the daemon lineage registry (surviving macOS SIP envp stripping).
+type TrackedLineageEntry struct {
+	PID            int
+	StartToken     string
+	OperationID    string
+	DaemonInstance string
+	DaemonPID      int
+}
+
+// SnapshotTrackedLineageEntries returns a point-in-time snapshot of tracked
+// LingerX process lineage entries.
+func SnapshotTrackedLineageEntries() []TrackedLineageEntry {
+	return snapshotTrackedLineageEntriesPlatform()
+}
+
+// ReapSurvivor identifies a target process that remained alive after reaping.
+type ReapSurvivor struct {
+	PID        int
+	StartToken string
+}
+
 // ReapReport summarizes the outcome of a lineage or orphan reaping pass.
 type ReapReport struct {
 	Matched   int
@@ -125,6 +175,7 @@ type ReapReport struct {
 	Killed    int
 	Skipped   int
 	Remaining int
+	Survivors []ReapSurvivor
 }
 
 type lineageProcessInfo struct {
@@ -344,30 +395,6 @@ func hasWorkitemWtSegment(relPath string) bool {
 	parts := strings.Split(filepath.ToSlash(relPath), "/")
 	for i := 0; i+1 < len(parts); i++ {
 		if strings.HasPrefix(parts[i], "workitem_") && len(parts[i]) > len("workitem_") && parts[i+1] == "wt" {
-			return true
-		}
-	}
-	return false
-}
-
-func processTargetsManagedWorktree(p lineageProcessInfo, taskWorkspacesRoot string) bool {
-	if taskWorkspacesRoot == "" {
-		return false
-	}
-	if isManagedWorktreePath(p.CWD, taskWorkspacesRoot) {
-		return true
-	}
-	if isManagedWorktreePath(p.envValue("PWD"), taskWorkspacesRoot) {
-		return true
-	}
-	if isManagedWorktreePath(p.ExecPath, taskWorkspacesRoot) {
-		return true
-	}
-	for _, arg := range p.Args {
-		if isManagedWorktreePath(arg, taskWorkspacesRoot) {
-			return true
-		}
-		if _, rhs, ok := strings.Cut(arg, "="); ok && isManagedWorktreePath(rhs, taskWorkspacesRoot) {
 			return true
 		}
 	}

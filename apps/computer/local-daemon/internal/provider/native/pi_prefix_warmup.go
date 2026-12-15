@@ -162,6 +162,7 @@ func warmupPiPrefixCore(
 	proc.strataPinActive = strataPinActive
 	proc.providerEndpoints = piLoadProviderEndpoints(piAgentDirFromEnv(childEnvironment(env)))
 	proc.res.bind(dir, profile)
+	proc.res.bindProcess(proc.pid, "pi", proc.alive)
 	proc.run()
 	defer func() {
 		if proc.stop() {

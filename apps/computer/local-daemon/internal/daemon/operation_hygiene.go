@@ -13,7 +13,19 @@ import (
 var (
 	recentlyFinishedOpsMu sync.Mutex
 	recentlyFinishedOps   = map[string]time.Time{}
+
+	operationHygieneObserverMu sync.RWMutex
+	operationHygieneObserver   func(opID string, report opproc.ReapReport)
 )
+
+// SetOperationHygieneObserver registers a callback notified after an operation
+// finishes its lineage hygiene sweep so Resource Manager can track surviving
+// orphans without performing full-host process scans on health checks.
+func SetOperationHygieneObserver(fn func(opID string, report opproc.ReapReport)) {
+	operationHygieneObserverMu.Lock()
+	operationHygieneObserver = fn
+	operationHygieneObserverMu.Unlock()
+}
 
 // RecordRecentlyFinishedOperation remembers when opID finished so Resource
 // Manager orphan attribution respects the 5-second settlement grace window.
@@ -62,7 +74,8 @@ func reapFinishedOperationLineage(operationID string, spec opprov.OperationSpec)
 	if spec.WorktreeIsolation != nil && spec.WorktreeIsolation.Path != "" {
 		worktreePath = spec.WorktreeIsolation.Path
 	}
-	if report := opproc.ReapOperationLineage(operationID, worktreePath); report.Matched > 0 {
+	report := opproc.ReapOperationLineage(operationID, worktreePath)
+	if report.Matched > 0 {
 		slog.Info("runner.operation.lineage_reaped",
 			"operation_id", operationID,
 			"matched", report.Matched,
@@ -70,5 +83,11 @@ func reapFinishedOperationLineage(operationID string, spec opprov.OperationSpec)
 			"killed", report.Killed,
 			"remaining", report.Remaining,
 		)
+	}
+	operationHygieneObserverMu.RLock()
+	observer := operationHygieneObserver
+	operationHygieneObserverMu.RUnlock()
+	if observer != nil && report.Remaining > 0 {
+		observer(operationID, report)
 	}
 }

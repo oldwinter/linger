@@ -14,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	linproc "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	lintel "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 )
@@ -114,6 +116,7 @@ func scanHostProcessesPlatform() ([]rawOSProcess, error) {
 			PGID:        parsed.pgid,
 			UID:         st.Uid,
 			StartTimeNS: linuxStartTicksToNS(parsed.startTicks),
+			StartToken:  strconv.FormatUint(parsed.startTicks, 10),
 			Name:        parsed.name,
 			MemoryBytes: readLinuxProcMemory(dir, pageSize),
 			CPUTimeNS:   (parsed.utimeTicks + parsed.stimeTicks) * (1_000_000_000 / linuxClockTickHz),
@@ -247,6 +250,43 @@ func parseLinuxTrackedEnv(raw []byte) map[string]string {
 	return env
 }
 
+func isPIDAlivePlatform(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return !errors.Is(err, syscall.ESRCH)
+}
+
+func lookupSingleProcessBasicPlatform(pid int) (int64, int64, bool) {
+	if pid <= 1 {
+		return 0, 0, false
+	}
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return 0, 0, false
+	}
+	st, okStat := fi.Sys().(*syscall.Stat_t)
+	if !okStat || st.Uid != uint32(os.Getuid()) {
+		return 0, 0, false
+	}
+	statRaw, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return 0, 0, false
+	}
+	parsed, okParsed := parseLinuxStatFields(string(statRaw))
+	if !okParsed || parsed.state == "Z" || parsed.state == "X" {
+		return 0, 0, false
+	}
+	startNS := linuxStartTicksToNS(parsed.startTicks)
+	if startNS <= 0 {
+		return 0, 0, false
+	}
+	pageSize := int64(max(os.Getpagesize(), 4096))
+	return startNS, readLinuxProcMemory(dir, pageSize), true
+}
+
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	if pid <= 1 || expectedStartNS <= 0 {
 		return false
@@ -269,6 +309,42 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 		return false
 	}
 	return linuxStartTicksToNS(parsed.startTicks) == expectedStartNS
+}
+
+func signalVerifiedProcessPlatform(pid int, startNS int64, force bool) error {
+	if pid <= 1 || startNS <= 0 {
+		return errors.New("refusing to signal invalid pid or start time")
+	}
+	sig := unix.SIGTERM
+	if force {
+		sig = unix.SIGKILL
+	}
+	// Prefer Linux pidfd_open + pidfd_send_signal to eliminate PID-reuse TOCTOU.
+	pidfd, openErr := unix.PidfdOpen(pid, 0)
+	if openErr == nil {
+		defer func() { _ = unix.Close(pidfd) }()
+		// Verify UID, non-zombie, and birth-time while pidfd pins the task.
+		if !verifyProcessIdentityPlatform(pid, startNS) {
+			return ErrIdentityMismatch
+		}
+		err := unix.PidfdSendSignal(pidfd, sig, nil, 0)
+		if errors.Is(err, unix.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	if errors.Is(openErr, unix.ESRCH) {
+		return nil
+	}
+	// Fallback when kernel lacks pidfd_open (ENOSYS/EOPNOTSUPP): re-verify
+	// identity immediately before signaling.
+	if errors.Is(openErr, unix.ENOSYS) || errors.Is(openErr, unix.EOPNOTSUPP) {
+		if !verifyProcessIdentityPlatform(pid, startNS) {
+			return ErrIdentityMismatch
+		}
+		return signalProcessPlatform(pid, force)
+	}
+	return openErr
 }
 
 func signalProcessPlatform(pid int, force bool) error {

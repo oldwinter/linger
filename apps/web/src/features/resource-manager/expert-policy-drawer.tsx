@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -8,6 +8,8 @@ import { cn } from "@/lib/cn";
 
 import {
   DEFAULT_RESOURCE_POLICY,
+  normalizeResourcePolicy,
+  policyFingerprint,
   resourceStatusToneClass,
   type ChildResourceGuardMode,
   type ResourcePolicy,
@@ -22,6 +24,35 @@ export interface ExpertPolicyDrawerProps {
   readonly policy: ResourcePolicy;
 }
 
+function isPolicyWithinBounds(policy: ResourcePolicy): boolean {
+  if (
+    !Number.isFinite(policy.swapWarningGb) ||
+    !Number.isFinite(policy.swapCriticalGb) ||
+    !Number.isFinite(policy.ramWarningAvailPct) ||
+    !Number.isFinite(policy.ramCriticalAvailPct) ||
+    !Number.isFinite(policy.residentIdleTtlMinutes) ||
+    !Number.isFinite(policy.sharedResidentIdleCap)
+  ) {
+    return false;
+  }
+  return (
+    policy.swapWarningGb >= 0.5 &&
+    policy.swapWarningGb <= 64 &&
+    policy.swapCriticalGb >= 1 &&
+    policy.swapCriticalGb <= 128 &&
+    policy.swapCriticalGb > policy.swapWarningGb &&
+    policy.ramWarningAvailPct >= 5 &&
+    policy.ramWarningAvailPct <= 60 &&
+    policy.ramCriticalAvailPct >= 2 &&
+    policy.ramCriticalAvailPct <= 59 &&
+    policy.ramCriticalAvailPct < policy.ramWarningAvailPct &&
+    policy.residentIdleTtlMinutes >= 1 &&
+    policy.residentIdleTtlMinutes <= 120 &&
+    policy.sharedResidentIdleCap >= 0 &&
+    policy.sharedResidentIdleCap <= 16
+  );
+}
+
 export function ExpertPolicyDrawer({
   busy,
   onClose,
@@ -30,34 +61,67 @@ export function ExpertPolicyDrawer({
   policy,
 }: ExpertPolicyDrawerProps) {
   const t = useT();
-  const [draft, setDraft] = useState<ResourcePolicy>(policy);
+  const [draft, setDraft] = useState<ResourcePolicy>(() =>
+    normalizeResourcePolicy(policy),
+  );
+  const [baseFingerprint, setBaseFingerprint] = useState<string>(() =>
+    policyFingerprint(policy),
+  );
+  const [externalUpdateAvailable, setExternalUpdateAvailable] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const isDirty = policyFingerprint(draft) !== baseFingerprint;
 
   useEffect(() => {
-    if (open) {
-      setDraft(policy);
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const incomingFp = policyFingerprint(policy);
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setBaseFingerprint(incomingFp);
+      setDraft(normalizeResourcePolicy(policy));
+      setExternalUpdateAvailable(false);
       setValidationError(null);
       setSavedNotice(null);
+      return;
     }
-  }, [open, policy]);
+    // Drawer is already open: ignore routine 2s polls carrying the same policy.
+    if (incomingFp === baseFingerprint) {
+      return;
+    }
+    if (!isDirty) {
+      setBaseFingerprint(incomingFp);
+      setDraft(normalizeResourcePolicy(policy));
+      setExternalUpdateAvailable(false);
+      return;
+    }
+    setExternalUpdateAvailable(true);
+  }, [baseFingerprint, isDirty, open, policy]);
+
+  function updateDraft(updater: (prev: ResourcePolicy) => ResourcePolicy) {
+    setDraft((prev) => updater(prev));
+    setValidationError(null);
+    setSavedNotice(null);
+  }
 
   async function handleSubmit() {
-    if (
-      draft.swapCriticalGb <= draft.swapWarningGb ||
-      draft.ramCriticalAvailPct >= draft.ramWarningAvailPct
-    ) {
+    const normalized = normalizeResourcePolicy(draft);
+    if (!isPolicyWithinBounds(normalized)) {
       setValidationError(t(m.policyValidationError));
       return;
     }
     setValidationError(null);
     try {
-      await onSave(draft);
+      await onSave(normalized);
+      setBaseFingerprint(policyFingerprint(normalized));
+      setDraft(normalized);
+      setExternalUpdateAvailable(false);
       setSavedNotice(t(m.policySaved));
-    } catch (err) {
-      setValidationError(
-        err instanceof Error ? err.message : t(m.actionFailed),
-      );
+    } catch {
+      setValidationError(t(m.actionFailed));
     }
   }
 
@@ -70,7 +134,8 @@ export function ExpertPolicyDrawer({
             data-voice-risk="confirm"
             disabled={busy}
             onClick={() => {
-              setDraft(DEFAULT_RESOURCE_POLICY);
+              const reset = normalizeResourcePolicy(DEFAULT_RESOURCE_POLICY);
+              setDraft(reset);
               setValidationError(null);
               setSavedNotice(null);
             }}
@@ -110,6 +175,32 @@ export function ExpertPolicyDrawer({
         className="flex flex-col gap-4 px-5 py-4"
         data-testid="expert-policy-drawer"
       >
+        {externalUpdateAvailable ? (
+          <div
+            className={cn(
+              "flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3 py-2 text-xs",
+              resourceStatusToneClass("warning"),
+            )}
+            data-testid="policy-external-update-banner"
+            role="status"
+          >
+            <span>{t(m.policyExternalUpdateNotice)}</span>
+            <Button
+              data-testid="policy-reload-latest"
+              onClick={() => {
+                setBaseFingerprint(policyFingerprint(policy));
+                setDraft(normalizeResourcePolicy(policy));
+                setExternalUpdateAvailable(false);
+                setValidationError(null);
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.policyReloadLatest)}
+            </Button>
+          </div>
+        ) : null}
+
         {/* Phase 1 Child Resource Guard Mode */}
         <div className="flex flex-col gap-1.5">
           <label
@@ -125,7 +216,7 @@ export function ExpertPolicyDrawer({
             aria-label={t(m.policyGuardLabel)}
             id="rm-policy-guard"
             onValueChange={(value) =>
-              setDraft((prev) => ({
+              updateDraft((prev) => ({
                 ...prev,
                 childResourceGuard: value as ChildResourceGuardMode,
               }))
@@ -159,7 +250,7 @@ export function ExpertPolicyDrawer({
             className="mt-0.5 h-4 w-4 accent-foreground"
             id="rm-policy-stagger"
             onChange={(event) =>
-              setDraft((prev) => ({
+              updateDraft((prev) => ({
                 ...prev,
                 pressureStaggerEnabled: event.target.checked,
               }))
@@ -176,15 +267,16 @@ export function ExpertPolicyDrawer({
             </span>
             <input
               className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm tabular-nums text-foreground"
+              data-testid="policy-swap-warn-input"
               max={64}
               min={0.5}
               onChange={(event) =>
-                setDraft((prev) => ({
+                updateDraft((prev) => ({
                   ...prev,
-                  swapWarningGb: Number(event.target.value) || 0.5,
+                  swapWarningGb: Number(event.target.value),
                 }))
               }
-              step={0.5}
+              step={0.1}
               type="number"
               value={draft.swapWarningGb}
             />
@@ -195,15 +287,16 @@ export function ExpertPolicyDrawer({
             </span>
             <input
               className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm tabular-nums text-foreground"
+              data-testid="policy-swap-crit-input"
               max={128}
               min={1}
               onChange={(event) =>
-                setDraft((prev) => ({
+                updateDraft((prev) => ({
                   ...prev,
-                  swapCriticalGb: Number(event.target.value) || 1,
+                  swapCriticalGb: Number(event.target.value),
                 }))
               }
-              step={0.5}
+              step={0.1}
               type="number"
               value={draft.swapCriticalGb}
             />
@@ -217,7 +310,7 @@ export function ExpertPolicyDrawer({
               max={60}
               min={5}
               onChange={(event) =>
-                setDraft((prev) => ({
+                updateDraft((prev) => ({
                   ...prev,
                   ramWarningAvailPct: Math.round(
                     Number(event.target.value) || 5,
@@ -234,10 +327,10 @@ export function ExpertPolicyDrawer({
             </span>
             <input
               className="h-9 rounded-lg border border-border bg-app-surface px-2.5 text-sm tabular-nums text-foreground"
-              max={55}
+              max={59}
               min={2}
               onChange={(event) =>
-                setDraft((prev) => ({
+                updateDraft((prev) => ({
                   ...prev,
                   ramCriticalAvailPct: Math.round(
                     Number(event.target.value) || 2,
@@ -261,7 +354,7 @@ export function ExpertPolicyDrawer({
               max={120}
               min={1}
               onChange={(event) =>
-                setDraft((prev) => ({
+                updateDraft((prev) => ({
                   ...prev,
                   residentIdleTtlMinutes: Math.round(
                     Number(event.target.value) || 1,
@@ -281,7 +374,7 @@ export function ExpertPolicyDrawer({
               max={16}
               min={0}
               onChange={(event) =>
-                setDraft((prev) => ({
+                updateDraft((prev) => ({
                   ...prev,
                   sharedResidentIdleCap: Math.max(
                     0,

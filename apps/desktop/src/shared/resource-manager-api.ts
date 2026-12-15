@@ -23,6 +23,13 @@ export type DesktopResourceRole =
 
 export type DesktopResourceKillScope = "none" | "tree" | "operation" | "model";
 
+export type DesktopResourceOwnershipSource =
+  | "managed_env"
+  | "native_lease"
+  | "daemon_descendant"
+  | "pgid_hint"
+  | "path_hint";
+
 export const ALLOWED_RESTART_CORE_SERVICES = [
   "node-services",
   "teamhub",
@@ -94,10 +101,12 @@ export interface DesktopResourceGroupSummary {
 export interface DesktopResourceCoreService {
   readonly id: string;
   readonly label: string;
+  readonly labelKey?: string;
+  readonly serviceDetail?: string;
   readonly source: "electron" | "local-server" | "daemon";
   readonly pid?: number;
-  readonly memoryBytes: number;
-  readonly cpuPct: number;
+  readonly memoryBytes: number | null;
+  readonly cpuPct: number | null;
   readonly running: boolean;
   readonly canRestart: boolean;
   readonly restartServiceId?: DesktopCoreServiceRestartId;
@@ -130,11 +139,13 @@ export interface DesktopResourceProcessNode {
   readonly pid: number;
   readonly ppid: number;
   readonly pgid: number;
-  readonly startTimeNs: number;
+  /** Exact decimal nanosecond timestamp string (safe beyond Number.MAX_SAFE_INTEGER). */
+  readonly startTimeNs: string;
   readonly name: string;
   readonly role: DesktopResourceRole;
   readonly category: DesktopResourceCategory;
   readonly attributionTier: number;
+  readonly ownershipSource?: DesktopResourceOwnershipSource;
   readonly commandSummary: string;
   readonly source: "daemon" | "electron" | "local-server";
   readonly operationId?: string;
@@ -144,6 +155,7 @@ export interface DesktopResourceProcessNode {
   readonly memoryBytes: number;
   readonly subtreeMemoryBytes: number;
   readonly cpuPct: number;
+  readonly metricsAvailable?: boolean;
   readonly elapsedMs: number;
   readonly isOrphan: boolean;
   readonly canKill: boolean;
@@ -161,6 +173,7 @@ export interface DesktopResourcePolicy {
   readonly residentIdleTtlMinutes: number;
   readonly sharedResidentIdleCap: number;
   readonly updatedAtMs: number;
+  readonly policySource?: "default" | "env" | "file";
 }
 
 export interface DesktopResourceSnapshot {
@@ -181,7 +194,8 @@ export type DesktopResourceActionRequest =
   | {
       readonly action: "terminate_tree" | "kill_tree";
       readonly pid: number;
-      readonly startTimeNs: number;
+      /** Exact decimal nanosecond timestamp string from snapshot. */
+      readonly startTimeNs: string;
     }
   | { readonly action: "reap_orphans" }
   | { readonly action: "evict_idle_residents" }
@@ -192,16 +206,29 @@ export type DesktopResourceActionRequest =
       readonly serviceId: DesktopCoreServiceRestartId;
     };
 
+export interface DesktopResourceActionFailure {
+  readonly target?: string;
+  readonly code: string;
+  readonly reason?: string;
+}
+
 export interface DesktopResourceActionResult {
   readonly ok: boolean;
+  readonly partial?: boolean;
   readonly action: string;
+  readonly requestedCount?: number;
+  readonly confirmedCount?: number;
+  readonly failedCount?: number;
   readonly affectedCount: number;
   readonly reclaimedBytesEstimate: number;
   readonly orphansReaped?: number;
   readonly residentsEvicted?: number;
   readonly modelsUnloaded?: number;
+  readonly serviceId?: DesktopCoreServiceRestartId;
+  readonly messageKey?: string;
   readonly message?: string;
   readonly errorCode?: string;
+  readonly failures?: readonly DesktopResourceActionFailure[];
 }
 
 export type DesktopResourceExportResult =

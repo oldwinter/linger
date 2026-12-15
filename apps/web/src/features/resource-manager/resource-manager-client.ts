@@ -23,6 +23,13 @@ export type ResourceRole =
 
 export type ResourceKillScope = "none" | "tree" | "operation" | "model";
 
+export type ResourceOwnershipSource =
+  | "managed_env"
+  | "native_lease"
+  | "daemon_descendant"
+  | "pgid_hint"
+  | "path_hint";
+
 export type CoreServiceRestartId =
   | "node-services"
   | "teamhub"
@@ -90,10 +97,12 @@ export interface ResourceGroupSummary {
 export interface ResourceCoreService {
   readonly id: string;
   readonly label: string;
+  readonly labelKey?: string;
+  readonly serviceDetail?: string;
   readonly source: "electron" | "local-server" | "daemon";
   readonly pid?: number;
-  readonly memoryBytes: number;
-  readonly cpuPct: number;
+  readonly memoryBytes: number | null;
+  readonly cpuPct: number | null;
   readonly running: boolean;
   readonly canRestart: boolean;
   readonly restartServiceId?: CoreServiceRestartId;
@@ -126,11 +135,13 @@ export interface ResourceProcessNode {
   readonly pid: number;
   readonly ppid: number;
   readonly pgid: number;
-  readonly startTimeNs: number;
+  /** Exact decimal nanosecond timestamp string (safe beyond Number.MAX_SAFE_INTEGER). */
+  readonly startTimeNs: string;
   readonly name: string;
   readonly role: ResourceRole;
   readonly category: ResourceCategory;
   readonly attributionTier: number;
+  readonly ownershipSource?: ResourceOwnershipSource;
   readonly commandSummary: string;
   readonly source: "daemon" | "electron" | "local-server";
   readonly operationId?: string;
@@ -140,6 +151,7 @@ export interface ResourceProcessNode {
   readonly memoryBytes: number;
   readonly subtreeMemoryBytes: number;
   readonly cpuPct: number;
+  readonly metricsAvailable?: boolean;
   readonly elapsedMs: number;
   readonly isOrphan: boolean;
   readonly canKill: boolean;
@@ -157,6 +169,7 @@ export interface ResourcePolicy {
   readonly residentIdleTtlMinutes: number;
   readonly sharedResidentIdleCap: number;
   readonly updatedAtMs: number;
+  readonly policySource?: "default" | "env" | "file";
 }
 
 export interface ResourceSnapshot {
@@ -177,7 +190,8 @@ export type ResourceActionRequest =
   | {
       readonly action: "terminate_tree" | "kill_tree";
       readonly pid: number;
-      readonly startTimeNs: number;
+      /** Exact decimal nanosecond timestamp string from snapshot. */
+      readonly startTimeNs: string;
     }
   | { readonly action: "reap_orphans" }
   | { readonly action: "evict_idle_residents" }
@@ -188,16 +202,29 @@ export type ResourceActionRequest =
       readonly serviceId: CoreServiceRestartId;
     };
 
+export interface ResourceActionFailure {
+  readonly target?: string;
+  readonly code: string;
+  readonly reason?: string;
+}
+
 export interface ResourceActionResult {
   readonly ok: boolean;
+  readonly partial?: boolean;
   readonly action: string;
+  readonly requestedCount?: number;
+  readonly confirmedCount?: number;
+  readonly failedCount?: number;
   readonly affectedCount: number;
   readonly reclaimedBytesEstimate: number;
   readonly orphansReaped?: number;
   readonly residentsEvicted?: number;
   readonly modelsUnloaded?: number;
+  readonly serviceId?: CoreServiceRestartId;
+  readonly messageKey?: string;
   readonly message?: string;
   readonly errorCode?: string;
+  readonly failures?: readonly ResourceActionFailure[];
 }
 
 export type ResourceExportResult =
@@ -275,8 +302,47 @@ export function computeUsagePct(used: number, total: number): number {
   return Math.max(0, Math.min(100, Math.round((used / total) * 100)));
 }
 
+export function isValidStartTimeNs(value: string): boolean {
+  return /^[1-9]\d{0,19}$/.test(value);
+}
+
+export function roundSwapGb(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function normalizeResourcePolicy(
+  policy: ResourcePolicy,
+): ResourcePolicy {
+  return {
+    childResourceGuard: policy.childResourceGuard,
+    pressureStaggerEnabled: Boolean(policy.pressureStaggerEnabled),
+    swapWarningGb: roundSwapGb(policy.swapWarningGb),
+    swapCriticalGb: roundSwapGb(policy.swapCriticalGb),
+    ramWarningAvailPct: Math.round(policy.ramWarningAvailPct),
+    ramCriticalAvailPct: Math.round(policy.ramCriticalAvailPct),
+    residentIdleTtlMinutes: Math.round(policy.residentIdleTtlMinutes),
+    sharedResidentIdleCap: Math.round(policy.sharedResidentIdleCap),
+    updatedAtMs: policy.updatedAtMs,
+    ...(policy.policySource ? { policySource: policy.policySource } : {}),
+  };
+}
+
+export function policyFingerprint(policy: ResourcePolicy): string {
+  const n = normalizeResourcePolicy(policy);
+  return JSON.stringify({
+    childResourceGuard: n.childResourceGuard,
+    pressureStaggerEnabled: n.pressureStaggerEnabled,
+    swapWarningGb: n.swapWarningGb,
+    swapCriticalGb: n.swapCriticalGb,
+    ramWarningAvailPct: n.ramWarningAvailPct,
+    ramCriticalAvailPct: n.ramCriticalAvailPct,
+    residentIdleTtlMinutes: n.residentIdleTtlMinutes,
+    sharedResidentIdleCap: n.sharedResidentIdleCap,
+  });
+}
+
 export interface ResourceFeedback {
-  readonly tone: "success" | "danger";
+  readonly tone: "success" | "warning" | "danger";
   readonly text: string;
 }
 

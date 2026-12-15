@@ -140,6 +140,7 @@ func (p *piRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Ru
 			return nil, err
 		}
 		if proc != nil {
+			proc.res.bindConsumer(p.profile)
 			run, stale, err := p.reuse(ctx, proc, plan, adopted)
 			if err != nil || !stale {
 				return run, err
@@ -391,6 +392,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	proc.pendingCreate = spec.AssignSessionID != ""
 	proc.setModel(plan.spec.Model)
 	proc.res.bind(plan.sessionDir, p.profile)
+	proc.res.bindProcess(proc.pid, "pi", proc.alive)
 	proc.res.bindRuntimeHome(piRuntimeHomePath(spec.RuntimeHome, plan.sessionDir))
 	return proc, nil
 }

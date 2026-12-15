@@ -30,7 +30,7 @@ import {
 } from "./diagnostics-upload.js";
 import { isPathWithinRoot } from "./local-models-storage.js";
 import { LOCAL_INSTANCE, type Module, type ModuleContext } from "./modules.js";
-import { savedSecretValues } from "./provider-keys.js";
+import { savedSecretValues, savedSecretValuesAsync } from "./provider-keys.js";
 import type { StatusModule } from "./status.js";
 import {
   ROLLBACK_HISTORY_FILENAME,
@@ -677,6 +677,58 @@ export const readRecentRedactedLogs = async (
   const combined = sections.join("\n\n");
   return combined.length > maxBytes ? combined.slice(-maxBytes) : combined;
 };
+
+const NON_HOME_SENSITIVE_PATH_RE =
+  /(?:\/(?:Users|home)\/[^/\s"'`]+|[A-Za-z]:\\Users\\[^\\\s"'`]+|\/Volumes\/[^/\s"'`]+|\/(?:private\/)?var\/folders\/[^\s"'`]+|\/(?:opt|srv|mnt|etc|root)\/[^\s"'`]+)/gi;
+
+const URL_CREDENTIALS_RE =
+  /([a-z][a-z0-9+.-]*:\/\/)([^\s/@:"'`]+(?::[^\s/@"'`]*)?@)/gi;
+
+/**
+ * Redacts standalone diagnostic payloads (such as Resource Manager exports)
+ * using the exact same full secret pipeline as `collectDiagnostics`: saved
+ * provider keys, localmodels secret files, service log redaction, diagnostic
+ * patterns, home directory masking, URL credentials, and non-home sensitive paths.
+ */
+export async function redactDiagnosticPayloadText(
+  text: string,
+  options: {
+    readonly homes?: readonly string[];
+    readonly userHome?: string;
+    readonly extraSecrets?: readonly string[];
+  },
+): Promise<string> {
+  const homes = [
+    ...new Set(
+      (options.homes ?? []).filter(Boolean).map((h) => path.resolve(h)),
+    ),
+  ];
+  const [providerSecrets, localModelSecrets] = await Promise.all([
+    Promise.all(
+      homes.map((home) => savedSecretValuesAsync(home, LOCAL_INSTANCE)),
+    ),
+    Promise.all(homes.map((home) => localmodelsSecretValues(home))),
+  ]);
+  const keys = [
+    ...new Set([
+      ...providerSecrets.flat(),
+      ...localModelSecrets.flat(),
+      ...(options.extraSecrets ?? []),
+    ]),
+  ]
+    .filter((value) => value.length >= 4)
+    .sort((a, b) => b.length - a.length);
+
+  let sanitized = text;
+  for (const key of keys) {
+    sanitized = sanitized.replaceAll(key, "[REDACTED]");
+  }
+  const withoutHome = homeRedactor(options.userHome ?? os.homedir());
+  sanitized = withoutHome(redactServiceLogText(redactDiagnostics(sanitized)));
+  sanitized = sanitized.replace(URL_CREDENTIALS_RE, "$1[REDACTED]@");
+  sanitized = sanitized.replace(NON_HOME_SENSITIVE_PATH_RE, "[REDACTED_PATH]");
+  return sanitized;
+}
 
 // Writes linger-diagnostics-<time>.zip with every text redacted and
 // returns its path, entries and size.
