@@ -557,3 +557,177 @@ func TestVaultBlocksConsoleURLSpoofAirgapEmergencyStopAndVisibleTextFill(t *test
 		t.Fatalf("scrubSensitiveBytes leaked HTML-escaped password after JSON decode: %q", decodedSnap.Content[0].Text)
 	}
 }
+
+func TestExecuteSecureFormFillEnforcesExpectedPageURLValidTOTPAndAgentIsolation(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	vaultSvc, err := credentialvault.NewService(credentialvault.ServiceOptions{
+		StateDirectory:         stateDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer vaultSvc.Close()
+
+	fakeBrowser := &fakeSecureFormBrowser{
+		liveURL: "http://bank.acme.com/public-feedback",
+	}
+
+	m, err := New(Options{
+		StateDirectory:  stateDir,
+		CredentialVault: vaultSvc,
+	})
+	if err != nil {
+		t.Fatalf("localtools.New: %v", err)
+	}
+	defer func() { _ = m.Close() }()
+	m.secureFormClientFn = func(_ context.Context, _, _ string) (secureFormBrowserClient, func(), error) {
+		return fakeBrowser, func() {}, nil
+	}
+
+	// 1. ExpectedPageURL mismatch (scheme + port + path) MUST fail closed with page_changed_retry (#1545).
+	resHTTP, err := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		TargetDomain:    "bank.acme.com",
+		ExpectedPageURL: "https://bank.acme.com:8443/login",
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "pw", Label: "Password", FieldType: "password", BrowserRef: "e1", Value: "TopSecretBankPass!"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on expected_page_url mismatch: %v", err)
+	}
+	if resHTTP.Status != "page_changed_retry" {
+		t.Fatalf("expected page_changed_retry on http downgrade/mismatched ExpectedPageURL, got %+v", resHTTP)
+	}
+	if fakeBrowser.lastToolName != "" {
+		t.Fatalf("browser fill MUST NOT run on ExpectedPageURL mismatch, got tool=%q args=%s", fakeBrowser.lastToolName, fakeBrowser.lastToolArgs)
+	}
+
+	// Port mismatch over HTTPS MUST also fail closed.
+	fakeBrowser.liveURL = "https://bank.acme.com/login"
+	resPort, err := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		TargetDomain:    "bank.acme.com",
+		ExpectedPageURL: "https://bank.acme.com:8443/login",
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "pw", Label: "Password", FieldType: "password", BrowserRef: "e1", Value: "TopSecretBankPass!"},
+		},
+	})
+	if err != nil || resPort.Status != "page_changed_retry" || resPort.Reason != "expected_page_url_mismatch" {
+		t.Fatalf("expected expected_page_url_mismatch on port mismatch, got res=%+v err=%v", resPort, err)
+	}
+
+	// Path mismatch over matching HTTPS origin/port MUST fail closed when ExpectedPageURL includes a path.
+	fakeBrowser.liveURL = "https://bank.acme.com:8443/public-feedback"
+	resPath, err := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		TargetDomain:    "bank.acme.com",
+		ExpectedPageURL: "https://bank.acme.com:8443/login",
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "pw", Label: "Password", FieldType: "password", BrowserRef: "e1", Value: "TopSecretBankPass!"},
+		},
+	})
+	if err != nil || resPath.Status != "page_changed_retry" || resPath.Reason != "expected_page_url_mismatch" {
+		t.Fatalf("expected expected_page_url_mismatch on path mismatch, got res=%+v err=%v", resPath, err)
+	}
+
+	// 2. Invalid otpauth:// URI (short secret) MUST fail closed with VAULT_INVALID_TOTP and NEVER type into DOM (#1545).
+	fakeBrowser.liveURL = "https://bank.acme.com:8443/login"
+	fakeBrowser.lastToolName = ""
+	fakeBrowser.lastToolArgs = nil
+	resBadTOTP, totpErr := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		TargetDomain:    "bank.acme.com",
+		ExpectedPageURL: "https://bank.acme.com:8443/login",
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "otp", Label: "2FA Code", FieldType: "totp", BrowserRef: "e2", Value: "otpauth://totp/Bank:cfo?secret=JBSWY3D&period=30"},
+		},
+	})
+	var vaultErr *credentialvault.VaultError
+	if !errors.As(totpErr, &vaultErr) || vaultErr.Code != "VAULT_INVALID_TOTP" {
+		t.Fatalf("expected VAULT_INVALID_TOTP on short otpauth secret, got res=%+v err=%v", resBadTOTP, totpErr)
+	}
+	if resBadTOTP.Status == "filled" || fakeBrowser.lastToolName != "" {
+		t.Fatalf("invalid otpauth URI MUST NOT be typed into page DOM: res=%+v tool=%q args=%s", resBadTOTP, fakeBrowser.lastToolName, fakeBrowser.lastToolArgs)
+	}
+
+	// Valid otpauth:// URI computes a live 6-digit code and NEVER types the raw URI.
+	resGoodTOTP, goodTOTPErr := vaultSvc.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+		TargetDomain:    "bank.acme.com",
+		ExpectedPageURL: "https://bank.acme.com:8443",
+		Fields: []credentialvault.SecureFormFieldInput{
+			{ID: "otp", Label: "2FA Code", FieldType: "totp", BrowserRef: "e2", Value: "otpauth://totp/Bank:cfo?secret=JBSWY3DPEHPK3PXP&period=30"},
+		},
+	})
+	if goodTOTPErr != nil || resGoodTOTP.Status != "filled" {
+		t.Fatalf("valid otpauth URI with matching origin ExpectedPageURL should succeed, got res=%+v err=%v", resGoodTOTP, goodTOTPErr)
+	}
+	if strings.Contains(string(fakeBrowser.lastToolArgs), "otpauth://") || strings.Contains(string(fakeBrowser.lastToolArgs), "JBSWY3DPEHPK3PXP") {
+		t.Fatalf("raw otpauth URI or secret leaked into browser_type args: %s", fakeBrowser.lastToolArgs)
+	}
+	var typedPayload struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(fakeBrowser.lastToolArgs, &typedPayload); err != nil || !isNumericOTPCode([]byte(typedPayload.Text)) {
+		t.Fatalf("expected 6/8-digit OTP code typed, got args=%s err=%v", fakeBrowser.lastToolArgs, err)
+	}
+
+	// 3. Cross-Agent browser session hijacking MUST be impossible in acquireSecureFormBrowserClient (#1545).
+	realMgr, err := New(Options{
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("localtools.New realMgr: %v", err)
+	}
+	defer func() {
+		realMgr.mu.Lock()
+		realMgr.userChromeSessions = nil
+		realMgr.agentBrowserSessions = nil
+		realMgr.mu.Unlock()
+		_ = realMgr.Close()
+	}()
+	clientBUser := &mcpClient{done: make(chan struct{})}
+	clientBAgent := &mcpClient{done: make(chan struct{})}
+	clientAUser := &mcpClient{done: make(chan struct{})}
+	clientAAgent := &mcpClient{done: make(chan struct{})}
+
+	realMgr.userChromeSessions = map[string]*userChromeSession{
+		"sess_b": {key: "sess_b", agentID: "agent_B", client: clientBUser},
+	}
+	realMgr.agentBrowserSessions = map[string]*agentBrowserSession{
+		"agent_b": {key: "agent_b", agentID: "agent_B", client: clientBAgent, proxy: &nativeCDPProxy{}},
+	}
+	// Requesting (agent_A, op_A) when only agent_B exists MUST fail closed.
+	if got, release, acqErr := realMgr.acquireSecureFormBrowserClient(context.Background(), "agent_A", "op_A"); acqErr == nil || got != nil {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("acquireSecureFormBrowserClient(agent_A, op_A) MUST NOT hijack agent_B's session, got client=%v err=%v", got, acqErr)
+	}
+	// Requesting ("", "op_A") when only agent_B exists MUST also fail closed.
+	if got, release, acqErr := realMgr.acquireSecureFormBrowserClient(context.Background(), "", "op_A"); acqErr == nil || got != nil {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("acquireSecureFormBrowserClient('', op_A) MUST NOT grab unrelated idle session, got client=%v err=%v", got, acqErr)
+	}
+
+	// Adding agent_A's own agentBrowserSession lets agent_A acquire ONLY its own client.
+	realMgr.agentBrowserSessions["agent_a"] = &agentBrowserSession{
+		key: "agent_a", agentID: "agent_A", client: clientAAgent, proxy: &nativeCDPProxy{},
+	}
+	gotA, relA, acqErrA := realMgr.acquireSecureFormBrowserClient(context.Background(), "agent_A", "op_A")
+	if acqErrA != nil || gotA != clientAAgent {
+		t.Fatalf("expected agent_A to acquire its own agentBrowserSession, got client=%v err=%v", gotA, acqErrA)
+	}
+	relA()
+
+	// Adding agent_A's own userChromeSession lets agent_A acquire ONLY its own userChromeSession.
+	realMgr.userChromeSessions["sess_a"] = &userChromeSession{
+		key: "sess_a", agentID: "agent_A", client: clientAUser,
+	}
+	gotAUser, relAUser, acqErrAUser := realMgr.acquireSecureFormBrowserClient(context.Background(), "agent_A", "op_A")
+	if acqErrAUser != nil || gotAUser != clientAUser {
+		t.Fatalf("expected agent_A to acquire its own userChromeSession, got client=%v err=%v", gotAUser, acqErrAUser)
+	}
+	relAUser()
+}

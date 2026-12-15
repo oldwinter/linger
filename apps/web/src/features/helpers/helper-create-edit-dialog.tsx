@@ -56,6 +56,7 @@ import {
   buildHelperDirectory,
   commitReuseExperienceHandoff,
   createHelperWithPlacement,
+  formatHelperHandoffCandidateLabel,
   helperOverviewQueryOptions,
   previewHelperHandoff,
   updateHelperProfile,
@@ -297,16 +298,14 @@ export function HelperCreateEditDialog({
       }
     }
     for (const candidate of reusePreviewQuery.data?.candidate_items ?? []) {
-      const label = candidate.content.trim()
-        ? `${candidate.title.trim()}: ${candidate.content.trim()}`
-        : candidate.title.trim();
+      const label = formatHelperHandoffCandidateLabel(candidate, t);
       if (label && !seen.has(label)) {
         seen.add(label);
         list.push(label);
       }
     }
     return list;
-  }, [reusePreviewQuery.data?.candidate_items, reuseSource]);
+  }, [reusePreviewQuery.data?.candidate_items, reuseSource, t]);
 
   const [selectedExperiences, setSelectedExperiences] = useState<
     ReadonlySet<string>

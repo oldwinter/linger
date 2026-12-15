@@ -280,4 +280,21 @@ export const helpersMessages = defineMessages("helpers", {
   neverCustomPlaceholder: "Add your own Never boundary…",
   neverAddAction: "Add",
   neverRemoveAction: "Remove boundary {rule}",
+
+  // Localized generated helper instruction templates & handoff source labels
+  instructionPurposeGoal:
+    "Focus on completing the user's goal cleanly and clearly.",
+  instructionPurposeOngoing:
+    "Provide ongoing follow-up help. Never enable proactive reminders without explicit user confirmation.",
+  instructionPurposeReference:
+    "Answer questions on demand using saved notes and provided materials, citing sources whenever used. Stay quiet without proactive reminders.",
+  instructionCompletionCriteria: "Completion criteria: {value}",
+  instructionPreferredCadence: "Preferred cadence: {value}",
+  instructionPrioritySources: "Priority reference sources: {value}",
+  instructionScope: "Scope: {value}",
+  instructionConfirmedExperienceHeading: "Confirmed reusable experience:",
+  handoffSourceHelperRule: "Helper guideline",
+  handoffSourceMemorySummary: "Working memory summary",
+  handoffSourceGoalSummary: "Goal completion summary",
+  handoffCandidateEntry: "{title}: {content}",
 });

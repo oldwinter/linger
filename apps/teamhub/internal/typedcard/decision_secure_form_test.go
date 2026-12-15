@@ -90,6 +90,24 @@ func TestSecureFormDecisionDraftValidation(t *testing.T) {
 			TargetURLOrigin: "https://user:pass@erp.acme.com",
 			Fields:          valid.Fields,
 		},
+		"non-loopback plaintext http origin": {
+			ComputerID:      "comp_123",
+			TargetDomain:    "bank.acme.com",
+			TargetURLOrigin: "http://bank.acme.com/login",
+			Fields:          valid.Fields,
+		},
+		"non-loopback plaintext http origin with port": {
+			ComputerID:      "comp_123",
+			TargetDomain:    "bank.acme.com",
+			TargetURLOrigin: "http://bank.acme.com:8080/login",
+			Fields:          valid.Fields,
+		},
+		"spoofed localhost subdomain plaintext http origin": {
+			ComputerID:      "comp_123",
+			TargetDomain:    "localhost.evil.com",
+			TargetURLOrigin: "http://localhost.evil.com/login",
+			Fields:          valid.Fields,
+		},
 		"empty fields": {
 			ComputerID:   "comp_123",
 			TargetDomain: "erp.acme.com",
@@ -156,6 +174,32 @@ func TestSecureFormDecisionDraftValidation(t *testing.T) {
 	for name, tc := range invalidCases {
 		if _, err := (DecisionCommand{SecureForm: &tc}).draft(); !errors.Is(err, ErrInvalid) {
 			t.Errorf("case %q: expected ErrInvalid, got %v", name, err)
+		}
+	}
+
+	// Loopback origins (localhost / 127.0.0.1 / ::1) remain permitted over http:// for local dev testing (#1545).
+	for _, tc := range []struct {
+		domain     string
+		origin     string
+		wantOrigin string
+	}{
+		{"localhost", "http://localhost:3000/login", "http://localhost:3000"},
+		{"127.0.0.1", "http://127.0.0.1:4173/signin", "http://127.0.0.1:4173"},
+		{"::1", "http://[::1]:8080/login", "http://[::1]:8080"},
+	} {
+		cmd := SecureFormDecision{
+			ComputerID:      "comp_1234567890",
+			TargetDomain:    tc.domain,
+			TargetURLOrigin: tc.origin,
+			Fields:          valid.Fields,
+		}
+		d, err := (DecisionCommand{SecureForm: &cmd}).draft()
+		if err != nil {
+			t.Fatalf("loopback http origin %q should be allowed, got err=%v", tc.origin, err)
+		}
+		v := d.view.(secureFormView)
+		if v.TargetURLOrigin != tc.wantOrigin {
+			t.Fatalf("loopback origin = %q, want %q", v.TargetURLOrigin, tc.wantOrigin)
 		}
 	}
 }

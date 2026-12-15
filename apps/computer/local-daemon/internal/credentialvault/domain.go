@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path"
 	"strings"
 
 	"golang.org/x/net/idna"
@@ -30,13 +31,19 @@ func NormalizeDomainPattern(raw string) (string, error) {
 	if trimmed == "" || len(trimmed) > 255 {
 		return "", fmt.Errorf("%w: domain cannot be empty or exceed 255 characters", ErrInvalidDomain)
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n/@:?#\\") {
-		return "", fmt.Errorf("%w: domain must be a bare host or *.domain pattern without scheme, port, or path", ErrInvalidDomain)
-	}
 	for i := 0; i < len(trimmed); i++ {
 		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
 			return "", fmt.Errorf("%w: control characters are not allowed", ErrInvalidDomain)
 		}
+	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		if ip.IsLoopback() {
+			return ip.String(), nil
+		}
+		return "", fmt.Errorf("%w: raw IP addresses are restricted to loopback hosts", ErrInvalidDomain)
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n/@:?#\\") {
+		return "", fmt.Errorf("%w: domain must be a bare host or *.domain pattern without scheme, port, or path", ErrInvalidDomain)
 	}
 
 	wildcard := false
@@ -116,8 +123,9 @@ func NormalizeDomainList(raw []string) ([]string, error) {
 }
 
 // ExtractVerifiedHost parses a live browser page URL and returns its canonical
-// ASCII hostname. Non-HTTP(S) schemes, URLs with embedded userinfo, empty hosts,
-// and malformed hostnames are strictly rejected.
+// ASCII hostname. Non-HTTP(S) schemes, plaintext http:// on non-loopback hosts,
+// URLs with embedded userinfo, empty hosts, and malformed hostnames are strictly
+// rejected.
 func ExtractVerifiedHost(rawURL string) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -148,7 +156,76 @@ func ExtractVerifiedHost(rawURL string) (string, error) {
 	if err != nil || asciiHost == "" || !isValidDNSName(asciiHost) {
 		return "", fmt.Errorf("%w: active browser page host is invalid", ErrDomainMismatch)
 	}
+	if scheme == "http" && asciiHost != "localhost" {
+		return "", fmt.Errorf("%w: plaintext http:// is rejected for non-loopback host %q; https:// is required", ErrDomainMismatch, asciiHost)
+	}
 	return asciiHost, nil
+}
+
+// MatchExpectedPageURL strictly verifies that liveURL matches expectedURL on
+// scheme, canonical host, effective port, and (when expectedURL carries a
+// non-root path) cleaned path. Both URLs must pass ExtractVerifiedHost.
+func MatchExpectedPageURL(liveURL, expectedURL string) error {
+	liveHost, err := ExtractVerifiedHost(liveURL)
+	if err != nil {
+		return err
+	}
+	expectedHost, err := ExtractVerifiedHost(expectedURL)
+	if err != nil {
+		return err
+	}
+	liveParsed, err := url.Parse(strings.TrimSpace(liveURL))
+	if err != nil {
+		return fmt.Errorf("%w: active browser page URL is malformed", ErrDomainMismatch)
+	}
+	expectedParsed, err := url.Parse(strings.TrimSpace(expectedURL))
+	if err != nil {
+		return fmt.Errorf("%w: expected page URL is malformed", ErrDomainMismatch)
+	}
+	liveScheme := strings.ToLower(liveParsed.Scheme)
+	expectedScheme := strings.ToLower(expectedParsed.Scheme)
+	if liveScheme != expectedScheme {
+		return fmt.Errorf("%w: active page scheme %q does not match expected %q", ErrDomainMismatch, liveScheme, expectedScheme)
+	}
+	if liveHost != expectedHost {
+		return fmt.Errorf("%w: active page host %q does not match expected %q", ErrDomainMismatch, liveHost, expectedHost)
+	}
+	if effectiveURLPort(liveScheme, liveParsed.Port()) != effectiveURLPort(expectedScheme, expectedParsed.Port()) {
+		return fmt.Errorf("%w: active page port does not match expected page URL", ErrDomainMismatch)
+	}
+	expectedPath := normalizeExpectedURLPath(expectedParsed.Path)
+	if expectedPath != "" {
+		livePath := normalizeExpectedURLPath(liveParsed.Path)
+		if livePath != expectedPath {
+			return fmt.Errorf("%w: active page path does not match expected page URL", ErrDomainMismatch)
+		}
+	}
+	return nil
+}
+
+func effectiveURLPort(scheme, rawPort string) string {
+	if p := strings.TrimSpace(rawPort); p != "" {
+		return p
+	}
+	switch scheme {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func normalizeExpectedURLPath(rawPath string) string {
+	if rawPath == "" || rawPath == "/" {
+		return ""
+	}
+	cleaned := path.Clean(rawPath)
+	if cleaned == "/" || cleaned == "." {
+		return ""
+	}
+	return cleaned
 }
 
 // MatchDomain reports whether a live browser page URL strictly matches one

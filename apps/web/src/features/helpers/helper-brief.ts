@@ -24,9 +24,9 @@ export interface ParsedDictatedBrief {
 
 const HEADING_PATTERN = /^(#{1,6})\s+(.+?)\s*#*$/u;
 const NEVER_HEADING_PATTERN =
-  /^(?:never(?:\s+do)?|hard\s+redlines?|boundaries)$/iu;
+  /^(?:never(?:\s+do)?|hard\s+redlines?|boundaries|\u7edd\u4e0d|\u7edd\u5bf9\u4e0d\u80fd|\u7ea2\u7ebf|\u8fb9\u754c)$/iu;
 const PERMANENT_RULES_HEADING_PATTERN =
-  /^(?:permanent\s+rules?|learned\s+rules?)$/iu;
+  /^(?:permanent\s+rules?|learned\s+rules?|\u6c38\u4e45\u89c4\u5219|\u5df2\u786e\u8ba4\u89c4\u5219)$/iu;
 const BULLET_PREFIX_PATTERN = /^(?:[-*+]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s+)/u;
 
 function normalizeRuleLine(raw: string): string {

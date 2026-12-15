@@ -545,3 +545,86 @@ func TestClearAllDeletesFallbackKeyAndZeroesInMemoryMasterKey(t *testing.T) {
 		t.Fatalf("expected VAULT_LOCKED after ClearAll wipes masterKey, got %v", err)
 	}
 }
+
+func TestHTTPDowngradeRejectedForNonLoopbackAndExpectedPageURLMatching(t *testing.T) {
+	t.Parallel()
+
+	// 1. ExtractVerifiedHost / MatchDomain MUST reject plaintext http:// on non-loopback domains (#1545).
+	domainCases := []struct {
+		name    string
+		pageURL string
+		pattern string
+		wantOK  bool
+	}{
+		{"non-loopback http downgrade rejected", "http://bank.acme.com/login", "bank.acme.com", false},
+		{"non-loopback http with port rejected", "http://bank.acme.com:8080/login", "bank.acme.com", false},
+		{"non-loopback https accepted", "https://bank.acme.com/login", "bank.acme.com", true},
+		{"localhost http accepted", "http://localhost:3000/login", "localhost", true},
+		{"ipv4 loopback http accepted", "http://127.0.0.1:4173/login", "127.0.0.1", true},
+		{"ipv6 loopback http accepted", "http://[::1]:8080/login", "::1", true},
+		{"spoofed localhost subdomain http rejected", "http://localhost.evil.com/login", "localhost.evil.com", false},
+	}
+	for _, tc := range domainCases {
+		if got := MatchDomain(tc.pageURL, tc.pattern); got != tc.wantOK {
+			t.Errorf("%s: MatchDomain(%q, %q) = %v, want %v", tc.name, tc.pageURL, tc.pattern, got, tc.wantOK)
+		}
+	}
+
+	// Verify ResolveForFill end-to-end rejects http://bank.acme.com/login even when bank.acme.com is bound.
+	svc, err := NewService(ServiceOptions{
+		StateDirectory:         t.TempDir(),
+		AllowPrivateFSFallback: false,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+	if err := svc.UnlockWithMasterKey(testMasterKey(t), BackendSafeStorage); err != nil {
+		t.Fatalf("UnlockWithMasterKey: %v", err)
+	}
+	if _, err := svc.SaveEntry(SaveEntryRequest{
+		VaultRef: "vault_bank_prod",
+		Kind:     KindLogin,
+		Title:    "Bank Prod",
+		Domains:  []string{"bank.acme.com"},
+		Username: "cfo",
+		Password: "BankPassword!2026",
+	}); err != nil {
+		t.Fatalf("SaveEntry: %v", err)
+	}
+	if _, err := svc.ResolveForFill("vault_bank_prod", "http://bank.acme.com/login", []string{"password"}); err == nil {
+		t.Fatal("ResolveForFill MUST reject plaintext http://bank.acme.com/login")
+	}
+	fill, err := svc.ResolveForFill("vault_bank_prod", "https://bank.acme.com/login", []string{"password"})
+	if err != nil {
+		t.Fatalf("ResolveForFill over https should succeed: %v", err)
+	}
+	fill.Clear()
+
+	// 2. MatchExpectedPageURL enforces exact scheme, canonical host, effective port, and non-root path (#1545).
+	expectedCases := []struct {
+		name        string
+		liveURL     string
+		expectedURL string
+		wantErr     bool
+	}{
+		{"exact full match with query", "https://bank.acme.com:8443/login?next=/home", "https://bank.acme.com:8443/login", false},
+		{"trailing slash match", "https://bank.acme.com:8443/login/", "https://bank.acme.com:8443/login", false},
+		{"default https port equivalence", "https://bank.acme.com:443/login", "https://bank.acme.com/login", false},
+		{"origin-only expected allows login path", "https://bank.acme.com:8443/login", "https://bank.acme.com:8443", false},
+		{"root-slash expected allows login path", "https://bank.acme.com/login", "https://bank.acme.com/", false},
+		{"scheme downgrade mismatch", "http://bank.acme.com/public-feedback", "https://bank.acme.com:8443/login", true},
+		{"port mismatch", "https://bank.acme.com/login", "https://bank.acme.com:8443/login", true},
+		{"path mismatch", "https://bank.acme.com:8443/public-feedback", "https://bank.acme.com:8443/login", true},
+		{"host mismatch", "https://evil.acme.com:8443/login", "https://bank.acme.com:8443/login", true},
+		{"loopback scheme mismatch", "http://localhost:3000/login", "https://localhost:3000/login", true},
+		{"loopback port mismatch", "http://localhost:3001/login", "http://localhost:3000/login", true},
+		{"loopback exact match", "http://localhost:3000/login", "http://localhost:3000", false},
+	}
+	for _, tc := range expectedCases {
+		err := MatchExpectedPageURL(tc.liveURL, tc.expectedURL)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%s: MatchExpectedPageURL(%q, %q) err=%v, wantErr=%v", tc.name, tc.liveURL, tc.expectedURL, err, tc.wantErr)
+		}
+	}
+}
