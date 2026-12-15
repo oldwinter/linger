@@ -35,13 +35,84 @@ function emitState(next: StoreState): void {
   }
 }
 
+const SAFE_OPEN_KITCHEN_FRAME_RE = /^data:image\/(?:png|jpeg|webp);base64,/i;
+
+/**
+ * Only inline base64 PNG/JPEG/WebP data URLs are permitted for Open Kitchen
+ * live frames so untrusted payloads cannot trigger external HTTP requests.
+ */
+export function sanitizeOpenKitchenFrameDataUrl(
+  value: unknown,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return SAFE_OPEN_KITCHEN_FRAME_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function normalizeSessions(
+  sessions:
+    | readonly (OpenKitchenSessionView | null | undefined)[]
+    | null
+    | undefined,
+): OpenKitchenSessionView[] {
+  if (!Array.isArray(sessions)) return [];
+  const valid: OpenKitchenSessionView[] = [];
+  for (const entry of sessions) {
+    if (!entry || typeof entry !== "object") continue;
+    if (typeof entry.sessionId !== "string" || !entry.sessionId) continue;
+    valid.push({
+      ...entry,
+      frameDataUrl: sanitizeOpenKitchenFrameDataUrl(entry.frameDataUrl),
+    });
+  }
+  return valid;
+}
+
+export function normalizeOpenKitchenSnapshot(
+  snapshot: OpenKitchenSnapshot | null | undefined,
+): OpenKitchenSnapshot | null {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  return {
+    ...snapshot,
+    sessions: normalizeSessions(snapshot.sessions),
+  };
+}
+
+export function normalizeOpenKitchenProfileSites(
+  raw: OpenKitchenProfileSitesSnapshot | null | undefined,
+): OpenKitchenProfileSitesSnapshot {
+  const rawSites = Array.isArray(raw?.sites) ? raw.sites : [];
+  const sites = rawSites.filter(
+    (site): site is OpenKitchenProfileSitesSnapshot["sites"][number] =>
+      Boolean(site) &&
+      typeof site === "object" &&
+      typeof site.domain === "string" &&
+      site.domain.length > 0,
+  );
+  return {
+    profileIsolated: Boolean(raw?.profileIsolated ?? true),
+    sites,
+  };
+}
+
 function mergeIncomingSnapshot(
   prev: OpenKitchenSnapshot | null,
   incoming: OpenKitchenSnapshot,
 ): OpenKitchenSnapshot {
-  if (!prev) return incoming;
-  const prevById = new Map(prev.sessions.map((s) => [s.sessionId, s]));
-  const mergedSessions = incoming.sessions.map((session) => {
+  const normalizedIncoming = normalizeOpenKitchenSnapshot(incoming);
+  if (!normalizedIncoming) {
+    return {
+      available: false,
+      packInstalled: false,
+      airgapEnabled: false,
+      sessions: [],
+      updatedAt: "",
+    };
+  }
+  const prevSessions = normalizeSessions(prev?.sessions);
+  if (!prev || prevSessions.length === 0) return normalizedIncoming;
+  const prevById = new Map(prevSessions.map((s) => [s.sessionId, s]));
+  const mergedSessions = normalizedIncoming.sessions.map((session) => {
     if (session.frameDataUrl || session.state === "stopped") {
       return session;
     }
@@ -55,7 +126,7 @@ function mergeIncomingSnapshot(
     }
     return session;
   });
-  return { ...incoming, sessions: mergedSessions };
+  return { ...normalizedIncoming, sessions: mergedSessions };
 }
 
 function applySnapshot(snapshot: OpenKitchenSnapshot | null): void {
@@ -174,8 +245,9 @@ export function selectOpenKitchenSession(
     readonly agentId?: string;
   },
 ): OpenKitchenSessionView | null {
-  if (!snapshot || snapshot.sessions.length === 0) return null;
-  const visible = snapshot.sessions.filter((s) =>
+  const sessions = normalizeSessions(snapshot?.sessions);
+  if (!snapshot || sessions.length === 0) return null;
+  const visible = sessions.filter((s) =>
     isOpenKitchenSessionVisibleState(s.state),
   );
   if (visible.length === 0) return null;
@@ -273,7 +345,7 @@ export async function listOpenKitchenProfileSites(): Promise<OpenKitchenProfileS
   const bridge = getOpenKitchenBridge();
   if (!bridge) return { profileIsolated: true, sites: [] };
   try {
-    return await bridge.listProfileSites();
+    return normalizeOpenKitchenProfileSites(await bridge.listProfileSites());
   } catch {
     return { profileIsolated: true, sites: [] };
   }

@@ -299,6 +299,44 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
 }
 
+export function normalizePrivacyRouterOverview(
+  raw: PrivacyRouterOverview | null | undefined,
+): PrivacyRouterOverview {
+  const policy = raw?.policy;
+  const savings = raw?.savings;
+  return {
+    ...(raw ?? {}),
+    computer_id: typeof raw?.computer_id === "string" ? raw.computer_id : "",
+    glossary: Array.isArray(raw?.glossary) ? raw.glossary.filter(Boolean) : [],
+    pending_decisions: Array.isArray(raw?.pending_decisions)
+      ? raw.pending_decisions.filter(Boolean)
+      : [],
+    policy: {
+      ...(policy ?? {
+        block_categories: [],
+        local_classifier_enabled: false,
+        max_high_risk_before_block: 0,
+        mode: "standard",
+      }),
+      block_categories: Array.isArray(policy?.block_categories)
+        ? policy.block_categories
+        : [],
+    },
+    pricing_models: Array.isArray(raw?.pricing_models)
+      ? raw.pricing_models.filter(Boolean)
+      : [],
+    recent_events: Array.isArray(raw?.recent_events)
+      ? raw.recent_events.filter(Boolean)
+      : [],
+    savings: savings
+      ? {
+          ...savings,
+          per_task: Array.isArray(savings.per_task) ? savings.per_task : [],
+        }
+      : savings,
+  } as PrivacyRouterOverview;
+}
+
 export function createPrivacyRouterClient(
   options: PrivacyRouterClientOptions,
 ): PrivacyRouterClient {
@@ -325,11 +363,13 @@ export function createPrivacyRouterClient(
   }
 
   return {
-    getOverview(signal?: AbortSignal) {
-      return requestJson<PrivacyRouterOverview>("", {
-        method: "GET",
-        signal,
-      });
+    async getOverview(signal?: AbortSignal) {
+      return normalizePrivacyRouterOverview(
+        await requestJson<PrivacyRouterOverview>("", {
+          method: "GET",
+          signal,
+        }),
+      );
     },
     updatePrivacyPolicy(patch: Partial<PrivacyPolicyState>) {
       return requestJson<PrivacyPolicyState>("/policy", {

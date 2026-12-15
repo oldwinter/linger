@@ -38,12 +38,10 @@ import { useT } from "@/i18n/use-translation";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon } from "@/components/ui/icon";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
-import {
-  teachTaskEntryMessages,
-  useOptionalTeachTask,
-} from "@/features/teach-task/entry";
+import { useOptionalTeachTask } from "@/features/teach-task/teach-task-context-value";
+import { teachTaskEntryMessages } from "@/features/teach-task/teach-task-entry.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
-import { ReplyRhythmToggle } from "../interface-mode/mode-controls";
+import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
 import { ChannelBrandIcon } from "../channel-icon";
@@ -855,6 +853,11 @@ export function RoomChatComposerSection({
       </Suspense>
     );
   }
+  const pendingAirlockDecisions = Array.isArray(
+    airlockOverview?.pending_decisions,
+  )
+    ? airlockOverview.pending_decisions
+    : [];
   return (
     <RoomComposerDock
       onRetry={() => void agentDirectory.refetch()}
@@ -908,11 +911,11 @@ export function RoomChatComposerSection({
       />
       {airlockOverview &&
       airlockOverview.computer_id &&
-      airlockOverview.pending_decisions.length > 0 ? (
+      pendingAirlockDecisions.length > 0 ? (
         <Suspense fallback={null}>
           <RoomAirlockDecisionBanner
             computerId={airlockOverview.computer_id}
-            decisions={airlockOverview.pending_decisions}
+            decisions={pendingAirlockDecisions}
             onAutoResume={handleAutoResumeAfterDecision}
             tenantId={tenantId}
           />
@@ -949,7 +952,7 @@ export function RoomChatComposerSection({
         agentWorking ||
           Boolean(
             pendingHighRiskSend ||
-            airlockOverview?.pending_decisions.length ||
+            pendingAirlockDecisions.length ||
             delivery.outboxError ||
             dockVisible,
           ),
@@ -961,7 +964,7 @@ export function RoomChatComposerSection({
             Boolean(
               liveDraftBody ||
               pendingHighRiskSend ||
-              airlockOverview?.pending_decisions.length ||
+              pendingAirlockDecisions.length ||
               delivery.outboxError ||
               backgroundTasks.length ||
               dockVisible,
@@ -1010,7 +1013,7 @@ export function RoomChatComposerSection({
                 agentWorking ||
                 Boolean(
                   pendingHighRiskSend ||
-                  airlockOverview?.pending_decisions.length ||
+                  pendingAirlockDecisions.length ||
                   delivery.outboxError,
                 )
               }

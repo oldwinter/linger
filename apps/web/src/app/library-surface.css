@@ -1,0 +1,522 @@
+/* Lazy-loaded library, workspace file list, and meetings styles. */
+
+.workspace-file-browser {
+  /* Centered column with side gutters, like the Town Library. */
+  width: 100%;
+  max-width: 1024px;
+  margin: 0 auto;
+  padding: 28px 24px;
+  color: var(--app-ink);
+}
+
+.workspace-files-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+}
+
+.workspace-files-heading :is(h1, h2) {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 580;
+  line-height: 1.4;
+  letter-spacing: -0.6px;
+}
+
+/* The tabs with the open tab's own control (sort, or the meeting range) at
+   the end of the same line. */
+.workspace-tab-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 20px;
+}
+.workspace-tab-row > .workspace-file-tabs {
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.workspace-file-tabs {
+  margin-bottom: 20px;
+}
+
+/* The Recent row: one line of cards that keeps its height, so the tabs below
+   never move; cards that do not fit the width are hidden, not wrapped. */
+/* Recent opens a new section under the page title: 32px clears the title and
+   its New button, so the row's arrows do not crowd under it. */
+.workspace-recent {
+  margin-top: 32px;
+  margin-bottom: 24px;
+}
+
+.workspace-recent-title {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: hsl(var(--town-muted-foreground));
+}
+
+/* One scrolling row: three cards in view with the next one peeking in, never
+   narrower than 240px; the rest are reached with the arrows or by swiping. */
+.workspace-recent-cards {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  /* Snap to the cards' edge, not the 4px the focus rings are given. */
+  scroll-padding-inline: 4px;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+.workspace-recent-cards::-webkit-scrollbar {
+  display: none;
+}
+.workspace-recent-cards > * {
+  flex: 0 0 max(240px, calc((100% - 36px - 8px) / 3.3));
+  scroll-snap-align: start;
+}
+/* More cards past the right edge: they fade out rather than stop short. */
+.workspace-recent-cards[data-more] {
+  mask-image: linear-gradient(to right, #000 calc(100% - 64px), transparent);
+}
+.workspace-recent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.workspace-recent-head .workspace-recent-title {
+  margin: 0;
+}
+
+.workspace-file-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 28px 28px;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+
+.workspace-file-row:hover,
+.workspace-file-row:focus-within {
+  background: hsl(var(--town-accent) / 0.5);
+}
+
+/* Workspace rows download from their actions menu, so they end in one action. */
+.workspace-file-list .workspace-file-row {
+  grid-template-columns: minmax(0, 1fr) auto 28px;
+  min-height: 56px;
+  padding: 8px 12px;
+  transition: background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* My pages is a browsing surface, so its rows are roomier than the dense
+   workspace lists: a larger outlined icon tile, wider gaps, and a 12px hover
+   bleed so the icon still lines up with the tabs above. */
+.library-my-pages .workspace-file-list .workspace-file-row {
+  grid-template-columns: minmax(0, 1fr) 28px;
+  min-height: 72px;
+  margin-inline: -12px;
+  padding: 12px;
+}
+
+.library-my-pages .workspace-file-name {
+  gap: 20px;
+}
+
+.library-my-pages .workspace-file-name .workspace-file-context {
+  margin-top: 4px;
+  line-height: 18px;
+}
+
+.library-my-pages .workspace-file-name > .workspace-file-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: hsl(var(--town-card));
+  box-shadow: var(--town-shadow-outline);
+}
+
+.library-my-pages .workspace-file-name > .workspace-file-icon svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.5;
+}
+
+.workspace-file-name {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: auto;
+  gap: 16px;
+  padding: 0;
+  font-size: 14px;
+  font-weight: 470;
+  line-height: 18px;
+  letter-spacing: 0.02em;
+}
+
+.workspace-file-name strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 470;
+}
+
+.workspace-file-context {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+  color: hsl(var(--town-muted-foreground));
+}
+
+.workspace-file-icon {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+}
+.workspace-file-icon[data-compact] {
+  width: 24px;
+  height: 20px;
+}
+
+.workspace-file-metadata {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* The panel stacks the name over its metadata, so the icon is lifted out of the
+   name's text flow and centred against the whole row instead of the first line.
+   The 48px inset keeps the text exactly where the inline icon used to leave it. */
+.room-file-library .workspace-file-row {
+  position: relative;
+}
+
+.room-file-library .workspace-file-name {
+  padding-left: 48px;
+}
+
+.room-file-library .workspace-file-name > .workspace-file-icon {
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  transform: translateY(-50%);
+}
+
+.workspace-file-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px 2px 4px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 18px;
+  color: hsl(var(--town-secondary-foreground));
+  background: hsl(var(--town-muted));
+}
+.workspace-file-owner > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-file-metadata time {
+  color: hsl(var(--town-muted-foreground));
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.workspace-file-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-muted);
+  opacity: 1;
+}
+.workspace-file-action:hover {
+  background: hsl(var(--town-accent));
+  color: var(--app-ink);
+}
+.workspace-file-action:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.workspace-file-action:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--app-ring);
+}
+
+/* Fixed owner and date columns keep every row aligned, like the Town Library. */
+@container (min-width: 621px) {
+  .workspace-file-list .workspace-file-metadata {
+    display: grid;
+    grid-template-columns: 180px 96px;
+    justify-items: start;
+  }
+}
+
+@container (max-width: 620px) {
+  .workspace-file-row {
+    grid-template-columns: minmax(0, 1fr) 28px 28px;
+    column-gap: 4px;
+  }
+  .workspace-file-list .workspace-file-row,
+  .library-my-pages .workspace-file-list .workspace-file-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .workspace-file-row > :first-child,
+  .workspace-file-row > .workspace-file-name {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
+  .workspace-file-row > .workspace-file-metadata {
+    grid-column: 1;
+    grid-row: 2;
+    margin-left: 48px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .workspace-file-row > button:not(.workspace-file-name) {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+  .workspace-file-row
+    > button:not(.workspace-file-name)
+    ~ button:not(.workspace-file-name) {
+    grid-column: 3;
+  }
+}
+
+/* Library overview and meeting groups */
+.workspace-recent-cards {
+  padding: 4px;
+  margin: -4px;
+}
+/* Too narrow for a row of tiles: swipe through all of them instead of
+   clipping every card after the first. */
+@container (max-width: 520px) {
+  .workspace-recent-cards > * {
+    flex-basis: 78%;
+  }
+}
+.workspace-recent-title {
+  font-weight: 500;
+}
+/* A Recent card is only a picture: a sketch of the page with its icon and
+   title, or a guide's cover over its title. */
+.workspace-recent-card {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+.workspace-recent-link {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  border-radius: 16px;
+}
+.workspace-recent-frame {
+  position: relative;
+  display: flex;
+  height: 148px;
+  padding: 18px 20px 0;
+  overflow: hidden;
+  border-radius: 16px;
+  background: hsl(var(--town-muted));
+  box-shadow: var(--town-shadow-outline);
+  transition: background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.workspace-recent-card:hover .workspace-recent-frame,
+.workspace-recent-card:focus-within .workspace-recent-frame {
+  background: hsl(var(--town-accent));
+}
+/* A guide's card: its cover over the title, in a white card as tall as the
+   page sketches' frames. */
+.workspace-recent-guide {
+  height: 148px;
+  overflow: hidden;
+  background: hsl(var(--town-card));
+  box-shadow: var(--town-shadow-outline);
+  transition: box-shadow 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.workspace-recent-guide:hover {
+  box-shadow: var(--town-shadow-sm);
+}
+.workspace-recent-guide > img {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+  object-fit: cover;
+}
+.workspace-recent-sheet {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 16px;
+  /* Runs past the frame's clipped bottom, so lifting on hover never
+     uncovers a gap beneath it. */
+  margin-bottom: -8px;
+  border: 1px dashed hsl(var(--town-border-heavy));
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+  background: hsl(var(--town-card));
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.workspace-recent-card:hover .workspace-recent-sheet {
+  transform: translateY(-4px);
+}
+.workspace-recent-sheet-head {
+  display: flex;
+  min-width: 0;
+  min-height: 32px;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.workspace-recent-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.workspace-recent-lines > span {
+  height: 4px;
+  border-radius: 999px;
+  background: hsl(var(--town-muted-foreground) / 0.35);
+}
+.workspace-recent-lines > span:nth-child(1) {
+  width: 35%;
+}
+.workspace-recent-lines > span:nth-child(2) {
+  width: 90%;
+}
+.workspace-recent-lines > span:nth-child(3) {
+  width: 75%;
+}
+.workspace-recent-lines > span:nth-child(4) {
+  width: 55%;
+}
+.workspace-recent-lines[data-kind="list"] > span:not(:first-child) {
+  margin-left: 10px;
+}
+.workspace-file-tabs {
+  margin-left: -12px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-recent-sheet {
+    transition: none;
+  }
+  .workspace-recent-card:hover .workspace-recent-sheet {
+    transform: none;
+  }
+}
+/* A Meetings day: one date tile beside that day's meetings, each a row like
+   those of My pages. The tile lines up with the day's first row. */
+.meeting-day {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  align-items: start;
+  column-gap: 20px;
+}
+.meeting-date-tile {
+  display: flex;
+  width: 40px;
+  height: 40px;
+  margin-top: 16px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: hsl(var(--town-card));
+  box-shadow: var(--town-shadow-outline);
+  font-variant-numeric: tabular-nums;
+}
+.meeting-date-tile > span:first-child {
+  max-width: 100%;
+  overflow: hidden;
+  color: hsl(var(--town-muted-foreground));
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 10px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.meeting-date-tile > span:last-child {
+  color: var(--app-ink);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 18px;
+}
+.meeting-date-tile[data-today] > span {
+  color: var(--color-app-warning);
+}
+.meeting-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 8px;
+  min-height: 72px;
+  margin-inline: -12px;
+  padding: 12px;
+  border-radius: 8px;
+  transition: background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.meeting-row:hover,
+.meeting-row:focus-within {
+  background: hsl(var(--town-accent) / 0.5);
+}
+.meeting-tip {
+  position: fixed;
+  z-index: 50;
+  padding: 5px 9px;
+  border-radius: var(--radius-md);
+  background: var(--app-ink);
+  color: var(--app-action-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, calc(-100% - 6px));
+  animation: meeting-tip-in 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes meeting-tip-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-100% - 2px)) scale(0.95);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meeting-tip {
+    animation: none;
+  }
+}

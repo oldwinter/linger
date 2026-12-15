@@ -9,6 +9,11 @@ import {
 import { mergeReleaseHighlights } from "@/features/desktop-update/release-unbox-model";
 import { buildJumpPlaces } from "@/features/jump/jump-places";
 import { previewAirlockRedaction } from "@/features/local-jury/redaction-preview";
+import {
+  createPrivacyRouterClient,
+  normalizePrivacyRouterOverview,
+  type PrivacyRouterOverview,
+} from "@/features/privacy-router/api";
 import { categoryMessage } from "@/features/privacy-router/privacy-shield-popover";
 import { networkMessages } from "@/features/system-monitor/network-activity.messages";
 import { label as networkActivityLabel } from "@/features/system-monitor/network-activity-shared";
@@ -128,5 +133,47 @@ describe("2026-12-13 hidden-feature patrol regressions", () => {
     );
     expect(contacts?.keywords).toContain("people");
     expect(clients?.keywords).toContain("companies");
+  });
+
+  it("normalizes Go null pending_decisions and recent_events in PrivacyRouterOverview (#1407)", async () => {
+    const normalized = normalizePrivacyRouterOverview({
+      computer_id: "computer-jenny-mac",
+      policy: {
+        mode: "standard",
+        block_categories: null as unknown as [],
+        max_high_risk_before_block: 1,
+        local_classifier_enabled: false,
+      },
+      glossary: null as unknown as [],
+      pending_decisions: null as unknown as [],
+      recent_events: null as unknown as [],
+      pricing_models: null as unknown as [],
+    } as unknown as PrivacyRouterOverview);
+    expect(normalized.pending_decisions).toEqual([]);
+    expect(normalized.recent_events).toEqual([]);
+    expect(normalized.glossary).toEqual([]);
+    expect(normalized.policy.block_categories).toEqual([]);
+
+    const client = createPrivacyRouterClient({
+      baseUrl: "http://127.0.0.1:8080",
+      computerId: "computer-jenny-mac",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            computer_id: "computer-jenny-mac",
+            policy: { mode: "standard", block_categories: null },
+            pending_decisions: null,
+            recent_events: null,
+          }),
+          {
+            headers: { "Content-Type": "application/json" },
+            status: 200,
+          },
+        ),
+      tenantId: "ten_1",
+    });
+    const overview = await client.getOverview();
+    expect(overview.pending_decisions).toEqual([]);
+    expect(overview.recent_events).toEqual([]);
   });
 });

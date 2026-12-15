@@ -1,3 +1,4 @@
+import "@/app/auth-page.css";
 import { useState, type ReactNode } from "react";
 
 import { UpstreamAttributionFooter } from "@/components/upstream-attribution";

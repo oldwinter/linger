@@ -16,22 +16,15 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { meetingCompanionMessages } from "@/features/voice-companion/meeting-companion.messages";
-import {
-  buildMeetingCompanionMinutes,
-  buildMeetingMinutesLivePageHtml,
-} from "@/features/voice-companion/meeting-minutes-builder";
 import type {
   TeamHubMemoryEntry,
   TeamHubMessageMeetingNotesSegment,
 } from "@/features/teamhub/teamhub-types";
 
+import { captureQuickNotesQueryKey } from "./capture-quick-notes-query-key";
 import { chatMessages } from "./chat.messages";
-import { uploadRecapLivePageDocument } from "./recap-live-page";
 
-/** The recording whose quick notes a completion Message shows. */
-export function captureQuickNotesQueryKey(captureId: string) {
-  return ["teamhub", "voice-capture", captureId, "quick-notes"] as const;
-}
+export { captureQuickNotesQueryKey };
 
 /** How often a pending card looks again; the Room event usually comes first. */
 const pendingRefreshMs = 3_000;
@@ -114,6 +107,13 @@ export function MessageMeetingNotes({
           }),
         ),
       );
+      const [
+        { buildMeetingCompanionMinutes, buildMeetingMinutesLivePageHtml },
+        { uploadRecapLivePageDocument },
+      ] = await Promise.all([
+        import("@/features/voice-companion/meeting-minutes-builder"),
+        import("./recap-live-page"),
+      ]);
       const recap = buildMeetingCompanionMinutes({
         captureId: segment.capture_id,
         tenantId,

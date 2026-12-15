@@ -30,7 +30,10 @@ import {
   workItemDashboardListQuery,
   type WorkItemDashboardFilters,
 } from "./work-item-dashboard-filters";
+import { tenantWorkItemsDashboardQueryPrefix } from "./work-item-query-keys";
 import { workItemsMessages as m } from "./work-items.messages";
+
+export { tenantWorkItemsDashboardQueryPrefix };
 
 export type TeamHubWorkItemComment = components["schemas"]["WorkItemComment"];
 
@@ -261,10 +264,6 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
       });
     },
   });
-}
-
-export function tenantWorkItemsDashboardQueryPrefix(tenantId: string) {
-  return ["teamhub", tenantId, "work-items", "dashboard"] as const;
 }
 
 interface WorkItemUpdateInput {

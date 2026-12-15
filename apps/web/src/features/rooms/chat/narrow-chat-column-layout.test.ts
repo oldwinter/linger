@@ -6,6 +6,10 @@ const globalsCss = readFileSync(
   resolve(import.meta.dirname, "../../../app/globals.css"),
   "utf8",
 );
+const roomChatSurfaceCss = readFileSync(
+  resolve(import.meta.dirname, "../../../app/room-chat-surface.css"),
+  "utf8",
+);
 const modelSwitchCss = readFileSync(
   resolve(import.meta.dirname, "./direct-agent-model-switch.css"),
   "utf8",
@@ -123,10 +127,16 @@ describe("narrow chat column container query layout", () => {
   });
 
   it("stacks parallel Agent replies below 880px chat column width and switches to non-overlapping wide cards at >= 880px (#567)", () => {
-    const groupRule = findRuleBlock(globalsCss, ".parallel-replies-group");
-    const itemsRule = findRuleBlock(globalsCss, ".parallel-replies-items");
+    const groupRule = findRuleBlock(
+      roomChatSurfaceCss,
+      ".parallel-replies-group",
+    );
+    const itemsRule = findRuleBlock(
+      roomChatSurfaceCss,
+      ".parallel-replies-items",
+    );
     const toggleRule = findRuleBlock(
-      globalsCss,
+      roomChatSurfaceCss,
       ".parallel-replies-layout-toggle",
     );
     expect(groupRule).not.toBeNull();
@@ -137,7 +147,7 @@ describe("narrow chat column container query layout", () => {
     expect(toggleRule).toMatch(/display:\s*none;/u);
 
     const wideContainer = findAtRuleBlock(
-      globalsCss,
+      roomChatSurfaceCss,
       "@container (min-width: 880px)",
     );
     expect(wideContainer).not.toBeNull();

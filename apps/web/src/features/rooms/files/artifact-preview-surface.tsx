@@ -1,4 +1,5 @@
 /* oxlint-disable react-doctor/no-create-object-url-without-revoke -- Preview URLs are revoked on normal cleanup and late-response races; download URLs are revoked immediately after the browser receives the click. */
+import "@/app/room-chat-surface.css";
 import {
   ArrowExpand01Icon,
   ArrowShrink02Icon,

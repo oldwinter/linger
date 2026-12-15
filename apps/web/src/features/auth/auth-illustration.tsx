@@ -1,3 +1,4 @@
+import "@/app/auth-page.css";
 import { useEffect, useState } from "react";
 
 import { AgentAvatarPortrait } from "@/features/rooms/members/agent-avatar-portrait";

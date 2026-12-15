@@ -74,34 +74,79 @@ export function MeetingCompanionRecapCard({
   const [creatingPage, setCreatingPage] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
 
-  const duration = formatMeetingDuration(recap.durationMs);
+  const participants = Array.isArray(recap.participants)
+    ? recap.participants.filter(
+        (name): name is string => typeof name === "string",
+      )
+    : [];
+  const actionItems = Array.isArray(recap.actionItems)
+    ? recap.actionItems.filter(
+        (item): item is NonNullable<typeof item> =>
+          Boolean(item) && typeof item === "object",
+      )
+    : [];
+  const keyPoints = Array.isArray(recap.keyPoints)
+    ? recap.keyPoints.filter(
+        (point): point is NonNullable<typeof point> =>
+          Boolean(point) && typeof point === "object",
+      )
+    : [];
+  const risksAndQuestions = Array.isArray(recap.risksAndQuestions)
+    ? recap.risksAndQuestions.filter(
+        (risk): risk is NonNullable<typeof risk> =>
+          Boolean(risk) && typeof risk === "object",
+      )
+    : [];
+  const transcript = Array.isArray(recap.transcript)
+    ? recap.transcript.filter(
+        (line): line is NonNullable<typeof line> =>
+          Boolean(line) && typeof line === "object",
+      )
+    : [];
+  const safeRecap: MeetingCompanionRecapRecord = {
+    ...recap,
+    participants,
+    actionItems,
+    keyPoints,
+    risksAndQuestions,
+    transcript,
+    markdown: typeof recap.markdown === "string" ? recap.markdown : "",
+  };
+  const duration = formatMeetingDuration(safeRecap.durationMs);
 
   async function handleCopyMarkdown() {
-    await writeClipboardText(recap.markdown);
+    await writeClipboardText(safeRecap.markdown);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 2_000);
   }
 
   async function handleCreateLivePage() {
     if (creatingPage) return;
-    const html = buildMeetingMinutesLivePageHtml(recap);
+    const html = buildMeetingMinutesLivePageHtml(safeRecap);
     if (!runtime) {
-      downloadLivePageHtml(recap.title, html);
+      downloadLivePageHtml(safeRecap.title, html);
       return;
     }
     setCreatingPage(true);
     setPageError(null);
     try {
-      const stamp = recap.endedAt.slice(0, 10);
+      const stamp =
+        typeof safeRecap.endedAt === "string"
+          ? safeRecap.endedAt.slice(0, 10)
+          : "";
+      const captureSlug =
+        typeof safeRecap.captureId === "string"
+          ? safeRecap.captureId.slice(0, 6)
+          : "";
       const doc = await uploadRecapLivePageDocument(
         runtime.client,
-        recap.tenantId,
+        safeRecap.tenantId,
         {
-          fileName: `meeting-minutes-${stamp}-${recap.captureId.slice(0, 6)}.html`,
+          fileName: `meeting-minutes-${stamp}-${captureSlug}.html`,
           html,
         },
       );
-      attachMeetingRecapLivePage(recap.recapId, doc.id);
+      attachMeetingRecapLivePage(safeRecap.recapId, doc.id);
     } catch (cause) {
       setPageError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -112,12 +157,12 @@ export function MeetingCompanionRecapCard({
   function handleSendRecapToChat() {
     if (!onFollowUp) return;
     const summaryLines =
-      recap.actionItems.length > 0
-        ? recap.actionItems.map((item) => `- [ ] ${item.text}`).join("\n")
-        : recap.keyPoints.map((pt) => `- ${pt.title}: ${pt.detail}`).join("\n");
+      actionItems.length > 0
+        ? actionItems.map((item) => `- [ ] ${item.text}`).join("\n")
+        : keyPoints.map((pt) => `- ${pt.title}: ${pt.detail}`).join("\n");
     onFollowUp(
       t(m.recapSummaryChatPrompt, {
-        title: recap.title,
+        title: safeRecap.title,
         summary: summaryLines,
       }),
     );
@@ -138,25 +183,25 @@ export function MeetingCompanionRecapCard({
       regionLabel={t(m.recapRegionLabel)}
       subtitle={t(m.recapSubtitle, {
         duration,
-        participants: String(Math.max(1, recap.participants.length)),
-        actions: String(recap.actionItems.length),
+        participants: String(Math.max(1, participants.length)),
+        actions: String(actionItems.length),
       })}
       testId="meeting-companion-recap-card"
-      title={recap.title}
+      title={safeRecap.title}
       toggleTestId="meeting-recap-toggle"
     >
       {/* Action Items */}
       <div>
         <p className="mb-1.5 text-xs font-semibold text-app-muted">
           {t(m.recapActionItemsHeading, {
-            count: String(recap.actionItems.length),
+            count: String(actionItems.length),
           })}
         </p>
-        {recap.actionItems.length === 0 ? (
+        {actionItems.length === 0 ? (
           <p className="text-xs text-app-muted">{t(m.recapNoActionItems)}</p>
         ) : (
           <ul className="space-y-1.5">
-            {recap.actionItems.map((item) => (
+            {actionItems.map((item) => (
               <RecapActionRow
                 checked={item.checked}
                 followUpLabel={
@@ -183,13 +228,13 @@ export function MeetingCompanionRecapCard({
       </div>
 
       {/* Key Points */}
-      {recap.keyPoints.length > 0 ? (
+      {keyPoints.length > 0 ? (
         <div>
           <p className="mb-1 text-xs font-semibold text-app-muted">
             {t(m.recapKeyPointsHeading)}
           </p>
           <ul className="list-disc space-y-1 pl-4 text-xs leading-5 text-app-body">
-            {recap.keyPoints.slice(0, 5).map((point) => (
+            {keyPoints.slice(0, 5).map((point) => (
               <li className="[overflow-wrap:anywhere]" key={point.id}>
                 <strong className="font-medium text-app-ink">
                   {point.title}
@@ -202,13 +247,13 @@ export function MeetingCompanionRecapCard({
       ) : null}
 
       {/* Risks & Follow-Up Questions */}
-      {recap.risksAndQuestions.length > 0 ? (
+      {risksAndQuestions.length > 0 ? (
         <div>
           <p className="mb-1 text-xs font-semibold text-app-muted">
             {t(m.recapRisksHeading)}
           </p>
           <ul className="space-y-1.5">
-            {recap.risksAndQuestions.slice(0, 4).map((risk) => (
+            {risksAndQuestions.slice(0, 4).map((risk) => (
               <li
                 className="rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1.5 text-xs text-app-ink"
                 key={risk.id}
@@ -284,8 +329,8 @@ export function MeetingCompanionRecapCard({
           data-voice-risk="never"
           onClick={() =>
             downloadLivePageHtml(
-              recap.title,
-              buildMeetingMinutesLivePageHtml(recap),
+              safeRecap.title,
+              buildMeetingMinutesLivePageHtml(safeRecap),
             )
           }
           size="compact"

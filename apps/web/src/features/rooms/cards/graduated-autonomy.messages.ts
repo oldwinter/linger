@@ -18,6 +18,7 @@ export const graduatedAutonomyMessages = defineMessages("graduatedAutonomy", {
   boundaryDestructiveDelete: "Destructive delete",
   boundaryPaymentSpend: "Payment or spend",
   boundarySecurityPolicyMutation: "Security policy change",
+  boundaryUnknown: "Protected action boundary",
   streakProgress: "Safe streak: {count}/{required}",
   suggestAutoAllowPrompt:
     "This type of action has completed safely {count} times in a row. Upgrade it to automatic approval?",

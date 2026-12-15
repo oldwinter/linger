@@ -273,4 +273,71 @@ describe("TeamBotsSettingsPage", () => {
       screen.queryByRole("button", { name: "Publish Team Bot" }),
     ).toBeNull();
   });
+
+  it("handles Go null allowed_groups, privacy_precheck_warnings, and detector_kinds safely (#1483)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    seedTeamBotsEndpoints(runtime);
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/team-bots", () => ({
+      caller_role: "admin",
+      can_manage: true,
+      items: [
+        {
+          ...makeBot(),
+          visibility_scope: "groups" as const,
+          allowed_groups: null as unknown as string[],
+        },
+      ],
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/team-bots/{botId}/knowledge",
+      () => ({
+        bot: makeBot(),
+        shared_knowledge: null as unknown as [],
+        contributions: [
+          {
+            id: "tbkc_null",
+            team_bot_id: "tbot_legal",
+            contributor_account_id: "acc_alice",
+            title: "Null Warnings Entry",
+            summary: "",
+            content_markdown: "Body",
+            tags: [],
+            status: "pending_approval" as const,
+            privacy_precheck_passed: true,
+            privacy_precheck_warnings: null as unknown as string[],
+            created_at: NOW,
+            updated_at: NOW,
+          },
+        ],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/team-bots/{botId}/leak-audit",
+      () => ({
+        items: [
+          {
+            id: "tbla_null",
+            team_bot_id: "tbot_legal",
+            room_id: "room_all_hands",
+            action: "blocked" as const,
+            detector_kinds: null as unknown as string[],
+            match_count: 1,
+            protected_member_count: 1,
+            occurred_at: NOW,
+          },
+        ],
+      }),
+    );
+
+    renderTeamBotsPage(runtime);
+    expect(await screen.findByText("Legal Counsel Team Bot")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Shared Knowledge" }));
+    expect(await screen.findByText("Null Warnings Entry")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Anti-Leak Guard" }));
+    expect(await screen.findByText(/room_all_hands/)).toBeVisible();
+  });
 });

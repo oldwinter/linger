@@ -53,10 +53,22 @@ export function VoiceCallSummaryCard({
   const [savingPage, setSavingPage] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  const actionItems = Array.isArray(summary.actionItems)
+    ? summary.actionItems.filter(
+        (item): item is NonNullable<typeof item> =>
+          Boolean(item) && typeof item === "object",
+      )
+    : [];
+  const transcript = Array.isArray(summary.transcript)
+    ? summary.transcript.filter(
+        (entry): entry is NonNullable<typeof entry> =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
   const duration = formatVoiceCallDuration(summary.durationMs);
 
   async function handleCopyTranscript() {
-    const text = summary.transcript
+    const text = transcript
       .map((entry) => `${entry.speakerName}: ${entry.text}`)
       .join("\n\n");
     await writeClipboardText(text);
@@ -69,8 +81,13 @@ export function VoiceCallSummaryCard({
     setSavingPage(true);
     setSaveError(null);
     try {
-      const html = buildVoiceCallLivePageHtml(summary);
-      const stamp = summary.endedAt.slice(0, 10);
+      const html = buildVoiceCallLivePageHtml({
+        ...summary,
+        actionItems,
+        transcript,
+      });
+      const stamp =
+        typeof summary.endedAt === "string" ? summary.endedAt.slice(0, 10) : "";
       const doc = await uploadRecapLivePageDocument(
         runtime.client,
         summary.tenantId,
@@ -90,9 +107,9 @@ export function VoiceCallSummaryCard({
   function handleFollowUpAll() {
     if (!onFollowUp) return;
     const summaryText =
-      summary.actionItems.length > 0
-        ? summary.actionItems.map((item) => `- ${item.text}`).join("\n")
-        : summary.transcript
+      actionItems.length > 0
+        ? actionItems.map((item) => `- ${item.text}`).join("\n")
+        : transcript
             .slice(-3)
             .map((entry) => `- ${entry.speakerName}: ${entry.text}`)
             .join("\n");
@@ -118,7 +135,7 @@ export function VoiceCallSummaryCard({
       subtitle={t(m.recapSubtitle, {
         assistant: summary.assistantName,
         duration,
-        turns: String(summary.transcript.length),
+        turns: String(transcript.length),
       })}
       testId="voice-call-summary-card"
       title={t(m.recapTitle)}
@@ -128,14 +145,14 @@ export function VoiceCallSummaryCard({
       <div>
         <p className="mb-1.5 text-xs font-semibold text-app-muted">
           {t(m.recapActionItemsTitle, {
-            count: String(summary.actionItems.length),
+            count: String(actionItems.length),
           })}
         </p>
-        {summary.actionItems.length === 0 ? (
+        {actionItems.length === 0 ? (
           <p className="text-xs text-app-muted">{t(m.recapNoActionItems)}</p>
         ) : (
           <ul className="space-y-1.5">
-            {summary.actionItems.map((item) => (
+            {actionItems.map((item) => (
               <RecapActionRow
                 checked={item.checked}
                 followUpLabel={onFollowUp ? t(m.recapFollowUpItem) : undefined}
@@ -180,7 +197,7 @@ export function VoiceCallSummaryCard({
             />
             <span>
               {t(m.recapTranscriptTitle, {
-                count: String(summary.transcript.length),
+                count: String(transcript.length),
               })}
             </span>
           </button>
@@ -199,7 +216,7 @@ export function VoiceCallSummaryCard({
             className="max-h-56 space-y-2 overflow-y-auto border-t border-app-border px-3 py-2.5 text-xs"
             data-testid="voice-call-transcript-list"
           >
-            {summary.transcript.map((entry) => (
+            {transcript.map((entry) => (
               <div className="space-y-0.5" key={entry.id}>
                 <span className="font-semibold text-app-muted">
                   {entry.speakerName}

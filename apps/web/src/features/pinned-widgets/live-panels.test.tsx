@@ -16,7 +16,7 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LiveCenterLivePanelsDock } from "./live-center-live-panels-dock";
-import { LivePanelCard } from "./live-panel-card";
+import { LivePanelCard, LivePanelSpecView } from "./live-panel-card";
 import { LivePanelFloatingHost } from "./live-panel-floating-host";
 import {
   closeFloatingLivePanel,
@@ -24,7 +24,12 @@ import {
 } from "./live-panel-floating-store";
 import { LivePanelShareDialog } from "./live-panel-share-dialog";
 import { LivePanelsSidebarTab } from "./live-panels-sidebar-tab";
-import type { LivePanelSpec } from "./live-panels-api";
+import {
+  buildSharedLivePanelUrl,
+  sanitizeSharedLivePanelUrl,
+  type LivePanelShare,
+  type LivePanelSpec,
+} from "./live-panels-api";
 import type { PinnedWidget } from "./pinned-widgets-api";
 import { SharedLivePanelPage } from "./shared-live-panel-page";
 
@@ -764,5 +769,77 @@ describe("Live Panels & Interactive Pages (T09)", () => {
     expect(
       await screen.findByTestId("live-panel-floating-window"),
     ).toBeInTheDocument();
+  });
+
+  it("handles null blocks/spec/filter_tags and rejects javascript: share URLs (#1486)", () => {
+    const nullBlocksWidget = makeLivePanelWidget({
+      version: 1,
+      template_kind: "daily_todo",
+      blocks: null as unknown as LivePanelSpec["blocks"],
+    });
+    const nullTagWidget = makeLivePanelWidget(
+      {
+        version: 1,
+        template_kind: "daily_todo",
+        blocks: [
+          {
+            id: "b-null-tag",
+            kind: "markdown_note",
+            title: "Note",
+            body: "Safe note",
+            filter_tags: [null as unknown as string, "ops"],
+          },
+        ],
+      },
+      { id: "lp_null_tag" },
+    );
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = createQueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LivePanelCard tenantId="tenant-1" widget={nullBlocksWidget} />
+            <LivePanelCard tenantId="tenant-1" widget={nullTagWidget} />
+            <LivePanelSpecView spec={null} />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId("live-panel-card-lp_1")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("live-panel-card-lp_null_tag"),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("live-panel-readonly-spec")).toBeInTheDocument();
+
+    expect(
+      buildSharedLivePanelUrl({
+        id: "sh_xss",
+        share_token: "tok_safe",
+        share_url: "javascript:alert('XSS-share')",
+        title: "XSS",
+        allow_team_live_refresh: false,
+        created_at: "2026-12-15T09:00:00Z",
+        updated_at: "2026-12-15T09:00:00Z",
+      } as LivePanelShare),
+    ).toBe("");
+    expect(sanitizeSharedLivePanelUrl("javascript:alert(1)")).toBe("");
+    expect(sanitizeSharedLivePanelUrl("//evil.example/x")).toBe("");
+    expect(sanitizeSharedLivePanelUrl("https://garden.example/s/panel/1")).toBe(
+      "https://garden.example/s/panel/1",
+    );
+    expect(
+      buildSharedLivePanelUrl({
+        id: "sh_ok",
+        share_token: "tok_safe",
+        share_url: "",
+        title: "OK",
+        allow_team_live_refresh: false,
+        created_at: "2026-12-15T09:00:00Z",
+        updated_at: "2026-12-15T09:00:00Z",
+      } as LivePanelShare),
+    ).toContain("/s/panel/tok_safe");
   });
 });

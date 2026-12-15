@@ -29,6 +29,7 @@ function describeBreakerReason(
         status: String(alert.last_status_code ?? 429),
       });
     case "upstream_rate_limited":
+    default:
       return t(m.breakerReasonUpstreamRateLimit);
   }
 }
@@ -51,7 +52,13 @@ export function OutboundBreakerAlertBanner({
   onResetTarget,
 }: OutboundBreakerAlertBannerProps) {
   const t = useT();
-  if (alerts.length === 0) return null;
+  const safeAlerts = Array.isArray(alerts)
+    ? alerts.filter(
+        (alert): alert is AutoReviewBreakerAlert =>
+          Boolean(alert) && typeof alert === "object",
+      )
+    : [];
+  if (safeAlerts.length === 0) return null;
 
   return (
     <section
@@ -65,7 +72,7 @@ export function OutboundBreakerAlertBanner({
           <Icon className="shrink-0" icon={ShieldAlertIcon} size={16} />
           <span>{t(m.breakerAlertHeading)}</span>
         </div>
-        {alerts.length > 1 ? (
+        {safeAlerts.length > 1 ? (
           <Button
             data-testid="breaker-reset-all-button"
             data-voice-risk="confirm"
@@ -81,7 +88,7 @@ export function OutboundBreakerAlertBanner({
       </div>
 
       <ul className="flex flex-col gap-2">
-        {alerts.map((alert) => (
+        {safeAlerts.map((alert) => (
           <li
             className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-app-danger-border/60 bg-app-surface px-3 py-2.5 text-xs"
             data-testid={`breaker-alert-${alert.target}`}

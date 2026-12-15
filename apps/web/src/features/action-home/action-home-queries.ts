@@ -30,6 +30,7 @@ import {
   localizeActionHomeMuteLabel,
   mergeActionHomeMuteRules,
   normalizeActionHomeFeed,
+  normalizeActionHomeMuteRules,
   resolveActionHomeDetailPath,
 } from "./action-home-model";
 import {
@@ -112,7 +113,7 @@ export function actionHomeMutesQueryOptions(
             params: { path: { tenantId } },
           }),
         );
-        return Array.isArray(raw?.items) ? raw.items : [];
+        return normalizeActionHomeMuteRules(raw?.items);
       } catch (error) {
         if (isUnsupportedStatus(error)) {
           return [];
@@ -707,7 +708,10 @@ export function useActionHomeController({
             }),
           );
           if (Array.isArray(response?.items)) {
-            writeLocalActionHomeMutes(tenantId, response.items);
+            writeLocalActionHomeMutes(
+              tenantId,
+              normalizeActionHomeMuteRules(response.items),
+            );
           }
           await invalidateRelated();
         } catch (error) {
@@ -742,7 +746,10 @@ export function useActionHomeController({
                   ),
                 );
                 if (Array.isArray(updated?.items)) {
-                  writeLocalActionHomeMutes(tenantId, updated.items);
+                  writeLocalActionHomeMutes(
+                    tenantId,
+                    normalizeActionHomeMuteRules(updated.items),
+                  );
                 }
               } catch (error) {
                 if (!isUnsupportedStatus(error)) throw error;
@@ -820,7 +827,10 @@ export function useActionHomeMuteManager(
           ),
         );
         if (Array.isArray(res?.items)) {
-          writeLocalActionHomeMutes(tenantId, res.items);
+          writeLocalActionHomeMutes(
+            tenantId,
+            normalizeActionHomeMuteRules(res.items),
+          );
         }
       } catch (error) {
         if (!isUnsupportedStatus(error)) throw error;

@@ -125,4 +125,36 @@ describe("DecisionCard Graduated Autonomy & 3-tier choices (Track T07)", () => {
       screen.queryByRole("button", { name: "Remember rule for this type" }),
     ).not.toBeInTheDocument();
   });
+
+  it("renders a neutral localized fallback for unknown forward irreversible_boundary enums (#1513)", () => {
+    const onDecision = vi.fn().mockResolvedValue(undefined);
+    const card = makeRuntimePermissionCard({
+      action_category: "quantum.signoff",
+      can_remember: false,
+      clean_approval_streak: 0,
+      irreversible_boundary: "future_quantum_signoff_v2" as NonNullable<
+        NonNullable<DecisionMessageCard["runtime_permission"]>["autonomy"]
+      >["irreversible_boundary"],
+      local_zero_egress: true,
+      required_streak: 3,
+      review_engine: "deterministic_fallback",
+      risk_tier: "irreversible",
+      suggest_auto_allow: false,
+    });
+
+    render(
+      <DecisionCard
+        card={card}
+        currentActorId="act-alice"
+        messageId="msg-3"
+        onDecision={onDecision}
+        roomId="room-1"
+        tenantId="tenant-1"
+      />,
+    );
+
+    expect(screen.getByTestId("irreversible-boundary-pill")).toHaveTextContent(
+      "Protected action boundary",
+    );
+  });
 });

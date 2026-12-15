@@ -541,4 +541,48 @@ describe("consecutiveAnswerReceiptGroups", () => {
     expect(runs[0]!.receipt.messageIds).toEqual(["n1", "n2"]);
     expect(runs[0]!.receipt.items).toHaveLength(2);
   });
+
+  it("survives null/non-string JSONB answers, null options, and null questions without crashing (#1450)", () => {
+    const t = getTranslation().t;
+    const msg = makeQuestionMessage("m-null-jsonb", "2026-12-15T08:05:00Z", {
+      answers: {
+        q1: [null, 42, { unexpected: true }, "opt_ok"] as unknown as string[],
+        q2: [null] as unknown as string[],
+      },
+      questions: [
+        null as unknown as NonNullable<
+          NonNullable<TeamHubMessage["card"]>["question"]
+        >["questions"][number],
+        {
+          id: "q1",
+          input: "checkbox",
+          options: [
+            null as unknown as { id: string; label: string },
+            { id: "opt_ok", label: null as unknown as string },
+          ],
+          prompt: "Choose actions",
+        },
+        {
+          id: "q2",
+          input: "radio",
+          options: [],
+          prompt: "Secondary question",
+        },
+      ],
+    });
+
+    const receipt = extractStructuredDecisionAnswerReceipt(
+      msg.card!,
+      msg,
+      HUMAN_ME.id,
+      t,
+    );
+    expect(receipt).not.toBeNull();
+    expect(receipt!.items).toHaveLength(2);
+    expect(receipt!.items[0]!.answers.map((a) => a.raw)).toEqual([
+      "42",
+      "opt_ok",
+    ]);
+    expect(receipt!.items[1]!.answers).toHaveLength(1);
+  });
 });

@@ -46,18 +46,124 @@ export const teamBotsQueryKeys = {
     ["team-bots", tenantId, botId, "leak-audit"] as const,
 };
 
+function normalizeStringArray(raw: unknown): string[] {
+  return Array.isArray(raw)
+    ? raw.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function normalizeTeamBotListResponse(
+  raw: TeamBotListResponse | null | undefined,
+): TeamBotListResponse {
+  const items = Array.isArray(raw?.items)
+    ? raw.items
+        .filter(
+          (item): item is TeamBotRecord =>
+            Boolean(item) && typeof item === "object",
+        )
+        .map((bot) => ({
+          ...bot,
+          allowed_groups: normalizeStringArray(bot.allowed_groups),
+        }))
+    : [];
+  return {
+    ...(raw ?? {}),
+    can_manage: Boolean(raw?.can_manage),
+    caller_role: raw?.caller_role ?? "member",
+    items,
+  };
+}
+
+function normalizePrivateSessionResponse(
+  raw: TeamBotPrivateSessionResponse | null | undefined,
+): TeamBotPrivateSessionResponse {
+  return {
+    ...(raw ?? {}),
+    connectors: Array.isArray(raw?.connectors)
+      ? raw.connectors.filter(
+          (item): item is TeamBotPrivateSessionResponse["connectors"][number] =>
+            Boolean(item) && typeof item === "object",
+        )
+      : [],
+    memories: Array.isArray(raw?.memories)
+      ? raw.memories.filter(
+          (item): item is TeamBotPrivateSessionResponse["memories"][number] =>
+            Boolean(item) && typeof item === "object",
+        )
+      : [],
+    messages: Array.isArray(raw?.messages)
+      ? raw.messages.filter(
+          (item): item is TeamBotPrivateSessionResponse["messages"][number] =>
+            Boolean(item) && typeof item === "object",
+        )
+      : [],
+  } as TeamBotPrivateSessionResponse;
+}
+
+function normalizeKnowledgeListResponse(
+  raw: TeamBotKnowledgeListResponse | null | undefined,
+): TeamBotKnowledgeListResponse {
+  return {
+    ...(raw ?? {}),
+    contributions: Array.isArray(raw?.contributions)
+      ? raw.contributions
+          .filter(
+            (
+              item,
+            ): item is TeamBotKnowledgeListResponse["contributions"][number] =>
+              Boolean(item) && typeof item === "object",
+          )
+          .map((item) => ({
+            ...item,
+            privacy_precheck_warnings: normalizeStringArray(
+              item.privacy_precheck_warnings,
+            ),
+          }))
+      : [],
+    shared_knowledge: Array.isArray(raw?.shared_knowledge)
+      ? raw.shared_knowledge.filter(
+          (
+            item,
+          ): item is TeamBotKnowledgeListResponse["shared_knowledge"][number] =>
+            Boolean(item) && typeof item === "object",
+        )
+      : [],
+  };
+}
+
+function normalizeLeakAuditListResponse(
+  raw: TeamBotLeakAuditListResponse | null | undefined,
+): TeamBotLeakAuditListResponse {
+  return {
+    ...(raw ?? {}),
+    items: Array.isArray(raw?.items)
+      ? raw.items
+          .filter(
+            (item): item is TeamBotLeakAuditListResponse["items"][number] =>
+              Boolean(item) && typeof item === "object",
+          )
+          .map((ev) => ({
+            ...ev,
+            detector_kinds: normalizeStringArray(ev.detector_kinds),
+          }))
+      : [],
+  };
+}
+
 export function teamBotsListQueryOptions(
   client: TeamHubClient,
   tenantId: string,
 ) {
   return queryOptions({
     queryKey: teamBotsQueryKeys.list(tenantId),
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/team-bots", {
-          params: { path: { tenantId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeTeamBotListResponse(
+        await teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/team-bots", {
+            params: { path: { tenantId } },
+            signal,
+          }),
+        ),
       ),
   });
 }
@@ -69,14 +175,16 @@ export function teamBotPrivateSessionQueryOptions(
 ) {
   return queryOptions({
     queryKey: teamBotsQueryKeys.privateSession(tenantId, botId),
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(
-          "/v0/tenants/{tenantId}/team-bots/{botId}/private/session",
-          {
-            params: { path: { tenantId, botId } },
-            signal,
-          },
+    queryFn: async ({ signal }) =>
+      normalizePrivateSessionResponse(
+        await teamHubData(
+          client.api.GET(
+            "/v0/tenants/{tenantId}/team-bots/{botId}/private/session",
+            {
+              params: { path: { tenantId, botId } },
+              signal,
+            },
+          ),
         ),
       ),
   });
@@ -89,12 +197,14 @@ export function teamBotKnowledgeQueryOptions(
 ) {
   return queryOptions({
     queryKey: teamBotsQueryKeys.knowledge(tenantId, botId),
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/team-bots/{botId}/knowledge", {
-          params: { path: { tenantId, botId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeKnowledgeListResponse(
+        await teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/team-bots/{botId}/knowledge", {
+            params: { path: { tenantId, botId } },
+            signal,
+          }),
+        ),
       ),
   });
 }
@@ -106,12 +216,17 @@ export function teamBotLeakAuditQueryOptions(
 ) {
   return queryOptions({
     queryKey: teamBotsQueryKeys.leakAudit(tenantId, botId),
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/team-bots/{botId}/leak-audit", {
-          params: { path: { tenantId, botId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeLeakAuditListResponse(
+        await teamHubData(
+          client.api.GET(
+            "/v0/tenants/{tenantId}/team-bots/{botId}/leak-audit",
+            {
+              params: { path: { tenantId, botId } },
+              signal,
+            },
+          ),
+        ),
       ),
   });
 }

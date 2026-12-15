@@ -188,17 +188,17 @@ describe("Library folder cycle guards (#1194)", () => {
 
 describe("Library mobile grid & tab row CSS guards (#1191)", () => {
   it("pins column 1 first-child wrapper and column 2 action menu under <=620px and allows tab row wrapping", () => {
-    const globalsCss = readFileSync(
-      resolve(import.meta.dirname, "../../app/globals.css"),
+    const librarySurfaceCss = readFileSync(
+      resolve(import.meta.dirname, "../../app/library-surface.css"),
       "utf8",
     );
-    expect(globalsCss).toMatch(
+    expect(librarySurfaceCss).toMatch(
       /\.workspace-tab-row\s*\{[^}]*flex-wrap:\s*wrap;/su,
     );
-    expect(globalsCss).toMatch(
+    expect(librarySurfaceCss).toMatch(
       /@container\s*\(max-width:\s*620px\)\s*\{[^@]*\.workspace-file-row\s*>\s*:first-child,\s*\.workspace-file-row\s*>\s*\.workspace-file-name\s*\{[^}]*grid-column:\s*1;[^}]*grid-row:\s*1;[^}]*min-width:\s*0;/su,
     );
-    expect(globalsCss).toMatch(
+    expect(librarySurfaceCss).toMatch(
       /@container\s*\(max-width:\s*620px\)\s*\{[^@]*\.workspace-file-row\s*>\s*button:not\(\.workspace-file-name\)\s*\{[^}]*grid-column:\s*2;[^}]*grid-row:\s*1\s*\/\s*span\s*2;/su,
     );
   });

@@ -112,7 +112,9 @@ export function TeamBotsPanel({
   const [leakCheckResult, setLeakCheckResult] =
     useState<CheckTeamBotPublicChannelResponse | null>(null);
 
-  const bots = listQuery.data?.items ?? [];
+  const bots = Array.isArray(listQuery.data?.items)
+    ? listQuery.data.items.filter(Boolean)
+    : [];
   const callerRole = listQuery.data?.caller_role ?? "member";
   const canManage = listQuery.data?.can_manage ?? false;
   const isAuditor = callerRole === "auditor";
@@ -541,7 +543,10 @@ export function TeamBotsPanel({
                       {bot.visibility_scope === "organization"
                         ? t(m.visibilityOrgBadge)
                         : t(m.visibilityGroupsBadge, {
-                            groups: bot.allowed_groups.join(", "),
+                            groups: (Array.isArray(bot.allowed_groups)
+                              ? bot.allowed_groups
+                              : []
+                            ).join(", "),
                           })}
                     </StatusPill>
                     <StatusPill
@@ -944,7 +949,8 @@ export function TeamBotsPanel({
                         <p className="whitespace-pre-wrap text-muted-foreground">
                           {item.content_markdown}
                         </p>
-                        {item.privacy_precheck_warnings.length > 0 ? (
+                        {Array.isArray(item.privacy_precheck_warnings) &&
+                        item.privacy_precheck_warnings.length > 0 ? (
                           <ul className="list-disc pl-4 text-[11px] text-app-warning">
                             {item.privacy_precheck_warnings.map((w) => (
                               <li key={w}>{w}</li>
@@ -1114,7 +1120,10 @@ export function TeamBotsPanel({
                         <div className="min-w-0">
                           <p className="font-mono font-medium text-foreground">
                             {ev.room_id || "public_room"} ·{" "}
-                            {ev.detector_kinds.join(", ")}
+                            {(Array.isArray(ev.detector_kinds)
+                              ? ev.detector_kinds
+                              : []
+                            ).join(", ")}
                           </p>
                           <p className="text-[11px] text-muted-foreground">
                             {t(m.protectedMembersMeta, {

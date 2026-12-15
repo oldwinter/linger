@@ -259,4 +259,42 @@ describe("TrustNetworkPage", () => {
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "Sync relay" })).toBeDisabled();
   });
+
+  it("survives Go null identity and exchange payload_sha256 without crashing (#1483)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    seedTrustEndpoints(
+      runtime,
+      makeStatus({
+        identity: null as unknown as ReturnType<typeof makeStatus>["identity"],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/trust-network/exchanges",
+      () => ({
+        items: [
+          {
+            ...makePendingExchange(),
+            payload_sha256: null as unknown as string,
+          },
+        ],
+      }),
+    );
+
+    renderTrustPage(runtime);
+    expect(
+      await screen.findByRole("heading", {
+        name: "Trusted Person A2A Network",
+      }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Approvals & A2A" }));
+    expect(
+      (
+        await screen.findAllByText(
+          "Share 2 free 45-minute windows in UTC (no titles)",
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+  });
 });

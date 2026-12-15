@@ -1,6 +1,6 @@
 import { PencilEdit01Icon, SparklesIcon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -41,6 +41,7 @@ export function HelperStyleProfileSection({
   const queryClient = useQueryClient();
   const t = useT();
   const [studioOpen, setStudioOpen] = useState(false);
+  const mountInFlightRef = useRef(false);
 
   const styleQuery = useQuery({
     ...personalStyleProfileQueryOptions(client, tenantId),
@@ -62,9 +63,11 @@ export function HelperStyleProfileSection({
     staleTime: 15_000,
   });
 
-  const hasProfile = Boolean(
-    styleQuery.data?.exists && styleQuery.data?.markdown.trim(),
-  );
+  const profileMarkdown =
+    typeof styleQuery.data?.markdown === "string"
+      ? styleQuery.data.markdown
+      : "";
+  const hasProfile = Boolean(styleQuery.data?.exists && profileMarkdown.trim());
   const mountedSource = findMountedStyleProfileSource(sourcesQuery.data ?? []);
 
   const mountMutation = useMutation({
@@ -77,15 +80,24 @@ export function HelperStyleProfileSection({
         });
         return;
       }
-      if (styleQuery.data?.markdown.trim()) {
+      if (profileMarkdown.trim()) {
         await mountStyleProfileToHelper(client, queryClient, {
           agentId: agentActorId,
-          markdown: styleQuery.data.markdown,
+          markdown: profileMarkdown,
           tenantId,
         });
       }
     },
+    onSettled: () => {
+      mountInFlightRef.current = false;
+    },
   });
+
+  function handleToggleMount() {
+    if (mountInFlightRef.current || mountMutation.isPending) return;
+    mountInFlightRef.current = true;
+    mountMutation.mutate(mountedSource ? "unmount" : "mount");
+  }
 
   return (
     <section
@@ -120,9 +132,7 @@ export function HelperStyleProfileSection({
               <Button
                 data-testid="helper-style-toggle-button"
                 loading={mountMutation.isPending}
-                onClick={() =>
-                  mountMutation.mutate(mountedSource ? "unmount" : "mount")
-                }
+                onClick={handleToggleMount}
                 size="compact"
                 tone={mountedSource ? "ghost" : "secondary"}
                 type="button"

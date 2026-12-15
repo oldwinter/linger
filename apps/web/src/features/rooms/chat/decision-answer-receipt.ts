@@ -472,7 +472,15 @@ export function extractStructuredDecisionAnswerReceipt(
   t: Translate,
 ): DecisionAnswerReceiptData | null {
   if (card.kind !== "question" || card.status !== "answered") return null;
-  const storedQuestions = card.question?.questions ?? [];
+  const storedQuestions = Array.isArray(card.question?.questions)
+    ? card.question.questions.filter(
+        (
+          question,
+        ): question is NonNullable<
+          NonNullable<TeamHubMessageCard["question"]>["questions"][number]
+        > => Boolean(question) && typeof question === "object",
+      )
+    : [];
   if (storedQuestions.length === 0) return null;
 
   const decider = card.decided_by;
@@ -486,23 +494,48 @@ export function extractStructuredDecisionAnswerReceipt(
     responderName = isOwn ? undefined : card.decision_owner?.display_name;
   }
 
-  const given = card.answer?.answers ?? {};
-  const comment = card.answer?.comment?.trim() || undefined;
+  const rawAnswers = card.answer?.answers;
+  const given: Record<string, unknown> =
+    rawAnswers && typeof rawAnswers === "object" && !Array.isArray(rawAnswers)
+      ? rawAnswers
+      : {};
+  const comment =
+    typeof card.answer?.comment === "string"
+      ? card.answer.comment.trim() || undefined
+      : undefined;
 
   const items: DecisionAnswerReceiptItem[] = storedQuestions.map(
     (stored, index) => {
       const question = displayAgentOpeningQuestion(card, stored, t);
-      const rawValue = given[question.id];
-      const rawChoices = Array.isArray(rawValue)
+      const questionId = typeof question.id === "string" ? question.id : "";
+      const safeOptions = Array.isArray(question.options)
+        ? question.options.filter(
+            (option): option is NonNullable<typeof question.options>[number] =>
+              Boolean(option) && typeof option === "object",
+          )
+        : [];
+      const rawValue = questionId ? given[questionId] : undefined;
+      const normalizeChoice = (entry: unknown): string | null => {
+        if (typeof entry === "string") return entry;
+        if (typeof entry === "number" || typeof entry === "boolean") {
+          return String(entry);
+        }
+        return null;
+      };
+      const rawChoices: string[] = Array.isArray(rawValue)
         ? rawValue
-        : typeof rawValue === "string" && rawValue.trim()
-          ? [rawValue]
-          : [];
+            .map(normalizeChoice)
+            .filter((entry): entry is string => entry !== null)
+        : (() => {
+            const single = normalizeChoice(rawValue);
+            return single && single.trim() ? [single] : [];
+          })();
       const resolvedLabels = rawChoices
-        .map(
-          (id) =>
-            question.options?.find((option) => option.id === id)?.label ?? id,
-        )
+        .map((id) => {
+          const matched = safeOptions.find((option) => option.id === id);
+          return typeof matched?.label === "string" ? matched.label : id;
+        })
+        .filter((label): label is string => typeof label === "string")
         .map((label) => label.trim())
         .filter((label) => label.length > 0);
 
@@ -518,9 +551,9 @@ export function extractStructuredDecisionAnswerReceipt(
       return {
         answers,
         isMultiSelect,
-        key: `${message.id}:${question.id || index}`,
+        key: `${message.id}:${questionId || index}`,
         note: index === storedQuestions.length - 1 ? comment : undefined,
-        question: question.prompt,
+        question: typeof question.prompt === "string" ? question.prompt : "",
       };
     },
   );

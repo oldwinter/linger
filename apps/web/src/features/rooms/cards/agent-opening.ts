@@ -24,14 +24,21 @@ const openingOptions = (Object.keys(m) as (keyof typeof m)[]).filter(
 );
 
 function openingOptionKeys(card: DecisionMessageCard) {
-  const [question] = card.question?.questions ?? [];
+  const questions = Array.isArray(card.question?.questions)
+    ? card.question.questions
+    : [];
+  const question = questions[0];
   if (
     card.kind !== "question" ||
     card.expires_at ||
-    card.question?.questions.length !== 1 ||
-    question?.id !== "q1" ||
+    questions.length !== 1 ||
+    !question ||
+    typeof question !== "object" ||
+    question.id !== "q1" ||
     question.input !== "radio" ||
-    question.options?.length !== 3
+    !Array.isArray(question.options) ||
+    question.options.length !== 3 ||
+    question.options.some((opt) => !opt || typeof opt !== "object")
   ) {
     return;
   }

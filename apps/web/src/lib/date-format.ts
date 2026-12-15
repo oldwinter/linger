@@ -31,10 +31,14 @@ function shortTimeFormatter(locale: string): Intl.DateTimeFormat {
   return formatter;
 }
 
-function toFormattableDate(value: Date | string | number): Date | number {
-  return typeof value === "number" || value instanceof Date
-    ? value
-    : new Date(value);
+function toValidDate(
+  value: Date | string | number | null | undefined,
+): Date | null {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date : null;
 }
 
 /**
@@ -49,21 +53,25 @@ export function dateTimeFormat(
 }
 
 export function formatDateTime(
-  value: Date | string | number,
+  value: Date | string | number | null | undefined,
   options?: Intl.DateTimeFormatOptions,
   locale: string = APP_LOCALE,
 ): string {
+  const date = toValidDate(value);
+  if (!date) return "";
   const formatter = options
     ? dateTimeFormat(options, locale)
     : defaultDateTimeFormatter(locale);
-  return formatter.format(toFormattableDate(value));
+  return formatter.format(date);
 }
 
 export function formatShortTime(
-  value: Date | string | number,
+  value: Date | string | number | null | undefined,
   locale: string = APP_LOCALE,
 ): string {
-  return shortTimeFormatter(locale).format(toFormattableDate(value));
+  const date = toValidDate(value);
+  if (!date) return "";
+  return shortTimeFormatter(locale).format(date);
 }
 
 /** `YYYY-MM-DD` of the instant in the browser's time zone. Memory, Pocket Notes

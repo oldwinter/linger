@@ -73,6 +73,7 @@ export const autoreviewMessages = defineMessages("autoreview", {
   boundaryDestructiveDelete: "File & data deletion",
   boundaryPaymentSpend: "Payments & purchases",
   boundarySecurityPolicyMutation: "Core security policy changes",
+  boundaryUnknown: "Protected irreversible boundary",
   dryRunHeading: "Dry-run Auto-review Check",
   dryRunCommandLabel: "Sample command or target URL",
   dryRunCommandPlaceholder:

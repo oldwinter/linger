@@ -371,20 +371,46 @@ export async function syncTodoDoneToWorkItem(
   );
 }
 
+/**
+ * Validates that a Live Panel share or companion URL resolves strictly to
+ * `http:` or `https:`, rejecting `javascript:`, `data:`, and protocol-relative URIs.
+ */
+export function sanitizeSharedLivePanelUrl(
+  rawUrl: string | null | undefined,
+): string {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith("//")) return "";
+  const base =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "https://linger.invalid";
+  try {
+    const parsed = new URL(trimmed, base);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    if (typeof window === "undefined" && trimmed.startsWith("/")) {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    }
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
 /** Builds a browser-safe full URL for a Live Panel share link. */
 export function buildSharedLivePanelUrl(share: LivePanelShare): string {
-  const path =
-    share.share_url ||
-    (share.share_token
-      ? `/s/panel/${encodeURIComponent(share.share_token)}`
-      : "");
-  if (!path) return "";
-  if (typeof window === "undefined") return path;
-  try {
-    return new URL(path, window.location.origin).href;
-  } catch {
-    return path;
+  if (!share || typeof share !== "object") return "";
+  if (typeof share.share_url === "string" && share.share_url.trim()) {
+    return sanitizeSharedLivePanelUrl(share.share_url);
   }
+  if (typeof share.share_token === "string" && share.share_token.trim()) {
+    return sanitizeSharedLivePanelUrl(
+      `/s/panel/${encodeURIComponent(share.share_token.trim())}`,
+    );
+  }
+  return "";
 }
 
 export function todayIsoDate(): string {

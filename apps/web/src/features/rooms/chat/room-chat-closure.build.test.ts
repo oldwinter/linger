@@ -74,7 +74,16 @@ describe("room-chat static import closure", () => {
       "/node_modules/motion-dom/",
       "/node_modules/mermaid/",
       "/src/features/rooms/chat/message-mail-canvas.tsx",
+      "/src/features/rooms/chat/concise-reply-card.tsx",
+      "/src/features/rooms/chat/concise-reply-rhythm.ts",
+      "/src/features/rooms/chat/message-meeting-notes.tsx",
+      "/src/features/rooms/chat/recap-live-page.ts",
+      "/src/features/voice-companion/meeting-minutes-builder.ts",
+      "/src/features/open-kitchen/open-kitchen-viewport.tsx",
+      "/src/features/open-kitchen/open-kitchen-store.ts",
+      "/src/features/rooms/interface-mode/mode-controls.tsx",
       "/src/features/rooms/documents/use-unified-document-page-model.ts",
+      "/src/features/work-items/work-item-queries.ts",
     ];
     const forbidden = staticModuleIds.filter((id) => {
       const normalized = id.split("\\").join("/");

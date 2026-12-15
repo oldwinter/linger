@@ -8,6 +8,7 @@ import {
 } from "./open-kitchen-store";
 import type {
   OpenKitchenBridgeApi,
+  OpenKitchenProfileSite,
   OpenKitchenSessionView,
   OpenKitchenSnapshot,
   OpenKitchenWindow,
@@ -435,5 +436,49 @@ describe("Open Kitchen live viewport and Take Over loop", () => {
     expect(
       selectOpenKitchenSession(snap, { roomId: "room-unmatched" })?.sessionId,
     ).toBe("s-urgent");
+  });
+
+  it("handles IPC sessions: null, sites: [null], and strips non-data:image frameDataUrl (#1516)", async () => {
+    expect(
+      selectOpenKitchenSession(
+        {
+          available: true,
+          packInstalled: true,
+          airgapEnabled: false,
+          sessions: null as unknown as OpenKitchenSnapshot["sessions"],
+          updatedAt: "2026-12-15T00:00:00Z",
+        },
+        { roomId: "room-1" },
+      ),
+    ).toBeNull();
+
+    const unsafeFrameSession = makeSession({
+      frameDataUrl: "http://127.0.0.1:47605/v0/exfil-frame-probe.png",
+    });
+    installMockDesktopOpenKitchen(makeSnapshot([unsafeFrameSession]), {
+      listProfileSites: vi.fn(async () => ({
+        profileIsolated: true,
+        sites: [
+          null as unknown as OpenKitchenProfileSite,
+          {
+            domain: "github.com",
+            origin: "https://github.com",
+            cookieCount: 2,
+            activeSession: true,
+          },
+        ],
+      })),
+    });
+
+    const { container } = render(
+      <>
+        <OpenKitchenInlineViewport roomId="room-1" variant="dock" />
+        <OpenKitchenSessionsSection />
+      </>,
+    );
+
+    expect(await screen.findByText("github.com")).toBeVisible();
+    // Unsafe external HTTP frameDataUrl must never be rendered in <img src>.
+    expect(container.querySelector("img")).toBeNull();
   });
 });
