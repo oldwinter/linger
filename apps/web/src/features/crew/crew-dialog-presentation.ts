@@ -82,6 +82,15 @@ export function resolveCrewActionErrorText(
   fallbackMessage: string,
   t: Translate,
 ): string {
+  if (error.code === "CREW_OVERVIEW_SYNC_MISMATCH") {
+    return t(m.diagnosisSyncMismatchNotice);
+  }
+  if (error.code === "CREW_CANCEL_UNSUPPORTED") {
+    return t(m.diagnosisCancelUnsupportedNotice);
+  }
+  if (error.code === "CREW_CANCEL_FAILED") {
+    return t(m.diagnosisCancelFailedNotice);
+  }
   if (error.kind === "diagnosis_timeout") {
     return t(m.diagnosisTimeoutNotice);
   }

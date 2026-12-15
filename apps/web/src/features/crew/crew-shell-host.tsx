@@ -49,6 +49,7 @@ export type CrewShellHostProps =
     }
   | {
       readonly accountId: string;
+      readonly adapter?: CrewApiAdapter;
       readonly anotherMeActorId?: string;
       readonly anotherMeRoomId?: string;
       readonly intent: CrewOrganizerOpenIntent | null;
@@ -62,13 +63,11 @@ export type CrewShellHostProps =
 function CrewBackgroundStatusHost({
   accountId,
   adapter: providedAdapter,
-  anotherMeRoomId,
   onOpenOrganizer,
   tenantId,
 }: {
   readonly accountId: string;
   readonly adapter?: CrewApiAdapter;
-  readonly anotherMeRoomId?: string;
   readonly onOpenOrganizer: (intent: CrewOrganizerOpenIntent) => void;
   readonly tenantId: string;
 }) {
@@ -78,7 +77,7 @@ function CrewBackgroundStatusHost({
 
   const overviewQuery = useQuery({
     ...crewOverviewQueryOptions(adapter, tenantId, accountId),
-    enabled: Boolean(anotherMeRoomId || providedAdapter),
+    enabled: Boolean(accountId && tenantId),
   });
 
   useEffect(() => {
@@ -147,10 +146,10 @@ export default function CrewShellHost(props: CrewShellHostProps) {
         ?.display_name ?? "Another Me";
     return (
       <>
-        {props.anotherMeRoomId ? (
+        {props.accountId && props.tenantId ? (
           <CrewBackgroundStatusHost
             accountId={props.accountId}
-            anotherMeRoomId={props.anotherMeRoomId}
+            adapter={props.adapter}
             onOpenOrganizer={props.onOpenOrganizer}
             tenantId={props.tenantId}
           />
@@ -159,6 +158,7 @@ export default function CrewShellHost(props: CrewShellHostProps) {
           <Suspense fallback={null}>
             <LazyCrewOrganizerDialog
               accountId={props.accountId}
+              adapter={props.adapter}
               anotherMeActorId={props.anotherMeActorId}
               anotherMeName={anotherMeName}
               intent={props.intent}
@@ -177,7 +177,6 @@ export default function CrewShellHost(props: CrewShellHostProps) {
       <CrewBackgroundStatusHost
         accountId={props.accountId}
         adapter={props.adapter}
-        anotherMeRoomId={props.anotherMeRoomId}
         onOpenOrganizer={props.onOpenOrganizer}
         tenantId={props.tenantId}
       />

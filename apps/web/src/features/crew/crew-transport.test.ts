@@ -657,9 +657,10 @@ describe("crew-transport", () => {
       { template_lens: "expert_panel" },
     ]);
 
-    const cancelled = await adapter.cancelDiagnosis!(tenantId, {
-      job_id: "cjob_missing",
-    });
-    expect(cancelled).toEqual({ cancelled: false });
+    await expect(
+      adapter.cancelDiagnosis!(tenantId, {
+        job_id: "cjob_missing",
+      }),
+    ).rejects.toMatchObject({ status: 404 });
   });
 });

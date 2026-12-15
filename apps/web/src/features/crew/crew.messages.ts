@@ -32,6 +32,12 @@ export const crewMessages = defineMessages("crew", {
     "Another Me could not verify a grounded suggestion this time. Try running the check again.",
   diagnosisTimeoutNotice:
     "Analysis took longer than expected. No helpers or groups were changed — try running it again.",
+  diagnosisSyncMismatchNotice:
+    "Analysis finished, but the latest preview has not synced yet. Click refresh to load it.",
+  diagnosisCancelUnsupportedNotice:
+    "This server does not support cancelling analysis yet. Progress will keep updating until it finishes.",
+  diagnosisCancelFailedNotice:
+    "Could not cancel analysis right now. Check your connection and try again.",
   reanalyzeAction: "Re-analyze",
 
   // Real-time 3-stage analysis progress & background controls
@@ -161,6 +167,7 @@ export const crewMessages = defineMessages("crew", {
   diffGroupTarget: "Group",
   diffScenarioTarget: "Scenario",
   diffSectionScenarioTitle: "Scenario workflow · {scenario}",
+  diffSectionScenarioFallbackTitle: "Scenario workflow",
   diffSectionGroupTitle: "Helper groups",
   diffSectionCount: {
     one: "{count} item",

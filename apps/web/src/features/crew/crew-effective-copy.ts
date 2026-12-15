@@ -87,6 +87,22 @@ export function formatPlanIssue(issue: CrewPlanIssue, t: Translator): string {
 }
 
 /**
+ * Resolves the effective scenario entry helper for `upsert_scenario` rows so
+ * title, summary, impact scope, and avatar stay 100% aligned with explicit
+ * role-level entry overrides (matching `planner.go` and the flow strip).
+ */
+export function resolveScenarioEntryHelper(
+  item: EffectiveCrewOperationView,
+): ResolvedHelperDisplay | undefined {
+  return (
+    (item.checked ? item.effectiveScenarioEntryHelper : undefined) ??
+    item.entryHelper ??
+    item.effectiveScenarioEntryHelper ??
+    item.targetHelper
+  );
+}
+
+/**
  * Formats the primary target heading of an effective row without leaking raw
  * IDs or stale pre-override helper names.
  */
@@ -101,7 +117,7 @@ export function formatEffectiveTargetTitle(
     );
   }
   if (op.target_kind === "scenario") {
-    const entry = item.entryHelper ?? item.targetHelper;
+    const entry = resolveScenarioEntryHelper(item);
     if (entry?.label) return entry.label;
     return (
       item.effectiveScenarioName ??
@@ -200,10 +216,7 @@ export function formatEffectiveSummary(
       });
     case "upsert_scenario":
       return t(m.diffUpsertScenarioSummary, {
-        helper: formatHelperDisplayText(
-          item.entryHelper ?? item.targetHelper,
-          t,
-        ),
+        helper: formatHelperDisplayText(resolveScenarioEntryHelper(item), t),
         scenario: scenarioLabel,
       });
     case "set_scenario_role": {
@@ -267,7 +280,7 @@ export function formatEffectiveImpactScope(
           });
     case "upsert_scenario": {
       const entryLabel = formatHelperDisplayText(
-        item.entryHelper ?? item.targetHelper,
+        resolveScenarioEntryHelper(item),
         t,
       );
       return item.scenarioHasActiveRoles

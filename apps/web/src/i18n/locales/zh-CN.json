@@ -4220,6 +4220,9 @@
     "waitForActivityNote": "等有足够的新任务后，Another Me 会再邀你一起复盘。",
     "whyThisSuggestion": "为什么这样建议",
     "diagnosisTimeoutNotice": "分析耗时超出预期，未改动任何助手或分组，可以点下方重新分析。",
+    "diagnosisSyncMismatchNotice": "分析已完成，但最新建议暂未同步回来，请点击刷新加载。",
+    "diagnosisCancelUnsupportedNotice": "当前服务暂不支持取消进行中的分析，将继续为你同步进度直到完成。",
+    "diagnosisCancelFailedNotice": "暂时无法取消分析，请检查网络连接后重试。",
     "reanalyzeAction": "重新分析",
     "analysisProgressHeading": "Another Me 正在梳理你的班底",
     "analysisStep1Title": "收集近期协作信号",
@@ -4242,6 +4245,7 @@
     "cancellingAnalysisAction": "正在取消…",
     "analysisFailedTitle": "班底分析未完成",
     "diffSectionScenarioTitle": "场景分工 · {scenario}",
+    "diffSectionScenarioFallbackTitle": "场景分工",
     "diffSectionGroupTitle": "分组整理",
     "diffSectionCount": {
       "other": "{count} 项"

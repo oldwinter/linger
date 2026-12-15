@@ -1375,7 +1375,7 @@ function RoomShellContent({
                 />
               </Suspense>
             ) : null}
-            {anotherMeRoomId || activeCrew ? (
+            {safeIdentity.account.id && tenantId ? (
               <Suspense fallback={null}>
                 <LazyCrewHost
                   accountId={safeIdentity.account.id}

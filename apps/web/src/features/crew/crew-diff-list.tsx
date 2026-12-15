@@ -25,6 +25,7 @@ import {
   formatHelperDisplayText,
   formatPlanIssue,
   formatRowUniqueConstraint,
+  resolveScenarioEntryHelper,
 } from "./crew-effective-copy";
 import {
   evaluateEffectiveCrewPlan,
@@ -162,43 +163,70 @@ function CrewScenarioFlowStrip({
       <span className="mr-1 text-xs font-medium text-muted-foreground">
         {t(m.diffFlowLabel)}
       </span>
-      {flow.nodes.map((node, index) => {
-        const displayName = formatHelperDisplayText(node.helper, t);
-        const gate = index > 0 ? gateLabel(node.incomingGate, t) : undefined;
-        return (
-          <Fragment key={`${node.actorId}-${index}`}>
-            {index > 0 ? (
-              <span className="inline-flex items-center gap-1 text-muted-foreground">
-                <Icon icon={ArrowRight02Icon} size={12} />
-                {gate ? (
-                  <>
-                    <span
-                      className="rounded-full px-1.5 py-0.5 text-xs font-medium"
-                      style={CREW_FLOW_GATE_BADGE_STYLE}
-                    >
-                      {gate}
+      {flow.segments.map((segment, segIndex) => (
+        <Fragment key={`${segment.kind}-${segIndex}`}>
+          {segIndex > 0 ? (
+            <span
+              aria-hidden="true"
+              className="mx-1 h-3.5 w-px shrink-0 bg-border"
+              data-crew-flow-divider="true"
+            />
+          ) : null}
+          <span
+            className="inline-flex flex-wrap items-center gap-1.5"
+            data-crew-flow-segment={segment.kind}
+          >
+            {segment.nodes.map((node, index) => {
+              const displayName = formatHelperDisplayText(node.helper, t);
+              const gate =
+                index > 0 ? gateLabel(node.incomingGate, t) : undefined;
+              return (
+                <Fragment key={`${node.actorId}-${index}`}>
+                  {index > 0 ? (
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <Icon icon={ArrowRight02Icon} size={12} />
+                      {gate ? (
+                        <>
+                          <span
+                            className="rounded-full px-1.5 py-0.5 text-xs font-medium"
+                            data-crew-flow-gate={node.incomingGate}
+                            style={CREW_FLOW_GATE_BADGE_STYLE}
+                          >
+                            {gate}
+                          </span>
+                          <Icon icon={ArrowRight02Icon} size={12} />
+                        </>
+                      ) : null}
                     </span>
-                    <Icon icon={ArrowRight02Icon} size={12} />
-                  </>
-                ) : null}
+                  ) : null}
+                  <span
+                    className="inline-flex max-w-full items-center rounded-lg border px-2 py-0.5 text-xs font-medium [overflow-wrap:anywhere]"
+                    style={
+                      node.isEntry
+                        ? CREW_FLOW_ENTRY_NODE_STYLE
+                        : CREW_BEFORE_PANE_STYLE
+                    }
+                    title={displayName}
+                  >
+                    {node.isEntry
+                      ? t(m.diffFlowEntryPrefix, { name: displayName })
+                      : displayName}
+                  </span>
+                </Fragment>
+              );
+            })}
+            {segment.kind === "standalone" && segment.standaloneGate ? (
+              <span
+                className="rounded-full px-1.5 py-0.5 text-xs font-medium"
+                data-crew-flow-gate={segment.standaloneGate}
+                style={CREW_FLOW_GATE_BADGE_STYLE}
+              >
+                {gateLabel(segment.standaloneGate, t)}
               </span>
             ) : null}
-            <span
-              className="inline-flex max-w-full items-center rounded-lg border px-2 py-0.5 text-xs font-medium [overflow-wrap:anywhere]"
-              style={
-                node.isEntry
-                  ? CREW_FLOW_ENTRY_NODE_STYLE
-                  : CREW_BEFORE_PANE_STYLE
-              }
-              title={displayName}
-            >
-              {node.isEntry
-                ? t(m.diffFlowEntryPrefix, { name: displayName })
-                : displayName}
-            </span>
-          </Fragment>
-        );
-      })}
+          </span>
+        </Fragment>
+      ))}
     </div>
   );
 }
@@ -275,9 +303,11 @@ export function CrewDiffList({
             <div className="flex min-w-0 items-center gap-2">
               <h3 className="text-xs font-semibold text-foreground [overflow-wrap:anywhere]">
                 {section.kind === "scenario"
-                  ? t(m.diffSectionScenarioTitle, {
-                      scenario: section.scenarioName,
-                    })
+                  ? section.scenarioName
+                    ? t(m.diffSectionScenarioTitle, {
+                        scenario: section.scenarioName,
+                      })
+                    : t(m.diffSectionScenarioFallbackTitle)
                   : t(m.diffSectionGroupTitle)}
               </h3>
               <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
@@ -334,7 +364,7 @@ export function CrewDiffList({
                 : [];
               const avatarActorId =
                 op.kind === "upsert_scenario"
-                  ? (item.entryHelper?.actorId ?? item.actorId)
+                  ? (resolveScenarioEntryHelper(item)?.actorId ?? item.actorId)
                   : item.actorId;
               const showHelperAvatar =
                 op.target_kind === "helper" ||
@@ -400,7 +430,8 @@ export function CrewDiffList({
                         {rowTargetTitle}
                       </span>
                       <span
-                        className="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium"
+                        className="shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium"
+                        data-crew-action-badge={op.kind}
                         style={actionBadge.style}
                       >
                         {actionBadge.text}

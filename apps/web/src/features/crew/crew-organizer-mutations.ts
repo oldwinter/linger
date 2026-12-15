@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from "react";
 
 import type { useT } from "@/i18n/use-translation";
 
+import { markCrewDiagnosisTerminalHandled } from "./crew-diagnosis-store";
 import {
   formatEffectiveImpactScope,
   formatEffectiveSummary,
@@ -239,6 +240,7 @@ export function useCrewOrganizerMutations(
       summarySnapshot,
     }) => {
       if (!isScopeCurrent(captured)) return;
+      markCrewDiagnosisTerminalHandled(captured.scopeKey);
       setAppliedSnapshot({
         customized: appliedCustomized,
         items: summarySnapshot,
@@ -324,6 +326,7 @@ export function useCrewOrganizerMutations(
     },
     onSuccess: ({ action, captured, res }) => {
       if (!isScopeCurrent(captured)) return;
+      markCrewDiagnosisTerminalHandled(captured.scopeKey);
       queryClient.setQueryData<CrewOverview | undefined>(
         crewOverviewQueryKey(tenantId, accountId),
         (current) =>
@@ -395,6 +398,7 @@ export function useCrewOrganizerMutations(
     },
     onSuccess: async ({ captured, res }) => {
       if (!isScopeCurrent(captured)) return;
+      markCrewDiagnosisTerminalHandled(captured.scopeKey);
       queryClient.setQueryData<CrewOverview | undefined>(
         crewOverviewQueryKey(tenantId, accountId),
         (current) =>

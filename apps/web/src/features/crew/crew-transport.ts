@@ -362,20 +362,13 @@ export function createTeamHubCrewAdapter(
       }
     },
 
-    async cancelDiagnosis(tenantId, body) {
-      try {
-        return await teamHubData(
-          client.api.POST("/v0/tenants/{tenantId}/crew/diagnose/cancel", {
-            body: body ?? {},
-            params: { path: { tenantId } },
-          }),
-        );
-      } catch (error) {
-        if (error instanceof TeamHubError && error.status === 404) {
-          return { cancelled: false };
-        }
-        throw error;
-      }
+    cancelDiagnosis(tenantId, body) {
+      return teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/crew/diagnose/cancel", {
+          body: body ?? {},
+          params: { path: { tenantId } },
+        }),
+      );
     },
 
     dryRun(tenantId, body, signal) {

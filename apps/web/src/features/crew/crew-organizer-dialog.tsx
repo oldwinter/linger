@@ -244,7 +244,9 @@ export function CrewOrganizerDialog({
     if (
       diagnosisState.completedSeq > lastCompletedSeqRef.current.seq &&
       overview &&
-      activeSuggestion
+      activeSuggestion &&
+      (!diagnosisState.completedSuggestionId ||
+        activeSuggestion.id === diagnosisState.completedSuggestionId)
     ) {
       lastCompletedSeqRef.current = {
         scopeKey,
@@ -285,6 +287,7 @@ export function CrewOrganizerDialog({
     diagnosisState.activeFocusAreas,
     diagnosisState.activeLens,
     diagnosisState.completedSeq,
+    diagnosisState.completedSuggestionId,
     diagnosisState.explicitTemplateSelected,
     existingGroups,
     existingScenarios,
@@ -307,16 +310,21 @@ export function CrewOrganizerDialog({
         draft.scopeKey === scopeKey &&
         (draft.step === "applied" || draft.step === "review") &&
         Boolean(selectedRevision);
+      const keepPausedOrOptedOut =
+        draft.scopeKey === scopeKey &&
+        (draft.step === "paused" || draft.step === "opted_out") &&
+        nextSuggestionId === "";
       const nextDraft = createInitialCrewDraft({
         crewStateVersion: nextVersion,
         existingGroups,
         existingScenarios,
         helpersById,
-        initialStep: keepAppliedOrReview
-          ? draft.step
-          : draft.scopeKey === scopeKey
-            ? undefined
-            : intent.initialStep,
+        initialStep:
+          keepAppliedOrReview || keepPausedOrOptedOut
+            ? draft.step
+            : draft.scopeKey === scopeKey
+              ? undefined
+              : intent.initialStep,
         scopeKey,
         suggestion: activeSuggestion,
       });
@@ -849,6 +857,21 @@ export function CrewOrganizerDialog({
         ) : isDiagnosing ? (
           <>
             {renderPerspectiveControls({ showLifeWheelGenerate: false })}
+            {diagnosisState.error ? (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs text-(--app-status-danger-text)"
+                data-testid="crew-cancel-error"
+                role="alert"
+              >
+                <span className="[overflow-wrap:anywhere]">
+                  {resolveCrewActionErrorText(
+                    diagnosisState.error,
+                    t(m.diagnosisCancelFailedNotice),
+                    t,
+                  )}
+                </span>
+              </div>
+            ) : null}
             <CrewAnalysisProgressCard
               job={diagnosisState.job}
               reducedMotion={reducedMotion}

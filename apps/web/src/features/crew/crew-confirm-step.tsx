@@ -18,6 +18,7 @@ import {
   formatHelperDisplayText,
   formatPlanIssue,
   formatRowUniqueConstraint,
+  resolveScenarioEntryHelper,
 } from "./crew-effective-copy";
 import {
   evaluateEffectiveCrewPlan,
@@ -185,7 +186,7 @@ export function CrewConfirmStep({
             );
             const avatarActorId =
               op.kind === "upsert_scenario"
-                ? (item.entryHelper?.actorId ?? item.actorId)
+                ? (resolveScenarioEntryHelper(item)?.actorId ?? item.actorId)
                 : item.actorId;
             const showHelperAvatar =
               op.target_kind === "helper" ||

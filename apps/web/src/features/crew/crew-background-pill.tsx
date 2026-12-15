@@ -108,7 +108,7 @@ export function CrewBackgroundPill({
   return (
     <aside
       aria-label={t(em.backgroundPillRegion)}
-      className="pointer-events-none fixed top-14 right-3 z-[60] flex max-w-[calc(100vw-24px)] flex-col items-end gap-1.5 sm:top-[106px] sm:right-5"
+      className="pointer-events-none fixed top-[calc(env(safe-area-inset-top)+92px)] right-3 z-[60] flex max-w-[calc(100vw-24px)] flex-col items-end gap-1.5 sm:top-[106px] sm:right-5"
       data-crew-pill-phase={state.phase}
       data-crew-pill-scope={scopeKey}
       data-testid="crew-background-pill-dock"

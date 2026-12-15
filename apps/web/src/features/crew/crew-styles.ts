@@ -110,18 +110,24 @@ export const CREW_AFTER_PANE_STYLE: CSSProperties = {
 export const CREW_ACTION_BADGE_ENTRY_STYLE: CSSProperties = {
   backgroundColor:
     "color-mix(in srgb, var(--town-lake-700) 12%, var(--app-surface))",
+  boxShadow:
+    "inset 0 0 0 1px color-mix(in srgb, var(--town-lake-700) 24%, transparent)",
   color: "var(--town-lake-700)",
 };
 
 export const CREW_ACTION_BADGE_ROLE_STYLE: CSSProperties = {
   backgroundColor:
-    "color-mix(in srgb, var(--town-foreground) 8%, var(--app-surface))",
+    "color-mix(in srgb, hsl(var(--town-foreground)) 7%, var(--app-surface))",
+  boxShadow:
+    "inset 0 0 0 1px color-mix(in srgb, hsl(var(--town-foreground)) 14%, transparent)",
   color: "hsl(var(--town-foreground))",
 };
 
 export const CREW_ACTION_BADGE_GROUP_STYLE: CSSProperties = {
   backgroundColor:
     "color-mix(in srgb, var(--app-brand-amber) 14%, var(--app-surface))",
+  boxShadow:
+    "inset 0 0 0 1px color-mix(in srgb, var(--app-brand-amber) 28%, transparent)",
   color: "var(--app-status-warning-text)",
 };
 
