@@ -274,3 +274,23 @@ func TestAllowedExternalConnectionDisconnects(t *testing.T) {
 		t.Fatal("DELETE /v0/external-connections/:id must not be allowed on mobile")
 	}
 }
+
+func TestAllowedRoutineRunCancel(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		{"GET", "/v0/routines/rt_1/runs", true},
+		{"POST", "/v0/routines/rt_1/runs/run_1/cancel", true},
+		{"GET", "/v0/routines/rt_1/runs/run_1/cancel", false},
+		{"DELETE", "/v0/routines/rt_1/runs/run_1/cancel", false},
+		{"POST", "/v0/routines/rt_1/runs/run_1/cancel/extra", false},
+		{"POST", "/v0/routines/../runs/run_1/cancel", false},
+		{"POST", "/v0/routines/rt_1/runs/run_1%2fadmin/cancel", false},
+	} {
+		if got := allowed(tc.method, tc.path); got != tc.want {
+			t.Errorf("allowed(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
