@@ -15,7 +15,10 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import type { LibraryRowDocument } from "./library-document-results";
-import { libraryDocumentsQueryKey } from "./library-queries";
+import {
+  filterDocumentTreeItems,
+  libraryDocumentsQueryKey,
+} from "./library-queries";
 import {
   folderChildren,
   folderDescendantDocuments,
@@ -49,20 +52,20 @@ export function useLibraryFolderLevel({
 }: LibraryFolderLevelInput) {
   const sharedTree = useQuery({
     enabled: tab === "shared",
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/me/shared-document-tree", {
           params: { path: { tenantId } },
         }),
-      ),
+      );
+      return { ...data, items: filterDocumentTreeItems(data?.items) };
+    },
     queryKey: ["teamhub", tenantId, "shared-document-tree"],
   });
   // My pages and Shared with me list exactly what their sidebar trees show:
   // one folder level at a time, never Documents that sit inside a folder.
   const browsedTree = tab === "shared" ? sharedTree : tree;
-  const browsedItems = Array.isArray(browsedTree.data?.items)
-    ? browsedTree.data.items
-    : [];
+  const browsedItems = filterDocumentTreeItems(browsedTree.data?.items);
   const requestedFolderId =
     tab === "meetings" ? undefined : (requestedFolder ?? undefined);
   const trail = folderTrail(browsedItems, requestedFolderId);

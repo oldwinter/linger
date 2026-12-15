@@ -910,14 +910,22 @@ export function EnterpriseIdentityTab({
                       ) : null}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
                       {canWrite && member.status !== "offboarded" ? (
                         <>
-                          <div className="w-40">
+                          <div
+                            className="w-40 max-w-full min-w-0 shrink-0 overflow-hidden"
+                            title={
+                              isEnterpriseRole(member.role)
+                                ? t(roleLabelMessage(member.role))
+                                : `${t(m.roleUnknown)} (${String(member.role)})`
+                            }
+                          >
                             <Select
                               aria-label={t(m.memberRoleAria, {
                                 email: member.email,
                               })}
+                              className="w-full max-w-full min-w-0 overflow-hidden [&>span]:truncate"
                               disabled={updateMember.isPending}
                               onValueChange={(nextRole) => {
                                 if (

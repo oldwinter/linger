@@ -29,6 +29,7 @@ import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shel
 import { documentQueryKey } from "@/features/rooms/room-queries";
 import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
 import {
+  filterDocumentTreeItems,
   libraryDocumentsTenantQueryKey,
   myDocumentTreeQueryKey,
   sharedDocumentTreeQueryKey,
@@ -107,16 +108,21 @@ function useSharedDocumentsTreeModel({
   const queryClient = useQueryClient();
   const queryKey = sharedDocumentTreeQueryKey(tenantId);
   const tree = useQuery({
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/me/shared-document-tree", {
           params: { path: { tenantId } },
         }),
-      ),
+      );
+      return { ...data, items: filterDocumentTreeItems(data?.items) };
+    },
     queryKey,
     staleTime: 60_000,
   });
-  const items = useMemo(() => tree.data?.items ?? [], [tree.data?.items]);
+  const items = useMemo(
+    () => filterDocumentTreeItems(tree.data?.items),
+    [tree.data?.items],
+  );
   const documentsById = useMemo(
     () =>
       new Map(

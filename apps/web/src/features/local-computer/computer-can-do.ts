@@ -247,14 +247,17 @@ export function summarizeComputerPermissions(
 
   if (status && Array.isArray(status.subjects) && status.subjects.length > 0) {
     for (const subject of status.subjects) {
+      if (!subject || typeof subject !== "object") continue;
       for (const entry of Array.isArray(subject.permissions)
         ? subject.permissions
         : []) {
+        if (!entry || typeof entry !== "object") continue;
         entries.push(entry);
       }
     }
   } else if (overview && Array.isArray(overview.permissions)) {
     for (const entry of overview.permissions) {
+      if (!entry || typeof entry !== "object") continue;
       if (
         entry.id === "screen_recording" ||
         entry.id === "accessibility" ||

@@ -131,7 +131,12 @@ export function FolderFanCard({
     null,
   );
 
-  const previews = segment.preview_items ?? [];
+  const previews = Array.isArray(segment.preview_items)
+    ? segment.preview_items.filter(
+        (item): item is TeamHubArtifactTreePreviewItem =>
+          Boolean(item) && typeof item === "object",
+      )
+    : [];
   const isLegacy = previews.length === 0;
   const hasMixedTypes = folderHasMixedTypes(previews);
   const metaText = t(m.folderMeta, {

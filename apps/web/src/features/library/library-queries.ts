@@ -21,3 +21,13 @@ export function myDocumentTreeQueryKey(tenantId: string) {
 export function sharedDocumentTreeQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "shared-document-tree"] as const;
 }
+
+export function filterDocumentTreeItems<T>(
+  items: readonly (T | null | undefined)[] | null | undefined,
+): T[] {
+  return Array.isArray(items)
+    ? items.filter(
+        (item): item is T => Boolean(item) && typeof item === "object",
+      )
+    : [];
+}

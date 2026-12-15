@@ -46,6 +46,7 @@ import {
 } from "./guides/library-get-started";
 import { LibraryTabIntro } from "./guides/library-tab-intro";
 import {
+  filterDocumentTreeItems,
   libraryDocumentsTenantQueryKey,
   myDocumentTreeQueryKey,
 } from "./library-queries";
@@ -127,7 +128,7 @@ export function LibraryDocumentsPage() {
   const [sortBy, setSortBy] = useState("updated");
   const copy = useCopyToMyDocuments(client, tenantId);
   const { tree, treeModel, reload } = useOwnedDocumentTree(client, tenantId);
-  const treeItems = tree.data?.items ?? [];
+  const treeItems = filterDocumentTreeItems(tree.data?.items);
   const treeFolders = treeItems.filter(
     (item): item is DocumentTreeFolder => item.node_kind === "folder",
   );
@@ -183,10 +184,9 @@ export function LibraryDocumentsPage() {
     "recent",
     tab !== "meetings" && !hasRecentlyOpened,
   );
-  const recentDocuments = (recent.data?.pages[0]?.items ?? []).slice(
-    0,
-    RECENT_CARD_LIMIT,
-  );
+  const recentDocuments = filterDocumentTreeItems(
+    recent.data?.pages[0]?.items,
+  ).slice(0, RECENT_CARD_LIMIT);
   const view =
     workspaceTabs.find((candidate) => candidate.id === tab) ?? workspaceTabs[0];
   const activeView = {
@@ -617,12 +617,14 @@ function LibraryBulkBar({
 function useOwnedDocumentTree(client: TeamHubClient, tenantId: string) {
   const queryClient = useQueryClient();
   const tree = useQuery({
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/me/document-tree", {
           params: { path: { tenantId } },
         }),
-      ),
+      );
+      return { ...data, items: filterDocumentTreeItems(data?.items) };
+    },
     queryKey: myDocumentTreeQueryKey(tenantId),
     staleTime: 60_000,
   });
@@ -639,7 +641,7 @@ function useOwnedDocumentTree(client: TeamHubClient, tenantId: string) {
   }
   const treeModel = useMyDocumentsTreeModel({
     collapseFoldersInitially: true,
-    items: tree.data?.items ?? [],
+    items: filterDocumentTreeItems(tree.data?.items),
     loadError: tree.error,
     onChanged: reload,
     pending: tree.isPending,

@@ -107,4 +107,22 @@ describe("date-format", () => {
     expect(formatShortTime(undefined)).toBe("");
     expect(formatShortTime(new Date("invalid"))).toBe("");
   });
+
+  it("returns em dash instead of epoch-0 1970 on null, undefined, or empty updated_at (#1406)", () => {
+    const now = new Date(2026, 10, 7, 12).getTime();
+    const zhTranslation = {
+      catalog: undefined,
+      language: "zh-CN" as const,
+      t: translate,
+    };
+
+    for (const invalid of [null, undefined, "", "   ", Number.NaN]) {
+      const enResult = formatUpdatedAt(invalid, now);
+      const zhResult = formatUpdatedAt(invalid, now, zhTranslation);
+      expect(enResult).toBe("—");
+      expect(zhResult).toBe("—");
+      expect(enResult).not.toContain("1970");
+      expect(zhResult).not.toContain("1970");
+    }
+  });
 });

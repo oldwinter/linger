@@ -3,6 +3,11 @@ import { describe, expect, it } from "vitest";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
 import {
+  normalizeTeamHubMessage,
+  roomMessagesInfiniteQueryOptions,
+} from "../bootstrap-queries";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import {
   composeDirectRoomMessage,
   createDirectRoomMessagePresenter,
   presentDirectRoomMessage,
@@ -111,6 +116,83 @@ describe("Direct Room Message compatibility", () => {
     expect(presentDirectRoomMessage(missingSegmentsMessage, peer)).toBe(
       missingSegmentsMessage,
     );
+  });
+
+  it("filters null entries in segments for presentDirectRoomMessage and room message queries (#1434)", async () => {
+    const withNullSegment = {
+      ...directMessage(),
+      segments: [
+        null as unknown as TeamHubMessage["segments"][number],
+        {
+          content: "@Research Agent",
+          target: peer.id,
+          target_type: "agent" as const,
+          type: "reference" as const,
+        },
+        null as unknown as TeamHubMessage["segments"][number],
+        { content: " Review this", type: "text" as const },
+      ],
+    };
+    const presented = presentDirectRoomMessage(withNullSegment, peer);
+    expect(presented.raw_message).toBe("Review this");
+    expect(presented.segments).toEqual([
+      { content: "Review this", type: "text" },
+    ]);
+
+    const normalizedNull = normalizeTeamHubMessage({
+      ...directMessage(),
+      segments: null as unknown as TeamHubMessage["segments"],
+    });
+    expect(normalizedNull.segments).toEqual([]);
+
+    const normalizedMixed = normalizeTeamHubMessage({
+      ...directMessage(),
+      segments: [
+        null as unknown as TeamHubMessage["segments"][number],
+        { content: "Keep me", type: "text" },
+      ],
+    });
+    expect(normalizedMixed.segments).toEqual([
+      { content: "Keep me", type: "text" },
+    ]);
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
+      items: [
+        {
+          ...directMessage(),
+          author: {
+            ...directMessage().author,
+            tenant_id: "tenant-northstar",
+          },
+          id: "msg-null-segs",
+          room_id: "room-all",
+          segments: null as never,
+          tenant_id: "tenant-northstar",
+        },
+        {
+          ...directMessage(),
+          author: {
+            ...directMessage().author,
+            tenant_id: "tenant-northstar",
+          },
+          id: "msg-array-null-seg",
+          room_id: "room-all",
+          segments: [null as never, { content: "Safe", type: "text" }],
+          tenant_id: "tenant-northstar",
+        },
+      ],
+      page: { has_more: false },
+    }));
+    const page = await roomMessagesInfiniteQueryOptions(
+      runtime.client,
+      "tenant-northstar",
+      "room-all",
+    ).queryFn!({ pageParam: undefined } as never);
+    expect(page.items[0]?.segments).toEqual([]);
+    expect(page.items[1]?.segments).toEqual([
+      { content: "Safe", type: "text" },
+    ]);
   });
 });
 

@@ -9,6 +9,7 @@ import type { TeamHubDocumentPlacementNode } from "@/features/teamhub/teamhub-ty
 import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 
 import { compareTreeItems } from "./document-tree-order";
+import { filterDocumentTreeItems } from "./library-queries";
 import type { DocumentTreeFolder } from "./my-documents-tree-helpers";
 import { useLibraryTreeState } from "./use-library-tree-state";
 
@@ -43,26 +44,32 @@ export function useMyDocumentsTreeState({
     () => !collapseFoldersInitially,
   );
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  const safeItems = useMemo(() => filterDocumentTreeItems(items), [items]);
   const documentsById = useMemo(
     () =>
       new Map(
-        items.flatMap((item) =>
+        safeItems.flatMap((item) =>
           item.node_kind === "document"
             ? ([[item.document_id, item.document]] as const)
             : [],
         ),
       ),
-    [items],
+    [safeItems],
   );
-  const folders = items.filter(
+  const folders = safeItems.filter(
     (item): item is DocumentTreeFolder => item.node_kind === "folder",
   );
   useEffect(() => {
-    if (!foldersCollapseSeeded && !pending && !loadError && items.length > 0) {
+    if (
+      !foldersCollapseSeeded &&
+      !pending &&
+      !loadError &&
+      safeItems.length > 0
+    ) {
       setFoldersCollapseSeeded(true);
       setCollapsed(
         new Set(
-          items.flatMap((item) =>
+          safeItems.flatMap((item) =>
             item.node_kind === "folder" ? [item.id] : [],
           ),
         ),
@@ -70,7 +77,7 @@ export function useMyDocumentsTreeState({
     }
   }, [
     foldersCollapseSeeded,
-    items,
+    safeItems,
     loadError,
     pending,
     setCollapsed,
@@ -79,24 +86,24 @@ export function useMyDocumentsTreeState({
 
   useEffect(() => {
     if (
-      items.length > 0 &&
+      safeItems.length > 0 &&
       (focusedNodeId === null ||
-        !items.some((item) => item.id === focusedNodeId))
+        !safeItems.some((item) => item.id === focusedNodeId))
     ) {
-      const firstRoot = items
+      const firstRoot = safeItems
         .filter((item) => item.parent_id === undefined)
         .sort(compareTreeItems)[0];
       setFocusedNodeId(firstRoot?.id ?? null);
     }
-  }, [focusedNodeId, items]);
+  }, [focusedNodeId, safeItems]);
 
   // Runs after the collapse seeding above so a first visit still opens the
   // active Document's ancestors, and re-runs on explicit Reveal Current clicks.
   useEffect(() => {
     const expandActiveAncestors = () => {
       if (!activeDocumentId) return;
-      const itemsById = new Map(items.map((item) => [item.id, item]));
-      const activePlacement = items.find(
+      const itemsById = new Map(safeItems.map((item) => [item.id, item]));
+      const activePlacement = safeItems.find(
         (item) =>
           item.node_kind === "document" &&
           item.document_id === activeDocumentId,
@@ -116,7 +123,7 @@ export function useMyDocumentsTreeState({
 
     expandActiveAncestors();
     return subscribeRevealCurrent("library", expandActiveAncestors);
-  }, [activeDocumentId, items, setCollapsed]);
+  }, [activeDocumentId, safeItems, setCollapsed]);
 
   function expandFolder(folderId?: string) {
     if (!folderId) return;
@@ -156,7 +163,7 @@ export function useMyDocumentsTreeState({
     );
     if (!current || !tree.contains(current)) return;
     const placementId = current.dataset.placementId;
-    const placement = items.find((item) => item.id === placementId);
+    const placement = safeItems.find((item) => item.id === placementId);
     if (!placement) return;
     const visibleItems = Array.from(
       tree.querySelectorAll<HTMLElement>('[role="treeitem"]'),

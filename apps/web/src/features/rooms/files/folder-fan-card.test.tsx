@@ -598,4 +598,47 @@ describe("FolderFanCard", () => {
       await screen.findByRole("button", { name: "Open 01-section.md" }),
     ).toBeVisible();
   });
+
+  it("renders collapsed and expanded FolderFanCard safely when segment.preview_items contains null entries (#1464)", async () => {
+    const validItems = makeItems(2);
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/document-publication-groups/{publicationGroupId}/items",
+      () => ({
+        file_count: 2,
+        items: [null as never, ...validItems],
+        publication_group_id: "document_publication_group_null_preview_item",
+        root_path: "mixed-nulls",
+        total_bytes: 8 * 1024,
+      }),
+    );
+
+    renderCard(
+      {
+        content: "mixed-nulls",
+        directory_count: 1,
+        file_count: 2,
+        preview_items: [null as never, ...validItems],
+        publication_group_id: "document_publication_group_null_preview_item",
+        root_path: "mixed-nulls",
+        total_bytes: 8 * 1024,
+        type: "artifact_tree",
+      },
+      { roomId: "room_null_preview_item", runtime },
+    );
+
+    const trigger = screen.getByRole("button", {
+      name: "Expand folder mixed-nulls",
+    });
+    expect(trigger).toBeVisible();
+    expect(trigger).not.toHaveAttribute("data-legacy-fan");
+    fireEvent.click(trigger);
+    expect(
+      await screen.findByRole("button", { name: "Open 00-section.md" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Open 01-section.md" }),
+    ).toBeVisible();
+  });
 });

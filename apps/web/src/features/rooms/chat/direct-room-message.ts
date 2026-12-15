@@ -36,21 +36,31 @@ export function presentDirectRoomMessage(
   message: TeamHubMessage,
   peer?: TeamHubActorRef,
 ): TeamHubMessage {
-  if (
-    !peer ||
-    message.author?.kind !== "human" ||
-    !Array.isArray(message.segments) ||
-    message.segments.length === 0
-  ) {
+  if (!Array.isArray(message.segments)) {
     return message;
   }
-  const [mention, ...rest] = message.segments;
+  const safeSegments = message.segments.filter(
+    (segment): segment is TeamHubMessageSegment =>
+      Boolean(segment) && typeof segment === "object",
+  );
+  const sanitizedMessage =
+    safeSegments.length === message.segments.length
+      ? message
+      : { ...message, segments: safeSegments };
+  if (
+    !peer ||
+    sanitizedMessage.author?.kind !== "human" ||
+    safeSegments.length === 0
+  ) {
+    return sanitizedMessage;
+  }
+  const [mention, ...rest] = safeSegments;
   if (
     mention?.type !== "reference" ||
     mention.target !== peer.id ||
     mention.target_type !== "agent"
   ) {
-    return message;
+    return sanitizedMessage;
   }
   const segments = dropLeadingWhitespace(rest);
   const raw_message = segments
@@ -59,9 +69,9 @@ export function presentDirectRoomMessage(
     )
     .join("");
   if (!segments.length || !raw_message) {
-    return message;
+    return sanitizedMessage;
   }
-  return { ...message, raw_message, segments };
+  return { ...sanitizedMessage, raw_message, segments };
 }
 
 /**

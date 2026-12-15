@@ -127,4 +127,38 @@ describe("latestUnansweredNaming", () => {
       ),
     ).toBeUndefined();
   });
+
+  it("handles self-authored segments: null, undefined, and [null, reference] safely (#1434)", () => {
+    expect(
+      latestUnansweredNaming(
+        [
+          message({
+            id: "self-null-segments",
+            segments: null as unknown as TeamHubMessage["segments"],
+          }),
+          message({
+            id: "self-undefined-segments",
+            segments: undefined,
+          }),
+        ],
+        selfId,
+      ),
+    ).toBeUndefined();
+
+    const withNullElement = message({
+      id: "self-array-null",
+      segments: [
+        null as unknown as TeamHubMessage["segments"][number],
+        {
+          type: "reference",
+          content: "@Mina",
+          target: "human-mina",
+          target_type: "user",
+        },
+      ],
+    });
+    const naming = latestUnansweredNaming([withNullElement], selfId);
+    expect(naming?.actorId).toBe("human-mina");
+    expect(naming?.message.id).toBe("self-array-null");
+  });
 });

@@ -129,15 +129,33 @@ export function helperOverviewQueryOptions(
 ) {
   return {
     queryKey: helperOverviewQueryKey(tenantId, agentId),
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const overview = await teamHubData(
         client.api.GET(
           "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview",
           {
             params: { path: { agentId, tenantId } },
           },
         ),
-      ),
+      );
+      const routines = Array.isArray(overview?.routines)
+        ? overview.routines.filter(
+            (routine): routine is TeamHubRoutine =>
+              Boolean(routine) && typeof routine === "object",
+          )
+        : [];
+      const knowledgeSources = Array.isArray(overview?.knowledge_sources)
+        ? overview.knowledge_sources.filter(
+            (source): source is TeamHubHelperKnowledgeSource =>
+              Boolean(source) && typeof source === "object",
+          )
+        : [];
+      return {
+        ...overview,
+        knowledge_sources: knowledgeSources,
+        routines,
+      };
+    },
     staleTime: 10_000,
   };
 }
@@ -149,15 +167,43 @@ export function helperArchivePreviewQueryOptions(
 ) {
   return {
     queryKey: helperArchivePreviewQueryKey(tenantId, agentId),
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const preview = await teamHubData(
         client.api.GET(
           "/v0/tenants/{tenantId}/agents/{agentId}/archive-preview",
           {
             params: { path: { agentId, tenantId } },
           },
         ),
-      ),
+      );
+      return {
+        ...preview,
+        active_runs: Array.isArray(preview?.active_runs)
+          ? preview.active_runs.filter(
+              (item): item is NonNullable<typeof item> =>
+                Boolean(item) && typeof item === "object",
+            )
+          : [],
+        open_work_items: Array.isArray(preview?.open_work_items)
+          ? preview.open_work_items.filter(
+              (item): item is NonNullable<typeof item> =>
+                Boolean(item) && typeof item === "object",
+            )
+          : [],
+        pending_decisions: Array.isArray(preview?.pending_decisions)
+          ? preview.pending_decisions.filter(
+              (item): item is NonNullable<typeof item> =>
+                Boolean(item) && typeof item === "object",
+            )
+          : [],
+        routines_to_pause: Array.isArray(preview?.routines_to_pause)
+          ? preview.routines_to_pause.filter(
+              (routine): routine is NonNullable<typeof routine> =>
+                Boolean(routine) && typeof routine === "object",
+            )
+          : [],
+      };
+    },
     staleTime: 0,
   };
 }
@@ -651,10 +697,16 @@ export async function updateHelperProfile(
     }),
   );
 
-  if (input.pauseEnabledRoutines && input.pauseEnabledRoutines.length > 0) {
+  if (
+    Array.isArray(input.pauseEnabledRoutines) &&
+    input.pauseEnabledRoutines.length > 0
+  ) {
     await Promise.all(
       input.pauseEnabledRoutines
-        .filter((routine) => routine.enabled)
+        .filter(
+          (routine): routine is TeamHubRoutine =>
+            Boolean(routine) && typeof routine === "object" && routine.enabled,
+        )
         .map((routine) =>
           teamHubData(
             client.api.PATCH("/v0/routines/{routineId}", {

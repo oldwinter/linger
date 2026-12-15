@@ -36,10 +36,13 @@ import {
   type LivePanelActionApprovalPreview,
   type LivePanelActionKind,
   type LivePanelBlock,
+  type LivePanelBlockReply,
   type LivePanelBlockReplyOperation,
   type LivePanelChartPoint,
   type LivePanelChartType,
+  type LivePanelHabitDay,
   type LivePanelHabitItem,
+  type LivePanelMetric,
   type LivePanelTodoItem,
   type LivePanelTodoPriority,
 } from "./live-panels-api";
@@ -129,7 +132,12 @@ export function LivePanelBlockView({
   syncingTodoId,
 }: LivePanelBlockRendererProps) {
   const t = useT();
-  const replyCount = block.replies?.length ?? 0;
+  const replyCount = Array.isArray(block.replies)
+    ? block.replies.filter(
+        (entry): entry is LivePanelBlockReply =>
+          Boolean(entry) && typeof entry === "object",
+      ).length
+    : 0;
 
   return (
     <section
@@ -256,7 +264,12 @@ function TodoListBlockBody({
   const t = useT();
   const [draft, setDraft] = useState("");
   const [priority, setPriority] = useState<LivePanelTodoPriority>("medium");
-  const items = block.items ?? [];
+  const items = Array.isArray(block.items)
+    ? block.items.filter(
+        (item): item is LivePanelTodoItem =>
+          Boolean(item) && typeof item === "object",
+      )
+    : [];
   const doneCount = items.filter((item) => item.done).length;
   const pct =
     items.length > 0 ? Math.round((doneCount / items.length) * 100) : 0;
@@ -466,7 +479,12 @@ function HabitTrackerBlockBody({
   const [unitDraft, setUnitDraft] = useState(() =>
     t(m.habitDefaultUnitSessions),
   );
-  const habits = block.habits ?? [];
+  const habits = Array.isArray(block.habits)
+    ? block.habits.filter(
+        (habit): habit is LivePanelHabitItem =>
+          Boolean(habit) && typeof habit === "object",
+      )
+    : [];
 
   function handleCheckIn(habit: LivePanelHabitItem) {
     if (!onUpdateBlock) return;
@@ -480,7 +498,12 @@ function HabitTrackerBlockBody({
       ? habit.streak_days + 1
       : habit.streak_days;
     const nextBest = Math.max(habit.best_streak, nextStreak);
-    const existingHistory = habit.history ?? [];
+    const existingHistory = Array.isArray(habit.history)
+      ? habit.history.filter(
+          (day): day is LivePanelHabitDay =>
+            Boolean(day) && typeof day === "object",
+        )
+      : [];
     const todayIdx = existingHistory.findIndex((day) => day.date === today);
     const nextHistory =
       todayIdx >= 0
@@ -555,7 +578,12 @@ function HabitTrackerBlockBody({
               Math.round((habit.current_today / target) * 100),
             );
             const completed = habit.current_today >= target;
-            const history = habit.history ?? [];
+            const history = Array.isArray(habit.history)
+              ? habit.history.filter(
+                  (day): day is LivePanelHabitDay =>
+                    Boolean(day) && typeof day === "object",
+                )
+              : [];
             return (
               <div
                 className="space-y-2 rounded-lg border border-border/70 bg-card p-2.5 text-xs"
@@ -695,7 +723,12 @@ function MetricGridBlockBody({
   block: LivePanelBlock;
   compact: boolean;
 }) {
-  const metrics = block.metrics ?? [];
+  const metrics = Array.isArray(block.metrics)
+    ? block.metrics.filter(
+        (metric): metric is LivePanelMetric =>
+          Boolean(metric) && typeof metric === "object",
+      )
+    : [];
   return (
     <div
       className={cn(
@@ -758,7 +791,12 @@ function ChartBlockBody({
 
   const activeType: LivePanelChartType =
     localChartType ?? block.chart_type ?? "line";
-  const allPoints = block.points ?? [];
+  const allPoints = Array.isArray(block.points)
+    ? block.points.filter(
+        (point): point is LivePanelChartPoint =>
+          Boolean(point) && typeof point === "object",
+      )
+    : [];
   const categories = Array.from(
     new Set(
       allPoints
@@ -1057,7 +1095,7 @@ function DeclarativeSvgChart({
             x={c.x}
             y={height - 6}
           >
-            {c.point.label.slice(0, 10)}
+            {String(c.point.label ?? "").slice(0, 10)}
           </text>
         ))}
       </svg>
@@ -1101,15 +1139,38 @@ function ActionBarBlockBody({
     useState<LivePanelActionKind>("refresh_panel");
   const [routineId, setRoutineId] = useState("");
   const [skillId, setSkillId] = useState("");
-  const [roomId, setRoomId] = useState(rooms[0]?.id ?? "");
+  const safeRooms = Array.isArray(rooms)
+    ? rooms.filter(
+        (room): room is TeamHubRoomListItem =>
+          Boolean(room) && typeof room === "object",
+      )
+    : [];
+  const safeRoutines = Array.isArray(routines)
+    ? routines.filter(
+        (routine): routine is TeamHubRoutine =>
+          Boolean(routine) && typeof routine === "object",
+      )
+    : [];
+  const safeSkills = Array.isArray(skills)
+    ? skills.filter(
+        (skill): skill is LivePanelSkillOption =>
+          Boolean(skill) && typeof skill === "object",
+      )
+    : [];
+  const [roomId, setRoomId] = useState(safeRooms[0]?.id ?? "");
   const [prompt, setPrompt] = useState("");
 
-  const actions = block.actions ?? [];
+  const actions = Array.isArray(block.actions)
+    ? block.actions.filter(
+        (action): action is LivePanelAction =>
+          Boolean(action) && typeof action === "object",
+      )
+    : [];
 
   function handleSaveAction() {
     const trimmedLabel = label.trim();
     if (!trimmedLabel || !onUpdateBlock) return;
-    const selectedSkill = skills.find((s) => s.skillId === skillId);
+    const selectedSkill = safeSkills.find((s) => s.skillId === skillId);
     const safetyLevel =
       actionKind === "refresh_panel" ? "read_only" : "requires_approval";
     const nextAction: LivePanelAction = {
@@ -1128,7 +1189,7 @@ function ActionBarBlockBody({
         : {}),
       ...(actionKind === "send_prompt" || actionKind === "invoke_skill"
         ? {
-            room_id: roomId || rooms[0]?.id || undefined,
+            room_id: roomId || safeRooms[0]?.id || undefined,
             prompt: prompt.trim() || undefined,
           }
         : {}),
@@ -1340,7 +1401,7 @@ function ActionBarBlockBody({
                   value={routineId}
                 >
                   <SelectItem value="">{t(m.automationNoneOption)}</SelectItem>
-                  {routines.map((routine) => (
+                  {safeRoutines.map((routine) => (
                     <SelectItem key={routine.id} value={routine.id}>
                       {routine.name}
                     </SelectItem>
@@ -1361,7 +1422,7 @@ function ActionBarBlockBody({
                   value={skillId}
                 >
                   <SelectItem value="">—</SelectItem>
-                  {skills.map((skill) => (
+                  {safeSkills.map((skill) => (
                     <SelectItem key={skill.skillId} value={skill.skillId}>
                       {skill.title} (v{skill.version})
                     </SelectItem>
@@ -1372,7 +1433,7 @@ function ActionBarBlockBody({
 
             {actionKind === "send_prompt" || actionKind === "invoke_skill" ? (
               <div className="space-y-2">
-                {rooms.length > 0 ? (
+                {safeRooms.length > 0 ? (
                   <div className="space-y-1">
                     <span className="text-[11px] font-medium text-muted-foreground">
                       {t(m.actionRoomSelect)}
@@ -1383,7 +1444,7 @@ function ActionBarBlockBody({
                       onValueChange={setRoomId}
                       value={roomId}
                     >
-                      {rooms.map((room) => (
+                      {safeRooms.map((room) => (
                         <SelectItem key={room.id} value={room.id}>
                           {room.direct_peer?.display_name || room.name}
                         </SelectItem>
@@ -1439,7 +1500,7 @@ function ActionBarBlockBody({
 }
 
 function MarkdownNoteBlockBody({ block }: { block: LivePanelBlock }) {
-  const lines = (block.body ?? "")
+  const lines = (typeof block.body === "string" ? block.body : "")
     .split("\n")
     .filter((l) => l.trim().length > 0);
   return (

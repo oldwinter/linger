@@ -323,7 +323,12 @@ export function ComputerCanDoPage() {
   });
 
   const computer = (
-    Array.isArray(computers.data?.items) ? computers.data.items : []
+    Array.isArray(computers.data?.items)
+      ? computers.data.items.filter(
+          (item): item is NonNullable<typeof item> =>
+            Boolean(item) && typeof item === "object",
+        )
+      : []
   ).find((item) => item.computer_id === computerId);
 
   const appGrants = useQuery({
@@ -368,7 +373,10 @@ export function ComputerCanDoPage() {
   const useLocalIpcForLinger = Boolean(isLocalDesktop && desktopPermsApi);
 
   const rawSubjects = Array.isArray(permissions.data?.subjects)
-    ? permissions.data.subjects
+    ? permissions.data.subjects.filter(
+        (item): item is NonNullable<typeof item> =>
+          Boolean(item) && typeof item === "object",
+      )
     : [];
   const lingerSubject = rawSubjects.find((item) => item.subject === "linger");
   const cuaSubject = rawSubjects.find(
@@ -382,12 +390,21 @@ export function ComputerCanDoPage() {
     DesktopExtendedPermissionId,
     DesktopPermissionOverviewEntry
   >(
-    (desktopOverview.data?.permissions ?? []).map((entry) => [entry.id, entry]),
+    (Array.isArray(desktopOverview.data?.permissions)
+      ? desktopOverview.data.permissions.filter(
+          (entry): entry is DesktopPermissionOverviewEntry =>
+            Boolean(entry) && typeof entry === "object",
+        )
+      : []
+    ).map((entry) => [entry.id, entry]),
   );
 
   const controlRows: PermissionRowModel[] = [];
   const lingerEntries = Array.isArray(lingerSubject?.permissions)
-    ? lingerSubject.permissions
+    ? lingerSubject.permissions.filter(
+        (entry): entry is NonNullable<typeof entry> =>
+          Boolean(entry) && typeof entry === "object",
+      )
     : [];
   const seenLingerIds = new Set<string>();
 
@@ -439,7 +456,12 @@ export function ComputerCanDoPage() {
   }
 
   const cuaRows: PermissionRowModel[] = (
-    Array.isArray(cuaSubject?.permissions) ? cuaSubject.permissions : []
+    Array.isArray(cuaSubject?.permissions)
+      ? cuaSubject.permissions.filter(
+          (entry): entry is NonNullable<typeof entry> =>
+            Boolean(entry) && typeof entry === "object",
+        )
+      : []
   ).map((entry) =>
     buildTeamHubRow("computer_use", entry, useLocalIpcForLinger, t),
   );
@@ -470,10 +492,14 @@ export function ComputerCanDoPage() {
   }
 
   const folderCount = Array.isArray(computer?.workspace_grants)
-    ? computer.workspace_grants.length
+    ? computer.workspace_grants.filter(
+        (grant) => Boolean(grant) && typeof grant === "object",
+      ).length
     : 0;
   const desktopAppsCount = Array.isArray(appGrants.data?.items)
-    ? appGrants.data.items.length
+    ? appGrants.data.items.filter(
+        (grant) => Boolean(grant) && typeof grant === "object",
+      ).length
     : 0;
 
   return (
@@ -694,7 +720,12 @@ export function ComputerCanDoPage() {
           {unknownSubjects.map((subject) => {
             const subjectLabel = computerSubjectName(subject.subject, t);
             const rows = (
-              Array.isArray(subject.permissions) ? subject.permissions : []
+              Array.isArray(subject.permissions)
+                ? subject.permissions.filter(
+                    (entry): entry is NonNullable<typeof entry> =>
+                      Boolean(entry) && typeof entry === "object",
+                  )
+                : []
             ).map((entry) => buildTeamHubRow(subject.subject, entry, false, t));
             return (
               <PermissionCardSection

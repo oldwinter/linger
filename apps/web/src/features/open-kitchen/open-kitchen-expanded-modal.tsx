@@ -425,7 +425,8 @@ export function OpenKitchenExpandedModal({
 
         {/* Crisp live viewport stage */}
         <div
-          className="relative overflow-hidden rounded-xl border border-border bg-app-ink shadow-inner"
+          className="relative overflow-hidden rounded-xl border border-border bg-neutral-950 shadow-inner"
+          data-testid="open-kitchen-modal-stage"
           onWheel={handleStageWheel}
           ref={stageRef}
         >
@@ -446,7 +447,7 @@ export function OpenKitchenExpandedModal({
                     src={sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl)}
                   />
                 ) : (
-                  <div className="flex size-full flex-col items-center justify-center gap-2 text-xs text-app-muted">
+                  <div className="flex size-full flex-col items-center justify-center gap-2 text-xs text-neutral-300">
                     <Icon icon={ViewIcon} size={20} />
                     <span>{t(m.waitingForFirstFrame)}</span>
                   </div>
@@ -460,7 +461,7 @@ export function OpenKitchenExpandedModal({
                 src={sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl)}
               />
             ) : (
-              <div className="flex size-full flex-col items-center justify-center gap-2 text-xs text-app-muted">
+              <div className="flex size-full flex-col items-center justify-center gap-2 text-xs text-neutral-300">
                 <Icon icon={ViewIcon} size={20} />
                 <span>{t(m.waitingForFirstFrame)}</span>
               </div>

@@ -42,21 +42,26 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
         items: items.map((computer) => ({
           ...computer,
           workspace_grants: Array.isArray(computer?.workspace_grants)
-            ? computer.workspace_grants
+            ? computer.workspace_grants.filter(
+                (grant): grant is NonNullable<typeof grant> =>
+                  Boolean(grant) && typeof grant === "object",
+              )
             : [],
           runtimes: (Array.isArray(computer?.runtimes)
             ? computer.runtimes
             : []
           ).filter(
-            (runtime) =>
-              runtime?.type === "codex" ||
-              runtime?.type === "claude" ||
-              runtime?.type === "pi" ||
-              runtime?.type === "antigravity" ||
-              runtime?.type === "gemini" ||
-              runtime?.type === "cursor" ||
-              runtime?.type === "opencode" ||
-              runtime?.type === "hermes",
+            (runtime): runtime is NonNullable<typeof runtime> =>
+              Boolean(runtime) &&
+              typeof runtime === "object" &&
+              (runtime.type === "codex" ||
+                runtime.type === "claude" ||
+                runtime.type === "pi" ||
+                runtime.type === "antigravity" ||
+                runtime.type === "gemini" ||
+                runtime.type === "cursor" ||
+                runtime.type === "opencode" ||
+                runtime.type === "hermes"),
           ),
         })),
       };
@@ -69,7 +74,12 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
       );
       return {
         ...result,
-        items: Array.isArray(result?.items) ? result.items : [],
+        items: Array.isArray(result?.items)
+          ? result.items.filter(
+              (item): item is NonNullable<typeof item> =>
+                Boolean(item) && typeof item === "object",
+            )
+          : [],
       };
     },
     putSystemModelRoute: async (tenantId, workloadKind, input) =>

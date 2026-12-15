@@ -278,6 +278,33 @@ describe("Enterprise console resilience (#1465)", () => {
     expect(screen.getByText("Unknown status")).toBeVisible();
     expect(screen.getByText("Pending")).toBeVisible();
 
+    // Long unknown forward role selector must stay constrained inside w-40 and never occlude Offboard (#1465).
+    const unknownRoleSelect = screen.getByRole("combobox", {
+      name: /Role for locked@northstar\.corp/i,
+    });
+    expect(unknownRoleSelect).toHaveTextContent(
+      "Custom role (compliance_officer)",
+    );
+    expect(unknownRoleSelect).toHaveClass(
+      "w-full",
+      "max-w-full",
+      "min-w-0",
+      "overflow-hidden",
+    );
+    expect(unknownRoleSelect.parentElement).toHaveClass(
+      "w-40",
+      "max-w-full",
+      "min-w-0",
+      "overflow-hidden",
+    );
+    expect(unknownRoleSelect.parentElement).toHaveAttribute(
+      "title",
+      "Custom role (compliance_officer)",
+    );
+    const offboardButton = screen.getByRole("button", { name: "Offboard" });
+    expect(offboardButton).toBeVisible();
+    expect(offboardButton).toBeEnabled();
+
     fireEvent.click(
       screen.getByRole("button", { name: "Generate Invite Link" }),
     );

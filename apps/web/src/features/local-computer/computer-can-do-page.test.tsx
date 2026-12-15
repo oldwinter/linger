@@ -291,4 +291,50 @@ describe("What this Mac can do", () => {
       await screen.findByRole("heading", { name: "What Jenny's Mac can do" }),
     ).toBeVisible();
   });
+
+  it("filters null entries in permissions subjects/entries and workspace_grants without miscounting (#1437)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [
+          null as never,
+          {
+            ...runtime.seed.localComputers[0]!,
+            runtimes: [null as never],
+            workspace_grants: [null as never],
+          },
+        ],
+      }))
+      .on("GET", permissionsPath, () => ({
+        host: "desktop",
+        platform: "darwin",
+        subjects: [
+          null as never,
+          {
+            permissions: [
+              null as never,
+              {
+                id: "screen_recording",
+                prompt: "available",
+                relaunch_required: false,
+                state: "granted",
+              },
+            ],
+            subject: "linger",
+          },
+        ],
+      }));
+
+    renderPage(runtime);
+
+    expect(
+      await screen.findByRole("heading", { name: "What Jenny's Mac can do" }),
+    ).toBeVisible();
+    expect(await screen.findByText("Screen Recording")).toBeVisible();
+    expect(screen.getByText("No folders granted yet")).toBeVisible();
+    expect(screen.queryByText(/1 folder/i)).toBeNull();
+    const computersPage =
+      await runtime.client.listTenantLocalComputers("tenant-northstar");
+    expect(computersPage.items[0]?.workspace_grants).toEqual([]);
+  });
 });

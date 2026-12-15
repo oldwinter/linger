@@ -42,16 +42,38 @@ export function useDocumentCardMetadata(
   /** Referenced Documents whose metadata is still loading, not unavailable. */
   loadingIds: ReadonlySet<string>;
 } {
-  const safeDocuments = Array.isArray(documents) ? documents : [];
-  const safeMessages = Array.isArray(messages) ? messages : [];
+  const safeDocuments = Array.isArray(documents)
+    ? documents.filter(
+        (document): document is (typeof documents)[number] =>
+          Boolean(document) && typeof document === "object",
+      )
+    : [];
+  const safeMessages = Array.isArray(messages)
+    ? messages.filter(
+        (message): message is (typeof messages)[number] =>
+          Boolean(message) && typeof message === "object",
+      )
+    : [];
   const referencedIds = new Set(
     safeMessages.flatMap((message) => {
       const attachments = Array.isArray(message.attachments)
-        ? message.attachments
+        ? message.attachments.filter(
+            (attachment): attachment is NonNullable<typeof attachment> =>
+              Boolean(attachment) && typeof attachment === "object",
+          )
         : [];
-      const segments = Array.isArray(message.segments) ? message.segments : [];
+      const segments = Array.isArray(message.segments)
+        ? message.segments.filter(
+            (segment): segment is NonNullable<typeof segment> =>
+              Boolean(segment) && typeof segment === "object",
+          )
+        : [];
       return [
-        ...attachments.map((attachment) => attachment.document_id),
+        ...attachments
+          .map((attachment) => attachment.document_id)
+          .filter(
+            (id): id is string => typeof id === "string" && id.length > 0,
+          ),
         ...segments.flatMap((segment) =>
           segment.type === "document" || segment.type === "file"
             ? [segment.document_id]
