@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
@@ -752,5 +758,103 @@ describe("VaultRecoveryPage", () => {
     await waitFor(() => expect(client.deleteSnapshot).toHaveBeenCalledTimes(1));
     releaseDelete();
     await screen.findByText("Snapshot deleted.");
+  });
+
+  it("distinguishes mirror filter empty state with Clear filter action and shortens long revision/snapshot IDs without orphan dots (#1565, #1388)", async () => {
+    const longRevision =
+      "personal_profile_revision_dd94f05b388e9bed2a1aacae0ef667c6";
+    const longSnapId = "snap_36c89ffa8761badb1715a9cf4eaa0ff2";
+    const client = makeFakeClient();
+    const baseTree = client.getTree;
+    client.getTree = vi.fn(async (tenantId, agentId) => {
+      const tree = await baseTree(tenantId, agentId);
+      return {
+        ...tree,
+        entries: tree.entries.map((entry) =>
+          entry.relative_path === "profile/USER_PROFILE.md"
+            ? { ...entry, base_revision: longRevision }
+            : entry,
+        ),
+      };
+    });
+    const baseGetFile = client.getFile;
+    client.getFile = vi.fn(async (tenantId, relativePath) => {
+      const file = await baseGetFile(tenantId, relativePath);
+      return {
+        ...file,
+        entry: {
+          ...file.entry,
+          base_revision: longRevision,
+          authority_sha256: "4bc6db704f9f1234567890abcdef",
+        },
+      };
+    });
+    client.listSnapshots = vi.fn(async () => ({
+      items: [
+        {
+          id: longSnapId,
+          created_at: "2026-12-13T09:30:00Z",
+          trigger: "pre_memory_edit" as const,
+          scope: "asset" as const,
+          target_agent_name: "LingerX CLI Agent",
+          note: "",
+          pinned: false,
+          composite_sha256: "c6ab5cd89c9c000011112222",
+          asset_count: 2,
+          total_bytes: 1024,
+          assets_summary: [],
+          redaction_count: 0,
+        },
+      ],
+      has_more: false,
+      total_count: 1,
+      total_bytes: 1024,
+    }));
+
+    const view = renderPage({
+      client,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=mirror",
+      isExpertOverride: true,
+    });
+
+    // #1388: long 58-char revision ID is shortened with full title tooltip & no literal leading middle dot
+    const revEl = await screen.findByTestId("vault-mirror-detail-revision");
+    expect(revEl).toHaveAttribute("title", longRevision);
+    expect(revEl.textContent).not.toContain(longRevision);
+    expect(revEl.textContent?.trim().startsWith("·")).toBe(false);
+    const digestEl = screen.getByTestId("vault-mirror-detail-digest");
+    expect(digestEl.textContent?.trim().startsWith("·")).toBe(false);
+
+    // #1565: non-matching search shows dedicated filter empty state + Clear filter button
+    const searchInput = screen.getByPlaceholderText("Filter files...");
+    fireEvent.change(searchInput, { target: { value: "nonexistent_xyz" } });
+    const filterEmpty = await screen.findByTestId("vault-mirror-filter-empty");
+    expect(filterEmpty).toHaveTextContent(
+      "No mirrored files match your filter.",
+    );
+    expect(screen.queryByText(/No mirrored files yet/i)).toBeNull();
+
+    fireEvent.click(
+      within(filterEmpty).getByRole("button", { name: "Clear filter" }),
+    );
+    expect(screen.queryByTestId("vault-mirror-filter-empty")).toBeNull();
+    view.unmount();
+
+    // #1388: Time Machine card omits duplicate trigger prefix and shortens 37-char snap_ ID
+    renderPage({
+      client,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+    const card = await waitFor(() => {
+      const el = document.querySelector(`[data-snapshot-card="${longSnapId}"]`);
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    expect(within(card).getAllByText("Before Memory Edit")).toHaveLength(1);
+    expect(within(card).getByText("LingerX CLI Agent")).toBeVisible();
+    const shortIdEl = card.querySelector("[data-snapshot-short-id]")!;
+    expect(shortIdEl).toHaveAttribute("title", longSnapId);
+    expect(shortIdEl.textContent).toBe("36c89ffa8761");
   });
 });

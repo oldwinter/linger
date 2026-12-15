@@ -107,7 +107,8 @@ export function DailyTokenBarChart({
     : Math.max(4, Math.min(34, slotWidth * (count > 14 ? 0.66 : 0.56)));
 
   const labelStep = count <= 10 ? 1 : count <= 18 ? 2 : count <= 35 ? 5 : 14;
-  const minEndGap = Math.max(2, Math.ceil(labelStep * 0.6));
+  const minEndGap =
+    labelStep === 1 ? 1 : Math.max(2, Math.ceil(labelStep * 0.6));
   const hoveredBucket =
     activeIndex !== null && activeIndex >= 0 && activeIndex < safeBuckets.length
       ? safeBuckets[activeIndex]

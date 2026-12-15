@@ -195,7 +195,10 @@ export function CompanionPlanSection({
         </div>
 
         <div className="grid grid-cols-1 gap-3 px-4 py-3 sm:grid-cols-2">
-          <div className="space-y-1.5 rounded-xl border border-border bg-muted/40 p-3">
+          <div
+            className="flex flex-col justify-center space-y-1.5 rounded-xl border border-border bg-muted/40 p-3"
+            data-testid="companion-quota-storage"
+          >
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="text-muted-foreground">
                 {t(m.planQuotaStorage)}
@@ -211,7 +214,10 @@ export function CompanionPlanSection({
               </span>
             </div>
             {storagePct !== null ? (
-              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                data-quota-progress-bar=""
+              >
                 <div
                   className="h-full rounded-full bg-primary"
                   style={{ width: `${storagePct}%` }}
@@ -220,7 +226,10 @@ export function CompanionPlanSection({
             ) : null}
           </div>
 
-          <div className="space-y-1.5 rounded-xl border border-border bg-muted/40 p-3">
+          <div
+            className="flex flex-col justify-center space-y-1.5 rounded-xl border border-border bg-muted/40 p-3"
+            data-testid="companion-quota-devices"
+          >
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="text-muted-foreground">
                 {t(m.planQuotaDevices)}
@@ -234,15 +243,23 @@ export function CompanionPlanSection({
                   : t(m.planQuotaUnlimited)}
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+            {quotas.max_devices > 0 ? (
               <div
-                className="h-full rounded-full bg-primary"
-                style={{ width: `${devicePct}%` }}
-              />
-            </div>
+                className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                data-quota-progress-bar=""
+              >
+                <div
+                  className="h-full rounded-full bg-primary"
+                  style={{ width: `${devicePct}%` }}
+                />
+              </div>
+            ) : null}
           </div>
 
-          <div className="space-y-1.5 rounded-xl border border-border bg-muted/40 p-3">
+          <div
+            className="flex flex-col justify-center space-y-1.5 rounded-xl border border-border bg-muted/40 p-3"
+            data-testid="companion-quota-gardens"
+          >
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="text-muted-foreground">
                 {t(m.planQuotaGardens)}
@@ -258,25 +275,35 @@ export function CompanionPlanSection({
                     : "0"}
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+            {quotas.max_gardens > 0 ? (
               <div
-                className="h-full rounded-full bg-primary"
-                style={{ width: `${gardenPct}%` }}
-              />
-            </div>
+                className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                data-quota-progress-bar=""
+              >
+                <div
+                  className="h-full rounded-full bg-primary"
+                  style={{ width: `${gardenPct}%` }}
+                />
+              </div>
+            ) : null}
           </div>
 
-          <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted/40 p-3 text-xs">
-            <span className="text-muted-foreground">
-              {t(m.planQuotaRetention)}
-            </span>
-            <span className="font-medium text-foreground tabular-nums">
-              {quotas.snapshot_retention_days > 0
-                ? t(m.planQuotaRetentionDays, {
-                    count: quotas.snapshot_retention_days,
-                  })
-                : t(m.planQuotaUnlimited)}
-            </span>
+          <div
+            className="flex flex-col justify-center space-y-1.5 rounded-xl border border-border bg-muted/40 p-3"
+            data-testid="companion-quota-retention"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-muted-foreground">
+                {t(m.planQuotaRetention)}
+              </span>
+              <span className="font-medium text-foreground tabular-nums">
+                {quotas.snapshot_retention_days > 0
+                  ? t(m.planQuotaRetentionDays, {
+                      count: quotas.snapshot_retention_days,
+                    })
+                  : t(m.planQuotaUnlimited)}
+              </span>
+            </div>
           </div>
         </div>
       </CompanionCard>

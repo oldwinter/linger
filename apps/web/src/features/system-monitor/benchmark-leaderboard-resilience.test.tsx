@@ -1,15 +1,24 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { BenchmarkLeaderboardPanel } from "./benchmark-leaderboard-panel";
 import {
+  localBenchmarkCancelPath,
   localBenchmarkCurrentPath,
   localBenchmarkLeaderboardPath,
   localBenchmarkRecommendationsPath,
+  localBenchmarkRunsPath,
+  localBenchmarkSubmissionsPath,
   type SystemTelemetryHardware,
   type SystemTelemetryInference,
 } from "./system-monitor-queries";
@@ -401,5 +410,193 @@ describe("BenchmarkLeaderboardPanel chaos resilience (#967)", () => {
     ).toBeVisible();
     expect(screen.getByText("Q4_K_M · 4 slots")).toBeVisible();
     expect(screen.queryByText("Q4_K_M · 4s")).not.toBeInTheDocument();
+  });
+
+  it("blocks same-tick double-clicks across Run Benchmark, Cancel, and Submit to Leaderboard (#1382)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let runState: Record<string, unknown> = {
+      computer_id: computerId,
+      online: true,
+      supported: true,
+      state: "completed",
+      phase: "completed",
+      progress_pct: 100,
+      run_id: "run-done-1",
+      model_id: "qwen3-8b:4bit",
+      report: {
+        schema_version: "1",
+        measured_at: "2026-12-15T10:00:00Z",
+        model_id: "qwen3-8b:4bit",
+        engine: "omlx",
+        quant: "4bit",
+        context_window: 32_768,
+        slots: 4,
+        hardware: {
+          hardware_class: "apple_silicon_uma",
+          architecture: "uma",
+          platform: "darwin",
+          arch: "arm64",
+          chip_name: "Apple M4 Pro",
+          gpu_model: "Apple M4 Pro",
+          memory_total_gb: 24,
+          theoretical_bw_gb_s: 273,
+          hardware_fingerprint: "fp-m4pro-24",
+        },
+        speed: {
+          prefill_tok_s: 420,
+          decode_tok_s: 52,
+          ttft_ms: 80,
+          prompt_tokens: 1024,
+          completion_tokens: 512,
+          effective_decode_bandwidth_gb_s: 200,
+          bandwidth_efficiency_pct: 73,
+        },
+        efficiency: {
+          average_power_w: 22,
+          peak_power_w: 28,
+          tok_s_per_watt: 2.36,
+          power_source: "ioreport",
+          power_sample_count: 10,
+        },
+        endurance: {
+          stability_score: 95,
+          throughput_retention_pct: 96,
+          thermal_throttled: false,
+          peak_temp_c: 64,
+          windows: [],
+        },
+        agent_probe: {
+          json_schema_compliance_pct: 100,
+          tool_call_fidelity_pct: 92,
+          long_context_accuracy_pct: 94,
+          long_context_degradation_ratio: 0.94,
+          short_context_decode_tok_s: 52,
+          long_context_decode_tok_s: 49,
+          composite_score: 95,
+          cases: [],
+        },
+        bottleneck: {
+          kind: "healthy",
+          severity: "healthy",
+          reason_code: "balanced_headroom",
+        },
+        badges: ["bandwidth_maximizer"],
+      },
+      submission_payload: {
+        schema_version: "1",
+        opt_in: true,
+        hardware_fingerprint: "fp-m4pro-24",
+        hardware_class: "apple_silicon_uma",
+        gpu_model: "Apple M4 Pro",
+        memory_total_gb: 24,
+        model_id: "qwen3-8b:4bit",
+        engine: "omlx",
+        quant: "4bit",
+        context_window: 32_768,
+        slots: 4,
+        prefill_tok_s: 420,
+        decode_tok_s: 52,
+        ttft_ms: 80,
+        bandwidth_efficiency_pct: 73,
+        tok_s_per_watt: 2.36,
+        stability_score: 95,
+        agent_composite_score: 95,
+      },
+    };
+
+    let resolveStart!: (value: unknown) => void;
+    let resolveCancel!: (value: unknown) => void;
+    let resolveSubmit!: (value: unknown) => void;
+
+    const startSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    const cancelSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+    const submitSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+
+    runtime.server.on("GET", localBenchmarkCurrentPath, () => runState);
+    runtime.server.on("GET", localBenchmarkLeaderboardPath, () => ({
+      axis: "speed",
+      entries: [],
+      has_more: false,
+      limit: 8,
+      offset: 0,
+      total: 0,
+    }));
+    runtime.server.on("GET", localBenchmarkRecommendationsPath, () => ({
+      badges: [],
+      best_quant: "",
+      gpu_model: "Apple M4 Pro",
+      hardware_class: "apple_silicon_uma",
+      median_decode_tok_s: 0,
+      median_prefill_tok_s: 0,
+      memory_gb: 24,
+      p90_decode_tok_s: 0,
+      recommended_context_window: 0,
+      recommended_engine: "",
+      recommended_kv_quant: "",
+      recommended_slots: 0,
+      sample_count: 0,
+    }));
+    runtime.server.on("POST", localBenchmarkRunsPath, startSpy);
+    runtime.server.on("POST", localBenchmarkCancelPath, cancelSpy);
+    runtime.server.on("POST", localBenchmarkSubmissionsPath, submitSpy);
+
+    renderPanel(runtime);
+
+    // 1. Same-tick double-click on Submit to Leaderboard fires once
+    const submitBtn = await screen.findByRole("button", {
+      name: /Submit to Leaderboard/u,
+    });
+    submitBtn.click();
+    submitBtn.click();
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
+    resolveSubmit({ percentiles: { overall: 88 } });
+    expect(await screen.findByText(/Overall p88/u)).toBeVisible();
+
+    // 2. Same-tick double-click on Run Benchmark fires once
+    const runBtn = screen.getByRole("button", { name: /Run Benchmark/u });
+    runBtn.click();
+    runBtn.click();
+    await waitFor(() => expect(startSpy).toHaveBeenCalledTimes(1));
+    runState = {
+      ...runState,
+      state: "running",
+      phase: "speed",
+      progress_pct: 42,
+      run_id: "run-active-2",
+    };
+    resolveStart(runState);
+
+    // 3. Same-tick double-click on Cancel fires once
+    const cancelBtn = await screen.findByRole("button", { name: /^Cancel$/u });
+    fireEvent.click(cancelBtn);
+    fireEvent.click(cancelBtn);
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledTimes(1));
+    runState = {
+      ...runState,
+      state: "cancelled",
+      phase: "cancelled",
+      progress_pct: 42,
+    };
+    resolveCancel(runState);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Run Benchmark/u }),
+      ).toBeVisible();
+    });
   });
 });

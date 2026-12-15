@@ -309,4 +309,110 @@ describe("UsageTelemetryView", () => {
     expect(badges[1]).not.toHaveTextContent("context window overflow");
     expect(badges[2]).toHaveTextContent("custom future code");
   });
+
+  it("survives null cache_hit_pct across KPI, agent, and model rows without throwing (#1468)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+      makeSummary({
+        kpi: {
+          ...makeSummary().kpi,
+          cache_hit_pct: null as unknown as number,
+        },
+        by_agent: [
+          {
+            ...makeSummary().by_agent[0]!,
+            cache_hit_pct: null as unknown as number,
+          },
+        ],
+        by_model: [
+          {
+            ...makeSummary().by_model[0]!,
+            cache_hit_pct: null as unknown as number,
+          },
+        ],
+      }),
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <UsageTelemetryView tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const kpi = await screen.findByTestId("usage-kpi-ribbon");
+    expect(kpi).toHaveTextContent("—");
+    expect(screen.getByTestId("usage-by-agent-table")).toHaveTextContent("—");
+    expect(screen.getByTestId("usage-by-model-table")).toHaveTextContent("—");
+  });
+
+  it("renders all 7 daily X-axis ticks including yesterday and localizes per-Agent compaction counts (#1459)", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const sevenDays = Array.from({ length: 7 }, (_, idx) => ({
+      date: `2026-12-${String(9 + idx).padStart(2, "0")}`,
+      local_tokens: 10_000,
+      cloud_cached_tokens: 5_000,
+      cloud_uncached_tokens: 2_000,
+      output_tokens: 1_000,
+      runs: 2,
+      compactions: idx === 5 ? 2 : 0,
+      failures: 0,
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+      makeSummary({
+        daily: sevenDays,
+        by_agent: [
+          {
+            ...makeSummary().by_agent[0]!,
+            agent_display_name: "LingerX UI/UX Reviewer",
+            compactions: 5,
+          },
+        ],
+      }),
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <UsageTelemetryView tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const chart = await screen.findByTestId("daily-token-chart");
+    const ticks = Array.from(
+      chart.querySelectorAll('[data-testid="daily-token-chart-x-tick"]'),
+    ).map((el) => el.textContent);
+    expect(ticks).toEqual([
+      "12/09",
+      "12/10",
+      "12/11",
+      "12/12",
+      "12/13",
+      "12/14",
+      "12/15",
+    ]);
+
+    const compactionBadge = screen.getByTestId("usage-agent-compactions");
+    expect(compactionBadge).toHaveTextContent(
+      zhCN.usageTelemetry.agentCompactionsBadge.replace("{count}", "5"),
+    );
+    expect(screen.getByTestId("usage-by-agent-table")).not.toHaveTextContent(
+      "· 5c",
+    );
+  });
 });

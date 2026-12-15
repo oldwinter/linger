@@ -763,4 +763,93 @@ describe("Settings › Phones", () => {
     );
     expect(removeSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("avoids duplicate Away from Wi-Fi heading in embedded mode and shows Tailscale direct notice in pairing modal when Tailscale is detected (#1426)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/me/phones", () => ({ items: [] }));
+    runtime.server.on("GET", "/v0/mobile/relays", () => ({
+      enabled: false,
+      items: [],
+      lan_addresses: ["192.168.0.100"],
+      links_off: false,
+      tailscale_addresses: ["100.69.249.28"],
+    }));
+    runtime.server.on("POST", "/v0/me/phone-pairings", () => ({
+      code: "TAIL1234",
+      computer_name: "Studio Mac",
+      expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+      lan_urls: ["https://192.168.0.100:48210", "https://100.69.249.28:48210"],
+      pairing_uri: "lingerx://pair?d=tailscale_ready",
+      relay_url: "",
+    }));
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      mobileCompanion: {
+        getState: vi.fn(async () => ({
+          running: true,
+          hostId: "host_desk",
+          hostName: "Studio Mac",
+          desktopVersion: "0.16.20",
+          tlsFingerprint: "AbCdEf",
+          shortFingerprint: "A1B2-C3D4",
+          addresses: { lan: ["192.168.0.100"], tailscale: ["100.69.249.28"] },
+          reachableUrls: ["https://192.168.0.100:48210"],
+          listenPort: 48210,
+          mdnsActive: true,
+          config: {
+            enabled: true,
+            port: 48210,
+            advertiseMdns: true,
+            tls: true,
+          },
+          devices: [],
+        })),
+        onState: vi.fn(() => () => undefined),
+        openWindow: vi.fn(async () => undefined),
+        run: vi.fn(async () => undefined),
+      },
+    };
+
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <PhonesSettingsPage />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(
+        screen.getByRole("tab", { name: "Remote Relay (Away from Wi-Fi)" }),
+      );
+
+      const embeddedSection = await screen.findByRole("region", {
+        name: "Paired phones",
+      });
+      expect(embeddedSection).toBeVisible();
+      // Only one "Away from Wi-Fi" heading exists (from AwayFromWifiSection).
+      expect(
+        await screen.findAllByRole("heading", { name: "Away from Wi-Fi" }),
+      ).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "Pair a phone" }));
+      const dialog = await screen.findByRole("dialog", {
+        name: "Pair a phone",
+      });
+      expect(
+        await within(dialog).findByText(
+          /Tailscale is detected on this computer/i,
+        ),
+      ).toBeVisible();
+      expect(
+        within(dialog).queryByText(/only on the same Wi/i),
+      ).not.toBeInTheDocument();
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
 });

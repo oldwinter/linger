@@ -40,6 +40,15 @@ function formatUsd(amount: number): string {
   return `$${amount.toFixed(2)}`;
 }
 
+function formatPercentValue(
+  value: number | null | undefined,
+  digits: number,
+): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `${value.toFixed(digits)}%`
+    : "—";
+}
+
 const FAILURE_CODE_MESSAGES: Record<string, Message<string>> = {
   airgap_cloud_model_blocked: m.failureCodeAirgapCloudModelBlocked,
   authentication_required: m.failureCodeAuthenticationRequired,
@@ -239,7 +248,7 @@ function UsageTelemetryContent({
           subline={t(m.kpiCachedTokensSubline, {
             tokens: formatCompactTokens(kpi.cache_read_tokens),
           })}
-          value={`${kpi.cache_hit_pct.toFixed(1)}%`}
+          value={formatPercentValue(kpi.cache_hit_pct, 1)}
         />
         <KpiTile
           label={t(m.kpiCostAndSavings)}
@@ -426,18 +435,36 @@ function AgentBreakdownCard({
                   4,
                   Math.round((agent.total_tokens / maxTokens) * 100),
                 );
-                const localPct = Math.round(agent.local_share_pct);
+                const localPct = Number.isFinite(agent.local_share_pct)
+                  ? Math.min(
+                      100,
+                      Math.max(0, Math.round(agent.local_share_pct)),
+                    )
+                  : 0;
                 return (
                   <tr key={agent.agent_actor_id}>
-                    <td className="max-w-[140px] truncate py-2 pr-3 font-medium text-foreground">
-                      <span title={agent.agent_display_name}>
-                        {agent.agent_display_name}
-                      </span>
-                      {agent.compactions > 0 ? (
-                        <span className="ml-1.5 text-[10.5px] font-normal text-muted-foreground">
-                          · {agent.compactions}c
+                    <td className="max-w-[180px] py-2 pr-3 font-medium text-foreground">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="min-w-0 truncate"
+                          title={agent.agent_display_name}
+                        >
+                          {agent.agent_display_name}
                         </span>
-                      ) : null}
+                        {agent.compactions > 0 ? (
+                          <span
+                            className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground tabular-nums"
+                            data-testid="usage-agent-compactions"
+                            title={t(m.agentCompactionsTooltip, {
+                              count: agent.compactions,
+                            })}
+                          >
+                            {t(m.agentCompactionsBadge, {
+                              count: agent.compactions,
+                            })}
+                          </span>
+                        ) : null}
+                      </div>
                     </td>
                     <td className="w-24 py-2 pr-3">
                       <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
@@ -470,7 +497,7 @@ function AgentBreakdownCard({
                       {formatCompactTokens(agent.total_tokens)}
                     </td>
                     <td className="whitespace-nowrap py-2 pr-3 text-right text-muted-foreground">
-                      {agent.cache_hit_pct.toFixed(0)}%
+                      {formatPercentValue(agent.cache_hit_pct, 0)}
                     </td>
                     <td className="whitespace-nowrap py-2 pr-3 text-right text-muted-foreground">
                       {agent.runs}
@@ -581,7 +608,7 @@ function ModelBreakdownCard({
                       {formatCompactTokens(row.total_tokens)}
                     </td>
                     <td className="whitespace-nowrap py-2 pr-3 text-right text-muted-foreground">
-                      {row.cache_hit_pct.toFixed(0)}%
+                      {formatPercentValue(row.cache_hit_pct, 0)}
                     </td>
                     <td className="whitespace-nowrap py-2 pr-3 text-right text-muted-foreground">
                       {row.runs}

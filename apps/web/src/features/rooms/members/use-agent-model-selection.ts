@@ -39,6 +39,7 @@ export const reasoningEffortMessages: Readonly<Record<string, Message>> = {
   xhigh: composerMessages.effortExtraHigh,
   max: composerMessages.effortMaximum,
   ultra: composerMessages.effortUltra,
+  persistent: composerMessages.effortPersistent,
 };
 
 const fidelityMessages: Readonly<

@@ -933,4 +933,65 @@ describe("CompanionSettingsPage", () => {
       uploaded_blobs: 1,
     });
   });
+
+  it("splits desktop auto-sync switch from safeStorage keystore row, avoids duplicate locked status in vault description, and hides empty quota bars (#1573)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, {
+      status: baseStatus({
+        entitlement: {
+          features: ["local_core"],
+          local_features_free: true,
+          plan: "free",
+          quotas: {
+            max_devices: 0,
+            max_gardens: 0,
+            snapshot_retention_days: 0,
+            sync_storage_bytes: 0,
+          },
+          state: "active",
+        },
+        vault_id: "cmpv_de8bc1234567890abcdef2e9461da",
+        vault_unlocked: false,
+      }),
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      companion: {
+        clearVaultKey: vi.fn(async () => ({ ok: true })),
+        getSettings: vi.fn(async () => ({
+          airGapped: false,
+          autoSync: false,
+          effectiveAutoSync: false,
+          encryptionAvailable: true,
+          hasCachedVaultKey: false,
+        })),
+        saveRecoveryKit: vi.fn(async () => ({ ok: true, path: "/tmp/kit" })),
+        setAirGapped: vi.fn(async () => ({ ok: true })),
+        setAutoSync: vi.fn(async () => ({ ok: true })),
+      },
+    };
+
+    try {
+      const { container } = renderCompanionPage(runtime, { simple: false });
+
+      // Desktop auto-sync has its own visible label and switch, separate from keystore status
+      expect(
+        await screen.findByText("Desktop background auto-sync"),
+      ).toBeVisible();
+      expect(screen.getByText("Desktop safeStorage keystore")).toBeVisible();
+      expect(
+        screen.getByRole("switch", { name: "Desktop background auto-sync" }),
+      ).toBeVisible();
+
+      // Vault locked status appears once (in the StatusPill), not duplicated in description
+      expect(screen.getAllByText("Locked")).toHaveLength(1);
+
+      // Free plan unlimited/zero quotas render zero empty progress bars
+      expect(
+        container.querySelectorAll("[data-quota-progress-bar]"),
+      ).toHaveLength(0);
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
 });

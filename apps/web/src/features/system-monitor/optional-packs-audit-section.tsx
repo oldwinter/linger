@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { byteLabel } from "./network-activity";
 import { networkMessages as m } from "./network-activity.messages";
@@ -190,6 +191,79 @@ function packStateLabel(state: OptionalPackStatusView["state"]) {
   }
 }
 
+function localizedPackLabel(
+  packId: string | undefined,
+  fallback: string,
+  t: Translate,
+): string {
+  switch (packId) {
+    case "voice":
+      return t(m.packVoiceLabel);
+    case "computer-use":
+      return t(m.packComputerUseLabel);
+    case "windows-shell":
+      return t(m.packWindowsShellLabel);
+    default:
+      return fallback;
+  }
+}
+
+function localizedPackDescription(
+  packId: string | undefined,
+  fallback: string,
+  t: Translate,
+): string {
+  switch (packId) {
+    case "voice":
+      return t(m.packVoiceDescription);
+    case "computer-use":
+      return t(m.packComputerUseDescription);
+    case "windows-shell":
+      return t(m.packWindowsShellDescription);
+    default:
+      return fallback;
+  }
+}
+
+function localizedInstallMode(
+  mode: string | undefined,
+  t: Translate,
+): string | null {
+  const normalized = typeof mode === "string" ? mode.trim().toLowerCase() : "";
+  if (!normalized) return null;
+  if (normalized === "simple") return t(m.installModeSimple);
+  if (normalized === "expert") return t(m.installModeExpert);
+  return mode!.trim();
+}
+
+function localizedInstallAuditStatus(
+  status: string | undefined,
+  t: Translate,
+): { readonly label: string; readonly failed: boolean } | null {
+  const normalized =
+    typeof status === "string" ? status.trim().toLowerCase() : "";
+  if (!normalized) return null;
+  switch (normalized) {
+    case "succeeded":
+    case "completed":
+    case "installed":
+      return { failed: false, label: t(m.auditStatusSucceeded) };
+    case "signature_failed":
+      return { failed: true, label: t(m.auditStatusSignatureFailed) };
+    case "failed":
+    case "error":
+      return { failed: true, label: t(m.auditStatusFailed) };
+    case "cancelled":
+    case "canceled":
+      return { failed: true, label: t(m.auditStatusCancelled) };
+    case "in_progress":
+    case "running":
+      return { failed: false, label: t(m.auditStatusInProgress) };
+    default:
+      return { failed: false, label: status!.trim() };
+  }
+}
+
 export function OptionalPacksAuditSection({ local }: { local: boolean }) {
   const t = useT();
   const queryClient = useQueryClient();
@@ -256,9 +330,45 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
   const snapshot = snapshotQuery.data;
   if (!snapshot) return null;
 
-  const visiblePacks = snapshot.packs.filter((pack) => pack.supported);
+  const visiblePacks = Array.isArray(snapshot.packs)
+    ? snapshot.packs.filter((pack) => Boolean(pack && pack.supported))
+    : [];
   const audit = snapshot.installAudit;
-  const history = [...snapshot.downloadHistory].reverse();
+  const history = Array.isArray(snapshot.downloadHistory)
+    ? [...snapshot.downloadHistory].reverse()
+    : [];
+  const auditComponents = Array.isArray(audit?.components)
+    ? audit.components
+    : [];
+  const auditModeLabel = localizedInstallMode(audit?.installMode, t);
+  const auditStatusInfo = localizedInstallAuditStatus(audit?.status, t);
+  const auditVersion =
+    typeof audit?.manifest?.version === "string"
+      ? audit.manifest.version.trim()
+      : "";
+  const auditDomain =
+    typeof audit?.manifest?.domain === "string"
+      ? audit.manifest.domain.trim()
+      : "";
+  const auditFingerprint =
+    typeof audit?.manifest?.publicKeyFingerprint === "string"
+      ? audit.manifest.publicKeyFingerprint.trim()
+      : "";
+  const auditHeaderParts = [
+    auditModeLabel,
+    auditVersion ? `v${auditVersion}` : null,
+    audit?.manifest?.ed25519Verified
+      ? t(m.packEd25519Verified)
+      : (auditStatusInfo?.label ?? t(m.packVerificationUnverified)),
+  ].filter((part): part is string => Boolean(part));
+  const auditDetailParts = [
+    auditDomain || null,
+    auditFingerprint
+      ? t(m.auditFingerprintLabel, { fp: shortDigest(auditFingerprint) })
+      : null,
+  ].filter((part): part is string => Boolean(part));
+  const auditErrorText =
+    typeof audit?.error === "string" ? audit.error.trim() : "";
 
   return (
     <section
@@ -293,7 +403,13 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
           data-testid="pack-install-preview"
         >
           <div className="font-medium">
-            {t(m.packConfirmHeading, { label: previewPlan.label })}
+            {t(m.packConfirmHeading, {
+              label: localizedPackLabel(
+                previewPlan.packId,
+                previewPlan.label,
+                t,
+              ),
+            })}
           </div>
           <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div>
@@ -364,7 +480,9 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
             >
               <div className="min-w-0 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{pack.label}</span>
+                  <span className="font-medium">
+                    {localizedPackLabel(pack.id, pack.label, t)}
+                  </span>
                   <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">
                     {t(packStateLabel(pack.state))}
                   </span>
@@ -379,7 +497,9 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
                     </span>
                   )}
                 </div>
-                <p className="text-muted-foreground">{pack.description}</p>
+                <p className="text-muted-foreground">
+                  {localizedPackDescription(pack.id, pack.description, t)}
+                </p>
                 {pack.sourceDomain && (
                   <p className="font-mono text-[11px] text-muted-foreground">
                     {pack.sourceDomain}
@@ -430,7 +550,9 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
                 className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2"
               >
                 <div className="min-w-0">
-                  <span className="font-medium">{entry.label}</span>{" "}
+                  <span className="font-medium">
+                    {localizedPackLabel(entry.packId, entry.label, t)}
+                  </span>{" "}
                   <span className="font-mono text-muted-foreground">
                     {entry.domain}
                   </span>{" "}
@@ -459,20 +581,31 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-medium">{t(m.webInstallerAuditHeading)}</h3>
-            <span className="text-muted-foreground">
-              {audit.installMode} · v{audit.manifest.version} ·{" "}
-              {audit.manifest.ed25519Verified
-                ? t(m.packEd25519Verified)
-                : t(m.unknown)}
-            </span>
+            {auditHeaderParts.length > 0 ? (
+              <span className="text-muted-foreground">
+                {auditHeaderParts.join(" · ")}
+              </span>
+            ) : null}
           </div>
-          <p className="font-mono text-[11px] text-muted-foreground break-all">
-            {audit.manifest.domain} · fp:{" "}
-            {shortDigest(audit.manifest.publicKeyFingerprint)}
-          </p>
-          {audit.components.length > 0 && (
+          {auditDetailParts.length > 0 ? (
+            <p className="font-mono text-[11px] text-muted-foreground break-all">
+              {auditDetailParts.join(" · ")}
+            </p>
+          ) : null}
+          {auditStatusInfo?.failed || auditErrorText ? (
+            <p
+              className="text-[11px] text-destructive"
+              data-testid="web-installer-audit-status"
+              role="status"
+            >
+              {auditStatusInfo?.failed && auditErrorText
+                ? `${auditStatusInfo.label}: ${auditErrorText}`
+                : auditErrorText || auditStatusInfo?.label}
+            </p>
+          ) : null}
+          {auditComponents.length > 0 && (
             <ul className="divide-y divide-border rounded border border-border bg-card">
-              {audit.components.map((comp) => (
+              {auditComponents.map((comp) => (
                 <li
                   key={`${comp.id}-${comp.expectedSha256}`}
                   className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"

@@ -32,6 +32,7 @@ export function ChangePasswordDialog({
   const formId = useId();
   const mismatchId = useId();
   const formRef = useRef<HTMLFormElement>(null);
+  const submitInFlightRef = useRef(false);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
@@ -41,6 +42,9 @@ export function ChangePasswordDialog({
     onSuccess: () => {
       onChanged();
       onClose();
+    },
+    onSettled: () => {
+      submitInFlightRef.current = false;
     },
   });
   const mismatch = confirmation.length > 0 && confirmation !== newPassword;
@@ -57,13 +61,13 @@ export function ChangePasswordDialog({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (canSubmit) {
-      mutation.mutate();
-    }
+    if (!canSubmit || submitInFlightRef.current) return;
+    submitInFlightRef.current = true;
+    mutation.mutate();
   }
 
   function requestClose() {
-    if (!mutation.isPending) onClose();
+    if (!mutation.isPending && !submitInFlightRef.current) onClose();
   }
 
   function resetFailure() {

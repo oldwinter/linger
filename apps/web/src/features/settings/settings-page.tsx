@@ -100,7 +100,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
 
 /** Settings is a page in the Space shell: its own grouped sections beside the rail. */
 export function SettingsLayout() {
-  const { pathname } = useLocation();
+  const { hash, pathname } = useLocation();
   const tenantId = useParams().tenantId;
   const { client } = useTeamHubRuntime();
   const t = useT();
@@ -117,7 +117,19 @@ export function SettingsLayout() {
     "settings",
   );
   const navRef = useRef<HTMLElement>(null);
+  const viewportElRef = useRef<HTMLElement | null>(null);
+  const setViewportEl = useCallback((el: HTMLElement | null) => {
+    viewportElRef.current = el;
+  }, []);
   const [navScrollFade, setNavScrollFade] = useState<NavScrollFade>("none");
+
+  useEffect(() => {
+    if (hash) return;
+    const viewport = viewportElRef.current;
+    if (viewport) {
+      viewport.scrollTop = 0;
+    }
+  }, [pathname, hash]);
 
   const syncNavScrollFade = useCallback(() => {
     const nav = navRef.current;
@@ -551,7 +563,11 @@ export function SettingsLayout() {
         ) : null}
         {/* Positioned so absolute descendants (screen-reader text) clip here instead of
           stretching the window and letting the whole app scroll. */}
-        <ViewportTag className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
+        <ViewportTag
+          className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6"
+          data-testid="settings-content-viewport"
+          ref={setViewportEl}
+        >
           <Suspense
             fallback={
               <SettingsSectionLoading

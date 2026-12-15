@@ -562,11 +562,26 @@ export function DesktopMobileCompanionSection({
                 {t(m.companionAddressesLabel)}
               </dt>
               <dd className="flex flex-wrap items-center justify-between gap-2">
-                <span className="break-all font-mono text-foreground">
-                  {hasReachableAddress
-                    ? reachableUrls.join(" · ")
-                    : t(m.companionNoReachableShort)}
-                </span>
+                {hasReachableAddress ? (
+                  <div
+                    className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-foreground"
+                    data-testid="companion-reachable-addresses"
+                  >
+                    {reachableUrls.map((url) => (
+                      <span
+                        className="inline-block max-w-full whitespace-nowrap [overflow-wrap:anywhere] max-sm:whitespace-normal"
+                        data-reachable-url=""
+                        key={url}
+                      >
+                        {url}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="font-mono text-foreground">
+                    {t(m.companionNoReachableShort)}
+                  </span>
+                )}
                 {hasReachableAddress ? (
                   <Button
                     onClick={() =>

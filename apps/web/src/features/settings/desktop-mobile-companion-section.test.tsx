@@ -203,4 +203,33 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     });
     expect(portInput.value).toBe("50000");
   });
+
+  it("renders each reachable URL including IPv6 addresses as an unbroken item without break-all splitting ports (#1426)", async () => {
+    const ipv6Url = "https://[fd7a:115c:a1e0::6330:f91d]:48210";
+    const state = makeCompanionState({
+      reachableUrls: [
+        "https://192.168.0.100:48210",
+        "https://100.69.249.28:48210",
+        ipv6Url,
+      ],
+    });
+    const bridge: DesktopMobileCompanionBridge = {
+      getState: vi.fn(async () => state),
+      onState: vi.fn(() => () => undefined),
+      run: vi.fn(async () => state),
+      openWindow: vi.fn(async () => undefined),
+    };
+
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const container = screen.getByTestId("companion-reachable-addresses");
+    const items = container.querySelectorAll("[data-reachable-url]");
+    expect(items).toHaveLength(3);
+    expect(items[2]).toHaveTextContent(ipv6Url);
+    expect(items[2]).toHaveClass("whitespace-nowrap");
+    expect(items[2]).not.toHaveClass("break-all");
+  });
 });

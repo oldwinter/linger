@@ -21,6 +21,8 @@ export const phonesMessages = defineMessages("phones", {
   newCode: "New code",
   noRelay:
     "No relay is set up, so your phone can reach this computer only on the same Wi‑Fi.",
+  noRelayTailscaleReady:
+    "No relay is set up. Tailscale is detected on this computer, so your phone can connect directly over Tailscale or on the same Wi‑Fi.",
   unreachable: "This computer cannot accept phones right now.",
   mobileUnavailable: "Phones need a private secret seed on this server.",
   confirmTitle: "Is this your phone?",

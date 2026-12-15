@@ -4,6 +4,7 @@ import {
   Download01Icon,
   Folder01Icon,
   LockPasswordIcon,
+  Search01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -173,6 +174,7 @@ export function AgentPackageExportView({
   }, [roomsQuery.data?.items, routinesQuery.data?.items]);
 
   const [manualSelection, setManualSelection] = useState<string[] | null>(null);
+  const [agentFilterQuery, setAgentFilterQuery] = useState("");
   const [includeMemory, setIncludeMemory] = useState(true);
   const [includeSkills, setIncludeSkills] = useState(true);
   const [includeSchedules, setIncludeSchedules] = useState(true);
@@ -254,6 +256,23 @@ export function AgentPackageExportView({
     (passphrase.length >= MIN_AGENT_PACKAGE_PASSPHRASE_CHARS &&
       passphrase.length <= MAX_AGENT_PACKAGE_PASSPHRASE_CHARS &&
       passphrase === confirmPassphrase);
+
+  const filteredExportableAgents = useMemo(() => {
+    const query = agentFilterQuery.trim().toLowerCase();
+    if (!query) return exportableAgents;
+    return exportableAgents.filter((agent) => {
+      const displayName = actorDisplayName(agent.actor, t).toLowerCase();
+      const model = (agent.runtime?.model ?? "").toLowerCase();
+      const harness = runtimeLabel(
+        agent.runtime?.placement?.runtime_type,
+      ).toLowerCase();
+      return (
+        displayName.includes(query) ||
+        model.includes(query) ||
+        harness.includes(query)
+      );
+    });
+  }, [agentFilterQuery, exportableAgents, t]);
 
   const hasExportTarget = selectedAgentIds.length > 0 || hasWorkspaceSelections;
 
@@ -546,75 +565,129 @@ export function AgentPackageExportView({
               </p>
             </SettingsCard>
           ) : (
-            <SettingsCard>
-              {exportableAgents.map((agent) => {
-                const checked = selectedSet.has(agent.actor.id);
-                const displayName = actorDisplayName(agent.actor, t);
-                const harness = runtimeLabel(
-                  agent.runtime?.placement?.runtime_type,
-                );
-                const model = agent.runtime?.model ?? "";
-                const skillsCount = Array.isArray(agent.skill_bindings)
-                  ? agent.skill_bindings.length
-                  : 0;
-                const routinesCount =
-                  routineCountByAgent.get(agent.actor.id) ?? 0;
-
-                return (
-                  <label
-                    className={cn(
-                      "flex cursor-pointer items-center gap-3 px-4 py-3 transition-colors duration-150",
-                      checked ? "bg-primary/[0.035]" : "hover:bg-muted/35",
-                    )}
-                    data-testid={`export-agent-row-${agent.actor.id}`}
-                    key={agent.actor.id}
-                  >
+            <SettingsCard divided={false}>
+              {exportableAgents.length > 6 ? (
+                <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5">
+                  <label className="relative flex min-w-0 flex-1 items-center">
+                    <Icon
+                      className="pointer-events-none absolute left-2.5 text-muted-foreground"
+                      icon={Search01Icon}
+                      size={14}
+                    />
                     <input
-                      checked={checked}
-                      className="size-4 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      onChange={() => toggleAgentSelection(agent.actor.id)}
-                      type="checkbox"
+                      aria-label={t(m.filterAgentsPlaceholder)}
+                      className="h-8 w-full rounded-lg border border-border bg-background pr-3 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none"
+                      data-testid="export-agent-search"
+                      onChange={(event) =>
+                        setAgentFilterQuery(event.target.value)
+                      }
+                      placeholder={t(m.filterAgentsPlaceholder)}
+                      type="search"
+                      value={agentFilterQuery}
                     />
-                    <ActorAvatar
-                      actorId={agent.actor.id}
-                      avatarKey={agent.avatar_key}
-                      kind="agent"
-                      name={displayName}
-                      showTitle={false}
-                      size="sm"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate text-sm font-medium text-foreground">
-                          {displayName}
-                        </span>
-                        {agent.agent_type === "anotherme" ? (
-                          <span className="inline-flex shrink-0 items-center rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                            {t(m.anotherMeBadge)}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                        {harness || model ? (
-                          <span className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85">
-                            {[harness, model].filter(Boolean).join(" · ")}
-                          </span>
-                        ) : null}
-                        {skillsCount > 0 ? (
-                          <span className="rounded-md bg-muted/60 px-1.5 py-0.5 tabular-nums">
-                            {t(m.skillsCountBadge, { count: skillsCount })}
-                          </span>
-                        ) : null}
-                        {routinesCount > 0 ? (
-                          <span className="rounded-md bg-muted/60 px-1.5 py-0.5 tabular-nums">
-                            {t(m.routinesCountBadge, { count: routinesCount })}
-                          </span>
-                        ) : null}
-                      </div>
-                    </div>
                   </label>
-                );
-              })}
+                  {agentFilterQuery.trim().length > 0 ? (
+                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                      {t(m.filteredAgentsSummary, {
+                        total: exportableAgents.length,
+                        visible: filteredExportableAgents.length,
+                      })}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div
+                className="max-h-[320px] divide-y divide-border overflow-y-auto sm:max-h-[360px]"
+                data-testid="export-agent-list-scroll"
+              >
+                {filteredExportableAgents.length === 0 ? (
+                  <div className="flex flex-col items-center gap-2 px-4 py-6 text-center">
+                    <p className="text-xs text-muted-foreground">
+                      {t(m.noMatchingExportAgents)}
+                    </p>
+                    <Button
+                      onClick={() => setAgentFilterQuery("")}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      {t(m.clearAgentFilterAction)}
+                    </Button>
+                  </div>
+                ) : (
+                  filteredExportableAgents.map((agent) => {
+                    const checked = selectedSet.has(agent.actor.id);
+                    const displayName = actorDisplayName(agent.actor, t);
+                    const harness = runtimeLabel(
+                      agent.runtime?.placement?.runtime_type,
+                    );
+                    const model = agent.runtime?.model ?? "";
+                    const skillsCount = Array.isArray(agent.skill_bindings)
+                      ? agent.skill_bindings.length
+                      : 0;
+                    const routinesCount =
+                      routineCountByAgent.get(agent.actor.id) ?? 0;
+
+                    return (
+                      <label
+                        className={cn(
+                          "flex cursor-pointer items-center gap-3 px-4 py-3 transition-colors duration-150",
+                          checked ? "bg-primary/[0.035]" : "hover:bg-muted/35",
+                        )}
+                        data-testid={`export-agent-row-${agent.actor.id}`}
+                        key={agent.actor.id}
+                      >
+                        <input
+                          checked={checked}
+                          className="size-4 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          onChange={() => toggleAgentSelection(agent.actor.id)}
+                          type="checkbox"
+                        />
+                        <ActorAvatar
+                          actorId={agent.actor.id}
+                          avatarKey={agent.avatar_key}
+                          kind="agent"
+                          name={displayName}
+                          showTitle={false}
+                          size="sm"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-sm font-medium text-foreground">
+                              {displayName}
+                            </span>
+                            {agent.agent_type === "anotherme" ? (
+                              <span className="inline-flex shrink-0 items-center rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                                {t(m.anotherMeBadge)}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                            {harness || model ? (
+                              <span className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85">
+                                {[harness, model].filter(Boolean).join(" · ")}
+                              </span>
+                            ) : null}
+                            {skillsCount > 0 ? (
+                              <span className="rounded-md bg-muted/60 px-1.5 py-0.5 tabular-nums">
+                                {t(m.skillsCountBadge, { count: skillsCount })}
+                              </span>
+                            ) : null}
+                            {routinesCount > 0 ? (
+                              <span className="rounded-md bg-muted/60 px-1.5 py-0.5 tabular-nums">
+                                {t(m.routinesCountBadge, {
+                                  count: routinesCount,
+                                })}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
             </SettingsCard>
           )}
         </SettingsSection>

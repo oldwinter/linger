@@ -12,6 +12,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { browserRecords } from "@/features/teamhub/network-observation";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import NetworkActivityPanel from "./network-activity-panel";
 import type {
   OptionalPackPlanView,
@@ -38,6 +40,7 @@ interface TestDesktopWindow {
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
   browserRecords(true);
   delete (window as TestDesktopWindow).lingerDesktop;
 });
@@ -255,5 +258,108 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
     await screen.findByText(/This browser only/);
     expect(getSnapshot).not.toHaveBeenCalled();
     expect(screen.queryByTestId("optional-packs-audit")).toBeNull();
+  });
+
+  it("omits empty bootstrap audit fragments and localizes capability pack copy in zh-CN (#1458)", async () => {
+    await setLanguage("zh-CN");
+    const incompleteSnapshot: OptionalPacksSnapshotView = {
+      profile: "slim",
+      target: "darwin-arm64",
+      packs: [
+        {
+          id: "voice",
+          label: "Voice Calls & Meeting Recorder",
+          description:
+            "LiveKit SFU, audio-minimal FFmpeg/FFprobe, @livekit/rtc-ffi-bindings, sharp/libvips, and @linger/voice-runtime.",
+          mode: "expert",
+          required: false,
+          state: "not-installed",
+          supported: true,
+          extractTo: "extensions/voice",
+          requiresCodesignVerification: false,
+        },
+        {
+          id: "computer-use",
+          label: "Computer-Use & Browser Agent",
+          description:
+            "CuaDriver desktop GUI automation, Playwright MCP browser agent, photon-node, and quickjs-wasi.",
+          mode: "expert",
+          required: false,
+          state: "not-installed",
+          supported: true,
+          extractTo: "extensions/computer-use",
+          requiresCodesignVerification: true,
+        },
+      ],
+      downloadHistory: [],
+      installAudit: {
+        schema: "linger.web-installer-audit/v1",
+        installerVersion: "0.7.1",
+        startedAt: "2026-12-15T00:00:00Z",
+        completedAt: "2026-12-15T00:00:02Z",
+        platform: "darwin-arm64",
+        installMode: "simple",
+        mirrorMode: "cn",
+        installDir: "/Applications/LingerX.app",
+        status: "signature_failed",
+        manifest: {
+          url: "",
+          signatureUrl: "",
+          domain: "",
+          schema: 3,
+          version: "",
+          channel: "stable",
+          sha256: "",
+          ed25519Verified: false,
+          publicKeyFingerprint: "",
+          usesBuiltInKey: true,
+        },
+        components: [],
+        networkEvents: [],
+      },
+    };
+
+    (window as TestDesktopWindow).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: vi.fn(async () => incompleteSnapshot),
+        previewInstall: vi.fn(async () => null),
+        install: vi.fn(async () => ({})),
+        cancel: vi.fn(async () => false),
+      },
+    };
+    const client = createHttpTeamHubClient({
+      baseUrl: "http://127.0.0.1",
+      fetchRequest: async () =>
+        Response.json({ events: [], pending: [], confirm: false }),
+    });
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <NetworkActivityPanel tenantId="t" client={client} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const section = await screen.findByTestId("optional-packs-audit");
+    expect(
+      within(section).getByText(zhCN.networkActivity.packVoiceLabel),
+    ).toBeVisible();
+    expect(
+      within(section).getByText(zhCN.networkActivity.packComputerUseLabel),
+    ).toBeVisible();
+    expect(section.textContent).not.toContain("@livekit/rtc-ffi-bindings");
+    expect(section.textContent).not.toContain("quickjs-wasi");
+
+    const auditBox = within(section).getByTestId("web-installer-audit");
+    expect(auditBox.textContent).toContain(
+      zhCN.networkActivity.installModeSimple,
+    );
+    expect(auditBox.textContent).toContain(
+      zhCN.networkActivity.auditStatusSignatureFailed,
+    );
+    expect(auditBox.textContent).not.toContain("simple · v");
+    expect(auditBox.textContent).not.toContain("fp:");
+    expect(auditBox.textContent).not.toContain("· —");
   });
 });

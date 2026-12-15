@@ -20,6 +20,7 @@ import {
   pairedPhonesQueryOptions,
   pairedPhonesQueryKey,
   phonePairingCodeQueryOptions,
+  relayNodesQueryOptions,
   removePairedPhone,
 } from "./phone-queries";
 import { phonesMessages as m } from "./phones-settings.messages";
@@ -28,6 +29,23 @@ import { QrCodeGraphic } from "./qr-code-graphic";
 // The phone gives no sign to this page when it pairs; only the list shows it.
 const pairedPollMs = 2_000;
 const qrSizePx = 320;
+
+const TAILSCALE_IPV4_RE =
+  /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/u;
+
+function isTailscaleUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+    return (
+      TAILSCALE_IPV4_RE.test(host) ||
+      host.startsWith("fd7a:115c:a1e0:") ||
+      host.endsWith(".ts.net")
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Shows a one-time pairing code as a QR code. When a phone that was not in
@@ -49,10 +67,16 @@ export function PhonePairingDialog({
   const [attempt, setAttempt] = useState(0);
   const [known] = useState(() => new Set(knownPhoneIds));
   const code = useQuery(phonePairingCodeQueryOptions(client, attempt));
+  const relayNodes = useQuery(relayNodesQueryOptions(client));
   const phones = useQuery({
     ...pairedPhonesQueryOptions(client),
     refetchInterval: pairedPollMs,
   });
+  const hasTailscale =
+    (Array.isArray(relayNodes.data?.tailscale_addresses) &&
+      relayNodes.data.tailscale_addresses.length > 0) ||
+    (Array.isArray(code.data?.lan_urls) &&
+      code.data.lan_urls.some((url) => isTailscaleUrl(url)));
   const phoneItems = Array.isArray(phones.data?.items) ? phones.data.items : [];
   const newPhone = phoneItems.find((phone) => !known.has(phone.id));
   const reportPaired = useEffectEvent((phone: PairedPhone) => onPaired(phone));
@@ -205,7 +229,9 @@ export function PhonePairingDialog({
             <p className="text-center text-muted-foreground">{t(m.scanHint)}</p>
             {code.data.relay_url ? null : (
               <div className="w-full">
-                <FormFeedback tone="info">{t(m.noRelay)}</FormFeedback>
+                <FormFeedback tone="info">
+                  {hasTailscale ? t(m.noRelayTailscaleReady) : t(m.noRelay)}
+                </FormFeedback>
               </div>
             )}
           </>

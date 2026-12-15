@@ -16,6 +16,7 @@ import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -82,6 +83,8 @@ export function LocalVaultsPanel({
   const [draftAccessMode, setDraftAccessMode] =
     useState<LocalVaultAccessMode>("read_only");
   const [draftInboxSubpath, setDraftInboxSubpath] = useState("Inbox/LingerX");
+  const [confirmUnmountVault, setConfirmUnmountVault] =
+    useState<LocalVaultStatus | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const vaultsQuery = useQuery({
@@ -167,6 +170,9 @@ export function LocalVaultsPanel({
       if (!res.ok) {
         setActionError(res.message ?? t(m.unmountFailed));
       } else {
+        setConfirmUnmountVault((current) =>
+          current?.vault_id === vaultId ? null : current,
+        );
         await refreshVaults();
       }
     } catch (error) {
@@ -560,9 +566,10 @@ export function LocalVaultsPanel({
                       <Button
                         aria-label={t(m.unmountButton)}
                         className="h-8 px-2 text-xs text-muted-foreground hover:text-destructive"
+                        data-vault-unmount={vault.vault_id}
                         data-voice-risk="never"
                         disabled={isBusy}
-                        onClick={() => void handleUnmount(vault.vault_id)}
+                        onClick={() => setConfirmUnmountVault(vault)}
                         size="compact"
                         tone="ghost"
                         type="button"
@@ -652,6 +659,52 @@ export function LocalVaultsPanel({
           tenantId={tenantId}
           vaults={vaults}
         />
+      ) : null}
+
+      {confirmUnmountVault ? (
+        <ModalDialog
+          closeOnBackdrop={busyVaultId !== confirmUnmountVault.vault_id}
+          description={t(m.unmountConfirmDescription)}
+          footer={
+            <>
+              <Button
+                disabled={busyVaultId === confirmUnmountVault.vault_id}
+                onClick={() => setConfirmUnmountVault(null)}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                data-local-vault-unmount-confirm="true"
+                data-voice-risk="never"
+                loading={busyVaultId === confirmUnmountVault.vault_id}
+                onClick={() => void handleUnmount(confirmUnmountVault.vault_id)}
+                size="compact"
+                tone="danger"
+                type="button"
+              >
+                {t(m.unmountConfirmAction)}
+              </Button>
+            </>
+          }
+          onClose={() => {
+            if (busyVaultId !== confirmUnmountVault.vault_id) {
+              setConfirmUnmountVault(null);
+            }
+          }}
+          size="sm"
+          title={t(m.unmountConfirmTitle, {
+            name: confirmUnmountVault.label || confirmUnmountVault.vault_name,
+          })}
+        >
+          {actionError ? (
+            <p className="px-5 py-3 text-xs text-destructive" role="alert">
+              {actionError}
+            </p>
+          ) : null}
+        </ModalDialog>
       ) : null}
     </div>
   );

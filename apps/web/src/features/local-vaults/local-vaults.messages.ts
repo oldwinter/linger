@@ -37,6 +37,10 @@ export const localVaultsMessages = defineMessages("localVaults", {
   copyLinkButton: "Copy linger:// link",
   copiedLinkButton: "Copied",
   unmountButton: "Unmount vault",
+  unmountConfirmTitle: "Unmount “{name}”?",
+  unmountConfirmDescription:
+    "This only detaches the vault and clears LingerX's local search index cache. Your original Markdown files on disk will not be deleted.",
+  unmountConfirmAction: "Unmount vault",
   unmountFailed: "Could not unmount vault.",
   localComputerUnavailable: "Local Computer is unavailable.",
   connectComputerFirst: "Connect a Local Computer before attaching a vault.",

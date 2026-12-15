@@ -670,4 +670,146 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     });
     expect(fakeApi.POST).not.toHaveBeenCalled();
   });
+
+  it("requires confirmation before unmounting a local vault and shows custom vault label in search breadcrumbs (#1565)", async () => {
+    const customVault = {
+      ...SAMPLE_VAULT,
+      vault_id: "vault_custom_1",
+      vault_name: "lingerx-dogfood-vault-5eYisR",
+      label: "Dogfood Custom Vault",
+    };
+
+    const unmountSpy = vi.fn(async () => ({ ok: true }));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      localVaults: {
+        list: vi.fn(async () => [customVault]),
+        openInObsidian: vi.fn(async () => ({ ok: true })),
+        pickAndMount: vi.fn(async () => null),
+        reindex: vi.fn(async () => ({ ok: true })),
+        revealFile: vi.fn(async () => ({ ok: true })),
+        search: vi.fn(async () => ({
+          query: "#roadmap",
+          total_hits: 1,
+          duration_ms: 4,
+          hits: [
+            {
+              vault_id: "vault_custom_1",
+              vault_name: "lingerx-dogfood-vault-5eYisR",
+              rel_path: "Notes/Plan.md",
+              title: "Q4 Roadmap Plan",
+              heading_path: "Q4 Roadmap Plan",
+              start_line: 1,
+              end_line: 10,
+              snippet: "Roadmap items",
+              score: 1,
+              tags: ["roadmap"],
+              is_obsidian_vault: false,
+            },
+          ],
+        })),
+        unmount: unmountSpy,
+      },
+    };
+
+    const fakeApi = {
+      GET: vi.fn(async () => ({
+        data: { online: true, supported: true, items: [customVault] },
+        response: new Response(null, { status: 200 }),
+      })),
+      POST: vi.fn(async () => ({
+        data: {
+          query: "#roadmap",
+          duration_ms: 4,
+          hits: [
+            {
+              vault_id: "vault_custom_1",
+              vault_name: "lingerx-dogfood-vault-5eYisR",
+              rel_path: "Notes/Plan.md",
+              title: "Q4 Roadmap Plan",
+              heading_path: "Q4 Roadmap Plan",
+              start_line: 1,
+              end_line: 10,
+              snippet: "Roadmap items",
+              score: 1,
+              tags: ["roadmap"],
+              is_obsidian_vault: false,
+            },
+          ],
+        },
+        response: new Response(null, { status: 200 }),
+      })),
+    };
+
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false } },
+            })
+          }
+        >
+          <TeamHubRuntimeProvider
+            runtime={
+              {
+                client: { api: fakeApi },
+                events: { subscribe: vi.fn(() => () => undefined) },
+                runStatuses: { subscribe: vi.fn(() => () => undefined) },
+              } as never
+            }
+          >
+            <MemoryRouter>
+              <LocalVaultsPanel tenantId="ten_1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("Dogfood Custom Vault")).toBeTruthy();
+
+      // 1. Search breadcrumb displays custom label instead of raw directory basename
+      const searchInput = screen.getByPlaceholderText(/Search notes/i);
+      fireEvent.change(searchInput, { target: { value: "#roadmap" } });
+      fireEvent.click(screen.getByRole("button", { name: "Search" }));
+      const hit = await waitFor(() => {
+        const el = document.querySelector(
+          '[data-local-vault-search-hit="true"]',
+        );
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+      expect(hit.textContent).toContain("Dogfood Custom Vault / Notes/Plan.md");
+      expect(hit.textContent).not.toContain("lingerx-dogfood-vault-5eYisR");
+
+      // 2. Clicking trash button opens confirmation modal without unmounting immediately
+      const trashBtn = document.querySelector(
+        '[data-vault-unmount="vault_custom_1"]',
+      ) as HTMLButtonElement;
+      expect(trashBtn).toBeTruthy();
+      fireEvent.click(trashBtn);
+      expect(unmountSpy).not.toHaveBeenCalled();
+
+      const confirmDialog = await screen.findByRole("dialog", {
+        name: "Unmount “Dogfood Custom Vault”?",
+      });
+      expect(confirmDialog.textContent).toContain("will not be deleted");
+
+      // Canceling leaves vault mounted
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(unmountSpy).not.toHaveBeenCalled();
+
+      // Re-open and confirm actually calls desktop.unmount
+      fireEvent.click(trashBtn);
+      const confirmBtn = document.querySelector(
+        '[data-local-vault-unmount-confirm="true"]',
+      ) as HTMLButtonElement;
+      expect(confirmBtn).toBeTruthy();
+      fireEvent.click(confirmBtn);
+      await waitFor(() =>
+        expect(unmountSpy).toHaveBeenCalledWith("vault_custom_1"),
+      );
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
 });
