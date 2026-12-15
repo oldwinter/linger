@@ -5,7 +5,20 @@ import type {
   CrewDiagnosisJobStage,
   CrewOverview,
 } from "./crew-model";
-import { crewOverviewQueryKey } from "./crew-queries";
+
+export function crewQueryRootKey(
+  tenantId: string,
+  accountId: string | undefined,
+) {
+  return ["teamhub", tenantId, accountId ?? "anon", "crew"] as const;
+}
+
+export function crewOverviewQueryKey(
+  tenantId: string,
+  accountId: string | undefined,
+) {
+  return [...crewQueryRootKey(tenantId, accountId), "overview"] as const;
+}
 
 export interface DiagnosisFreshnessContext {
   readonly consumedTerminalJobIds: Set<string>;
@@ -146,6 +159,7 @@ export function isJobStaleComparedTo(
     return true;
   }
   if (!reference || isLocalJobId(reference.job_id)) return false;
+  if (ctx.supersededJobIds.has(reference.job_id)) return false;
   if (incoming.job_id === reference.job_id) {
     if (
       isTerminalJobStatus(reference.status) &&
@@ -164,6 +178,9 @@ export function isJobStaleComparedTo(
   }
   if (isOlderJobStart(incoming, reference)) {
     return true;
+  }
+  if (isOlderJobStart(reference, incoming)) {
+    return false;
   }
   return (
     ctx.consumedTerminalJobIds.has(incoming.job_id) &&
@@ -255,10 +272,15 @@ export function isIncomingOverviewStale(
       inJob.status === "completed"
     ) {
       const expectedId = inJob.suggestion_id?.trim();
+      const incomingKnowsExpected =
+        Boolean(expectedId) &&
+        (incoming.active_suggestion?.id === expectedId ||
+          incoming.recent_suggestions.some((s) => s.id === expectedId));
       if (
         expectedId &&
         cached.active_suggestion?.id === expectedId &&
-        incoming.active_suggestion?.id !== expectedId
+        !incomingKnowsExpected &&
+        incoming.crew_state_version <= cached.crew_state_version
       ) {
         return true;
       }
@@ -266,30 +288,38 @@ export function isIncomingOverviewStale(
     return false;
   }
 
-  // If the cache already holds a matched completed result for the currently
-  // tracked job (e.g., focus refresh wrote completed(J)/S2 before React
-  // flushed useEffect), a late response missing diagnosis_job with a different
-  // suggestion must not clobber the fresher cache.
-  if (
-    !inJob &&
-    ctx.state.phase === "running" &&
-    stateJob &&
-    cached &&
-    cachedJob &&
-    cachedJob.job_id === stateJob.job_id &&
-    cachedJob.status === "completed"
-  ) {
+  // If the cache already holds a matched completed result (e.g., poll or focus
+  // refresh wrote completed(J)/S2), a late response missing diagnosis_job that
+  // has never seen S2 (neither active nor in recent_suggestions) and has no
+  // newer crew_state_version must not clobber the fresher cache.
+  if (!inJob && cached && cachedJob && cachedJob.status === "completed") {
     const expectedId = cachedJob.suggestion_id?.trim();
+    const incomingKnowsExpected =
+      Boolean(expectedId) &&
+      (incoming.active_suggestion?.id === expectedId ||
+        incoming.recent_suggestions.some((s) => s.id === expectedId));
     if (
       expectedId &&
       cached.active_suggestion?.id === expectedId &&
-      incoming.active_suggestion?.id !== expectedId
+      !incomingKnowsExpected &&
+      incoming.crew_state_version <= cached.crew_state_version
     ) {
       return true;
     }
   }
 
   return false;
+}
+
+export function mergeOverviewWithFreshness(
+  ctx: DiagnosisFreshnessContext,
+  current: CrewOverview | undefined,
+  incoming: CrewOverview,
+): CrewOverview {
+  if (current && isIncomingOverviewStale(ctx, current, incoming)) {
+    return current;
+  }
+  return incoming;
 }
 
 export function writeOverviewCacheIfFresh(
@@ -301,8 +331,7 @@ export function writeOverviewCacheIfFresh(
 ): void {
   queryClient.setQueryData<CrewOverview | undefined>(
     crewOverviewQueryKey(tenantId, accountId),
-    (current) =>
-      isIncomingOverviewStale(ctx, current, incoming) ? current : incoming,
+    (current) => mergeOverviewWithFreshness(ctx, current, incoming),
   );
 }
 

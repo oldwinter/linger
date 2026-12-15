@@ -27,6 +27,7 @@ import {
   type CrewTemplateLens,
 } from "./crew-model";
 import {
+  applySuggestionActionToOverviewCache,
   crewOverviewQueryKey,
   crewRevisionReviewQueryKey,
   invalidateCrewAndWorkspaceQueries,
@@ -335,28 +336,37 @@ export function useCrewOrganizerMutations(
     onMutate: () => {
       const captured = startScopedAction("dialog", ["dryRun"]);
       dispatch({ error: null, type: "set_error" });
-      return { captured };
+      return { captured, targetSuggestionId: activeSuggestion?.id ?? "" };
     },
     onSuccess: ({ action, captured, res, targetSuggestionId }) => {
       if (!isScopeCurrent(captured)) return;
       markCrewDiagnosisTerminalHandled(captured.scopeKey, targetSuggestionId);
+
+      const overviewKey = crewOverviewQueryKey(tenantId, accountId);
+      const cachedBeforeUpdate =
+        queryClient.getQueryData<CrewOverview>(overviewKey);
+      const cacheActiveId = cachedBeforeUpdate?.active_suggestion?.id;
+      const uiActiveId = activeSuggestion?.id ?? draft.suggestionId;
+      const isStillTargetingActive =
+        (cacheActiveId === undefined || cacheActiveId === targetSuggestionId) &&
+        (uiActiveId === "" || uiActiveId === targetSuggestionId);
+
       queryClient.setQueryData<CrewOverview | undefined>(
-        crewOverviewQueryKey(tenantId, accountId),
+        overviewKey,
         (current) =>
-          current
-            ? {
-                ...current,
-                active_suggestion: res.suggestion,
-                preferences: res.preferences,
-                recent_suggestions: [
-                  res.suggestion,
-                  ...current.recent_suggestions.filter(
-                    (item) => item.id !== res.suggestion.id,
-                  ),
-                ],
-              }
-            : current,
+          applySuggestionActionToOverviewCache(current, {
+            action: action.kind === "opt_out" ? "dismiss" : action.kind,
+            preferences: res.preferences,
+            suggestion: res.suggestion,
+            targetSuggestionId,
+          }),
       );
+
+      // Invariant (P2-4): if a newer suggestion S2 replaced S1 while this
+      // snooze/dismiss/reopen was in flight, never switch the dialog back to
+      // paused/opted_out or tamper with S2's draft.
+      if (!isStillTargetingActive) return;
+
       if (action.kind === "snooze") {
         setPausedSuggestionRef({
           scopeKey: captured.scopeKey,
@@ -373,6 +383,17 @@ export function useCrewOrganizerMutations(
     },
     onError: (error, _action, context) => {
       if (!isScopeCurrent(context?.captured)) return;
+      const overviewKey = crewOverviewQueryKey(tenantId, accountId);
+      const cacheActiveId =
+        queryClient.getQueryData<CrewOverview>(overviewKey)?.active_suggestion
+          ?.id;
+      if (
+        context.targetSuggestionId &&
+        cacheActiveId &&
+        cacheActiveId !== context.targetSuggestionId
+      ) {
+        return;
+      }
       dispatch({ error: classifyCrewError(error), type: "set_error" });
     },
   });

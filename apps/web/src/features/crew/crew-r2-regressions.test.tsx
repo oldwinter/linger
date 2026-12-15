@@ -331,28 +331,34 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       updated_at: "2026-12-16T01:00:08Z",
     });
 
-    // Part A: Focus refresh delivers completed(J)/S2 while the store's actual
-    // pollDiagnosisOnce GET is in flight, then late poll resolves running(J)/S1.
+    // Part A: Focus refresh coalesces onto the in-flight poll GET (single-flight
+    // maxConcurrent === 1), and once QueryClient cache holds completed(J)/S2, a
+    // late running(J)/S1 poll MUST NOT overwrite QueryClient cache, Dialog, or store.
     const latePoll = createDeferred<CrewOverview>();
     let diagnosisStarted = false;
     let pollCaptured = false;
-    let focusRefreshServed = false;
+    let inFlightA = 0;
+    let maxConcurrentA = 0;
     const adapterA = makeAdapter({
       getOverview: vi.fn(async () => {
-        if (!diagnosisStarted) {
-          return makeOverview({ active_suggestion: s1 });
+        inFlightA += 1;
+        maxConcurrentA = Math.max(maxConcurrentA, inFlightA);
+        try {
+          if (!diagnosisStarted) {
+            return makeOverview({ active_suggestion: s1 });
+          }
+          if (!pollCaptured) {
+            pollCaptured = true;
+            // Store pollDiagnosisOnce #1 (resolves late with stale running/S1).
+            return await latePoll.promise;
+          }
+          return makeOverview({
+            active_suggestion: s2,
+            diagnosis_job: completedJob,
+          });
+        } finally {
+          inFlightA -= 1;
         }
-        if (!pollCaptured) {
-          pollCaptured = true;
-          // Store pollDiagnosisOnce #1 (resolves late with stale running/S1).
-          return latePoll.promise;
-        }
-        focusRefreshServed = true;
-        // Focus refresh returns completed(J)/S2.
-        return makeOverview({
-          active_suggestion: s2,
-          diagnosis_job: completedJob,
-        });
       }),
       startDiagnosis: vi.fn(async () => {
         diagnosisStarted = true;
@@ -385,11 +391,24 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       expect(pollCaptured).toBe(true);
     });
 
-    // Simulate real React Query focus refresh returning completed(J)/S2.
-    await act(async () => {
-      await viewA.queryClient.refetchQueries({ queryKey: overviewKey });
+    // Fire a concurrent React Query focus refresh while poll #1 is in flight:
+    // single-flight coalescing keeps concurrent GETs strictly <= 1.
+    const focusRefreshPromise = viewA.queryClient.refetchQueries({
+      queryKey: overviewKey,
     });
-    expect(focusRefreshServed).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(maxConcurrentA).toBe(1);
+
+    // Deliver completed(J)/S2 into QueryClient cache before the late poll resolves.
+    await act(async () => {
+      viewA.queryClient.setQueryData(
+        overviewKey,
+        makeOverview({
+          active_suggestion: s2,
+          diagnosis_job: completedJob,
+        }),
+      );
+    });
 
     await screen.findByText("Fresh S2 Headline");
     expect(
@@ -397,7 +416,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
         ?.active_suggestion?.id,
     ).toBe(s2.id);
 
-    // Now resolve the late out-of-order poll with stale running(J)/S1.
+    // Now resolve the late out-of-order poll + coalesced focus refresh with stale running(J)/S1.
     await act(async () => {
       latePoll.resolve(
         makeOverview({
@@ -405,10 +424,12 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
           diagnosis_job: runningJob,
         }),
       );
+      await focusRefreshPromise;
       await new Promise((resolve) => setTimeout(resolve, 30));
     });
 
     // Neither QueryClient cache nor Dialog nor store may regress to S1 / running.
+    expect(maxConcurrentA).toBe(1);
     expect(
       viewA.queryClient.getQueryData<CrewOverview>(overviewKey)
         ?.active_suggestion?.id,
@@ -592,9 +613,13 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     viewC.unmount();
   });
 
-  it("F2: monotonically adopts a cross-tab replacement job J2 that already completed between polls and stops polling J1 immediately", async () => {
+  it("F2: monotonically adopts a cross-tab replacement job J2 that already completed between polls, updates QueryClient cache on first GET, and stops polling J1 immediately", async () => {
     const scopeKey = crewScopeKey("acct-1", "tenant-1");
+    const overviewKey = crewOverviewQueryKey("tenant-1", "acct-1");
     const queryClient = new QueryClient();
+    const s1 = makeSuggestion("csug_tab1_s1", {
+      headline: "Initial J1 suggestion",
+    });
     const s2 = makeSuggestion("csug_tab2_s2", {
       headline: "Cross-tab J2 result",
       template_lens: "life_wheel",
@@ -612,6 +637,15 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       template_lens: "life_wheel",
       updated_at: "2026-12-16T02:00:09Z",
     });
+
+    // Pre-seed real QueryClient cache with running(J1)/S1 (repro for P2-1).
+    queryClient.setQueryData(
+      overviewKey,
+      makeOverview({
+        active_suggestion: s1,
+        diagnosis_job: job1Running,
+      }),
+    );
 
     const adapter = makeAdapter({
       getOverview: vi.fn(async () =>
@@ -642,22 +676,41 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       expect(snap.activeLens).toBe("life_wheel");
     });
 
+    // P2-1 explicit cache check: after the single GET returning completed(J2)/S2,
+    // QueryClient cache MUST already be updated to completed(J2) and S2 (not stuck on J1/S1).
+    const cachedAfterAdopt =
+      queryClient.getQueryData<CrewOverview>(overviewKey);
+    expect(cachedAfterAdopt?.diagnosis_job?.job_id).toBe("cjob_tab2_j2");
+    expect(cachedAfterAdopt?.diagnosis_job?.status).toBe("completed");
+    expect(cachedAfterAdopt?.active_suggestion?.id).toBe(s2.id);
+
     // Polling MUST stop immediately after adopting J2 (no runaway loop polling J1).
     const callsAfterAdopt = adapter.getOverview.mock.calls.length;
     expect(callsAfterAdopt).toBe(1);
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(adapter.getOverview).toHaveBeenCalledTimes(1);
 
-    // Late out-of-order response for superseded J1 MUST NOT overwrite J2.
+    // Late out-of-order response for superseded J1 MUST NOT overwrite J2 in store or cache.
     hydrateCrewDiagnosisFromOverview({
       accountId: "acct-1",
       adapter,
-      overview: makeOverview({ diagnosis_job: job1Running }),
+      overview: makeOverview({
+        active_suggestion: s1,
+        diagnosis_job: job1Running,
+      }),
       queryClient,
       tenantId: "tenant-1",
     });
     expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("ready");
     expect(getCrewDiagnosisSnapshot(scopeKey).job?.job_id).toBe("cjob_tab2_j2");
+    expect(
+      queryClient.getQueryData<CrewOverview>(overviewKey)?.diagnosis_job
+        ?.job_id,
+    ).toBe("cjob_tab2_j2");
+    expect(
+      queryClient.getQueryData<CrewOverview>(overviewKey)?.active_suggestion
+        ?.id,
+    ).toBe(s2.id);
   });
 
   it("F3: enforces true single-flight GETs across cancel=false, preserves errors on pendingCancel 202 drop or follow-up GET failure, and blocks late cancel from rolling back completed(J)", async () => {
@@ -1298,10 +1351,9 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("idle");
     expect(getCrewDiagnosisSnapshot(scopeKey).job).toBeNull();
 
-    // Remount host -> fetches real server running job and actively polls to completion!
-    await act(async () => {
-      await view.queryClient.invalidateQueries();
-    });
+    // Remount host WITHOUT any manual invalidateQueries (React Query cache is
+    // still within its 20s staleTime) -> unreconciledPendingStart forces a live
+    // server reconciliation GET, adopts cjob_f6_real, and polls to completion!
     fireEvent.click(screen.getByTestId("remount-host"));
 
     await waitFor(() => {
@@ -1311,6 +1363,11 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       expect(snap.completedSuggestionId).toBe(s1.id);
     });
     expect(postRemountPolls).toBeGreaterThanOrEqual(2);
+    expect(
+      view.queryClient.getQueryData<CrewOverview>(
+        crewOverviewQueryKey("tenant-1", "acct-1"),
+      )?.active_suggestion?.id,
+    ).toBe(s1.id);
     view.unmount();
 
     // Also prove the direct hydration invariant: even while a local_* pendingStart
@@ -1489,5 +1546,752 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     expect(select2).toHaveAttribute("value", "actor-c");
     expect(select2.textContent).toContain("Gamma Ops");
     view2.unmount();
+  });
+});
+
+describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
+  beforeEach(() => {
+    resetCrewDiagnosisStoreForTests();
+    setCrewDiagnosisPollIntervalForTests(20);
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    resetCrewDiagnosisStoreForTests();
+    sessionStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("R3-P1: never cancels a foreign different-parameter job J2 during pending cancel, still cancels delayed J1 202, and enforces strict parameter-signature matching on 202-drop reconcile", async () => {
+    const scopeKey = crewScopeKey("acct-1", "tenant-1");
+    const overviewKey = crewOverviewQueryKey("tenant-1", "acct-1");
+
+    // Part A: Client A starts expert_panel (J1, 202 pending) and clicks Cancel;
+    // Client B's life_wheel (J2, running) hydrates first -> MUST NOT cancel J2
+    // and MUST NOT drop J1's delayed 202 (still sends targeted cancel for J1).
+    const j1StartDeferred = createDeferred<CrewStartDiagnosisResult>();
+    const j1Running = makeJob("cjob_r3_p1_j1", {
+      started_at: "2026-12-16T06:00:00Z",
+      template_ids: ["expert_panel"],
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T06:00:01Z",
+    });
+    const j2Running = makeJob("cjob_r3_p1_j2", {
+      focus_areas: ["health", "career"],
+      started_at: "2026-12-16T06:00:02Z",
+      template_ids: ["life_wheel"],
+      template_lens: "life_wheel",
+      updated_at: "2026-12-16T06:00:03Z",
+    });
+    const s2 = makeSuggestion("csug_r3_p1_s2", {
+      headline: "Foreign J2 Result",
+      template_lens: "life_wheel",
+    });
+    const j2Completed = makeJob("cjob_r3_p1_j2", {
+      focus_areas: ["health", "career"],
+      stage: "saving_suggestion",
+      started_at: "2026-12-16T06:00:02Z",
+      status: "completed",
+      suggestion_id: s2.id,
+      template_ids: ["life_wheel"],
+      template_lens: "life_wheel",
+      updated_at: "2026-12-16T06:00:08Z",
+    });
+
+    let allowJ2Complete = false;
+    const cancelCalls: Array<{ readonly job_id?: string }> = [];
+    const adapterA = makeAdapter({
+      cancelDiagnosis: vi.fn(async (_tenantId, body) => {
+        cancelCalls.push(body ?? {});
+        // Server already replaced J1 with J2.
+        return {
+          cancelled: false,
+          diagnosis_job: j2Running,
+        };
+      }),
+      getOverview: vi.fn(async () =>
+        allowJ2Complete
+          ? makeOverview({ active_suggestion: s2, diagnosis_job: j2Completed })
+          : makeOverview({ diagnosis_job: j2Running }),
+      ),
+      startDiagnosis: vi.fn(() => j1StartDeferred.promise),
+    });
+
+    const qcA = new QueryClient();
+    const startP = startCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterA,
+      queryClient: qcA,
+      templateLens: "expert_panel",
+      tenantId: "tenant-1",
+    });
+    const cancelP = cancelCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterA,
+      queryClient: qcA,
+      tenantId: "tenant-1",
+    });
+    expect(getCrewDiagnosisSnapshot(scopeKey).cancelling).toBe(true);
+
+    // Foreign J2 (life_wheel) hydrates while J1's 202 is still pending.
+    hydrateCrewDiagnosisFromOverview({
+      accountId: "acct-1",
+      adapter: adapterA,
+      overview: makeOverview({ diagnosis_job: j2Running }),
+      queryClient: qcA,
+      tenantId: "tenant-1",
+    });
+
+    // J2 MUST NOT be cancelled and MUST be adopted cleanly with cancelling=false.
+    expect(cancelCalls).toEqual([]);
+    expect(getCrewDiagnosisSnapshot(scopeKey).job?.job_id).toBe(
+      j2Running.job_id,
+    );
+    expect(getCrewDiagnosisSnapshot(scopeKey).activeLens).toBe("life_wheel");
+    expect(getCrewDiagnosisSnapshot(scopeKey).cancelling).toBe(false);
+
+    // Now J1's delayed 202 arrives -> MUST send targeted cancel ONLY for J1!
+    j1StartDeferred.resolve({
+      kind: "accepted",
+      response: { crew_state_version: 3, diagnosis_job: j1Running },
+    });
+    await Promise.all([startP, cancelP]);
+
+    expect(cancelCalls).toEqual([{ job_id: j1Running.job_id }]);
+    expect(getCrewDiagnosisSnapshot(scopeKey).job?.job_id).toBe(
+      j2Running.job_id,
+    );
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("running");
+
+    // J2 finishes cleanly without interference from J1's cancel.
+    allowJ2Complete = true;
+    await waitFor(() => {
+      const snap = getCrewDiagnosisSnapshot(scopeKey);
+      expect(snap.phase).toBe("ready");
+      expect(snap.completedSuggestionId).toBe(s2.id);
+    });
+    expect(
+      qcA.getQueryData<CrewOverview>(overviewKey)?.active_suggestion?.id,
+    ).toBe(s2.id);
+
+    // Part B: 202 drop during cancel when server runs a DIFFERENT-parameter job
+    // J2 (life_wheel vs expert_panel) -> 0 cancel calls, syncs J2 honestly, and
+    // surfaces CREW_CANCEL_FAILED.
+    resetCrewDiagnosisStoreForTests();
+    setCrewDiagnosisPollIntervalForTests(50);
+    const qcB = new QueryClient();
+    const dropDeferredB = createDeferred<CrewStartDiagnosisResult>();
+    const adapterB = makeAdapter({
+      cancelDiagnosis: vi.fn(async () => ({ cancelled: true })),
+      getOverview: vi.fn(async () =>
+        makeOverview({ diagnosis_job: j2Running }),
+      ),
+      startDiagnosis: vi.fn(() => dropDeferredB.promise),
+    });
+
+    const startPB = startCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterB,
+      queryClient: qcB,
+      templateLens: "expert_panel",
+      tenantId: "tenant-1",
+    });
+    const cancelPB = cancelCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterB,
+      queryClient: qcB,
+      tenantId: "tenant-1",
+    });
+    dropDeferredB.reject(new TeamHubTransportError("202 dropped"));
+    await Promise.all([startPB, cancelPB]);
+
+    expect(adapterB.cancelDiagnosis).not.toHaveBeenCalled();
+    const snapB = getCrewDiagnosisSnapshot(scopeKey);
+    expect(snapB.phase).toBe("running");
+    expect(snapB.cancelling).toBe(false);
+    expect(snapB.job?.job_id).toBe(j2Running.job_id);
+    expect(snapB.activeLens).toBe("life_wheel");
+    expect(snapB.error?.code).toBe("CREW_CANCEL_FAILED");
+
+    // Part C: 202 drop during cancel when start carried reopenSuggestionId ->
+    // cannot confirm reopenSuggestionId from overview.diagnosis_job alone ->
+    // MUST NOT cancel blindly, adopts server job + surfaces CREW_CANCEL_FAILED.
+    resetCrewDiagnosisStoreForTests();
+    setCrewDiagnosisPollIntervalForTests(50);
+    const qcC = new QueryClient();
+    const dropDeferredC = createDeferred<CrewStartDiagnosisResult>();
+    const adapterC = makeAdapter({
+      cancelDiagnosis: vi.fn(async () => ({ cancelled: true })),
+      getOverview: vi.fn(async () =>
+        makeOverview({ diagnosis_job: j1Running }),
+      ),
+      startDiagnosis: vi.fn(() => dropDeferredC.promise),
+    });
+
+    const startPC = startCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterC,
+      queryClient: qcC,
+      reopenSuggestionId: "csug_prev_reopen",
+      templateLens: "expert_panel",
+      tenantId: "tenant-1",
+    });
+    const cancelPC = cancelCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterC,
+      queryClient: qcC,
+      tenantId: "tenant-1",
+    });
+    dropDeferredC.reject(new TeamHubTransportError("202 dropped"));
+    await Promise.all([startPC, cancelPC]);
+
+    expect(adapterC.cancelDiagnosis).not.toHaveBeenCalled();
+    const snapC = getCrewDiagnosisSnapshot(scopeKey);
+    expect(snapC.phase).toBe("running");
+    expect(snapC.cancelling).toBe(false);
+    expect(snapC.job?.job_id).toBe(j1Running.job_id);
+    expect(snapC.error?.code).toBe("CREW_CANCEL_FAILED");
+
+    // Part D: 202 drop during cancel when normalized life_wheel focusAreas
+    // match (order-independent) -> DOES send targeted cancel({ job_id: J2 })
+    // and settles cleanly to idle.
+    resetCrewDiagnosisStoreForTests();
+    setCrewDiagnosisPollIntervalForTests(50);
+    const qcD = new QueryClient();
+    const dropDeferredD = createDeferred<CrewStartDiagnosisResult>();
+    const adapterD = makeAdapter({
+      cancelDiagnosis: vi.fn(async () => ({
+        cancelled: true,
+        diagnosis_job: { ...j2Running, status: "cancelled" as const },
+      })),
+      getOverview: vi.fn(async () =>
+        makeOverview({ diagnosis_job: j2Running }),
+      ),
+      startDiagnosis: vi.fn(() => dropDeferredD.promise),
+    });
+
+    const startPD = startCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterD,
+      focusAreas: ["career", "health"],
+      queryClient: qcD,
+      templateLens: "life_wheel",
+      tenantId: "tenant-1",
+    });
+    const cancelPD = cancelCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterD,
+      queryClient: qcD,
+      tenantId: "tenant-1",
+    });
+    dropDeferredD.reject(new TeamHubTransportError("202 dropped"));
+    await Promise.all([startPD, cancelPD]);
+
+    expect(adapterD.cancelDiagnosis).toHaveBeenCalledTimes(1);
+    expect(adapterD.cancelDiagnosis).toHaveBeenCalledWith("tenant-1", {
+      job_id: j2Running.job_id,
+    });
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("idle");
+    expect(getCrewDiagnosisSnapshot(scopeKey).error).toBeNull();
+  });
+
+  it("R3-P2-2: protects QueryClient cache from late focus queryFn GET returning running/S1 after completed/S2 AND caps cancel+focus concurrent GETs at 1", async () => {
+    const scopeKey = crewScopeKey("acct-1", "tenant-1");
+    const overviewKey = crewOverviewQueryKey("tenant-1", "acct-1");
+    const s1 = makeSuggestion("csug_p22_s1", { headline: "Stale S1 Headline" });
+    const s2 = makeSuggestion("csug_p22_s2", { headline: "Fresh S2 Headline" });
+    const runningJob = makeJob("cjob_p22_1", {
+      started_at: "2026-12-16T06:10:00Z",
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T06:10:01Z",
+    });
+    const completedJob = makeJob("cjob_p22_1", {
+      stage: "saving_suggestion",
+      started_at: "2026-12-16T06:10:00Z",
+      status: "completed",
+      suggestion_id: s2.id,
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T06:10:06Z",
+    });
+
+    // Part A: Focus refresh queryFn GET starts first and resolves LATE with
+    // running/S1 after QueryClient cache has already advanced to completed/S2.
+    const slowFocusGet = createDeferred<CrewOverview>();
+    let getCall = 0;
+    const adapterA = makeAdapter({
+      getOverview: vi.fn(async () => {
+        getCall += 1;
+        if (getCall === 1) {
+          return makeOverview({
+            active_suggestion: s1,
+            diagnosis_job: runningJob,
+          });
+        }
+        return slowFocusGet.promise;
+      }),
+    });
+
+    const viewA = renderWithRealQueryClient(
+      <CrewShellHost
+        accountId="acct-1"
+        adapter={adapterA}
+        intent={{ entry: "manual" }}
+        mode="workspace"
+        onClose={() => undefined}
+        onOpenOrganizer={() => undefined}
+        rooms={[]}
+        tenantId="tenant-1"
+      />,
+    );
+
+    await screen.findByTestId("crew-analysis-progress");
+
+    // Trigger focus refresh queryFn GET #2 (stays pending).
+    const refetchPromise = viewA.queryClient.refetchQueries({
+      queryKey: overviewKey,
+    });
+    await waitFor(() => {
+      expect(getCall).toBe(2);
+    });
+
+    // Meanwhile faster completion writes completed(J)/S2 into QueryClient + store.
+    await act(async () => {
+      const completedOv = makeOverview({
+        active_suggestion: s2,
+        diagnosis_job: completedJob,
+      });
+      viewA.queryClient.setQueryData(overviewKey, completedOv);
+      hydrateCrewDiagnosisFromOverview({
+        accountId: "acct-1",
+        adapter: adapterA,
+        overview: completedOv,
+        queryClient: viewA.queryClient,
+        tenantId: "tenant-1",
+      });
+    });
+
+    await screen.findByText("Fresh S2 Headline");
+
+    // Late focus GET resolves with stale running(J)/S1 -> MUST NOT overwrite cache!
+    await act(async () => {
+      slowFocusGet.resolve(
+        makeOverview({
+          active_suggestion: s1,
+          diagnosis_job: runningJob,
+        }),
+      );
+      await refetchPromise;
+    });
+
+    const finalCached =
+      viewA.queryClient.getQueryData<CrewOverview>(overviewKey);
+    expect(finalCached?.diagnosis_job?.status).toBe("completed");
+    expect(finalCached?.active_suggestion?.id).toBe(s2.id);
+    expect(screen.getByText("Fresh S2 Headline")).toBeInTheDocument();
+    expect(screen.queryByText("Stale S1 Headline")).not.toBeInTheDocument();
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("idle");
+    viewA.unmount();
+
+    // Part B: Cancel + focus refresh racing concurrently on the same scope ->
+    // peak concurrent GET /overview MUST NEVER exceed 1.
+    resetCrewDiagnosisStoreForTests();
+    setCrewDiagnosisPollIntervalForTests(20);
+    const pollGate = createDeferred<CrewOverview>();
+    let inFlightB = 0;
+    let maxConcurrentB = 0;
+    let totalGetsB = 0;
+    const adapterB = makeAdapter({
+      cancelDiagnosis: vi.fn(async () => ({
+        cancelled: false,
+      })),
+      getOverview: vi.fn(async () => {
+        totalGetsB += 1;
+        inFlightB += 1;
+        maxConcurrentB = Math.max(maxConcurrentB, inFlightB);
+        try {
+          if (totalGetsB === 1) {
+            return makeOverview({
+              active_suggestion: s1,
+              diagnosis_job: runningJob,
+            });
+          }
+          if (totalGetsB === 2) {
+            // Deliberately ignore AbortSignal to stress single-flight across cancel+focus.
+            return await pollGate.promise;
+          }
+          return makeOverview({
+            active_suggestion: s2,
+            diagnosis_job: completedJob,
+          });
+        } finally {
+          inFlightB -= 1;
+        }
+      }),
+    });
+
+    const viewB = renderWithRealQueryClient(
+      <CrewShellHost
+        accountId="acct-1"
+        adapter={adapterB}
+        mode="background"
+        onOpenOrganizer={() => undefined}
+        tenantId="tenant-1"
+      />,
+    );
+
+    // Wait for poll #2 to be in flight.
+    await waitFor(() => {
+      expect(totalGetsB).toBe(2);
+    });
+
+    // Fire cancel AND focus refresh concurrently while GET #2 is still in flight.
+    const cancelPromiseB = cancelCrewDiagnosis({
+      accountId: "acct-1",
+      adapter: adapterB,
+      queryClient: viewB.queryClient,
+      tenantId: "tenant-1",
+    });
+    const focusPromiseB = viewB.queryClient.refetchQueries({
+      queryKey: overviewKey,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(maxConcurrentB).toBe(1);
+
+    // Release GET #2 -> follow-up GET runs strictly serialized and settles to completed/S2.
+    await act(async () => {
+      pollGate.resolve(
+        makeOverview({ active_suggestion: s1, diagnosis_job: runningJob }),
+      );
+      await Promise.all([cancelPromiseB, focusPromiseB]);
+    });
+
+    await waitFor(() => {
+      expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("ready");
+    });
+    expect(maxConcurrentB).toBe(1);
+    expect(
+      viewB.queryClient.getQueryData<CrewOverview>(overviewKey)
+        ?.active_suggestion?.id,
+    ).toBe(s2.id);
+    viewB.unmount();
+  });
+
+  it("R3-P2-3: preserves pendingCancelIntent across stale focus hydrations (empty or running) while 202-drop reconcile GET is in flight and still cancels matching J1", async () => {
+    const scopeKey = crewScopeKey("acct-1", "tenant-1");
+    const j1Running = makeJob("cjob_p23_j1", {
+      started_at: "2026-12-16T06:20:00Z",
+      template_ids: ["expert_panel"],
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T06:20:01Z",
+    });
+
+    const startDeferred = createDeferred<CrewStartDiagnosisResult>();
+    const reconcileGate = createDeferred<CrewOverview>();
+    const observedReconcileSignals: AbortSignal[] = [];
+
+    const adapter = makeAdapter({
+      cancelDiagnosis: vi.fn(async () => ({
+        cancelled: true,
+        diagnosis_job: { ...j1Running, status: "cancelled" as const },
+      })),
+      getOverview: vi.fn(async (_tenantId: string, signal?: AbortSignal) => {
+        if (signal) observedReconcileSignals.push(signal);
+        return reconcileGate.promise;
+      }),
+      startDiagnosis: vi.fn(() => startDeferred.promise),
+    });
+
+    const qc = new QueryClient();
+    const startP = startCrewDiagnosis({
+      accountId: "acct-1",
+      adapter,
+      queryClient: qc,
+      templateLens: "expert_panel",
+      tenantId: "tenant-1",
+    });
+    const cancelP = cancelCrewDiagnosis({
+      accountId: "acct-1",
+      adapter,
+      queryClient: qc,
+      tenantId: "tenant-1",
+    });
+
+    // 202 drops -> enters live reconcile GET (held open on reconcileGate).
+    startDeferred.reject(new TeamHubTransportError("202 dropped"));
+    await waitFor(() => {
+      expect(adapter.getOverview).toHaveBeenCalledTimes(1);
+    });
+
+    // Stale focus hydration #1: missing diagnosis_job.
+    hydrateCrewDiagnosisFromOverview({
+      accountId: "acct-1",
+      adapter,
+      overview: makeOverview({ diagnosis_job: undefined }),
+      queryClient: qc,
+      tenantId: "tenant-1",
+    });
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("running");
+    expect(getCrewDiagnosisSnapshot(scopeKey).cancelling).toBe(true);
+    expect(observedReconcileSignals[0]?.aborted).toBe(false);
+
+    // Stale focus hydration #2: running job snapshot.
+    hydrateCrewDiagnosisFromOverview({
+      accountId: "acct-1",
+      adapter,
+      overview: makeOverview({ diagnosis_job: j1Running }),
+      queryClient: qc,
+      tenantId: "tenant-1",
+    });
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("running");
+    expect(getCrewDiagnosisSnapshot(scopeKey).cancelling).toBe(true);
+    expect(observedReconcileSignals[0]?.aborted).toBe(false);
+
+    // Now the live reconcile GET resolves with matching running J1 -> MUST cancel J1!
+    reconcileGate.resolve(makeOverview({ diagnosis_job: j1Running }));
+    await Promise.all([startP, cancelP]);
+
+    expect(adapter.cancelDiagnosis).toHaveBeenCalledTimes(1);
+    expect(adapter.cancelDiagnosis).toHaveBeenCalledWith("tenant-1", {
+      job_id: j1Running.job_id,
+    });
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("idle");
+    expect(getCrewDiagnosisSnapshot(scopeKey).cancelling).toBe(false);
+    expect(getCrewDiagnosisSnapshot(scopeKey).error).toBeNull();
+  });
+
+  it("R3-P2-4: guards snooze and dismiss cache and dialog step updates by targetSuggestionId so S1 completion never clobbers newer S2", async () => {
+    const overviewKey = crewOverviewQueryKey("tenant-1", "acct-1");
+
+    for (const actionKind of ["snooze", "opt_out"] as const) {
+      resetCrewDiagnosisStoreForTests();
+      const s1 = makeSuggestion(`csug_p24_s1_${actionKind}`, {
+        headline: `Old S1 ${actionKind}`,
+      });
+      const baseS2 = makeSuggestion(`csug_p24_s2_${actionKind}`);
+      const s2ScenarioName = `S2 Distinct Flow ${actionKind}`;
+      const s2 = makeSuggestion(`csug_p24_s2_${actionKind}`, {
+        headline: `New S2 ${actionKind}`,
+        operations: baseS2.operations.map((op) => ({
+          ...op,
+          payload: {
+            ...op.payload,
+            scenario_name: s2ScenarioName,
+          },
+          target_label:
+            op.kind === "upsert_scenario" ? s2ScenarioName : op.target_label,
+        })),
+      });
+      const actionDeferred = createDeferred<{
+        readonly preferences: CrewOverview["preferences"];
+        readonly suggestion: CrewSuggestion;
+      }>();
+      let servedS2 = false;
+
+      const adapter = makeAdapter({
+        actOnSuggestion: vi.fn(() => actionDeferred.promise),
+        getOverview: vi.fn(async () =>
+          servedS2
+            ? makeOverview({
+                active_suggestion: s2,
+                recent_suggestions: [s2, s1],
+              })
+            : makeOverview({
+                active_suggestion: s1,
+                recent_suggestions: [s1],
+              }),
+        ),
+      });
+
+      const view = renderWithRealQueryClient(
+        <CrewOrganizerDialog
+          accountId="acct-1"
+          adapter={adapter}
+          intent={{ entry: "manual" }}
+          onClose={() => undefined}
+          tenantId="tenant-1"
+        />,
+      );
+
+      await screen.findByText(`Old S1 ${actionKind}`);
+
+      // Trigger snooze or dismiss on S1 (stays in flight).
+      fireEvent.click(
+        screen.getByTestId(
+          actionKind === "snooze" ? "crew-dialog-snooze" : "crew-dialog-optout",
+        ),
+      );
+
+      // Cross-tab overview refresh replaces active_suggestion with S2 while S1 mutation is in flight.
+      servedS2 = true;
+      await act(async () => {
+        await view.queryClient.refetchQueries({ queryKey: overviewKey });
+      });
+      await screen.findByText(`New S2 ${actionKind}`);
+
+      // User unchecks op-role-b on S2 to verify S2's draft survives S1's late response.
+      const s2RoleCheckbox = document.querySelector(
+        '[data-crew-checkbox="op-role-b"]',
+      ) as HTMLInputElement;
+      expect(s2RoleCheckbox.checked).toBe(true);
+      fireEvent.click(s2RoleCheckbox);
+      expect(s2RoleCheckbox.checked).toBe(false);
+
+      // Now S1's snooze/dismiss mutation succeeds!
+      const s1UpdatedStatus =
+        actionKind === "snooze" ? ("snoozed" as const) : ("dismissed" as const);
+      await act(async () => {
+        actionDeferred.resolve({
+          preferences: {
+            ...makeOverview().preferences,
+            ...(actionKind === "opt_out" ? { proactive_enabled: false } : {}),
+          },
+          suggestion: { ...s1, status: s1UpdatedStatus },
+        });
+        await Promise.resolve();
+      });
+
+      // Cache MUST keep active_suggestion === S2 and ONLY update S1 in recent_suggestions.
+      const cached = view.queryClient.getQueryData<CrewOverview>(overviewKey);
+      expect(cached?.active_suggestion?.id).toBe(s2.id);
+      expect(
+        cached?.recent_suggestions.find((item) => item.id === s1.id)?.status,
+      ).toBe(s1UpdatedStatus);
+
+      // Dialog MUST stay on S2 preview (NOT paused or opted_out) with S2 draft intact.
+      expect(screen.getByTestId("crew-diff-list")).toBeInTheDocument();
+      expect(
+        screen.getAllByText(new RegExp(s2ScenarioName)).length,
+      ).toBeGreaterThan(0);
+      expect(screen.queryByTestId("crew-paused-footer")).toBeNull();
+      expect(screen.queryByTestId("crew-reenable-button")).toBeNull();
+      expect(
+        (
+          document.querySelector(
+            '[data-crew-checkbox="op-role-b"]',
+          ) as HTMLInputElement
+        ).checked,
+      ).toBe(false);
+      // Re-checking op-role-b restores S2's full headline (proving activeSuggestion is still S2).
+      fireEvent.click(
+        document.querySelector(
+          '[data-crew-checkbox="op-role-b"]',
+        ) as HTMLInputElement,
+      );
+      expect(screen.getByText(`New S2 ${actionKind}`)).toBeInTheDocument();
+
+      view.unmount();
+    }
+  });
+
+  it("R3-P2-5: resumes polling seamlessly after fast unmount/remount while old poll GET is still unwinding", async () => {
+    const scopeKey = crewScopeKey("acct-1", "tenant-1");
+    const overviewKey = crewOverviewQueryKey("tenant-1", "acct-1");
+    const s2 = makeSuggestion("csug_p25_done", {
+      headline: "Resumed Poll Result",
+    });
+    const runningJob = makeJob("cjob_p25_run", {
+      started_at: "2026-12-16T06:30:00Z",
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T06:30:01Z",
+    });
+    const completedJob = makeJob("cjob_p25_run", {
+      stage: "saving_suggestion",
+      started_at: "2026-12-16T06:30:00Z",
+      status: "completed",
+      suggestion_id: s2.id,
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T06:30:05Z",
+    });
+
+    const firstPollGate = createDeferred<CrewOverview>();
+    let getCount = 0;
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const adapter = makeAdapter({
+      getOverview: vi.fn(async () => {
+        getCount += 1;
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        try {
+          if (getCount === 1) {
+            // Initial mount overview with already-running job.
+            return makeOverview({ diagnosis_job: runningJob });
+          }
+          if (getCount === 2) {
+            // Poll #1 ignores AbortSignal so it is still in flight across unmount+remount.
+            return await firstPollGate.promise;
+          }
+          // Poll #2 (resumed after old poll #1 exits) delivers completion.
+          return makeOverview({
+            active_suggestion: s2,
+            diagnosis_job: completedJob,
+          });
+        } finally {
+          inFlight -= 1;
+        }
+      }),
+    });
+
+    function RemountRunningHostHarness() {
+      const [mounted, setMounted] = useState(true);
+      return (
+        <>
+          <button
+            data-testid="toggle-host"
+            onClick={() => setMounted((v) => !v)}
+            type="button"
+          >
+            Toggle Host
+          </button>
+          {mounted ? (
+            <CrewShellHost
+              accountId="acct-1"
+              adapter={adapter}
+              mode="background"
+              onOpenOrganizer={() => undefined}
+              tenantId="tenant-1"
+            />
+          ) : null}
+        </>
+      );
+    }
+
+    const view = renderWithRealQueryClient(<RemountRunningHostHarness />);
+
+    // Wait for initial mount (GET #1) AND first poll (GET #2) to be in flight.
+    await waitFor(() => {
+      expect(getCount).toBe(2);
+    });
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("running");
+
+    // Unmount host while poll #1 (GET #2) is still in flight, then IMMEDIATELY
+    // remount with the exact same fresh QueryClient snapshot BEFORE GET #2 exits.
+    fireEvent.click(screen.getByTestId("toggle-host"));
+    fireEvent.click(screen.getByTestId("toggle-host"));
+
+    // No overlapping 3rd GET may start while GET #2 is still unwinding.
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(maxConcurrent).toBe(1);
+    expect(getCount).toBe(2);
+
+    // Now GET #2 exits -> store MUST automatically schedule poll #2 (GET #3)
+    // and transition cleanly to ready/S2 (never stuck in running after 1 poll).
+    await act(async () => {
+      firstPollGate.resolve(makeOverview({ diagnosis_job: runningJob }));
+    });
+
+    await waitFor(() => {
+      const snap = getCrewDiagnosisSnapshot(scopeKey);
+      expect(snap.phase).toBe("ready");
+      expect(snap.completedSuggestionId).toBe(s2.id);
+    });
+    expect(getCount).toBe(3);
+    expect(maxConcurrent).toBe(1);
+    expect(
+      view.queryClient.getQueryData<CrewOverview>(overviewKey)
+        ?.active_suggestion?.id,
+    ).toBe(s2.id);
+    view.unmount();
   });
 });

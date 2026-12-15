@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from "react";
 
 import type { CrewOrganizerOpenIntent } from "@/features/rooms/interface-mode/workspace-context";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -91,6 +91,11 @@ function CrewBackgroundStatusHost({
     });
   }, [accountId, adapter, overviewQuery.data, queryClient, tenantId]);
 
+  const runtimeRef = useRef({ accountId, adapter, queryClient, tenantId });
+  useLayoutEffect(() => {
+    runtimeRef.current = { accountId, adapter, queryClient, tenantId };
+  }, [accountId, adapter, queryClient, tenantId]);
+
   const prevScopeKeyRef = useRef(scopeKey);
   useEffect(() => {
     const prevScope = prevScopeKeyRef.current;
@@ -98,7 +103,7 @@ function CrewBackgroundStatusHost({
       resetCrewDiagnosisScope(prevScope);
       prevScopeKeyRef.current = scopeKey;
     }
-    retainCrewDiagnosisScopeHost(scopeKey);
+    retainCrewDiagnosisScopeHost(scopeKey, runtimeRef.current);
     return () => {
       releaseCrewDiagnosisScopeHost(scopeKey);
     };

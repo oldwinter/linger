@@ -1,6 +1,13 @@
 import { RefreshIcon, SquareLock02Icon } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -134,6 +141,11 @@ export function CrewOrganizerDialog({
   const [dryRunErrorState, setDryRunErrorState] =
     useState<CrewDryRunErrorState | null>(null);
 
+  const runtimeRef = useRef({ accountId, adapter, queryClient, tenantId });
+  useLayoutEffect(() => {
+    runtimeRef.current = { accountId, adapter, queryClient, tenantId };
+  }, [accountId, adapter, queryClient, tenantId]);
+
   const prevScopeKeyRef = useRef(scopeKey);
   useEffect(() => {
     const prevScope = prevScopeKeyRef.current;
@@ -141,7 +153,7 @@ export function CrewOrganizerDialog({
       resetCrewDiagnosisScope(prevScope);
       prevScopeKeyRef.current = scopeKey;
     }
-    setCrewDialogOpen(scopeKey, true);
+    setCrewDialogOpen(scopeKey, true, runtimeRef.current);
     return () => {
       setCrewDialogOpen(scopeKey, false);
     };

@@ -1,4 +1,4 @@
-import type { QueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, type QueryClient } from "@tanstack/react-query";
 import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 
 import {
@@ -9,9 +9,24 @@ import {
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
 import {
+  crewOverviewQueryKey,
+  crewQueryRootKey,
+} from "./crew-diagnosis-freshness";
+import {
+  fetchCrewOverviewForQuery,
+  mergeFreshCrewOverviewForScope,
+} from "./crew-diagnosis-store";
+import {
+  crewScopeKey,
+  type CrewOverview,
+  type CrewSuggestion,
+} from "./crew-model";
+import {
   createTeamHubCrewAdapter,
   type CrewApiAdapter,
 } from "./crew-transport";
+
+export { crewOverviewQueryKey, crewQueryRootKey };
 
 export interface CrewScopeToken {
   readonly channel?: string;
@@ -117,18 +132,50 @@ export function useCrewAdapter(
   );
 }
 
-export function crewQueryRootKey(
-  tenantId: string,
-  accountId: string | undefined,
-) {
-  return ["teamhub", tenantId, accountId ?? "anon", "crew"] as const;
+function isCrewOverview(value: unknown): value is CrewOverview {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "crew_state_version" in value &&
+    typeof value.crew_state_version === "number" &&
+    "recent_suggestions" in value &&
+    Array.isArray(value.recent_suggestions)
+  );
 }
 
-export function crewOverviewQueryKey(
-  tenantId: string,
-  accountId: string | undefined,
-) {
-  return [...crewQueryRootKey(tenantId, accountId), "overview"] as const;
+/**
+ * Applies a suggestion action (`snooze` / `dismiss` / `reopen`) response to
+ * the cached `CrewOverview` without clobbering a newer `active_suggestion`
+ * that replaced `targetSuggestionId` while the mutation was in flight (P2-4).
+ */
+export function applySuggestionActionToOverviewCache(
+  current: CrewOverview | undefined,
+  input: {
+    readonly action: "dismiss" | "reopen" | "snooze";
+    readonly preferences: CrewOverview["preferences"];
+    readonly suggestion: CrewSuggestion;
+    readonly targetSuggestionId: string;
+  },
+): CrewOverview | undefined {
+  if (!current) return current;
+  const { action, preferences, suggestion, targetSuggestionId } = input;
+  const matchesActive = current.active_suggestion?.id === targetSuggestionId;
+  const canAdoptReopened =
+    action === "reopen" &&
+    (matchesActive || current.active_suggestion === undefined);
+  return {
+    ...current,
+    active_suggestion: matchesActive
+      ? suggestion
+      : canAdoptReopened
+        ? suggestion
+        : current.active_suggestion,
+    preferences,
+    recent_suggestions: [
+      suggestion,
+      ...current.recent_suggestions.filter((item) => item.id !== suggestion.id),
+    ],
+  };
 }
 
 export function crewOverviewQueryOptions(
@@ -136,13 +183,33 @@ export function crewOverviewQueryOptions(
   tenantId: string,
   accountId: string | undefined,
 ) {
+  const scopeKey = crewScopeKey(accountId, tenantId);
   return {
     queryKey: crewOverviewQueryKey(tenantId, accountId),
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      adapter.getOverview(tenantId, signal),
+    queryFn: ({
+      client,
+      signal,
+    }: {
+      readonly client: QueryClient;
+      readonly signal: AbortSignal;
+    }) =>
+      fetchCrewOverviewForQuery({
+        accountId,
+        adapter,
+        queryClient: client,
+        signal,
+        tenantId,
+      }),
     refetchOnWindowFocus: true,
-    staleTime: 20_000,
     retry: false,
+    staleTime: 20_000,
+    structuralSharing: (oldData: unknown, newData: unknown): unknown => {
+      const merged =
+        isCrewOverview(oldData) && isCrewOverview(newData)
+          ? mergeFreshCrewOverviewForScope(scopeKey, oldData, newData)
+          : newData;
+      return replaceEqualDeep(oldData, merged);
+    },
   };
 }
 
