@@ -144,6 +144,7 @@ export interface RunnerContextDebugInspector {
   inspectLocalContext(options: {
     readonly context: LocalContextViewIdentity;
     readonly request: DebugHistoryInspectionRequest;
+    readonly detachedHistory?: boolean;
     readonly signal?: AbortSignal;
   }): Promise<DebugHistoryInspectionResult>;
 }

@@ -338,6 +338,7 @@ describe("Local Context Runtime backend", () => {
     expect(history.status).toBe("available");
     expect(inspect).toHaveBeenLastCalledWith(
       expect.objectContaining({
+        detachedHistory: true,
         context: expect.objectContaining({
           runnerRevision: 8,
           computerId: "computer-1",

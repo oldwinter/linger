@@ -113,11 +113,13 @@ func (d *Daemon) inspectDebug(ctx context.Context, command protocol.Command) (js
 	}
 	registrationID := command.RegistrationID
 	if payload.DetachedHistory {
-		// A read-only History request may arrive without the Runner identity:
-		// the Agent Service has no in-process Agent Runner desired state for a
-		// cold Context and must not create one to serve a read. Authorization
-		// then comes from this Daemon's own ready Assignment, which is the
-		// record the identity would have been checked against anyway.
+		if command.ViewDigest != "" {
+			return nil, errors.New("Detached history must not specify a Context View digest")
+		}
+		// A read-only History request may arrive with a warm Runner identity
+		// (when the Context is activated before its Context View is
+		// materialized on this Daemon) or without one (for a cold Context).
+		// Authorization comes from this Daemon's own ready Assignment.
 		resolved, err := d.detachedHistoryAssignment(ctx, command)
 		if err != nil {
 			return nil, err
@@ -203,16 +205,20 @@ func (d *Daemon) inspectAntigravityHistory(
 }
 
 // detachedHistoryAssignment returns the ready Assignment that authorizes a
-// detached History read. A command that carries the Runner identity must match
-// it exactly, as before. A command without one is matched on the Agent
-// placement alone and must resolve to exactly one ready Assignment, so an
-// ambiguous placement fails closed instead of picking a Runner.
+// detached History read. A command that carries any Runner identity field must
+// match all identity fields exactly so partial identities fail closed. A
+// command without one is matched on the Agent placement alone and must resolve
+// to exactly one ready Assignment, so an ambiguous placement fails closed
+// instead of picking a Runner.
 func (d *Daemon) detachedHistoryAssignment(ctx context.Context, command protocol.Command) (assignment.Record, error) {
+	if d.assignments == nil {
+		return assignment.Record{}, errors.New("Detached history Assignment store is unavailable")
+	}
 	assignments, err := d.assignments.List(ctx)
 	if err != nil {
 		return assignment.Record{}, err
 	}
-	identified := command.RegistrationID != ""
+	identified := command.RegistrationID != "" || command.AssignmentRevision != 0 || command.RunnerRevision != 0
 	var matches []assignment.Record
 	for _, assigned := range assignments {
 		if assigned.State != "ready" || assigned.TenantID != command.TenantID ||
