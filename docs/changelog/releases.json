@@ -2,6 +2,68 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.9.0",
+      "publishedAt": "2026-12-15",
+      "zh": {
+        "headline": "全套个人智能协作套件、多平台 IM 渠道与新一代终端上线，Plan A 精简发布包正式启用",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "title": "全套个人协作体验与企业可信协作网络",
+            "summary": "推出持久化 Live Panels 实时面板、Teach-a-Task 示范录制转技能、Browser Open Kitchen 实时视口与一键人工接管、今日行动台、助手四行 Never 简报、免手语音对话与本地会议伴侣，以及端到端加密可信人 A2A 网络与企业团队 Bot。"
+          },
+          {
+            "icon": "plug",
+            "title": "多平台 IM 渠道、新一代集成终端与本地语音平权",
+            "summary": "上线可插拔多平台 IM 渠道底座与 Telegram 接入；集成终端全面升级实时状态、内置字体、鼠标与紧凑分屏、可见窗格 WebGL 渲染及流控背压；同步补齐离线语音播报、本地 ASR/TTS 的 CLI 能力。"
+          },
+          {
+            "icon": "shield",
+            "title": "纵深安全防线与 Plan A 精简发布体系",
+            "summary": "引入本地 Fill-Not-Reveal 凭据金库与内联安全表单、审批载荷哈希锁与草稿先行外发卡、本地小模型自动评审与三轮渐进自治；主版本发布包按 Plan A 拆分为核心安装包与伴生扩展包，发布说明更清晰精简，并完全兼容旧版客户端自动更新。"
+          }
+        ],
+        "fixes": [
+          "修复 PostgreSQL 17 环境下 Agent 凭证鉴权、企业成员离职与停用及并发主机绑定等后端高危缺陷，并新增热路径数据库索引优化查询效率",
+          "全面加固 Teach-a-Task 隐私脱敏、Auto-Review 自动评审门禁、工作区软链边界、外发熔断与企业文档隔离",
+          "修复 Web 端空数组元素导致的页面崩溃、Live Panel 分享链接校验、Open Kitchen 暗色背景对比度、角色选择溢出及统计面板异常",
+          "修复安静自动化契约、事件监听升级建议、行动台静音与 IM 审批回执等场景下的边界缺陷与并发竞态",
+          "优化本地守护进程流读取上限、并发下载校验、活跃上下文读取与桌面桥接背压断连恢复",
+          "加固 Android 语音包恢复通知跳转与路径安全校验，适配 Plan A 拆分发布包的自更新与语音扩展包镜像解析",
+          "升级 Evolution Atlas 至 v0.8.0 并新增性能巡检内置技能与多项自动化回归防线"
+        ]
+      },
+      "en": {
+        "headline": "Full personal AI workspace suite, multi-platform IM channels, upgraded terminal, and Plan A streamlined releases",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "title": "Personal collaboration suite and E2EE trusted network",
+            "summary": "Launches persistent Live Panels, Teach-a-Task demonstration recording to Skill drafting, Browser Open Kitchen live viewport with one-click human take-over, Today's Action Desk, 4-line Helper Never briefs, hands-free voice chat with a local meeting companion, plus E2EE Trusted Person A2A and Enterprise Team Bots."
+          },
+          {
+            "icon": "plug",
+            "title": "Pluggable IM channels, upgraded Terminal, and local voice CLI parity",
+            "summary": "Introduces the pluggable multi-provider IM channel base with Telegram Wave 1A; upgrades the integrated Terminal with live SSE status, bundled fonts, compact splits, visible-pane WebGL rendering, and parser backpressure; and reaches full CLI parity for Voice Briefing and local ASR/TTS."
+          },
+          {
+            "icon": "shield",
+            "title": "Defense-in-depth security and Plan A streamlined packaging",
+            "summary": "Adds the Local Fill-Not-Reveal Vault and Inline Secure Forms, approval payload hash locks with draft-first outbound cards, and local small-model Auto-Review with 3-run graduated autonomy; splits releases into concise core installers plus companion packs with zero-breakage upgrades from v0.6.0-v0.8.0."
+          }
+        ],
+        "fixes": [
+          "Fixed PostgreSQL 17 agent credential authentication, enterprise member offboarding/suspension, and concurrent peer host binding regressions, and added hot-path database indexes",
+          "Hardened Teach-a-Task privacy redaction, Auto-Review permission gates, workspace symlink boundaries, outbound circuit breakers, and enterprise document isolation",
+          "Fixed Web null-element array crashes, Live Panel share URL sanitization, Open Kitchen dark-mode viewport contrast, role-selector overflow, and telemetry/benchmark defects",
+          "Resolved edge-case and concurrency bugs across quiet automations, event-upgrade suggestions, Action Desk muting, and IM approval receipts",
+          "Bounded Go daemon stream readers, decoupled lock/IO hot paths with in-flight download hashing, and hardened active context reads and desktop bridge backpressure",
+          "Hardened Android voice-pack resume notification intents and safe path validation, and added Plan A companion-tag lookup for Android self-update and voice packs",
+          "Upgraded Evolution Atlas to v0.8.0 and added the built-in linger-perf-audit skill plus new automated regression guards"
+        ]
+      }
+    },
+    {
       "version": "0.8.0",
       "publishedAt": "2026-12-15",
       "zh": {
