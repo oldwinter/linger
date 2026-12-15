@@ -32,7 +32,6 @@ import {
   type TitlebarState,
 } from "../shared/shell.js";
 import { IPC, type VoiceWindowBoundsResult } from "../shared/api.js";
-import { DeferredBackendNavigation } from "./deferred-upgrade-wiring.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
@@ -435,9 +434,11 @@ export class WindowManagerModule implements Module {
   #pendingNavigatePath: string | undefined;
   #revealTimer: NodeJS.Timeout | undefined;
   #pendingNavigationTimer: NodeJS.Immediate | undefined;
-  readonly backendUpgrade = new DeferredBackendNavigation(() =>
-    this.#quitting ? undefined : this.#serverUrl(),
-  );
+  readonly backendUpgrade = {
+    currentOrigin: () => (this.#quitting ? undefined : this.#serverUrl()),
+    repaint: new WeakSet<WebContents>(),
+  };
+  deferBackendNavigation?: (url: string, reason: WindowLoadReason) => boolean;
   #cleanupWindow: (() => void) | undefined;
   #updatingProgress: UpdatingProgressState | undefined;
   #updatingPageLoaded = false;
@@ -916,7 +917,7 @@ export class WindowManagerModule implements Module {
     };
     layout();
     content.webContents.on("did-finish-load", () => {
-      if (!this.backendUpgrade.takeRepaint(content.webContents)) return;
+      if (!this.backendUpgrade.repaint.delete(content.webContents)) return;
       // Reapply bounds even when a background WebContentsView hasn't resized.
       lastLayoutWidth = -1;
       layout();
@@ -1155,7 +1156,7 @@ export class WindowManagerModule implements Module {
       clearImmediate(this.#pendingNavigationTimer);
       this.#pendingNavigationTimer = undefined;
     }
-    if (this.backendUpgrade.defer(serverUrl, reason)) return true;
+    if (this.deferBackendNavigation?.(serverUrl, reason)) return true;
     this.#pendingNavigationTimer = setImmediate(() => {
       this.#pendingNavigationTimer = undefined;
       if (this.#quitting) return;
@@ -1301,7 +1302,7 @@ export class WindowManagerModule implements Module {
   }
 
   #loadLocal(mode: "updating" | "starting" | "failed", value: string): void {
-    if (this.backendUpgrade.applying && mode !== "failed") return;
+    if (this.deferBackendNavigation && mode !== "failed") return;
     this.#updatingProgress = undefined;
     this.#updatingPageLoaded = false;
     const contents = this.#content?.webContents;

@@ -1,6 +1,5 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import type { WebContents } from "electron";
 import {
   ensureStableBundledPi,
   resolveBundledPi,
@@ -16,7 +15,7 @@ import {
 import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Logger } from "./log.js";
-import { sameOrigin, type WindowLoadReason } from "./navigation.js";
+import { sameOrigin } from "./navigation.js";
 import {
   hasBundledWindowsRuntimeTools,
   isPathInsideRoots,
@@ -423,78 +422,29 @@ export function createDeferredSeedGuard(options: {
   };
 }
 
-// LocalServer still publishes readiness and port moves during a deferred
-// upgrade. Keep the current document attached until the whole switch commits.
-export class DeferredBackendNavigation {
-  readonly #currentOrigin: () => string | undefined;
-  readonly #repaint = new WeakSet<WebContents>();
-  #applying = false;
-  #origin: string | undefined;
-
-  constructor(currentOrigin: () => string | undefined) {
-    this.#currentOrigin = currentOrigin;
+async function reloadForBackendUpgrade(
+  windows: WindowManagerModule,
+  origin: string,
+): Promise<void> {
+  const { repaint, currentOrigin } = windows.backendUpgrade;
+  const contents = windows.webContents();
+  if (!contents || contents.isDestroyed() || currentOrigin() !== origin) return;
+  if (sameOrigin(contents.getURL(), origin)) {
+    repaint.add(contents);
+    contents.reloadIgnoringCache();
+    return;
   }
-
-  get applying(): boolean {
-    return this.#applying;
-  }
-
-  async apply(
-    localServer: Pick<LocalServerModule, "applyDeferredSourceUpgrade">,
-  ): Promise<void> {
-    this.#origin = undefined;
-    this.#applying = true;
-    try {
-      await localServer.applyDeferredSourceUpgrade();
-    } finally {
-      this.#applying = false;
-    }
-  }
-
-  defer(origin: string, reason: WindowLoadReason): boolean {
-    if (
-      !this.#applying ||
-      (reason !== "resume_ready" &&
-        reason !== "resume_revived" &&
-        reason !== "port_moved")
-    )
-      return false;
-    this.#origin = origin;
-    return true;
-  }
-
-  async reloadForBackendUpgrade(windows: WindowManagerModule): Promise<void> {
-    const origin = this.#origin;
-    this.#origin = undefined;
-    const contents = windows.webContents();
-    if (
-      !origin ||
-      !contents ||
-      contents.isDestroyed() ||
-      this.#currentOrigin() !== origin
-    )
-      return;
-    if (sameOrigin(contents.getURL(), origin)) {
-      this.#repaint.add(contents);
-      contents.reloadIgnoringCache();
-      return;
-    }
-    // A port move or a shell page needs a new URL. Even if clearing the
-    // HTTP cache fails, follow the configured server instead of the old port.
-    await contents.session.clearCache().catch(() => undefined);
-    if (
-      contents.isDestroyed() ||
-      contents !== windows.webContents() ||
-      this.#currentOrigin() !== origin
-    )
-      return;
-    this.#repaint.add(contents);
-    windows.loadServer("resume_revived");
-  }
-
-  takeRepaint(contents: WebContents): boolean {
-    return this.#repaint.delete(contents) && !contents.isDestroyed();
-  }
+  // A port move or a shell page needs a new URL. Still follow the configured
+  // server if Chromium cannot clear the HTTP cache.
+  await contents.session.clearCache().catch(() => undefined);
+  if (
+    contents.isDestroyed() ||
+    contents !== windows.webContents() ||
+    currentOrigin() !== origin
+  )
+    return;
+  repaint.add(contents);
+  windows.loadServer("resume_revived");
 }
 
 export function createDesktopDeferredUpgradeCoordinator(options: {
@@ -511,10 +461,30 @@ export function createDesktopDeferredUpgradeCoordinator(options: {
   readonly updater: Pick<UpdaterModule, "requestDeferredCleanup">;
   readonly stagedRuntime: StagedShellRuntimePaths;
 }): DeferredBackgroundUpgradeCoordinator {
-  const navigation = options.windows.backendUpgrade;
+  const { windows } = options;
+  let backendOrigin: string | undefined;
   return new DeferredBackgroundUpgradeCoordinator({
-    isVoiceIdle: () => !options.windows.hasVoiceWindow(),
-    applyDeferredBackendUpgrade: () => navigation.apply(options.localServer),
+    isVoiceIdle: () => !windows.hasVoiceWindow(),
+    applyDeferredBackendUpgrade: async () => {
+      // Keep the current view attached while LocalServer publishes readiness
+      // and port moves. Only the completed switch should navigate the window.
+      backendOrigin = undefined;
+      windows.deferBackendNavigation = (origin, reason) => {
+        if (
+          reason !== "resume_ready" &&
+          reason !== "resume_revived" &&
+          reason !== "port_moved"
+        )
+          return false;
+        backendOrigin = origin;
+        return true;
+      };
+      try {
+        await options.localServer.applyDeferredSourceUpgrade();
+      } finally {
+        windows.deferBackendNavigation = undefined;
+      }
+    },
     rotateDaemonBinary: () => options.daemon.rotateToExpectedBinaryNow(),
     commitDeferredSeed: async (targetVersion) => {
       await options.bundleStore.commitDeferredSeed(targetVersion);
@@ -528,8 +498,8 @@ export function createDesktopDeferredUpgradeCoordinator(options: {
       await pruneStagedRuntimes(options.localServer.home, { keepPaths }).catch(
         () => undefined,
       );
-      if (components.includes("backend")) {
-        await navigation.reloadForBackendUpgrade(options.windows);
+      if (components.includes("backend") && backendOrigin) {
+        await reloadForBackendUpgrade(windows, backendOrigin);
       }
     },
   });
