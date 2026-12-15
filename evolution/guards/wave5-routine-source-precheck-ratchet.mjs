@@ -33,6 +33,7 @@ import {
 import { extractSwitchCaseBodies as splitSwitchG52 } from "./wave2-taint-rbac-confinement-ratchet.mjs";
 import { stripStringLiterals as maskStringsG52 } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 import {
+  collectCalledGoHelperBodies as collectHelpersG52,
   escapeRegex as escapeRegexG52,
   findGoIfOpenBrace as findGoIfG52,
   goStringLiteralPattern,
@@ -101,8 +102,9 @@ function reportSourceFailureAuthzAndIdempotencyHardened(
     if (!hasCheckedGoErrorCall(liveReport, guardFn)) return false;
   }
 
-  // 3. reportAgentRoutineSourceFailure must wire invocation_id / Idempotency-Key into a real call
-  // (defeating `_ = request.InvocationId` and `idem := request.InvocationId; _ = idem`, #1550).
+  // 3. reportAgentRoutineSourceFailure must wire invocation_id / Idempotency-Key into BOTH
+  // ReportSourceFailure and ReportSourceFailureForTargetAgent (when present), AND ReportSourceFailure
+  // must actually consume idempotency deduplication (defeating unused vars & fake params, #1550/#1613 G52-S1).
   const handlerFn = extractGoBlockG52(
     handlerGo,
     "reportAgentRoutineSourceFailure",
@@ -122,24 +124,45 @@ function reportSourceFailureAuthzAndIdempotencyHardened(
   const idemArgRe = new RegExp(
     `\\b(?:${idemTokens.map((t) => escapeRegexG52(t)).join("|")})\\b`,
   );
-  const targetCallRe =
-    /\b(?:ReportSourceFailureForTargetAgent|ReportSourceFailure|claimAgentIdempotency|withIdempotentAgentWrite|resolveAgentIdempotencyKey)\s*\(/g;
-  let passedIntoRealCall = false;
-  let cm;
-  while ((cm = targetCallRe.exec(liveHandler)) !== null) {
-    const args = readParensG52(liveHandler, cm.index + cm[0].length - 1);
-    if (args && idemArgRe.test(args)) {
-      passedIntoRealCall = true;
-      break;
-    }
-  }
+  const reportCalls = [
+    ...liveHandler.matchAll(
+      /\b(?:ReportSourceFailureForTargetAgent|ReportSourceFailure)\s*\(/g,
+    ),
+  ];
+  const allReportCallsCarryIdem =
+    reportCalls.length > 0 &&
+    reportCalls.every((cm) => {
+      const args = readParensG52(liveHandler, cm.index + cm[0].length - 1);
+      return Boolean(args && idemArgRe.test(args));
+    });
+  const handlerIdemWrapper =
+    /\b(?:claimAgentIdempotency|withIdempotentAgentWrite)\s*\(/.exec(
+      liveHandler,
+    );
+  const wrapperPassesIdem =
+    Boolean(handlerIdemWrapper) &&
+    Boolean(
+      readParensG52(
+        liveHandler,
+        handlerIdemWrapper.index + handlerIdemWrapper[0].length - 1,
+      )?.match(idemArgRe),
+    );
   const discardedIdem = idemTokens.some((tok) =>
     new RegExp(
       `(?:^|[\\n;{])[ \\t]*_\\s*=\\s*[^\\n;{}]*\\b${escapeRegexG52(tok)}\\b`,
       "m",
     ).test(liveHandler),
   );
-  return passedIntoRealCall && !discardedIdem;
+  const serviceConsumesIdem =
+    wrapperPassesIdem ||
+    /\b(?:idempotencyKey|idempotency|Idempotency|claimIdempotency|CheckIdempotency|RecordIdempotency|InvocationID|invocationID)\b/.test(
+      liveReport,
+    );
+  return (
+    (allReportCallsCarryIdem || wrapperPassesIdem) &&
+    !discardedIdem &&
+    serviceConsumesIdem
+  );
 }
 
 function failLoudDeletedSourceAndRecurringUpgradeHardened(
@@ -206,16 +229,40 @@ function failLoudDeletedSourceAndRecurringUpgradeHardened(
     return false;
   }
 
-  // 3. ApplyRoomReminderEventUpgrade SQL must NOT hardcode one-shot `cadence_kind = 'once_wait'` (#1551).
+  // 3. ApplyRoomReminderEventUpgrade SQL must NOT hardcode one-shot `cadence_kind = 'once_wait'`
+  // (including SQL string concatenation `'once_' || 'wait'` / `concat('once_', 'wait')`, #1551/#1613 G52-S2).
   const applySql = extractSqlQueryBlock(
     reminderSql,
     "ApplyRoomReminderEventUpgrade",
   );
   if (!applySql) return false;
-  if (/\bcadence_kind\s*=\s*'once_wait'/i.test(applySql)) {
+  let normalizedSql = applySql;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = normalizedSql
+      .replace(/'([^']*)'\s*\|\|\s*'([^']*)'/g, (_, a, b) => `'${a}${b}'`)
+      .replace(
+        /\bconcat\s*\(\s*'([^']*)'\s*,\s*'([^']*)'\s*\)/gi,
+        (_, a, b) => `'${a}${b}'`,
+      );
+    if (next === normalizedSql) break;
+    normalizedSql = next;
+  }
+  if (/\bcadence_kind\s*=\s*'once_wait'/i.test(normalizedSql)) {
     return false;
   }
   return true;
+}
+
+function goBodyValidatesPrecheckLexicalSyntax(liveCode) {
+  const rejectsDoubleQuotes =
+    /(?:strings\.ContainsAny\s*\([^)]*\\"|strings\.Contains\s*\([^)]*\\"|ch\s*==\s*'\\"'|r\s*==\s*'"'|case\s+'"')/.test(
+      liveCode,
+    );
+  const rejectsShellMeta =
+    /(?:strings\.ContainsAny\s*\([^)]*\||strings\.Contains\s*\([^)]*"\$\("|strings\.Contains\s*\([^)]*"\|"|case\s+'\|'|r\s*==\s*'\|')/.test(
+      liveCode,
+    );
+  return rejectsDoubleQuotes && rejectsShellMeta;
 }
 
 function precheckCommandValidatesLexicalPolicyAtWriteTime(cadenceGo) {
@@ -223,24 +270,46 @@ function precheckCommandValidatesLexicalPolicyAtWriteTime(cadenceGo) {
   if (!normFn) return false;
   const liveNorm = stripDeadFalseBranches(normFn);
 
-  // Either delegates to a dedicated lexical/read-only policy validator helper with error checking,
-  // OR directly rejects double quotes (`"`) & shell metacharacters (`|`, `$(`, `` ` ``) in normalizePrecheckCommand (#1539).
-  const helperRe =
-    /\b(validate\w*Precheck\w*|parseAndValidate\w*Precheck\w*|check\w*Precheck\w*Policy|ValidatePrecheck\w*|ParseAndValidate)\s*\(/g;
-  let hm;
-  while ((hm = helperRe.exec(liveNorm)) !== null) {
-    if (hasCheckedGoErrorCall(liveNorm, hm[1])) return true;
+  // Direct inline double-quote + shell metacharacter validation inside normalizePrecheckCommand (#1539).
+  if (
+    goBodyValidatesPrecheckLexicalSyntax(liveNorm) &&
+    /\b(?:ErrPrecheckInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
+      liveNorm,
+    )
+  ) {
+    return true;
   }
 
-  const rejectsDoubleQuotes =
-    /(?:strings\.ContainsAny\s*\([^)]*\\"|strings\.Contains\s*\([^)]*\\"|ch\s*==\s*'\\"')/.test(
-      liveNorm,
-    ) && /\bErrPrecheckInvalid\b/.test(liveNorm);
-  const rejectsShellMeta =
-    /(?:strings\.ContainsAny\s*\([^)]*\||strings\.Contains\s*\([^)]*"\$\("|strings\.Contains\s*\([^)]*"\|")/.test(
-      liveNorm,
-    );
-  return rejectsDoubleQuotes && rejectsShellMeta;
+  // Delegating to a validator helper: MUST verify the helper body actually checks lexical syntax
+  // (defeating empty `func validatePrecheckPolicy(string) error { return nil }` shells, #1613 G52-S3a).
+  const helperRe =
+    /\b([A-Za-z_]\w*\.)?(validate\w*Precheck\w*|parseAndValidate\w*Precheck\w*|check\w*Precheck\w*Policy|ValidatePrecheck\w*|ParseAndValidate\w*)\s*\(/g;
+  let hm;
+  while ((hm = helperRe.exec(liveNorm)) !== null) {
+    const pkgPrefix = hm[1] ?? "";
+    const fnName = hm[2];
+    if (!hasCheckedGoErrorCall(liveNorm, fnName)) continue;
+    if (pkgPrefix) {
+      // Qualified external package call (e.g. `precheck.Validate(...)`) is valid only if imported.
+      const pkgName = pkgPrefix.slice(0, -1);
+      if (new RegExp(`["/]${escapeRegexG52(pkgName)}"`).test(cadenceGo)) {
+        return true;
+      }
+      continue;
+    }
+    const helpers = collectHelpersG52(cadenceGo, `${fnName}()`, 2);
+    const combinedHelperBody = helpers.map((h) => h.body).join("\n");
+    if (
+      combinedHelperBody &&
+      goBodyValidatesPrecheckLexicalSyntax(combinedHelperBody) &&
+      /\breturn\b[^\n]*\b(?:ErrPrecheckInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
+        combinedHelperBody,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function eventListenerEditPreservesRedactedRules(
