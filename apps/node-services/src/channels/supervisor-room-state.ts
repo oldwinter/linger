@@ -389,12 +389,28 @@ export function shouldClearSupersededPendingCardAtWatermark(
   nextSeq: number,
   clearTransition: boolean,
 ): WatermarkSupersededCardClear {
-  const preTransitionSuperseded =
+  const dueTransition =
     clearTransition &&
-    runner.pendingCard?.decisionId !== runner.pendingCardTransition?.decisionId;
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    runner.pendingCardTransition.roomSeq <= nextSeq
+      ? runner.pendingCardTransition
+      : undefined;
 
   const card = runner.pendingCard;
   const cardOrigin = readPendingCardOriginMeta(card);
+  const cardStrictlyNewerThanDueTransition = Boolean(
+    dueTransition &&
+    card &&
+    cardOrigin.roomSeq !== undefined &&
+    (!cardOrigin.roomId || cardOrigin.roomId === eventRoomId) &&
+    cardOrigin.roomSeq > dueTransition.roomSeq,
+  );
+  const preTransitionSuperseded = Boolean(
+    dueTransition &&
+    card?.decisionId !== dueTransition.decisionId &&
+    !cardStrictlyNewerThanDueTransition,
+  );
   const foreignRoomCard = Boolean(
     card && cardOrigin.roomId && cardOrigin.roomId !== eventRoomId,
   );
@@ -420,7 +436,7 @@ export function shouldClearSupersededPendingCardAtWatermark(
     progressSupersededAtSeq;
 
   const clearOutboundProgress = Boolean(
-    clearTransition ||
+    dueTransition ||
     (clearCard &&
       runner.outboundProgress &&
       runner.outboundProgress.roomId === eventRoomId &&
@@ -434,13 +450,13 @@ export function shouldClearSupersededPendingCardAtWatermark(
       clearQuestionDelivery = true;
     } else if (card && wal.decisionId === card.decisionId) {
       clearQuestionDelivery = true;
-    } else if (!card && clearTransition) {
+    } else if (!card && dueTransition) {
       clearQuestionDelivery = !isQuestionDeliveryProtectedForEvent(
         wal,
         eventRoomId,
         nextSeq,
         {
-          currentDecisionId: runner.pendingCardTransition?.decisionId,
+          currentDecisionId: dueTransition.decisionId,
           allowSelf: false,
           initialOutboundSynced: runner.initialOutboundSynced,
         },
@@ -458,6 +474,7 @@ export function shouldClearSupersededPendingCardAtWatermark(
 export interface ConfirmedBindingEpoch {
   readonly epoch: number;
   readonly persistedRoomId?: string;
+  readonly strictEpochRequired?: boolean;
 }
 
 /**
@@ -471,6 +488,7 @@ export function recordConfirmedBindingEpochEntry(
   epoch: number | undefined,
   persistedRoomId: string | undefined,
   maxEntries: number,
+  strictEpochRequired = true,
 ): void {
   const normalizedEpoch = normalizeRoomEpoch(epoch);
   if (normalizedEpoch === undefined) return;
@@ -481,10 +499,12 @@ export function recordConfirmedBindingEpochEntry(
   const nextPersistedRoom =
     persistedRoomId?.trim() ||
     (prev && normalizedEpoch === prev.epoch ? prev.persistedRoomId : undefined);
+  const nextStrict = prev?.strictEpochRequired === true || strictEpochRequired;
   store.delete(bindingId);
   store.set(bindingId, {
     epoch: normalizedEpoch,
     ...(nextPersistedRoom ? { persistedRoomId: nextPersistedRoom } : {}),
+    strictEpochRequired: nextStrict,
   });
   while (store.size > maxEntries) {
     const oldest = store.keys().next().value;
@@ -562,15 +582,28 @@ export function shouldIgnoreBindingSnapshotForConfirmedEpoch(
 ): boolean {
   if (!confirmed) return false;
   const incomingEpoch = normalizeRoomEpoch(next.outbound_room_epoch);
+  const localPersistedRoom = confirmed.persistedRoomId?.trim() ?? "";
+  const incomingPersistedRoom = next.outbound_room_id?.trim() ?? "";
   if (incomingEpoch === undefined) {
-    return true;
+    if (confirmed.strictEpochRequired !== false) {
+      return true;
+    }
+    const incomingTargetRoom = next.another_me_room_id?.trim() ?? "";
+    if (
+      localPersistedRoom !== "" &&
+      ((incomingPersistedRoom !== "" &&
+        incomingPersistedRoom !== localPersistedRoom) ||
+        (incomingTargetRoom !== "" &&
+          incomingTargetRoom !== localPersistedRoom))
+    ) {
+      return true;
+    }
+    return false;
   }
   if (incomingEpoch < confirmed.epoch) {
     return true;
   }
   if (incomingEpoch === confirmed.epoch) {
-    const localPersistedRoom = confirmed.persistedRoomId?.trim() ?? "";
-    const incomingPersistedRoom = next.outbound_room_id?.trim() ?? "";
     if (
       localPersistedRoom !== "" &&
       incomingPersistedRoom !== localPersistedRoom
@@ -921,4 +954,49 @@ export function buildWatermarkAdvanceReport(
       ...(Object.keys(patch).length > 0 ? { adapter_state_patch: patch } : {}),
     },
   };
+}
+
+/**
+ * Computes the trailing watermark target and whether a due transition or
+ * superseded pending card must be cleared at `latestRoomSeq`.
+ */
+export function resolveTrailingWatermarkCleanup(
+  runner: OutboundRunnerState,
+  eventRoomId: string,
+  latestRoomSeq: number,
+): {
+  readonly nextSeq: number;
+  readonly clearTransition: boolean;
+  readonly clearSupersededCard: boolean;
+} {
+  const nextSeq = Math.max(latestRoomSeq, runner.outboundSeq);
+  const clearTransition = Boolean(
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    nextSeq >= runner.pendingCardTransition.roomSeq,
+  );
+  const clearSupersededCard = shouldClearSupersededPendingCardAtWatermark(
+    runner,
+    eventRoomId,
+    nextSeq,
+    clearTransition,
+  ).clearCard;
+  return { nextSeq, clearTransition, clearSupersededCard };
+}
+
+/**
+ * Returns true when no unsettled pending-card transition or unpersisted
+ * outbound card dispatch remains on `runner`.
+ */
+export function isRunnerOutboundCardSettled(
+  runner: OutboundRunnerState,
+): boolean {
+  return (
+    !runner.pendingCardTransition &&
+    !(
+      runner.outboundProgress &&
+      runner.outboundProgress.cardSent &&
+      !runner.outboundProgress.cardPersisted
+    )
+  );
 }

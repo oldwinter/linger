@@ -17,6 +17,7 @@ import type {
   SendPreflight,
 } from "../../adapter.js";
 import {
+  parseOutboundProgressCardRef,
   parsePersistedCardRef,
   parseQuestionDeliveryReceiptRef,
   type PersistedCardRef,
@@ -192,6 +193,16 @@ export class TelegramBotAdapter implements ChannelAdapter {
     this.#persistedCardRef = parsePersistedCardRef(
       options.initialState?.active_card_ref,
     );
+
+    const hydratedProgressCard = parseOutboundProgressCardRef(
+      options.initialState?.outbound_progress,
+    );
+    if (hydratedProgressCard) {
+      this.#rememberSentCardRef(
+        hydratedProgressCard.stepKey,
+        hydratedProgressCard.ref,
+      );
+    }
 
     const hydratedReceipt = parseQuestionDeliveryReceiptRef(
       options.initialState?.pending_question_delivery,

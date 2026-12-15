@@ -58,6 +58,37 @@ export function parsePersistedCardRef(
 }
 
 /**
+ * Extracts a sent-card ref from a persisted `outbound_progress.cardStatePatch`
+ * so a cold-start replay that backfills `pending_card` without resending the
+ * card still resolves its Telegram `messageId` when `syncPendingCard` activates it.
+ */
+export function parseOutboundProgressCardRef(
+  raw: unknown,
+): { readonly stepKey: string; readonly ref: PersistedCardRef } | undefined {
+  if (!isRecord(raw) || raw.cardSent !== true) return undefined;
+  const cardStatePatch = isRecord(raw.cardStatePatch)
+    ? raw.cardStatePatch
+    : undefined;
+  const ref = parsePersistedCardRef(cardStatePatch?.active_card_ref);
+  if (!ref || ref.messageId === undefined || ref.version === undefined) {
+    return undefined;
+  }
+  const step =
+    ref.kind === "question"
+      ? ref.stepIndex !== undefined
+        ? String(ref.stepIndex)
+        : undefined
+      : ref.kind === "approval"
+        ? "ap"
+        : undefined;
+  if (step === undefined) return undefined;
+  return {
+    stepKey: `${ref.decisionId}:${String(ref.version)}:${step}`,
+    ref,
+  };
+}
+
+/**
  * Extracts a sent-card ref from a persisted `pending_question_delivery` receipt
  * so a restart after sending Q2 (before `pending_card` persisted) still resolves
  * Q2's Telegram `messageId` when `syncPendingCard(nextState)` activates Q2.

@@ -114,7 +114,7 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 	}
 
 	// Seed an enabled Telegram binding directly in PostgreSQL so we exercise
-	// real migration 01013 tables, CTE transactions, and JSONB CAS clauses.
+	// real migration 01014 tables, CTE transactions, and JSONB CAS clauses.
 	bindingID := "imc_pg_cas_1"
 	sealed, err := box.Seal([]byte(`{"bot_token":"990011:AAH_pg_cas_secret"}`))
 	if err != nil {

@@ -247,10 +247,9 @@ export async function deliverChannelEvent(
       event.room_seq,
       clearTransition,
     );
-    const clearCard = clearTransition || superseded.clearCard;
+    const clearCard = superseded.clearCard;
     const clearStaleQuestionDelivery = superseded.clearQuestionDelivery;
-    const clearStaleProgress =
-      clearTransition || superseded.clearOutboundProgress;
+    const clearStaleProgress = superseded.clearOutboundProgress;
     const emptyPatch: Record<string, unknown> = {
       ...(clearCard ? { active_card_ref: null } : {}),
       ...(clearStaleQuestionDelivery
@@ -1293,19 +1292,22 @@ export async function deliverChannelEvent(
       runner.pendingCardTransition.roomId === eventRoomId &&
       runner.pendingCardTransition.roomSeq > event.room_seq,
     );
+    const hasDueSameRoomTransition = Boolean(
+      runner.pendingCardTransition &&
+      runner.pendingCardTransition.roomId === eventRoomId &&
+      runner.pendingCardTransition.roomSeq <= event.room_seq,
+    );
     const clearTransition = Boolean(
       !hasNewerTransition &&
-      (deferredWatermark ||
-        (runner.pendingCardTransition &&
-          runner.pendingCardTransition.roomId === eventRoomId &&
-          runner.pendingCardTransition.roomSeq <= event.room_seq)),
+      ((deferredWatermark && Boolean(nextPendingCard)) ||
+        hasDueSameRoomTransition),
     );
     const nonCardSuperseded = !nextPendingCard
       ? shouldClearSupersededPendingCardAtWatermark(
           runner,
           eventRoomId,
           event.room_seq,
-          clearTransition,
+          hasDueSameRoomTransition,
         )
       : undefined;
     const clearSupersededCard =
