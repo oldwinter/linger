@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,6 +136,30 @@ func TestCleanupListParsingFailClosedOnMalformedResponses(t *testing.T) {
 		{
 			name:    "github short page missing semicolon before rel=next fails closed",
 			headers: map[string]string{"Link": `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; type="application/json" rel="next"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page future rel=last without rel=next fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=2>; rel="last"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page raw pipe in rel=prev target fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=1|>; rel="prev"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page cross-element first and last conflict fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=1>; rel="last"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page next exceeds last fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?page=3>; rel="next", </repos/acme/repo/hooks?page=2>; rel="last"`},
 			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
 			wantOK:  false,
 		},
@@ -694,5 +719,171 @@ func TestRunCleanupJobBlocksRevokeOnShortPageBareSemicolonLinkAfterDelete403AndE
 				t.Fatalf("markCompletedCalls after recovery = %d, want 1", compCalls)
 			}
 		})
+	}
+}
+
+func TestRunCleanupJobBlocksRevokeOnFutureLastAndMalformedPrevLink(t *testing.T) {
+	t.Parallel()
+
+	for _, scenario := range []struct {
+		name      string
+		page1Link string
+		page2Link string
+	}{
+		{
+			name:      "page 1 future rel=last without rel=next",
+			page1Link: `</repos/acme/repo/hooks?page=2>; rel="last"`,
+		},
+		{
+			name:      "page 2 raw pipe in rel=prev target",
+			page1Link: `</repos/acme/repo/hooks?per_page=100&page=2>; rel="next", </repos/acme/repo/hooks?per_page=100&page=2>; rel="last"`,
+			page2Link: `</repos/acme/repo/hooks?page=1|>; rel="prev"`,
+		},
+		{
+			name:      "page 2 cross-element contradictory prev and last",
+			page1Link: `</repos/acme/repo/hooks?per_page=100&page=2>; rel="next", </repos/acme/repo/hooks?per_page=100&page=2>; rel="last"`,
+			page2Link: `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="last"`,
+		},
+	} {
+		for _, failureMode := range []struct {
+			name            string
+			deleteStatus    int
+			initialAttempts int32
+			wantErrCode     string
+		}{
+			{
+				name:            "delete 403 permission denied",
+				deleteStatus:    http.StatusForbidden,
+				initialAttempts: 0,
+				wantErrCode:     "provider_permission_denied",
+			},
+			{
+				name:            "delete 503 retry exhausted",
+				deleteStatus:    http.StatusServiceUnavailable,
+				initialAttempts: maxDisconnectRemoteWebhookCleanupAttempts - 1,
+				wantErrCode:     "remote_delete_exhausted",
+			},
+		} {
+			t.Run(scenario.name+"/"+failureMode.name, func(t *testing.T) {
+				t.Parallel()
+				var (
+					revokeCalls atomic.Int32
+					listMu      sync.Mutex
+					recovered   bool
+				)
+
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/connected_accounts/") {
+						revokeCalls.Add(1)
+						_, _ = w.Write([]byte(`{"status":"deleted"}`))
+						return
+					}
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tools/execute/proxy") {
+						var req struct {
+							Endpoint string `json:"endpoint"`
+							Method   string `json:"method"`
+						}
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						if strings.EqualFold(req.Method, http.MethodDelete) && strings.Contains(req.Endpoint, "/hooks/") {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"status": failureMode.deleteStatus,
+								"data":   map[string]any{"message": http.StatusText(failureMode.deleteStatus)},
+							})
+							return
+						}
+						if strings.EqualFold(req.Method, http.MethodGet) && strings.Contains(req.Endpoint, "/hooks?") {
+							parsed, _ := url.Parse(req.Endpoint)
+							page, _ := strconv.Atoi(parsed.Query().Get("page"))
+							listMu.Lock()
+							isRecovered := recovered
+							listMu.Unlock()
+							if isRecovered {
+								if page == 1 {
+									_ = json.NewEncoder(w).Encode(map[string]any{
+										"status":  http.StatusOK,
+										"headers": map[string]string{"Link": `</repos/acme/repo/hooks?per_page=100&page=2>; rel="next", </repos/acme/repo/hooks?per_page=100&page=2>; rel="last"`},
+										"data":    []map[string]any{{"id": 969998, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+									})
+									return
+								}
+								_ = json.NewEncoder(w).Encode(map[string]any{
+									"status":  http.StatusOK,
+									"headers": map[string]string{"Link": `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=2>; rel="last"`},
+									"data":    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/2"}}},
+								})
+								return
+							}
+							link := scenario.page1Link
+							if page >= 2 {
+								link = scenario.page2Link
+							}
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"status":  http.StatusOK,
+								"headers": map[string]string{"Link": link},
+								"data": []map[string]any{{
+									"id":     int64(969990 + page),
+									"active": true,
+									"config": map[string]any{"url": "https://other.example/hooks/other"},
+								}},
+							})
+							return
+						}
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}))
+				defer server.Close()
+
+				pgState := &fakeCleanupPGState{cleanupAttempts: failureMode.initialAttempts}
+				pool := startFakeCleanupPGPool(t, pgState)
+				client := newCleanupListTestClient(t, server, "github")
+
+				svc := New(pool, client)
+				svc.managed = &managedCatalog{client: client}
+
+				if hooks, err := client.ListGitHubRepoWebhooks(context.Background(), "ca_gh_r7", "acme", "repo"); !errors.Is(err, composio.ErrWebhookListTruncated) || hooks != nil {
+					t.Fatalf("ListGitHubRepoWebhooks = (%+v, %v), want (nil, ErrWebhookListTruncated)", hooks, err)
+				}
+
+				err := svc.runCleanupJob(context.Background(), CleanupArgs{
+					ConnectionID: "extconn_r8",
+					UpstreamID:   "ca_gh_r7",
+					Provider:     "github",
+				})
+				var snooze *rivertype.JobSnoozeError
+				if !errors.As(err, &snooze) {
+					t.Fatalf("runCleanupJob err = %v, want JobSnoozeError", err)
+				}
+				if got := revokeCalls.Load(); got != 0 {
+					t.Fatalf("adapter.Revoke called %d time(s) despite truncated/inconsistent Link header", got)
+				}
+				pgState.mu.Lock()
+				lastSQL := pgState.lastRecordedSQL
+				compCalls := pgState.markCompletedCalls
+				pgState.mu.Unlock()
+				if compCalls != 0 {
+					t.Fatalf("markCompletedCalls = %d, want 0", compCalls)
+				}
+				if !strings.Contains(lastSQL, "'failed'") || !strings.Contains(lastSQL, "'"+failureMode.wantErrCode+"'") {
+					t.Fatalf("recorded cleanup attempt SQL = %q, want status 'failed' and code %q", lastSQL, failureMode.wantErrCode)
+				}
+
+				// Positive control: a valid 2-page traversal with consistent last-page links
+				// confirms absence of remote webhook 960101 and allows adapter.Revoke once.
+				listMu.Lock()
+				recovered = true
+				listMu.Unlock()
+				if err := svc.runCleanupJob(context.Background(), CleanupArgs{
+					ConnectionID: "extconn_r8",
+					UpstreamID:   "ca_gh_r7",
+					Provider:     "github",
+				}); err != nil {
+					t.Fatalf("runCleanupJob after valid 2-page recovery: %v", err)
+				}
+				if got := revokeCalls.Load(); got != 1 {
+					t.Fatalf("revokeCalls after valid 2-page recovery = %d, want 1", got)
+				}
+			})
+		}
 	}
 }

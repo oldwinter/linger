@@ -276,19 +276,33 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 			wantHookIDs []string
 		}{
 			{
-				name:        "valid rel=prev full URL",
-				page1Link:   `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="prev"`,
-				wantHookIDs: []string{"101"},
+				name:        "valid rel=prev full URL on page 2",
+				page1Link:   `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; rel="next"`,
+				page2Link:   `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="prev"`,
+				wantHookIDs: []string{"101", "202"},
 			},
 			{
-				name:        "valid rel=last relative URL",
+				name:        "valid rel=last relative URL on page 1",
 				page1Link:   `</repos/acme/repo/hooks?page=1>; rel="last"`,
 				wantHookIDs: []string{"101"},
 			},
 			{
-				name:        "valid rel=first and rel=prev",
-				page1Link:   `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="first", <https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="prev"`,
-				wantHookIDs: []string{"101"},
+				name:        "valid rel=first and rel=prev on page 2",
+				page1Link:   `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; rel="next", <https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; rel="last"`,
+				page2Link:   `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="first", <https://api.github.com/repos/acme/repo/hooks?per_page=100&page=1>; rel="prev"`,
+				wantHookIDs: []string{"101", "202"},
+			},
+			{
+				name:        "valid page 2 last page with prev=1, first=1, and last=2 without next",
+				page1Link:   `</repos/acme/repo/hooks?page=2>; rel="next", </repos/acme/repo/hooks?page=2>; rel="last"`,
+				page2Link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=2>; rel="last"`,
+				wantHookIDs: []string{"101", "202"},
+			},
+			{
+				name:        "valid page 2 last page with last=2 only without next",
+				page1Link:   `</repos/acme/repo/hooks?page=2>; rel="next"`,
+				page2Link:   `</repos/acme/repo/hooks?page=2>; rel="last"`,
+				wantHookIDs: []string{"101", "202"},
 			},
 			{
 				name:        "valid relative rel=next and rel=last then rel=prev",
@@ -408,6 +422,46 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 			{name: "truncated_escape_in_quote", link: `</repos/acme/repo/hooks?page=2>; title="abc\"`},
 			{name: "dangling_backslash_in_quote", link: `</repos/acme/repo/hooks?page=2>; title="abc\`},
 			{name: "control_char_only_header", link: "\r\n"},
+			{name: "pipe_in_prev_page_value", link: `</repos/acme/repo/hooks?page=1|>; rel="prev"`},
+			{name: "pipe_in_last_page_value", link: `</repos/acme/repo/hooks?page=1|>; rel="last"`},
+			{name: "pipe_in_other_query_param", link: `</repos/acme/repo/hooks?page=1&extra=a|b>; rel="last"`},
+			{name: "space_in_target_url", link: `</repos/acme/repo/hooks?page=1 >; rel="last"`},
+			{name: "backtick_in_target_url", link: "</repos/acme/repo/hooks?page=1`>; rel=\"last\""},
+			{name: "braces_in_target_url", link: `</repos/acme/repo/hooks?page=1{}>; rel="last"`},
+			{name: "backslash_in_target_url", link: `</repos/acme/repo/hooks?page=1\>; rel="last"`},
+			{name: "caret_in_target_url", link: `</repos/acme/repo/hooks?page=1^>; rel="last"`},
+			{name: "invalid_percent_escape_short", link: `</repos/acme/repo/hooks?page=1%2>; rel="last"`},
+			{name: "invalid_percent_escape_nonhex", link: `</repos/acme/repo/hooks?page=1%ZZ>; rel="last"`},
+			{name: "fragment_in_target_url", link: `</repos/acme/repo/hooks?page=1#frag>; rel="last"`},
+			{name: "brackets_in_query", link: `</repos/acme/repo/hooks?page=1&a[0]=b>; rel="last"`},
+			{name: "triple_slash_path", link: `<///repos/acme/repo/hooks?page=1>; rel="last"`},
+			{name: "wrong_path_on_last", link: `</repos/other/repo/hooks?page=1>; rel="last"`},
+			{name: "missing_query_on_last", link: `</repos/acme/repo/hooks>; rel="last"`},
+			{name: "missing_page_param_on_last", link: `</repos/acme/repo/hooks?per_page=100>; rel="last"`},
+			{name: "cursor_without_page_on_next", link: `</repos/acme/repo/hooks?after=cur_1>; rel="next"`},
+			{name: "encoded_pipe_in_page", link: `</repos/acme/repo/hooks?page=1%7C>; rel="last"`},
+			{name: "non_numeric_page_on_last", link: `</repos/acme/repo/hooks?page=abc>; rel="last"`},
+			{name: "zero_page_on_last", link: `</repos/acme/repo/hooks?page=0>; rel="last"`},
+			{name: "negative_page_on_last", link: `</repos/acme/repo/hooks?page=-1>; rel="last"`},
+			{name: "plus_signed_page_on_last", link: `</repos/acme/repo/hooks?page=%2B1>; rel="last"`},
+			{name: "space_prefixed_page_on_last", link: `</repos/acme/repo/hooks?page=+1>; rel="last"`},
+			{name: "leading_zero_page_on_last", link: `</repos/acme/repo/hooks?page=01>; rel="last"`},
+			{name: "duplicate_conflicting_page_param", link: `</repos/acme/repo/hooks?page=1&page=2>; rel="last"`},
+			{name: "duplicate_identical_page_param", link: `</repos/acme/repo/hooks?page=1&page=1>; rel="last"`},
+			{name: "case_variant_duplicate_page_param", link: `</repos/acme/repo/hooks?page=1&Page=2>; rel="last"`},
+			{name: "invalid_per_page_param", link: `</repos/acme/repo/hooks?per_page=abc&page=1>; rel="last"`},
+			{name: "future_last_without_next", link: `</repos/acme/repo/hooks?page=2>; rel="last"`},
+			{name: "next_exceeds_last", link: `</repos/acme/repo/hooks?page=3>; rel="next", </repos/acme/repo/hooks?page=2>; rel="last"`},
+			{name: "next_not_after_current_page", link: `</repos/acme/repo/hooks?page=1>; rel="next", </repos/acme/repo/hooks?page=2>; rel="last"`},
+			{name: "prev_on_page_1", link: `</repos/acme/repo/hooks?page=1>; rel="prev"`},
+			{name: "first_only_on_page_1", link: `</repos/acme/repo/hooks?page=1>; rel="first"`},
+			{name: "first_not_page_1_with_next", link: `</repos/acme/repo/hooks?page=2>; rel="first", </repos/acme/repo/hooks?page=3>; rel="next"`},
+			{name: "cross_element_first_and_last_same_page", link: `</repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=1>; rel="last"`},
+			{name: "cross_element_first_and_next_same_page", link: `</repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=1>; rel="next"`},
+			{name: "cross_element_prev_and_next_same_page", link: `</repos/acme/repo/hooks?page=2>; rel="prev", </repos/acme/repo/hooks?page=2>; rel="next"`},
+			{name: "duplicate_rel_last_different_pages", link: `</repos/acme/repo/hooks?page=2>; rel="next", </repos/acme/repo/hooks?page=2>; rel="last", </repos/acme/repo/hooks?page=3>; rel="last"`},
+			{name: "duplicate_rel_first", link: `</repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=2>; rel="next"`},
+			{name: "combined_then_duplicate_last", link: `</repos/acme/repo/hooks?page=2>; rel="next last", </repos/acme/repo/hooks?page=2>; rel="last"`},
 		}
 		for _, pageShape := range []struct {
 			name  string
@@ -442,6 +496,177 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 
 					client := newWebhookListTestClient(t, server, "github")
 					hooks, err := client.listGitHubRepoWebhooks(context.Background(), "ca_gh_1", "acme", "repo", 2, 3)
+					if !errors.Is(err, ErrWebhookListTruncated) {
+						t.Fatalf("%s/%s (%q): err=%v hooks=%+v, want ErrWebhookListTruncated", pageShape.name, tc.name, tc.link, err, hooks)
+					}
+					if hooks != nil {
+						t.Fatalf("%s/%s (%q): must not return partial hooks: %+v", pageShape.name, tc.name, tc.link, hooks)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("validates page-2 Link URI chars, page params, and cross-element consistency on short and full pages", func(t *testing.T) {
+		t.Parallel()
+		page2Cases := []struct {
+			name   string
+			link   string
+			wantOK bool
+		}{
+			{
+				name:   "valid_prev_1_and_first_1",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="first"`,
+				wantOK: true,
+			},
+			{
+				name:   "valid_last_2_without_next",
+				link:   `</repos/acme/repo/hooks?page=2>; rel="last"`,
+				wantOK: true,
+			},
+			{
+				name:   "valid_prev_1_first_1_and_last_2_without_next",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=2>; rel="last"`,
+				wantOK: true,
+			},
+			{
+				name:   "reject_raw_pipe_in_prev",
+				link:   `</repos/acme/repo/hooks?page=1|>; rel="prev"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_encoded_pipe_in_prev",
+				link:   `</repos/acme/repo/hooks?page=1%7C>; rel="prev"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_wrong_path_in_prev",
+				link:   `</repos/other/repo/hooks?page=1>; rel="prev"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_missing_page_in_prev",
+				link:   `</repos/acme/repo/hooks?per_page=2>; rel="prev"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_future_last_without_next",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=3>; rel="last"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_past_last_matching_prev",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="last"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_prev_equal_current_page",
+				link:   `</repos/acme/repo/hooks?page=2>; rel="prev"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_prev_greater_than_current_page",
+				link:   `</repos/acme/repo/hooks?page=3>; rel="prev"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_first_not_page_1",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=2>; rel="first"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_cross_element_prev_and_next_same_page",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="next"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_cross_element_first_and_next_same_page",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=1>; rel="next"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_next_equal_current_page",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=2>; rel="next"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_next_exceeds_last",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=4>; rel="next", </repos/acme/repo/hooks?page=3>; rel="last"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_duplicate_prev",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="prev"`,
+				wantOK: false,
+			},
+			{
+				name:   "reject_combined_prev_first_then_duplicate_first",
+				link:   `</repos/acme/repo/hooks?page=1>; rel="prev first", </repos/acme/repo/hooks?page=1>; rel="first"`,
+				wantOK: false,
+			},
+		}
+		for _, pageShape := range []struct {
+			name      string
+			page2Data []map[string]any
+			wantCount int
+		}{
+			{
+				name: "short_page",
+				page2Data: []map[string]any{
+					{"id": int64(21), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_21"}},
+				},
+				wantCount: 3,
+			},
+			{
+				name: "full_page",
+				page2Data: []map[string]any{
+					{"id": int64(21), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_21"}},
+					{"id": int64(22), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_22"}},
+				},
+				wantCount: 4,
+			},
+		} {
+			for _, tc := range page2Cases {
+				t.Run(pageShape.name+"/"+tc.name, func(t *testing.T) {
+					t.Parallel()
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						var req struct {
+							Endpoint string `json:"endpoint"`
+						}
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						parsed, _ := url.Parse(req.Endpoint)
+						page, _ := strconv.Atoi(parsed.Query().Get("page"))
+						w.Header().Set("Content-Type", "application/json")
+						if page == 1 {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"status":  http.StatusOK,
+								"headers": map[string]string{"Link": `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=2>; rel="last"`},
+								"data": []map[string]any{
+									{"id": int64(11), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_11"}},
+									{"id": int64(12), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_12"}},
+								},
+							})
+							return
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"status":  http.StatusOK,
+							"headers": map[string]string{"Link": tc.link},
+							"data":    pageShape.page2Data,
+						})
+					}))
+					defer server.Close()
+
+					client := newWebhookListTestClient(t, server, "github")
+					hooks, err := client.listGitHubRepoWebhooks(context.Background(), "ca_gh_1", "acme", "repo", 2, 4)
+					if tc.wantOK {
+						if err != nil {
+							t.Fatalf("%s/%s (%q): unexpected err=%v", pageShape.name, tc.name, tc.link, err)
+						}
+						if len(hooks) != pageShape.wantCount {
+							t.Fatalf("%s/%s (%q): got %d hooks, want %d", pageShape.name, tc.name, tc.link, len(hooks), pageShape.wantCount)
+						}
+						return
+					}
 					if !errors.Is(err, ErrWebhookListTruncated) {
 						t.Fatalf("%s/%s (%q): err=%v hooks=%+v, want ErrWebhookListTruncated", pageShape.name, tc.name, tc.link, err, hooks)
 					}
