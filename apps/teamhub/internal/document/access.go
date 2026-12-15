@@ -460,9 +460,9 @@ func actorsWithoutWriteAccess(
 		  ON human.id=target.actor_id AND human.tenant_id=doc.tenant_id AND human.kind='human'
 		JOIN agent_registrations owner_reg
 		  ON owner_reg.actor_id=doc.owner_actor_id AND owner_reg.tenant_id=doc.tenant_id
-		 AND (owner_reg.created_by_actor_id=human.id
-		      OR owner_reg.represented_human_actor_id=human.id
-		      OR owner_reg.user_artifact_owner_actor_id=human.id)
+		 AND COALESCE(owner_reg.user_artifact_owner_actor_id,
+		              owner_reg.represented_human_actor_id,
+		              owner_reg.created_by_actor_id)=human.id
 		WHERE NOT doc.is_wiki_page AND doc.owner_actor_kind='agent'
 		UNION
 		SELECT doc.document_id,target.actor_id
@@ -472,18 +472,22 @@ func actorsWithoutWriteAccess(
 		  ON registration.actor_id=target.actor_id AND registration.tenant_id=doc.tenant_id
 		 AND registration.status='active'
 		WHERE NOT doc.is_wiki_page
+		  AND COALESCE(registration.user_artifact_owner_actor_id,
+		               registration.represented_human_actor_id,
+		               registration.created_by_actor_id) IS NOT NULL
 		  AND (
-		      doc.owner_actor_id IN (
-		          registration.created_by_actor_id,
-		          registration.represented_human_actor_id,
-		          registration.user_artifact_owner_actor_id
-		      )
+		      doc.owner_actor_id=COALESCE(registration.user_artifact_owner_actor_id,
+		                                  registration.represented_human_actor_id,
+		                                  registration.created_by_actor_id)
 		      OR (doc.owner_actor_kind='agent' AND EXISTS (
 		          SELECT 1 FROM agent_registrations owner_reg
 		          WHERE owner_reg.actor_id=doc.owner_actor_id AND owner_reg.tenant_id=doc.tenant_id
-		            AND (owner_reg.created_by_actor_id=registration.created_by_actor_id
-		                 OR (owner_reg.user_artifact_owner_actor_id IS NOT NULL
-		                     AND owner_reg.user_artifact_owner_actor_id=registration.user_artifact_owner_actor_id))
+		            AND COALESCE(owner_reg.user_artifact_owner_actor_id,
+		                         owner_reg.represented_human_actor_id,
+		                         owner_reg.created_by_actor_id)
+		              = COALESCE(registration.user_artifact_owner_actor_id,
+		                         registration.represented_human_actor_id,
+		                         registration.created_by_actor_id)
 		      ))
 		  )
 		UNION
@@ -613,9 +617,9 @@ func currentActorAccess(
 		JOIN agent_registrations owner_reg
 		  ON owner_reg.actor_id=document.owner_actor_id
 		 AND owner_reg.tenant_id=document.tenant_id
-		 AND (owner_reg.created_by_actor_id=human.id
-		      OR owner_reg.represented_human_actor_id=human.id
-		      OR owner_reg.user_artifact_owner_actor_id=human.id)
+		 AND COALESCE(owner_reg.user_artifact_owner_actor_id,
+		              owner_reg.represented_human_actor_id,
+		              owner_reg.created_by_actor_id)=human.id
 		WHERE document.id=$1 AND document.tenant_id=$2 AND document.status='active'
 		 AND document.owner_actor_kind='agent'
 		UNION ALL
@@ -624,19 +628,23 @@ func currentActorAccess(
 		JOIN agent_registrations registration ON registration.actor_id=$3
 		 AND registration.tenant_id=document.tenant_id AND registration.status='active'
 		WHERE document.id=$1 AND document.tenant_id=$2 AND document.status='active'
+		 AND COALESCE(registration.user_artifact_owner_actor_id,
+		              registration.represented_human_actor_id,
+		              registration.created_by_actor_id) IS NOT NULL
 		 AND (
-		     document.owner_actor_id IN (
-		         registration.created_by_actor_id,
-		         registration.represented_human_actor_id,
-		         registration.user_artifact_owner_actor_id
-		     )
+		     document.owner_actor_id=COALESCE(registration.user_artifact_owner_actor_id,
+		                                      registration.represented_human_actor_id,
+		                                      registration.created_by_actor_id)
 		     OR (document.owner_actor_kind='agent' AND EXISTS (
 		         SELECT 1 FROM agent_registrations owner_reg
 		         WHERE owner_reg.actor_id=document.owner_actor_id
 		           AND owner_reg.tenant_id=document.tenant_id
-		           AND (owner_reg.created_by_actor_id=registration.created_by_actor_id
-		                OR (owner_reg.user_artifact_owner_actor_id IS NOT NULL
-		                    AND owner_reg.user_artifact_owner_actor_id=registration.user_artifact_owner_actor_id))
+		           AND COALESCE(owner_reg.user_artifact_owner_actor_id,
+		                        owner_reg.represented_human_actor_id,
+		                        owner_reg.created_by_actor_id)
+		             = COALESCE(registration.user_artifact_owner_actor_id,
+		                        registration.represented_human_actor_id,
+		                        registration.created_by_actor_id)
 		     ))
 		 )
 		UNION ALL

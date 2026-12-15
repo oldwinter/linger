@@ -114,6 +114,33 @@ func TestSecureFormDecisionDraftValidation(t *testing.T) {
 			VaultKind:    "ssh_key",
 			Fields:       valid.Fields,
 		},
+		"nul byte in prompt": {
+			ComputerID:   "comp_123",
+			TargetDomain: "erp.acme.com",
+			Prompt:       "Enter\x00code",
+			Fields:       valid.Fields,
+		},
+		"nul byte in field label": {
+			ComputerID:   "comp_123",
+			TargetDomain: "erp.acme.com",
+			Fields:       []SecureFormField{{ID: "otp", Label: "2FA\x00Code", FieldType: "totp"}},
+		},
+		"nul byte in placeholder": {
+			ComputerID:   "comp_123",
+			TargetDomain: "erp.acme.com",
+			Fields:       []SecureFormField{{ID: "otp", Label: "2FA", FieldType: "totp", Placeholder: "123\x00456"}},
+		},
+		"nul byte in browser_ref": {
+			ComputerID:   "comp_123",
+			TargetDomain: "erp.acme.com",
+			Fields:       []SecureFormField{{ID: "otp", Label: "2FA", FieldType: "totp", BrowserRef: "e12\x00x"}},
+		},
+		"nul byte in suggested_vault_title": {
+			ComputerID:          "comp_123",
+			TargetDomain:        "erp.acme.com",
+			SuggestedVaultTitle: "ERP\x00Title",
+			Fields:              valid.Fields,
+		},
 		"too many fields": {
 			ComputerID:   "comp_123",
 			TargetDomain: "erp.acme.com",

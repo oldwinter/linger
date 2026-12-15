@@ -400,6 +400,7 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
+	"get_agent_skill_package": {Tier: ActionTierLegacy, ReadOnlySweepAllowed: true, TaskContextAllowed: true, ExternalNonOwnerAllowed: false, GeneralAgentAllowed: true},
 
 	// Connected apps (pre-Wave-0 legacy).
 	"list_connected_apps": {
@@ -487,6 +488,7 @@ var actionPolicyTable = map[string]ActionPolicy{
 		TaskContextAllowed:      true,
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
 	},
 	"read_computer_permissions": {
 		Tier:                    ActionTierLegacy,

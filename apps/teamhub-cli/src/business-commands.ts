@@ -19,6 +19,7 @@ import {
   values,
 } from "./command-input.js";
 import { parseActorReferences } from "./content-segments.js";
+import { parseSecureFormFieldSpec } from "./secure-form-fields.js";
 import {
   parseTaskWorktreeFlags,
   taskCreateOptions,
@@ -543,15 +544,6 @@ const browserConnect: CommandDefinition = {
       ? "Chrome is connected. Call the browser tool again."
       : `Browser connection card posted (${singleLineText(result.message_id)}). End your turn now; the card result wakes you when the owner connects Chrome or declines.`,
 };
-const SECURE_FORM_FIELD_TYPES = new Set([
-  "username",
-  "password",
-  "totp",
-  "email",
-  "phone",
-  "text",
-  "secret",
-]);
 const SECURE_FORM_VAULT_KINDS = new Set(["login", "totp", "contact"]);
 const browserSecureForm: CommandDefinition = {
   command: ["browser", "secure-form"],
@@ -663,36 +655,7 @@ const browserSecureForm: CommandDefinition = {
         "Provide between 1 and 12 --field specs (id:type:label[:browser_ref[:vault_field]]).",
       );
     }
-    const fields = rawFields.map((spec) => {
-      const parts = spec.split(":");
-      if (parts.length < 3 || parts.length > 5) {
-        throw invalidFlag(
-          "--field",
-          "invalid_format",
-          `Invalid --field spec "${spec}". Expected id:type:label[:browser_ref[:vault_field]].`,
-        );
-      }
-      const id = parts[0]!.trim();
-      const field_type = parts[1]!.trim().toLowerCase();
-      const label = parts[2]!.trim();
-      const browser_ref = parts[3]?.trim() || undefined;
-      const vault_field = parts[4]?.trim().toLowerCase() || undefined;
-      if (!id || !label || !SECURE_FORM_FIELD_TYPES.has(field_type)) {
-        throw invalidFlag(
-          "--field",
-          "invalid_format",
-          `Invalid --field spec "${spec}": unsupported type or empty id/label.`,
-        );
-      }
-      return {
-        id,
-        label,
-        field_type,
-        required: true,
-        ...(browser_ref ? { browser_ref } : {}),
-        ...(vault_field ? { vault_field } : {}),
-      };
-    });
+    const fields = rawFields.map((spec) => parseSecureFormFieldSpec(spec));
     const prompt = option(args, "--prompt")?.trim();
     const origin = option(args, "--origin")?.trim();
     const vaultKind = option(args, "--vault-kind")?.trim().toLowerCase();
@@ -704,6 +667,18 @@ const browserSecureForm: CommandDefinition = {
       );
     }
     const title = option(args, "--title")?.trim();
+    if (
+      domain.includes("\0") ||
+      (prompt && prompt.includes("\0")) ||
+      (origin && origin.includes("\0")) ||
+      (title && title.includes("\0"))
+    ) {
+      throw invalidFlag(
+        "--domain",
+        "invalid_format",
+        "Secure form options must not contain NUL bytes.",
+      );
+    }
     const allowSave = option(args, "--no-save") === undefined;
     return {
       input: {

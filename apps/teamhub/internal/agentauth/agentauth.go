@@ -606,6 +606,7 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 		return i.Target.Kind == "document"
 	case "apply_document_semantic_mutation",
 		"list_agent_files", "download_agent_file", "download_agent_document_asset",
+		"get_agent_skill_package",
 		"replace_agent_document_body", "upload_agent_document_asset",
 		"read_agent_messages", "search_agent_messages":
 		return true

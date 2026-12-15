@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -1023,7 +1024,11 @@ func (s *Service) RelayStatus(ctx context.Context, tenantID, accountID string, r
 		if err != nil {
 			return RelayStatusView{}, err
 		}
-		state.RelayURL = strings.TrimRight(strings.TrimSpace(info.RelayURL), "/")
+		normalizedRelayURL, relayErr := ValidatePublicRelayURL(info.RelayURL)
+		if relayErr != nil {
+			return RelayStatusView{}, fmt.Errorf("%w: companion cloud returned invalid relay_url: %w", ErrInvalidConfig, relayErr)
+		}
+		state.RelayURL = normalizedRelayURL
 		state.RelayStaticPublicKey = strings.TrimSpace(info.StaticPublicKey)
 		state.RelaySPKIPins = nonNilStrings(info.SPKIPins)
 		if _, err := s.repo.UpsertClientState(ctx, state); err != nil {
@@ -1077,19 +1082,27 @@ func (s *Service) ActiveRelayNodes(ctx context.Context) ([]RelayNodeSpec, error)
 	if err != nil {
 		return nil, err
 	}
+	filtered := make([]RelayNodeSpec, 0, len(nodes))
 	for i := range nodes {
-		if nodes[i].TenantID == "" || nodes[i].AccountID == "" {
+		normalizedURL, urlErr := ValidatePublicRelayURL(nodes[i].URL)
+		if urlErr != nil {
+			s.logger.Warn("companion relay node skipped due to untrusted relay_url",
+				"tenant_id", nodes[i].TenantID,
+				"error", urlErr,
+			)
 			continue
 		}
-		st, found, stErr := s.repo.GetClientState(ctx, nodes[i].TenantID, nodes[i].AccountID)
-		if stErr != nil || !found {
-			continue
+		nodes[i].URL = normalizedURL
+		if nodes[i].TenantID != "" && nodes[i].AccountID != "" {
+			if st, found, stErr := s.repo.GetClientState(ctx, nodes[i].TenantID, nodes[i].AccountID); stErr == nil && found {
+				if tok, tokErr := s.openBearerToken(st); tokErr == nil {
+					nodes[i].AuthToken = tok
+				}
+			}
 		}
-		if tok, tokErr := s.openBearerToken(st); tokErr == nil {
-			nodes[i].AuthToken = tok
-		}
+		filtered = append(filtered, nodes[i])
 	}
-	return nodes, nil
+	return filtered, nil
 }
 
 // Entitlement evaluates the caller's LGRENT1 token completely offline (or
@@ -1359,4 +1372,24 @@ func normalizeEndpointURL(raw string) (string, error) {
 		return "", fmt.Errorf("%w: endpoint_url must be a public absolute http or https URL without credentials, query, or fragment", ErrInvalidConfig)
 	}
 	return normalized, nil
+}
+
+// ValidatePublicRelayURL enforces that an upstream-supplied Companion Relay
+// URL is a public, TLS-protected wss:// endpoint without credentials, query,
+// fragment, or private/loopback/metadata host targets (#1557).
+func ValidatePublicRelayURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("relay_url must be a non-empty valid UTF-8 wss:// URL")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || strings.ToLower(parsed.Scheme) != "wss" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", errors.New("relay_url must be an absolute wss:// URL without credentials, query, or fragment")
+	}
+	if err := netaddr.ValidatePublicHostSyntax(parsed.Hostname()); err != nil {
+		return "", fmt.Errorf("relay_url must target a public host: %w", err)
+	}
+	parsed.Scheme = "wss"
+	return strings.TrimRight(parsed.String(), "/"), nil
 }

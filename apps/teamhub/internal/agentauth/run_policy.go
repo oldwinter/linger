@@ -149,6 +149,9 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 		if err := requireMatchingActiveLocalRun(ctx, tx, auth, runClaim); err != nil {
 			return err
 		}
+		if !matchedActiveTarget && !policy.ExternalNonOwnerAllowed && !auth.ExternalAttribution.ExternalNonOwner {
+			return checkLegacyActiveRestrictedRun(ctx, tx, auth)
+		}
 		return nil
 	}
 
@@ -183,11 +186,11 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 		return nil
 	}
 	// When a non-placement-bound legacy credential supplies an explicit target
-	// context, still load any active restricted/tainted Run on that context
-	// whenever X-TeamHub-Run-Id was omitted or did not match an active running
-	// Run bound to that same target context (preventing forged, historical, or
-	// cross-context X-TeamHub-Run-Id bypasses).
-	if !matchedActiveTarget && ((policy.Tier != ActionTierLegacy && !policy.ExternalNonOwnerAllowed) || !policy.ReadOnlySweepAllowed) {
+	// context, still load any active restricted/tainted Run whenever
+	// X-TeamHub-Run-Id was omitted or did not match an active running Run bound
+	// to that same target context (preventing forged, historical, cross-context,
+	// or spoofed untainted-room header bypasses).
+	if !matchedActiveTarget && (!policy.ExternalNonOwnerAllowed || !policy.ReadOnlySweepAllowed) {
 		return applyActiveRestrictedRunForTarget(ctx, tx, auth)
 	}
 	return nil
@@ -243,14 +246,18 @@ func applyActiveRestrictedRunForTarget(ctx context.Context, tx pgx.Tx, auth *Aut
    AND exec.agent_actor_id = $2
    AND run.status = 'running'
    AND (
-       ($3 = 'room' AND exec.context_kind = 'meta' AND exec.room_id = $4)
-       OR ($3 = 'task' AND exec.context_kind = 'alter_ego' AND exec.task_id = $4)
-       OR ($3 = 'document' AND exec.context_kind = 'document' AND exec.document_id = $4)
-   )
-   AND (
-       exec.context_kind = 'alter_ego'
-       OR run.policy_mode = 'read_only_sweep'
-       OR (run.external_taint IS NOT NULL AND (run.external_taint->>'tainted')::boolean IS TRUE)
+       (run.external_taint IS NOT NULL AND (run.external_taint->>'tainted')::boolean IS TRUE)
+       OR (
+           (
+               ($3 = 'room' AND exec.context_kind = 'meta' AND exec.room_id = $4)
+               OR ($3 = 'task' AND exec.context_kind = 'alter_ego' AND exec.task_id = $4)
+               OR ($3 = 'document' AND exec.context_kind = 'document' AND exec.document_id = $4)
+           )
+           AND (
+               exec.context_kind = 'alter_ego'
+               OR run.policy_mode = 'read_only_sweep'
+           )
+       )
    )
  ORDER BY (run.external_taint IS NOT NULL AND (run.external_taint->>'tainted')::boolean IS TRUE) DESC,
           run.started_at DESC NULLS LAST, run.run_id DESC

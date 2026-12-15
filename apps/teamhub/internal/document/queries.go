@@ -277,9 +277,38 @@ func listSourcesMany(ctx context.Context, tx pgx.Tx, accountID string, documentI
 		    AND wiki_page.tenant_id=binding.tenant_id AND wiki_page.document_id=binding.document_id
 		WHERE binding.document_id=ANY($2::text[]) AND binding.status='active'
 		  AND (
-		      (binding.binding_kind='room' AND room.deletion_started_at IS NULL)
-		      OR (binding.binding_kind='task' AND item.id IS NOT NULL)
-		      OR (binding.binding_kind IN ('wiki_source','wiki_page') AND wiki.deleted_at IS NULL)
+		      (binding.binding_kind='room'
+		       AND room.deletion_started_at IS NULL
+		       AND EXISTS (
+		           SELECT 1 FROM active_room_members member
+		           WHERE member.room_id=binding.room_id
+		             AND member.tenant_id=binding.tenant_id
+		             AND member.actor_id=principal.id
+		       ))
+		      OR (binding.binding_kind='task'
+		       AND item.id IS NOT NULL
+		       AND (
+		           item.created_by_actor_id=principal.id
+		           OR EXISTS (SELECT 1 FROM work_item_assignments assignment
+		               WHERE assignment.work_item_id=item.id
+		                 AND assignment.tenant_id=item.tenant_id
+		                 AND assignment.actor_id=principal.id)
+		           OR EXISTS (SELECT 1 FROM work_item_description_references reference
+		               WHERE reference.work_item_id=item.id
+		                 AND reference.tenant_id=item.tenant_id
+		                 AND reference.actor_id=principal.id)
+		           OR EXISTS (SELECT 1 FROM work_item_comment_references reference
+		               WHERE reference.work_item_id=item.id
+		                 AND reference.tenant_id=item.tenant_id
+		                 AND reference.actor_id=principal.id)
+		           OR EXISTS (SELECT 1 FROM work_item_access_grants grant_row
+		               WHERE grant_row.work_item_id=item.id
+		                 AND grant_row.tenant_id=item.tenant_id
+		                 AND grant_row.actor_id=principal.id)
+		       ))
+		      OR (binding.binding_kind IN ('wiki_source','wiki_page')
+		       AND wiki.deleted_at IS NULL
+		       AND wiki.owner_actor_id=principal.id)
 		  )
 		ORDER BY binding.document_id,binding.binding_kind,COALESCE(binding.room_id,binding.work_item_id,binding.wiki_id)
 	`, accountID, documentIDs)
