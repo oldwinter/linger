@@ -27,7 +27,6 @@ import {
   Suspense,
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -43,7 +42,7 @@ import { isInsideXterm } from "@/lib/modal-presence";
 import type { HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import type { LazyXtermPaneControls } from "./lazy-xterm-view";
-import { HerdrCoreStatusPill } from "./status-pill";
+import { HerdrCoreStatusPill, KeepBadge } from "./status-pill";
 import {
   addPane,
   detachPane,
@@ -83,31 +82,6 @@ import { recoverKept, useWorkbenchLayout } from "./workbench-layout";
 import { WorktreeDiffStepInView } from "./worktree-diff-view";
 
 const Xterm = lazy(() => import("./lazy-xterm-view"));
-
-function KeepBadge() {
-  const t = useT();
-  const id = useId();
-  return (
-    <>
-      <button
-        type="button"
-        className="shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground hover:bg-accent"
-        popoverTarget={id}
-        aria-describedby={id}
-        title={t(m.keepRecoveryHint)}
-      >
-        {t(m.keepRecovery)}
-      </button>
-      <div
-        id={id}
-        popover="auto"
-        className="app-popover-card m-auto max-w-xs p-3 text-xs"
-      >
-        {t(m.keepRecoveryHint)}
-      </div>
-    </>
-  );
-}
 
 export interface ListSelection {
   onSelect: (address: string) => void;

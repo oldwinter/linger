@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -14,6 +15,31 @@ function trimOptionalString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function KeepBadge() {
+  const t = useT();
+  const id = useId();
+  return (
+    <>
+      <button
+        type="button"
+        className="shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground hover:bg-accent"
+        popoverTarget={id}
+        aria-describedby={id}
+        title={t(m.keepRecoveryHint)}
+      >
+        {t(m.keepRecovery)}
+      </button>
+      <div
+        id={id}
+        popover="auto"
+        className="app-popover-card m-auto max-w-xs p-3 text-xs"
+      >
+        {t(m.keepRecoveryHint)}
+      </div>
+    </>
+  );
 }
 
 export function HerdrCoreStatusPill({
