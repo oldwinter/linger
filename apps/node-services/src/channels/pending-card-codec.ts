@@ -429,6 +429,45 @@ export function hasAdvancedQuestionDeliveryForCard(
   );
 }
 
+/**
+ * Returns true when a persisted `pending_question_delivery` WAL MUST be
+ * preserved while processing an outbound event at `(eventRoomId, eventRoomSeq)`
+ * — protecting the card's own WAL (unless `allowSelf`) and any later card's
+ * WAL in the same room (`wal.roomSeq > eventRoomSeq`, or an untagged same-room
+ * WAL before initial outbound catch-up finishes).
+ */
+export function isQuestionDeliveryProtectedForEvent(
+  wal: PendingQuestionDeliveryProgress | undefined,
+  eventRoomId: string | undefined,
+  eventRoomSeq: number,
+  options: {
+    readonly currentDecisionId?: string | undefined;
+    readonly allowSelf?: boolean;
+    readonly initialOutboundSynced?: boolean | undefined;
+  } = {},
+): boolean {
+  if (!wal) return false;
+  if (wal.roomId && eventRoomId && wal.roomId !== eventRoomId) {
+    return false;
+  }
+  if (
+    options.currentDecisionId &&
+    wal.decisionId === options.currentDecisionId
+  ) {
+    return !options.allowSelf;
+  }
+  if (wal.roomId && eventRoomId && wal.roomId === eventRoomId) {
+    if (wal.roomSeq !== undefined) {
+      return wal.roomSeq > eventRoomSeq;
+    }
+    return options.initialOutboundSynced !== true;
+  }
+  if (wal.roomSeq !== undefined && wal.roomSeq > eventRoomSeq) {
+    return true;
+  }
+  return false;
+}
+
 export interface PendingQuestionDeliveryProgress {
   readonly phase: PendingQuestionDeliveryPhase;
   readonly decisionId: string;

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetNodeAirgapForTest } from "../../src/airgap-runtime.js";
 import { handlePendingCardReply } from "../../src/channels/pending-card-reply.js";
 import {
+  buildTelegramCardReplyMarkup,
   telegramCardDecisionTag,
   type TelegramUpdate,
 } from "../../src/channels/providers/telegram/index.js";
@@ -146,17 +147,18 @@ class StrictCrossRoomCasState {
       this.rejectedReports.push(structuredClone(report));
       return false;
     }
-    const roomSwitched =
-      currentRoom !== "" &&
-      report.outbound_room_id !== undefined &&
-      report.outbound_room_id !== currentRoom;
-    if (roomSwitched && report.expected_outbound_room_id !== currentRoom) {
-      this.rejectedReports.push(structuredClone(report));
-      return false;
-    }
     const roomTransitioned =
       report.outbound_room_id !== undefined &&
       report.outbound_room_id !== currentRoom;
+    if (
+      roomTransitioned &&
+      (report.expected_outbound_room_id !== currentRoom ||
+        report.expected_outbound_room_epoch !== this.outboundRoomEpoch)
+    ) {
+      this.rejectedReports.push(structuredClone(report));
+      return false;
+    }
+    const roomSwitched = currentRoom !== "" && roomTransitioned;
 
     const incomingCard = report.pending_card;
     const incomingPatch = report.adapter_state_patch;
@@ -413,38 +415,49 @@ describe("Telegram + Channels Round-6 final closure regressions (P0, P1-3)", () 
     });
 
     // Card B is now closed/resolved by another client on TeamHub, while Card A is STILL open!
-    // Process 2 cold-starts while Telegram has queued plain-text "1" AND an old button click on Card A.
-    let failClosedClearOnce = true;
+    // Process 2 cold-starts while Telegram has BOTH a valid button click on Card A
+    // (arriving BEFORE Card B clears!) AND a queued plain-text "1".
+    let allowClosedClear = false;
     let firstClearFailed!: () => void;
     const firstClearFailedGate = new Promise<void>((r) => {
       firstClearFailed = r;
     });
+    let releaseSecondPoll!: () => void;
+    const secondPollGate = new Promise<void>((r) => {
+      releaseSecondPoll = r;
+    });
     const decisionsSubmitted: string[] = [];
     const chatInbounds: string[] = [];
     const callbackNotices: string[] = [];
+    const clearedKeyboardMessageIds: number[] = [];
     let p2Poll = 0;
 
-    const queuedReplyUpdate: TelegramUpdate = {
+    const validApproveCardAData =
+      buildTelegramCardReplyMarkup(oldCardA)?.inline_keyboard[0]?.[0]
+        ?.callback_data;
+    expect(validApproveCardAData).toBe(`ap:${oldTagA}:1:1`);
+
+    const oldCardAButtonUpdate: TelegramUpdate = {
       update_id: 9601,
+      callback_query: {
+        id: "cb_old_a_1",
+        from: { id: 777, is_bot: false, first_name: "Alice" },
+        data: validApproveCardAData!,
+        message: {
+          message_id: 601,
+          date: 1735002000,
+          chat: { id: 777, type: "private" },
+        },
+      },
+    };
+    const queuedReplyUpdate: TelegramUpdate = {
+      update_id: 9602,
       message: {
         message_id: 610,
         date: 1735002020,
         chat: { id: 777, type: "private" },
         from: { id: 777, is_bot: false, first_name: "Alice" },
         text: "1",
-      },
-    };
-    const oldCardAButtonUpdate: TelegramUpdate = {
-      update_id: 9602,
-      callback_query: {
-        id: "cb_old_a_1",
-        from: { id: 777, is_bot: false, first_name: "Alice" },
-        data: `c:${oldTagA}:a`,
-        message: {
-          message_id: 601,
-          date: 1735002000,
-          chat: { id: 777, type: "private" },
-        },
       },
     };
 
@@ -454,12 +467,16 @@ describe("Telegram + Channels Round-6 final closure regressions (P0, P1-3)", () 
       if (method === "getUpdates") {
         p2Poll += 1;
         if (p2Poll === 1) {
-          return jsonResponse({ ok: true, result: [queuedReplyUpdate] });
-        }
-        if (p2Poll === 2) {
           return jsonResponse({
             ok: true,
-            result: [queuedReplyUpdate, oldCardAButtonUpdate],
+            result: [oldCardAButtonUpdate, queuedReplyUpdate],
+          });
+        }
+        if (p2Poll === 2) {
+          await secondPollGate;
+          return jsonResponse({
+            ok: true,
+            result: [queuedReplyUpdate],
           });
         }
         return await new Promise<Response>((_res, reject) => {
@@ -473,6 +490,15 @@ describe("Telegram + Channels Round-6 final closure regressions (P0, P1-3)", () 
           text?: string;
         };
         callbackNotices.push(body.text ?? "");
+        return jsonResponse({ ok: true, result: true });
+      }
+      if (method === "editMessageReplyMarkup") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          message_id?: number;
+        };
+        if (typeof body.message_id === "number") {
+          clearedKeyboardMessageIds.push(body.message_id);
+        }
         return jsonResponse({ ok: true, result: true });
       }
       if (method === "sendMessage") {
@@ -498,11 +524,10 @@ describe("Telegram + Channels Round-6 final closure regressions (P0, P1-3)", () 
         ],
         reportStatus: async (_id, report) => {
           if (
-            failClosedClearOnce &&
+            !allowClosedClear &&
             report.clear_pending_card &&
             report.outbound_room_seq === 2
           ) {
-            failClosedClearOnce = false;
             // Verify unconditional clear (no clear_pending_card_decision_id) + active_card_ref=null.
             expect(report.clear_pending_card_decision_id).toBeUndefined();
             expect(report.adapter_state_patch?.active_card_ref).toBeNull();
@@ -549,17 +574,30 @@ describe("Telegram + Channels Round-6 final closure regressions (P0, P1-3)", () 
     await sup2.reconcile();
     await firstClearFailedGate;
 
-    // While DB clear failed, watermark must NOT advance, transition must remain armed, and "1" must NOT approve A.
+    // While DB clear failed, watermark must NOT advance, transition must remain armed,
+    // valid button click on Card A MUST be intercepted with explicit stale notice (NEVER approving A),
+    // and queued "1" must NOT approve A.
+    await vi.waitFor(() => {
+      expect(callbackNotices).toContain("This prompt is no longer active.");
+      expect(clearedKeyboardMessageIds).toContain(601);
+    });
     expect(db.outboundSeq).toBe(1);
     expect(db.adapterState.pending_card_transition).toBeTruthy();
     expect(decisionsSubmitted).toEqual([]);
 
-    // Trigger retry -> DB clear succeeds atomically.
+    // Trigger retry -> DB clear succeeds atomically, then release poll 2 for queued "1".
+    allowClosedClear = true;
     sup2.wakeRoom("room_r1");
     await vi.waitFor(() => {
       expect(db.outboundSeq).toBe(2);
-      expect(chatInbounds).toContain("1");
     });
+    releaseSecondPoll();
+    await vi.waitFor(
+      () => {
+        expect(chatInbounds).toContain("1");
+      },
+      { timeout: 3_000 },
+    );
 
     // Old Card A, active_card_ref, and pending_card_transition must all be cleared in DB,
     // and neither queued "1" nor stale button click on A may ever decide Card A!

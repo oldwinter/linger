@@ -18,6 +18,7 @@ import {
   MAX_INBOUND_INTENTS,
 } from "./inbound-delivery.js";
 import {
+  applyCommittedRoomTransition,
   deliverChannelEvent,
   parseOutboundEventProgress,
   verifyRunnerAuthorized,
@@ -42,6 +43,7 @@ import {
   buildRoomSwitchStatusReport,
   buildWatermarkAdvanceReport,
   hydrateInitialRunnerRoomState,
+  shouldIgnoreReconcileBindingSnapshot,
 } from "./supervisor-room-state.js";
 import {
   createDefaultChannelProviderRegistry,
@@ -539,14 +541,20 @@ export class ChannelSupervisor {
       } else {
         const boundOwner = resolveBoundOwnerExternalId(next);
         if (boundOwner) runner.ownerExternalId = boundOwner;
+        if (shouldIgnoreReconcileBindingSnapshot(runner, next)) {
+          continue;
+        }
         const nextRoomId = next.another_me_room_id || next.outbound_room_id;
         const roomSwitched =
           Boolean(nextRoomId && runner.roomId) && nextRoomId !== runner.roomId;
         const incomingEpoch = next.outbound_room_epoch;
         const snapshotEpochCurrent =
-          incomingEpoch === undefined ||
-          runner.outboundRoomEpoch === undefined ||
-          incomingEpoch >= runner.outboundRoomEpoch;
+          incomingEpoch !== undefined
+            ? runner.outboundRoomEpoch === undefined ||
+              incomingEpoch >= runner.outboundRoomEpoch
+            : runner.persistedOutboundRoomId === undefined ||
+              next.outbound_room_id === runner.persistedOutboundRoomId ||
+              roomSwitched;
         if (snapshotEpochCurrent) {
           runner.persistedOutboundRoomId = next.outbound_room_id;
           if (incomingEpoch !== undefined) {
@@ -586,7 +594,14 @@ export class ChannelSupervisor {
           runner.pendingCard = hasMatchingPersistedWatermark
             ? parsePendingCardState(next.pending_card)
             : undefined;
-          runner.adapter.syncPendingCard?.(runner.pendingCard);
+          const syncableSwitchedCard =
+            runner.pendingCard &&
+            runner.pendingCardTransition &&
+            runner.pendingCardTransition.decisionId !==
+              runner.pendingCard.decisionId
+              ? undefined
+              : runner.pendingCard;
+          runner.adapter.syncPendingCard?.(syncableSwitchedCard);
           runner.anotherMeActorId = next.another_me_actor_id;
           runner.humanActorId = next.human_actor_id;
           void this.#drainOutbound(runner);
@@ -668,7 +683,7 @@ export class ChannelSupervisor {
       roomId: hydrated.roomId,
       ownerExternalId: resolveBoundOwnerExternalId(binding),
       persistedOutboundRoomId: binding.outbound_room_id,
-      outboundRoomEpoch: binding.outbound_room_epoch,
+      outboundRoomEpoch: binding.outbound_room_epoch ?? 0,
       anotherMeActorId: binding.another_me_actor_id,
       humanActorId: binding.human_actor_id,
       outboundSeq: hydrated.outboundSeq,
@@ -685,7 +700,14 @@ export class ChannelSupervisor {
       drainQueued: false,
       retryTimer: undefined,
     };
-    adapter.syncPendingCard?.(hydrated.pendingCard);
+    const syncableInitialCard =
+      hydrated.pendingCard &&
+      hydrated.pendingCardTransition &&
+      hydrated.pendingCardTransition.decisionId !==
+        hydrated.pendingCard.decisionId
+        ? undefined
+        : hydrated.pendingCard;
+    adapter.syncPendingCard?.(syncableInitialCard);
 
     const done = adapter
       .start({
@@ -768,6 +790,14 @@ export class ChannelSupervisor {
     reaction: InboundChannelReaction,
   ): Promise<boolean> {
     const run = runner.inboundChain.then(async () => {
+      if (
+        runner.pendingCardTransition &&
+        runner.pendingCard &&
+        runner.pendingCardTransition.decisionId !==
+          runner.pendingCard.decisionId
+      ) {
+        return false;
+      }
       const result = await this.#reactionApproval.handleReaction(
         this.#reactionRunnerView(runner),
         reaction,
@@ -866,6 +896,32 @@ export class ChannelSupervisor {
     action: InboundCardAction,
   ): Promise<CardActionOutcome> {
     if (runner.handledCardExternalIds.has(action.externalId)) {
+      return "stale";
+    }
+    const pendingTransition = runner.pendingCardTransition;
+    if (
+      pendingTransition &&
+      pendingTransition.decisionId !== action.decisionId
+    ) {
+      // An un-settled pending_card_transition targets a newer card B: NEVER
+      // let a button callback for superseded pre-transition card A commit
+      // before outbound transition cleanup completes.
+      this.#logger.log(
+        "warn",
+        "channels.card_action_blocked_by_pending_transition",
+        {
+          binding_id: runner.bindingId,
+          external_id: action.externalId,
+          action_decision_id: action.decisionId,
+          pending_transition_decision_id: pendingTransition.decisionId,
+          pending_transition_seq: pendingTransition.roomSeq,
+        },
+      );
+      this.#rememberHandledCard(runner, action.externalId);
+      await this.#sendNotice(
+        runner,
+        "That prompt was already answered or changed in Linger.",
+      );
       return "stale";
     }
     const card = runner.pendingCard;
@@ -1120,7 +1176,7 @@ export class ChannelSupervisor {
     if (!targetRoomId || runner.persistedOutboundRoomId === targetRoomId) {
       return true;
     }
-    const report = buildRoomSwitchStatusReport(
+    const { report, committedEpoch } = buildRoomSwitchStatusReport(
       runner,
       targetRoomId,
       nextSeq,
@@ -1133,9 +1189,8 @@ export class ChannelSupervisor {
       }
       return false;
     }
-    runner.persistedOutboundRoomId = targetRoomId;
-    if (runner.outboundRoomEpoch !== undefined) {
-      runner.outboundRoomEpoch += 1;
+    if (!applyCommittedRoomTransition(runner, targetRoomId, committedEpoch)) {
+      return false;
     }
     runner.outboundSeq = Math.max(runner.outboundSeq, nextSeq);
     if (clearStaleTransition) {
@@ -1150,14 +1205,25 @@ export class ChannelSupervisor {
     nextSeq: number,
     clearTransition: boolean,
   ): Promise<boolean> {
-    const { report, clearPreTransitionCard } = buildWatermarkAdvanceReport(
+    const requestedEpoch = runner.outboundRoomEpoch;
+    const {
+      report,
+      clearPreTransitionCard,
+      clearPreTransitionQuestionDelivery,
+    } = buildWatermarkAdvanceReport(
       runner,
       eventRoomId,
       nextSeq,
       clearTransition,
     );
     const ok = await this.#teamHub.reportStatus(runner.bindingId, report);
-    if (!ok || runner.roomId !== eventRoomId) {
+    if (
+      !ok ||
+      runner.roomId !== eventRoomId ||
+      (requestedEpoch !== undefined &&
+        runner.outboundRoomEpoch !== undefined &&
+        runner.outboundRoomEpoch > requestedEpoch)
+    ) {
       return false;
     }
     runner.outboundSeq = nextSeq;
@@ -1167,7 +1233,9 @@ export class ChannelSupervisor {
       if (clearPreTransitionCard) {
         runner.outboundProgress = undefined;
         runner.armedCardProgressKey = undefined;
-        runner.pendingQuestionDelivery = undefined;
+        if (clearPreTransitionQuestionDelivery) {
+          runner.pendingQuestionDelivery = undefined;
+        }
         runner.pendingCard = undefined;
         runner.adapter.syncPendingCard?.(undefined);
       }

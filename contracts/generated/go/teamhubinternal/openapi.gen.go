@@ -5716,10 +5716,10 @@ type InternalIMChannelStatusReport struct {
 	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
 
-	// ExpectedOutboundRoomEpoch Expected binding-level outbound_room_epoch for monotonic cross-room CAS.
+	// ExpectedOutboundRoomEpoch Expected binding-level outbound_room_epoch for monotonic dual-field CAS; required together with expected_outbound_room_id whenever outbound_room_id changes.
 	ExpectedOutboundRoomEpoch *int64 `json:"expected_outbound_room_epoch,omitempty"`
 
-	// ExpectedOutboundRoomId Expected currently persisted outbound_room_id (empty string when none) required to authorize a cross-room switch.
+	// ExpectedOutboundRoomId Expected currently persisted outbound_room_id (empty string when none); required together with expected_outbound_room_epoch whenever outbound_room_id changes.
 	ExpectedOutboundRoomId *string                 `json:"expected_outbound_room_id,omitempty"`
 	OutboundRoomId         *string                 `json:"outbound_room_id,omitempty"`
 	OutboundRoomSeq        *int64                  `json:"outbound_room_seq,omitempty"`

@@ -152,16 +152,18 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
         ) {
           return false;
         }
-        const roomChanged =
-          currentRoom !== "" &&
-          report.outbound_room_id !== undefined &&
-          report.outbound_room_id !== currentRoom;
-        if (roomChanged && report.expected_outbound_room_id !== currentRoom) {
-          return false;
-        }
         const roomTransitioned =
           report.outbound_room_id !== undefined &&
           report.outbound_room_id !== currentRoom;
+        if (
+          roomTransitioned &&
+          (report.expected_outbound_room_id !== currentRoom ||
+            report.expected_outbound_room_epoch !==
+              app.persistedOutboundRoomEpoch)
+        ) {
+          return false;
+        }
+        const roomChanged = currentRoom !== "" && roomTransitioned;
         if (report.outbound_room_id !== undefined) {
           app.persistedOutboundRoomId = report.outbound_room_id;
         }

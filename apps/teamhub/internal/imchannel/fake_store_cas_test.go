@@ -103,14 +103,16 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	if arg.ExpectedOutboundRoomEpoch.Valid && b.OutboundRoomEpoch != arg.ExpectedOutboundRoomEpoch.Int64 {
 		return 0, nil
 	}
-	roomSwitched := currentRoom != "" &&
-		arg.OutboundRoomID.Valid && arg.OutboundRoomID.String != currentRoom
-	if roomSwitched {
-		if !arg.ExpectedOutboundRoomID.Valid || strings.TrimSpace(arg.ExpectedOutboundRoomID.String) != currentRoom {
+	roomTransitioned := arg.OutboundRoomID.Valid && currentRoom != strings.TrimSpace(arg.OutboundRoomID.String)
+	if roomTransitioned {
+		if !arg.ExpectedOutboundRoomID.Valid ||
+			strings.TrimSpace(arg.ExpectedOutboundRoomID.String) != currentRoom ||
+			!arg.ExpectedOutboundRoomEpoch.Valid ||
+			b.OutboundRoomEpoch != arg.ExpectedOutboundRoomEpoch.Int64 {
 			return 0, nil
 		}
 	}
-	roomTransitioned := arg.OutboundRoomID.Valid && currentRoom != strings.TrimSpace(arg.OutboundRoomID.String)
+	roomSwitched := currentRoom != "" && roomTransitioned
 
 	var existingCard map[string]any
 	if len(b.PendingCardJson) > 0 {

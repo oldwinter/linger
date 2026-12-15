@@ -292,7 +292,7 @@ components:
           type: string
         expected_outbound_room_id:
           type: string
-          description: Expected currently persisted outbound_room_id (empty string when none) required to authorize a cross-room switch.
+          description: Expected currently persisted outbound_room_id (empty string when none); required together with expected_outbound_room_epoch whenever outbound_room_id changes.
         outbound_room_seq:
           type: integer
           format: int64
@@ -301,7 +301,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Expected binding-level outbound_room_epoch for monotonic cross-room CAS.
+          description: Expected binding-level outbound_room_epoch for monotonic dual-field CAS; required together with expected_outbound_room_id whenever outbound_room_id changes.
         pending_card:
           type: object
           additionalProperties: true

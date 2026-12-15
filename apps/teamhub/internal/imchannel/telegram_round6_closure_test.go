@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -129,8 +131,23 @@ func TestConcurrentReconfigureAndRotationAtomicallyRecordReplacedBindingIDs(t *t
 	b0ID := cfg0.Binding.ID
 
 	// Two concurrent ConfigureProvider calls race while Node revoker is failing (503).
-	// Both the initial binding B0 AND whichever concurrent binding gets overwritten MUST
-	// be atomically recorded in im_channel_pending_revokes.
+	// Synchronize both goroutines right before DB write (after pre-write drainPendingRevokes)
+	// so BOTH deterministically execute UpsertConfiguredIMChannelBinding instead of one
+	// short-circuiting, proving B0 AND the overwritten concurrent binding are BOTH recorded.
+	var arrived atomic.Int32
+	barrierReady := make(chan struct{})
+	fs.upsertCount.Store(0)
+	fs.beforeUpsert = func() {
+		if arrived.Add(1) == 2 {
+			close(barrierReady)
+		}
+		select {
+		case <-barrierReady:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	defer func() { fs.beforeUpsert = nil }()
+
 	fnDown := &fakeNode{
 		testResult: NodeTestResult{OK: true, BotID: "444001", BotUsername: "rebind_bot"},
 		revokeErr:  errors.New("node unreachable"),
@@ -163,6 +180,15 @@ func TestConcurrentReconfigureAndRotationAtomicallyRecordReplacedBindingIDs(t *t
 		}(i)
 	}
 	wg.Wait()
+	if got := arrived.Load(); got != 2 {
+		t.Fatalf("concurrent barrier arrivals = %d, want 2 (one goroutine short-circuited before DB write)", got)
+	}
+	if got := fs.upsertCount.Load(); got != 2 {
+		t.Fatalf("UpsertConfiguredIMChannelBinding call count = %d, want 2", got)
+	}
+	if len(createdIDs) != 2 || createdIDs[0] == createdIDs[1] || createdIDs[0] == b0ID || createdIDs[1] == b0ID {
+		t.Fatalf("expected 2 distinct newly created binding IDs ( != %s ), got %v", b0ID, createdIDs)
+	}
 	for i, e := range errs {
 		if !errors.Is(e, ErrRevokeSyncPending) {
 			t.Fatalf("concurrent ConfigureProvider[%d] error = %v, want ErrRevokeSyncPending", i, e)
@@ -183,6 +209,9 @@ func TestConcurrentReconfigureAndRotationAtomicallyRecordReplacedBindingIDs(t *t
 	if err != nil {
 		t.Fatalf("ListIMChannelPendingRevokesForActor: %v", err)
 	}
+	if len(pendingRows) != 2 {
+		t.Fatalf("expected exactly 2 durable pending revokes (B0 + overwritten concurrent binding), got %d: %+v", len(pendingRows), pendingRows)
+	}
 	pendingSet := map[string]bool{}
 	for _, r := range pendingRows {
 		pendingSet[r.BindingID] = true
@@ -190,10 +219,17 @@ func TestConcurrentReconfigureAndRotationAtomicallyRecordReplacedBindingIDs(t *t
 	if !pendingSet[b0ID] {
 		t.Fatalf("initial binding %s missing from durable im_channel_pending_revokes: %+v", b0ID, pendingRows)
 	}
+	overwrittenCount := 0
 	for _, id := range createdIDs {
-		if id != currentRow.ID && !pendingSet[id] {
-			t.Fatalf("overwritten concurrent binding %s missing from durable im_channel_pending_revokes: %+v", id, pendingRows)
+		if id != currentRow.ID {
+			overwrittenCount++
+			if !pendingSet[id] {
+				t.Fatalf("overwritten concurrent binding %s missing from durable im_channel_pending_revokes: %+v", id, pendingRows)
+			}
 		}
+	}
+	if overwrittenCount != 1 {
+		t.Fatalf("expected 1 overwritten concurrent binding alongside currentRow=%s in createdIDs=%v", currentRow.ID, createdIDs)
 	}
 
 	// Restarted Service with recovered revoker drains all replaced binding IDs cleanly on RefreshPairingCode.
@@ -251,7 +287,7 @@ func TestCrossRoomSwitchRequiresExpectedRoomCASAndRejectsLateOldRoomWrite(t *tes
 		PendingCardJson:   []byte(`{"kind":"question","decisionId":"dec_r1","version":1,"currentIndex":0}`),
 	}
 
-	// 1. Unproven cross-room write to R2 (omitting ExpectedOutboundRoomID) MUST fail with 409 ErrStaleCardState.
+	// 1. Unproven cross-room write to R2 (omitting ExpectedOutboundRoomID OR omitting ExpectedOutboundRoomEpoch) MUST fail with 409 ErrStaleCardState.
 	seq0 := int64(0)
 	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
 		OutboundRoomID:   &roomR2,
@@ -259,6 +295,14 @@ func TestCrossRoomSwitchRequiresExpectedRoomCASAndRejectsLateOldRoomWrite(t *tes
 		ClearPendingCard: true,
 	}); !errors.Is(err, ErrStaleCardState) || !errors.Is(err, ErrConflict) {
 		t.Fatalf("unproven switch to R2 error = %v, want ErrStaleCardState / ErrConflict", err)
+	}
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		ExpectedOutboundRoomID: &roomR1,
+		OutboundRoomID:         &roomR2,
+		OutboundRoomSeq:        &seq0,
+		ClearPendingCard:       true,
+	}); !errors.Is(err, ErrStaleCardState) || !errors.Is(err, ErrConflict) {
+		t.Fatalf("room-only switch without ExpectedOutboundRoomEpoch error = %v, want ErrStaleCardState / ErrConflict", err)
 	}
 
 	// 2. Proven switch R1 -> R2 with ExpectedOutboundRoomID="room_r1" and ExpectedOutboundRoomEpoch=0 succeeds.
@@ -381,5 +425,76 @@ func TestCrossRoomSwitchRequiresExpectedRoomCASAndRejectsLateOldRoomWrite(t *tes
 	}
 	if gotMsg, ok := parseJSONNonNegInt(persistedRef, "messageId"); !ok || gotMsg != 202 {
 		t.Fatalf("persisted active_card_ref messageId = %v, want 202", gotMsg)
+	}
+
+	// 5. Round-7 P1-1 ABA closure: switch R2 (epoch 1) -> R1 (epoch 2), then reject late R1 -> R2
+	// requests supplying ExpectedOutboundRoomID="room_r1" alone (no epoch) OR stale epoch=0!
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		ExpectedOutboundRoomID:    &roomR2,
+		ExpectedOutboundRoomEpoch: &epoch1,
+		OutboundRoomID:            &roomR1,
+		OutboundRoomSeq:           &seq0,
+		ClearPendingCard:          true,
+		AdapterStatePatch:         map[string]any{"active_card_ref": nil},
+	}); err != nil {
+		t.Fatalf("proven switch R2->R1 failed: %v", err)
+	}
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		ExpectedOutboundRoomID: &roomR1,
+		OutboundRoomID:         &roomR2,
+		OutboundRoomSeq:        &seq0,
+		ClearPendingCard:       true,
+	}); !errors.Is(err, ErrStaleCardState) || !errors.Is(err, ErrConflict) {
+		t.Fatalf("ABA R1->R2 omitting epoch error = %v, want ErrStaleCardState / ErrConflict", err)
+	}
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		ExpectedOutboundRoomID:    &roomR1,
+		ExpectedOutboundRoomEpoch: &epoch0,
+		OutboundRoomID:            &roomR2,
+		OutboundRoomSeq:           &seq0,
+		ClearPendingCard:          true,
+	}); !errors.Is(err, ErrStaleCardState) || !errors.Is(err, ErrConflict) {
+		t.Fatalf("ABA R1->R2 with stale epoch=0 error = %v, want ErrStaleCardState / ErrConflict", err)
+	}
+	abaRow, err := fs.GetIMChannelBindingByID(context.Background(), bindingID)
+	if err != nil {
+		t.Fatalf("GetIMChannelBindingByID after ABA: %v", err)
+	}
+	if abaRow.OutboundRoomID.String != roomR1 || abaRow.OutboundRoomEpoch != 2 {
+		t.Fatalf("after ABA rejections room=%q epoch=%d, want room=%q epoch=2", abaRow.OutboundRoomID.String, abaRow.OutboundRoomEpoch, roomR1)
+	}
+
+	// 6. Initial room assignment NULL -> room_init also enforces dual-field CAS (expected_room="" AND expected_epoch=0).
+	initID := "imc_cas_init_room"
+	emptyRoom := ""
+	fs.bindings[initID] = store.ImChannelBinding{
+		ID:                initID,
+		TenantID:          "ten_1",
+		AccountID:         "acc_1",
+		HumanActorID:      "act_1",
+		Provider:          "telegram",
+		Enabled:           true,
+		ConfigJson:        []byte(`{"bot_id":"123","remote_user_id":"777"}`),
+		AdapterStateJson:  []byte(`{}`),
+		OutboundRoomEpoch: 0,
+	}
+	if err := svc.ReportStatus(context.Background(), initID, StatusUpdate{
+		ExpectedOutboundRoomID: &emptyRoom,
+		OutboundRoomID:         &roomR1,
+		OutboundRoomSeq:        &seq0,
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("initial room assignment omitting epoch error = %v, want ErrStaleCardState", err)
+	}
+	if err := svc.ReportStatus(context.Background(), initID, StatusUpdate{
+		ExpectedOutboundRoomID:    &emptyRoom,
+		ExpectedOutboundRoomEpoch: &epoch0,
+		OutboundRoomID:            &roomR1,
+		OutboundRoomSeq:           &seq0,
+	}); err != nil {
+		t.Fatalf("initial room assignment with dual-field CAS failed: %v", err)
+	}
+	initRow, _ := fs.GetIMChannelBindingByID(context.Background(), initID)
+	if initRow.OutboundRoomID.String != roomR1 || initRow.OutboundRoomEpoch != 1 {
+		t.Fatalf("initRow room=%q epoch=%d, want room=%q epoch=1", initRow.OutboundRoomID.String, initRow.OutboundRoomEpoch, roomR1)
 	}
 }

@@ -7,6 +7,7 @@ import {
   type OutboundRunnerState,
 } from "./outbound-delivery.js";
 import {
+  isQuestionDeliveryProtectedForEvent,
   parsePendingCardTransition,
   parsePendingQuestionDeliveryProgress,
   resolveInitialBindingRoomState,
@@ -85,6 +86,9 @@ export function hydrateInitialRunnerRoomState(
         initialProgress.roomSeq > initialRoomState.outboundSeq &&
         rawQuestionDelivery.roomSeq !== undefined &&
         rawQuestionDelivery.roomSeq === initialProgress.roomSeq) ||
+      (rawQuestionDelivery.roomId === initialRoomState.roomId &&
+        rawQuestionDelivery.roomSeq !== undefined &&
+        rawQuestionDelivery.roomSeq > initialRoomState.outboundSeq) ||
       (!initialRoomState.pendingCard &&
         (rawQuestionDelivery.phase === "dispatching_question" ||
           (rawQuestionDelivery.phase === "sent_question" &&
@@ -112,20 +116,68 @@ export function hydrateInitialRunnerRoomState(
 }
 
 /**
- * Builds the explicit expected-room / monotonic-epoch CAS status payload used
- * to confirm a cross-room switch before sending any new-room outbound events.
+ * Returns true when an incoming reconcile binding snapshot is strictly older
+ * than (or attempts to roll back) the runner's locally confirmed room/epoch
+ * state and must be discarded.
+ */
+export function shouldIgnoreReconcileBindingSnapshot(
+  runner: OutboundRunnerState,
+  next: InternalIMChannelBinding,
+): boolean {
+  const incomingEpoch = next.outbound_room_epoch;
+  const localEpoch = runner.outboundRoomEpoch;
+  if (incomingEpoch === undefined || localEpoch === undefined) {
+    return false;
+  }
+  if (incomingEpoch < localEpoch) {
+    return true;
+  }
+  if (incomingEpoch === localEpoch) {
+    const localPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
+    const incomingPersistedRoom = next.outbound_room_id?.trim() ?? "";
+    if (
+      localPersistedRoom !== "" &&
+      incomingPersistedRoom !== localPersistedRoom
+    ) {
+      return true;
+    }
+    const nextRoomId = next.another_me_room_id || next.outbound_room_id;
+    if (
+      localPersistedRoom !== "" &&
+      runner.roomId &&
+      runner.roomId !== localPersistedRoom &&
+      nextRoomId === localPersistedRoom
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Builds the mandatory dual-field CAS (`expected_outbound_room_id` +
+ * `expected_outbound_room_epoch`) status payload used to confirm a room
+ * transition before sending any new-room outbound events, along with the exact
+ * monotonic `committedEpoch` for idempotent response application.
  */
 export function buildRoomSwitchStatusReport(
   runner: OutboundRunnerState,
   targetRoomId: string,
   nextSeq: number,
   clearStaleTransition: boolean,
-): InternalIMChannelStatusReport {
+): {
+  readonly report: InternalIMChannelStatusReport;
+  readonly expectedEpoch: number;
+  readonly committedEpoch: number;
+} {
   const previousPersistedRoom = runner.persistedOutboundRoomId;
   const isCrossRoomSwitch = Boolean(
     previousPersistedRoom && previousPersistedRoom !== targetRoomId,
   );
   const expectedPrevRoom = previousPersistedRoom ?? "";
+  const expectedEpoch = runner.outboundRoomEpoch ?? 0;
+  const committedEpoch =
+    expectedPrevRoom !== targetRoomId ? expectedEpoch + 1 : expectedEpoch;
   const preserveProgress =
     runner.outboundProgress?.roomId === targetRoomId
       ? runner.outboundProgress
@@ -161,24 +213,27 @@ export function buildRoomSwitchStatusReport(
         : {}),
   };
   return {
-    expected_outbound_room_id: expectedPrevRoom,
-    ...(runner.outboundRoomEpoch !== undefined
-      ? { expected_outbound_room_epoch: runner.outboundRoomEpoch }
-      : {}),
-    outbound_room_id: targetRoomId,
-    outbound_room_seq: nextSeq,
-    ...(isCrossRoomSwitch || (!runner.pendingCard && clearStaleTransition)
-      ? { clear_pending_card: true }
-      : {}),
-    ...(Object.keys(switchPatch).length > 0
-      ? { adapter_state_patch: switchPatch }
-      : {}),
+    expectedEpoch,
+    committedEpoch,
+    report: {
+      expected_outbound_room_id: expectedPrevRoom,
+      expected_outbound_room_epoch: expectedEpoch,
+      outbound_room_id: targetRoomId,
+      outbound_room_seq: nextSeq,
+      ...(isCrossRoomSwitch || (!runner.pendingCard && clearStaleTransition)
+        ? { clear_pending_card: true }
+        : {}),
+      ...(Object.keys(switchPatch).length > 0
+        ? { adapter_state_patch: switchPatch }
+        : {}),
+    },
   };
 }
 
 /**
  * Builds a same-room watermark advance payload that also atomically clears any
- * stale pending_card_transition and pre-transition active card when requested.
+ * stale pending_card_transition and pre-transition active card when requested,
+ * while preserving any later card's Q2 WAL (`wal.roomSeq > nextSeq`).
  */
 export function buildWatermarkAdvanceReport(
   runner: OutboundRunnerState,
@@ -188,12 +243,25 @@ export function buildWatermarkAdvanceReport(
 ): {
   readonly report: InternalIMChannelStatusReport;
   readonly clearPreTransitionCard: boolean;
+  readonly clearPreTransitionQuestionDelivery: boolean;
 } {
   const clearPreTransitionCard =
     clearTransition &&
     runner.pendingCard?.decisionId !== runner.pendingCardTransition?.decisionId;
+  const clearPreTransitionQuestionDelivery =
+    clearPreTransitionCard &&
+    !isQuestionDeliveryProtectedForEvent(
+      runner.pendingQuestionDelivery,
+      eventRoomId,
+      nextSeq,
+      {
+        allowSelf: true,
+        initialOutboundSynced: runner.initialOutboundSynced,
+      },
+    );
   return {
     clearPreTransitionCard,
+    clearPreTransitionQuestionDelivery,
     report: {
       ...sameRoomCasFields(runner, eventRoomId),
       outbound_room_seq: nextSeq,
@@ -205,7 +273,9 @@ export function buildWatermarkAdvanceReport(
               ...(clearPreTransitionCard
                 ? {
                     active_card_ref: null,
-                    pending_question_delivery: null,
+                    ...(clearPreTransitionQuestionDelivery
+                      ? { pending_question_delivery: null }
+                      : {}),
                     outbound_progress: null,
                   }
                 : {}),

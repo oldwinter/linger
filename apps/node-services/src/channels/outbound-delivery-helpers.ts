@@ -12,6 +12,7 @@ import type {
 } from "./adapter.js";
 import {
   isMarkdownFile,
+  isQuestionDeliveryProtectedForEvent,
   readableDocumentFilename,
   type PendingCardTransition,
   type PendingQuestionDeliveryProgress,
@@ -108,14 +109,49 @@ export function sameRoomCasFields(
   eventRoomId: string | undefined,
 ): {
   readonly outbound_room_id?: string;
+  readonly expected_outbound_room_id?: string;
   readonly expected_outbound_room_epoch?: number;
 } {
   return {
-    ...(eventRoomId ? { outbound_room_id: eventRoomId } : {}),
+    ...(eventRoomId
+      ? {
+          outbound_room_id: eventRoomId,
+          expected_outbound_room_id: eventRoomId,
+        }
+      : {}),
     ...(runner.outboundRoomEpoch !== undefined
       ? { expected_outbound_room_epoch: runner.outboundRoomEpoch }
       : {}),
   };
+}
+
+/**
+ * Monotonically and idempotently applies a confirmed room transition epoch
+ * computed from the request's expected epoch (`committedEpoch`). Never blindly
+ * increments the current mutable `runner.outboundRoomEpoch`, and ignores
+ * responses superseded by a strictly higher local epoch.
+ */
+export function applyCommittedRoomTransition(
+  runner: OutboundRunnerState,
+  targetRoomId: string,
+  committedEpoch: number | undefined,
+): boolean {
+  if (
+    committedEpoch !== undefined &&
+    runner.outboundRoomEpoch !== undefined &&
+    committedEpoch < runner.outboundRoomEpoch
+  ) {
+    return false;
+  }
+  if (
+    committedEpoch !== undefined &&
+    (runner.outboundRoomEpoch === undefined ||
+      committedEpoch > runner.outboundRoomEpoch)
+  ) {
+    runner.outboundRoomEpoch = committedEpoch;
+  }
+  runner.persistedOutboundRoomId = targetRoomId;
+  return true;
 }
 
 export interface OutboundSendAuth {
@@ -384,6 +420,7 @@ export async function reportSendFailure(
   adapterStatePatch?: Record<string, unknown>,
   roomCas?: {
     readonly outbound_room_id?: string;
+    readonly expected_outbound_room_id?: string;
     readonly expected_outbound_room_epoch?: number;
   },
 ): Promise<void> {
@@ -438,10 +475,21 @@ export async function deliverCardChanged(
     clearUnconditionally ||
     (shouldClear && runner.pendingCard?.decisionId === clearDecisionId);
   const clearQuestionDelivery =
-    clearUnconditionally ||
-    (shouldClear &&
-      Boolean(clearDecisionId) &&
-      runner.pendingQuestionDelivery?.decisionId === clearDecisionId);
+    (clearUnconditionally ||
+      (shouldClear &&
+        Boolean(clearDecisionId) &&
+        runner.pendingQuestionDelivery?.decisionId === clearDecisionId)) &&
+    !isQuestionDeliveryProtectedForEvent(
+      runner.pendingQuestionDelivery,
+      eventRoomId,
+      event.room_seq,
+      {
+        currentDecisionId:
+          shouldClear && clearDecisionId ? clearDecisionId : undefined,
+        allowSelf: shouldClear,
+        initialOutboundSynced: runner.initialOutboundSynced,
+      },
+    );
   const statePatch: Record<string, unknown> = {
     ...(clearQuestionDelivery ? { pending_question_delivery: null } : {}),
     ...(clearTransition

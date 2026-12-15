@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,8 @@ type fakeStore struct {
 	hasBindingCalls   int
 	mergeStateCalls   int
 	mergeStateErr     error
+	beforeUpsert      func()
+	upsertCount       atomic.Int32
 }
 
 func newFakeStore() *fakeStore {
@@ -333,8 +336,12 @@ func (f *fakeStore) MergeIMChannelAdapterState(_ context.Context, arg store.Merg
 }
 
 func (f *fakeStore) UpsertConfiguredIMChannelBinding(_ context.Context, arg store.UpsertConfiguredIMChannelBindingParams) (store.ImChannelBinding, error) {
+	if f.beforeUpsert != nil {
+		f.beforeUpsert()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.upsertCount.Add(1)
 	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 	for id, b := range f.bindings {
 		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {

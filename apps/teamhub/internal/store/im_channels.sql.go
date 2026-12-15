@@ -1025,16 +1025,34 @@ WHERE id = $14::text
       $16::bigint IS NULL
       OR outbound_room_epoch = $16::bigint
   )
+  -- Mandatory dual-field CAS for ANY outbound_room_id change (both initial assignment
+  -- from NULL/empty and cross-room switches): caller MUST explicitly provide BOTH
+  -- expected_outbound_room_id AND expected_outbound_room_epoch matching the current row,
+  -- closing R1 -> R2 -> R1 ABA late-switch attacks.
   AND (
-      -- Cross-room switch: NEVER allowed without explicit expected_outbound_room_id proving
-      -- the currently persisted room, AND still rejects closed decisions and mismatched card/ref.
+      $6::text IS NULL
+      OR COALESCE(btrim(outbound_room_id), '') = btrim($6::text)
+      OR (
+          $15::text IS NOT NULL
+          AND COALESCE(btrim(outbound_room_id), '') = btrim($15::text)
+          AND $16::bigint IS NOT NULL
+          AND outbound_room_epoch = $16::bigint
+      )
+  )
+  AND (
+      -- Cross-room switch: NEVER allowed without explicit dual-field CAS
+      -- (expected_outbound_room_id AND expected_outbound_room_epoch) proving both
+      -- the currently persisted room and monotonic epoch, AND still rejects closed
+      -- decisions and mismatched card/ref.
       (
           outbound_room_id IS NOT NULL
           AND btrim(outbound_room_id) <> ''
           AND $6::text IS NOT NULL
-          AND outbound_room_id <> $6::text
+          AND btrim(outbound_room_id) <> btrim($6::text)
           AND $15::text IS NOT NULL
-          AND outbound_room_id = btrim($15::text)
+          AND btrim(outbound_room_id) = btrim($15::text)
+          AND $16::bigint IS NOT NULL
+          AND outbound_room_epoch = $16::bigint
           AND (
               $8::boolean
               OR $11::jsonb IS NULL

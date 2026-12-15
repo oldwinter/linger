@@ -5202,13 +5202,13 @@ export interface components {
         [key: string]: unknown;
       };
       outbound_room_id?: string;
-      /** @description Expected currently persisted outbound_room_id (empty string when none) required to authorize a cross-room switch. */
+      /** @description Expected currently persisted outbound_room_id (empty string when none); required together with expected_outbound_room_epoch whenever outbound_room_id changes. */
       expected_outbound_room_id?: string;
       /** Format: int64 */
       outbound_room_seq?: number;
       /**
        * Format: int64
-       * @description Expected binding-level outbound_room_epoch for monotonic cross-room CAS.
+       * @description Expected binding-level outbound_room_epoch for monotonic dual-field CAS; required together with expected_outbound_room_id whenever outbound_room_id changes.
        */
       expected_outbound_room_epoch?: number;
       pending_card?: {
