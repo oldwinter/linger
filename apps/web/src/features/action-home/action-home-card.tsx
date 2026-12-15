@@ -87,6 +87,7 @@ export function ActionHomeCard({
             id: `decline:${item.id}`,
             label: t(m.actionDecline),
             onSelect: () => onExecuteVerb(item, "decline"),
+            voiceRisk: "confirm" as const,
           },
         ]
       : []),

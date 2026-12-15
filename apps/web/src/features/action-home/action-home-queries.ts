@@ -8,9 +8,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { openOAuthUrl } from "@/features/apps/oauth-popup";
-import { needsYouInboxQueryKey } from "@/features/rooms/action-center/needs-you-query-key";
+import { needsYouInboxQueryKey as buildNeedsYouInboxQueryKey } from "@/features/rooms/action-center/needs-you-query-key";
 import { computeSnoozeUntil } from "@/features/rooms/action-center/use-needs-you-inbox";
-import { createRoomCardDecisionController } from "@/features/rooms/cards/room-card-decision-controller";
+import { createRoomCardDecisionController as buildRoomCardDecisionController } from "@/features/rooms/cards/room-card-decision-controller";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import {
   TeamHubError,
@@ -49,6 +49,9 @@ import type {
   ActionHomeReceipt,
   ActionHomeVerbKind,
 } from "./types";
+
+const LOOK_AROUND_SUGGESTION_ENDPOINT =
+  "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}" as const;
 
 export function actionHomeFeedQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "action-home", "feed"] as const;
@@ -187,7 +190,7 @@ export function useActionHomeController({
         queryKey: actionHomeMutesQueryKey(tenantId),
       }),
       queryClient.invalidateQueries({
-        queryKey: needsYouInboxQueryKey(tenantId),
+        queryKey: buildNeedsYouInboxQueryKey(tenantId),
       }),
       queryClient.invalidateQueries({
         queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
@@ -277,7 +280,7 @@ export function useActionHomeController({
               verb === "approve" ||
               verb === "send_draft"
             ) {
-              const controller = createRoomCardDecisionController({
+              const controller = buildRoomCardDecisionController({
                 client,
                 onResolved: async () => {
                   await invalidateRelated();
@@ -313,14 +316,11 @@ export function useActionHomeController({
             const { agent_actor_id: agentId, suggestion_id: suggestionId } =
               item.look_around;
             const promoted = await teamHubData(
-              client.api.POST(
-                "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote",
-                {
-                  params: {
-                    path: { agentId, suggestionId, tenantId },
-                  },
+              client.api.POST(`${LOOK_AROUND_SUGGESTION_ENDPOINT}/promote`, {
+                params: {
+                  path: { agentId, suggestionId, tenantId },
                 },
-              ),
+              }),
             );
             await invalidateRelated();
             const createdId = promoted?.work_item_id;
@@ -588,19 +588,16 @@ export function useActionHomeController({
         try {
           if (item.look_around) {
             await teamHubData(
-              client.api.POST(
-                "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze",
-                {
-                  body: { duration_hours: 24 },
-                  params: {
-                    path: {
-                      agentId: item.look_around.agent_actor_id,
-                      suggestionId: item.look_around.suggestion_id,
-                      tenantId,
-                    },
+              client.api.POST(`${LOOK_AROUND_SUGGESTION_ENDPOINT}/snooze`, {
+                body: { duration_hours: 24 },
+                params: {
+                  path: {
+                    agentId: item.look_around.agent_actor_id,
+                    suggestionId: item.look_around.suggestion_id,
+                    tenantId,
                   },
                 },
-              ),
+              }),
             );
           } else if (item.decision) {
             const decisionId = item.decision.decision_id;

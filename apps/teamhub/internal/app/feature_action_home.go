@@ -41,20 +41,33 @@ func (a *App) actionHomeService() *actionhome.Service {
 	return a.actionHome
 }
 
-func (a *App) getActionHomeFeed(c *gin.Context) {
+func (a *App) requireActionHomeRequest(c *gin.Context) (string, actionhome.Owner, *actionhome.Service, bool) {
 	session := currentPrincipal(c).Session
 	if session.AccountID == "" || session.HumanActorID == "" {
-		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Active session is required")
-		return
+		a.writeError(
+			c,
+			http.StatusUnauthorized,
+			"UNAUTHENTICATED",
+			"An active session is required for Action Home",
+		)
+		return "", actionhome.Owner{}, nil, false
 	}
 	tenantID := c.Param("tenantId")
 	humanActorID, ok := a.spaceHuman(c, tenantID)
 	if !ok {
-		return
+		return "", actionhome.Owner{}, nil, false
 	}
 	svc := a.actionHomeService()
 	if svc == nil {
 		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Action Home is unavailable")
+		return "", actionhome.Owner{}, nil, false
+	}
+	return session.AccountID, actionhome.Owner{TenantID: tenantID, ActorID: humanActorID}, svc, true
+}
+
+func (a *App) getActionHomeFeed(c *gin.Context) {
+	accountID, owner, svc, ok := a.requireActionHomeRequest(c)
+	if !ok {
 		return
 	}
 	params := contractParams[httpapi.GetActionHomeFeedParams](c)
@@ -62,8 +75,8 @@ func (a *App) getActionHomeFeed(c *gin.Context) {
 	if params.Limit != nil {
 		limit = *params.Limit
 	}
-	sources := loadActionHomeSources(c.Request.Context(), a, session.AccountID, tenantID, humanActorID)
-	feed, err := svc.BuildFeed(actionhome.Owner{TenantID: tenantID, ActorID: humanActorID}, sources, limit)
+	sources := loadActionHomeSources(c.Request.Context(), a, accountID, owner.TenantID, owner.ActorID)
+	feed, err := svc.BuildFeed(owner, sources, limit)
 	if a.writeActionHomeError(c, "build Action Home feed", err) {
 		return
 	}
@@ -72,22 +85,11 @@ func (a *App) getActionHomeFeed(c *gin.Context) {
 }
 
 func (a *App) listActionHomeMutes(c *gin.Context) {
-	session := currentPrincipal(c).Session
-	if session.AccountID == "" || session.HumanActorID == "" {
-		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Active session is required")
-		return
-	}
-	tenantID := c.Param("tenantId")
-	humanActorID, ok := a.spaceHuman(c, tenantID)
+	_, owner, svc, ok := a.requireActionHomeRequest(c)
 	if !ok {
 		return
 	}
-	svc := a.actionHomeService()
-	if svc == nil {
-		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Action Home is unavailable")
-		return
-	}
-	items, err := svc.ListMutes(actionhome.Owner{TenantID: tenantID, ActorID: humanActorID})
+	items, err := svc.ListMutes(owner)
 	if a.writeActionHomeError(c, "list Action Home mutes", err) {
 		return
 	}
@@ -96,19 +98,8 @@ func (a *App) listActionHomeMutes(c *gin.Context) {
 }
 
 func (a *App) createActionHomeMute(c *gin.Context) {
-	session := currentPrincipal(c).Session
-	if session.AccountID == "" || session.HumanActorID == "" {
-		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Active session is required")
-		return
-	}
-	tenantID := c.Param("tenantId")
-	humanActorID, ok := a.spaceHuman(c, tenantID)
+	_, owner, svc, ok := a.requireActionHomeRequest(c)
 	if !ok {
-		return
-	}
-	svc := a.actionHomeService()
-	if svc == nil {
-		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Action Home is unavailable")
 		return
 	}
 	var req httpapi.ActionHomeMuteCreateRequest
@@ -116,7 +107,7 @@ func (a *App) createActionHomeMute(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Mute preference request is invalid")
 		return
 	}
-	rule, items, err := svc.UpsertMute(actionhome.Owner{TenantID: tenantID, ActorID: humanActorID}, req)
+	rule, items, err := svc.UpsertMute(owner, req)
 	if a.writeActionHomeError(c, "create Action Home mute", err) {
 		return
 	}
@@ -128,22 +119,11 @@ func (a *App) createActionHomeMute(c *gin.Context) {
 }
 
 func (a *App) deleteActionHomeMute(c *gin.Context) {
-	session := currentPrincipal(c).Session
-	if session.AccountID == "" || session.HumanActorID == "" {
-		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Active session is required")
-		return
-	}
-	tenantID := c.Param("tenantId")
-	humanActorID, ok := a.spaceHuman(c, tenantID)
+	_, owner, svc, ok := a.requireActionHomeRequest(c)
 	if !ok {
 		return
 	}
-	svc := a.actionHomeService()
-	if svc == nil {
-		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Action Home is unavailable")
-		return
-	}
-	items, err := svc.DeleteMute(actionhome.Owner{TenantID: tenantID, ActorID: humanActorID}, c.Param("ruleKey"))
+	items, err := svc.DeleteMute(owner, c.Param("ruleKey"))
 	if a.writeActionHomeError(c, "delete Action Home mute", err) {
 		return
 	}
@@ -152,18 +132,11 @@ func (a *App) deleteActionHomeMute(c *gin.Context) {
 }
 
 func (a *App) actOnActionHomeTrackingItem(c *gin.Context) {
-	session := currentPrincipal(c).Session
-	if session.AccountID == "" || session.HumanActorID == "" {
-		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Active session is required")
-		return
-	}
-	tenantID := c.Param("tenantId")
-	humanActorID, ok := a.spaceHuman(c, tenantID)
+	_, owner, svc, ok := a.requireActionHomeRequest(c)
 	if !ok {
 		return
 	}
-	svc := a.actionHomeService()
-	if svc == nil || a.tracking == nil {
+	if a.tracking == nil {
 		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Action Home tracking action is unavailable")
 		return
 	}
@@ -175,7 +148,7 @@ func (a *App) actOnActionHomeTrackingItem(c *gin.Context) {
 	resp, err := svc.ActOnTrackingItem(
 		c.Request.Context(),
 		a.tracking,
-		actionhome.Owner{TenantID: tenantID, ActorID: humanActorID},
+		owner,
 		c.Param("trackingItemId"),
 		req,
 	)

@@ -29,6 +29,18 @@ const DEFAULT_VISIBLE_LIMIT: Record<ActionHomeVariant, number> = {
   "live-center": 3,
 };
 
+const ACTION_HOME_RECEIPT_DANGER = [
+  "border-(--app-status-danger-border)",
+  "bg-(--app-status-danger-surface)",
+  "text-(--app-status-danger-text)",
+].join(" ");
+
+const ACTION_HOME_EXPAND_BTN = [
+  "inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium",
+  "text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+].join(" ");
+
 export interface ActionHomeFeedProps {
   readonly className?: string;
   readonly controller: ActionHomeController;
@@ -233,7 +245,7 @@ export function ActionHomeFeed({
           className={cn(
             "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs",
             controller.receipt.tone === "danger"
-              ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
+              ? ACTION_HOME_RECEIPT_DANGER
               : "border-border bg-card text-foreground",
           )}
           data-testid="action-home-receipt"
@@ -375,7 +387,7 @@ export function ActionHomeFeed({
           {hiddenCount > 0 || (expanded && totalItems > visibleLimit) ? (
             <div className="flex justify-start">
               <button
-                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className={ACTION_HOME_EXPAND_BTN}
                 data-testid="action-home-expand-toggle"
                 onClick={() => setExpanded((current) => !current)}
                 type="button"
