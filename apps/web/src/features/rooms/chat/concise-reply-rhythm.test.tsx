@@ -72,6 +72,31 @@ describe("Simple Mode concise reply rhythm", () => {
     expect(structure.detailSectionCount).toBeGreaterThanOrEqual(2);
   });
 
+  it.each([false, true])(
+    "constrains long CJK actions to the bubble when condensed is %s",
+    (condensed) => {
+      const label = "\u6838\u5bf9\u6e05\u5355".repeat(22);
+      const body = [
+        "Next steps",
+        ...(condensed ? ["More detail. ".repeat(20)] : []),
+        `- [ ] ${label}`,
+      ].join("\n\n");
+      const followUp = vi.fn();
+      render(<ConciseReplyCard body={body} onQuickFollowUp={followUp} />);
+      const card = screen.queryByTestId("concise-reply-card");
+      if (condensed) expect(card).toHaveClass("min-w-0", "max-w-full");
+      else expect(card).toBeNull();
+      const chips = screen.getByTestId("concise-action-chips");
+      expect(chips).toHaveClass("min-w-0", "max-w-full", "flex-wrap");
+      const button = chips.querySelector("button")!;
+      expect(button).toHaveClass("min-w-0", "max-w-full", "overflow-hidden");
+      expect(button.querySelector("span.truncate")).toHaveClass("min-w-0");
+      expect(button.textContent.length).toBeGreaterThan(50);
+      fireEvent.click(button);
+      expect(followUp).toHaveBeenCalledWith(button.textContent);
+    },
+  );
+
   it("renders folded cards, expands visual cards and full details, and fires action chip follow-up", () => {
     const onQuickFollowUp = vi.fn();
     const onSwitchToDetailed = vi.fn();

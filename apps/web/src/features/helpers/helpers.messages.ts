@@ -54,6 +54,8 @@ export const helpersMessages = defineMessages("helpers", {
   savingHelper: "Saving changes…",
   createFailed: "Could not create this helper. Try again.",
   saveFailed: "Could not save changes. Try again.",
+  configurationConflict:
+    "This helper changed elsewhere. Review your edits and save again.",
 
   // Purpose conversion confirmation
   convertPurposeTitle: "Change how this helper works?",

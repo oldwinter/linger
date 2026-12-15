@@ -197,10 +197,29 @@ describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and
     ).toHaveLength(1);
 
     // Clicking the progress-badged entry opens the 6-item checklist drawer (not the 2-step modal).
+    const bar = screen.getByTestId("simple-settings-return-bar");
+    expect(bar).toContainElement(
+      screen.getByTestId("simple-settings-quick-pair-phone"),
+    );
+    const bounds = vi
+      .spyOn(bar, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(0, 44, 1573, 43));
     fireEvent.click(navGuideBtn);
+    const drawer = await screen.findByTestId("onboarding-lx-checklist-drawer");
+    expect(drawer).toBeVisible();
+    const backdrop = screen.getByTestId("onboarding-lx-checklist-backdrop");
+    expect(backdrop.style.getPropertyValue("--olx-settings-bar-bottom")).toBe(
+      "87px",
+    );
     expect(
-      await screen.findByTestId("onboarding-lx-checklist-drawer"),
-    ).toBeVisible();
+      document.getElementById("lingerx-onboarding-lx-styles")?.textContent,
+    ).toContain("var(--olx-settings-bar-bottom, 0px)");
+    expect(getComputedStyle(drawer).maxHeight).toBe("100%");
+    bounds.mockReturnValue(new DOMRect(0, 56, 320, 75));
+    fireEvent.resize(window);
+    expect(backdrop.style.getPropertyValue("--olx-settings-bar-bottom")).toBe(
+      "131px",
+    );
     expect(screen.queryByTestId("onboarding-lx-modal")).not.toBeInTheDocument();
   });
 
@@ -331,6 +350,11 @@ describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and
     fireEvent.click(trigger);
 
     const drawer = await screen.findByTestId("onboarding-lx-checklist-drawer");
+    expect(
+      screen
+        .getByTestId("onboarding-lx-checklist-backdrop")
+        .style.getPropertyValue("--olx-settings-bar-bottom"),
+    ).toBe("");
     expect(container).toHaveAttribute("aria-hidden", "true");
     expect(container.inert).toBe(true);
 

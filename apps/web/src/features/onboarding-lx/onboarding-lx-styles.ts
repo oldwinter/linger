@@ -328,7 +328,7 @@ const ONBOARDING_LX_CSS = `
   display: flex;
   align-items: flex-start;
   justify-content: flex-end;
-  padding: calc(var(--app-header-height, 3.5rem) + 0.75rem) 0.75rem 0.75rem;
+  padding: calc(max(var(--app-header-height, 3.5rem), var(--olx-settings-bar-bottom, 0px)) + 0.75rem) 0.75rem 0.75rem;
 }
 
 .olx-drawer {
@@ -337,7 +337,7 @@ const ONBOARDING_LX_CSS = `
   display: flex;
   flex-direction: column;
   width: min(24rem, calc(100vw - 1.5rem));
-  max-height: calc(100dvh - 5rem);
+  max-height: 100%;
   overflow: hidden;
   border-radius: 1rem;
   border: 1px solid var(--olx-border);

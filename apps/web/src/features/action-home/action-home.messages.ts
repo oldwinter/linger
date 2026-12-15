@@ -46,6 +46,9 @@ export const actionHomeMessages = defineMessages("actionHome", {
   factConnectorExpired: "{app} paused syncing and needs a quick reconnect.",
   factConnectorFailed: "{app} ran into a sync issue and needs reconnecting.",
   factConnectorUnconfirmed: "{app} connection was not confirmed yet.",
+  factInterrupted:
+    "{title} — Interrupted by a LingerX update, restart, or computer reconnect. Waiting to resume automatically.",
+  factQuotaReset: "{title} — {provider} subscription quota resets at {time}.",
 
   receiptApproved: "Approved — your helper is taking care of it.",
   receiptDraftSent: "Draft approved and handed off to send.",
