@@ -129,5 +129,18 @@
     "peerrelay:bind-host-pop-and-connect-block-check",
     "teambot:public-channel-check-privilege-and-audit-fail-closed",
     "typedcard:payload-lock-fail-closed-and-task-claim"
+  ],
+  "autoreview_and_outbound_guard_legacy_gaps": [
+    "autoreview-daemon:model-verdict-and-local-proxy-hardening",
+    "autoreview-daemon:no-pre-switch-explicit-allow-bypass",
+    "connector-autonomy:enterprise-lock-and-irreversible-verbs",
+    "outboundguard:no-global-cross-tenant-leak-and-cooldown-cap",
+    "permissionreview:no-untrusted-client-hint-override"
+  ],
+  "openkitchen_airgap_and_teachtask_legacy_gaps": [
+    "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser",
+    "openkitchen-airgap:no-data-blob-scheme-exemption",
+    "teachtask-desktop:isolated-world-dom-observer-no-window-nonce",
+    "teachtask-web:skill-markdown-and-dryrun-fence-sanitization"
   ]
 }
