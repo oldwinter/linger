@@ -128,6 +128,7 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 	seenHookIDs := make(map[string]struct{}, 16)
 
 	currentPage := 1
+	advertisedLastPage := 0
 	for step := 1; step <= maxPages; step++ {
 		if _, visited := seenEndpoints[endpoint]; visited {
 			return nil, fmt.Errorf("%w: GitHub webhook pagination cycle", ErrWebhookListTruncated)
@@ -185,9 +186,17 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 
 		linkHeader := strings.Trim(headerValue(headers, "link"), " \t")
 		if linkHeader != "" {
-			parsedLink := parseGitHubWebhookLinkHeader(linkHeader, basePath, currentPage)
+			parsedLink := parseGitHubWebhookLinkHeader(linkHeader, basePath, currentPage, perPage)
 			if parsedLink.malformed {
 				return nil, fmt.Errorf("%w: invalid GitHub Link header", ErrWebhookListTruncated)
+			}
+			if parsedLink.hasLast {
+				if advertisedLastPage > 0 && parsedLink.lastPage < advertisedLastPage {
+					return nil, fmt.Errorf("%w: GitHub Link rel=last regressed from page %d to %d", ErrWebhookListTruncated, advertisedLastPage, parsedLink.lastPage)
+				}
+				if parsedLink.lastPage > advertisedLastPage {
+					advertisedLastPage = parsedLink.lastPage
+				}
 			}
 			if parsedLink.hasNext {
 				if step == maxPages {
@@ -198,10 +207,16 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 				continue
 			}
 			if parsedLink.hasPaginationRel {
+				if advertisedLastPage > 0 && currentPage < advertisedLastPage {
+					return nil, fmt.Errorf("%w: GitHub webhook pagination ended at page %d before advertised last page %d", ErrWebhookListTruncated, currentPage, advertisedLastPage)
+				}
 				return out, nil
 			}
 			return nil, fmt.Errorf("%w: GitHub Link header had no pagination rel", ErrWebhookListTruncated)
 		} else if len(rawItems) < perPage {
+			if advertisedLastPage > 0 && currentPage < advertisedLastPage {
+				return nil, fmt.Errorf("%w: GitHub webhook pagination ended at page %d before advertised last page %d", ErrWebhookListTruncated, currentPage, advertisedLastPage)
+			}
 			return out, nil
 		}
 
@@ -217,7 +232,9 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 type githubLinkParseResult struct {
 	nextEndpoint     string
 	nextPage         int
+	lastPage         int
 	hasNext          bool
+	hasLast          bool
 	hasPaginationRel bool
 	malformed        bool
 }
@@ -235,10 +252,10 @@ type githubLinkRelations struct {
 	last  *githubLinkTarget
 }
 
-func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string, currentPage int) githubLinkParseResult {
+func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string, currentPage, expectedPerPage int) githubLinkParseResult {
 	var res githubLinkParseResult
 	rest := strings.Trim(linkHeader, " \t")
-	if rest == "" || currentPage <= 0 {
+	if rest == "" || currentPage <= 0 || expectedPerPage <= 0 {
 		res.malformed = true
 		return res
 	}
@@ -260,7 +277,7 @@ func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string, currentPage i
 			res.malformed = true
 			return res
 		}
-		target, validTarget := validateGitHubWebhookLinkTarget(parsedTarget, rawTarget, expectedPath)
+		target, validTarget := validateGitHubWebhookLinkTarget(parsedTarget, rawTarget, expectedPath, expectedPerPage)
 		if !validTarget {
 			res.malformed = true
 			return res
@@ -330,6 +347,10 @@ func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string, currentPage i
 		res.nextEndpoint = rels.next.endpoint
 		res.nextPage = rels.next.page
 	}
+	if rels.last != nil {
+		res.hasLast = true
+		res.lastPage = rels.last.page
+	}
 	return res
 }
 
@@ -397,12 +418,12 @@ func validateGitHubLinkRelations(rels githubLinkRelations, currentPage int) bool
 		}
 	}
 	if rels.prev != nil {
-		if currentPage <= 1 || rels.prev.page >= currentPage {
+		if currentPage <= 1 || rels.prev.page != currentPage-1 {
 			return false
 		}
 	}
 	if rels.next != nil {
-		if rels.next.page <= currentPage {
+		if rels.next.page != currentPage+1 {
 			return false
 		}
 	}
@@ -411,7 +432,7 @@ func validateGitHubLinkRelations(rels githubLinkRelations, currentPage int) bool
 			if rels.last.page != currentPage {
 				return false
 			}
-		} else if rels.next.page > rels.last.page {
+		} else if rels.last.page < rels.next.page {
 			return false
 		}
 	}
@@ -641,43 +662,55 @@ func parseStrictPositiveInt(raw string) (int, bool) {
 	return n, true
 }
 
-func validateGitHubWebhookLinkTarget(parsed *url.URL, rawTarget, expectedPath string) (githubLinkTarget, bool) {
-	if parsed == nil || parsed.RawQuery == "" {
+func validateGitHubWebhookLinkTarget(parsed *url.URL, rawTarget, expectedPath string, expectedPerPage int) (githubLinkTarget, bool) {
+	if parsed == nil || parsed.RawQuery == "" || expectedPerPage <= 0 {
 		return githubLinkTarget{}, false
 	}
 	if parsed.EscapedPath() != expectedPath && parsed.Path != expectedPath {
 		return githubLinkTarget{}, false
 	}
-	q, err := url.ParseQuery(parsed.RawQuery)
-	if err != nil || len(q) == 0 {
+	var (
+		page        int
+		seenPage    bool
+		seenPerPage bool
+	)
+	for _, seg := range strings.Split(parsed.RawQuery, "&") {
+		if seg == "" {
+			return githubLinkTarget{}, false
+		}
+		k, v, hasEq := strings.Cut(seg, "=")
+		if !hasEq {
+			return githubLinkTarget{}, false
+		}
+		switch k {
+		case "page":
+			if seenPage {
+				return githubLinkTarget{}, false
+			}
+			n, ok := parseStrictPositiveInt(v)
+			if !ok {
+				return githubLinkTarget{}, false
+			}
+			page = n
+			seenPage = true
+		case "per_page":
+			if seenPerPage {
+				return githubLinkTarget{}, false
+			}
+			n, ok := parseStrictPositiveInt(v)
+			if !ok || n != expectedPerPage {
+				return githubLinkTarget{}, false
+			}
+			seenPerPage = true
+		default:
+			return githubLinkTarget{}, false
+		}
+	}
+	if !seenPage {
 		return githubLinkTarget{}, false
-	}
-	for k := range q {
-		if strings.EqualFold(k, "page") && k != "page" {
-			return githubLinkTarget{}, false
-		}
-		if strings.EqualFold(k, "per_page") && k != "per_page" {
-			return githubLinkTarget{}, false
-		}
-	}
-	pageVals, hasPage := q["page"]
-	if !hasPage || len(pageVals) != 1 {
-		return githubLinkTarget{}, false
-	}
-	page, ok := parseStrictPositiveInt(pageVals[0])
-	if !ok {
-		return githubLinkTarget{}, false
-	}
-	if perPageVals, hasPerPage := q["per_page"]; hasPerPage {
-		if len(perPageVals) != 1 {
-			return githubLinkTarget{}, false
-		}
-		if _, ok := parseStrictPositiveInt(perPageVals[0]); !ok {
-			return githubLinkTarget{}, false
-		}
 	}
 	return githubLinkTarget{
-		endpoint: expectedPath + "?" + parsed.RawQuery,
+		endpoint: expectedPath + "?per_page=" + strconv.Itoa(expectedPerPage) + "&page=" + strconv.Itoa(page),
 		rawURL:   rawTarget,
 		page:     page,
 	}, true

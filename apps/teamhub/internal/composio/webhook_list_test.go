@@ -462,6 +462,19 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 			{name: "duplicate_rel_last_different_pages", link: `</repos/acme/repo/hooks?page=2>; rel="next", </repos/acme/repo/hooks?page=2>; rel="last", </repos/acme/repo/hooks?page=3>; rel="last"`},
 			{name: "duplicate_rel_first", link: `</repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=2>; rel="next"`},
 			{name: "combined_then_duplicate_last", link: `</repos/acme/repo/hooks?page=2>; rel="next last", </repos/acme/repo/hooks?page=2>; rel="last"`},
+			{name: "skip_page_2_next_3_last_3", link: `</repos/acme/repo/hooks?per_page=2&page=3>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`},
+			{name: "skip_page_2_next_3_only", link: `</repos/acme/repo/hooks?per_page=2&page=3>; rel="next"`},
+			{name: "consecutive_next_exceeds_last", link: `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=1>; rel="last"`},
+			{name: "mismatched_per_page_param", link: `</repos/acme/repo/hooks?per_page=100&page=2>; rel="next", </repos/acme/repo/hooks?per_page=100&page=2>; rel="last"`},
+			{name: "duplicate_per_page_param", link: `</repos/acme/repo/hooks?per_page=2&per_page=2&page=1>; rel="last"`},
+			{name: "case_variant_per_page_param", link: `</repos/acme/repo/hooks?Per_Page=2&page=1>; rel="last"`},
+			{name: "conflicting_cursor_pagination_param", link: `</repos/acme/repo/hooks?per_page=2&page=2&after=cur_1>; rel="next"`},
+			{name: "unknown_query_param_with_page", link: `</repos/acme/repo/hooks?per_page=2&page=1&offset=10>; rel="last"`},
+			{name: "trailing_ampersand_in_query", link: `</repos/acme/repo/hooks?per_page=2&page=1&>; rel="last"`},
+			{name: "double_ampersand_in_query", link: `</repos/acme/repo/hooks?per_page=2&&page=1>; rel="last"`},
+			{name: "valueless_query_param", link: `</repos/acme/repo/hooks?page=1&per_page>; rel="last"`},
+			{name: "percent_encoded_page_key", link: `</repos/acme/repo/hooks?%70age=1>; rel="last"`},
+			{name: "percent_encoded_page_value", link: `</repos/acme/repo/hooks?page=%31>; rel="last"`},
 		}
 		for _, pageShape := range []struct {
 			name  string
@@ -675,6 +688,348 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 					}
 				})
 			}
+		}
+	})
+
+	t.Run("enforces consecutive page sequence and cross-page advertised last page invariants", func(t *testing.T) {
+		t.Parallel()
+		type pageResp struct {
+			link  string
+			items []map[string]any
+		}
+		makeItem := func(id int64) map[string]any {
+			return map[string]any{
+				"id":     id,
+				"active": true,
+				"events": []string{"pull_request"},
+				"config": map[string]any{"url": fmt.Sprintf("https://hub.example.test/hooks/v1/wh_%d", id)},
+			}
+		}
+		for _, tc := range []struct {
+			name        string
+			pages       map[int]pageResp
+			wantOK      bool
+			wantHookIDs []string
+			maxReqPage  int
+		}{
+			{
+				name: "reject_page_1_skips_page_2_with_next_3_last_3",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=3>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					3: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=1>; rel="first"`,
+						items: []map[string]any{makeItem(301)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 1,
+			},
+			{
+				name: "reject_page_2_ends_early_with_prev_only_skipping_page_3_short",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev"`,
+						items: []map[string]any{makeItem(201)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 2,
+			},
+			{
+				name: "reject_page_2_ends_early_with_prev_only_skipping_page_3_full",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101), makeItem(102)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev"`,
+						items: []map[string]any{makeItem(201), makeItem(202)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 2,
+			},
+			{
+				name: "reject_page_2_last_shrinks_from_3_to_2_without_next",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=2>; rel="last"`,
+						items: []map[string]any{makeItem(201)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 2,
+			},
+			{
+				name: "reject_page_2_last_shrinks_from_4_to_3_even_with_next",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=4>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=3>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(201)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 2,
+			},
+			{
+				name: "reject_page_2_omits_link_on_short_page_before_advertised_last_3",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						items: []map[string]any{makeItem(201)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 2,
+			},
+			{
+				name: "reject_full_page_continuation_empty_page_before_advertised_last_4",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=4>; rel="last"`,
+						items: []map[string]any{makeItem(101), makeItem(102)},
+					},
+					2: {
+						items: []map[string]any{makeItem(201), makeItem(202)},
+					},
+					3: {
+						items: []map[string]any{},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 3,
+			},
+			{
+				name: "reject_page_3_non_consecutive_prev_1",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=3>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(201)},
+					},
+					3: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=1>; rel="first"`,
+						items: []map[string]any{makeItem(301)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 3,
+			},
+			{
+				name: "reject_page_3_combined_prev_first",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=3>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(201)},
+					},
+					3: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev first"`,
+						items: []map[string]any{makeItem(301)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 3,
+			},
+			{
+				name: "reject_page_2_mismatched_per_page_in_prev",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=2>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=100&page=1>; rel="prev"`,
+						items: []map[string]any{makeItem(201)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 2,
+			},
+			{
+				name: "reject_page_3_ends_early_after_page_2_grew_last_to_4",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=3>; rel="next", </repos/acme/repo/hooks?per_page=2&page=4>; rel="last"`,
+						items: []map[string]any{makeItem(201)},
+					},
+					3: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=1>; rel="first"`,
+						items: []map[string]any{makeItem(301)},
+					},
+				},
+				wantOK:     false,
+				maxReqPage: 3,
+			},
+			{
+				name: "valid_3_pages_ending_with_prev_and_first",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101), makeItem(102)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=3>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(201), makeItem(202)},
+					},
+					3: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=1>; rel="first"`,
+						items: []map[string]any{makeItem(301)},
+					},
+				},
+				wantOK:      true,
+				wantHookIDs: []string{"101", "102", "201", "202", "301"},
+				maxReqPage:  3,
+			},
+			{
+				name: "valid_3_pages_ending_with_prev_first_and_last_3",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?page=2>; rel="next", </repos/acme/repo/hooks?page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?page=1>; rel="prev", </repos/acme/repo/hooks?page=3>; rel="next", </repos/acme/repo/hooks?page=3>; rel="last"`,
+						items: []map[string]any{makeItem(201)},
+					},
+					3: {
+						link:  `</repos/acme/repo/hooks?page=2>; rel="prev", </repos/acme/repo/hooks?page=1>; rel="first", </repos/acme/repo/hooks?page=3>; rel="last"`,
+						items: []map[string]any{makeItem(301)},
+					},
+				},
+				wantOK:      true,
+				wantHookIDs: []string{"101", "201", "301"},
+				maxReqPage:  3,
+			},
+			{
+				name: "valid_3_pages_with_last_growing_from_2_to_3",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=2>; rel="last"`,
+						items: []map[string]any{makeItem(101)},
+					},
+					2: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=3>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(201)},
+					},
+					3: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="prev", </repos/acme/repo/hooks?per_page=2&page=1>; rel="first"`,
+						items: []map[string]any{makeItem(301)},
+					},
+				},
+				wantOK:      true,
+				wantHookIDs: []string{"101", "201", "301"},
+				maxReqPage:  3,
+			},
+			{
+				name: "valid_full_page_continuation_reaches_advertised_last_3",
+				pages: map[int]pageResp{
+					1: {
+						link:  `</repos/acme/repo/hooks?per_page=2&page=2>; rel="next", </repos/acme/repo/hooks?per_page=2&page=3>; rel="last"`,
+						items: []map[string]any{makeItem(101), makeItem(102)},
+					},
+					2: {
+						items: []map[string]any{makeItem(201), makeItem(202)},
+					},
+					3: {
+						items: []map[string]any{},
+					},
+				},
+				wantOK:      true,
+				wantHookIDs: []string{"101", "102", "201", "202"},
+				maxReqPage:  3,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				maxSeenPage := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req struct {
+						Endpoint string `json:"endpoint"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					parsed, _ := url.Parse(req.Endpoint)
+					if gotPerPage := parsed.Query().Get("per_page"); gotPerPage != "2" {
+						t.Errorf("%s: request %q lost per_page=2 (got %q)", tc.name, req.Endpoint, gotPerPage)
+					}
+					page, _ := strconv.Atoi(parsed.Query().Get("page"))
+					if page > maxSeenPage {
+						maxSeenPage = page
+					}
+					resp, ok := tc.pages[page]
+					if !ok {
+						t.Errorf("%s: unexpected request for page %d", tc.name, page)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					headers := map[string]string{}
+					if resp.link != "" {
+						headers["Link"] = resp.link
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"status":  http.StatusOK,
+						"headers": headers,
+						"data":    resp.items,
+					})
+				}))
+				defer server.Close()
+
+				client := newWebhookListTestClient(t, server, "github")
+				hooks, err := client.listGitHubRepoWebhooks(context.Background(), "ca_gh_1", "acme", "repo", 2, 5)
+				if tc.maxReqPage > 0 && maxSeenPage != tc.maxReqPage {
+					t.Fatalf("%s: max requested page = %d, want %d", tc.name, maxSeenPage, tc.maxReqPage)
+				}
+				if tc.wantOK {
+					if err != nil {
+						t.Fatalf("%s: unexpected err=%v", tc.name, err)
+					}
+					if len(hooks) != len(tc.wantHookIDs) {
+						t.Fatalf("%s: got %d hooks (%+v), want %d", tc.name, len(hooks), hooks, len(tc.wantHookIDs))
+					}
+					for i, wantID := range tc.wantHookIDs {
+						if hooks[i].ID != wantID {
+							t.Fatalf("%s: hook[%d].ID = %q, want %q", tc.name, i, hooks[i].ID, wantID)
+						}
+					}
+					return
+				}
+				if !errors.Is(err, ErrWebhookListTruncated) {
+					t.Fatalf("%s: err=%v hooks=%+v, want ErrWebhookListTruncated", tc.name, err, hooks)
+				}
+				if hooks != nil {
+					t.Fatalf("%s: truncated list must not return partial hooks: %+v", tc.name, hooks)
+				}
+			})
 		}
 	})
 }

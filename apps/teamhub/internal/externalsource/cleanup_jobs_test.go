@@ -164,6 +164,24 @@ func TestCleanupListParsingFailClosedOnMalformedResponses(t *testing.T) {
 			wantOK:  false,
 		},
 		{
+			name:    "github short page skips page 2 via next=3 last=3 fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?per_page=100&page=3>; rel="next", </repos/acme/repo/hooks?per_page=100&page=3>; rel="last"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page mismatched per_page fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?per_page=50&page=2>; rel="next", </repos/acme/repo/hooks?per_page=50&page=2>; rel="last"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
+			name:    "github short page conflicting pagination param fails closed",
+			headers: map[string]string{"Link": `</repos/acme/repo/hooks?per_page=100&page=2&after=cur_1>; rel="next"`},
+			data:    []map[string]any{{"id": 969999, "active": true, "config": map[string]any{"url": "https://other.example/hooks/1"}}},
+			wantOK:  false,
+		},
+		{
 			name:   "github null page fails closed",
 			data:   nil,
 			wantOK: false,
@@ -882,6 +900,183 @@ func TestRunCleanupJobBlocksRevokeOnFutureLastAndMalformedPrevLink(t *testing.T)
 				}
 				if got := revokeCalls.Load(); got != 1 {
 					t.Fatalf("revokeCalls after valid 2-page recovery = %d, want 1", got)
+				}
+			})
+		}
+	}
+}
+
+func TestRunCleanupJobBlocksRevokeOnSkippedOrTruncatedGitHubPages(t *testing.T) {
+	t.Parallel()
+
+	for _, scenario := range []struct {
+		name      string
+		page1Link string
+		page2Link string
+	}{
+		{
+			name:      "page 1 skips page 2 via next=3 last=3",
+			page1Link: `</repos/acme/repo/hooks?per_page=100&page=3>; rel="next", </repos/acme/repo/hooks?per_page=100&page=3>; rel="last"`,
+		},
+		{
+			name:      "page 1 advertises last=3 then page 2 stops early with prev=1",
+			page1Link: `</repos/acme/repo/hooks?per_page=100&page=2>; rel="next", </repos/acme/repo/hooks?per_page=100&page=3>; rel="last"`,
+			page2Link: `</repos/acme/repo/hooks?per_page=100&page=1>; rel="prev"`,
+		},
+		{
+			name:      "page 1 advertises last=3 then page 2 shrinks last to 2",
+			page1Link: `</repos/acme/repo/hooks?per_page=100&page=2>; rel="next", </repos/acme/repo/hooks?per_page=100&page=3>; rel="last"`,
+			page2Link: `</repos/acme/repo/hooks?per_page=100&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=100&page=2>; rel="last"`,
+		},
+	} {
+		for _, failureMode := range []struct {
+			name            string
+			deleteStatus    int
+			initialAttempts int32
+			wantErrCode     string
+		}{
+			{
+				name:            "delete 403 permission denied",
+				deleteStatus:    http.StatusForbidden,
+				initialAttempts: 0,
+				wantErrCode:     "provider_permission_denied",
+			},
+			{
+				name:            "delete 503 retry exhausted",
+				deleteStatus:    http.StatusServiceUnavailable,
+				initialAttempts: maxDisconnectRemoteWebhookCleanupAttempts - 1,
+				wantErrCode:     "remote_delete_exhausted",
+			},
+		} {
+			t.Run(scenario.name+"/"+failureMode.name, func(t *testing.T) {
+				t.Parallel()
+				var (
+					revokeCalls atomic.Int32
+					listMu      sync.Mutex
+					recovered   bool
+				)
+
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/connected_accounts/") {
+						revokeCalls.Add(1)
+						_, _ = w.Write([]byte(`{"status":"deleted"}`))
+						return
+					}
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tools/execute/proxy") {
+						var req struct {
+							Endpoint string `json:"endpoint"`
+							Method   string `json:"method"`
+						}
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						if strings.EqualFold(req.Method, http.MethodDelete) && strings.Contains(req.Endpoint, "/hooks/") {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"status": failureMode.deleteStatus,
+								"data":   map[string]any{"message": http.StatusText(failureMode.deleteStatus)},
+							})
+							return
+						}
+						if strings.EqualFold(req.Method, http.MethodGet) && strings.Contains(req.Endpoint, "/hooks?") {
+							parsed, _ := url.Parse(req.Endpoint)
+							page, _ := strconv.Atoi(parsed.Query().Get("page"))
+							listMu.Lock()
+							isRecovered := recovered
+							listMu.Unlock()
+							if isRecovered {
+								var link string
+								switch page {
+								case 1:
+									link = `</repos/acme/repo/hooks?per_page=100&page=2>; rel="next", </repos/acme/repo/hooks?per_page=100&page=3>; rel="last"`
+								case 2:
+									link = `</repos/acme/repo/hooks?per_page=100&page=1>; rel="prev", </repos/acme/repo/hooks?per_page=100&page=3>; rel="next", </repos/acme/repo/hooks?per_page=100&page=3>; rel="last"`
+								default:
+									link = `</repos/acme/repo/hooks?per_page=100&page=2>; rel="prev", </repos/acme/repo/hooks?per_page=100&page=1>; rel="first"`
+								}
+								_ = json.NewEncoder(w).Encode(map[string]any{
+									"status":  http.StatusOK,
+									"headers": map[string]string{"Link": link},
+									"data": []map[string]any{{
+										"id":     int64(969980 + page),
+										"active": true,
+										"config": map[string]any{"url": "https://other.example/hooks/other"},
+									}},
+								})
+								return
+							}
+							link := scenario.page1Link
+							if page >= 2 {
+								link = scenario.page2Link
+							}
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"status":  http.StatusOK,
+								"headers": map[string]string{"Link": link},
+								"data": []map[string]any{{
+									"id":     int64(969990 + page),
+									"active": true,
+									"config": map[string]any{"url": "https://other.example/hooks/other"},
+								}},
+							})
+							return
+						}
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}))
+				defer server.Close()
+
+				pgState := &fakeCleanupPGState{cleanupAttempts: failureMode.initialAttempts}
+				pool := startFakeCleanupPGPool(t, pgState)
+				client := newCleanupListTestClient(t, server, "github")
+
+				svc := New(pool, client)
+				svc.managed = &managedCatalog{client: client}
+
+				if hooks, err := client.ListGitHubRepoWebhooks(context.Background(), "ca_gh_r7", "acme", "repo"); !errors.Is(err, composio.ErrWebhookListTruncated) || hooks != nil {
+					t.Fatalf("ListGitHubRepoWebhooks = (%+v, %v), want (nil, ErrWebhookListTruncated)", hooks, err)
+				}
+
+				err := svc.runCleanupJob(context.Background(), CleanupArgs{
+					ConnectionID: "extconn_r9",
+					UpstreamID:   "ca_gh_r7",
+					Provider:     "github",
+				})
+				var snooze *rivertype.JobSnoozeError
+				if !errors.As(err, &snooze) {
+					t.Fatalf("runCleanupJob err = %v, want JobSnoozeError", err)
+				}
+				if got := revokeCalls.Load(); got != 0 {
+					t.Fatalf("adapter.Revoke called %d time(s) despite skipped/truncated pagination", got)
+				}
+				pgState.mu.Lock()
+				lastSQL := pgState.lastRecordedSQL
+				compCalls := pgState.markCompletedCalls
+				pgState.mu.Unlock()
+				if compCalls != 0 {
+					t.Fatalf("markCompletedCalls = %d, want 0", compCalls)
+				}
+				if !strings.Contains(lastSQL, "'failed'") || !strings.Contains(lastSQL, "'"+failureMode.wantErrCode+"'") {
+					t.Fatalf("recorded cleanup attempt SQL = %q, want status 'failed' and code %q", lastSQL, failureMode.wantErrCode)
+				}
+
+				// Positive control: a complete 3-page traversal confirms absence of
+				// remote webhook 960101 and allows adapter.Revoke exactly once.
+				listMu.Lock()
+				recovered = true
+				listMu.Unlock()
+				if err := svc.runCleanupJob(context.Background(), CleanupArgs{
+					ConnectionID: "extconn_r9",
+					UpstreamID:   "ca_gh_r7",
+					Provider:     "github",
+				}); err != nil {
+					t.Fatalf("runCleanupJob after valid 3-page recovery: %v", err)
+				}
+				if got := revokeCalls.Load(); got != 1 {
+					t.Fatalf("revokeCalls after valid 3-page recovery = %d, want 1", got)
+				}
+				pgState.mu.Lock()
+				compCalls = pgState.markCompletedCalls
+				pgState.mu.Unlock()
+				if compCalls != 1 {
+					t.Fatalf("markCompletedCalls after valid 3-page recovery = %d, want 1", compCalls)
 				}
 			})
 		}
