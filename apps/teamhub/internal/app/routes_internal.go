@@ -13,7 +13,9 @@ func (a *App) agentServiceRoutes() []contractRoute {
 	return []contractRoute{
 		route(http.MethodPost, "/internal/agents/:agentId/access-credentials", nil, agentService, a.issueManagedAgentAccessCredential),
 		route(http.MethodGet, "/internal/v1/channels/bindings", nil, agentService, a.listInternalIMChannelBindings),
+		route(http.MethodGet, "/internal/v1/channels/bindings/:bindingId/active", nil, agentService, a.getInternalIMChannelBindingActive),
 		route(http.MethodPost, "/internal/v1/channels/bindings/:bindingId/attachments", teamhubinternal.UploadInternalIMChannelAttachmentParams{}, agentService, a.uploadInternalIMChannelAttachment),
+		route(http.MethodPost, "/internal/v1/channels/bindings/:bindingId/claim", nil, agentService, a.claimInternalIMChannelPairing),
 		route(http.MethodGet, "/internal/v1/channels/bindings/:bindingId/decisions/:decisionId", nil, agentService, a.getInternalIMChannelDecisionState),
 		route(http.MethodPost, "/internal/v1/channels/bindings/:bindingId/decisions/:decisionId", nil, agentService, a.decideInternalIMChannelDecision),
 		route(http.MethodGet, "/internal/v1/channels/bindings/:bindingId/documents/:documentId", nil, agentService, a.downloadInternalIMChannelDocument),

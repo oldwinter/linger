@@ -294,6 +294,21 @@ describe("multi-question, Other, and approval cards", () => {
     expect(advancePendingCard(formatted!.state, "what does it run?")).toEqual({
       action: "passthrough",
     });
+    // Media/attachment captions with allowTextDecisionReply=false must never approve or deny.
+    expect(
+      advancePendingCard(formatted!.state, "1", undefined, {
+        allowTextDecisionReply: false,
+      }),
+    ).toEqual({
+      action: "passthrough",
+    });
+    expect(
+      advancePendingCard(formatted!.state, "2", undefined, {
+        allowTextDecisionReply: false,
+      }),
+    ).toEqual({
+      action: "passthrough",
+    });
   });
 
   it("suppresses localhost links and card placeholder bodies", () => {

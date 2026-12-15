@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,27 +38,47 @@ var (
 	ErrForbidden = errors.New("im channel access forbidden")
 	// ErrConflict reports a conflicting state (stale decision, reused idempotency key, or inactive peer).
 	ErrConflict = errors.New("im channel conflict")
+	// ErrBotAlreadyBound wraps ErrConflict when another active binding already owns the same verified bot_id.
+	ErrBotAlreadyBound = fmt.Errorf("%w: bot is already connected to another active channel", ErrConflict)
 	// ErrDecisionConflict wraps ErrConflict when a decision card is no longer pending.
 	ErrDecisionConflict = fmt.Errorf("%w: decision is no longer pending", ErrConflict)
+	// ErrStaleCardState wraps ErrConflict when a pending card or active_card_ref update
+	// attempts to regress behind a newer persisted version, question step, or closed decision.
+	ErrStaleCardState = fmt.Errorf("%w: pending card state is stale or already superseded", ErrConflict)
 	// ErrRoomDeleting wraps ErrConflict when the Channel Room is currently being deleted.
 	ErrRoomDeleting = fmt.Errorf("%w: channel room is being deleted", ErrConflict)
 	// ErrNodeServicesError reports an upstream error talking to the Node Services channels role.
 	ErrNodeServicesError = errors.New("node services channels error")
+	// ErrRevokeSyncPending wraps ErrNodeServicesError when a binding was irreversibly
+	// disabled, deleted, or rotated in PostgreSQL, but Node Services could not confirm
+	// synchronous runner termination yet (background retry continues).
+	ErrRevokeSyncPending = fmt.Errorf("%w: binding revoked in database; runner stop pending confirmation", ErrNodeServicesError)
 )
 
 const (
-	pairingTTL            = 10 * time.Minute
-	maxEmptyOutboundPages = 20
-	wakePerRoomTimeout    = 2 * time.Second
-	maxWakeConcurrency    = 8
-	watchedRoomsCacheTTL  = 5 * time.Second
+	pairingTTL              = 10 * time.Minute
+	maxEmptyOutboundPages   = 20
+	wakePerRoomTimeout      = 2 * time.Second
+	revokeSyncTimeout       = 3 * time.Second
+	maxWakeConcurrency      = 8
+	watchedRoomsCacheTTL    = 5 * time.Second
+	revokedBindingRetention = 24 * time.Hour
+	maxRevokedBindings      = 10_000
 )
 
 // SupportedProviders lists the network IM providers currently implemented in this build.
-var SupportedProviders = []string{"wechat"}
+var SupportedProviders = RegisteredProviderIDs()
+
+// inboundStateStore holds the shared store operations used both by Store and by
+// transactional binding guards in inbound.go.
+type inboundStateStore interface {
+	GetIMChannelDecisionState(ctx context.Context, decisionID string) (store.GetIMChannelDecisionStateRow, error)
+	MergeIMChannelAdapterState(ctx context.Context, arg store.MergeIMChannelAdapterStateParams) error
+}
 
 // Store is the minimal persistence contract required by Service.
 type Store interface {
+	inboundStateStore
 	ListIMChannelBindingsForActor(ctx context.Context, arg store.ListIMChannelBindingsForActorParams) ([]store.ImChannelBinding, error)
 	GetIMChannelBindingForActor(ctx context.Context, arg store.GetIMChannelBindingForActorParams) (store.ImChannelBinding, error)
 	GetIMChannelBindingByID(ctx context.Context, id string) (store.ImChannelBinding, error)
@@ -65,15 +86,21 @@ type Store interface {
 	ListEnabledIMChannelWakeRoomIDs(ctx context.Context) ([]string, error)
 	HasEnabledIMChannelBindingForRoom(ctx context.Context, roomID string) (bool, error)
 	GetChannelRoomForActor(ctx context.Context, arg store.GetChannelRoomForActorParams) (store.GetChannelRoomForActorRow, error)
-	GetIMChannelDecisionState(ctx context.Context, decisionID string) (store.GetIMChannelDecisionStateRow, error)
 	ListDecisionsByMessages(ctx context.Context, messageIds []string) ([]store.ListDecisionsByMessagesRow, error)
 	IsDocumentBoundToRoom(ctx context.Context, arg store.IsDocumentBoundToRoomParams) (bool, error)
 	UpsertIMChannelBinding(ctx context.Context, arg store.UpsertIMChannelBindingParams) (store.ImChannelBinding, error)
 	SetIMChannelBindingEnabled(ctx context.Context, arg store.SetIMChannelBindingEnabledParams) (store.ImChannelBinding, error)
-	DeleteIMChannelBinding(ctx context.Context, arg store.DeleteIMChannelBindingParams) (int64, error)
+	DeleteIMChannelBindingAndRecordPendingRevoke(ctx context.Context, arg store.DeleteIMChannelBindingAndRecordPendingRevokeParams) (string, error)
+	InsertIMChannelPendingRevoke(ctx context.Context, arg store.InsertIMChannelPendingRevokeParams) error
+	ListIMChannelPendingRevokesForActor(ctx context.Context, arg store.ListIMChannelPendingRevokesForActorParams) ([]store.ImChannelPendingRevoke, error)
+	DeleteIMChannelPendingRevoke(ctx context.Context, bindingID string) error
 	UpdateIMChannelRuntimeState(ctx context.Context, arg store.UpdateIMChannelRuntimeStateParams) (int64, error)
 	ClearIMChannelPendingCardByDecision(ctx context.Context, arg store.ClearIMChannelPendingCardByDecisionParams) error
-	MergeIMChannelAdapterState(ctx context.Context, arg store.MergeIMChannelAdapterStateParams) error
+	UpsertConfiguredIMChannelBinding(ctx context.Context, arg store.UpsertConfiguredIMChannelBindingParams) (store.ImChannelBinding, error)
+	IssueIMChannelPairingChallenge(ctx context.Context, arg store.IssueIMChannelPairingChallengeParams) (store.ImChannelBinding, error)
+	ClaimIMChannelPairingChallenge(ctx context.Context, arg store.ClaimIMChannelPairingChallengeParams) (store.ImChannelBinding, error)
+	RecordIMChannelPairingFailedAttempt(ctx context.Context, arg store.RecordIMChannelPairingFailedAttemptParams) (store.RecordIMChannelPairingFailedAttemptRow, error)
+	HasActiveIMChannelBindingForBot(ctx context.Context, arg store.HasActiveIMChannelBindingForBotParams) (bool, error)
 	GetAnotherMeChat(ctx context.Context, arg store.GetAnotherMeChatParams) (store.GetAnotherMeChatRow, error)
 }
 
@@ -104,26 +131,34 @@ type NodePairingResult struct {
 // NodeClient talks to the Node Services channels role over the internal HTTP API.
 type NodeClient interface {
 	Reconcile(ctx context.Context) (int, error)
+	RevokeBinding(ctx context.Context, bindingID, reason string) error
 	WakeRoom(ctx context.Context, roomID string) error
 	StartPairing(ctx context.Context, provider string) (NodePairingResult, error)
 	PollPairing(ctx context.Context, pairingID string) (NodePairingResult, error)
 	SubmitPairingVerifyCode(ctx context.Context, pairingID, verifyCode string) (NodePairingResult, error)
+	TestChannel(ctx context.Context, provider string, credentials, cfg map[string]any) (NodeTestResult, error)
 }
 
 // Binding is the public safe view of one IM channel binding (never exposes credentials).
 type Binding struct {
-	ID               string
-	Provider         string
-	Enabled          bool
-	DisplayLabel     string
-	RemoteUserID     string
-	RuntimeStatus    string
-	RuntimeErrorCode string
-	CooldownUntil    *time.Time
-	LastInboundAt    *time.Time
-	LastOutboundAt   *time.Time
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	ID                       string
+	Provider                 string
+	Enabled                  bool
+	DisplayLabel             string
+	BotUsername              string
+	RemoteUserID             string
+	RemoteDisplayName        string
+	PairingActive            bool
+	PairingExpiresAt         *time.Time
+	PairingLocked            bool
+	PairingAttemptsRemaining *int
+	RuntimeStatus            string
+	RuntimeErrorCode         string
+	CooldownUntil            *time.Time
+	LastInboundAt            *time.Time
+	LastOutboundAt           *time.Time
+	CreatedAt                time.Time
+	UpdatedAt                time.Time
 }
 
 // ListResult is returned to the Web Settings UI.
@@ -162,6 +197,8 @@ type InternalBinding struct {
 	RuntimeStatus    string
 	RuntimeErrorCode string
 	CooldownUntil    *time.Time
+	PairingActive    bool
+	PairingLocked    bool
 }
 
 // StatusUpdate describes one runtime status/cursor update from Node Services.
@@ -252,6 +289,13 @@ type Service struct {
 	watchGen            uint64
 	watchedRooms        map[string]struct{}
 	watchedRoomsExpires time.Time
+
+	instanceID          string
+	bindingEpoch        atomic.Uint64
+	revokedMu           sync.RWMutex
+	revokedBindings     map[string]time.Time
+	pendingRevokes      map[string]struct{}
+	revokeRetryInFlight map[string]struct{}
 }
 
 // New builds an IM channel service. A nil box or node client keeps channels unavailable.
@@ -259,15 +303,46 @@ func New(s Store, collab Collaboration, decisions Decisions, box *secretbox.Box,
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Service{
-		store:     s,
-		collab:    collab,
-		decisions: decisions,
-		box:       box,
-		node:      node,
-		logger:    logger,
-		now:       time.Now,
+	svc := &Service{
+		store:               s,
+		collab:              collab,
+		decisions:           decisions,
+		box:                 box,
+		node:                node,
+		logger:              logger,
+		now:                 time.Now,
+		instanceID:          idgen.New("imci"),
+		revokedBindings:     make(map[string]time.Time),
+		pendingRevokes:      make(map[string]struct{}),
+		revokeRetryInFlight: make(map[string]struct{}),
 	}
+	svc.bindingEpoch.Store(1)
+	return svc
+}
+
+// InstanceID returns the unique boot identifier for this Service instance so
+// Node Services can distinguish a TeamHub restart from a stale out-of-order epoch.
+func (s *Service) InstanceID() string {
+	return s.instanceID
+}
+
+// BindingEpoch returns the monotonically increasing binding lifecycle epoch.
+func (s *Service) BindingEpoch() uint64 {
+	if v := s.bindingEpoch.Load(); v > 0 {
+		return v
+	}
+	return 1
+}
+
+// CheckBindingActive verifies that bindingID has not been revoked and is currently enabled.
+func (s *Service) CheckBindingActive(ctx context.Context, bindingID string) (uint64, error) {
+	if strings.TrimSpace(bindingID) == "" {
+		return 0, ErrInvalid
+	}
+	if _, err := s.loadEnabledBinding(ctx, bindingID); err != nil {
+		return 0, err
+	}
+	return s.BindingEpoch(), nil
 }
 
 // Available reports whether secret encryption and Node Services channel supervision are configured.
@@ -296,7 +371,7 @@ func (s *Service) ListForActor(ctx context.Context, tenantID, humanActorID strin
 	}
 	bindings := make([]Binding, 0, len(rows))
 	for _, row := range rows {
-		bindings = append(bindings, bindingFromRow(row))
+		bindings = append(bindings, s.bindingFromRow(row))
 	}
 	return ListResult{
 		Available:          s.Available(),
@@ -305,29 +380,79 @@ func (s *Service) ListForActor(ctx context.Context, tenantID, humanActorID strin
 	}, nil
 }
 
-// SetEnabled enables or disables an existing binding and resets the outbound watermark on re-enable.
-func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActorID, provider string, enabled bool) (Binding, error) {
-	if !IsSupportedProvider(provider) {
-		return Binding{}, ErrUnsupported
-	}
-	existing, err := s.store.GetIMChannelBindingForActor(ctx, store.GetIMChannelBindingForActorParams{
+func (s *Service) getBindingForActor(ctx context.Context, tenantID, humanActorID, provider string) (store.ImChannelBinding, error) {
+	row, err := s.store.GetIMChannelBindingForActor(ctx, store.GetIMChannelBindingForActorParams{
 		TenantID:     tenantID,
 		HumanActorID: humanActorID,
 		Provider:     provider,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Binding{}, ErrNotFound
+		return store.ImChannelBinding{}, ErrNotFound
 	}
+	if err != nil {
+		return store.ImChannelBinding{}, err
+	}
+	return row, nil
+}
+
+func (s *Service) ensureBotNotActiveElsewhere(
+	ctx context.Context,
+	provider, botID, excludeTenantID, excludeHumanActorID string,
+) error {
+	trimmedBotID := strings.TrimSpace(botID)
+	if trimmedBotID == "" {
+		return nil
+	}
+	conflict, err := s.store.HasActiveIMChannelBindingForBot(ctx, store.HasActiveIMChannelBindingForBotParams{
+		Provider:            provider,
+		BotID:               trimmedBotID,
+		ExcludeTenantID:     excludeTenantID,
+		ExcludeHumanActorID: excludeHumanActorID,
+	})
+	if err != nil {
+		return err
+	}
+	if conflict {
+		return ErrBotAlreadyBound
+	}
+	return nil
+}
+
+func (s *Service) ensureBindingBotNotActiveElsewhere(ctx context.Context, binding store.ImChannelBinding) error {
+	botID := stringField(decodeObjectJSON(binding.ConfigJson), "bot_id")
+	return s.ensureBotNotActiveElsewhere(ctx, binding.Provider, botID, binding.TenantID, binding.HumanActorID)
+}
+
+// SetEnabled enables or disables an existing binding and resets the outbound watermark on re-enable.
+func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActorID, provider string, enabled bool) (Binding, error) {
+	if !IsSupportedProvider(provider) {
+		return Binding{}, ErrUnsupported
+	}
+	existing, err := s.getBindingForActor(ctx, tenantID, humanActorID, provider)
 	if err != nil {
 		return Binding{}, err
 	}
 	if existing.Enabled == enabled {
-		return bindingFromRow(existing), nil
+		if !enabled {
+			// Even when DB is already disabled, re-confirm synchronous Node
+			// revocation before returning 200 so a retry after 503
+			// CHANNEL_REVOKE_PENDING (including across restarts/replicas)
+			// never bypasses revoke confirmation.
+			revokeErr := s.revokeBindingSync(ctx, existing.ID, "disabled")
+			s.reconcileBestEffort(ctx)
+			if revokeErr != nil {
+				return s.bindingFromRow(existing), revokeErr
+			}
+		}
+		return s.bindingFromRow(existing), nil
 	}
 	var roomID string
 	var latestSeq int64
 	var newID string
 	if enabled {
+		if err := s.ensureBindingBotNotActiveElsewhere(ctx, existing); err != nil {
+			return Binding{}, err
+		}
 		newID = idgen.New("imc")
 		roomID, latestSeq, err = s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
 		if err != nil {
@@ -357,9 +482,25 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 		if getErr != nil {
 			return Binding{}, getErr
 		}
-		return bindingFromRow(current), nil
+		if !enabled && !current.Enabled {
+			if existing.ID != "" && existing.ID != current.ID {
+				if revokeErr := s.revokeBindingSync(ctx, existing.ID, "disabled"); revokeErr != nil {
+					s.reconcileBestEffort(ctx)
+					return s.bindingFromRow(current), revokeErr
+				}
+			}
+			if revokeErr := s.revokeBindingSync(ctx, current.ID, "disabled"); revokeErr != nil {
+				s.reconcileBestEffort(ctx)
+				return s.bindingFromRow(current), revokeErr
+			}
+			s.reconcileBestEffort(ctx)
+		}
+		return s.bindingFromRow(current), nil
 	}
 	if err != nil {
+		if isActiveBotUniqueViolation(err) {
+			return Binding{}, ErrBotAlreadyBound
+		}
 		return Binding{}, err
 	}
 	if enabled && roomID != "" {
@@ -367,29 +508,53 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 	} else {
 		s.invalidateWatchedRooms()
 	}
+	var revokeErr error
+	if !enabled {
+		revokeErr = s.revokeBindingSync(ctx, existing.ID, "disabled")
+	} else if row.ID != existing.ID {
+		revokeErr = s.recordAndDrainReplacedBindingRevoke(ctx, tenantID, humanActorID, provider, existing.ID, row.ID, "rotated")
+	}
 	s.reconcileBestEffort(ctx)
-	return bindingFromRow(row), nil
+	if revokeErr != nil {
+		return s.bindingFromRow(row), revokeErr
+	}
+	return s.bindingFromRow(row), nil
 }
 
-// Disconnect deletes an IM channel binding and reconciles Node Services.
+// Disconnect atomically deletes an IM channel binding and persists a durable pending-revoke
+// record in the same PostgreSQL transaction, then synchronously revokes the runner in Node
+// Services and removes the pending-revoke record only after confirmation.
 func (s *Service) Disconnect(ctx context.Context, tenantID, humanActorID, provider string) error {
 	if !IsSupportedProvider(provider) {
 		return ErrUnsupported
 	}
-	affected, err := s.store.DeleteIMChannelBinding(ctx, store.DeleteIMChannelBindingParams{
+	deletedID, err := s.store.DeleteIMChannelBindingAndRecordPendingRevoke(ctx, store.DeleteIMChannelBindingAndRecordPendingRevokeParams{
 		TenantID:     tenantID,
 		HumanActorID: humanActorID,
 		Provider:     provider,
+		Reason:       "disconnected",
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if affected == 0 {
+	deletedBinding := err == nil && strings.TrimSpace(deletedID) != ""
+	if deletedBinding {
+		s.invalidateWatchedRooms()
+	}
+	pendingCount, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, "")
+	if !deletedBinding && pendingCount == 0 && revokeErr == nil {
 		return ErrNotFound
 	}
-	s.invalidateWatchedRooms()
+	if deletedBinding && pendingCount == 0 && revokeErr == nil {
+		revokeErr = s.revokeBindingSync(ctx, deletedID, "disconnected")
+		if revokeErr == nil {
+			if delErr := s.store.DeleteIMChannelPendingRevoke(ctx, deletedID); delErr != nil {
+				revokeErr = delErr
+			}
+		}
+	}
 	s.reconcileBestEffort(ctx)
-	return nil
+	return revokeErr
 }
 
 // ListEnabledInternal decrypts all enabled bindings for Node Services channel supervision.
@@ -403,6 +568,9 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 	}
 	items := make([]InternalBinding, 0, len(rows))
 	for _, row := range rows {
+		if s.isBindingRevoked(row.ID) {
+			continue
+		}
 		plaintext, err := s.box.Open(row.SealedCredentials)
 		if err != nil {
 			s.logger.Warn("imchannel.credentials_unreadable", "binding_id", row.ID, "provider", row.Provider)
@@ -413,6 +581,15 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 			s.logger.Warn("imchannel.credentials_malformed", "binding_id", row.ID, "provider", row.Provider)
 			continue
 		}
+		cfg := decodeObjectJSON(row.ConfigJson)
+		state := decodeObjectJSON(row.AdapterStateJson)
+		hasRemote := strings.TrimSpace(stringField(cfg, "remote_user_id")) != "" || strings.TrimSpace(stringField(state, "remote_user_id")) != ""
+		pairingActive, _, pairingLocked, _ := pairingObservability(store.ImChannelBinding{
+			PairingCodeHash:       row.PairingCodeHash,
+			PairingExpiresAt:      row.PairingExpiresAt,
+			PairingFailedAttempts: row.PairingFailedAttempts,
+			PairingLockedAt:       row.PairingLockedAt,
+		}, s.now(), hasRemote)
 		items = append(items, InternalBinding{
 			ID:               row.ID,
 			TenantID:         row.TenantID,
@@ -421,8 +598,8 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 			Provider:         row.Provider,
 			Enabled:          row.Enabled,
 			Credentials:      creds,
-			Config:           decodeObjectJSON(row.ConfigJson),
-			AdapterState:     decodeObjectJSON(row.AdapterStateJson),
+			Config:           cfg,
+			AdapterState:     state,
 			AnotherMeActorID: row.AnotherMeActorID.String,
 			AnotherMeRoomID:  row.AnotherMeRoomID.String,
 			OutboundRoomID:   row.OutboundRoomID.String,
@@ -431,6 +608,8 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 			RuntimeStatus:    row.RuntimeStatus,
 			RuntimeErrorCode: row.RuntimeErrorCode.String,
 			CooldownUntil:    nullableTime(row.CooldownUntil),
+			PairingActive:    pairingActive,
+			PairingLocked:    pairingLocked,
 		})
 	}
 	return items, nil
@@ -438,6 +617,9 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 
 // ReportStatus updates runtime observability, adapter state, pending card, and outbound progress for one binding.
 func (s *Service) ReportStatus(ctx context.Context, bindingID string, update StatusUpdate) error {
+	if s.isBindingRevoked(bindingID) {
+		return ErrNotFound
+	}
 	var patchBytes []byte
 	if sanitized := sanitizeAdapterStatePatch(update.AdapterStatePatch, false); len(sanitized) > 0 {
 		encoded, err := json.Marshal(sanitized)
@@ -499,7 +681,14 @@ func (s *Service) ReportStatus(ctx context.Context, bindingID string, update Sta
 		return err
 	}
 	if affected == 0 {
-		return ErrNotFound
+		current, getErr := s.store.GetIMChannelBindingByID(ctx, bindingID)
+		if errors.Is(getErr, pgx.ErrNoRows) || (getErr == nil && !current.Enabled) {
+			return ErrNotFound
+		}
+		if getErr != nil {
+			return getErr
+		}
+		return ErrStaleCardState
 	}
 	if params.OutboundRoomID.Valid {
 		s.watchRoom(params.OutboundRoomID.String)
@@ -517,6 +706,9 @@ func isValidRuntimeStatus(status string) bool {
 }
 
 func (s *Service) loadEnabledBinding(ctx context.Context, bindingID string) (store.ImChannelBinding, error) {
+	if s.isBindingRevoked(bindingID) {
+		return store.ImChannelBinding{}, ErrNotFound
+	}
 	binding, err := s.store.GetIMChannelBindingByID(ctx, bindingID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.ImChannelBinding{}, ErrNotFound
@@ -621,6 +813,183 @@ func sanitizeAdapterStatePatch(patch map[string]any, dropRemoteUserID bool) map[
 	return cloned
 }
 
+func (s *Service) recordRevokedBinding(bindingID string) {
+	clean := strings.TrimSpace(bindingID)
+	if clean == "" {
+		return
+	}
+	now := s.now().UTC()
+	s.revokedMu.Lock()
+	if s.revokedBindings == nil {
+		s.revokedBindings = make(map[string]time.Time)
+	}
+	if len(s.revokedBindings) >= maxRevokedBindings {
+		cutoff := now.Add(-revokedBindingRetention)
+		for id, ts := range s.revokedBindings {
+			if ts.Before(cutoff) {
+				delete(s.revokedBindings, id)
+			}
+		}
+	}
+	s.revokedBindings[clean] = now
+	s.bindingEpoch.Add(1)
+	s.revokedMu.Unlock()
+}
+
+func (s *Service) isBindingRevoked(bindingID string) bool {
+	clean := strings.TrimSpace(bindingID)
+	if clean == "" {
+		return false
+	}
+	s.revokedMu.RLock()
+	_, revoked := s.revokedBindings[clean]
+	s.revokedMu.RUnlock()
+	return revoked
+}
+
+func (s *Service) drainPendingRevokes(ctx context.Context, tenantID, humanActorID, provider, excludeBindingID string) (int, error) {
+	rows, err := s.store.ListIMChannelPendingRevokesForActor(ctx, store.ListIMChannelPendingRevokesForActorParams{
+		TenantID:     tenantID,
+		HumanActorID: humanActorID,
+		Provider:     provider,
+	})
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	var firstErr error
+	for _, row := range rows {
+		cleanID := strings.TrimSpace(row.BindingID)
+		if cleanID == "" || (excludeBindingID != "" && cleanID == excludeBindingID) {
+			continue
+		}
+		count++
+		reason := strings.TrimSpace(row.Reason)
+		if reason == "" {
+			reason = "disconnected"
+		}
+		if revokeErr := s.revokeBindingSync(ctx, cleanID, reason); revokeErr != nil {
+			if firstErr == nil {
+				firstErr = revokeErr
+			}
+			continue
+		}
+		if delErr := s.store.DeleteIMChannelPendingRevoke(ctx, cleanID); delErr != nil {
+			if firstErr == nil {
+				firstErr = delErr
+			}
+		}
+	}
+	return count, firstErr
+}
+
+func (s *Service) recordAndDrainReplacedBindingRevoke(
+	ctx context.Context,
+	tenantID, humanActorID, provider, oldBindingID, activeBindingID, reason string,
+) error {
+	cleanOld := strings.TrimSpace(oldBindingID)
+	if cleanOld != "" && cleanOld != activeBindingID {
+		if err := s.store.InsertIMChannelPendingRevoke(ctx, store.InsertIMChannelPendingRevokeParams{
+			BindingID:    cleanOld,
+			TenantID:     tenantID,
+			HumanActorID: humanActorID,
+			Provider:     provider,
+			Reason:       reason,
+		}); err != nil {
+			s.logger.Warn("imchannel.pending_revoke_persist_failed", "binding_id", cleanOld, "reason", reason, "error", err)
+			return s.revokeBindingSync(ctx, cleanOld, reason)
+		}
+	}
+	_, err := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, activeBindingID)
+	return err
+}
+
+func (s *Service) markRevokePending(bindingID string) {
+	s.revokedMu.Lock()
+	if s.pendingRevokes == nil {
+		s.pendingRevokes = make(map[string]struct{})
+	}
+	s.pendingRevokes[bindingID] = struct{}{}
+	s.revokedMu.Unlock()
+}
+
+func (s *Service) markRevokeConfirmed(bindingID string) {
+	s.revokedMu.Lock()
+	delete(s.pendingRevokes, bindingID)
+	s.revokedMu.Unlock()
+}
+
+func (s *Service) revokeBindingSync(ctx context.Context, bindingID, reason string) error {
+	clean := strings.TrimSpace(bindingID)
+	if clean == "" {
+		return nil
+	}
+	s.recordRevokedBinding(clean)
+	if s.node == nil {
+		s.markRevokeConfirmed(clean)
+		return nil
+	}
+	s.markRevokePending(clean)
+	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeSyncTimeout)
+	defer cancel()
+	if err := s.node.RevokeBinding(revokeCtx, clean, reason); err != nil {
+		s.logger.Warn("imchannel.revoke_sync_failed", "binding_id", clean, "reason", reason, "error", err)
+		s.retryRevokeBindingAsync(clean, reason)
+		return fmt.Errorf("%w: %w", ErrRevokeSyncPending, err)
+	}
+	s.markRevokeConfirmed(clean)
+	return nil
+}
+
+func (s *Service) retryRevokeBindingAsync(bindingID, reason string) {
+	if s.node == nil {
+		return
+	}
+	s.revokedMu.Lock()
+	if s.revokeRetryInFlight == nil {
+		s.revokeRetryInFlight = make(map[string]struct{})
+	}
+	if _, active := s.revokeRetryInFlight[bindingID]; active {
+		s.revokedMu.Unlock()
+		return
+	}
+	s.revokeRetryInFlight[bindingID] = struct{}{}
+	s.revokedMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.revokedMu.Lock()
+			delete(s.revokeRetryInFlight, bindingID)
+			s.revokedMu.Unlock()
+		}()
+		delays := []time.Duration{
+			200 * time.Millisecond,
+			500 * time.Millisecond,
+			1 * time.Second,
+			2 * time.Second,
+		}
+		for _, wait := range delays {
+			time.Sleep(wait)
+			s.revokedMu.RLock()
+			_, stillPending := s.pendingRevokes[bindingID]
+			s.revokedMu.RUnlock()
+			if !stillPending {
+				return
+			}
+			retryCtx, cancel := context.WithTimeout(context.Background(), revokeSyncTimeout)
+			err := s.node.RevokeBinding(retryCtx, bindingID, reason)
+			cancel()
+			if err == nil {
+				s.markRevokeConfirmed(bindingID)
+				delCtx, delCancel := context.WithTimeout(context.Background(), revokeSyncTimeout)
+				_ = s.store.DeleteIMChannelPendingRevoke(delCtx, bindingID)
+				delCancel()
+				return
+			}
+		}
+	}()
+}
+
 func (s *Service) reconcileBestEffort(ctx context.Context) {
 	if s.node == nil {
 		return
@@ -634,28 +1003,50 @@ func (s *Service) reconcileBestEffort(ctx context.Context) {
 	}()
 }
 
+func (s *Service) bindingFromRow(row store.ImChannelBinding) Binding {
+	return bindingFromRowAt(row, s.now())
+}
+
 func bindingFromRow(row store.ImChannelBinding) Binding {
+	return bindingFromRowAt(row, time.Now())
+}
+
+func bindingFromRowAt(row store.ImChannelBinding, now time.Time) Binding {
 	cfg := decodeObjectJSON(row.ConfigJson)
-	label, _ := cfg["display_label"].(string)
-	remoteUser, _ := cfg["remote_user_id"].(string)
+	label := stringField(cfg, "display_label")
+	botUsername := stringField(cfg, "bot_username")
+	remoteDisplayName := stringField(cfg, "remote_display_name")
+	remoteUser := stringField(cfg, "remote_user_id")
 	if remoteUser == "" {
 		state := decodeObjectJSON(row.AdapterStateJson)
-		remoteUser, _ = state["remote_user_id"].(string)
+		remoteUser = stringField(state, "remote_user_id")
 	}
+	pairingActive, pairingExpiresAt, pairingLocked, attemptsRemaining := pairingObservability(row, now, remoteUser != "")
 	return Binding{
-		ID:               row.ID,
-		Provider:         row.Provider,
-		Enabled:          row.Enabled,
-		DisplayLabel:     label,
-		RemoteUserID:     remoteUser,
-		RuntimeStatus:    row.RuntimeStatus,
-		RuntimeErrorCode: row.RuntimeErrorCode.String,
-		CooldownUntil:    nullableTime(row.CooldownUntil),
-		LastInboundAt:    nullableTime(row.LastInboundAt),
-		LastOutboundAt:   nullableTime(row.LastOutboundAt),
-		CreatedAt:        row.CreatedAt.Time,
-		UpdatedAt:        row.UpdatedAt.Time,
+		ID:                       row.ID,
+		Provider:                 row.Provider,
+		Enabled:                  row.Enabled,
+		DisplayLabel:             label,
+		BotUsername:              botUsername,
+		RemoteUserID:             remoteUser,
+		RemoteDisplayName:        remoteDisplayName,
+		PairingActive:            pairingActive,
+		PairingExpiresAt:         pairingExpiresAt,
+		PairingLocked:            pairingLocked,
+		PairingAttemptsRemaining: attemptsRemaining,
+		RuntimeStatus:            row.RuntimeStatus,
+		RuntimeErrorCode:         row.RuntimeErrorCode.String,
+		CooldownUntil:            nullableTime(row.CooldownUntil),
+		LastInboundAt:            nullableTime(row.LastInboundAt),
+		LastOutboundAt:           nullableTime(row.LastOutboundAt),
+		CreatedAt:                row.CreatedAt.Time,
+		UpdatedAt:                row.UpdatedAt.Time,
 	}
+}
+
+func stringField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return strings.TrimSpace(v)
 }
 
 func decodeObjectJSON(raw []byte) map[string]any {

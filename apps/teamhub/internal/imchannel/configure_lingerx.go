@@ -1,0 +1,545 @@
+package imchannel
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+)
+
+const activeProviderBotUniqueIndex = "idx_im_channel_bindings_active_provider_bot"
+
+func checkAirgapBlocked(desc ProviderDescriptor, kind string) error {
+	if !airgap.Enabled() {
+		return nil
+	}
+	host := strings.TrimSpace(desc.AirgapTargetHost)
+	if host == "" {
+		host = desc.ID
+	}
+	airgap.RecordBlocked(nil, networkactivity.Scope{}, "channel", kind, host)
+	return ErrAirgapBlocked
+}
+
+func isActiveBotUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "23505" && pgErr.ConstraintName == activeProviderBotUniqueIndex
+}
+
+const (
+	ownerPairingCodeLength  = 6
+	ownerPairingCodeTTL     = 10 * time.Minute
+	ownerPairingMaxAttempts = 5
+	// Unambiguous Crockford-like alphabet (32 symbols = 30 bits of entropy for 6 chars).
+	ownerPairingAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+)
+
+var (
+	// ErrAirgapBlocked reports that an external IM operation was blocked by Air-Gapped Mode.
+	ErrAirgapBlocked = errors.New("im channel blocked by air-gapped mode")
+	// ErrChannelTestFailed reports that provider credential verification failed.
+	ErrChannelTestFailed = errors.New("im channel connectivity test failed")
+)
+
+// ChannelTestFailureError carries a safe, credential-free provider test error code and message.
+type ChannelTestFailureError struct {
+	Code    string
+	Message string
+}
+
+// Error implements error without exposing any credentials.
+func (e *ChannelTestFailureError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return ErrChannelTestFailed.Error()
+}
+
+// Unwrap lets errors.Is match ErrChannelTestFailed.
+func (e *ChannelTestFailureError) Unwrap() error {
+	return ErrChannelTestFailed
+}
+
+// NodeTestResult mirrors a connectivity test result returned by Node Services.
+type NodeTestResult struct {
+	OK           bool
+	BotID        string
+	BotUsername  string
+	DisplayLabel string
+	ErrorCode    string
+	Message      string
+}
+
+// PairingChallengeResult carries a newly saved/rotated binding and its one-time owner pairing code.
+type PairingChallengeResult struct {
+	Binding          Binding
+	PairingCode      string
+	PairingExpiresAt time.Time
+}
+
+// ClaimInput carries an owner pairing-code claim submitted by an inbound private DM.
+type ClaimInput struct {
+	SenderExternalID  string
+	Code              string
+	RemoteDisplayName string
+	AdapterStatePatch map[string]any
+}
+
+// ClaimResult reports the outcome of a pairing-code claim attempt.
+type ClaimResult struct {
+	Claimed      bool
+	RemoteUserID string
+	Reason       string
+}
+
+// GenerateOwnerPairingCode generates a cryptographically random 6-character
+// high-entropy pairing code using rejection sampling over an unambiguous alphabet.
+func GenerateOwnerPairingCode() (string, error) {
+	const alphabetLen = len(ownerPairingAlphabet)
+	// alphabetLen is 32, which evenly divides 256 (32 * 8 = 256), so zero modulo bias.
+	var buf [ownerPairingCodeLength]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate pairing code: %w", err)
+	}
+	out := make([]byte, ownerPairingCodeLength)
+	for i, b := range buf {
+		out[i] = ownerPairingAlphabet[int(b)%alphabetLen]
+	}
+	return string(out), nil
+}
+
+// NormalizeOwnerPairingCode trims whitespace and separators and uppercases a pairing code.
+func NormalizeOwnerPairingCode(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(strings.TrimSpace(raw)) {
+		if r == ' ' || r == '-' || r == '_' || r == '\t' || r == '\n' || r == '\r' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// HashOwnerPairingCode computes a binding-salted SHA-256 hex digest of a normalized pairing code.
+func HashOwnerPairingCode(bindingID, code string) string {
+	normalized := NormalizeOwnerPairingCode(code)
+	sum := sha256.Sum256([]byte(bindingID + "\x00" + normalized))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestProvider verifies credentials against the external IM provider via Node Services
+// without persisting any binding state.
+func (s *Service) TestProvider(ctx context.Context, provider string, credentials, cfg map[string]any) (NodeTestResult, error) {
+	desc, ok := LookupProvider(provider)
+	if !ok {
+		return NodeTestResult{}, ErrUnsupported
+	}
+	if desc.AuthMode != AuthModeCredentialsPairingCode {
+		return NodeTestResult{}, ErrUnsupported
+	}
+	if !s.Available() {
+		return NodeTestResult{}, ErrUnavailable
+	}
+	normCreds, credErr := desc.NormalizeCredentials(credentials)
+	if credErr != nil {
+		errCode := strings.TrimSpace(desc.InvalidCredentialsErrorCode)
+		if errCode == "" {
+			errCode = "INVALID_CREDENTIALS"
+		}
+		errMsg := strings.TrimSpace(desc.InvalidCredentialsMessage)
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("Invalid %s credentials format.", desc.DisplayName)
+		}
+		return NodeTestResult{
+			OK:        false,
+			ErrorCode: errCode,
+			Message:   errMsg,
+		}, nil
+	}
+	normCfg := map[string]any{}
+	if desc.NormalizeConfig != nil {
+		var cfgErr error
+		normCfg, cfgErr = desc.NormalizeConfig(cfg)
+		if cfgErr != nil {
+			return NodeTestResult{}, cfgErr
+		}
+	}
+	if err := checkAirgapBlocked(desc, "auth"); err != nil {
+		return NodeTestResult{}, err
+	}
+	result, err := s.node.TestChannel(ctx, provider, normCreds, normCfg)
+	if errors.Is(err, ErrAirgapBlocked) {
+		return NodeTestResult{}, ErrAirgapBlocked
+	}
+	if err != nil {
+		return NodeTestResult{}, fmt.Errorf("%w: %w", ErrNodeServicesError, err)
+	}
+	return result, nil
+}
+
+// ConfigureProvider verifies credentials, seals them with secretbox, rotates the binding ID,
+// issues a 6-character high-entropy owner pairing code, and reconciles Node Services.
+func (s *Service) ConfigureProvider(
+	ctx context.Context,
+	tenantID, accountID, humanActorID, provider string,
+	credentials, cfg map[string]any,
+) (PairingChallengeResult, error) {
+	desc, ok := LookupProvider(provider)
+	if !ok || desc.AuthMode != AuthModeCredentialsPairingCode {
+		return PairingChallengeResult{}, ErrUnsupported
+	}
+	if !s.Available() {
+		return PairingChallengeResult{}, ErrUnavailable
+	}
+	normCreds, err := desc.NormalizeCredentials(credentials)
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+	normCfg := map[string]any{}
+	if desc.NormalizeConfig != nil {
+		normCfg, err = desc.NormalizeConfig(cfg)
+		if err != nil {
+			return PairingChallengeResult{}, err
+		}
+	}
+
+	if err := checkAirgapBlocked(desc, "auth"); err != nil {
+		return PairingChallengeResult{}, err
+	}
+
+	// Verify credentials before persisting so invalid tokens never overwrite a working setup.
+	testRes, err := s.node.TestChannel(ctx, provider, normCreds, normCfg)
+	if errors.Is(err, ErrAirgapBlocked) {
+		return PairingChallengeResult{}, ErrAirgapBlocked
+	}
+	if err != nil {
+		return PairingChallengeResult{}, fmt.Errorf("%w: %w", ErrNodeServicesError, err)
+	}
+	if !testRes.OK {
+		code := strings.TrimSpace(testRes.ErrorCode)
+		if code == "" {
+			code = "CHANNEL_TEST_FAILED"
+		}
+		return PairingChallengeResult{}, &ChannelTestFailureError{
+			Code:    code,
+			Message: strings.TrimSpace(testRes.Message),
+		}
+	}
+
+	if testRes.BotID != "" {
+		normCfg["bot_id"] = testRes.BotID
+		if conflictErr := s.ensureBotNotActiveElsewhere(ctx, provider, testRes.BotID, tenantID, humanActorID); conflictErr != nil {
+			return PairingChallengeResult{}, conflictErr
+		}
+	}
+	if testRes.BotUsername != "" {
+		normCfg["bot_username"] = testRes.BotUsername
+	}
+	if label, _ := normCfg["display_label"].(string); strings.TrimSpace(label) == "" {
+		switch {
+		case testRes.DisplayLabel != "":
+			normCfg["display_label"] = testRes.DisplayLabel
+		case testRes.BotUsername != "":
+			normCfg["display_label"] = "@" + testRes.BotUsername
+		default:
+			normCfg["display_label"] = desc.DisplayName
+		}
+	}
+	// Never allow caller-supplied remote_user_id to bypass owner pairing-code claiming.
+	delete(normCfg, "remote_user_id")
+	delete(normCfg, "remote_display_name")
+
+	rawCreds, err := json.Marshal(normCreds)
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+	sealed, err := s.box.Seal(rawCreds)
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+	rawCfg, err := json.Marshal(normCfg)
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+
+	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+
+	if _, drainErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, ""); drainErr != nil {
+		return PairingChallengeResult{}, drainErr
+	}
+
+	prevBinding, prevErr := s.getBindingForActor(ctx, tenantID, humanActorID, provider)
+	if prevErr != nil && !errors.Is(prevErr, ErrNotFound) {
+		return PairingChallengeResult{}, prevErr
+	}
+
+	newBindingID := idgen.New("imc")
+	code, err := GenerateOwnerPairingCode()
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+	expiresAt := s.now().UTC().Add(ownerPairingCodeTTL)
+	codeHash := HashOwnerPairingCode(newBindingID, code)
+
+	row, err := s.store.UpsertConfiguredIMChannelBinding(ctx, store.UpsertConfiguredIMChannelBindingParams{
+		ID:                newBindingID,
+		TenantID:          tenantID,
+		AccountID:         accountID,
+		HumanActorID:      humanActorID,
+		Provider:          provider,
+		SealedCredentials: sealed,
+		ConfigJson:        rawCfg,
+		OutboundRoomID:    nullableText(roomID),
+		OutboundRoomSeq:   latestSeq,
+		PairingCodeHash:   codeHash,
+		PairingExpiresAt:  pgtype.Timestamptz{Time: expiresAt, Valid: true},
+	})
+	if err != nil {
+		if isActiveBotUniqueViolation(err) {
+			return PairingChallengeResult{}, ErrBotAlreadyBound
+		}
+		return PairingChallengeResult{}, err
+	}
+	if roomID != "" {
+		s.watchRoom(roomID)
+	} else {
+		s.invalidateWatchedRooms()
+	}
+	var oldID string
+	if prevErr == nil {
+		oldID = prevBinding.ID
+	}
+	revokeErr := s.recordAndDrainReplacedBindingRevoke(ctx, tenantID, humanActorID, provider, oldID, row.ID, "reconfigured")
+	s.reconcileBestEffort(ctx)
+	res := PairingChallengeResult{
+		Binding:          s.bindingFromRow(row),
+		PairingCode:      code,
+		PairingExpiresAt: expiresAt,
+	}
+	if revokeErr != nil {
+		return res, revokeErr
+	}
+	return res, nil
+}
+
+// RefreshPairingCode rotates the binding ID, clears any previously claimed owner,
+// resets failed attempts and lockout state, and issues a fresh 6-character pairing code.
+func (s *Service) RefreshPairingCode(
+	ctx context.Context,
+	tenantID, accountID, humanActorID, provider string,
+) (PairingChallengeResult, error) {
+	desc, ok := LookupProvider(provider)
+	if !ok || desc.AuthMode != AuthModeCredentialsPairingCode {
+		return PairingChallengeResult{}, ErrUnsupported
+	}
+	if !s.Available() {
+		return PairingChallengeResult{}, ErrUnavailable
+	}
+	existing, err := s.getBindingForActor(ctx, tenantID, humanActorID, provider)
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+	if err := s.ensureBindingBotNotActiveElsewhere(ctx, existing); err != nil {
+		return PairingChallengeResult{}, err
+	}
+
+	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+
+	newBindingID := idgen.New("imc")
+	code, err := GenerateOwnerPairingCode()
+	if err != nil {
+		return PairingChallengeResult{}, err
+	}
+	expiresAt := s.now().UTC().Add(ownerPairingCodeTTL)
+	codeHash := HashOwnerPairingCode(newBindingID, code)
+
+	row, err := s.store.IssueIMChannelPairingChallenge(ctx, store.IssueIMChannelPairingChallengeParams{
+		NewID:            newBindingID,
+		OutboundRoomID:   nullableText(roomID),
+		OutboundRoomSeq:  latestSeq,
+		PairingCodeHash:  codeHash,
+		PairingExpiresAt: pgtype.Timestamptz{Time: expiresAt, Valid: true},
+		TenantID:         tenantID,
+		HumanActorID:     humanActorID,
+		Provider:         provider,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PairingChallengeResult{}, ErrNotFound
+	}
+	if err != nil {
+		if isActiveBotUniqueViolation(err) {
+			return PairingChallengeResult{}, ErrBotAlreadyBound
+		}
+		return PairingChallengeResult{}, err
+	}
+	if roomID != "" {
+		s.watchRoom(roomID)
+	} else {
+		s.invalidateWatchedRooms()
+	}
+	revokeErr := s.recordAndDrainReplacedBindingRevoke(ctx, tenantID, humanActorID, provider, existing.ID, row.ID, "repaired")
+	s.reconcileBestEffort(ctx)
+	res := PairingChallengeResult{
+		Binding:          s.bindingFromRow(row),
+		PairingCode:      code,
+		PairingExpiresAt: expiresAt,
+	}
+	if revokeErr != nil {
+		return res, revokeErr
+	}
+	return res, nil
+}
+
+// ClaimPairingCode verifies an inbound owner pairing code against the binding's active
+// challenge, enforcing TTL, 5-attempt lockout, constant-time hash matching, and atomic
+// write-once remote_user_id locking.
+func (s *Service) ClaimPairingCode(ctx context.Context, bindingID string, input ClaimInput) (ClaimResult, error) {
+	sender := strings.TrimSpace(input.SenderExternalID)
+	normalizedCode := NormalizeOwnerPairingCode(input.Code)
+	if sender == "" || normalizedCode == "" || len(normalizedCode) > 32 {
+		return ClaimResult{}, ErrInvalid
+	}
+
+	binding, err := s.loadEnabledBinding(ctx, bindingID)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	if !ProviderRequiresPairingCode(binding.Provider) {
+		return ClaimResult{}, ErrInvalid
+	}
+	if existing := expectedRemoteUserID(binding); existing != "" {
+		return ClaimResult{Claimed: false, Reason: "already_paired"}, nil
+	}
+	if !binding.PairingCodeHash.Valid || strings.TrimSpace(binding.PairingCodeHash.String) == "" {
+		return ClaimResult{Claimed: false, Reason: "no_challenge"}, nil
+	}
+	if binding.PairingLockedAt.Valid || binding.PairingFailedAttempts >= ownerPairingMaxAttempts {
+		return ClaimResult{Claimed: false, Reason: "locked"}, nil
+	}
+	now := s.now().UTC()
+	if !binding.PairingExpiresAt.Valid || !now.Before(binding.PairingExpiresAt.Time.UTC()) {
+		return ClaimResult{Claimed: false, Reason: "expired"}, nil
+	}
+
+	candidateHash := HashOwnerPairingCode(binding.ID, normalizedCode)
+	expectedHash := strings.TrimSpace(binding.PairingCodeHash.String)
+	if subtle.ConstantTimeCompare([]byte(candidateHash), []byte(expectedHash)) != 1 {
+		attemptRow, attemptErr := s.store.RecordIMChannelPairingFailedAttempt(ctx, store.RecordIMChannelPairingFailedAttemptParams{
+			MaxAttempts: ownerPairingMaxAttempts,
+			NowTs:       pgtype.Timestamptz{Time: now, Valid: true},
+			ID:          binding.ID,
+		})
+		if errors.Is(attemptErr, pgx.ErrNoRows) {
+			return s.classifyUnclaimedPairingState(ctx, binding.ID, now)
+		}
+		if attemptErr != nil {
+			return ClaimResult{}, attemptErr
+		}
+		if attemptRow.PairingLockedAt.Valid || attemptRow.PairingFailedAttempts >= ownerPairingMaxAttempts {
+			return ClaimResult{Claimed: false, Reason: "locked"}, nil
+		}
+		return ClaimResult{Claimed: false, Reason: "invalid_code"}, nil
+	}
+
+	var patchBytes []byte
+	if sanitized := sanitizeAdapterStatePatch(input.AdapterStatePatch, true); len(sanitized) > 0 {
+		encoded, marshalErr := json.Marshal(sanitized)
+		if marshalErr != nil {
+			return ClaimResult{}, ErrInvalid
+		}
+		patchBytes = encoded
+	}
+
+	displayName := strings.TrimSpace(input.RemoteDisplayName)
+	if len(displayName) > 256 {
+		displayName = displayName[:256]
+	}
+
+	_, err = s.store.ClaimIMChannelPairingChallenge(ctx, store.ClaimIMChannelPairingChallengeParams{
+		RemoteUserID:      sender,
+		RemoteDisplayName: nullableText(displayName),
+		AdapterStatePatch: patchBytes,
+		ID:                binding.ID,
+		ExpectedCodeHash:  candidateHash,
+		NowTs:             pgtype.Timestamptz{Time: now, Valid: true},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s.classifyUnclaimedPairingState(ctx, binding.ID, now)
+	}
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	return ClaimResult{
+		Claimed:      true,
+		RemoteUserID: sender,
+		Reason:       "claimed",
+	}, nil
+}
+
+func (s *Service) classifyUnclaimedPairingState(ctx context.Context, bindingID string, now time.Time) (ClaimResult, error) {
+	current, err := s.store.GetIMChannelBindingByID(ctx, bindingID)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !current.Enabled) {
+		return ClaimResult{}, ErrNotFound
+	}
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	if expectedRemoteUserID(current) != "" {
+		return ClaimResult{Claimed: false, Reason: "already_paired"}, nil
+	}
+	if current.PairingLockedAt.Valid || current.PairingFailedAttempts >= ownerPairingMaxAttempts {
+		return ClaimResult{Claimed: false, Reason: "locked"}, nil
+	}
+	if !current.PairingCodeHash.Valid || strings.TrimSpace(current.PairingCodeHash.String) == "" {
+		return ClaimResult{Claimed: false, Reason: "no_challenge"}, nil
+	}
+	if !current.PairingExpiresAt.Valid || !now.Before(current.PairingExpiresAt.Time.UTC()) {
+		return ClaimResult{Claimed: false, Reason: "expired"}, nil
+	}
+	return ClaimResult{Claimed: false, Reason: "invalid_code"}, nil
+}
+
+func pairingObservability(
+	row store.ImChannelBinding,
+	now time.Time,
+	hasRemoteUser bool,
+) (active bool, expiresAt *time.Time, locked bool, attemptsRemaining *int) {
+	if hasRemoteUser || !row.PairingCodeHash.Valid || strings.TrimSpace(row.PairingCodeHash.String) == "" {
+		return false, nil, false, nil
+	}
+	locked = row.PairingLockedAt.Valid || row.PairingFailedAttempts >= ownerPairingMaxAttempts
+	if row.PairingExpiresAt.Valid {
+		t := row.PairingExpiresAt.Time.UTC()
+		expiresAt = &t
+		active = !locked && now.UTC().Before(t)
+	}
+	remaining := int(ownerPairingMaxAttempts - row.PairingFailedAttempts)
+	if remaining < 0 {
+		remaining = 0
+	}
+	attemptsRemaining = &remaining
+	return active, expiresAt, locked, attemptsRemaining
+}

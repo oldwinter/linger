@@ -329,6 +329,7 @@ export interface PendingQuestionCardState {
   readonly questions: readonly PendingQuestionStep[];
   readonly currentIndex: number;
   readonly answers: Readonly<Record<string, string | readonly string[]>>;
+  readonly promptedAtMs?: number;
 }
 
 export interface PendingApprovalCardState {
@@ -338,6 +339,7 @@ export interface PendingApprovalCardState {
   readonly version: number;
   readonly title: string;
   readonly decisionKind: string;
+  readonly promptedAtMs?: number;
 }
 
 export type PendingCardState =
@@ -559,17 +561,27 @@ export type PendingCardAdvanceResult =
     }
   | { readonly action: "passthrough" };
 
+export interface PendingCardAdvanceOptions {
+  readonly allowTextDecisionReply?: boolean;
+}
+
 /**
  * Interprets a user's plain-text IM reply against the active pending card:
  * - question cards accept 1-based option numbers or custom free text ("Other")
  * - multi-question cards advance one question at a time before submitting all answers
  * - approval cards accept 1 (approve) or 2 (deny); any other text passes through as chat
+ * - when `options.allowTextDecisionReply === false` (e.g. a media/attachment caption),
+ *   the message never advances or approves a pending card and always passes through
  */
 export function advancePendingCard(
   state: PendingCardState,
   rawText: string,
   hints: Partial<CardFormattingHints> = {},
+  options: PendingCardAdvanceOptions = {},
 ): PendingCardAdvanceResult {
+  if (options.allowTextDecisionReply === false) {
+    return { action: "passthrough" };
+  }
   const trimmed = rawText.trim();
   if (!trimmed) return { action: "passthrough" };
 

@@ -1231,12 +1231,15 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 
 // Defines values for IMChannelProvider.
 const (
-	IMChannelProviderWechat IMChannelProvider = "wechat"
+	IMChannelProviderTelegram IMChannelProvider = "telegram"
+	IMChannelProviderWechat   IMChannelProvider = "wechat"
 )
 
 // Valid indicates whether the value is a known member of the IMChannelProvider enum.
 func (e IMChannelProvider) Valid() bool {
 	switch e {
+	case IMChannelProviderTelegram:
+		return true
 	case IMChannelProviderWechat:
 		return true
 	default:
@@ -1271,6 +1274,36 @@ func (e IMChannelRuntimeStatus) Valid() bool {
 	case IMChannelRuntimeStatusError:
 		return true
 	case IMChannelRuntimeStatusStarting:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for InternalIMChannelClaimResponseReason.
+const (
+	AlreadyPaired InternalIMChannelClaimResponseReason = "already_paired"
+	Claimed       InternalIMChannelClaimResponseReason = "claimed"
+	Expired       InternalIMChannelClaimResponseReason = "expired"
+	InvalidCode   InternalIMChannelClaimResponseReason = "invalid_code"
+	Locked        InternalIMChannelClaimResponseReason = "locked"
+	NoChallenge   InternalIMChannelClaimResponseReason = "no_challenge"
+)
+
+// Valid indicates whether the value is a known member of the InternalIMChannelClaimResponseReason enum.
+func (e InternalIMChannelClaimResponseReason) Valid() bool {
+	switch e {
+	case AlreadyPaired:
+		return true
+	case Claimed:
+		return true
+	case Expired:
+		return true
+	case InvalidCode:
+		return true
+	case Locked:
+		return true
+	case NoChallenge:
 		return true
 	default:
 		return false
@@ -2792,6 +2825,7 @@ func (e RecordAnotherMeBackgroundCallRequestOutcome) Valid() bool {
 // Defines values for RoomChannel.
 const (
 	RoomChannelImessage RoomChannel = "imessage"
+	RoomChannelTelegram RoomChannel = "telegram"
 	RoomChannelWechat   RoomChannel = "wechat"
 )
 
@@ -2799,6 +2833,8 @@ const (
 func (e RoomChannel) Valid() bool {
 	switch e {
 	case RoomChannelImessage:
+		return true
+	case RoomChannelTelegram:
 		return true
 	case RoomChannelWechat:
 		return true
@@ -5518,6 +5554,8 @@ type InternalIMChannelBinding struct {
 	Id              Id                      `json:"id"`
 	OutboundRoomId  *string                 `json:"outbound_room_id,omitempty"`
 	OutboundRoomSeq int64                   `json:"outbound_room_seq"`
+	PairingActive   *bool                   `json:"pairing_active,omitempty"`
+	PairingLocked   *bool                   `json:"pairing_locked,omitempty"`
 	PendingCard     *map[string]interface{} `json:"pending_card,omitempty"`
 
 	// Provider Network IM channel provider identifier.
@@ -5531,10 +5569,37 @@ type InternalIMChannelBinding struct {
 	TenantId Id `json:"tenant_id"`
 }
 
+// InternalIMChannelBindingActiveResponse defines model for InternalIMChannelBindingActiveResponse.
+type InternalIMChannelBindingActiveResponse struct {
+	Active bool `json:"active"`
+
+	// BindingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	BindingId Id    `json:"binding_id"`
+	Epoch     int64 `json:"epoch"`
+}
+
 // InternalIMChannelBindingList defines model for InternalIMChannelBindingList.
 type InternalIMChannelBindingList struct {
 	Bindings []InternalIMChannelBinding `json:"bindings"`
 }
+
+// InternalIMChannelClaimRequest defines model for InternalIMChannelClaimRequest.
+type InternalIMChannelClaimRequest struct {
+	AdapterStatePatch *map[string]interface{} `json:"adapter_state_patch,omitempty"`
+	Code              string                  `json:"code"`
+	RemoteDisplayName *string                 `json:"remote_display_name,omitempty"`
+	SenderExternalId  string                  `json:"sender_external_id"`
+}
+
+// InternalIMChannelClaimResponse defines model for InternalIMChannelClaimResponse.
+type InternalIMChannelClaimResponse struct {
+	Claimed      bool                                  `json:"claimed"`
+	Reason       *InternalIMChannelClaimResponseReason `json:"reason,omitempty"`
+	RemoteUserId *string                               `json:"remote_user_id,omitempty"`
+}
+
+// InternalIMChannelClaimResponseReason defines model for InternalIMChannelClaimResponse.Reason.
+type InternalIMChannelClaimResponseReason string
 
 // InternalIMChannelDecisionRequest defines model for InternalIMChannelDecisionRequest.
 type InternalIMChannelDecisionRequest struct {
@@ -5545,7 +5610,7 @@ type InternalIMChannelDecisionRequest struct {
 	ExpectedPayloadDigest *string `json:"expected_payload_digest,omitempty"`
 	ExpectedVersion       int64   `json:"expected_version"`
 
-	// SenderExternalId External IM user ID that triggered the approval action, verified against the binding's bound owner identity.
+	// SenderExternalId Verified external IM user ID that triggered the decision action, checked transactionally against the binding's bound owner identity.
 	SenderExternalId *string `json:"sender_external_id,omitempty"`
 
 	// Source Origin of the IM channel decision submission.
@@ -8198,6 +8263,9 @@ type ResolveMcpContextJSONRequestBody = McpContextResolveRequest
 
 // UploadInternalIMChannelAttachmentMultipartRequestBody defines body for UploadInternalIMChannelAttachment for multipart/form-data ContentType.
 type UploadInternalIMChannelAttachmentMultipartRequestBody UploadInternalIMChannelAttachmentMultipartBody
+
+// ClaimInternalIMChannelPairingJSONRequestBody defines body for ClaimInternalIMChannelPairing for application/json ContentType.
+type ClaimInternalIMChannelPairingJSONRequestBody = InternalIMChannelClaimRequest
 
 // DecideInternalIMChannelDecisionJSONRequestBody defines body for DecideInternalIMChannelDecision for application/json ContentType.
 type DecideInternalIMChannelDecisionJSONRequestBody = InternalIMChannelDecisionRequest

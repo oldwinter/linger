@@ -150,7 +150,9 @@ export function RoomSpotlightCard({
       ? t(dm.kindChannelWeChat)
       : normalizedChannel === "imessage"
         ? t(dm.kindChannelIMessage)
-        : t(dm.kindChannelExternal)
+        : normalizedChannel === "telegram"
+          ? t(dm.kindChannelTelegram)
+          : t(dm.kindChannelExternal)
     : room.kind === "direct"
       ? room.direct_peer?.kind === "agent"
         ? t(dm.kindDirect)

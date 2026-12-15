@@ -25,6 +25,7 @@ import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard, type ChannelStatusTone } from "./channel-card";
+import { TelegramChannelCard } from "./channels/providers/telegram-channel-card";
 import { channelsMessages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
 import { SettingsPageHeading } from "./settings-page-heading";
@@ -667,17 +668,22 @@ export function ChannelsSettingsPage() {
   const openParam = searchParams.get("open");
   const openIMessage = openParam === "imessage";
   const openWeChat = openParam === "wechat";
+  const openTelegram = openParam === "telegram";
 
   const channelsQuery = useQuery<IMChannelListResponse>({
     queryFn: () => teamHubData(client.api.GET("/v0/channels")),
     queryKey: CHANNELS_QUERY_KEY,
     refetchInterval: (query) => {
+      const supported = new Set(query.state.data?.supported_providers ?? []);
       const bindings = Array.isArray(query.state.data?.bindings)
         ? query.state.data.bindings
         : [];
       return bindings.some(
         (binding) =>
-          Boolean(binding?.enabled) && binding?.runtime_status === "starting",
+          Boolean(binding?.provider && supported.has(binding.provider)) &&
+          Boolean(binding?.enabled) &&
+          (binding?.runtime_status === "starting" ||
+            Boolean(binding?.pairing_active)),
       )
         ? PAIRING_POLL_INTERVAL_MS
         : false;
@@ -723,10 +729,28 @@ export function ChannelsSettingsPage() {
   }, [queryClient]);
 
   const data = channelsQuery.data;
-  const bindings = Array.isArray(data?.bindings) ? data.bindings : [];
+  const supportedProviders = Array.isArray(data?.supported_providers)
+    ? new Set(data.supported_providers)
+    : undefined;
+  const bindings = Array.isArray(data?.bindings)
+    ? data.bindings.filter(
+        (binding) =>
+          Boolean(binding?.provider) &&
+          Boolean(supportedProviders?.has(binding.provider)),
+      )
+    : [];
   const wechatBinding = bindings.find(
     (binding) => binding?.provider === "wechat",
   );
+  const telegramBinding = bindings.find(
+    (binding) => binding?.provider === "telegram",
+  );
+  const showWeChat = supportedProviders
+    ? supportedProviders.has("wechat")
+    : channelsQuery.isPending;
+  const showTelegram = Boolean(supportedProviders?.has("telegram"));
+  const hasVisibleChannelCard =
+    Boolean(imessage && imessageStatus) || showWeChat || showTelegram;
   const wechatStatus = weChatStatusMeta(wechatBinding, t);
   const wechatError = bindingErrorHint(wechatBinding, t);
   const busy = toggleMutation.isPending || disconnectMutation.isPending;
@@ -751,42 +775,55 @@ export function ChannelsSettingsPage() {
           </p>
         ) : null}
 
-        <SettingsCard>
-          {imessage && imessageStatus ? (
-            <DesktopIMessageDetail
-              defaultAdding={openIMessage}
-              defaultOpen={openIMessage}
-              imessage={imessage}
-              status={imessageStatus}
-            />
-          ) : null}
+        {hasVisibleChannelCard ? (
+          <SettingsCard>
+            {imessage && imessageStatus ? (
+              <DesktopIMessageDetail
+                defaultAdding={openIMessage}
+                defaultOpen={openIMessage}
+                imessage={imessage}
+                status={imessageStatus}
+              />
+            ) : null}
 
-          <WeChatChannelCard
-            actionError={actionError}
-            available={Boolean(data?.available)}
-            binding={wechatBinding}
-            busy={busy}
-            defaultOpen={openWeChat}
-            disconnecting={disconnectMutation.isPending}
-            loading={channelsQuery.isPending}
-            onConnect={() => setPairingOpen(true)}
-            onDisconnect={() => {
-              if (actionInFlightRef.current) return;
-              actionInFlightRef.current = true;
-              disconnectMutation.mutate();
-            }}
-            onToggle={(enabled) => {
-              if (actionInFlightRef.current) return;
-              actionInFlightRef.current = true;
-              toggleMutation.mutate(enabled);
-            }}
-            status={wechatStatus}
-            statusError={wechatError}
-          />
-        </SettingsCard>
+            {showWeChat ? (
+              <WeChatChannelCard
+                actionError={actionError}
+                available={Boolean(data?.available)}
+                binding={wechatBinding}
+                busy={busy}
+                defaultOpen={openWeChat}
+                disconnecting={disconnectMutation.isPending}
+                loading={channelsQuery.isPending}
+                onConnect={() => setPairingOpen(true)}
+                onDisconnect={() => {
+                  if (actionInFlightRef.current) return;
+                  actionInFlightRef.current = true;
+                  disconnectMutation.mutate();
+                }}
+                onToggle={(enabled) => {
+                  if (actionInFlightRef.current) return;
+                  actionInFlightRef.current = true;
+                  toggleMutation.mutate(enabled);
+                }}
+                status={wechatStatus}
+                statusError={wechatError}
+              />
+            ) : null}
+
+            {showTelegram ? (
+              <TelegramChannelCard
+                available={Boolean(data?.available)}
+                binding={telegramBinding}
+                defaultOpen={openTelegram}
+                loading={channelsQuery.isPending}
+              />
+            ) : null}
+          </SettingsCard>
+        ) : null}
       </div>
 
-      {pairingOpen ? (
+      {showWeChat && pairingOpen ? (
         <WeChatPairingDialog
           onClose={() => setPairingOpen(false)}
           onConnected={handleWeChatConnected}

@@ -9828,6 +9828,63 @@ export interface paths {
     patch: operations["updateIMChannel"];
     trace?: never;
   };
+  "/v0/channels/{provider}/test": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        provider: components["schemas"]["IMChannelProvider"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Verify IM channel credentials without persisting state. */
+    post: operations["testIMChannel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/channels/{provider}/config": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        provider: components["schemas"]["IMChannelProvider"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Save encrypted IM channel credentials, rotate binding identity, and issue a one-time owner pairing code. */
+    put: operations["configureIMChannel"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/channels/{provider}/pairing-code": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        provider: components["schemas"]["IMChannelProvider"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Rotate binding identity, reset owner claim, and issue a fresh one-time pairing code. */
+    post: operations["refreshIMChannelPairingCode"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/channels/{provider}/pairings": {
     parameters: {
       query?: never;
@@ -11867,7 +11924,7 @@ export interface components {
      * @description External messaging channel bridged to this Room.
      * @enum {string}
      */
-    RoomChannel: "imessage" | "wechat";
+    RoomChannel: "imessage" | "wechat" | "telegram";
     /**
      * @description Personal Room participation; leaving preserves membership and its role.
      * @enum {string}
@@ -25567,7 +25624,7 @@ export interface components {
      * @description Network IM channel provider identifier.
      * @enum {string}
      */
-    IMChannelProvider: "wechat";
+    IMChannelProvider: "wechat" | "telegram";
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}
@@ -25585,7 +25642,13 @@ export interface components {
       provider: components["schemas"]["IMChannelProvider"];
       enabled: boolean;
       display_label?: string;
+      bot_username?: string;
       remote_user_id?: string;
+      remote_display_name?: string;
+      pairing_active?: boolean;
+      pairing_expires_at?: components["schemas"]["Timestamp"];
+      pairing_locked?: boolean;
+      pairing_attempts_remaining?: number;
       runtime_status: components["schemas"]["IMChannelRuntimeStatus"];
       runtime_error_code?: string;
       cooldown_until?: components["schemas"]["Timestamp"];
@@ -25602,6 +25665,38 @@ export interface components {
     };
     IMChannelUpdateRequest: {
       enabled: boolean;
+    };
+    IMChannelTestRequest: {
+      /** @description Provider credentials to verify without persisting (never echoed in responses or logs). */
+      credentials: {
+        [key: string]: unknown;
+      };
+      config?: {
+        [key: string]: unknown;
+      };
+    };
+    IMChannelTestResponse: {
+      ok: boolean;
+      bot_id?: string;
+      bot_username?: string;
+      display_label?: string;
+      error_code?: string;
+      message?: string;
+    };
+    IMChannelConfigureRequest: {
+      /** @description Provider credentials sealed at rest with secretbox and never returned by any API. */
+      credentials: {
+        [key: string]: unknown;
+      };
+      config?: {
+        [key: string]: unknown;
+      };
+    };
+    IMChannelPairingChallengeResponse: {
+      binding: components["schemas"]["IMChannelBinding"];
+      /** @description One-time high-entropy owner pairing code shown only upon generation or refresh. */
+      pairing_code: string;
+      pairing_expires_at: components["schemas"]["Timestamp"];
     };
     /**
      * @description Lifecycle state of an interactive IM channel pairing session.
@@ -44269,6 +44364,94 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  testIMChannel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        provider: components["schemas"]["IMChannelProvider"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["IMChannelTestRequest"];
+      };
+    };
+    responses: {
+      /** @description Connectivity test result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["IMChannelTestResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  configureIMChannel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        provider: components["schemas"]["IMChannelProvider"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["IMChannelConfigureRequest"];
+      };
+    };
+    responses: {
+      /** @description Binding saved with a fresh owner pairing challenge. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["IMChannelPairingChallengeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  refreshIMChannelPairingCode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        provider: components["schemas"]["IMChannelProvider"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Fresh owner pairing challenge issued. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["IMChannelPairingChallengeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   startIMChannelPairing: {

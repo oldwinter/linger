@@ -5,16 +5,24 @@ import type { JsonLogger } from "@linger/service-kit/node";
 
 import { readBodyWithLimit, type HttpHost } from "../http-host.js";
 import {
-  isNodeAirgapEnabled,
+  getNodeAirgapLocalEpoch,
+  getNodeAirgapSnapshot,
+  isNodeAirgapBlockingOutbound,
+  isNodeAirgapSyncReady,
   isNodeModuleDisabled,
   onNodeAirgapChange,
   onNodeModulesChange,
   recordNodeAirgapBlocked,
+  setNodeAirgapSyncState,
+  syncNodeAirgapState,
 } from "../airgap-runtime.js";
 import { hasBearerToken } from "@linger/service-kit/node";
 import type { ChannelPairingProvider, PairingPollResult } from "./adapter.js";
 import { readChannelsConfig, type ChannelsConfig } from "./config.js";
-import { WeChatPairingManager } from "./providers/wechat-ilink.js";
+import {
+  createDefaultChannelProviderRegistry,
+  type ChannelProviderRegistry,
+} from "./providers/registry.js";
 import {
   ChannelSupervisor,
   isSupportedChannelProvider,
@@ -28,7 +36,9 @@ import {
 const CHANNELS_PREFIX = "/v1/channels";
 const RECONCILE_PATH = "/v1/channels:reconcile";
 const WAKE_PATH = "/v1/channels:wake";
+const REVOKE_PATH = "/v1/channels:revoke";
 const PAIRINGS_PATH = "/v1/channels/pairings";
+const TEST_PATH = "/v1/channels/test";
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 const textDecoder = new TextDecoder();
 
@@ -37,9 +47,17 @@ export interface ChannelsServiceOptions {
   readonly logger: JsonLogger;
   readonly config?: ChannelsConfig;
   readonly teamHub?: ChannelsTeamHubClient;
+  readonly registry?: ChannelProviderRegistry;
   readonly pairingProviders?: readonly ChannelPairingProvider[];
   readonly createAdapter?: AdapterFactory;
   readonly fetchImpl?: typeof fetch;
+  /**
+   * When true, external IM outbound stays fail-closed until TeamHub's
+   * authoritative Air-Gapped Mode state has been confirmed via sync or PUT.
+   * Defaults to true whenever the TeamHub client supports `fetchAirgapState`.
+   */
+  readonly requireAirgapSync?: boolean;
+  readonly airgapSyncRetryMs?: number;
 }
 
 export interface ChannelsServiceHandle {
@@ -120,13 +138,18 @@ export async function startChannelsService(
   options: ChannelsServiceOptions,
 ): Promise<ChannelsServiceHandle> {
   const config = options.config ?? readChannelsConfig(process.env);
+  const registry = options.registry ?? createDefaultChannelProviderRegistry();
   const pairingProviders = new Map<string, ChannelPairingProvider>();
-  const providers = options.pairingProviders ?? [
-    new WeChatPairingManager({
-      logger: options.logger,
-      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-    }),
-  ];
+  const providerDeps = {
+    logger: options.logger,
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+  };
+  const providers =
+    options.pairingProviders ??
+    registry
+      .list()
+      .map((plugin) => plugin.createPairingProvider?.(providerDeps))
+      .filter((p): p is ChannelPairingProvider => Boolean(p));
   for (const provider of providers) {
     pairingProviders.set(provider.provider, provider);
   }
@@ -145,19 +168,106 @@ export async function startChannelsService(
     ? new ChannelSupervisor({
         teamHub,
         logger: options.logger,
+        registry,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         ...(options.createAdapter
           ? { createAdapter: options.createAdapter }
           : {}),
       })
     : undefined;
 
-  const channelPairingUnavailableResponse = (): Response | undefined => {
-    if (isNodeAirgapEnabled()) {
-      recordNodeAirgapBlocked("channel", "sync", "ilinkai.weixin.qq.com");
+  const requireAirgapSync =
+    options.requireAirgapSync ?? Boolean(teamHub?.fetchAirgapState);
+  const airgapSyncRetryMs = options.airgapSyncRetryMs ?? 5_000;
+  let airgapSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let airgapSyncInFlight: Promise<void> | undefined;
+  let serviceStarted = false;
+  let serviceStopped = false;
+
+  if (requireAirgapSync && getNodeAirgapSnapshot().source === "default") {
+    setNodeAirgapSyncState("pending");
+  }
+
+  const ensureAirgapSyncTimer = (): void => {
+    if (
+      !requireAirgapSync ||
+      !serviceStarted ||
+      serviceStopped ||
+      isNodeAirgapSyncReady() ||
+      airgapSyncTimer
+    ) {
+      return;
+    }
+    airgapSyncTimer = setInterval(() => {
+      if (isNodeAirgapSyncReady() || serviceStopped) {
+        if (airgapSyncTimer) {
+          clearInterval(airgapSyncTimer);
+          airgapSyncTimer = undefined;
+        }
+        return;
+      }
+      void syncAirgapFromTeamHub();
+    }, airgapSyncRetryMs);
+    airgapSyncTimer.unref?.();
+  };
+
+  const syncAirgapFromTeamHub = async (): Promise<void> => {
+    if (!requireAirgapSync || isNodeAirgapSyncReady()) return;
+    if (airgapSyncInFlight) {
+      await airgapSyncInFlight;
+      return;
+    }
+    const run = (async () => {
+      if (!teamHub?.fetchAirgapState) {
+        setNodeAirgapSyncState("failed");
+        return;
+      }
+      const syncStartEpoch = getNodeAirgapLocalEpoch();
+      try {
+        const enabled = await teamHub.fetchAirgapState();
+        if (typeof enabled === "boolean") {
+          if (!isNodeAirgapSyncReady()) {
+            syncNodeAirgapState({
+              enabled,
+              source: "teamhub-sync",
+              requestStartEpoch: syncStartEpoch,
+            });
+          }
+          if (isNodeAirgapSyncReady() && airgapSyncTimer) {
+            clearInterval(airgapSyncTimer);
+            airgapSyncTimer = undefined;
+          }
+          return;
+        }
+      } catch (err) {
+        options.logger.log("warn", "channels.airgap_sync_failed", {
+          error: String(err),
+        });
+      }
+      if (!isNodeAirgapSyncReady()) {
+        setNodeAirgapSyncState("failed");
+        ensureAirgapSyncTimer();
+      }
+    })().finally(() => {
+      airgapSyncInFlight = undefined;
+    });
+    airgapSyncInFlight = run;
+    await run;
+  };
+
+  const channelExternalUnavailableResponse = async (
+    targetHost = "ilinkai.weixin.qq.com",
+    kind = "sync",
+  ): Promise<Response | undefined> => {
+    if (requireAirgapSync && !isNodeAirgapSyncReady()) {
+      await syncAirgapFromTeamHub();
+    }
+    if (isNodeAirgapBlockingOutbound()) {
+      recordNodeAirgapBlocked("channel", kind, targetHost);
       return errorResponse(
         403,
         "AIRGAP_BLOCKED",
-        "Air-Gapped Mode is active: external IM channel pairing is blocked.",
+        "Air-Gapped Mode is active or not yet synchronized: external IM channel access is blocked.",
       );
     }
     if (isNodeModuleDisabled("external-connectors")) {
@@ -203,8 +313,92 @@ export async function startChannelsService(
       return new Response(null, { status: 204 });
     }
 
+    if (pathname === REVOKE_PATH && request.method === "POST") {
+      const parsed = await readJsonBody(request);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.value;
+      if (
+        !isRecord(body) ||
+        typeof body.binding_id !== "string" ||
+        !body.binding_id.trim()
+      ) {
+        return errorResponse(400, "INVALID_REQUEST", "binding_id is required");
+      }
+      const bindingId = body.binding_id.trim();
+      const reason =
+        typeof body.reason === "string" && body.reason.trim()
+          ? body.reason.trim()
+          : undefined;
+      const result = supervisor
+        ? await supervisor.revokeBinding(bindingId, reason)
+        : { revoked: true, stoppedRunner: false };
+      return Response.json({
+        revoked: result.revoked,
+        binding_id: bindingId,
+        stopped_runner: result.stoppedRunner,
+      });
+    }
+
+    if (pathname === TEST_PATH && request.method === "POST") {
+      const parsed = await readJsonBody(request);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.value;
+      if (
+        !isRecord(body) ||
+        typeof body.provider !== "string" ||
+        !isRecord(body.credentials)
+      ) {
+        return errorResponse(
+          400,
+          "INVALID_REQUEST",
+          "provider and credentials are required",
+        );
+      }
+      const plugin = registry.get(body.provider);
+      if (!plugin || !plugin.testConnection) {
+        return errorResponse(
+          400,
+          "CHANNEL_PROVIDER_UNSUPPORTED",
+          "Unsupported IM channel provider",
+        );
+      }
+      const blocked = await channelExternalUnavailableResponse(
+        plugin.airgapTargetHost,
+        "auth",
+      );
+      if (blocked) return blocked;
+      const cfg = isRecord(body.config) ? body.config : undefined;
+      try {
+        const result = await plugin.testConnection(
+          body.credentials,
+          cfg,
+          providerDeps,
+        );
+        return Response.json({
+          ok: result.ok,
+          ...(result.botId ? { bot_id: result.botId } : {}),
+          ...(result.botUsername ? { bot_username: result.botUsername } : {}),
+          ...(result.displayLabel
+            ? { display_label: result.displayLabel }
+            : {}),
+          ...(result.errorCode ? { error_code: result.errorCode } : {}),
+          ...(result.message ? { message: result.message } : {}),
+        });
+      } catch (err) {
+        options.logger.log("warn", "channels.provider_test_failed", {
+          provider: body.provider,
+          error: String(err),
+        });
+        return errorResponse(
+          503,
+          "CHANNEL_TEST_UNAVAILABLE",
+          "Could not test IM channel connection",
+        );
+      }
+    }
+
     if (pathname === PAIRINGS_PATH && request.method === "POST") {
-      const blocked = channelPairingUnavailableResponse();
+      const blocked = await channelExternalUnavailableResponse();
       if (blocked) return blocked;
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return parsed.response;
@@ -248,7 +442,7 @@ export async function startChannelsService(
       pathname,
     );
     if (verifyMatch && request.method === "POST") {
-      const blocked = channelPairingUnavailableResponse();
+      const blocked = await channelExternalUnavailableResponse();
       if (blocked) return blocked;
       const pairingId = decodePathSegment(verifyMatch[1]!);
       if (!pairingId) {
@@ -283,7 +477,7 @@ export async function startChannelsService(
 
     const pollMatch = /^\/v1\/channels\/pairings\/([^/]+)$/.exec(pathname);
     if (pollMatch && request.method === "GET") {
-      const blocked = channelPairingUnavailableResponse();
+      const blocked = await channelExternalUnavailableResponse();
       if (blocked) return blocked;
       const pairingId = decodePathSegment(pollMatch[1]!);
       if (!pairingId) {
@@ -307,27 +501,49 @@ export async function startChannelsService(
 
   const syncSupervisorPause = (): void => {
     supervisor?.setPaused(
-      isNodeAirgapEnabled() || isNodeModuleDisabled("external-connectors"),
+      isNodeAirgapBlockingOutbound() ||
+        isNodeModuleDisabled("external-connectors"),
     );
+    if (isNodeAirgapSyncReady() && airgapSyncTimer) {
+      clearInterval(airgapSyncTimer);
+      airgapSyncTimer = undefined;
+    } else if (!isNodeAirgapSyncReady()) {
+      ensureAirgapSyncTimer();
+    }
   };
   syncSupervisorPause();
   const offAirgap = onNodeAirgapChange(syncSupervisorPause);
   const offModules = onNodeModulesChange(syncSupervisorPause);
 
   const unmount = options.http.mount({
-    prefixes: [CHANNELS_PREFIX, RECONCILE_PATH, WAKE_PATH],
+    prefixes: [CHANNELS_PREFIX, RECONCILE_PATH, WAKE_PATH, REVOKE_PATH],
     fetch: handleRequest,
   });
 
   return {
     started() {
+      serviceStarted = true;
       syncSupervisorPause();
       supervisor?.startBackgroundLoops();
+      if (requireAirgapSync && !isNodeAirgapSyncReady()) {
+        void syncAirgapFromTeamHub();
+        ensureAirgapSyncTimer();
+      }
     },
     stopping() {
+      serviceStopped = true;
+      if (airgapSyncTimer) {
+        clearInterval(airgapSyncTimer);
+        airgapSyncTimer = undefined;
+      }
       void supervisor?.stop();
     },
     async stop() {
+      serviceStopped = true;
+      if (airgapSyncTimer) {
+        clearInterval(airgapSyncTimer);
+        airgapSyncTimer = undefined;
+      }
       offAirgap();
       offModules();
       unmount();

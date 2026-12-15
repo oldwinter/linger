@@ -1514,7 +1514,9 @@ export function RoomSecondaryNavigation({
                           ? t(roomListMessages.channelWeChat)
                           : room.channel === "imessage"
                             ? t(roomListMessages.channelIMessage)
-                            : room.name
+                            : room.channel === "telegram"
+                              ? t(roomListMessages.channelTelegram)
+                              : room.name
                       }
                       failed={failedRooms.has(room.id)}
                       onNavigate={(event) => completeNavigation(event, room.id)}

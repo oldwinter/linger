@@ -934,12 +934,15 @@ func (e IMChannelPairingStatus) Valid() bool {
 
 // Defines values for IMChannelProvider.
 const (
-	Wechat IMChannelProvider = "wechat"
+	Telegram IMChannelProvider = "telegram"
+	Wechat   IMChannelProvider = "wechat"
 )
 
 // Valid indicates whether the value is a known member of the IMChannelProvider enum.
 func (e IMChannelProvider) Valid() bool {
 	switch e {
+	case Telegram:
+		return true
 	case Wechat:
 		return true
 	default:
@@ -3603,6 +3606,16 @@ type IMChannelPairingVerifyRequest struct {
 // IMChannelProvider Network IM channel provider identifier.
 type IMChannelProvider string
 
+// IMChannelTestResponse defines model for IMChannelTestResponse.
+type IMChannelTestResponse struct {
+	BotId        *string `json:"bot_id,omitempty"`
+	BotUsername  *string `json:"bot_username,omitempty"`
+	DisplayLabel *string `json:"display_label,omitempty"`
+	ErrorCode    *string `json:"error_code,omitempty"`
+	Message      *string `json:"message,omitempty"`
+	Ok           bool    `json:"ok"`
+}
+
 // Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 type Id = string
 
@@ -3664,6 +3677,30 @@ type InternalIMChannelPairingStartRequest struct {
 // InternalIMChannelReconcileResult defines model for InternalIMChannelReconcileResult.
 type InternalIMChannelReconcileResult struct {
 	ActiveBindings int `json:"active_bindings"`
+}
+
+// InternalIMChannelRevokeRequest defines model for InternalIMChannelRevokeRequest.
+type InternalIMChannelRevokeRequest struct {
+	// BindingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	BindingId Id      `json:"binding_id"`
+	Reason    *string `json:"reason,omitempty"`
+}
+
+// InternalIMChannelRevokeResult defines model for InternalIMChannelRevokeResult.
+type InternalIMChannelRevokeResult struct {
+	// BindingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	BindingId     Id   `json:"binding_id"`
+	Revoked       bool `json:"revoked"`
+	StoppedRunner bool `json:"stopped_runner"`
+}
+
+// InternalIMChannelTestRequest defines model for InternalIMChannelTestRequest.
+type InternalIMChannelTestRequest struct {
+	Config      *map[string]interface{} `json:"config,omitempty"`
+	Credentials map[string]interface{}  `json:"credentials"`
+
+	// Provider Network IM channel provider identifier.
+	Provider IMChannelProvider `json:"provider"`
 }
 
 // InternalIMChannelWakeRequest defines model for InternalIMChannelWakeRequest.
@@ -5837,6 +5874,12 @@ type StartNodeIMChannelPairingJSONRequestBody = InternalIMChannelPairingStartReq
 // SubmitNodeIMChannelPairingVerifyCodeJSONRequestBody defines body for SubmitNodeIMChannelPairingVerifyCode for application/json ContentType.
 type SubmitNodeIMChannelPairingVerifyCodeJSONRequestBody = IMChannelPairingVerifyRequest
 
+// TestNodeIMChannelJSONRequestBody defines body for TestNodeIMChannel for application/json ContentType.
+type TestNodeIMChannelJSONRequestBody = InternalIMChannelTestRequest
+
+// RevokeIMChannelBindingJSONRequestBody defines body for RevokeIMChannelBinding for application/json ContentType.
+type RevokeIMChannelBindingJSONRequestBody = InternalIMChannelRevokeRequest
+
 // WakeIMChannelsJSONRequestBody defines body for WakeIMChannels for application/json ContentType.
 type WakeIMChannelsJSONRequestBody = InternalIMChannelWakeRequest
 
@@ -7136,8 +7179,18 @@ type ClientInterface interface {
 
 	SubmitNodeIMChannelPairingVerifyCode(ctx context.Context, pairingId string, body SubmitNodeIMChannelPairingVerifyCodeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// TestNodeIMChannelWithBody request with any body
+	TestNodeIMChannelWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	TestNodeIMChannel(ctx context.Context, body TestNodeIMChannelJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// ReconcileIMChannels request
 	ReconcileIMChannels(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// RevokeIMChannelBindingWithBody request with any body
+	RevokeIMChannelBindingWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	RevokeIMChannelBinding(ctx context.Context, body RevokeIMChannelBindingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// WakeIMChannelsWithBody request with any body
 	WakeIMChannelsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -8033,8 +8086,56 @@ func (c *Client) SubmitNodeIMChannelPairingVerifyCode(ctx context.Context, pairi
 	return c.Client.Do(req)
 }
 
+func (c *Client) TestNodeIMChannelWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewTestNodeIMChannelRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) TestNodeIMChannel(ctx context.Context, body TestNodeIMChannelJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewTestNodeIMChannelRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 func (c *Client) ReconcileIMChannels(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewReconcileIMChannelsRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) RevokeIMChannelBindingWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRevokeIMChannelBindingRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) RevokeIMChannelBinding(ctx context.Context, body RevokeIMChannelBindingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRevokeIMChannelBindingRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -10342,6 +10443,46 @@ func NewSubmitNodeIMChannelPairingVerifyCodeRequestWithBody(server string, pairi
 	return req, nil
 }
 
+// NewTestNodeIMChannelRequest calls the generic TestNodeIMChannel builder with application/json body
+func NewTestNodeIMChannelRequest(server string, body TestNodeIMChannelJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewTestNodeIMChannelRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewTestNodeIMChannelRequestWithBody generates requests for TestNodeIMChannel with any type of body
+func NewTestNodeIMChannelRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/channels/test")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewReconcileIMChannelsRequest generates requests for ReconcileIMChannels
 func NewReconcileIMChannelsRequest(server string) (*http.Request, error) {
 	var err error
@@ -10365,6 +10506,46 @@ func NewReconcileIMChannelsRequest(server string) (*http.Request, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	return req, nil
+}
+
+// NewRevokeIMChannelBindingRequest calls the generic RevokeIMChannelBinding builder with application/json body
+func NewRevokeIMChannelBindingRequest(server string, body RevokeIMChannelBindingJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewRevokeIMChannelBindingRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewRevokeIMChannelBindingRequestWithBody generates requests for RevokeIMChannelBinding with any type of body
+func NewRevokeIMChannelBindingRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/channels:revoke")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
 
 	return req, nil
 }
@@ -12420,8 +12601,18 @@ type ClientWithResponsesInterface interface {
 
 	SubmitNodeIMChannelPairingVerifyCodeWithResponse(ctx context.Context, pairingId string, body SubmitNodeIMChannelPairingVerifyCodeJSONRequestBody, reqEditors ...RequestEditorFn) (*SubmitNodeIMChannelPairingVerifyCodeResponse, error)
 
+	// TestNodeIMChannelWithBodyWithResponse request with any body
+	TestNodeIMChannelWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*TestNodeIMChannelResponse, error)
+
+	TestNodeIMChannelWithResponse(ctx context.Context, body TestNodeIMChannelJSONRequestBody, reqEditors ...RequestEditorFn) (*TestNodeIMChannelResponse, error)
+
 	// ReconcileIMChannelsWithResponse request
 	ReconcileIMChannelsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ReconcileIMChannelsResponse, error)
+
+	// RevokeIMChannelBindingWithBodyWithResponse request with any body
+	RevokeIMChannelBindingWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RevokeIMChannelBindingResponse, error)
+
+	RevokeIMChannelBindingWithResponse(ctx context.Context, body RevokeIMChannelBindingJSONRequestBody, reqEditors ...RequestEditorFn) (*RevokeIMChannelBindingResponse, error)
 
 	// WakeIMChannelsWithBodyWithResponse request with any body
 	WakeIMChannelsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*WakeIMChannelsResponse, error)
@@ -13789,6 +13980,41 @@ func (r SubmitNodeIMChannelPairingVerifyCodeResponse) ContentType() string {
 	return ""
 }
 
+type TestNodeIMChannelResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *IMChannelTestResponse
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *Forbidden
+	JSON413      *PayloadTooLarge
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r TestNodeIMChannelResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r TestNodeIMChannelResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r TestNodeIMChannelResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type ReconcileIMChannelsResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -13814,6 +14040,39 @@ func (r ReconcileIMChannelsResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r ReconcileIMChannelsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type RevokeIMChannelBindingResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *InternalIMChannelRevokeResult
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON413      *PayloadTooLarge
+}
+
+// Status returns HTTPResponse.Status
+func (r RevokeIMChannelBindingResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r RevokeIMChannelBindingResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r RevokeIMChannelBindingResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -15587,6 +15846,23 @@ func (c *ClientWithResponses) SubmitNodeIMChannelPairingVerifyCodeWithResponse(c
 	return ParseSubmitNodeIMChannelPairingVerifyCodeResponse(rsp)
 }
 
+// TestNodeIMChannelWithBodyWithResponse request with arbitrary body returning *TestNodeIMChannelResponse
+func (c *ClientWithResponses) TestNodeIMChannelWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*TestNodeIMChannelResponse, error) {
+	rsp, err := c.TestNodeIMChannelWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseTestNodeIMChannelResponse(rsp)
+}
+
+func (c *ClientWithResponses) TestNodeIMChannelWithResponse(ctx context.Context, body TestNodeIMChannelJSONRequestBody, reqEditors ...RequestEditorFn) (*TestNodeIMChannelResponse, error) {
+	rsp, err := c.TestNodeIMChannel(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseTestNodeIMChannelResponse(rsp)
+}
+
 // ReconcileIMChannelsWithResponse request returning *ReconcileIMChannelsResponse
 func (c *ClientWithResponses) ReconcileIMChannelsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ReconcileIMChannelsResponse, error) {
 	rsp, err := c.ReconcileIMChannels(ctx, reqEditors...)
@@ -15594,6 +15870,23 @@ func (c *ClientWithResponses) ReconcileIMChannelsWithResponse(ctx context.Contex
 		return nil, err
 	}
 	return ParseReconcileIMChannelsResponse(rsp)
+}
+
+// RevokeIMChannelBindingWithBodyWithResponse request with arbitrary body returning *RevokeIMChannelBindingResponse
+func (c *ClientWithResponses) RevokeIMChannelBindingWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RevokeIMChannelBindingResponse, error) {
+	rsp, err := c.RevokeIMChannelBindingWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRevokeIMChannelBindingResponse(rsp)
+}
+
+func (c *ClientWithResponses) RevokeIMChannelBindingWithResponse(ctx context.Context, body RevokeIMChannelBindingJSONRequestBody, reqEditors ...RequestEditorFn) (*RevokeIMChannelBindingResponse, error) {
+	rsp, err := c.RevokeIMChannelBinding(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRevokeIMChannelBindingResponse(rsp)
 }
 
 // WakeIMChannelsWithBodyWithResponse request with arbitrary body returning *WakeIMChannelsResponse
@@ -17752,6 +18045,67 @@ func ParseSubmitNodeIMChannelPairingVerifyCodeResponse(rsp *http.Response) (*Sub
 	return response, nil
 }
 
+// ParseTestNodeIMChannelResponse parses an HTTP response from a TestNodeIMChannelWithResponse call
+func ParseTestNodeIMChannelResponse(rsp *http.Response) (*TestNodeIMChannelResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &TestNodeIMChannelResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest IMChannelTestResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest PayloadTooLarge
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON413 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParseReconcileIMChannelsResponse parses an HTTP response from a ReconcileIMChannelsWithResponse call
 func ParseReconcileIMChannelsResponse(rsp *http.Response) (*ReconcileIMChannelsResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -17779,6 +18133,53 @@ func ParseReconcileIMChannelsResponse(rsp *http.Response) (*ReconcileIMChannelsR
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseRevokeIMChannelBindingResponse parses an HTTP response from a RevokeIMChannelBindingWithResponse call
+func ParseRevokeIMChannelBindingResponse(rsp *http.Response) (*RevokeIMChannelBindingResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &RevokeIMChannelBindingResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest InternalIMChannelRevokeResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest PayloadTooLarge
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON413 = &dest
 
 	}
 

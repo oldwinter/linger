@@ -1,3 +1,4 @@
+import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { components as NodeComponents } from "@linger/wire-contracts/node-services-internal/types";
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
 
@@ -14,6 +15,12 @@ export type ChannelPairingStatus =
 export interface ChannelCapabilities {
   readonly maxTextChars: number;
   readonly supportsTyping: boolean;
+  /**
+   * When true, outbound-delivery persists per-chunk/card progress and only
+   * advances outbound_room_seq after all chunks, cards, and media succeed so
+   * provider rate-limit (429) responses never permanently drop remaining parts.
+   */
+  readonly commitWatermarkAfterDelivery?: boolean;
 }
 
 export interface InboundChannelAttachment {
@@ -27,9 +34,22 @@ export interface InboundChannelMessage {
   readonly senderExternalId: string;
   readonly text: string;
   readonly attachments?: readonly InboundChannelAttachment[];
+  /**
+   * True when the original provider message contained media/attachments (even
+   * if download failed, was blocked, or exceeded size caps).
+   */
+  readonly hasMedia?: boolean;
+  /**
+   * Explicitly controls whether plain-text decision/approval parsing may run
+   * on this inbound message. Defaults to true when omitted; media captions
+   * MUST set this to false.
+   */
+  readonly allowTextDecisionReply?: boolean;
   readonly contextMessageIds?: readonly string[];
   readonly quotedText?: string;
   readonly receivedAtMs: number;
+  /** Provider server timestamp in milliseconds when available (same clock as SendOutcome.sentAtMs). */
+  readonly providerTimestampMs?: number;
   readonly adapterStatePatch?: Record<string, unknown>;
 }
 
@@ -37,6 +57,7 @@ export interface OutboundChannelMessage {
   readonly text: string;
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface OutboundChannelMedia {
@@ -45,7 +66,59 @@ export interface OutboundChannelMedia {
   readonly bytes: Uint8Array;
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
+  readonly signal?: AbortSignal;
 }
+
+export interface OutboundChannelCard {
+  readonly text: string;
+  readonly state: PendingCardState;
+  readonly roomSeq: number;
+  readonly teamHubMessageId?: string;
+  readonly signal?: AbortSignal;
+  /**
+   * When true, the adapter records the sent message reference without replacing
+   * its active interactive card until the supervisor commits persistence and
+   * calls `syncPendingCard(state)`.
+   */
+  readonly deferActivation?: boolean;
+}
+
+export interface PairingClaimInput {
+  readonly senderExternalId: string;
+  readonly code: string;
+  readonly remoteDisplayName?: string;
+  readonly adapterStatePatch?: Record<string, unknown>;
+}
+
+export interface PairingClaimOutcome {
+  readonly claimed: boolean;
+  readonly remoteUserId?: string;
+  readonly reason?:
+    | "claimed"
+    | "invalid_code"
+    | "expired"
+    | "locked"
+    | "already_paired"
+    | "no_challenge"
+    | "error";
+}
+
+export interface InboundCardAction {
+  readonly externalId: string;
+  readonly senderExternalId: string;
+  readonly decisionId: string;
+  readonly expectedVersion?: number;
+  readonly stepIndex?: number;
+  readonly answerText: string;
+  readonly adapterStatePatch?: Record<string, unknown>;
+}
+
+export type CardActionOutcome =
+  | "submitted"
+  | "next_question"
+  | "stale"
+  | "invalid"
+  | "error";
 
 export type SendPreflight =
   | { readonly ok: true }
@@ -61,10 +134,20 @@ export type SendOutcome =
       readonly ok: true;
       readonly externalMessageId?: string;
       readonly adapterStatePatch?: Record<string, unknown>;
+      /** Provider server message ID when returned by the send API. */
+      readonly sentMessageId?: string | number;
+      /** Provider server timestamp in milliseconds when returned by the send API. */
+      readonly sentAtMs?: number;
     }
   | {
       readonly ok: false;
       readonly retryable: boolean;
+      /**
+       * True when the remote IM provider permanently rejected this specific
+       * message/card (e.g. HTTP 400/403/404) so retrying it forever would
+       * deadlock subsequent messages.
+       */
+      readonly permanentRejection?: boolean;
       readonly errorCode: string;
       readonly runtimeStatus?: ChannelRuntimeStatus;
       readonly cooldownSec?: number;
@@ -85,6 +168,15 @@ export interface AdapterRunContext {
   onReaction?(reaction: InboundChannelReaction): Promise<boolean>;
   /** Returns false when TeamHub rejected or could not persist the status update. */
   onStatus(update: AdapterStatusUpdate): Promise<boolean | void>;
+  /** Redeems a one-time owner pairing code against TeamHub's write-once claim endpoint. */
+  onClaimPairing?(input: PairingClaimInput): Promise<PairingClaimOutcome>;
+  /** Handles a structured interactive card action (such as an inline button click) under CAS without falling through to chat. */
+  onCardAction?(action: InboundCardAction): Promise<CardActionOutcome>;
+  /**
+   * Verifies that the binding is still active and authorized before adapter-initiated
+   * physical outbound sends (such as the post-pairing welcome greeting).
+   */
+  verifyBindingActive?(signal?: AbortSignal): Promise<boolean>;
 }
 
 /** Uniform transport contract implemented by every network IM provider adapter. */
@@ -98,15 +190,32 @@ export interface ChannelAdapter {
    */
   canSend?(): SendPreflight;
   formatText?(markdown: string): string;
+  splitText?(markdown: string): readonly string[];
+  splitPlainText?(text: string): readonly string[];
   sendText(message: OutboundChannelMessage): Promise<SendOutcome>;
+  /** Optional native interactive card renderer (e.g. Telegram Inline Keyboard). */
+  sendCard?(card: OutboundChannelCard): Promise<SendOutcome>;
   sendMedia?(media: OutboundChannelMedia): Promise<SendOutcome>;
-  setTyping?(active: boolean): Promise<void>;
+  setTyping?(active: boolean, signal?: AbortSignal): Promise<void>;
+  /** Synchronizes the adapter's local interactive card cache when TeamHub/supervisor updates or clears pendingCard. */
+  syncPendingCard?(card: PendingCardState | undefined): void;
+  /**
+   * Returns the adapter-state patch (e.g. `active_card_ref`) matching the given
+   * active card step so delayed backfills and reconcilers atomically write the
+   * current step without overwriting newer question steps with stale refs.
+   */
+  getPendingCardStatePatch?(
+    card: PendingCardState,
+  ): Record<string, unknown> | undefined;
   /** Associates an external inbound message ID with its committed TeamHub Message ID for future quote lookups. */
   recordInboundMessageId?(
     externalId: string,
     teamHubMessageId: string,
   ): Record<string, unknown> | undefined;
 }
+
+/** Alias exported for multi-provider plugin architecture clarity. */
+export type ImChannelAdapter = ChannelAdapter;
 
 export interface PairingPollResult {
   readonly pairingId: string;

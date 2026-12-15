@@ -1637,6 +1637,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/channels/bindings/{bindingId}/active": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Verify that a specific IM channel binding ID is still enabled and has not been revoked or rotated. */
+    get: operations["getInternalIMChannelBindingActive"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/internal/v1/channels/bindings/{bindingId}/status": {
     parameters: {
       query?: never;
@@ -1767,6 +1786,25 @@ export interface paths {
     put?: never;
     /** Upload an inbound IM media attachment into the bound Human's isolated Channel Room. */
     post: operations["uploadInternalIMChannelAttachment"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/channels/bindings/{bindingId}/claim": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Verify and redeem a one-time owner pairing code to write-once lock the binding's remote_user_id. */
+    post: operations["claimInternalIMChannelPairing"];
     delete?: never;
     options?: never;
     head?: never;
@@ -2456,7 +2494,7 @@ export interface components {
      * @description External messaging channel bridged to this Room.
      * @enum {string}
      */
-    RoomChannel: "imessage" | "wechat";
+    RoomChannel: "imessage" | "wechat" | "telegram";
     /** @enum {string} */
     TaskSkillThinkingEffort:
       | "none"
@@ -5097,7 +5135,7 @@ export interface components {
      * @description Network IM channel provider identifier.
      * @enum {string}
      */
-    IMChannelProvider: "wechat";
+    IMChannelProvider: "wechat" | "telegram";
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}
@@ -5137,9 +5175,17 @@ export interface components {
       runtime_status: components["schemas"]["IMChannelRuntimeStatus"];
       runtime_error_code?: string;
       cooldown_until?: components["schemas"]["Timestamp"];
+      pairing_active?: boolean;
+      pairing_locked?: boolean;
     };
     InternalIMChannelBindingList: {
       bindings: components["schemas"]["InternalIMChannelBinding"][];
+    };
+    InternalIMChannelBindingActiveResponse: {
+      active: boolean;
+      binding_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      epoch: number;
     };
     InternalIMChannelStatusReport: {
       runtime_status?: components["schemas"]["IMChannelRuntimeStatus"];
@@ -5192,7 +5238,7 @@ export interface components {
       };
       /** @description Canonical SHA-256 payload digest bound to the pending approval card; required for emoji reaction approvals so stale or modified drafts are rejected. */
       expected_payload_digest?: string;
-      /** @description External IM user ID that triggered the approval action, verified against the binding's bound owner identity. */
+      /** @description Verified external IM user ID that triggered the decision action, checked transactionally against the binding's bound owner identity. */
       sender_external_id?: string;
       /**
        * @description Origin of the IM channel decision submission.
@@ -5240,6 +5286,26 @@ export interface components {
     };
     InternalIMChannelAttachmentUploadResponse: {
       id: string;
+    };
+    InternalIMChannelClaimRequest: {
+      sender_external_id: string;
+      code: string;
+      remote_display_name?: string;
+      adapter_state_patch?: {
+        [key: string]: unknown;
+      };
+    };
+    InternalIMChannelClaimResponse: {
+      claimed: boolean;
+      remote_user_id?: string;
+      /** @enum {string} */
+      reason?:
+        | "claimed"
+        | "invalid_code"
+        | "expired"
+        | "locked"
+        | "already_paired"
+        | "no_challenge";
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -8067,6 +8133,31 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
     };
   };
+  getInternalIMChannelBindingActive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Binding is active and authorized for outbound delivery. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["InternalIMChannelBindingActiveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   reportInternalIMChannelStatus: {
     parameters: {
       query?: never;
@@ -8092,6 +8183,7 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   ingestInternalIMChannelInbound: {
@@ -8313,6 +8405,35 @@ export interface operations {
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  claimInternalIMChannelPairing: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InternalIMChannelClaimRequest"];
+      };
+    };
+    responses: {
+      /** @description Pairing claim evaluation outcome. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["InternalIMChannelClaimResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
 }

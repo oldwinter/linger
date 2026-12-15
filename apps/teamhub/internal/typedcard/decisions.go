@@ -625,6 +625,18 @@ func (s *Service) DecideDecision(
 	accountID, decisionID string,
 	command DecisionAnswerCommand,
 ) (CreateResult, error) {
+	return s.DecideDecisionWithTxGuard(ctx, accountID, decisionID, command, nil)
+}
+
+// DecideDecisionWithTxGuard records the decision owner's answer and runs txGuard
+// inside the decision transaction before applying any state mutation so callers
+// can lock and re-verify external channel bindings atomically.
+func (s *Service) DecideDecisionWithTxGuard(
+	ctx context.Context,
+	accountID, decisionID string,
+	command DecisionAnswerCommand,
+	txGuard func(context.Context, *store.Queries) error,
+) (CreateResult, error) {
 	if strings.TrimSpace(accountID) == "" {
 		return CreateResult{}, ErrForbidden
 	}
@@ -637,7 +649,7 @@ func (s *Service) DecideDecision(
 		}
 	}
 	return s.decideCard(ctx, &decisionAnswerStep{
-		service: s, id: decisionID, command: command, accountID: accountID,
+		service: s, id: decisionID, command: command, accountID: accountID, txGuard: txGuard,
 	})
 }
 
@@ -647,6 +659,7 @@ type decisionAnswerStep struct {
 	id        string
 	command   DecisionAnswerCommand
 	accountID string
+	txGuard   func(context.Context, *store.Queries) error
 	authority store.GetDecisionAuthorityRow
 }
 

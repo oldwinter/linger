@@ -2160,6 +2160,31 @@ paths:
           $ref: ../components/common.yaml#/components/responses/PayloadTooLarge
       security:
         - agentManagementBearer: []
+  /v1/channels:revoke:
+    post:
+      operationId: revokeIMChannelBinding
+      summary: Synchronously revoke and stop a disconnected, disabled, or rotated IM channel binding runner.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelRevokeRequest
+      responses:
+        "200":
+          description: Binding revoked and any active runner stopped.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelRevokeResult
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "413":
+          $ref: ../components/common.yaml#/components/responses/PayloadTooLarge
+      security:
+        - agentManagementBearer: []
   /v1/channels/pairings:
     post:
       operationId: startNodeIMChannelPairing
@@ -2245,6 +2270,35 @@ paths:
           $ref: ../components/common.yaml#/components/responses/NotFound
         "413":
           $ref: ../components/common.yaml#/components/responses/PayloadTooLarge
+      security:
+        - agentManagementBearer: []
+  /v1/channels/test:
+    post:
+      operationId: testNodeIMChannel
+      summary: Verify IM channel provider credentials without creating or modifying a binding.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelTestRequest
+      responses:
+        "200":
+          description: Connectivity test outcome.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/im-channels.yaml#/components/schemas/IMChannelTestResponse
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "403":
+          $ref: ../components/common.yaml#/components/responses/Forbidden
+        "413":
+          $ref: ../components/common.yaml#/components/responses/PayloadTooLarge
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
       security:
         - agentManagementBearer: []
 components:

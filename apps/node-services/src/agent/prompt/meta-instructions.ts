@@ -359,6 +359,7 @@ const authority = (agentType: AgentType, roomKind: MetaRoomKind): string => {
 export const EXTERNAL_CHANNEL_LABELS: Record<MetaRoomChannel, string> = {
   imessage: "iMessage",
   wechat: "WeChat",
+  telegram: "Telegram",
 };
 
 const externalChannelNote = (channel: MetaRoomChannel | undefined): string => {

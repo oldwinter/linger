@@ -60,8 +60,8 @@ func (s *Service) DecideCardVerified(ctx context.Context, bindingID, decisionID 
 		return err
 	}
 
+	expected := strings.TrimSpace(expectedRemoteUserID(binding))
 	if isEmojiReaction || sender != "" {
-		expected := strings.TrimSpace(expectedRemoteUserID(binding))
 		if expected == "" || sender == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(sender)) != 1 {
 			return ErrForbidden
 		}
@@ -79,11 +79,46 @@ func (s *Service) DecideCardVerified(ctx context.Context, bindingID, decisionID 
 		return err
 	}
 
-	_, err = s.decisions.DecideDecision(ctx, binding.AccountID, decisionID, input.Command)
+	txGuard := func(txCtx context.Context, q txBindingStore) error {
+		locked, lockErr := q.GetIMChannelBindingByIDForUpdate(txCtx, binding.ID)
+		if errors.Is(lockErr, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if lockErr != nil {
+			return lockErr
+		}
+		if !locked.Enabled || locked.ID != binding.ID || locked.AccountID != binding.AccountID {
+			return ErrNotFound
+		}
+		if isEmojiReaction || sender != "" {
+			lockedExpected := strings.TrimSpace(expectedRemoteUserID(locked))
+			if lockedExpected == "" || subtle.ConstantTimeCompare([]byte(lockedExpected), []byte(sender)) != 1 || lockedExpected != expected {
+				return ErrForbidden
+			}
+		}
+		txState, stateErr := q.GetIMChannelDecisionState(txCtx, decisionID)
+		if errors.Is(stateErr, pgx.ErrNoRows) || (stateErr == nil && txState.RoomID != roomID) {
+			return ErrNotFound
+		}
+		return stateErr
+	}
+
+	switch d := s.decisions.(type) {
+	case guardedDecisions:
+		_, err = d.DecideDecisionWithTxGuard(ctx, binding.AccountID, decisionID, input.Command, func(txCtx context.Context, queries *store.Queries) error {
+			return txGuard(txCtx, queries)
+		})
+	case txStoreGuardedDecisions:
+		_, err = d.DecideDecisionWithTxStoreGuard(ctx, binding.AccountID, decisionID, input.Command, txGuard)
+	default:
+		_, err = s.decisions.DecideDecision(ctx, binding.AccountID, decisionID, input.Command)
+	}
 	switch {
 	case err == nil:
 		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
 		return nil
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrNotFound), errors.Is(err, ErrInvalid):
+		return err
 	case errors.Is(err, typedcard.ErrConflict), errors.Is(err, typedcard.ErrPayloadDigestMismatch):
 		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
 		return ErrDecisionConflict

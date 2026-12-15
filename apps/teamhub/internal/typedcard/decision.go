@@ -47,6 +47,11 @@ func (s *Service) decideCard(ctx context.Context, step *decisionAnswerStep) (Cre
 	}); err != nil {
 		return CreateResult{}, err
 	}
+	if step.txGuard != nil {
+		if err := step.txGuard(ctx, queries); err != nil {
+			return CreateResult{}, err
+		}
+	}
 	outcome, err := step.apply(ctx, tx, queries)
 	if err != nil {
 		return CreateResult{}, err

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -9,6 +10,7 @@ import {
   AirgapBlockLedger,
   isAirgapEnvEnabled,
   isAirgapPermittedUrl,
+  sanitizeAirgapTarget,
   type AirgapBlockEvent,
 } from "@linger/service-kit/airgap";
 import {
@@ -36,27 +38,58 @@ const RUNTIME_MODULES_PREFIX = "/internal/v1/local/runtime-modules";
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 const textDecoder = new TextDecoder();
 
+export interface NodeNetworkActivityEvent {
+  readonly id: string;
+  readonly at: number;
+  readonly source: string;
+  readonly kind: string;
+  readonly target: string;
+  readonly boundary: "internet" | "lan" | "local" | "proxy" | "unknown";
+  readonly sent: number;
+  readonly received: number;
+  readonly estimated: boolean;
+  readonly state: "active" | "complete" | "failed" | "cancelled";
+}
+
 export interface NodeAirgapSnapshot {
   readonly enabled: boolean;
+  readonly instance_id?: string;
+  readonly generation: number;
   readonly updated_at: string;
   readonly source: string;
   readonly blocked_count: number;
   readonly events: readonly AirgapBlockEvent[];
+  readonly activity_events: readonly NodeNetworkActivityEvent[];
 }
 
 export interface NodeRuntimeModulesSnapshot {
   readonly disabled_ids: readonly string[];
 }
 
+export type NodeAirgapSyncState = "synced" | "pending" | "failed";
+
+const MAX_RETIRED_AIRGAP_INSTANCES = 64;
+
 let airgapEnabled = false;
+let airgapInstanceId: string | undefined;
+const retiredAirgapInstanceIds = new Set<string>();
+let airgapGeneration = 0;
+let airgapLocalEpoch = 0;
+let airgapSyncState: NodeAirgapSyncState = "synced";
 let airgapUpdatedAt = "";
 let airgapSource = "default";
 let stateFilePath: string | undefined;
+let lastDiskStamp: string | undefined;
 let guardInstalled = false;
 let baseDispatcher: Dispatcher | undefined;
 let loopbackAgent: Agent | undefined;
 
+const MAX_ACTIVITY_EVENTS = 2000;
+const ACTIVITY_RETENTION_MS = 15 * 60_000;
+
 const ledger = new AirgapBlockLedger();
+const activityEvents: NodeNetworkActivityEvent[] = [];
+let activitySeq = 0;
 const airgapListeners = new Set<(enabled: boolean) => void>();
 const disabledModules = new Set<string>();
 const moduleListeners = new Set<(disabled: ReadonlySet<string>) => void>();
@@ -164,6 +197,54 @@ export function installNodeAirgapGlobalGuard(): void {
   setGlobalDispatcher(guarded);
 }
 
+function readDiskStamp(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${String(st.mtimeMs)}:${String(st.size)}`;
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : "";
+    if (code === "ENOENT") return "missing";
+    return "error";
+  }
+}
+
+function notifyAirgapListeners(): void {
+  const effective = airgapEnabled || airgapSyncState !== "synced";
+  for (const listener of airgapListeners) {
+    try {
+      listener(effective);
+    } catch {
+      // Listeners must not break atomic airgap transitions.
+    }
+  }
+}
+
+function refreshAirgapFromDiskIfChanged(): void {
+  if (!stateFilePath) return;
+  const stamp = readDiskStamp(stateFilePath);
+  if (stamp === lastDiskStamp) return;
+  lastDiskStamp = stamp;
+  if (stamp === "missing") return;
+  const disk = readAirgapStateFileSync(stateFilePath);
+  if (!disk) return;
+  const prevEffective = airgapEnabled || airgapSyncState !== "synced";
+  airgapEnabled = disk.enabled;
+  airgapLocalEpoch += 1;
+  airgapSyncState = "synced";
+  airgapSource = disk.source ?? "file";
+  airgapUpdatedAt = disk.updatedAt ?? "";
+  if (disk.enabled) {
+    evictIdlePools();
+  }
+  const nextEffective = airgapEnabled || airgapSyncState !== "synced";
+  if (prevEffective !== nextEffective) {
+    notifyAirgapListeners();
+  }
+}
+
 /** Initializes Node Services Air-Gapped Mode from env or `<LINGER_HOME>/airgap-state.json`. */
 export function initNodeAirgapFromEnvOrFile(
   env: NodeJS.ProcessEnv = process.env,
@@ -171,9 +252,12 @@ export function initNodeAirgapFromEnvOrFile(
   installNodeAirgapGlobalGuard();
   const resolvedPath = airgapStatePathForHome(resolveDefaultLingerHome(env));
   stateFilePath = resolvedPath;
+  lastDiskStamp = resolvedPath ? readDiskStamp(resolvedPath) : undefined;
 
   if (isAirgapEnvEnabled(env)) {
     airgapEnabled = true;
+    airgapLocalEpoch += 1;
+    airgapSyncState = "synced";
     airgapSource = "env";
     airgapUpdatedAt = new Date().toISOString();
     evictIdlePools();
@@ -183,6 +267,8 @@ export function initNodeAirgapFromEnvOrFile(
   const disk = readAirgapStateFileSync(resolvedPath);
   if (disk) {
     airgapEnabled = disk.enabled;
+    airgapLocalEpoch += 1;
+    airgapSyncState = "synced";
     airgapSource = disk.source ?? "file";
     airgapUpdatedAt = disk.updatedAt ?? "";
     if (disk.enabled) {
@@ -193,7 +279,50 @@ export function initNodeAirgapFromEnvOrFile(
 }
 
 export function isNodeAirgapEnabled(): boolean {
+  refreshAirgapFromDiskIfChanged();
   return airgapEnabled;
+}
+
+export function getNodeAirgapGeneration(): number {
+  return airgapGeneration;
+}
+
+export function getNodeAirgapInstanceId(): string | undefined {
+  return airgapInstanceId;
+}
+
+export function getNodeAirgapLocalEpoch(): number {
+  refreshAirgapFromDiskIfChanged();
+  return airgapLocalEpoch;
+}
+
+export function getNodeAirgapSyncState(): NodeAirgapSyncState {
+  refreshAirgapFromDiskIfChanged();
+  return airgapSyncState;
+}
+
+export function isNodeAirgapSyncReady(): boolean {
+  return getNodeAirgapSyncState() === "synced";
+}
+
+/**
+ * Fail-closed outbound gate for external IM channels: blocks outbound traffic
+ * both when Air-Gapped Mode is enabled AND when TeamHub airgap sync is still
+ * pending or failed.
+ */
+export function isNodeAirgapBlockingOutbound(): boolean {
+  refreshAirgapFromDiskIfChanged();
+  return airgapEnabled || airgapSyncState !== "synced";
+}
+
+export function setNodeAirgapSyncState(state: NodeAirgapSyncState): void {
+  const prevEffective = airgapEnabled || airgapSyncState !== "synced";
+  if (airgapSyncState === state) return;
+  airgapSyncState = state;
+  const nextEffective = airgapEnabled || airgapSyncState !== "synced";
+  if (prevEffective !== nextEffective) {
+    notifyAirgapListeners();
+  }
 }
 
 export function recordNodeAirgapBlocked(
@@ -204,25 +333,255 @@ export function recordNodeAirgapBlocked(
   return ledger.record(source, kind, targetUrlOrHost);
 }
 
+function pruneActivityEvents(now: number): void {
+  const cutoff = now - ACTIVITY_RETENTION_MS;
+  while (activityEvents.length > 0 && activityEvents[0]!.at < cutoff) {
+    activityEvents.shift();
+  }
+}
+
+/** Records a sanitized, bounded outbound network activity event from Node Services. */
+export function recordNodeNetworkActivity(input: {
+  readonly source: string;
+  readonly kind: string;
+  readonly targetUrlOrHost: string;
+  readonly boundary?: NodeNetworkActivityEvent["boundary"];
+  readonly sent?: number;
+  readonly received?: number;
+  readonly estimated?: boolean;
+  readonly state?: NodeNetworkActivityEvent["state"];
+  readonly now?: number;
+}): NodeNetworkActivityEvent {
+  const now = input.now ?? Date.now();
+  pruneActivityEvents(now);
+  activitySeq += 1;
+  const event: NodeNetworkActivityEvent = {
+    id: `node-net-${now.toString(36)}-${activitySeq.toString(36)}`,
+    at: now,
+    source: input.source || "channel",
+    kind: input.kind || "sync",
+    target: sanitizeAirgapTarget(input.targetUrlOrHost),
+    boundary: input.boundary ?? "internet",
+    sent: Math.max(0, Math.floor(input.sent ?? 0)),
+    received: Math.max(0, Math.floor(input.received ?? 0)),
+    estimated: Boolean(input.estimated),
+    state: input.state ?? "complete",
+  };
+  if (activityEvents.length >= MAX_ACTIVITY_EVENTS) {
+    activityEvents.shift();
+  }
+  activityEvents.push(event);
+  return event;
+}
+
 export function clearNodeAirgapLedger(): void {
   ledger.clear();
+  activityEvents.length = 0;
 }
 
 export function getNodeAirgapSnapshot(): NodeAirgapSnapshot {
+  pruneActivityEvents(Date.now());
   return {
     enabled: airgapEnabled,
+    ...(airgapInstanceId ? { instance_id: airgapInstanceId } : {}),
+    generation: airgapGeneration,
     updated_at: airgapUpdatedAt,
     source: airgapSource,
     blocked_count: ledger.count,
     events: ledger.snapshot(),
+    activity_events: activityEvents.slice(),
   };
+}
+
+export interface NodeAirgapUpdateOptions {
+  readonly generation?: number;
+  readonly instanceId?: string;
+}
+
+export interface NodeAirgapSyncInput {
+  readonly enabled: boolean;
+  readonly source?: string;
+  readonly generation?: number;
+  readonly instanceId?: string;
+  readonly requestStartEpoch?: number;
+}
+
+function normalizeAirgapInstanceId(
+  raw: string | undefined,
+): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeAirgapGeneration(
+  raw: number | undefined,
+): number | undefined {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1
+    ? raw
+    : undefined;
+}
+
+function retireAirgapInstanceId(id: string | undefined): void {
+  if (!id) return;
+  retiredAirgapInstanceIds.delete(id);
+  retiredAirgapInstanceIds.add(id);
+  while (retiredAirgapInstanceIds.size > MAX_RETIRED_AIRGAP_INSTANCES) {
+    const oldest = retiredAirgapInstanceIds.values().next().value;
+    if (oldest === undefined) break;
+    retiredAirgapInstanceIds.delete(oldest);
+  }
+}
+
+type AirgapTransitionDecision = "apply" | "noop" | "stale";
+
+function evaluateAirgapTransition(params: {
+  readonly enabled: boolean;
+  readonly generation?: number;
+  readonly instanceId?: string;
+  readonly requestStartEpoch?: number;
+}): AirgapTransitionDecision {
+  const gen = normalizeAirgapGeneration(params.generation);
+  const incomingInstance = normalizeAirgapInstanceId(params.instanceId);
+
+  if (incomingInstance !== undefined) {
+    if (retiredAirgapInstanceIds.has(incomingInstance)) {
+      return "stale";
+    }
+    if (
+      airgapInstanceId !== undefined &&
+      incomingInstance !== airgapInstanceId
+    ) {
+      // TeamHub restarted with a new boot instanceId: accept its initial generation
+      // unless this async GET started before a newer local/PUT transition.
+      if (
+        params.requestStartEpoch !== undefined &&
+        params.requestStartEpoch !== airgapLocalEpoch
+      ) {
+        return "stale";
+      }
+      return "apply";
+    }
+    if (airgapInstanceId === undefined) {
+      if (
+        airgapGeneration > 0 &&
+        params.requestStartEpoch !== undefined &&
+        params.requestStartEpoch !== airgapLocalEpoch
+      ) {
+        return "stale";
+      }
+      return "apply";
+    }
+    // Same TeamHub instanceId: strictly reject lower generations and same-gen downgrades.
+    if (gen !== undefined) {
+      if (gen < airgapGeneration) {
+        return "stale";
+      }
+      if (gen === airgapGeneration && airgapEnabled && !params.enabled) {
+        return "stale";
+      }
+      if (
+        gen === airgapGeneration &&
+        airgapEnabled === params.enabled &&
+        airgapSyncState === "synced"
+      ) {
+        return "noop";
+      }
+      return "apply";
+    }
+    if (
+      airgapGeneration > 0 ||
+      (params.requestStartEpoch !== undefined &&
+        params.requestStartEpoch !== airgapLocalEpoch)
+    ) {
+      return "stale";
+    }
+    return "apply";
+  }
+
+  // Un-instanced caller: enforce monotonic generation / epoch fencing.
+  if (gen !== undefined) {
+    if (gen < airgapGeneration) {
+      return "stale";
+    }
+    if (gen === airgapGeneration && airgapEnabled && !params.enabled) {
+      return "stale";
+    }
+    if (
+      gen === airgapGeneration &&
+      airgapEnabled === params.enabled &&
+      airgapSyncState === "synced"
+    ) {
+      return "noop";
+    }
+    return "apply";
+  }
+  if (
+    airgapGeneration > 0 ||
+    (params.requestStartEpoch !== undefined &&
+      params.requestStartEpoch !== airgapLocalEpoch)
+  ) {
+    return "stale";
+  }
+  return "apply";
+}
+
+/**
+ * Applies an asynchronous TeamHub Air-Gapped Mode sync response with boot
+ * instanceId + monotonic generation/epoch fencing so delayed older responses
+ * can never overwrite a newer Air-Gapped Mode activation, while TeamHub
+ * restarts cleanly establish a new instance generation baseline.
+ */
+export function syncNodeAirgapState(input: NodeAirgapSyncInput): boolean {
+  refreshAirgapFromDiskIfChanged();
+  const decision = evaluateAirgapTransition(input);
+  if (decision === "stale") {
+    return false;
+  }
+  if (decision === "noop") {
+    return true;
+  }
+  const gen = normalizeAirgapGeneration(input.generation);
+  const instanceId = normalizeAirgapInstanceId(input.instanceId);
+  setNodeAirgapEnabled(input.enabled, input.source ?? "teamhub-sync", false, {
+    ...(gen !== undefined ? { generation: gen } : {}),
+    ...(instanceId ? { instanceId } : {}),
+  });
+  return true;
 }
 
 export function setNodeAirgapEnabled(
   enabled: boolean,
   source = "runtime",
   persist = false,
+  options?: NodeAirgapUpdateOptions,
 ): NodeAirgapSnapshot {
+  const gen = normalizeAirgapGeneration(options?.generation);
+  const incomingInstance = normalizeAirgapInstanceId(options?.instanceId);
+  if (gen !== undefined || incomingInstance !== undefined) {
+    const decision = evaluateAirgapTransition({
+      enabled,
+      ...(gen !== undefined ? { generation: gen } : {}),
+      ...(incomingInstance ? { instanceId: incomingInstance } : {}),
+    });
+    if (decision === "stale") {
+      return getNodeAirgapSnapshot();
+    }
+    if (incomingInstance !== undefined) {
+      if (
+        airgapInstanceId !== undefined &&
+        airgapInstanceId !== incomingInstance
+      ) {
+        retireAirgapInstanceId(airgapInstanceId);
+        airgapGeneration = gen ?? 0;
+      } else if (gen !== undefined) {
+        airgapGeneration = gen;
+      }
+      airgapInstanceId = incomingInstance;
+    } else if (gen !== undefined) {
+      airgapGeneration = gen;
+    }
+  }
   const now = new Date().toISOString();
   const cleanSource = source.trim() || "runtime";
   if (persist && stateFilePath) {
@@ -232,22 +591,21 @@ export function setNodeAirgapEnabled(
       updatedAt: now,
       source: cleanSource,
     });
+    lastDiskStamp = readDiskStamp(stateFilePath);
   }
+  const prevEffective = airgapEnabled || airgapSyncState !== "synced";
   const changed = airgapEnabled !== enabled;
   airgapEnabled = enabled;
+  airgapLocalEpoch += 1;
+  airgapSyncState = "synced";
   airgapUpdatedAt = now;
   airgapSource = cleanSource;
   if (enabled) {
     evictIdlePools();
   }
-  if (changed) {
-    for (const listener of airgapListeners) {
-      try {
-        listener(enabled);
-      } catch {
-        // Listeners must not break atomic airgap transitions.
-      }
-    }
+  const nextEffective = airgapEnabled || airgapSyncState !== "synced";
+  if (changed || prevEffective !== nextEffective) {
+    notifyAirgapListeners();
   }
   return getNodeAirgapSnapshot();
 }
@@ -300,10 +658,18 @@ export function onNodeModulesChange(
 /** Test-only reset helper for deterministic unit/adversarial tests. */
 export function resetNodeAirgapForTest(): void {
   airgapEnabled = false;
+  airgapInstanceId = undefined;
+  retiredAirgapInstanceIds.clear();
+  airgapGeneration = 0;
+  airgapLocalEpoch = 0;
+  airgapSyncState = "synced";
   airgapUpdatedAt = "";
   airgapSource = "default";
   stateFilePath = undefined;
+  lastDiskStamp = undefined;
   ledger.clear();
+  activityEvents.length = 0;
+  activitySeq = 0;
   disabledModules.clear();
   airgapListeners.clear();
   moduleListeners.clear();
@@ -392,9 +758,33 @@ export function mountNodeAirgapRoutes(
         typeof body.source === "string" && body.source.trim()
           ? body.source.trim()
           : "teamhub";
-      const snapshot = setNodeAirgapEnabled(body.enabled, source, false);
+      const generation =
+        typeof body.generation === "number" &&
+        Number.isSafeInteger(body.generation) &&
+        body.generation >= 1
+          ? body.generation
+          : undefined;
+      const instanceId =
+        typeof body.instance_id === "string" && body.instance_id.trim()
+          ? body.instance_id.trim()
+          : undefined;
+      const updateOpts =
+        generation !== undefined || instanceId !== undefined
+          ? {
+              ...(generation !== undefined ? { generation } : {}),
+              ...(instanceId !== undefined ? { instanceId } : {}),
+            }
+          : undefined;
+      const snapshot = setNodeAirgapEnabled(
+        body.enabled,
+        source,
+        false,
+        updateOpts,
+      );
       options.logger.log("info", "airgap.state_updated", {
         enabled: snapshot.enabled,
+        ...(snapshot.instance_id ? { instance_id: snapshot.instance_id } : {}),
+        generation: snapshot.generation,
         source: snapshot.source,
       });
       return Response.json(snapshot);

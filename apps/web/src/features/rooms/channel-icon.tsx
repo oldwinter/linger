@@ -8,7 +8,7 @@ interface ChannelBrandIconProps {
   className?: string;
 }
 
-/** Crisp brand badge icon for external IM channels (WeChat, iMessage). */
+/** Crisp brand badge icon for external IM channels (WeChat, iMessage, Telegram). */
 export function ChannelBrandIcon({
   channel,
   size = 16,
@@ -54,6 +54,24 @@ export function ChannelBrandIcon({
         <rect fill="#34C759" height="24" rx="6" width="24" />
         <path
           d="M12 5.4c-3.98 0-7.2 2.66-7.2 5.95 0 1.82.99 3.45 2.55 4.54-.17 1.15-.74 2.13-1.45 2.68-.18.14-.09.43.14.43 1.41 0 2.65-.56 3.55-1.22.75.23 1.56.35 2.41.35 3.98 0 7.2-2.66 7.2-5.95S15.98 5.4 12 5.4z"
+          fill="#FFFFFF"
+        />
+      </svg>
+    );
+  }
+
+  if (channel === "telegram") {
+    return (
+      <svg
+        aria-hidden="true"
+        className={`shrink-0 ${className}`}
+        height={size}
+        viewBox="0 0 24 24"
+        width={size}
+      >
+        <rect fill="#2AABEE" height="24" rx="6" width="24" />
+        <path
+          d="M17.8 6.8c.24-.1.5.1.44.36l-1.92 9.45c-.06.3-.38.47-.66.34l-3.04-1.46-1.56 1.54c-.22.22-.6.08-.64-.23l-.28-2.46 5.42-4.88c.12-.11-.02-.29-.16-.2L8.7 13.4l-2.66-.86c-.3-.1-.31-.52-.02-.64L17.8 6.8z"
           fill="#FFFFFF"
         />
       </svg>

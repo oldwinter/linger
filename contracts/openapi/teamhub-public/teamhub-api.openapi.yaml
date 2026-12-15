@@ -7845,6 +7845,78 @@ paths:
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/channels/{provider}/test:
+    parameters:
+      - name: provider
+        in: path
+        required: true
+        schema: { $ref: '../components/im-channels.yaml#/components/schemas/IMChannelProvider' }
+    post:
+      tags: [Channels]
+      operationId: testIMChannel
+      summary: Verify IM channel credentials without persisting state.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '../components/im-channels.yaml#/components/schemas/IMChannelTestRequest' }
+      responses:
+        '200':
+          description: Connectivity test result.
+          content:
+            application/json:
+              schema: { $ref: '../components/im-channels.yaml#/components/schemas/IMChannelTestResponse' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '403': { $ref: '../components/common.yaml#/components/responses/Forbidden' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /v0/channels/{provider}/config:
+    parameters:
+      - name: provider
+        in: path
+        required: true
+        schema: { $ref: '../components/im-channels.yaml#/components/schemas/IMChannelProvider' }
+    put:
+      tags: [Channels]
+      operationId: configureIMChannel
+      summary: Save encrypted IM channel credentials, rotate binding identity, and issue a one-time owner pairing code.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '../components/im-channels.yaml#/components/schemas/IMChannelConfigureRequest' }
+      responses:
+        '200':
+          description: Binding saved with a fresh owner pairing challenge.
+          content:
+            application/json:
+              schema: { $ref: '../components/im-channels.yaml#/components/schemas/IMChannelPairingChallengeResponse' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '403': { $ref: '../components/common.yaml#/components/responses/Forbidden' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /v0/channels/{provider}/pairing-code:
+    parameters:
+      - name: provider
+        in: path
+        required: true
+        schema: { $ref: '../components/im-channels.yaml#/components/schemas/IMChannelProvider' }
+    post:
+      tags: [Channels]
+      operationId: refreshIMChannelPairingCode
+      summary: Rotate binding identity, reset owner claim, and issue a fresh one-time pairing code.
+      responses:
+        '200':
+          description: Fresh owner pairing challenge issued.
+          content:
+            application/json:
+              schema: { $ref: '../components/im-channels.yaml#/components/schemas/IMChannelPairingChallengeResponse' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
   /v0/channels/{provider}/pairings:
     parameters:
       - name: provider

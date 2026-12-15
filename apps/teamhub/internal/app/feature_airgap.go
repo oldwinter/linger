@@ -61,9 +61,10 @@ func (m *localRuntimeModules) setDisabled(ids []string) []string {
 }
 
 type nodeServicesAirgapReply struct {
-	Enabled      bool                    `json:"enabled"`
-	BlockedCount int64                   `json:"blocked_count"`
-	Events       []networkactivity.Event `json:"events"`
+	Enabled        bool                    `json:"enabled"`
+	BlockedCount   int64                   `json:"blocked_count"`
+	Events         []networkactivity.Event `json:"events"`
+	ActivityEvents []networkactivity.Event `json:"activity_events,omitempty"`
 }
 
 func airgapHonestBoundary() api.AirgapHonestBoundary {
@@ -135,7 +136,10 @@ func (a *App) syncNodeServicesAirgap(ctx context.Context, method string, payload
 	if parsed.Enabled {
 		status = api.AirgapEnforcementStatusActive
 	}
-	return status, parsed.BlockedCount, parsed.Events
+	combined := make([]networkactivity.Event, 0, len(parsed.Events)+len(parsed.ActivityEvents))
+	combined = append(combined, parsed.Events...)
+	combined = append(combined, parsed.ActivityEvents...)
+	return status, parsed.BlockedCount, combined
 }
 
 func (a *App) syncNodeServicesRuntimeModules(ctx context.Context, disabled []string) {
@@ -219,6 +223,25 @@ func (a *App) getLocalAirgapStatus(c *gin.Context) {
 		return
 	}
 	nodeStatus, nodeBlocked, _ := a.syncNodeServicesAirgap(c.Request.Context(), http.MethodGet, nil)
+	snap := airgap.Snapshot()
+	if nodeStatus != api.AirgapEnforcementStatusUnreachable {
+		desired := api.AirgapEnforcementStatusInactive
+		if snap.Enabled {
+			desired = api.AirgapEnforcementStatusActive
+		}
+		if nodeStatus != desired {
+			source := snap.Source
+			if source == "" {
+				source = "teamhub"
+			}
+			nodeStatus, nodeBlocked, _ = a.syncNodeServicesAirgap(c.Request.Context(), http.MethodPut, map[string]any{
+				"enabled":     snap.Enabled,
+				"source":      source,
+				"generation":  snap.Generation,
+				"instance_id": snap.InstanceID,
+			})
+		}
+	}
 	c.JSON(http.StatusOK, a.buildAirgapStatus(c.Request.Context(), nodeStatus, nodeBlocked))
 }
 
@@ -269,16 +292,72 @@ func (a *App) setLocalAirgapStatus(c *gin.Context) {
 			return
 		}
 	}
-	if _, err := airgap.SetEnabled(input.Enabled, source, a.cfg.AirgapHome != ""); err != nil {
+	snap, err := airgap.SetEnabled(input.Enabled, source, a.cfg.AirgapHome != "")
+	if err != nil {
 		a.writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not persist Air-Gapped Mode state")
 		return
 	}
 	a.syncMobileRelays(c.Request.Context())
+	seq := a.airgapSyncSeq.Add(1)
 	nodeStatus, nodeBlocked, _ := a.syncNodeServicesAirgap(c.Request.Context(), http.MethodPut, map[string]any{
-		"enabled": input.Enabled,
-		"source":  source,
+		"enabled":     snap.Enabled,
+		"source":      source,
+		"generation":  snap.Generation,
+		"instance_id": snap.InstanceID,
 	})
+	if nodeStatus == api.AirgapEnforcementStatusUnreachable {
+		a.scheduleNodeServicesAirgapRetry(seq, input.Enabled, source)
+	}
 	c.JSON(http.StatusOK, a.buildAirgapStatus(c.Request.Context(), nodeStatus, nodeBlocked))
+}
+
+func (a *App) scheduleNodeServicesAirgapRetry(seq uint64, enabled bool, source string) {
+	if strings.TrimSpace(a.cfg.NodeServicesURL) == "" || strings.TrimSpace(a.cfg.NodeServicesInternalToken) == "" {
+		return
+	}
+	baseCtx := a.streamsDone
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	go func() {
+		delays := []time.Duration{
+			200 * time.Millisecond,
+			500 * time.Millisecond,
+			1 * time.Second,
+			2 * time.Second,
+			5 * time.Second,
+		}
+		for _, wait := range delays {
+			timer := time.NewTimer(wait)
+			select {
+			case <-baseCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if a.airgapSyncSeq.Load() != seq {
+				return
+			}
+			snap := airgap.Snapshot()
+			desiredEnabled := enabled
+			desiredSource := source
+			if snap.Enabled != enabled {
+				desiredEnabled = snap.Enabled
+				if snap.Source != "" {
+					desiredSource = snap.Source
+				}
+			}
+			status, _, _ := a.syncNodeServicesAirgap(baseCtx, http.MethodPut, map[string]any{
+				"enabled":     desiredEnabled,
+				"source":      desiredSource,
+				"generation":  snap.Generation,
+				"instance_id": snap.InstanceID,
+			})
+			if status != api.AirgapEnforcementStatusUnreachable {
+				return
+			}
+		}
+	}()
 }
 
 func (a *App) getLocalRuntimeModules(c *gin.Context) {

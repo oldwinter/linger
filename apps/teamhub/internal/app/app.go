@@ -169,6 +169,7 @@ type App struct {
 	webSearch      *websearch.Service
 	activity       localActivity
 	runtimeModules localRuntimeModules
+	airgapSyncSeq  atomic.Uint64
 	// urlPreview reads sites' framing rules for the Web link preview panel.
 	urlPreview *urlpreview.Prober
 	// reconcileVoiceWorkers wakes the Node Services voice workers after a key

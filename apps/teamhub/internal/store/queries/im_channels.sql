@@ -3,7 +3,8 @@ SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
        sealed_credentials, config_json, adapter_state_json,
        outbound_room_id, outbound_room_seq, pending_card_json,
        runtime_status, runtime_error_code, cooldown_until,
-       last_inbound_at, last_outbound_at, created_at, updated_at
+       last_inbound_at, last_outbound_at, created_at, updated_at,
+       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
 FROM im_channel_bindings
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND human_actor_id = sqlc.arg(human_actor_id)::text
@@ -14,7 +15,8 @@ SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
        sealed_credentials, config_json, adapter_state_json,
        outbound_room_id, outbound_room_seq, pending_card_json,
        runtime_status, runtime_error_code, cooldown_until,
-       last_inbound_at, last_outbound_at, created_at, updated_at
+       last_inbound_at, last_outbound_at, created_at, updated_at,
+       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
 FROM im_channel_bindings
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND human_actor_id = sqlc.arg(human_actor_id)::text
@@ -25,7 +27,8 @@ SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
        sealed_credentials, config_json, adapter_state_json,
        outbound_room_id, outbound_room_seq, pending_card_json,
        runtime_status, runtime_error_code, cooldown_until,
-       last_inbound_at, last_outbound_at, created_at, updated_at
+       last_inbound_at, last_outbound_at, created_at, updated_at,
+       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
 FROM im_channel_bindings
 WHERE id = sqlc.arg(id)::text;
 
@@ -35,6 +38,7 @@ SELECT b.id, b.tenant_id, b.account_id, b.human_actor_id, b.provider, b.enabled,
        b.outbound_room_id, b.outbound_room_seq, b.pending_card_json,
        b.runtime_status, b.runtime_error_code, b.cooldown_until,
        b.last_inbound_at, b.last_outbound_at, b.created_at, b.updated_at,
+       b.pairing_code_hash, b.pairing_expires_at, b.pairing_failed_attempts, b.pairing_locked_at,
        reg.actor_id AS another_me_actor_id,
        room.id AS another_me_room_id
 FROM im_channel_bindings b
@@ -50,6 +54,11 @@ LEFT JOIN rooms room
  AND room.channel_agent_actor_id = reg.actor_id
  AND room.deletion_started_at IS NULL
 WHERE b.enabled = true
+  AND NOT EXISTS (
+      SELECT 1
+      FROM im_channel_pending_revokes r
+      WHERE r.binding_id = b.id
+  )
 ORDER BY b.created_at ASC;
 
 -- name: ListEnabledIMChannelWakeRoomIDs :many
@@ -163,12 +172,17 @@ ON CONFLICT (tenant_id, human_actor_id, provider) DO UPDATE SET
     cooldown_until = NULL,
     last_inbound_at = NULL,
     last_outbound_at = NULL,
+    pairing_code_hash = NULL,
+    pairing_expires_at = NULL,
+    pairing_failed_attempts = 0,
+    pairing_locked_at = NULL,
     updated_at = now()
 RETURNING id, tenant_id, account_id, human_actor_id, provider, enabled,
           sealed_credentials, config_json, adapter_state_json,
           outbound_room_id, outbound_room_seq, pending_card_json,
           runtime_status, runtime_error_code, cooldown_until,
-          last_inbound_at, last_outbound_at, created_at, updated_at;
+          last_inbound_at, last_outbound_at, created_at, updated_at,
+          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at;
 
 -- name: SetIMChannelBindingEnabled :one
 UPDATE im_channel_bindings
@@ -184,6 +198,32 @@ SET id = CASE
     outbound_room_id = CASE WHEN sqlc.arg(enabled)::boolean THEN sqlc.narg(outbound_room_id)::text ELSE NULL END,
     outbound_room_seq = CASE WHEN sqlc.arg(enabled)::boolean THEN sqlc.arg(outbound_room_seq)::bigint ELSE 0 END,
     pending_card_json = NULL,
+    -- Clear any unclaimed pairing challenge on pause or binding ID rotation so
+    -- a previously salted hash never lingers under a rotated binding ID.
+    pairing_code_hash = CASE
+        WHEN NOT sqlc.arg(enabled)::boolean
+          OR (NOT enabled AND sqlc.arg(enabled)::boolean AND btrim(COALESCE(sqlc.narg(new_id)::text, '')) <> '')
+        THEN NULL
+        ELSE pairing_code_hash
+    END,
+    pairing_expires_at = CASE
+        WHEN NOT sqlc.arg(enabled)::boolean
+          OR (NOT enabled AND sqlc.arg(enabled)::boolean AND btrim(COALESCE(sqlc.narg(new_id)::text, '')) <> '')
+        THEN NULL
+        ELSE pairing_expires_at
+    END,
+    pairing_failed_attempts = CASE
+        WHEN NOT sqlc.arg(enabled)::boolean
+          OR (NOT enabled AND sqlc.arg(enabled)::boolean AND btrim(COALESCE(sqlc.narg(new_id)::text, '')) <> '')
+        THEN 0
+        ELSE pairing_failed_attempts
+    END,
+    pairing_locked_at = CASE
+        WHEN NOT sqlc.arg(enabled)::boolean
+          OR (NOT enabled AND sqlc.arg(enabled)::boolean AND btrim(COALESCE(sqlc.narg(new_id)::text, '')) <> '')
+        THEN NULL
+        ELSE pairing_locked_at
+    END,
     updated_at = now()
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND human_actor_id = sqlc.arg(human_actor_id)::text
@@ -195,13 +235,56 @@ RETURNING id, tenant_id, account_id, human_actor_id, provider, enabled,
           sealed_credentials, config_json, adapter_state_json,
           outbound_room_id, outbound_room_seq, pending_card_json,
           runtime_status, runtime_error_code, cooldown_until,
-          last_inbound_at, last_outbound_at, created_at, updated_at;
+          last_inbound_at, last_outbound_at, created_at, updated_at,
+          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at;
 
--- name: DeleteIMChannelBinding :execrows
-DELETE FROM im_channel_bindings
+-- name: DeleteIMChannelBindingAndRecordPendingRevoke :one
+WITH deleted AS (
+    DELETE FROM im_channel_bindings
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND human_actor_id = sqlc.arg(human_actor_id)::text
+      AND provider = sqlc.arg(provider)::text
+    RETURNING id, tenant_id, human_actor_id, provider
+),
+recorded AS (
+    INSERT INTO im_channel_pending_revokes (
+        binding_id, tenant_id, human_actor_id, provider, reason
+    )
+    SELECT id, tenant_id, human_actor_id, provider, sqlc.arg(reason)::text
+    FROM deleted
+    ON CONFLICT (binding_id) DO UPDATE
+        SET reason = EXCLUDED.reason
+    RETURNING binding_id
+)
+SELECT d.id
+FROM deleted d
+JOIN recorded r ON r.binding_id = d.id;
+
+-- name: InsertIMChannelPendingRevoke :exec
+INSERT INTO im_channel_pending_revokes (
+    binding_id, tenant_id, human_actor_id, provider, reason
+)
+VALUES (
+    sqlc.arg(binding_id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(human_actor_id)::text,
+    sqlc.arg(provider)::text,
+    sqlc.arg(reason)::text
+)
+ON CONFLICT (binding_id) DO UPDATE
+    SET reason = EXCLUDED.reason;
+
+-- name: ListIMChannelPendingRevokesForActor :many
+SELECT binding_id, tenant_id, human_actor_id, provider, reason, created_at
+FROM im_channel_pending_revokes
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND human_actor_id = sqlc.arg(human_actor_id)::text
-  AND provider = sqlc.arg(provider)::text;
+  AND provider = sqlc.arg(provider)::text
+ORDER BY created_at ASC, binding_id ASC;
+
+-- name: DeleteIMChannelPendingRevoke :exec
+DELETE FROM im_channel_pending_revokes
+WHERE binding_id = sqlc.arg(binding_id)::text;
 
 -- name: UpdateIMChannelRuntimeState :execrows
 UPDATE im_channel_bindings
@@ -218,25 +301,63 @@ SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
     adapter_state_json = CASE
         WHEN sqlc.narg(adapter_state_patch)::jsonb IS NOT NULL THEN
             CASE
-                WHEN btrim(COALESCE(adapter_state_json->>'remote_user_id', '')) <> ''
-                THEN (adapter_state_json || sqlc.narg(adapter_state_patch)::jsonb)
-                     || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')
-                WHEN btrim(COALESCE(config_json->>'remote_user_id', '')) <> ''
-                THEN (adapter_state_json || sqlc.narg(adapter_state_patch)::jsonb) - 'remote_user_id'
-                ELSE adapter_state_json || sqlc.narg(adapter_state_patch)::jsonb
+                WHEN provider <> 'wechat' THEN
+                    (adapter_state_json || CASE
+                        WHEN sqlc.arg(clear_pending_card)::boolean
+                         AND sqlc.narg(clear_pending_card_decision_id)::text IS NOT NULL
+                         AND pending_card_json IS NOT NULL
+                         AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text
+                         AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') = 'null'
+                        THEN sqlc.narg(adapter_state_patch)::jsonb - 'active_card_ref'
+                        ELSE sqlc.narg(adapter_state_patch)::jsonb
+                    END) - 'remote_user_id'
+                WHEN btrim(COALESCE(adapter_state_json->>'remote_user_id', '')) <> '' THEN
+                    (adapter_state_json || CASE
+                        WHEN sqlc.arg(clear_pending_card)::boolean
+                         AND sqlc.narg(clear_pending_card_decision_id)::text IS NOT NULL
+                         AND pending_card_json IS NOT NULL
+                         AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text
+                         AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') = 'null'
+                        THEN sqlc.narg(adapter_state_patch)::jsonb - 'active_card_ref'
+                        ELSE sqlc.narg(adapter_state_patch)::jsonb
+                    END) || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')
+                WHEN btrim(COALESCE(config_json->>'remote_user_id', '')) <> '' THEN
+                    (adapter_state_json || CASE
+                        WHEN sqlc.arg(clear_pending_card)::boolean
+                         AND sqlc.narg(clear_pending_card_decision_id)::text IS NOT NULL
+                         AND pending_card_json IS NOT NULL
+                         AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text
+                         AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') = 'null'
+                        THEN sqlc.narg(adapter_state_patch)::jsonb - 'active_card_ref'
+                        ELSE sqlc.narg(adapter_state_patch)::jsonb
+                    END) - 'remote_user_id'
+                ELSE
+                    adapter_state_json || CASE
+                        WHEN sqlc.arg(clear_pending_card)::boolean
+                         AND sqlc.narg(clear_pending_card_decision_id)::text IS NOT NULL
+                         AND pending_card_json IS NOT NULL
+                         AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text
+                         AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') = 'null'
+                        THEN sqlc.narg(adapter_state_patch)::jsonb - 'active_card_ref'
+                        ELSE sqlc.narg(adapter_state_patch)::jsonb
+                    END
             END
         ELSE adapter_state_json
     END,
     outbound_room_id = COALESCE(sqlc.narg(outbound_room_id)::text, outbound_room_id),
     outbound_room_seq = CASE
-        WHEN sqlc.narg(outbound_room_id)::text IS NOT NULL
-         AND outbound_room_id IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+        WHEN outbound_room_id IS NOT NULL
+         AND btrim(outbound_room_id) <> ''
+         AND sqlc.narg(outbound_room_id)::text IS NOT NULL
+         AND outbound_room_id <> sqlc.narg(outbound_room_id)::text
         THEN COALESCE(sqlc.narg(outbound_room_seq)::bigint, 0)
         ELSE GREATEST(outbound_room_seq, COALESCE(sqlc.narg(outbound_room_seq)::bigint, 0))
     END,
     pending_card_json = CASE
-        WHEN sqlc.narg(outbound_room_id)::text IS NOT NULL
-         AND outbound_room_id IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+        WHEN outbound_room_id IS NOT NULL
+         AND btrim(outbound_room_id) <> ''
+         AND sqlc.narg(outbound_room_id)::text IS NOT NULL
+         AND outbound_room_id <> sqlc.narg(outbound_room_id)::text
         THEN sqlc.narg(pending_card_json)::jsonb
         WHEN sqlc.arg(clear_pending_card)::boolean THEN
             CASE
@@ -258,11 +379,196 @@ SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
     END,
     updated_at = now()
 WHERE id = sqlc.arg(id)::text
-  AND enabled = true;
+  AND enabled = true
+  AND (
+      -- Switching to a different Channel Room resets room-scoped card state.
+      (outbound_room_id IS NOT NULL
+       AND btrim(outbound_room_id) <> ''
+       AND sqlc.narg(outbound_room_id)::text IS NOT NULL
+       AND outbound_room_id <> sqlc.narg(outbound_room_id)::text)
+      OR (
+          -- Reject stale outbound watermark updates carrying pending_card or active_card_ref mutations.
+          NOT (
+              sqlc.narg(outbound_room_seq)::bigint IS NOT NULL
+              AND sqlc.narg(outbound_room_seq)::bigint < outbound_room_seq
+              AND (
+                  sqlc.narg(pending_card_json)::jsonb IS NOT NULL
+                  OR jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') IS NOT NULL
+              )
+          )
+          -- Monotonic CAS guard on pending_card_json writes (reject version, question index, card_state_version regression, or closed decision resurrection).
+          AND (
+              sqlc.arg(clear_pending_card)::boolean
+              OR sqlc.narg(pending_card_json)::jsonb IS NULL
+              OR (
+                  NOT EXISTS (
+                      SELECT 1
+                      FROM decisions d
+                      WHERE d.id = btrim(COALESCE(sqlc.narg(pending_card_json)::jsonb->>'decisionId', ''))
+                        AND d.status <> 'pending'
+                  )
+                  AND (
+                      pending_card_json IS NULL
+                      OR btrim(COALESCE(pending_card_json->>'decisionId', '')) = ''
+                      OR pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(pending_card_json)::jsonb->>'decisionId'
+                      OR (
+                          (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(pending_card_json)::jsonb->>'version')::bigint ELSE 0 END)
+                          >= (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint ELSE 0 END)
+                          AND NOT (
+                              (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(pending_card_json)::jsonb->>'version')::bigint ELSE 0 END)
+                              = (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint ELSE 0 END)
+                              AND pending_card_json->>'kind' = 'question'
+                              AND sqlc.narg(pending_card_json)::jsonb->>'kind' = 'question'
+                              AND (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index')::bigint ELSE 0 END)
+                                < (CASE WHEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index')::bigint ELSE 0 END)
+                          )
+                          AND NOT (
+                              (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(pending_card_json)::jsonb->>'version')::bigint ELSE 0 END)
+                              = (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint ELSE 0 END)
+                              AND (
+                                  pending_card_json->>'kind' <> 'question'
+                                  OR sqlc.narg(pending_card_json)::jsonb->>'kind' <> 'question'
+                                  OR (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index')::bigint ELSE 0 END)
+                                   = (CASE WHEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index')::bigint ELSE 0 END)
+                              )
+                              AND (CASE WHEN COALESCE(pending_card_json->>'cardStateVersion', pending_card_json->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'cardStateVersion', pending_card_json->>'card_state_version')::bigint ELSE 0 END) > 0
+                              AND (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'cardStateVersion', sqlc.narg(pending_card_json)::jsonb->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'cardStateVersion', sqlc.narg(pending_card_json)::jsonb->>'card_state_version')::bigint ELSE 0 END)
+                                < (CASE WHEN COALESCE(pending_card_json->>'cardStateVersion', pending_card_json->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'cardStateVersion', pending_card_json->>'card_state_version')::bigint ELSE 0 END)
+                          )
+                      )
+                  )
+                  AND (
+                      jsonb_typeof(adapter_state_json->'active_card_ref') IS DISTINCT FROM 'object'
+                      OR adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM sqlc.narg(pending_card_json)::jsonb->>'decisionId'
+                      OR (
+                          NOT COALESCE(
+                              (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(pending_card_json)::jsonb->>'version')::bigint END)
+                              < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
+                              false
+                          )
+                          AND NOT (
+                              COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(pending_card_json)::jsonb->>'version')::bigint END)
+                                  = (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
+                                  true
+                              )
+                              AND sqlc.narg(pending_card_json)::jsonb->>'kind' = 'question'
+                              AND COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index')::bigint ELSE 0 END)
+                                  < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index')::bigint END),
+                                  false
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+          -- Monotonic CAS guard on active_card_ref object writes (consistent with incoming pending_card and non-regressive against persisted card/ref).
+          AND (
+              sqlc.arg(clear_pending_card)::boolean
+              OR jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') IS DISTINCT FROM 'object'
+              OR (
+                  NOT EXISTS (
+                      SELECT 1
+                      FROM decisions d
+                      WHERE d.id = btrim(COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'decisionId', ''))
+                        AND d.status <> 'pending'
+                  )
+                  AND (
+                      sqlc.narg(pending_card_json)::jsonb IS NULL
+                      OR (
+                          (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'decisionId') = (sqlc.narg(pending_card_json)::jsonb->>'decisionId')
+                          AND (
+                              sqlc.narg(pending_card_json)::jsonb->>'kind' <> 'question'
+                              OR COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  = (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index')::bigint ELSE 0 END),
+                                  true
+                              )
+                          )
+                      )
+                  )
+                  AND (
+                      pending_card_json IS NULL
+                      OR btrim(COALESCE(pending_card_json->>'decisionId', '')) = ''
+                      OR (
+                          sqlc.narg(pending_card_json)::jsonb IS NOT NULL
+                          AND pending_card_json->>'decisionId' IS DISTINCT FROM (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'decisionId')
+                      )
+                      OR (
+                          pending_card_json->>'decisionId' = (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'decisionId')
+                          AND NOT COALESCE(
+                              (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version')::bigint END)
+                              < (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint END),
+                              false
+                          )
+                          AND NOT (
+                              COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version')::bigint END)
+                                  = (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint END),
+                                  true
+                              )
+                              AND pending_card_json->>'kind' = 'question'
+                              AND COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  < (CASE WHEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index')::bigint ELSE 0 END),
+                                  false
+                              )
+                          )
+                      )
+                  )
+                  AND (
+                      jsonb_typeof(adapter_state_json->'active_card_ref') IS DISTINCT FROM 'object'
+                      OR adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'decisionId')
+                      OR (
+                          NOT COALESCE(
+                              (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version')::bigint END)
+                              < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
+                              false
+                          )
+                          AND NOT (
+                              COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version')::bigint END)
+                                  = (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
+                                  true
+                              )
+                              AND COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index')::bigint END),
+                                  false
+                              )
+                          )
+                          AND NOT (
+                              COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'version')::bigint END)
+                                  = (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
+                                  true
+                              )
+                              AND COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  = (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index')::bigint END),
+                                  true
+                              )
+                              AND (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'cardStateVersion', adapter_state_json->'active_card_ref'->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'cardStateVersion', adapter_state_json->'active_card_ref'->>'card_state_version')::bigint ELSE 0 END) > 0
+                              AND (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'cardStateVersion', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'cardStateVersion', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'card_state_version')::bigint ELSE 0 END)
+                                < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'cardStateVersion', adapter_state_json->'active_card_ref'->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'cardStateVersion', adapter_state_json->'active_card_ref'->>'card_state_version')::bigint ELSE 0 END)
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  );
 
 -- name: ClearIMChannelPendingCardByDecision :exec
 UPDATE im_channel_bindings
 SET pending_card_json = NULL,
+    adapter_state_json = CASE
+        WHEN jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+         AND adapter_state_json->'active_card_ref'->>'decisionId' = sqlc.arg(decision_id)::text
+        THEN adapter_state_json || '{"active_card_ref": null}'::jsonb
+        ELSE adapter_state_json
+    END,
     updated_at = now()
 WHERE id = sqlc.arg(id)::text
   AND pending_card_json->>'decisionId' = sqlc.arg(decision_id)::text;
@@ -272,6 +578,8 @@ UPDATE im_channel_bindings
 SET adapter_state_json = CASE
         WHEN sqlc.narg(adapter_state_patch)::jsonb IS NOT NULL THEN
             CASE
+                WHEN provider <> 'wechat'
+                THEN (adapter_state_json || sqlc.narg(adapter_state_patch)::jsonb) - 'remote_user_id'
                 WHEN btrim(COALESCE(adapter_state_json->>'remote_user_id', '')) <> ''
                 THEN (adapter_state_json || sqlc.narg(adapter_state_patch)::jsonb)
                      || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')

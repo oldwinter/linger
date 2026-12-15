@@ -22,7 +22,9 @@ import (
 )
 
 type fakeStore struct {
+	mu                sync.Mutex
 	bindings          map[string]store.ImChannelBinding
+	pendingRevokes    map[string]store.ImChannelPendingRevoke
 	anotherMeRoom     string
 	anotherMeActor    string
 	channelRooms      map[string]store.GetChannelRoomForActorRow
@@ -40,6 +42,7 @@ type fakeStore struct {
 func newFakeStore() *fakeStore {
 	return &fakeStore{
 		bindings:       map[string]store.ImChannelBinding{},
+		pendingRevokes: map[string]store.ImChannelPendingRevoke{},
 		anotherMeRoom:  "room_channel_wechat",
 		anotherMeActor: "act_am",
 		channelRooms: map[string]store.GetChannelRoomForActorRow{
@@ -82,29 +85,38 @@ func (f *fakeStore) GetIMChannelBindingByID(_ context.Context, id string) (store
 }
 
 func (f *fakeStore) ListEnabledIMChannelBindings(_ context.Context) ([]store.ListEnabledIMChannelBindingsRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []store.ListEnabledIMChannelBindingsRow
 	for _, b := range f.bindings {
 		if !b.Enabled {
 			continue
 		}
+		if _, pending := f.pendingRevokes[b.ID]; pending {
+			continue
+		}
 		out = append(out, store.ListEnabledIMChannelBindingsRow{
-			ID:                b.ID,
-			TenantID:          b.TenantID,
-			AccountID:         b.AccountID,
-			HumanActorID:      b.HumanActorID,
-			Provider:          b.Provider,
-			Enabled:           b.Enabled,
-			SealedCredentials: b.SealedCredentials,
-			ConfigJson:        b.ConfigJson,
-			AdapterStateJson:  b.AdapterStateJson,
-			OutboundRoomID:    b.OutboundRoomID,
-			OutboundRoomSeq:   b.OutboundRoomSeq,
-			PendingCardJson:   b.PendingCardJson,
-			RuntimeStatus:     b.RuntimeStatus,
-			RuntimeErrorCode:  b.RuntimeErrorCode,
-			CooldownUntil:     b.CooldownUntil,
-			AnotherMeActorID:  pgtype.Text{String: f.anotherMeActor, Valid: f.anotherMeActor != ""},
-			AnotherMeRoomID:   pgtype.Text{String: f.anotherMeRoom, Valid: f.anotherMeRoom != ""},
+			ID:                    b.ID,
+			TenantID:              b.TenantID,
+			AccountID:             b.AccountID,
+			HumanActorID:          b.HumanActorID,
+			Provider:              b.Provider,
+			Enabled:               b.Enabled,
+			SealedCredentials:     b.SealedCredentials,
+			ConfigJson:            b.ConfigJson,
+			AdapterStateJson:      b.AdapterStateJson,
+			OutboundRoomID:        b.OutboundRoomID,
+			OutboundRoomSeq:       b.OutboundRoomSeq,
+			PendingCardJson:       b.PendingCardJson,
+			RuntimeStatus:         b.RuntimeStatus,
+			RuntimeErrorCode:      b.RuntimeErrorCode,
+			CooldownUntil:         b.CooldownUntil,
+			PairingCodeHash:       b.PairingCodeHash,
+			PairingExpiresAt:      b.PairingExpiresAt,
+			PairingFailedAttempts: b.PairingFailedAttempts,
+			PairingLockedAt:       b.PairingLockedAt,
+			AnotherMeActorID:      pgtype.Text{String: f.anotherMeActor, Valid: f.anotherMeActor != ""},
+			AnotherMeRoomID:       pgtype.Text{String: f.anotherMeRoom, Valid: f.anotherMeRoom != ""},
 		})
 	}
 	return out, nil
@@ -217,13 +229,20 @@ func (f *fakeStore) SetIMChannelBindingEnabled(_ context.Context, arg store.SetI
 				return store.ImChannelBinding{}, pgx.ErrNoRows
 			}
 			delete(f.bindings, id)
-			if !b.Enabled && arg.Enabled && arg.NewID.Valid && strings.TrimSpace(arg.NewID.String) != "" {
+			rotated := !b.Enabled && arg.Enabled && arg.NewID.Valid && strings.TrimSpace(arg.NewID.String) != ""
+			if rotated {
 				b.ID = arg.NewID.String
 			}
 			b.Enabled = arg.Enabled
 			b.OutboundRoomID = arg.OutboundRoomID
 			b.OutboundRoomSeq = arg.OutboundRoomSeq
 			b.PendingCardJson = nil
+			if !arg.Enabled || rotated {
+				b.PairingCodeHash = pgtype.Text{}
+				b.PairingExpiresAt = pgtype.Timestamptz{}
+				b.PairingFailedAttempts = 0
+				b.PairingLockedAt = pgtype.Timestamptz{}
+			}
 			if arg.Enabled {
 				b.RuntimeStatus = "starting"
 			} else {
@@ -236,61 +255,27 @@ func (f *fakeStore) SetIMChannelBindingEnabled(_ context.Context, arg store.SetI
 	return store.ImChannelBinding{}, pgx.ErrNoRows
 }
 
-func (f *fakeStore) DeleteIMChannelBinding(_ context.Context, arg store.DeleteIMChannelBindingParams) (int64, error) {
-	for id, b := range f.bindings {
-		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
-			delete(f.bindings, id)
-			return 1, nil
-		}
-	}
-	return 0, nil
+func (f *fakeStore) GetIMChannelBindingByIDForUpdate(ctx context.Context, id string) (store.ImChannelBinding, error) {
+	return f.GetIMChannelBindingByID(ctx, id)
 }
 
-func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.UpdateIMChannelRuntimeStateParams) (int64, error) {
-	b, ok := f.bindings[arg.ID]
-	if !ok || !b.Enabled {
-		return 0, nil
+func (f *fakeStore) HasActiveIMChannelBindingForBot(_ context.Context, arg store.HasActiveIMChannelBindingForBotParams) (bool, error) {
+	wantBot := strings.TrimSpace(arg.BotID)
+	if wantBot == "" {
+		return false, nil
 	}
-	if arg.RuntimeStatus.Valid {
-		b.RuntimeStatus = arg.RuntimeStatus.String
-	}
-	if len(arg.AdapterStatePatch) > 0 {
-		b.AdapterStateJson = mergeAdapterStatePreservingRemoteUser(b.ConfigJson, b.AdapterStateJson, arg.AdapterStatePatch)
-	}
-	if arg.OutboundRoomID.Valid && arg.OutboundRoomID.String != b.OutboundRoomID.String {
-		b.OutboundRoomID = arg.OutboundRoomID
-		b.OutboundRoomSeq = arg.OutboundRoomSeq.Int64
-		b.PendingCardJson = arg.PendingCardJson
-	} else {
-		if arg.OutboundRoomSeq.Valid && arg.OutboundRoomSeq.Int64 > b.OutboundRoomSeq {
-			b.OutboundRoomSeq = arg.OutboundRoomSeq.Int64
+	for _, b := range f.bindings {
+		if !b.Enabled || b.Provider != arg.Provider {
+			continue
 		}
-		if arg.ClearPendingCard {
-			if !arg.ClearPendingCardDecisionID.Valid {
-				b.PendingCardJson = nil
-			} else {
-				var cur map[string]any
-				if json.Unmarshal(b.PendingCardJson, &cur) == nil && cur["decisionId"] == arg.ClearPendingCardDecisionID.String {
-					b.PendingCardJson = nil
-				}
-			}
-		} else if len(arg.PendingCardJson) > 0 {
-			b.PendingCardJson = arg.PendingCardJson
+		if b.TenantID == arg.ExcludeTenantID && b.HumanActorID == arg.ExcludeHumanActorID {
+			continue
+		}
+		if stringField(decodeObjectJSON(b.ConfigJson), "bot_id") == wantBot {
+			return true, nil
 		}
 	}
-	f.bindings[arg.ID] = b
-	return 1, nil
-}
-
-func (f *fakeStore) ClearIMChannelPendingCardByDecision(_ context.Context, arg store.ClearIMChannelPendingCardByDecisionParams) error {
-	if b, ok := f.bindings[arg.ID]; ok {
-		var cur map[string]any
-		if json.Unmarshal(b.PendingCardJson, &cur) == nil && cur["decisionId"] == arg.DecisionID {
-			b.PendingCardJson = nil
-			f.bindings[arg.ID] = b
-		}
-	}
-	return nil
+	return false, nil
 }
 
 func (f *fakeStore) MergeIMChannelAdapterState(_ context.Context, arg store.MergeIMChannelAdapterStateParams) error {
@@ -300,14 +285,131 @@ func (f *fakeStore) MergeIMChannelAdapterState(_ context.Context, arg store.Merg
 	}
 	if b, ok := f.bindings[arg.ID]; ok && b.Enabled {
 		if len(arg.AdapterStatePatch) > 0 {
-			b.AdapterStateJson = mergeAdapterStatePreservingRemoteUser(b.ConfigJson, b.AdapterStateJson, arg.AdapterStatePatch)
+			b.AdapterStateJson = mergeAdapterStatePreservingRemoteUser(b.Provider, b.ConfigJson, b.AdapterStateJson, arg.AdapterStatePatch)
 		}
 		f.bindings[arg.ID] = b
 	}
 	return nil
 }
 
-func mergeAdapterStatePreservingRemoteUser(configJSON, existingJSON, patchJSON []byte) []byte {
+func (f *fakeStore) UpsertConfiguredIMChannelBinding(_ context.Context, arg store.UpsertConfiguredIMChannelBindingParams) (store.ImChannelBinding, error) {
+	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+	for id, b := range f.bindings {
+		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
+			delete(f.bindings, id)
+			break
+		}
+	}
+	b := store.ImChannelBinding{
+		ID:                    arg.ID,
+		TenantID:              arg.TenantID,
+		AccountID:             arg.AccountID,
+		HumanActorID:          arg.HumanActorID,
+		Provider:              arg.Provider,
+		Enabled:               true,
+		SealedCredentials:     arg.SealedCredentials,
+		ConfigJson:            arg.ConfigJson,
+		AdapterStateJson:      []byte("{}"),
+		OutboundRoomID:        arg.OutboundRoomID,
+		OutboundRoomSeq:       arg.OutboundRoomSeq,
+		RuntimeStatus:         "starting",
+		PairingCodeHash:       pgtype.Text{String: arg.PairingCodeHash, Valid: arg.PairingCodeHash != ""},
+		PairingExpiresAt:      arg.PairingExpiresAt,
+		PairingFailedAttempts: 0,
+		PairingLockedAt:       pgtype.Timestamptz{},
+		CreatedAt:             now,
+		UpdatedAt:             now,
+	}
+	f.bindings[b.ID] = b
+	return b, nil
+}
+
+func (f *fakeStore) IssueIMChannelPairingChallenge(_ context.Context, arg store.IssueIMChannelPairingChallengeParams) (store.ImChannelBinding, error) {
+	for id, b := range f.bindings {
+		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
+			delete(f.bindings, id)
+			cfg := decodeObjectJSON(b.ConfigJson)
+			delete(cfg, "remote_user_id")
+			delete(cfg, "remote_display_name")
+			rawCfg, _ := json.Marshal(cfg)
+			b.ID = arg.NewID
+			b.Enabled = true
+			b.ConfigJson = rawCfg
+			b.AdapterStateJson = []byte("{}")
+			b.OutboundRoomID = arg.OutboundRoomID
+			b.OutboundRoomSeq = arg.OutboundRoomSeq
+			b.PendingCardJson = nil
+			b.RuntimeStatus = "starting"
+			b.RuntimeErrorCode = pgtype.Text{}
+			b.CooldownUntil = pgtype.Timestamptz{}
+			b.PairingCodeHash = pgtype.Text{String: arg.PairingCodeHash, Valid: arg.PairingCodeHash != ""}
+			b.PairingExpiresAt = arg.PairingExpiresAt
+			b.PairingFailedAttempts = 0
+			b.PairingLockedAt = pgtype.Timestamptz{}
+			f.bindings[b.ID] = b
+			return b, nil
+		}
+	}
+	return store.ImChannelBinding{}, pgx.ErrNoRows
+}
+
+func (f *fakeStore) ClaimIMChannelPairingChallenge(_ context.Context, arg store.ClaimIMChannelPairingChallengeParams) (store.ImChannelBinding, error) {
+	b, ok := f.bindings[arg.ID]
+	if !ok || !b.Enabled {
+		return store.ImChannelBinding{}, pgx.ErrNoRows
+	}
+	if expectedRemoteUserID(b) != "" {
+		return store.ImChannelBinding{}, pgx.ErrNoRows
+	}
+	if !b.PairingCodeHash.Valid || b.PairingCodeHash.String != arg.ExpectedCodeHash {
+		return store.ImChannelBinding{}, pgx.ErrNoRows
+	}
+	if b.PairingLockedAt.Valid || !b.PairingExpiresAt.Valid || !arg.NowTs.Time.Before(b.PairingExpiresAt.Time) {
+		return store.ImChannelBinding{}, pgx.ErrNoRows
+	}
+	cfg := decodeObjectJSON(b.ConfigJson)
+	cfg["remote_user_id"] = arg.RemoteUserID
+	if arg.RemoteDisplayName.Valid && strings.TrimSpace(arg.RemoteDisplayName.String) != "" {
+		cfg["remote_display_name"] = strings.TrimSpace(arg.RemoteDisplayName.String)
+	}
+	b.ConfigJson, _ = json.Marshal(cfg)
+	state := decodeObjectJSON(b.AdapterStateJson)
+	for k, v := range decodeObjectJSON(arg.AdapterStatePatch) {
+		if k == "remote_user_id" {
+			continue
+		}
+		state[k] = v
+	}
+	delete(state, "remote_user_id")
+	b.AdapterStateJson, _ = json.Marshal(state)
+	b.PairingCodeHash = pgtype.Text{}
+	b.PairingExpiresAt = pgtype.Timestamptz{}
+	b.PairingFailedAttempts = 0
+	b.PairingLockedAt = pgtype.Timestamptz{}
+	f.bindings[b.ID] = b
+	return b, nil
+}
+
+func (f *fakeStore) RecordIMChannelPairingFailedAttempt(_ context.Context, arg store.RecordIMChannelPairingFailedAttemptParams) (store.RecordIMChannelPairingFailedAttemptRow, error) {
+	b, ok := f.bindings[arg.ID]
+	if !ok || !b.Enabled || expectedRemoteUserID(b) != "" {
+		return store.RecordIMChannelPairingFailedAttemptRow{}, pgx.ErrNoRows
+	}
+	if !b.PairingCodeHash.Valid || b.PairingLockedAt.Valid || !b.PairingExpiresAt.Valid || !arg.NowTs.Time.Before(b.PairingExpiresAt.Time) {
+		return store.RecordIMChannelPairingFailedAttemptRow{}, pgx.ErrNoRows
+	}
+	b.PairingFailedAttempts++
+	if b.PairingFailedAttempts >= arg.MaxAttempts {
+		b.PairingLockedAt = arg.NowTs
+	}
+	f.bindings[b.ID] = b
+	return store.RecordIMChannelPairingFailedAttemptRow{
+		PairingFailedAttempts: b.PairingFailedAttempts,
+		PairingLockedAt:       b.PairingLockedAt,
+	}, nil
+}
+
+func mergeAdapterStatePreservingRemoteUser(provider string, configJSON, existingJSON, patchJSON []byte) []byte {
 	cur := decodeObjectJSON(existingJSON)
 	patch := decodeObjectJSON(patchJSON)
 	existingRemote, _ := cur["remote_user_id"].(string)
@@ -318,7 +420,9 @@ func mergeAdapterStatePreservingRemoteUser(configJSON, existingJSON, patchJSON [
 	for k, v := range patch {
 		cur[k] = v
 	}
-	if existingRemote != "" {
+	if provider != "wechat" {
+		delete(cur, "remote_user_id")
+	} else if existingRemote != "" {
 		cur["remote_user_id"] = existingRemote
 	} else if cfgRemote != "" {
 		delete(cur, "remote_user_id")
@@ -368,6 +472,27 @@ type fakeCollab struct {
 	history       []httpapi.Message
 	nextMessageID string
 	rejectContext bool
+	txStore       txBindingStore
+	beforeTxGuard func()
+}
+
+func (f *fakeCollab) CreateMessageWithTxStoreGuard(
+	ctx context.Context,
+	accountID, roomID string,
+	req httpapi.MessageCreateRequest,
+	content collaboration.MessageContent,
+	key string,
+	txGuard func(context.Context, txBindingStore) error,
+) (idempotency.Result, error) {
+	if f.beforeTxGuard != nil {
+		f.beforeTxGuard()
+	}
+	if txGuard != nil && f.txStore != nil {
+		if err := txGuard(ctx, f.txStore); err != nil {
+			return idempotency.Result{}, err
+		}
+	}
+	return f.CreateMessage(ctx, accountID, roomID, req, content, key)
 }
 
 func (f *fakeCollab) OpenAnotherMeChannel(_ context.Context, _, _ string, channel httpapi.RoomChannel) (collaboration.DirectRoom, error) {
@@ -421,9 +546,11 @@ func (f *fakeCollab) ListRoomEvents(_ context.Context, _, _ string, after int64,
 }
 
 type fakeDecisions struct {
-	lastID   string
-	lastCmd  typedcard.DecisionAnswerCommand
-	returnEr error
+	lastID        string
+	lastCmd       typedcard.DecisionAnswerCommand
+	returnEr      error
+	txStore       txBindingStore
+	beforeTxGuard func()
 }
 
 func (f *fakeDecisions) DecideDecision(_ context.Context, _, decisionID string, cmd typedcard.DecisionAnswerCommand) (typedcard.CreateResult, error) {
@@ -432,12 +559,40 @@ func (f *fakeDecisions) DecideDecision(_ context.Context, _, decisionID string, 
 	return typedcard.CreateResult{Status: 200}, f.returnEr
 }
 
+func (f *fakeDecisions) DecideDecisionWithTxStoreGuard(
+	ctx context.Context,
+	accountID, decisionID string,
+	cmd typedcard.DecisionAnswerCommand,
+	txGuard func(context.Context, txBindingStore) error,
+) (typedcard.CreateResult, error) {
+	if f.beforeTxGuard != nil {
+		f.beforeTxGuard()
+	}
+	if txGuard != nil && f.txStore != nil {
+		if err := txGuard(ctx, f.txStore); err != nil {
+			return typedcard.CreateResult{}, err
+		}
+	}
+	return f.DecideDecision(ctx, accountID, decisionID, cmd)
+}
+
+type fakeRevokeCall struct {
+	BindingID string
+	Reason    string
+}
+
 type fakeNode struct {
 	mu         sync.Mutex
 	pollResult NodePairingResult
 	pollErr    error
 	verifyErr  error
+	testResult NodeTestResult
+	testErr    error
+	testCalls  int
 	reconciles int
+	revokes    []fakeRevokeCall
+	revokeErr  error
+	revokeHook func(ctx context.Context, bindingID, reason string) error
 	wakes      []string
 	wakeDelay  time.Duration
 	lastPollID string
@@ -448,6 +603,26 @@ func (f *fakeNode) Reconcile(_ context.Context) (int, error) {
 	f.reconciles++
 	f.mu.Unlock()
 	return 1, nil
+}
+
+func (f *fakeNode) RevokeBinding(ctx context.Context, bindingID, reason string) error {
+	f.mu.Lock()
+	f.revokes = append(f.revokes, fakeRevokeCall{BindingID: bindingID, Reason: reason})
+	hook := f.revokeHook
+	err := f.revokeErr
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, bindingID, reason)
+	}
+	return err
+}
+
+func (f *fakeNode) revokeSnapshot() []fakeRevokeCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]fakeRevokeCall, len(f.revokes))
+	copy(out, f.revokes)
+	return out
 }
 
 func (f *fakeNode) WakeRoom(ctx context.Context, roomID string) error {
@@ -493,6 +668,18 @@ func (f *fakeNode) SubmitPairingVerifyCode(_ context.Context, pairingID, _ strin
 		return NodePairingResult{}, f.verifyErr
 	}
 	return NodePairingResult{PairingID: pairingID, Provider: "wechat", Status: "scanned"}, nil
+}
+
+func (f *fakeNode) TestChannel(_ context.Context, _ string, _, _ map[string]any) (NodeTestResult, error) {
+	f.mu.Lock()
+	f.testCalls++
+	res := f.testResult
+	err := f.testErr
+	f.mu.Unlock()
+	if err != nil {
+		return NodeTestResult{}, err
+	}
+	return res, nil
 }
 
 func testSecretBox(t *testing.T) *secretbox.Box {
@@ -599,10 +786,10 @@ func TestSecurityScopingForSenderDecisionsAndDocuments(t *testing.T) {
 	if _, err := svc.CheckDecisionOpen(context.Background(), "imc_1", "dec_other_room"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for foreign decision check, got %v", err)
 	}
-	if err := svc.DecideCard(context.Background(), "imc_1", "dec_other_room", typedcard.DecisionAnswerCommand{ExpectedVersion: 1, Decision: "approve"}); !errors.Is(err, ErrNotFound) {
+	if err := svc.DecideCard(context.Background(), "imc_1", "dec_other_room", "owner@im.wechat", typedcard.DecisionAnswerCommand{ExpectedVersion: 1, Decision: "approve"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for foreign decision decide, got %v", err)
 	}
-	if err := svc.DecideCard(context.Background(), "imc_1", "dec_in_room", typedcard.DecisionAnswerCommand{ExpectedVersion: 1, Decision: "approve"}); err != nil || fd.lastID != "dec_in_room" {
+	if err := svc.DecideCard(context.Background(), "imc_1", "dec_in_room", "owner@im.wechat", typedcard.DecisionAnswerCommand{ExpectedVersion: 1, Decision: "approve"}); err != nil || fd.lastID != "dec_in_room" {
 		t.Fatalf("expected in-room decision to succeed, got err=%v lastID=%q", err, fd.lastID)
 	}
 

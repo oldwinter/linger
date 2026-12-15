@@ -4308,6 +4308,27 @@ operations:
     exemption_reason: human_device_pairing
     notes: Human IM channel pairing verification code submission (Settings > Channels).
   - method: POST
+    path: /v0/channels/{provider}/test
+    operation_id: testIMChannel
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel credential connectivity check before saving (Settings > Channels).
+  - method: PUT
+    path: /v0/channels/{provider}/config
+    operation_id: configureIMChannel
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel encrypted credential setup and one-time owner pairing code generation (Settings > Channels).
+  - method: POST
+    path: /v0/channels/{provider}/pairing-code
+    operation_id: refreshIMChannelPairingCode
+    domain: channels
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human IM channel owner re-pairing code issuance and binding rotation (Settings > Channels).
+  - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/runtime-setup
     operation_id: actOnLocalComputerRuntimeSetup
     domain: computer

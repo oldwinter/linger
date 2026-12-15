@@ -234,7 +234,6 @@ describe("ChannelSupervisor", () => {
     });
     expect(inbounds).toHaveLength(0);
     expect(adapter.sent.at(-1)?.text).toContain("Trip (2/2)\nDays?");
-
     // User answers Q2 with free text -> submits full decision to TeamHub.
     await adapter.ctx!.onInbound({
       externalId: "wx_2",
@@ -249,6 +248,7 @@ describe("ChannelSupervisor", () => {
           expected_version: 1,
           decision: "submit",
           answers: { q1: "opt_tyo", q2: "7 days" },
+          sender_external_id: "u@im.wechat",
         },
       },
     ]);
