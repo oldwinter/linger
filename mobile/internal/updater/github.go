@@ -184,6 +184,23 @@ func FetchLatestReleaseForProfile(
 	}
 
 	apkMatch := MatchAPKAssetForProfile(assets, supportedABIs, strictABI, preferOfflineFull)
+	if preferOfflineFull && apkMatch.FallbackToSlim {
+		if companionMatch, companionChecksums, ok := fetchCompanionOfflineFullAsset(
+			ctx,
+			httpClient,
+			endpointURL,
+			strings.TrimSpace(payload.TagName),
+			appVersion,
+			supportedABIs,
+			strictABI,
+			allowHTTP,
+		); ok {
+			apkMatch = companionMatch
+			if companionChecksums != "" {
+				checksumsURL = companionChecksums
+			}
+		}
+	}
 	apkAsset := apkMatch.Asset
 
 	var publishedAt time.Time
@@ -229,6 +246,79 @@ func FetchLatestReleaseForProfile(
 		ETag:        respETag,
 		NotModified: false,
 	}, nil
+}
+
+// fetchCompanionOfflineFullAsset probes the Plan A companion packs prerelease
+// (`/releases/tags/packs-<tag>`) when an offline-full Android build checks a
+// slim-only main `/releases/latest` release. Returns ok=false on any miss or
+// error so the caller keeps the standard slim fallback gracefully.
+func fetchCompanionOfflineFullAsset(
+	ctx context.Context,
+	httpClient *http.Client,
+	latestEndpointURL string,
+	tagName string,
+	appVersion string,
+	supportedABIs []string,
+	strictABI bool,
+	allowHTTP bool,
+) (APKMatchResult, string, bool) {
+	trimmedEndpoint := strings.TrimRight(strings.TrimSpace(latestEndpointURL), "/")
+	if !strings.HasSuffix(trimmedEndpoint, "/releases/latest") || tagName == "" || strings.HasPrefix(tagName, "packs-") {
+		return APKMatchResult{}, "", false
+	}
+	companionURL := strings.TrimSuffix(trimmedEndpoint, "/releases/latest") + "/releases/tags/packs-" + tagName
+	if err := ValidateURL(companionURL, allowHTTP); err != nil {
+		return APKMatchResult{}, "", false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, companionURL, nil)
+	if err != nil {
+		return APKMatchResult{}, "", false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", userAgentString(appVersion))
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return APKMatchResult{}, "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return APKMatchResult{}, "", false
+	}
+	const maxReleaseBodyBytes int64 = 4 * 1024 * 1024
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseBodyBytes+1))
+	if err != nil || int64(len(rawBody)) > maxReleaseBodyBytes {
+		return APKMatchResult{}, "", false
+	}
+	var payload githubReleasePayload
+	if err := json.Unmarshal(rawBody, &payload); err != nil || payload.Draft {
+		return APKMatchResult{}, "", false
+	}
+	assets := make([]ReleaseAsset, 0, len(payload.Assets))
+	checksumsURL := ""
+	for _, a := range payload.Assets {
+		name := strings.TrimSpace(a.Name)
+		dlURL := strings.TrimSpace(a.BrowserDownloadURL)
+		if name == "" || dlURL == "" {
+			continue
+		}
+		assets = append(assets, ReleaseAsset{
+			Name:        name,
+			DownloadURL: dlURL,
+			Size:        a.Size,
+			ContentType: strings.TrimSpace(a.ContentType),
+		})
+		if isChecksumsAssetName(name) && checksumsURL == "" {
+			checksumsURL = dlURL
+		}
+	}
+	matched := MatchAPKAssetForProfile(assets, supportedABIs, strictABI, true)
+	if matched.Asset == nil || matched.Variant != BuildProfileOfflineFull || matched.FallbackToSlim {
+		return APKMatchResult{}, "", false
+	}
+	return matched, checksumsURL, true
 }
 
 // FetchExpectedSHA256 downloads SHA256SUMS.txt and extracts the expected 64-char hex digest for assetName.

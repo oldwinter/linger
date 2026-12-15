@@ -59,7 +59,7 @@ class VoicePackManagerTest {
     }
 
     @Test
-    fun `resolveEndpoints builds version-pinned GitHub URLs and enforces HTTPS`() {
+    fun `resolveEndpoints builds version-pinned packs-vX_Y_Z primary URLs with vX_Y_Z fallback and enforces HTTPS`() {
         val ep = VoicePackCatalog.resolveEndpoints(
             repo = "oldwinter/linger",
             versionName = "0.5.1",
@@ -67,16 +67,30 @@ class VoicePackManagerTest {
         )
         assertEquals("github.com", ep.sourceHost)
         assertEquals(
-            "https://github.com/oldwinter/linger/releases/download/v0.5.1/voice-pack-manifest-arm64-v8a.json",
+            "https://github.com/oldwinter/linger/releases/download/packs-v0.5.1/voice-pack-manifest-arm64-v8a.json",
             ep.manifestUrl,
         )
         assertEquals(
-            "https://github.com/oldwinter/linger/releases/download/v0.5.1/SHA256SUMS.txt",
+            "https://github.com/oldwinter/linger/releases/download/packs-v0.5.1/SHA256SUMS.txt",
             ep.checksumsUrl,
         )
         assertEquals(
-            "https://github.com/oldwinter/linger/releases/download/v0.5.1/lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk",
+            "https://github.com/oldwinter/linger/releases/download/packs-v0.5.1/lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk",
             ep.assetUrl("lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk"),
+        )
+
+        val candidates = VoicePackCatalog.resolveEndpointCandidates(
+            repo = "oldwinter/linger",
+            versionName = "0.5.1",
+            abi = "arm64-v8a",
+            includeBuiltInMirrors = false,
+        )
+        assertEquals(
+            listOf(
+                "https://github.com/oldwinter/linger/releases/download/packs-v0.5.1/voice-pack-manifest-arm64-v8a.json",
+                "https://github.com/oldwinter/linger/releases/download/v0.5.1/voice-pack-manifest-arm64-v8a.json",
+            ),
+            candidates.map { it.manifestUrl },
         )
 
         // Custom remote HTTP URL must be rejected even if allowLoopbackHttp is true.
@@ -407,12 +421,26 @@ class VoicePackManagerTest {
             region = VoicePackMirrorRegion.GLOBAL,
         )
         assertEquals("github.com", globalCandidates.first().sourceHost)
+        assertEquals(
+            "https://github.com/oldwinter/linger/releases/download/packs-v0.6.0/voice-pack-manifest-arm64-v8a.json",
+            globalCandidates.first().manifestUrl,
+        )
         assertTrue(globalCandidates.any { it.sourceHost == "cdn.npmmirror.com" })
         assertTrue(globalCandidates.any { it.sourceHost == "gh-proxy.com" })
         assertTrue(globalCandidates.any { it.sourceHost == "ghfast.top" })
         assertEquals(
-            "https://cdn.npmmirror.com/linger/releases/v0.6.0/voice-pack-manifest-arm64-v8a.json",
+            "https://cdn.npmmirror.com/linger/releases/packs-v0.6.0/voice-pack-manifest-arm64-v8a.json",
             globalCandidates.first { it.sourceHost == "cdn.npmmirror.com" }.manifestUrl,
+        )
+        assertTrue(
+            globalCandidates.any {
+                it.manifestUrl == "https://github.com/oldwinter/linger/releases/download/v0.6.0/voice-pack-manifest-arm64-v8a.json"
+            },
+        )
+        assertTrue(
+            globalCandidates.any {
+                it.manifestUrl == "https://cdn.npmmirror.com/linger/releases/v0.6.0/voice-pack-manifest-arm64-v8a.json"
+            },
         )
 
         // 2. CN region prioritizes mainland China mirrors first while keeping github.com as fallback.
@@ -1035,5 +1063,106 @@ class VoicePackManagerTest {
         assertTrue(PersistedInstallOutcome(VoicePackInstallReceiver.OP_INSTALL, 1, "err", now - 5_000L).isWithinTtl(now))
         assertFalse(PersistedInstallOutcome(VoicePackInstallReceiver.OP_INSTALL, 1, "err", now - VOICE_PACK_RESUME_TTL_MS - 1L).isWithinTtl(now))
         assertFalse(PersistedInstallOutcome(VoicePackInstallReceiver.OP_INSTALL, 1, "err", 0L).isWithinTtl(now))
+    }
+
+    @Test
+    fun `fetchManifestWithFailover resolves packs-vX_Y_Z primary and falls back to legacy vX_Y_Z on 404`() {
+        val payload = ByteArray(64 * 1024) { idx -> ((idx * 13 + 7) and 0xff).toByte() }
+        val expectedSha = VoicePackCatalog.sha256Hex(payload)
+        val apkName = "LingerX-0.9.0-android-arm64-voice-pack.apk"
+        val certSha = "c".repeat(64)
+        val manifestJson = """
+            {
+              "schema_version": 1,
+              "split_name": "voice_pack",
+              "package_name": "dev.oldwinter.lingerx.mobile",
+              "version_name": "0.9.0",
+              "version_code": 1000900,
+              "abi": "arm64-v8a",
+              "apk_filename": "$apkName",
+              "apk_size_bytes": ${payload.size},
+              "apk_sha256": "$expectedSha",
+              "cert_sha256": "$certSha",
+              "min_page_align_bytes": 16384,
+              "libraries": []
+            }
+        """.trimIndent()
+
+        val serveOnPacksTag = AtomicBoolean(true)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val serverThread = startMockHttpServer(server, running, "voice-pack-split-tag") { path ->
+            val activePrefix = if (serveOnPacksTag.get()) "/download/packs-v0.9.0" else "/download/v0.9.0"
+            when (path) {
+                "$activePrefix/voice-pack-manifest-arm64-v8a.json" -> "200 OK" to manifestJson.toByteArray(Charsets.UTF_8)
+                "$activePrefix/SHA256SUMS.txt" -> "200 OK" to "$expectedSha  $apkName\n".toByteArray(Charsets.UTF_8)
+                "$activePrefix/$apkName" -> "200 OK" to payload
+                else -> "404 Not Found" to ByteArray(0)
+            }
+        }
+        val tmpDir = Files.createTempDirectory("voice-pack-split-tag-test").toFile()
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val endpoints = listOf(
+                VoicePackEndpoints(
+                    baseUrl = "$base/download/packs-v0.9.0",
+                    sourceHost = "127.0.0.1",
+                    manifestUrl = "$base/download/packs-v0.9.0/voice-pack-manifest-arm64-v8a.json",
+                    checksumsUrl = "$base/download/packs-v0.9.0/SHA256SUMS.txt",
+                    allowLoopbackHttp = true,
+                ),
+                VoicePackEndpoints(
+                    baseUrl = "$base/download/v0.9.0",
+                    sourceHost = "127.0.0.1",
+                    manifestUrl = "$base/download/v0.9.0/voice-pack-manifest-arm64-v8a.json",
+                    checksumsUrl = "$base/download/v0.9.0/SHA256SUMS.txt",
+                    allowLoopbackHttp = true,
+                ),
+            )
+
+            // 1. Plan A split tag (`packs-v0.9.0`) resolves immediately on attempt 1.
+            val packsFetch = VoicePackDownloader.fetchManifestWithFailover(
+                endpoints = endpoints,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1_000_900L,
+                expectedAbi = "arm64-v8a",
+                installedCertSha256 = certSha,
+            )
+            assertEquals("$base/download/packs-v0.9.0", packsFetch.endpoint.baseUrl)
+            assertEquals(1, packsFetch.attemptedHosts.size)
+
+            // 2. Legacy release where assets live only on `v0.9.0` seamlessly falls back after 404.
+            serveOnPacksTag.set(false)
+            val legacyFetch = VoicePackDownloader.fetchManifestWithFailover(
+                endpoints = endpoints,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1_000_900L,
+                expectedAbi = "arm64-v8a",
+                installedCertSha256 = certSha,
+            )
+            assertEquals("$base/download/v0.9.0", legacyFetch.endpoint.baseUrl)
+            assertEquals(2, legacyFetch.attemptedHosts.size)
+
+            val apkSources = VoicePackCatalog.resolveApkDownloadSources(
+                winningEndpoint = legacyFetch.endpoint,
+                manifest = legacyFetch.manifest,
+                allEndpoints = endpoints,
+                allowLoopbackHttp = true,
+            )
+            val destApk = File(tmpDir, apkName)
+            val dl = VoicePackDownloader.downloadVerifiedFileWithFailover(
+                sources = apkSources,
+                destFile = destApk,
+                expectedSha256 = expectedSha,
+                expectedSizeBytes = payload.size.toLong(),
+            )
+            assertEquals(expectedSha, dl.sha256)
+            assertEquals("$base/download/v0.9.0/$apkName", dl.url)
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            serverThread.join(1_000L)
+            tmpDir.deleteRecursively()
+        }
     }
 }

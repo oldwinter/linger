@@ -10,6 +10,8 @@ import {
   DEFAULT_CHANGELOG_SOURCE,
   buildChangelogFeed,
   compareSemver,
+  renderLingerXReleaseNotes,
+  renderPacksReleaseNotes,
   renderReleaseNotes,
   validateChangelogData,
   type ChangelogSourceFile,
@@ -215,5 +217,143 @@ describe("scripts/ci/changelog.mjs", () => {
     });
     expect(preNotes).toContain("Prerelease");
     expect(preNotes).toContain("Faster page refresh");
+  });
+
+  it("renders LingerX Plan A hybrid release notes and companion packs notes with split download URLs", () => {
+    const dir = makeTempDir();
+    const src = path.join(dir, "releases.json");
+    const prList = path.join(dir, "prs.txt");
+    const outNotes = path.join(dir, "RELEASE_NOTES.md");
+    const outPacks = path.join(dir, "PACKS_NOTES.md");
+    writeFileSync(src, JSON.stringify(sampleData, null, 2));
+    writeFileSync(
+      prList,
+      "- feat(web): instant refresh (#1501)\n- fix(desktop): copy feedback (#1502)\n",
+    );
+
+    const cliNotes = spawnSync(
+      process.execPath,
+      [
+        scriptPath,
+        "render-notes",
+        "--file",
+        src,
+        "--version",
+        "0.2.2",
+        "--format",
+        "lingerx",
+        "--repo",
+        "oldwinter/linger",
+        "--tag",
+        "v0.2.2",
+        "--packs-tag",
+        "packs-v0.2.2",
+        "--previous-tag",
+        "v0.2.1",
+        "--sha",
+        "a98bf48746973357ea84b351d56b9c36eef55431",
+        "--pr-list-file",
+        prList,
+        "--out",
+        outNotes,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(cliNotes.status).toBe(0);
+    const notes = readFileSync(outNotes, "utf8");
+
+    // Core 4-platform download links point exclusively to main v0.2.2 release.
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/v0.2.2/LingerX-0.2.2-macos-arm64.dmg",
+    );
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/v0.2.2/LingerX-0.2.2-windows-x64-setup.exe",
+    );
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/v0.2.2/LingerX-0.2.2-windows-x64-portable.zip",
+    );
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/v0.2.2/LingerX-0.2.2-linux-x64.tar.gz",
+    );
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/v0.2.2/LingerX-0.2.2-android-arm64.apk",
+    );
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/v0.2.2/SHA256SUMS.txt",
+    );
+
+    // Web installers & offline-full links live inside <details> and point to packs-v0.2.2.
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/packs-v0.2.2/LingerX-Installer-0.2.2-macos-arm64.dmg",
+    );
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/packs-v0.2.2/LingerX-0.2.2-macos-arm64-offline-full.dmg",
+    );
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/packs-v0.2.2/LingerX-0.2.2-android-arm64-offline-full.apk",
+    );
+    expect(notes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/packs-v0.2.2/SHA256SUMS.txt",
+    );
+
+    // English notes and PR list are collapsed inside <details>, never uncollapsed at top.
+    expect(notes).toContain("<summary>English Release Notes</summary>");
+    expect(notes).toContain("Faster page refresh");
+    expect(notes).toContain("Full PR List (2)</summary>");
+    expect(notes).toContain("feat(web): instant refresh (#1501)");
+    expect(notes).toContain(
+      "**Full Changelog**: https://github.com/oldwinter/linger/compare/v0.2.1...v0.2.2",
+    );
+    expect(notes).toContain("`a98bf487`");
+    expect(notes).not.toContain("simplexai-labs/linger");
+
+    // Fallback rendering when version has no entry in releases.json still yields valid Plan A layout.
+    const fallback = renderLingerXReleaseNotes(sampleData, {
+      version: "0.9.0",
+      prerelease: false,
+      fallbackSha: "deadbeef12345678",
+    });
+    expect(fallback).toContain("## \u2728 LingerX 0.9.0");
+    expect(fallback).toContain(
+      "/download/v0.9.0/LingerX-0.9.0-macos-arm64.dmg",
+    );
+    expect(fallback).toContain(
+      "/download/packs-v0.9.0/LingerX-Installer-0.9.0-macos-arm64.dmg",
+    );
+    expect(fallback).toContain("<summary>English Release Notes</summary>");
+
+    // Companion packs prerelease notes CLI.
+    const cliPacks = spawnSync(
+      process.execPath,
+      [
+        scriptPath,
+        "render-packs-notes",
+        "--version",
+        "0.9.0",
+        "--repo",
+        "oldwinter/linger",
+        "--tag",
+        "v0.9.0",
+        "--packs-tag",
+        "packs-v0.9.0",
+        "--sha",
+        "a98bf48746973357ea84b351d56b9c36eef55431",
+        "--out",
+        outPacks,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(cliPacks.status).toBe(0);
+    const packsNotes = readFileSync(outPacks, "utf8");
+    expect(packsNotes).toContain(
+      "https://github.com/oldwinter/linger/releases/tag/v0.9.0",
+    );
+    expect(packsNotes).toContain(
+      "https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/SHA256SUMS.txt",
+    );
+    expect(packsNotes).toContain("not marked as `Latest`");
+    expect(renderPacksReleaseNotes({ version: "0.9.0" })).toContain(
+      "LingerX-0.9.0-android-arm64-voice-pack.apk",
+    );
   });
 });

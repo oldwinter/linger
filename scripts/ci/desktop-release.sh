@@ -18,7 +18,12 @@ set -euo pipefail
 #   desktop-release.sh build <target>             fetch-native, fetch-kit, compile and package
 #   desktop-release.sh manifest <dir> <version>   write the signed update manifest
 #                                                 (manifest.json and .sig) into <dir>
+#   desktop-release.sh partition <staging> <main> <packs> <version>
+#                                                 split staged Plan A assets into
+#                                                 main (vX.Y.Z) and packs (packs-vX.Y.Z)
 #   desktop-release.sh checksums <dir> <version>  write <dir>/SHA256SUMS.txt
+#   desktop-release.sh checksums-packs <dir> <version>
+#                                                 write companion packs <dir>/SHA256SUMS.txt
 #   desktop-release.sh gitlab-upload <dir> <version>
 #                                                 upload <dir>'s files to a GitLab generic
 #                                                 package from a GitLab CI job (test builds only)
@@ -26,6 +31,9 @@ set -euo pipefail
 #                                                 create or update the GitHub Release of <tag>
 #                                                 in RELEASE_REPO with <dir>'s files (gh);
 #                                                 stable releases are created as drafts
+#   desktop-release.sh github-packs-release <dir> <packs-tag> <version>
+#                                                 create or update the companion prerelease
+#                                                 packs-v<version> (never Latest) in RELEASE_REPO
 #   desktop-release.sh publish <tag> [--notes-file <file>]
 #                                                 attach release notes (auto-rendered from
 #                                                 docs/changelog/releases.json when --notes-file
@@ -107,7 +115,8 @@ die() {
 
 usage() {
   echo "Usage: $0 version <tag> | fetch-native|fetch-kit|compile|package|build <target>" \
-    "| manifest|checksums <dir> <version> | github-release <dir> <tag> <version>" \
+    "| manifest|checksums|checksums-packs <dir> <version> | partition <staging> <main> <packs> <version>" \
+    "| github-release <dir> <tag> <version> | github-packs-release <dir> <packs-tag> <version>" \
     "| publish <tag> --notes-file <file> | gitlab-upload <dir> <version>" >&2
   exit 2
 }
@@ -641,9 +650,13 @@ required_installers='macos-arm64.dmg linux-x64.tar.gz windows-x64-setup.exe'
 # from the release of the version it names. Without the key the release goes
 # out without them, and no installed app is offered it.
 cmd_manifest() {
-  local dir="${1:-}" version="${2:-}" entry target suffix packages=() unsigned_dry_run=false
+  local dir="${1:-}" version="${2:-}" entry target suffix packages=() unsigned_dry_run=false packs_tag="${DESKTOP_PACKS_TAG:-}"
   [[ -d "$dir" ]] || die "manifest needs the folder holding the release files"
   [[ "$version" =~ $version_pattern ]] || die "manifest needs the release version"
+  if [[ -n "$packs_tag" ]]; then
+    [[ "$packs_tag" =~ ^packs-[A-Za-z0-9._-]+$ ]] ||
+      die "DESKTOP_PACKS_TAG must look like packs-${tag_prefix}<version>, not $packs_tag"
+  fi
   rm -f "$dir/manifest.json" "$dir/manifest.json.sig"
   if [[ "${DESKTOP_REQUIRE_UPDATE_KEY:-}" == true && "${DESKTOP_DRY_RUN_UNSIGNED_MANIFEST:-false}" == true ]]; then
     die "DESKTOP_DRY_RUN_UNSIGNED_MANIFEST cannot be combined with DESKTOP_REQUIRE_UPDATE_KEY=true"
@@ -670,19 +683,34 @@ cmd_manifest() {
   for entry in $optional_update_packages; do
     target="${entry%%:*}"
     suffix="${entry#*:}"
+    # In Plan A split mode (`DESKTOP_PACKS_TAG=packs-vX.Y.Z`), `.tar.zst` archives
+    # live on the companion `packs-vX.Y.Z` prerelease rather than `vX.Y.Z`.
+    # Omit `*-zst` keys from `packages` so shipped v0.6.0-v0.8.0 auto-updaters
+    # (which ignore `url` and always construct `download/vX.Y.Z/<file>`) cleanly
+    # use the `.tar.gz` entries on `vX.Y.Z` with zero 404s, while `components[core]`
+    # advertises `download/packs-vX.Y.Z/*.tar.zst` for Web Installer and v0.9.0+ updaters.
+    if [[ -n "$packs_tag" && "$target" == *-zst ]]; then
+      continue
+    fi
     if [[ -f "$dir/$app_name-$version-$suffix" ]]; then
       packages+=("$target" "$app_name-$version-$suffix")
     fi
   done
   # The key file is read only here; the built-in public key decides whether
   # installed apps would accept the signature.
-  node - "$dir" "$version" "${DESKTOP_UPDATE_KEY:-}" "$desktop/src/main/update-manifest.ts" "$app_name" "$tag_prefix" "$desktop/scripts/optional-packs-catalog.mjs" "$unsigned_dry_run" "${packages[@]}" <<'NODE' ||
+  node - "$dir" "$version" "${DESKTOP_UPDATE_KEY:-}" "$desktop/src/main/update-manifest.ts" "$app_name" "$tag_prefix" "$desktop/scripts/optional-packs-catalog.mjs" "$unsigned_dry_run" "$packs_tag" "${packages[@]}" <<'NODE' ||
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
-const [dir, version, keyFile, source, appName, tagPrefix, catalogPath, unsignedDryRunRaw, ...pairs] = process.argv.slice(2);
+const [dir, version, keyFile, source, appName, tagPrefix, catalogPath, unsignedDryRunRaw, packsTag, ...pairs] = process.argv.slice(2);
 const unsignedDryRun = unsignedDryRunRaw === "true";
+const mainTag = `${tagPrefix}${version}`;
+const packsReleaseTag = packsTag || mainTag;
+const CORE_ZST_FILES = {
+  "darwin-arm64": `${appName}-${version}-macos-arm64.app.tar.zst`,
+  "linux-x64": `${appName}-${version}-linux-x64.tar.zst`,
+};
 const FALLBACK_CATALOG = {
   voice: {
     id: "voice",
@@ -757,7 +785,7 @@ async function loadCatalog() {
       const fullPath = path.join(dir, fileName);
       if (!fs.existsSync(fullPath)) continue;
       targetMap[target] = {
-        url: `download/${tagPrefix}${version}/${fileName}`,
+        url: `download/${packsReleaseTag}/${fileName}`,
         sizeBytes: fs.statSync(fullPath).size,
         sha256: await sha256Stream(fullPath),
         format: "tar.zst",
@@ -782,6 +810,18 @@ async function loadCatalog() {
   if (optionalComponents.length > 0) {
     const coreTargets = {};
     for (const target of CORE_TARGETS) {
+      const zstFile = CORE_ZST_FILES[target];
+      const zstPath = zstFile ? path.join(dir, zstFile) : null;
+      if (zstFile && zstPath && fs.existsSync(zstPath)) {
+        coreTargets[target] = {
+          url: `download/${packsReleaseTag}/${zstFile}`,
+          sizeBytes: fs.statSync(zstPath).size,
+          sha256: await sha256Stream(zstPath),
+          format: "tar.zst",
+          extractTo: ".",
+        };
+        continue;
+      }
       const candidates = target.startsWith("win32-")
         ? [`${target}-zst`, `${target}-archive`, target]
         : [`${target}-zst`, target];
@@ -789,7 +829,7 @@ async function loadCatalog() {
       if (!chosenKey) continue;
       const pkg = packages[chosenKey];
       coreTargets[target] = {
-        url: `download/${tagPrefix}${version}/${pkg.file}`,
+        url: `download/${mainTag}/${pkg.file}`,
         sizeBytes: pkg.size,
         sha256: pkg.sha256,
         format: inferFormat(pkg.file),
@@ -840,6 +880,93 @@ NODE
     die "could not write the update manifest"
 }
 
+# Plan A release partitioning: splits the 24 staged deliverables + metadata into
+# two clean directories:
+#   - <main_dir>  (vX.Y.Z): 6 core binaries + manifest.json + optional .sig + changelog.json
+#   - <packs_dir> (packs-vX.Y.Z): 18 auxiliary deliverables (web installers,
+#     offline-full installers, optional capability packs, .tar.zst core archives,
+#     and Android voice pack split + manifest).
+cmd_partition() {
+  local staging="${1:-}" main_dir="${2:-}" packs_dir="${3:-}" version="${4:-}"
+  local main_required=() main_optional=() packs_required=() missing=() unexpected=() file base known
+  [[ -d "$staging" ]] || die "partition needs the staging folder holding all release files"
+  [[ -n "$main_dir" && -n "$packs_dir" ]] || die "partition needs <main_dir> and <packs_dir>"
+  [[ "$version" =~ $version_pattern ]] || die "partition needs the release version"
+  main_required=(
+    "$app_name-$version-macos-arm64.dmg"
+    "$app_name-$version-macos-arm64.app.tar.gz"
+    "$app_name-$version-windows-x64-setup.exe"
+    "$app_name-$version-windows-x64-portable.zip"
+    "$app_name-$version-linux-x64.tar.gz"
+    "$app_name-$version-android-arm64.apk"
+  )
+  main_optional=(
+    "manifest.json"
+    "manifest.json.sig"
+    "changelog.json"
+  )
+  packs_required=(
+    "$app_name-Installer-$version-macos-arm64.dmg"
+    "$app_name-Installer-$version-windows-x64.exe"
+    "$app_name-Installer-$version-linux-x64"
+    "$app_name-$version-macos-arm64-offline-full.dmg"
+    "$app_name-$version-windows-x64-offline-full-setup.exe"
+    "$app_name-$version-linux-x64-offline-full.tar.zst"
+    "$app_name-$version-android-arm64-offline-full.apk"
+    "$app_name-$version-optional-voice-darwin-arm64.tar.zst"
+    "$app_name-$version-optional-voice-linux-x64.tar.zst"
+    "$app_name-$version-optional-voice-win32-x64.tar.zst"
+    "$app_name-$version-optional-computer-use-darwin-arm64.tar.zst"
+    "$app_name-$version-optional-computer-use-linux-x64.tar.zst"
+    "$app_name-$version-optional-computer-use-win32-x64.tar.zst"
+    "$app_name-$version-optional-windows-shell-win32-x64.tar.zst"
+    "$app_name-$version-macos-arm64.app.tar.zst"
+    "$app_name-$version-linux-x64.tar.zst"
+    "$app_name-$version-android-arm64-voice-pack.apk"
+    "voice-pack-manifest-arm64-v8a.json"
+  )
+  for file in "${main_required[@]}" "${packs_required[@]}"; do
+    if [[ ! -s "$staging/$file" ]]; then
+      missing+=("$file")
+    fi
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    die "partition missing required staged deliverables: ${missing[*]}"
+  fi
+  for file in "$staging"/*; do
+    [[ -f "$file" ]] || continue
+    base="$(basename "$file")"
+    [[ "$base" == "SHA256SUMS.txt" ]] && continue
+    known=false
+    for item in "${main_required[@]}" "${main_optional[@]}" "${packs_required[@]}"; do
+      if [[ "$base" == "$item" ]]; then
+        known=true
+        break
+      fi
+    done
+    if [[ "$known" != true ]]; then
+      unexpected+=("$base")
+    fi
+  done
+  if [[ ${#unexpected[@]} -gt 0 ]]; then
+    die "partition encountered unclassified staged files: ${unexpected[*]}"
+  fi
+  rm -rf "$main_dir" "$packs_dir"
+  mkdir -p "$main_dir" "$packs_dir"
+  for file in "${main_required[@]}"; do
+    cp -p "$staging/$file" "$main_dir/$file"
+  done
+  for file in "${main_optional[@]}"; do
+    if [[ -f "$staging/$file" ]]; then
+      cp -p "$staging/$file" "$main_dir/$file"
+    fi
+  done
+  for file in "${packs_required[@]}"; do
+    cp -p "$staging/$file" "$packs_dir/$file"
+  done
+  echo "desktop-release: partitioned ${version} into main ($(find "$main_dir" -maxdepth 1 -type f | wc -l | tr -d ' ') files) and packs ($(find "$packs_dir" -maxdepth 1 -type f | wc -l | tr -d ' ') files)"
+}
+
 # Every release ships the three installers; SHA256SUMS.txt covers each file
 # of the version, extra ones such as the portable zip, app archives, optional
 # capability packs, web installers, Android voice pack metadata, and the update
@@ -854,6 +981,24 @@ cmd_checksums() {
   while IFS= read -r file; do
     files+=("$(basename "$file")")
   done < <(find "$dir" -maxdepth 1 -type f \( -name "$app_name-$version-*" -o -name "$app_name-Installer-$version-*" -o -name "voice-pack-manifest-*.json" -o -name manifest.json -o -name manifest.json.sig -o -name changelog.json \) | LC_ALL=C sort)
+  : >"$dir/SHA256SUMS.txt.part"
+  for file in "${files[@]}"; do
+    printf '%s  %s\n' "$(sha256_of "$dir/$file")" "$file" >>"$dir/SHA256SUMS.txt.part"
+  done
+  mv "$dir/SHA256SUMS.txt.part" "$dir/SHA256SUMS.txt"
+  cat "$dir/SHA256SUMS.txt"
+}
+
+# Companion packs prerelease (packs-vX.Y.Z) ships its own isolated SHA256SUMS.txt
+# covering only the auxiliary assets present in <dir>.
+cmd_checksums_packs() {
+  local dir="${1:-}" version="${2:-}" file files=()
+  [[ -d "$dir" ]] || die "checksums-packs needs the folder holding the companion packs files"
+  [[ "$version" =~ $version_pattern ]] || die "checksums-packs needs the release version"
+  while IFS= read -r file; do
+    files+=("$(basename "$file")")
+  done < <(find "$dir" -maxdepth 1 -type f \( -name "$app_name-$version-*" -o -name "$app_name-Installer-$version-*" -o -name "voice-pack-manifest-*.json" \) | LC_ALL=C sort)
+  [[ ${#files[@]} -gt 0 ]] || die "checksums-packs found no companion files for $version in $dir"
   : >"$dir/SHA256SUMS.txt.part"
   for file in "${files[@]}"; do
     printf '%s  %s\n' "$(sha256_of "$dir/$file")" "$file" >>"$dir/SHA256SUMS.txt.part"
@@ -895,7 +1040,7 @@ cmd_gitlab_upload() {
 # only a release in the workflow's own repository is tied to GITHUB_SHA; in
 # another one gh creates the tag at that repository's default branch.
 cmd_github_release() {
-  local dir="${1:-}" tag="${2:-}" version="${3:-}" repo notes flags=()
+  local dir="${1:-}" tag="${2:-}" version="${3:-}" repo notes notes_file="${RELEASE_NOTES_FILE:-}" flags=() notes_args=()
   [[ "${RELEASE_DRY_RUN:-false}" != "true" ]] ||
     die "refusing to create or update a GitHub Release when RELEASE_DRY_RUN=true"
   [[ -d "$dir" && "$tag" == "${tag_prefix}${version}" && "$version" =~ $version_pattern ]] ||
@@ -910,24 +1055,40 @@ cmd_github_release() {
     die "publishing to $repo from ${GITHUB_REPOSITORY:-this repository} needs the LINGER_RELEASE_TOKEN secret: a token with contents write access to $repo (docs/desktop-release.md)"
   fi
   command -v gh >/dev/null || die "github-release needs the GitHub CLI (gh)"
-  notes="$app_name $version. Verify downloads against SHA256SUMS.txt."
+  if [[ -n "$notes_file" ]]; then
+    [[ -f "$notes_file" ]] || die "RELEASE_NOTES_FILE does not exist: $notes_file"
+    grep -q '[^[:space:]]' "$notes_file" || die "RELEASE_NOTES_FILE is empty: $notes_file"
+    notes_args=(--notes-file "$notes_file")
+  else
+    notes="$app_name $version. Verify downloads against SHA256SUMS.txt."
+    if [[ "$repo" == "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_SHA:-}" ]]; then
+      notes="$app_name $version, built from $GITHUB_SHA. Verify downloads against SHA256SUMS.txt."
+    fi
+    if [[ "$version" == *-* ]]; then
+      notes="**Prerelease** for testing, not for general use. $notes"
+    fi
+    notes_args=(--notes "$notes")
+  fi
   if [[ "$repo" == "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_SHA:-}" ]]; then
-    notes="$app_name $version, built from $GITHUB_SHA. Verify downloads against SHA256SUMS.txt."
     flags+=(--target "$GITHUB_SHA")
   fi
   if [[ "$version" == *-* ]]; then
-    notes="**Prerelease** for testing, not for general use. $notes"
     flags+=(--prerelease)
   elif [[ "${RELEASE_DRAFT:-false}" == true ]]; then
     flags+=(--draft)
+  elif [[ -n "$notes_file" ]]; then
+    flags+=(--latest)
   else
     flags+=(--latest --generate-notes)
   fi
   if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
     gh release upload "$tag" "$dir"/* --repo "$repo" --clobber
+    if [[ -n "$notes_file" ]]; then
+      gh release edit "$tag" --repo "$repo" --title "$app_name $version" --notes-file "$notes_file"
+    fi
     echo "desktop-release: updated the $tag release of $repo"
   else
-    gh release create "$tag" "$dir"/* --repo "$repo" --title "$app_name $version" --notes "$notes" "${flags[@]}"
+    gh release create "$tag" "$dir"/* --repo "$repo" --title "$app_name $version" "${notes_args[@]}" ${flags[@]+"${flags[@]}"}
     if [[ "$version" == *-* ]]; then
       echo "desktop-release: created the $tag prerelease of $repo"
     elif [[ "${RELEASE_DRAFT:-false}" == true ]]; then
@@ -937,6 +1098,49 @@ cmd_github_release() {
     fi
   fi
   echo "desktop-release: https://github.com/$repo/releases/tag/$tag"
+}
+
+# Publishes the Plan A companion prerelease (`packs-vX.Y.Z`, always marked
+# `--prerelease --latest=false` so it never occupies Latest and never triggers
+# minor-release video webhooks matching `^v\d+\.\d+\.0$`).
+cmd_github_packs_release() {
+  local dir="${1:-}" packs_tag="${2:-}" version="${3:-}" repo notes notes_file="${RELEASE_NOTES_FILE:-}" flags=() notes_args=() title
+  [[ "${RELEASE_DRY_RUN:-false}" != "true" ]] ||
+    die "refusing to create or update a GitHub Packs Release when RELEASE_DRY_RUN=true"
+  [[ -d "$dir" && "$packs_tag" == "packs-${tag_prefix}${version}" && "$version" =~ $version_pattern ]] ||
+    die "github-packs-release needs the folder of packs files, a packs-${tag_prefix}<version> tag and its version"
+  [[ -f "$dir/SHA256SUMS.txt" ]] || die "run '$0 checksums-packs $dir $version' first"
+  repo="${RELEASE_REPO:-$default_release_repo}"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "RELEASE_REPO must be owner/name, not $repo"
+  if [[ -z "${GH_TOKEN:-}" ]]; then
+    if [[ "$repo" == "${GITHUB_REPOSITORY:-}" ]]; then
+      die "GH_TOKEN is not set; the workflow passes GITHUB_TOKEN"
+    fi
+    die "publishing to $repo from ${GITHUB_REPOSITORY:-this repository} needs the LINGER_RELEASE_TOKEN secret: a token with contents write access to $repo (docs/desktop-release.md)"
+  fi
+  command -v gh >/dev/null || die "github-packs-release needs the GitHub CLI (gh)"
+  title="$app_name $version Packs & Offline Installers"
+  if [[ -n "$notes_file" ]]; then
+    [[ -f "$notes_file" ]] || die "RELEASE_NOTES_FILE does not exist: $notes_file"
+    grep -q '[^[:space:]]' "$notes_file" || die "RELEASE_NOTES_FILE is empty: $notes_file"
+    notes_args=(--notes-file "$notes_file")
+  else
+    notes="Companion pre-release asset archive for ${tag_prefix}${version} (not Latest). Verify downloads against SHA256SUMS.txt."
+    notes_args=(--notes "$notes")
+  fi
+  if [[ "$repo" == "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_SHA:-}" ]]; then
+    flags+=(--target "$GITHUB_SHA")
+  fi
+  flags+=(--prerelease --latest=false)
+  if gh release view "$packs_tag" --repo "$repo" >/dev/null 2>&1; then
+    gh release upload "$packs_tag" "$dir"/* --repo "$repo" --clobber
+    gh release edit "$packs_tag" --repo "$repo" --title "$title" "${notes_args[@]}" --prerelease --latest=false
+    echo "desktop-release: updated the $packs_tag companion prerelease of $repo"
+  else
+    gh release create "$packs_tag" "$dir"/* --repo "$repo" --title "$title" "${notes_args[@]}" "${flags[@]}"
+    echo "desktop-release: created the $packs_tag companion prerelease of $repo"
+  fi
+  echo "desktop-release: https://github.com/$repo/releases/tag/$packs_tag"
 }
 
 generated_notes_file=""
@@ -967,24 +1171,29 @@ cmd_publish() {
     die "$tag does not hold a valid version"
   [[ "$version" != *-* ]] ||
     die "publish is for stable ${tag_prefix}<version> releases, not prereleases ($tag)"
+  repo="${RELEASE_REPO:-$default_release_repo}"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "RELEASE_REPO must be owner/name, not $repo"
   if [[ -z "$notes_file" ]]; then
     local changelog_script="$repo_root/scripts/ci/changelog.mjs"
     local changelog_source="${CHANGELOG_SOURCE:-$repo_root/docs/changelog/releases.json}"
+    local render_args=()
     [[ -f "$changelog_script" && -f "$changelog_source" ]] ||
       die "publish needs --notes-file <file> or docs/changelog/releases.json"
     node "$changelog_script" validate --file "$changelog_source" --require-version "$version" >/dev/null ||
       die "version $version is missing from $changelog_source; add it there or pass --notes-file <file>"
     generated_notes_file="$(mktemp)"
     trap cleanup_generated_notes EXIT
-    node "$changelog_script" render-notes --file "$changelog_source" --version "$version" --out "$generated_notes_file" >/dev/null
+    render_args=(--file "$changelog_source" --version "$version" --out "$generated_notes_file")
+    if [[ "$repo" == "$default_release_repo" && "$tag_prefix" == "v" ]]; then
+      render_args+=(--format lingerx --repo "$repo" --tag "$tag" --packs-tag "packs-$tag" --app-name "$app_name")
+    fi
+    node "$changelog_script" render-notes "${render_args[@]}" >/dev/null
     notes_file="$generated_notes_file"
   fi
   [[ -f "$notes_file" ]] ||
     die "publish needs an existing --notes-file <file>"
   grep -q '[^[:space:]]' "$notes_file" ||
     die "release notes file is empty: $notes_file"
-  repo="${RELEASE_REPO:-$default_release_repo}"
-  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "RELEASE_REPO must be owner/name, not $repo"
   command -v gh >/dev/null || die "publish needs the GitHub CLI (gh)"
 
   assets="$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')" ||
@@ -1026,9 +1235,12 @@ case "$command" in
   package) cmd_package "$@" ;;
   build) cmd_build "$@" ;;
   manifest) cmd_manifest "$@" ;;
+  partition) cmd_partition "$@" ;;
   checksums) cmd_checksums "$@" ;;
+  checksums-packs) cmd_checksums_packs "$@" ;;
   gitlab-upload) cmd_gitlab_upload "$@" ;;
   github-release) cmd_github_release "$@" ;;
+  github-packs-release) cmd_github_packs_release "$@" ;;
   publish) cmd_publish "$@" ;;
   *) usage ;;
 esac

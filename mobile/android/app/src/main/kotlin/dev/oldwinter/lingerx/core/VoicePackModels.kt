@@ -376,9 +376,10 @@ object VoicePackCatalog {
      * - When [customBaseUrl] (`BuildConfig.VOICE_PACK_BASE_URL` or debug override) is set,
      *   it strictly keeps priority 0 and never leaks traffic to built-in public mirrors;
      *   optional explicit [mirrorBaseUrls] still append as validated failover candidates.
-     * - Otherwise constructs the version-pinned GitHub Releases URL for `v<versionName>`,
-     *   combines it with configured [mirrorBaseUrls] and [DEFAULT_GITHUB_MIRROR_TEMPLATES],
-     *   and orders candidates by [region] (`CN` vs `GLOBAL`).
+     * - Otherwise constructs version-pinned GitHub Releases URLs preferring the Plan A companion
+     *   tag `packs-v<versionName>` first and falling back to legacy `v<versionName>`,
+     *   combines each with configured [mirrorBaseUrls] and [DEFAULT_GITHUB_MIRROR_TEMPLATES],
+     *   and orders each tier's candidates by [region] (`CN` vs `GLOBAL`).
      */
     fun resolveEndpointCandidates(
         repo: String,
@@ -392,9 +393,9 @@ object VoicePackCatalog {
     ): List<VoicePackEndpoints> {
         val cleanAbi = abi.trim().lowercase(Locale.ROOT)
         val cleanRepo = repo.trim().trim('/').ifEmpty { "oldwinter/linger" }
-        val tag = normalizeReleaseTag(versionName)
-        val cleanVersion = tag.removePrefix("v")
-        val canonicalGithubBase = "https://github.com/$cleanRepo/releases/download/$tag"
+        val legacyTag = normalizeReleaseTag(versionName)
+        val packsTag = normalizePacksReleaseTag(versionName)
+        val cleanVersion = legacyTag.removePrefix("v")
 
         fun toEndpoint(baseUrl: String): VoicePackEndpoints {
             val trimmed = baseUrl.trim().trimEnd('/')
@@ -409,7 +410,7 @@ object VoicePackCatalog {
             )
         }
 
-        fun expandMirrorSpec(spec: String): String {
+        fun expandMirrorSpec(spec: String, tag: String, canonicalGithubBase: String): String {
             val trimmed = spec.trim()
             if (trimmed.startsWith("proxy:", ignoreCase = true)) {
                 val prefix = trimmed.substringAfter(':').trim().trimEnd('/')
@@ -432,13 +433,16 @@ object VoicePackCatalog {
             return trimmed.trimEnd('/')
         }
 
+        val packsGithubBase = "https://github.com/$cleanRepo/releases/download/$packsTag"
+        val legacyGithubBase = "https://github.com/$cleanRepo/releases/download/$legacyTag"
+
         val customTrimmed = customBaseUrl.trim().trimEnd('/')
         if (customTrimmed.isNotEmpty()) {
             val primary = toEndpoint(customTrimmed)
             val seen = linkedSetOf(primary.baseUrl)
             val extras = mutableListOf<VoicePackEndpoints>()
             for (rawMirror in mirrorBaseUrls) {
-                val expanded = expandMirrorSpec(rawMirror)
+                val expanded = expandMirrorSpec(rawMirror, packsTag, packsGithubBase)
                 if (expanded.isEmpty() || expanded in seen) continue
                 val ep = runCatching { toEndpoint(expanded) }.getOrNull() ?: continue
                 seen.add(ep.baseUrl)
@@ -447,30 +451,41 @@ object VoicePackCatalog {
             return listOf(primary) + orderByRegion(region, extras)
         }
 
-        val seen = linkedSetOf<String>()
-        val candidates = mutableListOf<VoicePackEndpoints>()
-        fun addValidated(rawBase: String, failClosed: Boolean) {
-            val expanded = expandMirrorSpec(rawBase)
-            if (expanded.isEmpty() || expanded in seen) return
-            val ep = if (failClosed) {
-                toEndpoint(expanded)
-            } else {
-                runCatching { toEndpoint(expanded) }.getOrNull() ?: return
+        fun buildTagCandidates(tag: String, canonicalGithubBase: String): List<VoicePackEndpoints> {
+            val tierSeen = linkedSetOf<String>()
+            val tier = mutableListOf<VoicePackEndpoints>()
+            fun addValidated(rawBase: String, failClosed: Boolean) {
+                val expanded = expandMirrorSpec(rawBase, tag, canonicalGithubBase)
+                if (expanded.isEmpty() || expanded in tierSeen) return
+                val ep = if (failClosed) {
+                    toEndpoint(expanded)
+                } else {
+                    runCatching { toEndpoint(expanded) }.getOrNull() ?: return
+                }
+                tierSeen.add(ep.baseUrl)
+                tier.add(ep)
             }
-            seen.add(ep.baseUrl)
-            candidates.add(ep)
+
+            addValidated(canonicalGithubBase, failClosed = true)
+            for (rawMirror in mirrorBaseUrls) {
+                addValidated(rawMirror, failClosed = false)
+            }
+            if (includeBuiltInMirrors) {
+                for (tpl in DEFAULT_GITHUB_MIRROR_TEMPLATES) {
+                    addValidated(tpl, failClosed = false)
+                }
+            }
+            return orderByRegion(region, tier)
         }
 
-        addValidated(canonicalGithubBase, failClosed = true)
-        for (rawMirror in mirrorBaseUrls) {
-            addValidated(rawMirror, failClosed = false)
-        }
-        if (includeBuiltInMirrors) {
-            for (tpl in DEFAULT_GITHUB_MIRROR_TEMPLATES) {
-                addValidated(tpl, failClosed = false)
+        val combinedSeen = linkedSetOf<String>()
+        val combined = mutableListOf<VoicePackEndpoints>()
+        for (ep in buildTagCandidates(packsTag, packsGithubBase) + buildTagCandidates(legacyTag, legacyGithubBase)) {
+            if (combinedSeen.add(ep.baseUrl)) {
+                combined.add(ep)
             }
         }
-        return orderByRegion(region, candidates)
+        return combined
     }
 
     /**
@@ -551,9 +566,16 @@ object VoicePackCatalog {
     }
 
     fun normalizeReleaseTag(versionName: String): String {
-        val trimmed = versionName.trim().removePrefix("v").removePrefix("V")
+        val trimmed = versionName.trim()
+            .removePrefix("packs-")
+            .removePrefix("PACKS-")
+            .removePrefix("v")
+            .removePrefix("V")
         return if (trimmed.isEmpty()) "v0.1.0" else "v$trimmed"
     }
+
+    fun normalizePacksReleaseTag(versionName: String): String =
+        "packs-${normalizeReleaseTag(versionName)}"
 
     /**
      * Enforces strict HTTPS URLs without embedded credentials or control characters.

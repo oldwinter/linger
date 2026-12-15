@@ -687,3 +687,199 @@ func TestIsRestrictedAddrAndHostIPv6AndMetadataParity(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanACrossTagManifestResolutionAndDirectURL(t *testing.T) {
+	pubPEM, priv := generateTestKeypair(t)
+	shaGz := strings.Repeat("a", 64)
+	shaZst := strings.Repeat("b", 64)
+	shaWin := strings.Repeat("c", 64)
+	shaVoice := strings.Repeat("d", 64)
+	shaCua := strings.Repeat("e", 64)
+	shaShell := strings.Repeat("f", 64)
+	optFalse := false
+	optTrue := true
+
+	// Plan A manifest: `packages` contains ONLY assets hosted on `v0.9.0`
+	// (no `*-zst` keys so older v0.6.0-v0.8.0 desktop updaters fall back to `.tar.gz`),
+	// while `components[]` points macOS/Linux core `.tar.zst` and optional packs to `packs-v0.9.0`.
+	doc := ManifestV2{
+		Schema:  2,
+		Version: "0.9.0",
+		Packages: map[string]PackageV2{
+			"darwin-arm64": {
+				File:   "LingerX-0.9.0-macos-arm64.app.tar.gz",
+				SHA256: shaGz,
+				Size:   200_000_000,
+			},
+			"linux-x64": {
+				File:   "LingerX-0.9.0-linux-x64.tar.gz",
+				SHA256: shaGz,
+				Size:   190_000_000,
+			},
+			"win32-x64": {
+				File:   "LingerX-0.9.0-windows-x64-setup.exe",
+				SHA256: shaWin,
+				Size:   210_000_000,
+			},
+			"win32-x64-archive": {
+				File:   "LingerX-0.9.0-windows-x64-portable.zip",
+				SHA256: shaWin,
+				Size:   220_000_000,
+			},
+		},
+		Components: []ComponentSpec{
+			{
+				ID:              "core",
+				Label:           "LingerX Core",
+				Mode:            ModeSimple,
+				Required:        true,
+				DefaultSelected: &optTrue,
+				ExtractTo:       ".",
+				Targets: map[string]ComponentTarget{
+					"darwin-arm64": {
+						URL:       "download/packs-v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.zst",
+						SizeBytes: 140_000_000,
+						SHA256:    shaZst,
+						Format:    "tar.zst",
+						ExtractTo: ".",
+					},
+					"linux-x64": {
+						URL:       "download/packs-v0.9.0/LingerX-0.9.0-linux-x64.tar.zst",
+						SizeBytes: 130_000_000,
+						SHA256:    shaZst,
+						Format:    "tar.zst",
+						ExtractTo: ".",
+					},
+					"win32-x64": {
+						URL:       "download/v0.9.0/LingerX-0.9.0-windows-x64-portable.zip",
+						SizeBytes: 220_000_000,
+						SHA256:    shaWin,
+						Format:    "zip",
+						ExtractTo: ".",
+					},
+				},
+			},
+			{
+				ID:              "voice",
+				Label:           "Voice Calls & Meeting Recorder",
+				Mode:            ModeExpert,
+				Required:        false,
+				DefaultSelected: &optFalse,
+				ExtractTo:       "extensions/voice",
+				Targets: map[string]ComponentTarget{
+					"darwin-arm64": {
+						URL:       "download/packs-v0.9.0/LingerX-0.9.0-optional-voice-darwin-arm64.tar.zst",
+						SizeBytes: 20_000_000,
+						SHA256:    shaVoice,
+						Format:    "tar.zst",
+						ExtractTo: "extensions/voice",
+					},
+					"win32-x64": {
+						URL:       "download/packs-v0.9.0/LingerX-0.9.0-optional-voice-win32-x64.tar.zst",
+						SizeBytes: 20_000_000,
+						SHA256:    shaVoice,
+						Format:    "tar.zst",
+						ExtractTo: "extensions/voice",
+					},
+				},
+			},
+			{
+				ID:              "computer-use",
+				Label:           "Computer-Use & Browser Agent",
+				Mode:            ModeExpert,
+				Required:        false,
+				DefaultSelected: &optFalse,
+				ExtractTo:       "extensions/computer-use",
+				Targets: map[string]ComponentTarget{
+					"darwin-arm64": {
+						URL:       "download/packs-v0.9.0/LingerX-0.9.0-optional-computer-use-darwin-arm64.tar.zst",
+						SizeBytes: 30_000_000,
+						SHA256:    shaCua,
+						Format:    "tar.zst",
+						ExtractTo: "extensions/computer-use",
+					},
+				},
+			},
+			{
+				ID:              "windows-shell",
+				Label:           "Windows Expert Shell Pack",
+				Mode:            ModeExpert,
+				Required:        false,
+				DefaultSelected: &optFalse,
+				ExtractTo:       "extensions/windows-shell",
+				Targets: map[string]ComponentTarget{
+					"win32-x64": {
+						URL:       "download/packs-v0.9.0/LingerX-0.9.0-optional-windows-shell-win32-x64.tar.zst",
+						SizeBytes: 40_000_000,
+						SHA256:    shaShell,
+						Format:    "tar.zst",
+						ExtractTo: "extensions/windows-shell",
+					},
+				},
+			},
+		},
+	}
+
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := VerifyAndParse(raw, signBytes(priv, raw), VerifyOptions{PublicKeyPEM: pubPEM})
+	if err != nil {
+		t.Fatalf("VerifyAndParse failed: %v", err)
+	}
+
+	// Direct --manifest-url pointing at a versioned tag recovers the `/releases/` feed root.
+	direct, err := ResolveDirectManifestURLs(
+		"https://github.com/oldwinter/linger/releases/download/v0.9.0/manifest.json",
+		"",
+		"",
+	)
+	if err != nil {
+		t.Fatalf("ResolveDirectManifestURLs failed: %v", err)
+	}
+	if direct.FeedBase != "https://github.com/oldwinter/linger/releases/" {
+		t.Fatalf("expected FeedBase https://github.com/oldwinter/linger/releases/, got %q", direct.FeedBase)
+	}
+
+	macAvailable, err := verified.AvailableComponents("darwin-arm64", direct.FeedBase, false)
+	if err != nil {
+		t.Fatalf("mac AvailableComponents failed: %v", err)
+	}
+	macExpert, err := SelectComponents(macAvailable, ModeExpert, nil)
+	if err != nil {
+		t.Fatalf("mac SelectComponents failed: %v", err)
+	}
+	if len(macExpert) != 3 {
+		t.Fatalf("expected 3 mac expert components, got %d", len(macExpert))
+	}
+	wantMacURLs := map[string]string{
+		"core":         "https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/LingerX-0.9.0-macos-arm64.app.tar.zst",
+		"voice":        "https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/LingerX-0.9.0-optional-voice-darwin-arm64.tar.zst",
+		"computer-use": "https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/LingerX-0.9.0-optional-computer-use-darwin-arm64.tar.zst",
+	}
+	for _, c := range macExpert {
+		if want := wantMacURLs[c.ID]; c.URL != want {
+			t.Fatalf("mac component %s URL = %q, want %q", c.ID, c.URL, want)
+		}
+	}
+
+	winAvailable, err := verified.AvailableComponents("win32-x64", direct.FeedBase, false)
+	if err != nil {
+		t.Fatalf("win AvailableComponents failed: %v", err)
+	}
+	winExpert, err := SelectComponents(winAvailable, ModeExpert, nil)
+	if err != nil {
+		t.Fatalf("win SelectComponents failed: %v", err)
+	}
+	wantWinURLs := map[string]string{
+		"core":          "https://github.com/oldwinter/linger/releases/download/v0.9.0/LingerX-0.9.0-windows-x64-portable.zip",
+		"voice":         "https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/LingerX-0.9.0-optional-voice-win32-x64.tar.zst",
+		"windows-shell": "https://github.com/oldwinter/linger/releases/download/packs-v0.9.0/LingerX-0.9.0-optional-windows-shell-win32-x64.tar.zst",
+	}
+	for _, c := range winExpert {
+		if want := wantWinURLs[c.ID]; c.URL != want {
+			t.Fatalf("win component %s URL = %q, want %q", c.ID, c.URL, want)
+		}
+	}
+}

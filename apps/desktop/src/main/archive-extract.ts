@@ -11,6 +11,7 @@ import {
 
 import {
   archivePackageFor,
+  isSafeReleaseDownloadPath,
   packageFor,
   type UpdateManifest,
   type UpdatePackage,
@@ -48,6 +49,37 @@ export function zstPackageFor(
     : undefined;
 }
 
+/**
+ * Extracts a cross-tag `.tar.zst` core update package from Plan A manifests'
+ * `components[id="core"].targets["<platform>-<arch>"]` (for example hosted on
+ * `packs-v<version>` while `packages` keeps `.tar.gz` on `v<version>` for
+ * older `v0.5.0`-`v0.8.0` auto-updaters).
+ */
+export function coreComponentZstPackageFor(
+  manifest: UpdateManifest,
+  platform: string,
+  arch: string,
+): UpdatePackage | undefined {
+  const components = manifest.components;
+  if (!components || components.length === 0) return undefined;
+  const core = components.find((entry) => entry.id === "core");
+  const targets = core?.targets;
+  const key = `${platform}-${arch}`;
+  if (!targets || !Object.hasOwn(targets, key)) return undefined;
+  const spec = targets[key];
+  if (!spec || !isSafeReleaseDownloadPath(spec.url)) return undefined;
+  const file = spec.url.slice(spec.url.lastIndexOf("/") + 1);
+  if (!file || (!isZstdTarArchive(file) && spec.format !== "tar.zst")) {
+    return undefined;
+  }
+  return {
+    file,
+    url: spec.url,
+    sha256: spec.sha256,
+    size: spec.sizeBytes,
+  };
+}
+
 export interface SelectedUpdatePackage {
   readonly selectedPkg: UpdatePackage | undefined;
   readonly archivePkg: UpdatePackage | undefined;
@@ -57,8 +89,10 @@ export interface SelectedUpdatePackage {
  * Selects the preferred update package for this install layout while preserving
  * full backward compatibility with legacy Schema 2 manifests:
  * - Windows setup installs prefer `win32-x64-archive` (portable zip) over `win32-x64`.
- * - macOS app bundles prefer `darwin-<arch>-zst` (`.app.tar.zst`) over `darwin-<arch>`.
- * - Download-only installs (Linux / portable Windows) prefer `<target>-zst` over `<target>`.
+ * - macOS app bundles prefer `darwin-<arch>-zst`, then Plan A `components[core]` `.tar.zst`,
+ *   falling back to `darwin-<arch>` (`.app.tar.gz`).
+ * - Download-only installs (Linux / portable Windows) prefer `<target>-zst`, then
+ *   Plan A `components[core]` `.tar.zst`, falling back to `<target>`.
  */
 export function selectUpdatePackage(
   manifest: UpdateManifest,
@@ -73,7 +107,10 @@ export function selectUpdatePackage(
     return { selectedPkg: archivePkg ?? basePkg, archivePkg };
   }
   return {
-    selectedPkg: zstPackageFor(manifest, platform, arch) ?? basePkg,
+    selectedPkg:
+      zstPackageFor(manifest, platform, arch) ??
+      coreComponentZstPackageFor(manifest, platform, arch) ??
+      basePkg,
     archivePkg: undefined,
   };
 }

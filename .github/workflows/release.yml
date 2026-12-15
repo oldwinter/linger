@@ -5,14 +5,20 @@ run-name: >-
   ${{ github.event_name == 'push' && github.ref_name || (inputs.dry_run && format('[dry-run] {0}', inputs.version || 'synthetic') || format('v{0}', inputs.version)) }}
 
 # Pushing a v<version> tag (or running manually) builds the LingerX Desktop
-# packages (macOS Apple silicon, Linux x64, Windows x64 + Windows smoke test)
-# and the LingerX Mobile Android ARM64 APK, signs the Desktop auto-update
-# manifest with DESKTOP_UPDATE_KEY_PEM, computes SHA256SUMS.txt, and publishes
-# the GitHub Release to RELEASE_REPO (this repository by default).
+# packages (macOS Apple silicon, Linux x64, Windows x64 + Windows smoke test),
+# Web Installers, and Android ARM64 APKs, signs the Desktop auto-update
+# manifest with DESKTOP_UPDATE_KEY_PEM, computes isolated SHA256SUMS.txt files,
+# and publishes Plan A split GitHub Releases to RELEASE_REPO:
+#   - `packs-v<version>` (prerelease, never Latest): auxiliary web installers,
+#     offline-full installers, optional capability packs, .tar.zst archives,
+#     Android voice pack split + manifest, and companion SHA256SUMS.txt.
+#   - `v<version>` (Latest for stable tags): 9-10 core user-facing installers
+#     and updater metadata (manifest.json, manifest.json.sig, changelog.json,
+#     SHA256SUMS.txt).
 # Manual workflow_dispatch defaults to dry_run=true, which runs every build,
-# packaging, smoke, and release-assembly verification step end-to-end while
-# strictly skipping GitHub Release creation/editing, tag pushes, and channel
-# promotion.
+# packaging, smoke, partitioning, and release-assembly verification step
+# end-to-end while strictly skipping GitHub Release creation/editing, tag
+# pushes, and channel promotion.
 on:
   push:
     tags: ["v*"]
@@ -943,14 +949,16 @@ jobs:
             fi
           done
           ls -lh release/
-      - name: Sign the Desktop update manifest
+      - name: Sign the Desktop update manifest and build changelog feed
         env:
           DESKTOP_UPDATE_KEY_PEM: ${{ secrets.DESKTOP_UPDATE_KEY_PEM }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
         shell: bash
         run: |
           set -euo pipefail
+          export DESKTOP_PACKS_TAG="packs-$RELEASE_TAG"
           if [ -n "$DESKTOP_UPDATE_KEY_PEM" ]; then
             umask 077
             key="$RUNNER_TEMP/update.pem"
@@ -960,19 +968,72 @@ jobs:
             export DESKTOP_REQUIRE_UPDATE_KEY="true"
             scripts/ci/desktop-release.sh manifest release "$RELEASE_VERSION"
           elif [ "$RELEASE_DRY_RUN" = "true" ]; then
-            echo "::notice::DESKTOP_UPDATE_KEY_PEM is not configured in dry-run; generating unsigned manifest.json to verify Schema 2 + zst + components[] parity."
+            echo "::notice::DESKTOP_UPDATE_KEY_PEM is not configured in dry-run; generating unsigned manifest.json to verify Plan A Schema 2 + cross-tag components[] parity."
             export DESKTOP_DRY_RUN_UNSIGNED_MANIFEST="true"
             scripts/ci/desktop-release.sh manifest release "$RELEASE_VERSION"
           else
             echo "::error::DESKTOP_UPDATE_KEY_PEM is required to sign manifest.json for a real release."
             exit 1
           fi
-      - name: Generate SHA256SUMS.txt
+          node scripts/ci/changelog.mjs build --version "$RELEASE_VERSION" --out release/changelog.json
+      - name: Partition Plan A assets and generate isolated SHA256SUMS.txt
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         shell: bash
-        run: scripts/ci/desktop-release.sh checksums release "$RELEASE_VERSION"
-      - name: Verify assembled manifest, checksums, and write summary
+        run: |
+          set -euo pipefail
+          scripts/ci/desktop-release.sh partition release release-main release-packs "$RELEASE_VERSION"
+          scripts/ci/desktop-release.sh checksums release-main "$RELEASE_VERSION"
+          scripts/ci/desktop-release.sh checksums-packs release-packs "$RELEASE_VERSION"
+      - name: Render Plan A release notes (main and companion packs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes_dir="$RUNNER_TEMP/release-notes"
+          mkdir -p "$notes_dir"
+          prev_tag="$(
+            gh release list --repo "$RELEASE_REPO" --limit 30 --json tagName,isDraft,isPrerelease \
+              | jq -r --arg current "$RELEASE_TAG" '
+                  [.[]? | select((.isDraft | not) and (.isPrerelease | not) and (.tagName | startswith("v")) and .tagName != $current)]
+                  | .[0].tagName // empty
+                ' 2>/dev/null || true
+          )"
+          render_args=(
+            render-notes
+            --version "$RELEASE_VERSION"
+            --format lingerx
+            --repo "$RELEASE_REPO"
+            --tag "$RELEASE_TAG"
+            --packs-tag "packs-$RELEASE_TAG"
+            --sha "$GITHUB_SHA"
+            --out "$notes_dir/RELEASE_NOTES.md"
+          )
+          if [ -n "$prev_tag" ]; then
+            render_args+=(--previous-tag "$prev_tag")
+            gh api "repos/$RELEASE_REPO/compare/${prev_tag}...${GITHUB_SHA}" \
+              --jq '.commits[]?.commit.message | split("\n")[0] | select(test("\\(#[0-9]+\\)$"))' \
+              >"$notes_dir/pr-list.txt" 2>/dev/null || : >"$notes_dir/pr-list.txt"
+            if [ -s "$notes_dir/pr-list.txt" ]; then
+              render_args+=(--pr-list-file "$notes_dir/pr-list.txt")
+            fi
+          fi
+          if [ "$RELEASE_PRERELEASE" = "true" ]; then
+            render_args+=(--prerelease)
+          fi
+          node scripts/ci/changelog.mjs "${render_args[@]}"
+          node scripts/ci/changelog.mjs render-packs-notes \
+            --version "$RELEASE_VERSION" \
+            --repo "$RELEASE_REPO" \
+            --tag "$RELEASE_TAG" \
+            --packs-tag "packs-$RELEASE_TAG" \
+            --sha "$GITHUB_SHA" \
+            --out "$notes_dir/PACKS_RELEASE_NOTES.md"
+      - name: Verify split manifest, checksums, release notes, and write summary
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
@@ -981,7 +1042,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd release && sha256sum -c SHA256SUMS.txt)
+          (cd release-main && sha256sum -c SHA256SUMS.txt)
+          (cd release-packs && sha256sum -c SHA256SUMS.txt)
           summary_dir="$RUNNER_TEMP/release-summary"
           mkdir -p "$summary_dir"
           sign_flag="--require-signature"
@@ -989,20 +1051,28 @@ jobs:
             sign_flag="--allow-unsigned-dry-run"
           fi
           node scripts/ci/verify-release-assembly.mjs \
-            --dir release \
+            --main-dir release-main \
+            --packs-dir release-packs \
             --version "$RELEASE_VERSION" \
             --tag "$RELEASE_TAG" \
+            --packs-tag "packs-$RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes/RELEASE_NOTES.md" \
+            --packs-notes-file "$RUNNER_TEMP/release-notes/PACKS_RELEASE_NOTES.md" \
             --dry-run "$RELEASE_DRY_RUN" \
             "$sign_flag" \
             --summary-md "$summary_dir/release-verification-summary.md" \
             --summary-json "$summary_dir/release-verification-summary.json"
-          cp release/manifest.json "$summary_dir/manifest.json"
-          cp release/SHA256SUMS.txt "$summary_dir/SHA256SUMS.txt"
-          if [ -f release/manifest.json.sig ]; then
-            cp release/manifest.json.sig "$summary_dir/manifest.json.sig"
+          cp release-main/manifest.json "$summary_dir/manifest.json"
+          cp release-main/changelog.json "$summary_dir/changelog.json"
+          cp release-main/SHA256SUMS.txt "$summary_dir/SHA256SUMS.txt"
+          cp release-packs/SHA256SUMS.txt "$summary_dir/packs-SHA256SUMS.txt"
+          cp "$RUNNER_TEMP/release-notes/RELEASE_NOTES.md" "$summary_dir/RELEASE_NOTES.md"
+          cp "$RUNNER_TEMP/release-notes/PACKS_RELEASE_NOTES.md" "$summary_dir/PACKS_RELEASE_NOTES.md"
+          if [ -f release-main/manifest.json.sig ]; then
+            cp release-main/manifest.json.sig "$summary_dir/manifest.json.sig"
           fi
           cat "$summary_dir/release-verification-summary.md" >>"$GITHUB_STEP_SUMMARY"
-      - name: Create or update the GitHub Release
+      - name: Create or update companion packs and main GitHub Releases
         if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ env.RELEASE_REPO == github.repository && github.token || secrets.LINGER_RELEASE_TOKEN }}
@@ -1017,7 +1087,12 @@ jobs:
             echo "::error::Refusing to create or edit a GitHub Release during dry_run=true."
             exit 1
           fi
-          scripts/ci/desktop-release.sh github-release release "$RELEASE_TAG" "$RELEASE_VERSION"
+          # Publish companion packs prerelease FIRST so all cross-tag URLs inside
+          # manifest.json and RELEASE_NOTES.md are live before vX.Y.Z becomes Latest.
+          RELEASE_NOTES_FILE="$RUNNER_TEMP/release-notes/PACKS_RELEASE_NOTES.md" \
+            scripts/ci/desktop-release.sh github-packs-release release-packs "packs-$RELEASE_TAG" "$RELEASE_VERSION"
+          RELEASE_NOTES_FILE="$RUNNER_TEMP/release-notes/RELEASE_NOTES.md" \
+            scripts/ci/desktop-release.sh github-release release-main "$RELEASE_TAG" "$RELEASE_VERSION"
       # Published installers now live permanently on the GitHub Release, so
       # prune staging artifacts for this run and (on real releases) any prior
       # completed attempts of the same release to avoid exhausting the Actions

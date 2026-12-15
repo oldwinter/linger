@@ -18,11 +18,24 @@ import { parse as parseYaml } from "yaml";
 import { buildOptionalPacks } from "../../apps/desktop/scripts/build-optional-packs.mjs";
 import { overlayOfflineFull } from "../../apps/desktop/scripts/overlay-offline-full.mjs";
 import {
+  coreComponentZstPackageFor,
+  selectUpdatePackage,
+  zstPackageFor,
+} from "../../apps/desktop/src/main/archive-extract.js";
+import {
   resolveOptionalPacksFromManifest,
   verifySignedComponentsManifest,
 } from "../../apps/desktop/src/main/optional-packs/manifest.js";
-import { verifyManifest } from "../../apps/desktop/src/main/update-manifest.js";
+import {
+  DEFAULT_FEED_URL,
+  resolvePackageUrl,
+  verifyManifest,
+} from "../../apps/desktop/src/main/update-manifest.js";
 import { verifySignedReleaseManifest } from "./release-channels.mjs";
+import {
+  MAX_MAIN_RELEASE_ASSETS,
+  verifyReleaseAssembly,
+} from "./verify-release-assembly.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const desktopReleaseScript = path.join(
@@ -224,6 +237,174 @@ describe("Wave 2B/3 desktop release integration", () => {
     ]) {
       expect(indexedFiles).toContain(expected);
     }
+  });
+
+  it("emits Plan A split releases (<=10 main vX.Y.Z assets + 19 companion packs-vX.Y.Z assets) with zero-404 v0.6.0-v0.8.0 updater compatibility", () => {
+    const root = makeTempDir("linger-plan-a-split-");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const privPem = privateKey
+      .export({ type: "pkcs8", format: "pem" })
+      .toString();
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+
+    const scriptCopy = path.join(root, "scripts/ci/desktop-release.sh");
+    mkdirSync(path.dirname(scriptCopy), { recursive: true });
+    writeFileSync(scriptCopy, readFileSync(desktopReleaseScript), {
+      mode: 0o755,
+    });
+    const updateManifestStub = path.join(
+      root,
+      "apps/desktop/src/main/update-manifest.ts",
+    );
+    mkdirSync(path.dirname(updateManifestStub), { recursive: true });
+    writeFileSync(
+      updateManifestStub,
+      `export const UPDATE_PUBLIC_KEY = \`${pubPem}\`;\n`,
+    );
+    const catalogDest = path.join(
+      root,
+      "apps/desktop/scripts/optional-packs-catalog.mjs",
+    );
+    mkdirSync(path.dirname(catalogDest), { recursive: true });
+    writeFileSync(catalogDest, readFileSync(catalogSource));
+    const keyFile = path.join(root, "update-key.pem");
+    writeFileSync(keyFile, privPem, { mode: 0o600 });
+
+    const ver = "0.9.0";
+    const stagingDir = path.join(root, "release");
+    const mainDir = path.join(root, "release-main");
+    const packsDir = path.join(root, "release-packs");
+    mkdirSync(stagingDir, { recursive: true });
+
+    const fixtures: Record<string, string> = {
+      [`LingerX-${ver}-macos-arm64.dmg`]: "mac-dmg",
+      [`LingerX-${ver}-macos-arm64-offline-full.dmg`]: "mac-dmg-full",
+      [`LingerX-${ver}-macos-arm64.app.tar.gz`]: "mac-app-gz",
+      [`LingerX-${ver}-macos-arm64.app.tar.zst`]: "mac-app-zst",
+      [`LingerX-${ver}-linux-x64.tar.gz`]: "linux-gz",
+      [`LingerX-${ver}-linux-x64.tar.zst`]: "linux-zst",
+      [`LingerX-${ver}-linux-x64-offline-full.tar.zst`]: "linux-full-zst",
+      [`LingerX-${ver}-windows-x64-setup.exe`]: "win-setup",
+      [`LingerX-${ver}-windows-x64-offline-full-setup.exe`]: "win-setup-full",
+      [`LingerX-${ver}-windows-x64-portable.zip`]: "win-zip",
+      [`LingerX-${ver}-optional-voice-darwin-arm64.tar.zst`]: "voice-mac",
+      [`LingerX-${ver}-optional-voice-linux-x64.tar.zst`]: "voice-linux",
+      [`LingerX-${ver}-optional-voice-win32-x64.tar.zst`]: "voice-win",
+      [`LingerX-${ver}-optional-computer-use-darwin-arm64.tar.zst`]: "cua-mac",
+      [`LingerX-${ver}-optional-computer-use-linux-x64.tar.zst`]: "cua-linux",
+      [`LingerX-${ver}-optional-computer-use-win32-x64.tar.zst`]: "cua-win",
+      [`LingerX-${ver}-optional-windows-shell-win32-x64.tar.zst`]: "shell-win",
+      [`LingerX-Installer-${ver}-macos-arm64.dmg`]: "installer-mac",
+      [`LingerX-Installer-${ver}-linux-x64`]: "installer-linux",
+      [`LingerX-Installer-${ver}-windows-x64.exe`]: "installer-win",
+      [`LingerX-${ver}-android-arm64.apk`]: "android-slim",
+      [`LingerX-${ver}-android-arm64-voice-pack.apk`]: "android-voice",
+      [`LingerX-${ver}-android-arm64-offline-full.apk`]: "android-full",
+      "voice-pack-manifest-arm64-v8a.json": `{"apk_filename":"LingerX-${ver}-android-arm64-voice-pack.apk"}\n`,
+      "changelog.json": JSON.stringify({
+        schema: 1,
+        generatedAt: "2026-12-15T00:00:00.000Z",
+        releases: [],
+      }),
+    };
+    for (const [name, content] of Object.entries(fixtures)) {
+      writeFileSync(path.join(stagingDir, name), content);
+    }
+
+    execFileSync("bash", [scriptCopy, "manifest", stagingDir, ver], {
+      env: {
+        ...process.env,
+        DESKTOP_UPDATE_KEY: keyFile,
+        DESKTOP_PACKS_TAG: `packs-v${ver}`,
+      },
+      encoding: "utf8",
+    });
+    execFileSync(
+      "bash",
+      [scriptCopy, "partition", stagingDir, mainDir, packsDir, ver],
+      { encoding: "utf8" },
+    );
+    execFileSync("bash", [scriptCopy, "checksums", mainDir, ver], {
+      encoding: "utf8",
+    });
+    execFileSync("bash", [scriptCopy, "checksums-packs", packsDir, ver], {
+      encoding: "utf8",
+    });
+
+    const verifiedAssembly = verifyReleaseAssembly({
+      mainDir,
+      packsDir,
+      version: ver,
+      tag: `v${ver}`,
+      packsTag: `packs-v${ver}`,
+      dryRun: true,
+      allowUnsignedDryRun: false,
+      publicKeyPem: pubPem,
+    });
+    expect(verifiedAssembly.ok).toBe(true);
+    expect(verifiedAssembly.layout).toBe("split");
+    expect(verifiedAssembly.mainAssetCount).toBe(MAX_MAIN_RELEASE_ASSETS);
+    expect(verifiedAssembly.packsAssetCount).toBe(19);
+    expect(verifiedAssembly.manifestPackageKeys).toEqual([
+      "darwin-arm64",
+      "linux-x64",
+      "win32-x64",
+      "win32-x64-archive",
+    ]);
+
+    const manifestBytes = readFileSync(path.join(mainDir, "manifest.json"));
+    const signature = readFileSync(
+      path.join(mainDir, "manifest.json.sig"),
+      "utf8",
+    );
+
+    // 1. Legacy v0.6.0-v0.8.0 Desktop auto-updater omits *-zst in packages -> uses .tar.gz on v0.9.0.
+    const parsedUpdate = verifyManifest(manifestBytes, signature, pubPem);
+    expect(zstPackageFor(parsedUpdate, "darwin", "arm64")).toBeUndefined();
+    expect(zstPackageFor(parsedUpdate, "linux", "x64")).toBeUndefined();
+    expect(parsedUpdate.packages["darwin-arm64"]?.file).toBe(
+      `LingerX-${ver}-macos-arm64.app.tar.gz`,
+    );
+
+    // 2. New v0.9.0+ Desktop auto-updater selects components[core] .tar.zst on packs-v0.9.0.
+    const macCore = coreComponentZstPackageFor(parsedUpdate, "darwin", "arm64");
+    expect(macCore?.url).toBe(
+      `download/packs-v${ver}/LingerX-${ver}-macos-arm64.app.tar.zst`,
+    );
+    const macSelected = selectUpdatePackage(
+      parsedUpdate,
+      "app-bundle",
+      "darwin",
+      "arm64",
+    ).selectedPkg;
+    expect(
+      resolvePackageUrl(DEFAULT_FEED_URL, ver, macSelected!).toString(),
+    ).toBe(
+      `https://github.com/oldwinter/linger/releases/download/packs-v${ver}/LingerX-${ver}-macos-arm64.app.tar.zst`,
+    );
+
+    // 3. Release channels promoter accepts signed manifest verbatim.
+    expect(
+      verifySignedReleaseManifest(manifestBytes, signature, ver, pubPem)
+        .version,
+    ).toBe(ver);
+
+    // 4. Optional-packs runtime resolves all optional packs from packs-v0.9.0.
+    const verifiedComponents = verifySignedComponentsManifest(
+      manifestBytes,
+      signature,
+      { publicKeyPem: pubPem },
+    );
+    const macPacks = resolveOptionalPacksFromManifest(
+      verifiedComponents,
+      "darwin-arm64",
+    );
+    expect(macPacks.get("voice")?.url).toBe(
+      `https://github.com/oldwinter/linger/releases/download/packs-v${ver}/LingerX-${ver}-optional-voice-darwin-arm64.tar.zst`,
+    );
+    expect(macPacks.get("computer-use")?.url).toBe(
+      `https://github.com/oldwinter/linger/releases/download/packs-v${ver}/LingerX-${ver}-optional-computer-use-darwin-arm64.tar.zst`,
+    );
   });
 
   it("packages optional packs in --release-assets mode without removing existing assets", async () => {
