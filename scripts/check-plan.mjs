@@ -148,6 +148,7 @@ export const TARGETS = [
     lane: "fast",
     paths: [
       "scripts/",
+      ".agents/skills/linger-perf-audit/scripts/",
       ".agents/skills/linger-release/scripts/",
       ".agents/skills/verify/scripts/",
       ".agents/skills/verify-linger/scripts/",

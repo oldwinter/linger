@@ -405,6 +405,16 @@ describe("local plan", () => {
     ]);
     expect(Object.values(ci([file]))).toEqual(CI_KEYS.map(() => "false"));
   });
+
+  it("runs check-scripts-fast for linger-perf-audit script changes", () => {
+    const file = ".agents/skills/linger-perf-audit/scripts/perf-scan.mjs";
+    expect(local([file])).toEqual([
+      "check-repository",
+      "check-docs",
+      "check-scripts-fast",
+    ]);
+    expect(Object.values(ci([file]))).toEqual(CI_KEYS.map(() => "false"));
+  });
 });
 
 describe("failures select every check", () => {
