@@ -8,6 +8,11 @@ import {
 import { sameMomentStarts } from "./same-moment";
 import { pairedAgentAnswers } from "./paired-agent-answers";
 import { ParallelRepliesGroup } from "./parallel-replies-group";
+import {
+  consecutiveAnswerReceiptGroups,
+  type AnswerReceiptRun,
+} from "./decision-answer-receipt";
+import { DecisionAnswerReceiptBubble } from "./decision-answer-receipt-bubble";
 import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
 import {
@@ -350,6 +355,29 @@ export function MessageTimeline({
       ),
     [answerPairAt.claimed, candidateMessages, unreadDividerIndex],
   );
+  const answerReceiptAt = useMemo(() => {
+    const runs = consecutiveAnswerReceiptGroups(candidateMessages, {
+      breakBeforeIndex: unreadDividerIndex,
+      currentActorId,
+      excludedIndices: answerPairAt.claimed,
+      t,
+    });
+    const covered = new Set<number>();
+    const starts = new Map<number, AnswerReceiptRun>();
+    for (const run of runs) {
+      starts.set(run.start, run);
+      for (let index = run.start + 1; index <= run.end; index += 1) {
+        covered.add(index);
+      }
+    }
+    return { covered, starts };
+  }, [
+    answerPairAt.claimed,
+    candidateMessages,
+    currentActorId,
+    t,
+    unreadDividerIndex,
+  ]);
   const runtimeViewCache = useRef<RuntimeTimelineViewCache>(new Map());
   const runtimeStatusViews = useMemo(
     () =>
@@ -636,9 +664,29 @@ export function MessageTimeline({
             {candidateMessages.map((message, index) => {
               if (
                 answerPairAt.covered.has(index) ||
-                momentStarts.has(index - 1)
+                momentStarts.has(index - 1) ||
+                answerReceiptAt.covered.has(index)
               )
                 return null;
+              const receiptRun = answerReceiptAt.starts.get(index);
+              if (receiptRun) {
+                const receiptFocused = Boolean(
+                  focusedMessageId &&
+                  receiptRun.receipt.messageIds.includes(focusedMessageId),
+                );
+                return (
+                  <Fragment key={message.id}>
+                    {renderMessageDividers(message, index)}
+                    <DecisionAnswerReceiptBubble
+                      focused={receiptFocused}
+                      focusNonce={
+                        receiptFocused ? focusedMessageNonce : undefined
+                      }
+                      receipt={receiptRun.receipt}
+                    />
+                  </Fragment>
+                );
+              }
               const pair = answerPairAt.starts.get(index);
               if (pair) {
                 const groupMessages = candidateMessages.slice(

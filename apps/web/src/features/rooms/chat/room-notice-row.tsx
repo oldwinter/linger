@@ -16,6 +16,8 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 import { AgentChangeFields } from "../cards/agent-change-fields";
 import { ActorAvatar } from "../members/actor-avatar";
 import { chatMessages } from "./chat.messages";
+import { parseAnsweredReceiptToData } from "./decision-answer-receipt";
+import { DecisionAnswerReceiptBubble } from "./decision-answer-receipt-bubble";
 
 type RoomNotice = NonNullable<TeamHubMessage["notice"]>;
 
@@ -49,6 +51,14 @@ export function RoomNoticeRow({
   onOpenProfile: (actorId: string) => void;
 }) {
   const notice = message.notice;
+  if (!notice && typeof message.raw_message === "string") {
+    const receipt = parseAnsweredReceiptToData(message.raw_message, message);
+    if (receipt) {
+      return (
+        <DecisionAnswerReceiptBubble entering={entering} receipt={receipt} />
+      );
+    }
+  }
   return (
     <div
       className="room-notice-row flex flex-col items-center gap-2 py-1"
