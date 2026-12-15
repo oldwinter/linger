@@ -1745,42 +1745,6 @@ describe("Room shell Tenant transition", () => {
     expect(screen.getByText("Shell content")).toBeVisible();
     expect(screen.getByRole("button", { name: "Account menu" })).toBeVisible();
   });
-
-  it("does not auto-redirect off /wrapped when a gated workspace provisions Another Me", async () => {
-    let provisioned = false;
-    const { router, queryClient } = await renderAccountShell({
-      configureRuntime: (runtime) => {
-        runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () =>
-          provisioned
-            ? {
-                agent_actor_id: "actor-am-1",
-                room_id: "room-am-1",
-                status: "ready",
-              }
-            : {
-                agent_actor_id: null,
-                room_id: "room-am-1",
-                status: "unpaired",
-              },
-        );
-      },
-      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
-    });
-
-    // Enter /wrapped while workspace was gated, then mark Another Me ready.
-    await act(async () => {
-      await router.navigate("/t/tenant-northstar/wrapped");
-    });
-    expect(router.state.location.pathname).toBe("/t/tenant-northstar/wrapped");
-
-    provisioned = true;
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: ["another-me"] });
-    });
-
-    // Must remain on /wrapped instead of hijacking navigation to /rooms/room-am-1/chat.
-    expect(router.state.location.pathname).toBe("/t/tenant-northstar/wrapped");
-  });
 });
 
 function VoiceTargetProbe() {

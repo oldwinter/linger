@@ -219,8 +219,9 @@ function RoomShellReady({
   // Settings and Wrapped stay open under the gate.
   const onSettings = useMatch("/t/:tenantId/settings/*") !== null;
   const onWrapped = useMatch("/t/:tenantId/wrapped") !== null;
+  const gateExempt = onSettings || onWrapped;
   const needsComputer = anotherMeQuery.isSuccess && !anotherMe?.agent_actor_id;
-  const gated = needsComputer && !onSettings && !onWrapped;
+  const gated = needsComputer && !gateExempt;
   const [bypassAccountId, setBypassAccountId] = useState<string | null>(null);
   if (
     bypassAccountId !== null &&
@@ -246,16 +247,11 @@ function RoomShellReady({
   useEffect(() => {
     if (gated) {
       wasGated.current = true;
-    } else if (
-      wasGated.current &&
-      anotherMeRoomId &&
-      !onSettings &&
-      !onWrapped
-    ) {
+    } else if (wasGated.current && anotherMeRoomId && !gateExempt) {
       wasGated.current = false;
       void navigate(`/t/${tenantId}/rooms/${anotherMeRoomId}/chat`);
     }
-  }, [anotherMeRoomId, gated, navigate, onSettings, onWrapped, tenantId]);
+  }, [anotherMeRoomId, gateExempt, gated, navigate, tenantId]);
 
   const openRoom = useCallback(
     (roomId: string, messageId?: string) => {
@@ -1155,7 +1151,6 @@ function RoomShellContent({
   );
 
   const openSpace = (p: string) => () => void navigate(`/t/${tenantId}/${p}`);
-
   const shell = (
     <ActorAvatarImageProvider identity={safeIdentity} tenantId={tenantId}>
       <UnifiedSidebarToggleContext value={true}>

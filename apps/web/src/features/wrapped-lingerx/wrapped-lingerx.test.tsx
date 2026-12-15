@@ -7,9 +7,18 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { Suspense } from "react";
+import {
+  MemoryRouter,
+  Route,
+  RouterProvider,
+  Routes,
+  createMemoryRouter,
+  useLocation,
+} from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { RoomShell } from "@/features/rooms/room-shell";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { AboutWrappedButton } from "./about-wrapped-button";
@@ -428,31 +437,27 @@ describe("WebGL shaders, reduced motion, context loss & 2D fallback invariants",
     liveRenderer.dispose();
 
     // 2. Offscreen wallpaper export allocates a brand-new 2560x1440 canvas for 2D fallback.
-    const createdCanvases: HTMLCanvasElement[] = [];
-    const origCreateElement = document.createElement.bind(document);
+    const seenCanvases: HTMLCanvasElement[] = [];
     const drawnTexts: string[] = [];
-    vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
-      const el = origCreateElement(tag);
-      if (tag === "canvas") {
-        const c = el as HTMLCanvasElement;
-        createdCanvases.push(c);
-        const idx = createdCanvases.length;
-        vi.spyOn(c, "getContext").mockImplementation((kind: string) => {
-          if (idx === 1 && kind === "webgl") return brokenGL;
-          if (idx === 1 && kind === "2d") {
-            throw new Error("Must never request 2d on WebGL-bound canvas");
-          }
-          if (idx === 2 && kind === "2d") {
-            return createMockCanvas2DContext(drawnTexts);
-          }
-          return null;
-        });
-        vi.spyOn(c, "toDataURL").mockReturnValue(
-          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
-        );
-      }
-      return el;
-    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+      function (this: HTMLCanvasElement, kind: string) {
+        if (!seenCanvases.includes(this)) {
+          seenCanvases.push(this);
+        }
+        const idx = seenCanvases.indexOf(this) + 1;
+        if (idx === 1 && kind === "webgl") return brokenGL;
+        if (idx === 1 && kind === "2d") {
+          throw new Error("Must never request 2d on WebGL-bound canvas");
+        }
+        if (idx === 2 && kind === "2d") {
+          return createMockCanvas2DContext(drawnTexts);
+        }
+        return null;
+      } as typeof HTMLCanvasElement.prototype.getContext,
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+    );
 
     const dataUrl = renderFlutedWallpaperDataURL(
       SHADER_PRESETS.summary,
@@ -460,9 +465,9 @@ describe("WebGL shaders, reduced motion, context loss & 2D fallback invariants",
       1440,
     );
     expect(dataUrl).toBe("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==");
-    expect(createdCanvases).toHaveLength(2);
-    expect(createdCanvases[1]!.width).toBe(2560);
-    expect(createdCanvases[1]!.height).toBe(1440);
+    expect(seenCanvases).toHaveLength(2);
+    expect(seenCanvases[1]!.width).toBe(2560);
+    expect(seenCanvases[1]!.height).toBe(1440);
   });
 });
 
@@ -473,21 +478,15 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
 
   it("draws SAMPLE PREVIEW watermark, masks all sensitive values under Privacy Blur, and throws cleanly when 2D context fails", async () => {
     const drawnTexts: string[] = [];
-    const origCreateElement = document.createElement.bind(document);
-    vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
-      const el = origCreateElement(tag);
-      if (tag === "canvas") {
-        const c = el as HTMLCanvasElement;
-        vi.spyOn(c, "getContext").mockReturnValue(
-          createMockCanvas2DContext(drawnTexts),
-        );
-        vi.spyOn(c, "toBlob").mockImplementation((cb) => cb(null));
-        vi.spyOn(c, "toDataURL").mockReturnValue(
-          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
-        );
-      }
-      return el;
-    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+      createMockCanvas2DContext(drawnTexts),
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) =>
+      cb(null),
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+    );
 
     const summary = makeRichLiveSummary();
     const outcome = await exportSummarySnapshot({
@@ -537,13 +536,7 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
 
     // When 2D context is unavailable, export MUST reject instead of silently claiming success.
     vi.restoreAllMocks();
-    vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
-      const el = origCreateElement(tag);
-      if (tag === "canvas") {
-        vi.spyOn(el as HTMLCanvasElement, "getContext").mockReturnValue(null);
-      }
-      return el;
-    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
 
     await expect(
       exportSummarySnapshot({
@@ -961,20 +954,15 @@ describe("WrappedLingerxPage & entry components", () => {
   });
 
   it("invokes Desktop wrapped:setWallpaper IPC and displays both apply failure error and saved path", async () => {
-    const origCreateElement = document.createElement.bind(document);
-    vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
-      const el = origCreateElement(tag);
-      if (tag === "canvas") {
-        const c = el as HTMLCanvasElement;
-        vi.spyOn(c, "getContext").mockImplementation((kind: string) =>
-          kind === "2d" ? createMockCanvas2DContext([]) : null,
-        );
-        vi.spyOn(c, "toDataURL").mockReturnValue(
-          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
-        );
-      }
-      return el;
-    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(((
+      kind: string,
+    ) =>
+      kind === "2d"
+        ? createMockCanvas2DContext([])
+        : null) as typeof HTMLCanvasElement.prototype.getContext);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+    );
 
     const setWallpaper = vi
       .fn()
@@ -1109,5 +1097,64 @@ describe("WrappedLingerxPage & entry components", () => {
     expect(await screen.findByTestId("location-echo")).toHaveTextContent(
       "/t/ten_1/wrapped",
     );
+  });
+
+  it("keeps RoomShell on /wrapped instead of auto-redirecting when a gated workspace provisions Another Me", async () => {
+    let provisioned = false;
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () =>
+      provisioned
+        ? {
+            agent_actor_id: "actor-am-1",
+            room_id: "room-am-1",
+            status: "ready",
+          }
+        : {
+            agent_actor_id: null,
+            room_id: "room-am-1",
+            status: "unpaired",
+          },
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/t/:tenantId",
+          element: <RoomShell />,
+          children: [{ path: "*", element: <p>Shell content</p> }],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/room-all/chat"] },
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <Suspense fallback={<p>Loading</p>}>
+            <RouterProvider router={router} />
+          </Suspense>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole(
+      "button",
+      { name: "Open Room navigation" },
+      { timeout: 10_000 },
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/wrapped");
+    });
+    expect(router.state.location.pathname).toBe("/t/tenant-northstar/wrapped");
+
+    provisioned = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["another-me"] });
+    });
+
+    expect(router.state.location.pathname).toBe("/t/tenant-northstar/wrapped");
   });
 });
