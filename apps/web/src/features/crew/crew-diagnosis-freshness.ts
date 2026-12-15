@@ -3,7 +3,10 @@ import type { QueryClient } from "@tanstack/react-query";
 import type {
   CrewDiagnosisJob,
   CrewDiagnosisJobStage,
+  CrewLifeWheelArea,
   CrewOverview,
+  CrewSuggestion,
+  CrewTemplateLens,
 } from "./crew-model";
 
 export function crewQueryRootKey(
@@ -49,6 +52,148 @@ export function isTerminalJobStatus(
   return (
     status === "completed" || status === "failed" || status === "cancelled"
   );
+}
+
+export function isTerminalSuggestionStatus(
+  status: CrewSuggestion["status"] | undefined,
+): boolean {
+  return (
+    status === "applied" ||
+    status === "snoozed" ||
+    status === "dismissed" ||
+    status === "expired" ||
+    status === "superseded"
+  );
+}
+
+/**
+ * Strong invariant (R5-P2-5): a `completed` diagnosis job carrying a non-empty
+ * `suggestion_id` is only suggestion-complete once `overview` carries either
+ * the matching `active_suggestion` or a terminal record for that suggestion in
+ * `recent_suggestions`.
+ */
+export function overviewHasCompletedJobSuggestion(
+  overview: CrewOverview,
+  job: Pick<CrewDiagnosisJob, "status" | "suggestion_id"> | null | undefined,
+): boolean {
+  if (!job || job.status !== "completed") return true;
+  const expectedSuggestionId = job.suggestion_id?.trim();
+  if (!expectedSuggestionId) return true;
+  if (overview.active_suggestion?.id === expectedSuggestionId) return true;
+  return overview.recent_suggestions.some(
+    (s) =>
+      s.id === expectedSuggestionId && isTerminalSuggestionStatus(s.status),
+  );
+}
+
+export function buildDiagnosisParamsKey(input: {
+  readonly focusAreas: readonly CrewLifeWheelArea[];
+  readonly focusPrompt?: string;
+  readonly reopenSuggestionId?: string;
+  readonly templateLens: CrewTemplateLens;
+}): string {
+  return JSON.stringify([
+    input.templateLens,
+    input.focusAreas,
+    input.focusPrompt?.trim() ?? "",
+    input.reopenSuggestionId?.trim() ?? "",
+  ]);
+}
+
+export function isJobAlreadyTerminated(
+  ctx: DiagnosisFreshnessContext,
+  jobId: string | undefined,
+): boolean {
+  if (!jobId || isLocalJobId(jobId)) return false;
+  if (ctx.consumedTerminalJobIds.has(jobId)) return true;
+  const currentJob = ctx.state.job;
+  return Boolean(
+    currentJob &&
+    !isLocalJobId(currentJob.job_id) &&
+    currentJob.job_id === jobId &&
+    isTerminalJobStatus(currentJob.status),
+  );
+}
+
+export function addBoundedNumber(set: Set<number>, value: number): void {
+  set.add(value);
+  while (set.size > MAX_TRACKED_JOB_IDS) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
+export function recordOwnedStartJobAttempt(
+  map: Map<string, number>,
+  jobId: string | undefined,
+  attemptId: number,
+): void {
+  if (!jobId || isLocalJobId(jobId)) return;
+  const existing = map.get(jobId);
+  if (existing !== undefined && existing >= attemptId) return;
+  map.set(jobId, attemptId);
+  while (map.size > MAX_TRACKED_JOB_IDS) {
+    const oldest = map.keys().next().value;
+    if (!oldest) break;
+    map.delete(oldest);
+  }
+}
+
+export function hasNewerUncancelledStartAttempt(
+  uncancelledStartAttemptIds: ReadonlySet<number>,
+  attemptId: number,
+): boolean {
+  for (const candidate of uncancelledStartAttemptIds) {
+    if (candidate > attemptId) return true;
+  }
+  return false;
+}
+
+export function isJobSharedWithNewerUncancelledStart(
+  ctx: {
+    readonly cancelledStartAttemptIds: ReadonlySet<number>;
+    readonly inFlightUncancelledStarts: ReadonlyMap<number, string>;
+    readonly ownedStartJobAttempts: ReadonlyMap<string, number>;
+    readonly unreconciledPendingStart?: {
+      readonly attempt: { readonly paramsKey: string };
+      readonly attemptId: number;
+    } | null;
+  },
+  attemptId: number,
+  paramsKey: string,
+  serverJobId: string,
+): boolean {
+  const ownerAttemptId = ctx.ownedStartJobAttempts.get(serverJobId);
+  if (
+    ownerAttemptId !== undefined &&
+    ownerAttemptId > attemptId &&
+    !ctx.cancelledStartAttemptIds.has(ownerAttemptId)
+  ) {
+    return true;
+  }
+  for (const [
+    otherAttemptId,
+    otherParamsKey,
+  ] of ctx.inFlightUncancelledStarts) {
+    if (
+      otherAttemptId > attemptId &&
+      otherParamsKey === paramsKey &&
+      !ctx.cancelledStartAttemptIds.has(otherAttemptId)
+    ) {
+      return true;
+    }
+  }
+  const unreconciled = ctx.unreconciledPendingStart;
+  if (
+    unreconciled &&
+    unreconciled.attemptId > attemptId &&
+    unreconciled.attempt.paramsKey === paramsKey &&
+    !ctx.cancelledStartAttemptIds.has(unreconciled.attemptId)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function stageRank(stage: CrewDiagnosisJobStage | undefined): number {

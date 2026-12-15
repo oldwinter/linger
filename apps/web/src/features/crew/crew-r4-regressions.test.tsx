@@ -330,7 +330,9 @@ describe("PR #1392 R4 closure invariants (strict job_id cancel, poll recovery, f
       expect(snap.completedSuggestionId).toBe(s2.id);
     });
 
-    // Subcase B: J2 hydrates first and J1's 202 drops -> 0 cancel calls total, J2 finishes cleanly.
+    // Subcase B: running job hydrates first and J1's 202 drops -> 0 blind cancel calls total,
+    // surfaces CREW_CANCEL_UNCONFIRMED honestly (R5-P2-2: hydrated running job may be J1 itself),
+    // and J2 still polls cleanly to completion.
     resetCrewDiagnosisStoreForTests();
     setCrewDiagnosisPollIntervalForTests(20);
     const j1DeferredB = createDeferred<CrewStartDiagnosisResult>();
@@ -375,7 +377,9 @@ describe("PR #1392 R4 closure invariants (strict job_id cancel, poll recovery, f
     expect(getCrewDiagnosisSnapshot(scopeKey).job?.job_id).toBe(
       j2Running.job_id,
     );
-    expect(getCrewDiagnosisSnapshot(scopeKey).error).toBeNull();
+    expect(getCrewDiagnosisSnapshot(scopeKey).error?.code).toBe(
+      "CREW_CANCEL_UNCONFIRMED",
+    );
 
     allowJ2FinishB = true;
     await waitFor(() => {
