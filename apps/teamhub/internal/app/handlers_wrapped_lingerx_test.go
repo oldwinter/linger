@@ -32,7 +32,6 @@ func (s *stubWrappedLingerXService) GetSummary(_ context.Context, input wrappedl
 }
 
 func newWrappedTestContext(targetURL, pathTenantID, sessionTenantID, humanActorID string, params httpapi.GetTenantWrappedSummaryParams) (*gin.Context, *httptest.ResponseRecorder) {
-	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodGet, targetURL, nil)

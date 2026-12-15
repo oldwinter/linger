@@ -757,6 +757,7 @@ export function WrappedLingerxPage() {
           aria-label={t(m.closeAria)}
           className="lxw-icon-btn"
           data-testid="wrapped-close-btn"
+          data-voice-close
           onClick={handleClose}
           type="button"
         >

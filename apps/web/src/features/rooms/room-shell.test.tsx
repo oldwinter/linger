@@ -743,8 +743,8 @@ describe("Room shell Account menu", () => {
     expect(within(menu).getByText(identity.account.email)).toBeVisible();
     const settings = within(menu).getByRole("menuitem", { name: "Settings" });
     await waitFor(() => expect(settings).toHaveFocus());
-    fireEvent.keyDown(settings, { key: "ArrowDown" });
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    for (let i = 0; i < 3; i++)
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
     expect(
       within(menu).getByRole("menuitem", { name: "Log out" }),
     ).toHaveFocus();

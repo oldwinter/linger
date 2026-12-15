@@ -750,6 +750,7 @@ export function DesktopPreviewModal({
       <button
         aria-label={t(m.navClose)}
         className="lxw-modal-dismiss"
+        data-voice-close
         onClick={onClose}
         tabIndex={-1}
         type="button"
@@ -765,6 +766,7 @@ export function DesktopPreviewModal({
           <button
             aria-label={t(m.navClose)}
             className="lxw-icon-btn"
+            data-voice-close
             onClick={onClose}
             type="button"
           >

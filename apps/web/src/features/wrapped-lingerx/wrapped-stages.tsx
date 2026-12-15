@@ -253,33 +253,23 @@ export function IntroStage({
           data-testid="wrapped-period-switcher"
           role="group"
         >
-          {availableYears.length > 1 ? (
-            <select
-              aria-label="Select year"
-              className={`lxw-period-select ${period === "year" ? "is-active" : ""}`}
-              data-testid="wrapped-year-select"
-              onChange={(e) => {
-                onSelectPeriod("year");
-                onSelectYear(Number(e.target.value));
-              }}
-              value={year}
-            >
-              {availableYears.map((y) => (
-                <option key={y} value={y}>
-                  {t(m.periodFullYear, { year: String(y) })}
-                </option>
-              ))}
-            </select>
-          ) : (
+          {availableYears.map((y) => (
             <button
-              className={`lxw-period-pill ${period === "year" ? "is-active" : ""}`}
-              data-testid="wrapped-period-year"
-              onClick={() => onSelectPeriod("year")}
+              aria-pressed={period === "year" && year === y}
+              className={`lxw-period-pill ${period === "year" && year === y ? "is-active" : ""}`}
+              data-testid={
+                y === year ? "wrapped-period-year" : `wrapped-period-year-${y}`
+              }
+              key={y}
+              onClick={() => {
+                onSelectPeriod("year");
+                onSelectYear(y);
+              }}
               type="button"
             >
-              {t(m.periodFullYear, { year: String(year) })}
+              {t(m.periodFullYear, { year: String(y) })}
             </button>
-          )}
+          ))}
           <button
             className={`lxw-period-pill ${period === "30d" ? "is-active" : ""}`}
             data-testid="wrapped-period-30d"

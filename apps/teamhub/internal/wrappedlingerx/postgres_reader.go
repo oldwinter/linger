@@ -1,3 +1,4 @@
+// Package wrappedlingerx aggregates read-only, tenant-scoped LingerX Wrapped summaries.
 package wrappedlingerx
 
 import (

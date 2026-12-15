@@ -78,6 +78,7 @@ export function WrappedGiftBanner({
           aria-label={t(m.bannerDismiss)}
           className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           data-testid="wrapped-gift-banner-dismiss"
+          data-voice-close
           onClick={() => dismissWrappedBanner(year)}
           type="button"
         >

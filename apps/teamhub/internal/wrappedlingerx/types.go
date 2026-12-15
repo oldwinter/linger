@@ -6,6 +6,7 @@ import (
 	"time"
 )
 
+// Supported Wrapped aggregation periods and validated query bounds.
 const (
 	PeriodYear = "year"
 	Period30d  = "30d"
