@@ -8,6 +8,7 @@ import {
   Orbit01Icon,
   RefreshIcon,
   Settings01Icon,
+  SparklesIcon,
   Sun02Icon,
 } from "@hugeicons/core-free-icons";
 import { useState, useSyncExternalStore } from "react";
@@ -146,6 +147,7 @@ export function AccountMenu({
   onNavigate,
   onOpenChange,
   onOpenEvolutionAtlas,
+  onOpenWrapped,
   onOpenSettings,
   open,
   settingsOpen = false,
@@ -160,6 +162,7 @@ export function AccountMenu({
   onNavigate: () => void;
   onOpenChange?: (open: boolean) => void;
   onOpenEvolutionAtlas?: () => void;
+  onOpenWrapped?: () => void;
   onOpenSettings: () => void;
   open?: boolean;
   settingsOpen?: boolean;
@@ -229,6 +232,17 @@ export function AccountMenu({
       onSelect: () => {
         onNavigate();
         onOpenEvolutionAtlas();
+      },
+    });
+  }
+
+  if (onOpenWrapped) {
+    items.push({
+      label: t(m.wrapped),
+      icon: <Icon icon={SparklesIcon} size={14} />,
+      onSelect: () => {
+        onNavigate();
+        onOpenWrapped();
       },
     });
   }

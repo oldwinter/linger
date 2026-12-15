@@ -31,6 +31,7 @@ import type {
 } from "@/features/auth/desktop-update";
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
 import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
+import { AboutWrappedButton } from "@/features/wrapped-lingerx/about-wrapped-button";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -661,6 +662,7 @@ export function AboutSettingsPage() {
               data-testid="about-hero-actions"
             >
               <AboutEvolutionAtlasButton />
+              <AboutWrappedButton />
               {updateState?.kind === "available" &&
               updateState.downloadPending ? (
                 <Button
@@ -802,7 +804,13 @@ export function AboutSettingsPage() {
               ) : null}
             </div>
           ) : (
-            <AboutEvolutionAtlasButton />
+            <div
+              className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-4"
+              data-testid="about-hero-actions"
+            >
+              <AboutEvolutionAtlasButton />
+              <AboutWrappedButton />
+            </div>
           )}
         </div>
 

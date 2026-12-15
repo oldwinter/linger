@@ -1,0 +1,284 @@
+package wrappedlingerx
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+const (
+	PeriodYear = "year"
+	Period30d  = "30d"
+
+	MinYear            = 2024
+	MinTZOffsetMinutes = -840
+	MaxTZOffsetMinutes = 840
+)
+
+var (
+	// ErrInvalidInput indicates malformed query parameters (period or year).
+	ErrInvalidInput = errors.New("invalid wrapped query parameters")
+)
+
+// QueryInput holds validated caller parameters for a Wrapped aggregation.
+type QueryInput struct {
+	TenantID        string
+	AccountID       string
+	HumanActorID    string
+	Period          string
+	Year            int  // 0 means default to current local year
+	TZOffsetMinutes int  // ECMAScript getTimezoneOffset() (UTC - local, e.g. -480 for UTC+8)
+	HasExplicitYear bool // true when caller supplied ?year=
+}
+
+// WindowBounds specifies the half-open UTC interval [StartUTC, EndUTC) and
+// local calendar bounds corresponding to a query window.
+type WindowBounds struct {
+	Period          string
+	Year            int
+	TZOffsetMinutes int
+	StartUTC        time.Time
+	EndUTC          time.Time
+	StartLocalDate  time.Time // midnight local represented as UTC date (YYYY-MM-DD 00:00:00Z)
+	EndLocalDate    time.Time // inclusive last local date represented as UTC date
+}
+
+// MessageFact is a metadata-only message record (never contains message body).
+type MessageFact struct {
+	RoomID        string
+	RoomTitle     string
+	AuthorActorID string
+	AuthorKind    string // "human" | "agent"
+	AuthorName    string
+	AuthorAvatar  string
+	AgentType     string // "anotherme" | "general" | ""
+	IsDirectRoom  bool
+	FiredRoutine  bool
+	CreatedAt     time.Time
+}
+
+// AgentRunFact is a metadata-only execution record from agent_local_runs.
+type AgentRunFact struct {
+	AgentActorID string
+	AgentName    string
+	AgentAvatar  string
+	AgentType    string // "anotherme" | "general"
+	ContextKind  string // "meta" | "alter_ego" | "document" | ...
+	Status       string
+	CreatedAt    time.Time
+}
+
+// AutomationRunFact records a single executed automation run.
+type AutomationRunFact struct {
+	RoutineID   string
+	RoutineName string
+	Status      string // "succeeded" | "failed" | ...
+	StartedAt   time.Time
+}
+
+// ModelUsageFact summarizes runs and tokens for a (provider, model) pair.
+type ModelUsageFact struct {
+	Provider    string
+	Model       string
+	RunCount    int
+	LocalTokens int64
+	CloudTokens int64
+	TotalTokens int64
+}
+
+// KnowledgeGrowthFacts captures new knowledge records in the window.
+type KnowledgeGrowthFacts struct {
+	MemoriesAdded     int
+	RulesAdded        int
+	SkillsUsed        int
+	DocsCreated       int
+	LivePanelsCreated int
+	WorkItemsCreated  int
+	VoiceSessions     int
+}
+
+// ChannelFact represents an active communication channel for the user.
+type ChannelFact struct {
+	ID     string
+	Label  string
+	Active bool
+}
+
+// RawSnapshot contains all read-only metadata fetched for a single tenant window.
+type RawSnapshot struct {
+	InstalledAt    *time.Time
+	AvailableYears []int
+	Messages       []MessageFact
+	AgentRuns      []AgentRunFact
+	AutomationRuns []AutomationRunFact
+	ModelUsage     []ModelUsageFact
+	Knowledge      KnowledgeGrowthFacts
+	Channels       []ChannelFact
+}
+
+// Reader loads tenant-scoped raw facts from persistent storage.
+type Reader interface {
+	ReadSnapshot(ctx context.Context, input QueryInput, bounds WindowBounds) (RawSnapshot, error)
+}
+
+// Coverage reports honestly which data dimensions have real activity.
+type Coverage struct {
+	HasMessages        bool
+	HasAgentRuns       bool
+	HasAutomations     bool
+	HasModelUsage      bool
+	HasKnowledgeGrowth bool
+	HasChannels        bool
+}
+
+// Meta holds top-level metadata and coverage flags.
+type Meta struct {
+	Period            string
+	Year              int
+	AvailableYears    []int
+	GeneratedAt       time.Time
+	InstalledAt       *time.Time
+	DaysSinceInstall  int
+	ActiveDays        int
+	LongestStreakDays int
+	IsSparse          bool
+	TotalEvents       int
+	Coverage          Coverage
+}
+
+// TopAction summarizes a leading user/agent workflow category.
+type TopAction struct {
+	ID       string
+	Label    string
+	Category string
+	Count    int
+}
+
+// Rhythm holds Act 1 temporal cadence and night-watch metrics.
+type Rhythm struct {
+	TotalMessages           int
+	TotalUserMessages       int
+	TotalAgentRuns          int
+	HourlyActivity          []int
+	PeakHour                int
+	PeakWeekday             int
+	AfterHoursAutonomyCount int
+	AfterHoursAutonomyRatio float64
+	TopActions              []TopAction
+}
+
+// DirectVsDelegated splits direct Another Me work from delegated specialist work.
+type DirectVsDelegated struct {
+	Direct    int
+	Delegated int
+}
+
+// TopAgent identifies an active agent in the period.
+type TopAgent struct {
+	ID     string
+	Name   string
+	Avatar string
+	Role   string
+	Count  int
+}
+
+// AgentPair identifies two agents frequently collaborating in shared rooms.
+type AgentPair struct {
+	AgentA string
+	AgentB string
+	Count  int
+}
+
+// HighlightRoom identifies the most active accessible room in the period.
+type HighlightRoom struct {
+	ID           string
+	Title        string
+	MessageCount int
+	AgentNames   []string
+}
+
+// ScoreAxes are the 4 normalized [0, 1] personality fingerprint axes.
+type ScoreAxes struct {
+	NightOwl        float64
+	LocalPurity     float64
+	CrewBreadth     float64
+	AutonomyDensity float64
+}
+
+// Archetype captures the deterministic user workflow persona.
+type Archetype struct {
+	ID        string
+	ScoreAxes ScoreAxes
+}
+
+// Crew holds Act 2 agent collaboration and highlight room metrics.
+type Crew struct {
+	ActiveAgentsCount   int
+	TotalCollaborations int
+	DirectVsDelegated   DirectVsDelegated
+	TopAgents           []TopAgent
+	TopPair             *AgentPair
+	TimelineLabels      []string
+	TimelineCounts      []int
+	PeakTimelineIndex   int
+	HighlightRoom       *HighlightRoom
+	Archetype           Archetype
+}
+
+// TopModel summarizes one model's usage and locality.
+type TopModel struct {
+	Name     string
+	Provider string
+	IsLocal  bool
+	Count    int
+	Tokens   int64
+}
+
+// TopAutomation summarizes one frequently executed automation.
+type TopAutomation struct {
+	ID    string
+	Name  string
+	Count int
+}
+
+// KnowledgeGrowth holds Act 3 knowledge vault expansion metrics.
+type KnowledgeGrowth struct {
+	MemoriesAdded     int
+	RulesAdded        int
+	SkillsUsed        int
+	DocsCreated       int
+	LivePanelsCreated int
+}
+
+// LocalAutonomy holds Act 3 local-first purity, automations, knowledge, and channels.
+type LocalAutonomy struct {
+	LocalRuns             int
+	CloudRuns             int
+	LocalRatio            float64
+	TopModels             []TopModel
+	AutomationsExecuted   int
+	AutomationsSucceeded  int
+	AutomationSuccessRate float64
+	TopAutomations        []TopAutomation
+	KnowledgeGrowth       KnowledgeGrowth
+	ChannelsUsed          []ChannelFact
+}
+
+// Fingerprint holds Act 4 deterministic generative wallpaper seed parameters.
+type Fingerprint struct {
+	NightOwl           float64
+	LocalPurity        float64
+	CrewBreadth        float64
+	AutonomyDensity    float64
+	Seed               float64
+	RecommendedPalette string
+}
+
+// Summary is the complete domain response returned by Service.GetSummary.
+type Summary struct {
+	Meta          Meta
+	Rhythm        Rhythm
+	Crew          Crew
+	LocalAutonomy LocalAutonomy
+	Fingerprint   Fingerprint
+}

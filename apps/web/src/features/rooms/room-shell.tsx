@@ -126,6 +126,7 @@ const DeepLinkShellBridge = lazy(async () => ({
   default: (await import("@/features/local-vaults/deep-link-bridge"))
     .DeepLinkShellBridge,
 }));
+import { WrappedBanner } from "../wrapped-lingerx/wrapped-banner-slot";
 import {
   AuthenticatedRouteLoading,
   RoomNavigationLoading,
@@ -215,11 +216,11 @@ function RoomShellReady({
   // settled lets them land together, instead of the card arriving later and
   // pushing every row down.
   const navigationPending = roomsQuery.isPending || anotherMeQuery.isPending;
-  // Settings stays open under the gate: a Computer whose only app is Pi gets
-  // its first model from Settings › Models.
+  // Settings and Wrapped stay open under the gate.
   const onSettings = useMatch("/t/:tenantId/settings/*") !== null;
+  const onWrapped = useMatch("/t/:tenantId/wrapped") !== null;
   const needsComputer = anotherMeQuery.isSuccess && !anotherMe?.agent_actor_id;
-  const gated = needsComputer && !onSettings;
+  const gated = needsComputer && !onSettings && !onWrapped;
   const [bypassAccountId, setBypassAccountId] = useState<string | null>(null);
   if (
     bypassAccountId !== null &&
@@ -1148,6 +1149,8 @@ function RoomShellContent({
     [rooms],
   );
 
+  const openSpace = (p: string) => () => void navigate(`/t/${tenantId}/${p}`);
+
   const shell = (
     <ActorAvatarImageProvider identity={safeIdentity} tenantId={tenantId}>
       <UnifiedSidebarToggleContext value={true}>
@@ -1189,12 +1192,9 @@ function RoomShellContent({
                       onLogout={logout.mutate}
                       onNavigate={() => setMobileNavigationOpen(false)}
                       onOpenChange={setAccountMenuOpen}
-                      onOpenEvolutionAtlas={() =>
-                        void navigate(`/t/${tenantId}/evolution`)
-                      }
-                      onOpenSettings={() =>
-                        void navigate(`/t/${tenantId}/settings/general`)
-                      }
+                      onOpenEvolutionAtlas={openSpace("evolution")}
+                      onOpenWrapped={openSpace("wrapped")}
+                      onOpenSettings={openSpace("settings/general")}
                       open={accountMenuOpen}
                       settingsOpen={settingsOpen}
                     />
@@ -1260,6 +1260,7 @@ function RoomShellContent({
                     SimpleNonChatBar on /settings/* to avoid stacking two return bars. */}
                   {settingsOpen ? null : <SimpleNonChatBar />}
                   <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
+                  <WrappedBanner rooms={rooms.length} />
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"

@@ -555,6 +555,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPatch, "/v0/tenants/:tenantId/life-alchemy/tickets/:ticketId", nil, session, a.updateLifeAlchemyTicket),
 		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/flashback/action", nil, session, a.recordLifeAlchemyFlashbackAction),
 		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/undercurrents/:experimentId/action", nil, session, a.applyLifeAlchemyUndercurrentAction),
+		// LingerX Wrapped annual and 30-day theatrical review summary.
+		route(http.MethodGet, "/v0/tenants/:tenantId/wrapped", httpapi.GetTenantWrappedSummaryParams{}, session, a.getTenantWrappedSummary),
 		// Personal Pulse: Moments editorial edition, Ideas desk, and Host-Verified Goals.
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/moments", httpapi.GetPersonalMomentsEditionParams{}, session, a.getPersonalMomentsEdition),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/moments/feedback", nil, session, a.recordPersonalMomentFeedback),

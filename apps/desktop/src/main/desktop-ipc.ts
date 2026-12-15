@@ -38,6 +38,7 @@ import {
   registerAirgapAndCoreModulesIpc,
   subscribeOptionalBusEvents,
 } from "./desktop-ipc-airgap.js";
+import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
@@ -1454,6 +1455,10 @@ export class DesktopIpcModule implements Module {
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),
       ...registerAirgapAndCoreModulesIpc(ctx, handleMainFrame, sendToWindow),
+      ...(() => {
+        registerWrappedIpc(handleMainFrame, () => app.getPath("userData"));
+        return [];
+      })(),
       ...subscribeOptionalBusEvents(ctx.bus, sendToWindow, [
         [
           Boolean(globalShortcut),

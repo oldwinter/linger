@@ -42,7 +42,8 @@ export type SecondaryRouteKey =
   | "moments"
   | "ideas"
   | "goals"
-  | "evolution-atlas";
+  | "evolution-atlas"
+  | "wrapped";
 
 export async function loadSecondaryRoute(
   key: SecondaryRouteKey,
@@ -285,6 +286,11 @@ export async function loadSecondaryRoute(
         Component: (
           await import("@/features/evolution-atlas/evolution-atlas-page")
         ).EvolutionAtlasPage,
+      };
+    case "wrapped":
+      return {
+        Component: (await import("@/features/wrapped-lingerx/wrapped-page"))
+          .WrappedLingerxPage,
       };
   }
 }

@@ -5,6 +5,7 @@ export const accountMenuMessages = defineMessages("accountMenu", {
   localWorkspace: "Local workspace",
   settings: "Settings",
   evolutionAtlas: "Evolution Atlas",
+  wrapped: "LingerX Wrapped",
   saveDiagnostics: "Save diagnostics",
   saveDiagnosticsFailed: "Diagnostics could not be saved. Try again.",
   updates: "Updates",
