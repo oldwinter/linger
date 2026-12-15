@@ -794,8 +794,8 @@ describe("VaultRecoveryPage", () => {
         {
           id: longSnapId,
           created_at: "2026-12-13T09:30:00Z",
-          trigger: "pre_memory_edit",
-          scope: "agent",
+          trigger: "pre_memory_edit" as const,
+          scope: "agent" as const,
           target_agent_name: "LingerX CLI Agent",
           note: "",
           pinned: false,

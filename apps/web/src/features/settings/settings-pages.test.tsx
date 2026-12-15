@@ -1176,27 +1176,17 @@ describe("Account API keys", () => {
 
   it("blocks same-tick double-clicks on DisconnectAccountDialog (#1468)", async () => {
     const runtime = await testRuntime();
-    const existing = {
-      id: "conn-double-1",
-      provider: "github",
-      identity_label: "octocat",
-      revision: 3,
-      status: "connected",
-      created_at: "2026-12-01T00:00:00Z",
-      updated_at: "2026-12-01T00:00:00Z",
-    } as const;
-    let resolveDisconnect!: (value: unknown) => void;
-    const disconnectSpy = vi.fn(
-      () =>
-        new Promise((resolve) => {
-          resolveDisconnect = resolve;
-        }),
-    );
-    runtime.server.on(
-      "POST",
-      "/v0/external-connections/{connectionId}/disconnects",
-      disconnectSpy,
-    );
+    const existing = (await runtime.client.listExternalConnections())
+      .connections[0]!;
+    let resolveDisconnect!: (value: typeof existing) => void;
+    const disconnectSpy = vi
+      .spyOn(runtime.client, "disconnectExternalConnection")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveDisconnect = resolve;
+          }),
+      );
 
     const onClose = vi.fn();
     render(

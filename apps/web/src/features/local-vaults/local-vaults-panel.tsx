@@ -698,7 +698,13 @@ export function LocalVaultsPanel({
           title={t(m.unmountConfirmTitle, {
             name: confirmUnmountVault.label || confirmUnmountVault.vault_name,
           })}
-        />
+        >
+          {actionError ? (
+            <p className="px-5 py-3 text-xs text-destructive" role="alert">
+              {actionError}
+            </p>
+          ) : null}
+        </ModalDialog>
       ) : null}
     </div>
   );
