@@ -19,6 +19,7 @@ vi.mock("@xterm/addon-webgl", () => ({
 }));
 
 it("limits contexts to visible panes, releases slots and recovers a lost renderer", async () => {
+  addons.length = 0;
   vi.useFakeTimers();
   vi.stubGlobal("WebGL2RenderingContext", class {});
   vi.stubGlobal("IntersectionObserver", undefined);
@@ -27,17 +28,14 @@ it("limits contexts to visible panes, releases slots and recovers a lost rendere
     terminalRenderer(document.createElement("div"), term, i !== 5),
   );
   try {
-    await vi.dynamicImportSettled();
-    expect(addons).toHaveLength(4);
+    await vi.waitFor(() => expect(addons).toHaveLength(4));
     views[0]!.show(false);
-    await vi.dynamicImportSettled();
+    await vi.waitFor(() => expect(addons).toHaveLength(5));
     expect(addons[0]!.dispose).toHaveBeenCalledOnce();
-    expect(addons).toHaveLength(5);
     addons[1]!.lose();
     expect(addons[1]!.dispose).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1000);
-    await vi.dynamicImportSettled();
-    expect(addons).toHaveLength(6);
+    await vi.waitFor(() => expect(addons).toHaveLength(6));
     addons[2]!.lose();
     views[2]!.show(false);
     await vi.advanceTimersByTimeAsync(5000);
