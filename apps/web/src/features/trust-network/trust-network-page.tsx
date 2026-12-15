@@ -1143,7 +1143,7 @@ export function TrustNetworkPage() {
                         <SelectItem value="waiting">
                           {t(m.taskStatusWaiting)}
                         </SelectItem>
-                        <SelectItem value="blocked">
+                        <SelectItem data-voice-risk="confirm" value="blocked">
                           {t(m.taskStatusBlocked)}
                         </SelectItem>
                         <SelectItem value="done">

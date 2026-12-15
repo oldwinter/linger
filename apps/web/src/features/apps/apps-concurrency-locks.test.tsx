@@ -31,6 +31,7 @@ function makeApp(): TeamHubExternalApp {
 function makeConnection(): TeamHubExternalConnection {
   return {
     auto_reminders: false,
+    created_at: "2026-12-10T00:00:00Z",
     default_write_policy: "auto",
     id: "conn_gmail_1",
     identity_label: "alice@example.com",
@@ -38,6 +39,7 @@ function makeConnection(): TeamHubExternalConnection {
     reauthorizing: false,
     revision: 3,
     status: "active",
+    updated_at: "2026-12-10T00:00:00Z",
   };
 }
 
@@ -60,12 +62,12 @@ describe("AppManageDialog and DisconnectConnectionDialog concurrency locks (#141
     );
     runtime.server.on(
       "POST",
-      "/v0/external-connections/{connectionId}/status-checks",
+      "/v0/external-connections/{externalConnectionId}/status-checks",
       statusCheckSpy,
     );
     runtime.server.on(
       "PUT",
-      "/v0/external-connections/{connectionId}/auto-reminders",
+      "/v0/external-connections/{externalConnectionId}/auto-reminders",
       remindersSpy,
     );
 
@@ -113,7 +115,7 @@ describe("AppManageDialog and DisconnectConnectionDialog concurrency locks (#141
     );
     runtime.server.on(
       "POST",
-      "/v0/external-connections/{connectionId}/disconnects",
+      "/v0/external-connections/{externalConnectionId}/disconnects",
       disconnectSpy,
     );
 

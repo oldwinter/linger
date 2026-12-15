@@ -11,8 +11,8 @@ const STUDIO_COMPUTER: AgentComputerIdentity = {
     isRemoteTeammate: false,
     isThisComputer: false,
     online: true,
-    paletteTone: "rain",
     shortLabel: "Studio M4 Max",
+    tone: "rain",
   },
   runtimeType: "codex",
 };

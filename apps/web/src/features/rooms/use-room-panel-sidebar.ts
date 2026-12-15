@@ -74,9 +74,11 @@ export function useRoomPanelSidebar({
   const externalOpenScopeRef = useRef<string | null>(null);
   const handledExternalNonceRef = useRef<number | null>(null);
   const searchParamsRef = useRef(searchParams);
-  searchParamsRef.current = searchParams;
   const setSearchParamsRef = useRef(setSearchParams);
-  setSearchParamsRef.current = setSearchParams;
+  useLayoutEffect(() => {
+    searchParamsRef.current = searchParams;
+    setSearchParamsRef.current = setSearchParams;
+  }, [searchParams, setSearchParams]);
   const scopeKey = `${scope.accountId}:${scope.tenantId}:${scope.roomId}`;
 
   const applyExternalOpen = useCallback(

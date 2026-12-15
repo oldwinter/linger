@@ -49,35 +49,29 @@ function splitCommaList(raw: string): string[] {
     .filter(Boolean);
 }
 
-function leakAuditActionMeta(action: string): {
-  message: typeof m.leakAuditActionAllowed;
-  tone: "danger" | "neutral" | "success" | "warning";
-} {
+function leakAuditActionMeta(action: string) {
   switch (action) {
     case "allowed":
-      return { message: m.leakAuditActionAllowed, tone: "success" };
+      return { message: m.leakAuditActionAllowed, tone: "success" as const };
     case "redacted":
-      return { message: m.leakAuditActionRedacted, tone: "warning" };
+      return { message: m.leakAuditActionRedacted, tone: "warning" as const };
     case "blocked":
-      return { message: m.leakAuditActionBlocked, tone: "danger" };
+      return { message: m.leakAuditActionBlocked, tone: "danger" as const };
     default:
-      return { message: m.statusUnknown, tone: "neutral" };
+      return { message: m.statusUnknown, tone: "neutral" as const };
   }
 }
 
-function contributionStatusMeta(status: string): {
-  message: typeof m.statusApproved;
-  tone: "danger" | "neutral" | "success" | "warning";
-} {
+function contributionStatusMeta(status: string) {
   switch (status) {
     case "approved":
-      return { message: m.statusApproved, tone: "success" };
+      return { message: m.statusApproved, tone: "success" as const };
     case "rejected":
-      return { message: m.statusRejected, tone: "danger" };
+      return { message: m.statusRejected, tone: "danger" as const };
     case "pending_approval":
-      return { message: m.statusPending, tone: "warning" };
+      return { message: m.statusPending, tone: "warning" as const };
     default:
-      return { message: m.statusUnknown, tone: "neutral" };
+      return { message: m.statusUnknown, tone: "neutral" as const };
   }
 }
 
