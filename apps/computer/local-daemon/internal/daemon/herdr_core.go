@@ -267,19 +267,19 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 	}
 	switch name {
 	case "worktree_create":
-		return d.herdrCoreWorktreeCreate(callCtx, arguments), nil
+		return d.herdrCoreWorktreeCreate(callCtx, agentID, arguments), nil
 	case "worktree_list":
-		return d.herdrCoreWorktreeList(callCtx, arguments), nil
+		return d.herdrCoreWorktreeList(callCtx, agentID, arguments), nil
 	case "worktree_status":
-		return d.herdrCoreWorktreeStatus(callCtx, arguments), nil
+		return d.herdrCoreWorktreeStatus(callCtx, agentID, arguments), nil
 	case "worktree_tree":
-		return d.herdrCoreWorktreeTree(callCtx, arguments), nil
+		return d.herdrCoreWorktreeTree(callCtx, agentID, arguments), nil
 	case "worktree_file":
-		return d.herdrCoreWorktreeFile(callCtx, arguments), nil
+		return d.herdrCoreWorktreeFile(callCtx, agentID, arguments), nil
 	case "worktree_remove":
-		return d.herdrCoreWorktreeRemove(callCtx, arguments), nil
+		return d.herdrCoreWorktreeRemove(callCtx, agentID, arguments), nil
 	case "worktree_prune":
-		return d.herdrCoreWorktreePrune(callCtx, arguments), nil
+		return d.herdrCoreWorktreePrune(callCtx, agentID, arguments), nil
 	}
 	if d.herdrCore == nil {
 		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}, nil
@@ -294,7 +294,7 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 	case "read":
 		return d.herdrCoreRead(callCtx, arguments), nil
 	case "run":
-		return d.herdrCoreRun(callCtx, arguments), nil
+		return d.herdrCoreRun(callCtx, agentID, arguments), nil
 	case "send":
 		return d.herdrCoreSend(callCtx, arguments), nil
 	case "keys":
@@ -482,7 +482,7 @@ func (d *Daemon) herdrCoreRead(ctx context.Context, arguments json.RawMessage) m
 	}
 }
 
-func (d *Daemon) herdrCoreRun(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
 		Argv          []string              `json:"argv"`
 		Line          string                `json:"line"`
@@ -563,7 +563,7 @@ func (d *Daemon) herdrCoreRun(ctx context.Context, arguments json.RawMessage) ma
 		if params.On != nil && !strings.EqualFold(*params.On, "local") {
 			return map[string]any{"status": "invalid_arguments", "detail": "isolated worktree creation is only supported on the local machine"}
 		}
-		wtRes, wtErrRes := d.createWorktreeForLaunch(ctx, *req.Worktree, params.Labels)
+		wtRes, wtErrRes := d.createWorktreeForLaunch(ctx, agentID, *req.Worktree, params.Labels)
 		if wtErrRes != nil {
 			return wtErrRes
 		}

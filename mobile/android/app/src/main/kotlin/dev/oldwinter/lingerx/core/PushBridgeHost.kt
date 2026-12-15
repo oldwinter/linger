@@ -99,6 +99,9 @@ object PushBridgeHost {
         val deepLink = sourceIntent.getStringExtra(EXTRA_DEEP_LINK)?.takeIf { it.isNotBlank() }
             ?: sourceIntent.dataString?.takeIf { it.isNotBlank() }
         val pushJson = sourceIntent.getStringExtra(EXTRA_PUSH_PAYLOAD)?.takeIf { it.isNotBlank() }
+        val resumeVoiceRoomId = sourceIntent.getStringExtra(VoicePackInstallReceiver.EXTRA_RESUME_VOICE_ROOM_ID)
+            ?.trim()
+            ?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
         val app = context.applicationContext
         return Intent(app, MainActivity::class.java).apply {
             action = Intent.ACTION_VIEW
@@ -108,6 +111,9 @@ object PushBridgeHost {
             }
             if (!pushJson.isNullOrBlank()) {
                 putExtra(EXTRA_PUSH_PAYLOAD, pushJson)
+            }
+            if (!resumeVoiceRoomId.isNullOrBlank()) {
+                putExtra(VoicePackInstallReceiver.EXTRA_RESUME_VOICE_ROOM_ID, resumeVoiceRoomId)
             }
             putExtra(EXTRA_INTERNAL_TAP_NONCE, internalTapNonce)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP

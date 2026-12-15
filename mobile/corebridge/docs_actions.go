@@ -1029,9 +1029,9 @@ func (r *Runtime) handleDocsDelete(ctx context.Context, payload json.RawMessage)
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	docID := strings.TrimSpace(p.DocID)
-	if docID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: docs.delete requires doc_id")
+	docID, err := validateSafePathID("doc_id", p.DocID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 
 	if d := r.demoRef(); d != nil {

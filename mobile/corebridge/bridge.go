@@ -1194,6 +1194,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	// --- Voice signaling & policy (native livekit-android / livekit-client-swift handles media) ---
 	case "voice.prepareSession":
+		if r.store.IsBiometricLocked() {
+			return nil, "BIOMETRIC_LOCKED", errors.New("corebridge: voice session blocked while app is biometric locked")
+		}
 		var p struct {
 			RoomID  string `json:"room_id"`
 			Purpose string `json:"purpose"`
@@ -1201,6 +1204,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
+		roomID, idErr := validateSafePathID("room_id", p.RoomID)
+		if idErr != nil {
+			return nil, "INVALID_PAYLOAD", idErr
+		}
+		p.RoomID = roomID
 		purpose := voice.NormalizePurpose(p.Purpose)
 		if r.hasDemo() {
 			return VoicePreparedSessionDTO{

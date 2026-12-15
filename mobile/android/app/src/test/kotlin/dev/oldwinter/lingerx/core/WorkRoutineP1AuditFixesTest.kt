@@ -561,4 +561,103 @@ class WorkRoutineP1AuditFixesTest {
         )
         assertEquals("Could not save automation", sanitized)
     }
+
+    @Test
+    fun `routine coroutine operations clear busy flags and roll back optimistic toggle when dispatch throws (#1358)`() = runBlocking {
+        var shouldThrow = false
+        val toasts = mutableListOf<Pair<String, Boolean>>()
+        val seedRoutine = RoutineRecordDto(
+            id = "rt_1",
+            roomId = "room_1",
+            name = "Daily Digest",
+            instruction = "Summarize PRs",
+            enabled = true,
+            revision = 3L,
+        )
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                if (shouldThrow) {
+                    throw IllegalStateException("simulated JNI bridge crash")
+                }
+                return when (type) {
+                    "work.routine.list" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"items":[{"id":"rt_1","room_id":"room_1","name":"Daily Digest","instruction":"Summarize PRs","enabled":true,"revision":3}]}""",
+                        ),
+                    )
+                    "work.routine.runs" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"routine_id":"rt_1","next_cursor":"cur_next","has_more":true,"items":[{"id":"run_99","routine_id":"rt_1","trigger_kind":"manual","status":"running","started_at":"2026-12-14T10:00:00Z"}]}""",
+                        ),
+                    )
+                    else -> ActionResponseDto(ok = true)
+                }
+            }
+        }
+
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            onToast = { msg, isErr -> toasts.add(msg to isErr) },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        // Seed initial routine list and paginated run state before injecting failures.
+        controller.refreshRoutines()
+        controller.loadRoutineRuns("rt_1", limit = 20)
+        assertEquals(1, controller.state.value.routines.size)
+        assertTrue(controller.state.value.routines.single().enabled)
+        assertEquals(true, controller.state.value.routineRunsHasMoreById["rt_1"])
+
+        shouldThrow = true
+
+        // 1. refreshRoutines
+        controller.refreshRoutines(refresh = true)
+        assertFalse(controller.state.value.routinesLoading)
+        assertNotNull(controller.state.value.routinesError)
+
+        // 2. saveRoutine
+        controller.saveRoutine(
+            draft = RoutineFormDraft(roomId = "room_1", name = "Daily", instruction = "Run"),
+            successToast = "Saved",
+        )
+        assertFalse(controller.state.value.routineSaveBusy)
+        assertNotNull(controller.state.value.routineSaveError)
+
+        // 3. toggleRoutineEnabled must clear routineBusyId AND roll back optimistic enabled=false -> true
+        controller.toggleRoutineEnabled(seedRoutine, enabled = false)
+        assertNull(controller.state.value.routineBusyId)
+        assertTrue(
+            "optimistic toggle must roll back to enabled=true after throw",
+            controller.state.value.routines.single { it.id == "rt_1" }.enabled,
+        )
+
+        // 4. runRoutineNow
+        controller.runRoutineNow(seedRoutine, triggeredToast = "Triggered")
+        assertNull(controller.state.value.routineRunBusyId)
+
+        // 5. deleteRoutine
+        controller.deleteRoutine(seedRoutine, deletedToast = "Deleted")
+        assertNull(controller.state.value.routineBusyId)
+
+        // 6. loadMoreRoutineRuns
+        controller.loadMoreRoutineRuns("rt_1", limit = 20)
+        assertNull(controller.state.value.routineRunsLoadingMoreId)
+        assertNotNull(controller.state.value.routineRunsErrorById["rt_1"])
+
+        // 7. loadRoutineRuns
+        controller.loadRoutineRuns("rt_1", limit = 20)
+        assertNull(controller.state.value.routineRunsLoadingId)
+        assertNotNull(controller.state.value.routineRunsErrorById["rt_1"])
+
+        // 8. cancelRoutineRun
+        controller.cancelRoutineRun("rt_1", "run_99", canceledToast = "Canceled", acceptedToast = "Accepted")
+        assertNull(controller.state.value.routineRunCancelBusyId)
+        assertNotNull(controller.state.value.routineRunsErrorById["rt_1"])
+        assertTrue("expected error toasts on thrown bridge failures", toasts.count { it.second } >= 5)
+    }
 }

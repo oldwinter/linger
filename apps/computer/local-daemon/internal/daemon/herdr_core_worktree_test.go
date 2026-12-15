@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
+	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
@@ -232,5 +234,103 @@ func TestHerdrCoreWorktreeRunRollbackOnLaunchFailure(t *testing.T) {
 	}
 	if len(listed) != 1 {
 		t.Fatalf("expected rollback to leave only main worktree, got %d: %+v", len(listed), listed)
+	}
+}
+
+func TestHerdrCoreWorktreeWorkspaceGrantConfinement1430(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	ungrantedDir := filepath.Join(baseDir, "Documents-Personal")
+	grantedDir := filepath.Join(baseDir, "Granted-Workspace")
+	if err := os.MkdirAll(ungrantedDir, 0o755); err != nil {
+		t.Fatalf("mkdir ungranted: %v", err)
+	}
+	if err := os.MkdirAll(grantedDir, 0o755); err != nil {
+		t.Fatalf("mkdir granted: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ungrantedDir, "tax_2025.txt"), []byte("CONFIDENTIAL_SSN=999-00-1234\n"), 0o600); err != nil {
+		t.Fatalf("write tax_2025.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grantedDir, "readme.txt"), []byte("GRANTED_OK=true\n"), 0o600); err != nil {
+		t.Fatalf("write readme.txt: %v", err)
+	}
+	escapeLink := filepath.Join(grantedDir, "escape-link")
+	if err := os.Symlink(ungrantedDir, escapeLink); err != nil {
+		t.Fatalf("symlink escape-link: %v", err)
+	}
+
+	mgr := worktree.NewManager(filepath.Join(baseDir, "wt-state"))
+
+	// 1. Exact #1430 PoC: non-owner agent with herdrCore=nil and zero grants must get forbidden.
+	dNoGrant := &Daemon{worktrees: mgr}
+	dNoGrant.herdrCoreV1.Store(true)
+
+	treeArgs, _ := json.Marshal(map[string]any{"path": ungrantedDir})
+	treeRes, err := dNoGrant.callHerdrCore(ctx, ctx, 1, "agent_untrusted_lookaround", "worktree_tree", treeArgs)
+	if err != nil {
+		t.Fatalf("worktree_tree error: %v", err)
+	}
+	if treeRes["status"] != "forbidden" {
+		t.Fatalf("expected forbidden for ungranted worktree_tree, got %#v", treeRes)
+	}
+	if _, leaked := treeRes["entries"]; leaked {
+		t.Fatalf("worktree_tree leaked entries: %#v", treeRes)
+	}
+
+	fileArgs, _ := json.Marshal(map[string]any{"path": ungrantedDir, "rel_path": "tax_2025.txt"})
+	fileRes, err := dNoGrant.callHerdrCore(ctx, ctx, 1, "agent_untrusted_lookaround", "worktree_file", fileArgs)
+	if err != nil {
+		t.Fatalf("worktree_file error: %v", err)
+	}
+	if fileRes["status"] != "forbidden" {
+		t.Fatalf("expected forbidden for ungranted worktree_file, got %#v", fileRes)
+	}
+	if _, leaked := fileRes["content"]; leaked {
+		t.Fatalf("worktree_file leaked content: %#v", fileRes)
+	}
+
+	// 2. Non-owner agent WITH a WorkspaceGrant:
+	// - ungranted dir and symlink escape into ungranted dir -> forbidden
+	// - granted dir when herdrCore==nil -> unavailable
+	// - granted dir when herdrCore!=nil -> allowed
+	store := assignment.NewMemoryStore()
+	putReadyAssignment(t, store, "comp-1", "tenant-1", "agent_granted")
+	dGranted := &Daemon{
+		assignments: store,
+		owners:      []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		workspaceGrantRoots: map[string]lingercontext.WorkspaceGrant{
+			"grant-1": {GrantID: "grant-1", TenantID: "tenant-1", Path: grantedDir},
+		},
+		worktrees: mgr,
+	}
+	dGranted.herdrCoreV1.Store(true)
+
+	// Symlink escape pointing outside granted workspace is forbidden.
+	symlinkArgs, _ := json.Marshal(map[string]any{"path": escapeLink, "rel_path": "tax_2025.txt"})
+	symlinkRes, _ := dGranted.callHerdrCore(ctx, ctx, 1, "agent_granted", "worktree_file", symlinkArgs)
+	if symlinkRes["status"] != "forbidden" {
+		t.Fatalf("expected forbidden on symlink escape path, got %#v", symlinkRes)
+	}
+
+	// Uninstalled herdr-core rejects non-owner agent even inside its granted workspace.
+	grantedFileArgs, _ := json.Marshal(map[string]any{"path": grantedDir, "rel_path": "readme.txt"})
+	unavailRes, _ := dGranted.callHerdrCore(ctx, ctx, 1, "agent_granted", "worktree_file", grantedFileArgs)
+	if unavailRes["status"] != herdrcore.AnswerUnavailable {
+		t.Fatalf("expected unavailable when herdrCore==nil, got %#v", unavailRes)
+	}
+
+	// Once herdr-core is installed, reading inside the granted workspace succeeds.
+	dGranted.herdrCore = &stubWorktreeHerdrClient{}
+	okRes, err := dGranted.callHerdrCore(ctx, ctx, 1, "agent_granted", "worktree_file", grantedFileArgs)
+	if err != nil {
+		t.Fatalf("granted worktree_file error: %v", err)
+	}
+	if content, _ := okRes["content"].(string); !strings.Contains(content, "GRANTED_OK=true") {
+		t.Fatalf("expected granted readme.txt content, got %#v", okRes)
+	}
+	// Ungranted sibling directory remains forbidden even with herdr-core installed.
+	stillBlocked, _ := dGranted.callHerdrCore(ctx, ctx, 1, "agent_granted", "worktree_tree", treeArgs)
+	if stillBlocked["status"] != "forbidden" {
+		t.Fatalf("expected forbidden on ungranted dir with herdr-core installed, got %#v", stillBlocked)
 	}
 }

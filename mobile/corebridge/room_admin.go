@@ -405,10 +405,13 @@ func (r *Runtime) handleRoomsRemoveMember(ctx context.Context, payload json.RawM
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	roomID := strings.TrimSpace(p.RoomID)
-	actorID := strings.TrimSpace(p.ActorID)
-	if roomID == "" || actorID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: rooms.removeMember requires room_id and actor_id")
+	roomID, err := validateSafePathID("room_id", p.RoomID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	actorID, err := validateSafePathID("actor_id", p.ActorID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 	if d := r.demoRef(); d != nil {
 		if err := d.removeRoomMember(roomID, actorID); err != nil {
@@ -436,9 +439,9 @@ func (r *Runtime) handleRoomsCreateShare(ctx context.Context, payload json.RawMe
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	roomID := strings.TrimSpace(p.RoomID)
-	if roomID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: rooms.createShare requires room_id")
+	roomID, err := validateSafePathID("room_id", p.RoomID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 	if d := r.demoRef(); d != nil {
 		dto := d.createRoomShare(roomID)
@@ -464,10 +467,13 @@ func (r *Runtime) handleRoomsRevokeShare(ctx context.Context, payload json.RawMe
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	roomID := strings.TrimSpace(p.RoomID)
-	shareID := strings.TrimSpace(p.ShareID)
-	if roomID == "" || shareID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: rooms.revokeShare requires room_id and share_id")
+	roomID, err := validateSafePathID("room_id", p.RoomID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	shareID, err := validateSafePathID("share_id", p.ShareID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 	if d := r.demoRef(); d != nil {
 		d.revokeRoomShare(roomID, shareID)
@@ -491,9 +497,9 @@ func (r *Runtime) handleRoomsArchive(ctx context.Context, payload json.RawMessag
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	roomID := strings.TrimSpace(p.RoomID)
-	if roomID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: rooms.archive requires room_id")
+	roomID, err := validateSafePathID("room_id", p.RoomID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 	if d := r.demoRef(); d != nil {
 		rm, err := d.setRoomArchive(roomID, p.Archived)

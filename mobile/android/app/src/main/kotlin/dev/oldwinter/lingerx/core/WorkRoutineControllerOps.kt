@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.core
 
 import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,26 +98,39 @@ internal fun WorkController.refreshRoutinesImpl(refresh: Boolean = false) {
     }
     _state.update { it.copy(routinesLoading = true, routinesError = null) }
     scope.launch(ioDispatcher) {
-        val resp = gateway.dispatch("work.routine.list", buildJsonObject { if (refresh) put("refresh", true) })
-        if (resp.ok && resp.data != null) {
-            val decoded = runCatching {
-                CoreBridgeJson.decodeFromJsonElement<WorkRoutineListResultDto>(resp.data)
-            }.getOrNull()
-            _state.update { prev ->
-                if (decoded != null) {
-                    prev.copy(
-                        routines = decoded.items,
-                        routinesOffline = decoded.offline,
+        try {
+            val resp = gateway.dispatch("work.routine.list", buildJsonObject { if (refresh) put("refresh", true) })
+            if (resp.ok && resp.data != null) {
+                val decoded = runCatching {
+                    CoreBridgeJson.decodeFromJsonElement<WorkRoutineListResultDto>(resp.data)
+                }.getOrNull()
+                _state.update { prev ->
+                    if (decoded != null) {
+                        prev.copy(
+                            routines = decoded.items,
+                            routinesOffline = decoded.offline,
+                            routinesLoading = false,
+                            routinesLoaded = true,
+                            routinesError = null,
+                        )
+                    } else {
+                        prev.copy(routinesLoading = false, routinesLoaded = true)
+                    }
+                }
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LIST)
+                _state.update {
+                    it.copy(
                         routinesLoading = false,
                         routinesLoaded = true,
-                        routinesError = null,
+                        routinesError = msg,
                     )
-                } else {
-                    prev.copy(routinesLoading = false, routinesLoaded = true)
                 }
             }
-        } else {
-            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LIST)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.LIST)
             _state.update {
                 it.copy(
                     routinesLoading = false,
@@ -124,6 +138,8 @@ internal fun WorkController.refreshRoutinesImpl(refresh: Boolean = false) {
                     routinesError = msg,
                 )
             }
+        } finally {
+            _state.update { if (it.routinesLoading) it.copy(routinesLoading = false) else it }
         }
     }
 }
@@ -207,28 +223,38 @@ internal fun WorkController.saveRoutineImpl(
     _state.update { it.copy(routineSaveBusy = true, routineSaveError = null) }
     val receipt = beginRoutine()
     scope.launch(ioDispatcher) {
-        val action = if (draft.isEditing) "work.routine.update" else "work.routine.create"
-        val resp = gateway.dispatch(action, payload)
-        val saved = resp.data?.let {
-            runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
-        }
-        if (resp.ok && saved != null) {
-            receipt?.success()
-            _state.update { prev ->
-                prev.copy(
-                    routines = upsertRoutine(prev.routines, saved, prepend = !draft.isEditing),
-                    routineSaveBusy = false,
-                    routineSaveError = null,
-                )
+        try {
+            val action = if (draft.isEditing) "work.routine.update" else "work.routine.create"
+            val resp = gateway.dispatch(action, payload)
+            val saved = resp.data?.let {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
             }
-            withContext(mainDispatcher) {
-                onToast(successToast, false)
-                onSuccess()
+            if (resp.ok && saved != null) {
+                receipt?.success()
+                _state.update { prev ->
+                    prev.copy(
+                        routines = upsertRoutine(prev.routines, saved, prepend = !draft.isEditing),
+                        routineSaveBusy = false,
+                        routineSaveError = null,
+                    )
+                }
+                withContext(mainDispatcher) {
+                    onToast(successToast, false)
+                    onSuccess()
+                }
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.SAVE)
+                _state.update { it.copy(routineSaveBusy = false, routineSaveError = msg) }
+                withContext(mainDispatcher) { onToast(msg, true) }
             }
-        } else {
-            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.SAVE)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.SAVE)
             _state.update { it.copy(routineSaveBusy = false, routineSaveError = msg) }
-            withContext(mainDispatcher) { onToast(msg, true) }
+            runCatching { withContext(mainDispatcher) { onToast(msg, true) } }
+        } finally {
+            _state.update { if (it.routineSaveBusy) it.copy(routineSaveBusy = false) else it }
         }
     }
 }
@@ -259,35 +285,63 @@ internal fun WorkController.toggleRoutineEnabledImpl(
     }
     val receipt = beginRoutine()
     scope.launch(ioDispatcher) {
-        val resp = gateway.dispatch(
-            "work.routine.update",
-            buildJsonObject {
-                put("routine_id", rt.id)
-                put("expected_revision", rt.revision.coerceAtLeast(1L))
-                put("enabled", enabled)
-            },
-        )
-        val updated = resp.data?.let {
-            runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
-        }
-        if (resp.ok && updated != null) {
-            receipt?.success()
-            _state.update { prev ->
-                prev.copy(routines = upsertRoutine(prev.routines, updated), routineBusyId = null)
+        var committed = false
+        try {
+            val resp = gateway.dispatch(
+                "work.routine.update",
+                buildJsonObject {
+                    put("routine_id", rt.id)
+                    put("expected_revision", rt.revision.coerceAtLeast(1L))
+                    put("enabled", enabled)
+                },
+            )
+            val updated = resp.data?.let {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
             }
-            if (successToast.isNotBlank()) {
-                withContext(mainDispatcher) { onToast(successToast, false) }
+            if (resp.ok && updated != null) {
+                committed = true
+                receipt?.success()
+                _state.update { prev ->
+                    prev.copy(routines = upsertRoutine(prev.routines, updated), routineBusyId = null)
+                }
+                if (successToast.isNotBlank()) {
+                    withContext(mainDispatcher) { onToast(successToast, false) }
+                }
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.UPDATE)
+                _state.update { prev ->
+                    prev.copy(
+                        routines = upsertRoutine(prev.routines, rt),
+                        routineBusyId = null,
+                        routinesError = msg,
+                    )
+                }
+                withContext(mainDispatcher) { onToast(msg, true) }
             }
-        } else {
-            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.UPDATE)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.UPDATE)
             _state.update { prev ->
                 prev.copy(
                     routines = upsertRoutine(prev.routines, rt),
-                    routineBusyId = null,
+                    routineBusyId = if (prev.routineBusyId == rt.id) null else prev.routineBusyId,
                     routinesError = msg,
                 )
             }
-            withContext(mainDispatcher) { onToast(msg, true) }
+            runCatching { withContext(mainDispatcher) { onToast(msg, true) } }
+        } finally {
+            _state.update { prev ->
+                val clearedBusy = if (prev.routineBusyId == rt.id) null else prev.routineBusyId
+                when {
+                    !committed -> prev.copy(
+                        routines = upsertRoutine(prev.routines, rt),
+                        routineBusyId = clearedBusy,
+                    )
+                    clearedBusy != prev.routineBusyId -> prev.copy(routineBusyId = clearedBusy)
+                    else -> prev
+                }
+            }
         }
     }
 }
@@ -305,28 +359,45 @@ internal fun WorkController.runRoutineNowImpl(rt: RoutineRecordDto, triggeredToa
     _state.update { it.copy(routineRunBusyId = rt.id, routinesError = null) }
     val receipt = beginRoutine()
     scope.launch(ioDispatcher) {
-        val resp = gateway.dispatch(
-            "work.routine.runNow",
-            buildJsonObject { put("routine_id", rt.id) },
-        )
-        val updated = resp.data?.let {
-            runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
-        }
-        if (resp.ok) {
-            receipt?.success()
-            val shouldRefreshRuns = _state.value.routineRunsById.containsKey(rt.id)
+        try {
+            val resp = gateway.dispatch(
+                "work.routine.runNow",
+                buildJsonObject { put("routine_id", rt.id) },
+            )
+            val updated = resp.data?.let {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
+            }
+            if (resp.ok) {
+                receipt?.success()
+                val shouldRefreshRuns = _state.value.routineRunsById.containsKey(rt.id)
+                _state.update { prev ->
+                    val nextRoutines = if (updated != null) upsertRoutine(prev.routines, updated) else prev.routines
+                    prev.copy(routines = nextRoutines, routineRunBusyId = null)
+                }
+                if (shouldRefreshRuns) {
+                    loadRoutineRuns(rt.id)
+                }
+                withContext(mainDispatcher) { onToast(triggeredToast, false) }
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.RUN_NOW)
+                _state.update { it.copy(routineRunBusyId = null, routinesError = msg) }
+                withContext(mainDispatcher) { onToast(msg, true) }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.RUN_NOW)
             _state.update { prev ->
-                val nextRoutines = if (updated != null) upsertRoutine(prev.routines, updated) else prev.routines
-                prev.copy(routines = nextRoutines, routineRunBusyId = null)
+                prev.copy(
+                    routineRunBusyId = if (prev.routineRunBusyId == rt.id) null else prev.routineRunBusyId,
+                    routinesError = msg,
+                )
             }
-            if (shouldRefreshRuns) {
-                loadRoutineRuns(rt.id)
+            runCatching { withContext(mainDispatcher) { onToast(msg, true) } }
+        } finally {
+            _state.update { prev ->
+                if (prev.routineRunBusyId == rt.id) prev.copy(routineRunBusyId = null) else prev
             }
-            withContext(mainDispatcher) { onToast(triggeredToast, false) }
-        } else {
-            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.RUN_NOW)
-            _state.update { it.copy(routineRunBusyId = null, routinesError = msg) }
-            withContext(mainDispatcher) { onToast(msg, true) }
         }
     }
 }
@@ -344,31 +415,48 @@ internal fun WorkController.deleteRoutineImpl(rt: RoutineRecordDto, deletedToast
     _state.update { it.copy(routineBusyId = rt.id, routinesError = null) }
     val receipt = beginRoutine()
     scope.launch(ioDispatcher) {
-        val resp = gateway.dispatch(
-            "work.routine.delete",
-            buildJsonObject {
-                put("routine_id", rt.id)
-                put("expected_revision", rt.revision.coerceAtLeast(1L))
-            },
-        )
-        if (resp.ok) {
-            receipt?.success()
-            clearRoutineRunsGeneration(rt.id)
+        try {
+            val resp = gateway.dispatch(
+                "work.routine.delete",
+                buildJsonObject {
+                    put("routine_id", rt.id)
+                    put("expected_revision", rt.revision.coerceAtLeast(1L))
+                },
+            )
+            if (resp.ok) {
+                receipt?.success()
+                clearRoutineRunsGeneration(rt.id)
+                _state.update { prev ->
+                    prev.copy(
+                        routines = prev.routines.filterNot { it.id == rt.id },
+                        routineRunsById = prev.routineRunsById - rt.id,
+                        routineRunsNextCursorById = prev.routineRunsNextCursorById - rt.id,
+                        routineRunsHasMoreById = prev.routineRunsHasMoreById - rt.id,
+                        routineRunsErrorById = prev.routineRunsErrorById - rt.id,
+                        routineBusyId = null,
+                    )
+                }
+                withContext(mainDispatcher) { onToast(deletedToast, false) }
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.DELETE)
+                _state.update { it.copy(routineBusyId = null, routinesError = msg) }
+                withContext(mainDispatcher) { onToast(msg, true) }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.DELETE)
             _state.update { prev ->
                 prev.copy(
-                    routines = prev.routines.filterNot { it.id == rt.id },
-                    routineRunsById = prev.routineRunsById - rt.id,
-                    routineRunsNextCursorById = prev.routineRunsNextCursorById - rt.id,
-                    routineRunsHasMoreById = prev.routineRunsHasMoreById - rt.id,
-                    routineRunsErrorById = prev.routineRunsErrorById - rt.id,
-                    routineBusyId = null,
+                    routineBusyId = if (prev.routineBusyId == rt.id) null else prev.routineBusyId,
+                    routinesError = msg,
                 )
             }
-            withContext(mainDispatcher) { onToast(deletedToast, false) }
-        } else {
-            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.DELETE)
-            _state.update { it.copy(routineBusyId = null, routinesError = msg) }
-            withContext(mainDispatcher) { onToast(msg, true) }
+            runCatching { withContext(mainDispatcher) { onToast(msg, true) } }
+        } finally {
+            _state.update { prev ->
+                if (prev.routineBusyId == rt.id) prev.copy(routineBusyId = null) else prev
+            }
         }
     }
 }
@@ -402,53 +490,74 @@ internal fun WorkController.loadRoutineRunsImpl(routineId: String, limit: Int = 
         )
     }
     scope.launch(ioDispatcher) {
-        val resp = gateway.dispatch(
-            "work.routine.runs",
-            buildJsonObject {
-                put("routine_id", cleanId)
-                put("limit", limit)
-            },
-        )
-        if (resp.ok && resp.data != null) {
-            val decoded = runCatching {
-                CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunListResultDto>(resp.data)
-            }.getOrNull()
-            _state.update { prev ->
-                if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
-                val nextCursor = decoded?.nextCursor?.trim().orEmpty()
-                val hasMore = decoded?.hasMore == true && nextCursor.isNotEmpty()
-                prev.copy(
-                    routineRunsById = if (decoded != null) {
-                        prev.routineRunsById + (cleanId to decoded.items.distinctBy { it.id })
-                    } else {
-                        prev.routineRunsById
-                    },
-                    routineRunsNextCursorById = if (decoded != null) {
-                        if (hasMore) {
-                            prev.routineRunsNextCursorById + (cleanId to nextCursor)
+        try {
+            val resp = gateway.dispatch(
+                "work.routine.runs",
+                buildJsonObject {
+                    put("routine_id", cleanId)
+                    put("limit", limit)
+                },
+            )
+            if (resp.ok && resp.data != null) {
+                val decoded = runCatching {
+                    CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunListResultDto>(resp.data)
+                }.getOrNull()
+                _state.update { prev ->
+                    if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
+                    val nextCursor = decoded?.nextCursor?.trim().orEmpty()
+                    val hasMore = decoded?.hasMore == true && nextCursor.isNotEmpty()
+                    prev.copy(
+                        routineRunsById = if (decoded != null) {
+                            prev.routineRunsById + (cleanId to decoded.items.distinctBy { it.id })
                         } else {
-                            prev.routineRunsNextCursorById - cleanId
-                        }
-                    } else {
-                        prev.routineRunsNextCursorById
-                    },
-                    routineRunsHasMoreById = if (decoded != null) {
-                        prev.routineRunsHasMoreById + (cleanId to hasMore)
-                    } else {
-                        prev.routineRunsHasMoreById
-                    },
-                    routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
-                    routineRunsErrorById = prev.routineRunsErrorById - cleanId,
-                )
+                            prev.routineRunsById
+                        },
+                        routineRunsNextCursorById = if (decoded != null) {
+                            if (hasMore) {
+                                prev.routineRunsNextCursorById + (cleanId to nextCursor)
+                            } else {
+                                prev.routineRunsNextCursorById - cleanId
+                            }
+                        } else {
+                            prev.routineRunsNextCursorById
+                        },
+                        routineRunsHasMoreById = if (decoded != null) {
+                            prev.routineRunsHasMoreById + (cleanId to hasMore)
+                        } else {
+                            prev.routineRunsHasMoreById
+                        },
+                        routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
+                        routineRunsErrorById = prev.routineRunsErrorById - cleanId,
+                    )
+                }
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LOAD_RUNS)
+                _state.update { prev ->
+                    if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
+                    prev.copy(
+                        routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
+                        routineRunsErrorById = prev.routineRunsErrorById + (cleanId to msg),
+                    )
+                }
             }
-        } else {
-            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LOAD_RUNS)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.LOAD_RUNS)
             _state.update { prev ->
                 if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
                 prev.copy(
                     routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanId) null else prev.routineRunsLoadingId,
                     routineRunsErrorById = prev.routineRunsErrorById + (cleanId to msg),
                 )
+            }
+        } finally {
+            _state.update { prev ->
+                if (prev.routineRunsLoadingId == cleanId && currentRoutineRunsGeneration(cleanId) == requestGen) {
+                    prev.copy(routineRunsLoadingId = null)
+                } else {
+                    prev
+                }
             }
         }
     }
@@ -471,49 +580,70 @@ internal fun WorkController.loadMoreRoutineRunsImpl(routineId: String, limit: In
         )
     }
     scope.launch(ioDispatcher) {
-        val resp = gateway.dispatch(
-            "work.routine.runs",
-            buildJsonObject {
-                put("routine_id", cleanId)
-                put("limit", limit)
-                put("cursor", cursor)
-            },
-        )
-        if (resp.ok && resp.data != null) {
-            val decoded = runCatching {
-                CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunListResultDto>(resp.data)
-            }.getOrNull()
-            _state.update { prev ->
-                if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
-                if (decoded == null) {
-                    return@update prev.copy(
+        try {
+            val resp = gateway.dispatch(
+                "work.routine.runs",
+                buildJsonObject {
+                    put("routine_id", cleanId)
+                    put("limit", limit)
+                    put("cursor", cursor)
+                },
+            )
+            if (resp.ok && resp.data != null) {
+                val decoded = runCatching {
+                    CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunListResultDto>(resp.data)
+                }.getOrNull()
+                _state.update { prev ->
+                    if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
+                    if (decoded == null) {
+                        return@update prev.copy(
+                            routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
+                        )
+                    }
+                    val existing = prev.routineRunsById[cleanId].orEmpty()
+                    val merged = mergeRoutineRunsPage(existing, decoded.items)
+                    val nextCursor = decoded.nextCursor.trim()
+                    val nextHasMore = decoded.hasMore && nextCursor.isNotEmpty() && nextCursor != cursor
+                    prev.copy(
+                        routineRunsById = prev.routineRunsById + (cleanId to merged),
+                        routineRunsNextCursorById = if (nextHasMore) {
+                            prev.routineRunsNextCursorById + (cleanId to nextCursor)
+                        } else {
+                            prev.routineRunsNextCursorById - cleanId
+                        },
+                        routineRunsHasMoreById = prev.routineRunsHasMoreById + (cleanId to nextHasMore),
                         routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
+                        routineRunsErrorById = prev.routineRunsErrorById - cleanId,
                     )
                 }
-                val existing = prev.routineRunsById[cleanId].orEmpty()
-                val merged = mergeRoutineRunsPage(existing, decoded.items)
-                val nextCursor = decoded.nextCursor.trim()
-                val nextHasMore = decoded.hasMore && nextCursor.isNotEmpty() && nextCursor != cursor
-                prev.copy(
-                    routineRunsById = prev.routineRunsById + (cleanId to merged),
-                    routineRunsNextCursorById = if (nextHasMore) {
-                        prev.routineRunsNextCursorById + (cleanId to nextCursor)
-                    } else {
-                        prev.routineRunsNextCursorById - cleanId
-                    },
-                    routineRunsHasMoreById = prev.routineRunsHasMoreById + (cleanId to nextHasMore),
-                    routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
-                    routineRunsErrorById = prev.routineRunsErrorById - cleanId,
-                )
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LOAD_RUNS)
+                _state.update { prev ->
+                    if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
+                    prev.copy(
+                        routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
+                        routineRunsErrorById = prev.routineRunsErrorById + (cleanId to msg),
+                    )
+                }
             }
-        } else {
-            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LOAD_RUNS)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.LOAD_RUNS)
             _state.update { prev ->
                 if (currentRoutineRunsGeneration(cleanId) != requestGen) return@update prev
                 prev.copy(
                     routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanId) null else prev.routineRunsLoadingMoreId,
                     routineRunsErrorById = prev.routineRunsErrorById + (cleanId to msg),
                 )
+            }
+        } finally {
+            _state.update { prev ->
+                if (prev.routineRunsLoadingMoreId == cleanId && currentRoutineRunsGeneration(cleanId) == requestGen) {
+                    prev.copy(routineRunsLoadingMoreId = null)
+                } else {
+                    prev
+                }
             }
         }
     }
@@ -549,51 +679,68 @@ internal fun WorkController.cancelRoutineRunImpl(
         )
     }
     scope.launch(ioDispatcher) {
-        val resp = gateway.dispatch(
-            "work.routine.runCancel",
-            buildJsonObject {
-                put("routine_id", cleanRoutineId)
-                put("run_id", cleanRunId)
-            },
-        )
-        val decoded = resp.data?.let {
-            runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunCancelResultDto>(it) }.getOrNull()
-        }
-        if (resp.ok) {
-            // Bump generation so any in-flight GET started before cancellation settled is discarded.
-            nextRoutineRunsGeneration(cleanRoutineId)
-            val updatedRun = decoded?.run
-            val accepted = decoded?.accepted == true || decoded?.statusCode == 202
-            _state.update { prev ->
-                val currentRuns = prev.routineRunsById[cleanRoutineId].orEmpty()
-                val nextRuns = if (updatedRun != null) {
-                    upsertRoutineRun(currentRuns, updatedRun)
-                } else {
-                    currentRuns
+        try {
+            val resp = gateway.dispatch(
+                "work.routine.runCancel",
+                buildJsonObject {
+                    put("routine_id", cleanRoutineId)
+                    put("run_id", cleanRunId)
+                },
+            )
+            val decoded = resp.data?.let {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineRunCancelResultDto>(it) }.getOrNull()
+            }
+            if (resp.ok) {
+                // Bump generation so any in-flight GET started before cancellation settled is discarded.
+                nextRoutineRunsGeneration(cleanRoutineId)
+                val updatedRun = decoded?.run
+                val accepted = decoded?.accepted == true || decoded?.statusCode == 202
+                _state.update { prev ->
+                    val currentRuns = prev.routineRunsById[cleanRoutineId].orEmpty()
+                    val nextRuns = if (updatedRun != null) {
+                        upsertRoutineRun(currentRuns, updatedRun)
+                    } else {
+                        currentRuns
+                    }
+                    prev.copy(
+                        routineRunsById = prev.routineRunsById + (cleanRoutineId to nextRuns),
+                        routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanRoutineId) null else prev.routineRunsLoadingId,
+                        routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanRoutineId) null else prev.routineRunsLoadingMoreId,
+                        routineRunCancelBusyId = null,
+                        routineRunsErrorById = prev.routineRunsErrorById - cleanRoutineId,
+                    )
                 }
-                prev.copy(
-                    routineRunsById = prev.routineRunsById + (cleanRoutineId to nextRuns),
-                    routineRunsLoadingId = if (prev.routineRunsLoadingId == cleanRoutineId) null else prev.routineRunsLoadingId,
-                    routineRunsLoadingMoreId = if (prev.routineRunsLoadingMoreId == cleanRoutineId) null else prev.routineRunsLoadingMoreId,
-                    routineRunCancelBusyId = null,
-                    routineRunsErrorById = prev.routineRunsErrorById - cleanRoutineId,
-                )
+                withContext(mainDispatcher) {
+                    onToast(if (accepted) acceptedToast else canceledToast, false)
+                }
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.CANCEL_RUN)
+                _state.update { prev ->
+                    prev.copy(
+                        routineRunCancelBusyId = null,
+                        routineRunsErrorById = prev.routineRunsErrorById + (cleanRoutineId to msg),
+                    )
+                }
+                if (resp.code.equals("CONFLICT", ignoreCase = true)) {
+                    loadRoutineRuns(cleanRoutineId)
+                }
+                withContext(mainDispatcher) { onToast(msg, true) }
             }
-            withContext(mainDispatcher) {
-                onToast(if (accepted) acceptedToast else canceledToast, false)
-            }
-        } else {
-            val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.CANCEL_RUN)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.CANCEL_RUN)
             _state.update { prev ->
                 prev.copy(
-                    routineRunCancelBusyId = null,
+                    routineRunCancelBusyId = if (prev.routineRunCancelBusyId == cleanRunId) null else prev.routineRunCancelBusyId,
                     routineRunsErrorById = prev.routineRunsErrorById + (cleanRoutineId to msg),
                 )
             }
-            if (resp.code.equals("CONFLICT", ignoreCase = true)) {
-                loadRoutineRuns(cleanRoutineId)
+            runCatching { withContext(mainDispatcher) { onToast(msg, true) } }
+        } finally {
+            _state.update { prev ->
+                if (prev.routineRunCancelBusyId == cleanRunId) prev.copy(routineRunCancelBusyId = null) else prev
             }
-            withContext(mainDispatcher) { onToast(msg, true) }
         }
     }
 }

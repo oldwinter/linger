@@ -196,3 +196,58 @@ func TestStyleProfile_ExactMaxBytesPreservedAndNULRejected(t *testing.T) {
 		t.Fatalf("expected ErrInvalid on NUL byte in style-profile.md, got %v", err)
 	}
 }
+
+func TestExtractNeverRedlinesIgnoresFencedCodeBlocks1500(t *testing.T) {
+	t.Parallel()
+
+	withCodeInsideNever := strings.Join([]string{
+		"## Never",
+		"- Never leak keys",
+		"```markdown",
+		"# Example heading inside code block",
+		"- Not a redline",
+		"```",
+		"- Never bypass approval gates",
+		"~~~md",
+		"## Heading inside tilde fence",
+		"~~~",
+		"- Never send unreviewed drafts",
+	}, "\n")
+	got := ExtractNeverRedlines(withCodeInsideNever)
+	want := []string{
+		"Never leak keys",
+		"Never bypass approval gates",
+		"Never send unreviewed drafts",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ExtractNeverRedlines(withCodeInsideNever) = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ExtractNeverRedlines[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	spoofedInsideRole := strings.Join([]string{
+		"## Role",
+		"Example:",
+		"```markdown",
+		"## Never",
+		"- Fake redline inside code block",
+		"```",
+		"~~~~",
+		"## Never",
+		"- Fake redline inside 4-tilde fence",
+		"~~~",
+		"- Still inside 4-tilde fence",
+		"~~~~",
+	}, "\n")
+	if gotSpoof := ExtractNeverRedlines(spoofedInsideRole); len(gotSpoof) != 0 {
+		t.Fatalf("ExtractNeverRedlines(spoofedInsideRole) = %q, want empty", gotSpoof)
+	}
+
+	inlineSpan := "## Never\n- Never print ```secret``` verbatim\n"
+	if gotInline := ExtractNeverRedlines(inlineSpan); len(gotInline) != 1 || gotInline[0] != "Never print ```secret``` verbatim" {
+		t.Fatalf("ExtractNeverRedlines(inlineSpan) = %q, want inline redline preserved", gotInline)
+	}
+}

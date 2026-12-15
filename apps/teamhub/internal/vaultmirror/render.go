@@ -368,22 +368,74 @@ func ParseAgentSoul(raw string) (ParsedAgentSoul, error) {
 	return parsed, nil
 }
 
+func matchMarkdownFenceOpening(trimmed string) (byte, int, bool) {
+	if len(trimmed) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	// CommonMark: backtick fence info strings cannot contain backticks.
+	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+func isMarkdownFenceClosing(trimmed string, fenceChar byte, fenceLen int) bool {
+	if len(trimmed) < fenceLen {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != fenceChar {
+			return false
+		}
+	}
+	return true
+}
+
 // ExtractNeverRedlines extracts structured hard redlines from a `## Never`
 // Markdown section inside Helper instructions so SOUL.md frontmatter and
 // runtime prompts stay aligned.
 func ExtractNeverRedlines(instructions string) []string {
 	normalized := strings.ReplaceAll(instructions, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 	lines := strings.Split(normalized, "\n")
 	inNever := false
+	var fenceChar byte
+	fenceLen := 0
 	seen := make(map[string]struct{})
 	out := make([]string, 0)
 	for _, rawLine := range lines {
 		trimmed := strings.TrimSpace(rawLine)
+		if fenceChar != 0 {
+			if isMarkdownFenceClosing(trimmed, fenceChar, fenceLen) {
+				fenceChar = 0
+				fenceLen = 0
+			}
+			continue
+		}
+		if ch, n, ok := matchMarkdownFenceOpening(trimmed); ok {
+			fenceChar = ch
+			fenceLen = n
+			continue
+		}
 		if m := headingPattern.FindStringSubmatch(trimmed); m != nil {
 			inNever = neverHeadingPat.MatchString(strings.TrimSpace(m[1]))
 			continue
 		}
 		if !inNever || trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "<!--") && strings.HasSuffix(trimmed, "-->") {
 			continue
 		}
 		item := strings.TrimSpace(bulletPrefixPat.ReplaceAllString(trimmed, ""))
