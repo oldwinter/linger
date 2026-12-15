@@ -508,7 +508,7 @@ export function StyleProfileStudioDialog({
             <span className="text-2xs text-app-muted">{t(m.editorHint)}</span>
           </div>
           <textarea
-            className="min-h-52 w-full resize-y rounded-xl border border-border bg-card px-3.5 py-3 font-mono text-xs leading-5 text-foreground outline-none transition-colors placeholder:text-app-placeholder hover:border-border-hover focus:border-foreground focus:ring-2 focus:ring-ring"
+            className="min-h-48 w-full resize-y rounded-xl border border-border bg-card px-3.5 py-3 font-mono text-xs leading-5 text-foreground outline-none transition-colors placeholder:text-app-placeholder hover:border-border-hover focus:border-foreground focus:ring-2 focus:ring-ring"
             data-testid="style-profile-markdown-editor"
             id={`${idPrefix}-markdown`}
             maxLength={16000}

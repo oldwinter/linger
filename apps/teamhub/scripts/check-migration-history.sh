@@ -90,6 +90,10 @@ renumbered_collision_migrations = {
         f"{migration_directory}/00966_btw_stealth_side_chats.sql",
         "ccaf147f2e5d7a6e2f435fe2be1c89028608d411",
     ),
+    f"{migration_directory}/01007_live_panels_and_shares.sql": (
+        f"{migration_directory}/01008_live_panels_and_shares.sql",
+        "f799a7a48483a5321a5803902192705e8f7c568e",
+    ),
 }
 
 

@@ -348,7 +348,7 @@ function TodoListBlockBody({
                   {item.priority ? (
                     <span
                       className={cn(
-                        "rounded-full border px-1.5 py-0.25 text-[10px] font-medium",
+                        "rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
                         priorityBadgeClasses(item.priority),
                       )}
                     >
@@ -367,7 +367,7 @@ function TodoListBlockBody({
                     </span>
                   ) : null}
                   {item.work_item_id ? (
-                    <span className="inline-flex items-center gap-0.5 rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-1.5 py-0.25 text-[10px] font-medium text-(--app-status-success-text)">
+                    <span className="inline-flex items-center gap-0.5 rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-success-text)">
                       <Icon icon={CheckmarkCircle02Icon} size={10} />
                       {t(m.todoSyncedBadge)}
                     </span>
@@ -375,7 +375,7 @@ function TodoListBlockBody({
                     block.sync_work_items &&
                     onSyncTodoToWorkItem ? (
                     <button
-                      className="inline-flex items-center gap-0.5 rounded-full border border-border bg-app-surface-soft px-1.5 py-0.25 text-[10px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary disabled:opacity-50"
+                      className="inline-flex items-center gap-0.5 rounded-full border border-border bg-app-surface-soft px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-app-border-interactive hover:text-primary disabled:opacity-50"
                       disabled={syncingTodoId === item.id}
                       onClick={() => void onSyncTodoToWorkItem(block.id, item)}
                       type="button"
@@ -566,12 +566,12 @@ function HabitTrackerBlockBody({
                       <span className="truncate font-semibold text-foreground">
                         {habit.name}
                       </span>
-                      <span className="inline-flex items-center gap-0.5 rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.25 text-[10px] font-medium tabular-nums text-(--app-status-warning-text)">
+                      <span className="inline-flex items-center gap-0.5 rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-(--app-status-warning-text)">
                         <Icon icon={FireIcon} size={10} />
                         {t(m.habitStreak, { days: habit.streak_days })}
                       </span>
                       {habit.best_streak > 0 ? (
-                        <span className="inline-flex items-center gap-0.5 rounded-full bg-muted/60 px-1.5 py-0.25 text-[10px] tabular-nums text-muted-foreground">
+                        <span className="inline-flex items-center gap-0.5 rounded-full bg-muted/60 px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
                           <Icon icon={Award01Icon} size={10} />
                           {t(m.habitBestStreak, { days: habit.best_streak })}
                         </span>
@@ -1163,7 +1163,7 @@ function ActionBarBlockBody({
                     </span>
                     <span
                       className={cn(
-                        "inline-flex shrink-0 items-center gap-0.5 rounded-full border px-1.5 py-0.25 text-[10px] font-medium",
+                        "inline-flex shrink-0 items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
                         requiresApproval
                           ? LIVE_PANEL_TONE_CLASSES.warning
                           : LIVE_PANEL_TONE_CLASSES.positive,
@@ -1227,7 +1227,7 @@ function ActionBarBlockBody({
             <span>{t(m.approvalGuardrailTitle)}</span>
           </div>
           <p className="text-[11px] opacity-90">{t(m.approvalGuardrailHint)}</p>
-          <div className="space-y-1 rounded-lg bg-background/75 p-2 text-[11px] text-foreground">
+          <div className="space-y-1 rounded-lg bg-background/80 p-2 text-[11px] text-foreground">
             <div>
               <span className="font-medium">{t(m.approvalTargetLabel)}: </span>
               <span>{pendingApproval.preview.target_summary}</span>

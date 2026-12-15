@@ -113,7 +113,7 @@ function LiveCenterLivePanelsDockActive({
             {t(m.sectionTitle)}
           </h3>
           {dockedPanels.length > 0 ? (
-            <span className="rounded-full bg-muted px-1.5 py-0.25 text-[10px] font-medium tabular-nums text-muted-foreground">
+            <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums">
               {dockedPanels.length}
             </span>
           ) : null}
@@ -153,7 +153,7 @@ function LiveCenterLivePanelsDockActive({
           <div className="grid grid-cols-2 gap-1.5">
             {QUICK_TEMPLATE_BUTTONS.map((tpl) => (
               <button
-                className="flex items-center gap-1.5 rounded-lg border border-border bg-card px-2 py-1.5 text-left text-[11px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-app-hover"
+                className="flex items-center gap-1.5 rounded-lg border border-border bg-card px-2 py-1.5 text-left text-[11px] font-medium text-foreground transition-colors hover:border-app-border-interactive hover:bg-app-hover"
                 key={tpl.kind}
                 onClick={() => openTemplateCreator(tpl.kind)}
                 type="button"

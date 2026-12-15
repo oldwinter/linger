@@ -16,6 +16,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatBytes } from "@/lib/format-bytes";
 
+import "../chat/message-markdown.css";
 import { chatMessages } from "../chat/chat.messages";
 import type { DesktopArtifactFileActions } from "./desktop-artifact-files";
 import {

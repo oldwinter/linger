@@ -176,7 +176,7 @@ export function DraftOutboundEditor({
             {t(draftOutboundMessages.draftSubjectLabel)}
           </label>
           <input
-            className="h-8 w-full min-w-0 rounded-md border border-app-border bg-app-surface-soft px-2.5 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-app-focus focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50"
+            className="h-8 w-full min-w-0 rounded-md border border-app-border bg-app-surface-soft px-2.5 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-app-focus focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
             disabled={disabled}
             id={subjectId}
             maxLength={MAX_DRAFT_SUBJECT_CHARS}
@@ -216,7 +216,7 @@ export function DraftOutboundEditor({
           </div>
         </div>
         <textarea
-          className="min-h-28 w-full min-w-0 resize-y rounded-md border border-app-border bg-app-surface-soft px-2.5 py-2 text-sm leading-6 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-app-focus focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50"
+          className="min-h-28 w-full min-w-0 resize-y rounded-md border border-app-border bg-app-surface-soft px-2.5 py-2 text-sm leading-6 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-app-focus focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
           disabled={disabled}
           id={bodyId}
           maxLength={MAX_DRAFT_BODY_CHARS}

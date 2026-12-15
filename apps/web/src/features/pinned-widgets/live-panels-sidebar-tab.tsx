@@ -190,7 +190,7 @@ export function LivePanelsSidebarTab({
             <div className="grid grid-cols-1 gap-1.5 text-left">
               {SIDEBAR_TEMPLATES.map((tpl) => (
                 <button
-                  className="flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-app-hover"
+                  className="flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-xs font-medium text-foreground transition-colors hover:border-app-border-interactive hover:bg-app-hover"
                   key={tpl.kind}
                   onClick={() => openCreator(tpl.kind)}
                   type="button"
