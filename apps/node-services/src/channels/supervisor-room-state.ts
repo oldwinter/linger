@@ -7,6 +7,7 @@ import {
   type OutboundRunnerState,
 } from "./outbound-delivery.js";
 import {
+  findSupersedingQuestionDeliveryWal,
   isQuestionDeliveryProtectedForEvent,
   parsePendingCardTransition,
   parsePendingQuestionDeliveryProgress,
@@ -14,6 +15,7 @@ import {
   serializePendingQuestionDeliveryProgress,
   type PendingCardTransition,
   type PendingQuestionDeliveryProgress,
+  type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
 import type {
   InternalIMChannelBinding,
@@ -115,6 +117,93 @@ export function hydrateInitialRunnerRoomState(
   };
 }
 
+export function normalizeRoomEpoch(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0
+    ? raw
+    : undefined;
+}
+
+export function hasConfirmedRoomEpoch(runner: OutboundRunnerState): boolean {
+  return (
+    runner.outboundRoomEpochConfirmed === true ||
+    (typeof runner.outboundRoomEpoch === "number" &&
+      Number.isSafeInteger(runner.outboundRoomEpoch) &&
+      runner.outboundRoomEpoch > 0)
+  );
+}
+
+/**
+ * Resolves the `(roomId, roomSeq, decisionId)` ownership coordinates of a
+ * pending card on a runner for strict WAL dominance checks.
+ */
+export function resolveQuestionDeliveryTargetForRunner(
+  runner: OutboundRunnerState,
+  decisionId: string,
+  card?: PendingCardState,
+): QuestionDeliveryWalTarget {
+  const transition =
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.decisionId === decisionId &&
+    (!card || runner.pendingCardTransition.version === card.version)
+      ? runner.pendingCardTransition
+      : undefined;
+  const progress = runner.outboundProgress;
+  const matchingProgress =
+    progress &&
+    ((transition !== undefined &&
+      transition.roomId === progress.roomId &&
+      transition.roomSeq === progress.roomSeq) ||
+      (card !== undefined &&
+        runner.armedCardProgressKey ===
+          `${progress.roomId}:${String(progress.roomSeq)}:${card.decisionId}:${String(card.version)}`))
+      ? progress
+      : undefined;
+  const roomId =
+    transition?.roomId ?? matchingProgress?.roomId ?? runner.roomId;
+  const roomSeq =
+    transition?.roomSeq ??
+    matchingProgress?.roomSeq ??
+    (roomId && roomId === runner.roomId ? runner.outboundSeq : undefined);
+  return { roomId, roomSeq, decisionId };
+}
+
+/**
+ * Returns the runner's `pendingQuestionDelivery` WAL when it belongs to a
+ * different, newer card in the same room that supersedes `decisionId`.
+ */
+export function findSupersedingQuestionWalForCard(
+  runner: OutboundRunnerState,
+  decisionId: string,
+  card?: PendingCardState,
+): PendingQuestionDeliveryProgress | undefined {
+  return findSupersedingQuestionDeliveryWal(
+    runner.pendingQuestionDelivery,
+    resolveQuestionDeliveryTargetForRunner(runner, decisionId, card),
+    { initialOutboundSynced: runner.initialOutboundSynced },
+  );
+}
+
+/**
+ * Returns true when `card` is already superseded by either an unsettled newer
+ * `pendingCardTransition` or a newer same-room `pendingQuestionDelivery` WAL.
+ */
+export function isPendingCardSuperseded(
+  runner: OutboundRunnerState,
+  card: PendingCardState | undefined,
+): boolean {
+  if (!card) return false;
+  if (
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.decisionId !== card.decisionId
+  ) {
+    return true;
+  }
+  return (
+    findSupersedingQuestionWalForCard(runner, card.decisionId, card) !==
+    undefined
+  );
+}
+
 /**
  * Returns true when an incoming reconcile binding snapshot is strictly older
  * than (or attempts to roll back) the runner's locally confirmed room/epoch
@@ -124,9 +213,15 @@ export function shouldIgnoreReconcileBindingSnapshot(
   runner: OutboundRunnerState,
   next: InternalIMChannelBinding,
 ): boolean {
-  const incomingEpoch = next.outbound_room_epoch;
-  const localEpoch = runner.outboundRoomEpoch;
-  if (incomingEpoch === undefined || localEpoch === undefined) {
+  const incomingEpoch = normalizeRoomEpoch(next.outbound_room_epoch);
+  const localEpoch = normalizeRoomEpoch(runner.outboundRoomEpoch);
+  if (incomingEpoch === undefined) {
+    // Once this runner has confirmed an authoritative room epoch (either
+    // observed from TeamHub or committed via a room transition), never allow
+    // an epoch-less legacy/mixed-version snapshot to mutate room/epoch state.
+    return hasConfirmedRoomEpoch(runner);
+  }
+  if (localEpoch === undefined) {
     return false;
   }
   if (incomingEpoch < localEpoch) {

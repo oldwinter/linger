@@ -93,6 +93,7 @@ export interface OutboundRunnerState {
   roomId: string | undefined;
   persistedOutboundRoomId?: string | undefined;
   outboundRoomEpoch?: number | undefined;
+  outboundRoomEpochConfirmed?: boolean | undefined;
   anotherMeActorId: string | undefined;
   humanActorId: string;
   outboundSeq: number;
@@ -149,6 +150,9 @@ export function applyCommittedRoomTransition(
       committedEpoch > runner.outboundRoomEpoch)
   ) {
     runner.outboundRoomEpoch = committedEpoch;
+  }
+  if (committedEpoch !== undefined && committedEpoch > 0) {
+    runner.outboundRoomEpochConfirmed = true;
   }
   runner.persistedOutboundRoomId = targetRoomId;
   return true;

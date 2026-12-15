@@ -468,6 +468,39 @@ export function isQuestionDeliveryProtectedForEvent(
   return false;
 }
 
+export interface QuestionDeliveryWalTarget {
+  readonly roomId: string | undefined;
+  readonly roomSeq: number | undefined;
+  readonly decisionId: string;
+}
+
+/**
+ * Returns the existing `pending_question_delivery` WAL when it belongs to a
+ * different, newer card in the same room (`wal.roomSeq > target.roomSeq`, or
+ * an untagged same-room WAL before initial outbound catch-up finishes) and
+ * therefore MUST NOT be overwritten or cleared by `target`.
+ */
+export function findSupersedingQuestionDeliveryWal(
+  wal: PendingQuestionDeliveryProgress | undefined,
+  target: QuestionDeliveryWalTarget,
+  options: { readonly initialOutboundSynced?: boolean | undefined } = {},
+): PendingQuestionDeliveryProgress | undefined {
+  if (!wal || wal.decisionId === target.decisionId) return undefined;
+  if (wal.roomId && target.roomId && wal.roomId !== target.roomId) {
+    return undefined;
+  }
+  if (wal.roomSeq !== undefined) {
+    if (target.roomSeq === undefined || wal.roomSeq > target.roomSeq) {
+      return wal;
+    }
+    return undefined;
+  }
+  if (options.initialOutboundSynced !== true) {
+    return wal;
+  }
+  return undefined;
+}
+
 export interface PendingQuestionDeliveryProgress {
   readonly phase: PendingQuestionDeliveryPhase;
   readonly decisionId: string;

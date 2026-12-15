@@ -7,9 +7,9 @@ import (
 )
 
 func TestIMChannelMultiProviderAndTelegramMigration(t *testing.T) {
-	raw, err := os.ReadFile("01009_im_channel_multi_provider_and_telegram.sql")
+	raw, err := os.ReadFile("01013_im_channel_multi_provider_and_telegram.sql")
 	if err != nil {
-		t.Fatalf("read 01009_im_channel_multi_provider_and_telegram.sql: %v", err)
+		t.Fatalf("read 01013_im_channel_multi_provider_and_telegram.sql: %v", err)
 	}
 	sql := string(raw)
 	upPart, downPart, ok := strings.Cut(sql, "-- +goose Down")
