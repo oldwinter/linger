@@ -33,6 +33,8 @@ import {
   canResumeShell,
   terminalIdentity,
   isPlainLaunch,
+  terminalMachine,
+  isTerminalControl,
   readPreference,
   writePreference,
 } from "./terminal-project";
@@ -52,14 +54,14 @@ import {
   type HerdrCoreClient,
 } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
+import {
+  useHerdrCoreEvents,
+  type TeamHubEventTransport,
+} from "./herdr-core-events";
 import { LaunchTerminalDialog } from "./launch-terminal-dialog";
 import { HerdrCoreStatusPill } from "./status-pill";
 import { TerminalLightView } from "./terminal-light-view";
-import {
-  coerceTerminalCwd,
-  normalizeLaunchCwdInput,
-  normalizePathKey,
-} from "./terminal-paths";
+import { coerceTerminalCwd, normalizeLaunchCwdInput } from "./terminal-paths";
 import { TerminalSidebarList } from "./terminal-sidebar-list";
 import {
   buildHerdrAppAdoption,
@@ -102,6 +104,7 @@ export interface HerdrCoreWorkbenchProps {
   readonly initialAddress?: string;
   readonly client?: HerdrCoreClient;
   readonly teamHubApi?: TeamHubApi;
+  readonly teamHubEvents?: TeamHubEventTransport;
   readonly onSendToRoomChat?: (text: string) => boolean;
   readonly projectKey?: string;
   readonly dialogOpen?: boolean;
@@ -123,6 +126,7 @@ export function HerdrCoreWorkbench({
   initialAddress,
   client: providedClient,
   teamHubApi,
+  teamHubEvents,
   onSendToRoomChat,
   className,
   projectKey,
@@ -139,7 +143,9 @@ export function HerdrCoreWorkbench({
     useState<DesktopHerdrCoreBridgeInfo | null>(null);
   const [startingLocalCore, setStartingLocalCore] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
-  const completed = useInterfaceMode()?.completed;
+  const mode = useInterfaceMode();
+  const completed = mode?.completed;
+  const simple = Boolean(mode?.simple);
   const startCmdCopy = useHerdrClipboard();
   const addressCopy = useHerdrClipboard();
 
@@ -209,6 +215,9 @@ export function HerdrCoreWorkbench({
   const [narrowPane, setNarrowPane] = useState<"list" | "detail">(
     initialAddress || defaultWorkItemId ? "detail" : "list",
   );
+  useEffect(() => {
+    if (simple && viewMode === "changes") setViewMode("light");
+  }, [simple, viewMode]);
   const [launchOpen, setLaunchOpen] = useState(false);
   const [internalFullscreen, setInternalFullscreen] = useState(false);
   const [launching, setLaunching] = useState(false);
@@ -275,6 +284,8 @@ export function HerdrCoreWorkbench({
       setStartingLocalCore(false);
       setLaunchOpen(false);
       setLaunching(false);
+      setProjectCwd(readPreference(projectKey && projectKey + ".cwd") ?? "");
+      setFilters((prev) => ({ ...prev, machine: "all" }));
       setLaunchError(null);
       setStartError(null);
       setActionError(null);
@@ -284,7 +295,7 @@ export function HerdrCoreWorkbench({
     return () => {
       targetEpochRef.current += 1;
     };
-  }, [computerId]);
+  }, [computerId, projectKey]);
 
   // Keep selected terminal synced to computer switches or explicit deep links
   // without cancelling an open Launch dialog on the same computer.
@@ -312,6 +323,7 @@ export function HerdrCoreWorkbench({
   }, [defaultWorkItemId, initialAddress]);
   const desktopReportsNotInstalled =
     isDesktopLocalComputer && desktopBridge?.detection.installed === false;
+  const eventsConnectedRef = useRef(false);
 
   const statusQuery = useQuery({
     queryKey: ["herdr-core", "status", computerId, client.transportMode],
@@ -319,10 +331,11 @@ export function HerdrCoreWorkbench({
     refetchOnMount: "always",
     retry: false,
     refetchOnWindowFocus: (query) =>
+      !eventsConnectedRef.current &&
       !desktopReportsNotInstalled &&
       !isHerdrCoreNotInstalledError(query.state.error),
     refetchInterval: (query) => {
-      if (!dialogOpen) {
+      if (!dialogOpen || eventsConnectedRef.current) {
         return false;
       }
       if (
@@ -344,20 +357,41 @@ export function HerdrCoreWorkbench({
   const isAvailable =
     !statusQuery.isError && Boolean(statusQuery.data?.available);
 
+  const includeFinished = directOpen || filters.showFinished;
+  const eventsState = useHerdrCoreEvents({
+    client,
+    computerId,
+    enabled:
+      isAvailable &&
+      dialogOpen &&
+      (!isDesktopLocalComputer ||
+        !desktopApi ||
+        bridgeChecked ||
+        Boolean(providedClient)),
+    includeFinished,
+    queryClient,
+    teamHubEvents,
+  });
+  const isEventsConnected = eventsState === "connected";
+  useLayoutEffect(() => {
+    eventsConnectedRef.current = isEventsConnected;
+  }, [isEventsConnected]);
+
   const terminalsQuery = useQuery({
     queryKey: [
       "herdr-core",
       "terminals",
       computerId,
       client.transportMode,
-      directOpen || filters.showFinished,
+      includeFinished,
     ],
     queryFn: ({ signal }) =>
-      client.listTerminals({ all: directOpen || filters.showFinished }, signal),
+      client.listTerminals({ all: includeFinished }, signal),
     enabled: isAvailable,
     refetchOnMount: "always",
+    refetchOnWindowFocus: !isEventsConnected,
     retry: false,
-    refetchInterval: dialogOpen ? 5_000 : false,
+    refetchInterval: dialogOpen && !isEventsConnected ? 5_000 : false,
   });
 
   const templatesQuery = useQuery({
@@ -445,7 +479,11 @@ export function HerdrCoreWorkbench({
     setGranted(null);
   }, [selectedId, computerId, viewMode]);
   useLayoutEffect(() => {
-    if (narrowPane === "detail" && viewMode === "interactive") {
+    if (
+      narrowPane === "detail" &&
+      viewMode === "interactive" &&
+      !isTerminalControl(document.activeElement)
+    ) {
       contentRef.current
         ?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")
         ?.focus();
@@ -522,6 +560,7 @@ export function HerdrCoreWorkbench({
   async function handleLaunch(
     request: HerdrCoreLaunchRequest,
     onCreated?: (term: HerdrCoreTerminal, owned: boolean) => void,
+    launchOptions?: { readonly interactive?: boolean },
   ) {
     if (launchingRef.current) return;
     launchingRef.current = true;
@@ -556,8 +595,9 @@ export function HerdrCoreWorkbench({
           if (coreId && term.created_ms && term.pid)
             writePreference(projectKey && projectKey + ".owner", id);
         }
-        onCreated?.(term, plain);
-        setViewMode(plain ? "interactive" : "light");
+        const grantInteractive = plain || Boolean(launchOptions?.interactive);
+        onCreated?.(term, grantInteractive);
+        setViewMode(grantInteractive ? "interactive" : "light");
         setFilters((prev) => ({
           ...prev,
           search: "",
@@ -680,23 +720,18 @@ export function HerdrCoreWorkbench({
   const selectedCwd = selectedTerminal
     ? terminalCurrentCwd(selectedTerminal)
     : "";
-  const recentCwds = useMemo(() => {
-    const seen = new Set<string>();
-    const dirs: string[] = [];
-    const add = (dir?: string | null) => {
-      const cleaned = dir ? normalizeLaunchCwdInput(dir) : "";
-      const key = normalizePathKey(cleaned);
-      if (!cleaned || !key || seen.has(key)) return;
-      seen.add(key);
-      dirs.push(cleaned);
-    };
-    add(selectedCwd);
+  const machineFolders = useMemo(() => {
+    const folders = new Map<string, string[]>();
     for (const term of allTerminals) {
-      add(term.labels?.["linger.worktree"]);
-      add(terminalCurrentCwd(term));
+      const machine = terminalMachine(term);
+      const dirs = folders.get(machine) ?? [];
+      if (term.labels?.["linger.worktree"])
+        dirs.push(term.labels["linger.worktree"]);
+      dirs.push(terminalCurrentCwd(term));
+      folders.set(machine, dirs);
     }
-    return dirs;
-  }, [allTerminals, selectedCwd]);
+    return folders;
+  }, [allTerminals]);
   const selectedSpace = selectedTerminal
     ? (selectedTerminal.labels?.["herdr.space"] ??
       herdrAppDoc.spaces.find((s) =>
@@ -708,7 +743,7 @@ export function HerdrCoreWorkbench({
     selectedTerminal?.labels?.["linger.work_item"]?.trim();
   const selectedRoom = selectedTerminal?.labels?.["linger.room"]?.trim();
   const selectedWorktreeBranch =
-    selectedTerminal?.labels?.["linger.worktree_branch"]?.trim();
+    !simple && selectedTerminal?.labels?.["linger.worktree_branch"]?.trim();
 
   function inspectTerminal(address: string) {
     setSelectedAddress(address);
@@ -742,7 +777,11 @@ export function HerdrCoreWorkbench({
     options?: { readonly inline?: boolean },
   ) => (
     <LaunchTerminalDialog
-      defaultCwd={cwd}
+      key={JSON.stringify([computerId, filters.machine, simple])}
+      isDesktopLocalComputer={isDesktopLocalComputer}
+      defaultCwd={
+        filters.machine === "all" || filters.machine === "local" ? cwd : ""
+      }
       inline={options?.inline}
       projectLaunch={directOpen}
       defaultMachine={filters.machine}
@@ -751,9 +790,11 @@ export function HerdrCoreWorkbench({
       error={launchError}
       machines={machines}
       onClose={close}
-      onLaunch={(request) => handleLaunch(request, onCreated)}
+      onLaunch={(request, launchOptions) =>
+        handleLaunch(request, onCreated, launchOptions)
+      }
       pending={launching}
-      recentCwds={recentCwds}
+      machineFolders={machineFolders}
       teamHubApi={teamHubApi}
       templates={templatesQuery.data?.templates ?? []}
       tenantId={tenantId}
@@ -804,6 +845,7 @@ export function HerdrCoreWorkbench({
         terminals={allTerminals}
         visible={filteredTerminals}
         error={terminalsQuery.isError}
+        eventsConnected={isEventsConnected}
         refresh={refreshAll}
         renderList={renderList}
         renderLaunch={renderLaunch}
@@ -1150,21 +1192,23 @@ export function HerdrCoreWorkbench({
                           {t(m.interactiveMode)}
                         </button>
                       ) : null}
-                      <button
-                        aria-pressed={viewMode === "changes"}
-                        className={cn(
-                          "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                          viewMode === "changes"
-                            ? "bg-card text-foreground shadow-outline"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                        data-testid="herdr-mode-changes"
-                        onClick={() => setViewMode("changes")}
-                        type="button"
-                      >
-                        <Icon icon={GitBranchIcon} size={12} />
-                        <span>{t(m.changesMode)}</span>
-                      </button>
+                      {!simple ? (
+                        <button
+                          aria-pressed={viewMode === "changes"}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                            viewMode === "changes"
+                              ? "bg-card text-foreground shadow-outline"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                          data-testid="herdr-mode-changes"
+                          onClick={() => setViewMode("changes")}
+                          type="button"
+                        >
+                          <Icon icon={GitBranchIcon} size={12} />
+                          <span>{t(m.changesMode)}</span>
+                        </button>
+                      ) : null}
                     </div>
                   </div>
 
@@ -1178,7 +1222,7 @@ export function HerdrCoreWorkbench({
                   selectedSpace ||
                   selectedWorktreeBranch ? (
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                      {selectedTerminal.template ? (
+                      {!simple && selectedTerminal.template ? (
                         <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
                           {selectedTerminal.template}
                         </span>
@@ -1222,7 +1266,7 @@ export function HerdrCoreWorkbench({
                   ) : null}
                 </div>
 
-                {viewMode === "changes" ? (
+                {!simple && viewMode === "changes" ? (
                   <WorktreeDiffStepInView
                     client={client}
                     desktopApi={desktopApi}
@@ -1252,10 +1296,14 @@ export function HerdrCoreWorkbench({
                       initialCols={selectedTerminal.cols || 100}
                       initialRows={selectedTerminal.rows || 30}
                       key={selectedId}
+                      identity={selectedId ?? undefined}
                       interactive={canWrite}
                       onModeChange={changeWrite}
                       onStatusMessage={(msg) => {
-                        if (msg.type === "status" || msg.type === "closed") {
+                        if (
+                          !isEventsConnected &&
+                          (msg.type === "status" || msg.type === "closed")
+                        ) {
                           refreshAll();
                         }
                       }}
@@ -1287,7 +1335,14 @@ export function HerdrCoreWorkbench({
         </div>
       )}
 
-      {launchOpen ? renderLaunch(projectCwd || selectedCwd) : null}
+      {launchOpen
+        ? renderLaunch(
+            projectCwd ||
+              (selectedTerminal && terminalMachine(selectedTerminal) !== "local"
+                ? ""
+                : selectedCwd),
+          )
+        : null}
     </div>
   );
 

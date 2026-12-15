@@ -31,6 +31,8 @@ RUN --mount=type=cache,id=pnpm-store-web-node26.5.0-pnpm11.7.0-linux-amd64,shari
 FROM dependencies AS release-dependencies
 
 FROM dependencies AS build
+COPY NOTICE ./
+COPY third_party/licenses ./third_party/licenses
 COPY tsconfig.base.json ./
 COPY apps/web ./apps/web
 COPY contracts/generated/typescript ./contracts/generated/typescript

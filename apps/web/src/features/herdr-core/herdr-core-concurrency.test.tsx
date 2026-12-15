@@ -48,7 +48,7 @@ describe("Herdr Core synchronous concurrency locks (#1281)", () => {
       </QueryClientProvider>,
     );
 
-    const submitBtn = screen.getByRole("button", { name: /^launch$/i });
+    const submitBtn = screen.getByRole("button", { name: /^open terminal$/i });
     fireEvent.click(submitBtn);
     fireEvent.click(submitBtn);
 

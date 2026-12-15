@@ -128,3 +128,15 @@ export function formatCompactPathLabel(raw: string): string {
   const tail = segments.slice(-2).join("/");
   return `…/${tail}`;
 }
+
+/**
+ * Formats a human-friendly folder display name (leaf folder name) for novice UI
+ * chips and Simple-mode selectors, falling back to the cleaned root path.
+ */
+export function formatFriendlyFolderLabel(raw: string): string {
+  const cleaned = stripOuterPathQuotes(raw);
+  if (!cleaned) return "";
+  const segments = cleaned.split(/[\\/]+/u).filter(Boolean);
+  if (segments.length === 0) return cleaned;
+  return segments[segments.length - 1]!;
+}

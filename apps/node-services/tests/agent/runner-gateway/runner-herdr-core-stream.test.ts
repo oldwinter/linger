@@ -226,6 +226,73 @@ describe("HerdrCore attach token signing", () => {
 });
 
 describe("Independent binary PTY attach WS relay", () => {
+  it("relays owner event snapshots, patches and heartbeats without attaching a PTY", async () => {
+    const { connection, wsBase, waitForAttachToolCall } = await startHarness();
+    const claims = nextClaims({ events: true, observe: true, address: "" });
+    const token = signHerdrCoreAttachToken(claims, SIGNING_KEY);
+
+    const clientWs = new WebSocket(
+      `${wsBase}${HERDR_CORE_CLIENT_ATTACH_PATH}?token=${encodeURIComponent(token)}`,
+    );
+    cleanups.push(async () => clientWs.close());
+    const clientQueue = makeQueue(clientWs);
+    await new Promise<void>((resolve, reject) => {
+      clientWs.once("open", () => resolve());
+      clientWs.once("error", reject);
+    });
+
+    const attachCall = await waitForAttachToolCall();
+    expect(attachCall.arguments).toMatchObject({
+      session_id: claims.session_id,
+      stream_path: HERDR_CORE_DAEMON_STREAM_PATH,
+      address: "",
+      events: true,
+      cols: 120,
+      rows: 36,
+      observe: true,
+      history: 200,
+    });
+
+    // Daemon answers computer_tool attach and dials the independent stream path.
+    await connection.receive({
+      type: "executed",
+      kind: "computer_tool",
+      protocol_version: "2",
+      command_id: attachCall.command_id,
+      runner_id: attachCall.runner_id,
+      connection_epoch: attachCall.connection_epoch,
+      tenant_id: attachCall.tenant_id,
+      owner_actor_id: attachCall.owner_actor_id,
+      agent_id: attachCall.agent_id,
+      result: { status: "accepted", session_id: claims.session_id },
+    });
+
+    const daemonWs = new WebSocket(
+      `${wsBase}${HERDR_CORE_DAEMON_STREAM_PATH}?session_id=${encodeURIComponent(claims.session_id)}`,
+      { headers: { authorization: `Bearer ${RUNNER_TOKEN}` } },
+    );
+    cleanups.push(async () => daemonWs.close());
+
+    await new Promise<void>((resolve, reject) => {
+      daemonWs.once("open", () => resolve());
+      daemonWs.once("error", reject);
+    });
+
+    const invalid = signHerdrCoreAttachToken(
+      { ...claims, observe: false },
+      SIGNING_KEY,
+    );
+    expect(verifyHerdrCoreAttachToken(invalid, SIGNING_KEY)).toBeNull();
+    daemonWs.send(Buffer.from("not terminal bytes"));
+    for (const type of ["snapshot", "event", "heartbeat", "missed"]) {
+      const frame = { type, data: { seq: 1, terminals: [] } };
+      daemonWs.send(JSON.stringify(frame));
+      expect(JSON.parse((await clientQueue.next()).data.toString())).toEqual(
+        frame,
+      );
+    }
+  });
+
   it("bridges binary PTY bytes, enforces observe=true server-side, and allows interactive mode after toggle", async () => {
     const { connection, wsBase, waitForAttachToolCall } = await startHarness();
     const claims = nextClaims({ observe: true });

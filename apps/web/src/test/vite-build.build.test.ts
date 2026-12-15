@@ -128,6 +128,47 @@ describe("Vite build configuration", () => {
     },
   );
 
+  it("packages the terminal font notices and licenses in the Web and Desktop UI", async () => {
+    const config = viteConfig({ command: "build", mode: "production" });
+    const result = await build({
+      configFile: false,
+      logLevel: "silent",
+      plugins: config.plugins,
+      build: {
+        write: false,
+        rolldownOptions: {
+          input: fileURLToPath(
+            new URL(
+              "../features/herdr-core/terminal-fonts.ts",
+              import.meta.url,
+            ),
+          ),
+        },
+      },
+    });
+    if (!("output" in result))
+      throw new Error("Expected a single build output");
+    const assets = new Map(
+      result.output.flatMap((output) =>
+        output.type === "asset"
+          ? [[output.fileName, output.source] as const]
+          : [],
+      ),
+    );
+    const authors = "Copyright 2020 The JetBrains Mono Project Authors";
+    expect(assets.get("NOTICE")).toContain(authors);
+    expect(assets.get("third_party/licenses/OFL-1.1.txt")).toContain(authors);
+    for (const name of [
+      "nerd-fonts-MIT",
+      "powerline-symbols",
+      "powerline-extra",
+    ]) {
+      const file = "third_party/licenses/" + name + ".txt";
+      expect(assets.get("NOTICE")).toContain(file);
+      expect(assets.get(file)).toMatch(/copyright/i);
+    }
+  });
+
   it("emits an acyclic static JavaScript chunk graph for the production bundle", async () => {
     const config = viteConfig({ command: "build", mode: "production" });
     const result = await build({

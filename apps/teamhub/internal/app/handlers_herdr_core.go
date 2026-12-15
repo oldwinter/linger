@@ -53,6 +53,7 @@ const (
 
 // HerdrCoreAttachTokenClaims matches Node Services' verified attach token shape.
 type HerdrCoreAttachTokenClaims struct {
+	Events       bool   `json:"events,omitempty"`
 	V            int    `json:"v"`
 	SessionID    string `json:"session_id"`
 	ComputerID   string `json:"computer_id"`
@@ -1022,18 +1023,6 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "WebSocket origin is not permitted")
 		return
 	}
-	if a.cfg.NodeServicesURL == "" || a.cfg.NodeServicesInternalToken == "" {
-		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Node Services PTY relay is unavailable")
-		return
-	}
-	if !a.trackActiveStream() {
-		a.writeError(c, http.StatusServiceUnavailable, "DRAINING", "service is draining")
-		return
-	}
-	defer a.untrackActiveStream()
-	streamCtx, cancelStream := a.streamContext(c.Request.Context())
-	defer cancelStream()
-	principal := currentPrincipal(c)
 	claims := HerdrCoreAttachTokenClaims{
 		V:            1,
 		SessionID:    ids.New("hcs"),
@@ -1048,53 +1037,7 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		Resumed:      resumed,
 		Exp:          time.Now().UTC().Add(herdrCoreAttachTokenTTL).Unix(),
 	}
-	token, err := SignHerdrCoreAttachToken(claims, a.cfg.NodeServicesInternalToken)
-	if err != nil {
-		a.internalError(c, "sign herdr-core attach token", err)
-		return
-	}
-	upstreamURL, err := herdrCoreAttachUpstreamURL(a.cfg.NodeServicesURL)
-	if err != nil {
-		a.internalError(c, "build herdr-core attach URL", err)
-		return
-	}
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-	upstreamHeaders := http.Header{
-		"Authorization": []string{"Bearer " + token},
-	}
-	upstreamConn, upstreamResp, err := dialer.DialContext(streamCtx, upstreamURL, upstreamHeaders)
-	if err != nil {
-		if upstreamResp != nil {
-			_ = upstreamResp.Body.Close()
-			switch upstreamResp.StatusCode {
-			case http.StatusConflict:
-				a.writeError(c, http.StatusConflict, "HERDR_CORE_ATTACH_UNAVAILABLE", "Computer is offline or does not support herdr-core attach")
-				return
-			case http.StatusUnauthorized, http.StatusForbidden:
-				a.writeError(c, http.StatusBadGateway, "HERDR_CORE_ATTACH_REJECTED", "Upstream relay rejected attach token")
-				return
-			}
-		}
-		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Could not connect to PTY attach relay")
-		return
-	}
-	defer func() { _ = upstreamConn.Close() }()
-
-	upgrader := websocket.Upgrader{
-		ReadBufferSize:  32 * 1024,
-		WriteBufferSize: 32 * 1024,
-		CheckOrigin:     a.allowHerdrCoreWSOrigin,
-	}
-	clientConn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
-	if err != nil {
-		return
-	}
-	defer func() { _ = clientConn.Close() }()
-
-	sessionWatch := a.watchSessionRevocation(principal.Token, principal.Session.AccountID)
-	defer sessionWatch.Close()
-
-	proxyWebSocketsWithOptions(streamCtx, clientConn, upstreamConn, a.herdrCoreWSOptions(principal, sessionWatch))
+	a.serveHerdrCoreStream(c, claims)
 }
 
 func (a *App) allowHerdrCoreWSOrigin(r *http.Request) bool {
@@ -1299,6 +1242,32 @@ func (a *App) herdrCoreWSOptions(p principal, watch *sessionRevocationWatch) wsP
 	return opts
 }
 
+// Both PTY and event streams revalidate the owner's session while the
+// connection is open. Tests and internal proxies may omit the session lookup.
+func (o wsProxyOptions) sessionTicks() (<-chan time.Time, func()) {
+	if o.checkSession == nil || o.sessionCheckInterval <= 0 {
+		return nil, func() {}
+	}
+	ticker := time.NewTicker(o.sessionCheckInterval)
+	return ticker.C, ticker.Stop
+}
+
+func (o wsProxyOptions) validateSession(ctx context.Context, expiry *time.Timer) bool {
+	if o.checkSession == nil {
+		return true
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, min(o.writeTimeout, 5*time.Second))
+	defer cancel()
+	newExpiry, valid, err := o.checkSession(checkCtx)
+	if err != nil || !valid {
+		return false
+	}
+	if expiry != nil && !newExpiry.IsZero() {
+		expiry.Reset(max(time.Millisecond, time.Until(newExpiry)))
+	}
+	return true
+}
+
 // proxyWebSockets pumps binary and text frames bidirectionally between client
 // and upstream Node Services relay until either side closes or ctx ends.
 func proxyWebSockets(ctx context.Context, clientConn, upstreamConn *websocket.Conn) {
@@ -1414,13 +1383,8 @@ func proxyWebSocketsWithOptions(ctx context.Context, clientConn, upstreamConn *w
 		pingTicker := time.NewTicker(opts.pingInterval)
 		defer pingTicker.Stop()
 
-		var sessionTicker *time.Ticker
-		var sessionTickCh <-chan time.Time
-		if opts.checkSession != nil && opts.sessionCheckInterval > 0 {
-			sessionTicker = time.NewTicker(opts.sessionCheckInterval)
-			defer sessionTicker.Stop()
-			sessionTickCh = sessionTicker.C
-		}
+		sessionTickCh, stopChecks := opts.sessionTicks()
+		defer stopChecks()
 
 		var expiryTimer *time.Timer
 		var expiryCh <-chan time.Time
@@ -1432,27 +1396,12 @@ func proxyWebSocketsWithOptions(ctx context.Context, clientConn, upstreamConn *w
 
 		tokenRevokedCh, accountRevokedCh := opts.sessionRevoked.Channels()
 		verifySession := func() bool {
-			if opts.checkSession == nil {
+			if opts.validateSession(proxyCtx, expiryTimer) {
 				return true
 			}
-			checkCtx, checkCancel := context.WithTimeout(proxyCtx, min(opts.writeTimeout, 5*time.Second))
-			newExpiry, valid, err := opts.checkSession(checkCtx)
-			checkCancel()
-			if err != nil || !valid {
-				setCloseNotice(websocket.ClosePolicyViolation, "session expired")
-				cancelProxy()
-				return false
-			}
-			if expiryTimer != nil && !newExpiry.IsZero() {
-				if !expiryTimer.Stop() {
-					select {
-					case <-expiryTimer.C:
-					default:
-					}
-				}
-				expiryTimer.Reset(max(time.Millisecond, time.Until(newExpiry)))
-			}
-			return true
+			setCloseNotice(websocket.ClosePolicyViolation, "session expired")
+			cancelProxy()
+			return false
 		}
 
 		for {

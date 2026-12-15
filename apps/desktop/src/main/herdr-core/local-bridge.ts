@@ -5,11 +5,13 @@ import http, {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { homedir } from "node:os";
 import type { Duplex } from "node:stream";
 
 import type { Logger } from "../log.js";
 import { sameOrigin } from "../navigation.js";
 import { summarizeHerdrTerminals } from "./activity-summary.js";
+import { handleHerdrCoreEventsSse, mapRpcError } from "./events-sse.js";
 import { enrichMachinesWithTerminalCounts } from "./machine-counts.js";
 import {
   detectHerdrCore,
@@ -22,7 +24,6 @@ import {
   decodeResizePayload,
   FrameKind,
   HerdrCoreFramedSession,
-  HerdrCoreRpcError,
   type HerdrCoreDialTarget,
   type HerdrCoreFrame,
 } from "./protocol.js";
@@ -569,49 +570,6 @@ function readJsonBody(
   });
 }
 
-function mapRpcError(error: unknown): {
-  readonly status: number;
-  readonly code: string;
-  readonly message: string;
-} {
-  if (error instanceof HerdrCoreRpcError) {
-    switch (error.kind) {
-      case "not_found":
-      case "machine_unknown":
-        return { status: 404, code: "NOT_FOUND", message: error.message };
-      case "blocked":
-        return { status: 409, code: "BLOCKED", message: error.message };
-      case "conflict":
-      case "status_mismatch":
-        return { status: 409, code: "CONFLICT", message: error.message };
-      case "finished":
-        return { status: 410, code: "FINISHED", message: error.message };
-      case "invalid_params":
-      case "usage":
-        return { status: 400, code: "INVALID_REQUEST", message: error.message };
-      case "unavailable":
-      case "needs_update":
-        return {
-          status: 503,
-          code: "HERDR_CORE_UNAVAILABLE",
-          message: error.message,
-        };
-      default:
-        return {
-          status: 502,
-          code: "HERDR_CORE_ERROR",
-          message: error.message,
-        };
-    }
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return {
-    status: 503,
-    code: "HERDR_CORE_UNAVAILABLE",
-    message,
-  };
-}
-
 function extractSubPath(pathname: string): string | null {
   if (pathname === "/herdr-core" || pathname.startsWith("/herdr-core/")) {
     return pathname.slice("/herdr-core".length) || "/";
@@ -967,7 +925,8 @@ export class HerdrCoreLocalBridge {
       return {
         "access-control-allow-origin": canonicalOrigin,
         "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
-        "access-control-allow-headers": "authorization, content-type",
+        "access-control-allow-headers":
+          "authorization, content-type, last-event-id, cache-control",
         vary: "origin",
       };
     }
@@ -1223,6 +1182,20 @@ export class HerdrCoreLocalBridge {
     }
 
     try {
+      if (subPath === "/events" && method === "GET") {
+        await handleHerdrCoreEventsSse({
+          req,
+          res,
+          target,
+          query,
+          extraHeaders,
+          activeSessions: this.#activeSessions,
+          validateIdentifier,
+          writeError,
+        });
+        return;
+      }
+
       if (subPath === "/terminals" && method === "GET") {
         const all = parseBooleanParam(query.get("all"), false);
         const list = await callHerdrCoreRpc<TerminalListRpcResult>(
@@ -1282,6 +1255,7 @@ export class HerdrCoreLocalBridge {
           rpcParams.name = b.name.trim();
         if (typeof b.cwd === "string" && b.cwd.trim())
           rpcParams.cwd = b.cwd.trim();
+        if (b.on === "local" && !rpcParams.cwd) rpcParams.cwd = homedir();
         if (typeof b.on === "string" && b.on.trim() && b.on !== "local") {
           const onMachine = validateIdentifier(b.on);
           if (!onMachine) {

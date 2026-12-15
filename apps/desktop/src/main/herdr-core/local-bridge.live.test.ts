@@ -313,6 +313,39 @@ describe.runIf(LIVE_ENABLED)(
       }
     }, 20_000);
 
+    it("runs repeat unnamed shell lines in the account home independently of core cwd", async () => {
+      const base = `http://127.0.0.1:${bridgePort}/herdr-core`;
+      const addresses = new Set<string>();
+      for (let index = 0; index < 2; index++) {
+        const response = await fetch(`${base}/terminals`, {
+          headers: authHeaders,
+          method: "POST",
+          body: JSON.stringify({
+            on: "local",
+            line: "printf lane-one && sleep 30",
+          }),
+        });
+        expect(response.status).toBe(200);
+        const { terminal } = (await response.json()) as {
+          terminal: { address: string; cwd: string; argv: string[] };
+        };
+        expect(terminal.cwd).toBe(os.homedir());
+        expect(terminal.argv.join(" ")).toContain("printf lane-one");
+        addresses.add(terminal.address);
+      }
+      expect(addresses.size).toBe(2);
+      for (const address of addresses) {
+        await execFileAsync(binaryPath, ["kill", address], {
+          env: isolatedEnv,
+          timeout: 5000,
+        });
+        await execFileAsync(binaryPath, ["rm", address], {
+          env: isolatedEnv,
+          timeout: 5000,
+        });
+      }
+    });
+
     it("exercises full HTTP, CAS send/docs, terminal.put, WS attach observe/interactive framing, kill, and rm lifecycle", async () => {
       const base = `http://127.0.0.1:${bridgePort}/herdr-core`;
 

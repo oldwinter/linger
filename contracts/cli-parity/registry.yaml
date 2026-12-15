@@ -58,6 +58,13 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Web/Desktop Herdr workspace/worktree explorer; Agents use computer hc file/exec commands.
   - method: GET
+    path: /api/v1/computers/{computerId}/herdr-core/events
+    operation_id: streamHerdrCoreEvents
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Live Web and Desktop terminal view synchronization via server-sent events.
+  - method: GET
     path: /api/v1/computers/{computerId}/herdr-core/machines
     operation_id: listHerdrCoreMachines
     domain: computer

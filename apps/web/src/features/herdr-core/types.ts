@@ -464,3 +464,41 @@ export interface DesktopHerdrCoreApi {
 }
 
 export type HerdrCoreTransportMode = "desktop_direct" | "teamhub_relay";
+
+export interface HerdrCoreEventSnapshot {
+  readonly seq: number;
+  readonly terminals: readonly HerdrCoreTerminal[];
+}
+
+export interface HerdrCoreEventNotification {
+  readonly seq: number;
+  readonly terminal?: string;
+  readonly type: string;
+  readonly data?: unknown;
+}
+
+export interface HerdrCoreMissedNotification {
+  readonly seq: number;
+  readonly terminals?: readonly HerdrCoreTerminal[];
+  readonly dropped?: number;
+}
+
+export type HerdrCoreEventStreamMessage =
+  | {
+      readonly kind: "snapshot";
+      readonly snapshot: HerdrCoreEventSnapshot;
+    }
+  | {
+      readonly kind: "event";
+      readonly event: HerdrCoreEventNotification;
+    }
+  | {
+      readonly kind: "missed";
+      readonly missed: HerdrCoreMissedNotification;
+    }
+  | { readonly kind: "heartbeat" };
+
+export interface HerdrCoreEventsHandlers {
+  readonly onOpen?: () => void;
+  readonly onMessage: (message: HerdrCoreEventStreamMessage) => void;
+}

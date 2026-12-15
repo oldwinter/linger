@@ -35,6 +35,7 @@ const (
 var herdrCoreStreamCloseTimeout = 250 * time.Millisecond
 
 type herdrCoreAttachRequest struct {
+	Events              bool   `json:"events"`
 	SessionID           string `json:"session_id"`
 	StreamPath          string `json:"stream_path"`
 	Address             string `json:"address"`
@@ -77,7 +78,7 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 	req.SessionID = strings.TrimSpace(req.SessionID)
 	req.StreamPath = strings.TrimSpace(req.StreamPath)
 	req.Address = strings.TrimSpace(req.Address)
-	if req.SessionID == "" || req.Address == "" {
+	if req.SessionID == "" || (req.Events && (!req.Observe || req.Address != "")) || (!req.Events && req.Address == "") {
 		return map[string]any{"status": "invalid_arguments", "detail": "session_id and address are required"}
 	}
 	if !validHerdrCoreStreamPath(req.StreamPath) {
@@ -135,13 +136,32 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		Resumed:             req.Resumed,
 		ResizeNotifications: resizeNotifications,
 	}
-	attachSession, err := d.herdrCore.AttachWithOptions(callCtx, attachParams, herdrcore.AttachOptions{
-		ManualCredit: true,
-	})
+	var attachSession *herdrcore.AttachSession
+	var events *herdrcore.EventStream
+	if req.Events {
+		client, ok := d.herdrCore.(interface {
+			EventsSubscribe(context.Context, herdrcore.EventsSubscribeParams) (*herdrcore.EventStream, error)
+		})
+		if !ok {
+			return map[string]any{"status": "unsupported"}
+		}
+		events, err = client.EventsSubscribe(callCtx, herdrcore.EventsSubscribeParams{})
+	} else {
+		attachSession, err = d.herdrCore.AttachWithOptions(callCtx, attachParams, herdrcore.AttachOptions{ManualCredit: true})
+	}
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
 
+	defer func() {
+		if reserved {
+			if events != nil {
+				_ = events.Close()
+			} else {
+				_ = attachSession.Close()
+			}
+		}
+	}()
 	dialer := d.herdrCoreStreamTarget.Dialer
 	if dialer == nil {
 		dialer = websocket.DefaultDialer
@@ -153,17 +173,16 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		_ = attachSession.Close()
 		return map[string]any{"status": "error", "detail": fmt.Sprintf("Failed to open PTY stream WebSocket: %v", err)}
 	}
 	wsConn.SetReadLimit(herdrCoreStreamMaxFrameBytes)
 
 	effectiveCols := uint16(req.Cols)
 	effectiveRows := uint16(req.Rows)
-	if attachSession.Result.Terminal.Cols > 0 {
+	if attachSession != nil && attachSession.Result.Terminal.Cols > 0 {
 		effectiveCols = attachSession.Result.Terminal.Cols
 	}
-	if attachSession.Result.Terminal.Rows > 0 {
+	if attachSession != nil && attachSession.Result.Terminal.Rows > 0 {
 		effectiveRows = attachSession.Result.Terminal.Rows
 	}
 
@@ -193,7 +212,6 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		d.admissionMu.Unlock()
 		sessionCancel()
 		_ = wsConn.Close()
-		_ = attachSession.Close()
 		return map[string]any{"status": "unavailable", "detail": "Local Computer Daemon is draining or disconnected"}
 	}
 	d.herdrCoreStreamsMu.Lock()
@@ -202,7 +220,6 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		d.admissionMu.Unlock()
 		sessionCancel()
 		_ = wsConn.Close()
-		_ = attachSession.Close()
 		return map[string]any{"status": "unavailable", "detail": "Runner Gateway connection epoch changed while attaching"}
 	}
 	d.herdrCoreStreams[req.SessionID] = bridge
@@ -211,6 +228,10 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 	d.herdrCoreStreamsMu.Unlock()
 	d.admissionMu.Unlock()
 
+	if events != nil {
+		go bridge.runEvents(events)
+		return map[string]any{"status": "accepted", "session_id": req.SessionID}
+	}
 	if err := bridge.writeJSON(map[string]any{
 		"type":                 "attached",
 		"address":              req.Address,
@@ -296,6 +317,47 @@ func (d *Daemon) ActiveHerdrCoreStreamCount() int {
 		}
 	}
 	return count
+}
+
+// Event subscriptions share the owner's bounded outbound stream lifecycle.
+// There is no terminal attach or input path for this read-only channel.
+func (b *herdrCoreAttachBridge) runEvents(events *herdrcore.EventStream) {
+	defer b.daemon.herdrCoreStreamsWG.Done()
+	defer b.daemon.unregisterHerdrCoreStream(b.sessionID, b)
+	defer b.teardown("stream_ended")
+	defer events.Close()
+	stop := context.AfterFunc(b.ctx, b.closeUnderlying)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer b.cancel()
+		_, _, _ = b.ws.ReadMessage()
+	}()
+	defer func() { b.cancel(); <-done }()
+	if err := b.writeJSON(map[string]any{"type": "snapshot", "data": events.Snapshot}); err != nil {
+		return
+	}
+	for {
+		msg, err := events.Next(b.ctx)
+		if err != nil {
+			return
+		}
+		var data any
+		switch msg.Kind {
+		case herdrcore.StreamMessageHeartbeat:
+			data = struct{}{}
+		case herdrcore.StreamMessageEvent:
+			data = msg.Event
+		case herdrcore.StreamMessageMissed:
+			data = msg.Missed
+		default:
+			continue
+		}
+		if err := b.writeJSON(map[string]any{"type": msg.Kind, "data": data}); err != nil {
+			return
+		}
+	}
 }
 
 func (b *herdrCoreAttachBridge) run() {

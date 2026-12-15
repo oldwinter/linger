@@ -1149,3 +1149,106 @@ func TestLabelHerdrCoreTerminalValidatesAndForwardsNormalizedLabels(t *testing.T
 		}
 	})
 }
+
+func TestHerdrCoreEventsRelay(t *testing.T) {
+	for _, mode := range []string{"live", "old", "offline", "revoked"} {
+		t.Run(mode, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[0])
+				var claims HerdrCoreAttachTokenClaims
+				if err != nil || json.Unmarshal(payload, &claims) != nil || !claims.Events || !claims.Observe || claims.Address != "" || claims.ComputerID != "comp-1" {
+					t.Error("invalid event claims")
+					return
+				}
+				upgrader := websocket.Upgrader{}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				if mode != "live" && mode != "revoked" {
+					code := "COMPUTER_OFFLINE"
+					if mode == "old" {
+						code = "INVALID_ARGUMENTS"
+					}
+					_ = conn.WriteJSON(map[string]string{"type": "error", "code": code})
+					return
+				}
+				for _, kind := range []string{"snapshot", "event", "missed", "heartbeat"} {
+					_ = conn.WriteJSON(map[string]any{"type": kind, "data": map[string]any{"seq": 1, "terminals": []string{}}})
+				}
+				if mode == "revoked" {
+					_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+					if _, _, err := conn.ReadMessage(); err == nil {
+						t.Error("expected the expired stream to close")
+					}
+				}
+			}))
+			defer upstream.Close()
+			streamsDone, stopStreams := context.WithCancel(context.Background())
+			defer stopStreams()
+			now := time.Now().UTC()
+			p := testPrincipal("acct_hc", "tenant_hc", "actor_hc", "tok_hc_shutdown", time.Now().Add(time.Hour))
+			application := &App{
+				logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+				broker:      realtime.NewBroker(16),
+				streamsDone: streamsDone,
+				stopStreams: stopStreams,
+				cfg: config.ForTest(func(c *config.Config) {
+					c.NodeServicesURL = upstream.URL
+					c.NodeServicesInternalToken = "test-herdr-secret"
+				}),
+				localComputerGetter: func(context.Context, string) (agentruntimestate.LocalComputer, error) {
+					return agentruntimestate.LocalComputer{
+						ComputerID:  "comp-1",
+						DisplayName: "Dev Mac",
+						Status:      "online",
+						LastSeenAt:  &now,
+						Owner:       agentruntimestate.LocalComputerOwner{TenantID: "tenant_hc", OwnerActorID: "actor_hc"},
+					}, nil
+				},
+				streamSessionChecker: func(context.Context, []byte) (store.GetActiveSessionRow, error) {
+					return p.Session, nil
+				},
+			}
+
+			var checks int
+			if mode == "revoked" {
+				application.herdrCoreWSOptionsOverride = &wsProxyOptions{
+					sessionCheckInterval: 20 * time.Millisecond,
+					checkSession: func(context.Context) (time.Time, bool, error) {
+						checks++
+						return time.Now().Add(time.Hour), checks == 1, nil
+					},
+				}
+			}
+			engine := gin.New()
+			engine.GET("/api/v1/computers/:computerId/herdr-core/events", func(c *gin.Context) {
+				c.Set("request_id", "events-test")
+				c.Set(principalKey, p)
+				application.streamHerdrCoreEvents(c)
+			})
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/computers/comp-1/herdr-core/events", nil))
+			if mode == "revoked" && checks != 2 {
+				t.Fatalf("expected renewal then revocation, got %d checks", checks)
+			}
+			want := map[string]int{"live": 200, "old": 501, "offline": 503, "revoked": 200}[mode]
+			if rec.Code != want {
+				t.Fatalf("status=%d, body=%s", rec.Code, rec.Body.String())
+			}
+			if mode == "live" {
+				if rec.Header().Get("Content-Type") != "text/event-stream" {
+					t.Fatal(rec.Header())
+				}
+				for _, kind := range []string{"snapshot", "event", "missed", "heartbeat"} {
+					if !strings.Contains(rec.Body.String(), "event: "+kind+"\ndata: {") {
+						t.Fatal(rec.Body.String())
+					}
+				}
+			}
+		})
+	}
+}

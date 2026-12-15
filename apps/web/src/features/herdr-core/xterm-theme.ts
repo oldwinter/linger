@@ -87,4 +87,29 @@ export function resolveXtermTheme(mode?: XtermResolvedTheme): ITheme {
 }
 
 export const XTERM_FONT_FAMILY =
-  '"JetBrains Mono", "SF Mono", Menlo, ui-monospace, SFMono-Regular, Consolas, monospace';
+  '"JetBrains Mono Variable", "JetBrains Mono", "Symbols Nerd Font Mono", "SF Mono", Menlo, Consolas, "PingFang SC", "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", ui-monospace, SFMono-Regular, monospace';
+
+/**
+ * Returns crisp theme-matched decoration colors for `@xterm/addon-search`.
+ */
+export function resolveXtermSearchDecorations(mode?: XtermResolvedTheme) {
+  const resolved = mode ?? detectDocumentTheme();
+  if (resolved === "dark") {
+    return {
+      matchBackground: "#3b3522",
+      matchBorder: "#6b5a2b",
+      matchOverviewRuler: "#a68a3d",
+      activeMatchBackground: "#d97706",
+      activeMatchBorder: "#f5bd66",
+      activeMatchColorOverviewRuler: "#f5bd66",
+    };
+  }
+  return {
+    matchBackground: "#fdecc8",
+    matchBorder: "#d6b05c",
+    matchOverviewRuler: "#b8871c",
+    activeMatchBackground: "#f5a64b",
+    activeMatchBorder: "#946200",
+    activeMatchColorOverviewRuler: "#946200",
+  };
+}

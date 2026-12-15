@@ -552,7 +552,15 @@ func (d *Daemon) herdrCoreRun(ctx context.Context, agentID string, arguments jso
 	if cwd := strings.TrimSpace(req.Cwd); cwd != "" {
 		params.Cwd = &cwd
 	}
-	if on := strings.TrimSpace(req.On); on != "" {
+	if on := strings.TrimSpace(req.On); on == "local" {
+		if params.Cwd == nil {
+			home, err := os.UserHomeDir()
+			if err != nil || home == "" {
+				return map[string]any{"status": "unavailable", "detail": "Cannot resolve the local home directory"}
+			}
+			params.Cwd = &home
+		}
+	} else if on != "" {
 		params.On = &on
 	}
 	if parent := strings.TrimSpace(req.Parent); parent != "" {

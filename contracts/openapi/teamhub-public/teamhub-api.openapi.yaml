@@ -7492,6 +7492,8 @@ paths:
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
         '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
         '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /api/v1/computers/{computerId}/herdr-core/events:
+    $ref: '../paths/web-herdr-core.yaml#/events'
   /api/v1/computers/{computerId}/herdr-core/status:
     $ref: '../paths/web-herdr-core.yaml#/status'
   /api/v1/computers/{computerId}/herdr-core/terminals:

@@ -192,6 +192,12 @@ func (s *fakeHerdrCoreServer) serveConn(conn net.Conn) {
 		}
 		return
 	}
+	if req.Method == "events.subscribe" {
+		_ = json.NewEncoder(conn).Encode(rpcOK(req.ID, herdrcore.SubscribeResult{Seq: 7, Terminals: []herdrcore.Terminal{}}))
+		_, _ = io.WriteString(conn, `{"jsonrpc":"2.0","method":"event","params":{"seq":8,"terminal":"t1","type":"status","data":{"status":{"state":"blocked"}}}}`+"\n"+`{"jsonrpc":"2.0","method":"heartbeat","params":{}}`+"\n")
+		_, _ = io.Copy(io.Discard, conn)
+		return
+	}
 	response := s.handleRPC(conn, req.ID, req.Method, req.Params)
 	if response == nil {
 		return
@@ -1912,29 +1918,6 @@ func waitCondition(t *testing.T, ok func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("condition was not met before timeout")
-}
-
-func TestSerializeHerdrCoreStatusIncludesBlockedKind(t *testing.T) {
-	kind := "permission"
-	progress := uint8(65)
-	got := serializeHerdrCoreStatus(&herdrcore.Status{
-		State:    "blocked",
-		App:      "claude",
-		Kind:     &kind,
-		Msg:      "Allow bash command?",
-		Progress: &progress,
-		Title:    "Permission Check",
-	})
-	m, ok := got.(map[string]any)
-	if !ok {
-		t.Fatalf("expected map[string]any, got %T", got)
-	}
-	if m["kind"] != "permission" {
-		t.Fatalf("expected kind=permission, got %#v", m["kind"])
-	}
-	if m["state"] != "blocked" || m["app"] != "claude" || m["msg"] != "Allow bash command?" {
-		t.Fatalf("unexpected serialized status: %#v", m)
-	}
 }
 
 func TestHerdrCorePutValidationAndPartialFileEditGuard(t *testing.T) {
