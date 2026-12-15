@@ -165,6 +165,76 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 	return execPath, args, env
 }
 
+func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
+	if pid <= 1 {
+		return lineageProcessInfo{}, false
+	}
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp == nil {
+		return lineageProcessInfo{}, false
+	}
+	if kp.Proc.P_stat == darwinProcZombie || int(kp.Proc.P_pid) != pid {
+		return lineageProcessInfo{}, false
+	}
+	uid := kp.Eproc.Ucred.Uid
+	if uid != uint32(os.Getuid()) {
+		return lineageProcessInfo{}, false
+	}
+	startToken, ok := formatDarwinStartToken(kp.Proc.P_starttime)
+	if !ok {
+		return lineageProcessInfo{}, false
+	}
+	info := lineageProcessInfo{
+		PID:        pid,
+		PPID:       int(kp.Eproc.Ppid),
+		PGID:       int(kp.Eproc.Pgid),
+		UID:        uid,
+		StartToken: startToken,
+		Name:       darwinCommString(kp.Proc.P_comm),
+	}
+	if raw, err := unix.SysctlRaw("kern.procargs2", pid); err == nil && len(raw) >= 4 {
+		info.ExecPath, info.Args, info.Env = parseDarwinProcArgs2(raw)
+	}
+	info.CWD = darwinProcessCWD(pid)
+	return info, true
+}
+
+func probeProcessIdentity(pid int, expectedStartToken string) ProcessProbeStatus {
+	if pid <= 1 || expectedStartToken == "" {
+		return ProbeUnknown
+	}
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT) {
+			return ProbeExited
+		}
+		// XNU sysctl(kern.proc.pid) returns 0 bytes for a non-existent PID, which
+		// golang.org/x/sys/unix maps to EIO. Confirm ESRCH via kill(pid, 0) so
+		// genuine permission/transient errors stay ProbeUnknown.
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return ProbeExited
+		}
+		return ProbeUnknown
+	}
+	if kp == nil || int(kp.Proc.P_pid) != pid {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return ProbeExited
+		}
+		return ProbeUnknown
+	}
+	token, ok := formatDarwinStartToken(kp.Proc.P_starttime)
+	if !ok {
+		return ProbeUnknown
+	}
+	if token != expectedStartToken {
+		return ProbeExited
+	}
+	if kp.Proc.P_stat == darwinProcZombie {
+		return ProbeExited
+	}
+	return ProbeAlive
+}
+
 func lookupProcessStartToken(pid int) (string, bool) {
 	if pid <= 1 {
 		return "", false

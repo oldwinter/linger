@@ -287,6 +287,89 @@ func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
 	return startNS, strconv.FormatUint(parsed.startTicks, 10), readLinuxProcMemory(dir, pageSize), true
 }
 
+func inspectLiveProcessPlatform(pid int) (rawOSProcess, bool) {
+	if pid <= 1 {
+		return rawOSProcess{}, false
+	}
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return rawOSProcess{}, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Getuid()) {
+		return rawOSProcess{}, false
+	}
+	statRaw, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return rawOSProcess{}, false
+	}
+	parsed, ok := parseLinuxStatFields(string(statRaw))
+	if !ok || parsed.state == "Z" || parsed.state == "X" {
+		return rawOSProcess{}, false
+	}
+	startNS := linuxStartTicksToNS(parsed.startTicks)
+	if startNS <= 0 {
+		return rawOSProcess{}, false
+	}
+	pageSize := int64(max(os.Getpagesize(), 4096))
+	rec := rawOSProcess{
+		PID:         pid,
+		PPID:        parsed.ppid,
+		PGID:        parsed.pgid,
+		UID:         st.Uid,
+		StartTimeNS: startNS,
+		StartToken:  strconv.FormatUint(parsed.startTicks, 10),
+		Name:        parsed.name,
+		MemoryBytes: readLinuxProcMemory(dir, pageSize),
+		CPUTimeNS:   (parsed.utimeTicks + parsed.stimeTicks) * (1_000_000_000 / linuxClockTickHz),
+	}
+	if exe, err := os.Readlink(filepath.Join(dir, "exe")); err == nil {
+		rec.ExecPath = strings.TrimSuffix(exe, " (deleted)")
+	}
+	if cwd, err := os.Readlink(filepath.Join(dir, "cwd")); err == nil {
+		rec.CWD = cwd
+	}
+	if cmdRaw, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil && len(cmdRaw) > 0 {
+		rec.Args = splitLinuxNulStrings(cmdRaw)
+	}
+	if envRaw, err := os.ReadFile(filepath.Join(dir, "environ")); err == nil && len(envRaw) > 0 {
+		rec.Env = parseLinuxTrackedEnv(envRaw)
+	}
+	return rec, true
+}
+
+func probeProcessIdentityPlatform(pid int, expectedStartNS int64) linproc.ProcessProbeStatus {
+	if pid <= 1 || expectedStartNS <= 0 {
+		return linproc.ProbeUnknown
+	}
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+			return linproc.ProbeExited
+		}
+		return linproc.ProbeUnknown
+	}
+	statRaw, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+			return linproc.ProbeExited
+		}
+		return linproc.ProbeUnknown
+	}
+	parsed, ok := parseLinuxStatFields(string(statRaw))
+	if !ok {
+		return linproc.ProbeUnknown
+	}
+	if linuxStartTicksToNS(parsed.startTicks) != expectedStartNS {
+		return linproc.ProbeExited
+	}
+	if parsed.state == "Z" || parsed.state == "X" {
+		return linproc.ProbeExited
+	}
+	return linproc.ProbeAlive
+}
+
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	if pid <= 1 || expectedStartNS <= 0 {
 		return false

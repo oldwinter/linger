@@ -1373,52 +1373,52 @@ func (d *Daemon) applyHostMemoryPressure(effectivePressure string) {
 	}
 }
 
+type heartbeatPayload struct {
+	ActiveOperationIDs    []string                       `json:"active_operation_ids"`
+	Draining              *bool                          `json:"draining,omitempty"`
+	HostMemoryPressure    string                         `json:"host_memory_pressure,omitempty"`
+	HostSwapUsedBytes     *uint64                        `json:"host_swap_used_bytes,omitempty"`
+	HostRAMTotalBytes     *uint64                        `json:"host_ram_total_bytes,omitempty"`
+	HostRAMAvailableBytes *uint64                        `json:"host_ram_available_bytes,omitempty"`
+	PressurePolicy        *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+}
+
+func (d *Daemon) buildHeartbeatPayload() (heartbeatPayload, string) {
+	payload := heartbeatPayload{ActiveOperationIDs: d.activeOperationIDs()}
+	if d.runnerDraining.Load() {
+		draining := d.IsDraining()
+		payload.Draining = &draining
+	}
+	policy := CurrentMemoryPressurePolicy()
+	pressure, swapUsed, ramTotal, ramAvail, effectivePressure := d.sampleHostMemorySnapshot()
+	if d.hostMemoryPressurePolicyFeature.Load() {
+		// Policy-aware Agent Service: transmit full raw memory metrics together
+		// with host_memory_pressure_policy so host-admission evaluates custom
+		// thresholds and hysteresis directly.
+		payload.HostMemoryPressure = pressure
+		payload.HostSwapUsedBytes = swapUsed
+		payload.HostRAMTotalBytes = ramTotal
+		payload.HostRAMAvailableBytes = ramAvail
+		payload.PressurePolicy = policy.ToWire()
+	} else if d.hostMemoryPressureFeature.Load() {
+		// Legacy Agent Service without host_memory_pressure_policy support:
+		// transmit only the daemon-evaluated effective pressure tier (and
+		// ram_total_bytes) while omitting raw swap_used / ram_available so the
+		// old peer's hardcoded 8% RAM / 8 GiB swap rules cannot override custom
+		// thresholds or staggerEnabled=false.
+		payload.HostMemoryPressure = effectivePressure
+		payload.HostRAMTotalBytes = ramTotal
+	}
+	return payload, effectivePressure
+}
+
 func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, intervalMs int64) {
 	if intervalMs < 1000 {
 		return
 	}
 	send := func(now time.Time) {
-		type heartbeatPayload struct {
-			ActiveOperationIDs    []string                       `json:"active_operation_ids"`
-			Draining              *bool                          `json:"draining,omitempty"`
-			HostMemoryPressure    string                         `json:"host_memory_pressure,omitempty"`
-			HostSwapUsedBytes     *uint64                        `json:"host_swap_used_bytes,omitempty"`
-			HostRAMTotalBytes     *uint64                        `json:"host_ram_total_bytes,omitempty"`
-			HostRAMAvailableBytes *uint64                        `json:"host_ram_available_bytes,omitempty"`
-			PressurePolicy        *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
-		}
-		payload := heartbeatPayload{ActiveOperationIDs: d.activeOperationIDs()}
-		if d.runnerDraining.Load() {
-			draining := d.IsDraining()
-			payload.Draining = &draining
-		}
-		policy := CurrentMemoryPressurePolicy()
-		pressure, swapUsed, ramTotal, ramAvail, effectivePressure := d.sampleHostMemorySnapshot()
+		payload, effectivePressure := d.buildHeartbeatPayload()
 		d.applyHostMemoryPressure(effectivePressure)
-		if d.hostMemoryPressurePolicyFeature.Load() {
-			payload.HostMemoryPressure = pressure
-			payload.HostSwapUsedBytes = swapUsed
-			payload.HostRAMTotalBytes = ramTotal
-			payload.HostRAMAvailableBytes = ramAvail
-			payload.PressurePolicy = policy.ToWire()
-		} else if d.hostMemoryPressureFeature.Load() {
-			if policy.StaggerEnabled {
-				legacyPressure := pressure
-				if legacyPressure == "" {
-					legacyPressure = effectivePressure
-				}
-				payload.HostMemoryPressure = legacyPressure
-				payload.HostSwapUsedBytes = swapUsed
-				payload.HostRAMTotalBytes = ramTotal
-				payload.HostRAMAvailableBytes = ramAvail
-			} else {
-				// Older Agent Service without host_memory_pressure_policy support:
-				// report normal pressure with no swap escalation trigger so disabling
-				// staggering still takes effect cleanly across mixed versions.
-				payload.HostMemoryPressure = "normal"
-				payload.HostRAMTotalBytes = ramTotal
-			}
-		}
 		_ = stream.Send(ctx, protocol.Event{
 			Type: protocol.EventRunnerHeartbeat, ProtocolVersion: d.protocolVersion,
 			RunnerID: d.computerID, SentAt: now.UTC(), Payload: mustJSON(payload),

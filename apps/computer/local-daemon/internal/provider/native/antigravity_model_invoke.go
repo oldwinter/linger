@@ -714,8 +714,7 @@ func invokeAntigravityModelAttempt(
 	if residencyKey == "" {
 		residencyKey = opts.WorkDir
 	}
-	proc.res.bind(residencyKey, profile)
-	proc.res.bindProcess(proc.pid, "antigravity_print", proc.alive)
+	proc.res.bindLive(residencyKey, profile, "", proc.pid, "antigravity_print", proc.alive)
 
 	promptText := antigravityModelPrompt(opts.Instructions, opts.Input)
 	go func() {

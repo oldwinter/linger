@@ -303,8 +303,7 @@ func startClaudeModelSession(
 		return nil, err
 	}
 	proc.releaseTemp = releaseResources
-	proc.res.bind(opTemp.Path, Profile{Program: runtime.Executable, Env: runtime.Environment, Logger: logger})
-	proc.res.bindProcess(proc.pid, "claude_model", proc.alive)
+	proc.res.bindLive(opTemp.Path, Profile{Program: runtime.Executable, Env: runtime.Environment, Logger: logger}, "", proc.pid, "claude_model", proc.alive)
 	return &claudeModelSession{
 		structured: structured,
 		opTemp:     opTemp,

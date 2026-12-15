@@ -4,6 +4,7 @@ package process
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -626,20 +627,21 @@ func TestSelectStaleOrphansConservativelySkipsMissingOwnerPID(t *testing.T) {
 }
 
 func TestRunLineageReapRescanDropsTargetWhoseOwnershipChangedBeforeSIGKILL(t *testing.T) {
-	// Pass 1 sees PID 701 as a dead-daemon orphan (SIGTERM sent).
-	// Pass 2 sees PID 701 now owned by a LIVE foreign daemon (or no longer selected):
-	// runLineageReap MUST drop PID 701 from survivors and NEVER send SIGKILL to it.
-	pass := 0
+	// Pass 1 sees PID 701 & 702 as dead-daemon orphans (SIGTERM sent).
+	// Pass 2 sees PID 701 now owned by current live daemon 500:
+	// runLineageReap MUST drop PID 701 from SIGKILL escalation AND STILL report
+	// Remaining == 1 (PID 701 remained alive) instead of falsely reporting 0.
+	ownershipChanged := false
 	var sigtermPIDs []int
 	var sigkillPIDs []int
+	sawNilRevalidate := false
 
 	ops := lineageReapOps{
 		selfPID:   500,
 		termGrace: 5 * time.Millisecond,
 		killGrace: 5 * time.Millisecond,
 		snapshot: func() ([]lineageProcessInfo, error) {
-			pass++
-			if pass == 1 {
+			if !ownershipChanged {
 				return []lineageProcessInfo{
 					{PID: 500, PPID: 1, PGID: 500, StartToken: "1.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
 					{
@@ -666,18 +668,28 @@ func TestRunLineageReapRescanDropsTargetWhoseOwnershipChangedBeforeSIGKILL(t *te
 				},
 			}, nil
 		},
-		verify: func(pid int, token string) bool {
+		probe: func(pid int, token string) ProcessProbeStatus {
 			if pid == 702 && len(sigkillPIDs) > 0 {
-				return false
+				return ProbeExited
 			}
-			return (pid == 701 && token == "2.0") || (pid == 702 && token == "3.0")
+			if (pid == 701 && token == "2.0") || (pid == 702 && token == "3.0") {
+				return ProbeAlive
+			}
+			return ProbeExited
 		},
 		signalProc: func(pid int, _ string, sig syscall.Signal, revalidate func() bool) bool {
-			if revalidate != nil && !revalidate() {
+			if revalidate == nil {
+				sawNilRevalidate = true
+				return false
+			}
+			if !revalidate() {
 				return false
 			}
 			if sig == syscall.SIGTERM {
 				sigtermPIDs = append(sigtermPIDs, pid)
+				if len(sigtermPIDs) == 2 {
+					ownershipChanged = true
+				}
 			} else if sig == syscall.SIGKILL {
 				sigkillPIDs = append(sigkillPIDs, pid)
 			}
@@ -694,13 +706,298 @@ func TestRunLineageReapRescanDropsTargetWhoseOwnershipChangedBeforeSIGKILL(t *te
 	)
 
 	report := runLineageReapWith(selector, ops)
+	if sawNilRevalidate {
+		t.Fatal("signalProc received nil revalidate callback; real-time revalidation is mandatory")
+	}
 	if len(sigtermPIDs) != 2 {
 		t.Fatalf("expected SIGTERM on both initial orphans, got %v", sigtermPIDs)
 	}
 	if len(sigkillPIDs) != 1 || sigkillPIDs[0] != 702 {
 		t.Fatalf("expected SIGKILL ONLY on still-eligible PID 702 (dropping PID 701 after ownership change), got %v", sigkillPIDs)
 	}
-	if report.Matched != 2 || report.Remaining != 0 {
-		t.Fatalf("unexpected report: %+v", report)
+	if report.Matched != 2 || report.Remaining != 1 || len(report.Survivors) != 1 || report.Survivors[0].PID != 701 {
+		t.Fatalf("expected Remaining=1 for live disqualified PID 701, got %+v", report)
 	}
+}
+
+func TestOperationLineageRejectsMissingOwnerPIDWithPPID1(t *testing.T) {
+	snapshot := []lineageProcessInfo{
+		{PID: 500, PPID: 1, PGID: 500, StartToken: "1.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+		// Same daemon instance + PPID=1 + missing ownerPID: MUST be rejected.
+		{
+			PID: 611, PPID: 1, PGID: 611, StartToken: "2.0", Name: "node",
+			Env: map[string]string{
+				EnvManaged:        "1",
+				EnvDaemonInstance: "daemon-500-live",
+				EnvOperationID:    "op-target",
+			},
+		},
+		// No daemon instance + PPID=1 + missing ownerPID: MUST be rejected.
+		{
+			PID: 612, PPID: 1, PGID: 612, StartToken: "3.0", Name: "node",
+			Env: map[string]string{
+				EnvManaged:     "1",
+				EnvOperationID: "op-target",
+			},
+		},
+		// Registry entry with same instance + missing DaemonPID (0) + PPID=1: MUST be rejected.
+		{PID: 613, PPID: 1, PGID: 613, StartToken: "4.0", Name: "sleep"},
+		// Valid local process with matching ownerPID=500: MUST be selected.
+		{
+			PID: 614, PPID: 1, PGID: 614, StartToken: "5.0", Name: "node",
+			Env: map[string]string{
+				EnvManaged:        "1",
+				EnvDaemonInstance: "daemon-500-live",
+				EnvDaemonPID:      "500",
+				EnvOperationID:    "op-target",
+			},
+		},
+	}
+	byPID := make(map[int]lineageProcessInfo, len(snapshot))
+	for _, p := range snapshot {
+		byPID[p.PID] = p
+	}
+	sel := selectOperationLineageTargets(
+		"op-target",
+		"daemon-500-live",
+		500,
+		[]TrackedLineageEntry{{PID: 613, StartToken: "4.0", OperationID: "op-target", DaemonInstance: "daemon-500-live", DaemonPID: 0}},
+		func(pid int, _ map[int]lineageProcessInfo) bool { return pid == 500 },
+	)
+
+	matched, skipped := sel(snapshot, byPID, map[int]bool{})
+	if len(matched) != 1 || matched[614].info.PID != 614 {
+		t.Fatalf("expected ONLY valid ownerPID process 614 matched, got %+v", matched)
+	}
+	if skipped < 3 {
+		t.Fatalf("expected missing-ownerPID processes to be skipped, got skipped=%d", skipped)
+	}
+	for _, blocked := range []int{611, 612, 613} {
+		if _, found := matched[blocked]; found {
+			t.Fatalf("missing-ownerPID PPID=1 process %d must never be reaped", blocked)
+		}
+	}
+}
+
+func TestLineageRegistryNeverOverwritesForeignDaemonProcessForSameOp(t *testing.T) {
+	store := &lineageRegistryStore{
+		entries: make(map[string]lineageRegistryEntry),
+	}
+	// Seed existing foreign daemon ownership record for PID 801 on op-shared.
+	store.recordBatch([]lineageRegistryEntry{{
+		PID:            801,
+		StartToken:     "10.0",
+		OperationID:    "op-shared",
+		DaemonInstance: "daemon-700-foreign",
+		DaemonPID:      700,
+		RecordedAt:     time.Now().UTC(),
+	}})
+
+	snapshot := []lineageProcessInfo{
+		{PID: 500, PPID: 1, PGID: 500, StartToken: "1.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+		{PID: 700, PPID: 1, PGID: 700, StartToken: "2.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+		// Registry-tracked SIP-stripped process owned by foreign daemon 700.
+		{PID: 801, PPID: 700, PGID: 801, StartToken: "10.0", Name: "sleep"},
+		// Env-tagged foreign daemon process carrying the same op-shared.
+		{
+			PID: 802, PPID: 700, PGID: 802, StartToken: "11.0", Name: "node",
+			Env: map[string]string{
+				EnvManaged:        "1",
+				EnvDaemonInstance: "daemon-700-foreign",
+				EnvDaemonPID:      "700",
+				EnvOperationID:    "op-shared",
+			},
+		},
+		// Genuine local process carrying op-shared.
+		{
+			PID: 803, PPID: 500, PGID: 803, StartToken: "12.0", Name: "node",
+			Env: map[string]string{
+				EnvManaged:        "1",
+				EnvDaemonInstance: "daemon-500-local",
+				EnvDaemonPID:      "500",
+				EnvOperationID:    "op-shared",
+			},
+		},
+	}
+
+	snapshotLineageDescendantsFromSnapshot(0, LineageTags{
+		DaemonInstance: "daemon-500-local",
+		DaemonPID:      500,
+		OperationID:    "op-shared",
+	}, 500, snapshot, store)
+
+	// Direct conflicting recordBatch call MUST also refuse to overwrite foreign ownership.
+	store.recordBatch([]lineageRegistryEntry{{
+		PID:            801,
+		StartToken:     "10.0",
+		OperationID:    "op-shared",
+		DaemonInstance: "daemon-500-local",
+		DaemonPID:      500,
+		RecordedAt:     time.Now().UTC(),
+	}})
+
+	byKey := make(map[string]lineageRegistryEntry)
+	for _, e := range store.snapshotEntries() {
+		byKey[lineageEntryKey(e.PID, e.StartToken)] = e
+	}
+	e801, ok := byKey[lineageEntryKey(801, "10.0")]
+	if !ok || e801.DaemonInstance != "daemon-700-foreign" || e801.DaemonPID != 700 {
+		t.Fatalf("foreign registry entry 801 was overwritten as local: %+v", e801)
+	}
+	if e802, exists := byKey[lineageEntryKey(802, "11.0")]; exists {
+		t.Fatalf("foreign env process 802 must never be registered under local daemon: %+v", e802)
+	}
+	e803, ok := byKey[lineageEntryKey(803, "12.0")]
+	if !ok || e803.DaemonInstance != "daemon-500-local" || e803.DaemonPID != 500 {
+		t.Fatalf("expected local process 803 recorded under local daemon, got %+v", e803)
+	}
+}
+
+func TestRunLineageReapNeverSIGKILLsNewRound2TargetAndHandlesRescanOrProbeErrors(t *testing.T) {
+	t.Run("round2_newly_discovered_target_never_gets_sigkill_without_sigterm", func(t *testing.T) {
+		termFinished := false
+		var sigtermPIDs, sigkillPIDs []int
+		ops := lineageReapOps{
+			selfPID:   500,
+			termGrace: 5 * time.Millisecond,
+			killGrace: 5 * time.Millisecond,
+			snapshot: func() ([]lineageProcessInfo, error) {
+				procs := []lineageProcessInfo{
+					{PID: 500, PPID: 1, PGID: 500, StartToken: "1.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+					{
+						PID: 711, PPID: 1, PGID: 711, StartToken: "2.0", Name: "worker",
+						Env: map[string]string{EnvManaged: "1", EnvDaemonInstance: "daemon-dead", EnvDaemonPID: "999"},
+					},
+				}
+				if termFinished {
+					// Brand new target appears only in Round-2 rescan.
+					procs = append(procs, lineageProcessInfo{
+						PID: 712, PPID: 1, PGID: 712, StartToken: "3.0", Name: "worker",
+						Env: map[string]string{EnvManaged: "1", EnvDaemonInstance: "daemon-dead", EnvDaemonPID: "999"},
+					})
+				}
+				return procs, nil
+			},
+			probe: func(pid int, token string) ProcessProbeStatus {
+				if pid == 711 && len(sigkillPIDs) > 0 {
+					return ProbeExited
+				}
+				if (pid == 711 && token == "2.0") || (pid == 712 && token == "3.0") {
+					return ProbeAlive
+				}
+				return ProbeExited
+			},
+			signalProc: func(pid int, _ string, sig syscall.Signal, revalidate func() bool) bool {
+				if revalidate == nil || !revalidate() {
+					return false
+				}
+				if sig == syscall.SIGTERM {
+					sigtermPIDs = append(sigtermPIDs, pid)
+					termFinished = true
+				} else if sig == syscall.SIGKILL {
+					sigkillPIDs = append(sigkillPIDs, pid)
+				}
+				return true
+			},
+		}
+		selector := selectStaleOrphans("daemon-500", 500, 500, nil, func(pid int, _ map[int]lineageProcessInfo) bool { return pid == 500 })
+		report := runLineageReapWith(selector, ops)
+		if len(sigtermPIDs) != 1 || sigtermPIDs[0] != 711 {
+			t.Fatalf("sigtermPIDs = %v, want [711]", sigtermPIDs)
+		}
+		if len(sigkillPIDs) != 1 || sigkillPIDs[0] != 711 {
+			t.Fatalf("sigkillPIDs = %v, want ONLY [711] (newly appeared PID 712 must not receive SIGKILL without SIGTERM)", sigkillPIDs)
+		}
+		if report.Remaining != 0 {
+			t.Fatalf("expected PID 711 confirmed exited, got %+v", report)
+		}
+	})
+
+	t.Run("rescan_error_never_reports_remaining_zero_for_live_target", func(t *testing.T) {
+		termSent := false
+		var sigkillPIDs []int
+		ops := lineageReapOps{
+			selfPID:   500,
+			termGrace: 5 * time.Millisecond,
+			killGrace: 5 * time.Millisecond,
+			snapshot: func() ([]lineageProcessInfo, error) {
+				if termSent {
+					return nil, errors.New("simulated procfs scan failure")
+				}
+				return []lineageProcessInfo{
+					{PID: 500, PPID: 1, PGID: 500, StartToken: "1.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+					{
+						PID: 721, PPID: 1, PGID: 721, StartToken: "2.0", Name: "worker",
+						Env: map[string]string{EnvManaged: "1", EnvDaemonInstance: "daemon-dead", EnvDaemonPID: "999"},
+					},
+				}, nil
+			},
+			probe: func(pid int, token string) ProcessProbeStatus {
+				if pid == 721 && token == "2.0" {
+					return ProbeAlive
+				}
+				return ProbeExited
+			},
+			signalProc: func(pid int, _ string, sig syscall.Signal, revalidate func() bool) bool {
+				if revalidate == nil || !revalidate() {
+					return false
+				}
+				if sig == syscall.SIGTERM {
+					termSent = true
+				} else if sig == syscall.SIGKILL {
+					sigkillPIDs = append(sigkillPIDs, pid)
+				}
+				return true
+			},
+		}
+		selector := selectStaleOrphans("daemon-500", 500, 500, nil, func(pid int, _ map[int]lineageProcessInfo) bool { return pid == 500 })
+		report := runLineageReapWith(selector, ops)
+		if len(sigkillPIDs) != 0 {
+			t.Fatalf("must not send SIGKILL when rescan fails, got %v", sigkillPIDs)
+		}
+		if report.Matched != 1 || report.Remaining != 1 || len(report.Survivors) != 1 || report.Survivors[0].Code != "rescan_failed" {
+			t.Fatalf("rescan failure must still report live survivor Remaining=1, got %+v", report)
+		}
+	})
+
+	t.Run("probe_unknown_never_treated_as_exited", func(t *testing.T) {
+		afterTerm := false
+		ops := lineageReapOps{
+			selfPID:   500,
+			termGrace: 5 * time.Millisecond,
+			killGrace: 5 * time.Millisecond,
+			snapshot: func() ([]lineageProcessInfo, error) {
+				return []lineageProcessInfo{
+					{PID: 500, PPID: 1, PGID: 500, StartToken: "1.0", Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"},
+					{
+						PID: 731, PPID: 1, PGID: 731, StartToken: "2.0", Name: "worker",
+						Env: map[string]string{EnvManaged: "1", EnvDaemonInstance: "daemon-dead", EnvDaemonPID: "999"},
+					},
+				}, nil
+			},
+			probe: func(pid int, token string) ProcessProbeStatus {
+				if pid == 731 && token == "2.0" {
+					if !afterTerm {
+						return ProbeAlive
+					}
+					return ProbeUnknown
+				}
+				return ProbeExited
+			},
+			signalProc: func(_ int, _ string, sig syscall.Signal, revalidate func() bool) bool {
+				if revalidate == nil || !revalidate() {
+					return false
+				}
+				if sig == syscall.SIGTERM {
+					afterTerm = true
+				}
+				return true
+			},
+		}
+		selector := selectStaleOrphans("daemon-500", 500, 500, nil, func(pid int, _ map[int]lineageProcessInfo) bool { return pid == 500 })
+		report := runLineageReapWith(selector, ops)
+		if report.Matched != 1 || report.Remaining != 1 || len(report.Survivors) != 1 || report.Survivors[0].Status != ProbeUnknown || report.Survivors[0].Code != "probe_error" {
+			t.Fatalf("ProbeUnknown must count as Remaining=1 with probe_error, got %+v", report)
+		}
+	})
 }

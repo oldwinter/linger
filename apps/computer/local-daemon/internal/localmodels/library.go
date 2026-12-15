@@ -238,9 +238,10 @@ type Library struct {
 	// piInstances keeps a stable identity for each continuous model load.
 	piInstances map[string]*PiModelInstance
 	// unloading tracks model IDs currently being unloaded by the idle sweeper
-	// so EnsureLoaded and IsLoadedHealthy never take the cached-loaded fast path
-	// against a model server that is shutting down.
-	unloading map[string]struct{}
+	// so EnsureLoaded, IsLoadedHealthy, and AcquireUse never lease or take the
+	// cached-loaded fast path against a model server that is shutting down.
+	unloading    map[string]struct{}
+	unloadWaitCh chan struct{}
 	// pendingEngineUpgrades queues owner-requested in-place engine upgrades
 	// deferred until the last active inference lease for that model releases.
 	pendingEngineUpgrades map[string]pendingEngineUpgrade
@@ -484,6 +485,10 @@ func (l *Library) Close() {
 	l.stop()
 	l.mu.Lock()
 	l.closed = true
+	if l.unloadWaitCh != nil {
+		close(l.unloadWaitCh)
+		l.unloadWaitCh = nil
+	}
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
 		l.progressTimer = nil
@@ -1767,13 +1772,13 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 			}
 		}
 		l.cancelPrefixWarmupLocked(modelID)
-		l.unloading[modelID] = struct{}{}
+		l.markUnloadingLocked(modelID)
 		l.mu.Unlock()
 
 		backend := l.idleUnloadBackendFor(targetRow)
 		if backend == nil && !hasLegacyTool {
 			l.mu.Lock()
-			delete(l.unloading, modelID)
+			l.clearUnloadingLocked(modelID)
 			l.mu.Unlock()
 			<-ensure.turn
 			continue
@@ -1791,7 +1796,7 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 		cancel()
 
 		l.mu.Lock()
-		delete(l.unloading, modelID)
+		l.clearUnloadingLocked(modelID)
 		l.mu.Unlock()
 		<-ensure.turn
 
@@ -2368,7 +2373,7 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 				return
 			}
 			l.mu.Lock()
-			delete(l.unloading, action.Model)
+			l.clearUnloadingLocked(action.Model)
 			l.mu.Unlock()
 		}
 		if marksUnloading {
@@ -2376,7 +2381,7 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			l.mu.Lock()
 			l.cancelPrefixWarmupLocked(action.Model)
 			l.evictThinkingControlsForModelLocked(action.Model)
-			l.unloading[action.Model] = struct{}{}
+			l.markUnloadingLocked(action.Model)
 			l.mu.Unlock()
 			defer clearUnloading()
 		}
@@ -2523,12 +2528,12 @@ func (l *Library) runBackendUnloadAction(
 		cancelledProbe := l.cancelProbe(modelID)
 		clearUnloading := func() {
 			l.mu.Lock()
-			delete(l.unloading, modelID)
+			l.clearUnloadingLocked(modelID)
 			l.mu.Unlock()
 		}
 		l.mu.Lock()
 		l.cancelPrefixWarmupLocked(modelID)
-		l.unloading[modelID] = struct{}{}
+		l.markUnloadingLocked(modelID)
 		l.mu.Unlock()
 		defer clearUnloading()
 
@@ -3622,7 +3627,10 @@ type ensureLoad struct {
 // stops waiting leaves the load running, so the next Run finds the model
 // loaded; concurrent callers for one model share one load.
 func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
-	if piModel == "" || !l.hasAnySource() {
+	if piModel == "" {
+		return l.WaitPendingUnloads(ctx)
+	}
+	if !l.hasAnySource() {
 		return nil
 	}
 	tool := l.currentTool()
@@ -4069,7 +4077,7 @@ func (l *Library) AcquireUse(piModel string) func() {
 	if piModel == "" {
 		if l.current != nil {
 			for _, model := range l.current.Models {
-				if model.State == "loaded" {
+				if model.State == "loaded" && !l.isUnloadingLocked(model.ID) && !l.isEngineRestartingLocked(model.ID) {
 					ids = append(ids, model.ID)
 				}
 			}
@@ -4089,13 +4097,20 @@ func (l *Library) AcquireUse(piModel string) func() {
 		}
 	}
 	var preemptCancels []context.CancelFunc
+	leased := make([]string, 0, len(ids))
 	for _, id := range ids {
+		// Never grant a use lease to a model already reserved for unloading
+		// or restarting under the same l.mu mutex.
+		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+			continue
+		}
 		act := l.activity[id]
 		if act == nil {
 			act = &modelActivity{}
 			l.activity[id] = act
 		}
 		act.activeLeases++
+		leased = append(leased, id)
 		// Preempt any in-flight oMLX background prefill so a live user Run or
 		// model_invoke never queues behind speculative warmup on a 24 GB Mac.
 		if active, ok := l.prefixWarmups[id]; ok && active.fp.WarmupMode == PrefixWarmupModeOMLXPrefill {
@@ -4108,7 +4123,7 @@ func (l *Library) AcquireUse(piModel string) func() {
 	for _, cancel := range preemptCancels {
 		cancel()
 	}
-	if len(ids) == 0 {
+	if len(leased) == 0 {
 		return func() {}
 	}
 
@@ -4117,7 +4132,7 @@ func (l *Library) AcquireUse(piModel string) func() {
 		once.Do(func() {
 			var deferred []deferredEngineUpgradeLaunch
 			l.mu.Lock()
-			for _, id := range ids {
+			for _, id := range leased {
 				current := l.activity[id]
 				if current == nil {
 					continue
@@ -4168,6 +4183,68 @@ func (l *Library) isUnloadingLocked(id string) bool {
 	return ok
 }
 
+func (l *Library) markUnloadingLocked(id string) {
+	if l.unloading == nil {
+		l.unloading = make(map[string]struct{})
+	}
+	l.unloading[id] = struct{}{}
+}
+
+func (l *Library) clearUnloadingLocked(id string) {
+	delete(l.unloading, id)
+	if l.unloadWaitCh != nil {
+		close(l.unloadWaitCh)
+		l.unloadWaitCh = nil
+	}
+}
+
+// HasPendingUnload reports whether any local model is currently reserved for
+// unloading or engine restart so empty-model Pi calls never race into a
+// shutting-down model server.
+func (l *Library) HasPendingUnload() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.unloading) > 0 {
+		return true
+	}
+	if l.current != nil {
+		for _, m := range l.current.Models {
+			if m.State == "loaded" && l.isEngineRestartingLocked(m.ID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// WaitPendingUnloads blocks until all currently reserved model unloads have
+// finished updating state and syncing pi-profile, or ctx is canceled.
+func (l *Library) WaitPendingUnloads(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	for {
+		l.mu.Lock()
+		if l.closed || len(l.unloading) == 0 {
+			l.mu.Unlock()
+			return nil
+		}
+		if l.unloadWaitCh == nil {
+			l.unloadWaitCh = make(chan struct{})
+		}
+		waitCh := l.unloadWaitCh
+		l.mu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // WillLoad reports whether EnsureLoaded will load or wait on a load for
 // piModel before the Runtime can start: true when the last snapshot shows a
 // downloaded library model in idle, loading, or failed state, false when it is
@@ -4206,8 +4283,11 @@ func (l *Library) WillLoad(piModel string) bool {
 // be read, true when the library model is loaded and healthy, and false when
 // the library model is unloaded or unhealthy. Never starts a load.
 func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
+	if piModel == "" {
+		return !l.HasPendingUnload()
+	}
 	tool := l.currentTool()
-	if piModel == "" || ((tool == nil || !tool.installed()) && len(l.backends) == 0) {
+	if (tool == nil || !tool.installed()) && len(l.backends) == 0 {
 		return true
 	}
 	l.mu.Lock()
@@ -4676,11 +4756,11 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 	}
 	targetRow := *row
 	l.cancelPrefixWarmupLocked(id)
-	l.unloading[id] = struct{}{}
+	l.markUnloadingLocked(id)
 	l.mu.Unlock()
 	defer func() {
 		l.mu.Lock()
-		delete(l.unloading, id)
+		l.clearUnloadingLocked(id)
 		l.mu.Unlock()
 	}()
 

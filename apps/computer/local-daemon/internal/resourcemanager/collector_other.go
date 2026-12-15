@@ -5,6 +5,8 @@ package resourcemanager
 import (
 	"errors"
 	"runtime"
+
+	otherproc "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 func sampleHostExtrasPlatform() hostExtras {
@@ -21,6 +23,14 @@ func isPIDAlivePlatform(int) bool {
 
 func lookupSingleProcessBasicPlatform(int) (int64, string, int64, bool) {
 	return 0, "", 0, false
+}
+
+func inspectLiveProcessPlatform(int) (rawOSProcess, bool) {
+	return rawOSProcess{}, false
+}
+
+func probeProcessIdentityPlatform(_ int, _ int64) otherproc.ProcessProbeStatus {
+	return otherproc.ProbeUnknown
 }
 
 func verifyProcessIdentityPlatform(_ int, _ int64) bool {

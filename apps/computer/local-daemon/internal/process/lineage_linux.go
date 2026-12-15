@@ -122,6 +122,81 @@ func parseLinuxEnviron(raw []byte) map[string]string {
 	return env
 }
 
+func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
+	if pid <= 1 {
+		return lineageProcessInfo{}, false
+	}
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	fi, err := os.Stat(procDir)
+	if err != nil {
+		return lineageProcessInfo{}, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Getuid()) {
+		return lineageProcessInfo{}, false
+	}
+	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+	if err != nil {
+		return lineageProcessInfo{}, false
+	}
+	name, state, ppid, pgid, startToken, ok := parseLinuxProcStat(string(statBytes))
+	if !ok || state == "Z" || state == "X" {
+		return lineageProcessInfo{}, false
+	}
+	info := lineageProcessInfo{
+		PID:        pid,
+		PPID:       ppid,
+		PGID:       pgid,
+		UID:        st.Uid,
+		StartToken: startToken,
+		Name:       name,
+	}
+	if exe, err := os.Readlink(filepath.Join(procDir, "exe")); err == nil {
+		info.ExecPath = strings.TrimSuffix(exe, " (deleted)")
+	}
+	if cwd, err := os.Readlink(filepath.Join(procDir, "cwd")); err == nil {
+		info.CWD = cwd
+	}
+	if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil && len(cmdline) > 0 {
+		info.Args = parseNulSeparated(cmdline)
+	}
+	if envBytes, err := os.ReadFile(filepath.Join(procDir, "environ")); err == nil && len(envBytes) > 0 {
+		info.Env = parseLinuxEnviron(envBytes)
+	}
+	return info, true
+}
+
+func probeProcessIdentity(pid int, expectedStartToken string) ProcessProbeStatus {
+	if pid <= 1 || expectedStartToken == "" {
+		return ProbeUnknown
+	}
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	if _, err := os.Stat(procDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+			return ProbeExited
+		}
+		return ProbeUnknown
+	}
+	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+			return ProbeExited
+		}
+		return ProbeUnknown
+	}
+	_, state, _, _, startToken, ok := parseLinuxProcStat(string(statBytes))
+	if !ok {
+		return ProbeUnknown
+	}
+	if startToken != expectedStartToken {
+		return ProbeExited
+	}
+	if state == "Z" || state == "X" {
+		return ProbeExited
+	}
+	return ProbeAlive
+}
+
 func lookupProcessStartToken(pid int) (string, bool) {
 	if pid <= 1 {
 		return "", false

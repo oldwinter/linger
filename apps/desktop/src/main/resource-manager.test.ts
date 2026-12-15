@@ -1059,4 +1059,217 @@ describe("ResourceManagerBridge", () => {
       expect(highItem.badge).toEqual({ type: "alerts", count: 2 });
     }
   });
+
+  it("rejects empty 200 {} daemon health, missing service PIDs, and pre-restart probe failures on restart_core_service", async () => {
+    // 1. Daemon /v1/resources/health returning HTTP 200 {} after restart MUST time out and fail
+    // (both when pre-restart identity was known and when pre-restart was unreachable).
+    let stepKnown = 0;
+    const emptyBodyAfterKnown = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+        if (reqPath !== "/v1/resources/health")
+          return { status: 404, body: {} };
+        stepKnown += 1;
+        if (stepKnown === 1) {
+          return {
+            status: 200,
+            body: { daemon_pid: 4100, daemon_instance_id: "daemon-4100" },
+          };
+        }
+        return { status: 200, body: {} };
+      }),
+      getAppMetrics: () => [],
+      restartCoreService: async () => undefined,
+      daemonRestartReadyTimeoutMs: 120,
+      daemonRestartPollMs: 25,
+      homeDir: "/Users/alice",
+    });
+    const resEmptyAfterKnown = await emptyBodyAfterKnown.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(resEmptyAfterKnown.ok).toBe(false);
+    expect(resEmptyAfterKnown.errorCode).toBe("RESTART_FAILED");
+    expect(resEmptyAfterKnown.message).toMatch(/missing daemon_instance_id/i);
+
+    const emptyBodyAlways = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async () => ({ status: 200, body: {} })),
+      getAppMetrics: () => [],
+      restartCoreService: async () => undefined,
+      daemonRestartReadyTimeoutMs: 120,
+      daemonRestartPollMs: 25,
+      homeDir: "/Users/alice",
+    });
+    const resEmptyAlways = await emptyBodyAlways.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(resEmptyAlways.ok).toBe(false);
+    expect(resEmptyAlways.errorCode).toBe("RESTART_FAILED");
+
+    // Pre-restart unreachable daemon MUST still require complete daemon_instance_id + daemon_pid.
+    let stepUnknown = 0;
+    const unknownPreThenPartial = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+        if (reqPath !== "/v1/resources/health")
+          return { status: 404, body: {} };
+        stepUnknown += 1;
+        if (stepUnknown === 1) {
+          throw new Error("ECONNREFUSED");
+        }
+        return {
+          status: 200,
+          body: { daemon_instance_id: "daemon-partial-only" },
+        };
+      }),
+      getAppMetrics: () => [],
+      restartCoreService: async () => undefined,
+      daemonRestartReadyTimeoutMs: 120,
+      daemonRestartPollMs: 25,
+      homeDir: "/Users/alice",
+    });
+    const resPartial = await unknownPreThenPartial.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(resPartial.ok).toBe(false);
+    expect(resPartial.errorCode).toBe("RESTART_FAILED");
+
+    // Pre-restart unreachable daemon succeeds once restart completes and health returns full valid identity.
+    let stepRecover = 0;
+    const recoverBridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+        if (reqPath !== "/v1/resources/health")
+          return { status: 404, body: {} };
+        stepRecover += 1;
+        if (stepRecover === 1) {
+          throw new Error("ECONNREFUSED");
+        }
+        return {
+          status: 200,
+          body: { daemon_pid: 4202, daemon_instance_id: "daemon-4202" },
+        };
+      }),
+      getAppMetrics: () => [],
+      restartCoreService: async () => undefined,
+      daemonRestartReadyTimeoutMs: 500,
+      daemonRestartPollMs: 25,
+      homeDir: "/Users/alice",
+    });
+    const resRecover = await recoverBridge.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(resRecover.ok).toBe(true);
+
+    // 2. executeRestartCoreService: verify missing PID / probe failure NEVER passes as rotated.
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "linger-rm-pid-"));
+    try {
+      const home = path.join(tmpRoot, "home");
+      await mkdir(path.join(home, "desktop"), { recursive: true });
+      await mkdir(path.join(home, "state"), { recursive: true });
+      await writeFile(
+        path.join(home, "desktop", "local-server.json"),
+        JSON.stringify({
+          home,
+          repo: tmpRoot,
+          origin: "http://127.0.0.1:4173",
+          version: "0.8.5",
+        }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(home, "state", "current.json"),
+        JSON.stringify({ appVersion: "0.8.5" }),
+        "utf8",
+      );
+      const instRoot = instanceRoot({ name: "desktop", home });
+      await mkdir(instRoot, { recursive: true });
+      await writeFile(
+        path.join(instRoot, "instance.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          name: "desktop",
+          mode: "source-native",
+          root: instRoot,
+          project: composeProject(instRoot, "desktop"),
+          origin: "http://localhost:14173",
+          port: 14173,
+          releaseDir: tmpRoot,
+          computerConfig: path.join(instRoot, "computer", "config.json"),
+          computerExecutable: "/bin/true",
+          source: {
+            repo: tmpRoot,
+            ports: {
+              web: 14173,
+              teamhub: 14180,
+              nodeServices: 14181,
+              document: 14182,
+              postgres: 14532,
+            },
+          },
+        }),
+        { encoding: "utf8", mode: 0o600 },
+      );
+
+      const localServer = new LocalServerModule({
+        home,
+        version: "0.8.5",
+        installerDirectory: tmpRoot,
+        signIn: vi.fn(async () => undefined),
+        fetch: vi.fn(async () => new Response("ok", { status: 200 })),
+      });
+      localServer.switchRelease = vi.fn(async () => undefined);
+
+      // Case A: Known pre-restart PID 8001, post-restart returns running:true with MISSING pid + /readyz 200 -> MUST reject!
+      let postMissingCalls = 0;
+      await expect(
+        executeRestartCoreService("teamhub", localServer, {
+          healthTimeoutMs: 140,
+          pollIntervalMs: 25,
+          fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+          inspectService: async () => {
+            postMissingCalls += 1;
+            return postMissingCalls === 1
+              ? { running: true, pid: 8001 }
+              : { running: true };
+          },
+        }),
+      ).rejects.toThrow(/without a valid positive PID/i);
+
+      // Case B: Pre-restart probe throws (unknown), post-restart still missing PID + /readyz 200 -> MUST reject!
+      let preThrowCalls = 0;
+      await expect(
+        executeRestartCoreService("node-services", localServer, {
+          healthTimeoutMs: 140,
+          pollIntervalMs: 25,
+          fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+          inspectService: async () => {
+            preThrowCalls += 1;
+            if (preThrowCalls === 1) {
+              throw new Error("EACCES pre-restart inspect");
+            }
+            return { running: true };
+          },
+        }),
+      ).rejects.toThrow(/without a valid positive PID/i);
+
+      // Case C: Pre-restart probe throws (unknown), switchRelease executes, post-restart returns valid positive PID + /readyz 200 -> succeeds!
+      let recoverCalls = 0;
+      await executeRestartCoreService("teamhub", localServer, {
+        healthTimeoutMs: 1_000,
+        pollIntervalMs: 25,
+        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+        inspectService: async () => {
+          recoverCalls += 1;
+          if (recoverCalls === 1) {
+            throw new Error("pre-restart inspect failed");
+          }
+          return { running: true, pid: 9002 };
+        },
+      });
+      expect(recoverCalls).toBe(2);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

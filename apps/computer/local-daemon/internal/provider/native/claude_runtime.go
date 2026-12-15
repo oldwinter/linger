@@ -223,13 +223,14 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 	pipes.closeChildEnds()
 
 	proc := claudeNewProcess(claudeOwnedGroup{cmd}, logger)
+	if cmd.Process != nil {
+		proc.pid = cmd.Process.Pid
+	}
 	proc.stdin, proc.stdout, proc.stderr = pipes.in, pipes.out, pipes.err
 	proc.shape, proc.front, proc.mcpPath, proc.mcpCleanup, proc.release = launch.shape, front, mcpPath, mcpCleanup, release
 	proc.lineageOpID = lineageOpIDFromEnvMap(r.profile.Env)
 	proc.workDir = spec.Dir
-	proc.res.bindRuntimeHome(claudeRuntimeHomePath(spec.RuntimeHome, launch.root))
-	proc.res.bind(launch.root, r.profile)
-	proc.res.bindProcess(proc.pid, "claude", proc.alive)
+	proc.res.bindLive(launch.root, r.profile, claudeRuntimeHomePath(spec.RuntimeHome, launch.root), proc.pid, "claude", proc.alive)
 	proc.startOwned(cmd)
 	return proc, nil
 }

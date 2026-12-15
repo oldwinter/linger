@@ -7,6 +7,8 @@ import (
 	"os"
 	"runtime"
 	"time"
+
+	winproc "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 var windowsDaemonStartedNS = time.Now().UTC().UnixNano()
@@ -45,6 +47,23 @@ func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
 		return windowsDaemonStartedNS, "", 0, true
 	}
 	return 0, "", 0, false
+}
+
+func inspectLiveProcessPlatform(int) (rawOSProcess, bool) {
+	return rawOSProcess{}, false
+}
+
+func probeProcessIdentityPlatform(pid int, expectedStartNS int64) winproc.ProcessProbeStatus {
+	if pid <= 1 || expectedStartNS <= 0 {
+		return winproc.ProbeUnknown
+	}
+	if pid == os.Getpid() {
+		if expectedStartNS == windowsDaemonStartedNS {
+			return winproc.ProbeAlive
+		}
+		return winproc.ProbeExited
+	}
+	return winproc.ProbeUnknown
 }
 
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {

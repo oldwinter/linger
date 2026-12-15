@@ -1,11 +1,16 @@
 package daemon
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	hosttelemetry "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func TestCancelOperationByIDReturnsNotFoundForExpiredOperation(t *testing.T) {
@@ -207,5 +212,231 @@ func TestSampleHostMemorySnapshotSeparatesNativeAndRatioPressure(t *testing.T) {
 	_, _, _, _, effective = dNative.sampleHostMemorySnapshot()
 	if effective != "normal" {
 		t.Fatalf("staggerEnabled=false must yield effectivePressure=normal, got %q", effective)
+	}
+}
+
+type daemonBlockingUnloadBackend struct {
+	started chan string
+	release chan struct{}
+}
+
+func (b *daemonBlockingUnloadBackend) Name() string { return "stub" }
+func (b *daemonBlockingUnloadBackend) Snapshot(context.Context, time.Time) (wire.LocalModelsSnapshot, []localmodels.DirectPiModelSpec, error) {
+	return wire.LocalModelsSnapshot{
+		Available: true,
+		Models: []wire.LocalModel{
+			{ID: "qwen3-daemon-unload", Name: "Qwen3", Engine: "stub", State: "loaded", PiModel: "localmodels-lib/qwen3-daemon-unload", MemoryBytes: 2 << 30},
+		},
+	}, nil, nil
+}
+func (b *daemonBlockingUnloadBackend) Healthy(context.Context) bool                  { return true }
+func (b *daemonBlockingUnloadBackend) SupportsNativeJSONSchema(wire.LocalModel) bool { return false }
+func (b *daemonBlockingUnloadBackend) Close(context.Context) error                   { return nil }
+func (b *daemonBlockingUnloadBackend) HandlesModel(row wire.LocalModel) bool {
+	return row.Engine == "stub"
+}
+func (b *daemonBlockingUnloadBackend) IsModelPinned(string) bool { return false }
+func (b *daemonBlockingUnloadBackend) UnloadModel(ctx context.Context, modelID string) error {
+	select {
+	case b.started <- modelID:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
+}
+
+func TestDaemonEmptyModelChecksRespectUnloadingReservationConcurrent(t *testing.T) {
+	backend := &daemonBlockingUnloadBackend{
+		started: make(chan string, 1),
+		release: make(chan struct{}),
+	}
+	lib := localmodels.New(localmodels.Options{
+		ActionTimeout: 2 * time.Second,
+		Backends:      []localmodels.LocalModelBackend{backend},
+	})
+	defer lib.Close()
+	_ = lib.Refresh(context.Background())
+
+	d := &Daemon{localModels: lib}
+	if !d.isLocalModelLoadedHealthy(context.Background(), "pi", "") {
+		t.Fatal("expected empty-model Pi check healthy before unload starts")
+	}
+
+	var unloadWG sync.WaitGroup
+	var rep localmodels.IdleModelUnloadReport
+	unloadWG.Add(1)
+	go func() {
+		defer unloadWG.Done()
+		rep = lib.UnloadIdleModels(context.Background(), "qwen3-daemon-unload")
+	}()
+
+	if got := <-backend.started; got != "qwen3-daemon-unload" {
+		t.Fatalf("unexpected model started unloading: %q", got)
+	}
+
+	// Daemon empty-model helpers MUST NOT skip the unloading reservation check.
+	if d.isLocalModelLoadedHealthy(context.Background(), "pi", "") {
+		t.Fatal("expected daemon isLocalModelLoadedHealthy(\"pi\", \"\") == false during active unload")
+	}
+	ensureDone := make(chan error, 1)
+	go func() {
+		_, err := d.ensureLocalModel(context.Background(), "pi", "")
+		ensureDone <- err
+	}()
+	select {
+	case err := <-ensureDone:
+		t.Fatalf("daemon ensureLocalModel(\"pi\", \"\") returned early during unload: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Concurrent acquireLocalModelUse("pi", "") must not panic, race, or block unload.
+	var leaseWG sync.WaitGroup
+	for range 6 {
+		leaseWG.Add(1)
+		go func() {
+			defer leaseWG.Done()
+			rel := d.acquireLocalModelUse("pi", "")
+			rel()
+		}()
+	}
+	leaseWG.Wait()
+
+	close(backend.release)
+	unloadWG.Wait()
+	if rep.Confirmed != 1 || rep.Failed != 0 {
+		t.Fatalf("unexpected unload report: %+v", rep)
+	}
+	select {
+	case err := <-ensureDone:
+		if err != nil {
+			t.Fatalf("daemon ensureLocalModel(\"pi\", \"\") error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon ensureLocalModel(\"pi\", \"\") did not unblock after unload finished")
+	}
+	if !d.isLocalModelLoadedHealthy(context.Background(), "pi", "") {
+		t.Fatal("expected daemon isLocalModelLoadedHealthy(\"pi\", \"\") == true after unload finished")
+	}
+}
+
+func TestBuildHeartbeatPayloadLegacyVsPolicyAwarePeer(t *testing.T) {
+	prev := CurrentMemoryPressurePolicy()
+	t.Cleanup(func() { SetMemoryPressurePolicy(prev) })
+
+	const gib int64 = 1 << 30
+	SetMemoryPressurePolicy(MemoryPressurePolicy{
+		StaggerEnabled:      true,
+		SwapWarningBytes:    12 * gib,
+		SwapCriticalBytes:   16 * gib,
+		RAMWarningAvailPct:  5,
+		RAMCriticalAvailPct: 2,
+	})
+
+	// Host has 7% available RAM and 10 GiB swap: would trip legacy hardcoded
+	// 8% RAM / 8 GiB swap critical rules, but evaluates to "normal" under
+	// user-configured warn=5%/crit=2% and swap=12/16 GiB.
+	sampler := func() hosttelemetry.HostMemorySnapshot {
+		return hosttelemetry.HostMemorySnapshot{
+			RAMTotalBytes:     100 * gib,
+			RAMAvailableBytes: 7 * gib,
+			SwapUsedBytes:     10 * gib,
+			HasPressure:       false,
+			NativePressure:    false,
+			HasRAMTotal:       true,
+			HasRAMAvailable:   true,
+			HasSwap:           true,
+		}
+	}
+
+	// 1. Legacy Agent Service (only host_memory_pressure, NO host_memory_pressure_policy):
+	// MUST send effective pressure ("normal") and OMIT raw swap_used / ram_available.
+	legacyDaemon := &Daemon{sampleHostMemory: sampler}
+	legacyDaemon.hostMemoryPressureFeature.Store(true)
+	legacyDaemon.hostMemoryPressurePolicyFeature.Store(false)
+
+	legacyPayload, effective := legacyDaemon.buildHeartbeatPayload()
+	if effective != "normal" || legacyPayload.HostMemoryPressure != "normal" {
+		t.Fatalf("legacy peer pressure = %q (effective=%q), want normal", legacyPayload.HostMemoryPressure, effective)
+	}
+	if legacyPayload.HostRAMAvailableBytes != nil || legacyPayload.HostSwapUsedBytes != nil || legacyPayload.PressurePolicy != nil {
+		t.Fatalf("legacy peer must omit raw ram_available/swap_used/policy, got %+v", legacyPayload)
+	}
+	if legacyPayload.HostRAMTotalBytes == nil || *legacyPayload.HostRAMTotalBytes != uint64(100*gib) {
+		t.Fatalf("expected ram_total_bytes preserved on legacy heartbeat, got %+v", legacyPayload.HostRAMTotalBytes)
+	}
+
+	// Legacy peer when custom threshold IS exceeded (4% avail < warn=5%) sends "warning" without raw fields.
+	legacyWarnDaemon := &Daemon{
+		sampleHostMemory: func() hosttelemetry.HostMemorySnapshot {
+			s := sampler()
+			s.RAMAvailableBytes = 4 * gib
+			return s
+		},
+	}
+	legacyWarnDaemon.hostMemoryPressureFeature.Store(true)
+	warnPayload, warnEff := legacyWarnDaemon.buildHeartbeatPayload()
+	if warnEff != "warning" || warnPayload.HostMemoryPressure != "warning" {
+		t.Fatalf("legacy warn payload = %+v (effective=%q), want warning", warnPayload, warnEff)
+	}
+	if warnPayload.HostRAMAvailableBytes != nil || warnPayload.HostSwapUsedBytes != nil {
+		t.Fatalf("legacy warn payload must omit raw swap/avail, got %+v", warnPayload)
+	}
+
+	// Legacy peer with staggerEnabled=false sends "normal" and omits raw metrics even under native critical.
+	SetMemoryPressurePolicy(MemoryPressurePolicy{
+		StaggerEnabled:      false,
+		SwapWarningBytes:    4 * gib,
+		SwapCriticalBytes:   8 * gib,
+		RAMWarningAvailPct:  15,
+		RAMCriticalAvailPct: 8,
+	})
+	legacyDisabledDaemon := &Daemon{
+		sampleHostMemory: func() hosttelemetry.HostMemorySnapshot {
+			return hosttelemetry.HostMemorySnapshot{
+				Pressure:          "critical",
+				HasPressure:       true,
+				NativePressure:    true,
+				RAMTotalBytes:     100 * gib,
+				RAMAvailableBytes: 3 * gib,
+				SwapUsedBytes:     10 * gib,
+				HasRAMTotal:       true,
+				HasRAMAvailable:   true,
+				HasSwap:           true,
+			}
+		},
+	}
+	legacyDisabledDaemon.hostMemoryPressureFeature.Store(true)
+	disabledPayload, disabledEff := legacyDisabledDaemon.buildHeartbeatPayload()
+	if disabledEff != "normal" || disabledPayload.HostMemoryPressure != "normal" || disabledPayload.HostRAMAvailableBytes != nil || disabledPayload.HostSwapUsedBytes != nil {
+		t.Fatalf("legacy staggerEnabled=false payload = %+v (effective=%q), want normal with omitted raw fields", disabledPayload, disabledEff)
+	}
+
+	// 2. Policy-aware Agent Service (host_memory_pressure_policy negotiated):
+	// MUST transmit full raw metrics + host_memory_pressure_policy.
+	SetMemoryPressurePolicy(MemoryPressurePolicy{
+		StaggerEnabled:      true,
+		SwapWarningBytes:    12 * gib,
+		SwapCriticalBytes:   16 * gib,
+		RAMWarningAvailPct:  5,
+		RAMCriticalAvailPct: 2,
+	})
+	modernDaemon := &Daemon{sampleHostMemory: sampler}
+	modernDaemon.hostMemoryPressureFeature.Store(true)
+	modernDaemon.hostMemoryPressurePolicyFeature.Store(true)
+
+	modernPayload, _ := modernDaemon.buildHeartbeatPayload()
+	if modernPayload.HostRAMAvailableBytes == nil || *modernPayload.HostRAMAvailableBytes != uint64(7*gib) {
+		t.Fatalf("modern peer missing raw ram_available_bytes: %+v", modernPayload)
+	}
+	if modernPayload.HostSwapUsedBytes == nil || *modernPayload.HostSwapUsedBytes != uint64(10*gib) {
+		t.Fatalf("modern peer missing raw swap_used_bytes: %+v", modernPayload)
+	}
+	if modernPayload.PressurePolicy == nil || !modernPayload.PressurePolicy.StaggerEnabled || modernPayload.PressurePolicy.RamWarningAvailPct == nil || *modernPayload.PressurePolicy.RamWarningAvailPct != 5 {
+		t.Fatalf("modern peer missing full host_memory_pressure_policy: %+v", modernPayload.PressurePolicy)
 	}
 }

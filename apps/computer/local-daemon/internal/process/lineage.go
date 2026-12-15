@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -171,10 +172,55 @@ func PruneDeadLineageEntries(entries []TrackedLineageEntry) {
 	pruneDeadLineageEntriesPlatform(entries)
 }
 
-// ReapSurvivor identifies a target process that remained alive after reaping.
+// ProcessProbeStatus represents the tri-state result of probing whether an
+// exact (pid, start_token/start_time_ns) process instance is still running.
+type ProcessProbeStatus int
+
+const (
+	// ProbeUnknown indicates the target could not be conclusively verified due
+	// to a read/permission/parse error or missing birth identity. Callers must
+	// never treat ProbeUnknown as exited.
+	ProbeUnknown ProcessProbeStatus = iota
+	// ProbeAlive confirms the exact (pid, birth identity) process is still alive.
+	ProbeAlive
+	// ProbeExited confirms the original process is gone (ESRCH/ENOENT,
+	// zombie/dead state, or the PID now belongs to a different birth identity).
+	ProbeExited
+)
+
+// ProtectedResidentChecker reports whether a candidate target PID (with its
+// live opID and live ancestor PIDs) is currently protected by an active or
+// parked provider resident lease.
+type ProtectedResidentChecker func(pid int, opID string, ancestorPIDs []int) bool
+
+var protectedResidentChecker atomic.Pointer[ProtectedResidentChecker]
+
+// SetProtectedResidentChecker installs a process-wide live-resident guard used
+// by lineage reaping right before every signal. Passing nil clears the guard.
+func SetProtectedResidentChecker(fn ProtectedResidentChecker) {
+	if fn == nil {
+		protectedResidentChecker.Store(nil)
+		return
+	}
+	protectedResidentChecker.Store(&fn)
+}
+
+func isProtectedByLiveResident(pid int, opID string, ancestorPIDs []int) bool {
+	ptr := protectedResidentChecker.Load()
+	if ptr == nil || *ptr == nil {
+		return false
+	}
+	return (*ptr)(pid, opID, ancestorPIDs)
+}
+
+// ReapSurvivor identifies a target process that remained alive or could not be
+// confirmed exited after reaping.
 type ReapSurvivor struct {
 	PID        int
 	StartToken string
+	Status     ProcessProbeStatus
+	Code       string
+	Reason     string
 }
 
 // ReapReport summarizes the outcome of a lineage or orphan reaping pass.

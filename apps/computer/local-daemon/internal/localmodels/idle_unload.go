@@ -210,13 +210,13 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 			continue
 		}
 		targetRow := *row
-		l.unloading[modelID] = struct{}{}
+		l.markUnloadingLocked(modelID)
 		l.mu.Unlock()
 
 		backend := l.idleUnloadBackendFor(targetRow)
 		if backend == nil && !hasLegacyTool {
 			l.mu.Lock()
-			delete(l.unloading, modelID)
+			l.clearUnloadingLocked(modelID)
 			l.mu.Unlock()
 			<-ensure.turn
 			report.Failed++
@@ -281,7 +281,7 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 		}
 
 		l.mu.Lock()
-		delete(l.unloading, modelID)
+		l.clearUnloadingLocked(modelID)
 		l.mu.Unlock()
 		<-ensure.turn
 	}

@@ -601,4 +601,47 @@ describe("ModelQueue with HostAdmissionController", () => {
     );
     expect(controller.effectiveTier("comp-linux", now)).toBe("normal");
   });
+
+  it("honors daemon-evaluated effective pressure on legacy peers when raw avail/swap metrics are omitted", () => {
+    let now = 25_000;
+    const controller = new HostAdmissionController(() => now);
+    const refreshComputer = vi.fn();
+    const owners = {
+      hostAdmission: () => controller,
+      queue: () => ({ refreshComputer }),
+    };
+
+    // Legacy peer (no host_memory_pressure_policy): daemon evaluated warn=5%/crit=2%
+    // at 7% available RAM -> "normal", and omitted raw host_ram_available_bytes /
+    // host_swap_used_bytes so legacy 8%/8GiB defaults cannot force "critical".
+    observeHostHeartbeat(owners, "comp-legacy", {
+      host_memory_pressure: "normal",
+      host_ram_total_bytes: 100 * GIB,
+    });
+    expect(controller.effectiveTier("comp-legacy", now)).toBe("normal");
+
+    // When daemon evaluates "warning" or "critical" under custom thresholds,
+    // legacy peer tracks that effective tier accurately without raw metrics.
+    now += 2_000;
+    observeHostHeartbeat(owners, "comp-legacy", {
+      host_memory_pressure: "warning",
+      host_ram_total_bytes: 100 * GIB,
+    });
+    expect(controller.effectiveTier("comp-legacy", now)).toBe("warning");
+
+    // When daemon disables staggering (staggerEnabled=false) or pressure clears,
+    // sending effective "normal" without raw metrics cleanly relaxes back to normal.
+    now += 2_000;
+    observeHostHeartbeat(owners, "comp-legacy", {
+      host_memory_pressure: "normal",
+      host_ram_total_bytes: 100 * GIB,
+    });
+    now += 2_000;
+    observeHostHeartbeat(owners, "comp-legacy", {
+      host_memory_pressure: "normal",
+      host_ram_total_bytes: 100 * GIB,
+    });
+    expect(controller.effectiveTier("comp-legacy", now)).toBe("normal");
+    expect(refreshComputer).toHaveBeenCalledWith("comp-legacy");
+  });
 });

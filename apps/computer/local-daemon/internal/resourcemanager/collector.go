@@ -75,6 +75,9 @@ func NewService(deps Dependencies) *Service {
 	if deps.ScanHostProcesses == nil {
 		deps.ScanHostProcesses = scanHostProcessesPlatform
 	}
+	if deps.InspectLiveProcess == nil && usingPlatformScanner {
+		deps.InspectLiveProcess = inspectLiveProcessPlatform
+	}
 	if deps.TrackedLineageEntries == nil && usingPlatformScanner {
 		deps.TrackedLineageEntries = colproc.SnapshotTrackedLineageEntries
 	}
@@ -90,6 +93,9 @@ func NewService(deps Dependencies) *Service {
 		} else {
 			deps.IsPIDAlive = func(int) bool { return false }
 		}
+	}
+	if deps.ProbeProcessIdentity == nil && deps.VerifyProcessIdentity == nil {
+		deps.ProbeProcessIdentity = probeProcessIdentityPlatform
 	}
 	if deps.VerifyProcessIdentity == nil {
 		deps.VerifyProcessIdentity = verifyProcessIdentityPlatform
@@ -366,7 +372,7 @@ func (s *Service) verifyTrackedOrphanAlive(entry trackedOrphan) bool {
 	if entry.pid <= 1 || entry.startTimeNS <= 0 {
 		return false
 	}
-	if !s.deps.VerifyProcessIdentity(entry.pid, entry.startTimeNS) {
+	if s.probeProcessIdentity(entry.pid, entry.startTimeNS) == colproc.ProbeExited {
 		return false
 	}
 	if entry.startToken != "" && s.deps.LookupSingleProcess != nil {

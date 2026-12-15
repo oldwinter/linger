@@ -126,9 +126,11 @@ type Dependencies struct {
 	ApplyResidentCap           func(limit int)
 	ApplyPressurePolicy        HostMemoryPolicyHook
 	ScanHostProcesses          func() ([]rawOSProcess, error)
+	InspectLiveProcess         func(pid int) (rawOSProcess, bool)
 	IsPIDAlive                 func(pid int) bool
 	LookupSingleProcess        func(pid int) (startNS int64, startToken string, memBytes int64, ok bool)
 	VerifyProcessIdentity      func(pid int, startTimeNS int64) bool
+	ProbeProcessIdentity       func(pid int, startTimeNS int64) rmproc.ProcessProbeStatus
 	SignalProcess              func(pid int, force bool) error
 	SignalVerifiedProcess      func(pid int, startTimeNS int64, force bool, revalidate func() bool) error
 	PruneDeadLineage           func(entries []rmproc.TrackedLineageEntry)

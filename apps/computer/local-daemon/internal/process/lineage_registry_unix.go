@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -131,6 +132,37 @@ func (s *lineageRegistryStore) persistLocked() {
 	}
 }
 
+func registryOwnershipConflicts(existing, incoming lineageRegistryEntry) bool {
+	if existing.DaemonInstance != "" && incoming.DaemonInstance != "" && existing.DaemonInstance != incoming.DaemonInstance {
+		return true
+	}
+	if existing.DaemonPID > 1 && incoming.DaemonPID > 1 && existing.DaemonPID != incoming.DaemonPID {
+		return true
+	}
+	if existing.DaemonPID > 1 && incoming.DaemonPID <= 1 {
+		return true
+	}
+	return false
+}
+
+func processOwnedByDifferentOrMissingDaemon(p lineageProcessInfo, targetInstance string, targetPID int) bool {
+	if !p.isManaged() {
+		return false
+	}
+	ownerInst := p.envValue(EnvDaemonInstance)
+	ownerPID, err := strconv.Atoi(p.envValue(EnvDaemonPID))
+	if err != nil || ownerPID <= 1 {
+		return true
+	}
+	if ownerInst != "" && targetInstance != "" && ownerInst != targetInstance {
+		return true
+	}
+	if targetPID > 1 && ownerPID != targetPID {
+		return true
+	}
+	return false
+}
+
 func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 	if len(entries) == 0 {
 		return
@@ -141,7 +173,7 @@ func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 	changed := false
 	now := time.Now().UTC()
 	for _, entry := range entries {
-		if entry.PID <= 1 || entry.StartToken == "" {
+		if entry.PID <= 1 || entry.StartToken == "" || entry.DaemonPID <= 1 {
 			continue
 		}
 		if entry.RecordedAt.IsZero() {
@@ -150,6 +182,10 @@ func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 		key := lineageEntryKey(entry.PID, entry.StartToken)
 		existing, exists := s.entries[key]
 		if exists {
+			if registryOwnershipConflicts(existing, entry) {
+				// Never overwrite a foreign daemon's ownership record with local ownership.
+				continue
+			}
 			if existing.OperationID == entry.OperationID &&
 				existing.DaemonInstance == entry.DaemonInstance &&
 				existing.DaemonPID == entry.DaemonPID {
@@ -216,19 +252,22 @@ func trackLineageProcessPlatform(pid int, tags LineageTags) {
 	if pid <= 1 {
 		return
 	}
-	startToken, ok := lookupProcessStartToken(pid)
-	if !ok {
-		return
-	}
 	if tags.DaemonInstance == "" {
 		tags.DaemonInstance = CurrentDaemonInstanceID()
 	}
 	if tags.DaemonPID <= 1 {
 		tags.DaemonPID = os.Getpid()
 	}
+	liveProc, ok := inspectLiveLineageProcess(pid)
+	if !ok || liveProc.StartToken == "" {
+		return
+	}
+	if processOwnedByDifferentOrMissingDaemon(liveProc, tags.DaemonInstance, tags.DaemonPID) {
+		return
+	}
 	lineageRegistry.recordBatch([]lineageRegistryEntry{{
 		PID:            pid,
-		StartToken:     startToken,
+		StartToken:     liveProc.StartToken,
 		OperationID:    tags.OperationID,
 		DaemonInstance: tags.DaemonInstance,
 		DaemonPID:      tags.DaemonPID,
@@ -244,19 +283,35 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 	if err != nil || len(snapshot) == 0 {
 		return
 	}
+	snapshotLineageDescendantsFromSnapshot(rootPID, tags, os.Getpid(), snapshot, lineageRegistry)
+}
+
+func snapshotLineageDescendantsFromSnapshot(
+	rootPID int,
+	tags LineageTags,
+	selfPID int,
+	snapshot []lineageProcessInfo,
+	store *lineageRegistryStore,
+) {
+	if (rootPID <= 1 && tags.OperationID == "") || len(snapshot) == 0 || store == nil {
+		return
+	}
 	byPID := make(map[int]lineageProcessInfo, len(snapshot))
 	for _, p := range snapshot {
 		byPID[p.PID] = p
 	}
-	selfPID := os.Getpid()
-	currentInstance := tags.DaemonInstance
-	if currentInstance == "" {
-		currentInstance = CurrentDaemonInstanceID()
+	targetInstance := tags.DaemonInstance
+	if targetInstance == "" {
+		targetInstance = CurrentDaemonInstanceID()
+	}
+	targetPID := tags.DaemonPID
+	if targetPID <= 1 {
+		targetPID = selfPID
 	}
 	ancestors := buildAncestors(selfPID, byPID)
 	matched := make(map[int]matchedLineageTarget)
 	if rootPID > 1 {
-		if p, ok := byPID[rootPID]; ok && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() {
+		if p, ok := byPID[rootPID]; ok && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() && !processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
 		}
 	}
@@ -265,15 +320,27 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
 				continue
 			}
-			if p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID {
-				matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipManagedEnv}
+			if !p.isManaged() || p.envValue(EnvOperationID) != tags.OperationID {
+				continue
 			}
+			// Never match or relabel a process belonging to a foreign daemon or
+			// missing an authoritative local owner PID.
+			if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
+				continue
+			}
+			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipManagedEnv}
 		}
-		for _, entry := range lineageRegistry.snapshotEntries() {
+		for _, entry := range store.snapshotEntries() {
 			if entry.OperationID != tags.OperationID {
 				continue
 			}
-			if p, ok := byPID[entry.PID]; ok && p.StartToken == entry.StartToken && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() {
+			if entry.DaemonPID <= 1 || entry.DaemonPID != targetPID {
+				continue
+			}
+			if entry.DaemonInstance != "" && targetInstance != "" && entry.DaemonInstance != targetInstance {
+				continue
+			}
+			if p, ok := byPID[entry.PID]; ok && p.StartToken == entry.StartToken && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() && !processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
 				matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
 			}
 		}
@@ -281,34 +348,48 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 	if len(matched) == 0 {
 		return
 	}
-	expandDescendants(
-		snapshot,
-		byPID,
-		matched,
-		selfPID,
-		currentInstance,
-		ancestors,
-	)
-	if tags.DaemonInstance == "" {
-		tags.DaemonInstance = currentInstance
-	}
-	if tags.DaemonPID <= 1 {
-		tags.DaemonPID = selfPID
+	// Expand descendants strictly within the target daemon's ownership boundary:
+	// never absorb a child tagged with a foreign daemon or missing ownerPID.
+	for {
+		added := false
+		for _, p := range snapshot {
+			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
+				continue
+			}
+			if _, exists := matched[p.PID]; exists {
+				continue
+			}
+			parent, parentMatched := matched[p.PPID]
+			if !parentMatched || !IsKillableOwnership(parent.ownership) {
+				continue
+			}
+			if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
+				continue
+			}
+			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipDaemonDescendant}
+			added = true
+		}
+		if !added {
+			break
+		}
 	}
 	now := time.Now().UTC()
 	batch := make([]lineageRegistryEntry, 0, len(matched))
 	for _, target := range matched {
 		p := target.info
+		if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
+			continue
+		}
 		batch = append(batch, lineageRegistryEntry{
 			PID:            p.PID,
 			StartToken:     p.StartToken,
 			OperationID:    tags.OperationID,
-			DaemonInstance: tags.DaemonInstance,
-			DaemonPID:      tags.DaemonPID,
+			DaemonInstance: targetInstance,
+			DaemonPID:      targetPID,
 			RecordedAt:     now,
 		})
 	}
-	lineageRegistry.recordBatch(batch)
+	store.recordBatch(batch)
 }
 
 func snapshotOperationLineagePlatform(opID string) {

@@ -85,6 +85,46 @@ async function resolveInstalledHome(defaultHome: string): Promise<string> {
   return defaultHome;
 }
 
+type CoreServiceInspectState =
+  | { readonly state: "running"; readonly pid: number }
+  | { readonly state: "stopped" }
+  | { readonly state: "unknown"; readonly reason: string };
+
+async function inspectCoreServiceState(
+  inspectService: NonNullable<RestartCoreServiceOptions["inspectService"]>,
+  instanceRoot: string,
+  serviceId: "teamhub" | "node-services",
+): Promise<CoreServiceInspectState> {
+  try {
+    const inspected = await inspectService(instanceRoot, serviceId);
+    if (!inspected || typeof inspected.running !== "boolean") {
+      return {
+        state: "unknown",
+        reason: "service inspection returned invalid status",
+      };
+    }
+    if (!inspected.running) {
+      return { state: "stopped" };
+    }
+    if (
+      typeof inspected.pid === "number" &&
+      Number.isSafeInteger(inspected.pid) &&
+      inspected.pid > 1
+    ) {
+      return { state: "running", pid: inspected.pid };
+    }
+    return {
+      state: "unknown",
+      reason: "service reported running without a valid positive PID",
+    };
+  } catch (err) {
+    return {
+      state: "unknown",
+      reason: err instanceof Error ? err.message : "service inspection failed",
+    };
+  }
+}
+
 /**
  * Restarts a single allowlisted local core service (`teamhub` or
  * `node-services`) in place via `LocalServerModule.switchRelease` and waits
@@ -113,23 +153,20 @@ export async function executeRestartCoreService(
     "resource_manager_restart",
   );
   try {
-    // Capture the pre-restart instance identity (supervisor PID) so readiness
-    // verification confirms a fresh replacement instance is serving.
+    // Capture the pre-restart tri-state (running with valid positive PID,
+    // explicitly stopped, or unknown/probe error) so probe failures or missing
+    // PIDs are never misclassified as an already-rotated replacement.
     const preInstance = await loadInstance({
       name: LOCAL_INSTANCE,
       home: installHome,
     }).catch(() => undefined);
     const preInstanceRoot =
       preInstance?.root ?? path.join(installHome, "instances", LOCAL_INSTANCE);
-    const preInspect = await inspectService(preInstanceRoot, serviceId).catch(
-      () => undefined,
+    const preState = await inspectCoreServiceState(
+      inspectService,
+      preInstanceRoot,
+      serviceId,
     );
-    const previousPid =
-      preInspect?.running === true &&
-      typeof preInspect.pid === "number" &&
-      preInspect.pid > 1
-        ? preInspect.pid
-        : undefined;
 
     const targetRelease = await resolveRestartTargetRelease(
       installHome,
@@ -141,7 +178,7 @@ export async function executeRestartCoreService(
     });
 
     // Both TeamHub and node-services expose /readyz (DB & dependency readiness);
-    // never fall back to /healthz or treat a missing port as ready.
+    // never fall back to /healthz or treat a missing port or missing PID as ready.
     const readyPath = "/readyz";
     const deadline = Date.now() + healthTimeoutMs;
     let lastReason = "service did not report running";
@@ -158,18 +195,21 @@ export async function executeRestartCoreService(
       const readyPort =
         serviceId === "teamhub" ? ports?.teamhub : ports?.nodeServices;
 
-      const inspected = await inspectService(instanceRoot, serviceId).catch(
-        () => undefined,
+      const postState = await inspectCoreServiceState(
+        inspectService,
+        instanceRoot,
+        serviceId,
       );
-      const procRunning = inspected?.running === true;
+      const procRunningWithValidPid = postState.state === "running";
       const instanceRefreshed =
-        previousPid === undefined ||
-        inspected?.pid === undefined ||
-        inspected.pid !== previousPid;
+        postState.state === "running" &&
+        (preState.state !== "running" || postState.pid !== preState.pid);
 
       let endpointReady = false;
-      if (!procRunning) {
+      if (postState.state === "stopped") {
         lastReason = "service process is not running";
+      } else if (postState.state === "unknown") {
+        lastReason = postState.reason;
       } else if (!instanceRefreshed) {
         lastReason = "waiting for replaced service PID";
       } else if (
@@ -201,11 +241,12 @@ export async function executeRestartCoreService(
         }
       }
 
-      if (procRunning && instanceRefreshed && endpointReady) {
+      if (procRunningWithValidPid && instanceRefreshed && endpointReady) {
         options?.log?.info("local_server.core_service_restarted", {
           serviceId,
           targetRelease,
-          ...(typeof inspected?.pid === "number" ? { pid: inspected.pid } : {}),
+          pid: postState.pid,
+          preRestartState: preState.state,
         });
         return;
       }

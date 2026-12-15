@@ -806,19 +806,13 @@ export class ResourceManagerBridge {
         };
       }
       try {
-        let previousDaemonInstanceId: string | undefined;
-        let previousDaemonPid: number | undefined;
-        if (request.serviceId === "computer-daemon") {
-          const preHealth = await this.#probeDaemonHealthIdentity();
-          previousDaemonInstanceId = preHealth.instanceId;
-          previousDaemonPid = preHealth.pid;
-        }
+        const preHealth =
+          request.serviceId === "computer-daemon"
+            ? await this.#probeDaemonHealthIdentity()
+            : undefined;
         await this.#options.restartCoreService(request.serviceId);
-        if (request.serviceId === "computer-daemon") {
-          await this.#waitForDaemonReadyAfterRestart(
-            previousDaemonInstanceId,
-            previousDaemonPid,
-          );
+        if (request.serviceId === "computer-daemon" && preHealth) {
+          await this.#waitForDaemonReadyAfterRestart(preHealth);
         }
         void this.getHealth().catch(() => undefined);
         return {
@@ -1047,49 +1041,86 @@ export class ResourceManagerBridge {
     };
   }
 
-  async #probeDaemonHealthIdentity(): Promise<{
-    readonly reachable: boolean;
-    readonly instanceId?: string;
-    readonly pid?: number;
-  }> {
+  async #probeDaemonHealthIdentity(): Promise<
+    | {
+        readonly state: "running";
+        readonly instanceId?: string;
+        readonly pid?: number;
+      }
+    | {
+        readonly state: "invalid_response";
+        readonly reason: string;
+      }
+    | {
+        readonly state: "unreachable";
+        readonly reason: string;
+      }
+  > {
     try {
       const res = await this.#options.requestDaemon(
         "GET",
         "/v1/resources/health",
       );
-      if (
-        res.status >= 200 &&
-        res.status < 300 &&
-        res.body &&
-        typeof res.body === "object"
-      ) {
-        const body = res.body as RawDaemonHealth;
-        const instanceId =
-          typeof body.daemon_instance_id === "string" &&
-          body.daemon_instance_id.trim().length > 0
-            ? body.daemon_instance_id.trim()
-            : undefined;
-        const pid =
-          typeof body.daemon_pid === "number" &&
-          Number.isSafeInteger(body.daemon_pid) &&
-          body.daemon_pid > 1
-            ? body.daemon_pid
-            : undefined;
+      if (res.status < 200 || res.status >= 300) {
         return {
-          reachable: true,
-          ...(instanceId ? { instanceId } : {}),
-          ...(pid !== undefined ? { pid } : {}),
+          state: "unreachable",
+          reason: `health endpoint returned HTTP ${String(res.status)}`,
         };
       }
-    } catch {
-      // Control endpoint not yet reachable.
+      if (
+        !res.body ||
+        typeof res.body !== "object" ||
+        Array.isArray(res.body)
+      ) {
+        return {
+          state: "invalid_response",
+          reason: "health endpoint returned invalid body",
+        };
+      }
+      const body = res.body as RawDaemonHealth;
+      const instanceId =
+        typeof body.daemon_instance_id === "string" &&
+        body.daemon_instance_id.trim().length > 0
+          ? body.daemon_instance_id.trim()
+          : undefined;
+      const pid =
+        typeof body.daemon_pid === "number" &&
+        Number.isSafeInteger(body.daemon_pid) &&
+        body.daemon_pid > 1
+          ? body.daemon_pid
+          : undefined;
+      if (instanceId === undefined && pid === undefined) {
+        return {
+          state: "invalid_response",
+          reason:
+            "health endpoint response is missing daemon_instance_id and daemon_pid",
+        };
+      }
+      return {
+        state: "running",
+        ...(instanceId ? { instanceId } : {}),
+        ...(pid !== undefined ? { pid } : {}),
+      };
+    } catch (error) {
+      return {
+        state: "unreachable",
+        reason:
+          error instanceof Error
+            ? error.message
+            : "control endpoint unreachable",
+      };
     }
-    return { reachable: false };
   }
 
   async #waitForDaemonReadyAfterRestart(
-    previousInstanceId: string | undefined,
-    previousPid: number | undefined,
+    preProbe:
+      | {
+          readonly state: "running";
+          readonly instanceId?: string;
+          readonly pid?: number;
+        }
+      | { readonly state: "invalid_response"; readonly reason: string }
+      | { readonly state: "unreachable"; readonly reason: string },
   ): Promise<void> {
     const timeoutMs = this.#options.daemonRestartReadyTimeoutMs ?? 15_000;
     const pollMs = Math.max(20, this.#options.daemonRestartPollMs ?? 150);
@@ -1098,19 +1129,35 @@ export class ResourceManagerBridge {
 
     while (Date.now() < deadline) {
       const probe = await this.#probeDaemonHealthIdentity();
-      if (!probe.reachable) {
-        lastReason = "control endpoint unreachable";
-      } else {
+      if (probe.state !== "running") {
+        lastReason = probe.reason;
+      } else if (preProbe.state === "running") {
+        const rotatedByInstance =
+          preProbe.instanceId !== undefined && probe.instanceId !== undefined
+            ? probe.instanceId !== preProbe.instanceId
+            : undefined;
+        const rotatedByPid =
+          preProbe.pid !== undefined && probe.pid !== undefined
+            ? probe.pid !== preProbe.pid
+            : undefined;
         const instanceChanged =
-          previousInstanceId !== undefined && probe.instanceId !== undefined
-            ? probe.instanceId !== previousInstanceId
-            : previousPid !== undefined && probe.pid !== undefined
-              ? probe.pid !== previousPid
-              : true;
+          rotatedByInstance !== undefined
+            ? rotatedByInstance
+            : rotatedByPid !== undefined
+              ? rotatedByPid
+              : false;
         if (instanceChanged) {
           return;
         }
         lastReason = "waiting for replacement daemon instance identity";
+      } else if (probe.instanceId !== undefined && probe.pid !== undefined) {
+        // Pre-restart health was unreachable or malformed; require a complete
+        // valid identity (non-empty daemon_instance_id AND positive daemon_pid)
+        // after restartCoreService succeeded.
+        return;
+      } else {
+        lastReason =
+          "health response missing complete daemon_instance_id and daemon_pid";
       }
       await delay(pollMs);
     }

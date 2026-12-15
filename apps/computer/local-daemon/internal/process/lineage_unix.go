@@ -29,12 +29,16 @@ type lineageTargetKey struct {
 type lineageSelector func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int)
 
 type lineageReapOps struct {
-	selfPID    int
-	termGrace  time.Duration
-	killGrace  time.Duration
-	snapshot   func() ([]lineageProcessInfo, error)
-	verify     func(pid int, startToken string) bool
-	signalProc func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool
+	selfPID     int
+	termGrace   time.Duration
+	killGrace   time.Duration
+	snapshot    func() ([]lineageProcessInfo, error)
+	verify      func(pid int, startToken string) bool
+	probe       func(pid int, startToken string) ProcessProbeStatus
+	inspectPID  func(pid int) (lineageProcessInfo, bool)
+	revalidate  func(pid int, startToken string) bool
+	recheckLive func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool
+	signalProc  func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool
 }
 
 func defaultLineageReapOps() lineageReapOps {
@@ -44,34 +48,67 @@ func defaultLineageReapOps() lineageReapOps {
 		killGrace:  lineageKillGrace,
 		snapshot:   snapshotLineageProcesses,
 		verify:     verifyProcessIdentity,
+		probe:      probeProcessIdentity,
+		inspectPID: inspectLiveLineageProcess,
 		signalProc: signalVerifiedLineageProcess,
 	}
 }
 
 func hasForeignOrMissingOwnerDaemon(p lineageProcessInfo, selfPID int, currentInstance string, byPID map[int]lineageProcessInfo) bool {
+	return hasForeignOrMissingOwnerDaemonWith(p, selfPID, currentInstance, byPID, isProcessAliveInHost)
+}
+
+func hasForeignOrMissingOwnerDaemonWith(
+	p lineageProcessInfo,
+	selfPID int,
+	currentInstance string,
+	byPID map[int]lineageProcessInfo,
+	isAlive func(pid int, index map[int]lineageProcessInfo) bool,
+) bool {
 	if !p.isManaged() {
 		return false
 	}
 	ownerInst := p.envValue(EnvDaemonInstance)
 	ownerPID, pidErr := strconv.Atoi(p.envValue(EnvDaemonPID))
-	if ownerInst != "" && currentInstance != "" && ownerInst != currentInstance {
-		// Foreign daemon tag: conservatively treat missing/unreadable ownerPID as alive.
-		if pidErr != nil || ownerPID <= 1 {
-			return true
-		}
-		return ownerPID != selfPID && isProcessAliveInHost(ownerPID, byPID)
+	// Unified conservative invariant: ANY managed process missing a valid
+	// ownerPID (> 1) MUST be rejected from reaping, even with same/missing
+	// daemon instance tag and PPID == 1.
+	if pidErr != nil || ownerPID <= 1 {
+		return true
 	}
-	if pidErr == nil && ownerPID > 1 && ownerPID != selfPID {
-		return isProcessAliveInHost(ownerPID, byPID)
+	if ownerInst != "" && currentInstance != "" && ownerInst != currentInstance {
+		return ownerPID != selfPID && isAlive(ownerPID, byPID)
+	}
+	if ownerPID != selfPID {
+		return isAlive(ownerPID, byPID)
 	}
 	return false
 }
 
-func reapOperationLineagePlatform(opID, _ string) ReapReport {
-	selfPID := os.Getpid()
-	currentInstance := CurrentDaemonInstanceID()
-	reapedKeys := make(map[string]bool)
-	report := runLineageReap(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
+func collectAncestorsSlice(pid int, byPID map[int]lineageProcessInfo) []int {
+	var out []int
+	seen := make(map[int]bool)
+	cur := pid
+	for steps := 0; steps < 128; steps++ {
+		info, ok := byPID[cur]
+		if !ok || info.PPID <= 1 || info.PPID == cur || seen[info.PPID] {
+			break
+		}
+		seen[info.PPID] = true
+		out = append(out, info.PPID)
+		cur = info.PPID
+	}
+	return out
+}
+
+func selectOperationLineageTargets(
+	opID string,
+	currentInstance string,
+	selfPID int,
+	registryEntries []TrackedLineageEntry,
+	isAlive func(pid int, byPID map[int]lineageProcessInfo) bool,
+) lineageSelector {
+	return func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
 		matched := make(map[int]matchedLineageTarget)
 		skipped := 0
 		for _, p := range snapshot {
@@ -82,8 +119,8 @@ func reapOperationLineagePlatform(opID, _ string) ReapReport {
 				continue
 			}
 			// Guard against touching a live foreign daemon instance's process
-			// or a foreign-tagged process missing an authoritative owner PID.
-			if hasForeignOrMissingOwnerDaemon(p, selfPID, currentInstance, byPID) {
+			// or ANY managed process missing an authoritative owner PID.
+			if hasForeignOrMissingOwnerDaemonWith(p, selfPID, currentInstance, byPID, isAlive) {
 				skipped++
 				continue
 			}
@@ -92,7 +129,7 @@ func reapOperationLineagePlatform(opID, _ string) ReapReport {
 		// Match tracked PID+StartToken entries for opID (catches macOS SIP
 		// system binaries such as /bin/sh, /bin/zsh, /bin/sleep whose envp is
 		// stripped by KERN_PROCARGS2).
-		for _, entry := range lineageRegistry.snapshotEntries() {
+		for _, entry := range registryEntries {
 			if entry.OperationID != opID {
 				continue
 			}
@@ -103,47 +140,180 @@ func reapOperationLineagePlatform(opID, _ string) ReapReport {
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
 				continue
 			}
+			// Conservatively reject any registry record missing a valid DaemonPID (> 1),
+			// owned by a live foreign daemon, or whose live env conflicts.
+			if entry.DaemonPID <= 1 {
+				skipped++
+				continue
+			}
 			if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance != currentInstance {
-				if entry.DaemonPID <= 1 || (entry.DaemonPID != selfPID && isProcessAliveInHost(entry.DaemonPID, byPID)) {
+				if entry.DaemonPID != selfPID && isAlive(entry.DaemonPID, byPID) {
 					skipped++
 					continue
 				}
-			} else if entry.DaemonPID > 1 && entry.DaemonPID != selfPID && isProcessAliveInHost(entry.DaemonPID, byPID) {
+			} else if entry.DaemonPID != selfPID && isAlive(entry.DaemonPID, byPID) {
+				skipped++
+				continue
+			}
+			if hasForeignOrMissingOwnerDaemonWith(p, selfPID, currentInstance, byPID, isAlive) {
 				skipped++
 				continue
 			}
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
-			reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
 		}
 		// Never fall back to unmanaged worktree/path matching: only verifiable
 		// explicit ownership (IsKillableOwnership) and its direct PPID descendants
 		// may be reaped, protecting user editors and terminals opened in worktrees.
-		expandDescendants(
+		expandDescendantsWith(
 			snapshot,
 			byPID,
 			matched,
 			selfPID,
 			currentInstance,
 			ancestors,
+			isAlive,
 		)
 		for pid, target := range matched {
 			if !IsKillableOwnership(target.ownership) {
 				delete(matched, pid)
 				continue
 			}
+			liveOp := target.info.envValue(EnvOperationID)
+			if liveOp == "" {
+				liveOp = opID
+			}
+			if isProtectedByLiveResident(pid, liveOp, collectAncestorsSlice(pid, byPID)) {
+				delete(matched, pid)
+				skipped++
+			}
+		}
+		return matched, skipped
+	}
+}
+
+func matchesOperationLiveProcess(p lineageProcessInfo, opID, currentInstance string, selfPID int) bool {
+	if p.PID <= 1 || p.PID == selfPID || p.isDaemonBinary() {
+		return false
+	}
+	if p.isManaged() && p.envValue(EnvOperationID) == opID {
+		return !hasForeignOrMissingOwnerDaemon(p, selfPID, currentInstance, nil)
+	}
+	if hasForeignOrMissingOwnerDaemon(p, selfPID, currentInstance, nil) {
+		return false
+	}
+	for _, entry := range lineageRegistry.snapshotEntries() {
+		if entry.PID != p.PID || entry.StartToken != p.StartToken || entry.OperationID != opID {
+			continue
+		}
+		if entry.DaemonPID <= 1 {
+			continue
+		}
+		if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance != currentInstance {
+			if entry.DaemonPID != selfPID && isProcessAliveInHost(entry.DaemonPID, nil) {
+				continue
+			}
+		} else if entry.DaemonPID != selfPID && isProcessAliveInHost(entry.DaemonPID, nil) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func reapOperationLineagePlatform(opID, _ string) ReapReport {
+	selfPID := os.Getpid()
+	currentInstance := CurrentDaemonInstanceID()
+	reapedKeys := make(map[string]bool)
+	ops := defaultLineageReapOps()
+	ops.recheckLive = func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool {
+		if hasForeignOrMissingOwnerDaemon(live, selfPID, currentInstance, nil) {
+			return false
+		}
+		if matchesOperationLiveProcess(live, opID, currentInstance, selfPID) {
+			return true
+		}
+		for _, anc := range liveAncestors {
+			if hasForeignOrMissingOwnerDaemon(anc, selfPID, currentInstance, nil) {
+				return false
+			}
+			if matchesOperationLiveProcess(anc, opID, currentInstance, selfPID) {
+				return true
+			}
+		}
+		return false
+	}
+	report := runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
+		sel := selectOperationLineageTargets(opID, currentInstance, selfPID, snapshotTrackedLineageEntriesPlatform(), isProcessAliveInHost)
+		matched, skipped := sel(snapshot, byPID, ancestors)
+		for _, target := range matched {
 			reapedKeys[lineageEntryKey(target.info.PID, target.info.StartToken)] = true
 		}
 		return matched, skipped
-	})
-	pruneAfterReap(reapedKeys)
+	}, ops)
+	pruneAfterReap(reapedKeys, report.Survivors)
 	return report
+}
+
+func matchesDaemonLiveProcess(p lineageProcessInfo, daemonInstance string, daemonPID, selfPID int) bool {
+	if p.PID <= 1 || p.PID == selfPID || p.isDaemonBinary() {
+		return false
+	}
+	wantPID := strconv.Itoa(daemonPID)
+	if p.isManaged() {
+		if p.envValue(EnvDaemonInstance) != daemonInstance {
+			return false
+		}
+		gotPID := p.envValue(EnvDaemonPID)
+		if daemonPID > 1 && gotPID != wantPID {
+			return false
+		}
+		if parsedPID, err := strconv.Atoi(gotPID); err != nil || parsedPID <= 1 {
+			return false
+		}
+		return true
+	}
+	for _, entry := range lineageRegistry.snapshotEntries() {
+		if entry.PID != p.PID || entry.StartToken != p.StartToken {
+			continue
+		}
+		if entry.DaemonInstance != daemonInstance || entry.DaemonPID <= 1 {
+			continue
+		}
+		if daemonPID > 1 && entry.DaemonPID != daemonPID {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport {
 	selfPID := os.Getpid()
 	wantPID := strconv.Itoa(daemonPID)
 	reapedKeys := make(map[string]bool)
-	report := runLineageReap(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
+	ops := defaultLineageReapOps()
+	ops.recheckLive = func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool {
+		if live.isManaged() {
+			if live.envValue(EnvDaemonInstance) != daemonInstance {
+				return false
+			}
+			gotPID := live.envValue(EnvDaemonPID)
+			if parsedPID, err := strconv.Atoi(gotPID); err != nil || parsedPID <= 1 || (daemonPID > 1 && gotPID != wantPID) {
+				return false
+			}
+			return true
+		}
+		if matchesDaemonLiveProcess(live, daemonInstance, daemonPID, selfPID) {
+			return true
+		}
+		for _, anc := range liveAncestors {
+			if matchesDaemonLiveProcess(anc, daemonInstance, daemonPID, selfPID) {
+				return true
+			}
+		}
+		return false
+	}
+	report := runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
 		matched := make(map[int]matchedLineageTarget)
 		for _, p := range snapshot {
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
@@ -155,16 +325,17 @@ func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport 
 			if p.envValue(EnvDaemonInstance) != daemonInstance {
 				continue
 			}
-			if gotPID := p.envValue(EnvDaemonPID); gotPID != "" && gotPID != wantPID {
+			gotPID := p.envValue(EnvDaemonPID)
+			if parsedPID, err := strconv.Atoi(gotPID); err != nil || parsedPID <= 1 || (daemonPID > 1 && gotPID != wantPID) {
 				continue
 			}
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipManagedEnv}
 		}
 		for _, entry := range lineageRegistry.snapshotEntries() {
-			if entry.DaemonInstance != daemonInstance {
+			if entry.DaemonInstance != daemonInstance || entry.DaemonPID <= 1 {
 				continue
 			}
-			if entry.DaemonPID > 1 && entry.DaemonPID != daemonPID {
+			if daemonPID > 1 && entry.DaemonPID != daemonPID {
 				continue
 			}
 			p, ok := byPID[entry.PID]
@@ -179,15 +350,15 @@ func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport 
 		}
 		expandDescendants(snapshot, byPID, matched, selfPID, daemonInstance, ancestors)
 		for pid, target := range matched {
-			if !IsKillableOwnership(target.ownership) {
+			if !IsKillableOwnership(target.ownership) || isProtectedByLiveResident(pid, target.info.envValue(EnvOperationID), collectAncestorsSlice(pid, byPID)) {
 				delete(matched, pid)
 				continue
 			}
 			reapedKeys[lineageEntryKey(target.info.PID, target.info.StartToken)] = true
 		}
 		return matched, 0
-	})
-	pruneAfterReap(reapedKeys)
+	}, ops)
+	pruneAfterReap(reapedKeys, report.Survivors)
 	return report
 }
 
@@ -260,16 +431,17 @@ func selectStaleOrphans(
 			}
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
 		}
-		expandDescendants(
+		expandDescendantsWith(
 			snapshot,
 			byPID,
 			matched,
 			selfPID,
 			currentInstance,
 			ancestors,
+			isAlive,
 		)
 		for pid, target := range matched {
-			if !IsKillableOwnership(target.ownership) {
+			if !IsKillableOwnership(target.ownership) || isProtectedByLiveResident(pid, target.info.envValue(EnvOperationID), collectAncestorsSlice(pid, byPID)) {
 				delete(matched, pid)
 			}
 		}
@@ -277,10 +449,61 @@ func selectStaleOrphans(
 	}
 }
 
+func matchesStaleOrphanLiveProcess(p lineageProcessInfo, currentInstance string, currentPID, selfPID int) bool {
+	if p.PID <= 1 || p.PID == selfPID || p.PID == currentPID || p.isDaemonBinary() {
+		return false
+	}
+	if p.isManaged() {
+		ownerInst := p.envValue(EnvDaemonInstance)
+		ownerPID, err := strconv.Atoi(p.envValue(EnvDaemonPID))
+		if err != nil || ownerPID <= 1 || ownerPID == selfPID || ownerPID == currentPID {
+			return false
+		}
+		if ownerInst != "" && currentInstance != "" && ownerInst == currentInstance && ownerPID == currentPID {
+			return false
+		}
+		return !isProcessAliveInHost(ownerPID, nil)
+	}
+	for _, entry := range lineageRegistry.snapshotEntries() {
+		if entry.PID != p.PID || entry.StartToken != p.StartToken {
+			continue
+		}
+		if entry.DaemonPID <= 1 || entry.DaemonPID == selfPID || entry.DaemonPID == currentPID {
+			continue
+		}
+		if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance == currentInstance && entry.DaemonPID == currentPID {
+			continue
+		}
+		if isProcessAliveInHost(entry.DaemonPID, nil) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func reapStaleOrphansPlatform(currentInstance string, currentPID int, _ string) ReapReport {
 	selfPID := os.Getpid()
 	reapedKeys := make(map[string]bool)
-	report := runLineageReap(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
+	ops := defaultLineageReapOps()
+	ops.recheckLive = func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool {
+		if live.isManaged() {
+			return matchesStaleOrphanLiveProcess(live, currentInstance, currentPID, selfPID)
+		}
+		if matchesStaleOrphanLiveProcess(live, currentInstance, currentPID, selfPID) {
+			return true
+		}
+		for _, anc := range liveAncestors {
+			if anc.isManaged() {
+				return matchesStaleOrphanLiveProcess(anc, currentInstance, currentPID, selfPID)
+			}
+			if matchesStaleOrphanLiveProcess(anc, currentInstance, currentPID, selfPID) {
+				return true
+			}
+		}
+		return false
+	}
+	report := runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
 		// Record every other live daemon binary so processes belonging to a live
 		// sibling or previous daemon (L1 Keep-Alive Hot Update) are strictly preserved.
 		otherLiveDaemons := make(map[int]bool)
@@ -307,8 +530,8 @@ func reapStaleOrphansPlatform(currentInstance string, currentPID int, _ string) 
 			reapedKeys[lineageEntryKey(p.PID, p.StartToken)] = true
 		}
 		return matched, skipped
-	})
-	pruneAfterReap(reapedKeys)
+	}, ops)
+	pruneAfterReap(reapedKeys, report.Survivors)
 	return report
 }
 
@@ -322,32 +545,37 @@ func pruneDeadLineageEntriesPlatform(entries []TrackedLineageEntry) {
 	if len(reapedKeys) == 0 {
 		return
 	}
-	pruneAfterReap(reapedKeys)
+	pruneAfterReap(reapedKeys, nil)
 }
 
-func pruneAfterReap(reapedKeys map[string]bool) {
+func pruneAfterReap(reapedKeys map[string]bool, survivors []ReapSurvivor) {
 	snapshot, err := snapshotLineageProcesses()
-	var liveByPID map[int]lineageProcessInfo
-	if err == nil {
-		liveByPID = make(map[int]lineageProcessInfo, len(snapshot))
-		for _, p := range snapshot {
-			liveByPID[p.PID] = p
-		}
+	if err != nil {
+		// Do not prune persisted lineage records when live process state cannot be read.
+		return
 	}
-	// Only remove reaped keys that are actually no longer alive with that StartToken.
+	liveByPID := make(map[int]lineageProcessInfo, len(snapshot))
+	for _, p := range snapshot {
+		liveByPID[p.PID] = p
+	}
+	// Only remove reaped keys that are actually no longer alive with that StartToken
+	// and were NOT reported as surviving/unverified.
 	remove := make(map[string]bool, len(reapedKeys))
 	for key := range reapedKeys {
 		remove[key] = true
+	}
+	for _, surv := range survivors {
+		if surv.PID > 1 && surv.StartToken != "" {
+			delete(remove, lineageEntryKey(surv.PID, surv.StartToken))
+		}
 	}
 	for _, entry := range lineageRegistry.snapshotEntries() {
 		key := lineageEntryKey(entry.PID, entry.StartToken)
 		if !remove[key] {
 			continue
 		}
-		if liveByPID != nil {
-			if p, alive := liveByPID[entry.PID]; alive && p.StartToken == entry.StartToken {
-				delete(remove, key)
-			}
+		if p, alive := liveByPID[entry.PID]; alive && p.StartToken == entry.StartToken {
+			delete(remove, key)
 		}
 	}
 	lineageRegistry.pruneDead(liveByPID, remove)
@@ -378,6 +606,41 @@ func buildAncestors(selfPID int, byPID map[int]lineageProcessInfo) map[int]bool 
 	return ancestors
 }
 
+func walkLiveLineageAncestors(proc lineageProcessInfo, inspect func(int) (lineageProcessInfo, bool)) ([]lineageProcessInfo, []int) {
+	var infos []lineageProcessInfo
+	var pids []int
+	seen := map[int]bool{proc.PID: true}
+	curPPID := proc.PPID
+	for steps := 0; steps < 128 && curPPID > 1; steps++ {
+		if seen[curPPID] {
+			break
+		}
+		seen[curPPID] = true
+		pids = append(pids, curPPID)
+		anc, ok := inspect(curPPID)
+		if !ok {
+			break
+		}
+		infos = append(infos, anc)
+		curPPID = anc.PPID
+	}
+	return infos, pids
+}
+
+func walkLiveSelfAncestors(selfPID int, inspect func(int) (lineageProcessInfo, bool)) map[int]bool {
+	ancestors := make(map[int]bool)
+	cur := selfPID
+	for steps := 0; steps < 128 && cur > 1; steps++ {
+		info, ok := inspect(cur)
+		if !ok || info.PPID <= 1 || info.PPID == cur || ancestors[info.PPID] {
+			break
+		}
+		ancestors[info.PPID] = true
+		cur = info.PPID
+	}
+	return ancestors
+}
+
 func expandDescendants(
 	snapshot []lineageProcessInfo,
 	byPID map[int]lineageProcessInfo,
@@ -385,6 +648,18 @@ func expandDescendants(
 	selfPID int,
 	currentInstance string,
 	ancestors map[int]bool,
+) {
+	expandDescendantsWith(snapshot, byPID, matched, selfPID, currentInstance, ancestors, isProcessAliveInHost)
+}
+
+func expandDescendantsWith(
+	snapshot []lineageProcessInfo,
+	byPID map[int]lineageProcessInfo,
+	matched map[int]matchedLineageTarget,
+	selfPID int,
+	currentInstance string,
+	ancestors map[int]bool,
+	isAlive func(pid int, index map[int]lineageProcessInfo) bool,
 ) {
 	if len(matched) == 0 {
 		return
@@ -402,18 +677,8 @@ func expandDescendants(
 			if !parentMatched || !IsKillableOwnership(parent.ownership) {
 				continue
 			}
-			if hasForeignOrMissingOwnerDaemon(p, selfPID, currentInstance, byPID) {
+			if hasForeignOrMissingOwnerDaemonWith(p, selfPID, currentInstance, byPID, isAlive) {
 				continue
-			}
-			// If a managed child explicitly lost its ownerPID (unreadable/invalid),
-			// do not blindly expand onto it unless its parent is a verified killable
-			// root of the current daemon or dead daemon.
-			if p.isManaged() {
-				if rawOwner := p.envValue(EnvDaemonPID); rawOwner != "" {
-					if ownerPID, err := strconv.Atoi(rawOwner); err != nil || ownerPID <= 1 {
-						continue
-					}
-				}
 			}
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipDaemonDescendant}
 			added = true
@@ -424,13 +689,40 @@ func expandDescendants(
 	}
 }
 
-func runLineageReap(selector lineageSelector) ReapReport {
-	return runLineageReapWith(selector, defaultLineageReapOps())
-}
-
 func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport {
+	if ops.selfPID <= 0 {
+		ops.selfPID = os.Getpid()
+	}
+	if ops.signalProc == nil {
+		ops.signalProc = signalVerifiedLineageProcess
+	}
+	probeFn := ops.probe
+	if probeFn == nil {
+		if ops.verify != nil {
+			verify := ops.verify
+			probeFn = func(pid int, startToken string) ProcessProbeStatus {
+				if verify(pid, startToken) {
+					return ProbeAlive
+				}
+				return ProbeExited
+			}
+		} else {
+			probeFn = probeProcessIdentity
+		}
+	}
+
 	snapshot, err := ops.snapshot()
-	if err != nil || len(snapshot) == 0 {
+	if err != nil {
+		return ReapReport{
+			Remaining: 1,
+			Survivors: []ReapSurvivor{{
+				Status: ProbeUnknown,
+				Code:   "probe_error",
+				Reason: "Failed to scan process table: " + err.Error(),
+			}},
+		}
+	}
+	if len(snapshot) == 0 {
 		return ReapReport{}
 	}
 	byPID := make(map[int]lineageProcessInfo, len(snapshot))
@@ -443,78 +735,172 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 		return ReapReport{Skipped: skipped}
 	}
 
-	seenKeys := make(map[lineageTargetKey]struct{}, len(targets))
+	ownPGID := syscall.Getpgrp()
+	initialTargets := make(map[lineageTargetKey]matchedLineageTarget, len(targets))
 	for _, t := range targets {
-		seenKeys[lineageTargetKey{pid: t.info.PID, startToken: t.info.StartToken}] = struct{}{}
+		p := t.info
+		if !IsKillableOwnership(t.ownership) || p.PID <= 1 || p.PID == ops.selfPID || p.PID == ownPGID || p.isDaemonBinary() {
+			continue
+		}
+		key := lineageTargetKey{pid: p.PID, startToken: p.StartToken}
+		initialTargets[key] = t
+	}
+	if len(initialTargets) == 0 {
+		return ReapReport{Skipped: skipped}
+	}
+
+	makeRevalidator := func(target matchedLineageTarget) func() bool {
+		return func() bool {
+			pid := target.info.PID
+			startToken := target.info.StartToken
+			if ops.revalidate != nil {
+				return ops.revalidate(pid, startToken)
+			}
+			if ops.inspectPID != nil {
+				live, ok := ops.inspectPID(pid)
+				if !ok || live.PID != pid || live.StartToken != startToken || live.isDaemonBinary() {
+					return false
+				}
+				if live.PID <= 1 || live.PID == ops.selfPID || live.PID == ownPGID {
+					return false
+				}
+				if walkLiveSelfAncestors(ops.selfPID, ops.inspectPID)[pid] {
+					return false
+				}
+				liveAncInfos, liveAncPIDs := walkLiveLineageAncestors(live, ops.inspectPID)
+				liveOpID := live.envValue(EnvOperationID)
+				if liveOpID == "" {
+					liveOpID = target.info.envValue(EnvOperationID)
+				}
+				if isProtectedByLiveResident(pid, liveOpID, liveAncPIDs) {
+					return false
+				}
+				if ops.recheckLive != nil {
+					return ops.recheckLive(live, liveAncInfos)
+				}
+				return true
+			}
+			// Fallback when inspectPID is not configured (e.g. unit tests using
+			// synthetic snapshot providers): re-run snapshot + selector in real
+			// time so revalidate is NEVER nil and catches ownership changes.
+			freshSnap, snapErr := ops.snapshot()
+			if snapErr != nil || len(freshSnap) == 0 {
+				return false
+			}
+			freshByPID := make(map[int]lineageProcessInfo, len(freshSnap))
+			for _, fp := range freshSnap {
+				freshByPID[fp.PID] = fp
+			}
+			freshAncs := buildAncestors(ops.selfPID, freshByPID)
+			freshMatched, _ := selector(freshSnap, freshByPID, freshAncs)
+			freshTarget, exists := freshMatched[pid]
+			if !exists || freshTarget.info.StartToken != startToken || !IsKillableOwnership(freshTarget.ownership) {
+				return false
+			}
+			liveOpID := freshTarget.info.envValue(EnvOperationID)
+			return !isProtectedByLiveResident(pid, liveOpID, collectAncestorsSlice(pid, freshByPID))
+		}
 	}
 
 	report := ReapReport{
-		Matched: len(seenKeys),
+		Matched: len(initialTargets),
 		Skipped: skipped,
 	}
-	report.Signaled = signalVerifiedTargets(targets, syscall.SIGTERM, ops.signalProc, ops.verify)
+	sigtermSent := signalVerifiedTargets(initialTargets, syscall.SIGTERM, ops.selfPID, ownPGID, ops.signalProc, probeFn, makeRevalidator)
+	report.Signaled = len(sigtermSent)
 
-	waitForTargetsGone(targets, ops.termGrace, ops.verify)
+	waitForTargetsGone(initialTargets, ops.termGrace, probeFn)
 
-	// Second sweep re-evaluates eligibility from a fresh process scan so targets
-	// that exited, changed identity, or became protected are REMOVED rather than
-	// blindly kept, while newly spawned eligible descendants are picked up.
+	// Round 2 (SIGKILL): re-scan to re-verify eligibility, but ONLY escalate
+	// targets from sigtermSent that ALREADY received SIGTERM in Round 1 and are
+	// still alive & eligible. Newly discovered processes are NEVER escalated
+	// straight to SIGKILL without first receiving SIGTERM.
+	disqualified := make(map[lineageTargetKey]bool)
 	rescan, rescanErr := ops.snapshot()
-	if rescanErr != nil || len(rescan) == 0 {
-		return report
-	}
-	rescanByPID := make(map[int]lineageProcessInfo, len(rescan))
-	for _, p := range rescan {
-		rescanByPID[p.PID] = p
-	}
-	rescanAncestors := buildAncestors(ops.selfPID, rescanByPID)
-	freshTargets, _ := selector(rescan, rescanByPID, rescanAncestors)
-
-	survivors := make(map[int]matchedLineageTarget, len(freshTargets))
-	for pid, fresh := range freshTargets {
-		if !IsKillableOwnership(fresh.ownership) {
-			continue
+	if rescanErr == nil && len(rescan) > 0 {
+		rescanByPID := make(map[int]lineageProcessInfo, len(rescan))
+		for _, p := range rescan {
+			rescanByPID[p.PID] = p
 		}
-		if !ops.verify(pid, fresh.info.StartToken) {
-			continue
-		}
-		survivors[pid] = fresh
-		seenKeys[lineageTargetKey{pid: pid, startToken: fresh.info.StartToken}] = struct{}{}
-	}
-	report.Matched = len(seenKeys)
+		rescanAncestors := buildAncestors(ops.selfPID, rescanByPID)
+		freshTargets, _ := selector(rescan, rescanByPID, rescanAncestors)
 
-	if len(survivors) > 0 {
-		report.Killed = signalVerifiedTargets(survivors, syscall.SIGKILL, ops.signalProc, ops.verify)
-		waitForTargetsGone(survivors, ops.killGrace, ops.verify)
-		for pid, target := range survivors {
-			if ops.verify(pid, target.info.StartToken) {
-				report.Remaining++
-				report.Survivors = append(report.Survivors, ReapSurvivor{
-					PID:        pid,
-					StartToken: target.info.StartToken,
-				})
+		escalate := make(map[lineageTargetKey]matchedLineageTarget)
+		for key := range sigtermSent {
+			fresh, stillEligible := freshTargets[key.pid]
+			if !stillEligible || fresh.info.StartToken != key.startToken || !IsKillableOwnership(fresh.ownership) {
+				disqualified[key] = true
+				continue
 			}
+			if probeFn(key.pid, key.startToken) != ProbeAlive {
+				continue
+			}
+			escalate[key] = fresh
+		}
+		if len(escalate) > 0 {
+			killed := signalVerifiedTargets(escalate, syscall.SIGKILL, ops.selfPID, ownPGID, ops.signalProc, probeFn, makeRevalidator)
+			report.Killed = len(killed)
+			waitForTargetsGone(escalate, ops.killGrace, probeFn)
+		}
+	}
+
+	// Independent final per-target identity verification across ALL deduplicated
+	// Round-1 targets: NEVER infer Remaining==0 from a failed or filtered rescan,
+	// and NEVER treat ProbeUnknown read errors as exited.
+	for key, target := range initialTargets {
+		status := probeFn(target.info.PID, target.info.StartToken)
+		switch status {
+		case ProbeExited:
+			// Confirmed gone.
+		case ProbeAlive:
+			code := "process_still_alive"
+			reason := "Process remained alive after termination signals"
+			if rescanErr != nil {
+				code = "rescan_failed"
+				reason = "Process remained alive after rescan error prevented escalation"
+			} else if disqualified[key] || !sigtermSent[key] {
+				code = "target_protected"
+				reason = "Process remained alive after becoming ineligible for termination"
+			}
+			report.Remaining++
+			report.Survivors = append(report.Survivors, ReapSurvivor{
+				PID:        target.info.PID,
+				StartToken: target.info.StartToken,
+				Status:     ProbeAlive,
+				Code:       code,
+				Reason:     reason,
+			})
+		default:
+			report.Remaining++
+			report.Survivors = append(report.Survivors, ReapSurvivor{
+				PID:        target.info.PID,
+				StartToken: target.info.StartToken,
+				Status:     ProbeUnknown,
+				Code:       "probe_error",
+				Reason:     "Unable to verify process exit due to probe error",
+			})
 		}
 	}
 	return report
 }
 
 func signalVerifiedTargets(
-	targets map[int]matchedLineageTarget,
+	targets map[lineageTargetKey]matchedLineageTarget,
 	sig syscall.Signal,
+	selfPID int,
+	ownPGID int,
 	signalProc func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool,
-	verify func(pid int, startToken string) bool,
-) int {
-	selfPID := os.Getpid()
-	ownPGID := syscall.Getpgrp()
+	probeFn func(pid int, startToken string) ProcessProbeStatus,
+	makeRevalidator func(target matchedLineageTarget) func() bool,
+) map[lineageTargetKey]bool {
 	checkIdentity := func(pid int, startToken string) bool {
-		if verify != nil {
-			return verify(pid, startToken)
+		if probeFn != nil {
+			return probeFn(pid, startToken) == ProbeAlive
 		}
 		return verifyProcessIdentity(pid, startToken)
 	}
-	signaledCount := 0
-	for _, target := range targets {
+	sent := make(map[lineageTargetKey]bool, len(targets))
+	for key, target := range targets {
 		p := target.info
 		if !IsKillableOwnership(target.ownership) {
 			continue
@@ -525,27 +911,28 @@ func signalVerifiedTargets(
 		if !checkIdentity(p.PID, p.StartToken) {
 			continue
 		}
-		if signalProc(p.PID, p.StartToken, sig, nil) {
-			signaledCount++
+		revalidate := makeRevalidator(target)
+		if signalProc(p.PID, p.StartToken, sig, revalidate) {
+			sent[key] = true
 		}
 	}
-	return signaledCount
+	return sent
 }
 
-func waitForTargetsGone(targets map[int]matchedLineageTarget, budget time.Duration, verify func(pid int, startToken string) bool) {
+func waitForTargetsGone(targets map[lineageTargetKey]matchedLineageTarget, budget time.Duration, probeFn func(pid int, startToken string) ProcessProbeStatus) {
 	if len(targets) == 0 || budget <= 0 {
 		return
 	}
 	deadline := time.Now().Add(budget)
 	for {
-		anyAlive := false
-		for pid, target := range targets {
-			if verify(pid, target.info.StartToken) {
-				anyAlive = true
+		anyNotExited := false
+		for _, target := range targets {
+			if probeFn(target.info.PID, target.info.StartToken) != ProbeExited {
+				anyNotExited = true
 				break
 			}
 		}
-		if !anyAlive || !time.Now().Before(deadline) {
+		if !anyNotExited || !time.Now().Before(deadline) {
 			return
 		}
 		remaining := time.Until(deadline)

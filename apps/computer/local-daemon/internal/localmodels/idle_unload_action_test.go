@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -265,4 +266,131 @@ func TestSpeechAndTtsUnloadIdleByIDRejectsEmptyMismatchAndBusyAtomically(t *test
 	wg.Wait()
 	releaseSpeech()
 	releaseTts()
+}
+
+type blockingUnloadBackend struct {
+	stubIdleUnloadBackend
+	started chan string
+	release chan struct{}
+}
+
+func (b *blockingUnloadBackend) UnloadModel(ctx context.Context, modelID string) error {
+	select {
+	case b.started <- modelID:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.stubIdleUnloadBackend.UnloadModel(ctx, modelID)
+}
+
+func TestEmptyModelAcquireUseAndChecksNeverLeaseUnloadingModelConcurrent(t *testing.T) {
+	backend := &blockingUnloadBackend{
+		started: make(chan string, 1),
+		release: make(chan struct{}),
+	}
+	lib := New(Options{
+		ActionTimeout: 2 * time.Second,
+		Backends:      []LocalModelBackend{backend},
+	})
+	defer lib.Close()
+
+	lib.mu.Lock()
+	lib.current = &wire.LocalModelsSnapshot{
+		Available: true,
+		Models: []wire.LocalModel{
+			{ID: "qwen3-unload", Name: "Qwen3 Unload", Engine: "stub", State: "loaded", PiModel: "localmodels-lib/qwen3-unload", MemoryBytes: 2 << 30},
+			{ID: "qwen3-keep", Name: "Qwen3 Keep", Engine: "stub", State: "loaded", PiModel: "localmodels-lib/qwen3-keep", MemoryBytes: 2 << 30},
+		},
+	}
+	lib.mu.Unlock()
+
+	var unloadWG sync.WaitGroup
+	var rep IdleModelUnloadReport
+	unloadWG.Add(1)
+	go func() {
+		defer unloadWG.Done()
+		rep = lib.UnloadIdleModels(context.Background(), "qwen3-unload")
+	}()
+
+	if got := <-backend.started; got != "qwen3-unload" {
+		t.Fatalf("unexpected unloading model %q", got)
+	}
+
+	// While qwen3-unload is reserved in l.unloading (row.State is still "loaded"):
+	// 1. IsLoadedHealthy(ctx, "") MUST return false (never bypass unloading check).
+	if lib.IsLoadedHealthy(context.Background(), "") {
+		t.Fatal("expected IsLoadedHealthy(ctx, \"\") == false while unload reservation is active")
+	}
+	if !lib.HasPendingUnload() {
+		t.Fatal("expected HasPendingUnload() == true while unload reservation is active")
+	}
+
+	// 2. EnsureLoaded(ctx, "") MUST wait for the active unload reservation to finish.
+	ensureDone := make(chan error, 1)
+	go func() {
+		ensureDone <- lib.EnsureLoaded(context.Background(), "")
+	}()
+	select {
+	case err := <-ensureDone:
+		t.Fatalf("EnsureLoaded(ctx, \"\") returned early while unload was still active: err=%v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// 3. Concurrent empty-model and named-model AcquireUse calls MUST NEVER
+	// lease the unloading model qwen3-unload, while remaining race-free.
+	var callersWG sync.WaitGroup
+	var leasedUnloading atomic.Bool
+	for range 8 {
+		callersWG.Add(2)
+		go func() {
+			defer callersWG.Done()
+			rel := lib.AcquireUse("")
+			lib.mu.Lock()
+			if act := lib.activity["qwen3-unload"]; act != nil && act.activeLeases > 0 {
+				leasedUnloading.Store(true)
+			}
+			lib.mu.Unlock()
+			rel()
+		}()
+		go func() {
+			defer callersWG.Done()
+			rel := lib.AcquireUse("localmodels-lib/qwen3-unload")
+			lib.mu.Lock()
+			if act := lib.activity["qwen3-unload"]; act != nil && act.activeLeases > 0 {
+				leasedUnloading.Store(true)
+			}
+			lib.mu.Unlock()
+			rel()
+		}()
+	}
+	callersWG.Wait()
+	if leasedUnloading.Load() {
+		t.Fatal("AcquireUse granted a use lease to a model reserved for unloading")
+	}
+
+	close(backend.release)
+	unloadWG.Wait()
+
+	if rep.Confirmed != 1 || rep.Failed != 0 {
+		t.Fatalf("unexpected unload report: %+v", rep)
+	}
+	select {
+	case err := <-ensureDone:
+		if err != nil {
+			t.Fatalf("EnsureLoaded(ctx, \"\") error after unload finished: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EnsureLoaded(ctx, \"\") did not wake after unload finished")
+	}
+	if lib.HasPendingUnload() {
+		t.Fatal("expected HasPendingUnload() == false after unload completed")
+	}
+	if !lib.IsLoadedHealthy(context.Background(), "") {
+		t.Fatal("expected IsLoadedHealthy(ctx, \"\") == true after unload completed")
+	}
 }

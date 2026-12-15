@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -73,6 +74,31 @@ var (
 func init() {
 	sharedResidentIdleCap.Store(DefaultSharedResidentIdleCap)
 	sharedResidentIdleTTL.Store(int64(DefaultResidentIdleTTL))
+	process.SetProtectedResidentChecker(isProtectedLiveResidentProcess)
+}
+
+func isProtectedLiveResidentProcess(pid int, opID string, ancestorPIDs []int) bool {
+	snaps := LiveResidentSnapshots()
+	if len(snaps) == 0 {
+		return false
+	}
+	trimmedOp := strings.TrimSpace(opID)
+	for _, snap := range snaps {
+		if snap.PID > 1 {
+			if snap.PID == pid {
+				return true
+			}
+			for _, anc := range ancestorPIDs {
+				if anc == snap.PID {
+					return true
+				}
+			}
+		}
+		if trimmedOp != "" && (snap.LineageOpID == trimmedOp || snap.ConsumerOpID == trimmedOp) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetSharedResidentIdleCap updates the daemon-wide idle parked resident cap
@@ -149,6 +175,50 @@ type residentStopCall struct {
 	confirmed bool
 }
 
+// bindLive atomically records all residency metadata (key, Context/Agent/op
+// scope, runtimeHome, OS PID, provider, and liveness probe) under r.mu and
+// publishes the entry to liveResidentEntries once, so LiveResidentSnapshots
+// never observes an intermediate PID==0 state.
+func (r *residency) bindLive(key string, profile Profile, runtimeHome string, pid int, provider string, aliveFn func() bool) {
+	opID := lineageOpIDFromEnvMap(profile.Env)
+	if opID == "" {
+		opID = strings.TrimSpace(profile.TaskID)
+	}
+	cleanedHome := cleanRuntimeHome(runtimeHome)
+	trimmedProvider := strings.TrimSpace(provider)
+	if pid <= 1 {
+		slog.Error("provider.resident.bind_invalid_pid",
+			"provider", trimmedProvider,
+			"pid", pid,
+			"key", key,
+			"lineage_op_id", opID,
+		)
+	}
+	r.mu.Lock()
+	r.key = key
+	r.contextKey = profile.ContextKey
+	r.agentID = profile.AgentID
+	r.lineageOpID = opID
+	r.consumerOpID = opID
+	r.parked = false
+	if cleanedHome != "" {
+		r.runtimeHome = cleanedHome
+	}
+	if pid > 1 {
+		r.pid = pid
+	}
+	if trimmedProvider != "" {
+		r.provider = trimmedProvider
+	}
+	if aliveFn != nil {
+		r.aliveFn = aliveFn
+	}
+	r.mu.Unlock()
+	if !r.isConfirmedStopped() {
+		r.registerLive()
+	}
+}
+
 // bind fixes the process's key and its Context and Agent scope.
 func (r *residency) bind(key string, profile Profile) {
 	opID := lineageOpIDFromEnvMap(profile.Env)
@@ -171,12 +241,25 @@ func (r *residency) bind(key string, profile Profile) {
 // resident so Resource Manager and operation hygiene protect both parked and
 // actively reused residents by exact PID and consumer operation.
 func (r *residency) bindProcess(pid int, provider string, aliveFn func() bool) {
+	trimmedProvider := strings.TrimSpace(provider)
+	if pid <= 1 {
+		r.mu.Lock()
+		key := r.key
+		opID := r.lineageOpID
+		r.mu.Unlock()
+		slog.Error("provider.resident.bind_invalid_pid",
+			"provider", trimmedProvider,
+			"pid", pid,
+			"key", key,
+			"lineage_op_id", opID,
+		)
+	}
 	r.mu.Lock()
 	if pid > 1 {
 		r.pid = pid
 	}
-	if strings.TrimSpace(provider) != "" {
-		r.provider = strings.TrimSpace(provider)
+	if trimmedProvider != "" {
+		r.provider = trimmedProvider
 	}
 	if aliveFn != nil {
 		r.aliveFn = aliveFn

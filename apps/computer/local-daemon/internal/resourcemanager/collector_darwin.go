@@ -321,6 +321,78 @@ func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
 	return startNS, startToken, memBytes, true
 }
 
+func inspectLiveProcessPlatform(pid int) (rawOSProcess, bool) {
+	if pid <= 1 {
+		return rawOSProcess{}, false
+	}
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp == nil {
+		return rawOSProcess{}, false
+	}
+	if kp.Proc.P_stat == macProcZombie || int(kp.Proc.P_pid) != pid {
+		return rawOSProcess{}, false
+	}
+	uid := kp.Eproc.Ucred.Uid
+	if uid != uint32(os.Getuid()) {
+		return rawOSProcess{}, false
+	}
+	startNS := darwinStartTimeNS(kp.Proc.P_starttime)
+	if startNS <= 0 {
+		return rawOSProcess{}, false
+	}
+	rec := rawOSProcess{
+		PID:         pid,
+		PPID:        int(kp.Eproc.Ppid),
+		PGID:        int(kp.Eproc.Pgid),
+		UID:         uid,
+		StartTimeNS: startNS,
+		StartToken:  fmt.Sprintf("%d.%06d", kp.Proc.P_starttime.Sec, kp.Proc.P_starttime.Usec),
+		Name:        darwinProcName(kp.Proc.P_comm),
+	}
+	if procArgsRaw, argsErr := unix.SysctlRaw("kern.procargs2", pid); argsErr == nil && len(procArgsRaw) >= 4 {
+		rec.ExecPath, rec.Args, rec.Env = decodeDarwinProcArgs(procArgsRaw)
+	}
+	rec.CWD = readDarwinProcCWD(pid)
+	rec.MemoryBytes, rec.CPUTimeNS = readDarwinProcRusage(pid)
+	return rec, true
+}
+
+func probeProcessIdentityPlatform(pid int, expectedStartNS int64) macproc.ProcessProbeStatus {
+	if pid <= 1 || expectedStartNS <= 0 {
+		return macproc.ProbeUnknown
+	}
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT) {
+			return macproc.ProbeExited
+		}
+		// XNU sysctl(kern.proc.pid) returns 0 bytes for an exited PID, which
+		// x/sys/unix maps to EIO. Confirm ESRCH with kill(pid, 0) so permission
+		// or transient errors remain ProbeUnknown.
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return macproc.ProbeExited
+		}
+		return macproc.ProbeUnknown
+	}
+	if kp == nil || int(kp.Proc.P_pid) != pid {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return macproc.ProbeExited
+		}
+		return macproc.ProbeUnknown
+	}
+	startNS := darwinStartTimeNS(kp.Proc.P_starttime)
+	if startNS <= 0 {
+		return macproc.ProbeUnknown
+	}
+	if startNS != expectedStartNS {
+		return macproc.ProbeExited
+	}
+	if kp.Proc.P_stat == macProcZombie {
+		return macproc.ProbeExited
+	}
+	return macproc.ProbeAlive
+}
+
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	if pid <= 1 || expectedStartNS <= 0 {
 		return false
