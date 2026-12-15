@@ -13,10 +13,35 @@ import { cn } from "@/lib/cn";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import type { HerdrCoreConversation } from "./types";
 
-const agentNames = { claude: "Claude Code", codex: "Codex", pi: "Pi" };
+type HerdrCoreConversationEntry = HerdrCoreConversation["entries"][number];
 
-function toolLabel(name?: string) {
-  switch (name?.toLowerCase()) {
+const agentNames: Readonly<Record<string, string>> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  pi: "Pi",
+};
+
+function isConversationEntry(
+  entry: unknown,
+): entry is HerdrCoreConversationEntry {
+  return Boolean(entry) && typeof entry === "object" && !Array.isArray(entry);
+}
+
+function formatAgentName(agent: unknown, fallback: string): string {
+  if (typeof agent !== "string") return fallback;
+  const trimmed = agent.trim();
+  if (!trimmed) return fallback;
+  const known = agentNames[trimmed.toLowerCase()];
+  if (known) return known;
+  return trimmed
+    .split(/[-_\s]+/u)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function toolLabel(name?: unknown) {
+  switch (typeof name === "string" ? name.toLowerCase() : "") {
     case "bash":
     case "exec_command":
       return m.conversationToolRun;
@@ -29,6 +54,7 @@ function toolLabel(name?: string) {
     case "multiedit":
       return m.conversationToolEdit;
     case "write":
+    case "write_file":
       return m.conversationToolWrite;
     case "apply_patch":
       return m.conversationToolPatch;
@@ -41,12 +67,23 @@ export function TerminalConversation({
   conversation: HerdrCoreConversation;
 }) {
   const t = useT();
+  const entries = Array.isArray(conversation?.entries)
+    ? conversation.entries.filter(isConversationEntry)
+    : [];
+  const assistantLabel = formatAgentName(
+    conversation?.agent,
+    t(m.conversationAssistant),
+  );
   return (
     <ol
       aria-label={t(m.conversationTitle)}
       className="mx-auto flex w-full max-w-3xl flex-col gap-3 text-sm leading-relaxed [overflow-wrap:anywhere]"
     >
-      {conversation.entries.map((entry) => {
+      {entries.map((entry, index) => {
+        const key =
+          typeof entry.id === "string" && entry.id.length > 0
+            ? entry.id
+            : `entry-${index}`;
         const notice = entry.truncated ? (
           <span className="block text-xs text-muted-foreground">
             {t(m.conversationTruncated)}
@@ -55,8 +92,12 @@ export function TerminalConversation({
         switch (entry.kind) {
           case "tool": {
             const label = toolLabel(entry.name);
+            const safeName = typeof entry.name === "string" ? entry.name : "";
+            const safeText = typeof entry.text === "string" ? entry.text : "";
+            const safeResult =
+              typeof entry.result === "string" ? entry.result : "";
             return (
-              <li key={entry.id}>
+              <li key={key}>
                 <details className="group rounded-xl border border-border bg-card">
                   <summary className="flex min-h-10 cursor-pointer list-none items-center gap-2 rounded-xl px-3 py-2 text-xs hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
                     <Icon
@@ -65,10 +106,10 @@ export function TerminalConversation({
                       size={15}
                     />
                     <span className="font-medium">
-                      {label ? t(label) : entry.name}
+                      {label ? t(label) : safeName}
                     </span>
                     <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
-                      {entry.text}
+                      {safeText}
                     </span>
                     <Icon
                       className="shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
@@ -78,11 +119,11 @@ export function TerminalConversation({
                   </summary>
                   <div className="max-h-64 overflow-auto border-t border-border px-3 py-2 font-mono text-xs">
                     {notice}
-                    {entry.text ? (
-                      <pre className="whitespace-pre-wrap">{entry.text}</pre>
+                    {safeText ? (
+                      <pre className="whitespace-pre-wrap">{safeText}</pre>
                     ) : null}
                     <pre className="whitespace-pre-wrap text-muted-foreground">
-                      {entry.result || t(m.conversationNoResult)}
+                      {safeResult || t(m.conversationNoResult)}
                     </pre>
                   </div>
                 </details>
@@ -92,7 +133,7 @@ export function TerminalConversation({
           case "code":
           case "diff":
             return (
-              <li key={entry.id}>
+              <li key={key}>
                 {notice}
                 <CodeCard
                   diff={entry.kind === "diff"}
@@ -110,7 +151,7 @@ export function TerminalConversation({
                   entry.kind === "user" &&
                     "max-w-[92%] self-end rounded-2xl rounded-br-sm bg-muted px-3.5 py-2.5",
                 )}
-                key={entry.id}
+                key={key}
               >
                 <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   {entry.kind === "user" ? (
@@ -118,53 +159,204 @@ export function TerminalConversation({
                   ) : (
                     <>
                       <Icon icon={SparklesIcon} size={14} />
-                      {agentNames[conversation.agent]}
+                      {assistantLabel}
                     </>
                   )}
                 </span>
                 {notice}
-                <MessageBody text={entry.text} />
+                <MessageBody
+                  text={entry.text}
+                  truncated={Boolean(entry.truncated)}
+                />
               </li>
             );
+          default: {
+            const unknownEntry = entry as {
+              readonly kind?: unknown;
+              readonly name?: unknown;
+              readonly text?: unknown;
+              readonly result?: unknown;
+            };
+            const safeKind =
+              typeof unknownEntry.kind === "string" &&
+              unknownEntry.kind.trim().length > 0
+                ? unknownEntry.kind.trim()
+                : "";
+            const safeName =
+              typeof unknownEntry.name === "string" &&
+              unknownEntry.name.trim().length > 0
+                ? unknownEntry.name.trim()
+                : "";
+            const heading = safeName || safeKind || t(m.conversationTitle);
+            const safeText =
+              typeof unknownEntry.text === "string" ? unknownEntry.text : "";
+            const safeResult =
+              typeof unknownEntry.result === "string"
+                ? unknownEntry.result
+                : "";
+            return (
+              <li
+                className="flex flex-col gap-1 rounded-xl border border-border bg-muted/40 px-3 py-2 text-xs"
+                key={key}
+              >
+                <span className="font-medium text-muted-foreground">
+                  {heading}
+                </span>
+                {notice}
+                {safeText ? (
+                  <p className="whitespace-pre-wrap text-foreground">
+                    {safeText}
+                  </p>
+                ) : null}
+                {safeResult ? (
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-muted-foreground">
+                    {safeResult}
+                  </pre>
+                ) : null}
+              </li>
+            );
+          }
         }
       })}
     </ol>
   );
 }
 
-// Interpret fenced code only. Terminal text never creates links, HTML or embeds.
-function MessageBody({ text }: { text: string }) {
-  const parts = [];
-  let start = 0;
-  for (const fence of text.matchAll(
-    /^```([^\r\n`]*)\r?\n([\s\S]*?)^```[ \t]*\r?$/gmu,
-  )) {
-    const before = text.slice(start, fence.index).trim();
-    if (before)
-      parts.push(
-        <p className="whitespace-pre-wrap" key={start}>
-          {before}
-        </p>,
-      );
-    const language = fence[1]?.trim();
-    parts.push(
-      <CodeCard
-        key={fence.index}
-        diff={language === "diff" || language === "patch"}
-        text={fence[2]?.trimEnd() ?? ""}
-        name={language}
-      />,
-    );
-    start = fence.index + fence[0].length;
+type MessageSegment =
+  | { readonly kind: "text"; readonly text: string; readonly key: number }
+  | {
+      readonly kind: "code";
+      readonly name: string;
+      readonly text: string;
+      readonly key: number;
+    };
+
+const FENCE_LINE_RE = /^```([^\r\n`]*)$/u;
+
+function parseFencedSegments(
+  lines: readonly string[],
+  startsInsideFence: boolean,
+): {
+  readonly segments: MessageSegment[];
+  readonly defects: number;
+} {
+  const segments: MessageSegment[] = [];
+  let inCode = startsInsideFence;
+  let codeLanguage = "";
+  let codeStartLine = 0;
+  let openingFenceLine: string | null = null;
+  let buffer: string[] = [];
+  let textStartLine = 0;
+  let defects = 0;
+
+  const flushText = () => {
+    const joined = buffer.join("\n").trim();
+    if (joined) {
+      segments.push({ kind: "text", text: joined, key: textStartLine });
+    }
+    buffer = [];
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    const match = FENCE_LINE_RE.exec(line);
+    if (!match) {
+      if (!inCode && buffer.length === 0) {
+        textStartLine = i;
+      }
+      buffer.push(line);
+      continue;
+    }
+
+    const info = match[1]?.trim() ?? "";
+    if (!inCode) {
+      flushText();
+      inCode = true;
+      codeLanguage = info;
+      codeStartLine = i;
+      openingFenceLine = line;
+      buffer = [];
+    } else if (info.length === 0) {
+      const codeText = buffer.join("\n").trimEnd();
+      if (codeText || openingFenceLine !== null) {
+        segments.push({
+          kind: "code",
+          name: codeLanguage,
+          text: codeText,
+          key: codeStartLine,
+        });
+      }
+      inCode = false;
+      codeLanguage = "";
+      openingFenceLine = null;
+      buffer = [];
+    } else {
+      // A language-tagged opening fence encountered inside an open block means
+      // our open/close parity likely drifted (e.g. truncated leading fence).
+      defects += 1;
+      buffer.push(line);
+    }
   }
-  const rest = text.slice(start).trim();
-  if (rest)
-    parts.push(
-      <p className="whitespace-pre-wrap" key={start}>
-        {rest}
-      </p>,
-    );
-  return parts;
+
+  if (inCode) {
+    defects += 1;
+    const rawLines =
+      openingFenceLine !== null ? [openingFenceLine, ...buffer] : buffer;
+    const joined = rawLines.join("\n").trim();
+    if (joined) {
+      segments.push({ kind: "text", text: joined, key: codeStartLine });
+    }
+  } else {
+    flushText();
+  }
+
+  return { segments, defects };
+}
+
+// Interpret fenced code only. Terminal text never creates links, HTML or embeds.
+function MessageBody({
+  text,
+  truncated = false,
+}: {
+  text: unknown;
+  truncated?: boolean;
+}) {
+  const safeText = typeof text === "string" ? text : "";
+  if (!safeText) return null;
+
+  const lines = safeText.split(/\r?\n/u);
+  const normal = parseFencedSegments(lines, false);
+  let chosen = normal.segments;
+
+  if (truncated) {
+    const firstFence = lines.find((line) => FENCE_LINE_RE.test(line));
+    const firstFenceInfo = firstFence
+      ? (FENCE_LINE_RE.exec(firstFence)?.[1]?.trim() ?? "")
+      : null;
+    // Truncated entries preserve only the tail, so a leading bare closing fence
+    // can belong to an opening fence that was cut off above the window.
+    if (firstFenceInfo === "") {
+      const resumed = parseFencedSegments(lines, true);
+      if (resumed.defects < normal.defects) {
+        chosen = resumed.segments;
+      }
+    }
+  }
+
+  return chosen.map((segment) =>
+    segment.kind === "code" ? (
+      <CodeCard
+        key={segment.key}
+        diff={segment.name === "diff" || segment.name === "patch"}
+        text={segment.text}
+        name={segment.name}
+      />
+    ) : (
+      <p className="whitespace-pre-wrap" key={segment.key}>
+        {segment.text}
+      </p>
+    ),
+  );
 }
 
 function CodeCard({
@@ -173,10 +365,13 @@ function CodeCard({
   text,
 }: {
   diff: boolean;
-  name?: string;
-  text: string;
+  name?: unknown;
+  text: unknown;
 }) {
   const t = useT();
+  const safeText = typeof text === "string" ? text : "";
+  const safeName =
+    typeof name === "string" && name.trim().length > 0 ? name : "";
   return (
     <figure className="min-w-0 overflow-hidden rounded-xl border border-border bg-card">
       <figcaption className="flex items-center gap-1.5 border-b border-border bg-muted/40 px-3 py-1.5 text-xs font-medium text-muted-foreground">
@@ -185,12 +380,12 @@ function CodeCard({
           icon={diff ? File01Icon : CodeIcon}
           size={14}
         />
-        {name || t(diff ? m.conversationDiff : m.conversationCode)}
+        {safeName || t(diff ? m.conversationDiff : m.conversationCode)}
       </figcaption>
       <pre className="max-h-72 overflow-auto whitespace-pre-wrap py-2 font-mono text-xs leading-relaxed">
         <code>
           {diff ? (
-            text.split("\n").map((line, index) => (
+            safeText.split("\n").map((line, index) => (
               <span
                 key={index}
                 className={cn(
@@ -207,7 +402,7 @@ function CodeCard({
               </span>
             ))
           ) : (
-            <span className="block px-3">{text}</span>
+            <span className="block px-3">{safeText}</span>
           )}
         </code>
       </pre>

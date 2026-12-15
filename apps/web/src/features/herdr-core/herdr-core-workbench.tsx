@@ -1223,7 +1223,8 @@ export function HerdrCoreWorkbench({
                         type="button"
                       >
                         {t(
-                          reportsCodingAssistant(selectedTerminal)
+                          reportsCodingAssistant(selectedTerminal) &&
+                            !selectedTerminal.address.includes("/")
                             ? m.conversationTitle
                             : m.lightMode,
                         )}
@@ -1241,7 +1242,8 @@ export function HerdrCoreWorkbench({
                           type="button"
                         >
                           {t(
-                            reportsCodingAssistant(selectedTerminal)
+                            reportsCodingAssistant(selectedTerminal) &&
+                              !selectedTerminal.address.includes("/")
                               ? m.paneViewTerminal
                               : m.interactiveMode,
                           )}

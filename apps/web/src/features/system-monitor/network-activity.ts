@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -221,6 +221,11 @@ export function useActivity(
   const desktop = (window as Desktop).lingerDesktop?.networkActivity;
   const queryKey = ["network-activity", tenantId, local] as const;
   const pollIntervalOption = options?.pollIntervalMs ?? 1000;
+  const pollIntervalRef = useRef(pollIntervalOption);
+  useLayoutEffect(() => {
+    pollIntervalRef.current = pollIntervalOption;
+  }, [pollIntervalOption]);
+  const visibilityRefreshEnabled = pollIntervalOption !== false;
   // Preserve only prior observations through a transient disconnect. A
   // rejected session or a different client must never inherit a snapshot.
   const previous = useRef<{
@@ -235,7 +240,12 @@ export function useActivity(
   const query = useQuery<ActivitySnapshot>({
     queryKey,
     refetchInterval: (activeQuery) => {
-      if (typeof document !== "undefined" && document.hidden) return false;
+      if (
+        typeof document !== "undefined" &&
+        (document.hidden || document.visibilityState === "hidden")
+      ) {
+        return false;
+      }
       if (typeof pollIntervalOption === "function") {
         return pollIntervalOption(activeQuery.state.data);
       }
@@ -309,23 +319,21 @@ export function useActivity(
     },
   });
   useEffect(() => {
-    if (typeof document === "undefined" || pollIntervalOption === false) return;
+    if (typeof document === "undefined" || !visibilityRefreshEnabled) return;
     const onVisibilityChange = () => {
-      if (document.hidden) return;
-      const interval =
-        typeof pollIntervalOption === "function"
-          ? pollIntervalOption(cache.getQueryData<ActivitySnapshot>(queryKey))
-          : pollIntervalOption;
-      if (interval !== false) {
-        void cache.invalidateQueries({ queryKey });
-      }
+      if (document.hidden || document.visibilityState === "hidden") return;
+      if (pollIntervalRef.current === false) return;
+      // Always refresh once when returning to a visible tab so idle rooms pick
+      // up newly arriving server.pending approvals even if the cached snapshot
+      // had none.
+      void cache.invalidateQueries({ queryKey });
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- queryKey fields are listed directly
-  }, [cache, local, pollIntervalOption, tenantId]);
+  }, [cache, local, tenantId, visibilityRefreshEnabled]);
   const control = useMutation({
     mutationFn: async (input: Control) => {
       if (input.action === "clear") {
