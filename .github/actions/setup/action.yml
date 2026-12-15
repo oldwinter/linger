@@ -82,13 +82,14 @@ runs:
           pnpm_cache_dir="$HOME/.cache/pnpm"
         fi
         echo "pnpm-verified=$pnpm_cache_dir/lockfile-verified.jsonl" >>"$GITHUB_OUTPUT"
-    - uses: actions/cache@v6
+    - id: node-toolcache
+      uses: actions/cache/restore@v6
       if: inputs.node == 'true'
       with:
         path: ${{ runner.tool_cache }}/node/${{ steps.versions.outputs.node }}
         key: toolcache-node-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.node }}
     - id: go-toolcache
-      uses: actions/cache@v6
+      uses: actions/cache/restore@v6
       if: inputs.go == 'true'
       with:
         path: ${{ steps.versions.outputs.go-toolcache-path }}
@@ -159,8 +160,15 @@ runs:
       with:
         node-version-file: .node-version
         # Always cache the flat pnpm store on Windows (where node_modules is
-        # never tar-cached) and on other OSes when the node_modules entry missed.
-        cache: ${{ inputs.install == 'true' && (runner.os == 'Windows' || steps.node-modules.outputs.cache-hit != 'true') && 'pnpm' || '' }}
+        # never tar-cached); on POSIX, only fall back to the pnpm store cache
+        # on main pushes when node_modules missed so PRs and feature branches
+        # never upload 470 MiB per-PR pnpm stores to the 10 GiB cache quota.
+        cache: ${{ inputs.install == 'true' && (runner.os == 'Windows' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.node-modules.outputs.cache-hit != 'true')) && 'pnpm' || '' }}
+    - uses: actions/cache/save@v6
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.node == 'true' && steps.node-toolcache.outputs.cache-hit != 'true'
+      with:
+        path: ${{ runner.tool_cache }}/node/${{ steps.versions.outputs.node }}
+        key: ${{ steps.node-toolcache.outputs.cache-primary-key }}
     # The caller caches Go per job: setup-go's one shared entry is saved by
     # whichever job finishes first, often one that compiled no Go, and its key
     # never changes while go.sum stays the same.
@@ -169,6 +177,11 @@ runs:
       with:
         go-version-file: ${{ inputs.go-version-file }}
         cache: false
+    - uses: actions/cache/save@v6
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.go == 'true' && steps.go-toolcache.outputs.cache-hit != 'true'
+      with:
+        path: ${{ steps.versions.outputs.go-toolcache-path }}
+        key: ${{ steps.go-toolcache.outputs.cache-primary-key }}
     # No install scripts: none of the checks that run here loads a native addon.
     # On a restored tree this only verifies it against the lockfile; generous
     # fetch timeout and retries absorb transient npm registry slowdowns without

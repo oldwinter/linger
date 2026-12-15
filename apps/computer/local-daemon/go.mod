@@ -2,6 +2,8 @@ module github.com/simplexai-labs/linger/apps/computer/local-daemon
 
 go 1.26.0
 
+toolchain go1.26.5
+
 require (
 	github.com/Microsoft/go-winio v0.6.3
 	github.com/google/uuid v1.6.0

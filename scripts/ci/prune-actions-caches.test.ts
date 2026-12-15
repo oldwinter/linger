@@ -273,6 +273,88 @@ describe("planCachePrune", () => {
     expect(plan.toDelete.map((entry) => entry.id)).toEqual([2]);
     expect(plan.kept.map((entry) => entry.id)).toEqual([1, 3, 4]);
   });
+
+  it("prunes closed-PR, deleted-branch, and stale non-main caches while protecting main, tags, open PRs, and active branches", () => {
+    const caches: ActionsCacheEntry[] = [
+      makeCache({
+        id: 1,
+        ref: "refs/heads/main",
+        key: "node-modules-Linux-X64-main",
+        created_at: "2026-12-01T00:00:00Z",
+        last_accessed_at: "2026-12-01T00:00:00Z",
+      }),
+      makeCache({
+        id: 2,
+        ref: "refs/pull/1538/merge",
+        key: "toolcache-go-Windows-X64-1.26.5",
+        created_at: "2026-12-15T10:00:00Z",
+        last_accessed_at: "2026-12-15T10:00:00Z",
+      }),
+      makeCache({
+        id: 3,
+        ref: "refs/pull/1581/merge",
+        key: "node-cache-Windows-x64-pnpm-open-fresh",
+        created_at: "2026-12-15T09:00:00Z",
+        last_accessed_at: "2026-12-15T10:30:00Z",
+      }),
+      makeCache({
+        id: 4,
+        ref: "refs/pull/1478/merge",
+        key: "node-cache-Windows-x64-pnpm-open-stale",
+        created_at: "2026-12-13T00:00:00Z",
+        last_accessed_at: "2026-12-14T08:00:00Z",
+      }),
+      makeCache({
+        id: 5,
+        ref: "refs/heads/oldwinter/release-cleanup-plan-a",
+        key: "desktop-gobuild-win32-x64-orphan",
+        created_at: "2026-12-15T09:00:00Z",
+        last_accessed_at: "2026-12-15T09:00:00Z",
+      }),
+      makeCache({
+        id: 6,
+        ref: "refs/heads/oldwinter/active-branch",
+        key: "node-cache-Linux-x64-pnpm-active-fresh",
+        created_at: "2026-12-15T08:00:00Z",
+        last_accessed_at: "2026-12-15T08:00:00Z",
+      }),
+      makeCache({
+        id: 7,
+        ref: "refs/heads/oldwinter/active-branch",
+        key: "node-cache-Linux-x64-pnpm-active-stale",
+        created_at: "2026-12-13T00:00:00Z",
+        last_accessed_at: "2026-12-13T12:00:00Z",
+      }),
+      makeCache({
+        id: 8,
+        ref: "refs/tags/v0.7.0",
+        key: "desktop-downloads-darwin-arm64-tag",
+        created_at: "2026-12-01T00:00:00Z",
+        last_accessed_at: "2026-12-01T00:00:00Z",
+      }),
+    ];
+
+    const plan = planCachePrune(caches, {
+      ref: "refs/heads/main",
+      keep: 1,
+      pruneOrphanedRefs: true,
+      activeBranchRefs: [
+        "refs/heads/main",
+        "refs/heads/oldwinter/active-branch",
+      ],
+      openPullNumbers: ["1581", "1478"],
+      nonRefMaxAgeHours: 24,
+      now: "2026-12-15T12:00:00Z",
+    });
+
+    expect(plan.toDelete.map((entry) => [entry.id, entry.reason])).toEqual([
+      [2, "closed-pr:refs/pull/1538/merge"],
+      [4, "stale-non-ref:refs/pull/1478/merge"],
+      [5, "deleted-branch:refs/heads/oldwinter/release-cleanup-plan-a"],
+      [7, "stale-non-ref:refs/heads/oldwinter/active-branch"],
+    ]);
+    expect(plan.kept.map((entry) => entry.id)).toEqual([1, 3, 6, 8]);
+  });
 });
 
 describe("parseArgs", () => {
@@ -291,6 +373,9 @@ describe("parseArgs", () => {
       "--drop-if-present",
       "gomod-relay-Linux-:gomod-relay-v2-Linux-",
       "--prune-tag-caches",
+      "--prune-orphaned-refs",
+      "--prune-non-ref-max-age-hours",
+      "24",
       "--current-ref",
       "refs/tags/v1.0.0",
       "--dry-run",
@@ -309,6 +394,8 @@ describe("parseArgs", () => {
         },
       ],
       pruneTagCaches: true,
+      pruneOrphanedRefs: true,
+      nonRefMaxAgeHours: 24,
       currentRef: "refs/tags/v1.0.0",
       dryRun: true,
       strict: true,
@@ -320,6 +407,9 @@ describe("parseArgs", () => {
     expect(() =>
       parseArgs(["--keep", "0", "--keep-latest", "go-teamhub-"]),
     ).toThrow(/--keep/);
+    expect(() => parseArgs(["--prune-non-ref-max-age-hours", "0"])).toThrow(
+      /--prune-non-ref-max-age-hours/,
+    );
     expect(() => parseArgs(["--drop-if-present", "missing-colon"])).toThrow(
       /--drop-if-present/,
     );
@@ -344,6 +434,10 @@ describe("runPrune and CLI against local HTTP server", () => {
   async function startStubApi(
     pages: ActionsCacheEntry[][],
     deleteStatuses: Record<number, number> = {},
+    extras: {
+      branches?: Array<{ name: string }> | { status: number };
+      pulls?: Array<{ number: number }> | { status: number };
+    } = {},
   ) {
     const requests: Array<{
       method: string;
@@ -368,6 +462,44 @@ describe("runPrune and CLI against local HTTP server", () => {
         res.end(
           JSON.stringify({ total_count: items.length, actions_caches: items }),
         );
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        parsed.pathname === "/repos/oldwinter/linger/branches" &&
+        extras.branches !== undefined
+      ) {
+        if (!Array.isArray(extras.branches)) {
+          res.writeHead(extras.branches.status, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify({ message: "branch error" }));
+          return;
+        }
+        const page = Number(parsed.searchParams.get("page") ?? "1");
+        const items = page === 1 ? extras.branches : [];
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(items));
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        parsed.pathname === "/repos/oldwinter/linger/pulls" &&
+        extras.pulls !== undefined
+      ) {
+        if (!Array.isArray(extras.pulls)) {
+          res.writeHead(extras.pulls.status, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify({ message: "pulls error" }));
+          return;
+        }
+        const page = Number(parsed.searchParams.get("page") ?? "1");
+        const items = page === 1 ? extras.pulls : [];
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(items));
         return;
       }
 
@@ -514,6 +646,74 @@ describe("runPrune and CLI against local HTTP server", () => {
     expect(stdout).toContain("[dry-run] delete id=1");
     expect(requests.filter((r) => r.method === "DELETE")).toEqual([]);
   });
+
+  it("queries active branches and open PRs for --prune-orphaned-refs and degrades safely on API error", async () => {
+    const caches: ActionsCacheEntry[] = [
+      makeCache({
+        id: 10,
+        ref: "refs/heads/main",
+        key: "go-teamhub-Linux-main",
+      }),
+      makeCache({
+        id: 11,
+        ref: "refs/pull/1538/merge",
+        key: "toolcache-go-Windows-X64-1.26.5",
+      }),
+      makeCache({
+        id: 12,
+        ref: "refs/pull/1581/merge",
+        key: "node-cache-Windows-x64-pnpm-open",
+      }),
+      makeCache({
+        id: 13,
+        ref: "refs/heads/oldwinter/merged-branch",
+        key: "desktop-gobuild-win32-x64-old",
+      }),
+    ];
+
+    const okStub = await startStubApi(
+      [caches],
+      {},
+      {
+        branches: [{ name: "main" }],
+        pulls: [{ number: 1581 }],
+      },
+    );
+    const okResult = await runPrune(
+      { ref: "refs/heads/main", keep: 1, pruneOrphanedRefs: true },
+      {
+        apiUrl: okStub.apiUrl,
+        repository: "oldwinter/linger",
+        token: "test-token",
+        log: () => {},
+        warn: () => {},
+      },
+    );
+    expect(okResult.plan.toDelete.map((entry) => entry.id)).toEqual([11, 13]);
+    expect(okResult.deletedCount).toBe(2);
+
+    const errStub = await startStubApi(
+      [caches],
+      {},
+      {
+        branches: { status: 403 },
+        pulls: { status: 403 },
+      },
+    );
+    const warnings: string[] = [];
+    const errResult = await runPrune(
+      { ref: "refs/heads/main", keep: 1, pruneOrphanedRefs: true },
+      {
+        apiUrl: errStub.apiUrl,
+        repository: "oldwinter/linger",
+        token: "test-token",
+        log: () => {},
+        warn: (line) => warnings.push(line),
+      },
+    );
+    expect(errResult.plan.toDelete).toEqual([]);
+    expect(warnings).toHaveLength(2);
+  });
 });
 
 describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () => {
@@ -525,6 +725,9 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
   );
   const setupAction = readYaml<ParsedAction>(
     ".github/actions/setup/action.yml",
+  );
+  const checkAction = readYaml<ParsedAction>(
+    ".github/actions/check/action.yml",
   );
   const desktopBuildAction = readYaml<ParsedAction>(
     ".github/actions/desktop-build/action.yml",
@@ -561,11 +764,18 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
       "desktop-gobuild-darwin-arm64-",
       "desktop-gobuild-linux-x64-",
       "desktop-gobuild-win32-x64-",
+      "desktop-downloads-darwin-arm64-",
+      "desktop-downloads-linux-x64-",
+      "desktop-downloads-win32-x64-",
     ]) {
       expect(ciKeepPrefixes, `ci.yml missing ${requiredPrefix}`).toContain(
         requiredPrefix,
       );
     }
+    expect(ciPrune?.permissions?.["pull-requests"]).toBe("read");
+    expect(ciPruneRun).toContain("--drop-prefix localmodels-test-kit-");
+    expect(ciPruneRun).toContain("--prune-orphaned-refs");
+    expect(ciPruneRun).toContain("--prune-non-ref-max-age-hours 24");
 
     const releasePruneRun = (releasePrune?.steps ?? [])
       .map((s) => s.run ?? "")
@@ -788,5 +998,50 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
     expect(ci.jobs.computer_go_windows?.env?.CGO_ENABLED).toBe("0");
     const winComputerRuns = winComputerSteps.map((s) => s.run ?? "").join("\n");
     expect(winComputerRuns).toContain("go test -trimpath -run '^$' ./...");
+  });
+
+  it("avoids PR cache writes in setup/check actions and drops dead localmodels-test-kit cache", () => {
+    const setupCombinedCaches = setupAction.runs.steps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache@"),
+    );
+    expect(setupCombinedCaches).toEqual([]);
+
+    const nodeToolcacheRestore = setupAction.runs.steps.find(
+      (step) => step.id === "node-toolcache",
+    );
+    const goToolcacheRestore = setupAction.runs.steps.find(
+      (step) => step.id === "go-toolcache",
+    );
+    expect(nodeToolcacheRestore?.uses).toBe("actions/cache/restore@v6");
+    expect(goToolcacheRestore?.uses).toBe("actions/cache/restore@v6");
+
+    const toolcacheSaves = setupAction.runs.steps.filter(
+      (step) =>
+        step.uses === "actions/cache/save@v6" &&
+        String(step.with?.key ?? "").includes("toolcache"),
+    );
+    expect(toolcacheSaves).toHaveLength(2);
+    for (const saveStep of toolcacheSaves) {
+      expect(String(saveStep.if ?? "")).toContain(
+        "github.event_name == 'push'",
+      );
+      expect(String(saveStep.if ?? "")).toContain("refs/heads/main");
+    }
+
+    const setupNodeStep = setupAction.runs.steps.find((step) =>
+      String(step.uses ?? "").startsWith("actions/setup-node@"),
+    );
+    expect(String(setupNodeStep?.with?.cache ?? "")).toContain(
+      "refs/heads/main",
+    );
+
+    const checkCombinedCaches = checkAction.runs.steps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache@"),
+    );
+    expect(checkCombinedCaches).toEqual([]);
+    const deadKitSteps = checkAction.runs.steps.filter((step) =>
+      String(step.with?.key ?? "").includes("localmodels-test-kit"),
+    );
+    expect(deadKitSteps).toEqual([]);
   });
 });

@@ -52,7 +52,7 @@ export const MINIMUM_RELEASE_AGE_MINUTES = 7 * 24 * 60;
 export const GO_TOOLCHAIN_BASELINE = {
   "apps/teamhub/go.mod": "go1.26.5",
   "apps/relay/go.mod": "go1.26.5",
-  "apps/computer/local-daemon/go.mod": "go1.26.0",
+  "apps/computer/local-daemon/go.mod": "go1.26.5",
   "mobile/go.mod": "go1.27.3",
 };
 

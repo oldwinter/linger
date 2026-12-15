@@ -194,10 +194,7 @@ func TestOperationPrepareReusesExactMCPBindingWithoutStartingTurn(t *testing.T) 
 	if err := d.handleOperationPrepare(context.Background(), stream, prepare); err != nil {
 		t.Fatal(err)
 	}
-	d.preparationMu.Lock()
-	ready := d.preparedOperations[prepare.OperationID].done
-	d.preparationMu.Unlock()
-	<-ready
+	d.preparationWG.Wait() // Wait for prepare receipt emission before start suppresses receipts.
 	if err := d.handleOperationStart(context.Background(), stream, startFromPrepare(prepare)); err != nil {
 		t.Fatal(err)
 	}
@@ -880,8 +877,9 @@ func TestOperationPrepareCancelSuppressesReceiptBeforeCancelling(t *testing.T) {
 			origCancel := pending.cancel
 			var first atomic.Bool
 			pending.cancel = func() {
+				wait := first.CompareAndSwap(false, true)
 				origCancel()
-				if first.CompareAndSwap(false, true) {
+				if wait {
 					d.preparationWG.Wait()
 				}
 			}

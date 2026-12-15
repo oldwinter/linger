@@ -4,6 +4,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
+import { parseArgs as parseCoverageArgs } from "./coverage-threshold.mjs";
+
 const repositoryRoot = process.cwd();
 
 interface WorkflowStep {
@@ -225,5 +227,51 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
     const planRun =
       checkAction.runs.steps.find((step) => step.id === "plan")?.run ?? "";
     expect(planRun).toContain("tear)");
+  });
+
+  it("splits Go requestlog coverage into warm Go targets and keeps repository-gate JS-only", () => {
+    expect(parseCoverageArgs([])).toEqual({ suite: "all" });
+    expect(parseCoverageArgs(["--suite", "js"])).toEqual({ suite: "js" });
+    expect(parseCoverageArgs(["--suite", "go-teamhub"])).toEqual({
+      suite: "go-teamhub",
+    });
+    expect(parseCoverageArgs(["--suite", "go-relay"])).toEqual({
+      suite: "go-relay",
+    });
+    expect(parseCoverageArgs(["--suite", "go-mobile"])).toEqual({
+      suite: "go-mobile",
+    });
+    expect(() => parseCoverageArgs(["--suite", "invalid"])).toThrow(/--suite/);
+    expect(() => parseCoverageArgs(["--unknown"])).toThrow(/Unknown argument/);
+
+    expect(rootMakefile).toContain(
+      "node scripts/ci/coverage-threshold.mjs --suite js",
+    );
+    expect(rootMakefile).toContain(
+      "node scripts/ci/coverage-threshold.mjs --suite go-teamhub",
+    );
+    const relayMakefile = readText("apps/relay/Makefile");
+    expect(relayMakefile).toContain(
+      "node ../../scripts/ci/coverage-threshold.mjs --suite go-relay",
+    );
+    const hybrid = readText("mobile/scripts/check-hybrid-v2.sh");
+    expect(hybrid).toContain(
+      'node "${REPO_ROOT}/scripts/ci/coverage-threshold.mjs" --suite go-mobile',
+    );
+  });
+
+  it("aligns teamhub_migrations and node_services_postgres on CGO_ENABLED=0 -trimpath", () => {
+    const migrationsRuns = (ci.jobs.teamhub_migrations?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(migrationsRuns).toContain(
+      "CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history",
+    );
+
+    const pgRuns = (ci.jobs.node_services_postgres?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(pgRuns).toContain("CGO_ENABLED=0 go build -trimpath");
+    expect(pgRuns).not.toContain("go run ./cmd/migrate");
   });
 });
