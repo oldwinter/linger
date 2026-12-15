@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// Pure Node.js monotonic anti-regression ratchet for Guard 55 (v0.9.0 Dogfood P1 stability boundaries):
+// Pure Node.js monotonic anti-regression ratchet for Guard 55 (v0.9.0 Dogfood P1 stability boundaries, locked at zero debt after PR #1624):
 // - #1621 (Local-Daemon host memory pressure prepare/evict thrash loop):
 //   * handleProviderPrepare in apps/computer/local-daemon/internal/daemon/provider_prepare.go must check
-//     host memory pressure (warning/critical) before spawning runProviderPrepare so speculative room_presence
-//     prepares do not thrash against EvictIdleResidents("host_memory_pressure").
+//     host memory pressure (via CurrentHostMemoryPressure / lastHostMemoryPressure.Load / sampleHostMemorySnapshot)
+//     before spawning runProviderPrepare, and memory_pressure.go CurrentHostMemoryPressure must read lastHostMemoryPressure.Load().
 // - #1622 (Desktop deferred background upgrade double reload -> macOS white screen & lost AXWebArea):
-//   * Deferred backend upgrade (apps/desktop/src/main/local-server.ts applyDeferredSourceUpgrade/#resumeInner +
-//     apps/desktop/src/main/deferred-upgrade-wiring.ts onSwitchCompleted) must perform at most ONE reload/navigation
-//     instead of firing both resume_revived loadURL() and unconditional reloadIgnoringCache().
+//   * Deferred backend upgrade (apps/desktop/src/main/deferred-upgrade-wiring.ts + window-manager.ts + local-server.ts)
+//     must perform at most ONE reload/navigation (deferring resume_ready/resume_revived/port_moved during
+//     applyDeferredSourceUpgrade via windows.deferBackendNavigation or suppressing #ready() navigation) and
+//     must never fire both resume_revived loadURL() and unconditional reloadIgnoringCache().
 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,7 +33,7 @@ import {
 } from "./wave4-static-analysis-helpers.mjs";
 
 const PRESSURE_SOURCE_RE =
-  /\b(?:lastHostMemoryPressure(?:\.Load\s*\(\s*\))?|sampleHostMemorySnapshot\s*\(\s*\)|hostMemoryPressure(?:Level|State)?\s*\(\s*\))/;
+  /\b(?:lastHostMemoryPressure(?:\.Load\s*\(\s*\))?|CurrentHostMemoryPressure\s*\(\s*\)|sampleHostMemorySnapshot\s*\(\s*\)|hostMemoryPressure(?:Level|State)?\s*\(\s*\))/;
 
 function goHelperReadsLiveMemoryPressure(helperBody) {
   const live = stripDeadFalseBranches(helperBody);
@@ -41,16 +42,32 @@ function goHelperReadsLiveMemoryPressure(helperBody) {
   return /\breturn\b/.test(live);
 }
 
-function handleProviderPrepareChecksHostMemoryPressure(providerPrepareGo) {
+function handleProviderPrepareChecksHostMemoryPressure(
+  providerPrepareGo,
+  memoryPressureGo,
+) {
   const fn = readGoFnBlock(providerPrepareGo, "handleProviderPrepare");
   if (!fn) return false;
   const liveFn = stripDeadFalseBranches(fn);
   const spawnIdx = liveFn.search(/\bgo\s+func\s*\(|\brunProviderPrepare\s*\(/);
   const preSpawn = spawnIdx >= 0 ? liveFn.slice(0, spawnIdx) : liveFn;
 
+  // If handleProviderPrepare delegates to CurrentHostMemoryPressure(), verify memory_pressure.go
+  // actually reads d.lastHostMemoryPressure.Load() (not a constant "normal" stub).
+  const usesCurrentMethod = /\bCurrentHostMemoryPressure\s*\(\s*\)/.test(
+    preSpawn,
+  );
+  if (usesCurrentMethod) {
+    const curFn = readGoFnBlock(memoryPressureGo, "CurrentHostMemoryPressure");
+    const liveCur = curFn ? stripDeadFalseBranches(curFn) : "";
+    if (!/\blastHostMemoryPressure\.Load\s*\(\s*\)/.test(liveCur)) {
+      return false;
+    }
+  }
+
   const pressureVars = new Set();
   for (const m of preSpawn.matchAll(
-    /(?:^|[\n;{])[ \t]*(?:(?:[A-Za-z_]\w*|_)\s*,\s*)*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*[^\n;{}]*\b(?:lastHostMemoryPressure\.Load|sampleHostMemorySnapshot)\s*\(/gm,
+    /(?:^|[\n;{])[ \t]*(?:(?:[A-Za-z_]\w*|_)\s*,\s*)*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*[^\n;{}]*\b(?:lastHostMemoryPressure\.Load|CurrentHostMemoryPressure|sampleHostMemorySnapshot)\s*\(/gm,
   )) {
     pressureVars.add(m[1]);
   }
@@ -163,16 +180,39 @@ function resumeInnerGatesReadyOnOption(
   return false;
 }
 
-function deferredBackendUpgradeAvoidsDoubleReload(localServerTs, wiringTs) {
+function windowManagerHonorsDeferBackendNavigation(windowManagerTs) {
+  const setServerFn = readTsMethodBlock(windowManagerTs, "setServer");
+  const liveSetServer = setServerFn ? stripDeadFalseBranches(setServerFn) : "";
+  const navIdx = liveSetServer.search(/\bthis\.#navigateToServer\s*\(/);
+  if (navIdx < 0) return false;
+  const beforeNav = liveSetServer.slice(0, navIdx);
+  const defersServerLoad =
+    /\bif\s*\(\s*this\.deferBackendNavigation\?\.\s*\([^)]*\)\s*\)\s*(?:\{[^}]*)?\breturn\s+true\b/.test(
+      beforeNav,
+    );
+  const loadLocalFn = readTsMethodBlock(windowManagerTs, "#loadLocal");
+  const liveLoadLocal = loadLocalFn ? stripDeadFalseBranches(loadLocalFn) : "";
+  const defersLocalShell =
+    Boolean(liveLoadLocal) &&
+    /\bif\s*\(\s*this\.deferBackendNavigation\b[^)]*mode\s*!==?\s*["']failed["']\s*\)\s*(?:\{[^}]*)?\breturn\b/.test(
+      liveLoadLocal,
+    );
+  return defersServerLoad && defersLocalShell;
+}
+
+function deferredBackendUpgradeAvoidsDoubleReload(
+  localServerTs,
+  wiringTs,
+  windowManagerTs,
+) {
   const applyFn = readTsMethodBlock(
     localServerTs,
     "applyDeferredSourceUpgrade",
   );
   const resumeInnerFn = readTsMethodBlock(localServerTs, "#resumeInner");
-  const coordFn = extractTsFnG55(
-    wiringTs,
-    "createDeferredBackgroundUpgradeCoordinator",
-  );
+  const coordFn =
+    extractTsFnG55(wiringTs, "createDesktopDeferredUpgradeCoordinator") ||
+    extractTsFnG55(wiringTs, "createDeferredBackgroundUpgradeCoordinator");
   if (!applyFn || !resumeInnerFn || !coordFn) return false;
 
   const liveApply = stripDeadFalseBranches(applyFn);
@@ -192,13 +232,43 @@ function deferredBackendUpgradeAvoidsDoubleReload(localServerTs, wiringTs) {
   if (!onSwitchBody) return false;
   const liveOnSwitch = stripDeadFalseBranches(onSwitchBody);
 
-  // Path A: onSwitchCompleted no longer fires bare reloadIgnoringCache() unconditionally on backend switch.
-  const onSwitchReloads = /\.\s*reloadIgnoringCache\s*\(/.test(liveOnSwitch);
+  // Path A (PR #1624 architecture): wiring installs windows.deferBackendNavigation around
+  // applyDeferredSourceUpgrade (cleaned up in finally), window-manager honors it, and
+  // reloadForBackendUpgrade executes at most one reload/loadServer (early return after reloadIgnoringCache).
+  const installsDeferHook =
+    /\bwindows\.deferBackendNavigation\s*=\s*\(/.test(liveCoord) &&
+    /["']resume_revived["']/.test(liveCoord) &&
+    /["']resume_ready["']/.test(liveCoord) &&
+    /\bfinally\s*\{[^}]*\bwindows\.deferBackendNavigation\s*=\s*undefined\b/.test(
+      liveCoord,
+    );
+  const reloadHelperFn = extractTsFnG55(wiringTs, "reloadForBackendUpgrade");
+  const liveReloadHelper = reloadHelperFn
+    ? stripDeadFalseBranches(reloadHelperFn)
+    : "";
+  const helperSingleReload =
+    Boolean(liveReloadHelper) &&
+    /\breloadIgnoringCache\s*\(\s*\)\s*;\s*return\s*;/.test(liveReloadHelper);
+  if (
+    installsDeferHook &&
+    windowManagerHonorsDeferBackendNavigation(windowManagerTs) &&
+    (/\breloadForBackendUpgrade\s*\(/.test(liveOnSwitch)
+      ? helperSingleReload
+      : true)
+  ) {
+    return true;
+  }
+
+  // Path B: onSwitchCompleted no longer triggers a second reload (no reloadIgnoringCache / reloadForBackendUpgrade).
+  const onSwitchReloads =
+    /\.\s*reloadIgnoringCache\s*\(|\breloadForBackendUpgrade\s*\(/.test(
+      liveOnSwitch,
+    );
   if (!onSwitchReloads) {
     return true;
   }
 
-  // Path B: applyDeferredSourceUpgrade suppresses #ready() navigation during deferred switch
+  // Path C: applyDeferredSourceUpgrade suppresses #ready() navigation during deferred switch
   // AND #resumeInner actively gates this.#ready(...) on that exact option.
   const suppressOpts = [
     { name: "skipReadyNavigation", valRe: /:\s*true\b/, expectedFalse: false },
@@ -223,22 +293,11 @@ function deferredBackendUpgradeAvoidsDoubleReload(localServerTs, wiringTs) {
     }
   }
 
-  // Path C: #resumeInner omits resume_revived navigation when allowDeferSourceUpdate === false.
-  const liveResumeInner = stripDeadFalseBranches(resumeInnerFn);
-  const readyMatch = /\bthis\.#ready\s*\(/.exec(liveResumeInner);
-  if (!readyMatch) return true;
-  if (
-    /\ballowDeferSourceUpdate\s*:\s*false\b/.test(liveApply) &&
-    resumeInnerGatesReadyOnOption(resumeInnerFn, "allowDeferSourceUpdate", true)
-  ) {
-    return true;
-  }
-
   return false;
 }
 
 /**
- * Guard 55 (#1621 + #1622, monotonic subset):
+ * Guard 55 (#1621 + #1622, monotonic subset — zero debt after PR #1624):
  * Tracks Daemon host-memory-pressure provider-prepare thrash prevention (#1621)
  * and Desktop deferred-upgrade single-reload coordination (#1622).
  */
@@ -250,8 +309,11 @@ export function checkDaemonMemoryPressureAndDesktopDeferredReloadBoundary(
   const rels = {
     providerPrepare:
       "apps/computer/local-daemon/internal/daemon/provider_prepare.go",
+    memoryPressure:
+      "apps/computer/local-daemon/internal/daemon/memory_pressure.go",
     localServer: "apps/desktop/src/main/local-server.ts",
     deferredWiring: "apps/desktop/src/main/deferred-upgrade-wiring.ts",
+    windowManager: "apps/desktop/src/main/window-manager.ts",
   };
   const { missing, loaded } = loadSourceFiles(repoRoot, guardId, rels);
   if (missing.length > 0) {
@@ -265,7 +327,12 @@ export function checkDaemonMemoryPressureAndDesktopDeferredReloadBoundary(
   }
 
   const observedGaps = [];
-  if (!handleProviderPrepareChecksHostMemoryPressure(loaded.providerPrepare)) {
+  if (
+    !handleProviderPrepareChecksHostMemoryPressure(
+      loaded.providerPrepare,
+      loaded.memoryPressure,
+    )
+  ) {
     observedGaps.push(
       "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
     );
@@ -274,6 +341,7 @@ export function checkDaemonMemoryPressureAndDesktopDeferredReloadBoundary(
     !deferredBackendUpgradeAvoidsDoubleReload(
       loaded.localServer,
       loaded.deferredWiring,
+      loaded.windowManager,
     )
   ) {
     observedGaps.push(
@@ -289,8 +357,8 @@ export function checkDaemonMemoryPressureAndDesktopDeferredReloadBoundary(
     observedGaps,
     allowedLegacyGaps: effectiveBaseline.daemon_desktop_stability_legacy_gaps,
     violationMessages: {
-      "daemon-memory-pressure:prepare-provider-skips-under-host-pressure": `[${guardId}] handleProviderPrepare (${rels.providerPrepare}) must check host memory pressure (warning/critical) and return early before spawning runProviderPrepare to prevent 20s prepare->evict thrashing (#1621).`,
-      "desktop-deferred-upgrade:single-reload-without-double-navigation": `[${guardId}] Deferred backend upgrade (${rels.localServer} + ${rels.deferredWiring}) must perform at most one navigation/reload instead of firing both resume_revived loadURL and onSwitchCompleted reloadIgnoringCache (#1622).`,
+      "daemon-memory-pressure:prepare-provider-skips-under-host-pressure": `[${guardId}] handleProviderPrepare (${rels.providerPrepare}) must check live host memory pressure (CurrentHostMemoryPressure -> lastHostMemoryPressure.Load) and return early before spawning runProviderPrepare to prevent 20s prepare->evict thrashing (#1621).`,
+      "desktop-deferred-upgrade:single-reload-without-double-navigation": `[${guardId}] Deferred backend upgrade (${rels.deferredWiring} + ${rels.windowManager} + ${rels.localServer}) must perform at most one navigation/reload instead of firing both resume_revived loadURL and reloadIgnoringCache (#1622).`,
     },
     ratchetReason: (gap) =>
       `Daemon/Desktop stability gap "${gap}" is now fixed; tighten daemon_desktop_stability_legacy_gaps in ratchet-baselines.json (#1621/#1622).`,

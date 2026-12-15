@@ -16,8 +16,11 @@ const REPO_ROOT = path.resolve(
 const G55_FILES = {
   providerPrepare:
     "apps/computer/local-daemon/internal/daemon/provider_prepare.go",
+  memoryPressure:
+    "apps/computer/local-daemon/internal/daemon/memory_pressure.go",
   localServer: "apps/desktop/src/main/local-server.ts",
   deferredWiring: "apps/desktop/src/main/deferred-upgrade-wiring.ts",
+  windowManager: "apps/desktop/src/main/window-manager.ts",
 };
 
 const ALL_G55_GAPS = [
@@ -51,7 +54,8 @@ function makeHardenedG55Fixture(overrides = {}) {
   return {
     [G55_FILES.providerPrepare]: `package daemon
 func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) error {
-  if p := d.lastHostMemoryPressure.Load(); p != "normal" {
+  pressure := strings.ToLower(strings.TrimSpace(d.CurrentHostMemoryPressure()))
+  if pressure != "" && pressure != "normal" {
     return d.sendProviderPrepared(ctx, stream, cmd, "id", "not_eligible", "host memory pressure", 0)
   }
   go func() {
@@ -60,46 +64,79 @@ func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) 
   return nil
 }
 `,
+    [G55_FILES.memoryPressure]: `package daemon
+func (d *Daemon) CurrentHostMemoryPressure() string {
+  if v, ok := d.lastHostMemoryPressure.Load().(string); ok && v != "" {
+    return v
+  }
+  return "normal"
+}
+`,
     [G55_FILES.localServer]: `class LocalServer {
   applyDeferredSourceUpgrade(): Promise<void> {
     return executeDeferredSourceUpgrade({
-      runResume: (rec) =>
-        this.#resume(rec, this.#abort.signal, {
-          allowDeferSourceUpdate: false,
-          skipReadyNavigation: true,
-          rethrowOnError: true,
-        }),
+      runResume: (rec) => this.#resume(rec, this.#abort.signal, {}),
     });
   }
   async #resumeInner(record: any, signal: any, options?: any): Promise<void> {
-    if (!options?.skipReadyNavigation) {
-      this.#ready(origin, record.origin, "resume_revived");
-    }
+    this.#ready(origin, record.origin, "resume_revived");
   }
 }
 `,
-    [G55_FILES.deferredWiring]: `export function createDeferredBackgroundUpgradeCoordinator(options: any) {
+    [G55_FILES.deferredWiring]: `async function reloadForBackendUpgrade(windows: any, origin: string) {
+  const contents = windows.webContents();
+  if (sameOrigin(contents.getURL(), origin)) {
+    contents.reloadIgnoringCache();
+    return;
+  }
+  windows.loadServer("resume_revived");
+}
+export function createDesktopDeferredUpgradeCoordinator(options: any) {
+  const { windows } = options;
+  let backendOrigin: string | undefined;
   return new DeferredBackgroundUpgradeCoordinator({
-    applyDeferredBackendUpgrade: () =>
-      options.localServer.applyDeferredSourceUpgrade(),
+    applyDeferredBackendUpgrade: async () => {
+      windows.deferBackendNavigation = (origin: string, reason: string) => {
+        if (reason !== "resume_ready" && reason !== "resume_revived" && reason !== "port_moved") return false;
+        backendOrigin = origin;
+        return true;
+      };
+      try {
+        await options.localServer.applyDeferredSourceUpgrade();
+      } finally {
+        windows.deferBackendNavigation = undefined;
+      }
+    },
     onSwitchCompleted: async ({ components }: { components: string[] }) => {
-      if (components.includes("backend")) {
-        options.windows.webContents()?.reloadIgnoringCache();
+      if (components.includes("backend") && backendOrigin) {
+        await reloadForBackendUpgrade(windows, backendOrigin);
       }
     },
   });
+}
+`,
+    [G55_FILES.windowManager]: `class WindowManager {
+  setServer(value: string): boolean {
+    if (this.deferBackendNavigation?.(serverUrl, reason)) return true;
+    this.#navigateToServer(serverUrl, navigation);
+    return true;
+  }
+  #loadLocal(mode: "updating" | "starting" | "failed", value: string): void {
+    if (this.deferBackendNavigation && mode !== "failed") return;
+  }
 }
 `,
     ...overrides,
   };
 }
 
-describe("Guard 55 live repository checks (#1621/#1622)", () => {
-  test("passes live repo with current monotonic baseline and zero premature ratchet-downs", () => {
+describe("Guard 55 live repository checks (#1621/#1622 zero-debt lock)", () => {
+  test("passes live repo at zero debt after PR #1624 with zero ratchet-downs", () => {
     const res = checkGuard55(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.deepEqual(res.measured.observedGaps, ALL_G55_GAPS);
+    assert.deepEqual(res.measured.observedGaps, []);
     assert.equal(res.ratchetDownCandidates.length, 0);
+    assert.equal(res.measured.checkedFiles.length, 5);
   });
 
   test("standalone CLI exits 0 and emits structured JSON", () => {
@@ -119,7 +156,7 @@ describe("Guard 55 live repository checks (#1621/#1622)", () => {
 });
 
 describe("Guard 55 positive controls and isolated spoof proofs (#1621/#1622)", () => {
-  test("hardened fixture clears both gaps and emits 2 ratchet-down candidates", () => {
+  test("hardened fixture clears both gaps and emits 2 ratchet-down candidates against legacy baseline", () => {
     withTempRepo(makeHardenedG55Fixture(), (dir) => {
       const zeroRes = checkGuard55(dir, EMPTY_BASELINE);
       assert.equal(zeroRes.ok, true, zeroRes.violations.join("\n"));
@@ -131,95 +168,23 @@ describe("Guard 55 positive controls and isolated spoof proofs (#1621/#1622)", (
     });
   });
 
-  test("accepts #1621 helper-based pressure check and #1622 wiring-side single-reload removal", () => {
-    withTempRepo(
-      makeHardenedG55Fixture({
-        [G55_FILES.providerPrepare]: `package daemon
-func (d *Daemon) isHostMemoryPressured() bool {
-  return d.lastHostMemoryPressure.Load() != "normal"
-}
-func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) error {
-  if d.isHostMemoryPressured() {
-    return d.sendProviderPrepared(ctx, stream, cmd, "id", "not_eligible", "pressure", 0)
-  }
-  go func() {
-    d.runProviderPrepare(ctx, stream, cmd)
-  }()
-  return nil
-}
-`,
-        [G55_FILES.localServer]: `class LocalServer {
-  applyDeferredSourceUpgrade(): Promise<void> {
-    return executeDeferredSourceUpgrade({
-      runResume: (rec) =>
-        this.#resume(rec, this.#abort.signal, {
-          allowDeferSourceUpdate: false,
-          rethrowOnError: true,
-        }),
-    });
-  }
-  async #resumeInner(record: any, signal: any, options?: any): Promise<void> {
-    this.#ready(origin, record.origin, "resume_revived");
-  }
-}
-`,
-        [G55_FILES.deferredWiring]: `export function createDeferredBackgroundUpgradeCoordinator(options: any) {
-  return new DeferredBackgroundUpgradeCoordinator({
-    applyDeferredBackendUpgrade: () =>
-      options.localServer.applyDeferredSourceUpgrade(),
-    onSwitchCompleted: async () => {
-      options.updater.requestDeferredCleanup();
-    },
-  });
-}
-`,
-      }),
-      (dir) => {
-        const res = checkGuard55(dir, EMPTY_BASELINE);
-        assert.equal(res.ok, true, res.violations.join("\n"));
-      },
-    );
-  });
-
   const spoofCases = [
+    [
+      "#1621 CurrentHostMemoryPressure stubbed to return normal",
+      {
+        [G55_FILES.memoryPressure]: `package daemon
+func (d *Daemon) CurrentHostMemoryPressure() string { return "normal" }
+`,
+      },
+      "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
+    ],
     [
       "#1621 dead-branch pressure guard (1 + 1 == 3)",
       {
         [G55_FILES.providerPrepare]: `package daemon
 func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) error {
   if 1 + 1 == 3 {
-    if d.lastHostMemoryPressure.Load() != "normal" {
-      return nil
-    }
-  }
-  go func() { d.runProviderPrepare(ctx, stream, cmd) }()
-  return nil
-}
-`,
-      },
-      "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
-    ],
-    [
-      "#1621 discarded lastHostMemoryPressure read",
-      {
-        [G55_FILES.providerPrepare]: `package daemon
-func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) error {
-  _ = d.lastHostMemoryPressure.Load()
-  go func() { d.runProviderPrepare(ctx, stream, cmd) }()
-  return nil
-}
-`,
-      },
-      "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
-    ],
-    [
-      "#1621 stub helper returning false",
-      {
-        [G55_FILES.providerPrepare]: `package daemon
-func (d *Daemon) isHostMemoryPressured() bool { return false }
-func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) error {
-  if d.isHostMemoryPressured() {
-    return nil
+    if d.CurrentHostMemoryPressure() != "normal" { return nil }
   }
   go func() { d.runProviderPrepare(ctx, stream, cmd) }()
   return nil
@@ -234,9 +199,7 @@ func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) 
         [G55_FILES.providerPrepare]: `package daemon
 func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) error {
   go func() { d.runProviderPrepare(ctx, stream, cmd) }()
-  if d.lastHostMemoryPressure.Load() != "normal" {
-    return nil
-  }
+  if d.CurrentHostMemoryPressure() != "normal" { return nil }
   return nil
 }
 `,
@@ -244,20 +207,15 @@ func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) 
       "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
     ],
     [
-      "#1622 skipReadyNavigation flag passed but ignored by #resumeInner",
+      "#1622 window-manager drops deferBackendNavigation guard in setServer",
       {
-        [G55_FILES.localServer]: `class LocalServer {
-  applyDeferredSourceUpgrade(): Promise<void> {
-    return executeDeferredSourceUpgrade({
-      runResume: (rec) =>
-        this.#resume(rec, this.#abort.signal, {
-          skipReadyNavigation: true,
-        }),
-    });
+        [G55_FILES.windowManager]: `class WindowManager {
+  setServer(value: string): boolean {
+    this.#navigateToServer(serverUrl, navigation);
+    return true;
   }
-  async #resumeInner(record: any, signal: any, options?: any): Promise<void> {
-    void options?.skipReadyNavigation;
-    this.#ready(origin, record.origin, "resume_revived");
+  #loadLocal(mode: "updating" | "starting" | "failed", value: string): void {
+    if (this.deferBackendNavigation && mode !== "failed") return;
   }
 }
 `,
@@ -265,34 +223,36 @@ func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) 
       "desktop-deferred-upgrade:single-reload-without-double-navigation",
     ],
     [
-      "#1622 inverted polarity if (options?.skipReadyNavigation) in #resumeInner",
+      "#1622 reloadForBackendUpgrade drops early return after reloadIgnoringCache",
       {
-        [G55_FILES.localServer]: `class LocalServer {
-  applyDeferredSourceUpgrade(): Promise<void> {
-    return executeDeferredSourceUpgrade({
-      runResume: (rec) =>
-        this.#resume(rec, this.#abort.signal, {
-          skipReadyNavigation: true,
-        }),
-    });
-  }
-  async #resumeInner(record: any, signal: any, options?: any): Promise<void> {
-    if (options?.skipReadyNavigation) {
-      this.#ready(origin, record.origin, "resume_revived");
-    }
-  }
-}
-`,
+        [G55_FILES.deferredWiring]: makeHardenedG55Fixture()[
+          G55_FILES.deferredWiring
+        ].replace(
+          "contents.reloadIgnoringCache();\n    return;",
+          "contents.reloadIgnoringCache();",
+        ),
+      },
+      "desktop-deferred-upgrade:single-reload-without-double-navigation",
+    ],
+    [
+      "#1622 wiring drops windows.deferBackendNavigation hook around applyDeferredSourceUpgrade",
+      {
+        [G55_FILES.deferredWiring]: makeHardenedG55Fixture()[
+          G55_FILES.deferredWiring
+        ].replace(
+          "windows.deferBackendNavigation = (origin: string, reason: string) => {",
+          "const _unused = (origin: string, reason: string) => {",
+        ),
       },
       "desktop-deferred-upgrade:single-reload-without-double-navigation",
     ],
   ];
 
   for (const [label, overrides, expectedGap] of spoofCases) {
-    test(`rejects spoof: ${label}`, () => {
+    test(`rejects regression/spoof: ${label}`, () => {
       withTempRepo(makeHardenedG55Fixture(overrides), (dir) => {
         const res = checkGuard55(dir, EMPTY_BASELINE);
-        assert.equal(res.ok, false, `expected failure for spoof: ${label}`);
+        assert.equal(res.ok, false, `expected failure for: ${label}`);
         assert.deepEqual(res.measured.observedGaps, [expectedGap]);
       });
     });
