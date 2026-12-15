@@ -100,7 +100,7 @@ func activeEnterpriseMembershipSQL(regAlias string) string {
  SELECT 1 FROM local_computers lc
  JOIN enterprise_memberships em
    ON em.tenant_id=lc.owner_tenant_id AND em.actor_id=lc.owner_actor_id
- WHERE lc.id=` + regAlias + `.computer_id
+ WHERE lc.computer_id=` + regAlias + `.computer_id
    AND lc.owner_tenant_id=` + regAlias + `.tenant_id
    AND em.status<>'active'
 )`

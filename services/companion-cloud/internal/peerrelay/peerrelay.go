@@ -443,21 +443,25 @@ func (s *Service) BindHost(ctx context.Context, userID, hostID, publicKeyB64, ch
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	return s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		res, insErr := tx.Exec(ctx,
+			`INSERT INTO peer_hosts (host_id, owner_user_id, public_key, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (host_id) DO NOTHING`,
+			hostID, userID, publicKeyB64, nowStr, nowStr,
+		)
+		if insErr != nil {
+			return insErr
+		}
+		if rows, err := res.RowsAffected(); err == nil && rows > 0 {
+			return nil
+		}
 		var existingOwner, existingPub string
 		err := tx.QueryRow(ctx,
 			`SELECT owner_user_id, public_key FROM peer_hosts WHERE host_id = ?`+tx.ForUpdateSuffix(),
 			hostID,
 		).Scan(&existingOwner, &existingPub)
 		if err != nil {
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			_, insErr := tx.Exec(ctx,
-				`INSERT INTO peer_hosts (host_id, owner_user_id, public_key, created_at, updated_at)
-				 VALUES (?, ?, ?, ?, ?)`,
-				hostID, userID, publicKeyB64, nowStr, nowStr,
-			)
-			return insErr
+			return err
 		}
 		if existingOwner != userID {
 			return ErrHostOwnedByOther
