@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 
+import { clearAllActionHomeLocalState } from "@/features/action-home/action-home-mute-store";
 import { resetBotFmSession } from "@/features/bot-fm/store";
 import { clearAllRecentDocuments } from "@/features/library/recent-documents-storage";
 import { clearLastModelsComputer } from "@/features/local-models/last-models-computer";
@@ -27,6 +28,7 @@ export function clearLocalAuthenticatedStorage() {
   clearAllChatNoticeDismissals();
   clearAllWikiRefreshDismissals();
   clearAllTeachTaskStorage();
+  clearAllActionHomeLocalState();
 }
 
 export function clearLocalAuthenticatedState(queryClient: QueryClient) {

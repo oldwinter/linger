@@ -38,6 +38,11 @@ const LazyHelperMessageSelectionControl = lazy(async () => ({
   default: (await import("@/features/helpers/helper-selection-control"))
     .HelperMessageSelectionControl,
 }));
+const LazySimpleChatActionStrip = lazy(() =>
+  import("@/features/action-home/action-home-hosts").then((mod) => ({
+    default: mod.SimpleChatActionStrip,
+  })),
+);
 
 export function RoomChatImpl() {
   const t = useT();
@@ -156,6 +161,17 @@ export function RoomChatImpl() {
         testId="room-chat-file-drop-target"
         title={t(composerMessages.dropFilesTitle)}
       >
+        {mode?.simple &&
+        !initialChat &&
+        !room.archived_at &&
+        !room.channel &&
+        !room.side_chat_of_room_id &&
+        room.kind === "direct" &&
+        room.direct_peer?.kind === "agent" ? (
+          <Suspense fallback={null}>
+            <LazySimpleChatActionStrip tenantId={tenantId} />
+          </Suspense>
+        ) : null}
         <div className={initialChat ? "hidden" : "contents"}>
           <RoomChatTimelineSection
             actions={actions}

@@ -1,0 +1,147 @@
+actionHomeFeed:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [ActionHome]
+    operationId: getActionHomeFeed
+    summary: Aggregate actionable verb cards across Needs You, Look Around, external connectors, and due follow-ups.
+    parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+    responses:
+      "200":
+        description: Unified Action Home feed and active mute preferences for the signed-in Human.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/action-home.yaml#/components/schemas/ActionHomeFeedResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+actionHomeMutes:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [ActionHome]
+    operationId: listActionHomeMutes
+    summary: List persisted proactive category mute rules for the signed-in Human.
+    responses:
+      "200":
+        description: Active mute preferences.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/action-home.yaml#/components/schemas/ActionHomeMuteListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [ActionHome]
+    operationId: createActionHomeMute
+    summary: Persist a "don't remind me about this type" preference for proactive Action Home suggestions.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/action-home.yaml#/components/schemas/ActionHomeMuteCreateRequest"
+    responses:
+      "200":
+        description: Persisted mute preference and updated list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/action-home.yaml#/components/schemas/ActionHomeMuteCreateResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+actionHomeMuteByKey:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: ruleKey
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: "^[a-z0-9_.-]{1,120}$"
+  delete:
+    tags: [ActionHome]
+    operationId: deleteActionHomeMute
+    summary: Remove a proactive Action Home mute preference so reminders of this type resume.
+    responses:
+      "200":
+        description: Updated mute list after unmuting the category.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/action-home.yaml#/components/schemas/ActionHomeMuteListResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+actionHomeTrackingItemAct:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: trackingItemId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [ActionHome]
+    operationId: actOnActionHomeTrackingItem
+    summary: Complete, reschedule, or reopen a personal due tracking item directly from Action Home.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/action-home.yaml#/components/schemas/ActionHomeTrackingActionRequest"
+    responses:
+      "200":
+        description: Updated tracking item state and revision.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/action-home.yaml#/components/schemas/ActionHomeTrackingActionResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"

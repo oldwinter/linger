@@ -1,0 +1,416 @@
+package actionhome
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/needsyouinbox"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+func TestBuildFeedAggregatesAllFourSourcesAndAppliesMutes(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	svc := New(Config{
+		StorageRoot: filepath.Join(t.TempDir(), "mutes"),
+		Now:         func() time.Time { return fixedNow },
+	})
+	owner := Owner{TenantID: "ten_1", ActorID: "act_human_1"}
+
+	emailCardJSON, err := json.Marshal(httpapi.DecisionRequestedMessageCard{
+		CardType:   "personal_notice",
+		Intent:     "decision_requested",
+		Version:    2,
+		DecisionId: "dec_email_1",
+		Kind:       httpapi.DecisionKindConnectorWrite,
+		Title:      "Send Q4 recap email to Sarah",
+		Status:     httpapi.DecisionStatusPending,
+		Requester:  httpapi.MessageCardActorRef{Id: "act_agent", DisplayName: "Another Me"},
+		ConnectorWrite: &httpapi.ConnectorWriteDecisionView{
+			App:     "gmail",
+			Account: "alex@example.com",
+			Kind:    httpapi.ConnectorConfirmationKindMessage,
+			Title:   "Send Q4 recap email to Sarah",
+			Message: &httpapi.ConnectorConfirmationMessage{
+				Subject: optionalString("Q4 recap"),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal email card: %v", err)
+	}
+	cliCardJSON, err := json.Marshal(httpapi.DecisionRequestedMessageCard{
+		CardType:   "personal_notice",
+		Intent:     "decision_requested",
+		Version:    1,
+		DecisionId: "dec_cli_1",
+		Kind:       httpapi.DecisionKindCliActionConfirmation,
+		Title:      "Confirm high-risk settings change",
+		Status:     httpapi.DecisionStatusPending,
+		Requester:  httpapi.MessageCardActorRef{Id: "act_agent", DisplayName: "Helper"},
+	})
+	if err != nil {
+		t.Fatalf("marshal cli card: %v", err)
+	}
+
+	originRoom := "Personal Desk"
+	dueSoon := fixedNow.Add(2 * time.Hour)
+	overdueAt := fixedNow.Add(-1 * time.Hour)
+
+	sources := SourcesInput{
+		NeedsYou: needsyouinbox.Inbox{
+			Decisions: []needsyouinbox.DecisionItem{
+				{
+					DecisionID: "dec_email_1",
+					MessageID:  "msg_1",
+					RoomID:     "room_1",
+					RoomName:   "Another Me",
+					CreatedAt:  fixedNow.Add(-10 * time.Minute),
+					CardJSON:   emailCardJSON,
+				},
+				{
+					DecisionID: "dec_cli_1",
+					MessageID:  "msg_2",
+					RoomID:     "room_1",
+					RoomName:   "Another Me",
+					CreatedAt:  fixedNow.Add(-5 * time.Minute),
+					CardJSON:   cliCardJSON,
+				},
+			},
+			DueTrackingItems: []needsyouinbox.TrackingItemEntry{
+				{
+					ID:        "trk_meeting_1",
+					Kind:      "meeting",
+					Content:   "Prepare slide deck for customer sync",
+					DueAt:     overdueAt,
+					Overdue:   true,
+					SourceRef: "meeting:1",
+					CreatedAt: fixedNow.Add(-24 * time.Hour),
+					UpdatedAt: fixedNow.Add(-2 * time.Hour),
+				},
+			},
+		},
+		LookAroundItems: []lookaround.HumanOpenSuggestion{
+			{
+				AgentDisplayName: "Another Me",
+				Suggestion: httpapi.AgentLookAroundSuggestion{
+					Id:           "sug_1",
+					AgentActorId: "act_agent",
+					Title:        "Organize scattered notes in /Users/alex/Documents/notes.md",
+					Category:     httpapi.LookAroundSuggestionCategoryCodeHealth,
+					Priority:     httpapi.LookAroundSuggestionPriorityMedium,
+					UpdatedAt:    fixedNow.Add(-30 * time.Minute),
+				},
+			},
+			{
+				AgentDisplayName: "Helper",
+				Suggestion: httpapi.AgentLookAroundSuggestion{
+					Id:           "sug_2",
+					AgentActorId: "act_helper",
+					Title:        "Automate weekly inbox summary",
+					Category:     httpapi.LookAroundSuggestionCategoryGeneral,
+					Priority:     httpapi.LookAroundSuggestionPriorityLow,
+					UpdatedAt:    fixedNow.Add(-40 * time.Minute),
+				},
+			},
+		},
+		ExternalApps: []externalsource.ExternalApp{
+			{Key: "gmail", DisplayName: "Gmail", SupportsReauthorization: true},
+		},
+		ExternalConnections: []externalsource.Connection{
+			{
+				ID:            "conn_1",
+				Provider:      "gmail",
+				Status:        "expired",
+				IdentityLabel: "alex@example.com",
+				Revision:      3,
+				UpdatedAt:     fixedNow.Add(-15 * time.Minute),
+			},
+			{
+				ID:              "conn_dup",
+				Provider:        "slack",
+				Status:          "failed",
+				StatusErrorCode: "duplicate_remote_principal",
+				Revision:        1,
+				UpdatedAt:       fixedNow,
+			},
+		},
+		TrackingItems: []reminder.TrackingItem{
+			{
+				ID:        "trk_meeting_1",
+				Status:    "open",
+				Revision:  4,
+				UpdatedAt: fixedNow.Add(-2 * time.Hour),
+				TrackingFields: reminder.TrackingFields{
+					Kind:      "meeting",
+					Content:   "Prepare slide deck for customer sync",
+					DueAt:     &overdueAt,
+					SourceRef: "meeting:1",
+				},
+			},
+			{
+				ID:        "trk_todo_2",
+				Status:    "open",
+				Revision:  2,
+				UpdatedAt: fixedNow.Add(-1 * time.Hour),
+				TrackingFields: reminder.TrackingFields{
+					Kind:      "todo",
+					Content:   "Confirm travel receipt",
+					DueAt:     &dueSoon,
+					SourceRef: "chat:2",
+				},
+			},
+		},
+		WorkItems: []workitem.Item{
+			{
+				ID:             "wi_1",
+				Number:         12,
+				Version:        3,
+				Title:          "Wrap up weekly review notes",
+				State:          "in_progress",
+				Priority:       "medium",
+				OriginRoomName: &originRoom,
+				Assignees:      []workitem.Assignment{{Actor: workitem.Actor{ID: owner.ActorID}}},
+				UpdatedAt:      fixedNow.Add(-20 * time.Minute),
+			},
+		},
+	}
+
+	feed, err := svc.BuildFeed(owner, sources, 20)
+	if err != nil {
+		t.Fatalf("BuildFeed: %v", err)
+	}
+	if feed.Counts.Total != 8 {
+		t.Fatalf("total=%d want 8 (counts=%+v)", feed.Counts.Total, feed.Counts)
+	}
+	if feed.Counts.NeedsYou != 2 || feed.Counts.LookAround != 2 || feed.Counts.ConnectorAlert != 1 || feed.Counts.DueFollowup != 3 {
+		t.Fatalf("unexpected source counts: %+v", feed.Counts)
+	}
+
+	byID := map[string]httpapi.ActionHomeItem{}
+	for _, item := range feed.Items {
+		byID[item.Id] = item
+	}
+
+	// Email connector_write maps to send_draft and can_quick_approve=true.
+	emailItem := byID["decision:dec_email_1"]
+	if emailItem.VerbKind != httpapi.ActionHomeVerbKindSendDraft || emailItem.Decision == nil || !emailItem.Decision.CanQuickApprove || emailItem.CanMute {
+		t.Fatalf("unexpected email decision item: %+v", emailItem)
+	}
+
+	// High-risk CLI confirmation never enables 1-click quick approve.
+	cliItem := byID["decision:dec_cli_1"]
+	if cliItem.VerbKind != httpapi.ActionHomeVerbKindReview || cliItem.Decision == nil || cliItem.Decision.CanQuickApprove {
+		t.Fatalf("cli confirmation must require review, got: %+v", cliItem)
+	}
+
+	// Look Around local path sanitized, category mapped to organize/new_automation.
+	laOrganize := byID["look_around:sug_1"]
+	if laOrganize.VerbKind != httpapi.ActionHomeVerbKindOrganize {
+		t.Fatalf("code_health verb=%s want organize", laOrganize.VerbKind)
+	}
+	if laOrganize.Fact != "Organize scattered notes in local file" {
+		t.Fatalf("expected local path redaction, got %q", laOrganize.Fact)
+	}
+	laAuto := byID["look_around:sug_2"]
+	if laAuto.VerbKind != httpapi.ActionHomeVerbKindNewAutomation {
+		t.Fatalf("general verb=%s want new_automation", laAuto.VerbKind)
+	}
+
+	// Connector alert excludes duplicate_remote_principal and carries reauth support.
+	connItem := byID["connector:conn_1"]
+	if connItem.VerbKind != httpapi.ActionHomeVerbKindReconnect || connItem.Connector == nil || !connItem.Connector.SupportsReauthorization {
+		t.Fatalf("unexpected connector item: %+v", connItem)
+	}
+	if _, exists := byID["connector:conn_dup"]; exists {
+		t.Fatalf("duplicate_remote_principal connection must be excluded")
+	}
+
+	// Meeting tracking item enriches revision from full list and picks update_schedule.
+	meetingItem := byID["tracking:trk_meeting_1"]
+	if meetingItem.VerbKind != httpapi.ActionHomeVerbKindUpdateSchedule || meetingItem.TrackingItem == nil || meetingItem.TrackingItem.Revision != 4 {
+		t.Fatalf("unexpected meeting tracking item: %+v", meetingItem)
+	}
+
+	// Todo tracking item picks archive_done.
+	todoItem := byID["tracking:trk_todo_2"]
+	if todoItem.VerbKind != httpapi.ActionHomeVerbKindArchiveDone {
+		t.Fatalf("unexpected todo tracking item: %+v", todoItem)
+	}
+
+	// Persist a mute rule for look_around.code_health and verify persistence across service reload.
+	_, rules, err := svc.UpsertMute(owner, httpapi.ActionHomeMuteCreateRequest{
+		RuleKey:  "look_around.code_health",
+		Source:   httpapi.ActionHomeSourceLookAround,
+		Category: "code_health",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMute: %v", err)
+	}
+	if len(rules) != 1 {
+		t.Fatalf("expected 1 mute rule, got %d", len(rules))
+	}
+
+	reloaded := New(Config{
+		StorageRoot: svc.storageRoot,
+		Now:         func() time.Time { return fixedNow },
+	})
+	feedAfterMute, err := reloaded.BuildFeed(owner, sources, 20)
+	if err != nil {
+		t.Fatalf("BuildFeed after mute: %v", err)
+	}
+	if feedAfterMute.Counts.LookAround != 1 || feedAfterMute.Counts.Muted != 1 {
+		t.Fatalf("expected muted look_around.code_health to filter out sug_1, counts=%+v", feedAfterMute.Counts)
+	}
+	for _, item := range feedAfterMute.Items {
+		if item.Id == "look_around:sug_1" {
+			t.Fatalf("muted item look_around:sug_1 should be filtered out")
+		}
+	}
+
+	// Unmute and confirm sug_1 returns.
+	afterDelete, err := reloaded.DeleteMute(owner, "look_around.code_health")
+	if err != nil {
+		t.Fatalf("DeleteMute: %v", err)
+	}
+	if len(afterDelete) != 0 {
+		t.Fatalf("expected 0 mute rules after delete, got %d", len(afterDelete))
+	}
+	feedAfterUnmute, err := reloaded.BuildFeed(owner, sources, 20)
+	if err != nil {
+		t.Fatalf("BuildFeed after unmute: %v", err)
+	}
+	if feedAfterUnmute.Counts.LookAround != 2 || feedAfterUnmute.Counts.Muted != 0 {
+		t.Fatalf("expected unmuted item to return, counts=%+v", feedAfterUnmute.Counts)
+	}
+}
+
+type fakeTrackingBackend struct {
+	items map[string]reminder.TrackingItem
+}
+
+func (f *fakeTrackingBackend) List(_ context.Context, _ reminder.TrackingOwner, _ string, _ int, _ bool) (reminder.TrackingPage, error) {
+	out := make([]reminder.TrackingItem, 0, len(f.items))
+	for _, item := range f.items {
+		out = append(out, item)
+	}
+	return reminder.TrackingPage{Items: out}, nil
+}
+
+func (f *fakeTrackingBackend) Done(_ context.Context, _ reminder.TrackingOwner, version reminder.TrackingVersion) (reminder.TrackingItem, error) {
+	item, ok := f.items[version.ID]
+	if !ok || item.Revision != version.ExpectedRevision {
+		return reminder.TrackingItem{}, reminder.ErrTrackingNotFound
+	}
+	item.Status = "done"
+	item.Revision++
+	f.items[version.ID] = item
+	return item, nil
+}
+
+func (f *fakeTrackingBackend) Apply(_ context.Context, _ reminder.TrackingOwner, changes reminder.TrackingChanges) (reminder.TrackingResult, error) {
+	updated := make([]reminder.TrackingItem, 0, len(changes.Update))
+	for _, u := range changes.Update {
+		item, ok := f.items[u.ID]
+		if !ok || item.Revision != u.ExpectedRevision {
+			return reminder.TrackingResult{}, reminder.ErrTrackingConflict
+		}
+		item.TrackingFields = u.TrackingFields
+		item.Status = u.Status
+		item.Revision++
+		f.items[u.ID] = item
+		updated = append(updated, item)
+	}
+	return reminder.TrackingResult{Items: updated, Deleted: []string{}}, nil
+}
+
+func TestActOnTrackingItemCompleteRescheduleReopenAndConflict(t *testing.T) {
+	svc := New(Config{})
+	owner := Owner{TenantID: "ten_1", ActorID: "act_1"}
+	initialDue := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	backend := &fakeTrackingBackend{
+		items: map[string]reminder.TrackingItem{
+			"trk_1": {
+				ID:       "trk_1",
+				Status:   "open",
+				Revision: 1,
+				TrackingFields: reminder.TrackingFields{
+					Kind:      "todo",
+					Content:   "Reply to vendor quote",
+					DueAt:     &initialDue,
+					SourceRef: "chat:1",
+				},
+			},
+		},
+	}
+
+	// Complete.
+	doneResp, err := svc.ActOnTrackingItem(t.Context(), backend, owner, "trk_1", httpapi.ActionHomeTrackingActionRequest{
+		Action:           httpapi.ActionHomeTrackingActionKindComplete,
+		ExpectedRevision: 1,
+	})
+	if err != nil {
+		t.Fatalf("complete failed: %v", err)
+	}
+	if doneResp.Status != "done" || doneResp.Revision != 2 {
+		t.Fatalf("unexpected complete resp: %+v", doneResp)
+	}
+
+	// Stale revision reports ErrConflict.
+	_, err = svc.ActOnTrackingItem(t.Context(), backend, owner, "trk_1", httpapi.ActionHomeTrackingActionRequest{
+		Action:           httpapi.ActionHomeTrackingActionKindComplete,
+		ExpectedRevision: 1,
+	})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for stale revision, got %v", err)
+	}
+
+	// Reopen (undo complete).
+	reopenResp, err := svc.ActOnTrackingItem(t.Context(), backend, owner, "trk_1", httpapi.ActionHomeTrackingActionRequest{
+		Action:           httpapi.ActionHomeTrackingActionKindReopen,
+		ExpectedRevision: 2,
+	})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	if reopenResp.Status != "open" || reopenResp.Revision != 3 {
+		t.Fatalf("unexpected reopen resp: %+v", reopenResp)
+	}
+
+	// Reschedule.
+	tomorrow := initialDue.Add(24 * time.Hour)
+	reschedResp, err := svc.ActOnTrackingItem(t.Context(), backend, owner, "trk_1", httpapi.ActionHomeTrackingActionRequest{
+		Action:           httpapi.ActionHomeTrackingActionKindReschedule,
+		ExpectedRevision: 3,
+		DueAt:            &tomorrow,
+	})
+	if err != nil {
+		t.Fatalf("reschedule failed: %v", err)
+	}
+	if reschedResp.Revision != 4 || reschedResp.DueAt == nil || !reschedResp.DueAt.Equal(tomorrow) {
+		t.Fatalf("unexpected reschedule resp: %+v", reschedResp)
+	}
+}
+
+func TestMuteValidationRejectsInvalidKeysAndTraversal(t *testing.T) {
+	svc := New(Config{StorageRoot: filepath.Join(t.TempDir(), "mutes")})
+	owner := Owner{TenantID: "ten_1", ActorID: "act_1"}
+
+	if _, _, err := svc.UpsertMute(owner, httpapi.ActionHomeMuteCreateRequest{
+		RuleKey:  "../escape",
+		Source:   httpapi.ActionHomeSourceLookAround,
+		Category: "general",
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for traversal rule key, got %v", err)
+	}
+	if _, err := svc.DeleteMute(owner, "bad/key"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for slash rule key, got %v", err)
+	}
+}

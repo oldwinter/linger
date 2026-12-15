@@ -1675,6 +1675,41 @@ operations:
       - update
     server_action: update_account_profile
   - method: GET
+    path: /v0/tenants/{tenantId}/action-home
+    operation_id: getActionHomeFeed
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Action Home feed aggregation surface for Simple Mode Home, Briefing, and Live Center.
+  - method: GET
+    path: /v0/tenants/{tenantId}/action-home/mutes
+    operation_id: listActionHomeMutes
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Action Home proactive mute preference settings list.
+  - method: POST
+    path: /v0/tenants/{tenantId}/action-home/mutes
+    operation_id: createActionHomeMute
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Action Home proactive mute preference mutation.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/action-home/mutes/{ruleKey}
+    operation_id: deleteActionHomeMute
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Action Home proactive mute preference removal.
+  - method: POST
+    path: /v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act
+    operation_id: actOnActionHomeTrackingItem
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Action Home in-place tracking item completion, rescheduling, and undo action.
+  - method: GET
     path: /v0/tenants/{tenantId}/actors
     operation_id: listActors
     domain: tenants

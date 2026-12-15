@@ -91,6 +91,11 @@ const LazyWorldRadioStage = lazy(() =>
     default: mod.WorldRadioPage,
   })),
 );
+const LazyBriefingActionHomeBar = lazy(() =>
+  import("@/features/action-home/action-home-hosts").then((mod) => ({
+    default: mod.BriefingActionHomeBar,
+  })),
+);
 
 type PrimaryWorkspaceTab = "briefing" | "bot-fm" | "studio" | "world-radio";
 
@@ -955,6 +960,12 @@ function VoiceCompanionPageContent({
           )}
         </div>
       </header>
+
+      {tenantId && !isLoadingInitial ? (
+        <Suspense fallback={null}>
+          <LazyBriefingActionHomeBar tenantId={tenantId} />
+        </Suspense>
+      ) : null}
 
       {isLoadingInitial && effectiveTab !== "world-radio" ? (
         <div

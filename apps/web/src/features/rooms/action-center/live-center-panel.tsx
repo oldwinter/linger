@@ -138,6 +138,11 @@ const LazyLiveCenterCheckupStrip = lazy(() =>
     }),
   ),
 );
+const LazyLiveCenterActionHomeStrip = lazy(() =>
+  import("@/features/action-home/action-home-hosts").then((module) => ({
+    default: module.LiveCenterActionHomeStrip,
+  })),
+);
 
 const LazyWorkItemCreateDialog = lazy(() =>
   import("@/features/work-items/work-item-create-dialog").then((module) => ({
@@ -1230,6 +1235,14 @@ export function LiveCenterPanel({
               />
             ) : view === "all" ? (
               <div className="flex flex-col gap-3.5">
+                {canFetch && !filterActive ? (
+                  <Suspense fallback={null}>
+                    <LazyLiveCenterActionHomeStrip
+                      onNavigate={handleExplicitJump}
+                      tenantId={tenantId}
+                    />
+                  </Suspense>
+                ) : null}
                 {renderNeedsYouBlock()}
                 {renderInProgressBlock()}
                 {renderWorkGroupBlock("waiting")}
@@ -1298,6 +1311,14 @@ export function LiveCenterPanel({
               </div>
             ) : view === "needs-you" ? (
               <div className="flex flex-col gap-3.5">
+                {canFetch && !filterActive ? (
+                  <Suspense fallback={null}>
+                    <LazyLiveCenterActionHomeStrip
+                      onNavigate={handleExplicitJump}
+                      tenantId={tenantId}
+                    />
+                  </Suspense>
+                ) : null}
                 {renderNeedsYouBlock()}
                 {renderSnoozedExtrasBlock()}
                 {!hasNeedsYouContent && !hasSnoozedExtras ? (

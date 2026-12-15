@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/account"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/actionhome"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcreationapproval"
@@ -208,6 +209,7 @@ type App struct {
 	presentationSequences          *agentsendmessage.PresentationSequenceService
 	typedCards                     *typedcard.Service
 	needsYouInbox                  *needsyouinbox.Service
+	actionHome                     *actionhome.Service
 	mcpContexts                    mcpContextService
 	mcpServers                     *mcpserver.Service
 	agentMCPServerMutator          agentMCPServerMutationService
@@ -772,6 +774,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	a.registerVaultMirror()
+	a.registerActionHome()
 	if err := a.registerEnterprise(cfg, deps); err != nil {
 		return err
 	}
@@ -839,41 +842,6 @@ func (a *App) registerTasks() {
 	a.readTaskProgress = func(ctx context.Context, contextKey string) (taskexecution.CoordinatorProgress, error) {
 		return taskexecution.ReadCoordinatorProgress(ctx, a.queries, contextKey)
 	}
-}
-
-// registerPersonalData builds Personal Insights and the Personal Profile and
-// routes imported mail into the Wiki.
-func (a *App) registerPersonalData(cfg config.Config, deps Deps, models *roomagent.ModelCallClient) {
-	personalInsightGenerator := deps.PersonalInsight
-	if personalInsightGenerator == nil && models != nil {
-		personalInsightGenerator = personalinsight.NewHTTPGenerator(models, config.ProfileGenerationTimeout)
-	}
-	a.personalInsightsGenerate = personalInsightGenerator != nil
-	a.personalInsights = personalinsight.New(a.pool, personalInsightGenerator, personalinsight.Options{})
-	personalProfileGenerator := deps.PersonalProfile
-	if personalProfileGenerator == nil && models != nil {
-		personalProfileGenerator = personalprofile.NewHTTPGenerator(models, config.ProfileGenerationTimeout)
-	}
-	a.accountProfiles = account.NewProfileService(a.pool)
-	documents := a.documents
-	profileOptions := personalprofile.Options{
-		External: a.externalSources, AppImportProviderCallBudget: cfg.ExternalApps.AppImportProviderCallBudget,
-		Wiki:                   a.documents,
-		EnqueuePersonalInsight: a.personalInsights.Enqueue,
-	}
-	a.personalProfile = personalprofile.New(a.pool, a.artifacts, personalProfileGenerator, profileOptions)
-	a.externalSources.SetMailImport(func(ctx context.Context, source externalsource.MailWikiSource) error {
-		_, err := documents.UpsertMailWikiSource(ctx, document.UpsertWikiSourceInput{
-			TenantID: source.TenantID, OwnerActorID: source.OwnerActorID, SourceKey: source.SourceKey,
-			Filename: source.Filename, Content: source.Content,
-		})
-		return err
-	}, func(ctx context.Context, tx pgx.Tx, imported externalsource.MailImported) error {
-		return document.QueueMailWikiInit(ctx, tx, document.MailWikiInitArgs{
-			TenantID: imported.TenantID, OwnerActorID: imported.OwnerActorID,
-			ConnectionID: imported.ConnectionID, Revision: imported.Revision,
-		})
-	})
 }
 
 func (a *App) registerProactive(cfg config.Config, deps Deps, models *roomagent.ModelCallClient) error {
@@ -1482,16 +1450,4 @@ func (a *App) healthz(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "realtime_listener": realtimeStatus})
-}
-
-// AddPersonalProfileWorkers registers the Personal Profile job workers, for a
-// caller that runs them on a River client of its own instead of StartWorkers.
-func (a *App) AddPersonalProfileWorkers(workers *river.Workers) {
-	personalprofile.AddJobWorkers(workers, a.personalProfile)
-}
-
-// AddPersonalInsightWorkers registers the Personal Insight job worker, for a
-// caller that runs it on a River client of its own instead of StartWorkers.
-func (a *App) AddPersonalInsightWorkers(workers *river.Workers) {
-	personalinsight.AddJobWorkers(workers, a.personalInsights)
 }

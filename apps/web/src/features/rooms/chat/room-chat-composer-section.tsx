@@ -91,6 +91,11 @@ const SimpleModeCheckupNotice = lazy(() =>
     (mod) => ({ default: mod.SimpleModeCheckupNotice }),
   ),
 );
+const SimpleHomeActionDesk = lazy(() =>
+  import("@/features/action-home/action-home-hosts").then((mod) => ({
+    default: mod.SimpleHomeActionDesk,
+  })),
+);
 const StarterCards = lazy(async () => ({
   default: (await import("@/features/onboarding-lx/starter-cards"))
     .StarterCards,
@@ -1232,20 +1237,25 @@ export function RoomChatComposerSection({
             !liveDraftBody &&
             !agentWorking &&
             !needsModel && (
-              <Suspense fallback={null}>
-                <StarterCards
-                  grantedFolderLabel={
-                    onboarding?.desktopState?.grantedFolders[0]?.label
-                  }
-                  onFillPrompt={(prompt) => {
-                    if (prompt !== undefined) {
-                      interactions.composerRef.current?.replaceBody(prompt);
+              <>
+                <Suspense fallback={null}>
+                  <SimpleHomeActionDesk tenantId={tenantId} />
+                </Suspense>
+                <Suspense fallback={null}>
+                  <StarterCards
+                    grantedFolderLabel={
+                      onboarding?.desktopState?.grantedFolders[0]?.label
                     }
-                    interactions.composerRef.current?.focus();
-                  }}
-                  variant="inline"
-                />
-              </Suspense>
+                    onFillPrompt={(prompt) => {
+                      if (prompt !== undefined) {
+                        interactions.composerRef.current?.replaceBody(prompt);
+                      }
+                      interactions.composerRef.current?.focus();
+                    }}
+                    variant="inline"
+                  />
+                </Suspense>
+              </>
             )}
         </>
       )}

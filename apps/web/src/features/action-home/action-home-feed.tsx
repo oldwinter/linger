@@ -1,0 +1,411 @@
+import {
+  ArrowDown01Icon,
+  ArrowUp01Icon,
+  BellOffIcon,
+  Cancel01Icon,
+  CheckmarkCircle02Icon,
+  RefreshIcon,
+  Settings02Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useId, useState } from "react";
+import { Link, useInRouterContext } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { actionHomeMessages as m } from "./action-home.messages";
+import { ActionHomeCard } from "./action-home-card";
+import type { ActionHomeController } from "./action-home-queries";
+import type { ActionHomeVariant } from "./types";
+
+const DEFAULT_VISIBLE_LIMIT: Record<ActionHomeVariant, number> = {
+  briefing: 4,
+  "chat-strip": 2,
+  home: 4,
+  "live-center": 3,
+};
+
+const ACTION_HOME_RECEIPT_DANGER = [
+  "border-(--app-status-danger-border)",
+  "bg-(--app-status-danger-surface)",
+  "text-(--app-status-danger-text)",
+].join(" ");
+
+const ACTION_HOME_EXPAND_BTN = [
+  "inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium",
+  "text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+].join(" ");
+
+export interface ActionHomeFeedProps {
+  readonly className?: string;
+  readonly controller: ActionHomeController;
+  readonly onNavigate?: () => void;
+  readonly tenantId: string;
+  readonly variant: ActionHomeVariant;
+}
+
+export function ActionHomeFeed({
+  className,
+  controller,
+  onNavigate,
+  tenantId,
+  variant,
+}: ActionHomeFeedProps) {
+  const t = useT();
+  const headingId = useId();
+  const inRouter = useInRouterContext();
+  const [expanded, setExpanded] = useState(false);
+  const [stripCollapsed, setStripCollapsed] = useState(false);
+
+  const isCompact = variant === "live-center" || variant === "chat-strip";
+  const visibleLimit = DEFAULT_VISIBLE_LIMIT[variant];
+  const totalItems = controller.items.length;
+  const visibleItems = expanded
+    ? controller.items
+    : controller.items.slice(0, visibleLimit);
+  const hiddenCount = Math.max(0, totalItems - visibleItems.length);
+  const mutedCount = controller.mutedRules.length;
+  const settingsMutesPath = `/t/${encodeURIComponent(tenantId)}/settings/general#action-home-mutes`;
+
+  // In live-center or active chat-strip, keep completely quiet when loading with
+  // zero items or when empty and no receipt is active so we never add noise.
+  if (
+    variant === "live-center" &&
+    !controller.isLoading &&
+    totalItems === 0 &&
+    !controller.receipt &&
+    !controller.error
+  ) {
+    return (
+      <section
+        aria-labelledby={headingId}
+        className={cn(
+          "flex items-center justify-between gap-2 rounded-xl border border-border/70 bg-app-surface-soft/45 px-3 py-2",
+          className,
+        )}
+        data-action-home-state="calm"
+        data-action-home-variant={variant}
+        data-testid="action-home-section"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <Icon
+            className="shrink-0 text-app-success"
+            icon={CheckmarkCircle02Icon}
+            size={14}
+          />
+          <div className="min-w-0">
+            <h3
+              className="truncate text-xs font-medium text-foreground"
+              id={headingId}
+            >
+              {t(m.calmTitle)}
+            </h3>
+            <p className="truncate text-[11px] text-muted-foreground">
+              {t(m.calmDescription)}
+            </p>
+          </div>
+        </div>
+        {mutedCount > 0 && inRouter ? (
+          <Link
+            className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            onClick={onNavigate}
+            to={settingsMutesPath}
+          >
+            <Icon icon={BellOffIcon} size={11} />
+            <span className="tabular-nums">{mutedCount}</span>
+          </Link>
+        ) : null}
+      </section>
+    );
+  }
+
+  // Active chat-strip collapses down to a quiet single-line bar when empty.
+  if (
+    variant === "chat-strip" &&
+    !controller.isLoading &&
+    totalItems === 0 &&
+    !controller.receipt &&
+    !controller.error
+  ) {
+    return null;
+  }
+
+  const subtitle =
+    totalItems === 0
+      ? t(m.calmDescription)
+      : totalItems === 1
+        ? t(m.sectionSubtitleSingle)
+        : t(m.sectionSubtitle, { count: totalItems });
+
+  return (
+    <section
+      aria-labelledby={headingId}
+      className={cn(
+        "flex min-w-0 flex-col gap-2.5",
+        variant === "chat-strip"
+          ? "border-b border-border/75 bg-app-surface/75 px-4 py-2.5"
+          : variant === "live-center"
+            ? "rounded-xl border border-border/80 bg-app-surface-soft/40 p-2.5"
+            : "w-full rounded-2xl border border-border/80 bg-app-surface-soft/45 p-3.5 sm:p-4",
+        className,
+      )}
+      data-action-home-state={totalItems === 0 ? "calm" : "active"}
+      data-action-home-variant={variant}
+      data-testid="action-home-section"
+    >
+      {/* Header hairline */}
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2
+            className={cn(
+              "truncate font-semibold tracking-tight text-foreground",
+              isCompact ? "text-xs" : "text-[13px]",
+            )}
+            id={headingId}
+          >
+            {t(m.sectionTitle)}
+          </h2>
+          {totalItems > 0 ? (
+            <span
+              className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card px-1.5 text-[11px] font-medium tabular-nums text-foreground"
+              data-testid="action-home-count"
+            >
+              {totalItems}
+            </span>
+          ) : null}
+          {!isCompact && totalItems > 0 ? (
+            <span className="hidden truncate text-xs text-muted-foreground sm:inline">
+              {subtitle}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {mutedCount > 0 && inRouter ? (
+            <Link
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="action-home-manage-mutes"
+              onClick={onNavigate}
+              title={t(m.calmMutedHint, { count: mutedCount })}
+              to={settingsMutesPath}
+            >
+              <Icon icon={Settings02Icon} size={12} />
+              <span className="hidden sm:inline">
+                {t(m.calmMutedHint, { count: mutedCount })}
+              </span>
+              <span className="tabular-nums sm:hidden">{mutedCount}</span>
+            </Link>
+          ) : null}
+
+          <button
+            aria-label={t(m.refreshLabel)}
+            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-45"
+            data-testid="action-home-refresh"
+            disabled={controller.isRefreshing}
+            onClick={() => void controller.refresh()}
+            title={t(m.refreshLabel)}
+            type="button"
+          >
+            <Icon
+              className={cn(
+                controller.isRefreshing &&
+                  "animate-spin motion-reduce:animate-none",
+              )}
+              icon={RefreshIcon}
+              size={13}
+            />
+          </button>
+
+          {variant === "chat-strip" ? (
+            <button
+              aria-expanded={!stripCollapsed}
+              aria-label={t(stripCollapsed ? m.expandStrip : m.collapseStrip)}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="action-home-strip-toggle"
+              onClick={() => setStripCollapsed((current) => !current)}
+              type="button"
+            >
+              <Icon
+                icon={stripCollapsed ? ArrowDown01Icon : ArrowUp01Icon}
+                size={14}
+              />
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Inline micro-feedback receipt with 1-click Undo */}
+      {controller.receipt ? (
+        <div
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs",
+            controller.receipt.tone === "danger"
+              ? ACTION_HOME_RECEIPT_DANGER
+              : "border-border bg-card text-foreground",
+          )}
+          data-testid="action-home-receipt"
+          role={controller.receipt.tone === "danger" ? "alert" : "status"}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            {controller.receipt.tone === "success" ? (
+              <Icon
+                className="shrink-0 text-app-success"
+                icon={Tick02Icon}
+                size={13}
+              />
+            ) : null}
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              {controller.receipt.message}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {controller.receipt.undo ? (
+              <Button
+                data-testid="action-home-undo"
+                disabled={controller.undoing}
+                loading={controller.undoing}
+                onClick={() => void controller.runUndo()}
+                size="compact"
+                tone="secondary"
+              >
+                {controller.receipt.undo.label}
+              </Button>
+            ) : null}
+            {controller.receipt.detailLink && inRouter ? (
+              <Link
+                className="inline-flex h-7 items-center rounded-md border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                data-testid="action-home-receipt-link"
+                onClick={onNavigate}
+                to={controller.receipt.detailLink.to}
+              >
+                {controller.receipt.detailLink.label}
+              </Link>
+            ) : null}
+            <button
+              aria-label={t(m.collapseStrip)}
+              className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              onClick={controller.dismissReceipt}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {stripCollapsed ? null : controller.error && totalItems === 0 ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2.5 text-xs text-muted-foreground"
+          role="alert"
+        >
+          <span>{t(m.loadError)}</span>
+          <Button
+            onClick={() => void controller.refresh()}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.retry)}
+          </Button>
+        </div>
+      ) : controller.isLoading && totalItems === 0 ? (
+        <div
+          aria-busy="true"
+          aria-label={t(m.loadingLabel)}
+          className={cn(
+            "grid gap-2",
+            variant === "home" || variant === "briefing"
+              ? "grid-cols-1 sm:grid-cols-2"
+              : "grid-cols-1",
+          )}
+          role="status"
+        >
+          <Skeleton className="h-24 w-full rounded-xl" />
+          {variant === "home" || variant === "briefing" ? (
+            <Skeleton className="h-24 w-full rounded-xl" />
+          ) : null}
+        </div>
+      ) : totalItems === 0 ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-card/85 px-3.5 py-3"
+          data-testid="action-home-calm-empty"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/75 bg-app-surface-soft text-app-success">
+              <Icon icon={CheckmarkCircle02Icon} size={15} />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[13px] leading-snug font-medium text-foreground">
+                {t(m.calmTitle)}
+              </p>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t(m.calmDescription)}
+              </p>
+            </div>
+          </div>
+          {mutedCount > 0 && inRouter ? (
+            <Link
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              onClick={onNavigate}
+              to={settingsMutesPath}
+            >
+              <Icon icon={BellOffIcon} size={12} />
+              <span>{t(m.manageMutesLink)}</span>
+            </Link>
+          ) : null}
+        </div>
+      ) : (
+        <>
+          <div
+            className={cn(
+              "grid min-w-0 gap-2",
+              variant === "home" || variant === "briefing"
+                ? "grid-cols-1 sm:grid-cols-2"
+                : "grid-cols-1",
+            )}
+            data-testid="action-home-card-list"
+          >
+            {visibleItems.map((item) => (
+              <ActionHomeCard
+                busy={controller.busyItemIds.has(item.id)}
+                compact={isCompact}
+                item={item}
+                key={item.id}
+                onExecuteVerb={(target, verb) =>
+                  void controller.executeVerb(target, verb)
+                }
+                onIgnoreOnce={(target) => void controller.ignoreOnce(target)}
+                onMuteSimilar={(target) => void controller.muteSimilar(target)}
+              />
+            ))}
+          </div>
+
+          {hiddenCount > 0 || (expanded && totalItems > visibleLimit) ? (
+            <div className="flex justify-start">
+              <button
+                className={ACTION_HOME_EXPAND_BTN}
+                data-testid="action-home-expand-toggle"
+                onClick={() => setExpanded((current) => !current)}
+                type="button"
+              >
+                <Icon
+                  icon={expanded ? ArrowUp01Icon : ArrowDown01Icon}
+                  size={13}
+                />
+                <span>
+                  {expanded
+                    ? t(m.showLess)
+                    : t(m.showMore, { count: hiddenCount })}
+                </span>
+              </button>
+            </div>
+          ) : null}
+        </>
+      )}
+    </section>
+  );
+}

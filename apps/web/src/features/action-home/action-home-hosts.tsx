@@ -1,0 +1,143 @@
+import { QueryClientContext } from "@tanstack/react-query";
+import { useContext } from "react";
+import { useInRouterContext } from "react-router";
+
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+
+import { ActionHomeFeed } from "./action-home-feed";
+import { useActionHomeController } from "./action-home-queries";
+import type { ActionHomeVariant } from "./types";
+
+function ActionHomeHostInner({
+  className,
+  client,
+  limit,
+  onNavigate,
+  tenantId,
+  variant,
+}: {
+  readonly className?: string;
+  readonly client: TeamHubClient;
+  readonly limit?: number;
+  readonly onNavigate?: () => void;
+  readonly tenantId: string;
+  readonly variant: ActionHomeVariant;
+}) {
+  const controller = useActionHomeController({
+    client,
+    limit,
+    onNavigate,
+    tenantId,
+  });
+  return (
+    <ActionHomeFeed
+      className={className}
+      controller={controller}
+      onNavigate={onNavigate}
+      tenantId={tenantId}
+      variant={variant}
+    />
+  );
+}
+
+function ActionHomeConnectedGuard({
+  className,
+  limit,
+  onNavigate,
+  tenantId,
+  variant,
+}: {
+  readonly className?: string;
+  readonly limit?: number;
+  readonly onNavigate?: () => void;
+  readonly tenantId: string;
+  readonly variant: ActionHomeVariant;
+}) {
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useContext(QueryClientContext);
+  const inRouter = useInRouterContext();
+  if (
+    !tenantId ||
+    !runtime ||
+    !queryClient ||
+    !inRouter ||
+    typeof runtime.client?.api?.GET !== "function"
+  ) {
+    return null;
+  }
+  return (
+    <ActionHomeHostInner
+      className={className}
+      client={runtime.client}
+      limit={limit}
+      onNavigate={onNavigate}
+      tenantId={tenantId}
+      variant={variant}
+    />
+  );
+}
+
+/** Simple Mode home desk rendered on the landing home surface. */
+export function SimpleHomeActionDesk({
+  tenantId,
+}: {
+  readonly tenantId: string;
+}) {
+  return (
+    <ActionHomeConnectedGuard
+      className="mt-3"
+      limit={12}
+      tenantId={tenantId}
+      variant="home"
+    />
+  );
+}
+
+/** Compact top strip rendered inside active Simple Mode direct Agent chats. */
+export function SimpleChatActionStrip({
+  tenantId,
+}: {
+  readonly tenantId: string;
+}) {
+  return (
+    <ActionHomeConnectedGuard
+      limit={8}
+      tenantId={tenantId}
+      variant="chat-strip"
+    />
+  );
+}
+
+/** Today's Action Desk mounted at the top of the Briefing workspace. */
+export function BriefingActionHomeBar({
+  tenantId,
+}: {
+  readonly tenantId: string;
+}) {
+  return (
+    <ActionHomeConnectedGuard
+      limit={12}
+      tenantId={tenantId}
+      variant="briefing"
+    />
+  );
+}
+
+/** Compact Action Desk section mounted at the top of the Live Center feed. */
+export function LiveCenterActionHomeStrip({
+  onNavigate,
+  tenantId,
+}: {
+  readonly onNavigate?: () => void;
+  readonly tenantId: string;
+}) {
+  return (
+    <ActionHomeConnectedGuard
+      limit={8}
+      onNavigate={onNavigate}
+      tenantId={tenantId}
+      variant="live-center"
+    />
+  );
+}

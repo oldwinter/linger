@@ -73,6 +73,11 @@ const PrimaryNavCustomizerDialog = lazy(async () => ({
     await import("@/features/rooms/primary-navigation/primary-nav-customizer-dialog")
   ).PrimaryNavCustomizerDialog,
 }));
+const LazyActionHomeMuteSettingsSection = lazy(() =>
+  import("@/features/action-home/action-home-mute-settings").then((mod) => ({
+    default: mod.ActionHomeMuteSettingsSection,
+  })),
+);
 
 const PersonalStyleProfileCard = lazy(() =>
   import("@/features/style-profile/personal-style-profile-card").then(
@@ -270,6 +275,10 @@ export function AccountSettingsPage() {
       </Suspense>
 
       <GeneralPreferencesSection accountId={accountId} />
+
+      <Suspense fallback={null}>
+        <LazyActionHomeMuteSettingsSection tenantId={tenantId} />
+      </Suspense>
 
       <RestartRecoverySettings tenantId={tenantId} />
 

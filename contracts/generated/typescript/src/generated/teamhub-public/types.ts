@@ -8284,6 +8284,85 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/action-home": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Aggregate actionable verb cards across Needs You, Look Around, external connectors, and due follow-ups. */
+    get: operations["getActionHomeFeed"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/action-home/mutes": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List persisted proactive category mute rules for the signed-in Human. */
+    get: operations["listActionHomeMutes"];
+    put?: never;
+    /** Persist a "don't remind me about this type" preference for proactive Action Home suggestions. */
+    post: operations["createActionHomeMute"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/action-home/mutes/{ruleKey}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ruleKey: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Remove a proactive Action Home mute preference so reminders of this type resume. */
+    delete: operations["deleteActionHomeMute"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        trackingItemId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Complete, reschedule, or reopen a personal due tracking item directly from Action Home. */
+    post: operations["actOnActionHomeTrackingItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/studio/snapshot": {
     parameters: {
       query?: never;
@@ -23190,6 +23269,146 @@ export interface components {
       acknowledgement_audio_base64?: string;
       /** @description MIME type of acknowledgement_audio_base64, typically audio/wav. */
       content_type?: string;
+    };
+    ActionHomeCounts: {
+      total: number;
+      needs_you: number;
+      look_around: number;
+      connector_alert: number;
+      due_followup: number;
+      muted: number;
+    };
+    /**
+     * @description Structured origin of an Action Home card so clients localize source badges and apply mute preferences without prose matching.
+     * @enum {string}
+     */
+    ActionHomeSource:
+      | "needs_you"
+      | "look_around"
+      | "connector_alert"
+      | "due_followup";
+    /** @enum {string} */
+    ActionHomePriority: "urgent" | "high" | "normal";
+    /**
+     * @description Structured one-click action verb rendered on an Action Home card.
+     * @enum {string}
+     */
+    ActionHomeVerbKind:
+      | "send_draft"
+      | "approve"
+      | "review"
+      | "resume"
+      | "organize"
+      | "new_automation"
+      | "follow_up"
+      | "reconnect"
+      | "update_schedule"
+      | "archive_done";
+    ActionHomeDecisionTarget: {
+      decision_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      kind: string;
+      /** Format: int64 */
+      expected_version: number;
+      can_quick_approve: boolean;
+    };
+    ActionHomeWorkItemTarget: {
+      work_item_id: components["schemas"]["Id"];
+      number?: number;
+      /** Format: int64 */
+      version: number;
+      state: string;
+      room_id?: components["schemas"]["Id"];
+      room_name?: string;
+    };
+    ActionHomeLookAroundTarget: {
+      agent_actor_id: components["schemas"]["Id"];
+      agent_display_name: string;
+      suggestion_id: components["schemas"]["Id"];
+      category: string;
+      source_url?: string;
+    };
+    ActionHomeConnectorTarget: {
+      connection_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      revision: number;
+      provider: string;
+      display_name: string;
+      account_label?: string;
+      status: string;
+      supports_reauthorization: boolean;
+    };
+    ActionHomeTrackingItemTarget: {
+      tracking_item_id: components["schemas"]["Id"];
+      kind: string;
+      /** Format: int64 */
+      revision: number;
+      due_at?: components["schemas"]["Timestamp"];
+      source_ref?: string;
+    };
+    ActionHomeItem: {
+      id: string;
+      source: components["schemas"]["ActionHomeSource"];
+      category: string;
+      priority: components["schemas"]["ActionHomePriority"];
+      verb_kind: components["schemas"]["ActionHomeVerbKind"];
+      secondary_verb_kind?: components["schemas"]["ActionHomeVerbKind"];
+      fact: string;
+      context_label?: string;
+      due_at?: components["schemas"]["Timestamp"];
+      overdue?: boolean;
+      created_at: components["schemas"]["Timestamp"];
+      can_mute: boolean;
+      mute_key?: string;
+      mute_label?: string;
+      decision?: components["schemas"]["ActionHomeDecisionTarget"];
+      work_item?: components["schemas"]["ActionHomeWorkItemTarget"];
+      look_around?: components["schemas"]["ActionHomeLookAroundTarget"];
+      connector?: components["schemas"]["ActionHomeConnectorTarget"];
+      tracking_item?: components["schemas"]["ActionHomeTrackingItemTarget"];
+    };
+    ActionHomeMuteRule: {
+      rule_key: string;
+      source: components["schemas"]["ActionHomeSource"];
+      category: string;
+      label: string;
+      muted_at: components["schemas"]["Timestamp"];
+    };
+    ActionHomeFeedResponse: {
+      generated_at: components["schemas"]["Timestamp"];
+      counts: components["schemas"]["ActionHomeCounts"];
+      items: components["schemas"]["ActionHomeItem"][];
+      muted_rules: components["schemas"]["ActionHomeMuteRule"][];
+    };
+    ActionHomeMuteListResponse: {
+      items: components["schemas"]["ActionHomeMuteRule"][];
+    };
+    ActionHomeMuteCreateRequest: {
+      rule_key: string;
+      source: components["schemas"]["ActionHomeSource"];
+      category: string;
+      label?: string;
+    };
+    ActionHomeMuteCreateResponse: {
+      rule: components["schemas"]["ActionHomeMuteRule"];
+      items: components["schemas"]["ActionHomeMuteRule"][];
+    };
+    /** @enum {string} */
+    ActionHomeTrackingActionKind: "complete" | "reschedule" | "reopen";
+    ActionHomeTrackingActionRequest: {
+      action: components["schemas"]["ActionHomeTrackingActionKind"];
+      /** Format: int64 */
+      expected_revision: number;
+      due_at?: components["schemas"]["Timestamp"];
+    };
+    ActionHomeTrackingActionResponse: {
+      tracking_item_id: components["schemas"]["Id"];
+      status: string;
+      due_at?: components["schemas"]["Timestamp"];
+      /** Format: int64 */
+      revision: number;
     };
     /** @enum {string} */
     StudioLighting: "day" | "night_quota_wait";
@@ -41131,6 +41350,143 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getActionHomeFeed: {
+    parameters: {
+      query?: {
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Unified Action Home feed and active mute preferences for the signed-in Human. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActionHomeFeedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listActionHomeMutes: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Active mute preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActionHomeMuteListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createActionHomeMute: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ActionHomeMuteCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Persisted mute preference and updated list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActionHomeMuteCreateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteActionHomeMute: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ruleKey: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated mute list after unmuting the category. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActionHomeMuteListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  actOnActionHomeTrackingItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        trackingItemId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ActionHomeTrackingActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated tracking item state and revision. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActionHomeTrackingActionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getLiveStudioSnapshot: {

@@ -1,0 +1,420 @@
+components:
+  schemas:
+    ActionHomeSource:
+      type: string
+      enum: [needs_you, look_around, connector_alert, due_followup]
+      x-enum-varnames:
+        - ActionHomeSourceNeedsYou
+        - ActionHomeSourceLookAround
+        - ActionHomeSourceConnectorAlert
+        - ActionHomeSourceDueFollowup
+      description: >-
+        Structured origin of an Action Home card so clients localize source
+        badges and apply mute preferences without prose matching.
+
+    ActionHomeVerbKind:
+      type: string
+      enum:
+        - send_draft
+        - approve
+        - review
+        - resume
+        - organize
+        - new_automation
+        - follow_up
+        - reconnect
+        - update_schedule
+        - archive_done
+      x-enum-varnames:
+        - ActionHomeVerbKindSendDraft
+        - ActionHomeVerbKindApprove
+        - ActionHomeVerbKindReview
+        - ActionHomeVerbKindResume
+        - ActionHomeVerbKindOrganize
+        - ActionHomeVerbKindNewAutomation
+        - ActionHomeVerbKindFollowUp
+        - ActionHomeVerbKindReconnect
+        - ActionHomeVerbKindUpdateSchedule
+        - ActionHomeVerbKindArchiveDone
+      description: >-
+        Structured one-click action verb rendered on an Action Home card.
+
+    ActionHomePriority:
+      type: string
+      enum: [urgent, high, normal]
+      x-enum-varnames:
+        - ActionHomePriorityUrgent
+        - ActionHomePriorityHigh
+        - ActionHomePriorityNormal
+
+    ActionHomeDecisionTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - decision_id
+        - message_id
+        - room_id
+        - room_name
+        - kind
+        - expected_version
+        - can_quick_approve
+      properties:
+        decision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          minLength: 1
+          maxLength: 240
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 80
+        expected_version:
+          type: integer
+          format: int64
+          minimum: 1
+        can_quick_approve:
+          type: boolean
+
+    ActionHomeWorkItemTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - work_item_id
+        - version
+        - state
+      properties:
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        number:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        state:
+          type: string
+          minLength: 1
+          maxLength: 40
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          maxLength: 240
+
+    ActionHomeLookAroundTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - agent_actor_id
+        - agent_display_name
+        - suggestion_id
+        - category
+      properties:
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_display_name:
+          type: string
+          maxLength: 240
+        suggestion_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        category:
+          type: string
+          minLength: 1
+          maxLength: 64
+        source_url:
+          type: string
+          maxLength: 2048
+
+    ActionHomeConnectorTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - connection_id
+        - revision
+        - provider
+        - display_name
+        - status
+        - supports_reauthorization
+      properties:
+        connection_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        provider:
+          type: string
+          minLength: 1
+          maxLength: 80
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        account_label:
+          type: string
+          maxLength: 240
+        status:
+          type: string
+          minLength: 1
+          maxLength: 40
+        supports_reauthorization:
+          type: boolean
+
+    ActionHomeTrackingItemTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - tracking_item_id
+        - kind
+        - revision
+      properties:
+        tracking_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 40
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        due_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        source_ref:
+          type: string
+          maxLength: 2048
+
+    ActionHomeItem:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - source
+        - category
+        - priority
+        - verb_kind
+        - fact
+        - created_at
+        - can_mute
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 240
+        source:
+          $ref: "#/components/schemas/ActionHomeSource"
+        category:
+          type: string
+          minLength: 1
+          maxLength: 80
+        priority:
+          $ref: "#/components/schemas/ActionHomePriority"
+        verb_kind:
+          $ref: "#/components/schemas/ActionHomeVerbKind"
+        secondary_verb_kind:
+          $ref: "#/components/schemas/ActionHomeVerbKind"
+        fact:
+          type: string
+          minLength: 1
+          maxLength: 400
+        context_label:
+          type: string
+          maxLength: 240
+        due_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        overdue:
+          type: boolean
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        can_mute:
+          type: boolean
+        mute_key:
+          type: string
+          pattern: "^[a-z0-9_.-]{1,120}$"
+        mute_label:
+          type: string
+          maxLength: 160
+        decision:
+          $ref: "#/components/schemas/ActionHomeDecisionTarget"
+        work_item:
+          $ref: "#/components/schemas/ActionHomeWorkItemTarget"
+        look_around:
+          $ref: "#/components/schemas/ActionHomeLookAroundTarget"
+        connector:
+          $ref: "#/components/schemas/ActionHomeConnectorTarget"
+        tracking_item:
+          $ref: "#/components/schemas/ActionHomeTrackingItemTarget"
+
+    ActionHomeMuteRule:
+      type: object
+      additionalProperties: false
+      required:
+        - rule_key
+        - source
+        - category
+        - label
+        - muted_at
+      properties:
+        rule_key:
+          type: string
+          pattern: "^[a-z0-9_.-]{1,120}$"
+        source:
+          $ref: "#/components/schemas/ActionHomeSource"
+        category:
+          type: string
+          minLength: 1
+          maxLength: 80
+        label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        muted_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    ActionHomeCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - needs_you
+        - look_around
+        - connector_alert
+        - due_followup
+        - muted
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        needs_you:
+          type: integer
+          minimum: 0
+        look_around:
+          type: integer
+          minimum: 0
+        connector_alert:
+          type: integer
+          minimum: 0
+        due_followup:
+          type: integer
+          minimum: 0
+        muted:
+          type: integer
+          minimum: 0
+
+    ActionHomeFeedResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - generated_at
+        - counts
+        - items
+        - muted_rules
+      properties:
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        counts:
+          $ref: "#/components/schemas/ActionHomeCounts"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ActionHomeItem"
+        muted_rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/ActionHomeMuteRule"
+
+    ActionHomeMuteListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ActionHomeMuteRule"
+
+    ActionHomeMuteCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - rule_key
+        - source
+        - category
+      properties:
+        rule_key:
+          type: string
+          pattern: "^[a-z0-9_.-]{1,120}$"
+        source:
+          $ref: "#/components/schemas/ActionHomeSource"
+        category:
+          type: string
+          minLength: 1
+          maxLength: 80
+        label:
+          type: string
+          maxLength: 160
+
+    ActionHomeMuteCreateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - rule
+        - items
+      properties:
+        rule:
+          $ref: "#/components/schemas/ActionHomeMuteRule"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ActionHomeMuteRule"
+
+    ActionHomeTrackingActionKind:
+      type: string
+      enum: [complete, reschedule, reopen]
+      x-enum-varnames:
+        - ActionHomeTrackingActionKindComplete
+        - ActionHomeTrackingActionKindReschedule
+        - ActionHomeTrackingActionKindReopen
+
+    ActionHomeTrackingActionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - action
+        - expected_revision
+      properties:
+        action:
+          $ref: "#/components/schemas/ActionHomeTrackingActionKind"
+        expected_revision:
+          type: integer
+          format: int64
+          minimum: 1
+        due_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    ActionHomeTrackingActionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - tracking_item_id
+        - status
+        - revision
+      properties:
+        tracking_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          type: string
+          minLength: 1
+          maxLength: 40
+        due_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
