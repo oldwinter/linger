@@ -690,3 +690,119 @@ func TestDiagnosisJobTracker_BlankJobIDReopenBoundsCapacityAndBackgroundTTLPrune
 	}
 	t.Fatal("expected idle terminal diagnosis job to be evicted automatically after TTL")
 }
+
+func TestDiagnosisJobTracker_SyncWaiterDisconnectUnregistersImmediatelyAndEnforcesCap(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	svc := New(nil, nil, nil, nil)
+	svc.SetClock(func() time.Time { return now })
+	defer svc.Close()
+
+	parsed, err := parseDiagnoseRequest(httpapi.CrewDiagnoseRequest{})
+	if err != nil {
+		t.Fatalf("parseDiagnoseRequest: %v", err)
+	}
+
+	key := diagnosisOwnerKey{tenantID: "t1", ownerActorID: "owner_waiters"}
+	_, jobCancel := context.WithCancel(context.Background())
+	defer jobCancel()
+	rec := &diagnosisJobRecord{
+		key:       key,
+		paramsKey: parsed.paramsKey,
+		job: httpapi.CrewDiagnosisJob{
+			JobId:        "cdjg_slow_waiters",
+			Status:       httpapi.CrewDiagnosisJobStatusRunning,
+			Stage:        httpapi.CrewDiagnosisStageAnalyzingModel,
+			StartedAt:    now,
+			UpdatedAt:    now,
+			TemplateLens: httpapi.CrewTemplateLensAuto,
+		},
+		cancel: jobCancel,
+		done:   make(chan struct{}),
+	}
+	svc.jobsMu.Lock()
+	svc.diagnosisJobs[key] = rec
+	svc.jobsMu.Unlock()
+
+	waiterCount := func() int {
+		svc.jobsMu.Lock()
+		defer svc.jobsMu.Unlock()
+		return len(rec.syncWaiters)
+	}
+
+	// 1. Repeated same-param sync joins that disconnect MUST unregister immediately.
+	const churnRounds = 16
+	var churnWG sync.WaitGroup
+	for range churnRounds {
+		churnWG.Add(1)
+		go func() {
+			defer churnWG.Done()
+			reqCtx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(5*time.Millisecond, cancel)
+			_, waitErr := svc.waitForDetachedDiagnosisJob(reqCtx, "t1", "owner_waiters", httpapi.CrewSuggestionOriginManual, parsed)
+			if !errors.Is(waitErr, context.Canceled) {
+				t.Errorf("expected context.Canceled for disconnected waiter, got %v", waitErr)
+			}
+		}()
+	}
+	churnWG.Wait()
+	if got := waiterCount(); got != 0 {
+		t.Fatalf("expected syncWaiters to drop to 0 immediately after disconnects, got %d", got)
+	}
+
+	// 2. Concurrent active waiters are capped at maxDiagnosisJobWaiters and overload is rejected safely.
+	activeCancels := make([]context.CancelFunc, 0, maxDiagnosisJobWaiters)
+	activeErrs := make(chan error, maxDiagnosisJobWaiters)
+	for range maxDiagnosisJobWaiters {
+		reqCtx, cancel := context.WithCancel(context.Background())
+		activeCancels = append(activeCancels, cancel)
+		go func() {
+			_, waitErr := svc.waitForDetachedDiagnosisJob(reqCtx, "t1", "owner_waiters", httpapi.CrewSuggestionOriginManual, parsed)
+			activeErrs <- waitErr
+		}()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for waiterCount() < maxDiagnosisJobWaiters {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d sync waiters (have %d)", maxDiagnosisJobWaiters, waiterCount())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Waiter #65 MUST be rejected with ErrRuntimeUnavailable without growing syncWaiters.
+	_, capErr := svc.waitForDetachedDiagnosisJob(context.Background(), "t1", "owner_waiters", httpapi.CrewSuggestionOriginManual, parsed)
+	if !errors.Is(capErr, ErrRuntimeUnavailable) {
+		t.Fatalf("expected ErrRuntimeUnavailable when sync waiter cap is exceeded, got %v", capErr)
+	}
+	if got := waiterCount(); got != maxDiagnosisJobWaiters {
+		t.Fatalf("expected waiter count to stay capped at %d, got %d", maxDiagnosisJobWaiters, got)
+	}
+
+	// Cancelling one waiter frees its slot immediately; finishing the job delivers outcome to remaining waiters.
+	activeCancels[0]()
+	if firstErr := <-activeErrs; !errors.Is(firstErr, context.Canceled) {
+		t.Fatalf("expected cancelled waiter to exit with context.Canceled, got %v", firstErr)
+	}
+	if got := waiterCount(); got != maxDiagnosisJobWaiters-1 {
+		t.Fatalf("expected waiter count %d after single disconnect, got %d", maxDiagnosisJobWaiters-1, got)
+	}
+
+	svc.finishDiagnosisJob(rec, httpapi.CrewDiagnoseResponse{
+		CrewStateVersion: 5,
+		Suggestion:       httpapi.CrewSuggestion{Id: "csug_done_waiters"},
+	}, nil)
+	close(rec.done)
+
+	for range maxDiagnosisJobWaiters - 1 {
+		if finishErr := <-activeErrs; finishErr != nil {
+			t.Fatalf("expected remaining active waiter to receive nil err on completion, got %v", finishErr)
+		}
+	}
+	for _, cancel := range activeCancels[1:] {
+		cancel()
+	}
+	if got := waiterCount(); got != 0 {
+		t.Fatalf("expected waiter map empty after completion, got %d", got)
+	}
+}

@@ -18,6 +18,7 @@ const (
 	defaultDiagnosisJobRetentionTTL = 10 * time.Minute
 	defaultDiagnosisJobHardTimeout  = 180 * time.Second
 	defaultMaxActiveDiagnosisJobs   = 256
+	maxDiagnosisJobWaiters          = 64
 	maxTrackedDiagnosisJobs         = 4096
 	maxCrewIDRunes                  = 64
 	minPruneTimerDelay              = 10 * time.Millisecond
@@ -59,7 +60,7 @@ type diagnosisJobRecord struct {
 	committed      bool
 	committedSugID string
 	commitSettled  chan struct{}
-	syncWaiters    []chan diagnosisSyncOutcome
+	syncWaiters    map[chan diagnosisSyncOutcome]struct{}
 }
 
 func cloneDiagnosisJob(job httpapi.CrewDiagnosisJob) httpapi.CrewDiagnosisJob {
@@ -442,10 +443,19 @@ func (s *Service) finishDiagnosisJob(rec *diagnosisJobRecord, resp httpapi.CrewD
 	s.schedulePruneTimerLocked(now)
 	s.jobsMu.Unlock()
 
-	for _, ch := range waiters {
+	for ch := range waiters {
 		ch <- outcome
 		close(ch)
 	}
+}
+
+func (s *Service) unregisterSyncWaiter(rec *diagnosisJobRecord, ch chan diagnosisSyncOutcome) {
+	if s == nil || rec == nil || ch == nil {
+		return
+	}
+	s.jobsMu.Lock()
+	delete(rec.syncWaiters, ch)
+	s.jobsMu.Unlock()
 }
 
 func sanitizeDiagnosisJobError(err error) (string, string) {
@@ -481,7 +491,7 @@ func (s *Service) launchOrJoinDiagnosisJob(
 	origin httpapi.CrewSuggestionOrigin,
 	parsed parsedDiagnoseParams,
 	wantSync bool,
-) (*diagnosisJobRecord, <-chan diagnosisSyncOutcome, bool, error) {
+) (*diagnosisJobRecord, chan diagnosisSyncOutcome, bool, error) {
 	key := diagnosisOwnerKey{tenantID: tenantID, ownerActorID: ownerActorID}
 
 	for {
@@ -503,8 +513,15 @@ func (s *Service) launchOrJoinDiagnosisJob(
 			if existing.paramsKey == parsed.paramsKey {
 				var syncCh chan diagnosisSyncOutcome
 				if wantSync {
+					if len(existing.syncWaiters) >= maxDiagnosisJobWaiters {
+						s.jobsMu.Unlock()
+						return nil, nil, false, fmt.Errorf("%w: too many waiting crew diagnosis requests", ErrRuntimeUnavailable)
+					}
+					if existing.syncWaiters == nil {
+						existing.syncWaiters = make(map[chan diagnosisSyncOutcome]struct{})
+					}
 					syncCh = make(chan diagnosisSyncOutcome, 1)
-					existing.syncWaiters = append(existing.syncWaiters, syncCh)
+					existing.syncWaiters[syncCh] = struct{}{}
 				}
 				s.jobsMu.Unlock()
 				return existing, syncCh, true, nil
@@ -562,10 +579,10 @@ func (s *Service) launchOrJoinDiagnosisJob(
 			job.FocusAreas = &areas
 		}
 		var syncCh chan diagnosisSyncOutcome
-		var waiters []chan diagnosisSyncOutcome
+		var waiters map[chan diagnosisSyncOutcome]struct{}
 		if wantSync {
 			syncCh = make(chan diagnosisSyncOutcome, 1)
-			waiters = []chan diagnosisSyncOutcome{syncCh}
+			waiters = map[chan diagnosisSyncOutcome]struct{}{syncCh: {}}
 		}
 		rec := &diagnosisJobRecord{
 			key:         key,
@@ -659,10 +676,14 @@ func (s *Service) waitForDetachedDiagnosisJob(
 	origin httpapi.CrewSuggestionOrigin,
 	parsed parsedDiagnoseParams,
 ) (httpapi.CrewDiagnoseResponse, error) {
-	_, syncCh, _, err := s.launchOrJoinDiagnosisJob(ctx, tenantID, ownerActorID, origin, parsed, true)
+	if err := ctx.Err(); err != nil {
+		return httpapi.CrewDiagnoseResponse{}, err
+	}
+	rec, syncCh, _, err := s.launchOrJoinDiagnosisJob(ctx, tenantID, ownerActorID, origin, parsed, true)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
+	defer s.unregisterSyncWaiter(rec, syncCh)
 	select {
 	case outcome := <-syncCh:
 		return outcome.resp, outcome.err
