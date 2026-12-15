@@ -39,12 +39,14 @@ import {
   tenantRoomsQueryKey,
 } from "@/features/rooms/room-queries";
 import { agentMemoryQueryKey } from "@/features/rooms/members/agent-memory-panel";
+import { translate, type Translate } from "@/i18n/language";
 
 import type { HelperPurpose, ReuseExperienceDraft } from "./helper-model";
 import {
   appendPermanentRuleToInstructions,
   mergeNeverRedlinesIntoInstructions,
 } from "./helper-brief";
+import { helpersMessages } from "./helpers.messages";
 export {
   buildHelperDirectory,
   fromWireHelperPurpose,
@@ -229,9 +231,13 @@ export interface CompleteHelperGoalInput {
 }
 
 const MANAGED_PURPOSE_LINES = new Set([
-  "Focus on completing the user's goal cleanly and clearly.",
-  "Provide ongoing follow-up help. Never enable proactive reminders without explicit user confirmation.",
-  "Answer questions on demand using saved notes and provided materials, citing sources whenever used. Stay quiet without proactive reminders.",
+  helpersMessages.instructionPurposeGoal.source,
+  helpersMessages.instructionPurposeOngoing.source,
+  helpersMessages.instructionPurposeReference.source,
+  // Known zh-CN managed purpose headers (Unicode-escaped to keep TS source ASCII/English-only).
+  "\u4e13\u6ce8\u4e8e\u6e05\u6670\u3001\u5229\u843d\u5730\u5b8c\u6210\u7528\u6237\u7684\u76ee\u6807\u3002",
+  "\u6301\u7eed\u63d0\u4f9b\u8ddf\u8fdb\u534f\u52a9\u3002\u672a\u7ecf\u7528\u6237\u660e\u786e\u786e\u8ba4\uff0c\u7edd\u4e0d\u5f00\u542f\u4e3b\u52a8\u63d0\u9192\u3002",
+  "\u6309\u9700\u7ed3\u5408\u5df2\u4fdd\u5b58\u7b14\u8bb0\u548c\u63d0\u4f9b\u7684\u8d44\u6599\u56de\u7b54\u95ee\u9898\uff0c\u5f15\u7528\u65f6\u6ce8\u660e\u51fa\u5904\u3002\u5e73\u65f6\u4fdd\u6301\u5b89\u9759\uff0c\u4e0d\u53d1\u4e3b\u52a8\u63d0\u9192\u3002",
 ]);
 
 const MANAGED_HEADER_PREFIXES = [
@@ -239,42 +245,143 @@ const MANAGED_HEADER_PREFIXES = [
   "Preferred cadence:",
   "Priority reference sources:",
   "Scope:",
+  "\u5b8c\u6210\u6807\u51c6\uff1a",
+  "\u5b8c\u6210\u6807\u51c6:",
+  "\u504f\u597d\u8282\u594f\uff1a",
+  "\u504f\u597d\u8282\u594f:",
+  "\u4f18\u5148\u53c2\u8003\u8d44\u6599\uff1a",
+  "\u4f18\u5148\u53c2\u8003\u8d44\u6599:",
+  "\u9002\u7528\u8303\u56f4\uff1a",
+  "\u9002\u7528\u8303\u56f4:",
 ] as const;
+
+function isManagedPurposeLine(line: string, t: Translate): boolean {
+  if (MANAGED_PURPOSE_LINES.has(line)) return true;
+  return (
+    line === t(helpersMessages.instructionPurposeGoal) ||
+    line === t(helpersMessages.instructionPurposeOngoing) ||
+    line === t(helpersMessages.instructionPurposeReference)
+  );
+}
+
+function isManagedHeaderFieldLine(line: string, t: Translate): boolean {
+  if (!line) return false;
+  if (MANAGED_HEADER_PREFIXES.some((prefix) => line.startsWith(prefix))) {
+    return true;
+  }
+  const activePrefixes = [
+    t(helpersMessages.instructionCompletionCriteria, { value: "" }).trim(),
+    t(helpersMessages.instructionPreferredCadence, { value: "" }).trim(),
+    t(helpersMessages.instructionPrioritySources, { value: "" }).trim(),
+    t(helpersMessages.instructionScope, { value: "" }).trim(),
+  ];
+  return activePrefixes.some((prefix) => prefix && line.startsWith(prefix));
+}
 
 function composeManagedHeaderLines({
   description,
   expectation,
   purpose,
+  t = translate,
 }: {
   readonly description: string;
   readonly expectation: string;
   readonly purpose: HelperPurpose;
+  readonly t?: Translate;
 }): string[] {
   const lines: string[] = [];
   if (purpose === "goal") {
-    lines.push("Focus on completing the user's goal cleanly and clearly.");
+    lines.push(t(helpersMessages.instructionPurposeGoal));
     if (expectation.trim()) {
-      lines.push(`Completion criteria: ${expectation.trim()}`);
+      lines.push(
+        t(helpersMessages.instructionCompletionCriteria, {
+          value: expectation.trim(),
+        }),
+      );
     }
   } else if (purpose === "ongoing") {
-    lines.push(
-      "Provide ongoing follow-up help. Never enable proactive reminders without explicit user confirmation.",
-    );
+    lines.push(t(helpersMessages.instructionPurposeOngoing));
     if (expectation.trim()) {
-      lines.push(`Preferred cadence: ${expectation.trim()}`);
+      lines.push(
+        t(helpersMessages.instructionPreferredCadence, {
+          value: expectation.trim(),
+        }),
+      );
     }
   } else {
-    lines.push(
-      "Answer questions on demand using saved notes and provided materials, citing sources whenever used. Stay quiet without proactive reminders.",
-    );
+    lines.push(t(helpersMessages.instructionPurposeReference));
     if (expectation.trim()) {
-      lines.push(`Priority reference sources: ${expectation.trim()}`);
+      lines.push(
+        t(helpersMessages.instructionPrioritySources, {
+          value: expectation.trim(),
+        }),
+      );
     }
   }
   if (description.trim()) {
-    lines.push(`Scope: ${description.trim()}`);
+    lines.push(
+      t(helpersMessages.instructionScope, { value: description.trim() }),
+    );
   }
   return lines;
+}
+
+/**
+ * Localizes built-in English backend handoff candidate titles using structured
+ * `source_kind` while preserving user-authored note, document, and deliverable
+ * titles verbatim.
+ */
+export function localizeHelperHandoffCandidateTitle(
+  candidate: {
+    readonly source_kind?: TeamHubHelperHandoffItemInput["source_kind"];
+    readonly title: string;
+  },
+  t: Translate = translate,
+): string {
+  const trimmed = candidate.title.trim();
+  const lower = trimmed.toLowerCase();
+  switch (candidate.source_kind) {
+    case "helper_rule":
+      if (!trimmed || lower === "helper guideline") {
+        return t(helpersMessages.handoffSourceHelperRule);
+      }
+      return trimmed;
+    case "memory_summary":
+      if (!trimmed || lower === "working memory summary") {
+        return t(helpersMessages.handoffSourceMemorySummary);
+      }
+      return trimmed;
+    case "deliverable":
+      if (!trimmed || lower === "goal completion summary") {
+        return t(helpersMessages.handoffSourceGoalSummary);
+      }
+      return trimmed;
+    default:
+      return trimmed;
+  }
+}
+
+/** Formats a handoff candidate item with localized built-in title & separator. */
+export function formatHelperHandoffCandidateLabel(
+  candidate: {
+    readonly content: string;
+    readonly source_kind?: TeamHubHelperHandoffItemInput["source_kind"];
+    readonly title: string;
+  },
+  t: Translate = translate,
+): string {
+  const title = localizeHelperHandoffCandidateTitle(candidate, t);
+  const content = candidate.content.trim();
+  if (!title) return content;
+  if (!content || content === title) return title;
+  if (
+    candidate.source_kind === "custom" &&
+    title.length === 80 &&
+    content.startsWith(title)
+  ) {
+    return content;
+  }
+  return t(helpersMessages.handoffCandidateEntry, { content, title });
 }
 
 /**
@@ -289,6 +396,7 @@ export function composeHelperInstructions({
   neverRules,
   permanentRules,
   purpose,
+  t = translate,
 }: {
   readonly confirmedExperiences?: readonly string[];
   readonly description: string;
@@ -296,14 +404,16 @@ export function composeHelperInstructions({
   readonly neverRules?: readonly string[];
   readonly permanentRules?: readonly string[];
   readonly purpose: HelperPurpose;
+  readonly t?: Translate;
 }): string {
   const lines = composeManagedHeaderLines({
     description,
     expectation,
     purpose,
+    t,
   });
   if (confirmedExperiences && confirmedExperiences.length > 0) {
-    lines.push("Confirmed reusable experience:");
+    lines.push(t(helpersMessages.instructionConfirmedExperienceHeading));
     for (const item of confirmedExperiences) {
       const clean = item.trim();
       if (clean) lines.push(`- ${clean}`);
@@ -323,9 +433,10 @@ export function composeHelperInstructions({
 
 /**
  * Updates helper instructions without overwriting user-authored prose,
- * `Confirmed reusable experience:`, `## Never`, or `## Permanent Rules`.
- * Replaces only the leading auto-generated header block when present, or
- * synthesizes from scratch only when existing instructions are empty.
+ * confirmed reusable experience, `## Never`, or `## Permanent Rules`.
+ * Replaces only the leading auto-generated header block when present (in either
+ * English or Chinese), or synthesizes from scratch only when existing
+ * instructions are empty.
  */
 export function resolveUpdatedHelperInstructions(input: {
   readonly description: string;
@@ -333,7 +444,9 @@ export function resolveUpdatedHelperInstructions(input: {
   readonly expectation: string;
   readonly neverRules?: readonly string[];
   readonly purpose?: HelperPurpose;
+  readonly t?: Translate;
 }): string {
+  const t = input.t ?? translate;
   const existing = (input.existingInstructions ?? "").replace(/\r\n?/g, "\n");
   const trimmedExisting = existing.trim();
 
@@ -344,19 +457,17 @@ export function resolveUpdatedHelperInstructions(input: {
           description: input.description,
           expectation: input.expectation,
           purpose: input.purpose,
+          t,
         }).join("\n")
       : "";
   } else {
     const lines = trimmedExisting.split("\n");
     const firstLine = lines[0]?.trim() ?? "";
-    if (input.purpose && MANAGED_PURPOSE_LINES.has(firstLine)) {
+    if (input.purpose && isManagedPurposeLine(firstLine, t)) {
       let cursor = 1;
       while (cursor < lines.length) {
         const line = lines[cursor]?.trim() ?? "";
-        if (
-          line.length > 0 &&
-          MANAGED_HEADER_PREFIXES.some((prefix) => line.startsWith(prefix))
-        ) {
+        if (isManagedHeaderFieldLine(line, t)) {
           cursor += 1;
         } else {
           break;
@@ -366,6 +477,7 @@ export function resolveUpdatedHelperInstructions(input: {
         description: input.description,
         expectation: input.expectation,
         purpose: input.purpose,
+        t,
       }).join("\n");
       const remainder = lines.slice(cursor).join("\n").replace(/^\n+/, "");
       if (!remainder) {
@@ -1022,8 +1134,8 @@ export async function commitReuseExperienceHandoff(
   });
 
   const instructions = composeHelperInstructions({
-    confirmedExperiences: preview.confirmed_items.map(
-      (item) => `${item.title}: ${item.content}`,
+    confirmedExperiences: preview.confirmed_items.map((item) =>
+      formatHelperHandoffCandidateLabel(item),
     ),
     description: input.description,
     expectation: input.expectation,

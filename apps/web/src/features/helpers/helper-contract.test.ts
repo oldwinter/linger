@@ -1,17 +1,25 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { createAppQueryClient } from "@/app/query-client";
 import type {
   TeamHubRoomListItem,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import {
+  extractNeverRedlinesFromInstructions,
+  extractPermanentRulesFromInstructions,
+} from "./helper-brief";
 import {
   archiveHelper,
   composeHelperInstructions,
   deleteHelperKnowledgeSource,
+  formatHelperHandoffCandidateLabel,
   fromWireHelperPurpose,
+  localizeHelperHandoffCandidateTitle,
   planHelperIntake,
   resolveHelperProfileFromAgent,
   resolveUpdatedHelperInstructions,
@@ -50,6 +58,10 @@ function makeAgent(
 }
 
 describe("helper-contract wire integration", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
   it("maps UI HelperPurpose cleanly to and from canonical TeamHub OpenAPI values", () => {
     expect(toWireHelperPurpose("goal")).toBe("one_time_goal");
     expect(toWireHelperPurpose("ongoing")).toBe("ongoing_help");
@@ -276,5 +288,161 @@ describe("helper-contract wire integration", () => {
     expect(switched).toContain("- Summarize blockers first");
     expect(switched).toContain("## Never\n- Never fabricate data");
     expect(switched).toContain("## Permanent Rules\n- Use short paragraphs");
+  });
+
+  it("localizes generated helper instructions and handoff candidate labels for zh-CN while keeping en and bilingual rule parsing intact (#1509)", async () => {
+    await setLanguage("zh-CN");
+
+    const goalZh = composeHelperInstructions({
+      confirmedExperiences: ["Slice 03"],
+      description: "Dogfood Slice 03",
+      expectation: "Slice 03 done",
+      neverRules: ["Never fabricate data"],
+      permanentRules: ["Keep summaries concise"],
+      purpose: "goal",
+    });
+    expect(goalZh).toContain(zhCN.helpers.instructionPurposeGoal);
+    expect(goalZh).toContain(
+      zhCN.helpers.instructionCompletionCriteria.replace(
+        "{value}",
+        "Slice 03 done",
+      ),
+    );
+    expect(goalZh).toContain(
+      zhCN.helpers.instructionScope.replace("{value}", "Dogfood Slice 03"),
+    );
+    expect(goalZh).toContain(
+      zhCN.helpers.instructionConfirmedExperienceHeading,
+    );
+    expect(goalZh).not.toContain("Focus on completing");
+    expect(goalZh).not.toContain("Completion criteria:");
+    expect(goalZh).not.toContain("Scope:");
+    expect(goalZh).not.toContain("Confirmed reusable experience:");
+
+    const ongoingZh = composeHelperInstructions({
+      description: "Weekly check-in",
+      expectation: "Every Sunday",
+      purpose: "ongoing",
+    });
+    expect(ongoingZh).toContain(zhCN.helpers.instructionPurposeOngoing);
+    expect(ongoingZh).toContain(
+      zhCN.helpers.instructionPreferredCadence.replace(
+        "{value}",
+        "Every Sunday",
+      ),
+    );
+    expect(ongoingZh).not.toContain("Preferred cadence:");
+
+    const refZh = composeHelperInstructions({
+      description: "Knowledge base",
+      expectation: "Saved docs",
+      purpose: "reference",
+    });
+    expect(refZh).toContain(zhCN.helpers.instructionPurposeReference);
+    expect(refZh).toContain(
+      zhCN.helpers.instructionPrioritySources.replace("{value}", "Saved docs"),
+    );
+    expect(refZh).not.toContain("Priority reference sources:");
+
+    // Updating a zh-CN generated helper replaces only the managed header and preserves experience + Never + Permanent Rules.
+    const updatedZh = resolveUpdatedHelperInstructions({
+      description: "Updated scope",
+      existingInstructions: goalZh,
+      expectation: "Every Friday",
+      neverRules: ["Never fabricate data"],
+      purpose: "ongoing",
+    });
+    expect(updatedZh).toContain(zhCN.helpers.instructionPurposeOngoing);
+    expect(updatedZh).toContain(
+      zhCN.helpers.instructionPreferredCadence.replace(
+        "{value}",
+        "Every Friday",
+      ),
+    );
+    expect(updatedZh).toContain(
+      zhCN.helpers.instructionScope.replace("{value}", "Updated scope"),
+    );
+    expect(updatedZh).toContain(
+      zhCN.helpers.instructionConfirmedExperienceHeading,
+    );
+    expect(updatedZh).toContain("- Slice 03");
+    expect(extractNeverRedlinesFromInstructions(updatedZh)).toEqual([
+      "Never fabricate data",
+    ]);
+    expect(extractPermanentRulesFromInstructions(updatedZh)).toEqual([
+      "Keep summaries concise",
+    ]);
+
+    // Also supports Chinese headings for Never and Permanent Rules extraction.
+    const zhHeadings = [
+      "## \u7edd\u4e0d",
+      "- Rule A",
+      "",
+      "## \u6c38\u4e45\u89c4\u5219",
+      "- Rule B",
+    ].join("\n");
+    expect(extractNeverRedlinesFromInstructions(zhHeadings)).toEqual([
+      "Rule A",
+    ]);
+    expect(extractPermanentRulesFromInstructions(zhHeadings)).toEqual([
+      "Rule B",
+    ]);
+
+    // Localizes built-in backend handoff titles in zh-CN while preserving custom user titles verbatim.
+    expect(
+      formatHelperHandoffCandidateLabel({
+        content: "Slice 03 verified",
+        source_kind: "helper_rule",
+        title: "Helper guideline",
+      }),
+    ).toBe(`${zhCN.helpers.handoffSourceHelperRule}\uff1aSlice 03 verified`);
+    expect(
+      formatHelperHandoffCandidateLabel({
+        content: "Memory recap",
+        source_kind: "memory_summary",
+        title: "Working memory summary",
+      }),
+    ).toBe(`${zhCN.helpers.handoffSourceMemorySummary}\uff1aMemory recap`);
+    expect(
+      formatHelperHandoffCandidateLabel({
+        content: "All checks green",
+        source_kind: "deliverable",
+        title: "Goal completion summary",
+      }),
+    ).toBe(`${zhCN.helpers.handoffSourceGoalSummary}\uff1aAll checks green`);
+    expect(
+      localizeHelperHandoffCandidateTitle({
+        source_kind: "knowledge_note",
+        title: "Custom Runbook",
+      }),
+    ).toBe("Custom Runbook");
+    expect(
+      localizeHelperHandoffCandidateTitle({
+        source_kind: "deliverable",
+        title: "Q3 Budget Report",
+      }),
+    ).toBe("Q3 Budget Report");
+
+    // Switching back to English restores English templates and labels, and still recognizes zh-CN headers on edit.
+    await setLanguage("en");
+    const migratedToEn = resolveUpdatedHelperInstructions({
+      description: "English scope",
+      existingInstructions: goalZh,
+      expectation: "English done",
+      purpose: "goal",
+    });
+    expect(migratedToEn).toContain(
+      "Focus on completing the user's goal cleanly and clearly.",
+    );
+    expect(migratedToEn).toContain("Completion criteria: English done");
+    expect(migratedToEn).toContain("Scope: English scope");
+    expect(migratedToEn).not.toContain(zhCN.helpers.instructionPurposeGoal);
+    expect(
+      formatHelperHandoffCandidateLabel({
+        content: "Slice 03 verified",
+        source_kind: "helper_rule",
+        title: "Helper guideline",
+      }),
+    ).toBe("Helper guideline: Slice 03 verified");
   });
 });

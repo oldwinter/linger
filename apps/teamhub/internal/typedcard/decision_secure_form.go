@@ -3,6 +3,7 @@ package typedcard
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -65,6 +66,9 @@ func normalizeSecureFormDomain(raw string) (string, error) {
 	if trimmed == "" || len(trimmed) > 255 {
 		return "", ErrInvalid
 	}
+	if ip := net.ParseIP(trimmed); ip != nil && ip.IsLoopback() {
+		return ip.String(), nil
+	}
 	if strings.ContainsAny(trimmed, " \t\r\n/@:?#\\*") {
 		return "", ErrInvalid
 	}
@@ -91,6 +95,14 @@ func validSecureFormText(value string, maxRunes int) bool {
 	return utf8.ValidString(value) && !strings.ContainsRune(value, 0) && utf8.RuneCountInString(value) <= maxRunes
 }
 
+func isLoopbackSecureFormHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func normalizeSecureFormOrigin(raw string, targetDomain string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -109,6 +121,9 @@ func normalizeSecureFormOrigin(raw string, targetDomain string) (string, error) 
 	}
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
 	if host == "" || host != targetDomain {
+		return "", ErrInvalid
+	}
+	if scheme == "http" && !isLoopbackSecureFormHost(host) {
 		return "", ErrInvalid
 	}
 	return scheme + "://" + u.Host, nil

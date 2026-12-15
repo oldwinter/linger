@@ -33,6 +33,7 @@ type userChromeSession struct {
 	// another key, or of an owner who disconnects, stops while idle; when the
 	// extension keeps one client the seat is the whole profile.
 	owner               string
+	agentID             string
 	profile             string
 	seat                string
 	client              *mcpClient
@@ -90,7 +91,7 @@ func (m *Manager) checkoutUserChrome(ctx context.Context, op *operation, chrome 
 	seat := op.chromeSeat
 	op.profileMu.Unlock()
 	m.closeIdleUserChrome(func(s *userChromeSession) bool { return s.seat == seat })
-	session := &userChromeSession{key: key, inUse: true, owner: owner, profile: chrome.Profile, seat: seat,
+	session := &userChromeSession{key: key, inUse: true, owner: owner, agentID: op.spec.AgentID, profile: chrome.Profile, seat: seat,
 		directory: filepath.Join(m.options.StateDirectory, "computer-tools", "user-chrome", key),
 		output:    filepath.Join(op.spec.WorkingDirectory, ".linger", "browser-output", key)}
 	if err := privatefs.EnsureDir(session.directory); err != nil {

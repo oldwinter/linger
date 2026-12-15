@@ -1,10 +1,12 @@
 package localtools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -828,6 +830,10 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	if err != nil {
 		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "invalid_target_domain"}, nil
 	}
+	expectedPageURL := strings.TrimSpace(req.ExpectedPageURL)
+	if expectedPageURL != "" && !credentialvault.MatchDomain(expectedPageURL, targetDomain) {
+		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "expected_page_url_mismatch"}, nil
+	}
 
 	svc := m.getCredentialVault()
 	scrubber := m.activeSecretScrubber()
@@ -864,6 +870,11 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	if !credentialvault.MatchDomain(liveURL, targetDomain) {
 		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "domain_mismatch"}, nil
 	}
+	if expectedPageURL != "" {
+		if err := credentialvault.MatchExpectedPageURL(liveURL, expectedPageURL); err != nil {
+			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "expected_page_url_mismatch"}, nil
+		}
+	}
 
 	// Step 1b: Verify any password/secret target DOM node is a real <input type="password">.
 	clientCaller := func(callCtx context.Context, toolName string, toolArgs json.RawMessage) (json.RawMessage, error) {
@@ -886,6 +897,11 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 		}
 		if evalURL != "" && !credentialvault.MatchDomain(evalURL, targetDomain) {
 			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "domain_mismatch"}, nil
+		}
+		if evalURL != "" && expectedPageURL != "" {
+			if err := credentialvault.MatchExpectedPageURL(evalURL, expectedPageURL); err != nil {
+				return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "expected_page_url_mismatch"}, nil
+			}
 		}
 	}
 
@@ -951,20 +967,38 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 		} else {
 			valBytes = ephemeral[i].Bytes()
 			// If user pasted an otpauth:// URI or Base32 secret into a TOTP field,
-			// compute the live 6-digit code at injection time.
-			if strings.EqualFold(field.FieldType, "totp") && !isNumericOTPCode(valBytes) {
-				if parsed, pErr := credentialvault.ParseTOTPInput(string(valBytes), 0, 0, ""); pErr == nil {
+			// compute the live 6/8-digit code at injection time. Fail closed on
+			// invalid non-numeric TOTP input so raw TOTP secrets or otpauth://
+			// URIs are NEVER typed into the page DOM.
+			if isTOTPField(field.FieldType, field.VaultField) && len(bytes.TrimSpace(valBytes)) > 0 {
+				trimmedVal := bytes.TrimSpace(valBytes)
+				if isNumericOTPCode(trimmedVal) {
+					valBytes = trimmedVal
+				} else {
+					parsed, pErr := credentialvault.ParseTOTPInput(string(trimmedVal), 0, 0, "")
+					if pErr != nil {
+						return credentialvault.SecureFormFillResult{}, &credentialvault.VaultError{
+							HTTPStatus: http.StatusBadRequest,
+							Code:       "VAULT_INVALID_TOTP",
+							Message:    "Invalid TOTP code or secret; provide a 6-8 digit code or a valid Base32/otpauth:// TOTP secret",
+						}
+					}
 					codeBuf, _, gErr := credentialvault.GenerateTOTPFromBase32(
 						parsed.SecretBase32.Bytes(), time.Now(), parsed.Digits, parsed.Period, parsed.Algorithm,
 					)
 					parsed.Clear()
-					if gErr == nil {
-						totpBuffers = append(totpBuffers, codeBuf)
-						if scrubber != nil {
-							scrubber.Register(codeBuf.Bytes())
+					if gErr != nil {
+						return credentialvault.SecureFormFillResult{}, &credentialvault.VaultError{
+							HTTPStatus: http.StatusBadRequest,
+							Code:       "VAULT_INVALID_TOTP",
+							Message:    "Failed to generate TOTP code from provided secret",
 						}
-						valBytes = codeBuf.Bytes()
 					}
+					totpBuffers = append(totpBuffers, codeBuf)
+					if scrubber != nil {
+						scrubber.Register(codeBuf.Bytes())
+					}
+					valBytes = codeBuf.Bytes()
 				}
 			}
 		}
@@ -1043,18 +1077,22 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 		return m.secureFormClientFn(ctx, agentID, operationID)
 	}
 
-	// 1. Check active in-flight operations matching operationID or agentID.
+	// 1. Check active in-flight operations matching operationID and/or agentID.
+	// Never match an operation belonging to a different Agent when agentID is set.
 	m.mu.Lock()
 	var matchedOp *operation
 	for op := range m.operations {
-		if op.ended() {
+		if op.ended() || op.browser == nil {
 			continue
 		}
-		if operationID != "" && op.identity.OperationID == operationID && op.browser != nil {
+		if agentID != "" && op.spec.AgentID != agentID {
+			continue
+		}
+		if operationID != "" && op.identity.OperationID == operationID {
 			matchedOp = op
 			break
 		}
-		if agentID != "" && op.spec.AgentID == agentID && op.browser != nil {
+		if agentID != "" && op.spec.AgentID == agentID && matchedOp == nil {
 			matchedOp = op
 		}
 	}
@@ -1072,17 +1110,34 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 			return matchedOp.browser, releaseCalls, nil
 		}
 	}
+	if agentID == "" && operationID != "" {
+		return nil, nil, errors.New("no matching active browser session")
+	}
 
 	// 2. Check idle pooled userChromeSessions (survive across Agent turns while
-	// waiting for the human to fill the Secure Form card).
+	// waiting for the human to fill the Secure Form card). When agentID is set,
+	// strictly require s.agentID == agentID so one Agent can never hijack
+	// another Agent's browser session.
 	m.mu.Lock()
 	var userSess *userChromeSession
+	eligibleUserCount := 0
 	for _, s := range m.userChromeSessions {
 		if s == nil || s.inUse || s.client == nil || s.client.closed() || s.client.isRelayClosed() {
 			continue
 		}
-		userSess = s
-		break
+		if agentID != "" {
+			if s.agentID == agentID {
+				userSess = s
+				break
+			}
+			continue
+		}
+		eligibleUserCount++
+		if eligibleUserCount == 1 {
+			userSess = s
+		} else {
+			userSess = nil
+		}
 	}
 	if userSess != nil {
 		userSess.inUse = true
@@ -1095,19 +1150,31 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 			_ = m.releaseUserChrome(userSess, true)
 		}, nil
 	}
+	if agentID == "" && eligibleUserCount > 1 {
+		m.mu.Unlock()
+		return nil, nil, errors.New("ambiguous active browser sessions without agent_id")
+	}
 
-	// 3. Check idle pooled agentBrowserSessions matching agentID (or sole active session).
+	// 3. Check idle pooled agentBrowserSessions strictly matching agentID
+	// (or a single unambiguous idle session when agentID is empty).
 	var agentSess *agentBrowserSession
+	eligibleAgentCount := 0
 	for _, s := range m.agentBrowserSessions {
 		if s == nil || s.inUse || s.client == nil || s.client.closed() || s.proxy == nil || s.proxy.isUnknown() {
 			continue
 		}
-		if agentID == "" || s.agentID == agentID {
-			agentSess = s
-			break
+		if agentID != "" {
+			if s.agentID == agentID {
+				agentSess = s
+				break
+			}
+			continue
 		}
-		if agentSess == nil {
+		eligibleAgentCount++
+		if eligibleAgentCount == 1 {
 			agentSess = s
+		} else {
+			agentSess = nil
 		}
 	}
 	if agentSess != nil {
@@ -1151,6 +1218,12 @@ func extractPageURLFromToolResult(result json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+func isTOTPField(fieldType, vaultField string) bool {
+	ft := strings.ToLower(strings.TrimSpace(fieldType))
+	vf := strings.ToLower(strings.TrimSpace(vaultField))
+	return ft == "totp" || vf == "totp" || vf == "totp_code" || vf == "totp_secret"
 }
 
 func isNumericOTPCode(buf []byte) bool {

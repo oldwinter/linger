@@ -7,6 +7,8 @@ import { createAppQueryClient } from "@/app/query-client";
 import { readRoomComposerDraft } from "@/features/rooms/room-drafts";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { HelperArchivedDialog } from "./helper-archived-dialog";
@@ -846,5 +848,192 @@ describe("HelperCreateEditDialog", () => {
     const search = screen.getByRole("searchbox");
     fireEvent.change(search, { target: { value: "null name" } });
     expect(screen.getByRole("button", { name: "View" })).toBeVisible();
+  });
+
+  it("renders localized zh-CN handoff labels (no raw Helper guideline: prefix) and Chinese instructions in Start fresh with experience dialog (#1509)", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const runtime = createTestTeamHubRuntime();
+      const digest = "b".repeat(64);
+      const commitRequests: Array<{
+        new_helper?: { instructions?: string };
+      }> = [];
+
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/computers", () =>
+        makeReadyComputerResponse(),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/handoffs/preview",
+        ({ body }) => {
+          const parsed = body as {
+            selected_items?: Array<{
+              content: string;
+              source_kind?: string;
+              title: string;
+            }>;
+          };
+          return {
+            candidate_items: [
+              {
+                candidate_id: "rule_1",
+                content: "Slice 03 verified",
+                selected_by_default: true,
+                source_kind: "helper_rule",
+                title: "Helper guideline",
+              },
+              {
+                candidate_id: "mem_1",
+                content: "Two rounds completed",
+                selected_by_default: false,
+                source_kind: "memory_summary",
+                title: "Working memory summary",
+              },
+              {
+                candidate_id: "deliv_1",
+                content: "All checks green",
+                selected_by_default: true,
+                source_kind: "deliverable",
+                title: "Goal completion summary",
+              },
+              {
+                candidate_id: "note_1",
+                content: "Keep checklist concise",
+                selected_by_default: true,
+                source_kind: "knowledge_note",
+                title: "Release Checklist",
+              },
+            ],
+            confirmed_items: parsed.selected_items ?? [],
+            isolation_notice: {
+              alters_source_helper: false,
+              copies_chat_history: false,
+              copies_credentials: false,
+              copies_routines: false,
+            },
+            mode: "to_new_helper",
+            payload_sha256: digest,
+            source_agent_actor_id: "actor-old",
+            source_agent_name: "Past Helper",
+          };
+        },
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/handoffs",
+        ({ body }) => {
+          commitRequests.push(body as (typeof commitRequests)[number]);
+          return {
+            direct_room_id: "room-zh-reused",
+            handoff: {
+              confirmed_payload_sha256: digest,
+              created_at: "2026-12-01T00:00:00Z",
+              created_knowledge_source_ids: [],
+              id: "hof-zh-1",
+              items: [],
+              mode: "to_new_helper",
+              source_agent_actor_id: "actor-old",
+              source_agent_name: "Past Helper",
+              target_agent_actor_id: "actor-zh-new",
+              target_agent_name: "Next Helper",
+              tenant_id: "t-1",
+            },
+            target_agent: {
+              actor: {
+                created_at: "2026-12-01T00:00:00Z",
+                display_name: "Next Helper",
+                id: "actor-zh-new",
+                kind: "agent",
+                tenant_id: "t-1",
+              },
+              agent_management_id: "mgmt-zh-2",
+              agent_type: "general",
+              configuration_revision: 1,
+            },
+          };
+        },
+      );
+
+      render(
+        <QueryClientProvider client={createAppQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/t/t-1/rooms"]}>
+              <Routes>
+                <Route
+                  path="/t/:tenantId/rooms"
+                  element={
+                    <HelperCreateEditDialog
+                      mode="reuse"
+                      onClose={vi.fn()}
+                      reuseSource={{
+                        actorId: "actor-old",
+                        experienceCandidates: [],
+                        name: "Past Helper",
+                      }}
+                      tenantId="t-1"
+                    />
+                  }
+                />
+                <Route
+                  path="/t/:tenantId/rooms/:roomId/chat"
+                  element={<LocationEcho />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const ruleCheckbox = await screen.findByLabelText(
+        `${zhCN.helpers.handoffSourceHelperRule}\uff1aSlice 03 verified`,
+      );
+      expect(ruleCheckbox).toBeVisible();
+      expect(
+        screen.getByLabelText(
+          `${zhCN.helpers.handoffSourceMemorySummary}\uff1aTwo rounds completed`,
+        ),
+      ).toBeVisible();
+      expect(
+        screen.getByLabelText(
+          `${zhCN.helpers.handoffSourceGoalSummary}\uff1aAll checks green`,
+        ),
+      ).toBeVisible();
+      expect(
+        screen.getByLabelText("Release Checklist\uff1aKeep checklist concise"),
+      ).toBeVisible();
+
+      // Must never expose raw backend English built-in labels in zh-CN UI.
+      expect(screen.queryByText(/Helper guideline:/i)).toBeNull();
+      expect(screen.queryByText(/Working memory summary:/i)).toBeNull();
+      expect(screen.queryByText(/Goal completion summary:/i)).toBeNull();
+
+      fireEvent.click(ruleCheckbox);
+      fireEvent.change(screen.getByLabelText(zhCN.helpers.intentLabel), {
+        target: { value: "New goal task" },
+      });
+      fireEvent.change(screen.getByLabelText(zhCN.helpers.nicknameLabel), {
+        target: { value: "Next Helper" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: zhCN.helpers.reuseCreateSubmit }),
+      );
+
+      await waitFor(() => {
+        expect(commitRequests).toHaveLength(1);
+      });
+      const generated = commitRequests[0]?.new_helper?.instructions ?? "";
+      expect(generated).toContain(zhCN.helpers.instructionPurposeGoal);
+      expect(generated).toContain(
+        zhCN.helpers.instructionConfirmedExperienceHeading,
+      );
+      expect(generated).toContain(
+        `- ${zhCN.helpers.handoffSourceHelperRule}\uff1aSlice 03 verified`,
+      );
+      expect(generated).not.toContain("Focus on completing");
+      expect(generated).not.toContain("Confirmed reusable experience:");
+      expect(generated).not.toContain("Helper guideline:");
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });
