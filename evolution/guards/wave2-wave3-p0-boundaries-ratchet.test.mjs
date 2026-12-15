@@ -440,4 +440,187 @@ func (sv *Service) ListKnowledge(ctx context.Context, caller CallerContext, bid 
       assert.equal(res.ratchetDownCandidates.length, 5);
     });
   });
+
+  test("Guard 44 (#1523) catches all 5 adversarial bypass mutations (ExternalNonOwnerAllowed, readOnlyLocalTools, isDirectory break, error-string WAVE, negated RunRoutine & nil Segments)", () => {
+    runInWave3Sandbox(
+      makeCleanGuard44Fixtures({
+        [ACTION_POLICY_REL]: `package agentauth
+var actionPolicies = map[string]ActionPolicy{
+	"briefing_context": {Tier: ActionTierA, ExternalNonOwnerAllowed: true},
+	"briefing_latest":  {Tier: ActionTierA},
+	"briefing_audio":   {Tier: ActionTierA},
+}
+`,
+        [ALLOWLIST_REL]: `package permission
+var readOnlyLocalTools = map[string]bool{
+	"briefing transcribe": true,
+	"briefing barge-in":   true,
+}
+var defaultTeamHubOutputFlagCommands = map[string][]string{
+	"briefing audio": {"-o", "--output"},
+}
+func defaultTeamHubJudgeFlags(p []string) []string {
+	return defaultTeamHubOutputFlagCommands[strings.Join(p, " ")]
+}
+`,
+        [BRIEFING_IO_REL]: `async function ensureSafeAudioDirectory(destDir: string): Promise<string> {
+  let cursor = path.resolve(destDir);
+  while (true) {
+    const info = await lstat(cursor);
+    if (info.isDirectory()) { break; }
+    cursor = path.dirname(cursor);
+  }
+  return cursor;
+}
+export async function readBriefingWavClip(clipPath: string) {
+  assertNoProtectedPathSegments(clipPath, clipPath);
+  await ensureSafeAudioDirectory(path.dirname(clipPath));
+  const bytes = await readFile(clipPath);
+  if (bytes.byteLength !== 44) { throw new CliError("invalid_input", "expected RIFF/WAVE"); }
+  return { base64: bytes.toString("base64"), byteLength: bytes.byteLength };
+}
+`,
+        [LIVE_PANEL_REL]: `package pinnedwidget
+func validatePanelBlock(blk LivePanelBlock) (LivePanelBlock, error) {
+	if !(kind == ActionKindRunRoutine) && safety != ActionSafetyRequiresApproval {
+		safety = ActionSafetyRequiresApproval
+	}
+	return blk, nil
+}
+`,
+        [LIVE_PANEL_HANDLERS_REL]: `package app
+func (a *App) executeLivePanelAction(gc *gin.Context) {
+	requiresApproval := !(act.ActionKind == pinnedwidget.ActionKindRunRoutine)
+	if requiresApproval && !approved { return }
+	msgReq := httpapi.MessageCreateRequest{
+		RawMessage: promptBody,
+		Segments: nil,
+	}
+	_ = msgReq
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard44(dir, {
+          briefing_and_live_panel_legacy_gaps: [
+            "briefing-auth:anotherme-only-policy",
+            "briefing-cli:ancestor-symlink-and-wav-header-guard",
+            "briefing-daemon:no-unconditional-transcribe-or-bargein-allow",
+            "live-panel:approved-prompt-segments-populated",
+            "live-panel:run-routine-mandatory-approval",
+          ],
+        });
+        assert.deepEqual(res.measured.observedGaps, [
+          "briefing-auth:anotherme-only-policy",
+          "briefing-cli:ancestor-symlink-and-wav-header-guard",
+          "briefing-daemon:no-unconditional-transcribe-or-bargein-allow",
+          "live-panel:approved-prompt-segments-populated",
+          "live-panel:run-routine-mandatory-approval",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
+      },
+    );
+  });
+
+  test("Guard 45 (#1523) catches all 5 adversarial bypass mutations (weakened if sender, pre-decide wipe, swapped digest/ignored verify, split peerHostID/dead Verify, RoleMember/deleted RecordLeakAudit/RoleAuditor)", () => {
+    runInWave3Sandbox(
+      makeCleanGuard45Fixtures({
+        [IM_INBOUND_REL]: `package imchannel
+func (sv *Service) DecideCardVerified(ctx context.Context, bID, dID string, in VerifiedDecisionInput) error {
+	if sender != "" {
+		wantUser := strings.TrimSpace(expectedRemoteUserID(binding))
+		if wantUser == "" || subtle.ConstantTimeCompare([]byte(wantUser), []byte(sender)) != 1 { return ErrForbidden }
+	}
+	return nil
+}
+`,
+        [SUPERVISOR_REL]: `export class ChannelSupervisor {
+  async #tryHandlePendingCardReply(runner: ActiveRunner, senderExternalId: string) {
+    if (senderExternalId.trim() !== runner.ownerExternalId) { return { handled: false, patchPersisted: false }; }
+    runner.pendingCard = undefined;
+    const outcome = await this.#teamHub.decideCard(runner.bindingId, step.decisionId, {});
+    if (outcome === "ok") { return { handled: true, patchPersisted: true }; }
+    if (outcome === "forbidden") { return { handled: false, patchPersisted: false }; }
+    return { handled: true, patchPersisted: false };
+  }
+}
+`,
+        [PAYLOAD_LOCK_REL]: `package typedcard
+func VerifyDecisionPayloadLock(k string, vJSON, rJSON, aJSON []byte) error {
+	storedDigest, _ := extractDecisionPayloadMeta(rJSON)
+	if approvedDigest == "" && storedDigest == "" { return nil }
+	return nil
+}
+func extractDecisionPayloadMeta(rJSON []byte) (string, string) {
+	if IsValidPayloadDigest(env.PayloadDigest) { payloadDigest = env.PayloadDigest }
+	return payloadDigest, ""
+}
+`,
+        [RUNTIME_PERM_REL]: `package typedcard
+func (sv *Service) ClaimRuntimeComputerTaskApproval(ctx context.Context, ck, bid, rid string) (string, error) {
+	_ = VerifyDecisionPayloadLock(DecisionKindRuntimePermission, viewJSON, reqJSON, ansJSON)
+	return decisionID, nil
+}
+`,
+        [PEER_RELAY_REL]: `package peerrelay
+func (sv *Service) BindHost(ctx context.Context, uid, hid, pubB64 string) error {
+	_ = ed25519.Verify
+	if !verifyHostKeyBinding(hid, pubB64) { return ErrInvalidInput }
+	return nil
+}
+`,
+        [RELAY_REL]: `package relay
+func (rl *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
+	peerHostID := strings.ToLower(strings.TrimSpace(req.Header.Get(PeerHostHeader)))
+	if peerHostID != "" {
+		if rl.opts.PeerBlockChecker != nil && rl.opts.PeerBlockChecker(req.Context(), hostID, peerHostID) {
+			httpx.WriteError(w, http.StatusForbidden, "PEER_REVOKED", "revoked")
+			return
+		}
+	}
+	_, _ = rl.upgrader.Upgrade(w, req, nil)
+}
+`,
+        [TEAMBOT_ROUTES_REL]: `package app
+func (a *App) teamBotRoutes() []contractRoute {
+	return []contractRoute{
+		route(http.MethodPost, "/v0/tenants/:tenantId/team-bots/:botId/public-channel-check", nil, session, a.requireOrgRole(ent.RoleMember), a.checkTeamBotPublicChannelMessage),
+	}
+}
+`,
+        [TEAMBOT_SVC_REL]: `package teambot
+func (sv *Service) CheckPublicChannelMessage(ctx context.Context, caller CallerContext, bid string, in CheckPublicChannelInput) (PublicChannelCheckResult, error) {
+	return res, nil
+}
+func (sv *Service) ListKnowledge(ctx context.Context, caller CallerContext, bid string) (KnowledgeListResult, error) {
+	for _, c := range allContribs {
+		if caller.CanManage() || caller.Role == RoleAuditor || c.Status == ContributionStatusApproved {
+			visibleContribs = append(visibleContribs, c)
+		}
+	}
+	return KnowledgeListResult{Contributions: visibleContribs}, nil
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard45(dir, {
+          im_approval_peerrelay_teambot_legacy_gaps: [
+            "im-approval:always-verified-non-empty-sender",
+            "im-approval:supervisor-owner-check-and-no-403-wipe",
+            "peerrelay:bind-host-pop-and-connect-block-check",
+            "teambot:public-channel-check-privilege-and-audit-fail-closed",
+            "typedcard:payload-lock-fail-closed-and-task-claim",
+          ],
+        });
+        assert.deepEqual(res.measured.observedGaps, [
+          "im-approval:always-verified-non-empty-sender",
+          "im-approval:supervisor-owner-check-and-no-403-wipe",
+          "peerrelay:bind-host-pop-and-connect-block-check",
+          "teambot:public-channel-check-privilege-and-audit-fail-closed",
+          "typedcard:payload-lock-fail-closed-and-task-claim",
+        ]);
+        assert.deepEqual(res.ratchetDownCandidates, []);
+      },
+    );
+  });
 });

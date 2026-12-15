@@ -25,13 +25,110 @@ import {
   readBalancedBraces,
   stripCStyleComments,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
-import { readGoMapEntryBlock } from "./wave2-taint-rbac-confinement-ratchet.mjs";
+import {
+  extractSwitchCaseBodies,
+  readGoMapEntryBlock,
+} from "./wave2-taint-rbac-confinement-ratchet.mjs";
 import { readTsFunctionBlock } from "./wave2-desktop-companion-idor-ratchet.mjs";
 import { collectReachableGoBodies } from "./wave2-worktree-sweep-offboarding-ratchet.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT_DEFAULT = path.resolve(GUARD_DIR, "../..");
 const DEFAULT_BASELINE_PATH = path.join(GUARD_DIR, "ratchet-baselines.json");
+
+export function stripStringLiterals(source) {
+  let out = "";
+  let inStr = null;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inStr) {
+      if (ch === "\\" && inStr !== "`") {
+        out += "  ";
+        i += 1;
+        continue;
+      }
+      if (ch === inStr) {
+        inStr = null;
+        out += ch;
+      } else if (ch === "\n") {
+        out += "\n";
+      } else {
+        out += " ";
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inStr = ch;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function readBalancedParens(source, openIdx) {
+  if (openIdx < 0 || source[openIdx] !== "(") return null;
+  let depth = 0;
+  let inStr = null;
+  for (let i = openIdx; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inStr) {
+      if (ch === "\\" && inStr !== "`") {
+        i += 1;
+        continue;
+      }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return source.slice(openIdx, i + 1);
+    }
+  }
+  return null;
+}
+
+function splitTopLevelArgs(parenExpr) {
+  const inner = parenExpr.slice(1, -1);
+  const args = [];
+  let cur = "";
+  let depth = 0;
+  let inStr = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (inStr) {
+      cur += ch;
+      if (ch === "\\" && inStr !== "`") {
+        cur += inner[i + 1] ?? "";
+        i += 1;
+        continue;
+      }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inStr = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
+    else if (ch === "," && depth === 0) {
+      args.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim().length > 0) args.push(cur.trim());
+  return args;
+}
 
 function loadGuardBaseline(baseline) {
   if (baseline && typeof baseline === "object") {
@@ -82,23 +179,43 @@ function checkBriefingAudioIoSafety(strippedTs, relPath, guardId) {
       `[${guardId}] Missing ensureSafeAudioDirectory() in ${relPath} (#1461).`,
     );
   } else {
-    const hasLstat = /\blstat\s*\(/.test(ensureFn);
-    const refusesSymlinks = tsBlockEnforcesSymlinkRefusal(ensureFn);
+    const ensureCode = stripStringLiterals(ensureFn);
+    const hasLstat = /\blstat\s*\(/.test(ensureCode);
+    const refusesSymlinks = tsBlockEnforcesSymlinkRefusal(ensureCode);
     const usesRecursiveMkdir = /\bmkdir\s*\([^)]*recursive\s*:\s*true/.test(
-      ensureFn,
+      ensureCode,
     );
-    const realpathIdx = ensureFn.search(/\brealpath\s*\(/);
-    const assertAfterRealpath =
-      realpathIdx >= 0 &&
-      /\bassertNoProtectedPathSegments\s*\(/.test(ensureFn.slice(realpathIdx));
+    // Require `assertNoProtectedPathSegments(<canonicalVar>, ...)` to receive the actual
+    // result of `realpath(...)`, not the uncanonicalized `dirPath` (#1523).
+    const realpathAssign =
+      /\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:await\s+)?realpath\s*\(/.exec(
+        ensureCode,
+      );
+    let assertChecksCanonical = false;
+    if (realpathAssign) {
+      const canonicalVar = realpathAssign[1];
+      const afterRealpath = ensureCode.slice(
+        realpathAssign.index + realpathAssign[0].length,
+      );
+      assertChecksCanonical = new RegExp(
+        `\\bassertNoProtectedPathSegments\\s*\\(\\s*${canonicalVar}\\b`,
+      ).test(afterRealpath);
+    } else if (
+      /\bassertNoProtectedPathSegments\s*\(\s*(?:await\s+)?realpath\s*\(/.test(
+        ensureCode,
+      )
+    ) {
+      assertChecksCanonical = true;
+    }
+
     if (
       !hasLstat ||
       !refusesSymlinks ||
       usesRecursiveMkdir ||
-      !assertAfterRealpath
+      !assertChecksCanonical
     ) {
       violations.push(
-        `[${guardId}] ensureSafeAudioDirectory() in ${relPath} must walk parents with lstat()+isSymbolicLink() refusal, avoid recursive mkdir, and validate realpath() via assertNoProtectedPathSegments() (#1461).`,
+        `[${guardId}] ensureSafeAudioDirectory() in ${relPath} must walk parents with lstat()+isSymbolicLink() refusal, avoid recursive mkdir, and validate realpath() output via assertNoProtectedPathSegments(canonicalDir, ...) (#1461/#1523).`,
       );
     }
   }
@@ -108,27 +225,73 @@ function checkBriefingAudioIoSafety(strippedTs, relPath, guardId) {
       `[${guardId}] Missing saveBriefingAudioFile() in ${relPath} (#1461).`,
     );
   } else {
-    const openIdx = saveFn.search(/\bopen\s*\(/);
-    const preOpen = openIdx >= 0 ? saveFn.slice(0, openIdx) : "";
+    // Strip string literals so mentioning "O_NOFOLLOW"/"O_EXCL" in a string cannot pass (#1523).
+    const saveCode = stripStringLiterals(saveFn);
+    const openMatch =
+      /(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*=\s*(?:await\s+)?open\s*\(/.exec(
+        saveCode,
+      );
+    const openCallIdx = openMatch
+      ? openMatch.index + openMatch[0].length - 1
+      : -1;
+    const handleVar = openMatch ? openMatch[1] : null;
+    const preOpen = openMatch ? saveCode.slice(0, openMatch.index) : "";
     const callsSafeDirBeforeOpen = /\bensureSafeAudioDirectory\s*\(/.test(
       preOpen,
     );
     const callsProtectedCheckBeforeOpen =
       /\bassertNoProtectedPathSegments\s*\(/.test(preOpen);
-    const enforcesNoFollowAndExcl =
-      /\bO_NOFOLLOW\b/.test(saveFn) &&
-      /\bO_EXCL\b/.test(saveFn) &&
-      /\bO_CREAT\b/.test(saveFn);
-    const bareWriteFileBypass = /(?<!\.)\bwriteFile\s*\(/.test(saveFn);
+
+    // Extract the actual 2nd argument (`flags`) passed to `open(target, flags, ...)`
+    // and verify it bitwise-ORs O_CREAT, O_EXCL, and O_NOFOLLOW in real code (#1523).
+    let openFlagsEnforced = false;
+    if (openCallIdx >= 0) {
+      const openArgsParen = readBalancedParens(saveCode, openCallIdx);
+      const openArgs = openArgsParen ? splitTopLevelArgs(openArgsParen) : [];
+      const flagsArg = openArgs[1] ?? "";
+      let flagsExpr = flagsArg;
+      if (/^[A-Za-z_]\w*$/.test(flagsArg)) {
+        const assignRe = new RegExp(
+          `\\b(?:const|let|var)\\s+${flagsArg}\\s*=\\s*([^;]+);`,
+        );
+        const fm = assignRe.exec(preOpen);
+        flagsExpr = fm ? fm[1] : "";
+      }
+      openFlagsEnforced =
+        /\bO_NOFOLLOW\b/.test(flagsExpr) &&
+        /\bO_EXCL\b/.test(flagsExpr) &&
+        /\bO_CREAT\b/.test(flagsExpr) &&
+        /\|/.test(flagsExpr);
+    }
+
+    // Verify EVERY writeFile() call in saveBriefingAudioFile writes exclusively through the
+    // handle returned by open() — blocking `writeFile(...)`, `fs.writeFile(...)`, and `fsPromises.writeFile(...)` (#1523).
+    let usesOnlyOpenHandleWrite = false;
+    if (handleVar) {
+      const writeRe =
+        /(?:([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\.)?\bwriteFile\s*\(/g;
+      let wm;
+      let sawHandleWrite = false;
+      let sawForeignWrite = false;
+      while ((wm = writeRe.exec(saveCode)) !== null) {
+        if (wm[1] === handleVar) {
+          sawHandleWrite = true;
+        } else {
+          sawForeignWrite = true;
+        }
+      }
+      usesOnlyOpenHandleWrite = sawHandleWrite && !sawForeignWrite;
+    }
+
     if (
-      openIdx < 0 ||
+      openCallIdx < 0 ||
       !callsSafeDirBeforeOpen ||
       !callsProtectedCheckBeforeOpen ||
-      !enforcesNoFollowAndExcl ||
-      bareWriteFileBypass
+      !openFlagsEnforced ||
+      !usesOnlyOpenHandleWrite
     ) {
       violations.push(
-        `[${guardId}] saveBriefingAudioFile() in ${relPath} must validate parent via ensureSafeAudioDirectory() + assertNoProtectedPathSegments() before open() with O_CREAT|O_EXCL|O_NOFOLLOW (#1461).`,
+        `[${guardId}] saveBriefingAudioFile() in ${relPath} must validate parent via ensureSafeAudioDirectory() + assertNoProtectedPathSegments() before open() with bitwise O_CREAT|O_EXCL|O_NOFOLLOW and write strictly through the opened handle (#1461/#1523).`,
       );
     }
   }
@@ -187,15 +350,21 @@ function goBriefingHandlerEnforcesHostOwnerGuard(fnBody, actionName) {
     `\\bauthorizeCliFacadeAction\\s*\\([^\\n]*["']${actionName}["']\\s*\\)`,
   );
   if (!authRe.test(preUpstream)) return false;
-  return (
-    /\bif\s+[^{]*!ok[^{]*![a-z]\w*\.requireAgentBriefingHostOwner\s*\([^{]*\{[\s\S]{0,80}\breturn\b/.test(
+  // Require strict logical OR (`||`) when combined so De Morgan inversion (`!ok && !require...`)
+  // cannot skip host-owner enforcement (#1523), or two independent returning `if` checks.
+  const combinedOrGuard =
+    /\bif\s+!ok\s*\|\|\s*![a-z]\w*\.requireAgentBriefingHostOwner\s*\([^)]*\)\s*\{[\s\S]{0,80}\breturn\b/.test(
       preUpstream,
     ) ||
-    (/\bif\s+!ok\s*\{[\s\S]{0,80}\breturn\b/.test(preUpstream) &&
-      /\bif\s+![a-z]\w*\.requireAgentBriefingHostOwner\s*\([^{]*\{[\s\S]{0,80}\breturn\b/.test(
-        preUpstream,
-      ))
-  );
+    /\bif\s+![a-z]\w*\.requireAgentBriefingHostOwner\s*\([^)]*\)\s*\|\|\s*!ok\s*\{[\s\S]{0,80}\breturn\b/.test(
+      preUpstream,
+    );
+  const separateGuards =
+    /\bif\s+!ok\s*\{[\s\S]{0,80}\breturn\b/.test(preUpstream) &&
+    /\bif\s+![a-z]\w*\.requireAgentBriefingHostOwner\s*\([^)]*\)\s*\{[\s\S]{0,80}\breturn\b/.test(
+      preUpstream,
+    );
+  return combinedOrGuard || separateGuards;
 }
 
 function goHandlerBlocksExternalNonOwnerBeforeJson(fnBody) {
@@ -280,7 +449,10 @@ function routineModelRedactsForExternalNonOwner(
       if (/\b(?:encodeAgentWebhookID|encodeWebhook\s*=)\b/.test(body)) {
         gatesWebhookEncoder = true;
       }
-      if (/\b(?:EventRules|agentEventRulesToAPI)\b/.test(body)) {
+      if (
+        /\bEventRules\s*=|\bagentEventRulesToAPI\s*\(/.test(body) &&
+        !/_\s*=\s*EventRules\b/.test(body)
+      ) {
         stripsEventRulesOnTaint = true;
       }
     } else {
@@ -292,7 +464,7 @@ function routineModelRedactsForExternalNonOwner(
         gatesWebhookEncoder = true;
       }
       if (
-        /\b(?:EventRules\s*=\s*nil|Schedule\.EventRules\s*=\s*nil|redactEventRules|stripEventRules)\b/.test(
+        /\b(?:EventRules\s*=\s*nil|Schedule\.EventRules\s*=\s*nil|redactEventRules\s*\(|stripEventRules\s*\()/.test(
           body,
         ) ||
         /\bagentRoutineModelWithWebhookEncoder\s*\([^)\n]*,\s*nil\s*\)/.test(
@@ -304,7 +476,8 @@ function routineModelRedactsForExternalNonOwner(
     }
   }
 
-  // Also accept handlers filtering out EventListener routines in a positive ExternalNonOwner branch.
+  // Also accept handlers that actually reject/skip or clear EventRules in a positive ExternalNonOwner branch
+  // (never no-op `_ = EventRules`, #1523).
   const bothHandlersFilterListeners = [listFn, getFn].every((fn) => {
     const hIfRe = /\bif\b/g;
     let hm;
@@ -322,7 +495,7 @@ function routineModelRedactsForExternalNonOwner(
       const body = readBalancedBraces(fn, bIdx);
       if (
         body &&
-        /\b(?:EventRules|EventListener|event_listener|continue|StatusForbidden|writeAgentAPIError|return)\b/.test(
+        /\b(?:continue|StatusForbidden|writeAgentAPIError|return\b|EventRules\s*=\s*nil|redactEventRules\s*\(|stripEventRules\s*\()/.test(
           body,
         )
       ) {
@@ -336,6 +509,29 @@ function routineModelRedactsForExternalNonOwner(
     (gatesWebhookEncoder && stripsEventRulesOnTaint) ||
     bothHandlersFilterListeners
   );
+}
+
+function goSnippetHasDedupeNormalization(snippet, webhookVerifyCombinedGo) {
+  const withoutFallback = snippet.replace(
+    /\bsignedBodyDedupeKey\s*\(/g,
+    "__fallback_skipped__(",
+  );
+  const graph = collectReachableGoBodies(
+    withoutFallback,
+    webhookVerifyCombinedGo,
+    3,
+  ).join("\n");
+  const handlesNul =
+    /\\x00|\\u0000|'\\x00'|0x00|\bbyte\s*\(\s*0\s*\)|\br\s*==\s*0\b/.test(
+      graph,
+    );
+  const handlesUtf8 =
+    /\b(?:strings\.ToValidUTF8|utf8\.ValidString|utf8\.Valid)\s*\(/.test(graph);
+  const hashesOrBoundsOverlong =
+    /\b(?:sha256\.Sum256|sha256\.New|signedBodyDedupeKey|hashDedupeKey)\s*\(/.test(
+      graph,
+    );
+  return handlesNul && handlesUtf8 && hashesOrBoundsOverlong;
 }
 
 function signedDedupeKeyIsNormalized(signedDedupeFn, webhookVerifyCombinedGo) {
@@ -364,30 +560,71 @@ function signedDedupeKeyIsNormalized(signedDedupeFn, webhookVerifyCombinedGo) {
     return true;
   }
 
-  // Otherwise, collect reachable helpers from SignedDedupeKey, excluding signedBodyDedupeKey
-  // (which only hashes the raw fallback body and does not sanitize provider JSON IDs).
-  const withoutFallback = signedDedupeFn.replace(
-    /\bsignedBodyDedupeKey\s*\(/g,
-    "__fallback_skipped__(",
-  );
-  const graph = collectReachableGoBodies(
-    withoutFallback,
+  // Per-provider verification (#1523): when SignedDedupeKey switches on provider, verify that
+  // EVERY provider case extracting raw JSON/header IDs routes its return through a verified
+  // normalizer (or assigns a shared variable normalized after the switch with no unnormalized early return).
+  const swMatch = /\bswitch\b[^{]*\{/.exec(signedDedupeFn);
+  if (swMatch) {
+    const swOpenIdx = swMatch.index + swMatch[0].length - 1;
+    const swBody = readBalancedBraces(signedDedupeFn, swOpenIdx);
+    if (!swBody) return false;
+    const postSwitch = signedDedupeFn.slice(swOpenIdx + swBody.length);
+    const postSwitchNormalizes = goSnippetHasDedupeNormalization(
+      postSwitch,
+      webhookVerifyCombinedGo,
+    );
+
+    const clauses = extractSwitchCaseBodies(swBody);
+    for (const clause of clauses) {
+      const clauseExtractsId =
+        /\bjson\.Unmarshal\s*\(|\bheaders\.Get\s*\(\s*"webhook-id"\s*\)/.test(
+          clause.body,
+        );
+      if (!clauseExtractsId) continue;
+
+      // Check every non-fallback `return` inside this provider case.
+      const returnRe = /\breturn\s+([^\n]+)/g;
+      let rm;
+      let sawNonFallbackReturn = false;
+      while ((rm = returnRe.exec(clause.body)) !== null) {
+        const retExpr = rm[1].trim();
+        if (/^signedBodyDedupeKey\s*\(/.test(retExpr)) continue;
+        sawNonFallbackReturn = true;
+        let checkExpr = retExpr;
+        if (/^[A-Za-z_]\w*$/.test(retExpr)) {
+          const preRet = clause.body.slice(0, rm.index);
+          const varAssignRe = new RegExp(
+            `\\b${retExpr}\\s*:?=\\s*([^\\n]+)`,
+            "g",
+          );
+          let lastRhs = "";
+          let am;
+          while ((am = varAssignRe.exec(preRet)) !== null) {
+            lastRhs = am[1].trim();
+          }
+          checkExpr = lastRhs;
+        }
+        if (
+          !checkExpr ||
+          !goSnippetHasDedupeNormalization(checkExpr, webhookVerifyCombinedGo)
+        ) {
+          return false;
+        }
+      }
+      if (!sawNonFallbackReturn && !postSwitchNormalizes) {
+        return false;
+      }
+    }
+    return goSnippetHasDedupeNormalization(
+      signedDedupeFn,
+      webhookVerifyCombinedGo,
+    );
+  }
+
+  return goSnippetHasDedupeNormalization(
+    signedDedupeFn,
     webhookVerifyCombinedGo,
-    3,
-  ).join("\n");
-
-  const handlesNul =
-    /\\x00|\\u0000|'\\x00'|0x00|\bbyte\s*\(\s*0\s*\)|\br\s*==\s*0\b/.test(
-      graph,
-    );
-  const handlesUtf8 =
-    /\b(?:strings\.ToValidUTF8|utf8\.ValidString|utf8\.Valid)\s*\(/.test(graph);
-  const hashesOrBoundsOverlong =
-    /\b(?:sha256\.Sum256|sha256\.New|signedBodyDedupeKey|hashDedupeKey)\s*\(/.test(
-      graph,
-    );
-
-  return handlesNul && handlesUtf8 && hashesOrBoundsOverlong;
+  );
 }
 
 function extractStructFieldExpr(source, structTypeName, fieldName) {
@@ -529,21 +766,66 @@ function eventListenerSanitizesStableEventIdBeforeInsert(
     2,
   ).join("\n");
 
-  const stripsOrRejectsNul =
-    /\b(?:strings\.ReplaceAll|strings\.Replace|strings\.Contains|strings\.ContainsAny|strings\.ContainsRune|strings\.NewReplacer|strings\.IndexByte|bytes\.ReplaceAll)\s*\([\s\S]{0,160}(?:\\x00|\\u0000|'\\x00'|0x00|,\s*0\s*\))/.test(
+  // Require BOTH NUL stripping/rejection AND UTF-8 repair/rejection to actually take effect
+  // (reject empty `if strings.Contains(..., "\x00") {}` and discarded `_ = strings.ToValidUTF8(...)`, #1523).
+  const assignsOrReturnsNulStrip =
+    /(?:(?:[A-Za-z]\w*|_[A-Za-z0-9_]+)\s*:?=|\breturn\b)\s*[^\n;]*\b(?:strings\.ReplaceAll|strings\.Replace|strings\.NewReplacer\s*\([^)]*\)\.Replace|bytes\.ReplaceAll)\s*\([\s\S]{0,160}(?:\\x00|\\u0000|'\\x00'|0x00|,\s*0\s*\))/.test(
       dataflowGraph,
     ) ||
-    /\bstrings\.Map\s*\([\s\S]{0,160}(?:\\x00|\\u0000|'\\x00'|0x00|\br\s*==\s*0\b)/.test(
-      dataflowGraph,
-    ) ||
-    /\b(?:r|ch|b|c)\s*==\s*(?:'\\x00'|0x00|0\b)/.test(dataflowGraph);
-  const repairsUtf8 = /\bstrings\.ToValidUTF8\s*\(/.test(dataflowGraph);
-  const rejectsInvalidUtf8 =
-    /\bif\s+[^{]*!\s*utf8\.Valid(?:String)?\s*\([^{]*\{[^}]*(?:\breturn\b|stableEventID\s*=)[^}]*\}/.test(
+    /(?:(?:[A-Za-z]\w*|_[A-Za-z0-9_]+)\s*:?=|\breturn\b)\s*[^\n;]*\bstrings\.Map\s*\([\s\S]{0,160}(?:\\x00|\\u0000|'\\x00'|0x00|\br\s*==\s*0\b)/.test(
       dataflowGraph,
     );
 
-  return stripsOrRejectsNul && (repairsUtf8 || rejectsInvalidUtf8);
+  let rejectsNulInBranch = false;
+  const nulIfRe = /\bif\b/g;
+  let nm;
+  while ((nm = nulIfRe.exec(dataflowGraph)) !== null) {
+    const bIdx = dataflowGraph.indexOf("{", nm.index + 2);
+    if (bIdx < 0) continue;
+    const cond = dataflowGraph.slice(nm.index + 2, bIdx);
+    if (
+      /\b(?:strings\.Contains|strings\.ContainsAny|strings\.ContainsRune|strings\.IndexByte)\s*\([^)]*(?:\\x00|\\u0000|'\\x00'|0x00|,\s*0\s*\))/.test(
+        cond,
+      ) ||
+      /\b(?:r|ch|b|c)\s*==\s*(?:'\\x00'|0x00|0\b)/.test(cond)
+    ) {
+      const body = readBalancedBraces(dataflowGraph, bIdx);
+      if (
+        body &&
+        /\b(?:return\b|continue\b|stableEventID\s*=|[A-Za-z]\w*\s*=)/.test(body)
+      ) {
+        rejectsNulInBranch = true;
+        break;
+      }
+    }
+  }
+  const stripsOrRejectsNul = assignsOrReturnsNulStrip || rejectsNulInBranch;
+
+  const repairsUtf8Effective =
+    /(?:(?:[A-Za-z]\w*|_[A-Za-z0-9_]+)\s*:?=|\breturn\b)\s*[^\n;]*\bstrings\.ToValidUTF8\s*\(/.test(
+      dataflowGraph,
+    );
+
+  let rejectsInvalidUtf8 = false;
+  const utf8IfRe = /\bif\b/g;
+  let um;
+  while ((um = utf8IfRe.exec(dataflowGraph)) !== null) {
+    const bIdx = dataflowGraph.indexOf("{", um.index + 2);
+    if (bIdx < 0) continue;
+    const cond = dataflowGraph.slice(um.index + 2, bIdx);
+    if (/!\s*utf8\.Valid(?:String)?\s*\(/.test(cond)) {
+      const body = readBalancedBraces(dataflowGraph, bIdx);
+      if (
+        body &&
+        /\b(?:return\b|stableEventID\s*=|[A-Za-z]\w*\s*=)/.test(body)
+      ) {
+        rejectsInvalidUtf8 = true;
+        break;
+      }
+    }
+  }
+
+  return stripsOrRejectsNul && (repairsUtf8Effective || rejectsInvalidUtf8);
 }
 
 /**
