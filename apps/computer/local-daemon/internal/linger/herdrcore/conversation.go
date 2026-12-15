@@ -12,8 +12,10 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // Conversation is a bounded display projection. Native records, instructions,
@@ -232,22 +234,22 @@ func uniqueSessionFile(dir, suffix string) string {
 // the foreground PID instead of guessing from timestamps or scanning history.
 func openRollout(ctx context.Context, dir string, pid int32) string {
 	var paths []string
-	process := strconv.Itoa(int(pid))
+	pidText := strconv.Itoa(int(pid))
 	switch runtime.GOOS {
 	case "darwin":
-		cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-p", process, "-F0n")
-		hideSubprocessWindow(cmd)
-		out, err := cmd.Output()
-		if err != nil {
+		cmd := exec.Command("/usr/sbin/lsof", "-nP", "-p", pidText, "-F0n")
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		if process.Run(ctx, cmd, 250*time.Millisecond) != nil {
 			return ""
 		}
-		for _, field := range strings.Split(string(out), "\x00") {
+		for _, field := range strings.Split(output.String(), "\x00") {
 			if name, ok := strings.CutPrefix(field, "n/"); ok {
 				paths = append(paths, "/"+name)
 			}
 		}
 	case "linux":
-		fdDir := filepath.Join("/proc", process, "fd")
+		fdDir := filepath.Join("/proc", pidText, "fd")
 		files, err := os.ReadDir(fdDir)
 		if err != nil || len(files) > 4096 {
 			return ""
