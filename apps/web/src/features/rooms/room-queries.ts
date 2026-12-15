@@ -9,10 +9,12 @@ import type {
   TeamHubMessagePinList,
   TeamHubRoomContextTelemetryList,
   TeamHubRoomQueuedMessageList,
+  TeamHubRoutine,
   TeamHubRunStatusList,
 } from "@/features/teamhub/teamhub-types";
 
 import {
+  normalizeTeamHubMessage,
   requireScope,
   roomMessagesQueryKey,
   teamHubQueryRoot,
@@ -390,12 +392,23 @@ export function roomRoutinesQueryOptions(
   return queryOptions({
     queryFn: () =>
       collectTeamHubCursorPages(
-        async (page) =>
-          teamHubData(
+        async (page) => {
+          const result = await teamHubData(
             client.api.GET("/v0/rooms/{roomId}/routines", {
               params: { path: { roomId }, query: page },
             }),
-          ),
+          );
+          const items = Array.isArray(result?.items)
+            ? result.items.filter(
+                (routine): routine is TeamHubRoutine =>
+                  Boolean(routine) && typeof routine === "object",
+              )
+            : [];
+          return Array.isArray(result?.items) &&
+            items.length === result.items.length
+            ? result
+            : { ...result, items };
+        },
         { pageSize: 100 },
       ),
     queryKey: roomRoutinesQueryKey(tenantId, roomId),
@@ -542,9 +555,20 @@ function requireMessagePinListScope(
   roomId: string,
 ) {
   const rawItems = Array.isArray(list?.items) ? list.items : [];
-  const items = rawItems.filter((pin): pin is NonNullable<typeof pin> =>
-    Boolean(pin?.message),
-  );
+  let changed = !Array.isArray(list?.items);
+  const items = rawItems
+    .filter((pin): pin is NonNullable<typeof pin> => Boolean(pin?.message))
+    .map((pin) => {
+      const normalized = normalizeTeamHubMessage(pin.message);
+      if (normalized !== pin.message) {
+        changed = true;
+        return { ...pin, message: normalized };
+      }
+      return pin;
+    });
+  if (items.length !== rawItems.length) {
+    changed = true;
+  }
   return requireScope(
     items.every(
       (pin) =>
@@ -552,9 +576,7 @@ function requireMessagePinListScope(
         pin.message.tenant_id === tenantId &&
         (!pin.message.author || pin.message.author.tenant_id === tenantId),
     ),
-    items.length === rawItems.length && rawItems === list.items
-      ? list
-      : { ...list, items },
+    changed ? { ...list, items } : list,
   );
 }
 
@@ -563,11 +585,12 @@ function requireMessageScope(
   tenantId: string,
   roomId: string,
 ) {
+  const normalized = normalizeTeamHubMessage(message);
   return requireScope(
-    message.room_id === roomId &&
-      message.tenant_id === tenantId &&
-      message.author.tenant_id === tenantId,
-    message,
+    normalized.room_id === roomId &&
+      normalized.tenant_id === tenantId &&
+      normalized.author.tenant_id === tenantId,
+    normalized,
   );
 }
 

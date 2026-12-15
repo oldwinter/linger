@@ -37,16 +37,26 @@ export function libraryFolderBackPath(
     return `${home}?tab=meetings`;
   }
   if (!documentId) return home;
-  const ownedPlacement = items.find(
-    (item) => item.node_kind === "document" && item.document_id === documentId,
+  const ownedPlacement = (Array.isArray(items) ? items : []).find(
+    (item) =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      item.node_kind === "document" &&
+      item.document_id === documentId,
   );
   if (ownedPlacement) {
     return ownedPlacement.parent_id
       ? `${home}?folder=${encodeURIComponent(ownedPlacement.parent_id)}`
       : home;
   }
-  const sharedPlacement = context?.sharedItems?.find(
-    (item) => item.node_kind === "document" && item.document_id === documentId,
+  const sharedPlacement = (
+    Array.isArray(context?.sharedItems) ? context.sharedItems : []
+  ).find(
+    (item) =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      item.node_kind === "document" &&
+      item.document_id === documentId,
   );
   if (sharedPlacement) {
     return sharedPlacement.parent_id

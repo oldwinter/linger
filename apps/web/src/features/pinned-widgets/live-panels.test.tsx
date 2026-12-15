@@ -18,6 +18,7 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LiveCenterLivePanelsDock } from "./live-center-live-panels-dock";
+import { LivePanelBlockView } from "./live-panel-blocks";
 import { LivePanelCard, LivePanelSpecView } from "./live-panel-card";
 import { LivePanelFloatingHost } from "./live-panel-floating-host";
 import {
@@ -980,5 +981,166 @@ describe("Live Panels & Interactive Pages (T09)", () => {
 
     closeFloatingLivePanel();
     resetLanguageForTest();
+  });
+
+  it("ignores null elements in live panel block sub-arrays and rejects backslash URLs (#1588)", () => {
+    const todoBlock = {
+      id: "b-todo-null",
+      items: [
+        null as never,
+        { done: true, id: "t-1", priority: "high" as const, text: "Ship fix" },
+      ],
+      kind: "todo_list" as const,
+      replies: [null as never],
+      title: "Todo With Null",
+    };
+    const habitBlock = {
+      habits: [
+        null as never,
+        {
+          best_streak: 3,
+          current_today: 1,
+          history: [
+            null as never,
+            { completed: true, date: "2026-12-15", value: 1 },
+          ],
+          id: "h-valid",
+          name: "Hydrate",
+          streak_days: 3,
+          target_per_day: 2,
+          unit: "cups",
+        },
+      ],
+      id: "b-habit-null",
+      kind: "habit_tracker" as const,
+      title: "Habits With Null",
+    };
+    const metricBlock = {
+      id: "b-metric-null",
+      kind: "metric_grid" as const,
+      metrics: [
+        null as never,
+        {
+          id: "m-valid",
+          label: "Uptime",
+          tone: "positive" as const,
+          value: "99.9%",
+        },
+      ],
+      title: "Metrics With Null",
+    };
+    const chartBlock = {
+      chart_type: "bar" as const,
+      id: "b-chart-null",
+      kind: "chart" as const,
+      points: [null as never, { label: "Mon", value: 12 }],
+      title: "Chart With Null",
+    };
+    const actionBlock = {
+      actions: [
+        null as never,
+        {
+          action_kind: "refresh_panel" as const,
+          id: "act-valid",
+          label: "Refresh Now",
+          safety_level: "read_only" as const,
+        },
+      ],
+      id: "b-action-null",
+      kind: "action_bar" as const,
+      title: "Actions With Null",
+    };
+
+    const panelWithNullSubArrays = makeLivePanelWidget(
+      {
+        blocks: [
+          null as never,
+          todoBlock,
+          habitBlock,
+          metricBlock,
+          chartBlock,
+          actionBlock,
+        ],
+        template_kind: "custom",
+        version: 1,
+      },
+      { id: "lp_null_subarrays" },
+    );
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = createQueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LivePanelCard
+              tenantId="tenant-1"
+              widget={panelWithNullSubArrays}
+            />
+            <LivePanelBlockView
+              actionBusyId={null}
+              block={todoBlock}
+              onSubmitReply={vi.fn()}
+              onToggleReply={vi.fn()}
+              pendingApproval={null}
+              replyBusy={false}
+              replyError={null}
+              replyOpen
+            />
+            <LivePanelBlockView
+              actionBusyId={null}
+              block={habitBlock}
+              onSubmitReply={vi.fn()}
+              onToggleReply={vi.fn()}
+              pendingApproval={null}
+              replyBusy={false}
+              replyError={null}
+              replyOpen={false}
+            />
+            <LivePanelBlockView
+              actionBusyId={null}
+              block={metricBlock}
+              onSubmitReply={vi.fn()}
+              onToggleReply={vi.fn()}
+              pendingApproval={null}
+              replyBusy={false}
+              replyError={null}
+              replyOpen={false}
+            />
+            <LivePanelBlockView
+              actionBusyId={null}
+              block={chartBlock}
+              onSubmitReply={vi.fn()}
+              onToggleReply={vi.fn()}
+              pendingApproval={null}
+              replyBusy={false}
+              replyError={null}
+              replyOpen={false}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getAllByText("Ship fix").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Hydrate").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("99.9%").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Mon").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Refresh Now")).toBeVisible();
+
+    expect(sanitizeSharedLivePanelUrl("\\\\evil.com")).toBe("");
+    expect(sanitizeSharedLivePanelUrl("\\/evil.com")).toBe("");
+    expect(sanitizeSharedLivePanelUrl("/\\evil.com")).toBe("");
+    expect(sanitizeSharedLivePanelUrl("///evil.com")).toBe("");
+    expect(sanitizeSharedLivePanelUrl("/\t/evil.com")).toBe("");
+    expect(sanitizeSharedLivePanelUrl("https://good.example\\@evil.com")).toBe(
+      "",
+    );
+    expect(sanitizeSharedLivePanelUrl("https://garden.example/s/panel/2")).toBe(
+      "https://garden.example/s/panel/2",
+    );
+    expect(sanitizeSharedLivePanelUrl("/s/panel/tok_ok")).toContain(
+      "/s/panel/tok_ok",
+    );
   });
 });

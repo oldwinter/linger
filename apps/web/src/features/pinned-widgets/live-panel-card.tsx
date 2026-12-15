@@ -49,7 +49,12 @@ import {
   syncTodoToWorkItem,
   type LivePanelAction,
   type LivePanelBlock,
+  type LivePanelBlockReply,
   type LivePanelBlockReplyOperation,
+  type LivePanelChartPoint,
+  type LivePanelHabitDay,
+  type LivePanelHabitItem,
+  type LivePanelMetric,
   type LivePanelSpec,
   type LivePanelTemplateKind,
   type LivePanelTodoItem,
@@ -96,6 +101,15 @@ function formatFreshnessTime(iso: string, locale: string): string {
   }
 }
 
+function filterBlockObjectArray<T>(
+  raw: readonly (T | null | undefined)[] | null | undefined,
+): T[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter(
+    (entry): entry is T => Boolean(entry) && typeof entry === "object",
+  );
+}
+
 function normalizeLivePanelSpec(
   spec: LivePanelSpec | null | undefined,
   fallbackTemplateKind: LivePanelTemplateKind = "custom",
@@ -106,15 +120,29 @@ function normalizeLivePanelSpec(
       (block): block is LivePanelBlock =>
         Boolean(block) && typeof block === "object",
     )
-    .map((block) => ({
-      ...block,
-      filter_tags: Array.isArray(block.filter_tags)
-        ? block.filter_tags
-            .filter((tag): tag is string => typeof tag === "string")
-            .map((tag) => tag.trim())
-            .filter((tag) => tag.length > 0)
-        : undefined,
-    }));
+    .map((block) => {
+      const habits = filterBlockObjectArray<LivePanelHabitItem>(
+        block.habits,
+      )?.map((habit) => ({
+        ...habit,
+        history: filterBlockObjectArray<LivePanelHabitDay>(habit.history),
+      }));
+      return {
+        ...block,
+        actions: filterBlockObjectArray<LivePanelAction>(block.actions),
+        filter_tags: Array.isArray(block.filter_tags)
+          ? block.filter_tags
+              .filter((tag): tag is string => typeof tag === "string")
+              .map((tag) => tag.trim())
+              .filter((tag) => tag.length > 0)
+          : undefined,
+        habits,
+        items: filterBlockObjectArray<LivePanelTodoItem>(block.items),
+        metrics: filterBlockObjectArray<LivePanelMetric>(block.metrics),
+        points: filterBlockObjectArray<LivePanelChartPoint>(block.points),
+        replies: filterBlockObjectArray<LivePanelBlockReply>(block.replies),
+      };
+    });
 
   return {
     ...(spec && typeof spec === "object"

@@ -334,6 +334,42 @@ describe("Document card version metadata", () => {
     expect(result.result.current.metadata.doc?.title).toBe("Budget.md");
     expect(result.result.current.metadata.doc?.version).toBeUndefined();
   });
+  it("ignores null segments and null attachments without crashing (#1434)", async () => {
+    const client = stubClient(getDocument, () => version("v1"));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const result = renderHook(
+      () =>
+        useDocumentCardMetadata(
+          client,
+          "tenant",
+          [document],
+          [
+            {
+              attachments: [null as never],
+              segments: null as never,
+            },
+            {
+              attachments: [null as never],
+              segments: [null as never, segment],
+            },
+          ],
+        ),
+      {
+        wrapper: ({ children }: PropsWithChildren) => (
+          <QueryClientProvider client={queryClient}>
+            {children}
+          </QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() =>
+      expect(result.result.current.metadata.doc?.version?.filename).toBe(
+        "budget.xlsx",
+      ),
+    );
+  });
 });
 
 function stubClient(

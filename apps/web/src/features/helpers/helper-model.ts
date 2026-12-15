@@ -319,18 +319,26 @@ export function computeArchiveImpact({
   readonly routines: readonly TeamHubRoutine[];
   readonly workItems: readonly TeamHubWorkItem[];
 }): HelperArchiveImpact {
-  const runningWorkItems = workItems.filter(
+  const safeWorkItems = (Array.isArray(workItems) ? workItems : []).filter(
+    (item): item is TeamHubWorkItem =>
+      Boolean(item) && typeof item === "object",
+  );
+  const safeRoutines = (Array.isArray(routines) ? routines : []).filter(
+    (routine): routine is TeamHubRoutine =>
+      Boolean(routine) && typeof routine === "object",
+  );
+  const runningWorkItems = safeWorkItems.filter(
     (item) => !item.archived_at && item.task_execution?.status === "running",
   );
-  const unfinishedGoals = workItems.filter(
+  const unfinishedGoals = safeWorkItems.filter(
     (item) => !item.archived_at && item.state !== "resolved",
   );
-  const waitingApprovalCount = workItems.filter(
+  const waitingApprovalCount = safeWorkItems.filter(
     (item) =>
       !item.archived_at &&
       item.task_execution?.status === "waiting_for_approval",
   ).length;
-  const enabledRoutines = routines.filter((routine) => routine.enabled);
+  const enabledRoutines = safeRoutines.filter((routine) => routine.enabled);
   const hasRunningWork = activeRunsCount > 0 || runningWorkItems.length > 0;
 
   return {

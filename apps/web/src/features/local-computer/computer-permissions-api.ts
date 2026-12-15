@@ -27,6 +27,29 @@ export function computerPermissionsQueryKey(
   ] as const;
 }
 
+function normalizeComputerPermissionStatus(
+  status: ComputerPermissionStatus,
+): ComputerPermissionStatus {
+  const rawSubjects = Array.isArray(status?.subjects) ? status.subjects : [];
+  const subjects = rawSubjects
+    .filter(
+      (subject): subject is ComputerPermissionStatus["subjects"][number] =>
+        Boolean(subject) && typeof subject === "object",
+    )
+    .map((subject) => ({
+      ...subject,
+      permissions: Array.isArray(subject.permissions)
+        ? subject.permissions.filter(
+            (
+              entry,
+            ): entry is ComputerPermissionStatus["subjects"][number]["permissions"][number] =>
+              Boolean(entry) && typeof entry === "object",
+          )
+        : [],
+    }));
+  return { ...status, subjects };
+}
+
 export function computerPermissionsQueryOptions(
   client: TeamHubClient,
   tenantId: string,
@@ -34,12 +57,14 @@ export function computerPermissionsQueryOptions(
   poll: boolean,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(computerPermissionsPath, {
-          params: { path: { tenantId, computerId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeComputerPermissionStatus(
+        await teamHubData(
+          client.api.GET(computerPermissionsPath, {
+            params: { path: { tenantId, computerId } },
+            signal,
+          }),
+        ),
       ),
     queryKey: computerPermissionsQueryKey(tenantId, computerId),
     refetchInterval: poll ? pendingPollMs : false,
@@ -48,16 +73,18 @@ export function computerPermissionsQueryOptions(
 }
 
 /** Raises the macOS prompt, opens its Settings pane, or relaunches Linger. */
-export function actOnComputerPermission(
+export async function actOnComputerPermission(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   action: ComputerPermissionAction,
 ) {
-  return teamHubData(
-    client.api.POST(computerPermissionsPath, {
-      params: { path: { tenantId, computerId } },
-      body: action,
-    }),
+  return normalizeComputerPermissionStatus(
+    await teamHubData(
+      client.api.POST(computerPermissionsPath, {
+        params: { path: { tenantId, computerId } },
+        body: action,
+      }),
+    ),
   );
 }

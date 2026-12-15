@@ -410,7 +410,7 @@ export function OpenKitchenViewportCard({
           <button
             aria-label={t(m.expandView)}
             className={cn(
-              "group relative overflow-hidden rounded-lg border border-border bg-app-ink text-left focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+              "group relative overflow-hidden rounded-lg border border-border bg-neutral-950 text-left focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
               variant === "dock"
                 ? "aspect-video w-full shrink-0 sm:w-44"
                 : "aspect-video w-full",
@@ -427,7 +427,7 @@ export function OpenKitchenViewportCard({
                 src={sanitizeOpenKitchenFrameDataUrl(session.frameDataUrl)}
               />
             ) : (
-              <div className="flex size-full flex-col items-center justify-center gap-1 px-2 text-center text-2xs text-app-muted">
+              <div className="flex size-full flex-col items-center justify-center gap-1 px-2 text-center text-2xs text-neutral-300">
                 <Icon icon={ViewIcon} size={16} />
                 <span className="truncate">{t(m.waitingForFirstFrame)}</span>
               </div>

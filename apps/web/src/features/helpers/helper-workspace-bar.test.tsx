@@ -2,14 +2,23 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
+import { roomRoutinesQueryOptions } from "@/features/rooms/room-queries";
 import type {
   TeamHubDocument,
   TeamHubRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { HelperArchivedDialog } from "./helper-archived-dialog";
-import type { HelperProfileSummary } from "./helper-model";
+import {
+  helperArchivePreviewQueryOptions,
+  helperOverviewQueryOptions,
+} from "./helper-contract";
+import {
+  computeArchiveImpact,
+  type HelperProfileSummary,
+} from "./helper-model";
 import { HelperWorkspaceBar } from "./helper-workspace-bar";
 
 function LocationEcho() {
@@ -250,5 +259,81 @@ describe("HelperWorkspaceBar and HelperArchivedDialog", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/t/t-1/rooms/room-b/chat",
     );
+  });
+
+  it("ignores null entries in room routines, helper overview, archive preview, and workspace bar (#1589)", async () => {
+    const validRoutine = {
+      id: "r-valid",
+      room_id: "room-1",
+      name: "Daily check-in",
+      enabled: true,
+      revision: 1,
+    } as TeamHubRoutine;
+
+    render(
+      <HelperWorkspaceBar
+        helper={makeHelper({ purpose: "ongoing" })}
+        routines={[null as unknown as TeamHubRoutine, validRoutine]}
+      />,
+    );
+    expect(screen.getByText("1 active reminder")).toBeVisible();
+
+    const impact = computeArchiveImpact({
+      helperName: "Move Helper",
+      purpose: "ongoing",
+      routines: [null as unknown as TeamHubRoutine, validRoutine],
+      workItems: [null as unknown as TeamHubWorkItem],
+    });
+    expect(impact.enabledRoutines).toEqual([validRoutine]);
+    expect(impact.unfinishedGoals).toEqual([]);
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [null as never, validRoutine],
+        page: { has_more: false },
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview",
+        () => ({
+          knowledge_sources: [null as never],
+          routines: [null as never, validRoutine],
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/archive-preview",
+        () => ({
+          active_runs: [null as never],
+          configuration_revision: 1,
+          open_work_items: [null as never],
+          pending_decisions: [null as never],
+          routines_to_pause: [null as never, validRoutine],
+        }),
+      );
+
+    const roomRoutines = await roomRoutinesQueryOptions(
+      runtime.client,
+      "tenant-northstar",
+      "room-1",
+    ).queryFn!({} as never);
+    expect(roomRoutines.items).toEqual([validRoutine]);
+
+    const overview = await helperOverviewQueryOptions(
+      runtime.client,
+      "tenant-northstar",
+      "agent-1",
+    ).queryFn();
+    expect(overview.routines).toEqual([validRoutine]);
+    expect(overview.knowledge_sources).toEqual([]);
+
+    const archivePreview = await helperArchivePreviewQueryOptions(
+      runtime.client,
+      "tenant-northstar",
+      "agent-1",
+    ).queryFn();
+    expect(archivePreview.routines_to_pause).toEqual([validRoutine]);
+    expect(archivePreview.active_runs).toEqual([]);
   });
 });

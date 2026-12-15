@@ -224,9 +224,15 @@ export function HelperRoomWorkspace({
   const routines: readonly TeamHubRoutine[] = Array.isArray(
     overviewQuery.data?.routines,
   )
-    ? overviewQuery.data.routines
+    ? overviewQuery.data.routines.filter(
+        (item): item is TeamHubRoutine =>
+          Boolean(item) && typeof item === "object",
+      )
     : Array.isArray(routinesQuery.data?.items)
-      ? routinesQuery.data.items
+      ? routinesQuery.data.items.filter(
+          (item): item is TeamHubRoutine =>
+            Boolean(item) && typeof item === "object",
+        )
       : EMPTY_ROUTINES;
   const documents: readonly TeamHubDocument[] = Array.isArray(
     documentsQuery.data?.items,
@@ -398,7 +404,10 @@ export function HelperRoomWorkspace({
             actorId: resolvedAgent.actor.id,
             configurationRevision: resolvedAgent.configuration_revision,
             description: resolvedAgent.description ?? "",
-            enabledRoutines: routines.filter((item) => item.enabled),
+            enabledRoutines: routines.filter(
+              (item): item is TeamHubRoutine =>
+                Boolean(item) && typeof item === "object" && item.enabled,
+            ),
             expectation: helper.expectation,
             instructions: resolvedAgent.instructions ?? "",
             isWorking: activeRunsCount > 0,

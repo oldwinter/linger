@@ -34,7 +34,11 @@ function shortTimeFormatter(locale: string): Intl.DateTimeFormat {
 function toValidDate(
   value: Date | string | number | null | undefined,
 ): Date | null {
-  if (value === null || value === undefined || value === "") {
+  if (
+    value === null ||
+    value === undefined ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
     return null;
   }
   const date = value instanceof Date ? value : new Date(value);
@@ -113,12 +117,13 @@ const RELATIVE_WINDOW_MS = 7 * 86_400_000;
  * English.
  */
 export function formatUpdatedAt(
-  value: Date | string | number,
+  value: Date | string | number | null | undefined,
   now = Date.now(),
   translation?: Translation,
 ): string {
-  const time = new Date(value).getTime();
-  if (!Number.isFinite(time)) return "—";
+  const date = toValidDate(value);
+  if (!date) return "—";
+  const time = date.getTime();
   const locale = translation ? formatLocale(translation.language) : APP_LOCALE;
   const diff = time - now;
   const distance = Math.abs(diff);

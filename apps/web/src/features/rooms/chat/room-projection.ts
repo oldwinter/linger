@@ -21,6 +21,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { tenantWorkItemsDashboardQueryPrefix } from "@/features/work-items/work-item-query-keys";
 
+import { normalizeTeamHubMessage } from "../bootstrap-queries";
 import {
   roomDocumentsQueryKey,
   roomDocumentCommentThreadsQueryKey,
@@ -423,8 +424,9 @@ export function replaceLoadedRoomMessage(
   queryClient: QueryClient,
   tenantId: string,
   roomId: string,
-  authoritative: TeamHubMessage,
+  rawAuthoritative: TeamHubMessage,
 ) {
+  const authoritative = normalizeTeamHubMessage(rawAuthoritative);
   queryClient.setQueryData<InfiniteData<TeamHubMessagePage>>(
     roomMessagesQueryKey(tenantId, roomId),
     (cached) =>
@@ -481,8 +483,9 @@ export function patchRoomMessageThread(
 export function appendRoomMessage(
   queryClient: QueryClient,
   queryKey: QueryKey,
-  message: TeamHubMessagePage["items"][number],
+  rawMessage: TeamHubMessagePage["items"][number],
 ) {
+  const message = normalizeTeamHubMessage(rawMessage);
   if (message.message_kind === "agent_runtime") {
     return;
   }

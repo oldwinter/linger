@@ -373,21 +373,38 @@ export async function syncTodoDoneToWorkItem(
 
 /**
  * Validates that a Live Panel share or companion URL resolves strictly to
- * `http:` or `https:`, rejecting `javascript:`, `data:`, and protocol-relative URIs.
+ * `http:` or `https:`, rejecting `javascript:`, `data:`, backslash-normalized
+ * authority overrides (`\\evil.com`, `/\evil.com`, `\/evil.com`), control
+ * characters, and protocol-relative URIs.
  */
 export function sanitizeSharedLivePanelUrl(
   rawUrl: string | null | undefined,
 ): string {
   if (typeof rawUrl !== "string") return "";
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.startsWith("//")) return "";
+  if (
+    !trimmed ||
+    // eslint-disable-next-line no-control-regex -- intentionally reject ASCII control chars stripped by WHATWG URL parsing
+    /[\u0000-\u001F\u007F]/.test(trimmed) ||
+    /^[\\/]{2}/.test(trimmed) ||
+    trimmed.includes("\\")
+  ) {
+    return "";
+  }
   const base =
     typeof window !== "undefined" && window.location?.origin
       ? window.location.origin
       : "https://linger.invalid";
   try {
-    const parsed = new URL(trimmed, base);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    const baseUrl = new URL(base);
+    const parsed = new URL(trimmed, baseUrl);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname
+    ) {
+      return "";
+    }
+    if (trimmed.startsWith("/") && parsed.origin !== baseUrl.origin) {
       return "";
     }
     if (typeof window === "undefined" && trimmed.startsWith("/")) {

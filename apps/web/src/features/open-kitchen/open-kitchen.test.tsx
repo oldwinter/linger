@@ -546,4 +546,33 @@ describe("Open Kitchen live viewport and Take Over loop", () => {
     fireEvent.click(signOutBtn);
     expect(clearSiteSession).toHaveBeenCalledTimes(1);
   });
+
+  it("uses non-inverting dark canvas and readable waiting text in expanded modal and PiP viewport (#1592)", async () => {
+    installMockDesktopOpenKitchen(
+      makeSnapshot([
+        makeSession({
+          frameDataUrl: undefined,
+          state: "browsing",
+        }),
+      ]),
+    );
+
+    render(<OpenKitchenInlineViewport roomId="room-1" variant="dock" />);
+
+    const pipExpand = await screen.findByTestId("open-kitchen-pip-expand");
+    expect(pipExpand).toHaveClass("bg-neutral-950");
+    expect(pipExpand).not.toHaveClass("bg-app-ink");
+
+    fireEvent.click(pipExpand);
+    const modalStage = await screen.findByTestId("open-kitchen-modal-stage");
+    expect(modalStage).toHaveClass("bg-neutral-950");
+    expect(modalStage).not.toHaveClass("bg-app-ink");
+
+    const waitingLabels = screen.getAllByText("Loading live page preview…");
+    expect(waitingLabels.length).toBeGreaterThanOrEqual(2);
+    for (const label of waitingLabels) {
+      expect(label.parentElement).toHaveClass("text-neutral-300");
+      expect(label.parentElement).not.toHaveClass("text-app-muted");
+    }
+  });
 });

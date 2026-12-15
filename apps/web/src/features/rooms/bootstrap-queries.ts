@@ -18,6 +18,7 @@ import { collectTeamHubCursorPages } from "@/features/teamhub/teamhub-cursor-pag
 import type {
   TeamHubMessage,
   TeamHubMessagePage,
+  TeamHubMessageSegment,
   TeamHubRoom,
   TeamHubRoomMemberPage,
   TeamHubTenantAgentPage,
@@ -355,12 +356,68 @@ function requireTenantAgentPageScope(
   );
 }
 
+export function normalizeTeamHubMessage(
+  message: TeamHubMessage,
+): TeamHubMessage {
+  const rawSegments = message.segments;
+  const segmentsClean =
+    Array.isArray(rawSegments) &&
+    rawSegments.every(
+      (segment) => Boolean(segment) && typeof segment === "object",
+    );
+  const rawAttachments = message.attachments;
+  const attachmentsClean =
+    rawAttachments === undefined ||
+    (Array.isArray(rawAttachments) &&
+      rawAttachments.every(
+        (item) => Boolean(item) && typeof item === "object",
+      ));
+  if (segmentsClean && attachmentsClean) {
+    return message;
+  }
+  return {
+    ...message,
+    ...(attachmentsClean
+      ? {}
+      : {
+          attachments: Array.isArray(rawAttachments)
+            ? rawAttachments.filter(
+                (item): item is NonNullable<typeof item> =>
+                  Boolean(item) && typeof item === "object",
+              )
+            : [],
+        }),
+    segments: Array.isArray(rawSegments)
+      ? rawSegments.filter(
+          (segment): segment is TeamHubMessageSegment =>
+            Boolean(segment) && typeof segment === "object",
+        )
+      : [],
+  };
+}
+
 function requireMessagePageScope(
   page: TeamHubMessagePage,
   tenantId: string,
   roomId: string,
 ) {
-  const items = Array.isArray(page.items) ? page.items : [];
+  const rawItems = Array.isArray(page.items) ? page.items : [];
+  let changed = !Array.isArray(page.items);
+  const items = rawItems
+    .filter(
+      (message): message is TeamHubMessage =>
+        Boolean(message) && typeof message === "object",
+    )
+    .map((message) => {
+      const normalized = normalizeTeamHubMessage(message);
+      if (normalized !== message) {
+        changed = true;
+      }
+      return normalized;
+    });
+  if (items.length !== rawItems.length) {
+    changed = true;
+  }
   return requireScope(
     items.every(
       (message) =>
@@ -368,7 +425,7 @@ function requireMessagePageScope(
         message.tenant_id === tenantId &&
         message.author?.tenant_id === tenantId,
     ),
-    items === page.items ? page : { ...page, items },
+    changed ? { ...page, items } : page,
   );
 }
 

@@ -467,24 +467,33 @@ export function HelperArchiveDialog({
   );
   const hasRunningWork = serverPreview
     ? (Array.isArray(serverPreview.active_runs)
-        ? serverPreview.active_runs.length
+        ? serverPreview.active_runs.filter(
+            (item) => Boolean(item) && typeof item === "object",
+          ).length
         : 0) > 0
     : localImpact.hasRunningWork;
   const unfinishedCount = serverPreview
     ? Array.isArray(serverPreview.open_work_items)
-      ? serverPreview.open_work_items.length
+      ? serverPreview.open_work_items.filter(
+          (item) => Boolean(item) && typeof item === "object",
+        ).length
       : 0
     : localImpact.unfinishedGoals.length;
   const pendingDecisionTotal = serverPreview
     ? Array.isArray(serverPreview.pending_decisions)
-      ? serverPreview.pending_decisions.length
+      ? serverPreview.pending_decisions.filter(
+          (item) => Boolean(item) && typeof item === "object",
+        ).length
       : 0
     : localImpact.pendingDecisionsCount;
   const enabledRoutinesCount = serverPreview
     ? (Array.isArray(serverPreview.routines_to_pause)
         ? serverPreview.routines_to_pause
         : []
-      ).filter((item) => item.enabled).length
+      ).filter(
+        (item): item is NonNullable<typeof item> =>
+          Boolean(item) && typeof item === "object" && item.enabled,
+      ).length
     : localImpact.enabledRoutines.length;
 
   return (

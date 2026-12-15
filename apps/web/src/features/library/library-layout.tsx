@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Outlet, useLocation, useNavigate, useParams } from "react-router";
 
 import {
+  filterDocumentTreeItems,
   myDocumentTreeQueryKey,
   sharedDocumentTreeQueryKey,
 } from "./library-queries";
@@ -48,12 +49,14 @@ export function LibraryLayout() {
   const [treeOpenAt, setTreeOpenAt] = useState<string | null>(null);
   const treeOpen = treeOpenAt === location.pathname;
   const tree = useQuery({
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/me/document-tree", {
           params: { path: { tenantId } },
         }),
-      ),
+      );
+      return { ...data, items: filterDocumentTreeItems(data?.items) };
+    },
     queryKey: myDocumentTreeQueryKey(tenantId),
     staleTime: 60_000,
   });
@@ -111,12 +114,14 @@ export function LibraryLayout() {
 
   const sharedTree = useQuery({
     enabled: hasList && !holdsWikiPage && documentId !== undefined,
-    queryFn: () =>
-      teamHubData(
+    queryFn: async () => {
+      const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/me/shared-document-tree", {
           params: { path: { tenantId } },
         }),
-      ),
+      );
+      return { ...data, items: filterDocumentTreeItems(data?.items) };
+    },
     queryKey: sharedDocumentTreeQueryKey(tenantId),
     staleTime: 60_000,
   });
@@ -152,11 +157,13 @@ export function LibraryLayout() {
                   active={section}
                   backTo={libraryFolderBackPath(
                     tenantId,
-                    tree.data?.items ?? [],
+                    filterDocumentTreeItems(tree.data?.items),
                     documentId,
                     {
                       pathname: location.pathname,
-                      sharedItems: sharedTree.data?.items ?? [],
+                      sharedItems: filterDocumentTreeItems(
+                        sharedTree.data?.items,
+                      ),
                     },
                   )}
                   holdsOpenFile={holdsWikiPage ? "wiki" : null}
@@ -173,7 +180,7 @@ export function LibraryLayout() {
                     // later navigation keeps whatever the reader opened.
                     collapseCollectionInitially
                     collapseFoldersInitially
-                    items={tree.data?.items ?? []}
+                    items={filterDocumentTreeItems(tree.data?.items)}
                     loadError={tree.error}
                     onChanged={() =>
                       queryClient.invalidateQueries({

@@ -84,4 +84,68 @@ describe("Library nil payload guards (#621)", () => {
       (await screen.findAllByText("Recent Ownerless Doc")).length,
     ).toBeGreaterThan(0);
   });
+
+  it("ignores null items in /document-tree and never renders 1970 for null updated_at (#1406)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/library/documents", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/document-tree", () => ({
+      items: [
+        null as never,
+        {
+          id: "folder-valid",
+          name: "Engineering Specs",
+          node_kind: "folder",
+          sort_order: 0,
+          updated_at: null as never,
+        },
+        {
+          document: {
+            capabilities: { edit: true, export: true, manage: true },
+            id: "doc-null-updated",
+            kind: "native",
+            owner: null,
+            tenant_id: "tenant-northstar",
+            title: "Undated Spec Doc",
+            updated_at: null as never,
+          },
+          document_id: "doc-null-updated",
+          id: "node-doc-null-updated",
+          node_kind: "document",
+          sort_order: 1,
+        },
+      ],
+    }));
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryDocumentsPage />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library"] },
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      (await screen.findAllByText("Engineering Specs")).length,
+    ).toBeGreaterThan(0);
+    expect(
+      (await screen.findAllByText("Undated Spec Doc")).length,
+    ).toBeGreaterThan(0);
+    expect(screen.queryByText(/1970/)).toBeNull();
+  });
 });

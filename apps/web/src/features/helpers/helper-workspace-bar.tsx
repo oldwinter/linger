@@ -146,7 +146,11 @@ export function HelperWorkspaceBar({
     [activeRunsCount, pendingDecisionsCount, workItems],
   );
   const enabledRoutines = useMemo(
-    () => routines.filter((routine) => routine.enabled),
+    () =>
+      (Array.isArray(routines) ? routines : []).filter(
+        (routine): routine is TeamHubRoutine =>
+          Boolean(routine) && typeof routine === "object" && routine.enabled,
+      ),
     [routines],
   );
   const materials = useMemo(

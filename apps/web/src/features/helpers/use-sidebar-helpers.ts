@@ -141,15 +141,25 @@ export function useSidebarHelpers({
     readonly TeamHubRoutine[] | undefined
   >(() => {
     if (!editingAgentId) return undefined;
-    if (editOverviewQuery.data?.routines) {
-      return editOverviewQuery.data.routines.filter((item) => item.enabled);
+    if (Array.isArray(editOverviewQuery.data?.routines)) {
+      return editOverviewQuery.data.routines.filter(
+        (item): item is TeamHubRoutine =>
+          Boolean(item) && typeof item === "object" && item.enabled,
+      );
     }
-    if (editRoomRoutinesQuery.data?.items) {
-      return editRoomRoutinesQuery.data.items.filter((item) => item.enabled);
+    if (Array.isArray(editRoomRoutinesQuery.data?.items)) {
+      return editRoomRoutinesQuery.data.items.filter(
+        (item): item is TeamHubRoutine =>
+          Boolean(item) && typeof item === "object" && item.enabled,
+      );
     }
     if (editingRoomId && Array.isArray(cachedTenantRoutines)) {
       return cachedTenantRoutines.filter(
-        (item) => item.room_id === editingRoomId && item.enabled,
+        (item): item is TeamHubRoutine =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          item.room_id === editingRoomId &&
+          item.enabled,
       );
     }
     return undefined;

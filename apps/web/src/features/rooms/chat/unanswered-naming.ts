@@ -22,14 +22,20 @@ export function latestUnansweredNaming(
   messages: readonly TeamHubMessage[],
   selfId: string | undefined,
 ): UnansweredNaming | undefined {
-  if (!selfId) return;
-  const ordered = [...messages].sort(
-    (left, right) =>
-      left.created_at.localeCompare(right.created_at) ||
-      left.id.localeCompare(right.id),
-  );
+  if (!selfId || !Array.isArray(messages)) return;
+  const ordered = messages
+    .filter(
+      (message): message is TeamHubMessage =>
+        Boolean(message) && typeof message === "object",
+    )
+    .sort(
+      (left, right) =>
+        (left.created_at ?? "").localeCompare(right.created_at ?? "") ||
+        (left.id ?? "").localeCompare(right.id ?? ""),
+    );
   let naming: UnansweredNaming | undefined;
   for (const message of ordered) {
+    if (!message.author) continue;
     if (
       naming &&
       message.message_kind === "conversation" &&
@@ -57,8 +63,16 @@ export function latestUnansweredNaming(
 
 function namedActorIds(message: TeamHubMessage, selfId: string) {
   const ids: string[] = [];
+  if (!Array.isArray(message.segments)) return ids;
   for (const segment of message.segments) {
-    if (segment.type !== "reference" || segment.target === selfId) continue;
+    if (
+      !segment ||
+      typeof segment !== "object" ||
+      segment.type !== "reference" ||
+      segment.target === selfId
+    ) {
+      continue;
+    }
     if (!ids.includes(segment.target)) ids.push(segment.target);
   }
   return ids;

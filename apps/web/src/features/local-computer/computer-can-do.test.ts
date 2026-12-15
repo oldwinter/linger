@@ -140,4 +140,33 @@ describe("what a Mac can do", () => {
     );
     expect(computerPermissionStateLabel("" as never)).toBe("Unknown");
   });
+
+  it("ignores null subjects and null permission entries when summarizing (#1437)", () => {
+    expect(
+      summarizeComputerPermissions({
+        host: "desktop",
+        platform: "darwin",
+        subjects: [
+          null as never,
+          {
+            permissions: [
+              null as never,
+              {
+                id: "screen_recording",
+                prompt: "available",
+                relaunch_required: false,
+                state: "granted",
+              },
+            ],
+            subject: "linger",
+          },
+        ],
+      }),
+    ).toEqual({
+      attention: 0,
+      granted: 1,
+      relaunchRequired: false,
+      total: 1,
+    });
+  });
 });

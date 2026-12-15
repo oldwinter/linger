@@ -14,6 +14,7 @@ import { isImeComposition } from "@/lib/ime";
 import { LIVE_PANEL_COMPACT_INPUT_CLASS } from "./live-panel-styles";
 import type {
   LivePanelBlock,
+  LivePanelBlockReply,
   LivePanelBlockReplyOperation,
 } from "./live-panels-api";
 import { livePanelsMessages as m } from "./live-panels.messages";
@@ -113,7 +114,12 @@ export function LivePanelBlockReplyPopover({
     });
   }
 
-  const replies = block.replies ?? [];
+  const replies = Array.isArray(block.replies)
+    ? block.replies.filter(
+        (entry): entry is LivePanelBlockReply =>
+          Boolean(entry) && typeof entry === "object",
+      )
+    : [];
 
   async function handleFormSubmit() {
     const trimmed = prompt.trim();

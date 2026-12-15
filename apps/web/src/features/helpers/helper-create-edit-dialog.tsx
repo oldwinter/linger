@@ -261,7 +261,10 @@ export function HelperCreateEditDialog({
   const resolvedEnabledRoutines = useMemo(() => {
     const source =
       editTarget?.enabledRoutines ?? editOverviewQuery.data?.routines ?? [];
-    return source.filter((item) => item.enabled);
+    return (Array.isArray(source) ? source : []).filter(
+      (item): item is TeamHubRoutine =>
+        Boolean(item) && typeof item === "object" && item.enabled,
+    );
   }, [editOverviewQuery.data?.routines, editTarget?.enabledRoutines]);
 
   const reusePreviewQuery = useQuery({

@@ -187,12 +187,17 @@ export function folderBadgeTone(
 }
 
 export function folderHasMixedTypes(
-  items: readonly Pick<TeamHubArtifactTreePreviewItem, "name" | "media_type">[],
+  items: readonly (
+    | Pick<TeamHubArtifactTreePreviewItem, "name" | "media_type">
+    | null
+    | undefined
+  )[],
 ): boolean {
-  if (items.length < 2) return false;
+  if (!Array.isArray(items) || items.length < 2) return false;
   let first: string | undefined;
   for (const item of items) {
-    const tag = folderFileExtTag(item.name, item.media_type);
+    if (!item || typeof item !== "object") continue;
+    const tag = folderFileExtTag(item.name ?? "", item.media_type);
     if (first === undefined) {
       first = tag;
     } else if (tag !== first) {

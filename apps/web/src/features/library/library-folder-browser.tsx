@@ -38,9 +38,12 @@ export function folderChildren(
   const folders: LibraryFolder[] = [];
   const documents: TeamHubDocumentTreeSummary[] = [];
   for (const item of items) {
+    if (!item || typeof item !== "object") continue;
     if (item.parent_id !== folderId) continue;
     if (item.node_kind === "folder") folders.push(item);
-    else documents.push(item.document);
+    else if (item.document && typeof item.document === "object") {
+      documents.push(item.document);
+    }
   }
   return { documents, folders };
 }
@@ -55,6 +58,7 @@ export function folderDescendantDocuments(
     TeamHubDocumentPlacementNode[]
   >();
   for (const item of items) {
+    if (!item || typeof item !== "object") continue;
     const siblings = childrenByParent.get(item.parent_id) ?? [];
     siblings.push(item);
     childrenByParent.set(item.parent_id, siblings);
@@ -64,7 +68,9 @@ export function folderDescendantDocuments(
   const pending = [...(childrenByParent.get(folderId) ?? [])];
   for (let item = pending.pop(); item; item = pending.pop()) {
     if (item.node_kind === "document") {
-      documents.push(item.document);
+      if (item.document && typeof item.document === "object") {
+        documents.push(item.document);
+      }
     } else if (!visited.has(item.id)) {
       visited.add(item.id);
       pending.push(...(childrenByParent.get(item.id) ?? []));
@@ -83,6 +89,7 @@ export function folderDescendantFolders(
     TeamHubDocumentPlacementNode[]
   >();
   for (const item of items) {
+    if (!item || typeof item !== "object") continue;
     const siblings = childrenByParent.get(item.parent_id) ?? [];
     siblings.push(item);
     childrenByParent.set(item.parent_id, siblings);
@@ -104,7 +111,14 @@ export function folderTrail(
   items: readonly TeamHubDocumentPlacementNode[],
   folderId: string | undefined,
 ) {
-  const byId = new Map(items.map((item) => [item.id, item]));
+  const byId = new Map(
+    items
+      .filter(
+        (item): item is TeamHubDocumentPlacementNode =>
+          Boolean(item) && typeof item === "object",
+      )
+      .map((item) => [item.id, item]),
+  );
   const trail: LibraryFolder[] = [];
   const visited = new Set<string>();
   let current = folderId ? byId.get(folderId) : undefined;
