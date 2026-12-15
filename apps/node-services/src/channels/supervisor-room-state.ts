@@ -160,7 +160,8 @@ export function hydrateInitialRunnerRoomState(
   const hydratedQuestionDelivery =
     rawQuestionDelivery && questionDeliveryMatchesCardOrTransition
       ? rawQuestionDelivery.phase === "dispatching_question" &&
-        !rawQuestionDelivery.cardSent
+        !rawQuestionDelivery.cardSent &&
+        !rawQuestionDelivery.ambiguousDelivery
         ? { ...rawQuestionDelivery, uncertainRestart: true }
         : rawQuestionDelivery
       : undefined;
@@ -1338,6 +1339,13 @@ export function recordCommittedRoomSwitchOnRunner(
 export function buildAdapterStatusReport(
   update: AdapterStatusUpdate,
 ): InternalIMChannelStatusReport {
+  if (update.preserveRuntimeStatus) {
+    return {
+      ...(update.adapterStatePatch
+        ? { adapter_state_patch: update.adapterStatePatch }
+        : {}),
+    };
+  }
   return {
     runtime_status: update.runtimeStatus,
     ...(update.errorCode === null

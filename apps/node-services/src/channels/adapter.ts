@@ -45,6 +45,14 @@ export interface InboundChannelMessage {
    * MUST set this to false.
    */
   readonly allowTextDecisionReply?: boolean;
+  /**
+   * True when the provider message explicitly replied to or quoted another
+   * message (e.g. Discord `message_reference`), even when local quote-cache
+   * lookup missed and referenced message text is unavailable.
+   */
+  readonly hasQuoteReference?: boolean;
+  /** Provider-scoped or raw external ID of the quoted/replied-to message when available. */
+  readonly replyToExternalId?: string;
   readonly contextMessageIds?: readonly string[];
   readonly quotedText?: string;
   readonly receivedAtMs: number;
@@ -170,6 +178,17 @@ export type SendOutcome =
        * deadlock subsequent messages.
        */
       readonly permanentRejection?: boolean;
+      /**
+       * True when the failure occurred before or with an authoritative provider
+       * rejection (e.g. preflight cooldown, HTTP 429/401/403/409) proving the
+       * message was NOT delivered to the recipient.
+       */
+      readonly confirmedNotSent?: boolean;
+      /**
+       * True when the provider returned an ambiguous response (e.g. 2xx missing
+       * a message ID) so the delivery state is unknown and auto-resends must pause.
+       */
+      readonly ambiguousDelivery?: boolean;
       readonly errorCode: string;
       readonly runtimeStatus?: ChannelRuntimeStatus;
       readonly cooldownSec?: number;
@@ -177,6 +196,11 @@ export type SendOutcome =
 
 export interface AdapterStatusUpdate {
   readonly runtimeStatus: ChannelRuntimeStatus;
+  /**
+   * When true, only `adapterStatePatch` is persisted to TeamHub without
+   * mutating `runtime_status`, `runtime_error_code`, or `cooldown_until`.
+   */
+  readonly preserveRuntimeStatus?: boolean;
   readonly errorCode?: string | null;
   readonly cooldownUntil?: string | null;
   readonly adapterStatePatch?: Record<string, unknown>;
@@ -217,6 +241,8 @@ export interface ChannelAdapter {
    * When ok is false, delivery pauses without burning the Room event cursor.
    */
   canSend?(): SendPreflight;
+  /** Monotonic generation incremented whenever the adapter enters a new rate-limit cooldown. */
+  getRateLimitGeneration?(): number;
   formatText?(markdown: string): string;
   splitText?(markdown: string): readonly string[];
   splitPlainText?(text: string): readonly string[];

@@ -13,9 +13,13 @@ import {
   type HtmlPageAttachment,
 } from "./html-page-attachment.js";
 import {
+  advanceEmptyOutboundEvent,
+  captureOutboundRateLimitSnapshot,
+  commitConditionalRateLimitClear,
   deliverCardChanged,
   deliverDocument,
   isAbortedSendOutcome,
+  isAmbiguousDeliveryOutcome,
   isPermanentSendRejection,
   isRunnerActive,
   isSamePendingCardStep,
@@ -30,6 +34,8 @@ import {
   sendTextWithRetry,
   shouldPauseOnSendFailure,
   stripActiveCardRef,
+  withAmbiguousOutboundProgress,
+  type AmbiguousOutboundStage,
   type OutboundDeliveryContext,
   type OutboundEventProgress,
   type OutboundRunnerState,
@@ -105,51 +111,7 @@ export async function deliverChannelEvent(
     event.author_actor_id === runner.anotherMeActorId &&
     event.message_kind === "conversation";
   if (!isAnotherMe) {
-    const clearTransition = Boolean(
-      runner.pendingCardTransition &&
-      runner.pendingCardTransition.roomId === eventRoomId &&
-      runner.pendingCardTransition.roomSeq <= event.room_seq,
-    );
-    const superseded = shouldClearSupersededPendingCardAtWatermark(
-      runner,
-      eventRoomId,
-      event.room_seq,
-      clearTransition,
-    );
-    const clearStalePreTransitionCard = superseded.clearCard;
-    const clearStaleQuestionDelivery = superseded.clearQuestionDelivery;
-    const clearStaleProgress = superseded.clearOutboundProgress;
-    const patch: Record<string, unknown> = {
-      ...(clearTransition ? { pending_card_transition: null } : {}),
-      ...(clearStalePreTransitionCard ? { active_card_ref: null } : {}),
-      ...(clearStaleQuestionDelivery
-        ? { pending_question_delivery: null }
-        : {}),
-      ...(clearStaleProgress ? { outbound_progress: null } : {}),
-    };
-    const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...roomCas(),
-      outbound_room_seq: event.room_seq,
-      ...(clearStalePreTransitionCard ? { clear_pending_card: true } : {}),
-      ...(Object.keys(patch).length > 0 ? { adapter_state_patch: patch } : {}),
-    });
-    if (!ok || runner.roomId !== eventRoomId) return false;
-    runner.outboundSeq = event.room_seq;
-    if (clearTransition) {
-      runner.pendingCardTransition = undefined;
-    }
-    if (clearStaleProgress) {
-      runner.outboundProgress = undefined;
-      runner.armedCardProgressKey = undefined;
-    }
-    if (clearStaleQuestionDelivery) {
-      runner.pendingQuestionDelivery = undefined;
-    }
-    if (clearStalePreTransitionCard) {
-      runner.pendingCard = undefined;
-      runner.adapter.syncPendingCard?.(undefined);
-    }
-    return true;
+    return advanceEmptyOutboundEvent(runner, eventRoomId, event.room_seq, ctx);
   }
 
   const caps = runner.adapter.capabilities;
@@ -238,53 +200,7 @@ export async function deliverChannelEvent(
   }
 
   if (chunks.length === 0 && !interactiveCardPrompt && !hasTrailingMedia) {
-    const clearTransition = Boolean(
-      runner.pendingCardTransition &&
-      runner.pendingCardTransition.roomId === eventRoomId &&
-      runner.pendingCardTransition.roomSeq <= event.room_seq,
-    );
-    const superseded = shouldClearSupersededPendingCardAtWatermark(
-      runner,
-      eventRoomId,
-      event.room_seq,
-      clearTransition,
-    );
-    const clearCard = superseded.clearCard;
-    const clearStaleQuestionDelivery = superseded.clearQuestionDelivery;
-    const clearStaleProgress = superseded.clearOutboundProgress;
-    const emptyPatch: Record<string, unknown> = {
-      ...(clearCard ? { active_card_ref: null } : {}),
-      ...(clearStaleQuestionDelivery
-        ? { pending_question_delivery: null }
-        : {}),
-      ...(clearStaleProgress ? { outbound_progress: null } : {}),
-      ...(clearTransition ? { pending_card_transition: null } : {}),
-    };
-    const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...roomCas(),
-      outbound_room_seq: event.room_seq,
-      ...(clearCard ? { clear_pending_card: true } : {}),
-      ...(Object.keys(emptyPatch).length > 0
-        ? { adapter_state_patch: emptyPatch }
-        : {}),
-    });
-    if (!ok || runner.roomId !== eventRoomId) return false;
-    runner.outboundSeq = event.room_seq;
-    if (clearTransition) {
-      runner.pendingCardTransition = undefined;
-    }
-    if (clearStaleProgress) {
-      runner.outboundProgress = undefined;
-      runner.armedCardProgressKey = undefined;
-    }
-    if (clearStaleQuestionDelivery) {
-      runner.pendingQuestionDelivery = undefined;
-    }
-    if (clearCard) {
-      runner.pendingCard = undefined;
-      runner.adapter.syncPendingCard?.(undefined);
-    }
-    return true;
+    return advanceEmptyOutboundEvent(runner, eventRoomId, event.room_seq, ctx);
   }
 
   const deferredWatermark = Boolean(caps.commitWatermarkAfterDelivery);
@@ -505,6 +421,17 @@ export async function deliverChannelEvent(
 
   const skipCardSend = cardAlreadyAdvanced || hasAdvancedQuestionWal;
 
+  if (progress?.ambiguousDelivery) {
+    ctx.logger.log("warn", "channels.outbound_paused_ambiguous_delivery", {
+      binding_id: runner.bindingId,
+      room_seq: event.room_seq,
+      stage: progress.ambiguousDelivery.stage,
+      index: progress.ambiguousDelivery.index,
+      error_code: progress.ambiguousDelivery.errorCode,
+    });
+    return false;
+  }
+
   // Check adapter pre-flight readiness BEFORE advancing outbound_room_seq so
   // local cooldowns or an unknown recipient never permanently burn messages.
   if (!skipCardSend && runner.adapter.canSend) {
@@ -613,8 +540,26 @@ export async function deliverChannelEvent(
 
   const reportFailureAndPause = async (
     failure: OutboundSendFailure,
+    ambiguousStep?: {
+      readonly stage: AmbiguousOutboundStage;
+      readonly index: number;
+    },
   ): Promise<false> => {
     if (!isRunnerActive(runner, eventRoomId)) return false;
+    if (
+      deferredWatermark &&
+      progress &&
+      ambiguousStep &&
+      isAmbiguousDeliveryOutcome(failure)
+    ) {
+      progress = withAmbiguousOutboundProgress(
+        progress,
+        ambiguousStep.stage,
+        ambiguousStep.index,
+        failure.errorCode,
+      );
+      runner.outboundProgress = progress;
+    }
     const failurePatch =
       deferredWatermark && progress
         ? { ...adapterStatePatch, outbound_progress: progress }
@@ -812,6 +757,7 @@ export async function deliverChannelEvent(
   };
 
   const sendAuth: OutboundSendAuth = { ctx, eventRoomId };
+  const rateLimitSnapshot = captureOutboundRateLimitSnapshot(runner);
   const startChunk = progress ? progress.sentChunks : 0;
   let sentAnyOutbound = false;
   let lastExternalMessageId: string | undefined;
@@ -843,7 +789,7 @@ export async function deliverChannelEvent(
         if (isPermanentSendRejection(outcome)) {
           return skipPermanentlyRejectedEvent(outcome);
         }
-        return reportFailureAndPause(outcome);
+        return reportFailureAndPause(outcome, { stage: "chunk", index: i });
       }
       sentAnyOutbound = true;
       if (outcome.externalMessageId) {
@@ -901,7 +847,7 @@ export async function deliverChannelEvent(
       if (isPermanentSendRejection(cardOutcome)) {
         return skipPermanentlyRejectedEvent(cardOutcome);
       }
-      return reportFailureAndPause(cardOutcome);
+      return reportFailureAndPause(cardOutcome, { stage: "card", index: 0 });
     }
     sentAnyOutbound = true;
     if (cardOutcome.externalMessageId) {
@@ -1078,12 +1024,13 @@ export async function deliverChannelEvent(
           runner,
           eventRoomId,
           sentAnyOutbound,
+          rateLimitSnapshot,
         );
         return {
           writtenCard: atomic.pendingCard,
           clearedStalePreCard: clearStalePreCard,
           clearedStaleQuestionDelivery: clearStaleQuestionDelivery,
-          rateLimitClearCode: rateLimitClear.capturedCode,
+          rateLimitClear,
           report: {
             ...roomCas(),
             ...rateLimitClear.fields,
@@ -1121,13 +1068,12 @@ export async function deliverChannelEvent(
           );
         }
         if (cardPersisted) {
-          if (
-            cardAttempt.rateLimitClearCode &&
-            runner.activeOutboundRateLimitErrorCode ===
-              cardAttempt.rateLimitClearCode
-          ) {
-            runner.activeOutboundRateLimitErrorCode = undefined;
-          }
+          await commitConditionalRateLimitClear(
+            runner,
+            ctx.teamHub,
+            cardAttempt.rateLimitClear,
+            roomCas(),
+          );
           if (persistedProgress) {
             progress = persistedProgress;
             runner.outboundProgress = persistedProgress;
@@ -1217,7 +1163,10 @@ export async function deliverChannelEvent(
       error_code: outcome.errorCode,
     });
     if (shouldPauseOnSendFailure(outcome)) {
-      return reportFailureAndPause(outcome);
+      return reportFailureAndPause(outcome, {
+        stage: "html_attachment",
+        index: i,
+      });
     }
     const fallback = await sendTextWithRetry(
       runner,
@@ -1247,7 +1196,10 @@ export async function deliverChannelEvent(
         runner.outboundProgress = progress;
       }
     } else {
-      return reportFailureAndPause(fallback);
+      return reportFailureAndPause(fallback, {
+        stage: "html_fallback",
+        index: i,
+      });
     }
   }
 
@@ -1269,7 +1221,10 @@ export async function deliverChannelEvent(
       return false;
     }
     if (delivery.fatalFailure) {
-      return reportFailureAndPause(delivery.fatalFailure);
+      return reportFailureAndPause(delivery.fatalFailure, {
+        stage: "document",
+        index: i,
+      });
     }
     if (delivery.delivered) {
       sentAnyOutbound = true;
@@ -1296,7 +1251,10 @@ export async function deliverChannelEvent(
           error_code: fallback.errorCode,
         });
       } else {
-        return reportFailureAndPause(fallback);
+        return reportFailureAndPause(fallback, {
+          stage: "document_fallback",
+          index: i,
+        });
       }
     }
     if (progress) {
@@ -1389,13 +1347,14 @@ export async function deliverChannelEvent(
       runner,
       eventRoomId,
       sentAnyOutbound,
+      rateLimitSnapshot,
     );
     return {
       writtenCard: atomic.pendingCard,
       clearedSupersededCard: clearSupersededCard,
       clearedStaleQuestionDelivery: clearStaleQuestionDelivery,
       clearedTransition: clearTransition,
-      rateLimitClearCode: rateLimitClear.capturedCode,
+      rateLimitClear,
       report: {
         ...roomCas(),
         ...rateLimitClear.fields,
@@ -1442,12 +1401,12 @@ export async function deliverChannelEvent(
     runner.armedCardProgressKey = undefined;
   }
   if (saved) {
-    if (
-      postAttempt.rateLimitClearCode &&
-      runner.activeOutboundRateLimitErrorCode === postAttempt.rateLimitClearCode
-    ) {
-      runner.activeOutboundRateLimitErrorCode = undefined;
-    }
+    await commitConditionalRateLimitClear(
+      runner,
+      ctx.teamHub,
+      postAttempt.rateLimitClear,
+      roomCas(),
+    );
     runner.armedCardProgressKey = undefined;
     if (
       postAttempt.clearedSupersededCard &&

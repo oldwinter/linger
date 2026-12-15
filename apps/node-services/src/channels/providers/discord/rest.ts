@@ -16,6 +16,8 @@ import {
   DISCORD_API_ORIGIN,
   DISCORD_API_TIMEOUT_MS,
   DISCORD_DEFAULT_INLINE_RATE_LIMIT_CAP_MS,
+  DISCORD_INTERACTION_ACK_DEADLINE_MS,
+  DISCORD_INTERACTION_MAX_ACK_DEADLINE_MS,
   DISCORD_MAX_API_RESPONSE_BYTES,
   DISCORD_MEDIA_TIMEOUT_MS,
   DISCORD_USER_AGENT,
@@ -655,9 +657,17 @@ export async function postDiscordInteractionCallback(params: {
   readonly interactionId: string;
   readonly interactionToken: string;
   readonly payload: Record<string, unknown>;
+  readonly timeoutMs?: number;
   readonly abortSignal?: AbortSignal;
   readonly fetchImpl: typeof fetch;
 }): Promise<void> {
+  const effectiveTimeoutMs = Math.max(
+    1,
+    Math.min(
+      params.timeoutMs ?? DISCORD_INTERACTION_ACK_DEADLINE_MS,
+      DISCORD_INTERACTION_MAX_ACK_DEADLINE_MS,
+    ),
+  );
   await discordRestCall<void>({
     baseOrigin: params.baseOrigin,
     ...(params.allowedOrigin ? { allowedOrigin: params.allowedOrigin } : {}),
@@ -666,7 +676,7 @@ export async function postDiscordInteractionCallback(params: {
     path: `/interactions/${encodeURIComponent(params.interactionId)}/${encodeURIComponent(params.interactionToken)}/callback`,
     body: params.payload,
     activityKind: "sync",
-    timeoutMs: 8_000,
+    timeoutMs: effectiveTimeoutMs,
     maxRateLimitRetries: 0,
     ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
     fetchImpl: params.fetchImpl,

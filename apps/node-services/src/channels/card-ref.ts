@@ -45,6 +45,7 @@ export interface ChannelPersistedCardRef<
   readonly stepIndex?: number;
   readonly messageId?: TId;
   readonly selectedCheckboxes?: readonly number[];
+  readonly uiSyncPending?: boolean;
 }
 
 export interface ChannelPendingReplayCardHint<
@@ -186,6 +187,7 @@ export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
           typeof idx === "number" && Number.isInteger(idx) && idx >= 0,
       )
     : undefined;
+  const uiSyncPending = raw.uiSyncPending === true;
   return {
     tag,
     decisionId,
@@ -196,6 +198,7 @@ export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
     ...(selectedCheckboxes && selectedCheckboxes.length > 0
       ? { selectedCheckboxes }
       : {}),
+    ...(uiSyncPending ? { uiSyncPending: true } : {}),
   };
 }
 

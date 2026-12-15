@@ -99,9 +99,11 @@ function fenceBodyStart(text: string, fence: FenceState): number {
   return openNl === -1 ? text.length : openNl + 1;
 }
 
-function firstNonNewlineAfter(text: string, start: number): number {
+function firstNonWhitespaceAfter(text: string, start: number): number {
   let pos = start;
-  while (pos < text.length && text[pos] === "\n") {
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (ch !== "\n" && ch !== " " && ch !== "\t") break;
     pos += 1;
   }
   return pos;
@@ -178,17 +180,28 @@ export function splitDiscordText(
     const fenceAtLimit = activeFenceAt(rest, limit);
 
     // If a complete fenced block fits inside `limit` and starts after index 0,
-    // or if the opening fence leaves no room for any body line + closing fence,
-    // cut right before its opening fence so no orphaned fence header is emitted.
+    // or if the opening fence leaves no room for at least one non-whitespace
+    // content grapheme + closing fence, cut right before its opening fence so
+    // no orphaned or empty-only fence chunk is ever emitted.
     if (fenceAtLimit && fenceAtLimit.openLineStart > 0) {
       const fenceEnd = findFenceEnd(rest, fenceAtLimit);
       const blockLen =
         fenceEnd !== -1 ? fenceEnd - fenceAtLimit.openLineStart : Infinity;
       const closeReserveAtLimit = fenceAtLimit.ticks.length + 1;
+      const reopenLenAtLimit = fenceAtLimit.header.length + 1;
+      const maxBodyLenAtLimit = limit - closeReserveAtLimit;
       const bodyStartAtLimit = fenceBodyStart(rest, fenceAtLimit);
+      const contentStartAtLimit = firstNonWhitespaceAfter(
+        rest,
+        bodyStartAtLimit,
+      );
+      const maxSafeCutAtLimit =
+        maxBodyLenAtLimit > 0 ? graphemeSafeCut(rest, maxBodyLenAtLimit) : 0;
       if (
         blockLen <= limit ||
-        bodyStartAtLimit >= limit - closeReserveAtLimit
+        limit <= closeReserveAtLimit + reopenLenAtLimit ||
+        contentStartAtLimit >= maxBodyLenAtLimit ||
+        maxSafeCutAtLimit <= contentStartAtLimit
       ) {
         const before = rest.slice(0, fenceAtLimit.openLineStart).trimEnd();
         if (before) {
@@ -202,7 +215,7 @@ export function splitDiscordText(
     const closingReserve = fenceAtLimit ? fenceAtLimit.ticks.length + 1 : 0;
     const fenceBodyPos = fenceAtLimit ? fenceBodyStart(rest, fenceAtLimit) : 0;
     const fenceContentStart = fenceAtLimit
-      ? firstNonNewlineAfter(rest, fenceBodyPos)
+      ? firstNonWhitespaceAfter(rest, fenceBodyPos)
       : 0;
     const effectiveLimit =
       closingReserve > 0 && limit - closingReserve > fenceBodyPos
@@ -241,14 +254,18 @@ export function splitDiscordText(
     const openAtCut = activeFenceAt(rest, cut);
     if (openAtCut) {
       const openBodyStart = fenceBodyStart(rest, openAtCut);
-      const openContentStart = firstNonNewlineAfter(rest, openBodyStart);
+      const openContentStart = firstNonWhitespaceAfter(rest, openBodyStart);
       const closeSuffix = `\n${openAtCut.ticks}`;
       const reopenPrefix = `${openAtCut.header}\n`;
       const maxBodyLen = limit - closeSuffix.length;
+      const maxSafeCut = maxBodyLen > 0 ? graphemeSafeCut(rest, maxBodyLen) : 0;
 
       if (
         openAtCut.openLineStart > 0 &&
-        (cut <= openBodyStart || maxBodyLen <= openBodyStart)
+        (cut <= openContentStart ||
+          maxBodyLen <= openContentStart ||
+          maxSafeCut <= openContentStart ||
+          limit <= closeSuffix.length + reopenPrefix.length)
       ) {
         const before = rest.slice(0, openAtCut.openLineStart).trimEnd();
         if (before) {
@@ -259,28 +276,39 @@ export function splitDiscordText(
       }
 
       if (
-        maxBodyLen > openBodyStart &&
+        openAtCut.openLineStart === 0 &&
+        openContentStart > openBodyStart &&
+        (maxBodyLen <= openContentStart || maxSafeCut <= openContentStart)
+      ) {
+        // Excess leading blank/whitespace lines inside a chunk-leading fence
+        // exceed the remaining budget: collapse them so the real body can fit.
+        if (openContentStart >= rest.length) {
+          rest = "";
+          continue;
+        }
+        rest = `${reopenPrefix}${rest.slice(openContentStart)}`.trim();
+        continue;
+      }
+
+      if (
+        maxBodyLen > openContentStart &&
+        maxSafeCut > openContentStart &&
         limit > closeSuffix.length + reopenPrefix.length
       ) {
-        const minFenceCut =
-          openContentStart < maxBodyLen ? openContentStart : openBodyStart;
-        if (cut <= minFenceCut || cut > maxBodyLen) {
+        if (cut <= openContentStart || cut > maxBodyLen) {
           const adjusted = findPreferredBreak(
             rest.slice(0, maxBodyLen),
             true,
-            minFenceCut,
+            openContentStart,
           );
-          cut =
-            adjusted > minFenceCut
-              ? adjusted
-              : graphemeSafeCut(rest, maxBodyLen);
+          cut = adjusted > openContentStart ? adjusted : maxSafeCut;
         }
-        if (cut > openBodyStart) {
+        if (cut > openContentStart) {
           const headRaw = rest.slice(0, cut).replace(/\n+$/, "");
           const tailRaw = rest.slice(cut).replace(/^\n+/, "");
           const bodyContent = headRaw.slice(openBodyStart);
           if (
-            bodyContent.length > 0 &&
+            bodyContent.trim().length > 0 &&
             headRaw.length + closeSuffix.length <= limit
           ) {
             chunks.push(`${headRaw}${closeSuffix}`);
@@ -302,6 +330,17 @@ export function splitDiscordText(
             }
             continue;
           }
+        }
+      }
+
+      // Never fall through with an unclosed fence when cutting before the
+      // opening fence is possible.
+      if (openAtCut.openLineStart > 0) {
+        const before = rest.slice(0, openAtCut.openLineStart).trimEnd();
+        if (before) {
+          chunks.push(before);
+          rest = rest.slice(openAtCut.openLineStart).trimStart();
+          continue;
         }
       }
     }

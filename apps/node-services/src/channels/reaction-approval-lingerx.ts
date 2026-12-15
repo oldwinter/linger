@@ -46,6 +46,7 @@ export interface InboundChannelReaction {
   readonly emoji: string;
   readonly targetExternalMessageId?: string;
   readonly targetDecisionId?: string;
+  readonly expectedVersion?: number;
   readonly expectedPayloadDigest?: string;
   readonly receivedAtMs: number;
   readonly adapterStatePatch?: Record<string, unknown>;
@@ -350,6 +351,16 @@ export class ChannelReactionApprovalHook {
 
     // Gate 3: Target correlation check (fail closed when tracked outbound IDs are absent).
     if (targetDecisionId && targetDecisionId !== card.decisionId) {
+      return {
+        handled: false,
+        patchPersisted: false,
+        outcome: "rejected_target_mismatch",
+      };
+    }
+    if (
+      reaction.expectedVersion !== undefined &&
+      card.version !== reaction.expectedVersion
+    ) {
       return {
         handled: false,
         patchPersisted: false,

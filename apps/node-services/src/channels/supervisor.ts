@@ -737,6 +737,13 @@ export class ChannelSupervisor {
         isRateLimitErrorCode(binding.runtime_error_code)
           ? binding.runtime_error_code
           : undefined,
+      activeOutboundRateLimitCooldownUntil:
+        binding.runtime_status === "cooldown" &&
+        isRateLimitErrorCode(binding.runtime_error_code) &&
+        typeof binding.cooldown_until === "string"
+          ? binding.cooldown_until
+          : undefined,
+      outboundRateLimitGeneration: 0,
       inboundChain: Promise.resolve(),
       drainPromise: undefined,
       drainQueued: false,
@@ -1062,23 +1069,47 @@ export class ChannelSupervisor {
       setTypingBestEffort: (active) => {
         this.#setTypingBestEffort(runner, active);
       },
-      tryHandleEmojiReaction: async (inboundMsg, trimmedText) => {
+      tryHandleEmojiReaction: async (
+        inboundMsg,
+        trimmedText,
+        boundIntent,
+        intentSnapshot,
+      ) => {
+        const mergedPatch =
+          inboundMsg.adapterStatePatch || intentSnapshot
+            ? {
+                ...inboundMsg.adapterStatePatch,
+                ...(intentSnapshot ? { inbound_intents: intentSnapshot } : {}),
+              }
+            : undefined;
         const reactionResult = await this.#reactionApproval.handleReaction(
           this.#reactionRunnerView(runner),
           {
             reactionEventId: inboundMsg.externalId,
             senderExternalId: inboundMsg.senderExternalId,
             emoji: trimmedText,
-            receivedAtMs: inboundMsg.receivedAtMs,
-            ...(inboundMsg.adapterStatePatch
-              ? { adapterStatePatch: inboundMsg.adapterStatePatch }
+            ...(boundIntent
+              ? {
+                  targetDecisionId: boundIntent.decisionId,
+                  expectedVersion: boundIntent.version,
+                  ...(boundIntent.digest
+                    ? { expectedPayloadDigest: boundIntent.digest }
+                    : {}),
+                }
               : {}),
+            receivedAtMs: inboundMsg.receivedAtMs,
+            ...(mergedPatch ? { adapterStatePatch: mergedPatch } : {}),
           },
           { allowShortcodes: false },
         );
         return {
           handled: reactionResult.handled,
           patchPersisted: reactionResult.patchPersisted,
+          staleTarget:
+            boundIntent !== undefined &&
+            (reactionResult.outcome === "rejected_target_mismatch" ||
+              reactionResult.outcome === "rejected_digest_mismatch" ||
+              reactionResult.outcome === "ignored"),
           stopProcessing:
             reactionResult.outcome === "rejected_owner_mismatch" ||
             reactionResult.outcome === "rejected_missing_digest" ||

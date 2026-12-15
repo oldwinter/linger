@@ -20,6 +20,7 @@ import {
   DISCORD_MEDIA_TIMEOUT_MS,
   DISCORD_USER_AGENT,
   DiscordApiError,
+  DiscordTransientError,
   redactDiscordToken,
   type DiscordAttachment,
   type DiscordMessage,
@@ -73,6 +74,23 @@ function resolveSafeAttachmentUrl(
   return undefined;
 }
 
+type CdnDownloadResult =
+  | { readonly status: "ok"; readonly bytes: Uint8Array }
+  | {
+      readonly status: "transient_failure";
+      readonly reason: string;
+      readonly httpStatus?: number;
+    }
+  | {
+      readonly status: "permanent_failure";
+      readonly reason: string;
+      readonly httpStatus?: number;
+    };
+
+function isTransientCdnHttpStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408;
+}
+
 async function downloadDiscordCdnBytes(options: {
   readonly url: string;
   readonly host: string;
@@ -80,7 +98,7 @@ async function downloadDiscordCdnBytes(options: {
   readonly timeoutMs?: number;
   readonly abortSignal?: AbortSignal;
   readonly fetchImpl: typeof fetch;
-}): Promise<Uint8Array | undefined> {
+}): Promise<CdnDownloadResult> {
   if (isNodeAirgapBlockingOutbound()) {
     recordNodeAirgapBlocked("channel", "media", options.host);
     throw new AirgapBlockedError(
@@ -135,7 +153,7 @@ async function downloadDiscordCdnBytes(options: {
     if (options.abortSignal?.aborted) {
       throw err;
     }
-    return undefined;
+    return { status: "transient_failure", reason: "network_error" };
   }
 
   if (!res.ok) {
@@ -150,7 +168,18 @@ async function downloadDiscordCdnBytes(options: {
       received: 0,
       state: "failed",
     });
-    return undefined;
+    if (isTransientCdnHttpStatus(res.status)) {
+      return {
+        status: "transient_failure",
+        reason: "http_transient",
+        httpStatus: res.status,
+      };
+    }
+    return {
+      status: "permanent_failure",
+      reason: "http_permanent",
+      httpStatus: res.status,
+    };
   }
 
   let bytes: Uint8Array | undefined;
@@ -177,7 +206,7 @@ async function downloadDiscordCdnBytes(options: {
     if (options.abortSignal?.aborted) {
       throw err;
     }
-    return undefined;
+    return { status: "transient_failure", reason: "stream_error" };
   } finally {
     offAirgap();
   }
@@ -193,7 +222,20 @@ async function downloadDiscordCdnBytes(options: {
       estimated: true,
       state: "failed",
     });
-    return undefined;
+    return { status: "permanent_failure", reason: "size_exceeded" };
+  }
+
+  if (bytes.byteLength === 0) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: options.host,
+      boundary: "internet",
+      sent: 0,
+      received: 0,
+      state: "failed",
+    });
+    return { status: "permanent_failure", reason: "empty_body" };
   }
 
   recordNodeNetworkActivity({
@@ -205,14 +247,16 @@ async function downloadDiscordCdnBytes(options: {
     received: bytes.byteLength,
     state: "complete",
   });
-  return bytes;
+  return { status: "ok", bytes };
 }
 
 /**
  * Downloads safe, size-bounded inbound attachments from a Discord DM message.
- * Untrusted CDN hosts, oversized files, blocked MIME types, and failed downloads
- * are logged and skipped without ever throwing non-abort errors so callers retain
- * `hasMedia: true` and `allowTextDecisionReply: false`.
+ * Permanent rejections (untrusted CDN hosts, oversized files, blocked MIME
+ * types, 4xx HTTP errors, or 0-byte bodies) are logged and skipped while
+ * callers retain `hasMedia: true` and `allowTextDecisionReply: false`.
+ * Transient CDN failures (5xx, 429, 408, network/timeout/stream errors) throw
+ * `DiscordTransientError` so the adapter retries the inbound message cleanly.
  */
 export async function downloadDiscordInboundAttachments(params: {
   readonly bindingId: string;
@@ -221,6 +265,7 @@ export async function downloadDiscordInboundAttachments(params: {
   readonly fetchImpl: typeof fetch;
   readonly abortSignal?: AbortSignal;
   readonly allowedCdnOrigin?: string;
+  readonly cachedByIndex?: Map<number, InboundChannelAttachment>;
 }): Promise<InboundChannelAttachment[]> {
   const rawList = Array.isArray(params.message.attachments)
     ? params.message.attachments
@@ -230,6 +275,11 @@ export async function downloadDiscordInboundAttachments(params: {
   const out: InboundChannelAttachment[] = [];
   for (let i = 0; i < rawList.length; i += 1) {
     if (params.abortSignal?.aborted) break;
+    const cached = params.cachedByIndex?.get(i);
+    if (cached) {
+      out.push(cached);
+      continue;
+    }
     const att = rawList[i]!;
     const filename = sanitizeDiscordFilename(
       att.filename,
@@ -271,7 +321,7 @@ export async function downloadDiscordInboundAttachments(params: {
       continue;
     }
 
-    const bytes = await downloadDiscordCdnBytes({
+    const result = await downloadDiscordCdnBytes({
       url: safeTarget.url,
       host:
         params.allowedCdnOrigin && safeTarget.host === "127.0.0.1"
@@ -281,19 +331,42 @@ export async function downloadDiscordInboundAttachments(params: {
       ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
       fetchImpl: params.fetchImpl,
     });
-    if (!bytes || bytes.byteLength === 0) {
+    if (result.status === "transient_failure") {
+      params.logger.log(
+        "warn",
+        "channels.discord_download_media_transient_failed",
+        {
+          binding_id: params.bindingId,
+          filename,
+          reason: result.reason,
+          ...(result.httpStatus !== undefined
+            ? { http_status: result.httpStatus }
+            : {}),
+        },
+      );
+      throw new DiscordTransientError(
+        `Transient Discord CDN failure (${result.reason}${result.httpStatus !== undefined ? ` HTTP ${String(result.httpStatus)}` : ""})`,
+      );
+    }
+    if (result.status === "permanent_failure") {
       params.logger.log("warn", "channels.discord_download_media_failed", {
         binding_id: params.bindingId,
         filename,
+        reason: result.reason,
+        ...(result.httpStatus !== undefined
+          ? { http_status: result.httpStatus }
+          : {}),
       });
       continue;
     }
 
-    out.push({
+    const downloaded: InboundChannelAttachment = {
       filename,
       ...(mediaType ? { mediaType } : {}),
-      bytes,
-    });
+      bytes: result.bytes,
+    };
+    params.cachedByIndex?.set(i, downloaded);
+    out.push(downloaded);
   }
   return out;
 }

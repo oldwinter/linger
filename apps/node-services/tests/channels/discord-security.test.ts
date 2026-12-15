@@ -333,7 +333,7 @@ describe("Discord DM-only isolation, pairing claim, quotes, and attachment safet
         return Response.json({ url: "wss://gateway.discord.gg" });
       }
       if (url.startsWith("https://cdn.discordapp.com/fail")) {
-        return new Response("not found", { status: 500 });
+        return new Response("not found", { status: 404 });
       }
       if (url.startsWith("https://cdn.discordapp.com/ok")) {
         return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });

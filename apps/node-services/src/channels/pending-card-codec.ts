@@ -11,6 +11,7 @@ import { extractDiscordBotIdFromToken } from "./providers/discord/protocol.js";
 import { extractTelegramBotIdFromToken } from "./providers/telegram/protocol.js";
 import {
   attachPendingApprovalReactionMeta,
+  isValidPayloadDigest,
   parsePendingApprovalReactionMeta,
 } from "./reaction-approval-lingerx.js";
 import type { InternalIMChannelBinding } from "./teamhub-client.js";
@@ -268,6 +269,18 @@ export function parsePendingCardState(
   return undefined;
 }
 
+export interface BoundReactionInboundIntent {
+  readonly kind: "reaction";
+  readonly sourceExternalId: string;
+  readonly cardId: string;
+  readonly decisionId: string;
+  readonly version: number;
+  readonly digest?: string;
+  readonly decision: "approve" | "deny";
+  readonly roomId?: string;
+  readonly roomEpoch?: number;
+}
+
 export type BoundInboundIntent =
   | {
       readonly kind: "card";
@@ -276,6 +289,7 @@ export type BoundInboundIntent =
       readonly cardKind: "approval" | "question";
       readonly stepIndex?: number;
     }
+  | BoundReactionInboundIntent
   | {
       readonly kind: "chat";
     };
@@ -328,6 +342,58 @@ export function parseInboundIntents(
           version,
           cardKind,
           ...(stepIndex !== undefined ? { stepIndex } : {}),
+        });
+      }
+    } else if (rawIntent.kind === "reaction") {
+      const sourceExternalId =
+        typeof rawIntent.sourceExternalId === "string" &&
+        rawIntent.sourceExternalId.trim()
+          ? rawIntent.sourceExternalId.trim()
+          : externalId;
+      const decisionId =
+        typeof rawIntent.decisionId === "string" && rawIntent.decisionId.trim()
+          ? rawIntent.decisionId.trim()
+          : typeof rawIntent.cardId === "string"
+            ? rawIntent.cardId.trim()
+            : "";
+      const cardId =
+        typeof rawIntent.cardId === "string" && rawIntent.cardId.trim()
+          ? rawIntent.cardId.trim()
+          : decisionId;
+      const version =
+        typeof rawIntent.version === "number" &&
+        Number.isInteger(rawIntent.version) &&
+        rawIntent.version >= 1
+          ? rawIntent.version
+          : undefined;
+      const decision =
+        rawIntent.decision === "approve" || rawIntent.decision === "deny"
+          ? rawIntent.decision
+          : undefined;
+      const digest = isValidPayloadDigest(rawIntent.digest)
+        ? rawIntent.digest
+        : undefined;
+      const roomId =
+        typeof rawIntent.roomId === "string" && rawIntent.roomId.trim()
+          ? rawIntent.roomId.trim()
+          : undefined;
+      const roomEpoch =
+        typeof rawIntent.roomEpoch === "number" &&
+        Number.isSafeInteger(rawIntent.roomEpoch) &&
+        rawIntent.roomEpoch >= 0
+          ? rawIntent.roomEpoch
+          : undefined;
+      if (decisionId && cardId && version !== undefined && decision) {
+        map.set(externalId, {
+          kind: "reaction",
+          sourceExternalId,
+          cardId,
+          decisionId,
+          version,
+          ...(digest ? { digest } : {}),
+          decision,
+          ...(roomId ? { roomId } : {}),
+          ...(roomEpoch !== undefined ? { roomEpoch } : {}),
         });
       }
     }
@@ -594,6 +660,18 @@ export interface PendingQuestionDeliveryProgress {
    */
   readonly nextState?: PendingQuestionCardState;
   /**
+   * Durable marker set when a provider 2xx response lacked a message ID during
+   * next-question delivery so subsequent retries or restarts never re-POST Q2.
+   */
+  readonly ambiguousDelivery?: boolean;
+  readonly ambiguousErrorCode?: string;
+  /**
+   * In-memory only (never persisted): true when the previous send attempt for
+   * this `dispatching_question` WAL was authoritatively confirmed not sent
+   * (e.g. HTTP 429) and DB cleanup failed transiently.
+   */
+  readonly confirmedNotSent?: boolean;
+  /**
    * In-memory only (never persisted): true when a `dispatching_question`
    * marker was hydrated on cold start/restart, meaning a prior process may
    * have sent the question before crashing without persisting a receipt.
@@ -622,6 +700,10 @@ export function serializePendingQuestionDeliveryProgress(
     ...(progress.sendPatch ? { sendPatch: progress.sendPatch } : {}),
     ...(progress.sentAtMs !== undefined ? { sentAtMs: progress.sentAtMs } : {}),
     ...(progress.nextState ? { nextState: progress.nextState } : {}),
+    ...(progress.ambiguousDelivery ? { ambiguousDelivery: true } : {}),
+    ...(progress.ambiguousErrorCode
+      ? { ambiguousErrorCode: progress.ambiguousErrorCode }
+      : {}),
   };
 }
 
@@ -689,6 +771,11 @@ export function parsePendingQuestionDeliveryProgress(
     parsedNextCard.currentIndex === stepIndex
       ? parsedNextCard
       : undefined;
+  const ambiguousDelivery = raw.ambiguousDelivery === true;
+  const ambiguousErrorCode =
+    typeof raw.ambiguousErrorCode === "string" && raw.ambiguousErrorCode.trim()
+      ? raw.ambiguousErrorCode.trim()
+      : undefined;
   if (
     !decisionId ||
     !sourceExternalId ||
@@ -717,5 +804,7 @@ export function parsePendingQuestionDeliveryProgress(
     ...(sendPatch ? { sendPatch } : {}),
     ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     ...(nextState ? { nextState } : {}),
+    ...(ambiguousDelivery ? { ambiguousDelivery: true } : {}),
+    ...(ambiguousErrorCode ? { ambiguousErrorCode } : {}),
   };
 }
