@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 
 import { HeaderAlertNotice } from "@/components/ui/header-alert-notice";
-import { appNames } from "@/features/local-computer/computer-readiness";
+import { appNames } from "@/features/local-computer/runtime-app-names";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubLocalRuntimeType } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";

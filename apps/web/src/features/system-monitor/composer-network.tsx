@@ -44,8 +44,6 @@ export default function ComposerNetwork({
   localInference?: boolean;
 }) {
   const t = useT();
-  const activity = useActivity(client, tenantId);
-  const { data } = activity.query;
   const onboarding = useOptionalOnboardingLx();
   const toggle = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -53,6 +51,26 @@ export default function ComposerNetwork({
     useState<DesktopOnboardingLxInstallAudit | null>(null);
   const id = useId();
   const selection = { room, turn };
+  const activity = useActivity(client, tenantId, {
+    pollIntervalMs: (snapshot) => {
+      if (open || Boolean(turn)) return 1000;
+      const pendingApprovals = Array.isArray(snapshot?.server?.pending)
+        ? snapshot.server.pending
+        : [];
+      if (pendingApprovals.length > 0) return 1000;
+      const snapshotEvents = Array.isArray(snapshot?.events)
+        ? snapshot.events
+        : [];
+      const activeRoomEvent = snapshotEvents.find(
+        (e) => inTurn(e, selection) && offDevice(e),
+      );
+      if (activeRoomEvent && Date.now() - activeRoomEvent.at < 2500) {
+        return 1000;
+      }
+      return false;
+    },
+  });
+  const { data } = activity.query;
   const events = Array.isArray(data?.events) ? data.events : [];
   const current = events.filter((e) => inTurn(e, selection));
   const background = events.filter(
@@ -67,7 +85,8 @@ export default function ComposerNetwork({
   const path =
     "/t/" + encodeURIComponent(tenantId) + "/settings/system?tab=network";
   const first = current.find(offDevice);
-  const recent = first && data && first.at > data.at - 2500;
+  const observedAt = activity.observedAt || Date.now();
+  const recent = first && data && first.at > observedAt - 2500;
   const isLocalZeroOutbound =
     Boolean(localInference) &&
     !pending &&

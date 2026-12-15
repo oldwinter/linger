@@ -29,10 +29,9 @@ import { connectedAppDisplayName } from "./connected-app-names";
  * The notice holds the card and its reader, not text: `cardNoticeLines`
  * writes the lines in the language on screen.
  */
-export interface CardNotice {
-  card: TeamHubMessageCard;
-  viewerId: string | undefined;
-}
+import { settledCardNotice, type CardNotice } from "./settled-card-notice";
+
+export { settledCardNotice, type CardNotice };
 
 /** One system line: its text, cut where the `link` span sits. */
 export interface CardNoticeLine {
@@ -46,23 +45,6 @@ export type NoticeTarget = { room: string } | "apps";
 type Question = NonNullable<
   TeamHubMessageCard["question"]
 >["questions"][number];
-
-const runningStatuses = new Set([
-  "pending",
-  "approved",
-  "executing",
-  "authorizing",
-]);
-
-export function settledCardNotice(
-  card: TeamHubMessageCard,
-  viewerId: string | undefined,
-): CardNotice | null {
-  const finishedApproval =
-    card.kind === "runtime_permission" && card.status === "approved";
-  if (runningStatuses.has(card.status) && !finishedApproval) return null;
-  return { card, viewerId };
-}
 
 /**
  * The lines of a settled card: the main line, then one per answer after the

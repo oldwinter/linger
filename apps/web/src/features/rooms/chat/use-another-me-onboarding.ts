@@ -6,7 +6,9 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
-import { anotherMeIntroStorageKey } from "./another-me-intro";
+export function anotherMeIntroStorageKey(accountId: string) {
+  return `linger.another-me-intro.${accountId}`;
+}
 import type { AgentStreamingTypingAgent } from "./message-timeline";
 import {
   isProfileSetupCard,

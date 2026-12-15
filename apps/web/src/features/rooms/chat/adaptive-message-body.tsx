@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, memo, Suspense, useCallback } from "react";
 
 import type {
   TeamHubActorRef,
@@ -17,7 +17,7 @@ const LazyConciseReplyCard = lazy(async () => ({
  * Renders either the Simple Mode concise rhythm card (loaded lazily only when
  * active) or standard MessageMarkdown depending on workspace interface mode.
  */
-export function AdaptiveMessageBody({
+export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   authorKind,
   body,
   documentTitles,
@@ -33,21 +33,33 @@ export function AdaptiveMessageBody({
   readonly body: string;
   readonly documentTitles: Readonly<Record<string, string>>;
   readonly hasCard: boolean;
-  readonly mentions?: TeamHubActorRef[];
+  readonly mentions?: readonly TeamHubActorRef[];
   readonly onOpenActor?: (actorId: string) => void;
   readonly onOpenMessageFile: (document: TeamHubMessageDocumentSegment) => void;
   readonly onOpenUrl?: (url: string) => void;
   readonly onQuickFollowUp?: (prompt: string) => void;
-  readonly segments?: TeamHubMessageSegment[];
+  readonly segments?: readonly TeamHubMessageSegment[];
 }) {
   const interfaceMode = useInterfaceMode();
-  const onOpenDocument = (document: TeamHubMessageDocumentSegment) =>
-    onOpenMessageFile({
-      ...document,
-      content:
-        documentTitles[document.document_id] ??
-        (typeof document.content === "string" ? document.content.slice(1) : ""),
-    });
+  const setReplyRhythm = interfaceMode?.setReplyRhythm;
+  const onOpenDocument = useCallback(
+    (document: TeamHubMessageDocumentSegment) =>
+      onOpenMessageFile({
+        ...document,
+        content:
+          documentTitles[document.document_id] ??
+          (typeof document.content === "string"
+            ? document.content.slice(1)
+            : ""),
+      }),
+    [documentTitles, onOpenMessageFile],
+  );
+  const handleSwitchToDetailed = useCallback(() => {
+    setReplyRhythm?.("detailed");
+  }, [setReplyRhythm]);
+  const onSwitchToDetailed = setReplyRhythm
+    ? handleSwitchToDetailed
+    : undefined;
 
   const markdownFallback = (
     <MessageMarkdown
@@ -78,11 +90,7 @@ export function AdaptiveMessageBody({
           onOpenDocument={onOpenDocument}
           onOpenUrl={onOpenUrl}
           onQuickFollowUp={onQuickFollowUp}
-          onSwitchToDetailed={
-            interfaceMode.setReplyRhythm
-              ? () => interfaceMode.setReplyRhythm?.("detailed")
-              : undefined
-          }
+          onSwitchToDetailed={onSwitchToDetailed}
           segments={segments}
         />
       </Suspense>
@@ -90,4 +98,4 @@ export function AdaptiveMessageBody({
   }
 
   return markdownFallback;
-}
+});

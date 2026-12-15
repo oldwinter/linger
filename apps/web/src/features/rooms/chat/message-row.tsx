@@ -1,4 +1,5 @@
 /* oxlint-disable react-doctor/no-giant-component -- ConversationMessageRow still owns card, attachment, Thread, and runtime presentation; splitting that ownership is a separate refactor. */
+import "@/app/room-chat-surface.css";
 import {
   AlarmClockIcon,
   Cancel01Icon,
@@ -21,7 +22,6 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Fragment,
-  lazy,
   memo,
   Suspense,
   useEffect,
@@ -62,6 +62,7 @@ import type {
   TeamHubMessageSegment,
   TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
+import { resolvePointChatTextBlock } from "@/features/teamhub/point-chat-envelope";
 import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, translate } from "@/i18n/language";
@@ -78,7 +79,6 @@ import {
 import { cn } from "@/lib/cn";
 import { formatDateTime, formatShortTime } from "@/lib/date-format";
 import { artifactFileTypeLabel } from "../files/artifact-file-kind";
-import { MessageFileAttachment } from "../files/message-file-attachment";
 import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 import { selectArtifactRenderer } from "../files/artifact-renderer-policy";
 import { chatImageSize, useDecodedImage } from "../files/local-message-images";
@@ -86,8 +86,7 @@ import { FolderFanCard } from "../files/folder-fan-card";
 import {
   MessageFileItemSkeleton,
   fileItemDetail,
-  MessageFileItem,
-} from "../files/message-file-item";
+} from "../files/message-file-item-skeleton";
 import { ActorAvatar } from "../members/actor-avatar";
 import { AgentStatusAvatar } from "../members/agent-status-avatar";
 import type { AgentComputerIdentity } from "../agent-computer-identity";
@@ -107,13 +106,10 @@ import { sideChatMessages } from "../side-chat/side-chat.messages";
 import { OwnMessageReceipts } from "./own-message-receipts";
 import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
-import { MessageHtmlFragment } from "./message-html-fragment";
 import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
 import { AdaptiveMessageBody } from "./adaptive-message-body";
 import { MessageMarkdown } from "./message-markdown";
-import * as pointChat from "./point-chat-context-chip";
-import { MessageReactionBar } from "./message-reactions/message-reaction-bar";
-import { MessageReactionPicker } from "./message-reactions/message-reaction-picker";
+import { PointChatContextChip } from "./point-chat-context-chip";
 import {
   ReactionCheerBurst,
   useReactionCheer,
@@ -124,8 +120,7 @@ import {
   messageSupportsReactions,
 } from "./message-reactions/reaction-state";
 import { applySearchTermHighlight } from "./search-term-highlight";
-import { settledCardNotice } from "../cards/card-notice";
-import { SettledCardNotice } from "./decision-answer-receipt-bubble";
+import { settledCardNotice } from "../cards/settled-card-notice";
 import type { PendingMessageFailure } from "./pending-message-failure";
 import { ReplyContext } from "./reply-context";
 import { quoteReplyFromMessage, type StagedQuoteReply } from "./quote-reply";
@@ -138,18 +133,21 @@ import {
 } from "./bot-bubble-theme";
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 
+import { SettledCardNotice } from "./decision-answer-receipt-bubble";
+import {
+  LazyMessageMailCanvas as MessageMailCanvas,
+  LazyMessageReactionPicker,
+  SuspendedMessageFileAttachment as MessageFileAttachment,
+  SuspendedMessageFileItem as MessageFileItem,
+  SuspendedMessageHtmlFragment as MessageHtmlFragment,
+  SuspendedMessageMeetingNotes as MessageMeetingNotes,
+  SuspendedMessageReactionBar as MessageReactionBar,
+} from "./message-row-lazy";
+
 const SENDING_NOTICE_DELAY_MS = 1000;
 const SETTLED_CARD_TRANSITION_MS = 180;
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
 const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
-
-const MessageMailCanvas = lazy(async () => ({
-  default: (await import("./message-mail-canvas")).MessageMailCanvas,
-}));
-
-const LazyMessageMeetingNotes = lazy(async () => ({
-  default: (await import("./message-meeting-notes")).MessageMeetingNotes,
-}));
 
 export interface PendingRoomMessage {
   attachments: Array<{
@@ -525,35 +523,43 @@ function ConversationMessageRow({
     !firstProfileBlock.segments
       ? /^([^\n]{1,120})\n\s*\n([\s\S]+)$/.exec(firstProfileBlock.body)
       : null;
+  const renderedTextKey = useMemo(() => {
+    if (!isAgent || card) return "";
+    let key = "";
+    for (const block of bodyBlocks) {
+      if (block.kind === "text") {
+        if (key) key += "\u0000";
+        key += block.body;
+      }
+    }
+    return key;
+  }, [bodyBlocks, card, isAgent]);
   useRoomRenderTiming(
     "message",
-    isAgent && !card && bodyBlocks.some((block) => block.kind === "text")
+    isAgent && !card && renderedTextKey.length > 0
       ? { roomId: message.room_id, messageId: message.id, result: "rendered" }
       : null,
-    JSON.stringify(
-      bodyBlocks.flatMap((block) =>
-        block.kind === "text" ? [block.body] : [],
-      ),
-    ),
+    renderedTextKey,
   );
   const hasHtmlFragment = bodyBlocks.some(
     (block) => block.kind === "html_fragment" || block.kind === "meeting_notes",
   );
   // Cards and inline HTML take the full lane on narrow screens.
   const wideCard = Boolean(card || message.card_title || hasHtmlFragment);
-  const reactionBar = messageSupportsReactions(message) ? (
-    <MessageReactionBar
-      actorDisplayNames={actorDisplayNames}
-      actorKinds={actorKinds}
-      currentActorId={currentActorId}
-      error={reactionError}
-      message={message}
-      onToggle={toggleReaction}
-    />
-  ) : null;
-  const reactionsUnderBubble = Boolean(
-    reactionBar && Array.isArray(message.reactions) && message.reactions.length,
-  );
+  const hasReactions =
+    Array.isArray(message.reactions) && message.reactions.length > 0;
+  const reactionBar =
+    messageSupportsReactions(message) && (hasReactions || reactionError) ? (
+      <MessageReactionBar
+        actorDisplayNames={actorDisplayNames}
+        actorKinds={actorKinds}
+        currentActorId={currentActorId}
+        error={reactionError}
+        message={message}
+        onToggle={toggleReaction}
+      />
+    ) : null;
+  const reactionsUnderBubble = Boolean(reactionBar && hasReactions);
   const togglePin = onTogglePin
     ? () => {
         setPinError(null);
@@ -633,15 +639,18 @@ function ConversationMessageRow({
   const reactionsOnBubble = bubbled;
 
   const renderText = (block: MessageTextBlock, index: number) => {
-    const { cleanBody, context, segments } =
-      pointChat.resolvePointChatTextBlock(block.body, block.segments, isAgent);
+    const { cleanBody, context, segments } = resolvePointChatTextBlock(
+      block.body,
+      block.segments,
+      isAgent,
+    );
     const sweep = entering && isAgent && !card && "message-text-sweep";
     return (
       <div
         className={cn("message-row-body min-w-0 text-app-ink", sweep)}
         key={`text:${index}`}
       >
-        {context ? <pointChat.PointChatContextChip context={context} /> : null}
+        {context ? <PointChatContextChip context={context} /> : null}
         <AdaptiveMessageBody
           authorKind={message.author.kind}
           body={cleanBody}
@@ -712,15 +721,11 @@ function ConversationMessageRow({
     }
     if (block.kind === "meeting_notes") {
       return (
-        <Suspense
-          fallback={null}
+        <MessageMeetingNotes
           key={`meeting-notes:${block.segment.capture_id}`}
-        >
-          <LazyMessageMeetingNotes
-            segment={block.segment}
-            tenantId={tenantId}
-          />
-        </Suspense>
+          segment={block.segment}
+          tenantId={tenantId}
+        />
       );
     }
     if (block.kind === "document_card") {
@@ -1379,21 +1384,23 @@ function ConversationMessageActions({
         </MessageActionButton>
       ) : null}
       {onToggleReaction && reactionPickerOpen && actionsRef.current ? (
-        <MessageReactionPicker
-          anchor={actionsRef.current}
-          isSelected={(reactionId) =>
-            hasOwnReaction(message, reactionId, currentActorId)
-          }
-          onClose={() => setReactionPickerOpen(false)}
-          reacted={
-            new Set(
-              (Array.isArray(message.reactions) ? message.reactions : [])
-                .filter(Boolean)
-                .map((reaction) => reaction.reaction_id),
-            )
-          }
-          onSelect={onToggleReaction}
-        />
+        <Suspense fallback={null}>
+          <LazyMessageReactionPicker
+            anchor={actionsRef.current}
+            isSelected={(reactionId) =>
+              hasOwnReaction(message, reactionId, currentActorId)
+            }
+            onClose={() => setReactionPickerOpen(false)}
+            reacted={
+              new Set(
+                (Array.isArray(message.reactions) ? message.reactions : [])
+                  .filter(Boolean)
+                  .map((reaction) => reaction.reaction_id),
+              )
+            }
+            onSelect={onToggleReaction}
+          />
+        </Suspense>
       ) : null}
       {onReply ? (
         <MessageActionButton

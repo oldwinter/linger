@@ -1,12 +1,19 @@
 import "@/app/room-chat-surface.css";
-import type { ReactNode } from "react";
+import { lazy, Suspense, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { ActorAvatar } from "../members/actor-avatar";
-import { useProfileCardContent } from "./profile-card-content";
+
+const LazyProfileCardDelivery = lazy(async () => ({
+  default: (await import("./profile-card-delivery")).ProfileCardDelivery,
+}));
+
+const DELIVERY_CARD_CLASS = "flex flex-col items-start";
+const PROFILE_CARD_CLASS =
+  "flex w-[var(--chat-card-width)] max-w-full flex-col gap-3 rounded-xl border border-app-border bg-app-surface p-4 shadow-[var(--chat-card-shadow)]";
 
 /**
  * A Message an Agent sent with `teamhub message card`: its files as ordinary
@@ -15,7 +22,7 @@ import { useProfileCardContent } from "./profile-card-content";
  * small as an ordinary reply. Its text body is shown only on a Personal
  * Profile delivery; the Agent says anything else in an ordinary reply.
  */
-interface ProfileCardInfo {
+export interface ProfileCardInfo {
   actorId: string;
   wikiPath: string;
   subtitle?: string;
@@ -24,7 +31,13 @@ interface ProfileCardInfo {
   authorId: string;
 }
 
-interface MessageCardProps {
+export interface ProfileCardRenderedContent {
+  readonly isOwnProfileDelivery: boolean;
+  readonly body: ReactNode;
+  readonly sources: ReactNode;
+}
+
+export interface MessageCardProps {
   children: ReactNode;
   /** The Message's file items, or nothing when it has none. */
   files?: ReactNode;
@@ -34,39 +47,60 @@ interface MessageCardProps {
 }
 
 export function MessageCard(props: MessageCardProps) {
-  return props.profile ? (
-    <ProfileCardCandidate {...props} profile={props.profile} />
-  ) : (
-    <MessageCardLayout {...props} children={null} />
-  );
-}
-
-function ProfileCardCandidate(
-  props: MessageCardProps & { profile: ProfileCardInfo },
-) {
-  const content = useProfileCardContent({
-    children: props.profileChildren ?? props.children,
-    tenantId: props.profile.tenantId,
-    roomId: props.profile.roomId,
-    authorId: props.profile.authorId,
-  });
+  if (props.profile) {
+    return <ProfileCardHost {...props} profile={props.profile} />;
+  }
   return (
-    <MessageCardLayout
-      {...props}
-      profile={content.isOwnProfileDelivery ? props.profile : undefined}
-      profileContent={content}
-    />
+    <section
+      aria-label={props.title}
+      className={DELIVERY_CARD_CLASS}
+      data-message-card
+    >
+      <MessageCardBody
+        children={null}
+        files={props.files}
+        title={props.title}
+      />
+    </section>
   );
 }
 
-function MessageCardLayout({
+function ProfileCardHost(
+  props: MessageCardProps & { readonly profile: ProfileCardInfo },
+) {
+  const [isOwnProfile, setIsOwnProfile] = useState(false);
+  return (
+    <section
+      aria-label={props.title}
+      className={isOwnProfile ? PROFILE_CARD_CLASS : DELIVERY_CARD_CLASS}
+      data-message-card
+    >
+      <Suspense
+        fallback={
+          <MessageCardBody
+            children={props.children}
+            files={props.files}
+            title={props.title}
+          />
+        }
+      >
+        <LazyProfileCardDelivery
+          {...props}
+          onOwnProfileChange={setIsOwnProfile}
+        />
+      </Suspense>
+    </section>
+  );
+}
+
+export function MessageCardBody({
   children,
   files,
   profile,
   title,
   profileContent,
 }: MessageCardProps & {
-  profileContent?: ReturnType<typeof useProfileCardContent>;
+  profileContent?: ProfileCardRenderedContent;
 }) {
   const t = useT();
   if (!profile) {
@@ -75,11 +109,7 @@ function MessageCardLayout({
     // profile card someone else reads, keeps its title and text as the
     // Agent's plain words.
     return (
-      <section
-        aria-label={title}
-        className="flex flex-col items-start"
-        data-message-card
-      >
+      <>
         {children || !files ? (
           <p className="card-prompt [overflow-wrap:anywhere]">{title}</p>
         ) : null}
@@ -93,64 +123,40 @@ function MessageCardLayout({
             {files}
           </div>
         ) : null}
-      </section>
+      </>
     );
   }
   return (
-    <section
-      aria-label={title}
-      className={
-        profile
-          ? "flex w-[var(--chat-card-width)] max-w-full flex-col gap-3 rounded-xl border border-app-border bg-app-surface p-4 shadow-[var(--chat-card-shadow)]"
-          : "flex w-[var(--chat-card-width)] max-w-full flex-col gap-1.5 rounded-lg border border-app-border bg-app-surface p-2.5 shadow-[var(--chat-card-shadow)]"
-      }
-      data-message-card
-    >
-      <div className={profile ? "flex items-center gap-3" : "px-1"}>
-        {profile ? (
-          <ActorAvatar
-            actorId={profile.actorId}
-            kind="human"
-            name={title}
-            size="card"
-          />
-        ) : null}
+    <>
+      <div className="flex items-center gap-3">
+        <ActorAvatar
+          actorId={profile.actorId}
+          kind="human"
+          name={title}
+          size="card"
+        />
         <div className="min-w-0">
-          <p
-            className={
-              profile
-                ? "text-sm font-[580] text-app-ink"
-                : "text-sm leading-5 font-[580] text-app-ink"
-            }
-          >
-            {title}
-          </p>
-          {profile?.subtitle ? (
+          <p className="text-sm font-[580] text-app-ink">{title}</p>
+          {profile.subtitle ? (
             <p className="mt-0.5 text-xs text-muted-foreground">
               {profile.subtitle}
             </p>
           ) : null}
         </div>
       </div>
-      {profile || children ? (
-        <div className="min-w-0 text-app-body">
-          {profile ? profileContent?.body : children}
-        </div>
-      ) : null}
+      <div className="min-w-0 text-app-body">{profileContent?.body}</div>
       {files ? (
         <div className="flex flex-col items-start gap-1.5">{files}</div>
       ) : null}
-      {profile ? (
-        <div className="flex items-center justify-between gap-3 pt-3">
-          {profileContent?.sources ?? <span />}
-          <Link
-            className="inline-flex min-h-9 items-center justify-center rounded-full border border-app-border px-4 text-sm font-medium text-app-ink transition-colors hover:bg-app-surface-soft focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus"
-            to={profile.wikiPath}
-          >
-            {t(commonMessages.open)}
-          </Link>
-        </div>
-      ) : null}
-    </section>
+      <div className="flex items-center justify-between gap-3 pt-3">
+        {profileContent?.sources ?? <span />}
+        <Link
+          className="inline-flex min-h-9 items-center justify-center rounded-full border border-app-border px-4 text-sm font-medium text-app-ink transition-colors hover:bg-app-surface-soft focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus"
+          to={profile.wikiPath}
+        >
+          {t(commonMessages.open)}
+        </Link>
+      </div>
+    </>
   );
 }

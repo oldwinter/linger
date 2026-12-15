@@ -1,12 +1,14 @@
 import { useSyncExternalStore } from "react";
 
+import type {
+  AirlockAuditEvent,
+  PrivacyClassifierEngine,
+  PrivacyPolicyMode,
+} from "@/features/privacy-router/api";
 import {
   ENTITY_CATEGORIES,
-  type AirlockAuditEvent,
   type EntityCategory,
-  type PrivacyClassifierEngine,
-  type PrivacyPolicyMode,
-} from "@/features/privacy-router/api";
+} from "@/features/privacy-router/entity-categories";
 
 import type { AirlockRedactionPreview } from "./redaction-preview";
 

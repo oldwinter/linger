@@ -234,7 +234,12 @@ export default defineConfig(({ command, mode }) => {
               {
                 name: "emoji-vendor",
                 priority: 80,
-                test: /[\\/]node_modules[\\/](@emoji-mart|emojibase-data)[\\/]/,
+                test: /[\\/]node_modules[\\/]@emoji-mart[\\/]/,
+              },
+              {
+                name: "emoji-zh-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]emojibase-data[\\/]/,
               },
               {
                 name: "motion-vendor",
@@ -370,9 +375,17 @@ export default defineConfig(({ command, mode }) => {
                 includeDependenciesRecursively: false,
                 minShareCount: 2,
                 minSize: 0,
+                name: "document-model",
+                priority: 57,
+                test: /[\\/]packages[\\/]document-model[\\/]/,
+              },
+              {
+                includeDependenciesRecursively: false,
+                minShareCount: 2,
+                minSize: 0,
                 name: "workspace-shared",
                 priority: 56,
-                test: /[\\/]packages[\\/]/,
+                test: /[\\/]packages[\\/](?!document-model[\\/])/,
               },
               {
                 minShareCount: 2,

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
 import { translate } from "@/i18n/language";
 
-import { computersMessages } from "./computers.messages";
+import { desktopComputerMessages } from "./desktop-computer.messages";
 
 // The part of the desktop shell API (`window.lingerDesktop`, exposed by the
 // Electron preload) that the Agent creation flow uses. In a browser it is
@@ -93,7 +93,7 @@ export function useDesktopComputer(): DesktopComputer | undefined {
       setError(
         reason instanceof Error
           ? reason.message
-          : translate(computersMessages.couldNotCheck),
+          : translate(desktopComputerMessages.couldNotCheck),
       );
       return undefined;
     } finally {
@@ -122,7 +122,7 @@ export function useDesktopComputer(): DesktopComputer | undefined {
         setError(
           reason instanceof Error
             ? reason.message
-            : translate(computersMessages.couldNotConnect),
+            : translate(desktopComputerMessages.couldNotConnect),
         ),
       )
       .finally(() => setConnecting(false));

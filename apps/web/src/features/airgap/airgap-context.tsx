@@ -50,6 +50,70 @@ const DEFAULT_AIRGAP_CONTEXT: AirgapRuntimeState = {
 
 const AirgapContext = createContext<AirgapRuntimeState>(DEFAULT_AIRGAP_CONTEXT);
 
+function sameAirgapEnforcement(
+  left: AirgapEnforcementSnapshot,
+  right: AirgapEnforcementSnapshot,
+): boolean {
+  return (
+    left.desktop === right.desktop &&
+    left.daemon === right.daemon &&
+    left.teamhub === right.teamhub &&
+    left.nodeServices === right.nodeServices
+  );
+}
+
+function hasAirgapStateChange(
+  prev: AirgapSyncHandlers,
+  patch: Partial<AirgapSyncHandlers>,
+): boolean {
+  if (patch.available !== undefined && patch.available !== prev.available) {
+    return true;
+  }
+  if (patch.enabled !== undefined && patch.enabled !== prev.enabled) {
+    return true;
+  }
+  if (patch.busy !== undefined && patch.busy !== prev.busy) {
+    return true;
+  }
+  if (
+    patch.orgPolicyLocked !== undefined &&
+    patch.orgPolicyLocked !== prev.orgPolicyLocked
+  ) {
+    return true;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(patch, "updatedAt") &&
+    patch.updatedAt !== prev.updatedAt
+  ) {
+    return true;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(patch, "source") &&
+    patch.source !== prev.source
+  ) {
+    return true;
+  }
+  if (
+    patch.blockedCount !== undefined &&
+    patch.blockedCount !== prev.blockedCount
+  ) {
+    return true;
+  }
+  if (
+    patch.enforcement !== undefined &&
+    !sameAirgapEnforcement(prev.enforcement, patch.enforcement)
+  ) {
+    return true;
+  }
+  if (patch.setEnabled !== undefined && patch.setEnabled !== prev.setEnabled) {
+    return true;
+  }
+  if (patch.refresh !== undefined && patch.refresh !== prev.refresh) {
+    return true;
+  }
+  return false;
+}
+
 export function AirgapProvider({
   children,
   initialState,
@@ -74,17 +138,20 @@ export function AirgapProvider({
   }));
 
   const onPatch = useCallback((patch: Partial<AirgapSyncHandlers>) => {
-    setSyncState((prev) => ({ ...prev, ...patch }));
+    setSyncState((prev) =>
+      hasAirgapStateChange(prev, patch) ? { ...prev, ...patch } : prev,
+    );
   }, []);
 
+  const { enabled, orgPolicyLocked, setEnabled } = syncState;
   const toggle = useCallback(
     async (triggerSource = "web") => {
-      if (syncState.orgPolicyLocked && syncState.enabled) {
+      if (orgPolicyLocked && enabled) {
         return;
       }
-      await syncState.setEnabled(!syncState.enabled, triggerSource);
+      await setEnabled(!enabled, triggerSource);
     },
-    [syncState],
+    [enabled, orgPolicyLocked, setEnabled],
   );
 
   useEffect(() => {

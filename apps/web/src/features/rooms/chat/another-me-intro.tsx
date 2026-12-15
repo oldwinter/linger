@@ -1,3 +1,4 @@
+import "@/app/room-chat-surface.css";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -12,9 +13,7 @@ const REDUCED_GREETING_HOLD_MS = 1400;
 const FLIGHT_MS = 700;
 const FLIGHT_EASING = "cubic-bezier(0.2, 0.8, 0.2, 1)";
 
-export function anotherMeIntroStorageKey(accountId: string) {
-  return `linger.another-me-intro.${accountId}`;
-}
+export { anotherMeIntroStorageKey } from "./use-another-me-onboarding";
 
 /**
  * The first visit to the Another Me Room opens on Another Me itself: its

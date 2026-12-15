@@ -28,7 +28,7 @@ import {
   teamHubIdentityQueryOptions,
   tenantActorsQueryOptions,
 } from "../room-queries";
-import { registerVoiceRoomFiles } from "./voice-mode/voice-ui-bridge";
+import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
 import { useComposerDocumentOptions } from "./use-composer-document-options";
 import { useRoomChatNavigation } from "./use-room-chat-navigation";
 import { roomMessageSender } from "./room-message-sender";
@@ -60,26 +60,39 @@ export function useRoomChatData() {
   } = useRoomOutletContext();
   const linkedMessageId = navigation.linkedMessageId;
   const openDocument = navigation.openDocument;
-  // Live voice opens a Document this Room has beside its chat.
-  useEffect(
-    () =>
-      registerVoiceRoomFiles({
-        async open(documentId) {
-          const page = await queryClient
-            .fetchQuery(roomDocumentsQueryOptions(client, tenantId, roomId))
-            .catch(() => undefined);
-          const document = page?.items.find((item) => item.id === documentId);
-          if (!document) return false;
-          openDocument({
-            documentId,
-            name: document.title,
-            updatedAt: document.updated_at,
-          });
-          return true;
-        },
-      }),
-    [client, openDocument, queryClient, roomId, tenantId],
-  );
+  const voiceModeSession = useOptionalVoiceModeSession();
+  const hasVoiceSession = Boolean(voiceModeSession?.session);
+  // Live voice opens a Document this Room has beside its chat; defer loading
+  // the voice UI bridge chunk until a voice session is actually active.
+  useEffect(() => {
+    if (!hasVoiceSession) return;
+    let active = true;
+    let unregister: (() => void) | undefined;
+    void import("./voice-mode/voice-ui-bridge")
+      .then(({ registerVoiceRoomFiles }) => {
+        if (!active) return;
+        unregister = registerVoiceRoomFiles({
+          async open(documentId) {
+            const page = await queryClient
+              .fetchQuery(roomDocumentsQueryOptions(client, tenantId, roomId))
+              .catch(() => undefined);
+            const document = page?.items.find((item) => item.id === documentId);
+            if (!document) return false;
+            openDocument({
+              documentId,
+              name: document.title,
+              updatedAt: document.updated_at,
+            });
+            return true;
+          },
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unregister?.();
+    };
+  }, [client, hasVoiceSession, openDocument, queryClient, roomId, tenantId]);
   const messagesQuery = roomMessagesInfiniteQueryOptions(
     client,
     tenantId,

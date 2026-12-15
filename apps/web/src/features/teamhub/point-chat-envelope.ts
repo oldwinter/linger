@@ -162,8 +162,8 @@ export function stripPointChatEnvelopeForPreview(rawBody: string): string {
  */
 export function stripPointChatEnvelopeFromSegments(
   segments: readonly TeamHubMessageSegment[],
-): TeamHubMessageSegment[] {
-  if (segments.length === 0) return [];
+): readonly TeamHubMessageSegment[] {
+  if (segments.length === 0) return segments;
   let firstNonTextIndex = 0;
   let leadingText = "";
   while (
@@ -175,11 +175,11 @@ export function stripPointChatEnvelopeFromSegments(
     firstNonTextIndex++;
   }
   if (firstNonTextIndex === 0) {
-    return [...segments];
+    return segments;
   }
   const { cleanBody, context } = parsePointChatContext(leadingText);
   if (!context) {
-    return [...segments];
+    return segments;
   }
   const rest = segments.slice(firstNonTextIndex);
   return cleanBody.length > 0
@@ -199,13 +199,13 @@ export function resolvePointChatTextBlock(
 ): {
   readonly cleanBody: string;
   readonly context: PointChatEnvelopeV1 | null;
-  readonly segments: TeamHubMessageSegment[] | undefined;
+  readonly segments: readonly TeamHubMessageSegment[] | undefined;
 } {
   if (isAgent) {
     return {
       cleanBody: body,
       context: null,
-      segments: segments ? [...segments] : undefined,
+      segments,
     };
   }
   const { cleanBody, context } = parsePointChatContext(body);
@@ -215,8 +215,6 @@ export function resolvePointChatTextBlock(
     segments:
       context && Array.isArray(segments)
         ? stripPointChatEnvelopeFromSegments(segments)
-        : segments
-          ? [...segments]
-          : undefined,
+        : segments,
   };
 }

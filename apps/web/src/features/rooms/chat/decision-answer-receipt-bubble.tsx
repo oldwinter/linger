@@ -1,5 +1,5 @@
 import { ArrowDown01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { useId, useState } from "react";
+import { lazy, Suspense, useId, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
@@ -8,7 +8,6 @@ import { cn } from "@/lib/cn";
 
 import type { CardNotice } from "../cards/card-notice";
 import { focusPulseAttributes } from "../source-jump";
-import { CardNoticeRows } from "./card-notice-rows";
 import {
   ANSWER_RECEIPT_COLLAPSE_THRESHOLD,
   extractStructuredDecisionAnswerReceipt,
@@ -16,6 +15,10 @@ import {
   type DecisionAnswerReceiptItem,
 } from "./decision-answer-receipt";
 import { decisionAnswerReceiptMessages as m } from "./decision-answer-receipt.messages";
+
+const LazyCardNoticeRows = lazy(async () => ({
+  default: (await import("./card-notice-rows")).CardNoticeRows,
+}));
 
 /**
  * Renders an answered Question Decision Card as a confirmation receipt bubble,
@@ -50,7 +53,11 @@ export function SettledCardNotice({
       />
     );
   }
-  return <CardNoticeRows notice={notice} tenantId={tenantId} />;
+  return (
+    <Suspense fallback={null}>
+      <LazyCardNoticeRows notice={notice} tenantId={tenantId} />
+    </Suspense>
+  );
 }
 
 /**

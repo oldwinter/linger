@@ -26,9 +26,9 @@ import { MessageMarkdown } from "./message-markdown";
 
 export interface ConciseReplyCardProps {
   readonly body: string;
-  readonly segments?: TeamHubMessageSegment[];
+  readonly segments?: readonly TeamHubMessageSegment[];
   readonly documentTitles?: Readonly<Record<string, string>>;
-  readonly mentions?: TeamHubActorRef[];
+  readonly mentions?: readonly TeamHubActorRef[];
   readonly onOpenActor?: (actorId: string) => void;
   readonly onOpenDocument?: (document: TeamHubMessageDocumentSegment) => void;
   readonly onOpenUrl?: (url: string) => void;

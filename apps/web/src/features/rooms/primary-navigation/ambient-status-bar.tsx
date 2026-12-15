@@ -15,7 +15,7 @@ import {
   contextOccupancyTone,
 } from "@/components/ui/telemetry-viz";
 import { useCoreModuleEnabled } from "@/features/core-modules";
-import { appNames } from "@/features/local-computer/computer-readiness";
+import { appNames } from "@/features/local-computer/runtime-app-names";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { antigravityAccountsQueryOptions } from "@/features/local-models/antigravity-accounts-queries";
 import { modelSourceQueryOptions } from "@/features/local-models/model-source-queries";

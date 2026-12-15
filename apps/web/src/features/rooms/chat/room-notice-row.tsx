@@ -1,5 +1,5 @@
 import { UserAdd01Icon, UserEdit01Icon } from "@hugeicons/core-free-icons";
-import { useId, useState, type ReactNode } from "react";
+import { lazy, Suspense, useId, useState, type ReactNode } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import {
@@ -13,11 +13,14 @@ import type {
 import type { Message } from "@/i18n/messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
-import { AgentChangeFields } from "../cards/agent-change-fields";
 import { ActorAvatar } from "../members/actor-avatar";
 import { chatMessages } from "./chat.messages";
 import { parseAnsweredReceiptToData } from "./decision-answer-receipt";
 import { DecisionAnswerReceiptBubble } from "./decision-answer-receipt-bubble";
+
+const LazyAgentChangeFields = lazy(async () => ({
+  default: (await import("../cards/agent-change-fields")).AgentChangeFields,
+}));
 
 type RoomNotice = NonNullable<TeamHubMessage["notice"]>;
 
@@ -269,7 +272,11 @@ function NoticeLine({
               className="grid w-full max-w-[440px] gap-2 rounded-xl bg-card px-3.5 py-2.5 text-xs shadow-outline"
               id={detailsId}
             >
-              {changes.length ? <AgentChangeFields changes={changes} /> : null}
+              {changes.length ? (
+                <Suspense fallback={null}>
+                  <LazyAgentChangeFields changes={changes} />
+                </Suspense>
+              ) : null}
               {notice.instructions_changed ? (
                 <p className="m-0 text-app-muted">
                   {t(chatMessages.instructionsUpdated)}

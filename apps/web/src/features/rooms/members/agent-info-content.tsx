@@ -1,3 +1,4 @@
+import "@/app/library-surface.css";
 /* eslint-disable jsx-a11y/no-autofocus -- The name input is mounted only after an explicit edit action. */
 import {
   ArrowDown01Icon,

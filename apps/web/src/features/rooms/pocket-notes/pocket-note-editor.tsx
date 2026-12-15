@@ -1,3 +1,4 @@
+import "@/app/library-surface.css";
 import { baseKeymap } from "@tiptap/pm/commands";
 import { history, redo, undo } from "@tiptap/pm/history";
 import {

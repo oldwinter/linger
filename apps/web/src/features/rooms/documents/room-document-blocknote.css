@@ -1169,3 +1169,124 @@
   ) {
   margin-top: 0.75em;
 }
+
+.document-comments-resize-handle {
+  display: none;
+}
+
+.document-comment-send {
+  width: 24px;
+  height: 24px;
+}
+
+.document-comment-input {
+  padding-block: 7px;
+  field-sizing: content;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+@media (min-width: 64rem) {
+  .document-comments-resize-handle {
+    display: block;
+  }
+}
+
+/* An Agent @mentioned in a comment shows it is answering: three dots rise
+   and fall in a wave while a white highlight sweeps the gray label from left
+   to right, then rests before the next pass. */
+.agent-replying {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 2px 4px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.agent-replying-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+}
+
+.agent-replying-dots > span {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--app-muted);
+  animation: agent-replying-wave 1.2s ease-in-out infinite;
+}
+
+.agent-replying-dots > span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.agent-replying-dots > span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes agent-replying-wave {
+  0%,
+  60%,
+  100% {
+    translate: 0 0;
+    opacity: 0.55;
+  }
+  30% {
+    translate: 0 -4px;
+    opacity: 1;
+  }
+}
+
+.agent-replying-label {
+  background:
+    linear-gradient(
+        90deg,
+        transparent 0%,
+        transparent 35%,
+        hsl(var(--town-background) / 0.95) 50%,
+        transparent 65%,
+        transparent 100%
+      )
+      no-repeat,
+    var(--app-muted);
+  background-size:
+    60% 100%,
+    100% 100%;
+  background-clip: text;
+  color: transparent;
+  animation: agent-replying-shimmer 2.6s ease-in-out infinite;
+}
+
+@keyframes agent-replying-shimmer {
+  0% {
+    background-position:
+      -150% 0,
+      0 0;
+  }
+  60%,
+  100% {
+    background-position:
+      250% 0,
+      0 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-replying-dots > span,
+  .agent-replying-label {
+    animation: none;
+  }
+}
+
+@media (pointer: coarse), (max-width: 47.999rem) {
+  .document-comment-input {
+    padding-block: 10px;
+    min-height: 44px;
+    font-size: 16px;
+    line-height: 24px;
+  }
+}

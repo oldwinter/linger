@@ -10,6 +10,9 @@ import type { ComputerDisplayStatus } from "./computer-connection-status";
 import { isManagedSetupRuntime } from "./computer-runtime-setup-api";
 import { compareComputerVersion } from "./computer-version";
 import { computersMessages } from "./computers.messages";
+import { appNames } from "./runtime-app-names";
+
+export { appNames };
 
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
 type RuntimeStatus = LocalComputer["runtimes"][number]["status"];
@@ -40,17 +43,6 @@ export const subscriptionAppOrder: readonly TeamHubLocalRuntimeType[] = [
   "opencode",
   "hermes",
 ];
-
-export const appNames = {
-  claude: "Claude Code",
-  codex: "Codex",
-  pi: "Pi",
-  antigravity: "Antigravity",
-  gemini: "Gemini CLI",
-  cursor: "Cursor CLI",
-  opencode: "OpenCode",
-  hermes: "Hermes",
-} satisfies Record<TeamHubLocalRuntimeType, string>;
 
 export const appDescriptions = {
   claude: computersMessages.descriptionClaude,
