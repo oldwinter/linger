@@ -143,6 +143,7 @@ export function resolveHerdrCoreSession(
  * TCC privacy grants and `herdr-app` interoperability stay intact.
  */
 export function resolveHerdrCoreSocketPath(options: {
+  readonly isSocket?: (candidate: string) => boolean;
   readonly platform: NodeJS.Platform;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly homeDir: string;
@@ -167,6 +168,21 @@ export function resolveHerdrCoreSocketPath(options: {
       session,
       `${session}.sock`,
     );
+  }
+
+  // Current cores keep sockets in the runtime directory when one is
+  // available. A stopped or older core still uses the state-directory path.
+  const uid = process.getuid?.();
+  const runtimeDir =
+    env.XDG_RUNTIME_DIR?.trim() ||
+    (platform === "linux" && uid !== undefined ? `/run/user/${uid}` : "");
+  if (isSafeAbsolutePath(runtimeDir, platform)) {
+    const candidate = path.posix.join(
+      runtimeDir,
+      "herdr-core",
+      `${session}.sock`,
+    );
+    if ((options.isSocket ?? defaultIsSocket)(candidate)) return candidate;
   }
 
   const xdgState = env.XDG_STATE_HOME?.trim();
@@ -313,7 +329,12 @@ export function probeHerdrCoreFast(
   const isSocket = deps.isSocket ?? defaultIsSocket;
 
   const session = resolveHerdrCoreSession(env);
-  const socketPath = resolveHerdrCoreSocketPath({ platform, env, homeDir });
+  const socketPath = resolveHerdrCoreSocketPath({
+    platform,
+    env,
+    homeDir,
+    isSocket,
+  });
   const running = Boolean(
     socketPath &&
     (platform === "win32"
@@ -351,7 +372,12 @@ export async function detectHerdrCore(
   const runCommand = deps.runCommand ?? defaultRunCommand;
 
   const session = resolveHerdrCoreSession(env);
-  const socketPath = resolveHerdrCoreSocketPath({ platform, env, homeDir });
+  const socketPath = resolveHerdrCoreSocketPath({
+    platform,
+    env,
+    homeDir,
+    isSocket,
+  });
   const binaryPath = locateHerdrCoreBinary({
     platform,
     env,
