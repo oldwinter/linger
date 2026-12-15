@@ -893,7 +893,13 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
           <MemoryRouter
             initialEntries={["/t/tenant-northstar/settings/general"]}
           >
-            <OnboardingLxProvider accountId="acct-null-phones">
+            <OnboardingLxProvider
+              accountId="acct-null-phones"
+              inChat={false}
+              inert={false}
+              roomCount={0}
+              tenantId="tenant-northstar"
+            >
               <OnboardingLxChecklistDrawer />
             </OnboardingLxProvider>
           </MemoryRouter>

@@ -322,6 +322,7 @@ describe("AutoreviewConsoleSection", () => {
           requests_last_minute: 4,
           source: "daemon",
           target: "api.github.com",
+          tripped_at: "2026-12-15T11:45:00Z",
         },
       ],
     });
@@ -334,18 +335,43 @@ describe("AutoreviewConsoleSection", () => {
           }),
       );
     const client: AutoReviewClient = {
-      deleteRule: makeDeferred("delete", overview),
+      deleteRule: makeDeferred("delete", {
+        deleted: true,
+        personal_rules: (overview.personal_rules ?? []).filter(
+          (r) => r.id !== "rule_ask_1",
+        ),
+        rule_id: "rule_ask_1",
+      }),
       evaluateDryRun: makeDeferred("dryRun", {
         action_category: "shell:read",
-        decision: "allow",
+        can_remember: false,
+        clean_approval_streak: 0,
+        decision: "allow" as const,
+        engine: "deterministic_fallback",
         injection_detected: false,
+        latency_ms: 2,
+        local_zero_egress: true,
         rationale: "Safe",
+        reason_code: "low_risk_read",
+        risk_tier: "low" as const,
+        suggest_auto_allow: false,
       }),
       getOverview: vi.fn(async () => overview),
-      resetBreaker: makeDeferred("reset", { ok: true, reset_target: "*" }),
-      revokeAutonomy: makeDeferred("revoke", overview),
+      resetBreaker: makeDeferred("reset", {
+        circuit_breaker_alerts: [],
+        circuit_breaker_targets: [],
+        cleared: 1,
+        target: "api.github.com",
+      }),
+      revokeAutonomy: makeDeferred("revoke", {
+        autonomy_categories: overview.autonomy_categories,
+        category: "browser:docs_read",
+        revoked: true,
+      }),
       updateConfig: makeDeferred("config", overview),
-      upsertRule: makeDeferred("upsert", overview),
+      upsertRule: makeDeferred("upsert", {
+        personal_rules: overview.personal_rules,
+      }),
     };
     renderConsole(client);
 
