@@ -769,20 +769,25 @@ describe("HelperCreateEditDialog", () => {
                 actorId: "actor-conv-1",
                 configurationRevision: 2,
                 description: "Monitor release health daily",
+                enabledRoutines: [
+                  {
+                    id: "rt-1",
+                    room_id: "room-conv-1",
+                    created_by_actor_id: "actor-human",
+                    name: "Daily check",
+                    instruction: "Check release health",
+                    enabled: true,
+                    revision: 1,
+                    created_at: "2026-12-10T00:00:00Z",
+                    updated_at: "2026-12-10T00:00:00Z",
+                  },
+                ],
                 expectation: "Daily digest at 09:00",
                 instructions: "Custom instructions",
                 isWorking: false,
                 name: "Release Monitor",
                 purpose: "ongoing",
-                roomId: "room-conv-1",
               }}
-              enabledRoutines={[
-                {
-                  id: "rt-1",
-                  name: "Daily check",
-                  revision: 1,
-                },
-              ]}
               mode="edit"
               onClose={() => {}}
               tenantId="t-1"

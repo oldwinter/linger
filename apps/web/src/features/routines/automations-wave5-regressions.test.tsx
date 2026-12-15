@@ -39,7 +39,6 @@ function makeRoutine(
 ): TeamHubScheduledRoutine {
   return {
     id: "rt-1",
-    tenant_id: TENANT_ID,
     room_id: ROOM_ID,
     name: "Daily check",
     instruction: "Check CI status",

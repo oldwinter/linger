@@ -451,11 +451,7 @@ describe("null-safety and unknown enum fallbacks", () => {
       } as unknown as TeamHubScheduledRoutine),
     ).toBe(true);
 
-    expect(
-      waitEventSourceLabel(
-        "future_source_v99" as unknown as TeamHubRoutineCadence["wait_event_source"],
-      ),
-    ).toBe("External event");
+    expect(waitEventSourceLabel("future_source_v99")).toBe("External event");
     expect(waitEventSourceLabel(undefined)).toBe("External event");
     expect(waitEventSourceLabel("webhook")).toBe("Webhook");
 
