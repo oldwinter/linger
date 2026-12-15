@@ -1,7 +1,7 @@
 package agentcredential
 
 import (
-	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -11,6 +11,17 @@ import (
 
 	"pgregory.net/rapid"
 )
+
+func normalizeHMACSHA256Key(key []byte) [sha256.BlockSize]byte {
+	var normalized [sha256.BlockSize]byte
+	if len(key) > sha256.BlockSize {
+		sum := sha256.Sum256(key)
+		copy(normalized[:], sum[:])
+		return normalized
+	}
+	copy(normalized[:], key)
+	return normalized
+}
 
 func genRunTokenIDValue(prefix string) *rapid.Generator[string] {
 	return rapid.Custom(func(t *rapid.T) string {
@@ -125,9 +136,11 @@ func TestPropertyRunTokenSigningVerificationAndClaimInvariants(t *testing.T) {
 				t.Fatalf("ParseAndVerifyRunToken(nil key) err = %v, want ErrInvalid", err)
 			}
 
-			// Any distinct signing key fails closed.
+			// Any HMAC-distinct signing key fails closed (RFC 2104 zero-pads
+			// keys <= 64 bytes to sha256.BlockSize and hashes longer keys).
+			normalizedKey := normalizeHMACSHA256Key(key)
 			otherKey := rapid.SliceOfN(rapid.Byte(), 1, 64).Filter(func(k []byte) bool {
-				return !bytes.Equal(k, key)
+				return normalizeHMACSHA256Key(k) != normalizedKey
 			}).Draw(t, "otherKey")
 			if _, err := ParseAndVerifyRunToken(token, otherKey, time.Unix(nowUnix, 0).UTC()); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("ParseAndVerifyRunToken(wrong key) err = %v, want ErrInvalid", err)
