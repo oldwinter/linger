@@ -499,6 +499,7 @@ export function TeachTaskStudioModal({
           </div>
           <div className="flex items-center gap-2">
             <Button
+              data-voice-close
               onClick={handleClose}
               size="compact"
               tone="secondary"

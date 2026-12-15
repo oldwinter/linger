@@ -231,6 +231,7 @@ export function TeachTaskDraftEditor({
               </Button>
             ) : null}
             <Button
+              data-voice-close
               onClick={() => setShowMarkdownPreview((prev) => !prev)}
               size="compact"
               tone="ghost"
@@ -378,6 +379,7 @@ export function TeachTaskDraftEditor({
                 <button
                   aria-label={t(m.removeItemAria)}
                   className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  data-voice-risk="never"
                   onClick={() =>
                     patchDraft({
                       requiredAccounts: draft.requiredAccounts.filter(
@@ -519,6 +521,7 @@ export function TeachTaskDraftEditor({
                     <button
                       aria-label={t(m.section3DeleteStep)}
                       className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive"
+                      data-voice-risk="never"
                       onClick={() => removeStep(index)}
                       type="button"
                     >
@@ -568,6 +571,7 @@ export function TeachTaskDraftEditor({
               <button
                 aria-label={t(m.removeItemAria)}
                 className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                data-voice-risk="never"
                 onClick={() =>
                   patchDraft({
                     successCriteria: draft.successCriteria.filter(
@@ -642,6 +646,7 @@ export function TeachTaskDraftEditor({
               <button
                 aria-label={t(m.removeItemAria)}
                 className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                data-voice-risk="never"
                 onClick={() =>
                   patchDraft({
                     fallbackHandling: draft.fallbackHandling.filter(
@@ -743,6 +748,7 @@ export function TeachTaskDraftEditor({
                 <button
                   aria-label={t(m.removeItemAria)}
                   className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  data-voice-risk="never"
                   onClick={() =>
                     patchDraft({
                       approvalRedlines: {

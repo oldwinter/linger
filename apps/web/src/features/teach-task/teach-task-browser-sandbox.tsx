@@ -286,6 +286,7 @@ export function TeachTaskBrowserSandbox({
             </Button>
             <Button
               data-testid="teach-task-demo-submit"
+              data-voice-risk="confirm"
               size="compact"
               tone="primary"
               type="submit"
