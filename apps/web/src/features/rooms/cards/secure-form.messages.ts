@@ -4,6 +4,8 @@ export const secureFormMessages = defineMessages("secureForm", {
   cardLabel: "Zero-plaintext secure form",
   trustBanner:
     "These values will be filled directly into {domain}. The assistant cannot see them.",
+  trustBannerFallback:
+    "Values are filled directly on your computer and never shown to the assistant.",
   trustSubline:
     "Submitted straight from LingerX Desktop to your local browser DOM—never sent to the model, chat history, or cloud.",
   existingVaultHeading: "Or fill from a saved Local Vault entry for {domain}",
@@ -28,6 +30,9 @@ export const secureFormMessages = defineMessages("secureForm", {
   expiredReceipt: "Expired",
   failedReceipt: "Secure form fill could not complete",
   missingRequired: "Fill in all required fields before submitting.",
+  unavailableTitle: "Secure form details unavailable",
+  unavailableBody:
+    "This request is missing target site or field details. Decline it and ask the assistant to send a new request.",
   showValueAria: "Show value",
   hideValueAria: "Hide value",
 });

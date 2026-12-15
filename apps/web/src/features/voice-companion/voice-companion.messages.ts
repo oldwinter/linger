@@ -6,6 +6,8 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
     "Listen to offline commute briefings and Bot FM tracks powered by your computer's local speech engine.",
   localPrivacyBadge: "100% Local Audio — Zero Cloud Upload",
   localPrivacyDetail: "Processed on this device",
+  worldRadioPrivacyBadge: "Receive-only stream — Zero cloud upload",
+  worldRadioPrivacyDetail: "Audio upload 0 B · Inspect network activity below",
   tabBriefing: "Commute Briefing",
   tabBotFm: "Bot FM",
   tabVoiceStudio: "Voice Studio",

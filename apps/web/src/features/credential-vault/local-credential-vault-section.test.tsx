@@ -219,4 +219,144 @@ describe("LocalCredentialVaultSection", () => {
     });
     expect(screen.getByText("No vault entries yet")).toBeTruthy();
   });
+
+  it("survives null list, [null] items, null domains, and unknown forward kind without crashing (#1552)", async () => {
+    const nullListBridge = makeBridge([]);
+    vi.mocked(nullListBridge.list).mockResolvedValueOnce(null as never);
+    const v1 = render(
+      <LocalCredentialVaultSection bridgeOverride={nullListBridge} />,
+    );
+    expect(await screen.findByText("No vault entries yet")).toBeTruthy();
+    v1.unmount();
+
+    const chaosBridge = makeBridge([]);
+    vi.mocked(chaosBridge.list).mockResolvedValue([
+      null as never,
+      {
+        vault_ref: "vault_passkey_1",
+        kind: "passkey" as never,
+        title: "Passkey Future",
+        domains: null as never,
+        tags: null as never,
+        allow_agent_read: false,
+        available_fields: [],
+        created_at: "2026-12-14T00:00:00Z",
+        updated_at: "2026-12-14T00:00:00Z",
+      },
+    ]);
+    render(<LocalCredentialVaultSection bridgeOverride={chaosBridge} />);
+    expect(await screen.findByText("Passkey Future")).toBeTruthy();
+    expect(screen.getByText("Other credential")).toBeTruthy();
+  });
+
+  it("localizes revealed contact field labels, enforces sync useRef locks on all vault mutations, and never leaks password to HTML value attribute (#1553)", async () => {
+    let revealResolve!: (v: CredentialVaultRevealedSecret) => void;
+    let saveResolve!: (v: CredentialVaultEntrySummary) => void;
+    let deleteResolve!: (v: { ok: boolean }) => void;
+    let clearResolve!: (v: { ok: boolean; removedCount: number }) => void;
+    const bridge = makeBridge();
+    vi.mocked(bridge.reveal).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          revealResolve = resolve;
+        }),
+    );
+    vi.mocked(bridge.save).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          saveResolve = resolve;
+        }),
+    );
+    vi.mocked(bridge.delete).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deleteResolve = resolve;
+        }),
+    );
+    vi.mocked(bridge.clearAll).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          clearResolve = resolve;
+        }),
+    );
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("Work Contact");
+
+    // 1. Same-tick double-click Reveal calls bridge.reveal once & localizes contact fields
+    const revealBtns = screen.getAllByRole("button", { name: "Reveal" });
+    revealBtns[2]!.click();
+    revealBtns[2]!.click();
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
+    revealResolve({
+      vault_ref: "vault_contact_work",
+      kind: "contact",
+      contact_fields: {
+        full_name: "Alice Zhang",
+        email: "alice@acme.com",
+        phone: "13800138000",
+        postal_code: "100000",
+      },
+    });
+    expect(await screen.findByText("Full name")).toBeTruthy();
+    expect(screen.getByText("Postal code")).toBeTruthy();
+    expect(screen.queryByText("full_name")).toBeNull();
+    expect(screen.queryByText("postal_code")).toBeNull();
+
+    // 2. Same-tick double-click Edit calls bridge.reveal once
+    vi.mocked(bridge.reveal).mockClear();
+    const editBtns = screen.getAllByRole("button", { name: "Edit" });
+    editBtns[0]!.click();
+    editBtns[0]!.click();
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
+    revealResolve({
+      vault_ref: "vault_erp_prod",
+      kind: "login",
+      username: "alice@acme.com",
+    });
+
+    // 3. Password input stays uncontrolled (never written to HTML value attribute), has spellCheck=false & data-1p-ignore, and locks same-tick double-submit
+    const passwordInput =
+      await screen.findByLabelText<HTMLInputElement>("Password");
+    expect(passwordInput.getAttribute("data-1p-ignore")).toBe("true");
+    expect(passwordInput.getAttribute("spellcheck")).toBe("false");
+    const secretPw = "VaultDialogUltraSecret!77";
+    fireEvent.change(passwordInput, { target: { value: secretPw } });
+    expect(passwordInput.getAttribute("value")).toBeNull();
+    expect(document.documentElement.outerHTML).not.toContain(secretPw);
+
+    const saveBtn = screen.getByRole("button", { name: "Save encrypted" });
+    saveBtn.click();
+    saveBtn.click();
+    await waitFor(() => expect(bridge.save).toHaveBeenCalledTimes(1));
+    saveResolve(makeEntries()[0]!);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 4. Same-tick double-click Confirm delete calls bridge.delete once
+    fireEvent.click(
+      screen.getByRole("button", { name: "Delete ERP Production" }),
+    );
+    const confirmDeleteBtn = screen.getByRole("button", {
+      name: "Confirm delete",
+    });
+    confirmDeleteBtn.click();
+    confirmDeleteBtn.click();
+    await waitFor(() => expect(bridge.delete).toHaveBeenCalledTimes(1));
+    deleteResolve({ ok: true });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Confirm delete" }),
+      ).toBeNull(),
+    );
+
+    // 5. Same-tick double-click Delete everything calls bridge.clearAll once
+    fireEvent.click(screen.getByRole("button", { name: "Clear vault" }));
+    const confirmClearBtn = screen.getByRole("button", {
+      name: "Delete everything",
+    });
+    confirmClearBtn.click();
+    confirmClearBtn.click();
+    await waitFor(() => expect(bridge.clearAll).toHaveBeenCalledTimes(1));
+    clearResolve({ ok: true, removedCount: 2 });
+  });
 });

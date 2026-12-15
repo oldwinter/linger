@@ -107,7 +107,7 @@ export function HelperArchivedDialog({
         configurationRevision: agent.configuration_revision,
         description: agent.description ?? existing?.description,
         expectation: agent.helper_rule ?? existing?.expectation,
-        name: agent.actor.display_name,
+        name: agent.actor.display_name ?? existing?.name ?? "",
         purpose:
           fromWireHelperPurpose(agent.helper_purpose) ?? existing?.purpose,
         roomId: agent.direct_room_id ?? existing?.roomId ?? "",
@@ -120,7 +120,7 @@ export function HelperArchivedDialog({
     const q = query.trim().toLocaleLowerCase();
     if (!q) return mergedItems;
     return mergedItems.filter((item) =>
-      [item.name, item.description ?? "", item.expectation ?? ""].some(
+      [item.name ?? "", item.description ?? "", item.expectation ?? ""].some(
         (field) => field.toLocaleLowerCase().includes(q),
       ),
     );

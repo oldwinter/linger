@@ -333,6 +333,7 @@ export function WorldRadioPage({
   // Global keyboard shortcuts: `/` focuses AI tuner, `Esc` returns to workspace.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
       const typing =
         target &&
@@ -346,8 +347,8 @@ export function WorldRadioPage({
         return;
       }
       if (event.key === "Escape" && !postcardOpen) {
-        if (typing && target === aiInputRef.current) {
-          aiInputRef.current?.blur();
+        if (typing) {
+          target.blur();
           return;
         }
         if (embedded) return;
@@ -712,10 +713,17 @@ export function WorldRadioPage({
           </button>
 
           <button
+            aria-label={t(m.favoritesFilterAria, {
+              count: radio.favorites.length,
+            })}
             aria-pressed={favoritesOnly}
             className="wr-hud-btn"
             data-active={favoritesOnly}
+            data-testid="world-radio-favorites-filter"
             onClick={() => setFavoritesOnly((prev) => !prev)}
+            title={t(m.favoritesFilterAria, {
+              count: radio.favorites.length,
+            })}
             type="button"
           >
             <Icon icon={FavouriteIcon} size={13} />
@@ -764,6 +772,24 @@ export function WorldRadioPage({
               type="button"
             >
               {t(m.recallBannerStay)}
+            </button>
+          </div>
+        ) : null}
+
+        {favoritesOnly && radio.favorites.length === 0 ? (
+          <div
+            className="wr-recall-banner"
+            data-testid="world-radio-favorites-empty"
+            role="status"
+          >
+            <Icon icon={FavouriteIcon} size={14} />
+            <span className="text-xs">{t(m.favoritesEmptyNotice)}</span>
+            <button
+              className="wr-chip"
+              onClick={() => setFavoritesOnly(false)}
+              type="button"
+            >
+              {t(m.favoritesShowAllAction)}
             </button>
           </div>
         ) : null}

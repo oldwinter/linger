@@ -8,9 +8,10 @@ import {
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { showToast } from "@/components/ui/toast-store";
 import { connectedAppDisplayName } from "../../cards/connected-app-names";
 import { isListenerRoutine } from "@/features/routines/routines-model";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -38,6 +39,7 @@ import {
   waitEventSourceLabel,
 } from "../routine-cadence";
 import { RoutineDialog } from "../routine-dialog";
+import { routinesMessages as rm } from "../routines.messages";
 import {
   formatCompactFutureTime,
   formatCompactRelativeTime,
@@ -97,6 +99,11 @@ export function AgentTaskAutomationsSection({
     enabled: Boolean(roomId),
   });
 
+  const togglingIdsRef = useRef<Set<string>>(new Set());
+  const [togglingIds, setTogglingIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
   const toggleRoutine = useMutation({
     mutationFn: (routine: TeamHubRoutine) =>
       teamHubData(
@@ -108,10 +115,30 @@ export function AgentTaskAutomationsSection({
           params: { path: { routineId: routine.id } },
         }),
       ),
+    onError: (cause) => {
+      showToast({
+        message:
+          cause instanceof Error && cause.message
+            ? cause.message
+            : t(rm.updateFailed),
+        tone: "danger",
+      });
+    },
+    onSettled: (_data, _error, routine) => {
+      togglingIdsRef.current.delete(routine.id);
+      setTogglingIds(new Set(togglingIdsRef.current));
+    },
     onSuccess: async () => {
       await invalidateRoutineQueries(queryClient, tenantId, roomId);
     },
   });
+
+  function handleToggleRoutine(routine: TeamHubRoutine) {
+    if (togglingIdsRef.current.has(routine.id)) return;
+    togglingIdsRef.current.add(routine.id);
+    setTogglingIds(new Set(togglingIdsRef.current));
+    toggleRoutine.mutate(routine);
+  }
 
   const allRoutines = Array.isArray(routinesQuery.data?.items)
     ? routinesQuery.data.items.filter(
@@ -286,8 +313,8 @@ export function AgentTaskAutomationsSection({
                       routine.enabled ? m.routinePause : m.routineResume,
                     )}
                     className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground disabled:opacity-40"
-                    disabled={toggleRoutine.isPending}
-                    onClick={() => toggleRoutine.mutate(routine)}
+                    disabled={togglingIds.has(routine.id)}
+                    onClick={() => handleToggleRoutine(routine)}
                     title={t(
                       routine.enabled ? m.routinePause : m.routineResume,
                     )}

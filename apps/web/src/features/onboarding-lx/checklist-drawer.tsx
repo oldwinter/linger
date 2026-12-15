@@ -13,6 +13,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import type { DesktopOnboardingLxMilestoneId } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
@@ -29,12 +30,22 @@ import { ensureOnboardingLxStyles } from "./onboarding-lx-styles";
 import { onboardingLxMessages as m } from "./onboarding-lx.messages";
 import { formatAcceleratorInline } from "./shortcut-keys";
 
+const FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
 export function OnboardingLxChecklistDrawer() {
   ensureOnboardingLxStyles();
   const onboarding = useOnboardingLx();
   const mode = useWorkspaceMode();
   const { client } = useTeamHubRuntime();
   const t = useT();
+  const rootRef = useRef<HTMLDivElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const [opener] = useState<HTMLElement | null>(() =>
     typeof document !== "undefined" &&
@@ -66,11 +77,51 @@ export function OnboardingLxChecklistDrawer() {
   const keys = formatAcceleratorInline(accel, platform);
 
   useLayoutEffect(() => {
+    const rootEl = rootRef.current;
     const drawerEl = drawerRef.current;
+    const isolatedNodes: Array<{
+      readonly el: HTMLElement;
+      readonly prevAriaHidden: string | null;
+      readonly prevInertAttr: string | null;
+      readonly prevInertProp: boolean;
+    }> = [];
+    if (rootEl) {
+      for (const child of Array.from(document.body.children)) {
+        if (
+          !(child instanceof HTMLElement) ||
+          child === rootEl ||
+          child.contains(rootEl)
+        ) {
+          continue;
+        }
+        isolatedNodes.push({
+          el: child,
+          prevAriaHidden: child.getAttribute("aria-hidden"),
+          prevInertAttr: child.getAttribute("inert"),
+          prevInertProp: Boolean(child.inert),
+        });
+        child.setAttribute("aria-hidden", "true");
+        child.setAttribute("inert", "");
+        child.inert = true;
+      }
+    }
     if (drawerEl && !drawerEl.contains(document.activeElement)) {
       drawerEl.focus({ preventScroll: true });
     }
     return () => {
+      for (const record of isolatedNodes) {
+        if (record.prevAriaHidden === null) {
+          record.el.removeAttribute("aria-hidden");
+        } else {
+          record.el.setAttribute("aria-hidden", record.prevAriaHidden);
+        }
+        if (record.prevInertAttr === null) {
+          record.el.removeAttribute("inert");
+        } else {
+          record.el.setAttribute("inert", record.prevInertAttr);
+        }
+        record.el.inert = record.prevInertProp;
+      }
       if (!opener) return;
       queueMicrotask(() => {
         const active = document.activeElement;
@@ -91,6 +142,40 @@ export function OnboardingLxChecklistDrawer() {
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (isImeComposition(event)) return;
+      if (event.key === "Tab") {
+        const drawerEl = drawerRef.current;
+        if (!drawerEl) return;
+        const focusables = Array.from(
+          drawerEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter(
+          (el) =>
+            !el.closest("[inert]") && el.getAttribute("aria-hidden") !== "true",
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          drawerEl.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !drawerEl.contains(active) || active === drawerEl) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+          return;
+        }
+        if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+          return;
+        }
+        if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+          return;
+        }
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         onboarding.setChecklistOpen(false);
@@ -185,18 +270,16 @@ export function OnboardingLxChecklistDrawer() {
     (onboarding.completedCount / onboarding.totalCount) * 100,
   );
 
-  return (
+  const content = (
     <div
       className="olx-drawer-root olx-drawer-backdrop"
       data-testid="onboarding-lx-checklist-backdrop"
+      ref={rootRef}
     >
-      <button
-        aria-label={t(m.closeGuide)}
+      <div
+        aria-hidden="true"
         className="fixed inset-0 cursor-default bg-transparent"
-        data-voice-close=""
         onClick={() => onboarding.setChecklistOpen(false)}
-        tabIndex={-1}
-        type="button"
       />
       <aside
         aria-label={t(m.checklistTitle)}
@@ -331,4 +414,8 @@ export function OnboardingLxChecklistDrawer() {
       </aside>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(content, document.body)
+    : content;
 }

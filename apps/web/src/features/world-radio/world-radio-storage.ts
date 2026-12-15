@@ -1,3 +1,4 @@
+import { normalizeWorldRadioPlaceName } from "./catalog";
 import type {
   CanonicalWorldRadioGlobeTheme,
   CanonicalWorldRadioLanguageFilterMode,
@@ -256,7 +257,7 @@ function normalizeFavorites(raw: unknown): WorldRadioFavoriteStation[] {
       name: base.name,
       url: base.url,
       countryCode: base.countryCode,
-      city: base.city,
+      city: normalizeWorldRadioPlaceName(base.city, base.countryCode),
       lat: base.lat,
       lon: base.lon,
       languages: base.languages,

@@ -345,7 +345,7 @@ export function normalizeGitHubPrReference(raw: string): string | null {
 
 /** Localized display name for a `once_wait` event trigger source. */
 export function waitEventSourceLabel(
-  source: TeamHubRoutineCadence["wait_event_source"] | null | undefined,
+  source: WaitEventSourceValue | null | undefined,
   t: Translate = translate,
 ): string {
   switch (source) {

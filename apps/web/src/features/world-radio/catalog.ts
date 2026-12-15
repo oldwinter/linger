@@ -392,6 +392,32 @@ export interface LoadedWorldRadioCatalog {
   readonly generatedAt: string;
 }
 
+const LONG_CATALOG_PLACE_SHORT_NAMES: Readonly<Record<string, string>> = {
+  "the united kingdom of great britain and no": "United Kingdom",
+  "the united kingdom of great britain and northern ireland": "United Kingdom",
+  "ascension and tristan da cunha saint helen": "Saint Helena",
+  "saint helena, ascension and tristan da cunha": "Saint Helena",
+  "the democratic peoples republic of korea": "North Korea",
+  "the democratic republic of the congo": "DR Congo",
+  "the united states minor outlying islands": "US Outlying Islands",
+  "the russian federation": "Russia",
+  "the united states of america": "United States",
+};
+
+/**
+ * Normalizes overlong or 42-character-truncated radio-browser.info country/state
+ * names into clean display names without mid-word cutoffs (e.g. "... And No").
+ */
+export function normalizeWorldRadioPlaceName(
+  rawCity: string | null | undefined,
+  countryCode: string,
+): string {
+  const trimmed = typeof rawCity === "string" ? rawCity.trim() : "";
+  if (!trimmed) return countryCode;
+  const canonical = LONG_CATALOG_PLACE_SHORT_NAMES[trimmed.toLowerCase()];
+  return canonical ?? trimmed;
+}
+
 export function decodeColumnarCatalog(
   raw: unknown,
 ): LoadedWorldRadioCatalog | null {
@@ -422,7 +448,10 @@ export function decodeColumnarCatalog(
     const url = columns.url[i];
     if (!id || !name || !url) continue;
     const countryCode = tables.countries[columns.cc[i] ?? -1] ?? "XX";
-    const city = tables.cities[columns.city[i] ?? -1] ?? countryCode;
+    const city = normalizeWorldRadioPlaceName(
+      tables.cities[columns.city[i] ?? -1],
+      countryCode,
+    );
     const lat = columns.lat[i] ?? 0;
     const lon = columns.lon[i] ?? 0;
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;

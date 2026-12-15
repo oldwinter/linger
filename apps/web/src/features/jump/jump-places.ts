@@ -414,7 +414,12 @@ export function buildJumpPlaces({
   const roomPlaces = (Array.isArray(rooms) ? rooms : [])
     .filter(
       (room): room is TeamHubRoomListItem =>
-        Boolean(room) && typeof room === "object" && room.kind !== "thread",
+        Boolean(room) &&
+        typeof room === "object" &&
+        room.kind !== "thread" &&
+        !room.archived_at &&
+        !room.direct_peer_archived &&
+        !(room.kind === "direct" && room.direct_peer_active === false),
     )
     .map((room) => ({
       detail:

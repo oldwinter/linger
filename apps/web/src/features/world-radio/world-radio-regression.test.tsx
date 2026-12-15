@@ -25,9 +25,11 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { buildAiTuneChips } from "./ai-tuner";
 import {
   FALLBACK_SEED_STATIONS,
+  normalizeWorldRadioPlaceName,
   resetWorldRadioCatalogCacheForTest,
 } from "./catalog";
 import {
+  applyWorldRadioAiTunePrompt,
   getWorldRadioState,
   initWorldRadioSession,
   resetWorldRadioForTest,
@@ -931,5 +933,144 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     expect(css).toMatch(
       /@media\s*\(max-width:\s*640px\)[\s\S]*\.wr-stage--embedded\s+\.wr-dock-actions\s*\{\s*flex-wrap:\s*wrap\s*;/u,
     );
+  });
+
+  it("blocks concurrent AI Tuner requests in store and guards Escape during IME composition and inside BYO textarea (#1383)", async () => {
+    let resolveAiTune!: (res: Response) => void;
+    let aiTunePostCount = 0;
+    const mockFetch = vi.fn<typeof fetch>((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.includes("/world-radio/ai-tune")) {
+        aiTunePostCount += 1;
+        return new Promise<Response>((resolve) => {
+          resolveAiTune = resolve;
+        });
+      }
+      if (url.includes("/world-radio/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: false }), { status: 404 }),
+      );
+    });
+    setWorldRadioFetchForTest(mockFetch);
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      worldRadio: {
+        getBridge: async () => ({
+          baseUrl: "http://127.0.0.1:4199",
+          token: "tok",
+        }),
+      },
+    };
+    initWorldRadioSession({ accountId: "acc-1383", labEnabled: true });
+
+    const p1 = applyWorldRadioAiTunePrompt("Tokyo jazz");
+    const p2 = applyWorldRadioAiTunePrompt("Tokyo jazz");
+    expect(await p2).toBe(false);
+    await waitFor(() => expect(aiTunePostCount).toBe(1));
+    resolveAiTune(
+      new Response(JSON.stringify({ ok: true, filter: { country: "JP" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await p1;
+
+    // Render standalone WorldRadioPage with a BYO textarea and check IME & BYO Escape
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/ten-1/radio"]}>
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <WorldRadioPage tenantId="ten-1" />
+                    <textarea
+                      aria-label="BYO playlist draft"
+                      className="wr-byo-textarea"
+                      defaultValue="https://example.org/my-stream.mp3"
+                    />
+                  </>
+                }
+                path="/t/:tenantId/radio"
+              />
+              <Route
+                element={<div data-testid="rooms-fallback">Rooms</div>}
+                path="/t/:tenantId/rooms"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const byoTextarea = await screen.findByLabelText("BYO playlist draft");
+    byoTextarea.focus();
+
+    // IME composing Escape must NOT blur or navigate away
+    fireEvent.keyDown(byoTextarea, { key: "Escape", isComposing: true });
+    expect(document.activeElement).toBe(byoTextarea);
+    expect(screen.queryByTestId("rooms-fallback")).toBeNull();
+
+    // Non-composing Escape inside BYO textarea blurs without leaving /radio or losing draft
+    fireEvent.keyDown(byoTextarea, { key: "Escape" });
+    expect(screen.queryByTestId("rooms-fallback")).toBeNull();
+    expect((byoTextarea as HTMLTextAreaElement).value).toBe(
+      "https://example.org/my-stream.mp3",
+    );
+  });
+
+  it("exposes accessible favorites filter label, empty-favorites notice, and cleans truncated catalog place names (#1477)", async () => {
+    expect(
+      normalizeWorldRadioPlaceName(
+        "The United Kingdom Of Great Britain And No",
+        "GB",
+      ),
+    ).toBe("United Kingdom");
+    expect(
+      normalizeWorldRadioPlaceName(
+        "Ascension And Tristan Da Cunha Saint Helen",
+        "SH",
+      ),
+    ).toBe("Saint Helena");
+
+    initWorldRadioSession({ accountId: "acc-1477", labEnabled: true });
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/ten-1/radio"]}>
+            <WorldRadioPage embedded tenantId="ten-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const favFilter = await screen.findByTestId("world-radio-favorites-filter");
+    expect(favFilter).toHaveAccessibleName(
+      "Show favorite stations only (0 saved)",
+    );
+    fireEvent.click(favFilter);
+    expect(screen.getByTestId("world-radio-favorites-empty")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Show all stations" }));
+    expect(screen.queryByTestId("world-radio-favorites-empty")).toBeNull();
   });
 });

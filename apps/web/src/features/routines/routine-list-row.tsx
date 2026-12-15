@@ -59,7 +59,11 @@ import {
   type RoutineRoomContext,
 } from "./routines-model";
 import { routinesHubMessages as m } from "./routines-page.messages";
-import { RoutineMonoChip, routinesMessages as rm } from "./routines-shared";
+import {
+  RoutineMonoChip,
+  RoutineSwitchTrack,
+  routinesMessages as rm,
+} from "./routines-shared";
 
 function fireStatusTone(
   status: NonNullable<TeamHubRoutine["last_fire_status"]>,
@@ -125,30 +129,36 @@ function reasoningEffortLabel(
 }
 
 function runsInModeLabel(
-  mode: NonNullable<TeamHubRoutine["runs_in_mode"]>,
+  mode: string,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
   switch (mode) {
+    case "room":
+    case "":
+      return t(rm.runsInRoom);
     case "new_thread":
       return t(rm.runsInNewThread);
     case "fresh_session":
       return t(rm.runsInFreshSession);
     default:
-      return t(rm.runsInRoom);
+      return t(m.unknownModeValue, { value: mode });
   }
 }
 
 function resultsToModeLabel(
-  mode: NonNullable<TeamHubRoutine["results_to_mode"]>,
+  mode: string,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
   switch (mode) {
+    case "room":
+    case "":
+      return t(rm.resultsToRoom);
     case "thread":
       return t(rm.resultsToThread);
     case "none":
       return t(rm.resultsToNone);
     default:
-      return t(rm.resultsToRoom);
+      return t(m.unknownModeValue, { value: mode });
   }
 }
 
@@ -442,29 +452,17 @@ export function RoutineListRow({
               ) : null}
             </div>
 
-            <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs leading-5 text-muted-foreground">
+            <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs leading-5 text-muted-foreground">
               <span className="min-w-0 max-w-full truncate font-medium text-foreground/80">
                 {scheduleSummary}
               </span>
               {wakeSummary ? (
-                <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
-                  <span
-                    aria-hidden="true"
-                    className="hidden shrink-0 text-muted-foreground/60 sm:inline"
-                  >
-                    ·
-                  </span>
+                <span className="inline-flex min-w-0 max-w-full items-center rounded bg-app-surface-soft px-1.5 py-0.5 text-[11px] leading-4 text-muted-foreground">
                   <span className="min-w-0 truncate">{wakeSummary}</span>
                 </span>
               ) : null}
               {watchPr ? (
-                <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                  <span
-                    aria-hidden="true"
-                    className="hidden shrink-0 text-muted-foreground/60 sm:inline"
-                  >
-                    ·
-                  </span>
+                <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded bg-app-surface-soft px-1.5 py-0.5 text-[11px] leading-4 text-muted-foreground">
                   <span className="min-w-0 max-w-full truncate font-mono text-[11px] tabular-nums">
                     {t(m.prWatchAttempts, {
                       pr: watchPr.pr_subject ?? "",
@@ -726,20 +724,7 @@ export function RoutineListRow({
                 title={switchTitle}
                 type="button"
               >
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "relative inline-flex h-4 w-7 items-center rounded-full shadow-sm transition-colors duration-150 group-focus-visible:ring-2 group-focus-visible:ring-ring group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-card motion-reduce:transition-none",
-                    routine.enabled ? "bg-primary" : "bg-input",
-                  )}
-                >
-                  <span
-                    className={cn(
-                      "inline-block size-3 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none",
-                      routine.enabled ? "translate-x-3.5" : "translate-x-0.5",
-                    )}
-                  />
-                </span>
+                <RoutineSwitchTrack enabled={routine.enabled} />
               </button>
             </>
           )}

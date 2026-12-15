@@ -446,13 +446,32 @@ export function ShortcutsSettingsPage() {
                       ) : null}
                     </dt>
                     <dd className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
-                      <KeyCap>{shortcut.keys.mac}</KeyCap>
-                      {shortcut.keys.other === undefined ? null : (
-                        <>
-                          <span className="text-xs text-muted-foreground">
-                            {t(m.or)}
+                      {shortcut.keys.alternatives &&
+                      shortcut.keys.alternatives.length > 0 ? (
+                        shortcut.keys.alternatives.map((keyLabel, idx) => (
+                          <span
+                            className="inline-flex items-center gap-1.5"
+                            key={keyLabel}
+                          >
+                            {idx > 0 ? (
+                              <span className="text-xs text-muted-foreground">
+                                {t(m.or)}
+                              </span>
+                            ) : null}
+                            <KeyCap>{keyLabel}</KeyCap>
                           </span>
-                          <KeyCap>{shortcut.keys.other}</KeyCap>
+                        ))
+                      ) : (
+                        <>
+                          <KeyCap>{shortcut.keys.mac}</KeyCap>
+                          {shortcut.keys.other === undefined ? null : (
+                            <>
+                              <span className="text-xs text-muted-foreground">
+                                {t(m.or)}
+                              </span>
+                              <KeyCap>{shortcut.keys.other}</KeyCap>
+                            </>
+                          )}
                         </>
                       )}
                     </dd>

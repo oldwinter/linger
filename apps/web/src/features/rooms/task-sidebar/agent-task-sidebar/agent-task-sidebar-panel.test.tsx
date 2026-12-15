@@ -18,10 +18,12 @@ import type {
   TeamHubRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
-import { resetLanguageForTest } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { applyTeamHubEventSignal } from "../../event-sync";
+import { starterAgentInstructionsMessages } from "../../members/starter-agent-instructions.messages";
 import {
   type AgentSettingsDestination,
   AgentTaskSidebarPanel,
@@ -1132,5 +1134,25 @@ describe("AgentTaskSidebarPanel", () => {
     expect(
       await screen.findByTestId("agent-routine-row-routine-null-fields"),
     ).toHaveTextContent("daily");
+  });
+
+  it("localizes built-in Another Me system prompt in header subtitle in zh-CN instead of leaking raw English prompt (#1536)", async () => {
+    await setLanguage("zh-CN");
+    const { runtime } = setupRuntime({ decisions: [], items: [] });
+    const target = runtime.seed.tenantAgents.find(
+      (reg) => reg.actor.id === AGENT_ID,
+    );
+    if (target) {
+      target.instructions = starterAgentInstructionsMessages.anotherMe.source;
+    }
+
+    renderPanel(runtime);
+
+    expect(
+      await screen.findByText(zhCN.agentInfo.builtInSummaryAnotherMe),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/You are a private delegate for the Human/i),
+    ).toBeNull();
   });
 });

@@ -14,7 +14,10 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import { EventUpgradeAdvisorCard } from "./event-upgrade-advisor-card";
+import {
+  EventUpgradeAdvisorCard,
+  EventUpgradeRollbackStrip,
+} from "./event-upgrade-advisor-card";
 import { RoutineListRow } from "./routine-list-row";
 import { RoutineRunsDrawer } from "./routine-runs-drawer";
 
@@ -351,5 +354,215 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
       />,
     );
     expect(container.textContent).toBe("");
+  });
+
+  it("never renders literal 'null' when suggestion source_label is null (#1555)", () => {
+    const runtime = createTestTeamHubRuntime();
+    const routineWithTarget = makeScheduledRoutine({
+      id: "rt-null-source-target",
+      event_upgrade_suggestion: {
+        ...SAMPLE_SUGGESTION,
+        source_label: null as unknown as string,
+        matched_target: "oldwinter/linger#42",
+      },
+    });
+    const routineNoTarget = makeScheduledRoutine({
+      id: "rt-null-source-bare",
+      event_upgrade_suggestion: {
+        ...SAMPLE_SUGGESTION,
+        source_label: null as unknown as string,
+        matched_target: undefined as unknown as string,
+        wait_event_key: null as unknown as string,
+      },
+    });
+
+    const first = wrap(
+      runtime,
+      <EventUpgradeAdvisorCard
+        client={runtime.client}
+        routine={routineWithTarget}
+        tenantId={TENANT_ID}
+      />,
+    );
+    expect(first.container.textContent).toContain("oldwinter/linger#42");
+    expect(first.container.textContent).not.toContain("null");
+    first.unmount();
+
+    const second = wrap(
+      runtime,
+      <EventUpgradeAdvisorCard
+        client={runtime.client}
+        routine={routineNoTarget}
+        tenantId={TENANT_ID}
+      />,
+    );
+    expect(second.container.textContent).not.toContain("null");
+  });
+
+  it("locks apply, dismiss, rollback strip, and post-apply toast rollback synchronously against same-tick double-clicks (#1554)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveApply!: (value: TeamHubRoutine) => void;
+    let resolveDismiss!: (value: TeamHubRoutine) => void;
+    let resolveRollback!: (value: TeamHubRoutine) => void;
+    let applyCount = 0;
+    let dismissCount = 0;
+    let rollbackCount = 0;
+
+    const baseRoutine = makeScheduledRoutine({
+      id: "rt-lock-1",
+      revision: 3,
+      event_upgrade_suggestion: SAMPLE_SUGGESTION,
+    });
+    const upgradedRoutine = makeScheduledRoutine({
+      id: "rt-lock-1",
+      revision: 4,
+      event_upgrade_suggestion: undefined,
+      event_upgrade_rollback_available: true,
+    });
+
+    runtime.server.on(
+      "POST",
+      "/v0/routines/{routineId}/event-upgrade/apply",
+      () => {
+        applyCount += 1;
+        return new Promise((resolve) => {
+          resolveApply = resolve;
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/routines/{routineId}/event-upgrade/dismiss",
+      () => {
+        dismissCount += 1;
+        return new Promise((resolve) => {
+          resolveDismiss = resolve;
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/routines/{routineId}/event-upgrade/rollback",
+      () => {
+        rollbackCount += 1;
+        return new Promise((resolve) => {
+          resolveRollback = resolve;
+        });
+      },
+    );
+
+    const view = wrap(
+      runtime,
+      <EventUpgradeAdvisorCard
+        client={runtime.client}
+        routine={baseRoutine}
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    const applyBtn = screen.getByTestId("event-upgrade-apply-rt-lock-1");
+    const dismissBtn = screen.getByTestId("event-upgrade-dismiss-rt-lock-1");
+    // Same-tick double-click apply + immediate cross-action dismiss
+    applyBtn.click();
+    applyBtn.click();
+    dismissBtn.click();
+    await waitFor(() => expect(applyCount).toBe(1));
+    expect(dismissCount).toBe(0);
+
+    resolveApply(upgradedRoutine);
+    await waitFor(() => {
+      const toast = getToastsSnapshot().at(-1);
+      expect(toast?.action).toBeDefined();
+    });
+    const toastAction = getToastsSnapshot().at(-1)!.action!;
+
+    // Unmount card, then same-tick double-click global toast rollback action
+    view.unmount();
+    toastAction.onClick();
+    toastAction.onClick();
+    await waitFor(() => expect(rollbackCount).toBe(1));
+    resolveRollback(baseRoutine);
+
+    // Separate card: verify dismiss same-tick double-click lock
+    const view2 = wrap(
+      runtime,
+      <EventUpgradeAdvisorCard
+        client={runtime.client}
+        routine={baseRoutine}
+        tenantId={TENANT_ID}
+      />,
+    );
+    const dismissBtn2 = screen.getByTestId("event-upgrade-dismiss-rt-lock-1");
+    dismissBtn2.click();
+    dismissBtn2.click();
+    await waitFor(() => expect(dismissCount).toBe(1));
+    resolveDismiss(baseRoutine);
+    view2.unmount();
+
+    // Separate rollback strip: verify rollback strip same-tick double-click lock
+    const prevRollbackCount = rollbackCount;
+    const view3 = wrap(
+      runtime,
+      <EventUpgradeRollbackStrip
+        client={runtime.client}
+        routine={upgradedRoutine}
+        tenantId={TENANT_ID}
+      />,
+    );
+    const stripBtn = screen.getByTestId("event-upgrade-rollback-rt-lock-1");
+    stripBtn.click();
+    stripBtn.click();
+    await waitFor(() => expect(rollbackCount).toBe(prevRollbackCount + 1));
+    resolveRollback(baseRoutine);
+    view3.unmount();
+  });
+
+  it("collapses RoomEventUpgradeBanner to a compact single-row strip on 390px mobile viewports (#1555)", async () => {
+    const matchMediaSpy = vi
+      .spyOn(window, "matchMedia")
+      .mockImplementation((query: string) => ({
+        matches: query.includes("max-width"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      }));
+
+    try {
+      const runtime = createTestTeamHubRuntime();
+      const routine = makeScheduledRoutine({
+        event_upgrade_suggestion: SAMPLE_SUGGESTION,
+      });
+      runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [null as never, routine],
+      }));
+
+      wrap(
+        runtime,
+        <RoomEventUpgradeBanner
+          client={runtime.client}
+          roomId={ROOM_ID}
+          tenantId={TENANT_ID}
+        />,
+      );
+
+      const toggle = await screen.findByTestId(
+        "room-event-upgrade-banner-toggle",
+      );
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(
+        screen.queryByTestId(`event-upgrade-advisor-card-${routine.id}`),
+      ).toBeNull();
+
+      fireEvent.click(toggle);
+      expect(
+        screen.getByTestId(`event-upgrade-advisor-card-${routine.id}`),
+      ).toBeVisible();
+    } finally {
+      matchMediaSpy.mockRestore();
+    }
   });
 });

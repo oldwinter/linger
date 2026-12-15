@@ -52,9 +52,11 @@ function matchingChord(
   >,
   shortcut: KeyboardShortcut,
 ): string | undefined {
-  const labels = [shortcut.keys.mac, shortcut.keys.other].filter(
-    (label): label is string => Boolean(label),
-  );
+  const labels = [
+    ...(shortcut.keys.alternatives ?? []),
+    shortcut.keys.mac,
+    shortcut.keys.other,
+  ].filter((label): label is string => Boolean(label));
   for (const label of labels) {
     for (const alternative of label.split(/\s+\/\s+|\s+or\s+/u)) {
       const chord = readChord(alternative);

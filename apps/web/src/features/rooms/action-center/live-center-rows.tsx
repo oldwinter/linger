@@ -51,6 +51,7 @@ import type {
 } from "../use-room-activity";
 import { workingDuration } from "../working-duration";
 import { formatTaskElapsed } from "../working-now";
+import { formatLatestActivityStage } from "./action-center-failure-distribution";
 import { SnoozePresetBar } from "./action-center-items";
 import { DrawerRoomAvatar, roomDisplayName } from "./action-center-room-avatar";
 import type {
@@ -910,7 +911,10 @@ export function LiveCenterAttentionRoomRow({
                 compact
                 failedAt={failedRun.failed_at}
                 failure={failedRun.failure}
-                latestActivity={failedRun.latest_activity}
+                latestActivity={formatLatestActivityStage(
+                  failedRun.latest_activity,
+                  t,
+                )}
                 onViewLogs={() => onOpenFailedRunLogs(failedRun, href)}
                 roomId={failedRun.room_id}
                 roomName={name}
@@ -1009,7 +1013,10 @@ export function LiveCenterAttentionRoomRow({
                     compact
                     failedAt={child.failedRun.failed_at}
                     failure={child.failedRun.failure}
-                    latestActivity={child.failedRun.latest_activity}
+                    latestActivity={formatLatestActivityStage(
+                      child.failedRun.latest_activity,
+                      t,
+                    )}
                     onViewLogs={() =>
                       onOpenFailedRunLogs(child.failedRun!, childHref)
                     }

@@ -328,7 +328,7 @@ const ONBOARDING_LX_CSS = `
   display: flex;
   align-items: flex-start;
   justify-content: flex-end;
-  padding: calc(var(--app-header-height, 3.25rem) + 0.5rem) 0.75rem 0.75rem;
+  padding: calc(var(--app-header-height, 3.5rem) + 0.75rem) 0.75rem 0.75rem;
 }
 
 .olx-drawer {

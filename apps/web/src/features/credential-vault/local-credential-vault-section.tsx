@@ -56,7 +56,7 @@ function backendLabelMessage(backend: CredentialVaultBackend) {
   }
 }
 
-function kindIcon(kind: CredentialVaultKind) {
+function kindIcon(kind: string) {
   switch (kind) {
     case "login":
       return Key01Icon;
@@ -64,10 +64,12 @@ function kindIcon(kind: CredentialVaultKind) {
       return Clock01Icon;
     case "contact":
       return UserIcon;
+    default:
+      return LockKeyIcon;
   }
 }
 
-function kindMessage(kind: CredentialVaultKind) {
+function kindMessage(kind: string) {
   switch (kind) {
     case "login":
       return m.kindLogin;
@@ -75,7 +77,53 @@ function kindMessage(kind: CredentialVaultKind) {
       return m.kindTotp;
     case "contact":
       return m.kindContact;
+    default:
+      return m.kindUnknown;
   }
+}
+
+const CONTACT_FIELD_LABEL_MAP = {
+  full_name: m.contactFullName,
+  email: m.contactEmail,
+  phone: m.contactPhone,
+  address: m.contactAddress,
+  company: m.contactCompany,
+  postal_code: m.contactPostalCode,
+  city: m.contactCity,
+  country: m.contactCountry,
+} as const;
+
+function contactFieldLabel(key: string, t: ReturnType<typeof useT>): string {
+  if (Object.prototype.hasOwnProperty.call(CONTACT_FIELD_LABEL_MAP, key)) {
+    return t(
+      CONTACT_FIELD_LABEL_MAP[key as keyof typeof CONTACT_FIELD_LABEL_MAP],
+    );
+  }
+  return key;
+}
+
+function normalizeVaultEntries(
+  raw: unknown,
+): readonly CredentialVaultEntrySummary[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (entry): entry is CredentialVaultEntrySummary =>
+        Boolean(entry) &&
+        typeof entry === "object" &&
+        typeof (entry as Partial<CredentialVaultEntrySummary>).vault_ref ===
+          "string",
+    )
+    .map((entry) => ({
+      ...entry,
+      title: typeof entry.title === "string" ? entry.title : "",
+      domains: Array.isArray(entry.domains)
+        ? entry.domains.filter((d): d is string => typeof d === "string")
+        : [],
+      tags: Array.isArray(entry.tags)
+        ? entry.tags.filter((tag): tag is string => typeof tag === "string")
+        : undefined,
+    }));
 }
 
 export function LocalCredentialVaultSection({
@@ -112,6 +160,9 @@ export function LocalCredentialVaultSection({
   const [confirmDeleteRef, setConfirmDeleteRef] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [mutating, setMutating] = useState(false);
+  const revealingIdsRef = useRef<Set<string>>(new Set());
+  const openingEditRef = useRef(false);
+  const mutatingRef = useRef(false);
 
   const loadVault = useCallback(async () => {
     if (!bridge) {
@@ -122,8 +173,8 @@ export function LocalCredentialVaultSection({
     setError(null);
     try {
       const [st, list] = await Promise.all([bridge.status(), bridge.list()]);
-      setStatus(st);
-      setEntries(list);
+      setStatus(st ?? null);
+      setEntries(normalizeVaultEntries(list));
     } catch (cause) {
       setError(errorMessage(cause) || t(m.loadError));
     } finally {
@@ -173,7 +224,7 @@ export function LocalCredentialVaultSection({
   }, [entries, kindFilter, searchQuery]);
 
   async function handleToggleReveal(vaultRef: string) {
-    if (!bridge) return;
+    if (!bridge || revealingIdsRef.current.has(vaultRef)) return;
     if (revealed[vaultRef]) {
       setRevealed((prev) => {
         const next = { ...prev };
@@ -182,28 +233,35 @@ export function LocalCredentialVaultSection({
       });
       return;
     }
+    revealingIdsRef.current.add(vaultRef);
     setRevealingRef(vaultRef);
     setError(null);
     try {
       const secret = await bridge.reveal(vaultRef);
-      setRevealed((prev) => ({ ...prev, [vaultRef]: secret }));
+      if (secret && typeof secret === "object") {
+        setRevealed((prev) => ({ ...prev, [vaultRef]: secret }));
+      }
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
-      setRevealingRef(null);
+      revealingIdsRef.current.delete(vaultRef);
+      setRevealingRef((current) => (current === vaultRef ? null : current));
     }
   }
 
   async function handleOpenEdit(entry: CredentialVaultEntrySummary) {
-    if (!bridge) return;
+    if (!bridge || openingEditRef.current) return;
+    openingEditRef.current = true;
     setError(null);
     try {
       const secret = await bridge.reveal(entry.vault_ref);
-      setEditingSecret(secret);
+      setEditingSecret(secret ?? null);
       setEditingEntry(entry);
       setDialogOpen(true);
     } catch (cause) {
       setError(errorMessage(cause));
+    } finally {
+      openingEditRef.current = false;
     }
   }
 
@@ -221,7 +279,8 @@ export function LocalCredentialVaultSection({
   }
 
   async function handleDelete(vaultRef: string) {
-    if (!bridge || mutating) return;
+    if (!bridge || mutatingRef.current || mutating) return;
+    mutatingRef.current = true;
     setMutating(true);
     setError(null);
     try {
@@ -236,12 +295,14 @@ export function LocalCredentialVaultSection({
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
+      mutatingRef.current = false;
       setMutating(false);
     }
   }
 
   async function handleClearAll() {
-    if (!bridge || mutating) return;
+    if (!bridge || mutatingRef.current || mutating) return;
+    mutatingRef.current = true;
     setMutating(true);
     setError(null);
     try {
@@ -252,6 +313,7 @@ export function LocalCredentialVaultSection({
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
+      mutatingRef.current = false;
       setMutating(false);
     }
   }
@@ -692,13 +754,15 @@ export function LocalCredentialVaultSection({
                             ) : null}
                           </dl>
                         ) : null}
-                        {secret.kind === "contact" && secret.contact_fields ? (
+                        {secret.kind === "contact" &&
+                        secret.contact_fields &&
+                        typeof secret.contact_fields === "object" ? (
                           <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                             {Object.entries(secret.contact_fields).map(
                               ([k, v]) => (
                                 <div className="contents" key={k}>
-                                  <dt className="font-mono text-muted-foreground">
-                                    {k}
+                                  <dt className="text-muted-foreground">
+                                    {contactFieldLabel(k, t)}
                                   </dt>
                                   <dd className="text-foreground select-all">
                                     {v}
