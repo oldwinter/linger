@@ -33,7 +33,7 @@ import {
   stripCStyleComments as stripTsComms,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
 import { extractSwitchCaseBodies as splitGoCases } from "./wave2-taint-rbac-confinement-ratchet.mjs";
-import { readTsFunctionBlock } from "./wave2-desktop-companion-idor-ratchet.mjs";
+import { readTsFunctionBlock as readRawTsFunction } from "./wave2-desktop-companion-idor-ratchet.mjs";
 import { stripStringLiterals as maskQuoted } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 
 import {
@@ -56,7 +56,7 @@ import {
 const liveBlock = (read) => (source, name) =>
   stripDeadFalseBranches(read(source, name) ?? "");
 const extractGoFn = liveBlock(readGoFnBlock);
-const extractTsFunc = liveBlock(readTsFunctionBlock);
+const extractTsFunc = liveBlock(readRawTsFunction);
 const extractTsMethod = liveBlock(readTsMethodBlock);
 
 function hasGoRejectingIf(code, condPred) {
