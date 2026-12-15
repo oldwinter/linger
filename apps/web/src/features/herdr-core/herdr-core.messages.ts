@@ -103,6 +103,7 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   roomBoundBadge: "Room",
   workItemBadge: "Work item {id}",
   conversationTitle: "Conversation",
+  conversationAssistant: "Assistant",
   conversationYou: "You",
   conversationNoResult: "No output recorded",
   conversationUnverified: "Cannot verify this prompt. Reply in Terminal.",

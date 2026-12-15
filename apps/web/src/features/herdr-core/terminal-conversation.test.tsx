@@ -16,6 +16,7 @@ import {
 } from "@/i18n/language";
 
 import { createHerdrCoreClient, HerdrCoreApiError } from "./api";
+import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { TerminalConversation } from "./terminal-conversation";
 import { TerminalLightView } from "./terminal-light-view";
@@ -511,5 +512,483 @@ describe("terminal coding assistant conversations", () => {
       expect.not.stringContaining("conversation_for"),
       expect.anything(),
     );
+  });
+
+  describe("#1626 malformed Go JSON conversation payloads", () => {
+    it("renders safely when entries contains null, text is null/non-string, or tool.name is numeric", () => {
+      const malformed = {
+        agent: "claude",
+        entries: [
+          null,
+          { id: "a1", kind: "assistant", text: null },
+          { id: "u1", kind: "user", text: 42 },
+          { id: "d1", kind: "diff", name: 99, text: null },
+          { id: "c1", kind: "code", name: null, text: undefined },
+          { id: "t1", kind: "tool", name: 123, text: "ls -la", result: null },
+          { id: "t2", kind: "tool", name: { bad: true }, text: null },
+          { id: "ok", kind: "assistant", text: "Still rendered cleanly" },
+        ],
+      } as unknown as HerdrCoreConversation;
+
+      expect(() =>
+        render(<TerminalConversation conversation={malformed} />),
+      ).not.toThrow();
+
+      const list = screen.getByRole("list", { name: "Conversation" });
+      expect(list.querySelectorAll("li")).toHaveLength(7);
+      expect(list).toHaveTextContent("Still rendered cleanly");
+      expect(list).toHaveTextContent("ls -la");
+    });
+
+    it("renders an empty conversation safely when entries is [null]", () => {
+      const onlyNull = {
+        agent: "claude",
+        entries: [null],
+      } as unknown as HerdrCoreConversation;
+
+      expect(() =>
+        render(<TerminalConversation conversation={onlyNull} />),
+      ).not.toThrow();
+
+      expect(screen.getByRole("list").querySelectorAll("li")).toHaveLength(0);
+    });
+  });
+
+  describe("#1627 conversation view stability, layout, forward enums, and keyboard a11y", () => {
+    it("pauses auto-polling on HTTP 429 and resumes after manual retry succeeds", async () => {
+      vi.useFakeTimers();
+      const terminal = sampleTerminal({
+        address: "t4",
+        pid: 182,
+        turn: 3,
+        status: { state: "working", app: "Claude Code" },
+      });
+      const readTerminal = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HerdrCoreApiError({
+            status: 429,
+            kind: "error",
+            message: "Too Many Requests",
+          }),
+        )
+        .mockResolvedValue({
+          conversation,
+          text: "recovered",
+          complete: true,
+        });
+      const client = createMockClient({ readTerminal });
+      const query = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+
+      render(
+        <QueryClientProvider client={query}>
+          <TerminalLightView
+            canWrite={false}
+            client={client}
+            onRefreshList={vi.fn()}
+            onToggleWrite={vi.fn()}
+            terminal={terminal}
+          />
+        </QueryClientProvider>,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(readTerminal).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("herdr-transcript-error")).toHaveTextContent(
+        "Too Many Requests",
+      );
+
+      // Advance well past multiple 2.5s intervals: 429 must not trigger polling storm.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(readTerminal).toHaveBeenCalledTimes(1);
+
+      // Manual retry works immediately and resumes live polling once healthy.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(readTerminal).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("list", { name: "Conversation" })).toBeVisible();
+    });
+
+    it("surfaces localized stale conflict instead of raw JS TypeError when getTerminal returns { terminal: null }", async () => {
+      const { client, onRefreshList } = mount("question");
+      await screen.findByRole("list");
+      vi.mocked(client.getTerminal).mockResolvedValueOnce({
+        terminal: null as unknown as HerdrCoreTerminal,
+      });
+
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: "Keep draft on null" } });
+      fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+
+      const feedback = await screen.findByTestId("herdr-action-feedback");
+      expect(feedback).toHaveAttribute("role", "status");
+      expect(feedback).toHaveTextContent(/already moved on/);
+      expect(feedback.textContent).not.toMatch(
+        /Cannot read properties|TypeError/,
+      );
+      expect(input).toHaveValue("Keep draft on null");
+      expect(onRefreshList).toHaveBeenCalledOnce();
+      expect(client.sendPrompt).not.toHaveBeenCalled();
+    });
+
+    it("labels remote coding assistants as Light/Live PTY in workbench and preserves Conversation mode on empty Take Over", async () => {
+      const remoteAssistant = sampleTerminal({
+        address: "vps/t-remote",
+        name: "remote-claude",
+        coding_assistant: true,
+        status: { state: "working", app: "Claude Code" },
+      });
+      const localAssistant = sampleTerminal({
+        address: "t-local",
+        name: "local-claude",
+        coding_assistant: true,
+        status: { state: "working", app: "Claude Code" },
+      });
+      const workbenchClient = createMockClient({
+        listTerminals: vi.fn(async () => ({
+          terminals: [remoteAssistant, localAssistant],
+          machines: [{ name: "vps", online: true, connected: true }],
+        })),
+        readTerminal: vi.fn(async () => ({
+          text: "raw pty output",
+          complete: true,
+        })),
+      });
+      const query = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+
+      render(
+        <QueryClientProvider client={query}>
+          <HerdrCoreWorkbench
+            client={workbenchClient}
+            computerId="comp-1"
+            initialAddress="vps/t-remote"
+          />
+        </QueryClientProvider>,
+      );
+
+      expect(
+        await screen.findByRole("button", { name: "Light" }),
+      ).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Conversation" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Live PTY" })).toBeVisible();
+
+      cleanup();
+
+      // Empty conversation on a coding assistant keeps Conversation mode on Take Over.
+      const onToggleWriteAssistant = vi.fn();
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false, gcTime: 0 } },
+            })
+          }
+        >
+          <TerminalLightView
+            canWrite={false}
+            client={createMockClient({
+              readTerminal: vi.fn(async () => ({
+                text: "starting up...",
+                complete: true,
+              })),
+            })}
+            onRefreshList={vi.fn()}
+            onToggleWrite={onToggleWriteAssistant}
+            terminal={localAssistant}
+          />
+        </QueryClientProvider>,
+      );
+      await screen.findByText("starting up...");
+      fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
+      expect(onToggleWriteAssistant).toHaveBeenCalledWith(true);
+
+      cleanup();
+
+      // Plain shell still switches back to terminal on Take Over.
+      const onToggleWriteShell = vi.fn();
+      const plainShell = sampleTerminal({
+        address: "t-shell",
+        name: "zsh",
+        coding_assistant: false,
+      });
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false, gcTime: 0 } },
+            })
+          }
+        >
+          <TerminalLightView
+            canWrite={false}
+            client={createMockClient({
+              readTerminal: vi.fn(async () => ({
+                text: "$ echo ok",
+                complete: true,
+              })),
+            })}
+            onRefreshList={vi.fn()}
+            onToggleWrite={onToggleWriteShell}
+            terminal={plainShell}
+          />
+        </QueryClientProvider>,
+      );
+      await screen.findByText("$ echo ok");
+      fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
+      expect(onToggleWriteShell).toHaveBeenCalledWith(false);
+    });
+
+    it("constrains blocked banner height on compact viewports and preserves scroll when expanding details across polls", async () => {
+      const { client } = mount("permission");
+      await screen.findByRole("list");
+
+      const banner = screen.getByTestId("herdr-blocked-banner");
+      expect(banner.className).toContain("max-h-36");
+      expect(banner.className).toContain("overflow-y-auto");
+      expect(banner.className).toContain("sm:max-h-[40%]");
+
+      const transcript = screen.getByTestId("herdr-transcript");
+      expect(transcript.parentElement?.className).toContain("min-h-[120px]");
+
+      // Simulate a long transcript pinned at the bottom before expanding a tool card.
+      let mockScrollHeight = 10_652;
+      let mockScrollTop = 10_238;
+      Object.defineProperty(transcript, "clientHeight", {
+        configurable: true,
+        get: () => 414,
+      });
+      Object.defineProperty(transcript, "scrollHeight", {
+        configurable: true,
+        get: () => mockScrollHeight,
+      });
+      Object.defineProperty(transcript, "scrollTop", {
+        configurable: true,
+        get: () => mockScrollTop,
+        set: (value: number) => {
+          mockScrollTop = value;
+        },
+      });
+
+      // Expand the tool <details> card: content grows by 256px without user scrolling.
+      const details = screen.getByText("Read file").closest("details")!;
+      details.open = true;
+      mockScrollHeight = 10_908;
+      fireEvent(details, new Event("toggle"));
+
+      // Poll 1: identical conversation payload (new object reference) must not yank scrollTop.
+      vi.mocked(client.readTerminal).mockResolvedValueOnce({
+        conversation: {
+          agent: conversation.agent,
+          entries: conversation.entries.map((entry) => ({ ...entry })),
+        },
+        text: "screen output",
+        complete: false,
+        why: "blocked",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(client.readTerminal).toHaveBeenCalledTimes(2));
+      expect(mockScrollTop).toBe(10_238);
+
+      // Poll 2: a brand-new entry arrives while details is expanded — still no yank, shows Jump to latest.
+      vi.mocked(client.readTerminal).mockResolvedValueOnce({
+        conversation: {
+          agent: conversation.agent,
+          entries: [
+            ...conversation.entries,
+            { id: "f", kind: "assistant", text: "New reply arrived" },
+          ],
+        },
+        text: "screen output",
+        complete: false,
+        why: "blocked",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await screen.findByText("New reply arrived");
+      expect(mockScrollTop).toBe(10_238);
+      expect(
+        screen.getByRole("button", { name: "Jump to latest" }),
+      ).toBeVisible();
+    });
+
+    it("renders forward-compatible agent names, unknown entry kinds, and avoids inverting prose on truncated fences", async () => {
+      const forwardConversation = {
+        agent: "gemini",
+        entries: [
+          {
+            id: "1",
+            kind: "thinking",
+            text: "Inspecting workspace diff before answering.",
+          },
+          {
+            id: "2",
+            kind: "assistant",
+            truncated: true,
+            text: [
+              "const leftover = 1;",
+              "```",
+              "Normal explanation prose that must not become a code card.",
+              "```ts",
+              "const realCode = 2;",
+              "```",
+              "All done.",
+            ].join("\n"),
+          },
+          {
+            id: "3",
+            kind: "assistant",
+            truncated: true,
+            text: [
+              "tailLine();",
+              "```",
+              "Plain prose between untagged fences.",
+              "```",
+              "secondBlock();",
+              "```",
+            ].join("\n"),
+          },
+        ],
+      } as unknown as HerdrCoreConversation;
+
+      render(<TerminalConversation conversation={forwardConversation} />);
+      const list = screen.getByRole("list");
+      expect(list.querySelectorAll("li")).toHaveLength(3);
+      expect(screen.getAllByText("Gemini")).toHaveLength(2);
+      expect(screen.getByText("thinking")).toBeVisible();
+      expect(
+        screen.getByText("Inspecting workspace diff before answering."),
+      ).toBeVisible();
+
+      const proseParagraph = screen.getByText(
+        "Normal explanation prose that must not become a code card.",
+      );
+      expect(proseParagraph.tagName).toBe("P");
+      expect(proseParagraph.closest("figure")).toBeNull();
+
+      const untaggedProse = screen.getByText(
+        "Plain prose between untagged fences.",
+      );
+      expect(untaggedProse.tagName).toBe("P");
+      expect(untaggedProse.closest("figure")).toBeNull();
+
+      const figures = Array.from(list.querySelectorAll("figure"));
+      expect(figures).toHaveLength(4);
+      expect(figures[1]?.querySelector("figcaption")).toHaveTextContent("ts");
+      expect(figures[1]).toHaveTextContent("const realCode = 2;");
+      expect(figures[3]).toHaveTextContent("secondBlock();");
+
+      // Empty/missing agent falls back to localized Assistant label.
+      cleanup();
+      await setLanguage("zh-CN");
+      render(
+        <TerminalConversation
+          conversation={
+            {
+              agent: "",
+              entries: [{ id: "x", kind: "assistant", text: "Hello" }],
+            } as unknown as HerdrCoreConversation
+          }
+        />,
+      );
+      const { t } = getTranslation();
+      expect(screen.getByText(t(m.conversationAssistant))).toBeVisible();
+    });
+
+    it("guards IME Enter/Escape, stops Escape from closing parent dialog while keeping draft, and styles summary focus ring", async () => {
+      const parentKeyDown = vi.fn();
+      const terminal = sampleTerminal({
+        address: "t4",
+        pid: 182,
+        turn: 3,
+        status_ms: 9000,
+        status: {
+          state: "blocked",
+          kind: "question",
+          app: "Codex",
+          msg: "Go?",
+        },
+      });
+      const client = createMockClient({
+        getTerminal: vi.fn(async () => ({ terminal })),
+        readTerminal: vi.fn(async () => ({
+          conversation,
+          text: "Choose an option",
+          complete: true,
+        })),
+      });
+      const query = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+
+      const { unmount } = render(
+        <QueryClientProvider client={query}>
+          <TerminalLightView
+            canWrite
+            client={client}
+            onRefreshList={vi.fn()}
+            onToggleWrite={vi.fn()}
+            terminal={terminal}
+          />
+        </QueryClientProvider>,
+      );
+      document.addEventListener("keydown", parentKeyDown);
+      try {
+        await screen.findByRole("list");
+        const summary = screen.getByText("View prompt and choices");
+        expect(summary.className).toContain("focus-visible:outline-none");
+        expect(summary.className).toContain("focus-visible:ring-2");
+        expect(summary.className).toContain("focus-visible:ring-ring");
+
+        const input = screen.getByRole("textbox");
+        input.focus();
+        fireEvent.change(input, { target: { value: "Unsent draft reply" } });
+
+        // IME composition Enter (isComposing=true) must preventDefault and not submit.
+        const imeComposingEnter = new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+          isComposing: true,
+        });
+        fireEvent(input, imeComposingEnter);
+        expect(imeComposingEnter.defaultPrevented).toBe(true);
+        expect(client.sendPrompt).not.toHaveBeenCalled();
+
+        // IME composition Enter (keyCode=229) must preventDefault and not submit.
+        const imeKeyCodeEnter = new KeyboardEvent("keydown", {
+          key: "Enter",
+          keyCode: 229,
+          bubbles: true,
+          cancelable: true,
+        });
+        fireEvent(input, imeKeyCodeEnter);
+        expect(imeKeyCodeEnter.defaultPrevented).toBe(true);
+        expect(client.sendPrompt).not.toHaveBeenCalled();
+
+        // Escape inside reply input prevents parent dialog closure, blurs input, and keeps draft.
+        const escEvent = new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        });
+        fireEvent(input, escEvent);
+        expect(escEvent.defaultPrevented).toBe(true);
+        expect(parentKeyDown).not.toHaveBeenCalled();
+        expect(input).toHaveValue("Unsent draft reply");
+        expect(input).not.toHaveFocus();
+      } finally {
+        document.removeEventListener("keydown", parentKeyDown);
+        unmount();
+      }
+    });
   });
 });
