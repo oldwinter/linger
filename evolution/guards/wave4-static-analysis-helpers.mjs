@@ -126,6 +126,40 @@ function scalar(expr) {
   return undefined;
 }
 
+const TOP_LEVEL_COMP_OPS = ["===", "!==", "==", "!=", "<=", ">=", "<", ">"];
+
+function splitTopLevelComparison(expr) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (quote) {
+      if (quote !== "`" && ch === "\\") i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+      continue;
+    }
+    if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) {
+      depth -= 1;
+      continue;
+    }
+    if (depth !== 0) continue;
+    for (const op of TOP_LEVEL_COMP_OPS) {
+      if (expr.startsWith(op, i)) {
+        return [expr.slice(0, i), op, expr.slice(i + op.length)];
+      }
+    }
+  }
+  return null;
+}
+
 function constantTruth(expr, depth = 0) {
   if (depth > 12) return undefined;
   const atom = unwrapOuterParens(expr);
@@ -137,12 +171,12 @@ function constantTruth(expr, depth = 0) {
     if (values.includes(decisive)) return decisive;
     return values.includes(undefined) ? undefined : !decisive;
   }
-  const comparison = /^(.+?)\s*(===?|!==?|<=?|>=?)\s*(.+)$/s.exec(atom);
+  const comparison = splitTopLevelComparison(atom);
   if (comparison) {
-    const left = scalar(comparison[1]);
-    const right = scalar(comparison[3]);
+    const left = scalar(comparison[0]);
+    const right = scalar(comparison[2]);
     if (left === undefined || typeof left !== typeof right) return undefined;
-    switch (comparison[2]) {
+    switch (comparison[1]) {
       case "===":
       case "==":
         return left === right;
@@ -169,6 +203,10 @@ function constantTruth(expr, depth = 0) {
 
 export function isAlwaysFalseExpr(rawCond) {
   return constantTruth(splitTopLevelOp(rawCond, ";").at(-1)) === false;
+}
+
+export function isAlwaysTrueExpr(rawCond) {
+  return constantTruth(splitTopLevelOp(rawCond, ";").at(-1)) === true;
 }
 
 function findBracelessStmtEnd(src, startIdx) {

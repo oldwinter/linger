@@ -1,0 +1,345 @@
+#!/usr/bin/env node
+// Pure Node.js monotonic anti-regression ratchet for Guard 52 (#1550 + #1551 + #1539):
+// - report-source-failure:stage1-authz-guards-and-idempotency (#1550):
+//   * ActionPolicyTable["report_routine_source_failure"] requires Stage1SensitiveWrite: true
+//   * ReportSourceFailure enforces error-checked guardInternalQuotaResetMutationTx,
+//     guardEventListenerAgentMutationTx, and authorizeEventListenerOwnerTx
+//   * reportAgentRoutineSourceFailure wires invocation_id / Idempotency-Key deduplication
+// - fail-loud-missing-source:deleted-source-and-recurring-upgrade (#1551):
+//   * checkBoundSourceHealthTx returns &boundSourceIssue{...} when bound channel/webhook/github/linear
+//     rows are completely deleted (0 rows in DB) instead of silently returning nil, nil
+//   * applyRunNowTx invokes checkBoundSourceHealthTx on manual RunNow
+//   * ApplyRoomReminderEventUpgrade SQL does not hardcode one-shot `cadence_kind = 'once_wait'`
+// - precheck-command:write-side-lexical-policy-validation (#1539):
+//   * normalizePrecheckCommand (cadence.go) validates read-only lexical policy (rejecting double quotes,
+//     pipes, command substitution, etc.) at routine create/edit time instead of only length & \r\n\x00
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  readGoFnBlock as extractGoBlockG52,
+  stripGoSourceComments as stripGoCommentsG52,
+} from "./security-boundary-ratchet.mjs";
+import {
+  evaluateMonotonicGaps as evalMonotonicG52,
+  readBalancedBraces as readBracesG52,
+} from "./wave2-push-watermark-recovery-ratchet.mjs";
+import { extractSwitchCaseBodies as splitSwitchG52 } from "./wave2-taint-rbac-confinement-ratchet.mjs";
+import { stripStringLiterals as maskStringsG52 } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
+import {
+  escapeRegex as escapeRegexG52,
+  goStringLiteralPattern,
+  isAlwaysTrueExpr,
+  loadGuardBaseline,
+  propagateGoAssignedVars,
+  readBalancedParens as readParensG52,
+  REPO_ROOT_DEFAULT,
+  stripDeadFalseBranches,
+} from "./wave4-static-analysis-helpers.mjs";
+import {
+  extractSqlQueryBlock,
+  hasCheckedGoErrorCall,
+} from "./wave5-vault-and-protected-routines-ratchet.mjs";
+
+function loadGuard52Files(repoRoot, guardId, rels) {
+  const missing = [];
+  const loaded = {};
+  for (const [k, rel] of Object.entries(rels)) {
+    const abs = path.join(repoRoot, rel);
+    if (!fs.existsSync(abs)) {
+      missing.push(`[${guardId}] Missing required file: ${rel}`);
+      continue;
+    }
+    const raw = fs.readFileSync(abs, "utf8");
+    loaded[k] = rel.endsWith(".go") ? stripGoCommentsG52(raw) : raw;
+  }
+  return { missing, loaded };
+}
+
+function reportSourceFailureAuthzAndIdempotencyHardened(
+  actionPolicyGo,
+  eventUpgradeGo,
+  handlerGo,
+) {
+  // 1. action_policy.go must set Stage1SensitiveWrite: true on "report_routine_source_failure" (#1550).
+  const keyRe = new RegExp(
+    `${goStringLiteralPattern("report_routine_source_failure")}\\s*:\\s*\\{`,
+  );
+  const keyMatch = keyRe.exec(actionPolicyGo);
+  if (!keyMatch) return false;
+  const policyBlock = readBracesG52(
+    actionPolicyGo,
+    keyMatch.index + keyMatch[0].length - 1,
+  );
+  if (!policyBlock) return false;
+  const stage1Match = /\bStage1SensitiveWrite\s*:\s*([^,\n}]+)/.exec(
+    policyBlock,
+  );
+  if (!stage1Match || !isAlwaysTrueExpr(stage1Match[1].trim())) {
+    return false;
+  }
+
+  // 2. ReportSourceFailure must enforce error-checked quota_reset & event_listener owner guards (#1550).
+  const reportFn = extractGoBlockG52(eventUpgradeGo, "ReportSourceFailure");
+  if (!reportFn) return false;
+  const liveReport = stripDeadFalseBranches(maskStringsG52(reportFn));
+  for (const guardFn of [
+    "guardInternalQuotaResetMutationTx",
+    "guardEventListenerAgentMutationTx",
+    "authorizeEventListenerOwnerTx",
+  ]) {
+    if (!hasCheckedGoErrorCall(liveReport, guardFn)) return false;
+  }
+
+  // 3. reportAgentRoutineSourceFailure must wire invocation_id / Idempotency-Key into a real call
+  // (defeating `_ = request.InvocationId` and `idem := request.InvocationId; _ = idem`, #1550).
+  const handlerFn = extractGoBlockG52(
+    handlerGo,
+    "reportAgentRoutineSourceFailure",
+  );
+  if (!handlerFn) return false;
+  const liveHandler = stripDeadFalseBranches(handlerFn);
+  const idemVars = propagateGoAssignedVars(liveHandler, [
+    "InvocationId",
+    "IdempotencyKey",
+    "Idempotency-Key",
+  ]);
+  const idemTokens = [
+    "InvocationId",
+    "IdempotencyKey",
+    ...[...idemVars],
+  ].filter(Boolean);
+  const idemArgRe = new RegExp(
+    `\\b(?:${idemTokens.map((t) => escapeRegexG52(t)).join("|")})\\b`,
+  );
+  const targetCallRe =
+    /\b(?:ReportSourceFailureForTargetAgent|ReportSourceFailure|claimAgentIdempotency|withIdempotentAgentWrite|resolveAgentIdempotencyKey)\s*\(/g;
+  let passedIntoRealCall = false;
+  let cm;
+  while ((cm = targetCallRe.exec(liveHandler)) !== null) {
+    const args = readParensG52(liveHandler, cm.index + cm[0].length - 1);
+    if (args && idemArgRe.test(args)) {
+      passedIntoRealCall = true;
+      break;
+    }
+  }
+  const discardedIdem = idemTokens.some((tok) =>
+    new RegExp(
+      `(?:^|[\\n;{])[ \\t]*_\\s*=\\s*[^\\n;{}]*\\b${escapeRegexG52(tok)}\\b`,
+      "m",
+    ).test(liveHandler),
+  );
+  return passedIntoRealCall && !discardedIdem;
+}
+
+function failLoudDeletedSourceAndRecurringUpgradeHardened(
+  eventUpgradeGo,
+  reminderServiceGo,
+  reminderSql,
+) {
+  // 1. checkBoundSourceHealthTx must return &boundSourceIssue{...} when bound channel/webhook/github/linear
+  // rows are missing (0 rows in DB) instead of silently falling through to `return nil, nil` (#1551).
+  const healthFn = extractGoBlockG52(
+    eventUpgradeGo,
+    "checkBoundSourceHealthTx",
+  );
+  if (!healthFn) return false;
+  const liveHealth = stripDeadFalseBranches(healthFn);
+  const swMatch = /\bswitch\s+source\s*\{/.exec(liveHealth);
+  if (!swMatch) return false;
+  const swBody = readBracesG52(
+    liveHealth,
+    swMatch.index + swMatch[0].length - 1,
+  );
+  if (!swBody) return false;
+
+  const clauses = splitSwitchG52(swBody);
+  const channelClause = clauses.find((c) =>
+    new RegExp(goStringLiteralPattern("channel")).test(c.header),
+  );
+  const webhookClause = clauses.find((c) =>
+    new RegExp(goStringLiteralPattern("webhook")).test(c.header),
+  );
+  const externalClause = clauses.find(
+    (c) =>
+      new RegExp(goStringLiteralPattern("github")).test(c.header) &&
+      new RegExp(goStringLiteralPattern("linear")).test(c.header),
+  );
+  if (!channelClause || !webhookClause || !externalClause) return false;
+
+  // Each branch must have a post-loop / not-found `&boundSourceIssue{` return (at least 2 returns in
+  // channel/webhook or an explicit `!found` / unconditional tail `return &boundSourceIssue{` after loops).
+  const branchDetectsMissingRow = (body) => {
+    const liveBranch = stripDeadFalseBranches(body);
+    const lastForIdx = liveBranch.lastIndexOf("for ");
+    if (lastForIdx < 0) return false;
+    const forBraceIdx = liveBranch.indexOf("{", lastForIdx);
+    if (forBraceIdx < 0) return false;
+    const forBlock = readBracesG52(liveBranch, forBraceIdx);
+    if (!forBlock) return false;
+    const afterLastLoop = liveBranch.slice(forBraceIdx + forBlock.length);
+    return /\breturn\s+&boundSourceIssue\s*\{/.test(afterLastLoop);
+  };
+  if (
+    !branchDetectsMissingRow(channelClause.body) ||
+    !branchDetectsMissingRow(webhookClause.body) ||
+    !branchDetectsMissingRow(externalClause.body)
+  ) {
+    return false;
+  }
+
+  // 2. applyRunNowTx must call checkBoundSourceHealthTx (not discarded) when FailLoudOnMissingSource is set (#1551).
+  const runNowFn = extractGoBlockG52(reminderServiceGo, "applyRunNowTx");
+  if (!runNowFn) return false;
+  const liveRunNow = stripDeadFalseBranches(maskStringsG52(runNowFn));
+  if (!hasCheckedGoErrorCall(liveRunNow, "checkBoundSourceHealthTx")) {
+    return false;
+  }
+
+  // 3. ApplyRoomReminderEventUpgrade SQL must NOT hardcode one-shot `cadence_kind = 'once_wait'` (#1551).
+  const applySql = extractSqlQueryBlock(
+    reminderSql,
+    "ApplyRoomReminderEventUpgrade",
+  );
+  if (!applySql) return false;
+  if (/\bcadence_kind\s*=\s*'once_wait'/i.test(applySql)) {
+    return false;
+  }
+  return true;
+}
+
+function precheckCommandValidatesLexicalPolicyAtWriteTime(cadenceGo) {
+  const normFn = extractGoBlockG52(cadenceGo, "normalizePrecheckCommand");
+  if (!normFn) return false;
+  const liveNorm = stripDeadFalseBranches(normFn);
+
+  // Either delegates to a dedicated lexical/read-only policy validator helper with error checking,
+  // OR directly rejects double quotes (`"`) & shell metacharacters (`|`, `$(`, `` ` ``) in normalizePrecheckCommand (#1539).
+  const helperRe =
+    /\b(validate\w*Precheck\w*|parseAndValidate\w*Precheck\w*|check\w*Precheck\w*Policy|ValidatePrecheck\w*|ParseAndValidate)\s*\(/g;
+  let hm;
+  while ((hm = helperRe.exec(liveNorm)) !== null) {
+    if (hasCheckedGoErrorCall(liveNorm, hm[1])) return true;
+  }
+
+  const rejectsDoubleQuotes =
+    /(?:strings\.ContainsAny\s*\([^)]*\\"|strings\.Contains\s*\([^)]*\\"|ch\s*==\s*'\\"')/.test(
+      liveNorm,
+    ) && /\bErrPrecheckInvalid\b/.test(liveNorm);
+  const rejectsShellMeta =
+    /(?:strings\.ContainsAny\s*\([^)]*\||strings\.Contains\s*\([^)]*"\$\("|strings\.Contains\s*\([^)]*"\|")/.test(
+      liveNorm,
+    );
+  return rejectsDoubleQuotes && rejectsShellMeta;
+}
+
+/**
+ * Guard 52 (Monotonic Subset, #1550 + #1551 + #1539):
+ * Tracks remaining open P1 TeamHub routine security & fail-fast correctness boundaries:
+ * report_routine_source_failure Stage1/authz/idempotency, fail_loud deleted-source &
+ * recurring upgrade preservation, and write-side precheck_command lexical policy validation.
+ */
+export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
+  repoRoot = REPO_ROOT_DEFAULT,
+  baseline = null,
+) {
+  const guardId = "protected-routines-source-failure-and-precheck-boundary";
+  const rels = {
+    actionPolicy: "apps/teamhub/internal/agentauth/action_policy.go",
+    eventUpgrade: "apps/teamhub/internal/reminder/event_upgrade.go",
+    handler:
+      "apps/teamhub/internal/app/contract_server_agent_routines_event_upgrade.go",
+    reminderService: "apps/teamhub/internal/reminder/service.go",
+    reminderSql: "apps/teamhub/internal/store/queries/reminder.sql",
+    cadence: "apps/teamhub/internal/reminder/cadence.go",
+  };
+  const { missing, loaded } = loadGuard52Files(repoRoot, guardId, rels);
+  if (missing.length > 0) {
+    return {
+      id: guardId,
+      ok: false,
+      measured: null,
+      violations: missing,
+      ratchetDownCandidates: [],
+    };
+  }
+
+  const observedGaps = [];
+  if (
+    !reportSourceFailureAuthzAndIdempotencyHardened(
+      loaded.actionPolicy,
+      loaded.eventUpgrade,
+      loaded.handler,
+    )
+  ) {
+    observedGaps.push(
+      "report-source-failure:stage1-authz-guards-and-idempotency",
+    );
+  }
+  if (
+    !failLoudDeletedSourceAndRecurringUpgradeHardened(
+      loaded.eventUpgrade,
+      loaded.reminderService,
+      loaded.reminderSql,
+    )
+  ) {
+    observedGaps.push(
+      "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
+    );
+  }
+  if (!precheckCommandValidatesLexicalPolicyAtWriteTime(loaded.cadence)) {
+    observedGaps.push("precheck-command:write-side-lexical-policy-validation");
+  }
+
+  observedGaps.sort();
+  const effectiveBaseline = loadGuardBaseline(baseline);
+  const monotonic = evalMonotonicG52({
+    guardId,
+    baselineKey: "routine_source_failure_and_precheck_legacy_gaps",
+    observedGaps,
+    allowedLegacyGaps:
+      effectiveBaseline.routine_source_failure_and_precheck_legacy_gaps,
+    violationMessages: {
+      "fail-loud-missing-source:deleted-source-and-recurring-upgrade": `[${guardId}] checkBoundSourceHealthTx (${rels.eventUpgrade}), applyRunNowTx (${rels.reminderService}), and ApplyRoomReminderEventUpgrade (${rels.reminderSql}) must report 0-row deleted sources, run health checks on manual RunNow, and preserve recurring cadence instead of hardcoding once_wait (#1551).`,
+      "precheck-command:write-side-lexical-policy-validation": `[${guardId}] normalizePrecheckCommand (${rels.cadence}) must enforce read-only lexical policy validation (rejecting double quotes, pipes, command substitution) at write time (#1539).`,
+      "report-source-failure:stage1-authz-guards-and-idempotency": `[${guardId}] report_routine_source_failure (${rels.actionPolicy}, ${rels.eventUpgrade}, ${rels.handler}) must require Stage1SensitiveWrite: true, enforce quota_reset & event_listener ownership guards, and deduplicate by invocation_id/Idempotency-Key (#1550).`,
+    },
+    ratchetReason: (gap) =>
+      `Routine source-failure / precheck gap "${gap}" is now fixed; tighten routine_source_failure_and_precheck_legacy_gaps in ratchet-baselines.json (#1550/#1551/#1539).`,
+  });
+
+  return {
+    id: guardId,
+    ok: monotonic.violations.length === 0,
+    measured: {
+      checkedFiles: Object.values(rels),
+      observedGaps,
+    },
+    violations: monotonic.violations,
+    ratchetDownCandidates: monotonic.ratchetDownCandidates,
+  };
+}
+
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  const check = checkRoutineSourceFailureAndPrecheckPolicyBoundary();
+  const summary = {
+    ok: check.ok,
+    checks: [check],
+    violations: check.violations,
+    ratchetDownCandidates: check.ratchetDownCandidates,
+  };
+  if (process.argv.includes("--json")) {
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${check.ok ? "PASS" : "FAIL"} ${check.id}\n`);
+    for (const v of check.violations) {
+      process.stderr.write(`  - ${v}\n`);
+    }
+  }
+  process.exitCode = summary.ok ? 0 : 1;
+}
