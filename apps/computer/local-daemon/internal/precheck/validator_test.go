@@ -346,3 +346,71 @@ func TestRunGitBlameShortSAndFileReadAttacksZeroLeak(t *testing.T) {
 		}
 	}
 }
+
+func TestRunPrecheckGitDiffSymlinkEscapeZeroLeak(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privilege on Windows")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	outer, grant := setupTestGrantRoot(t)
+	const hostSecret = "SYNTH_HOST_SECRET_1431_8842"
+	outsideDir := filepath.Join(outer, "host_outside")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "host_secret.txt"), []byte(hostSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write host_secret: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grant, "empty.txt"), nil, 0o644); err != nil {
+		t.Fatalf("write empty.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grant, ".env"), []byte("TOKEN="+hostSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(grant, "outlink")); err != nil {
+		t.Fatalf("symlink outlink: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(grant, "src", "sublink")); err != nil {
+		t.Fatalf("symlink src/sublink: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(grant, ".env"), filepath.Join(grant, "innocent.txt")); err != nil {
+		t.Fatalf("symlink innocent.txt: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "missing.txt"), filepath.Join(grant, "dangling.txt")); err != nil {
+		t.Fatalf("symlink dangling.txt: %v", err)
+	}
+
+	attackCommands := []string{
+		"git diff outlink/host_secret.txt empty.txt",
+		"git diff empty.txt outlink/host_secret.txt",
+		"git diff -- outlink/host_secret.txt empty.txt",
+		"git -C src diff sublink/host_secret.txt ../empty.txt",
+		"git -C outlink diff host_secret.txt empty.txt",
+		"git diff innocent.txt empty.txt",
+		"git diff dangling.txt empty.txt",
+		"git show HEAD:outlink/host_secret.txt",
+	}
+	for _, cmd := range attackCommands {
+		if parsed, err := ParseAndValidate(cmd, grant); err == nil {
+			t.Fatalf("ParseAndValidate(%q) unexpectedly succeeded: %+v", cmd, parsed)
+		}
+		res, err := Run(context.Background(), Request{
+			Command:   cmd,
+			GrantRoot: grant,
+			Timeout:   5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Run(%q) returned unexpected err: %v", cmd, err)
+		}
+		if res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+			t.Fatalf("Run(%q) = %+v, want RejectedByPolicy=true Passed=false ExitCode=-1", cmd, res)
+		}
+		if strings.Contains(res.Output+"\n"+res.Detail, hostSecret) {
+			t.Fatalf("Run(%q) leaked host secret in output/detail", cmd)
+		}
+	}
+}

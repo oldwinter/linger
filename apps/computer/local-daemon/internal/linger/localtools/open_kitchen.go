@@ -144,6 +144,8 @@ type openKitchenHub struct {
 	watchWake       chan struct{}
 	stopWatch       chan struct{}
 	watchDone       chan struct{}
+	watchCtx        context.Context
+	cancelWatch     context.CancelFunc
 	unsubAirgap     func()
 
 	// Test seams; nil uses the real CDP implementations.
@@ -154,12 +156,15 @@ type openKitchenHub struct {
 }
 
 func newOpenKitchenHub(manager *Manager) *openKitchenHub {
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	h := &openKitchenHub{
 		manager:     manager,
 		sessions:    map[string]*openKitchenSessionRecord{},
 		subscribers: map[uint64]chan OpenKitchenSnapshot{},
 		watchWake:   make(chan struct{}, 1),
 		stopWatch:   make(chan struct{}),
+		watchCtx:    watchCtx,
+		cancelWatch: cancelWatch,
 		nowFn:       time.Now,
 	}
 	h.unsubAirgap = airgap.OnChange(h.handleAirgapChanged)
@@ -205,6 +210,7 @@ func (h *openKitchenHub) Close() {
 	h.closed = true
 	unsub := h.unsubAirgap
 	h.unsubAirgap = nil
+	cancelWatch := h.cancelWatch
 	close(h.stopWatch)
 	watchDone := h.watchDone
 	for id, ch := range h.subscribers {
@@ -215,6 +221,9 @@ func (h *openKitchenHub) Close() {
 		rec.frameDataURL = ""
 	}
 	h.mu.Unlock()
+	if cancelWatch != nil {
+		cancelWatch()
+	}
 	if unsub != nil {
 		unsub()
 	}
@@ -227,7 +236,11 @@ func (h *openKitchenHub) handleAirgapChanged(enabled bool) {
 	if h == nil {
 		return
 	}
-	var toCancel []*operation
+	type teardownTarget struct {
+		op      *operation
+		agentID string
+	}
+	var toTeardown []teardownTarget
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -236,17 +249,18 @@ func (h *openKitchenHub) handleAirgapChanged(enabled bool) {
 	now := h.now()
 	if enabled {
 		for _, rec := range h.sessions {
-			if isActiveOpenKitchenState(rec.state) && rec.displayURL != "" && !isLoopbackOrLocalBrowserURL(rec.displayURL) {
+			if isActiveOpenKitchenState(rec.state) && !isLoopbackOrLocalBrowserURL(rec.displayURL) {
 				rec.state = OpenKitchenStateAirgapBlocked
 				rec.blocker = nil
+				rec.watching = false
+				rec.watchUntil = time.Time{}
 				rec.stepKind = "stopped"
 				rec.stepSummary = "External browsing paused by Flight Mode"
 				rec.errorMessage = ErrBrowserAirgapBlocked.Error()
 				rec.updatedAt = now
+				rec.endedAt = now
 				rec.frameDataURL = ""
-				if rec.op != nil {
-					toCancel = append(toCancel, rec.op)
-				}
+				toTeardown = append(toTeardown, teardownTarget{op: rec.op, agentID: rec.agentID})
 			}
 		}
 	}
@@ -254,12 +268,29 @@ func (h *openKitchenHub) handleAirgapChanged(enabled bool) {
 	h.broadcastLocked(snap)
 	h.mu.Unlock()
 
-	for _, op := range toCancel {
-		if op.openKitchenGate != nil {
-			op.openKitchenGate.Close()
+	if !enabled {
+		return
+	}
+	for _, target := range toTeardown {
+		h.teardownOperationAndBrowser(target.op, target.agentID, false)
+	}
+	// Terminate every running unfenced managed Chromium instance so pre-existing
+	// external tabs and WebSockets cannot continue networking in Flight Mode.
+	if h.manager != nil {
+		type runningBrowser struct {
+			agentID string
+			nb      *nativeBrowser
 		}
-		if op.cancel != nil {
-			op.cancel()
+		h.manager.mu.Lock()
+		running := make([]runningBrowser, 0, len(h.manager.browsers))
+		for agentID, nb := range h.manager.browsers {
+			if nb != nil && !nb.airgapFenced {
+				running = append(running, runningBrowser{agentID: agentID, nb: nb})
+			}
+		}
+		h.manager.mu.Unlock()
+		for _, entry := range running {
+			_ = h.manager.stopNativeBrowser(entry.agentID, entry.nb)
 		}
 	}
 }
@@ -288,6 +319,8 @@ func sessionIDForOp(op *operation) string {
 
 func (h *openKitchenHub) ensureSessionLocked(op *operation) *openKitchenSessionRecord {
 	id := sessionIDForOp(op)
+	isolated := op.getUserChrome() == nil
+	nb := op.getNativeBrowser()
 	rec := h.sessions[id]
 	if rec == nil {
 		rec = &openKitchenSessionRecord{
@@ -298,13 +331,13 @@ func (h *openKitchenHub) ensureSessionLocked(op *operation) *openKitchenSessionR
 			runRef:    op.spec.ExecutionRunRef,
 			taskID:    op.spec.TaskID,
 			state:     OpenKitchenStateBrowsing,
-			isolated:  op.userChrome == nil,
+			isolated:  isolated,
 			updatedAt: h.now(),
 		}
 		h.sessions[id] = rec
 	} else {
 		rec.op = op
-		rec.isolated = op.userChrome == nil
+		rec.isolated = isolated
 		if op.spec.ScopeID != "" {
 			rec.roomID = op.spec.ScopeID
 		}
@@ -312,9 +345,9 @@ func (h *openKitchenHub) ensureSessionLocked(op *operation) *openKitchenSessionR
 			rec.runRef = op.spec.ExecutionRunRef
 		}
 	}
-	if op.nativeBrowser != nil {
-		rec.browserEndpoint = op.nativeBrowser.endpoint
-		rec.browserProfile = op.nativeBrowser.profile
+	if nb != nil {
+		rec.browserEndpoint = nb.endpoint
+		rec.browserProfile = nb.profile
 	}
 	h.activeSessionID = id
 	h.pruneLocked()
@@ -591,9 +624,9 @@ func (h *openKitchenHub) RecordStepResult(ctx context.Context, op *operation, to
 	if title != "" {
 		rec.pageTitle = title
 	}
-	if op.nativeBrowser != nil {
-		rec.browserEndpoint = op.nativeBrowser.endpoint
-		rec.browserProfile = op.nativeBrowser.profile
+	if nb := op.getNativeBrowser(); nb != nil {
+		rec.browserEndpoint = nb.endpoint
+		rec.browserProfile = nb.profile
 	}
 	endpoint = rec.browserEndpoint
 	now := h.now()
@@ -616,12 +649,27 @@ func (h *openKitchenHub) captureAndPublishFrame(ctx context.Context, sessionID, 
 	if h == nil || endpoint == "" {
 		return
 	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	rec := h.sessions[sessionID]
+	if rec == nil || !isActiveOpenKitchenState(rec.state) {
+		h.mu.Unlock()
+		return
+	}
 	captureFn := captureOpenKitchenFrame
 	if h.captureFrameFn != nil {
 		captureFn = h.captureFrameFn
 	}
+	h.mu.Unlock()
+
 	frame, err := captureFn(ctx, endpoint)
 	if err != nil || frame == nil {
+		return
+	}
+	if airgap.Enabled() && frame.URL != "" && !isLoopbackOrLocalBrowserURL(frame.URL) {
 		return
 	}
 	h.mu.Lock()
@@ -629,8 +677,8 @@ func (h *openKitchenHub) captureAndPublishFrame(ctx context.Context, sessionID, 
 		h.mu.Unlock()
 		return
 	}
-	rec := h.sessions[sessionID]
-	if rec == nil || rec.state == OpenKitchenStateStopped {
+	rec = h.sessions[sessionID]
+	if rec == nil || !isActiveOpenKitchenState(rec.state) {
 		h.mu.Unlock()
 		return
 	}
@@ -784,7 +832,10 @@ func (h *openKitchenHub) watchLoop(done chan struct{}) {
 		h.mu.Unlock()
 
 		for _, t := range targets {
-			h.captureAndPublishFrame(context.Background(), t.id, t.endpoint)
+			if h.watchCtx.Err() != nil {
+				return
+			}
+			h.captureAndPublishFrame(h.watchCtx, t.id, t.endpoint)
 		}
 	}
 }
@@ -796,7 +847,7 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 		return OpenKitchenSnapshot{Available: false, Sessions: []OpenKitchenSessionView{}}, errors.New("open kitchen unavailable")
 	}
 	var op *operation
-	var endpoint, profileDir string
+	var resolvedID, endpoint, profileDir string
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -807,10 +858,15 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 		h.mu.Unlock()
 		return h.Snapshot(true, 0), errors.New("session not found")
 	}
-	if !isActiveOpenKitchenState(rec.state) {
+	if !rec.isolated {
+		h.mu.Unlock()
+		return h.Snapshot(true, 0), errors.New("takeover is only supported for isolated browser sessions")
+	}
+	if rec.state != OpenKitchenStateBrowsing && rec.state != OpenKitchenStateNeedsTakeover && rec.state != OpenKitchenStateUserTakingOver {
 		h.mu.Unlock()
 		return h.Snapshot(true, 0), errors.New("session is not active")
 	}
+	resolvedID = rec.sessionID
 	op = rec.op
 	endpoint = rec.browserEndpoint
 	profileDir = rec.browserProfile
@@ -834,9 +890,9 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 			bringFn = h.bringFrontFn
 		}
 		if err := bringFn(ctx, endpoint, profileDir); err != nil {
-			slog.Warn("open_kitchen.bring_to_front_failed", "session_id", rec.sessionID, "error", err)
+			slog.Warn("open_kitchen.bring_to_front_failed", "session_id", resolvedID, "error", err)
 		}
-		h.captureAndPublishFrame(ctx, rec.sessionID, endpoint)
+		h.captureAndPublishFrame(ctx, resolvedID, endpoint)
 	}
 	return h.Snapshot(true, 0), nil
 }
@@ -859,6 +915,18 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 	if rec == nil {
 		h.mu.Unlock()
 		return h.Snapshot(true, 0), errors.New("session not found")
+	}
+	if !rec.isolated {
+		h.mu.Unlock()
+		return h.Snapshot(true, 0), errors.New("takeover is only supported for isolated browser sessions")
+	}
+	if rec.stoppedByUser || (rec.state != OpenKitchenStateUserTakingOver && rec.state != OpenKitchenStateNeedsTakeover) {
+		h.mu.Unlock()
+		return h.Snapshot(true, 0), errors.New("session is not awaiting takeover resume")
+	}
+	if airgap.Enabled() && !isLoopbackOrLocalBrowserURL(rec.displayURL) {
+		h.mu.Unlock()
+		return h.Snapshot(true, 0), ErrBrowserAirgapBlocked
 	}
 	resolvedID = rec.sessionID
 	op = rec.op
@@ -978,7 +1046,7 @@ func (h *openKitchenHub) StopSession(ctx context.Context, sessionID string) (Ope
 	h.broadcastLocked(snap)
 	h.mu.Unlock()
 
-	h.teardownOperationAndBrowser(op, agentID)
+	h.teardownOperationAndBrowser(op, agentID, true)
 	return h.Snapshot(true, 0), nil
 }
 
@@ -999,19 +1067,28 @@ func (h *openKitchenHub) StopAllSessions(ctx context.Context) {
 	}
 }
 
-func (h *openKitchenHub) teardownOperationAndBrowser(op *operation, agentID string) {
+func (h *openKitchenHub) teardownOperationAndBrowser(op *operation, agentID string, stoppedByUser bool) {
+	var opNB *nativeBrowser
 	if op != nil {
-		op.openKitchenStopped.Store(true)
+		if stoppedByUser {
+			op.openKitchenStopped.Store(true)
+		}
 		if op.openKitchenGate != nil {
 			op.openKitchenGate.Close()
 		}
 		if op.cancel != nil {
 			op.cancel()
 		}
-		// Release any pooled session and stop the managed Chromium cleanly so
-		// tabs and child processes never linger in the background.
-		if op.agentBrowserSession != nil && h.manager != nil {
-			_ = h.manager.releaseAgentBrowser(op.agentBrowserSession, false)
+		// Atomically detach any pooled session under op.mu so concurrent
+		// dropBrowserSession / op.close cannot race or double-release it.
+		if session := op.takeAgentBrowserSession(); session != nil && h.manager != nil {
+			if err := h.manager.releaseAgentBrowser(session, false); err != nil {
+				op.restoreAgentBrowserSessionIfNil(session)
+			}
+		}
+		opNB = op.getNativeBrowser()
+		if agentID == "" {
+			agentID = op.spec.AgentID
 		}
 	}
 	if h.manager != nil && agentID != "" {
@@ -1020,7 +1097,13 @@ func (h *openKitchenHub) teardownOperationAndBrowser(op *operation, agentID stri
 		h.manager.mu.Unlock()
 		if nb != nil {
 			_ = h.manager.stopNativeBrowser(agentID, nb)
+			if nb == opNB {
+				opNB = nil
+			}
 		}
+	}
+	if opNB != nil {
+		_ = opNB.close()
 	}
 }
 
@@ -1081,11 +1164,40 @@ func (h *openKitchenHub) findSessionLocked(sessionID string) *openKitchenSession
 	return nil
 }
 
+func isFlightModeDisallowedBrowserTool(name string) bool {
+	switch name {
+	case "browser_evaluate", "browser_run_code", "browser_navigate_back", "browser_navigate_forward":
+		return true
+	default:
+		return false
+	}
+}
+
+func (op *operation) recordBrowserAirgapBlock(target string) error {
+	scope := networkactivity.Scope{
+		Owner: op.spec.OwnerActorID,
+		Room:  op.spec.ScopeID,
+		Turn:  op.spec.ExecutionRunRef,
+	}
+	airgap.RecordBlocked(&networkactivity.Device, scope, networkactivity.SourceBrowser, "url", target)
+	if op.manager != nil && op.manager.openKitchen != nil {
+		op.manager.openKitchen.RecordAirgapBlocked(op, target)
+	}
+	return ErrBrowserAirgapBlocked
+}
+
 // checkBrowserAirgap enforces Flight Mode (Air-Gapped Mode) before any
 // external website access in the local browser executor.
 func (op *operation) checkBrowserAirgap(name string, args json.RawMessage) error {
 	if !airgap.Enabled() {
 		return nil
+	}
+	if isFlightModeDisallowedBrowserTool(name) {
+		target := op.getLastBrowserURL()
+		if target == "" {
+			target = name
+		}
+		return op.recordBrowserAirgapBlock(target)
 	}
 	targetURL := requestedNavigateURL(name, args)
 	if targetURL == "" && name == "browser_tabs" {
@@ -1099,20 +1211,16 @@ func (op *operation) checkBrowserAirgap(name string, args json.RawMessage) error
 	if targetURL == "" {
 		targetURL = op.getLastBrowserURL()
 	}
-	if targetURL == "" || isLoopbackOrLocalBrowserURL(targetURL) {
-		return nil
+	if strings.TrimSpace(targetURL) == "" {
+		return op.recordBrowserAirgapBlock(name)
 	}
-	if err := airgap.CheckURL(targetURL); err != nil {
-		scope := networkactivity.Scope{
-			Owner: op.spec.OwnerActorID,
-			Room:  op.spec.ScopeID,
-			Turn:  op.spec.ExecutionRunRef,
+	if !isLoopbackOrLocalBrowserURL(targetURL) {
+		return op.recordBrowserAirgapBlock(targetURL)
+	}
+	if !strings.EqualFold(strings.TrimSpace(targetURL), "about:blank") {
+		if err := airgap.CheckURL(targetURL); err != nil {
+			return op.recordBrowserAirgapBlock(targetURL)
 		}
-		airgap.RecordBlocked(&networkactivity.Device, scope, networkactivity.SourceBrowser, "url", targetURL)
-		if op.manager != nil && op.manager.openKitchen != nil {
-			op.manager.openKitchen.RecordAirgapBlocked(op, targetURL)
-		}
-		return ErrBrowserAirgapBlocked
 	}
 	return nil
 }
@@ -1186,7 +1294,7 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 				"complete",
 			)
 		}
-		if op.userChrome == nil && op.manager != nil {
+		if op.getUserChrome() == nil && op.manager != nil {
 			op.manager.recordOpenKitchenVisitedSite(effectiveURL)
 		}
 	}
@@ -1219,7 +1327,7 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 					if fresh, snapErr := op.nativeBrowserCall(ctx, "browser_snapshot", json.RawMessage(`{}`)); snapErr == nil {
 						freshText, _, _ := extractToolResultTextAndFrames(fresh)
 						freshURL, freshTitle := extractPageURLAndTitle(freshText)
-						if freshURL != "" && op.userChrome == nil && op.manager != nil {
+						if freshURL != "" && op.getUserChrome() == nil && op.manager != nil {
 							op.manager.recordOpenKitchenVisitedSite(freshURL)
 						}
 						hub.RecordStepResult(ctx, op, "browser_snapshot", freshURL, freshTitle, true)
@@ -1241,7 +1349,7 @@ func (h *openKitchenHub) markBrowsingAfterResume(op *operation) {
 		return
 	}
 	h.mu.Lock()
-	if rec := h.sessions[sessionIDForOp(op)]; rec != nil && !rec.stoppedByUser {
+	if rec := h.sessions[sessionIDForOp(op)]; rec != nil && !rec.stoppedByUser && isActiveOpenKitchenState(rec.state) {
 		rec.state = OpenKitchenStateBrowsing
 		rec.blocker = nil
 		rec.stepKind = "inspect"

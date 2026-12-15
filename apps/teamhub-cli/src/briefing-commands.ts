@@ -14,6 +14,7 @@ import {
   usageError,
 } from "./input-issues.js";
 import {
+  assertSafeBriefingInputPath,
   BRIEFING_MUTATION_UNAVAILABLE_IN_TASK,
   type BriefingSchemas,
   briefingLine,
@@ -272,7 +273,7 @@ const briefingCompanionCommandDefinitions: readonly CommandDefinition[] = [
     description:
       "Hand off a commute briefing voice barge-in utterance to Another Me or a Sponsor-owned Agent Room.",
     readOnly: false,
-    approval: "allow",
+    approval: "judge",
     tier: "B",
     schema: true,
     operationId: true,
@@ -358,6 +359,13 @@ const briefingCompanionCommandDefinitions: readonly CommandDefinition[] = [
       const inlineUtterance = option(args, "--utterance");
       const utteranceFile = option(args, "--utterance-file");
       oneOf(args, ["--utterance", "--utterance-file"]);
+      if (utteranceFile !== undefined) {
+        await assertSafeBriefingInputPath(
+          utteranceFile,
+          reader,
+          "--utterance-file",
+        );
+      }
       const utterance = (
         inlineUtterance ??
         (await reader.text(utteranceFile!, "--utterance-file"))
@@ -613,6 +621,7 @@ const briefingCompanionCommandDefinitions: readonly CommandDefinition[] = [
       const inputFile = option(args, "--input-file");
       let customInput: Record<string, unknown> | undefined;
       if (inputFile !== undefined) {
+        await assertSafeBriefingInputPath(inputFile, reader, "--input-file");
         const parsed = await reader.json(inputFile, "--input-file");
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw invalidFlag(
@@ -806,7 +815,7 @@ const briefingCompanionCommandDefinitions: readonly CommandDefinition[] = [
     description:
       "Transcribe a short local WAV audio clip via your Sponsor's loopback local ASR runtime.",
     readOnly: false,
-    approval: "allow",
+    approval: "judge",
     tier: "B",
     schema: true,
     operationId: true,
@@ -866,7 +875,11 @@ const briefingCompanionCommandDefinitions: readonly CommandDefinition[] = [
     },
     async normalize(args, reader) {
       assertPositionals(args, 1);
-      const file = reader.localPath(args.positionals[0]!.trim());
+      const file = await assertSafeBriefingInputPath(
+        args.positionals[0]!,
+        reader,
+        "<wav-file>",
+      );
       const rawLang = option(args, "--language");
       let language: string | undefined;
       if (rawLang !== undefined) {

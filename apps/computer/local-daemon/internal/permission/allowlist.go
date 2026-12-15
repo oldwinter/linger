@@ -172,6 +172,14 @@ var defaultTeamHubOutputFlagCommands = map[string][]string{
 	"briefing dj speak":    {"-o", "--output"},
 }
 
+// defaultTeamHubInputFlagCommands lists briefing commands that accept local
+// file paths (positional or --*-file) and must never receive blanket Claude or
+// Codex prefix allow rules even against stale manifests (#1489).
+var defaultTeamHubInputFlagCommands = map[string][]string{
+	"briefing transcribe": {"--file"},
+	"briefing barge-in":   {"--utterance-file"},
+}
+
 // isTeamHubOutputPathFlag reports whether a normalized CLI flag names a local
 // file or directory output path whose target is validated by
 // shellPaths.teamhubStepPaths against the workspace jail and protected paths.
@@ -208,7 +216,11 @@ func defaultTeamHubJudgeFlags(path []string) []string {
 	if isTeamHubPrecheckGuardedPath(path) {
 		out = append(out, "--precheck")
 	}
-	if flags, ok := defaultTeamHubOutputFlagCommands[strings.ToLower(strings.Join(path, " "))]; ok {
+	joined := strings.ToLower(strings.Join(path, " "))
+	if flags, ok := defaultTeamHubOutputFlagCommands[joined]; ok {
+		out = append(out, flags...)
+	}
+	if flags, ok := defaultTeamHubInputFlagCommands[joined]; ok {
 		out = append(out, flags...)
 	}
 	return out

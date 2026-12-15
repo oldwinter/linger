@@ -684,7 +684,8 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 	sawOutputFlag := false
 	isPositionalInputCmd := slices.Equal(allowed.Path, []string{"docs", "image", "put"}) ||
 		slices.Equal(allowed.Path, []string{"docs", "file", "put"}) ||
-		slices.Equal(allowed.Path, []string{"gdrive", "upload"})
+		slices.Equal(allowed.Path, []string{"gdrive", "upload"}) ||
+		slices.Equal(allowed.Path, []string{"briefing", "transcribe"})
 	writesDefaultCwdAsset := slices.Equal(allowed.Path, []string{"docs", "image", "get"}) ||
 		slices.Equal(allowed.Path, []string{"docs", "file", "get"})
 	writesDefaultCwdDoc := slices.Equal(allowed.Path, []string{"docs", "get"})
@@ -719,16 +720,28 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 				}
 			case lowerFlag == "-f" || lowerFlag == "--file" || lowerFlag == "--attach" || strings.HasSuffix(lowerFlag, "-file"):
 				val := eqVal
-				if !hasEq && i+1 < len(args) {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return nil, nil, false
+					}
 					i++
 					val = args[i]
 				}
-				if val != "" && val != "-" {
-					if rel, valid := p.resolveCurrentWorkspaceRelative(val); valid {
-						inputs = append(inputs, rel)
+				if val == "" {
+					return nil, nil, false
+				}
+				if val != "-" {
+					rel, valid := p.resolveCurrentWorkspaceRelative(val)
+					if !valid {
+						return nil, nil, false
 					}
+					inputs = append(inputs, rel)
 				}
 			case writesDefaultCwdDoc && (lowerFlag == "--format" || lowerFlag == "--operation-id"):
+				if !hasEq && i+1 < len(args) {
+					i++
+				}
+			case isPositionalInputCmd && (lowerFlag == "--caption" || lowerFlag == "--after" || lowerFlag == "--replace" || lowerFlag == "--language" || lowerFlag == "--mime-type" || lowerFlag == "--operation-id"):
 				if !hasEq && i+1 < len(args) {
 					i++
 				}
@@ -739,9 +752,11 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 			docPositionals = append(docPositionals, arg)
 		}
 		if isPositionalInputCmd {
-			if rel, valid := p.resolveCurrentWorkspaceRelative(arg); valid {
-				inputs = append(inputs, rel)
+			rel, valid := p.resolveCurrentWorkspaceRelative(arg)
+			if !valid {
+				return nil, nil, false
 			}
+			inputs = append(inputs, rel)
 		}
 	}
 	if writesDefaultCwdAsset && !sawOutputFlag {

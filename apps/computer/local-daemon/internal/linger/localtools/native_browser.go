@@ -19,6 +19,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 var (
@@ -58,15 +59,59 @@ type nativeBrowser struct {
 	endpoint          string
 	webSocketEndpoint string
 	profile           string
+	airgapFenced      bool
 	stop              context.CancelFunc
 	done              chan struct{}
 	err               error
+}
+
+// nativeBrowserLaunchArgs builds Chromium launch arguments for the managed
+// Agent profile. When airgapEnabled is true (Flight Mode), it enforces a real
+// network-layer fence: DNS resolves all non-loopback hosts to ~NOTFOUND, QUIC
+// is disabled, and non-loopback IP literals are routed to a closed loopback
+// proxy sink so pages cannot reach external networks even via script or raw IP.
+func nativeBrowserLaunchArgs(profile string, airgapEnabled bool) []string {
+	// Playwright's launcher sets the same three flags. Without them, an
+	// occluded window stops animation frames and clicks wait forever for a
+	// "stable" element. --use-mock-keychain keeps the profile's sign-ins
+	// when the macOS login keychain is locked (see agentChromeArgs);
+	// --password-store=basic prevents Linux Chromium from activating
+	// gnome-keyring / gcr-prompter and hanging on an unlock prompt.
+	args := []string{
+		"--user-data-dir=" + profile,
+		"--remote-debugging-address=127.0.0.1",
+		"--remote-debugging-port=0",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-background-mode",
+		"--use-mock-keychain",
+	}
+	if runtime.GOOS == "linux" {
+		args = append(args, "--password-store=basic")
+	}
+	if airgapEnabled {
+		args = append(args,
+			"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE *.localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]",
+			"--proxy-server=http://127.0.0.1:0",
+			"--proxy-bypass-list=localhost;*.localhost;127.0.0.1;[::1]",
+			"--disable-quic",
+		)
+	}
+	args = append(args,
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
+		"--disable-background-timer-throttling",
+		"about:blank",
+	)
+	return args
 }
 
 // nativeBrowserFor returns the Agent's running Chrome or starts it. Only
 // calls in the Agent's browser lane start it, so one Agent never starts two;
 // m.mu guards just the table, and a start does not hold up other Agents.
 func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*nativeBrowser, error) {
+	airgapOn := airgap.Enabled()
+	var replaceExisting *nativeBrowser
 	m.mu.Lock()
 	if existing := m.browsers[agentID]; existing != nil {
 		select {
@@ -77,11 +122,19 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 			}
 			delete(m.browsers, agentID)
 		default:
-			m.mu.Unlock()
-			return existing, nil
+			if existing.airgapFenced == airgapOn {
+				m.mu.Unlock()
+				return existing, nil
+			}
+			replaceExisting = existing
 		}
 	}
 	m.mu.Unlock()
+	if replaceExisting != nil {
+		if err := m.stopNativeBrowser(agentID, replaceExisting); err != nil {
+			return replaceExisting, err
+		}
+	}
 	// This is a dedicated Agent profile, never the user's default Chrome
 	// profile. Cua observes the same native window Playwright attaches to.
 	executable := managedBrowserExecutable(m.env)
@@ -111,30 +164,7 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 		return nil, err
 	}
 	processCtx, stop := context.WithCancel(context.Background())
-	// Playwright's launcher sets the same three flags. Without them, an
-	// occluded window stops animation frames and clicks wait forever for a
-	// "stable" element. --use-mock-keychain keeps the profile's sign-ins
-	// when the macOS login keychain is locked (see agentChromeArgs);
-	// --password-store=basic prevents Linux Chromium from activating
-	// gnome-keyring / gcr-prompter and hanging on an unlock prompt.
-	args := []string{
-		"--user-data-dir=" + profile,
-		"--remote-debugging-address=127.0.0.1",
-		"--remote-debugging-port=0",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-background-mode",
-		"--use-mock-keychain",
-	}
-	if runtime.GOOS == "linux" {
-		args = append(args, "--password-store=basic")
-	}
-	args = append(args,
-		"--disable-backgrounding-occluded-windows",
-		"--disable-renderer-backgrounding",
-		"--disable-background-timer-throttling",
-		"about:blank",
-	)
+	args := nativeBrowserLaunchArgs(profile, airgapOn)
 	cmd := exec.Command(executable, args...)
 	cmd.Env = m.env
 	if runtime.GOOS == "linux" {
@@ -144,7 +174,7 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 	}
 	// Stdio stays on /dev/null. A pipe would stay open in Chrome's detached
 	// crashpad handler and turn every clean stop into a WaitDelay error.
-	browser := &nativeBrowser{profile: profile, stop: stop, done: make(chan struct{})}
+	browser := &nativeBrowser{profile: profile, airgapFenced: airgapOn, stop: stop, done: make(chan struct{})}
 	go func() { browser.err = process.RunWindowed(processCtx, cmd, time.Second); close(browser.done) }()
 	return m.awaitNativeBrowser(ctx, agentID, browser, portFile)
 }

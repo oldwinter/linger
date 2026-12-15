@@ -22,9 +22,14 @@ import {
 import {
   buildBrowserDomObserverScript,
   buildBrowserDomTeardownScript,
+  buildBrowserPasswordFieldCheckScript,
   parseBrowserDomHookMessage,
 } from "./browser-dom-hook.js";
-import { classifyFieldMaskReason } from "./privacy.js";
+import {
+  classifyFieldMaskReason,
+  isSensitiveAuthPage,
+  scrubTeachTaskUrl,
+} from "./privacy.js";
 import { TeachTaskRecorder } from "./recorder.js";
 
 const PREVIEW_ANCHOR_MAX_WIDTH = 640;
@@ -90,6 +95,13 @@ interface AttachedPreviewBinding {
   readonly nonce: string;
   readonly webContents: PreviewWebContentsLike;
   readonly cleanup: () => void;
+}
+
+function shouldSuppressPreviewScreenshot(
+  url?: string,
+  windowTitle?: string,
+): boolean {
+  return isSensitiveAuthPage({ url, windowTitle });
 }
 
 export class TeachTaskController implements Module, TeachTaskDesktopHost {
@@ -242,18 +254,37 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       };
     }
 
+    const combinedRawValue =
+      [inspected.selectedText, inspected.text].filter(Boolean).join("\n") ||
+      undefined;
     const maskReason = classifyFieldMaskReason({
       appName: inspected.appName,
       bundleId: inspected.bundleId,
       windowTitle: inspected.windowTitle,
       targetLabel: inspected.label,
       targetRole: inspected.role,
-      rawValue: inspected.text,
+      rawValue: combinedRawValue,
       isSecure: inspected.isSecure,
     });
+    const sensitiveAuthPage = isSensitiveAuthPage({
+      url: inspected.browserUrl,
+      windowTitle: inspected.windowTitle,
+    });
+
+    if (this.#recorder.getSnapshot().status !== "recording") {
+      return {
+        ok: false,
+        snapshot: this.#recorder.getSnapshot(),
+        error: "Recording is not active.",
+      };
+    }
 
     let screenshotAnchor: TeachTaskScreenshotAnchor | undefined;
-    if (!maskReason && this.#options.captureRegionAnchor) {
+    if (
+      !maskReason &&
+      !sensitiveAuthPage &&
+      this.#options.captureRegionAnchor
+    ) {
       screenshotAnchor = await this.#options
         .captureRegionAnchor(inspected.bounds)
         .catch(() => undefined);
@@ -270,6 +301,7 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       targetRole: inspected.role,
       rawValue: inspected.selectedText || inspected.text,
       isSecure: inspected.isSecure,
+      preMasked: Boolean(maskReason),
       screenshotAnchor,
     });
 
@@ -415,10 +447,58 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     binding.cleanup();
   }
 
+  async #pageHasPasswordInput(
+    contents: PreviewWebContentsLike,
+  ): Promise<boolean> {
+    if (contents.isDestroyed()) return true;
+    try {
+      const result = await contents.executeJavaScript(
+        buildBrowserPasswordFieldCheckScript(),
+        false,
+      );
+      if (
+        typeof result === "object" &&
+        result !== null &&
+        "__lingerTeachPasswordCheck" in result &&
+        (result as { hasPassword?: unknown }).hasPassword === true
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   async #capturePreviewAnchor(
     contents: PreviewWebContentsLike,
+    context: {
+      readonly url?: string;
+      readonly windowTitle?: string;
+      readonly pageHasPasswordInput?: boolean;
+    } = {},
   ): Promise<TeachTaskScreenshotAnchor | undefined> {
+    if (this.#recorder.getSnapshot().status !== "recording") {
+      return undefined;
+    }
     if (contents.isDestroyed() || typeof contents.capturePage !== "function") {
+      return undefined;
+    }
+    const effectiveUrl = context.url ?? contents.getURL();
+    const effectiveTitle = context.windowTitle ?? contents.getTitle?.();
+    if (
+      context.pageHasPasswordInput ||
+      isSensitiveAuthPage({ url: effectiveUrl, windowTitle: effectiveTitle })
+    ) {
+      return undefined;
+    }
+    if (await this.#pageHasPasswordInput(contents)) {
+      return undefined;
+    }
+    if (
+      this.#recorder.getSnapshot().status !== "recording" ||
+      contents.isDestroyed()
+    ) {
       return undefined;
     }
     const now = this.#now();
@@ -453,21 +533,33 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     url: string,
     title?: string,
   ): Promise<void> {
+    if (this.#recorder.getSnapshot().status !== "recording") {
+      return;
+    }
+    const safeUrl = scrubTeachTaskUrl(url);
     const maskReason = classifyFieldMaskReason({
       appName: "Isolated Browser",
       windowTitle: title,
-      targetLabel: title || url,
+      targetLabel: title || safeUrl || "Page",
     });
-    const anchor = maskReason
-      ? undefined
-      : await this.#capturePreviewAnchor(contents);
+    const sensitiveAuthPage = shouldSuppressPreviewScreenshot(url, title);
+    const anchor =
+      maskReason || sensitiveAuthPage
+        ? undefined
+        : await this.#capturePreviewAnchor(contents, {
+            url,
+            windowTitle: title,
+          });
+    if (this.#recorder.getSnapshot().status !== "recording") {
+      return;
+    }
     this.#recorder.appendStep({
       kind: "navigate",
       source: "browser_dom",
       appName: "Isolated Browser",
       windowTitle: title,
       url,
-      targetLabel: title || url,
+      targetLabel: title || safeUrl || "Page",
       screenshotAnchor: anchor,
     });
   }
@@ -476,6 +568,9 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     contents: PreviewWebContentsLike,
     event: NonNullable<ReturnType<typeof parseBrowserDomHookMessage>>,
   ): Promise<void> {
+    if (this.#recorder.getSnapshot().status !== "recording") {
+      return;
+    }
     const maskReason = classifyFieldMaskReason({
       appName: "Isolated Browser",
       windowTitle: event.windowTitle,
@@ -490,11 +585,25 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       rawValue: event.value,
       preMasked: event.preMasked,
     });
+    const sensitiveAuthPage = isSensitiveAuthPage({
+      url: event.url ?? contents.getURL(),
+      windowTitle: event.windowTitle ?? contents.getTitle?.(),
+    });
 
     const anchor =
-      maskReason || event.kind === "input"
+      maskReason ||
+      event.kind === "input" ||
+      event.pageHasPasswordInput ||
+      sensitiveAuthPage
         ? undefined
-        : await this.#capturePreviewAnchor(contents);
+        : await this.#capturePreviewAnchor(contents, {
+            url: event.url,
+            windowTitle: event.windowTitle,
+            pageHasPasswordInput: event.pageHasPasswordInput,
+          });
+    if (this.#recorder.getSnapshot().status !== "recording") {
+      return;
+    }
 
     this.#recorder.appendStep({
       kind: event.kind,

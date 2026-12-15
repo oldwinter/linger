@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -115,6 +117,15 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			ExitCode:         -1,
 			RejectedByPolicy: true,
 			Detail:           clampString("precheck rejected by read-only policy: "+parseErr.Error(), MaxDetailBytes),
+			DurationMs:       durationMs(),
+		}, nil
+	}
+	if runtimeErr := validatePrecheckRuntimeConstraints(clauses, resolvedRoot); runtimeErr != nil {
+		return Result{
+			Passed:           false,
+			ExitCode:         -1,
+			RejectedByPolicy: true,
+			Detail:           clampString("precheck rejected by read-only policy: "+runtimeErr.Error(), MaxDetailBytes),
 			DurationMs:       durationMs(),
 		}, nil
 	}
@@ -452,6 +463,51 @@ func evalPositiveTestExpression(args []string, workDir string) bool {
 		}
 	}
 	return false
+}
+
+func validatePrecheckRuntimeConstraints(clauses []Clause, resolvedRoot string) error {
+	for _, clause := range clauses {
+		if clause.Program != "git" {
+			continue
+		}
+		inv, ok, reason := permission.ValidateReadOnlyGitInWorkspace(clause.Args, resolvedRoot)
+		if !ok {
+			return errors.New(reason)
+		}
+		if inv.Subcommand != "diff" {
+			continue
+		}
+		targetDir := resolvedRoot
+		for _, dir := range inv.GlobalCDirs {
+			candidate := dir
+			if !filepath.IsAbs(dir) {
+				candidate = filepath.Join(targetDir, dir)
+			}
+			confined, err := ConfinePath(resolvedRoot, candidate)
+			if err != nil {
+				return fmt.Errorf("git -C path rejected: %w", err)
+			}
+			targetDir = confined
+		}
+		if !isInsideGitRepository(targetDir) {
+			return errors.New("git diff requires a git repository (implicit --no-index is forbidden)")
+		}
+	}
+	return nil
+}
+
+func isInsideGitRepository(dir string) bool {
+	cur := filepath.Clean(dir)
+	for {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 type limitedBuffer struct {

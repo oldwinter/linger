@@ -104,7 +104,9 @@ func (c *LocalAiController) resolveLocalAutoReviewModel(ctx context.Context, _ a
 		}
 	}
 
-	probeClient := &http.Client{Timeout: 350 * time.Millisecond}
+	probeTransport := http.DefaultTransport.(*http.Transport).Clone()
+	probeTransport.Proxy = nil
+	probeClient := &http.Client{Timeout: 350 * time.Millisecond, Transport: probeTransport}
 	return ar.ProbeLoopbackOllama(ctx, probeClient)
 }
 

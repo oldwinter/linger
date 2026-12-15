@@ -988,14 +988,15 @@ func (op *operation) close() error {
 			} else {
 				op.browser, op.userChromeSession = nil, nil
 			}
-		} else if session := op.agentBrowserSession; session != nil {
+		} else if session := op.takeAgentBrowserSession(); session != nil {
 			healthy := op.browserUnknown == nil
 			browser = nil
 			proxyOwnedByPool = true
 			if err := op.manager.releaseAgentBrowser(session, healthy); err != nil {
+				op.restoreAgentBrowserSessionIfNil(session)
 				op.closeErr = errors.Join(op.closeErr, err)
 			} else {
-				op.browser, op.nativeProxy, op.agentBrowserSession = nil, nil, nil
+				op.browser, op.nativeProxy = nil, nil
 			}
 		}
 		// No call of this task runs any more, so its seat in the everyday
@@ -1103,7 +1104,7 @@ func (m *Manager) Close() error {
 		errs = append(errs, stopErr)
 		if stopErr == nil {
 			for _, op := range ops {
-				if op.nativeBrowser == browser {
+				if op.getNativeBrowser() == browser {
 					op.mu.Lock()
 					errs = append(errs, op.browserUnknown.finish(true))
 					op.mu.Unlock()

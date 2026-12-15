@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -463,24 +464,34 @@ func clearOpenKitchenSiteViaCDP(ctx context.Context, browserEndpoint, domain str
 }
 
 // isLoopbackOrLocalBrowserURL reports whether rawURL stays strictly on loopback
-// or an internal blank/data document and therefore does not cross onto external
-// networks under Flight Mode.
+// or about:blank and therefore does not cross onto external networks under
+// Flight Mode. Schemes like data: and blob: are explicitly forbidden because
+// they can run active script or inherit external origins.
 func isLoopbackOrLocalBrowserURL(rawURL string) bool {
 	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" || strings.EqualFold(trimmed, "about:blank") {
+	if strings.EqualFold(trimmed, "about:blank") {
 		return true
+	}
+	if trimmed == "" {
+		return false
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
 		return false
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	if scheme == "about" || scheme == "data" || scheme == "blob" {
-		return true
-	}
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
 	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-	return host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "127.0.0.1" || host == "::1"
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.IsLoopback()
+	}
+	return false
 }

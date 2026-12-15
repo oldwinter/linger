@@ -249,4 +249,139 @@ describe("TeachTaskController integration", () => {
     cleanup();
     await controller.stop();
   });
+
+  it("suppresses capturePage while paused, on login/2FA URLs, on password-box pages, and when selectedText holds secrets (#1519)", async () => {
+    let now = 10_000;
+    const inspect = vi.fn();
+    const nativeBridge: PointNativeBridge = {
+      hitTest: vi.fn(async () => null),
+      adjustScope: vi.fn(async () => null),
+      inspect,
+    };
+    const captureRegionAnchor = vi.fn(async () => ({
+      dataUrl: "data:image/jpeg;base64,ANCHOR",
+      width: 400,
+      height: 200,
+      capturedAtMs: now,
+    }));
+
+    const preview = createFakePreviewWebContents(
+      "https://portal.example.com/home",
+    );
+    const controller = new TeachTaskController({
+      nativeBridge,
+      captureRegionAnchor,
+      now: () => now,
+      previewHost: {
+        getPreviewWebContents: () => ({
+          id: "preview-1",
+          webContents: preview.webContents,
+        }),
+      },
+    });
+    const ctx = createModuleContext();
+    await controller.start(ctx);
+    await controller.startSession({ mode: "hybrid", previewId: "preview-1" });
+
+    const nonceMatch = /const NONCE = "([a-f0-9]+)"/u.exec(
+      preview.executedScripts[0]!,
+    );
+    expect(nonceMatch).not.toBeNull();
+    const nonce = nonceMatch![1]!;
+
+    // 1) Selected text containing an API secret must NEVER invoke captureRegionAnchor.
+    inspect.mockResolvedValueOnce({
+      found: true,
+      bounds: { x: 10, y: 20, width: 200, height: 32 },
+      appName: "Notes",
+      windowTitle: "Scratchpad",
+      role: "AXTextArea",
+      label: "Editor",
+      text: "harmless summary",
+      selectedText: "sk-proj-abc1234567890XYZ123456",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 1,
+    });
+    const secretSelectRes = await controller.captureNativePoint({
+      x: 40,
+      y: 25,
+    });
+    expect(secretSelectRes.ok).toBe(true);
+    expect(captureRegionAnchor).not.toHaveBeenCalled();
+    expect(secretSelectRes.snapshot.steps.at(-1)?.masked).toBe(true);
+    expect(
+      secretSelectRes.snapshot.steps.at(-1)?.screenshotAnchor,
+    ).toBeUndefined();
+
+    // 2) While paused, did-navigate and DOM click events must NEVER call capturePage.
+    controller.pauseSession();
+    expect(controller.getState().status).toBe("paused");
+    now += 5_000;
+    preview.setUrl("https://portal.example.com/private-docs");
+    preview.emit("did-navigate");
+    preview.emit(
+      "console-message",
+      {},
+      0,
+      `${BROWSER_DOM_HOOK_PREFIX}${nonce}:${JSON.stringify({
+        kind: "click",
+        url: "https://portal.example.com/private-docs",
+        targetLabel: "Reveal Secret",
+      })}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(preview.webContents.capturePage).not.toHaveBeenCalled();
+
+    // 3) Resume and navigate to login/2FA URL -> must NOT call capturePage.
+    await controller.resumeSession();
+    now += 5_000;
+    preview.setUrl("https://portal.example.com/login");
+    preview.emit("did-navigate");
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(preview.webContents.capturePage).not.toHaveBeenCalled();
+
+    // 4) Non-login URL containing a password input -> must NOT call capturePage.
+    now += 5_000;
+    preview.setUrl("https://portal.example.com/settings");
+    vi.mocked(preview.webContents.executeJavaScript).mockImplementation(
+      async (code: string) => {
+        if (code.includes("__lingerTeachPasswordCheck")) {
+          return { __lingerTeachPasswordCheck: true, hasPassword: true };
+        }
+        return true;
+      },
+    );
+    preview.emit("did-navigate");
+    preview.emit(
+      "console-message",
+      {},
+      0,
+      `${BROWSER_DOM_HOOK_PREFIX}${nonce}:${JSON.stringify({
+        kind: "click",
+        url: "https://portal.example.com/settings",
+        targetLabel: "Continue",
+        pageHasPasswordInput: true,
+      })}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(preview.webContents.capturePage).not.toHaveBeenCalled();
+
+    // 5) Control: benign page while recording with no password input DOES capturePage.
+    now += 5_000;
+    preview.setUrl("https://portal.example.com/reports");
+    vi.mocked(preview.webContents.executeJavaScript).mockImplementation(
+      async (code: string) => {
+        if (code.includes("__lingerTeachPasswordCheck")) {
+          return { __lingerTeachPasswordCheck: true, hasPassword: false };
+        }
+        return true;
+      },
+    );
+    preview.emit("did-navigate");
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(preview.webContents.capturePage).toHaveBeenCalledTimes(1);
+
+    await controller.stop();
+  });
 });

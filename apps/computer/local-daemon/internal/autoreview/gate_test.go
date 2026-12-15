@@ -430,3 +430,134 @@ func TestGraduatedAutonomyThreeCleanRunsAndIrreversibleLocks(t *testing.T) {
 		})
 	}
 }
+
+func TestGateHardeningHighRiskSnakeCaseAskOverrideRequireLocalModelAndProxyNil(t *testing.T) {
+	t.Run("snake_case irreversible connectors and browser.security_change are locked irreversible", func(t *testing.T) {
+		cases := []struct {
+			tool         string
+			wantCategory string
+			wantBoundary IrreversibleBoundary
+		}{
+			{"OUTLOOK_SEND_MAIL", "connected_app.outbound_send", BoundaryOutboundSend},
+			{"FEISHU_SEND_MESSAGE", "connected_app.outbound_send", BoundaryOutboundSend},
+			{"GOOGLEDRIVE_DELETE_FILE", "connected_app.destructive_delete", BoundaryDestructiveDelete},
+			{"STRIPE_CREATE_CHARGE", "connected_app.payment_spend", BoundaryPaymentSpend},
+			{"DISCORD_SEND_TO_CHANNEL_LIST", "connected_app.outbound_send", BoundaryOutboundSend},
+			{"GITHUB_DELETE_READ_KEY", "connected_app.destructive_delete", BoundaryDestructiveDelete},
+			{"STRIPE_GET_CHARGE_PAYMENT", "connected_app.payment_spend", BoundaryPaymentSpend},
+		}
+		for _, tc := range cases {
+			c := ClassifyAction(EvalRequest{Surface: "connected_app", Tool: tc.tool})
+			if c.ActionCategory != tc.wantCategory || c.RiskTier != RiskIrreversible || c.IrreversibleBoundary != tc.wantBoundary || c.DefaultDecision != DecisionAsk {
+				t.Fatalf("ClassifyAction(%s) = %+v, want category=%s risk=irreversible boundary=%s default=ask", tc.tool, c, tc.wantCategory, tc.wantBoundary)
+			}
+		}
+		if !IsIrreversibleCategory("browser.security_change", BoundaryNone) {
+			t.Fatal("expected IsIrreversibleCategory(browser.security_change) == true")
+		}
+		// Benign read-only connector remains connected_app.read / low / allow.
+		readClass := ClassifyAction(EvalRequest{Surface: "connected_app", Tool: "GMAIL_LIST_MESSAGES"})
+		if readClass.ActionCategory != "connected_app.read" || readClass.RiskTier != RiskLow || readClass.DefaultDecision != DecisionAllow {
+			t.Fatalf("expected benign read connector low/allow, got %+v", readClass)
+		}
+	})
+
+	t.Run("local model allow cannot override RiskHigh or RiskIrreversible, and graduated autonomy never overrides model Ask", func(t *testing.T) {
+		var responseContent string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": responseContent}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		gate := NewGate(GateOptions{
+			StateDir: t.TempDir(),
+			ModelResolver: func(context.Context, LocalModelConfig) (LoopbackModelTarget, bool) {
+				return LoopbackModelTarget{Provider: "omlx", BaseURL: srv.URL, ModelID: "qwen3-4b", Format: "openai"}, true
+			},
+		})
+
+		// 1. Model returns allow with risk_tier=irreversible on browser_evaluate (RiskHigh) -> must Ask.
+		responseContent = `{"decision":"allow","risk_tier":"irreversible","injection_detected":false,"reason_code":"model_ok","rationale":"looks fine"}`
+		vEval := gate.Evaluate(context.Background(), EvalRequest{
+			Surface: "browser",
+			Tool:    "mcp__browser__browser_evaluate",
+			Input:   `{"function":"() => location.href"}`,
+		})
+		if vEval.Decision != DecisionAsk {
+			t.Fatalf("browser_evaluate with model allow/irreversible must Ask, got %+v", vEval)
+		}
+
+		// 2. Bash 'teamhub gmail send' classified as irreversible outbound_send -> must Ask even if model allows.
+		responseContent = `{"decision":"allow","risk_tier":"low","injection_detected":false,"reason_code":"model_ok","rationale":"looks fine"}`
+		vSend := gate.Evaluate(context.Background(), EvalRequest{
+			Surface: "shell",
+			Tool:    "Bash",
+			Command: "teamhub gmail send --to bob@example.com",
+		})
+		if vSend.Decision != DecisionAsk || vSend.IrreversibleBoundary != BoundaryOutboundSend {
+			t.Fatalf("Bash 'teamhub gmail send' must Ask with outbound_send boundary, got %+v", vSend)
+		}
+
+		// 3. Graduated autonomy AutoAllowed must NEVER override an explicit model Ask.
+		for range 3 {
+			if _, err := gate.RecordApprovalOutcome("shell.workspace_command", RiskMedium, BoundaryNone, true, false, false); err != nil {
+				t.Fatalf("RecordApprovalOutcome: %v", err)
+			}
+		}
+		if _, err := gate.RecordApprovalOutcome("shell.workspace_command", RiskMedium, BoundaryNone, true, true, false); err != nil {
+			t.Fatalf("promote autonomy: %v", err)
+		}
+		responseContent = `{"decision":"ask","risk_tier":"medium","injection_detected":false,"reason_code":"suspicious_args","rationale":"Check flags carefully."}`
+		vAsk := gate.Evaluate(context.Background(), EvalRequest{
+			Surface: "shell",
+			Tool:    "Bash",
+			Command: "pnpm run weird-script",
+		})
+		if vAsk.Decision != DecisionAsk {
+			t.Fatalf("explicit local model Ask must never be overridden by graduated autonomy, got %+v", vAsk)
+		}
+	})
+
+	t.Run("RequireLocalModel fails closed on HTTP 500 and NewLocalModelReviewer disables ambient Proxy", func(t *testing.T) {
+		reviewer := NewLocalModelReviewer(nil)
+		tr, ok := reviewer.HTTPClient.Transport.(*http.Transport)
+		if !ok || tr.Proxy != nil {
+			t.Fatalf("expected LocalModelReviewer HTTP Transport.Proxy == nil, got %+v", reviewer.HTTPClient.Transport)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		gate := NewGate(GateOptions{
+			StateDir: t.TempDir(),
+			ModelResolver: func(context.Context, LocalModelConfig) (LoopbackModelTarget, bool) {
+				return LoopbackModelTarget{Provider: "omlx", BaseURL: srv.URL, ModelID: "qwen3-4b", Format: "openai"}, true
+			},
+		})
+		// Promote shell.workspace_command to AutoAllowed BEFORE enabling RequireLocalModel.
+		for range 3 {
+			_, _ = gate.RecordApprovalOutcome("shell.workspace_command", RiskMedium, BoundaryNone, true, false, false)
+		}
+		_, _ = gate.RecordApprovalOutcome("shell.workspace_command", RiskMedium, BoundaryNone, true, true, false)
+
+		gate.SetEnterpriseLock(EnterpriseLock{
+			Locked:            true,
+			RequireLocalModel: true,
+		})
+		v := gate.Evaluate(context.Background(), EvalRequest{
+			Surface: "shell",
+			Tool:    "Bash",
+			Command: "pnpm test",
+		})
+		if v.Decision != DecisionAsk || v.ReasonCode != "enterprise_local_model_required" {
+			t.Fatalf("RequireLocalModel on HTTP 500 must fail closed to Ask, got %+v", v)
+		}
+	})
+}

@@ -11,6 +11,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
+import {
+  readBriefingWavClip,
+  saveBriefingAudioFile,
+} from "./briefing-audio-io.js";
+import { commandManifest } from "./command-manifest.js";
 import { EXIT_CODE_PENDING_CONFIRMATION } from "./confirmation-contract.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
 import {
@@ -455,6 +460,92 @@ describe("teamhub Voice Briefing, Local ASR, and Local TTS CLI commands", () => 
       });
       expect(res.code, argv.join(" ")).toBe(4);
       expect(res.fetcher).not.toHaveBeenCalled();
+    }
+  });
+
+  it("blocks ancestor-symlink write escape, non-WAV headers, protected/outside inputs, and unconditional allowlist (#1489)", async () => {
+    // 1. commandManifest must fail closed to "judge" for briefing transcribe & briefing barge-in.
+    const manifest = commandManifest();
+    const findCmd = (key: string) =>
+      manifest.commands.find((entry) => entry.command.join(" ") === key);
+    expect(findCmd("briefing transcribe")?.approval).toBe("judge");
+    expect(findCmd("briefing barge-in")?.approval).toBe("judge");
+
+    // 2. saveBriefingAudioFile must reject ancestor symlink even when nested dir already exists.
+    const ws = await mkdtemp(path.join(tmpdir(), "teamhub-briefing-ws-"));
+    const outside = await mkdtemp(path.join(tmpdir(), "teamhub-briefing-out-"));
+    testDirs.push(ws, outside);
+    await mkdir(path.join(outside, "nested"), { recursive: true });
+    await symlink(outside, path.join(ws, "symdir"));
+
+    await expect(
+      saveBriefingAudioFile(
+        path.join(ws, "symdir", "nested", "escaped.wav"),
+        briefingWavFixtureBytes,
+      ),
+    ).rejects.toThrow(/symbolic link/i);
+    await expect(
+      stat(path.join(outside, "nested", "escaped.wav")),
+    ).rejects.toThrow();
+
+    // 3. readBriefingWavClip must reject .env, ancestor symlinks, and non-WAV payloads lacking RIFF/WAVE.
+    await writeFile(
+      path.join(ws, ".env"),
+      "SYNTHETIC_ENV_TOKEN=fixture_value_padded_over_44_bytes_long_secret\n",
+    );
+    await expect(readBriefingWavClip(path.join(ws, ".env"))).rejects.toThrow(
+      /protected/i,
+    );
+
+    await writeFile(
+      path.join(ws, "fake.wav"),
+      Buffer.from("NOT_A_WAV_FILE_BUT_LONGER_THAN_44_BYTES_1234567890"),
+    );
+    await expect(
+      readBriefingWavClip(path.join(ws, "fake.wav")),
+    ).rejects.toThrow(/RIFF\/WAVE/i);
+
+    await writeFile(
+      path.join(outside, "nested", "real.wav"),
+      briefingWavFixtureBytes,
+    );
+    await expect(
+      readBriefingWavClip(path.join(ws, "symdir", "nested", "real.wav")),
+    ).rejects.toThrow(/symbolic link/i);
+
+    // 4. CLI input flags (--utterance-file, --text-file, --input-file, transcribe positional) must block .env / outside / symlink.
+    const outsideSecret = path.join(outside, "outside_secret.json");
+    await writeFile(outsideSecret, '{"token":"secret"}');
+
+    const blockedCliCases: readonly (readonly string[])[] = [
+      [
+        "briefing",
+        "barge-in",
+        "--briefing-id",
+        "brief_1",
+        "--chapter",
+        "Intro",
+        "--utterance-file",
+        ".env",
+      ],
+      ["briefing", "tts", "speak", "--text-file", ".env"],
+      ["briefing", "generate", "--input-file", outsideSecret],
+      ["briefing", "transcribe", ".env"],
+      ["briefing", "transcribe", path.join(outside, "nested", "real.wav")],
+      ["briefing", "transcribe", "fake.wav"],
+    ];
+    for (const argv of blockedCliCases) {
+      const res = await runBriefingCli(argv, {
+        files: {
+          ".env":
+            "SYNTHETIC_ENV_TOKEN=fixture_value_padded_over_44_bytes_long_secret\n",
+          "fake.wav": Buffer.from(
+            "NOT_A_WAV_FILE_BUT_LONGER_THAN_44_BYTES_1234567890",
+          ),
+        },
+      });
+      expect(res.code, argv.join(" ")).toBe(2);
+      expect(res.fetcher, argv.join(" ")).not.toHaveBeenCalled();
     }
   });
 });

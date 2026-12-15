@@ -189,8 +189,10 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 		reused = op.browser != nil
 		return op.userChromeCallTimed(ctx, chrome, name, args, &confirmed, &timing)
 	}
-	if op.nativeBrowser == nil {
-		op.nativeBrowser, err = op.manager.nativeBrowserFor(ctx, op.spec.AgentID)
+	nb := op.getNativeBrowser()
+	if nb == nil {
+		nb, err = op.manager.nativeBrowserFor(ctx, op.spec.AgentID)
+		op.setNativeBrowser(nb)
 		if err != nil {
 			confirmed = !errors.Is(err, mcpproxy.ErrCleanupUnconfirmed)
 			return nil, err
@@ -199,9 +201,10 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	if op.browser != nil {
 		reused = true
 	} else if op.nativeProxy == nil && op.manager.options.StateDirectory != "" && op.spec.WorkingDirectory != "" {
-		session, fromPool, err := op.manager.checkoutAgentBrowser(ctx, op, op.nativeBrowser)
+		session, fromPool, err := op.manager.checkoutAgentBrowser(ctx, op, nb)
 		if session != nil {
-			op.browser, op.nativeProxy, op.agentBrowserSession = session.client, session.proxy, session
+			op.browser, op.nativeProxy = session.client, session.proxy
+			op.setAgentBrowserSession(session)
 		}
 		reused = fromPool
 		if err != nil {
@@ -212,7 +215,7 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	// Browser startup can succeed before binding the private CDP listener
 	// fails. A later call must retry that listener, not dereference nil.
 	if op.nativeProxy == nil {
-		op.nativeProxy, err = openNativeCDPProxy(op.nativeBrowser.endpoint)
+		op.nativeProxy, err = openNativeCDPProxy(nb.endpoint)
 		if err != nil {
 			return nil, err
 		}
@@ -415,9 +418,10 @@ func (op *operation) resolveUserChrome(ctx context.Context) (*browserConnection,
 	owner := browserOwner(op.spec.TenantID, op.spec.OwnerActorID)
 	rejected := op.userChromeRejected.Load()
 	disconnected := false
-	if op.userChrome != nil && !rejected {
+	curUserChrome := op.getUserChrome()
+	if curUserChrome != nil && !rejected {
 		if op.manager.ownerDisconnectGeneration(owner) == op.userChromeDisconnectGen {
-			return op.userChrome, nil
+			return curUserChrome, nil
 		}
 		// The owner disconnected or replaced their browser connection after
 		// this Operation cached op.userChrome (even before its first browser
@@ -437,7 +441,7 @@ func (op *operation) resolveUserChrome(ctx context.Context) (*browserConnection,
 	switch {
 	case err != nil:
 		return nil, errUserChromeRejected
-	case connection == nil && op.userChrome == nil:
+	case connection == nil && curUserChrome == nil:
 		if op.chromeRequired {
 			if skipped {
 				op.chromeRequired = false
@@ -452,7 +456,7 @@ func (op *operation) resolveUserChrome(ctx context.Context) (*browserConnection,
 		if err := op.dropBrowserSession(); err != nil {
 			return nil, err
 		}
-		op.userChrome = nil
+		op.setUserChrome(nil)
 		op.userChromeVerified = false
 		op.userChromeRejected.Store(false)
 		op.chromeRequired = false
@@ -465,7 +469,7 @@ func (op *operation) resolveUserChrome(ctx context.Context) (*browserConnection,
 		}
 		return nil, errUserChromeDisconnected
 	case connection == nil, connection.State == browserTokenInvalid,
-		rejected && op.userChrome != nil && !connection.ConfiguredAt.After(op.userChrome.ConfiguredAt):
+		rejected && curUserChrome != nil && !connection.ConfiguredAt.After(curUserChrome.ConfiguredAt):
 		return nil, errUserChromeRejected
 	}
 	// The owner connected: end the session this Operation ran before, either
@@ -477,9 +481,67 @@ func (op *operation) resolveUserChrome(ctx context.Context) (*browserConnection,
 	op.userChromeVerified = false
 	op.userChromeRejected.Store(false)
 	op.chromeRequired = false
-	op.userChrome = connection
+	op.setUserChrome(connection)
 	op.userChromeDisconnectGen = gen
 	return connection, nil
+}
+
+func (op *operation) getAgentBrowserSession() *agentBrowserSession {
+	op.mu.Lock()
+	s := op.agentBrowserSession
+	op.mu.Unlock()
+	return s
+}
+
+func (op *operation) setAgentBrowserSession(s *agentBrowserSession) {
+	op.mu.Lock()
+	op.agentBrowserSession = s
+	op.mu.Unlock()
+}
+
+func (op *operation) takeAgentBrowserSession() *agentBrowserSession {
+	op.mu.Lock()
+	s := op.agentBrowserSession
+	op.agentBrowserSession = nil
+	op.mu.Unlock()
+	return s
+}
+
+func (op *operation) restoreAgentBrowserSessionIfNil(s *agentBrowserSession) {
+	if s == nil {
+		return
+	}
+	op.mu.Lock()
+	if op.agentBrowserSession == nil {
+		op.agentBrowserSession = s
+	}
+	op.mu.Unlock()
+}
+
+func (op *operation) getNativeBrowser() *nativeBrowser {
+	op.mu.Lock()
+	nb := op.nativeBrowser
+	op.mu.Unlock()
+	return nb
+}
+
+func (op *operation) setNativeBrowser(nb *nativeBrowser) {
+	op.mu.Lock()
+	op.nativeBrowser = nb
+	op.mu.Unlock()
+}
+
+func (op *operation) getUserChrome() *browserConnection {
+	op.mu.Lock()
+	c := op.userChrome
+	op.mu.Unlock()
+	return c
+}
+
+func (op *operation) setUserChrome(c *browserConnection) {
+	op.mu.Lock()
+	op.userChrome = c
+	op.mu.Unlock()
 }
 
 // dropBrowserSession ends this Operation's Playwright child and frees the
@@ -499,9 +561,11 @@ func (op *operation) dropBrowserSession() error {
 				err = op.settleBrowserUnknown()
 			}
 		}
-	} else if session := op.agentBrowserSession; session != nil {
+	} else if session := op.takeAgentBrowserSession(); session != nil {
 		if err = op.manager.releaseAgentBrowser(session, false); err == nil {
-			op.browser, op.nativeProxy, op.agentBrowserSession = nil, nil, nil
+			op.browser, op.nativeProxy = nil, nil
+		} else {
+			op.restoreAgentBrowserSessionIfNil(session)
 		}
 	} else if err = op.browser.close(); err == nil {
 		// A child whose exit is unconfirmed stays for the cleanup retries.
@@ -642,19 +706,21 @@ func (op *operation) computerUnavailable() error {
 // its dead port, so the call starts the browser again. Nothing still runs in
 // a Chrome that exited, so an earlier unknown browser action is settled.
 func (op *operation) dropExitedBrowser() error {
-	if op.nativeBrowser == nil {
+	nb := op.getNativeBrowser()
+	if nb == nil {
 		return nil
 	}
 	select {
-	case <-op.nativeBrowser.done:
+	case <-nb.done:
 	default:
 		return nil
 	}
-	if session := op.agentBrowserSession; session != nil {
+	if session := op.takeAgentBrowserSession(); session != nil {
 		if err := op.manager.releaseAgentBrowser(session, false); err != nil {
+			op.restoreAgentBrowserSessionIfNil(session)
 			return err
 		}
-		op.browser, op.nativeProxy, op.agentBrowserSession = nil, nil, nil
+		op.browser, op.nativeProxy = nil, nil
 	} else {
 		if err := op.browser.close(); err != nil {
 			return err
@@ -666,7 +732,7 @@ func (op *operation) dropExitedBrowser() error {
 			op.nativeProxy = nil
 		}
 	}
-	op.nativeBrowser = nil
+	op.setNativeBrowser(nil)
 	return op.settleBrowserUnknown()
 }
 
@@ -709,11 +775,12 @@ func (op *operation) settleBrowserUnknown() error {
 	if receipt == nil {
 		return nil
 	}
-	if op.userChromeSession != nil || !userChrome && op.nativeBrowser == nil {
+	nb := op.getNativeBrowser()
+	if op.userChromeSession != nil || !userChrome && nb == nil {
 		return mcpproxy.ErrCleanupUnconfirmed
 	}
 	if !userChrome {
-		if err := op.manager.stopNativeBrowser(op.spec.AgentID, op.nativeBrowser); err != nil {
+		if err := op.manager.stopNativeBrowser(op.spec.AgentID, nb); err != nil {
 			return errors.Join(mcpproxy.ErrCleanupUnconfirmed, err)
 		}
 	}
@@ -766,12 +833,14 @@ func (op *operation) retryClose() {
 			op.releaseChromeProfile()
 		}
 		proxyErr = op.closeNativeProxy()
-	} else if op.agentBrowserSession != nil {
+	} else if session := op.takeAgentBrowserSession(); session != nil {
 		// The pooled Agent Chrome session owns both op.browser and op.nativeProxy.
 		// Evict it from the shared pool before closing so a session whose earlier
 		// close failed never leaves inUse=true blocking future reuse.
-		if browserErr = op.manager.releaseAgentBrowser(op.agentBrowserSession, false); browserErr == nil {
-			op.browser, op.nativeProxy, op.agentBrowserSession = nil, nil, nil
+		if browserErr = op.manager.releaseAgentBrowser(session, false); browserErr == nil {
+			op.browser, op.nativeProxy = nil, nil
+		} else {
+			op.restoreAgentBrowserSessionIfNil(session)
 		}
 	} else {
 		browserErr = op.browser.close()
@@ -803,8 +872,8 @@ func (op *operation) activeBrowserOutput() string {
 	if op.userChromeSession != nil {
 		return op.userChromeSession.output
 	}
-	if op.agentBrowserSession != nil {
-		return op.agentBrowserSession.output
+	if session := op.getAgentBrowserSession(); session != nil {
+		return session.output
 	}
 	return op.browserOutput()
 }
