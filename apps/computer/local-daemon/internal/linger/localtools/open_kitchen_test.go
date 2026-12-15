@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -357,6 +358,16 @@ func TestOpenKitchenTakeoverLifecyclePauseResumeAndEmergencyStop(t *testing.T) {
 		}
 		waitDone <- nil
 	}()
+
+	// Wait until the waiter goroutine has entered pauseGate.Wait and captured
+	// the pause channel so ResumeTakeover cannot race ahead of it on loaded hosts.
+	deadline := time.Now().Add(2 * time.Second)
+	for op.openKitchenGate.waiters.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for goroutine to enter pauseGate.Wait")
+		}
+		runtime.Gosched()
+	}
 
 	// Verify HTTP GET /open-kitchen/state exposes needs_takeover + sanitized URL.
 	handler := m.OpenKitchenHTTPHandler()
