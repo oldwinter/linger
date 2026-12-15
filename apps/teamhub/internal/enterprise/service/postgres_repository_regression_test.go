@@ -266,10 +266,12 @@ func TestPostgresRepositorySuspendAndOffboardMember1587_1432(t *testing.T) {
 		Audit: AppendAuditInput{
 			OrgID:      orgID,
 			TenantID:   tenantID,
+			Category:   "rbac",
 			Action:     "member.offboarded",
+			Outcome:    "success",
+			Severity:   "high",
 			TargetType: "enterprise_membership",
 			TargetID:   memBob,
-			Outcome:    "success",
 		},
 	})
 	if err != nil {

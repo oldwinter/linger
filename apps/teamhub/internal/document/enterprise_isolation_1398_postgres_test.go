@@ -77,11 +77,11 @@ func TestEnterpriseAgentAndProvisionerDocumentIsolation1398Postgres(t *testing.T
 		// (created_by=Alice, represented_human=Bob, user_artifact_owner=Bob).
 		{`INSERT INTO agent_registrations(
 			actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,
-			created_by_actor_id,represented_human_actor_id,user_artifact_owner_actor_id,
+			created_by_actor_id,agent_type,represented_human_actor_id,user_artifact_owner_actor_id,
 			computer_id,local_runtime_type,workspace_grant_id
 		) VALUES
-			($1,$3,$2,'active','Alice Bot','test-model',$4,$4,$4,'comp_1','codex','grant_1'),
-			($5,$3,$6,'active','Bob AnotherMe','test-model',$4,$7,$7,'comp_2','codex','grant_2')`,
+			($1,$3,$2,'active','Alice Bot','test-model',$4,'anotherme',$4,$4,'comp_1','codex','grant_1'),
+			($5,$3,$6,'active','Bob AnotherMe','test-model',$4,'anotherme',$7,$7,'comp_2','codex','grant_2')`,
 			[]any{actorAliceAgent, agentAliceMgmt, tenantID, actorAlice, actorBobAgent, agentBobMgmt, actorBob}},
 		{`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'SECRET_LAYOFF_LIST_2026',$3)`,
 			[]any{aliceSecretRoom, tenantID, actorAlice}},

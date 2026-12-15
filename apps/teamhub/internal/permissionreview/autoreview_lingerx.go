@@ -198,31 +198,58 @@ func hasSensitivePathOrSecretMarker(raw, lower string) bool {
 		strings.Contains(lower, "credentials") || strings.Contains(lower, "secret") || strings.Contains(lower, "token")
 }
 
-func isDangerousShellFlag(exe, flagPart string) bool {
+func canonicalizeShellFlag(flagPart string) (normFlag, compactFlag string) {
 	lowerFlag := strings.ToLower(flagPart)
-	// Normalize leading double-dash to single-dash for long-flag matching (Go accepts both -flag and --flag).
-	normFlag := lowerFlag
+	normFlag = lowerFlag
 	if strings.HasPrefix(normFlag, "--") {
-		normFlag = "-" + normFlag[2:]
+		normFlag = "-" + strings.TrimLeft(normFlag, "-")
 	}
-	switch normFlag {
-	case "-exec", "-toolexec", "-eval", "-script-shell", "-overlay",
-		"-userconfig", "-globalconfig", "-config", "-config-env", "-registry",
-		"-prefix", "-store-dir", "-cache", "-dir", "-cwd", "-directory",
-		"-file", "-makefile", "-environment-overrides", "-include-dir",
-		"-override-ini", "-confcutdir", "-rootdir", "-basetemp", "-junitxml", "-log-file",
-		"-pyargs", "-doctest-modules", "-import-mode",
-		"-manifest-path", "-target-dir",
-		"-exec-path", "-git-dir", "-work-tree", "-ext-diff", "-textconv", "-output",
-		"-ldflags", "-gcflags", "-asmflags", "-gccgoflags", "-pkgdir",
-		"-modfile", "-workfile", "-buildmode", "-compiler",
-		"-shell", "-before", "-old-file", "-what-if", "-ignore-scripts":
+	stripped := strings.TrimLeft(lowerFlag, "-")
+	var b strings.Builder
+	b.Grow(len(stripped))
+	for i := 0; i < len(stripped); i++ {
+		if stripped[i] == '-' || stripped[i] == '_' {
+			continue
+		}
+		b.WriteByte(stripped[i])
+	}
+	return normFlag, b.String()
+}
+
+func isDangerousShellFlag(exe, flagPart string) bool {
+	normFlag, compactFlag := canonicalizeShellFlag(flagPart)
+	// Block dotted/prefixed npm/pnpm/yarn/bun config overrides (e.g. --config.script-shell=sh,
+	// --config:script-shell=sh, --config_script_shell=sh, --npm-config-script-shell=sh).
+	if strings.HasPrefix(compactFlag, "config.") ||
+		strings.HasPrefix(compactFlag, "config:") ||
+		strings.HasPrefix(compactFlag, "config[") ||
+		strings.HasPrefix(normFlag, "-config_") ||
+		strings.HasPrefix(compactFlag, "npmconfig") {
+		return true
+	}
+	switch compactFlag {
+	case "exec", "toolexec", "vettool", "eval", "scriptshell", "onloadscript", "initmodule",
+		"nodeoptions", "overlay", "require", "import", "loader", "experimentalloader",
+		"preload", "envfile", "setupfiles", "setupfilesafterenv", "globalsetup", "globalteardown",
+		"userconfig", "globalconfig", "config", "configenv", "registry", "cafile",
+		"prefix", "storedir", "cache", "dir", "cwd", "directory",
+		"file", "makefile", "environmentoverrides", "includedir",
+		"overrideini", "confcutdir", "rootdir", "basetemp", "junitxml", "logfile",
+		"pyargs", "doctestmodules", "importmode",
+		"manifestpath", "targetdir",
+		"execpath", "gitdir", "worktree", "extdiff", "textconv", "output", "uploadpack", "receivepack",
+		"ldflags", "gcflags", "asmflags", "gccgoflags", "pkgdir",
+		"modfile", "workfile", "buildmode", "compiler",
+		"shell", "before", "oldfile", "whatif", "ignorescripts", "noignorescripts":
 		return true
 	}
 	switch exe {
 	case "go":
 		switch normFlag {
 		case "-o", "-c":
+			return true
+		}
+		if flagPart == "-C" || strings.HasPrefix(flagPart, "-C") {
 			return true
 		}
 	case "make":
@@ -237,9 +264,9 @@ func isDangerousShellFlag(exe, flagPart string) bool {
 			strings.HasPrefix(flagPart, "-o") || strings.HasPrefix(flagPart, "-c") || strings.HasPrefix(flagPart, "-p") {
 			return true
 		}
-	case "npm", "pnpm", "yarn":
-		if flagPart == "-C" || flagPart == "-c" || flagPart == "-f" || flagPart == "-e" ||
-			strings.HasPrefix(flagPart, "-C") {
+	case "npm", "pnpm", "yarn", "bun":
+		if flagPart == "-C" || flagPart == "-c" || flagPart == "-f" || flagPart == "-e" || flagPart == "-r" ||
+			strings.HasPrefix(flagPart, "-C") || strings.HasPrefix(flagPart, "-r") {
 			return true
 		}
 	case "git":
@@ -334,10 +361,11 @@ func extractFileEditPaths(action Action, evidence Evidence) []string {
 }
 
 func isSensitiveOrEscapingFilePath(rawPath, workspace string) bool {
-	norm := strings.ReplaceAll(strings.TrimSpace(rawPath), `\`, "/")
-	if norm == "" {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
 		return true
 	}
+	norm := strings.ReplaceAll(trimmed, `\`, "/")
 	if strings.HasPrefix(norm, "~") {
 		return true
 	}
@@ -347,44 +375,59 @@ func isSensitiveOrEscapingFilePath(rawPath, workspace string) bool {
 		}
 	}
 	checkPath := norm
-	if strings.HasPrefix(norm, "/") || isWindowsDrivePath(rawPath) {
+	if strings.HasPrefix(norm, "/") || isWindowsDrivePath(trimmed) {
 		if strings.TrimSpace(workspace) == "" {
 			return true
 		}
-		rel, inside := relativeDisplayPath(workspace, rawPath)
+		rel, inside := relativeDisplayPath(workspace, trimmed)
 		if !inside {
 			return true
 		}
 		checkPath = rel
-	}
-	lower := strings.ToLower(strings.TrimPrefix(checkPath, "./"))
-	lowerWrapped := "/" + lower + "/"
-	if strings.Contains(lowerWrapped, "/.git/hooks/") ||
-		strings.HasSuffix("/"+lower, "/.git/config") ||
-		strings.HasSuffix("/"+lower, "/.git/hooks") ||
-		strings.HasSuffix(lower, ".docker/config.json") ||
-		strings.HasSuffix(lower, ".ssh/config") {
+	} else if len(norm) >= 2 && norm[1] == ':' {
+		// Reject drive-relative Windows paths such as C:foo.
 		return true
 	}
-	segs := strings.Split(lower, "/")
+	checkPath = strings.ReplaceAll(strings.TrimSpace(checkPath), `\`, "/")
+	rawSegs := strings.Split(strings.ToLower(checkPath), "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." {
+			continue
+		}
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		return true
+	}
+	clean := strings.Join(segs, "/")
+	lowerWrapped := "/" + clean + "/"
+	if strings.Contains(lowerWrapped, "/.git/hooks/") ||
+		strings.Contains(lowerWrapped, "/.git/config/") ||
+		strings.Contains(lowerWrapped, "/.docker/config.json/") ||
+		strings.Contains(lowerWrapped, "/.ssh/config/") {
+		return true
+	}
 	for _, seg := range segs {
-		switch seg {
-		case ".ssh", ".aws", ".gnupg", ".kube", ".git", "launchagents", "launchdaemons":
+		segTrim := strings.TrimRight(seg, ". ")
+		if seg == ".env" || strings.HasPrefix(seg, ".env.") || seg == ".envrc" ||
+			segTrim == ".env" || strings.HasPrefix(segTrim, ".env.") || segTrim == ".envrc" {
 			return true
 		}
-	}
-	base := segs[len(segs)-1]
-	if base == ".env" || strings.HasPrefix(base, ".env.") || base == ".envrc" {
-		return true
-	}
-	switch base {
-	case ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
-		".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
-		".profile", ".cshrc", ".tcshrc", ".kshrc", "config.fish",
-		".gitconfig", ".netrc", ".npmrc", ".pypirc", ".dockercfg",
-		"authorized_keys", "known_hosts", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
-		"credentials", "passwd", "shadow", "sudoers":
-		return true
+		for _, candidate := range [2]string{seg, segTrim} {
+			switch candidate {
+			case ".ssh", ".aws", ".gnupg", ".kube", ".git", "launchagents", "launchdaemons",
+				".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+				".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
+				".profile", ".cshrc", ".tcshrc", ".kshrc", "config.fish",
+				".gitconfig", ".gitmodules", ".netrc", ".npmrc", ".pypirc", ".dockercfg",
+				".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs",
+				"authorized_keys", "known_hosts", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+				"credentials", "passwd", "shadow", "sudoers":
+				return true
+			}
+		}
 	}
 	return false
 }

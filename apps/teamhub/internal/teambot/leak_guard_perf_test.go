@@ -290,3 +290,159 @@ func TestRedactAndAuditRedactsUnicodeWhitespaceAndHTMLNBSP1491(t *testing.T) {
 		t.Fatal("redactedBodyCleared unexpectedly accepted unredacted HTML &nbsp; entity leak")
 	}
 }
+
+func TestLeakGuardBlocksAndRedactsUnicodeCfFormatChars1491(t *testing.T) {
+	t.Parallel()
+
+	secretPhrase := "project phoenix executive compensation review board"
+	cjkSecret := "\u673a\u5bc6\u9879\u76ee\u6781\u5149\u8ba1\u5212"
+	corpora := []MemberPrivateCorpus{{
+		MemberAccountID: "acc_exec",
+		ChatBodies: []string{
+			"Strictly private: " + secretPhrase,
+			"Confidential CJK: " + cjkSecret,
+		},
+		ConnectorIDs:    []string{"personal_drive_exec_9912"},
+		ConnectorLabels: []string{"Alice Private HR Vault"},
+	}}
+	orgRules := []policy.RegexRule{{
+		ID:       "r_proj",
+		Name:     "Project Code",
+		Pattern:  `CONFIDENTIAL-PROJ02-[0-9]{5}`,
+		Category: "SECRET",
+	}}
+
+	phraseCases := []struct {
+		name      string
+		candidate string
+	}{
+		{
+			name:      "zwsp_u200b_between_words_raw",
+			candidate: "Update: project\u200bphoenix\u200bexecutive\u200bcompensation\u200breview\u200bboard approved.",
+		},
+		{
+			name:      "zwsp_u200b_inside_words_raw",
+			candidate: "Update: pro\u200bject phoe\u200bnix exec\u200butive comp\u200bensation re\u200bview bo\u200bard approved.",
+		},
+		{
+			name:      "zwsp_u200b_inside_and_between_words_raw",
+			candidate: "Update: pro\u200bject\u200bphoe\u200bnix\u200bexec\u200butive\u200bcomp\u200bensation\u200bre\u200bview\u200bbo\u200bard approved.",
+		},
+		{
+			name:      "mixed_cf_zwnj_zwj_bom_shy_wj",
+			candidate: "Update: pro\u00adject\u200cphoe\u200dnix\ufeffexec\u2060utive\u200bcompensation\u180ereview\u200bboard approved.",
+		},
+		{
+			name:      "html_fragment_decimal_zwsp_between_words",
+			candidate: "<p>Update: project&#8203;phoenix&#8203;executive&#8203;compensation&#8203;review&#8203;board approved.</p>",
+		},
+		{
+			name:      "html_fragment_hex_and_named_zwsp_inside_words",
+			candidate: "<p>Update: pro&#x200b;ject phoe&ZeroWidthSpace;nix exec&shy;utive comp&zwnj;ensation re&zwj;view board approved.</p>",
+		},
+		{
+			name:      "html_fragment_unescaped_zwsp",
+			candidate: html.UnescapeString("<p>Update: project&#8203;phoenix&#8203;executive&#8203;compensation&#8203;review&#8203;board approved.</p>"),
+		},
+	}
+
+	for _, tc := range phraseCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// strict_block must block.
+			blockedRes := EvaluatePublicChannelLeak(LeakGuardInput{
+				CandidateBody:  tc.candidate,
+				Mode:           LeakGuardStrictBlock,
+				PrivateCorpora: corpora,
+				OrgRegexRules:  orgRules,
+			})
+			if blockedRes.Allowed || blockedRes.Action != LeakActionBlocked || blockedRes.MatchCount == 0 {
+				t.Fatalf("%s strict_block bypassed: %+v", tc.name, blockedRes)
+			}
+
+			// redact_and_audit must cleanly redact with zero unredacted secret surviving.
+			redactedRes := EvaluatePublicChannelLeak(LeakGuardInput{
+				CandidateBody:  tc.candidate,
+				Mode:           LeakGuardRedactAndAudit,
+				PrivateCorpora: corpora,
+				OrgRegexRules:  orgRules,
+			})
+			if !redactedRes.Allowed || redactedRes.Action != LeakActionRedacted {
+				t.Fatalf("%s redact_and_audit expected redacted, got %+v", tc.name, redactedRes)
+			}
+			if !strings.Contains(redactedRes.SanitizedBody, redactedPlaceholder) {
+				t.Fatalf("%s missing placeholder in %q", tc.name, redactedRes.SanitizedBody)
+			}
+			cleanCheck := strings.ToLower(collapseSpaces(html.UnescapeString(redactedRes.SanitizedBody)))
+			if strings.Contains(cleanCheck, "phoenix") || strings.Contains(cleanCheck, "compensation") {
+				t.Fatalf("%s leaked unredacted text: %q", tc.name, redactedRes.SanitizedBody)
+			}
+		})
+	}
+
+	// CJK phrase split with \u200b, connector labels/IDs, and secret/org regexes split with \u200b / &#8203;.
+	extraCases := []struct {
+		name      string
+		candidate string
+		forbidden string
+	}{
+		{"cjk_zwsp_split", "Note: \u673a\u5bc6\u200b\u9879\u76ee\u200b\u6781\u5149\u200b\u8ba1\u5212 done.", "\u6781\u5149"},
+		{"connector_label_zwsp", "See Alice\u200bPrivate\u200bHR\u200bVault now.", "vault"},
+		{"connector_id_zwsp", "Using personal_\u200bdrive_exec_9912 today.", "9912"},
+		{"builtin_secret_zwsp", "Token sk-abc\u200bdef1234567890abcd leaked", "1234567890"},
+		{"org_regex_zwsp", "Code CONFIDENTIAL-\u200bPROJ02-12345 leaked", "proj02"},
+		{"org_regex_html_zwsp", "<p>Code CONFIDENTIAL&#8203;-PROJ02-&#x200b;12345 leaked</p>", "proj02"},
+	}
+	for _, tc := range extraCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := EvaluatePublicChannelLeak(LeakGuardInput{
+				CandidateBody:  tc.candidate,
+				Mode:           LeakGuardRedactAndAudit,
+				PrivateCorpora: corpora,
+				OrgRegexRules:  orgRules,
+			})
+			if !res.Allowed || res.Action != LeakActionRedacted || !strings.Contains(res.SanitizedBody, redactedPlaceholder) {
+				t.Fatalf("%s expected redacted, got %+v", tc.name, res)
+			}
+			clean := strings.ToLower(collapseSpaces(html.UnescapeString(res.SanitizedBody)))
+			if strings.Contains(clean, tc.forbidden) {
+				t.Fatalf("%s leaked %q in %q", tc.name, tc.forbidden, res.SanitizedBody)
+			}
+		})
+	}
+
+	// Fast-path and regex-fallback equivalence for Cf chars and HTML entities (including Kelvin fold).
+	equivCases := []struct {
+		haystack string
+		needle   string
+	}{
+		{"Leak: project\u200bphoenix\u200bboard", "project phoenix board"},
+		{"Leak: pro\u200bject phoe\u200bnix", "project phoenix"},
+		{"Leak: pro\u200bject\u200bphoe\u200bnix", "project phoenix"},
+		{"<p>project&#8203;phoenix&#8203;board</p>", "project phoenix board"},
+		{"<p>pro&#x200b;ject &ZeroWidthSpace; phoe&shy;nix</p>", "project phoenix"},
+		{"Temp 300\u200b\u212a&#8203;limit", "300k limit"},
+	}
+	for _, tc := range equivCases {
+		gotFast := replaceCaseInsensitive(tc.haystack, tc.needle, redactedPlaceholder)
+		gotRegex := replaceCaseInsensitiveRegexFallback(tc.haystack, collapseSpaces(tc.needle), redactedPlaceholder)
+		if gotFast != gotRegex {
+			t.Fatalf("equiv mismatch for %q / %q: fast=%q regex=%q", tc.haystack, tc.needle, gotFast, gotRegex)
+		}
+		if !strings.Contains(gotFast, redactedPlaceholder) {
+			t.Fatalf("expected redaction for %q / %q, got %q", tc.haystack, tc.needle, gotFast)
+		}
+	}
+
+	// Post-redaction fail-closed check rejects raw HTML with &#8203; or inline tag split.
+	for _, rawLeak := range []string{
+		"<p>project&#8203;phoenix&#8203;executive&#8203;compensation&#8203;review&#8203;board</p>",
+		"<p>project ph<b>o</b>enix executive compensation review board</p>",
+	} {
+		if redactedBodyCleared(LeakGuardInput{PrivateCorpora: corpora}, rawLeak) {
+			t.Fatalf("redactedBodyCleared unexpectedly accepted %q", rawLeak)
+		}
+	}
+}

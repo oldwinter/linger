@@ -146,11 +146,14 @@ var (
 		"strong": true, "strike": true, "sub": true, "sup": true,
 		"table": true, "tt": true, "u": true, "ul": true, "var": true,
 	}
+	// WHATWG HTML5 13.2.4.2 "in scope" barrier tags (plus <select> whose
+	// "in select" mode ignores outer end tags such as </div>) and table/foreign
+	// scope boundaries that prevent outer closing tags from popping past them.
 	htmlScopeBarrierTags = map[string]bool{
-		"table": true, "tbody": true, "thead": true, "tfoot": true,
+		"html": true, "table": true, "tbody": true, "thead": true, "tfoot": true,
 		"tr": true, "td": true, "th": true, "caption": true,
-		"template": true, "svg": true, "math": true,
-		"foreignobject": true, "desc": true,
+		"template": true, "select": true, "object": true, "marquee": true, "applet": true,
+		"svg": true, "math": true, "foreignobject": true, "desc": true,
 	}
 	htmlInlineFormattingTags = map[string]bool{
 		"a": true, "b": true, "big": true, "code": true, "em": true,
@@ -484,7 +487,8 @@ func (s *htmlOpenStack) push(tag string, ns htmlNamespace, htmlIntPt bool) {
 		s.positions = make(map[string][]int)
 	}
 	s.positions[tag] = append(s.positions[tag], idx)
-	if htmlScopeBarrierTags[tag] || htmlIntPt {
+	isMathMLBarrier := ns == htmlNSMathML && (htmlMathMLTextIntegrationPoints[tag] || tag == "annotation-xml")
+	if htmlScopeBarrierTags[tag] || htmlIntPt || isMathMLBarrier {
 		s.barrierIndices = append(s.barrierIndices, idx)
 	}
 	if ns == htmlNSHTML && htmlSpecialContainerTags[tag] {
@@ -1093,13 +1097,7 @@ func hasVisibleTopLevelTailWatermark(prefix, watermarkBlock, footer string) bool
 	for _, scripting := range []bool{true, false} {
 		doc, err := xnethtml.ParseWithOptions(strings.NewReader(prefix), xnethtml.ParseOptionEnableScripting(scripting))
 		if err != nil {
-			// golang.org/x/net/html enforces a 512-node open-element limit; when
-			// legitimate deeply nested HTML exceeds that cap, rely on the
-			// unlimited-depth dual-mode scanner checks already passed above.
-			if !strings.Contains(err.Error(), "exceeds 512 nodes") {
-				return false
-			}
-			continue
+			return false
 		}
 		bodyNode := findFirstElement(doc, "body")
 		if bodyNode == nil {
