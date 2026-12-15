@@ -1567,6 +1567,27 @@ operations:
       - automation
       - cancel-run
     server_action: cancel_routine_run
+  - method: POST
+    path: /v0/routines/{routineId}/event-upgrade/apply
+    operation_id: applyRoutineEventUpgrade
+    domain: routine
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human one-click UI workflow for accepting a Schedule-to-Event upgrade suggestion; Agents edit schedules directly via teamhub automation update.
+  - method: POST
+    path: /v0/routines/{routineId}/event-upgrade/dismiss
+    operation_id: dismissRoutineEventUpgrade
+    domain: routine
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human UI workflow for permanently dismissing a Schedule-to-Event upgrade card.
+  - method: POST
+    path: /v0/routines/{routineId}/event-upgrade/rollback
+    operation_id: rollbackRoutineEventUpgrade
+    domain: routine
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human one-click UI rollback workflow restoring an upgraded Automation to its previous polling schedule.
   - method: GET
     path: /v0/session
     operation_id: getSession

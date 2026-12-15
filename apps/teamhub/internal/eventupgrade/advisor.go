@@ -18,6 +18,7 @@ import (
 // ReasonCode is the structured machine-readable reason why an upgrade is advised.
 type ReasonCode string
 
+// Structured ReasonCode values emitted by the Schedule-to-Event upgrade advisor.
 const (
 	ReasonGitHubPRPolling        ReasonCode = "github_pr_polling"
 	ReasonGitHubCIPolling        ReasonCode = "github_ci_polling"
@@ -30,6 +31,7 @@ const (
 // SourceKind classifies the connected external source behind a suggestion.
 type SourceKind string
 
+// Structured SourceKind values identifying the matched external event source.
 const (
 	SourceKindGitHub  SourceKind = "github"
 	SourceKindLinear  SourceKind = "linear"
