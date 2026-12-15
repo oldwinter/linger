@@ -13,6 +13,7 @@ import { useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
@@ -179,25 +180,25 @@ export function TeachTaskDraftEditor({
             />
           </label>
 
-          <label className="flex flex-col gap-1 text-xs">
+          <div className="flex flex-col gap-1 text-xs">
             <span className="font-medium text-foreground">
               {t(m.draftTargetAgentLabel)}
             </span>
-            <select
-              className="h-9 rounded-lg border border-border bg-background px-2.5 text-sm text-foreground outline-none focus:border-ring"
-              data-testid="teach-task-target-agent"
-              onChange={(event) =>
-                patchDraft({ targetAgentActorId: event.target.value })
+            <Select
+              aria-label={t(m.draftTargetAgentLabel)}
+              className="h-9 w-full text-sm font-normal"
+              onValueChange={(nextValue) =>
+                patchDraft({ targetAgentActorId: nextValue })
               }
               value={draft.targetAgentActorId}
             >
               {agents.map((agent) => (
-                <option key={agent.actor.id} value={agent.actor.id}>
+                <SelectItem key={agent.actor.id} value={agent.actor.id}>
                   {agent.actor.display_name}
-                </option>
+                </SelectItem>
               ))}
-            </select>
-          </label>
+            </Select>
+          </div>
         </div>
 
         <label className="flex flex-col gap-1 text-xs">

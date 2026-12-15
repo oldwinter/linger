@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -243,22 +244,48 @@ export function TeachTaskBrowserSandbox({
             />
           </label>
 
-          <label className="flex flex-col gap-1 text-xs">
+          <div className="flex flex-col gap-1 text-xs">
             <span className="font-medium text-foreground">
               {t(m.sandboxFilterLabel)}
             </span>
-            <select
-              className="h-8 rounded-md border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-ring"
-              data-testid="teach-task-demo-range"
-              name="report_range"
-              onChange={(event) => setRangeValue(event.target.value)}
+            <Select
+              aria-label={t(m.sandboxFilterLabel)}
+              className="h-8 w-full text-xs font-normal"
+              onValueChange={(nextValue) => {
+                setRangeValue(nextValue);
+                if (isRecording) {
+                  onStepCaptured({
+                    kind: "select",
+                    source: "browser_dom",
+                    appName: "Isolated Browser",
+                    windowTitle: t(m.sandboxTitle),
+                    url: currentUrl,
+                    targetLabel: t(m.sandboxFilterLabel),
+                    targetRole: "combobox",
+                    targetSelectorHint: 'select[name="report_range"]',
+                    fieldName: "report_range",
+                    rawValue:
+                      nextValue === "today"
+                        ? t(m.sandboxFilterOptionToday)
+                        : nextValue === "week"
+                          ? t(m.sandboxFilterOptionWeek)
+                          : t(m.sandboxFilterOptionMonth),
+                  });
+                }
+              }}
               value={rangeValue}
             >
-              <option value="today">{t(m.sandboxFilterOptionToday)}</option>
-              <option value="week">{t(m.sandboxFilterOptionWeek)}</option>
-              <option value="month">{t(m.sandboxFilterOptionMonth)}</option>
-            </select>
-          </label>
+              <SelectItem value="today">
+                {t(m.sandboxFilterOptionToday)}
+              </SelectItem>
+              <SelectItem value="week">
+                {t(m.sandboxFilterOptionWeek)}
+              </SelectItem>
+              <SelectItem value="month">
+                {t(m.sandboxFilterOptionMonth)}
+              </SelectItem>
+            </Select>
+          </div>
 
           <label className="flex flex-col gap-1 text-xs sm:col-span-2">
             <span className="font-medium text-foreground">
