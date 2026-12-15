@@ -7,9 +7,9 @@ import (
 )
 
 func TestIMChannelMultiProviderAndTelegramMigration(t *testing.T) {
-	raw, err := os.ReadFile("01008_im_channel_multi_provider_and_telegram.sql")
+	raw, err := os.ReadFile("01009_im_channel_multi_provider_and_telegram.sql")
 	if err != nil {
-		t.Fatalf("read 01008_im_channel_multi_provider_and_telegram.sql: %v", err)
+		t.Fatalf("read 01009_im_channel_multi_provider_and_telegram.sql: %v", err)
 	}
 	sql := string(raw)
 	upPart, downPart, ok := strings.Cut(sql, "-- +goose Down")
@@ -30,6 +30,7 @@ func TestIMChannelMultiProviderAndTelegramMigration(t *testing.T) {
 		"ADD COLUMN pairing_expires_at timestamp with time zone",
 		"ADD COLUMN pairing_failed_attempts integer NOT NULL DEFAULT 0",
 		"ADD COLUMN pairing_locked_at timestamp with time zone",
+		"ADD COLUMN outbound_room_epoch bigint NOT NULL DEFAULT 0",
 		"CREATE UNIQUE INDEX idx_im_channel_bindings_active_provider_bot",
 		"WHERE enabled = true AND btrim(COALESCE(config_json->>'bot_id', '')) <> ''",
 		"CREATE TABLE im_channel_pending_revokes",
@@ -42,6 +43,7 @@ func TestIMChannelMultiProviderAndTelegramMigration(t *testing.T) {
 	for _, needle := range []string{
 		"DROP TABLE IF EXISTS im_channel_pending_revokes",
 		"DROP INDEX IF EXISTS idx_im_channel_bindings_active_provider_bot",
+		"DROP COLUMN IF EXISTS outbound_room_epoch",
 		"DROP COLUMN IF EXISTS pairing_locked_at",
 		"DROP COLUMN IF EXISTS pairing_failed_attempts",
 		"DROP COLUMN IF EXISTS pairing_expires_at",

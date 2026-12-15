@@ -35,7 +35,9 @@ ALTER TABLE im_channel_bindings
   ADD COLUMN pairing_expires_at timestamp with time zone,
   ADD COLUMN pairing_failed_attempts integer NOT NULL DEFAULT 0
     CHECK (pairing_failed_attempts >= 0),
-  ADD COLUMN pairing_locked_at timestamp with time zone;
+  ADD COLUMN pairing_locked_at timestamp with time zone,
+  ADD COLUMN outbound_room_epoch bigint NOT NULL DEFAULT 0
+    CHECK (outbound_room_epoch >= 0);
 
 -- Enforce exclusive ownership of one verified bot_id per provider across active
 -- bindings so different tenants or accounts cannot launch concurrent getUpdates
@@ -77,6 +79,7 @@ DROP INDEX IF EXISTS idx_im_channel_bindings_active_provider_bot;
 -- multi-provider bindings or Channel Rooms do not block rollback while new
 -- non-WeChat/iMessage writes remain disallowed.
 ALTER TABLE im_channel_bindings
+  DROP COLUMN IF EXISTS outbound_room_epoch,
   DROP COLUMN IF EXISTS pairing_locked_at,
   DROP COLUMN IF EXISTS pairing_failed_attempts,
   DROP COLUMN IF EXISTS pairing_expires_at,

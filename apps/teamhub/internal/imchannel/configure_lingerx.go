@@ -288,11 +288,6 @@ func (s *Service) ConfigureProvider(
 		return PairingChallengeResult{}, drainErr
 	}
 
-	prevBinding, prevErr := s.getBindingForActor(ctx, tenantID, humanActorID, provider)
-	if prevErr != nil && !errors.Is(prevErr, ErrNotFound) {
-		return PairingChallengeResult{}, prevErr
-	}
-
 	newBindingID := idgen.New("imc")
 	code, err := GenerateOwnerPairingCode()
 	if err != nil {
@@ -301,18 +296,24 @@ func (s *Service) ConfigureProvider(
 	expiresAt := s.now().UTC().Add(ownerPairingCodeTTL)
 	codeHash := HashOwnerPairingCode(newBindingID, code)
 
-	row, err := s.store.UpsertConfiguredIMChannelBinding(ctx, store.UpsertConfiguredIMChannelBindingParams{
-		ID:                newBindingID,
-		TenantID:          tenantID,
-		AccountID:         accountID,
-		HumanActorID:      humanActorID,
-		Provider:          provider,
-		SealedCredentials: sealed,
-		ConfigJson:        rawCfg,
-		OutboundRoomID:    nullableText(roomID),
-		OutboundRoomSeq:   latestSeq,
-		PairingCodeHash:   codeHash,
-		PairingExpiresAt:  pgtype.Timestamptz{Time: expiresAt, Valid: true},
+	var row store.ImChannelBinding
+	scope := actorScope(tenantID, humanActorID, provider)
+	err = s.withActorProviderTx(ctx, scope, func(q Store) error {
+		var txErr error
+		row, txErr = q.UpsertConfiguredIMChannelBinding(ctx, store.UpsertConfiguredIMChannelBindingParams{
+			ID:                newBindingID,
+			TenantID:          tenantID,
+			AccountID:         accountID,
+			HumanActorID:      humanActorID,
+			Provider:          provider,
+			SealedCredentials: sealed,
+			ConfigJson:        rawCfg,
+			OutboundRoomID:    nullableText(roomID),
+			OutboundRoomSeq:   latestSeq,
+			PairingCodeHash:   codeHash,
+			PairingExpiresAt:  pgtype.Timestamptz{Time: expiresAt, Valid: true},
+		})
+		return txErr
 	})
 	if err != nil {
 		if isActiveBotUniqueViolation(err) {
@@ -325,11 +326,7 @@ func (s *Service) ConfigureProvider(
 	} else {
 		s.invalidateWatchedRooms()
 	}
-	var oldID string
-	if prevErr == nil {
-		oldID = prevBinding.ID
-	}
-	revokeErr := s.recordAndDrainReplacedBindingRevoke(ctx, tenantID, humanActorID, provider, oldID, row.ID, "reconfigured")
+	_, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
 	s.reconcileBestEffort(ctx)
 	res := PairingChallengeResult{
 		Binding:          s.bindingFromRow(row),
@@ -376,15 +373,21 @@ func (s *Service) RefreshPairingCode(
 	expiresAt := s.now().UTC().Add(ownerPairingCodeTTL)
 	codeHash := HashOwnerPairingCode(newBindingID, code)
 
-	row, err := s.store.IssueIMChannelPairingChallenge(ctx, store.IssueIMChannelPairingChallengeParams{
-		NewID:            newBindingID,
-		OutboundRoomID:   nullableText(roomID),
-		OutboundRoomSeq:  latestSeq,
-		PairingCodeHash:  codeHash,
-		PairingExpiresAt: pgtype.Timestamptz{Time: expiresAt, Valid: true},
-		TenantID:         tenantID,
-		HumanActorID:     humanActorID,
-		Provider:         provider,
+	var row store.ImChannelBinding
+	scope := actorScope(tenantID, humanActorID, provider)
+	err = s.withActorProviderTx(ctx, scope, func(q Store) error {
+		var txErr error
+		row, txErr = q.IssueIMChannelPairingChallenge(ctx, store.IssueIMChannelPairingChallengeParams{
+			NewID:            newBindingID,
+			OutboundRoomID:   nullableText(roomID),
+			OutboundRoomSeq:  latestSeq,
+			PairingCodeHash:  codeHash,
+			PairingExpiresAt: pgtype.Timestamptz{Time: expiresAt, Valid: true},
+			TenantID:         tenantID,
+			HumanActorID:     humanActorID,
+			Provider:         provider,
+		})
+		return txErr
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PairingChallengeResult{}, ErrNotFound
@@ -400,7 +403,7 @@ func (s *Service) RefreshPairingCode(
 	} else {
 		s.invalidateWatchedRooms()
 	}
-	revokeErr := s.recordAndDrainReplacedBindingRevoke(ctx, tenantID, humanActorID, provider, existing.ID, row.ID, "repaired")
+	_, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
 	s.reconcileBestEffort(ctx)
 	res := PairingChallengeResult{
 		Binding:          s.bindingFromRow(row),

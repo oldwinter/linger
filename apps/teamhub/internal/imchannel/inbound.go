@@ -3,6 +3,7 @@ package imchannel
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -383,6 +384,16 @@ func (s *Service) DecideCard(ctx context.Context, bindingID, decisionID, senderE
 	if err != nil {
 		return err
 	}
+	return s.submitGuardedDecision(ctx, binding, roomID, decisionID, expected, sender, true, cmd)
+}
+
+func (s *Service) submitGuardedDecision(
+	ctx context.Context,
+	binding store.ImChannelBinding,
+	roomID, decisionID, expectedSender, sender string,
+	verifySender bool,
+	cmd typedcard.DecisionAnswerCommand,
+) error {
 	state, err := s.store.GetIMChannelDecisionState(ctx, decisionID)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && state.RoomID != roomID) {
 		return ErrNotFound
@@ -401,12 +412,11 @@ func (s *Service) DecideCard(ctx context.Context, bindingID, decisionID, senderE
 		if !locked.Enabled || locked.ID != binding.ID || locked.AccountID != binding.AccountID {
 			return ErrNotFound
 		}
-		lockedExpected := expectedRemoteUserID(locked)
-		if lockedExpected == "" || sender != lockedExpected {
-			return ErrForbidden
-		}
-		if lockedExpected != expected {
-			return ErrForbidden
+		if verifySender {
+			lockedExpected := strings.TrimSpace(expectedRemoteUserID(locked))
+			if lockedExpected == "" || subtle.ConstantTimeCompare([]byte(lockedExpected), []byte(sender)) != 1 || lockedExpected != expectedSender {
+				return ErrForbidden
+			}
 		}
 		txState, stateErr := q.GetIMChannelDecisionState(txCtx, decisionID)
 		if errors.Is(stateErr, pgx.ErrNoRows) || (stateErr == nil && txState.RoomID != roomID) {
@@ -427,24 +437,15 @@ func (s *Service) DecideCard(ctx context.Context, bindingID, decisionID, senderE
 	}
 	switch {
 	case err == nil:
-		_ = s.store.ClearIMChannelPendingCardByDecision(ctx, store.ClearIMChannelPendingCardByDecisionParams{
-			ID:         binding.ID,
-			DecisionID: decisionID,
-		})
+		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
 		return nil
 	case errors.Is(err, ErrForbidden), errors.Is(err, ErrNotFound), errors.Is(err, ErrInvalid):
 		return err
-	case errors.Is(err, typedcard.ErrConflict):
-		_ = s.store.ClearIMChannelPendingCardByDecision(ctx, store.ClearIMChannelPendingCardByDecisionParams{
-			ID:         binding.ID,
-			DecisionID: decisionID,
-		})
+	case errors.Is(err, typedcard.ErrConflict), errors.Is(err, typedcard.ErrPayloadDigestMismatch):
+		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
 		return ErrDecisionConflict
 	case errors.Is(err, typedcard.ErrNotFound):
-		_ = s.store.ClearIMChannelPendingCardByDecision(ctx, store.ClearIMChannelPendingCardByDecisionParams{
-			ID:         binding.ID,
-			DecisionID: decisionID,
-		})
+		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
 		return ErrNotFound
 	case errors.Is(err, typedcard.ErrForbidden):
 		return ErrForbidden

@@ -45,7 +45,8 @@ RETURNING id, tenant_id, account_id, human_actor_id, provider, enabled,
           outbound_room_id, outbound_room_seq, pending_card_json,
           runtime_status, runtime_error_code, cooldown_until,
           last_inbound_at, last_outbound_at, created_at, updated_at,
-          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
+          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at,
+          outbound_room_epoch
 `
 
 type ClaimIMChannelPairingChallengeParams struct {
@@ -91,6 +92,7 @@ func (q *Queries) ClaimIMChannelPairingChallenge(ctx context.Context, arg ClaimI
 		&i.PairingExpiresAt,
 		&i.PairingFailedAttempts,
 		&i.PairingLockedAt,
+		&i.OutboundRoomEpoch,
 	)
 	return i, err
 }
@@ -101,7 +103,8 @@ SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
        outbound_room_id, outbound_room_seq, pending_card_json,
        runtime_status, runtime_error_code, cooldown_until,
        last_inbound_at, last_outbound_at, created_at, updated_at,
-       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
+       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at,
+       outbound_room_epoch
 FROM im_channel_bindings
 WHERE id = $1::text
 FOR UPDATE
@@ -134,6 +137,7 @@ func (q *Queries) GetIMChannelBindingByIDForUpdate(ctx context.Context, id strin
 		&i.PairingExpiresAt,
 		&i.PairingFailedAttempts,
 		&i.PairingLockedAt,
+		&i.OutboundRoomEpoch,
 	)
 	return i, err
 }
@@ -172,6 +176,28 @@ func (q *Queries) HasActiveIMChannelBindingForBot(ctx context.Context, arg HasAc
 }
 
 const issueIMChannelPairingChallenge = `-- name: IssueIMChannelPairingChallenge :one
+WITH locked AS (
+    SELECT id AS prev_id,
+           tenant_id AS prev_tenant_id,
+           human_actor_id AS prev_human_actor_id,
+           provider AS prev_provider
+    FROM im_channel_bindings
+    WHERE tenant_id = $6::text
+      AND human_actor_id = $7::text
+      AND provider = $8::text
+    FOR UPDATE
+),
+recorded AS (
+    INSERT INTO im_channel_pending_revokes (
+        binding_id, tenant_id, human_actor_id, provider, reason
+    )
+    SELECT prev_id, prev_tenant_id, prev_human_actor_id, prev_provider, 'repaired'
+    FROM locked
+    WHERE prev_id <> $1::text
+    ON CONFLICT (binding_id) DO UPDATE
+        SET reason = EXCLUDED.reason
+    RETURNING binding_id
+)
 UPDATE im_channel_bindings
 SET id = $1::text,
     enabled = true,
@@ -179,6 +205,7 @@ SET id = $1::text,
     adapter_state_json = '{}'::jsonb,
     outbound_room_id = $2::text,
     outbound_room_seq = $3::bigint,
+    outbound_room_epoch = 0,
     pending_card_json = NULL,
     runtime_status = 'starting',
     runtime_error_code = NULL,
@@ -188,15 +215,20 @@ SET id = $1::text,
     pairing_failed_attempts = 0,
     pairing_locked_at = NULL,
     updated_at = now()
-WHERE tenant_id = $6::text
-  AND human_actor_id = $7::text
-  AND provider = $8::text
-RETURNING id, tenant_id, account_id, human_actor_id, provider, enabled,
-          sealed_credentials, config_json, adapter_state_json,
-          outbound_room_id, outbound_room_seq, pending_card_json,
-          runtime_status, runtime_error_code, cooldown_until,
-          last_inbound_at, last_outbound_at, created_at, updated_at,
-          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
+FROM locked
+WHERE im_channel_bindings.tenant_id = locked.prev_tenant_id
+  AND im_channel_bindings.human_actor_id = locked.prev_human_actor_id
+  AND im_channel_bindings.provider = locked.prev_provider
+  AND im_channel_bindings.id = locked.prev_id
+RETURNING im_channel_bindings.id, im_channel_bindings.tenant_id, im_channel_bindings.account_id,
+          im_channel_bindings.human_actor_id, im_channel_bindings.provider, im_channel_bindings.enabled,
+          im_channel_bindings.sealed_credentials, im_channel_bindings.config_json, im_channel_bindings.adapter_state_json,
+          im_channel_bindings.outbound_room_id, im_channel_bindings.outbound_room_seq,
+          im_channel_bindings.pending_card_json, im_channel_bindings.runtime_status, im_channel_bindings.runtime_error_code,
+          im_channel_bindings.cooldown_until, im_channel_bindings.last_inbound_at, im_channel_bindings.last_outbound_at,
+          im_channel_bindings.created_at, im_channel_bindings.updated_at, im_channel_bindings.pairing_code_hash,
+          im_channel_bindings.pairing_expires_at, im_channel_bindings.pairing_failed_attempts, im_channel_bindings.pairing_locked_at,
+          im_channel_bindings.outbound_room_epoch
 `
 
 type IssueIMChannelPairingChallengeParams struct {
@@ -246,6 +278,7 @@ func (q *Queries) IssueIMChannelPairingChallenge(ctx context.Context, arg IssueI
 		&i.PairingExpiresAt,
 		&i.PairingFailedAttempts,
 		&i.PairingLockedAt,
+		&i.OutboundRoomEpoch,
 	)
 	return i, err
 }
@@ -290,10 +323,31 @@ func (q *Queries) RecordIMChannelPairingFailedAttempt(ctx context.Context, arg R
 
 const upsertConfiguredIMChannelBinding = `-- name: UpsertConfiguredIMChannelBinding :one
 
+WITH existing AS (
+    SELECT id AS prev_id,
+           tenant_id AS prev_tenant_id,
+           human_actor_id AS prev_human_actor_id,
+           provider AS prev_provider
+    FROM im_channel_bindings
+    WHERE tenant_id = $2::text
+      AND human_actor_id = $4::text
+      AND provider = $5::text
+),
+recorded AS (
+    INSERT INTO im_channel_pending_revokes (
+        binding_id, tenant_id, human_actor_id, provider, reason
+    )
+    SELECT prev_id, prev_tenant_id, prev_human_actor_id, prev_provider, 'reconfigured'
+    FROM existing
+    WHERE prev_id <> $1::text
+    ON CONFLICT (binding_id) DO UPDATE
+        SET reason = EXCLUDED.reason
+    RETURNING binding_id
+)
 INSERT INTO im_channel_bindings (
     id, tenant_id, account_id, human_actor_id, provider, enabled,
     sealed_credentials, config_json, adapter_state_json,
-    outbound_room_id, outbound_room_seq, pending_card_json,
+    outbound_room_id, outbound_room_seq, outbound_room_epoch, pending_card_json,
     runtime_status, runtime_error_code, cooldown_until,
     pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
 )
@@ -309,6 +363,7 @@ VALUES (
     '{}'::jsonb,
     $8::text,
     $9::bigint,
+    0,
     NULL,
     'starting',
     NULL,
@@ -327,6 +382,7 @@ ON CONFLICT (tenant_id, human_actor_id, provider) DO UPDATE SET
     adapter_state_json = '{}'::jsonb,
     outbound_room_id = EXCLUDED.outbound_room_id,
     outbound_room_seq = EXCLUDED.outbound_room_seq,
+    outbound_room_epoch = 0,
     pending_card_json = NULL,
     runtime_status = 'starting',
     runtime_error_code = NULL,
@@ -343,7 +399,8 @@ RETURNING id, tenant_id, account_id, human_actor_id, provider, enabled,
           outbound_room_id, outbound_room_seq, pending_card_json,
           runtime_status, runtime_error_code, cooldown_until,
           last_inbound_at, last_outbound_at, created_at, updated_at,
-          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
+          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at,
+          outbound_room_epoch
 `
 
 type UpsertConfiguredIMChannelBindingParams struct {
@@ -401,6 +458,7 @@ func (q *Queries) UpsertConfiguredIMChannelBinding(ctx context.Context, arg Upse
 		&i.PairingExpiresAt,
 		&i.PairingFailedAttempts,
 		&i.PairingLockedAt,
+		&i.OutboundRoomEpoch,
 	)
 	return i, err
 }

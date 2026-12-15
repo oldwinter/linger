@@ -5551,12 +5551,15 @@ type InternalIMChannelBinding struct {
 	HumanActorId Id `json:"human_actor_id"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id              Id                      `json:"id"`
-	OutboundRoomId  *string                 `json:"outbound_room_id,omitempty"`
-	OutboundRoomSeq int64                   `json:"outbound_room_seq"`
-	PairingActive   *bool                   `json:"pairing_active,omitempty"`
-	PairingLocked   *bool                   `json:"pairing_locked,omitempty"`
-	PendingCard     *map[string]interface{} `json:"pending_card,omitempty"`
+	Id Id `json:"id"`
+
+	// OutboundRoomEpoch Monotonically increasing binding-level room transition epoch used for cross-room CAS.
+	OutboundRoomEpoch *int64                  `json:"outbound_room_epoch,omitempty"`
+	OutboundRoomId    *string                 `json:"outbound_room_id,omitempty"`
+	OutboundRoomSeq   int64                   `json:"outbound_room_seq"`
+	PairingActive     *bool                   `json:"pairing_active,omitempty"`
+	PairingLocked     *bool                   `json:"pairing_locked,omitempty"`
+	PendingCard       *map[string]interface{} `json:"pending_card,omitempty"`
 
 	// Provider Network IM channel provider identifier.
 	Provider         IMChannelProvider `json:"provider"`
@@ -5711,11 +5714,17 @@ type InternalIMChannelStatusReport struct {
 	ClearPendingCardDecisionId *string `json:"clear_pending_card_decision_id,omitempty"`
 
 	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
-	CooldownUntil    *Timestamp              `json:"cooldown_until,omitempty"`
-	OutboundRoomId   *string                 `json:"outbound_room_id,omitempty"`
-	OutboundRoomSeq  *int64                  `json:"outbound_room_seq,omitempty"`
-	PendingCard      *map[string]interface{} `json:"pending_card,omitempty"`
-	RuntimeErrorCode *string                 `json:"runtime_error_code,omitempty"`
+	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
+
+	// ExpectedOutboundRoomEpoch Expected binding-level outbound_room_epoch for monotonic cross-room CAS.
+	ExpectedOutboundRoomEpoch *int64 `json:"expected_outbound_room_epoch,omitempty"`
+
+	// ExpectedOutboundRoomId Expected currently persisted outbound_room_id (empty string when none) required to authorize a cross-room switch.
+	ExpectedOutboundRoomId *string                 `json:"expected_outbound_room_id,omitempty"`
+	OutboundRoomId         *string                 `json:"outbound_room_id,omitempty"`
+	OutboundRoomSeq        *int64                  `json:"outbound_room_seq,omitempty"`
+	PendingCard            *map[string]interface{} `json:"pending_card,omitempty"`
+	RuntimeErrorCode       *string                 `json:"runtime_error_code,omitempty"`
 
 	// RuntimeStatus Live operational state of one IM channel binding.
 	RuntimeStatus *IMChannelRuntimeStatus `json:"runtime_status,omitempty"`

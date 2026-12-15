@@ -3,10 +3,8 @@ package imchannel
 import (
 	"context"
 	"crypto/subtle"
-	"errors"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
@@ -71,67 +69,16 @@ func (s *Service) DecideCardVerified(ctx context.Context, bindingID, decisionID 
 	if err != nil {
 		return err
 	}
-	state, err := s.store.GetIMChannelDecisionState(ctx, decisionID)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && state.RoomID != roomID) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-
-	txGuard := func(txCtx context.Context, q txBindingStore) error {
-		locked, lockErr := q.GetIMChannelBindingByIDForUpdate(txCtx, binding.ID)
-		if errors.Is(lockErr, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if lockErr != nil {
-			return lockErr
-		}
-		if !locked.Enabled || locked.ID != binding.ID || locked.AccountID != binding.AccountID {
-			return ErrNotFound
-		}
-		if isEmojiReaction || sender != "" {
-			lockedExpected := strings.TrimSpace(expectedRemoteUserID(locked))
-			if lockedExpected == "" || subtle.ConstantTimeCompare([]byte(lockedExpected), []byte(sender)) != 1 || lockedExpected != expected {
-				return ErrForbidden
-			}
-		}
-		txState, stateErr := q.GetIMChannelDecisionState(txCtx, decisionID)
-		if errors.Is(stateErr, pgx.ErrNoRows) || (stateErr == nil && txState.RoomID != roomID) {
-			return ErrNotFound
-		}
-		return stateErr
-	}
-
-	switch d := s.decisions.(type) {
-	case guardedDecisions:
-		_, err = d.DecideDecisionWithTxGuard(ctx, binding.AccountID, decisionID, input.Command, func(txCtx context.Context, queries *store.Queries) error {
-			return txGuard(txCtx, queries)
-		})
-	case txStoreGuardedDecisions:
-		_, err = d.DecideDecisionWithTxStoreGuard(ctx, binding.AccountID, decisionID, input.Command, txGuard)
-	default:
-		_, err = s.decisions.DecideDecision(ctx, binding.AccountID, decisionID, input.Command)
-	}
-	switch {
-	case err == nil:
-		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
-		return nil
-	case errors.Is(err, ErrForbidden), errors.Is(err, ErrNotFound), errors.Is(err, ErrInvalid):
-		return err
-	case errors.Is(err, typedcard.ErrConflict), errors.Is(err, typedcard.ErrPayloadDigestMismatch):
-		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
-		return ErrDecisionConflict
-	case errors.Is(err, typedcard.ErrNotFound):
-		s.clearDecisionPendingCard(ctx, binding.ID, decisionID)
-		return ErrNotFound
-	case errors.Is(err, typedcard.ErrForbidden):
-		return ErrForbidden
-	case errors.Is(err, typedcard.ErrInvalid):
-		return ErrInvalid
-	default:
-		return err
-	}
+	return s.submitGuardedDecision(
+		ctx,
+		binding,
+		roomID,
+		decisionID,
+		expected,
+		sender,
+		isEmojiReaction || sender != "",
+		input.Command,
+	)
 }
 
 func (s *Service) clearDecisionPendingCard(ctx context.Context, bindingID, decisionID string) {

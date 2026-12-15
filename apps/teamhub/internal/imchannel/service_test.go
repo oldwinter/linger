@@ -58,6 +58,8 @@ func newFakeStore() *fakeStore {
 }
 
 func (f *fakeStore) ListIMChannelBindingsForActor(_ context.Context, arg store.ListIMChannelBindingsForActorParams) ([]store.ImChannelBinding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []store.ImChannelBinding
 	for _, b := range f.bindings {
 		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID {
@@ -68,6 +70,8 @@ func (f *fakeStore) ListIMChannelBindingsForActor(_ context.Context, arg store.L
 }
 
 func (f *fakeStore) GetIMChannelBindingForActor(_ context.Context, arg store.GetIMChannelBindingForActorParams) (store.ImChannelBinding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, b := range f.bindings {
 		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
 			return b, nil
@@ -77,6 +81,8 @@ func (f *fakeStore) GetIMChannelBindingForActor(_ context.Context, arg store.Get
 }
 
 func (f *fakeStore) GetIMChannelBindingByID(_ context.Context, id string) (store.ImChannelBinding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	b, ok := f.bindings[id]
 	if !ok {
 		return store.ImChannelBinding{}, pgx.ErrNoRows
@@ -107,6 +113,7 @@ func (f *fakeStore) ListEnabledIMChannelBindings(_ context.Context) ([]store.Lis
 			AdapterStateJson:      b.AdapterStateJson,
 			OutboundRoomID:        b.OutboundRoomID,
 			OutboundRoomSeq:       b.OutboundRoomSeq,
+			OutboundRoomEpoch:     b.OutboundRoomEpoch,
 			PendingCardJson:       b.PendingCardJson,
 			RuntimeStatus:         b.RuntimeStatus,
 			RuntimeErrorCode:      b.RuntimeErrorCode,
@@ -178,10 +185,29 @@ func (f *fakeStore) IsDocumentBoundToRoom(_ context.Context, arg store.IsDocumen
 	return f.roomDocuments[arg.RoomID+":"+arg.DocumentID], nil
 }
 
+func (f *fakeStore) recordPendingRevokeLocked(b store.ImChannelBinding, reason string) {
+	if f.pendingRevokes == nil {
+		f.pendingRevokes = map[string]store.ImChannelPendingRevoke{}
+	}
+	f.pendingRevokes[b.ID] = store.ImChannelPendingRevoke{
+		BindingID:    b.ID,
+		TenantID:     b.TenantID,
+		HumanActorID: b.HumanActorID,
+		Provider:     b.Provider,
+		Reason:       reason,
+		CreatedAt:    pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+	}
+}
+
 func (f *fakeStore) UpsertIMChannelBinding(_ context.Context, arg store.UpsertIMChannelBindingParams) (store.ImChannelBinding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 	for id, b := range f.bindings {
 		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
+			if id != arg.ID {
+				f.recordPendingRevokeLocked(b, "repaired")
+			}
 			delete(f.bindings, id)
 			b.ID = arg.ID
 			b.AccountID = arg.AccountID
@@ -191,6 +217,7 @@ func (f *fakeStore) UpsertIMChannelBinding(_ context.Context, arg store.UpsertIM
 			b.AdapterStateJson = []byte("{}")
 			b.OutboundRoomID = arg.OutboundRoomID
 			b.OutboundRoomSeq = arg.OutboundRoomSeq
+			b.OutboundRoomEpoch = 0
 			b.PendingCardJson = nil
 			b.RuntimeStatus = "starting"
 			b.RuntimeErrorCode = pgtype.Text{}
@@ -214,6 +241,7 @@ func (f *fakeStore) UpsertIMChannelBinding(_ context.Context, arg store.UpsertIM
 		AdapterStateJson:  []byte("{}"),
 		OutboundRoomID:    arg.OutboundRoomID,
 		OutboundRoomSeq:   arg.OutboundRoomSeq,
+		OutboundRoomEpoch: 0,
 		RuntimeStatus:     "starting",
 		CreatedAt:         now,
 		UpdatedAt:         now,
@@ -223,19 +251,27 @@ func (f *fakeStore) UpsertIMChannelBinding(_ context.Context, arg store.UpsertIM
 }
 
 func (f *fakeStore) SetIMChannelBindingEnabled(_ context.Context, arg store.SetIMChannelBindingEnabledParams) (store.ImChannelBinding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for id, b := range f.bindings {
 		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
 			if b.ID != arg.ExpectedID || b.Enabled == arg.Enabled {
 				return store.ImChannelBinding{}, pgx.ErrNoRows
 			}
+			rotated := !b.Enabled && arg.Enabled && arg.NewID.Valid && strings.TrimSpace(arg.NewID.String) != "" && id != arg.NewID.String
+			if !arg.Enabled {
+				f.recordPendingRevokeLocked(b, "disabled")
+			} else if rotated {
+				f.recordPendingRevokeLocked(b, "rotated")
+			}
 			delete(f.bindings, id)
-			rotated := !b.Enabled && arg.Enabled && arg.NewID.Valid && strings.TrimSpace(arg.NewID.String) != ""
 			if rotated {
 				b.ID = arg.NewID.String
 			}
 			b.Enabled = arg.Enabled
 			b.OutboundRoomID = arg.OutboundRoomID
 			b.OutboundRoomSeq = arg.OutboundRoomSeq
+			b.OutboundRoomEpoch = 0
 			b.PendingCardJson = nil
 			if !arg.Enabled || rotated {
 				b.PairingCodeHash = pgtype.Text{}
@@ -260,6 +296,8 @@ func (f *fakeStore) GetIMChannelBindingByIDForUpdate(ctx context.Context, id str
 }
 
 func (f *fakeStore) HasActiveIMChannelBindingForBot(_ context.Context, arg store.HasActiveIMChannelBindingForBotParams) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	wantBot := strings.TrimSpace(arg.BotID)
 	if wantBot == "" {
 		return false, nil
@@ -279,6 +317,8 @@ func (f *fakeStore) HasActiveIMChannelBindingForBot(_ context.Context, arg store
 }
 
 func (f *fakeStore) MergeIMChannelAdapterState(_ context.Context, arg store.MergeIMChannelAdapterStateParams) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.mergeStateCalls++
 	if f.mergeStateErr != nil {
 		return f.mergeStateErr
@@ -293,9 +333,14 @@ func (f *fakeStore) MergeIMChannelAdapterState(_ context.Context, arg store.Merg
 }
 
 func (f *fakeStore) UpsertConfiguredIMChannelBinding(_ context.Context, arg store.UpsertConfiguredIMChannelBindingParams) (store.ImChannelBinding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 	for id, b := range f.bindings {
 		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
+			if id != arg.ID {
+				f.recordPendingRevokeLocked(b, "reconfigured")
+			}
 			delete(f.bindings, id)
 			break
 		}
@@ -312,6 +357,7 @@ func (f *fakeStore) UpsertConfiguredIMChannelBinding(_ context.Context, arg stor
 		AdapterStateJson:      []byte("{}"),
 		OutboundRoomID:        arg.OutboundRoomID,
 		OutboundRoomSeq:       arg.OutboundRoomSeq,
+		OutboundRoomEpoch:     0,
 		RuntimeStatus:         "starting",
 		PairingCodeHash:       pgtype.Text{String: arg.PairingCodeHash, Valid: arg.PairingCodeHash != ""},
 		PairingExpiresAt:      arg.PairingExpiresAt,
@@ -325,8 +371,13 @@ func (f *fakeStore) UpsertConfiguredIMChannelBinding(_ context.Context, arg stor
 }
 
 func (f *fakeStore) IssueIMChannelPairingChallenge(_ context.Context, arg store.IssueIMChannelPairingChallengeParams) (store.ImChannelBinding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for id, b := range f.bindings {
 		if b.TenantID == arg.TenantID && b.HumanActorID == arg.HumanActorID && b.Provider == arg.Provider {
+			if id != arg.NewID {
+				f.recordPendingRevokeLocked(b, "repaired")
+			}
 			delete(f.bindings, id)
 			cfg := decodeObjectJSON(b.ConfigJson)
 			delete(cfg, "remote_user_id")
@@ -338,6 +389,7 @@ func (f *fakeStore) IssueIMChannelPairingChallenge(_ context.Context, arg store.
 			b.AdapterStateJson = []byte("{}")
 			b.OutboundRoomID = arg.OutboundRoomID
 			b.OutboundRoomSeq = arg.OutboundRoomSeq
+			b.OutboundRoomEpoch = 0
 			b.PendingCardJson = nil
 			b.RuntimeStatus = "starting"
 			b.RuntimeErrorCode = pgtype.Text{}
@@ -458,6 +510,7 @@ func (f *fakeStore) GetAnotherMeChat(_ context.Context, _ store.GetAnotherMeChat
 }
 
 type fakeCollab struct {
+	mu            sync.Mutex
 	channelRoom   string
 	openCalls     int
 	openErr       error
@@ -496,11 +549,14 @@ func (f *fakeCollab) CreateMessageWithTxStoreGuard(
 }
 
 func (f *fakeCollab) OpenAnotherMeChannel(_ context.Context, _, _ string, channel httpapi.RoomChannel) (collaboration.DirectRoom, error) {
+	f.mu.Lock()
 	f.openCalls++
-	if f.openErr != nil {
-		return collaboration.DirectRoom{}, f.openErr
-	}
+	openErr := f.openErr
 	roomID := f.channelRoom
+	f.mu.Unlock()
+	if openErr != nil {
+		return collaboration.DirectRoom{}, openErr
+	}
 	if roomID == "" {
 		roomID = "room_channel_" + string(channel)
 	}

@@ -85,6 +85,61 @@ function resolveCurrentCardRefPatch(
   return undefined;
 }
 
+function buildRoomCasFields(
+  runner: OutboundRunnerState,
+  targetRoomId: string | undefined,
+): {
+  readonly fields: {
+    readonly outbound_room_id?: string;
+    readonly expected_outbound_room_id?: string;
+    readonly expected_outbound_room_epoch?: number;
+  };
+  readonly switchingRoom: boolean;
+} {
+  if (!targetRoomId) {
+    return {
+      fields:
+        runner.outboundRoomEpoch !== undefined
+          ? { expected_outbound_room_epoch: runner.outboundRoomEpoch }
+          : {},
+      switchingRoom: false,
+    };
+  }
+  const switchingRoom =
+    runner.persistedOutboundRoomId !== undefined &&
+    runner.persistedOutboundRoomId !== targetRoomId &&
+    (!runner.roomId || runner.roomId === targetRoomId);
+  return {
+    fields: {
+      outbound_room_id: targetRoomId,
+      ...(switchingRoom
+        ? { expected_outbound_room_id: runner.persistedOutboundRoomId }
+        : {}),
+      ...(runner.outboundRoomEpoch !== undefined
+        ? { expected_outbound_room_epoch: runner.outboundRoomEpoch }
+        : {}),
+    },
+    switchingRoom,
+  };
+}
+
+function recordRoomCasSuccess(
+  runner: OutboundRunnerState,
+  targetRoomId: string | undefined,
+  switchingRoom: boolean,
+): void {
+  if (!targetRoomId) return;
+  if (runner.persistedOutboundRoomId !== targetRoomId) {
+    if (runner.outboundRoomEpoch !== undefined) {
+      runner.outboundRoomEpoch += 1;
+    }
+    runner.persistedOutboundRoomId = targetRoomId;
+  }
+  if (switchingRoom || !runner.roomId) {
+    runner.roomId = targetRoomId;
+  }
+}
+
 export async function handlePendingCardReply(
   runner: PendingCardReplyRunner,
   ctx: PendingCardReplyContext,
@@ -101,6 +156,14 @@ export async function handlePendingCardReply(
       ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
       : { handled: false, patchPersisted: false };
   }
+  const cardRoomId =
+    (runner.pendingCardTransition?.decisionId === card.decisionId
+      ? runner.pendingCardTransition.roomId
+      : undefined) ??
+    (runner.pendingQuestionDelivery?.decisionId === card.decisionId
+      ? runner.pendingQuestionDelivery.roomId
+      : undefined) ??
+    runner.roomId;
   if (expectedTarget && !matchesPendingCardTarget(card, expectedTarget)) {
     return { handled: false, patchPersisted: false, outcomeKind: "stale" };
   }
@@ -135,10 +198,15 @@ export async function handlePendingCardReply(
         if (runner.pendingCard?.decisionId === card.decisionId) {
           runner.pendingCard = undefined;
         }
-        await ctx.teamHub.reportStatus(runner.bindingId, {
+        const closeCas = buildRoomCasFields(runner, cardRoomId);
+        const closedSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+          ...closeCas.fields,
           clear_pending_card: true,
           clear_pending_card_decision_id: card.decisionId,
         });
+        if (closedSaved) {
+          recordRoomCasSuccess(runner, cardRoomId, closeCas.switchingRoom);
+        }
         // Fall through so stale multi-question cards never swallow real chat.
         return { handled: false, patchPersisted: false };
       }
@@ -169,6 +237,7 @@ export async function handlePendingCardReply(
         teamHub: ctx.teamHub,
         onBindingRevoked: ctx.onBindingRevoked,
       },
+      ...(cardRoomId ? { eventRoomId: cardRoomId } : {}),
     };
     const existingDelivery =
       runner.pendingQuestionDelivery &&
@@ -245,7 +314,11 @@ export async function handlePendingCardReply(
         ...(settledProgress ? { outbound_progress: settledProgress } : {}),
         ...(transitionForCard ? { pending_card_transition: null } : {}),
       };
+      const suspendRoomId =
+        settledProgress?.roomId ?? existingDelivery.roomId ?? cardRoomId;
+      const suspendCas = buildRoomCasFields(runner, suspendRoomId);
       const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+        ...suspendCas.fields,
         clear_pending_card: true,
         clear_pending_card_decision_id: card.decisionId,
         adapter_state_patch: suspendPatch,
@@ -255,6 +328,7 @@ export async function handlePendingCardReply(
           "Could not persist uncertain question delivery suspension",
         );
       }
+      recordRoomCasSuccess(runner, suspendRoomId, suspendCas.switchingRoom);
       if (settledProgress) {
         runner.outboundProgress = settledProgress;
       }
@@ -334,15 +408,23 @@ export async function handlePendingCardReply(
           runner.armedCardProgressKey.endsWith(cardArmedSuffix)),
       );
       // Atomic pre-Q2 durability barrier: whenever Q1 has not yet been durably
-      // persisted, atomically persist Q1 pending_card, Q1 active_card_ref,
-      // cardSent=true outbound progress, and the dispatching_question WAL
-      // marker BEFORE physically sending Q2.
+      // persisted, atomically confirm any cross-room switch via expected room/epoch
+      // CAS and persist Q1 pending_card, Q1 active_card_ref, cardSent=true
+      // outbound progress, and the dispatching_question WAL marker BEFORE
+      // physically sending Q2.
+      const walCas = buildRoomCasFields(runner, walRoomId);
       const walSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
-        ...(needsQ1Persistence
+        ...walCas.fields,
+        ...(walCas.switchingRoom
+          ? { outbound_room_seq: walRoomSeq ?? runner.outboundSeq }
+          : {}),
+        ...(needsQ1Persistence || walCas.switchingRoom
           ? { pending_card: card as unknown as Record<string, unknown> }
           : {}),
         adapter_state_patch: {
-          ...(needsQ1Persistence && q1RefPatch ? q1RefPatch : {}),
+          ...((needsQ1Persistence || walCas.switchingRoom) && q1RefPatch
+            ? q1RefPatch
+            : {}),
           ...(preQ2OutboundProgress
             ? { outbound_progress: preQ2OutboundProgress }
             : {}),
@@ -360,18 +442,23 @@ export async function handlePendingCardReply(
           "Could not persist Q1 state and dispatching_question marker before sending next question",
         );
       }
+      recordRoomCasSuccess(runner, walRoomId, walCas.switchingRoom);
       if (preQ2OutboundProgress) {
         runner.outboundProgress = preQ2OutboundProgress;
       }
       if (
+        (walRoomId && runner.roomId && runner.roomId !== walRoomId) ||
         runner.pendingCard?.decisionId !== card.decisionId ||
         runner.pendingCard.version !== card.version ||
         runner.pendingCard.kind !== "question" ||
         runner.pendingCard.currentIndex !== card.currentIndex
       ) {
-        await ctx.teamHub.reportStatus(runner.bindingId, {
-          adapter_state_patch: { pending_question_delivery: null },
-        });
+        if (!walRoomId || !runner.roomId || runner.roomId === walRoomId) {
+          await ctx.teamHub.reportStatus(runner.bindingId, {
+            ...buildRoomCasFields(runner, walRoomId).fields,
+            adapter_state_patch: { pending_question_delivery: null },
+          });
+        }
         return expectedTarget
           ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
           : { handled: false, patchPersisted: false };
@@ -379,6 +466,8 @@ export async function handlePendingCardReply(
       qProgress = dispatchingProgress;
       runner.pendingQuestionDelivery = qProgress;
     }
+
+    const questionRoomId = qProgress.roomId ?? cardRoomId;
 
     let sendPatch: Record<string, unknown> | undefined = qProgress.sendPatch
       ? { ...qProgress.sendPatch }
@@ -413,7 +502,9 @@ export async function handlePendingCardReply(
         active_card_ref: null,
         pending_question_delivery: null,
       };
+      const termCas = buildRoomCasFields(runner, questionRoomId);
       const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+        ...termCas.fields,
         ...(outcome.runtimeStatus
           ? { runtime_status: outcome.runtimeStatus }
           : {}),
@@ -422,6 +513,9 @@ export async function handlePendingCardReply(
         clear_pending_card_decision_id: card.decisionId,
         adapter_state_patch: clearPatch,
       });
+      if (saved) {
+        recordRoomCasSuccess(runner, questionRoomId, termCas.switchingRoom);
+      }
       if (outcome.errorCode !== "TELEGRAM_BOT_BLOCKED") {
         await ctx.sendNotice("Please open Linger to complete this prompt.");
       }
@@ -440,7 +534,9 @@ export async function handlePendingCardReply(
           ...(sendPatch ? { sendPatch } : {}),
         }),
       };
-      await ctx.teamHub.reportStatus(runner.bindingId, {
+      const partialCas = buildRoomCasFields(runner, questionRoomId);
+      const partialSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+        ...partialCas.fields,
         ...(outcome.runtimeStatus
           ? { runtime_status: outcome.runtimeStatus }
           : {}),
@@ -456,6 +552,9 @@ export async function handlePendingCardReply(
           : {}),
         adapter_state_patch: partialPatch,
       });
+      if (partialSaved) {
+        recordRoomCasSuccess(runner, questionRoomId, partialCas.switchingRoom);
+      }
       throw new Error(
         `Failed to deliver next question prompt (${outcome.errorCode})`,
       );
@@ -465,13 +564,17 @@ export async function handlePendingCardReply(
       // Immediately upgrade pending_question_delivery to `sent_question`
       // (without overwriting active_card_ref yet) so a crash/restart before the
       // final pending_card commit recovers idempotently without resending Q2.
+      const receiptCas = buildRoomCasFields(runner, questionRoomId);
       const receiptSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+        ...receiptCas.fields,
         adapter_state_patch: {
           pending_question_delivery:
             serializePendingQuestionDeliveryProgress(qProgress),
         },
       });
-      if (!receiptSaved) {
+      if (receiptSaved) {
+        recordRoomCasSuccess(runner, questionRoomId, receiptCas.switchingRoom);
+      } else {
         ctx.logger.log(
           "warn",
           "channels.next_question_receipt_persist_failed",
@@ -619,15 +722,25 @@ export async function handlePendingCardReply(
     }
 
     if (
+      (questionRoomId && runner.roomId && runner.roomId !== questionRoomId) ||
       runner.pendingCard?.decisionId !== card.decisionId ||
       runner.pendingCard.version !== card.version ||
       runner.pendingCard.kind !== "question" ||
       runner.pendingCard.currentIndex !== card.currentIndex
     ) {
-      await ctx.teamHub.reportStatus(runner.bindingId, {
-        adapter_state_patch: { pending_question_delivery: null },
-      });
-      runner.pendingQuestionDelivery = undefined;
+      if (
+        !questionRoomId ||
+        !runner.roomId ||
+        runner.roomId === questionRoomId
+      ) {
+        await ctx.teamHub.reportStatus(runner.bindingId, {
+          ...buildRoomCasFields(runner, questionRoomId).fields,
+          adapter_state_patch: { pending_question_delivery: null },
+        });
+      }
+      if (runner.pendingQuestionDelivery?.decisionId === card.decisionId) {
+        runner.pendingQuestionDelivery = undefined;
+      }
       ctx.rememberHandledCard(externalId);
       return { handled: true, patchPersisted: false };
     }
@@ -651,7 +764,12 @@ export async function handlePendingCardReply(
       ...sendPatch,
       pending_question_delivery: null,
     };
+    const commitCas = buildRoomCasFields(runner, questionRoomId);
     const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+      ...commitCas.fields,
+      ...(commitCas.switchingRoom
+        ? { outbound_room_seq: qProgress.roomSeq ?? runner.outboundSeq }
+        : {}),
       pending_card: nextState,
       touch_inbound: true,
       adapter_state_patch: mergedPatch,
@@ -661,6 +779,7 @@ export async function handlePendingCardReply(
       // state without duplicating the next question prompt or diverging steps.
       throw new Error("Could not persist pending question card progress");
     }
+    recordRoomCasSuccess(runner, questionRoomId, commitCas.switchingRoom);
     runner.pendingQuestionDelivery = undefined;
     if (
       runner.pendingCard?.decisionId === card.decisionId &&
@@ -672,6 +791,7 @@ export async function handlePendingCardReply(
       runner.adapter.syncPendingCard?.(nextState);
     } else if (runner.pendingCard === undefined) {
       await ctx.teamHub.reportStatus(runner.bindingId, {
+        ...buildRoomCasFields(runner, questionRoomId).fields,
         clear_pending_card: true,
         clear_pending_card_decision_id: card.decisionId,
       });
@@ -679,6 +799,7 @@ export async function handlePendingCardReply(
       const currentCard = runner.pendingCard;
       const refPatch = runner.adapter.getPendingCardStatePatch?.(currentCard);
       await ctx.teamHub.reportStatus(runner.bindingId, {
+        ...buildRoomCasFields(runner, runner.roomId).fields,
         pending_card: currentCard as unknown as Record<string, unknown>,
         ...(refPatch ? { adapter_state_patch: refPatch } : {}),
       });
@@ -771,13 +892,16 @@ export async function handlePendingCardReply(
         ? { pending_question_delivery: null }
         : {}),
     };
+    const submitCas = buildRoomCasFields(runner, cardRoomId);
     const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+      ...submitCas.fields,
       touch_inbound: true,
       clear_pending_card: true,
       clear_pending_card_decision_id: step.decisionId,
       adapter_state_patch: finalPatch,
     });
     if (saved) {
+      recordRoomCasSuccess(runner, cardRoomId, submitCas.switchingRoom);
       if (settledProgress) {
         runner.outboundProgress = settledProgress;
       }
@@ -793,10 +917,15 @@ export async function handlePendingCardReply(
   }
 
   if (outcome === "conflict" || outcome === "not_found") {
-    await ctx.teamHub.reportStatus(runner.bindingId, {
+    const conflictCas = buildRoomCasFields(runner, cardRoomId);
+    const conflictSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+      ...conflictCas.fields,
       clear_pending_card: true,
       clear_pending_card_decision_id: step.decisionId,
     });
+    if (conflictSaved) {
+      recordRoomCasSuccess(runner, cardRoomId, conflictCas.switchingRoom);
+    }
     // If a user typed free-form text (or an out-of-range number like "2026")
     // while an old question card was already closed in Linger, deliver it as
     // a normal chat message instead of swallowing it.
@@ -822,10 +951,15 @@ export async function handlePendingCardReply(
 
   // forbidden or invalid
   ctx.rememberHandledCard(externalId);
-  await ctx.teamHub.reportStatus(runner.bindingId, {
+  const invalidCas = buildRoomCasFields(runner, cardRoomId);
+  const invalidSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...invalidCas.fields,
     clear_pending_card: true,
     clear_pending_card_decision_id: step.decisionId,
   });
+  if (invalidSaved) {
+    recordRoomCasSuccess(runner, cardRoomId, invalidCas.switchingRoom);
+  }
   await ctx.sendNotice("Please open Linger to complete this prompt.");
   return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
 }

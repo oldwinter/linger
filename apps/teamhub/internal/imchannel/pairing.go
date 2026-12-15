@@ -186,24 +186,26 @@ func (s *Service) persistConfirmedBinding(ctx context.Context, owner pairingToke
 	if err != nil {
 		return Binding{}, err
 	}
-	prevBinding, prevErr := s.getBindingForActor(ctx, owner.TenantID, owner.HumanActorID, owner.Provider)
-	if prevErr != nil && !errors.Is(prevErr, ErrNotFound) {
-		return Binding{}, prevErr
-	}
 	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, owner.TenantID, owner.AccountID, owner.Provider)
 	if err != nil {
 		return Binding{}, err
 	}
-	row, err := s.store.UpsertIMChannelBinding(ctx, store.UpsertIMChannelBindingParams{
-		ID:                deterministicPairingBindingID(owner),
-		TenantID:          owner.TenantID,
-		AccountID:         owner.AccountID,
-		HumanActorID:      owner.HumanActorID,
-		Provider:          owner.Provider,
-		SealedCredentials: sealed,
-		ConfigJson:        rawCfg,
-		OutboundRoomID:    nullableText(roomID),
-		OutboundRoomSeq:   latestSeq,
+	var row store.ImChannelBinding
+	scope := actorScope(owner.TenantID, owner.HumanActorID, owner.Provider)
+	err = s.withActorProviderTx(ctx, scope, func(q Store) error {
+		var txErr error
+		row, txErr = q.UpsertIMChannelBinding(ctx, store.UpsertIMChannelBindingParams{
+			ID:                deterministicPairingBindingID(owner),
+			TenantID:          owner.TenantID,
+			AccountID:         owner.AccountID,
+			HumanActorID:      owner.HumanActorID,
+			Provider:          owner.Provider,
+			SealedCredentials: sealed,
+			ConfigJson:        rawCfg,
+			OutboundRoomID:    nullableText(roomID),
+			OutboundRoomSeq:   latestSeq,
+		})
+		return txErr
 	})
 	if err != nil {
 		return Binding{}, err
@@ -213,11 +215,7 @@ func (s *Service) persistConfirmedBinding(ctx context.Context, owner pairingToke
 	} else {
 		s.invalidateWatchedRooms()
 	}
-	var oldID string
-	if prevErr == nil {
-		oldID = prevBinding.ID
-	}
-	revokeErr := s.recordAndDrainReplacedBindingRevoke(ctx, owner.TenantID, owner.HumanActorID, owner.Provider, oldID, row.ID, "repaired")
+	_, revokeErr := s.drainPendingRevokes(ctx, owner.TenantID, owner.HumanActorID, owner.Provider, row.ID)
 	if revokeErr != nil {
 		return bindingFromRow(row), revokeErr
 	}

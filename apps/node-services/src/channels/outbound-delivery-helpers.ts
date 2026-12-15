@@ -90,6 +90,8 @@ export interface OutboundRunnerState {
   readonly signal?: AbortSignal;
   readonly isActive?: () => boolean;
   roomId: string | undefined;
+  persistedOutboundRoomId?: string | undefined;
+  outboundRoomEpoch?: number | undefined;
   anotherMeActorId: string | undefined;
   humanActorId: string;
   outboundSeq: number;
@@ -99,6 +101,21 @@ export interface OutboundRunnerState {
   pendingCardTransition?: PendingCardTransition | undefined;
   pendingQuestionDelivery?: PendingQuestionDeliveryProgress | undefined;
   initialOutboundSynced?: boolean | undefined;
+}
+
+export function sameRoomCasFields(
+  runner: OutboundRunnerState,
+  eventRoomId: string | undefined,
+): {
+  readonly outbound_room_id?: string;
+  readonly expected_outbound_room_epoch?: number;
+} {
+  return {
+    ...(eventRoomId ? { outbound_room_id: eventRoomId } : {}),
+    ...(runner.outboundRoomEpoch !== undefined
+      ? { expected_outbound_room_epoch: runner.outboundRoomEpoch }
+      : {}),
+  };
 }
 
 export interface OutboundSendAuth {
@@ -365,8 +382,13 @@ export async function reportSendFailure(
   bindingId: string,
   failure: OutboundSendFailure,
   adapterStatePatch?: Record<string, unknown>,
+  roomCas?: {
+    readonly outbound_room_id?: string;
+    readonly expected_outbound_room_epoch?: number;
+  },
 ): Promise<void> {
   await ctx.teamHub.reportStatus(bindingId, {
+    ...roomCas,
     ...(failure.runtimeStatus ? { runtime_status: failure.runtimeStatus } : {}),
     runtime_error_code: failure.errorCode,
     ...(failure.cooldownSec
@@ -401,10 +423,6 @@ export async function deliverCardChanged(
     (matchedByMessage ? (runner.pendingCard?.decisionId ?? "") : "");
   const shouldClear =
     Boolean(clearDecisionId) && (!status || status !== "pending");
-  const clearQuestionDelivery =
-    shouldClear &&
-    Boolean(clearDecisionId) &&
-    runner.pendingQuestionDelivery?.decisionId === clearDecisionId;
   const clearTransition = Boolean(
     runner.pendingCardTransition &&
     runner.pendingCardTransition.roomId === eventRoomId &&
@@ -412,19 +430,36 @@ export async function deliverCardChanged(
       (shouldClear &&
         runner.pendingCardTransition.decisionId === clearDecisionId)),
   );
+  // If clearing a pending_card_transition without installing the new card,
+  // unconditionally clear any pre-transition active card A and active_card_ref
+  // so queued plain-text replies can never mis-approve A.
+  const clearUnconditionally = clearTransition;
+  const clearActiveCard =
+    clearUnconditionally ||
+    (shouldClear && runner.pendingCard?.decisionId === clearDecisionId);
+  const clearQuestionDelivery =
+    clearUnconditionally ||
+    (shouldClear &&
+      Boolean(clearDecisionId) &&
+      runner.pendingQuestionDelivery?.decisionId === clearDecisionId);
   const statePatch: Record<string, unknown> = {
     ...(clearQuestionDelivery ? { pending_question_delivery: null } : {}),
-    ...(clearTransition ? { pending_card_transition: null } : {}),
+    ...(clearTransition
+      ? { pending_card_transition: null, outbound_progress: null }
+      : {}),
+    ...(clearActiveCard || shouldClear ? { active_card_ref: null } : {}),
   };
   const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
-    outbound_room_id: eventRoomId,
+    ...sameRoomCasFields(runner, eventRoomId),
     outbound_room_seq: event.room_seq,
-    ...(shouldClear
-      ? {
-          clear_pending_card: true,
-          clear_pending_card_decision_id: clearDecisionId,
-        }
-      : {}),
+    ...(clearUnconditionally
+      ? { clear_pending_card: true }
+      : shouldClear
+        ? {
+            clear_pending_card: true,
+            clear_pending_card_decision_id: clearDecisionId,
+          }
+        : {}),
     ...(Object.keys(statePatch).length > 0
       ? { adapter_state_patch: statePatch }
       : {}),
@@ -436,8 +471,10 @@ export async function deliverCardChanged(
   }
   if (clearTransition) {
     runner.pendingCardTransition = undefined;
+    runner.outboundProgress = undefined;
+    runner.armedCardProgressKey = undefined;
   }
-  if (shouldClear && runner.pendingCard?.decisionId === clearDecisionId) {
+  if (clearActiveCard) {
     runner.pendingCard = undefined;
     runner.adapter.syncPendingCard?.(undefined);
   }
@@ -643,6 +680,7 @@ export async function reconcileConcurrentPendingCardChange(
   }
   if (runner.pendingCard === undefined) {
     await ctx.teamHub.reportStatus(runner.bindingId, {
+      ...sameRoomCasFields(runner, eventRoomId),
       clear_pending_card: true,
       clear_pending_card_decision_id: persistedCard.decisionId,
       adapter_state_patch: { active_card_ref: null },
@@ -657,6 +695,7 @@ export async function reconcileConcurrentPendingCardChange(
       ? refPatch
       : undefined;
   await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...sameRoomCasFields(runner, eventRoomId),
     pending_card: currentCard as unknown as Record<string, unknown>,
     ...(validRefPatch ? { adapter_state_patch: validRefPatch } : {}),
   });

@@ -1692,6 +1692,7 @@ type ImChannelBinding struct {
 	PairingExpiresAt      pgtype.Timestamptz `json:"pairing_expires_at"`
 	PairingFailedAttempts int32              `json:"pairing_failed_attempts"`
 	PairingLockedAt       pgtype.Timestamptz `json:"pairing_locked_at"`
+	OutboundRoomEpoch     int64              `json:"outbound_room_epoch"`
 }
 
 type ImChannelPendingRevoke struct {

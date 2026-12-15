@@ -34,23 +34,6 @@ func (f *fakeStore) DeleteIMChannelBindingAndRecordPendingRevoke(_ context.Conte
 	return "", pgx.ErrNoRows
 }
 
-func (f *fakeStore) InsertIMChannelPendingRevoke(_ context.Context, arg store.InsertIMChannelPendingRevokeParams) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.pendingRevokes == nil {
-		f.pendingRevokes = map[string]store.ImChannelPendingRevoke{}
-	}
-	f.pendingRevokes[arg.BindingID] = store.ImChannelPendingRevoke{
-		BindingID:    arg.BindingID,
-		TenantID:     arg.TenantID,
-		HumanActorID: arg.HumanActorID,
-		Provider:     arg.Provider,
-		Reason:       arg.Reason,
-		CreatedAt:    pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
-	}
-	return nil
-}
-
 func (f *fakeStore) ListIMChannelPendingRevokesForActor(_ context.Context, arg store.ListIMChannelPendingRevokesForActorParams) ([]store.ImChannelPendingRevoke, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -110,8 +93,24 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	if !ok || !b.Enabled {
 		return 0, nil
 	}
-	roomSwitched := b.OutboundRoomID.Valid && strings.TrimSpace(b.OutboundRoomID.String) != "" &&
-		arg.OutboundRoomID.Valid && arg.OutboundRoomID.String != b.OutboundRoomID.String
+	currentRoom := ""
+	if b.OutboundRoomID.Valid {
+		currentRoom = strings.TrimSpace(b.OutboundRoomID.String)
+	}
+	if arg.ExpectedOutboundRoomID.Valid && currentRoom != strings.TrimSpace(arg.ExpectedOutboundRoomID.String) {
+		return 0, nil
+	}
+	if arg.ExpectedOutboundRoomEpoch.Valid && b.OutboundRoomEpoch != arg.ExpectedOutboundRoomEpoch.Int64 {
+		return 0, nil
+	}
+	roomSwitched := currentRoom != "" &&
+		arg.OutboundRoomID.Valid && arg.OutboundRoomID.String != currentRoom
+	if roomSwitched {
+		if !arg.ExpectedOutboundRoomID.Valid || strings.TrimSpace(arg.ExpectedOutboundRoomID.String) != currentRoom {
+			return 0, nil
+		}
+	}
+	roomTransitioned := arg.OutboundRoomID.Valid && currentRoom != strings.TrimSpace(arg.OutboundRoomID.String)
 
 	var existingCard map[string]any
 	if len(b.PendingCardJson) > 0 {
@@ -131,7 +130,27 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	rawIncomingRef, hasIncomingRefKey := incomingPatch["active_card_ref"]
 	incomingRef, incomingRefIsObj := rawIncomingRef.(map[string]any)
 
-	if !roomSwitched {
+	if roomSwitched {
+		if !arg.ClearPendingCard && incomingCard != nil && f.decisionClosed(stringField(incomingCard, "decisionId")) {
+			return 0, nil
+		}
+		if !arg.ClearPendingCard && incomingRefIsObj {
+			refDecID := stringField(incomingRef, "decisionId")
+			if f.decisionClosed(refDecID) {
+				return 0, nil
+			}
+			if incomingCard != nil {
+				if refDecID != stringField(incomingCard, "decisionId") {
+					return 0, nil
+				}
+				refStep, hasRefStep := parseJSONNonNegInt(incomingRef, "stepIndex", "questionIndex", "question_index")
+				inStep, _ := parseJSONNonNegInt(incomingCard, "currentIndex", "questionIndex", "question_index")
+				if stringField(incomingCard, "kind") == "question" && hasRefStep && refStep != inStep {
+					return 0, nil
+				}
+			}
+		}
+	} else {
 		if arg.OutboundRoomSeq.Valid && arg.OutboundRoomSeq.Int64 < b.OutboundRoomSeq && (len(arg.PendingCardJson) > 0 || hasIncomingRefKey) {
 			return 0, nil
 		}
@@ -221,9 +240,19 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	if arg.RuntimeStatus.Valid {
 		b.RuntimeStatus = arg.RuntimeStatus.String
 	}
+	if roomSwitched {
+		baseState := decodeObjectJSON(b.AdapterStateJson)
+		delete(baseState, "active_card_ref")
+		for _, walKey := range []string{"outbound_progress", "pending_card_transition", "pending_question_delivery"} {
+			if m, ok := baseState[walKey].(map[string]any); !ok || stringField(m, "roomId") != arg.OutboundRoomID.String {
+				delete(baseState, walKey)
+			}
+		}
+		b.AdapterStateJson, _ = json.Marshal(baseState)
+	}
 	if len(arg.AdapterStatePatch) > 0 {
 		patchBytes := arg.AdapterStatePatch
-		if arg.ClearPendingCard && arg.ClearPendingCardDecisionID.Valid &&
+		if !roomSwitched && arg.ClearPendingCard && arg.ClearPendingCardDecisionID.Valid &&
 			existingCard != nil && stringField(existingCard, "decisionId") != arg.ClearPendingCardDecisionID.String &&
 			hasIncomingRefKey && rawIncomingRef == nil {
 			filtered := make(map[string]any, len(incomingPatch))
@@ -236,10 +265,17 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 		}
 		b.AdapterStateJson = mergeAdapterStatePreservingRemoteUser(b.Provider, b.ConfigJson, b.AdapterStateJson, patchBytes)
 	}
+	if roomTransitioned {
+		b.OutboundRoomEpoch++
+	}
 	if roomSwitched {
 		b.OutboundRoomID = arg.OutboundRoomID
 		b.OutboundRoomSeq = arg.OutboundRoomSeq.Int64
-		b.PendingCardJson = arg.PendingCardJson
+		if arg.ClearPendingCard {
+			b.PendingCardJson = nil
+		} else {
+			b.PendingCardJson = arg.PendingCardJson
+		}
 	} else {
 		if arg.OutboundRoomID.Valid {
 			b.OutboundRoomID = arg.OutboundRoomID

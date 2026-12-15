@@ -243,6 +243,11 @@ components:
           type: integer
           format: int64
           minimum: 0
+        outbound_room_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Monotonically increasing binding-level room transition epoch used for cross-room CAS.
         pending_card:
           type: object
           additionalProperties: true
@@ -285,10 +290,18 @@ components:
           additionalProperties: true
         outbound_room_id:
           type: string
+        expected_outbound_room_id:
+          type: string
+          description: Expected currently persisted outbound_room_id (empty string when none) required to authorize a cross-room switch.
         outbound_room_seq:
           type: integer
           format: int64
           minimum: 0
+        expected_outbound_room_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Expected binding-level outbound_room_epoch for monotonic cross-room CAS.
         pending_card:
           type: object
           additionalProperties: true

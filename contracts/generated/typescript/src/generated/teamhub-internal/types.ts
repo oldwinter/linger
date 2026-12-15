@@ -5169,6 +5169,11 @@ export interface components {
       outbound_room_id?: string;
       /** Format: int64 */
       outbound_room_seq: number;
+      /**
+       * Format: int64
+       * @description Monotonically increasing binding-level room transition epoch used for cross-room CAS.
+       */
+      outbound_room_epoch?: number;
       pending_card?: {
         [key: string]: unknown;
       };
@@ -5197,8 +5202,15 @@ export interface components {
         [key: string]: unknown;
       };
       outbound_room_id?: string;
+      /** @description Expected currently persisted outbound_room_id (empty string when none) required to authorize a cross-room switch. */
+      expected_outbound_room_id?: string;
       /** Format: int64 */
       outbound_room_seq?: number;
+      /**
+       * Format: int64
+       * @description Expected binding-level outbound_room_epoch for monotonic cross-room CAS.
+       */
+      expected_outbound_room_epoch?: number;
       pending_card?: {
         [key: string]: unknown;
       };

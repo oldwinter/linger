@@ -91,7 +91,6 @@ type Store interface {
 	UpsertIMChannelBinding(ctx context.Context, arg store.UpsertIMChannelBindingParams) (store.ImChannelBinding, error)
 	SetIMChannelBindingEnabled(ctx context.Context, arg store.SetIMChannelBindingEnabledParams) (store.ImChannelBinding, error)
 	DeleteIMChannelBindingAndRecordPendingRevoke(ctx context.Context, arg store.DeleteIMChannelBindingAndRecordPendingRevokeParams) (string, error)
-	InsertIMChannelPendingRevoke(ctx context.Context, arg store.InsertIMChannelPendingRevokeParams) error
 	ListIMChannelPendingRevokesForActor(ctx context.Context, arg store.ListIMChannelPendingRevokesForActorParams) ([]store.ImChannelPendingRevoke, error)
 	DeleteIMChannelPendingRevoke(ctx context.Context, bindingID string) error
 	UpdateIMChannelRuntimeState(ctx context.Context, arg store.UpdateIMChannelRuntimeStateParams) (int64, error)
@@ -180,25 +179,26 @@ type PairingSession struct {
 
 // InternalBinding carries decrypted credentials and live cursors for Node Services.
 type InternalBinding struct {
-	ID               string
-	TenantID         string
-	AccountID        string
-	HumanActorID     string
-	Provider         string
-	Enabled          bool
-	Credentials      map[string]any
-	Config           map[string]any
-	AdapterState     map[string]any
-	AnotherMeActorID string
-	AnotherMeRoomID  string
-	OutboundRoomID   string
-	OutboundRoomSeq  int64
-	PendingCard      map[string]any
-	RuntimeStatus    string
-	RuntimeErrorCode string
-	CooldownUntil    *time.Time
-	PairingActive    bool
-	PairingLocked    bool
+	ID                string
+	TenantID          string
+	AccountID         string
+	HumanActorID      string
+	Provider          string
+	Enabled           bool
+	Credentials       map[string]any
+	Config            map[string]any
+	AdapterState      map[string]any
+	AnotherMeActorID  string
+	AnotherMeRoomID   string
+	OutboundRoomID    string
+	OutboundRoomSeq   int64
+	OutboundRoomEpoch int64
+	PendingCard       map[string]any
+	RuntimeStatus     string
+	RuntimeErrorCode  string
+	CooldownUntil     *time.Time
+	PairingActive     bool
+	PairingLocked     bool
 }
 
 // StatusUpdate describes one runtime status/cursor update from Node Services.
@@ -210,7 +210,9 @@ type StatusUpdate struct {
 	ClearCooldown              bool
 	AdapterStatePatch          map[string]any
 	OutboundRoomID             *string
+	ExpectedOutboundRoomID     *string
 	OutboundRoomSeq            *int64
+	ExpectedOutboundRoomEpoch  *int64
 	PendingCard                map[string]any
 	ClearPendingCard           bool
 	ClearPendingCardDecisionID *string
@@ -423,6 +425,62 @@ func (s *Service) ensureBindingBotNotActiveElsewhere(ctx context.Context, bindin
 	return s.ensureBotNotActiveElsewhere(ctx, binding.Provider, botID, binding.TenantID, binding.HumanActorID)
 }
 
+type txCapableStore interface {
+	BeginIMChannelTx(ctx context.Context) (pgx.Tx, bool, error)
+	WithTx(tx pgx.Tx) *store.Queries
+}
+
+type actorProviderScope struct {
+	tenantID     string
+	humanActorID string
+	provider     string
+}
+
+func actorScope(tenantID, humanActorID, provider string) actorProviderScope {
+	return actorProviderScope{
+		tenantID:     tenantID,
+		humanActorID: humanActorID,
+		provider:     provider,
+	}
+}
+
+// withActorProviderTx serializes binding lifecycle mutations for a given
+// (tenant, humanActor, provider) inside a real PostgreSQL transaction guarded
+// by pg_advisory_xact_lock so concurrent rebind/rotate/disable/disconnect
+// operations always observe and record the actual replaced binding_id atomically.
+func (s *Service) withActorProviderTx(
+	ctx context.Context,
+	scope actorProviderScope,
+	fn func(q Store) error,
+) error {
+	ts, ok := s.store.(txCapableStore)
+	if !ok {
+		return fn(s.store)
+	}
+	tx, started, err := ts.BeginIMChannelTx(ctx)
+	if err != nil {
+		return err
+	}
+	if !started {
+		return fn(s.store)
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+	txq := ts.WithTx(tx)
+	if err := txq.AcquireIMChannelActorProviderLock(ctx, store.AcquireIMChannelActorProviderLockParams{
+		TenantID:     scope.tenantID,
+		HumanActorID: scope.humanActorID,
+		Provider:     scope.provider,
+	}); err != nil {
+		return err
+	}
+	if err := fn(txq); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // SetEnabled enables or disables an existing binding and resets the outbound watermark on re-enable.
 func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActorID, provider string, enabled bool) (Binding, error) {
 	if !IsSupportedProvider(provider) {
@@ -434,11 +492,14 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 	}
 	if existing.Enabled == enabled {
 		if !enabled {
-			// Even when DB is already disabled, re-confirm synchronous Node
-			// revocation before returning 200 so a retry after 503
-			// CHANNEL_REVOKE_PENDING (including across restarts/replicas)
-			// never bypasses revoke confirmation.
-			revokeErr := s.revokeBindingSync(ctx, existing.ID, "disabled")
+			// Even when DB is already disabled, drain durable pending revokes and
+			// confirm synchronous Node revocation before returning 200 so retries
+			// after 503 CHANNEL_REVOKE_PENDING (including across restarts/replicas)
+			// never bypass revoke confirmation.
+			pendingCount, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, "")
+			if revokeErr == nil && pendingCount == 0 {
+				revokeErr = s.revokeBindingSync(ctx, existing.ID, "disabled")
+			}
 			s.reconcileBestEffort(ctx)
 			if revokeErr != nil {
 				return s.bindingFromRow(existing), revokeErr
@@ -459,15 +520,21 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 			return Binding{}, err
 		}
 	}
-	row, err := s.store.SetIMChannelBindingEnabled(ctx, store.SetIMChannelBindingEnabledParams{
-		NewID:           nullableText(newID),
-		Enabled:         enabled,
-		OutboundRoomID:  nullableText(roomID),
-		OutboundRoomSeq: latestSeq,
-		TenantID:        tenantID,
-		HumanActorID:    humanActorID,
-		Provider:        provider,
-		ExpectedID:      existing.ID,
+	var row store.ImChannelBinding
+	scope := actorScope(tenantID, humanActorID, provider)
+	err = s.withActorProviderTx(ctx, scope, func(q Store) error {
+		var txErr error
+		row, txErr = q.SetIMChannelBindingEnabled(ctx, store.SetIMChannelBindingEnabledParams{
+			NewID:           nullableText(newID),
+			Enabled:         enabled,
+			OutboundRoomID:  nullableText(roomID),
+			OutboundRoomSeq: latestSeq,
+			TenantID:        tenantID,
+			HumanActorID:    humanActorID,
+			Provider:        provider,
+			ExpectedID:      existing.ID,
+		})
+		return txErr
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		// A concurrent toggle or re-pair won; report the current row instead.
@@ -483,17 +550,19 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 			return Binding{}, getErr
 		}
 		if !enabled && !current.Enabled {
-			if existing.ID != "" && existing.ID != current.ID {
-				if revokeErr := s.revokeBindingSync(ctx, existing.ID, "disabled"); revokeErr != nil {
-					s.reconcileBestEffort(ctx)
-					return s.bindingFromRow(current), revokeErr
+			pendingCount, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, "")
+			if revokeErr == nil && pendingCount == 0 {
+				if existing.ID != "" && existing.ID != current.ID {
+					revokeErr = s.revokeBindingSync(ctx, existing.ID, "disabled")
+				}
+				if revokeErr == nil {
+					revokeErr = s.revokeBindingSync(ctx, current.ID, "disabled")
 				}
 			}
-			if revokeErr := s.revokeBindingSync(ctx, current.ID, "disabled"); revokeErr != nil {
-				s.reconcileBestEffort(ctx)
+			s.reconcileBestEffort(ctx)
+			if revokeErr != nil {
 				return s.bindingFromRow(current), revokeErr
 			}
-			s.reconcileBestEffort(ctx)
 		}
 		return s.bindingFromRow(current), nil
 	}
@@ -510,9 +579,13 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 	}
 	var revokeErr error
 	if !enabled {
-		revokeErr = s.revokeBindingSync(ctx, existing.ID, "disabled")
+		var pendingCount int
+		pendingCount, revokeErr = s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, "")
+		if revokeErr == nil && pendingCount == 0 {
+			revokeErr = s.revokeBindingSync(ctx, existing.ID, "disabled")
+		}
 	} else if row.ID != existing.ID {
-		revokeErr = s.recordAndDrainReplacedBindingRevoke(ctx, tenantID, humanActorID, provider, existing.ID, row.ID, "rotated")
+		_, revokeErr = s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
 	}
 	s.reconcileBestEffort(ctx)
 	if revokeErr != nil {
@@ -528,11 +601,17 @@ func (s *Service) Disconnect(ctx context.Context, tenantID, humanActorID, provid
 	if !IsSupportedProvider(provider) {
 		return ErrUnsupported
 	}
-	deletedID, err := s.store.DeleteIMChannelBindingAndRecordPendingRevoke(ctx, store.DeleteIMChannelBindingAndRecordPendingRevokeParams{
-		TenantID:     tenantID,
-		HumanActorID: humanActorID,
-		Provider:     provider,
-		Reason:       "disconnected",
+	var deletedID string
+	scope := actorScope(tenantID, humanActorID, provider)
+	err := s.withActorProviderTx(ctx, scope, func(q Store) error {
+		var txErr error
+		deletedID, txErr = q.DeleteIMChannelBindingAndRecordPendingRevoke(ctx, store.DeleteIMChannelBindingAndRecordPendingRevokeParams{
+			TenantID:     tenantID,
+			HumanActorID: humanActorID,
+			Provider:     provider,
+			Reason:       "disconnected",
+		})
+		return txErr
 	})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
@@ -591,25 +670,26 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 			PairingLockedAt:       row.PairingLockedAt,
 		}, s.now(), hasRemote)
 		items = append(items, InternalBinding{
-			ID:               row.ID,
-			TenantID:         row.TenantID,
-			AccountID:        row.AccountID,
-			HumanActorID:     row.HumanActorID,
-			Provider:         row.Provider,
-			Enabled:          row.Enabled,
-			Credentials:      creds,
-			Config:           cfg,
-			AdapterState:     state,
-			AnotherMeActorID: row.AnotherMeActorID.String,
-			AnotherMeRoomID:  row.AnotherMeRoomID.String,
-			OutboundRoomID:   row.OutboundRoomID.String,
-			OutboundRoomSeq:  row.OutboundRoomSeq,
-			PendingCard:      decodeOptionalObjectJSON(row.PendingCardJson),
-			RuntimeStatus:    row.RuntimeStatus,
-			RuntimeErrorCode: row.RuntimeErrorCode.String,
-			CooldownUntil:    nullableTime(row.CooldownUntil),
-			PairingActive:    pairingActive,
-			PairingLocked:    pairingLocked,
+			ID:                row.ID,
+			TenantID:          row.TenantID,
+			AccountID:         row.AccountID,
+			HumanActorID:      row.HumanActorID,
+			Provider:          row.Provider,
+			Enabled:           row.Enabled,
+			Credentials:       creds,
+			Config:            cfg,
+			AdapterState:      state,
+			AnotherMeActorID:  row.AnotherMeActorID.String,
+			AnotherMeRoomID:   row.AnotherMeRoomID.String,
+			OutboundRoomID:    row.OutboundRoomID.String,
+			OutboundRoomSeq:   row.OutboundRoomSeq,
+			OutboundRoomEpoch: row.OutboundRoomEpoch,
+			PendingCard:       decodeOptionalObjectJSON(row.PendingCardJson),
+			RuntimeStatus:     row.RuntimeStatus,
+			RuntimeErrorCode:  row.RuntimeErrorCode.String,
+			CooldownUntil:     nullableTime(row.CooldownUntil),
+			PairingActive:     pairingActive,
+			PairingLocked:     pairingLocked,
 		})
 	}
 	return items, nil
@@ -670,11 +750,20 @@ func (s *Service) ReportStatus(ctx context.Context, bindingID string, update Sta
 		}
 		params.OutboundRoomID = pgtype.Text{String: trimmed, Valid: true}
 	}
+	if update.ExpectedOutboundRoomID != nil {
+		params.ExpectedOutboundRoomID = pgtype.Text{String: strings.TrimSpace(*update.ExpectedOutboundRoomID), Valid: true}
+	}
 	if update.OutboundRoomSeq != nil {
 		if *update.OutboundRoomSeq < 0 {
 			return ErrInvalid
 		}
 		params.OutboundRoomSeq = pgtype.Int8{Int64: *update.OutboundRoomSeq, Valid: true}
+	}
+	if update.ExpectedOutboundRoomEpoch != nil {
+		if *update.ExpectedOutboundRoomEpoch < 0 {
+			return ErrInvalid
+		}
+		params.ExpectedOutboundRoomEpoch = pgtype.Int8{Int64: *update.ExpectedOutboundRoomEpoch, Valid: true}
 	}
 	affected, err := s.store.UpdateIMChannelRuntimeState(ctx, params)
 	if err != nil {
@@ -883,27 +972,6 @@ func (s *Service) drainPendingRevokes(ctx context.Context, tenantID, humanActorI
 	return count, firstErr
 }
 
-func (s *Service) recordAndDrainReplacedBindingRevoke(
-	ctx context.Context,
-	tenantID, humanActorID, provider, oldBindingID, activeBindingID, reason string,
-) error {
-	cleanOld := strings.TrimSpace(oldBindingID)
-	if cleanOld != "" && cleanOld != activeBindingID {
-		if err := s.store.InsertIMChannelPendingRevoke(ctx, store.InsertIMChannelPendingRevokeParams{
-			BindingID:    cleanOld,
-			TenantID:     tenantID,
-			HumanActorID: humanActorID,
-			Provider:     provider,
-			Reason:       reason,
-		}); err != nil {
-			s.logger.Warn("imchannel.pending_revoke_persist_failed", "binding_id", cleanOld, "reason", reason, "error", err)
-			return s.revokeBindingSync(ctx, cleanOld, reason)
-		}
-	}
-	_, err := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, activeBindingID)
-	return err
-}
-
 func (s *Service) markRevokePending(bindingID string) {
 	s.revokedMu.Lock()
 	if s.pendingRevokes == nil {
@@ -925,11 +993,11 @@ func (s *Service) revokeBindingSync(ctx context.Context, bindingID, reason strin
 		return nil
 	}
 	s.recordRevokedBinding(clean)
-	if s.node == nil {
-		s.markRevokeConfirmed(clean)
-		return nil
-	}
 	s.markRevokePending(clean)
+	if s.node == nil {
+		s.logger.Warn("imchannel.revoke_sync_unavailable", "binding_id", clean, "reason", reason)
+		return fmt.Errorf("%w: node services revoke client unavailable", ErrRevokeSyncPending)
+	}
 	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeSyncTimeout)
 	defer cancel()
 	if err := s.node.RevokeBinding(revokeCtx, clean, reason); err != nil {

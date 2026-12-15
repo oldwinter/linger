@@ -4,7 +4,8 @@ SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
        outbound_room_id, outbound_room_seq, pending_card_json,
        runtime_status, runtime_error_code, cooldown_until,
        last_inbound_at, last_outbound_at, created_at, updated_at,
-       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
+       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at,
+       outbound_room_epoch
 FROM im_channel_bindings
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND human_actor_id = sqlc.arg(human_actor_id)::text
@@ -16,7 +17,8 @@ SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
        outbound_room_id, outbound_room_seq, pending_card_json,
        runtime_status, runtime_error_code, cooldown_until,
        last_inbound_at, last_outbound_at, created_at, updated_at,
-       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
+       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at,
+       outbound_room_epoch
 FROM im_channel_bindings
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND human_actor_id = sqlc.arg(human_actor_id)::text
@@ -28,7 +30,8 @@ SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
        outbound_room_id, outbound_room_seq, pending_card_json,
        runtime_status, runtime_error_code, cooldown_until,
        last_inbound_at, last_outbound_at, created_at, updated_at,
-       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at
+       pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at,
+       outbound_room_epoch
 FROM im_channel_bindings
 WHERE id = sqlc.arg(id)::text;
 
@@ -39,6 +42,7 @@ SELECT b.id, b.tenant_id, b.account_id, b.human_actor_id, b.provider, b.enabled,
        b.runtime_status, b.runtime_error_code, b.cooldown_until,
        b.last_inbound_at, b.last_outbound_at, b.created_at, b.updated_at,
        b.pairing_code_hash, b.pairing_expires_at, b.pairing_failed_attempts, b.pairing_locked_at,
+       b.outbound_room_epoch,
        reg.actor_id AS another_me_actor_id,
        room.id AS another_me_room_id
 FROM im_channel_bindings b
@@ -133,11 +137,45 @@ SELECT EXISTS (
       AND status = 'active'
 )::boolean AS bound;
 
+-- name: AcquireIMChannelActorProviderLock :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended(
+        jsonb_build_array(
+            'im_channel_binding',
+            sqlc.arg(tenant_id)::text,
+            sqlc.arg(human_actor_id)::text,
+            sqlc.arg(provider)::text
+        )::text,
+        0
+    )
+);
+
 -- name: UpsertIMChannelBinding :one
+WITH existing AS (
+    SELECT id AS prev_id,
+           tenant_id AS prev_tenant_id,
+           human_actor_id AS prev_human_actor_id,
+           provider AS prev_provider
+    FROM im_channel_bindings
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND human_actor_id = sqlc.arg(human_actor_id)::text
+      AND provider = sqlc.arg(provider)::text
+),
+recorded AS (
+    INSERT INTO im_channel_pending_revokes (
+        binding_id, tenant_id, human_actor_id, provider, reason
+    )
+    SELECT prev_id, prev_tenant_id, prev_human_actor_id, prev_provider, 'repaired'
+    FROM existing
+    WHERE prev_id <> sqlc.arg(id)::text
+    ON CONFLICT (binding_id) DO UPDATE
+        SET reason = EXCLUDED.reason
+    RETURNING binding_id
+)
 INSERT INTO im_channel_bindings (
     id, tenant_id, account_id, human_actor_id, provider, enabled,
     sealed_credentials, config_json, adapter_state_json,
-    outbound_room_id, outbound_room_seq, pending_card_json,
+    outbound_room_id, outbound_room_seq, outbound_room_epoch, pending_card_json,
     runtime_status, runtime_error_code, cooldown_until
 )
 VALUES (
@@ -152,6 +190,7 @@ VALUES (
     '{}'::jsonb,
     sqlc.narg(outbound_room_id)::text,
     sqlc.arg(outbound_room_seq)::bigint,
+    0,
     NULL,
     'starting',
     NULL,
@@ -166,6 +205,7 @@ ON CONFLICT (tenant_id, human_actor_id, provider) DO UPDATE SET
     adapter_state_json = '{}'::jsonb,
     outbound_room_id = EXCLUDED.outbound_room_id,
     outbound_room_seq = EXCLUDED.outbound_room_seq,
+    outbound_room_epoch = 0,
     pending_card_json = NULL,
     runtime_status = 'starting',
     runtime_error_code = NULL,
@@ -182,9 +222,49 @@ RETURNING id, tenant_id, account_id, human_actor_id, provider, enabled,
           outbound_room_id, outbound_room_seq, pending_card_json,
           runtime_status, runtime_error_code, cooldown_until,
           last_inbound_at, last_outbound_at, created_at, updated_at,
-          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at;
+          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at,
+          outbound_room_epoch;
 
 -- name: SetIMChannelBindingEnabled :one
+WITH locked AS (
+    SELECT id AS prev_id,
+           tenant_id AS prev_tenant_id,
+           human_actor_id AS prev_human_actor_id,
+           provider AS prev_provider,
+           enabled AS prev_enabled
+    FROM im_channel_bindings
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND human_actor_id = sqlc.arg(human_actor_id)::text
+      AND provider = sqlc.arg(provider)::text
+      -- Optimistic guard: a stale or concurrent toggle never rewinds a live cursor.
+      AND id = sqlc.arg(expected_id)::text
+      AND enabled <> sqlc.arg(enabled)::boolean
+    FOR UPDATE
+),
+recorded AS (
+    INSERT INTO im_channel_pending_revokes (
+        binding_id, tenant_id, human_actor_id, provider, reason
+    )
+    SELECT prev_id,
+           prev_tenant_id,
+           prev_human_actor_id,
+           prev_provider,
+           CASE
+               WHEN NOT sqlc.arg(enabled)::boolean THEN 'disabled'
+               ELSE 'rotated'
+           END
+    FROM locked
+    WHERE NOT sqlc.arg(enabled)::boolean
+       OR (
+           NOT prev_enabled
+           AND sqlc.arg(enabled)::boolean
+           AND btrim(COALESCE(sqlc.narg(new_id)::text, '')) <> ''
+           AND prev_id <> sqlc.narg(new_id)::text
+       )
+    ON CONFLICT (binding_id) DO UPDATE
+        SET reason = EXCLUDED.reason
+    RETURNING binding_id
+)
 UPDATE im_channel_bindings
 SET id = CASE
         WHEN NOT enabled AND sqlc.arg(enabled)::boolean AND btrim(COALESCE(sqlc.narg(new_id)::text, '')) <> ''
@@ -197,6 +277,7 @@ SET id = CASE
     cooldown_until = NULL,
     outbound_room_id = CASE WHEN sqlc.arg(enabled)::boolean THEN sqlc.narg(outbound_room_id)::text ELSE NULL END,
     outbound_room_seq = CASE WHEN sqlc.arg(enabled)::boolean THEN sqlc.arg(outbound_room_seq)::bigint ELSE 0 END,
+    outbound_room_epoch = 0,
     pending_card_json = NULL,
     -- Clear any unclaimed pairing challenge on pause or binding ID rotation so
     -- a previously salted hash never lingers under a rotated binding ID.
@@ -225,18 +306,20 @@ SET id = CASE
         ELSE pairing_locked_at
     END,
     updated_at = now()
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND human_actor_id = sqlc.arg(human_actor_id)::text
-  AND provider = sqlc.arg(provider)::text
-  -- Optimistic guard: a stale or concurrent toggle never rewinds a live cursor.
-  AND id = sqlc.arg(expected_id)::text
-  AND enabled <> sqlc.arg(enabled)::boolean
-RETURNING id, tenant_id, account_id, human_actor_id, provider, enabled,
-          sealed_credentials, config_json, adapter_state_json,
-          outbound_room_id, outbound_room_seq, pending_card_json,
-          runtime_status, runtime_error_code, cooldown_until,
-          last_inbound_at, last_outbound_at, created_at, updated_at,
-          pairing_code_hash, pairing_expires_at, pairing_failed_attempts, pairing_locked_at;
+FROM locked
+WHERE im_channel_bindings.tenant_id = locked.prev_tenant_id
+  AND im_channel_bindings.human_actor_id = locked.prev_human_actor_id
+  AND im_channel_bindings.provider = locked.prev_provider
+  AND im_channel_bindings.id = locked.prev_id
+RETURNING im_channel_bindings.id, im_channel_bindings.tenant_id, im_channel_bindings.account_id,
+          im_channel_bindings.human_actor_id, im_channel_bindings.provider, im_channel_bindings.enabled,
+          im_channel_bindings.sealed_credentials, im_channel_bindings.config_json, im_channel_bindings.adapter_state_json,
+          im_channel_bindings.outbound_room_id, im_channel_bindings.outbound_room_seq,
+          im_channel_bindings.pending_card_json, im_channel_bindings.runtime_status, im_channel_bindings.runtime_error_code,
+          im_channel_bindings.cooldown_until, im_channel_bindings.last_inbound_at, im_channel_bindings.last_outbound_at,
+          im_channel_bindings.created_at, im_channel_bindings.updated_at, im_channel_bindings.pairing_code_hash,
+          im_channel_bindings.pairing_expires_at, im_channel_bindings.pairing_failed_attempts, im_channel_bindings.pairing_locked_at,
+          im_channel_bindings.outbound_room_epoch;
 
 -- name: DeleteIMChannelBindingAndRecordPendingRevoke :one
 WITH deleted AS (
@@ -259,20 +342,6 @@ recorded AS (
 SELECT d.id
 FROM deleted d
 JOIN recorded r ON r.binding_id = d.id;
-
--- name: InsertIMChannelPendingRevoke :exec
-INSERT INTO im_channel_pending_revokes (
-    binding_id, tenant_id, human_actor_id, provider, reason
-)
-VALUES (
-    sqlc.arg(binding_id)::text,
-    sqlc.arg(tenant_id)::text,
-    sqlc.arg(human_actor_id)::text,
-    sqlc.arg(provider)::text,
-    sqlc.arg(reason)::text
-)
-ON CONFLICT (binding_id) DO UPDATE
-    SET reason = EXCLUDED.reason;
 
 -- name: ListIMChannelPendingRevokesForActor :many
 SELECT binding_id, tenant_id, human_actor_id, provider, reason, created_at
@@ -299,6 +368,169 @@ SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
         ELSE cooldown_until
     END,
     adapter_state_json = CASE
+        WHEN outbound_room_id IS NOT NULL
+         AND btrim(outbound_room_id) <> ''
+         AND sqlc.narg(outbound_room_id)::text IS NOT NULL
+         AND outbound_room_id <> sqlc.narg(outbound_room_id)::text
+        THEN
+            -- Cross-room switch: strip previous room's active_card_ref and any
+            -- room-scoped WAL entries that do not belong to the new room before
+            -- merging adapter_state_patch (while preserving remote_user_id rules).
+            CASE
+                WHEN sqlc.narg(adapter_state_patch)::jsonb IS NOT NULL THEN
+                    CASE
+                        WHEN provider <> 'wechat' THEN
+                            ((CASE
+                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                THEN (CASE
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                    THEN (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
+                                    END)
+                                    ELSE (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
+                                    END)
+                                END)
+                                ELSE (CASE
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                    THEN (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
+                                    END)
+                                    ELSE (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
+                                        ELSE adapter_state_json - 'active_card_ref'
+                                    END)
+                                END)
+                            END) || sqlc.narg(adapter_state_patch)::jsonb) - 'remote_user_id'
+                        WHEN btrim(COALESCE(adapter_state_json->>'remote_user_id', '')) <> '' THEN
+                            ((CASE
+                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                THEN (CASE
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                    THEN (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
+                                    END)
+                                    ELSE (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
+                                    END)
+                                END)
+                                ELSE (CASE
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                    THEN (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
+                                    END)
+                                    ELSE (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
+                                        ELSE adapter_state_json - 'active_card_ref'
+                                    END)
+                                END)
+                            END) || sqlc.narg(adapter_state_patch)::jsonb) || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')
+                        WHEN btrim(COALESCE(config_json->>'remote_user_id', '')) <> '' THEN
+                            ((CASE
+                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                THEN (CASE
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                    THEN (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
+                                    END)
+                                    ELSE (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
+                                    END)
+                                END)
+                                ELSE (CASE
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                    THEN (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
+                                    END)
+                                    ELSE (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
+                                        ELSE adapter_state_json - 'active_card_ref'
+                                    END)
+                                END)
+                            END) || sqlc.narg(adapter_state_patch)::jsonb) - 'remote_user_id'
+                        ELSE
+                            (CASE
+                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                THEN (CASE
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                    THEN (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
+                                    END)
+                                    ELSE (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
+                                    END)
+                                END)
+                                ELSE (CASE
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                    THEN (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
+                                        ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
+                                    END)
+                                    ELSE (CASE
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                        THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
+                                        ELSE adapter_state_json - 'active_card_ref'
+                                    END)
+                                END)
+                            END) || sqlc.narg(adapter_state_patch)::jsonb
+                    END
+                ELSE
+                    CASE
+                        WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                        THEN (CASE
+                            WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                            THEN (CASE
+                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
+                                ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
+                            END)
+                            ELSE (CASE
+                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
+                                ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
+                            END)
+                        END)
+                        ELSE (CASE
+                            WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                            THEN (CASE
+                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
+                                ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
+                            END)
+                            ELSE (CASE
+                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM sqlc.narg(outbound_room_id)::text
+                                THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
+                                ELSE adapter_state_json - 'active_card_ref'
+                            END)
+                        END)
+                    END
+            END
         WHEN sqlc.narg(adapter_state_patch)::jsonb IS NOT NULL THEN
             CASE
                 WHEN provider <> 'wechat' THEN
@@ -353,12 +585,21 @@ SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
         THEN COALESCE(sqlc.narg(outbound_room_seq)::bigint, 0)
         ELSE GREATEST(outbound_room_seq, COALESCE(sqlc.narg(outbound_room_seq)::bigint, 0))
     END,
+    outbound_room_epoch = CASE
+        WHEN sqlc.narg(outbound_room_id)::text IS NOT NULL
+         AND COALESCE(btrim(outbound_room_id), '') <> btrim(sqlc.narg(outbound_room_id)::text)
+        THEN outbound_room_epoch + 1
+        ELSE outbound_room_epoch
+    END,
     pending_card_json = CASE
         WHEN outbound_room_id IS NOT NULL
          AND btrim(outbound_room_id) <> ''
          AND sqlc.narg(outbound_room_id)::text IS NOT NULL
          AND outbound_room_id <> sqlc.narg(outbound_room_id)::text
-        THEN sqlc.narg(pending_card_json)::jsonb
+        THEN CASE
+            WHEN sqlc.arg(clear_pending_card)::boolean THEN NULL
+            ELSE sqlc.narg(pending_card_json)::jsonb
+        END
         WHEN sqlc.arg(clear_pending_card)::boolean THEN
             CASE
                 WHEN sqlc.narg(clear_pending_card_decision_id)::text IS NULL
@@ -380,15 +621,73 @@ SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
     updated_at = now()
 WHERE id = sqlc.arg(id)::text
   AND enabled = true
+  -- Explicit expected_outbound_room_id CAS: whenever supplied, MUST match current persisted room.
   AND (
-      -- Switching to a different Channel Room resets room-scoped card state.
-      (outbound_room_id IS NOT NULL
-       AND btrim(outbound_room_id) <> ''
-       AND sqlc.narg(outbound_room_id)::text IS NOT NULL
-       AND outbound_room_id <> sqlc.narg(outbound_room_id)::text)
+      sqlc.narg(expected_outbound_room_id)::text IS NULL
+      OR COALESCE(btrim(outbound_room_id), '') = btrim(sqlc.narg(expected_outbound_room_id)::text)
+  )
+  -- Explicit monotonic outbound_room_epoch CAS: whenever supplied, MUST match current room epoch.
+  AND (
+      sqlc.narg(expected_outbound_room_epoch)::bigint IS NULL
+      OR outbound_room_epoch = sqlc.narg(expected_outbound_room_epoch)::bigint
+  )
+  AND (
+      -- Cross-room switch: NEVER allowed without explicit expected_outbound_room_id proving
+      -- the currently persisted room, AND still rejects closed decisions and mismatched card/ref.
+      (
+          outbound_room_id IS NOT NULL
+          AND btrim(outbound_room_id) <> ''
+          AND sqlc.narg(outbound_room_id)::text IS NOT NULL
+          AND outbound_room_id <> sqlc.narg(outbound_room_id)::text
+          AND sqlc.narg(expected_outbound_room_id)::text IS NOT NULL
+          AND outbound_room_id = btrim(sqlc.narg(expected_outbound_room_id)::text)
+          AND (
+              sqlc.arg(clear_pending_card)::boolean
+              OR sqlc.narg(pending_card_json)::jsonb IS NULL
+              OR NOT EXISTS (
+                  SELECT 1
+                  FROM decisions d
+                  WHERE d.id = btrim(COALESCE(sqlc.narg(pending_card_json)::jsonb->>'decisionId', ''))
+                    AND d.status <> 'pending'
+              )
+          )
+          AND (
+              sqlc.arg(clear_pending_card)::boolean
+              OR jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') IS DISTINCT FROM 'object'
+              OR (
+                  NOT EXISTS (
+                      SELECT 1
+                      FROM decisions d
+                      WHERE d.id = btrim(COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'decisionId', ''))
+                        AND d.status <> 'pending'
+                  )
+                  AND (
+                      sqlc.narg(pending_card_json)::jsonb IS NULL
+                      OR (
+                          (sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'decisionId') = (sqlc.narg(pending_card_json)::jsonb->>'decisionId')
+                          AND (
+                              sqlc.narg(pending_card_json)::jsonb->>'kind' <> 'question'
+                              OR COALESCE(
+                                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'stepIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'questionIndex', sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  = (CASE WHEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(sqlc.narg(pending_card_json)::jsonb->>'currentIndex', sqlc.narg(pending_card_json)::jsonb->>'questionIndex', sqlc.narg(pending_card_json)::jsonb->>'question_index')::bigint ELSE 0 END),
+                                  true
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
       OR (
-          -- Reject stale outbound watermark updates carrying pending_card or active_card_ref mutations.
+          -- Same-room (or initial room assignment from NULL/empty): reject any unproven cross-room write!
           NOT (
+              outbound_room_id IS NOT NULL
+              AND btrim(outbound_room_id) <> ''
+              AND sqlc.narg(outbound_room_id)::text IS NOT NULL
+              AND outbound_room_id <> sqlc.narg(outbound_room_id)::text
+          )
+          -- Reject stale outbound watermark updates carrying pending_card or active_card_ref mutations.
+          AND NOT (
               sqlc.narg(outbound_room_seq)::bigint IS NOT NULL
               AND sqlc.narg(outbound_room_seq)::bigint < outbound_room_seq
               AND (

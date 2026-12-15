@@ -66,6 +66,7 @@ interface SupervisorApp {
   nextRoomNum: number;
   persistedOutboundRoomId: string | undefined;
   persistedOutboundSeq: number;
+  persistedOutboundRoomEpoch: number;
   persistedPendingCard: Record<string, unknown> | undefined;
   nextDecisionSeq: number;
   nextInboundSeq: number;
@@ -124,6 +125,7 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
             ? { outbound_room_id: app.persistedOutboundRoomId }
             : {}),
           outbound_room_seq: app.persistedOutboundSeq,
+          outbound_room_epoch: app.persistedOutboundRoomEpoch,
           ...(app.persistedPendingCard !== undefined
             ? { pending_card: structuredClone(app.persistedPendingCard) }
             : {}),
@@ -136,18 +138,43 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
     reportStatus(_bindingId: string, report: InternalIMChannelStatusReport) {
       return trackAsync(app, async () => {
         await hop();
-        // Mirrors TeamHub's SQL UpdateIMChannelRuntimeState (im_channels.sql:230-250).
+        // Mirrors TeamHub's SQL UpdateIMChannelRuntimeState strict cross-room CAS.
+        const currentRoom = app.persistedOutboundRoomId ?? "";
+        if (
+          report.expected_outbound_room_id !== undefined &&
+          report.expected_outbound_room_id !== currentRoom
+        ) {
+          return false;
+        }
+        if (
+          report.expected_outbound_room_epoch !== undefined &&
+          report.expected_outbound_room_epoch !== app.persistedOutboundRoomEpoch
+        ) {
+          return false;
+        }
         const roomChanged =
+          currentRoom !== "" &&
           report.outbound_room_id !== undefined &&
-          report.outbound_room_id !== app.persistedOutboundRoomId;
+          report.outbound_room_id !== currentRoom;
+        if (roomChanged && report.expected_outbound_room_id !== currentRoom) {
+          return false;
+        }
+        const roomTransitioned =
+          report.outbound_room_id !== undefined &&
+          report.outbound_room_id !== currentRoom;
         if (report.outbound_room_id !== undefined) {
           app.persistedOutboundRoomId = report.outbound_room_id;
         }
+        if (roomTransitioned) {
+          app.persistedOutboundRoomEpoch += 1;
+        }
         if (roomChanged) {
           app.persistedOutboundSeq = report.outbound_room_seq ?? 0;
-          app.persistedPendingCard = report.pending_card
-            ? structuredClone(report.pending_card)
-            : undefined;
+          app.persistedPendingCard = report.clear_pending_card
+            ? undefined
+            : report.pending_card
+              ? structuredClone(report.pending_card)
+              : undefined;
         } else {
           if (
             report.outbound_room_seq !== undefined &&
@@ -275,6 +302,7 @@ async function openApp(): Promise<SupervisorApp> {
     nextRoomNum: 1,
     persistedOutboundRoomId: "room-1",
     persistedOutboundSeq: 0,
+    persistedOutboundRoomEpoch: 0,
     persistedPendingCard: undefined,
     nextDecisionSeq: 0,
     nextInboundSeq: 0,

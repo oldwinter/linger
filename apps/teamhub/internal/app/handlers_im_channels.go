@@ -173,6 +173,8 @@ func (a *App) listInternalIMChannelBindings(c *gin.Context) {
 			v := item.OutboundRoomID
 			row.OutboundRoomId = &v
 		}
+		epochVal := item.OutboundRoomEpoch
+		row.OutboundRoomEpoch = &epochVal
 		if len(item.PendingCard) > 0 {
 			pc := item.PendingCard
 			row.PendingCard = &pc
@@ -231,7 +233,9 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 	update := imchannel.StatusUpdate{
 		CooldownUntil:              request.CooldownUntil,
 		OutboundRoomID:             request.OutboundRoomId,
+		ExpectedOutboundRoomID:     request.ExpectedOutboundRoomId,
 		OutboundRoomSeq:            request.OutboundRoomSeq,
+		ExpectedOutboundRoomEpoch:  request.ExpectedOutboundRoomEpoch,
 		ClearPendingCardDecisionID: request.ClearPendingCardDecisionId,
 	}
 	if request.RuntimeStatus != nil {
