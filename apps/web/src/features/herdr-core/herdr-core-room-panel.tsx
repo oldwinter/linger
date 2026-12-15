@@ -53,7 +53,7 @@ export function HerdrCoreRoomPanel({
 }: HerdrCoreRoomPanelProps) {
   const t = useT();
   const navigate = useNavigate();
-  const { client } = useTeamHubRuntime();
+  const { client, events } = useTeamHubRuntime();
   const { insertComposerDraft } = useRoomOutletContext();
   const desktop = useDesktopComputer();
   const scope = accountId
@@ -169,6 +169,7 @@ export function HerdrCoreRoomPanel({
         onSendToRoomChat={insertComposerDraft}
         roomId={roomId}
         teamHubApi={client.api}
+        teamHubEvents={events}
         tenantId={tenantId}
       />
     </div>

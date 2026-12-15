@@ -1,22 +1,31 @@
-import { readPreference, writePreference } from "./terminal-project";
 import {
+  ArrowDown01Icon,
+  ArrowUp01Icon,
   Attachment01Icon,
   Cancel01Icon,
   ClipboardCopyIcon,
+  ClipboardIcon,
+  EraserIcon,
   EyeIcon,
   FlashIcon,
+  Layout2ColumnIcon,
+  Layout2RowIcon,
   RefreshIcon,
+  Search01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
   type DragEvent,
-  type RefObject,
+  type MouseEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -27,25 +36,45 @@ import { cn } from "@/lib/cn";
 
 import { fileToBase64, type HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
+import {
+  TerminalContextMenu,
+  type TerminalContextMenuItem,
+} from "./terminal-context-menu";
+import {
+  DEFAULT_XTERM_FONT_SIZE,
+  ensureTerminalFontsLoaded,
+  readTerminalFontSize,
+  writeTerminalFontSize,
+  XTERM_FONT_SIZE_EVENT,
+  XTERM_FONT_SIZE_STORAGE_KEY,
+} from "./terminal-fonts";
+import { readPreference, writePreference } from "./terminal-project";
 import type {
   HerdrCoreAttachClientMessage,
   HerdrCoreAttachServerMessage,
 } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
-import { resolveXtermTheme, XTERM_FONT_FAMILY } from "./xterm-theme";
+import {
+  resolveXtermSearchDecorations,
+  resolveXtermTheme,
+  XTERM_FONT_FAMILY,
+} from "./xterm-theme";
 
 interface XtermLike {
   cols: number;
   rows: number;
-  options?: { theme?: unknown };
+  options?: { theme?: unknown; fontSize?: number; fontFamily?: string };
+  unicode?: { activeVersion: string };
   textarea?: HTMLTextAreaElement;
   buffer?: { active: { baseY: number; viewportY: number } };
   attachCustomKeyEventHandler?(
     handler: (event: KeyboardEvent) => boolean,
   ): void;
   clear?(): void;
+  clearTextureAtlas?(): void;
   hasSelection?(): boolean;
   getSelection?(): string;
+  selectAll?(): void;
   paste?(data: string): void;
   onScroll?(callback: () => void): { dispose(): void };
   onWriteParsed?(callback: () => void): { dispose(): void };
@@ -63,30 +92,67 @@ interface FitAddonLike {
   fit(): void;
 }
 
-export interface LazyXtermViewProps {
-  readonly client: HerdrCoreClient;
-  readonly address: string;
-  readonly toolbar?: (writable: boolean) => ReactNode;
-  readonly toolbarTrailing?: (writable: boolean) => ReactNode;
-  readonly onEscapeFocus?: () => void;
-  readonly compact?: boolean;
-  readonly scrollKey?: string;
-  readonly interactive?: boolean;
-  readonly focused?: boolean;
-  readonly visible?: boolean;
-  readonly onModeChange?: (interactive: boolean) => void;
-  readonly initialCols?: number;
-  readonly initialRows?: number;
-  readonly history?: number;
-  readonly onStatusMessage?: (message: HerdrCoreAttachServerMessage) => void;
+interface SearchAddonLike {
+  findNext(term: string, options?: Record<string, unknown>): boolean;
+  findPrevious(term: string, options?: Record<string, unknown>): boolean;
+  clearDecorations(): void;
+  onDidChangeResults?: (
+    listener: (event: { resultIndex: number; resultCount: number }) => void,
+  ) => { dispose(): void };
+  dispose?(): void;
 }
 
-type ConnectionPhase =
+export type LazyXtermConnectionPhase =
   | "connecting"
   | "connected"
   | "reconnecting"
   | "closed"
   | "error";
+
+export interface LazyXtermPaneControls {
+  readonly phase: LazyXtermConnectionPhase;
+  readonly observe: boolean;
+  readonly uploading: boolean;
+  readonly fontSize: number;
+  readonly openSearch: () => void;
+  readonly triggerUpload: () => void;
+  readonly clearScreen: () => void;
+  readonly toggleMode: () => void;
+  readonly reconnect: () => void;
+  readonly zoomIn: () => void;
+  readonly zoomOut: () => void;
+  readonly resetZoom: () => void;
+}
+
+export interface LazyXtermViewProps {
+  readonly client: HerdrCoreClient;
+  readonly address: string;
+  readonly toolbar?: (
+    writable: boolean,
+    controls: LazyXtermPaneControls,
+  ) => ReactNode;
+  readonly toolbarTrailing?: (
+    writable: boolean,
+    controls: LazyXtermPaneControls,
+  ) => ReactNode;
+  readonly onEscapeFocus?: () => void;
+  readonly compact?: boolean;
+  /** Collapses inline Upload/Find/Release chrome so narrow split panes keep a Raycast-clean header. */
+  readonly compactHeader?: boolean;
+  readonly scrollKey?: string;
+  readonly interactive?: boolean;
+  readonly focused?: boolean;
+  readonly visible?: boolean;
+  readonly onModeChange?: (interactive: boolean) => void;
+  readonly onSplitHorizontal?: () => void;
+  readonly onSplitVertical?: () => void;
+  readonly onClosePane?: () => void;
+  readonly canSplit?: boolean;
+  readonly initialCols?: number;
+  readonly initialRows?: number;
+  readonly history?: number;
+  readonly onStatusMessage?: (message: HerdrCoreAttachServerMessage) => void;
+}
 
 interface LandedFileNotice {
   readonly path: string;
@@ -98,11 +164,23 @@ const MAX_WRITE_BYTES_PER_FRAME = 131_072;
 const KEYSTROKE_ECHO_FAST_WINDOW_MS = 150;
 const KEYSTROKE_ECHO_FAST_MAX_BYTES = 16_384;
 const RESIZE_DEBOUNCE_MS = 50;
+const WAKE_CHECK_INTERVAL_MS = 5_000;
+const WAKE_JUMP_THRESHOLD_MS = 15_000;
+const PING_WATCHDOG_TIMEOUT_MS = 4_000;
+const ZOOM_BADGE_DURATION_MS = 1_200;
+
+function isApplePlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Mac|iPhone|iPad|iPod/iu.test(
+    navigator.platform || navigator.userAgent,
+  );
+}
 
 export function LazyXtermView({
   client,
   address,
   compact = false,
+  compactHeader = false,
   toolbar,
   toolbarTrailing,
   onEscapeFocus,
@@ -111,6 +189,10 @@ export function LazyXtermView({
   focused = true,
   visible = true,
   onModeChange,
+  onSplitHorizontal,
+  onSplitVertical,
+  onClosePane,
+  canSplit = false,
   initialCols = 100,
   initialRows = 30,
   history = 200,
@@ -118,13 +200,19 @@ export function LazyXtermView({
 }: LazyXtermViewProps) {
   const t = useT();
   const hostRef = useRef<HTMLDivElement>(null);
+  const canvasBoxRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchBarRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<XtermLike | null>(null);
   const fitRef = useRef<FitAddonLike | null>(null);
+  const searchAddonRef = useRef<SearchAddonLike | null>(null);
   const observeRef = useRef(!interactive);
   const focusRef = useRef(focused);
   const onEscapeFocusRef = useRef(onEscapeFocus);
+  const zoomBadgeTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     onEscapeFocusRef.current = onEscapeFocus;
   }, [onEscapeFocus]);
@@ -140,6 +228,7 @@ export function LazyXtermView({
       termRef.current?.focus();
     }
   }, [focused]);
+
   const dragDepthRef = useRef(0);
   const initialSizeRef = useRef({ cols: initialCols, rows: initialRows });
   const onStatusRef = useRef(onStatusMessage);
@@ -153,7 +242,7 @@ export function LazyXtermView({
   }, [initialCols, initialRows]);
 
   const [observe, setObserve] = useState(!interactive);
-  const [phase, setPhase] = useState<ConnectionPhase>("connecting");
+  const [phase, setPhase] = useState<LazyXtermConnectionPhase>("connecting");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -165,11 +254,234 @@ export function LazyXtermView({
     () => resolveXtermTheme().background,
   );
 
+  // P1-B: Persisted font size zoom state + transient HUD indicator
+  const [fontSize, setFontSize] = useState<number>(() =>
+    readTerminalFontSize(),
+  );
+  const fontSizeRef = useRef(fontSize);
+  const [zoomBadgeVisible, setZoomBadgeVisible] = useState(false);
+
+  // P1-B: In-terminal search bar state
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchRegex, setSearchRegex] = useState(false);
+  const [searchResults, setSearchResults] = useState<{
+    readonly index: number;
+    readonly count: number;
+  }>({ index: -1, count: 0 });
+
+  // P1-B: Right-click context menu state
+  const [contextMenu, setContextMenu] = useState<{
+    readonly x: number;
+    readonly y: number;
+    readonly hasSelection: boolean;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    fontSizeRef.current = fontSize;
+  }, [fontSize]);
+
   const sendControl = useCallback((message: HerdrCoreAttachClientMessage) => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify(message));
   }, []);
+
+  const refitNow = useCallback(() => {
+    const host = hostRef.current;
+    const fit = fitRef.current;
+    const term = termRef.current;
+    if (!host || !fit || !term || !host.clientWidth || !host.clientHeight) {
+      return;
+    }
+    const prevCols = term.cols;
+    const prevRows = term.rows;
+    try {
+      fit.fit();
+    } catch {
+      return;
+    }
+    if (
+      !observeRef.current &&
+      (term.cols !== prevCols || term.rows !== prevRows)
+    ) {
+      sendControl({
+        type: "resize",
+        cols: term.cols,
+        rows: term.rows,
+      });
+    }
+  }, [sendControl]);
+
+  const applyFontSizeToTerminal = useCallback(
+    (nextSize: number, showBadge: boolean) => {
+      setFontSize(nextSize);
+      const term = termRef.current;
+      if (term?.options && term.options.fontSize !== nextSize) {
+        term.options.fontSize = nextSize;
+        term.clearTextureAtlas?.();
+        refitNow();
+      }
+      if (showBadge) {
+        setZoomBadgeVisible(true);
+        if (zoomBadgeTimerRef.current !== null) {
+          window.clearTimeout(zoomBadgeTimerRef.current);
+        }
+        zoomBadgeTimerRef.current = window.setTimeout(() => {
+          zoomBadgeTimerRef.current = null;
+          setZoomBadgeVisible(false);
+        }, ZOOM_BADGE_DURATION_MS);
+      }
+    },
+    [refitNow],
+  );
+
+  useEffect(
+    () => () => {
+      if (zoomBadgeTimerRef.current !== null) {
+        window.clearTimeout(zoomBadgeTimerRef.current);
+        zoomBadgeTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  // Sync font size across all open panes in the same window or across tabs.
+  useEffect(() => {
+    const onCustomZoom = (event: Event) => {
+      const detail = (event as CustomEvent<number>).detail;
+      if (typeof detail === "number" && Number.isFinite(detail)) {
+        applyFontSizeToTerminal(detail, false);
+      }
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== XTERM_FONT_SIZE_STORAGE_KEY) return;
+      applyFontSizeToTerminal(readTerminalFontSize(), false);
+    };
+    window.addEventListener(XTERM_FONT_SIZE_EVENT, onCustomZoom);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(XTERM_FONT_SIZE_EVENT, onCustomZoom);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [applyFontSizeToTerminal]);
+
+  const zoomIn = useCallback(() => {
+    const next = writeTerminalFontSize(fontSizeRef.current + 1);
+    applyFontSizeToTerminal(next, true);
+  }, [applyFontSizeToTerminal]);
+
+  const zoomOut = useCallback(() => {
+    const next = writeTerminalFontSize(fontSizeRef.current - 1);
+    applyFontSizeToTerminal(next, true);
+  }, [applyFontSizeToTerminal]);
+
+  const resetZoom = useCallback(() => {
+    const next = writeTerminalFontSize(DEFAULT_XTERM_FONT_SIZE);
+    applyFontSizeToTerminal(next, true);
+  }, [applyFontSizeToTerminal]);
+
+  const openSearch = useCallback(() => {
+    const selected = termRef.current?.getSelection?.()?.trim() ?? "";
+    if (selected && !selected.includes("\n") && selected.length <= 120) {
+      setSearchQuery(selected);
+    }
+    setSearchOpen(true);
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchResults({ index: -1, count: 0 });
+    searchAddonRef.current?.clearDecorations();
+    if (!observeRef.current) {
+      termRef.current?.focus();
+    }
+  }, []);
+
+  const runSearch = useCallback(
+    (
+      direction: "next" | "prev",
+      query: string,
+      options?: {
+        readonly incremental?: boolean;
+        readonly caseSensitive?: boolean;
+        readonly regex?: boolean;
+      },
+    ) => {
+      const addon = searchAddonRef.current;
+      if (!addon) return;
+      if (!query) {
+        addon.clearDecorations();
+        setSearchResults({ index: -1, count: 0 });
+        return;
+      }
+      const searchOpts = {
+        caseSensitive: options?.caseSensitive ?? searchCaseSensitive,
+        regex: options?.regex ?? searchRegex,
+        incremental: options?.incremental ?? false,
+        decorations: resolveXtermSearchDecorations(),
+      };
+      try {
+        const matched =
+          direction === "next"
+            ? addon.findNext(query, searchOpts)
+            : addon.findPrevious(query, searchOpts);
+        if (!matched) {
+          setSearchResults({ index: -1, count: 0 });
+        }
+      } catch {
+        // Invalid regex while typing should never throw or crash the pane.
+        setSearchResults({ index: -1, count: 0 });
+      }
+    },
+    [searchCaseSensitive, searchRegex],
+  );
+
+  // Close floating search bar on Escape from any control inside it (Aa, .*, Prev/Next, Close).
+  useEffect(() => {
+    if (!searchOpen) return;
+    const bar = searchBarRef.current;
+    if (!bar) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSearch();
+      }
+    };
+    bar.addEventListener("keydown", onKeyDown);
+    return () => bar.removeEventListener("keydown", onKeyDown);
+  }, [closeSearch, searchOpen]);
+
+  // Re-run search automatically when options or query change while bar is open.
+  useEffect(() => {
+    if (!searchOpen) return;
+    runSearch("next", searchQuery, {
+      incremental: true,
+      caseSensitive: searchCaseSensitive,
+      regex: searchRegex,
+    });
+  }, [searchOpen, searchQuery, searchCaseSensitive, searchRegex, runSearch]);
+
+  const shortcutsRef = useRef({
+    openSearch,
+    zoomIn,
+    zoomOut,
+    resetZoom,
+  });
+  useLayoutEffect(() => {
+    shortcutsRef.current = {
+      openSearch,
+      zoomIn,
+      zoomOut,
+      resetZoom,
+    };
+  }, [openSearch, zoomIn, zoomOut, resetZoom]);
 
   const prevVisibleRef = useRef(visible);
   useEffect(() => {
@@ -177,31 +489,9 @@ export function LazyXtermView({
     prevVisibleRef.current = visible;
     if (!wasVisible && visible) {
       const refit = () => {
-        const host = hostRef.current;
-        const fit = fitRef.current;
-        const term = termRef.current;
-        if (!host || !fit || !term || !host.clientWidth || !host.clientHeight) {
-          return;
-        }
-        const prevCols = term.cols;
-        const prevRows = term.rows;
-        try {
-          fit.fit();
-        } catch {
-          return;
-        }
-        if (
-          !observeRef.current &&
-          (term.cols !== prevCols || term.rows !== prevRows)
-        ) {
-          sendControl({
-            type: "resize",
-            cols: term.cols,
-            rows: term.rows,
-          });
-        }
+        refitNow();
         if (focusRef.current && !observeRef.current) {
-          term.focus();
+          termRef.current?.focus();
         }
       };
       if (
@@ -213,7 +503,7 @@ export function LazyXtermView({
       }
       refit();
     }
-  }, [visible, sendControl]);
+  }, [visible, refitNow]);
 
   const prevInteractivePropRef = useRef(interactive);
   useEffect(() => {
@@ -273,6 +563,50 @@ export function LazyXtermView({
       term?.focus();
     }
   }, [sendControl, onModeChange]);
+
+  const clearScreen = useCallback(() => {
+    termRef.current?.clear?.();
+    if (!observeRef.current) {
+      termRef.current?.focus();
+    }
+  }, []);
+
+  const copySelection = useCallback(() => {
+    const selected = termRef.current?.getSelection?.();
+    if (!selected) return;
+    void navigator.clipboard?.writeText(selected).catch(() => {});
+  }, []);
+
+  const pasteClipboard = useCallback(() => {
+    if (observeRef.current) {
+      setObserveNudge(true);
+      return;
+    }
+    void navigator.clipboard
+      ?.readText()
+      .then((text) => {
+        if (!text || observeRef.current) return;
+        const term = termRef.current;
+        if (term?.paste) {
+          term.paste(text);
+          term.focus();
+          return;
+        }
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(new TextEncoder().encode(text));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const triggerUpload = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+
+  const triggerReconnect = useCallback(() => {
+    setReconnectToken((v) => v + 1);
+  }, []);
 
   const uploadFile = useCallback(
     async (file: File) => {
@@ -339,7 +673,7 @@ export function LazyXtermView({
     pathCopy.state.target === landedFile.path,
   );
 
-  // Effect depends ONLY on resource identity (client, address, history, reconnectToken).
+  // Effect depends ONLY on resource identity (client, address, history, reconnectToken, scrollKey).
   // Terminal dimension updates from polling never recreate the WS or xterm canvas.
   useEffect(
     () =>
@@ -348,13 +682,16 @@ export function LazyXtermView({
         client,
         history,
         initialSizeRef,
+        fontSizeRef,
         hostRef,
         wsRef,
         termRef,
         fitRef,
+        searchAddonRef,
         observeRef,
         focusRef,
         onEscapeFocusRef,
+        shortcutsRef,
         scrollKey,
         onStatusRef,
         setObserve,
@@ -364,6 +701,7 @@ export function LazyXtermView({
         setLandedFile,
         setObserveNudge,
         setSurfaceBg,
+        setSearchResults,
       }),
     [address, client, history, reconnectToken, scrollKey],
   );
@@ -399,6 +737,139 @@ export function LazyXtermView({
       void uploadFile(file);
     }
   }
+
+  function handleCanvasContextMenu(event: MouseEvent<HTMLDivElement>) {
+    // Allow Shift+Right-Click to access the native browser menu (Inspect, etc.).
+    if (event.shiftKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      hasSelection: Boolean(termRef.current?.hasSelection?.()),
+    });
+  }
+
+  const macPlatform = useMemo(() => isApplePlatform(), []);
+  const contextMenuItems = useMemo<TerminalContextMenuItem[]>(() => {
+    const hasSelection = contextMenu?.hasSelection ?? false;
+    const items: TerminalContextMenuItem[] = [
+      {
+        id: "copy",
+        label: t(m.contextCopy),
+        shortcut: macPlatform ? "⌘C" : "Ctrl+⇧C",
+        icon: <Icon icon={ClipboardCopyIcon} size={13} />,
+        disabled: !hasSelection,
+        onSelect: copySelection,
+      },
+      {
+        id: "paste",
+        label: t(m.contextPaste),
+        shortcut: macPlatform ? "⌘V" : "Ctrl+⇧V",
+        icon: <Icon icon={ClipboardIcon} size={13} />,
+        disabled: observe,
+        onSelect: pasteClipboard,
+      },
+      {
+        id: "select-all",
+        label: t(m.contextSelectAll),
+        onSelect: () => {
+          termRef.current?.selectAll?.();
+        },
+      },
+      {
+        id: "find",
+        label: t(m.contextFind),
+        shortcut: macPlatform ? "⌘F" : "Ctrl+⇧F",
+        icon: <Icon icon={Search01Icon} size={13} />,
+        separatorBefore: true,
+        onSelect: openSearch,
+      },
+      {
+        id: "clear",
+        label: t(m.contextClear),
+        shortcut: macPlatform ? "⌘K" : undefined,
+        icon: <Icon icon={EraserIcon} size={13} />,
+        onSelect: clearScreen,
+      },
+    ];
+    if (onSplitHorizontal || onSplitVertical) {
+      if (onSplitHorizontal) {
+        items.push({
+          id: "split-horizontal",
+          label: t(m.contextSplitRight),
+          icon: <Icon icon={Layout2ColumnIcon} size={13} />,
+          disabled: !canSplit,
+          separatorBefore: true,
+          onSelect: onSplitHorizontal,
+        });
+      }
+      if (onSplitVertical) {
+        items.push({
+          id: "split-vertical",
+          label: t(m.contextSplitDown),
+          icon: <Icon icon={Layout2RowIcon} size={13} />,
+          disabled: !canSplit,
+          separatorBefore: !onSplitHorizontal,
+          onSelect: onSplitVertical,
+        });
+      }
+    }
+    if (onClosePane) {
+      items.push({
+        id: "close-pane",
+        label: t(m.contextClosePane),
+        icon: <Icon icon={Cancel01Icon} size={13} />,
+        separatorBefore: true,
+        onSelect: onClosePane,
+      });
+    }
+    return items;
+  }, [
+    canSplit,
+    clearScreen,
+    contextMenu?.hasSelection,
+    copySelection,
+    macPlatform,
+    observe,
+    onClosePane,
+    onSplitHorizontal,
+    onSplitVertical,
+    openSearch,
+    pasteClipboard,
+    t,
+  ]);
+
+  const paneControls = useMemo<LazyXtermPaneControls>(
+    () => ({
+      phase,
+      observe,
+      uploading,
+      fontSize,
+      openSearch,
+      triggerUpload,
+      clearScreen,
+      toggleMode,
+      reconnect: triggerReconnect,
+      zoomIn,
+      zoomOut,
+      resetZoom,
+    }),
+    [
+      clearScreen,
+      fontSize,
+      observe,
+      openSearch,
+      phase,
+      resetZoom,
+      toggleMode,
+      triggerReconnect,
+      triggerUpload,
+      uploading,
+      zoomIn,
+      zoomOut,
+    ],
+  );
 
   const phasePresentation = (() => {
     switch (phase) {
@@ -436,6 +907,8 @@ export function LazyXtermView({
     }
   })();
 
+  const writableNow = !observe && phase === "connected";
+
   return (
     <div
       className={cn(
@@ -454,18 +927,19 @@ export function LazyXtermView({
       {/* Top control bar */}
       <div
         className={cn(
-          "flex items-center justify-between",
+          "flex min-w-0 items-center justify-between",
           compact
-            ? "gap-1 overflow-x-auto"
+            ? "gap-1 border-b border-border/60 px-1 py-0.5"
             : "flex-wrap gap-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5",
         )}
+        data-pane-density={compactHeader ? "compact" : "full"}
         data-pane-toolbar
       >
-        {toolbar?.(!observe && phase === "connected")}
+        {toolbar?.(writableNow, paneControls)}
         <div
           className={cn(
-            "flex items-center gap-2",
-            !compact && "min-w-0 flex-wrap",
+            "flex shrink-0 items-center gap-1.5",
+            !compact && "min-w-0 flex-wrap gap-2",
           )}
         >
           <span
@@ -486,10 +960,11 @@ export function LazyXtermView({
 
           <span
             className={cn(
-              "inline-flex items-center gap-1.5 text-[11px] font-medium",
+              "inline-flex items-center gap-1 text-[11px] font-medium",
               phasePresentation.textClass,
             )}
             data-pty-phase={phase}
+            title={phasePresentation.label}
           >
             <span
               aria-hidden="true"
@@ -500,7 +975,9 @@ export function LazyXtermView({
             />
             <span
               className={
-                compact && phase === "connected" ? "sr-only" : undefined
+                compact && (phase === "connected" || compactHeader)
+                  ? "sr-only"
+                  : undefined
               }
             >
               {phasePresentation.label}
@@ -508,7 +985,7 @@ export function LazyXtermView({
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           <input
             aria-label={t(m.uploadFileAction)}
             className="hidden"
@@ -520,45 +997,64 @@ export function LazyXtermView({
             ref={fileInputRef}
             type="file"
           />
-          <Button
-            aria-label={t(m.uploadFileAction)}
-            loading={uploading}
-            onClick={() => fileInputRef.current?.click()}
-            size="compact"
-            tone="secondary"
-          >
-            <Icon icon={Attachment01Icon} size={13} />
-            <span>
-              {compact
-                ? null
-                : uploading
-                  ? t(m.uploadingFile)
-                  : t(m.uploadFileAction)}
-            </span>
-          </Button>
+          {!compactHeader ? (
+            <>
+              <Button
+                aria-label={t(m.searchTerminalLabel)}
+                onClick={openSearch}
+                size={compact ? "compactIcon" : "compact"}
+                title={t(m.contextFind)}
+                tone="ghost"
+              >
+                <Icon icon={Search01Icon} size={13} />
+              </Button>
+              <Button
+                aria-label={t(m.uploadFileAction)}
+                loading={uploading}
+                onClick={triggerUpload}
+                size="compact"
+                tone="secondary"
+              >
+                <Icon icon={Attachment01Icon} size={13} />
+                <span>
+                  {compact
+                    ? null
+                    : uploading
+                      ? t(m.uploadingFile)
+                      : t(m.uploadFileAction)}
+                </span>
+              </Button>
+            </>
+          ) : null}
           {phase === "closed" || phase === "error" ? (
             <Button
-              onClick={() => setReconnectToken((v) => v + 1)}
-              size="compact"
+              aria-label={t(m.reconnectPty)}
+              onClick={triggerReconnect}
+              size={compactHeader ? "compactIcon" : "compact"}
+              title={t(m.reconnectPty)}
               tone="secondary"
             >
               <Icon icon={RefreshIcon} size={13} />
-              <span>{t(m.reconnectPty)}</span>
+              {compactHeader ? null : <span>{t(m.reconnectPty)}</span>}
             </Button>
           ) : null}
           <Button
+            aria-label={
+              observe ? t(m.takeOverAction) : t(m.returnObserveAction)
+            }
             data-testid="herdr-take-over-toggle"
             data-voice-risk="confirm"
             onClick={toggleMode}
-            size="compact"
+            size={compactHeader ? "compactIcon" : "compact"}
+            title={observe ? t(m.takeOverAction) : t(m.returnObserveAction)}
             tone={observe ? "primary" : "secondary"}
           >
             <Icon icon={observe ? FlashIcon : EyeIcon} size={13} />
-            <span>
+            <span className={compactHeader ? "sr-only" : undefined}>
               {observe ? t(m.takeOverAction) : t(m.returnObserveAction)}
             </span>
           </Button>
-          {toolbarTrailing?.(!observe && phase === "connected")}
+          {toolbarTrailing?.(writableNow, paneControls)}
         </div>
       </div>
 
@@ -660,9 +1156,136 @@ export function LazyXtermView({
               ? "border-border"
               : "border-[var(--app-status-warning-border)]",
         )}
+        onContextMenu={handleCanvasContextMenu}
+        ref={canvasBoxRef}
         style={surfaceBg ? { backgroundColor: surfaceBg } : undefined}
       >
         <div className="h-full w-full overflow-hidden" ref={hostRef} />
+
+        {/* Raycast-style floating in-terminal search bar (Cmd+F / Ctrl+Shift+F) */}
+        {searchOpen ? (
+          <div
+            aria-label={t(m.searchTerminalLabel)}
+            className="app-popover-card absolute top-2 right-2 z-20 flex max-w-[calc(100%-1rem)] items-center gap-1 rounded-lg px-2 py-1"
+            data-testid="herdr-xterm-search-bar"
+            ref={searchBarRef}
+            role="search"
+          >
+            <Icon
+              className="shrink-0 text-muted-foreground"
+              icon={Search01Icon}
+              size={13}
+            />
+            <input
+              aria-label={t(m.searchTerminalLabel)}
+              className="h-6 w-36 min-w-0 bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none sm:w-44"
+              data-testid="herdr-xterm-search-input"
+              onChange={(event) => setSearchQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                  return;
+                }
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  runSearch(event.shiftKey ? "prev" : "next", searchQuery);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeSearch();
+                }
+              }}
+              placeholder={t(m.searchTerminalPlaceholder)}
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+            />
+            {searchQuery ? (
+              <span
+                className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums"
+                data-testid="herdr-xterm-search-count"
+              >
+                {searchResults.count > 0
+                  ? t(m.searchMatchPosition, {
+                      current: Math.max(1, searchResults.index + 1),
+                      total: searchResults.count,
+                    })
+                  : t(m.searchNoResults)}
+              </span>
+            ) : null}
+            <button
+              aria-label={t(m.searchCaseSensitive)}
+              aria-pressed={searchCaseSensitive}
+              className={cn(
+                "rounded px-1 py-0.5 font-mono text-[10px] font-medium transition-colors",
+                searchCaseSensitive
+                  ? "bg-accent text-foreground"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+              )}
+              onClick={() => setSearchCaseSensitive((v) => !v)}
+              title={t(m.searchCaseSensitive)}
+              type="button"
+            >
+              Aa
+            </button>
+            <button
+              aria-label={t(m.searchRegex)}
+              aria-pressed={searchRegex}
+              className={cn(
+                "rounded px-1 py-0.5 font-mono text-[10px] font-medium transition-colors",
+                searchRegex
+                  ? "bg-accent text-foreground"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+              )}
+              onClick={() => setSearchRegex((v) => !v)}
+              title={t(m.searchRegex)}
+              type="button"
+            >
+              .*
+            </button>
+            <button
+              aria-label={t(m.searchPreviousMatch)}
+              className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+              disabled={!searchQuery}
+              onClick={() => runSearch("prev", searchQuery)}
+              title={t(m.searchPreviousMatch)}
+              type="button"
+            >
+              <Icon icon={ArrowUp01Icon} size={12} />
+            </button>
+            <button
+              aria-label={t(m.searchNextMatch)}
+              className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+              disabled={!searchQuery}
+              onClick={() => runSearch("next", searchQuery)}
+              title={t(m.searchNextMatch)}
+              type="button"
+            >
+              <Icon icon={ArrowDown01Icon} size={12} />
+            </button>
+            <button
+              aria-label={t(m.searchClose)}
+              className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              onClick={closeSearch}
+              title={t(m.searchClose)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          </div>
+        ) : null}
+
+        {/* Transient font zoom HUD pill */}
+        {zoomBadgeVisible ? (
+          <div
+            className="pointer-events-none absolute right-2 bottom-2 z-20 rounded-md border border-border bg-card/90 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground shadow-sm tabular-nums"
+            data-testid="herdr-xterm-zoom-indicator"
+            role="status"
+          >
+            {t(m.fontSizeLabel, { size: fontSize })}
+          </div>
+        ) : null}
+
         {dragActive ? (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 bg-card/90 text-center">
             <span className="text-xs font-semibold text-foreground">
@@ -674,6 +1297,20 @@ export function LazyXtermView({
           </div>
         ) : null}
       </div>
+
+      <TerminalContextMenu
+        anchorEl={canvasBoxRef.current}
+        items={contextMenuItems}
+        label={t(m.paneContextMenuLabel)}
+        onClose={() => {
+          setContextMenu(null);
+          if (!observeRef.current) {
+            termRef.current?.focus();
+          }
+        }}
+        open={contextMenu !== null}
+        position={contextMenu}
+      />
     </div>
   );
 }
@@ -686,24 +1323,36 @@ interface StartXtermAttachSessionOptions {
     readonly cols: number;
     readonly rows: number;
   }>;
+  readonly fontSizeRef: RefObject<number>;
   readonly hostRef: RefObject<HTMLDivElement | null>;
   readonly wsRef: RefObject<WebSocket | null>;
   readonly termRef: RefObject<XtermLike | null>;
   readonly fitRef: RefObject<FitAddonLike | null>;
+  readonly searchAddonRef: RefObject<SearchAddonLike | null>;
   readonly scrollKey?: string;
   readonly focusRef: RefObject<boolean>;
   readonly onEscapeFocusRef: RefObject<(() => void) | undefined>;
+  readonly shortcutsRef: RefObject<{
+    readonly openSearch: () => void;
+    readonly zoomIn: () => void;
+    readonly zoomOut: () => void;
+    readonly resetZoom: () => void;
+  }>;
   readonly observeRef: RefObject<boolean>;
   readonly onStatusRef: RefObject<
     ((message: HerdrCoreAttachServerMessage) => void) | undefined
   >;
   readonly setObserve: (value: boolean) => void;
-  readonly setPhase: (phase: ConnectionPhase) => void;
+  readonly setPhase: (phase: LazyXtermConnectionPhase) => void;
   readonly setErrorText: (value: string | null) => void;
   readonly setUploading: (value: boolean) => void;
   readonly setLandedFile: (value: LandedFileNotice | null) => void;
   readonly setObserveNudge: (value: boolean) => void;
   readonly setSurfaceBg: (value: string | undefined) => void;
+  readonly setSearchResults: (value: {
+    readonly index: number;
+    readonly count: number;
+  }) => void;
 }
 
 function startXtermAttachSession(
@@ -714,13 +1363,16 @@ function startXtermAttachSession(
     client,
     history,
     initialSizeRef,
+    fontSizeRef,
     hostRef,
     wsRef,
     termRef,
     fitRef,
+    searchAddonRef,
     observeRef,
     focusRef,
     onEscapeFocusRef,
+    shortcutsRef,
     scrollKey,
     onStatusRef,
     setObserve,
@@ -730,11 +1382,14 @@ function startXtermAttachSession(
     setLandedFile,
     setObserveNudge,
     setSurfaceBg,
+    setSearchResults,
   } = options;
 
   let disposed = false;
   let terminalClosed = false;
   let reconnectTimer: number | null = null;
+  let pingWatchdogTimer: number | null = null;
+  let wakeInterval: number | null = null;
   let resizeTimer: number | null = null;
   let resizeRafId: number | null = null;
   let flushRafId: number | null = null;
@@ -750,6 +1405,8 @@ function startXtermAttachSession(
   let attempt = 0;
   let term: XtermLike | null = null;
   let fitAddon: FitAddonLike | null = null;
+  let searchAddon: SearchAddonLike | null = null;
+  let searchResultsSub: { dispose(): void } | undefined;
   let onDataSub: { dispose(): void } | null = null;
   let scrollSub: { dispose(): void } | undefined;
   let writeSub: { dispose(): void } | undefined;
@@ -761,6 +1418,14 @@ function startXtermAttachSession(
   let pendingBytes = 0;
   let wasHidden = false;
   const textEncoder = new TextEncoder();
+  const isMac = isApplePlatform();
+
+  function clearPingWatchdog() {
+    if (pingWatchdogTimer !== null) {
+      window.clearTimeout(pingWatchdogTimer);
+      pingWatchdogTimer = null;
+    }
+  }
 
   function flushPendingOutput(flushAll = false) {
     flushRafId = null;
@@ -895,6 +1560,11 @@ function startXtermAttachSession(
 
   const openSocket = (resumed: boolean) => {
     if (disposed || terminalClosed) return;
+    clearPingWatchdog();
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     const cols = term?.cols ?? initialSizeRef.current.cols;
     const rows = term?.rows ?? initialSizeRef.current.rows;
     const url = client.buildAttachWsUrl({
@@ -912,12 +1582,15 @@ function startXtermAttachSession(
 
     ws.addEventListener("open", () => {
       if (disposed || terminalClosed || wsRef.current !== ws) return;
+      clearPingWatchdog();
       setPhase("connected");
       setErrorText(null);
     });
 
     ws.addEventListener("message", (event) => {
       if (disposed || wsRef.current !== ws) return;
+      // Any inbound frame proves the socket is alive after a wake ping.
+      clearPingWatchdog();
       if (
         event.data instanceof ArrayBuffer ||
         Object.prototype.toString.call(event.data) === "[object ArrayBuffer]"
@@ -984,6 +1657,7 @@ function startXtermAttachSession(
       } else if (parsed.type === "closed") {
         flushPendingOutput(true);
         terminalClosed = true;
+        clearPingWatchdog();
         if (reconnectTimer !== null) {
           window.clearTimeout(reconnectTimer);
           reconnectTimer = null;
@@ -995,6 +1669,7 @@ function startXtermAttachSession(
 
     ws.addEventListener("close", () => {
       if (disposed || wsRef.current !== ws) return;
+      clearPingWatchdog();
       wsRef.current = null;
       setUploading(false);
       if (terminalClosed) {
@@ -1006,6 +1681,7 @@ function startXtermAttachSession(
         setPhase("reconnecting");
         const delay = Math.min(10_000, 1_000 * 2 ** (attempt - 1));
         reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
           openSocket(true);
         }, delay);
       } else {
@@ -1020,27 +1696,98 @@ function startXtermAttachSession(
     });
   };
 
+  // P1-D: Auto-reconnect on `window.online`, tab visibility return, and OS sleep/wake.
+  const recoverConnection = (probeOpenSocket: boolean) => {
+    if (disposed || terminalClosed || !term) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState >= WebSocket.CLOSING) {
+      attempt = 0;
+      setPhase("reconnecting");
+      openSocket(true);
+      return;
+    }
+    if (probeOpenSocket && ws.readyState === WebSocket.OPEN) {
+      clearPingWatchdog();
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "ping",
+          } satisfies HerdrCoreAttachClientMessage),
+        );
+      } catch {
+        attempt = 0;
+        wsRef.current = null;
+        setPhase("reconnecting");
+        openSocket(true);
+        return;
+      }
+      pingWatchdogTimer = window.setTimeout(() => {
+        pingWatchdogTimer = null;
+        if (disposed || terminalClosed || wsRef.current !== ws) return;
+        wsRef.current = null;
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors on half-open sockets after sleep.
+        }
+        attempt = 0;
+        setPhase("reconnecting");
+        openSocket(true);
+      }, PING_WATCHDOG_TIMEOUT_MS);
+    }
+  };
+
+  const handleOnline = () => recoverConnection(true);
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === "visible") {
+      recoverConnection(false);
+    }
+  };
+
+  let lastWakeTick = Date.now();
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", handleOnline);
+    wakeInterval = window.setInterval(() => {
+      const now = Date.now();
+      const elapsed = now - lastWakeTick;
+      lastWakeTick = now;
+      if (elapsed > WAKE_JUMP_THRESHOLD_MS) {
+        recoverConnection(true);
+      }
+    }, WAKE_CHECK_INTERVAL_MS);
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
+
   void (async () => {
     try {
-      const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all(
-        [
-          import("@xterm/xterm"),
-          import("@xterm/addon-fit"),
-          import("@xterm/addon-web-links"),
-          import("@xterm/xterm/css/xterm.css"),
-        ],
-      );
+      const [
+        { Terminal },
+        { FitAddon },
+        { WebLinksAddon },
+        searchMod,
+        unicode11Mod,
+      ] = await Promise.all([
+        import("@xterm/xterm"),
+        import("@xterm/addon-fit"),
+        import("@xterm/addon-web-links"),
+        import("@xterm/addon-search").catch(() => null),
+        import("@xterm/addon-unicode11").catch(() => null),
+        import("@xterm/xterm/css/xterm.css"),
+      ]);
       if (disposed) return;
 
       const { cols: initCols, rows: initRows } = initialSizeRef.current;
       const initialTheme = resolveXtermTheme();
       setSurfaceBg(initialTheme.background);
       const instance = new Terminal({
+        allowProposedApi: true,
         cols: initCols,
         rows: initRows,
         convertEol: false,
         cursorBlink: true,
-        fontSize: 13,
+        fontSize: fontSizeRef.current,
         lineHeight: 1.35,
         fontFamily: XTERM_FONT_FAMILY,
         macOptionClickForcesSelection: true,
@@ -1051,11 +1798,101 @@ function startXtermAttachSession(
       const fit = new FitAddon() as unknown as FitAddonLike;
       instance.loadAddon(fit);
       instance.loadAddon(new WebLinksAddon());
+
+      if (unicode11Mod?.Unicode11Addon) {
+        try {
+          instance.loadAddon(new unicode11Mod.Unicode11Addon());
+          if (instance.unicode) {
+            instance.unicode.activeVersion = "11";
+          }
+        } catch {
+          // Non-fatal fallback in mocked terminal environments.
+        }
+      }
+
+      if (searchMod?.SearchAddon) {
+        try {
+          const search =
+            new searchMod.SearchAddon() as unknown as SearchAddonLike;
+          instance.loadAddon(search);
+          searchAddon = search;
+          searchAddonRef.current = search;
+          searchResultsSub = search.onDidChangeResults?.((event) => {
+            if (!disposed) {
+              setSearchResults({
+                index: event.resultIndex,
+                count: event.resultCount,
+              });
+            }
+          });
+        } catch {
+          // Non-fatal fallback in mocked terminal environments.
+        }
+      }
+
       instance.attachCustomKeyEventHandler?.((event: KeyboardEvent) => {
         if (event.type !== "keydown") return true;
         // Never intercept active IME composition strokes (CJK / dead keys).
         if (event.isComposing || event.keyCode === 229) return true;
         const lowerKey = event.key.toLowerCase();
+
+        // P1-B: In-terminal search bar (Cmd+F on macOS, Ctrl+Shift+F cross-platform).
+        if (
+          ((event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey &&
+            !event.shiftKey) ||
+            (event.ctrlKey &&
+              event.shiftKey &&
+              !event.metaKey &&
+              !event.altKey)) &&
+          lowerKey === "f"
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          shortcutsRef.current.openSearch();
+          return false;
+        }
+
+        // P1-B: Font size zoom (Cmd+=/-/0 on macOS; Ctrl+=/-/0 on Windows/Linux).
+        const zoomMod =
+          (event.metaKey && !event.ctrlKey && !event.altKey) ||
+          (!isMac && event.ctrlKey && !event.metaKey && !event.altKey);
+        if (zoomMod) {
+          if (
+            event.code === "Equal" ||
+            event.code === "NumpadAdd" ||
+            event.key === "+" ||
+            event.key === "="
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            shortcutsRef.current.zoomIn();
+            return false;
+          }
+          if (
+            event.code === "Minus" ||
+            event.code === "NumpadSubtract" ||
+            event.key === "-"
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            shortcutsRef.current.zoomOut();
+            return false;
+          }
+          if (
+            (event.code === "Digit0" ||
+              event.code === "Numpad0" ||
+              event.key === "0") &&
+            !event.shiftKey
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            shortcutsRef.current.resetZoom();
+            return false;
+          }
+        }
+
         // Copy active selection on Cmd+C (macOS) or Ctrl+Shift+C (cross-platform).
         if (
           ((event.metaKey &&
@@ -1175,15 +2012,13 @@ function startXtermAttachSession(
       lastSentCols = instance.cols;
       lastSentRows = instance.rows;
 
-      // Re-measure cell metrics once webfonts settle so columns never clip.
-      if (typeof document !== "undefined" && "fonts" in document) {
-        const fontSet = document.fonts as FontFaceSet | undefined;
-        if (fontSet) {
-          void fontSet.ready.then(() => {
-            runFitAndSync();
-          });
-        }
-      }
+      // P1-C: Lazily load bundled JetBrains Mono + Symbols Nerd Font subsets and
+      // re-measure cell metrics once loaded so Powerline/CJK/emoji stay aligned.
+      void ensureTerminalFontsLoaded().then(() => {
+        if (disposed || !term) return;
+        term.clearTextureAtlas?.();
+        runFitAndSync();
+      });
 
       // Sync xterm.js colors live when Town Light <-> Town Dark changes.
       const applyTheme = () => {
@@ -1318,10 +2153,18 @@ function startXtermAttachSession(
 
   return () => {
     disposed = true;
+    clearPingWatchdog();
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    if (wakeInterval !== null) window.clearInterval(wakeInterval);
     if (resizeTimer !== null) window.clearTimeout(resizeTimer);
     if (resizeRafId !== null) window.cancelAnimationFrame(resizeRafId);
     if (flushRafId !== null) window.cancelAnimationFrame(flushRafId);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", handleOnline);
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    }
     pendingChunks = [];
     pendingBytes = 0;
     resizeObserver?.disconnect();
@@ -1345,6 +2188,9 @@ function startXtermAttachSession(
     scrollSub?.dispose();
     writeSub?.dispose();
     onDataSub?.dispose();
+    searchResultsSub?.dispose();
+    searchAddon?.dispose?.();
+    searchAddonRef.current = null;
     const ws = wsRef.current;
     wsRef.current = null;
     if (ws && ws.readyState <= WebSocket.OPEN) {

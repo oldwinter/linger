@@ -338,7 +338,7 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     expect(expertRadio.querySelector("svg")).toBeNull();
   });
 
-  it("renders single-layer inline project directory onboarding without double-modal stacking and supports desktop folder picking", async () => {
+  it("renders single-layer inline zero-jargon launcher without double-modal stacking and supports desktop folder picking", async () => {
     const pick = vi.fn().mockResolvedValue({ path: "/Users/dev/picked-repo" });
     (
       window as {
@@ -374,19 +374,23 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
       await screen.findByTestId("project-terminal-onboarding"),
     ).toBeVisible();
     expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
-    expect(screen.getByTestId("launch-project-cwd-required")).toBeVisible();
+    expect(screen.queryByTestId("launch-project-cwd-required")).toBeNull();
 
-    const launchBtn = screen.getByRole("button", { name: "Launch" });
-    expect(launchBtn).toBeDisabled();
+    // One-click Open Terminal is immediately enabled without forcing path entry.
+    const openBtn = screen.getByTestId("launcher-open-terminal");
+    expect(openBtn).toBeEnabled();
 
-    // Native folder picker populates cwd and enables Launch.
+    // Native folder picker updates the selected folder and launches inside it.
     fireEvent.click(screen.getByTestId("launch-browse-folder"));
     await waitFor(() => expect(pick).toHaveBeenCalledTimes(1));
     await waitFor(() =>
-      expect(
-        screen.getByRole("textbox", { name: "Working directory" }),
-      ).toHaveValue("/Users/dev/picked-repo"),
+      expect(screen.getByText(/Opens in picked-repo/i)).toBeVisible(),
     );
-    expect(launchBtn).toBeEnabled();
+    fireEvent.click(openBtn);
+    await waitFor(() =>
+      expect(client.launchTerminal).toHaveBeenCalledWith(
+        expect.objectContaining({ cwd: "/Users/dev/picked-repo" }),
+      ),
+    );
   });
 });

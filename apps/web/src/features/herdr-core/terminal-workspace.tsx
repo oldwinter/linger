@@ -1,7 +1,13 @@
 import {
   Add01Icon,
+  Attachment01Icon,
   Cancel01Icon,
+  ComputerTerminal01Icon,
   Delete02Icon,
+  EraserIcon,
+  EyeIcon,
+  File01Icon,
+  FlashIcon,
   Folder01Icon,
   GitBranchIcon,
   KeyboardIcon,
@@ -9,8 +15,12 @@ import {
   Layout2RowIcon,
   MaximizeScreenIcon,
   MinimizeScreenIcon,
+  MinusSignIcon,
+  MoreHorizontalIcon,
   PanelLeftIcon,
   RefreshIcon,
+  Search01Icon,
+  TextFontIcon,
 } from "@hugeicons/core-free-icons";
 import {
   lazy,
@@ -22,14 +32,17 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
 import type { HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
+import type { LazyXtermPaneControls } from "./lazy-xterm-view";
 import { HerdrCoreStatusPill } from "./status-pill";
 import {
   addPane,
@@ -49,7 +62,12 @@ import {
   type Pane,
 } from "./terminal-layout";
 import { TerminalLightView } from "./terminal-light-view";
-import { normalizePathKey, pathsEqual } from "./terminal-paths";
+import {
+  formatCompactPathLabel,
+  formatFriendlyFolderLabel,
+  normalizePathKey,
+  pathsEqual,
+} from "./terminal-paths";
 import {
   canResumeShell,
   readPreference,
@@ -89,6 +107,7 @@ interface Props {
   onShowAllRooms?: () => void;
   onRegisterCancelHandler?: (handler: (() => boolean) | null) => void;
   error: boolean;
+  eventsConnected?: boolean;
   refresh: () => void;
   renderList: (selection: ListSelection) => ReactNode;
   renderLaunch: (
@@ -106,6 +125,7 @@ function position({ x, y, w, h }: Box) {
 }
 
 const MAX_WARM_INACTIVE_PANES = 8;
+const COMPACT_PANE_HEADER_WIDTH = 560;
 
 export function TerminalWorkspace({
   client,
@@ -123,6 +143,7 @@ export function TerminalWorkspace({
   onShowAllRooms,
   onRegisterCancelHandler,
   error,
+  eventsConnected = false,
   refresh,
   renderList,
   onOpenWorkItem,
@@ -131,6 +152,8 @@ export function TerminalWorkspace({
   launchOpen,
 }: Props) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const isSimpleMode = interfaceMode ? interfaceMode.simple : false;
   const key = storageKey && storageKey + ".layout";
   const [layout, setLayout] = useState(() => {
     const saved = restoreLayout(readPreference(key));
@@ -161,6 +184,7 @@ export function TerminalWorkspace({
   const root = useRef<HTMLDivElement>(null);
   const appliedTargetKeyRef = useRef<string | null>(null);
   const [narrow, setNarrow] = useState(false);
+  const [workspaceWidth, setWorkspaceWidth] = useState(1000);
   const visibleById = new Map(
     visible.map((term) => [terminalIdentity(coreId, term), term]),
   );
@@ -239,7 +263,12 @@ export function TerminalWorkspace({
     const el = root.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(([entry]) => {
-      if (entry) setNarrow(entry.contentRect.width < 660);
+      if (!entry) return;
+      const width = entry.contentRect.width;
+      setNarrow(width < 660);
+      if (width > 0) {
+        setWorkspaceWidth(width);
+      }
     });
     observer.observe(el);
     return () => observer.disconnect();
@@ -367,7 +396,7 @@ export function TerminalWorkspace({
     setList(false);
     onLaunchOpen(false);
     const pane = paneFor(coreId, term, own);
-    if (own && pane.owned) {
+    if (own) {
       setPaneWriteGrants((prev) =>
         prev[pane.id] === true ? prev : { ...prev, [pane.id]: true },
       );
@@ -593,7 +622,7 @@ export function TerminalWorkspace({
         )}
         {project ? (
           <Select
-            aria-label={t(m.project)}
+            aria-label={t(isSimpleMode ? m.folderSelectorLabel : m.project)}
             variant="field"
             className="h-7 min-h-0 min-w-20 max-w-44 truncate px-2 text-xs sm:max-w-64"
             value={String(layout.index)}
@@ -607,14 +636,18 @@ export function TerminalWorkspace({
                 key={normalizePathKey(p.cwd) || `project-${i}`}
                 value={String(i)}
               >
-                {p.cwd}
+                {isSimpleMode
+                  ? formatFriendlyFolderLabel(p.cwd) || t(m.launcherHomeChip)
+                  : p.cwd || formatCompactPathLabel(p.cwd)}
               </SelectItem>
             ))}
           </Select>
         ) : null}
         {project && project.tabs.length === 0 ? (
           <Button
-            aria-label={t(m.removeEmptyProject)}
+            aria-label={t(
+              isSimpleMode ? m.removeEmptyFolder : m.removeEmptyProject,
+            )}
             data-voice-risk="never"
             onClick={() =>
               setLayout((prev) => removeProject(prev, layout.index))
@@ -623,7 +656,7 @@ export function TerminalWorkspace({
             tone="ghost"
             type="button"
           >
-            {t(m.removeEmptyProject)}
+            {t(isSimpleMode ? m.removeEmptyFolder : m.removeEmptyProject)}
           </Button>
         ) : null}
         {tool(
@@ -750,7 +783,11 @@ export function TerminalWorkspace({
                           tone="secondary"
                           type="button"
                         >
-                          {t(m.launchAttachAction)}
+                          {t(
+                            isSimpleMode
+                              ? m.launcherResumeAction
+                              : m.launchAttachAction,
+                          )}
                         </Button>
                       </li>
                     ))}
@@ -801,7 +838,15 @@ export function TerminalWorkspace({
               const paneMode: PaneViewMode =
                 isFinished && requestedPaneMode === "terminal"
                   ? "transcript"
-                  : requestedPaneMode;
+                  : isSimpleMode && requestedPaneMode === "changes"
+                    ? isLive
+                      ? "terminal"
+                      : "transcript"
+                    : requestedPaneMode;
+              const panePixelWidth =
+                workspaceWidth * ((zoom ? fullBox.w : box.w) / 100);
+              const isCompactPaneHeader =
+                panePixelWidth < COMPACT_PANE_HEADER_WIDTH;
               const paneCanWrite = Boolean(
                 term &&
                 (paneWriteGrants[pane.id] ??
@@ -822,10 +867,139 @@ export function TerminalWorkspace({
                   }
                 }
               };
+              const buildCompactPaneMenuItems = (
+                writable: boolean,
+                controls?: LazyXtermPaneControls,
+              ): ActionMenuItem[] => {
+                const items: ActionMenuItem[] = [];
+                if (canInspectTerm) {
+                  if (isLive) {
+                    items.push({
+                      id: "view-terminal",
+                      label: t(m.paneViewTerminal),
+                      icon: <Icon icon={ComputerTerminal01Icon} size={13} />,
+                      checked: paneMode === "terminal",
+                      onSelect: () => setPaneMode("terminal"),
+                    });
+                  }
+                  if (!isSimpleMode) {
+                    items.push({
+                      id: "view-changes",
+                      label: t(m.paneViewChanges),
+                      icon: <Icon icon={GitBranchIcon} size={13} />,
+                      checked: paneMode === "changes",
+                      onSelect: () => setPaneMode("changes"),
+                    });
+                  }
+                  items.push({
+                    id: "view-transcript",
+                    label: t(m.paneViewTranscript),
+                    icon: <Icon icon={File01Icon} size={13} />,
+                    checked: paneMode === "transcript",
+                    onSelect: () => setPaneMode("transcript"),
+                  });
+                }
+                if (controls && paneMode === "terminal") {
+                  items.push(
+                    {
+                      id: "find",
+                      label: t(m.contextFind),
+                      icon: <Icon icon={Search01Icon} size={13} />,
+                      separatorBefore: items.length > 0,
+                      onSelect: () => controls.openSearch(),
+                    },
+                    {
+                      id: "upload",
+                      label: t(m.uploadFileAction),
+                      icon: <Icon icon={Attachment01Icon} size={13} />,
+                      onSelect: () => controls.triggerUpload(),
+                    },
+                    {
+                      id: "clear",
+                      label: t(m.contextClear),
+                      icon: <Icon icon={EraserIcon} size={13} />,
+                      onSelect: () => controls.clearScreen(),
+                    },
+                    {
+                      id: "text-size",
+                      label: t(m.paneTextSizeSection, {
+                        size: controls.fontSize,
+                      }),
+                      icon: <Icon icon={TextFontIcon} size={13} />,
+                      children: [
+                        {
+                          id: "zoom-in",
+                          label: t(m.fontZoomIncrease),
+                          icon: <Icon icon={Add01Icon} size={13} />,
+                          onSelect: () => controls.zoomIn(),
+                        },
+                        {
+                          id: "zoom-out",
+                          label: t(m.fontZoomDecrease),
+                          icon: <Icon icon={MinusSignIcon} size={13} />,
+                          onSelect: () => controls.zoomOut(),
+                        },
+                        {
+                          id: "zoom-reset",
+                          label: t(m.fontZoomReset),
+                          onSelect: () => controls.resetZoom(),
+                        },
+                      ],
+                    },
+                    {
+                      id: "toggle-mode",
+                      label: controls.observe
+                        ? t(m.takeOverAction)
+                        : t(m.returnObserveAction),
+                      icon: (
+                        <Icon
+                          icon={controls.observe ? FlashIcon : EyeIcon}
+                          size={13}
+                        />
+                      ),
+                      separatorBefore: true,
+                      voiceRisk: "confirm",
+                      onSelect: () => controls.toggleMode(),
+                    },
+                  );
+                }
+                if (!disabled && current) {
+                  items.push(
+                    {
+                      id: "split-horizontal",
+                      label: t(m.contextSplitRight),
+                      icon: <Icon icon={Layout2ColumnIcon} size={13} />,
+                      separatorBefore: true,
+                      onSelect: () => void newShell("horizontal"),
+                    },
+                    {
+                      id: "split-vertical",
+                      label: t(m.contextSplitDown),
+                      icon: <Icon icon={Layout2RowIcon} size={13} />,
+                      onSelect: () => void newShell("vertical"),
+                    },
+                  );
+                }
+                if (writable && term?.state === "live" && !error) {
+                  items.push({
+                    id: "kill",
+                    label: t(
+                      confirm === pane.id ? m.confirmKillAction : m.killAction,
+                    ),
+                    icon: <Icon icon={Delete02Icon} size={13} />,
+                    danger: true,
+                    keepOpen: confirm !== pane.id,
+                    separatorBefore: true,
+                    voiceRisk: "never",
+                    onSelect: () => terminate(pane),
+                  });
+                }
+                return items;
+              };
               const toolbarLeading = () => (
-                <div className="flex h-7 min-w-0 flex-1 items-center gap-1 text-xs">
+                <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs">
                   <button
-                    className="min-w-0 flex-1 truncate text-left font-mono"
+                    className="min-w-0 flex-1 truncate text-left font-mono text-foreground"
                     data-pane-toolbar-focus={pane.id}
                     type="button"
                     onClick={() => selectPane(pane.id)}
@@ -833,7 +1007,7 @@ export function TerminalWorkspace({
                   >
                     {term ? terminalDisplayName(term) : pane.address}
                   </button>
-                  {workItem && onOpenWorkItem ? (
+                  {!isCompactPaneHeader && workItem && onOpenWorkItem ? (
                     <button
                       className="max-w-24 truncate text-xs hover:underline"
                       type="button"
@@ -846,7 +1020,7 @@ export function TerminalWorkspace({
                   {term ? (
                     <HerdrCoreStatusPill terminal={term} compact />
                   ) : null}
-                  {canInspectTerm ? (
+                  {canInspectTerm && !isCompactPaneHeader ? (
                     <div
                       aria-label={t(m.viewModeLabel)}
                       className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/50 p-0.5"
@@ -867,21 +1041,23 @@ export function TerminalWorkspace({
                           {t(m.paneViewTerminal)}
                         </button>
                       ) : null}
-                      <button
-                        aria-pressed={paneMode === "changes"}
-                        className={cn(
-                          "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
-                          paneMode === "changes"
-                            ? "bg-card text-foreground shadow-outline"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                        data-testid="herdr-mode-changes"
-                        onClick={() => setPaneMode("changes")}
-                        type="button"
-                      >
-                        <Icon icon={GitBranchIcon} size={10} />
-                        <span>{t(m.paneViewChanges)}</span>
-                      </button>
+                      {!isSimpleMode ? (
+                        <button
+                          aria-pressed={paneMode === "changes"}
+                          className={cn(
+                            "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                            paneMode === "changes"
+                              ? "bg-card text-foreground shadow-outline"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                          data-testid="herdr-mode-changes"
+                          onClick={() => setPaneMode("changes")}
+                          type="button"
+                        >
+                          <Icon icon={GitBranchIcon} size={10} />
+                          <span>{t(m.paneViewChanges)}</span>
+                        </button>
+                      ) : null}
                       <button
                         aria-pressed={paneMode === "transcript"}
                         className={cn(
@@ -896,15 +1072,37 @@ export function TerminalWorkspace({
                         {t(m.paneViewTranscript)}
                       </button>
                     </div>
+                  ) : canInspectTerm &&
+                    isCompactPaneHeader &&
+                    isLive &&
+                    paneMode !== "terminal" ? (
+                    <button
+                      className="shrink-0 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:bg-muted"
+                      onClick={() => setPaneMode("terminal")}
+                      type="button"
+                    >
+                      {t(m.paneViewTerminal)}
+                    </button>
                   ) : null}
                 </div>
               );
-              const toolbarTrailing = (writable: boolean) => (
+              const toolbarTrailing = (
+                writable: boolean,
+                controls?: LazyXtermPaneControls,
+              ) => (
                 <div
                   className="flex shrink-0 items-center gap-0.5"
                   data-testid="pane-trailing-actions"
                 >
-                  {writable && term?.state === "live" && !error ? (
+                  {isCompactPaneHeader ? (
+                    <ActionMenu
+                      buttonClassName="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      items={buildCompactPaneMenuItems(writable, controls)}
+                      label={t(m.paneActionsMenu)}
+                      menuClassName="app-popover-card fixed z-[100] w-52 p-1"
+                      trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
+                    />
+                  ) : writable && term?.state === "live" && !error ? (
                     <Button
                       tone={confirm === pane.id ? "danger" : "ghost"}
                       size="compact"
@@ -969,6 +1167,13 @@ export function TerminalWorkspace({
                               initialRows={term.rows}
                               history={5000}
                               compact
+                              compactHeader={isCompactPaneHeader}
+                              canSplit={!disabled && Boolean(current)}
+                              onSplitHorizontal={() =>
+                                void newShell("horizontal")
+                              }
+                              onSplitVertical={() => void newShell("vertical")}
+                              onClosePane={() => detachPaneWithCleanup(pane.id)}
                               onEscapeFocus={focusPaneToolbar}
                               onModeChange={(writable) =>
                                 setPaneWrite(pane.id, writable)
@@ -995,8 +1200,9 @@ export function TerminalWorkspace({
                               }
                               onStatusMessage={(msg) => {
                                 if (
-                                  msg.type === "status" ||
-                                  msg.type === "closed"
+                                  !eventsConnected &&
+                                  (msg.type === "status" ||
+                                    msg.type === "closed")
                                 )
                                   refresh();
                               }}

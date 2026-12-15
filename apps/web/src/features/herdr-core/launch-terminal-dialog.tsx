@@ -2,8 +2,12 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import {
   ArrowDown01Icon,
   Cancel01Icon,
+  CodeIcon,
+  CommandLineIcon,
   ComputerTerminal01Icon,
   Folder01Icon,
+  Home01Icon,
+  SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -17,15 +21,18 @@ import {
 } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Icon } from "@/components/ui/icon";
+import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
+  formatCompactPathLabel,
+  formatFriendlyFolderLabel,
   isUncOrDevicePath,
   isWindowsLikePlatform,
   normalizeLaunchCwdInput,
@@ -55,6 +62,39 @@ function getDesktopWorkspaceBridge(): DesktopWorkspaceBridge | undefined {
     .lingerDesktop?.workspace;
 }
 
+interface CodingAssistantPreset {
+  readonly id: "claude" | "codex" | "pi";
+  readonly name: string;
+  readonly commandLine: string;
+  readonly templateMatches: readonly string[];
+  readonly icon: IconSvgElement;
+}
+
+const CODING_ASSISTANT_PRESETS: readonly CodingAssistantPreset[] = [
+  {
+    id: "claude",
+    name: "Claude Code",
+    commandLine: "claude",
+    templateMatches: ["claude", "claude-code"],
+    icon: SparklesIcon,
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    // Keep Codex subprocesses inside the hc PTY for live observation and clean exit.
+    commandLine: "codex --no-daemon",
+    templateMatches: ["codex"],
+    icon: CodeIcon,
+  },
+  {
+    id: "pi",
+    name: "Pi",
+    commandLine: "pi",
+    templateMatches: ["pi"],
+    icon: CommandLineIcon,
+  },
+];
+
 interface LaunchTerminalDialogProps {
   readonly templates: readonly HerdrCoreTemplate[];
   readonly machines: readonly HerdrCoreMachine[];
@@ -65,13 +105,18 @@ interface LaunchTerminalDialogProps {
   readonly defaultCwd?: string;
   readonly inline?: boolean;
   readonly projectLaunch?: boolean;
+  /** Optional override for tests; defaults to `!useInterfaceMode().simple`. */
+  readonly expertMode?: boolean;
   readonly recentCwds?: readonly string[];
   readonly teamHubApi?: TeamHubApi;
   readonly tenantId?: string;
   readonly pending?: boolean;
   readonly error?: string | null;
   readonly onClose: () => void;
-  readonly onLaunch: (request: HerdrCoreLaunchRequest) => Promise<void> | void;
+  readonly onLaunch: (
+    request: HerdrCoreLaunchRequest,
+    options?: { readonly interactive?: boolean },
+  ) => Promise<void> | void;
 }
 
 function formatTemplateCommand(
@@ -105,7 +150,7 @@ export function LaunchTerminalDialog({
   defaultMachine = "local",
   defaultCwd = "",
   inline = false,
-  projectLaunch = false,
+  expertMode,
   recentCwds = EMPTY_RECENT_CWDS,
   teamHubApi,
   tenantId: explicitTenantId,
@@ -115,6 +160,12 @@ export function LaunchTerminalDialog({
   onLaunch,
 }: LaunchTerminalDialogProps) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  // Novice-first: in Simple mode (and the inline empty state by default), hide
+  // git/worktree/project jargon and present the 1-click launcher.
+  const isExpert =
+    expertMode ?? (interfaceMode ? !interfaceMode.simple : !inline);
+
   const formRef = useRef<HTMLFormElement>(null);
   const workItemPickerRef = useRef<HTMLDivElement>(null);
   const submittingRef = useRef(false);
@@ -152,13 +203,14 @@ export function LaunchTerminalDialog({
   const [createWorktree, setCreateWorktree] = useState(false);
   const [worktreeBaseRef, setWorktreeBaseRef] = useState("");
   const [worktreeSlug, setWorktreeSlug] = useState("");
-  const [advancedOpen, setAdvancedOpen] = useState(!inline);
+  const [advancedOpen, setAdvancedOpen] = useState(!inline && isExpert);
+  const [customFolderOpen, setCustomFolderOpen] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
 
   const desktopWorkspace = getDesktopWorkspaceBridge();
   const canPickFolder = typeof desktopWorkspace?.pick === "function";
 
-  // Optional read-only list of granted Desktop workspaces to enrich directory suggestions.
+  // Optional read-only list of granted Desktop workspaces to enrich folder chips.
   const desktopWorkspacesQuery = useQuery({
     enabled: typeof desktopWorkspace?.list === "function",
     queryFn: async () => {
@@ -171,8 +223,7 @@ export function LaunchTerminalDialog({
   });
 
   const isLocalMachine = machine === "local";
-  const worktreeActive = createWorktree && isLocalMachine;
-  const projectDirectoryRequired = projectLaunch && isLocalMachine;
+  const worktreeActive = isExpert && createWorktree && isLocalMachine;
   const windowsPlatform = isWindowsLikePlatform();
   const normalizedCwd = normalizeLaunchCwdInput(cwd);
 
@@ -194,8 +245,24 @@ export function LaunchTerminalDialog({
     return out.slice(0, 6);
   }, [defaultCwd, desktopWorkspacesQuery.data, recentCwds, worktreeActive]);
 
+  // Disambiguate colliding leaf folder names in novice chips (e.g. two "app" folders).
+  const friendlyChipLabels = useMemo(() => {
+    const leafCounts = new Map<string, number>();
+    for (const dir of directorySuggestions) {
+      const leaf = formatFriendlyFolderLabel(dir).toLowerCase();
+      leafCounts.set(leaf, (leafCounts.get(leaf) ?? 0) + 1);
+    }
+    const labels = new Map<string, string>();
+    for (const dir of directorySuggestions) {
+      const leaf = formatFriendlyFolderLabel(dir);
+      const duplicate = (leafCounts.get(leaf.toLowerCase()) ?? 0) > 1;
+      labels.set(dir, duplicate ? formatCompactPathLabel(dir) : leaf);
+    }
+    return labels;
+  }, [directorySuggestions]);
+
   const fallbackTenantsQuery = useQuery({
-    enabled: Boolean(teamHubApi) && !explicitTenantId,
+    enabled: isExpert && Boolean(teamHubApi) && !explicitTenantId,
     queryFn: () => teamHubData(teamHubApi!.GET("/v0/tenants")),
     queryKey: ["herdr-core", "launch", "tenants-fallback"],
     retry: false,
@@ -206,7 +273,7 @@ export function LaunchTerminalDialog({
     explicitTenantId || fallbackTenantsQuery.data?.items[0]?.id || "";
 
   const workItemsQuery = useQuery({
-    enabled: Boolean(teamHubApi) && resolvedTenantId.length > 0,
+    enabled: isExpert && Boolean(teamHubApi) && resolvedTenantId.length > 0,
     queryFn: () =>
       teamHubData(
         teamHubApi!.GET("/v0/tenants/{tenantId}/work-items", {
@@ -255,13 +322,12 @@ export function LaunchTerminalDialog({
 
   const cwdValidation = validateLaunchCwd(cwd, {
     worktree: worktreeActive,
-    required: projectDirectoryRequired,
+    required: false,
   });
   const worktreeCwdMissing = cwdValidation === "worktree_missing";
   const worktreeUncBlocked = cwdValidation === "worktree_unc";
   const cwdFormatInvalid =
     cwdValidation === "drive_relative" || cwdValidation === "root_relative";
-  const projectCwdMissing = cwdValidation === "missing";
   const cwdHasBlockingError =
     worktreeCwdMissing || worktreeUncBlocked || cwdFormatInvalid;
 
@@ -283,21 +349,72 @@ export function LaunchTerminalDialog({
     }
   }
 
-  function submitLaunch() {
-    if (launchDisabled || submittingRef.current) return;
+  function dispatchLaunch(
+    request: HerdrCoreLaunchRequest,
+    launchOptions?: { readonly interactive?: boolean },
+  ) {
+    if (pending || submittingRef.current) return;
     submittingRef.current = true;
+    const pendingLaunch = launchOptions
+      ? onLaunch(request, launchOptions)
+      : onLaunch(request);
+    void Promise.resolve(pendingLaunch).finally(() => {
+      submittingRef.current = false;
+    });
+  }
 
+  function buildBaseLabels(): Record<string, string> {
     const labels: Record<string, string> = {};
     if (bindRoom && defaultRoomId) {
       labels["linger.room"] = defaultRoomId;
     }
-    const resolvedWorkItemId = workItemId.trim();
-    if (resolvedWorkItemId) {
-      labels["linger.work_item"] = resolvedWorkItemId;
+    if (isExpert) {
+      const resolvedWorkItemId = workItemId.trim();
+      if (resolvedWorkItemId) {
+        labels["linger.work_item"] = resolvedWorkItemId;
+      }
+      if (spaceName.trim()) {
+        labels["herdr.space"] = spaceName.trim();
+      }
     }
-    if (spaceName.trim()) {
-      labels["herdr.space"] = spaceName.trim();
-    }
+    return labels;
+  }
+
+  function handleQuickOpenTerminal() {
+    if (cwdFormatInvalid || pending) return;
+    const labels = buildBaseLabels();
+    dispatchLaunch(
+      {
+        ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
+        ...(Object.keys(labels).length > 0 ? { labels } : {}),
+      },
+      { interactive: true },
+    );
+  }
+
+  function handleQuickLaunchAssistant(preset: CodingAssistantPreset) {
+    if (cwdFormatInvalid || pending) return;
+    const matchedTemplate = templates.find((tpl) =>
+      preset.templateMatches.includes(tpl.name.toLowerCase()),
+    );
+    const labels = buildBaseLabels();
+    dispatchLaunch(
+      {
+        ...(matchedTemplate
+          ? { template: matchedTemplate.name }
+          : { line: preset.commandLine, name: preset.name }),
+        ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
+        ...(Object.keys(labels).length > 0 ? { labels } : {}),
+      },
+      { interactive: true },
+    );
+  }
+
+  function submitLaunch() {
+    if (launchDisabled || submittingRef.current) return;
+
+    const labels = buildBaseLabels();
+    const resolvedWorkItemId = isExpert ? workItemId.trim() : "";
 
     const request: HerdrCoreLaunchRequest = {
       ...(selectedTemplate
@@ -310,8 +427,8 @@ export function LaunchTerminalDialog({
           : {}),
       ...(name.trim() ? { name: name.trim() } : {}),
       ...(normalizedCwd && !worktreeActive ? { cwd: normalizedCwd } : {}),
-      ...(machine && machine !== "local" ? { on: machine } : {}),
-      ...(keep ? { keep: true } : {}),
+      ...(isExpert && machine && machine !== "local" ? { on: machine } : {}),
+      ...(isExpert && keep ? { keep: true } : {}),
       ...(Object.keys(labels).length > 0 ? { labels } : {}),
       ...(worktreeActive
         ? {
@@ -331,9 +448,7 @@ export function LaunchTerminalDialog({
         : {}),
     };
 
-    void Promise.resolve(onLaunch(request)).finally(() => {
-      submittingRef.current = false;
-    });
+    dispatchLaunch(request);
   }
 
   useEffect(() => {
@@ -398,7 +513,220 @@ export function LaunchTerminalDialog({
     }
   }
 
+  function getPresetSubtitle(id: CodingAssistantPreset["id"]): string {
+    switch (id) {
+      case "claude":
+        return t(m.launcherClaudeSubtitle);
+      case "codex":
+        return t(m.launcherCodexSubtitle);
+      case "pi":
+        return t(m.launcherPiSubtitle);
+    }
+  }
+
   const resolvedFormId = inline ? formId : "herdr-launch-form";
+  const activeFolderLabel = normalizedCwd
+    ? (friendlyChipLabels.get(normalizedCwd) ??
+      formatFriendlyFolderLabel(normalizedCwd))
+    : null;
+
+  // Proposal B: Novice-first, zero-jargon Quick Launcher (1-click Open Terminal,
+  // Claude Code / Codex / Pi cards, and friendly recent folder chips).
+  const quickLauncherSection = (
+    <div className="flex flex-col gap-4">
+      {/* Primary 1-click Open Terminal bar */}
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="grid size-7 shrink-0 place-items-center rounded-lg border border-border bg-muted/60 text-foreground"
+            >
+              <Icon icon={ComputerTerminal01Icon} size={15} />
+            </span>
+            <div className="min-w-0">
+              <h3 className="truncate text-sm font-semibold text-foreground">
+                {t(m.launcherTitle)}
+              </h3>
+              <p className="truncate text-[11px] text-muted-foreground">
+                {activeFolderLabel
+                  ? t(m.launcherOpenInFolder, { folder: activeFolderLabel })
+                  : t(m.launcherOpenInHome)}
+              </p>
+            </div>
+          </div>
+        </div>
+        <Button
+          className="shrink-0"
+          data-testid="launcher-open-terminal"
+          disabled={pending || cwdFormatInvalid}
+          loading={pending}
+          onClick={handleQuickOpenTerminal}
+          tone="primary"
+          type="button"
+        >
+          <Icon icon={ComputerTerminal01Icon} size={14} />
+          <span>{t(m.launcherOpenTerminal)}</span>
+        </Button>
+      </div>
+
+      {/* Folder chips: Home + recent folders + Choose folder */}
+      <div
+        className="flex flex-col gap-1.5"
+        data-testid="launcher-folder-strip"
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            {t(m.launcherFolderLabel)}
+          </span>
+          <button
+            aria-pressed={!normalizedCwd}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              !normalizedCwd
+                ? "border-foreground/50 bg-muted text-foreground"
+                : "border-border bg-muted/25 text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+            )}
+            data-testid="launcher-folder-home"
+            onClick={() => setCwd("")}
+            type="button"
+          >
+            <Icon className="shrink-0" icon={Home01Icon} size={11} />
+            <span>{t(m.launcherHomeChip)}</span>
+          </button>
+
+          {directorySuggestions.map((dir) => {
+            const selected = pathsEqual(cwd, dir);
+            const chipLabel = friendlyChipLabels.get(dir) ?? dir;
+            return (
+              <button
+                aria-pressed={selected}
+                className={cn(
+                  "inline-flex max-w-[180px] items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  selected
+                    ? "border-foreground/50 bg-muted text-foreground"
+                    : "border-border bg-muted/25 text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+                )}
+                key={dir}
+                onClick={() => setCwd(dir)}
+                title={dir}
+                type="button"
+              >
+                <Icon className="shrink-0" icon={Folder01Icon} size={11} />
+                <span className="truncate">{chipLabel}</span>
+              </button>
+            );
+          })}
+
+          {canPickFolder ? (
+            <Button
+              className="shrink-0"
+              data-testid="launch-browse-folder"
+              disabled={pending || pickingFolder}
+              onClick={() => void handleBrowseFolder()}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={Folder01Icon} size={12} />
+              <span>{t(m.launchBrowseFolder)}</span>
+            </Button>
+          ) : !isExpert ? (
+            <button
+              aria-expanded={customFolderOpen}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+              data-testid="launcher-custom-folder-toggle"
+              onClick={() => setCustomFolderOpen((open) => !open)}
+              type="button"
+            >
+              <span>{t(m.launcherCustomFolderToggle)}</span>
+            </button>
+          ) : null}
+        </div>
+
+        {!isExpert && (customFolderOpen || cwdFormatInvalid) ? (
+          <div className="flex flex-col gap-1 pt-0.5">
+            <input
+              aria-invalid={cwdFormatInvalid || undefined}
+              aria-label={t(m.launcherFolderLabel)}
+              className={cn(
+                "h-8 w-full rounded-lg border bg-card px-2.5 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                cwdFormatInvalid
+                  ? "border-[var(--app-status-danger-border)]"
+                  : "border-border",
+              )}
+              data-testid="launcher-custom-folder-input"
+              onChange={(event) => {
+                const raw = event.target.value;
+                const stripped =
+                  raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')
+                    ? normalizeLaunchCwdInput(raw)
+                    : raw;
+                setCwd(stripped);
+              }}
+              placeholder={t(
+                windowsPlatform
+                  ? m.launcherCustomFolderPlaceholderWindows
+                  : m.launcherCustomFolderPlaceholder,
+              )}
+              type="text"
+              value={cwd}
+            />
+            {cwdFormatInvalid ? (
+              <p
+                className="text-[11px] text-[var(--app-status-danger-text)]"
+                data-testid="launch-cwd-format-error"
+                role="alert"
+              >
+                {t(
+                  cwdValidation === "drive_relative"
+                    ? m.launchCwdDriveRelativeError
+                    : m.launchCwdRootRelativeError,
+                )}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Start a coding assistant cards (Claude Code / Codex / Pi) */}
+      <div
+        className="flex flex-col gap-2 border-t border-border/70 pt-3.5"
+        data-testid="launcher-coding-assistants"
+      >
+        <span className="text-xs font-medium text-muted-foreground">
+          {t(m.launcherCodingAssistantsHeading)}
+        </span>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          {CODING_ASSISTANT_PRESETS.map((preset) => (
+            <button
+              className="group flex flex-col gap-1.5 rounded-xl border border-border bg-app-surface p-3 text-left transition-colors hover:border-foreground/35 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none"
+              data-testid={`launcher-agent-${preset.id}`}
+              disabled={pending || cwdFormatInvalid}
+              key={preset.id}
+              onClick={() => handleQuickLaunchAssistant(preset)}
+              type="button"
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="grid size-6 shrink-0 place-items-center rounded-md border border-border/80 bg-muted/60 text-foreground transition-colors group-hover:bg-muted"
+                >
+                  <Icon icon={preset.icon} size={13} />
+                </span>
+                <span className="truncate text-xs font-semibold text-foreground">
+                  {preset.name}
+                </span>
+              </div>
+              <span className="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+                {getPresetSubtitle(preset.id)}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
 
   const cwdSection = (
     <div className="flex flex-col gap-1.5">
@@ -408,20 +736,11 @@ export function LaunchTerminalDialog({
           <span className="text-[11px] font-normal text-[var(--app-status-warning-text)]">
             · {t(m.launchCwdRequiredTag)}
           </span>
-        ) : projectDirectoryRequired ? (
-          <span
-            className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-            data-testid="launch-cwd-required-badge"
-          >
-            {t(m.launchProjectCwdRequiredTag)}
-          </span>
         ) : null}
       </div>
       <div className="flex items-center gap-2">
         <input
-          aria-describedby={
-            cwdHasBlockingError || projectCwdMissing ? cwdErrorId : cwdHintId
-          }
+          aria-describedby={cwdHasBlockingError ? cwdErrorId : cwdHintId}
           aria-invalid={cwdHasBlockingError || undefined}
           className={cn(
             "h-9 min-w-0 flex-1 rounded-lg border bg-card px-2.5 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -443,11 +762,11 @@ export function LaunchTerminalDialog({
             defaultCwd ||
             t(
               windowsPlatform
-                ? m.launchCwdPlaceholderWindows
-                : m.launchCwdPlaceholder,
+                ? m.launcherCustomFolderPlaceholderWindows
+                : m.launcherCustomFolderPlaceholder,
             )
           }
-          required={projectDirectoryRequired || worktreeActive}
+          required={worktreeActive}
           type="text"
           value={cwd}
         />
@@ -498,23 +817,9 @@ export function LaunchTerminalDialog({
               : m.launchCwdRootRelativeError,
           )}
         </p>
-      ) : projectCwdMissing ? (
-        <p
-          className="text-[11px] text-muted-foreground"
-          data-testid="launch-project-cwd-required"
-          id={cwdErrorId}
-        >
-          {t(m.launchProjectCwdRequired)}
-        </p>
       ) : (
         <p className="text-[11px] text-muted-foreground" id={cwdHintId}>
-          {t(
-            projectDirectoryRequired
-              ? m.bindProjectHint
-              : windowsPlatform
-                ? m.launchCwdHintWindows
-                : m.launchCwdHint,
-          )}
+          {t(windowsPlatform ? m.launchCwdHintWindows : m.launchCwdHint)}
         </p>
       )}
 
@@ -545,37 +850,40 @@ export function LaunchTerminalDialog({
     </div>
   );
 
-  const advancedSections = (
-    <>
-      {/* Template picker cards */}
-      <div className="flex flex-col gap-1.5">
-        <span className="text-xs font-medium text-foreground">
-          {t(m.launchTemplateLabel)}
-        </span>
-        <div
-          aria-label={t(m.launchTemplateLabel)}
-          className="grid grid-cols-1 gap-1.5 sm:grid-cols-2"
-          role="radiogroup"
-        >
+  const templatePickerSection = (
+    <div className="flex flex-col gap-1.5">
+      <span className="text-xs font-medium text-foreground">
+        {t(m.launchTemplateLabel)}
+      </span>
+      <div
+        aria-label={t(m.launchTemplateLabel)}
+        className="grid grid-cols-1 gap-1.5 sm:grid-cols-2"
+        role="radiogroup"
+      >
+        <TemplateCard
+          command={null}
+          description={t(m.launchCustomDescription)}
+          name={t(m.launchTemplateCustom)}
+          onSelect={() => setSelectedTemplate("")}
+          selected={selectedTemplate === ""}
+        />
+        {templates.map((tpl) => (
           <TemplateCard
-            command={null}
-            description={t(m.launchCustomDescription)}
-            name={t(m.launchTemplateCustom)}
-            onSelect={() => setSelectedTemplate("")}
-            selected={selectedTemplate === ""}
+            command={formatTemplateCommand(tpl.command)}
+            description={tpl.description ?? null}
+            key={tpl.name}
+            name={tpl.name}
+            onSelect={() => setSelectedTemplate(tpl.name)}
+            selected={selectedTemplate === tpl.name}
           />
-          {templates.map((tpl) => (
-            <TemplateCard
-              command={formatTemplateCommand(tpl.command)}
-              description={tpl.description ?? null}
-              key={tpl.name}
-              name={tpl.name}
-              onSelect={() => setSelectedTemplate(tpl.name)}
-              selected={selectedTemplate === tpl.name}
-            />
-          ))}
-        </div>
+        ))}
       </div>
+    </div>
+  );
+
+  const expertSections = (
+    <>
+      {templatePickerSection}
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className="flex flex-col gap-1 text-xs font-medium text-foreground">
@@ -623,7 +931,7 @@ export function LaunchTerminalDialog({
         </label>
       </div>
 
-      {!inline ? cwdSection : null}
+      {cwdSection}
 
       {selectedTemplate ? (
         <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
@@ -884,6 +1192,8 @@ export function LaunchTerminalDialog({
     </>
   );
 
+  const showInlineDisclosure = inline && (isExpert || templates.length > 0);
+
   const formContent = (
     <form
       className={cn("flex flex-col gap-3.5", inline ? "p-5" : "px-5 py-4")}
@@ -894,30 +1204,53 @@ export function LaunchTerminalDialog({
       <fieldset className="flex flex-col gap-3.5" disabled={pending}>
         {inline ? (
           <>
-            {cwdSection}
-            <div>
-              <button
-                aria-expanded={advancedOpen}
-                className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                data-testid="launch-advanced-toggle"
-                onClick={() => setAdvancedOpen((open) => !open)}
-                type="button"
-              >
-                <Icon
-                  className={cn(
-                    "transition-transform",
-                    !advancedOpen && "-rotate-90",
-                  )}
-                  icon={ArrowDown01Icon}
-                  size={13}
-                />
-                <span>{t(m.launchAdvancedOptions)}</span>
-              </button>
-            </div>
-            {advancedOpen ? advancedSections : null}
+            {quickLauncherSection}
+            {showInlineDisclosure ? (
+              <div className="border-t border-border/70 pt-3">
+                <button
+                  aria-expanded={advancedOpen}
+                  className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-testid="launch-advanced-toggle"
+                  onClick={() => setAdvancedOpen((open) => !open)}
+                  type="button"
+                >
+                  <Icon
+                    className={cn(
+                      "transition-transform",
+                      !advancedOpen && "-rotate-90",
+                    )}
+                    icon={ArrowDown01Icon}
+                    size={13}
+                  />
+                  <span>
+                    {t(
+                      isExpert
+                        ? m.launcherExpertOptions
+                        : m.launchAdvancedOptions,
+                    )}
+                  </span>
+                </button>
+              </div>
+            ) : null}
+            {advancedOpen
+              ? isExpert
+                ? expertSections
+                : templates.length > 0
+                  ? templatePickerSection
+                  : null
+              : null}
           </>
+        ) : isExpert ? (
+          expertSections
         ) : (
-          advancedSections
+          <>
+            {quickLauncherSection}
+            {templates.length > 0 ? (
+              <div className="border-t border-border/70 pt-3">
+                {templatePickerSection}
+              </div>
+            ) : null}
+          </>
         )}
 
         {error ? (
@@ -929,7 +1262,7 @@ export function LaunchTerminalDialog({
           </p>
         ) : null}
 
-        {inline ? (
+        {inline && advancedOpen ? (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <span className="hidden text-[11px] text-muted-foreground sm:inline">
               {t(m.launchShortcutHint)}
@@ -952,25 +1285,10 @@ export function LaunchTerminalDialog({
   if (inline) {
     return (
       <section
-        aria-label={t(m.launchDialogTitle)}
+        aria-label={t(m.launcherTitle)}
         className="w-full max-w-xl rounded-xl border border-border bg-card shadow-xs"
         data-testid="project-terminal-onboarding"
       >
-        <div className="border-b border-border/70 px-5 py-4">
-          <div className="flex items-center gap-2">
-            <Icon
-              className="text-muted-foreground"
-              icon={ComputerTerminal01Icon}
-              size={16}
-            />
-            <h3 className="text-sm font-semibold text-foreground">
-              {t(m.launchDialogTitle)}
-            </h3>
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {t(m.launchDialogDescription)}
-          </p>
-        </div>
         {formContent}
       </section>
     );
@@ -979,7 +1297,7 @@ export function LaunchTerminalDialog({
   return (
     <ModalDialog
       closeOnBackdrop={!pending}
-      description={t(m.launchDialogDescription)}
+      description={t(isExpert ? m.launchDialogDescription : m.launcherSubtitle)}
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <span className="hidden text-[11px] text-muted-foreground sm:inline">
@@ -994,15 +1312,17 @@ export function LaunchTerminalDialog({
             >
               {t(m.launchCancel)}
             </Button>
-            <Button
-              disabled={launchDisabled}
-              form={resolvedFormId}
-              loading={pending}
-              tone="primary"
-              type="submit"
-            >
-              {t(m.launchSubmit)}
-            </Button>
+            {isExpert || selectedTemplate ? (
+              <Button
+                disabled={launchDisabled}
+                form={resolvedFormId}
+                loading={pending}
+                tone="primary"
+                type="submit"
+              >
+                {t(m.launchSubmit)}
+              </Button>
+            ) : null}
           </div>
         </div>
       }

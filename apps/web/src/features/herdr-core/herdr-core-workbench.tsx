@@ -38,6 +38,7 @@ import {
 } from "./terminal-project";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
+import type { TeamHubEventTransport } from "@/features/teamhub/event-transport";
 import { commonMessages } from "@/i18n/common.messages";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
@@ -52,6 +53,7 @@ import {
   type HerdrCoreClient,
 } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
+import { useHerdrCoreEvents } from "./herdr-core-events";
 import { LaunchTerminalDialog } from "./launch-terminal-dialog";
 import { HerdrCoreStatusPill } from "./status-pill";
 import { TerminalLightView } from "./terminal-light-view";
@@ -102,6 +104,7 @@ export interface HerdrCoreWorkbenchProps {
   readonly initialAddress?: string;
   readonly client?: HerdrCoreClient;
   readonly teamHubApi?: TeamHubApi;
+  readonly teamHubEvents?: TeamHubEventTransport;
   readonly onSendToRoomChat?: (text: string) => boolean;
   readonly projectKey?: string;
   readonly dialogOpen?: boolean;
@@ -123,6 +126,7 @@ export function HerdrCoreWorkbench({
   initialAddress,
   client: providedClient,
   teamHubApi,
+  teamHubEvents,
   onSendToRoomChat,
   className,
   projectKey,
@@ -312,6 +316,7 @@ export function HerdrCoreWorkbench({
   }, [defaultWorkItemId, initialAddress]);
   const desktopReportsNotInstalled =
     isDesktopLocalComputer && desktopBridge?.detection.installed === false;
+  const eventsConnectedRef = useRef(false);
 
   const statusQuery = useQuery({
     queryKey: ["herdr-core", "status", computerId, client.transportMode],
@@ -319,10 +324,11 @@ export function HerdrCoreWorkbench({
     refetchOnMount: "always",
     retry: false,
     refetchOnWindowFocus: (query) =>
+      !eventsConnectedRef.current &&
       !desktopReportsNotInstalled &&
       !isHerdrCoreNotInstalledError(query.state.error),
     refetchInterval: (query) => {
-      if (!dialogOpen) {
+      if (!dialogOpen || eventsConnectedRef.current) {
         return false;
       }
       if (
@@ -344,20 +350,41 @@ export function HerdrCoreWorkbench({
   const isAvailable =
     !statusQuery.isError && Boolean(statusQuery.data?.available);
 
+  const includeFinished = directOpen || filters.showFinished;
+  const eventsState = useHerdrCoreEvents({
+    client,
+    computerId,
+    enabled:
+      isAvailable &&
+      dialogOpen &&
+      (!isDesktopLocalComputer ||
+        !desktopApi ||
+        bridgeChecked ||
+        Boolean(providedClient)),
+    includeFinished,
+    queryClient,
+    teamHubEvents,
+  });
+  const isEventsConnected = eventsState === "connected";
+  useLayoutEffect(() => {
+    eventsConnectedRef.current = isEventsConnected;
+  }, [isEventsConnected]);
+
   const terminalsQuery = useQuery({
     queryKey: [
       "herdr-core",
       "terminals",
       computerId,
       client.transportMode,
-      directOpen || filters.showFinished,
+      includeFinished,
     ],
     queryFn: ({ signal }) =>
-      client.listTerminals({ all: directOpen || filters.showFinished }, signal),
+      client.listTerminals({ all: includeFinished }, signal),
     enabled: isAvailable,
     refetchOnMount: "always",
+    refetchOnWindowFocus: !isEventsConnected,
     retry: false,
-    refetchInterval: dialogOpen ? 5_000 : false,
+    refetchInterval: dialogOpen && !isEventsConnected ? 5_000 : false,
   });
 
   const templatesQuery = useQuery({
@@ -522,6 +549,7 @@ export function HerdrCoreWorkbench({
   async function handleLaunch(
     request: HerdrCoreLaunchRequest,
     onCreated?: (term: HerdrCoreTerminal, owned: boolean) => void,
+    launchOptions?: { readonly interactive?: boolean },
   ) {
     if (launchingRef.current) return;
     launchingRef.current = true;
@@ -556,8 +584,9 @@ export function HerdrCoreWorkbench({
           if (coreId && term.created_ms && term.pid)
             writePreference(projectKey && projectKey + ".owner", id);
         }
-        onCreated?.(term, plain);
-        setViewMode(plain ? "interactive" : "light");
+        const grantInteractive = plain || Boolean(launchOptions?.interactive);
+        onCreated?.(term, grantInteractive);
+        setViewMode(grantInteractive ? "interactive" : "light");
         setFilters((prev) => ({
           ...prev,
           search: "",
@@ -751,7 +780,9 @@ export function HerdrCoreWorkbench({
       error={launchError}
       machines={machines}
       onClose={close}
-      onLaunch={(request) => handleLaunch(request, onCreated)}
+      onLaunch={(request, launchOptions) =>
+        handleLaunch(request, onCreated, launchOptions)
+      }
       pending={launching}
       recentCwds={recentCwds}
       teamHubApi={teamHubApi}
@@ -804,6 +835,7 @@ export function HerdrCoreWorkbench({
         terminals={allTerminals}
         visible={filteredTerminals}
         error={terminalsQuery.isError}
+        eventsConnected={isEventsConnected}
         refresh={refreshAll}
         renderList={renderList}
         renderLaunch={renderLaunch}
@@ -1255,7 +1287,10 @@ export function HerdrCoreWorkbench({
                       interactive={canWrite}
                       onModeChange={changeWrite}
                       onStatusMessage={(msg) => {
-                        if (msg.type === "status" || msg.type === "closed") {
+                        if (
+                          !isEventsConnected &&
+                          (msg.type === "status" || msg.type === "closed")
+                        ) {
                           refreshAll();
                         }
                       }}

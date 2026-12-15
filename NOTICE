@@ -51,10 +51,20 @@ third_party/licenses/.
    - Roboto Slab font (Apache License 2.0), via Fontsource; Copyright 2018
      The Roboto Slab Project Authors: https://github.com/googlefonts/robotoslab
      License text: third_party/licenses/Apache-2.0.txt
-   - Geist and Noto Sans SC fonts (SIL Open Font License 1.1), via Fontsource:
-     https://github.com/vercel/geist-font and
-     https://github.com/notofonts/noto-cjk
+   - Geist, Noto Sans SC, and JetBrains Mono fonts (SIL Open Font License 1.1),
+     via Fontsource:
+     https://github.com/vercel/geist-font,
+     https://github.com/notofonts/noto-cjk, and
+     https://github.com/JetBrains/JetBrainsMono (Copyright 2020 JetBrains s.r.o.)
      License text: third_party/licenses/OFL-1.1.txt
+   - Symbols Nerd Font Mono subset (MIT License), derived from
+     ryanoasis/nerd-fonts v3.5.1 (NerdFontsSymbolsOnly):
+     https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1
+     Copyright (c) 2014 Ryan L McIntyre.
+     Subsetted to Powerline, Devicons, Seti-UI, Octicons, Font Logos, and core
+     terminal glyphs at:
+     apps/web/src/features/herdr-core/assets/SymbolsNerdFontMono-subset.woff2
+     License text: third_party/licenses/nerd-fonts-MIT.txt
    - libvips via sharp, dynamically linked and not modified (LGPL):
      https://github.com/libvips/libvips and
      https://github.com/lovell/sharp-libvips.
