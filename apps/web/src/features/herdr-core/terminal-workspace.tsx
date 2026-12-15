@@ -235,8 +235,17 @@ export function TerminalWorkspace({
   const action = useRef(false);
   const root = useRef<HTMLDivElement>(null);
   const appliedTargetKeyRef = useRef<string | null>(null);
-  const [narrow, setNarrow] = useState(false);
-  const [workspaceWidth, setWorkspaceWidth] = useState(1000);
+  const [narrow, setNarrow] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.innerWidth > 0 &&
+      window.innerWidth < 660,
+  );
+  const [workspaceWidth, setWorkspaceWidth] = useState(() =>
+    typeof window !== "undefined" && window.innerWidth > 0
+      ? window.innerWidth
+      : 1000,
+  );
   const visibleById = new Map(
     visible.map((term) => [terminalIdentity(coreId, term), term]),
   );
@@ -311,6 +320,13 @@ export function TerminalWorkspace({
     },
     [key],
   );
+  useLayoutEffect(() => {
+    const width = root.current?.clientWidth ?? 0;
+    if (width > 0) {
+      setNarrow(width < 660);
+      setWorkspaceWidth(width);
+    }
+  }, []);
   useEffect(() => {
     const el = root.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -580,7 +596,12 @@ export function TerminalWorkspace({
       })),
     );
   }
-  const disabled = !project?.cwd || busy || error || list;
+  const wideListSplit = Boolean(tab) && workspaceWidth >= 1024;
+  const gridPixelWidth =
+    list && wideListSplit
+      ? Math.max(240, workspaceWidth - 384)
+      : workspaceWidth;
+  const disabled = !project?.cwd || busy || error || (list && !wideListSplit);
   return (
     <div
       ref={root}
@@ -595,7 +616,13 @@ export function TerminalWorkspace({
           )
         )
           return;
-        if (event.nativeEvent.isComposing || event.repeat || list || launchOpen)
+        if (
+          event.nativeEvent.isComposing ||
+          event.keyCode === 229 ||
+          event.repeat ||
+          list ||
+          launchOpen
+        )
           return;
         if (event.key === "Escape") {
           if (prefix) {
@@ -766,7 +793,7 @@ export function TerminalWorkspace({
             tab?.zoom ? MinimizeScreenIcon : MaximizeScreenIcon,
             t(tab?.zoom ? m.restorePane : m.zoomPane),
             toggleZoom,
-            !tab || list,
+            !tab || (list && !wideListSplit),
           )}
           {tool(KeyboardIcon, t(m.workspaceShortcuts), () =>
             setHelp((v) => !v),
@@ -794,7 +821,15 @@ export function TerminalWorkspace({
       ) : null}
       <div className="flex min-h-0 flex-1">
         {list ? (
-          <aside className="flex min-h-0 w-full max-w-lg flex-col p-2">
+          <aside
+            className={cn(
+              "flex min-h-0 w-full flex-col p-2",
+              tab
+                ? "lg:w-96 lg:shrink-0 lg:border-r lg:border-border"
+                : "flex-1",
+            )}
+            data-testid="terminal-workspace-list-panel"
+          >
             {renderList({
               onSelect: (address) => {
                 const term = visible.find((item) => item.address === address);
@@ -807,7 +842,7 @@ export function TerminalWorkspace({
         <div
           className={cn(
             "relative min-h-0 flex-1 overflow-hidden",
-            list && "hidden",
+            list && (tab ? "hidden lg:block" : "hidden"),
             draggingSplit && "select-none",
           )}
           data-testid="terminal-grid"
@@ -898,7 +933,7 @@ export function TerminalWorkspace({
                       : "transcript"
                     : requestedPaneMode;
               const panePixelWidth =
-                workspaceWidth * ((zoom ? fullBox.w : box.w) / 100);
+                gridPixelWidth * ((zoom ? fullBox.w : box.w) / 100);
               const isCompactPaneHeader =
                 panePixelWidth < COMPACT_PANE_HEADER_WIDTH;
               const paneCanWrite = Boolean(
@@ -1063,7 +1098,7 @@ export function TerminalWorkspace({
                 return items;
               };
               const toolbarLeading = () => (
-                <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs">
+                <div className="flex min-h-7 min-w-[140px] flex-1 items-center gap-1.5 overflow-hidden text-xs">
                   <button
                     className="min-w-0 flex-1 truncate text-left font-mono text-foreground"
                     data-pane-toolbar-focus={pane.id}
@@ -1263,7 +1298,7 @@ export function TerminalWorkspace({
                                 dialogOpen &&
                                 isActiveTab &&
                                 !hidden &&
-                                !list &&
+                                (!list || wideListSplit) &&
                                 paneMode === "terminal"
                               }
                               interactive={paneCanWrite}
@@ -1285,7 +1320,7 @@ export function TerminalWorkspace({
                       {isActiveTab && (!isLive || paneMode !== "terminal") ? (
                         <div className="flex min-h-0 flex-1 flex-col gap-1">
                           <div
-                            className="flex items-center justify-between gap-1 overflow-x-auto"
+                            className="flex min-w-0 flex-wrap items-center justify-between gap-1 overflow-hidden sm:flex-nowrap"
                             data-pane-toolbar
                           >
                             {toolbarLeading()}
@@ -1335,7 +1370,7 @@ export function TerminalWorkspace({
                   ) : (
                     <>
                       <div
-                        className="flex items-center justify-between gap-1 overflow-x-auto"
+                        className="flex min-w-0 flex-wrap items-center justify-between gap-1 overflow-hidden sm:flex-nowrap"
                         data-pane-toolbar
                       >
                         {toolbarLeading()}

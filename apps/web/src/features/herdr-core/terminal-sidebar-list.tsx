@@ -24,12 +24,15 @@ import {
   buildTerminalTree,
   extractMachineName,
   flattenTerminalTree,
+  formatSpaceDisplayLabel,
   groupTerminalsBySpace,
   isMachineConnected,
   isMachineNeedsLogin,
+  isOpaqueSpaceId,
   terminalCurrentCwd,
   terminalDisplayName,
   terminalStatusWord,
+  type FormattedSpaceDisplay,
   type TerminalFilterCriteria,
   type TerminalTreeNode,
 } from "./tree";
@@ -65,18 +68,21 @@ interface TerminalSidebarListProps {
   ) => Promise<void> | void;
 }
 
-function resolveSpaceLabel(
+function resolveSpaceDisplay(
   terminal: HerdrCoreTerminal,
   doc: HerdrAppParsedDoc,
-): string | null {
-  const labelSpace = terminal.labels?.["herdr.space"]?.trim();
+): FormattedSpaceDisplay | null {
+  const labelSpace =
+    typeof terminal.labels?.["herdr.space"] === "string"
+      ? terminal.labels["herdr.space"].trim()
+      : "";
   if (labelSpace) {
     const matched = doc.spaces.find((s) => s.id === labelSpace);
-    return matched?.name ?? labelSpace;
+    return formatSpaceDisplayLabel(matched?.name ?? labelSpace, terminal);
   }
   for (const space of doc.spaces) {
     if (space.tabs.some((tab) => tab.terminal === terminal.address)) {
-      return space.name;
+      return formatSpaceDisplayLabel(space.name, terminal);
     }
   }
   return null;
@@ -143,9 +149,10 @@ export function TerminalSidebarList({
 
   function openAdopt(terminal: HerdrCoreTerminal) {
     setAdoptingAddress(terminal.address);
+    const resolved = resolveSpaceDisplay(terminal, herdrAppDoc);
     setSpaceInput(
-      resolveSpaceLabel(terminal, herdrAppDoc) ??
-        herdrAppDoc.spaces[0]?.name ??
+      (resolved && !resolved.title ? resolved.label : null) ??
+        herdrAppDoc.spaces.find((s) => !isOpaqueSpaceId(s.name))?.name ??
         "",
     );
   }
@@ -462,7 +469,7 @@ export function TerminalSidebarList({
               >
                 <div className="flex items-center gap-1.5 px-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                   <Icon icon={Layers01Icon} size={12} />
-                  <span className="truncate">
+                  <span className="truncate" title={group.spaceTitle}>
                     {group.spaceName ?? t(m.unassignedSpace)}
                   </span>
                   <span className="tabular-nums opacity-70">
@@ -660,7 +667,7 @@ function TerminalRowItem({
     terminal.state === "live" && terminalStatusWord(terminal) === "blocked";
   const machine = extractMachineName(terminal.address);
   const cwd = terminalCurrentCwd(terminal);
-  const spaceLabel = resolveSpaceLabel(terminal, herdrAppDoc);
+  const spaceDisplay = resolveSpaceDisplay(terminal, herdrAppDoc);
   const workItem = terminal.labels?.["linger.work_item"]?.trim();
   const boundRoom = terminal.labels?.["linger.room"]?.trim();
 
@@ -799,14 +806,15 @@ function TerminalRowItem({
         ) : (
           <div className="flex items-center justify-between pt-0.5">
             <button
-              className="inline-flex items-center gap-1 text-[10px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="inline-flex min-w-0 max-w-full items-center gap-1 text-[10px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               onClick={onOpenAdopt}
+              title={spaceDisplay?.title}
               type="button"
             >
-              <Icon icon={Layers01Icon} size={10} />
-              <span>
-                {spaceLabel
-                  ? t(m.syncedToSpace, { space: spaceLabel })
+              <Icon className="shrink-0" icon={Layers01Icon} size={10} />
+              <span className="truncate">
+                {spaceDisplay
+                  ? t(m.syncedToSpace, { space: spaceDisplay.label })
                   : t(m.syncToSpace)}
               </span>
             </button>

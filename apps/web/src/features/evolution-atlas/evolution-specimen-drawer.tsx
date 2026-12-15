@@ -410,7 +410,7 @@ function SpecimenInspectorBody({
             <span>{t(epochTitleMessage(epoch.id))}</span>
             <span aria-hidden="true">·</span>
             <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums">
-              {node.date}
+              {node.dateKey ? t(m[node.dateKey]) : node.date}
             </span>
           </div>
           <h3 className="text-base leading-snug font-semibold tracking-tight text-foreground">
@@ -586,7 +586,7 @@ function SpecimenInspectorBody({
             data-testid="evolution-desktop-only-note"
           >
             {t(m.actionDesktopOnlyWebNote, {
-              shortcut: node.action.shortcutHint,
+              shortcut: t(m[node.action.shortcutHintKey]),
             })}
           </p>
         ) : null}

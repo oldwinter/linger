@@ -12,6 +12,7 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
 import type {
   LiveStudioSnapshotResponse,
+  LiveStudioTimelapseEvent,
   LiveStudioTimelapseResponse,
   LiveStudioTimelapseSummary,
 } from "./types";
@@ -38,7 +39,12 @@ export function normalizeLiveStudioTimelapse(
     source.summary && typeof source.summary === "object" ? source.summary : {};
   return {
     ...(source as LiveStudioTimelapseResponse),
-    events: Array.isArray(source.events) ? source.events : [],
+    events: Array.isArray(source.events)
+      ? source.events.filter(
+          (ev): ev is LiveStudioTimelapseEvent =>
+            Boolean(ev) && typeof ev === "object",
+        )
+      : [],
     summary: {
       ...EMPTY_TIMELAPSE_SUMMARY,
       ...rawSummary,

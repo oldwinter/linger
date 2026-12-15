@@ -54,6 +54,11 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   recentDeltaBadge: "New in {version}",
   horizonDisclaimer:
     "Previewing open pull requests not yet merged to main. Boundaries stay dashed until landed.",
+  horizonVersionSpan: "Open PRs",
+  horizonDateSpan: "Upcoming",
+  shortcutHintDynamicIsland: "Menu Bar · Dynamic Island HUD",
+  shortcutHintQuickPanel: "Global Hotkey · Quick Panel & HUD",
+  shortcutHintPointChat: "Global Hotkey · Point & Chat",
 
   // Inspector
   inspectorEmpty: "Select any node on the map to inspect its evolution.",
@@ -118,7 +123,7 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Air-Gapped mode, Companion E2EE, Point & Chat, L2 restart-resume, Another Me Crew, full-type Automations & --on listeners, decision receipts, and Phase 1 memory governance.",
   epochHorizonTitle: "Evolution Horizon",
   epochHorizonSubtitle:
-    "Open pull requests exploring pluggable personal IM channels, async Crew diagnosis, and Phase 2 process resource management.",
+    "Open pull requests exploring async Crew diagnosis and Phase 2 process resource management.",
 
   // Lineages
   lineageSovereigntyTitle: "Sovereignty",
@@ -548,11 +553,11 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   node_horizon_agent_migration_after:
     "Export and restore your entire Agent roster, rules, and local state cleanly in one guided migration flow.",
 
-  // Horizon (Open PRs)
+  // Merged on main (post-v0.8.0) & Horizon (Open PRs)
   node_horizon_pluggable_im_channels_title:
     "Pluggable Personal IM Channels & Telegram",
   node_horizon_pluggable_im_channels_summary:
-    "Introduces a pluggable multi-provider personal IM channel architecture starting with a native Telegram provider (Wave 1A).",
+    "Shipped a pluggable multi-provider personal IM channel architecture starting with a native Telegram provider (Wave 1A).",
   node_horizon_pluggable_im_channels_before:
     "Reaching your personal Agents from everyday messaging apps required bespoke one-off integrations.",
   node_horizon_pluggable_im_channels_after:

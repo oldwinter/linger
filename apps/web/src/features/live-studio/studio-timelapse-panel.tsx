@@ -152,10 +152,11 @@ export function StudioTimelapsePanel({
     [t],
   );
   const normalizedLiveData = useMemo(() => {
-    if (!data || !Array.isArray(data.events) || data.events.length === 0) {
+    if (!data) {
       return undefined;
     }
-    return normalizeLiveStudioTimelapse(data);
+    const normalized = normalizeLiveStudioTimelapse(data);
+    return normalized.events.length > 0 ? normalized : undefined;
   }, [data]);
   const hasLiveEvents = Boolean(normalizedLiveData);
   const effectiveData =

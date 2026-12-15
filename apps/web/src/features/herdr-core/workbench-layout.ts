@@ -173,7 +173,12 @@ export function useWorkbenchLayout(
   const base = useRef<Layout | undefined>(undefined);
   const version = useRef(-1);
   const [saving, setSaving] = useState(false);
-  const [failedAt, setFailedAt] = useState<number>();
+  const [failedAttempt, setFailedAttempt] = useState<{
+    readonly dataUpdatedAt: number;
+    readonly serialized: string;
+  } | null>(null);
+  const shared = useMemo(() => sharedLayout(layout), [layout]);
+  const serialized = useMemo(() => JSON.stringify(shared), [shared]);
   const {
     data,
     dataUpdatedAt,
@@ -182,6 +187,11 @@ export function useWorkbenchLayout(
     isFetchedAfterMount,
     refetch,
   } = query;
+  useEffect(() => {
+    if (!open) {
+      setFailedAttempt(null);
+    }
+  }, [open, scope, coreId]);
   useEffect(() => {
     if (
       !open ||
@@ -193,14 +203,15 @@ export function useWorkbenchLayout(
       isFetching ||
       isError ||
       !isFetchedAfterMount ||
-      dataUpdatedAt === failedAt ||
+      (failedAttempt !== null &&
+        failedAttempt.dataUpdatedAt === dataUpdatedAt &&
+        failedAttempt.serialized === serialized) ||
       data.version < version.current
     )
       return;
     const doc = readDocument(data, scope);
     if (!doc) return;
     const previous = base.current;
-    const serialized = JSON.stringify(sharedLayout(layout));
     const remote = doc.remote;
     if (data.version > version.current) {
       version.current = data.version;
@@ -227,7 +238,6 @@ export function useWorkbenchLayout(
       remote ? serialized === JSON.stringify(remote) : !layout.projects.length
     )
       return;
-    const shared = sharedLayout(layout);
     const value = {
       schema: 1,
       layouts: { ...doc.layouts, [scope]: shared },
@@ -237,9 +247,10 @@ export function useWorkbenchLayout(
       .putDoc(DOCUMENT, value, { version: data.version })
       .then((result) => {
         if (result.version <= data.version) {
-          setFailedAt(dataUpdatedAt);
+          setFailedAttempt({ dataUpdatedAt, serialized });
           return;
         }
+        setFailedAttempt(null);
         base.current = shared;
         version.current = result.version;
         cache.setQueryData<HerdrCoreDocResponse>(queryKey, (existing) =>
@@ -249,7 +260,7 @@ export function useWorkbenchLayout(
         );
       })
       .catch((error: unknown) => {
-        setFailedAt(dataUpdatedAt);
+        setFailedAttempt({ dataUpdatedAt, serialized });
         if (isRecord(error) && error.status === 409) void refetch();
       })
       .finally(() => setSaving(false));
@@ -259,6 +270,8 @@ export function useWorkbenchLayout(
     scope,
     coreId,
     layout,
+    shared,
+    serialized,
     setLayout,
     dragging,
     data,
@@ -270,6 +283,6 @@ export function useWorkbenchLayout(
     cache,
     queryKey,
     saving,
-    failedAt,
+    failedAttempt,
   ]);
 }

@@ -672,7 +672,7 @@ export function EvolutionStrataCanvas({
                                         "border-foreground bg-popover shadow-md ring-2 ring-app-focus",
                                       pulsing && "ring-2 ring-(--app-unread)",
                                       !inCausal &&
-                                        "opacity-35 hover:opacity-90",
+                                        "opacity-55 hover:opacity-95",
                                     )}
                                     data-atlas-node-id={node.id}
                                     data-causal-active={
@@ -791,7 +791,9 @@ export function EvolutionStrataCanvas({
                     </h2>
                   </div>
                   <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                    {epoch.versionSpan}
+                    {epoch.versionSpanKey
+                      ? t(m[epoch.versionSpanKey])
+                      : epoch.versionSpan}
                   </span>
                 </div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
@@ -901,10 +903,10 @@ function EpochAxisLabel({
         {t(epochTitleMessage(epoch.id))}
       </h2>
       <span className="font-mono text-[10px] leading-tight text-muted-foreground tabular-nums">
-        {epoch.versionSpan}
+        {epoch.versionSpanKey ? t(m[epoch.versionSpanKey]) : epoch.versionSpan}
       </span>
       <span className="text-[10px] leading-tight text-muted-foreground">
-        {epoch.dateSpan}
+        {epoch.dateSpanKey ? t(m[epoch.dateSpanKey]) : epoch.dateSpan}
       </span>
       {epoch.isHorizon ? (
         <span className="mt-1 inline-flex w-fit items-center rounded border border-dashed border-app-border-strong px-1 py-0.5 text-[9.5px] font-medium text-muted-foreground">

@@ -235,16 +235,21 @@ export function StudioApprovalDrawer({
           return {
             ...current,
             agents: Array.isArray(current.agents)
-              ? current.agents.map((entry) =>
-                  entry.actor_id === agent.actor_id
-                    ? {
-                        ...entry,
-                        decision_id: undefined,
-                        state: decision === "approve" ? "working" : "idle",
-                        updated_at: new Date().toISOString(),
-                      }
-                    : entry,
-                )
+              ? current.agents
+                  .filter(
+                    (entry): entry is NonNullable<typeof entry> =>
+                      Boolean(entry) && typeof entry === "object",
+                  )
+                  .map((entry) =>
+                    entry.actor_id === agent.actor_id
+                      ? {
+                          ...entry,
+                          decision_id: undefined,
+                          state: decision === "approve" ? "working" : "idle",
+                          updated_at: new Date().toISOString(),
+                        }
+                      : entry,
+                  )
               : [],
           };
         },

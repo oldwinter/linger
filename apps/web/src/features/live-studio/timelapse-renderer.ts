@@ -1466,7 +1466,12 @@ export function renderTimelapseFrame(
   const scale = Math.min(width, height) / 540;
   const pad = Math.round(20 * scale);
 
-  const events = Array.isArray(data?.events) ? data.events : [];
+  const events = Array.isArray(data?.events)
+    ? data.events.filter(
+        (ev): ev is LiveStudioTimelapseEvent =>
+          Boolean(ev) && typeof ev === "object",
+      )
+    : [];
   const anchors =
     options.anchors ?? collectDeskAnchors(events, width, height, aspectRatio);
   const layoutVariant: StudioLayoutVariant =
@@ -1525,7 +1530,8 @@ export function renderTimelapseFrame(
   }
   if (events.length > 0 && activeEventIndex >= 0) {
     for (let i = 0; i <= activeEventIndex; i += 1) {
-      const ev = events[i]!;
+      const ev = events[i];
+      if (!ev || typeof ev !== "object") continue;
       deskStates.set(ev.actor_id, ev.event_kind);
       if (ev.event_kind === "handoff" && ev.target_actor_id) {
         deskStates.set(ev.target_actor_id, "working");
@@ -1626,7 +1632,8 @@ export function renderTimelapseFrame(
     }
 
     handoffIndices.slice(-2).forEach((evIdx, slotIdx) => {
-      const ev = events[evIdx]!;
+      const ev = events[evIdx];
+      if (!ev || typeof ev !== "object") return;
       const from = anchorMap.get(ev.actor_id);
       const to = ev.target_actor_id
         ? anchorMap.get(ev.target_actor_id)

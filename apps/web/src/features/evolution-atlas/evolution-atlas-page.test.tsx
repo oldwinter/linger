@@ -13,6 +13,8 @@ import {
   type OpenActionCenterEventDetail,
 } from "@/features/rooms/action-center/action-center-events";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { EvolutionAtlasPage } from "./evolution-atlas-page";
 import { GENESIS_TELEMETRY } from "./evolution-manifest";
@@ -68,6 +70,7 @@ describe("EvolutionAtlasPage", () => {
   });
 
   afterEach(() => {
+    resetLanguageForTest();
     window.localStorage.clear();
     vi.restoreAllMocks();
   });
@@ -312,22 +315,24 @@ describe("EvolutionAtlasPage", () => {
   it("syncs causal trail clicks with canvas scrolling and top epoch highlight, and formats PR numbers without commas", () => {
     renderAtlas();
 
-    // Horizon PR #1385 renders without a thousands comma ("#1385", never "#1,385")
+    // Horizon PR #1507 renders without a thousands comma ("#1507", never "#1,507")
     fireEvent.click(
-      screen.getByTestId("atlas-node-horizon-pluggable-im-channels"),
+      screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
     );
     const inspector = screen.getByTestId("evolution-specimen-inspector");
     expect(
       within(inspector).getByTestId("evolution-primary-cta"),
-    ).toHaveTextContent("Inspect PR #1385 on GitHub");
-    expect(inspector.textContent).not.toContain("#1,385");
+    ).toHaveTextContent("Inspect PR #1507 on GitHub");
+    expect(inspector.textContent).not.toContain("#1,507");
     expect(screen.getByTestId("evolution-epoch-jump-horizon")).toHaveAttribute(
       "aria-current",
       "true",
     );
 
     // Clicking an ancestor in Era III scrolls the ancestor card into view and updates active epoch
-    const ancestorCard = screen.getByTestId("atlas-node-android-hybrid-v2");
+    const ancestorCard = screen.getByTestId(
+      "atlas-node-privacy-airlock-magpie",
+    );
     const scrollSpy = vi.fn();
     ancestorCard.scrollIntoView = scrollSpy;
     Object.defineProperty(ancestorCard, "offsetParent", {
@@ -336,7 +341,9 @@ describe("EvolutionAtlasPage", () => {
     });
 
     fireEvent.click(
-      within(inspector).getByTestId("evolution-trail-pill-android-hybrid-v2"),
+      within(inspector).getByTestId(
+        "evolution-trail-pill-privacy-airlock-magpie",
+      ),
     );
     expect(ancestorCard).toHaveAttribute("data-selected", "true");
     expect(scrollSpy).toHaveBeenCalledWith({
@@ -378,19 +385,22 @@ describe("EvolutionAtlasPage", () => {
     renderAtlas();
 
     expect(
-      screen.getByTestId("atlas-node-horizon-pluggable-im-channels"),
+      screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
     ).toBeInTheDocument();
 
-    // Toggle Horizon off
+    // Toggle Horizon off -> hides open Horizon PRs while keeping merged PR #1385 visible
     fireEvent.click(screen.getByTestId("evolution-filter-horizon"));
     expect(
-      screen.queryByTestId("atlas-node-horizon-pluggable-im-channels"),
+      screen.queryByTestId("atlas-node-horizon-phase2-resource-manager"),
     ).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("atlas-node-horizon-pluggable-im-channels"),
+    ).toBeInTheDocument();
 
     // Re-enable Horizon via Escape reset (when inspector is collapsed)
     fireEvent.keyDown(window, { key: "Escape" });
     expect(
-      screen.getByTestId("atlas-node-horizon-pluggable-im-channels"),
+      screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
     ).toBeInTheDocument();
 
     // Press "4" to isolate Code Workbench lineage
@@ -555,5 +565,63 @@ describe("EvolutionAtlasPage", () => {
       offTerminal();
       window.removeEventListener(OPEN_ACTION_CENTER_EVENT, actionCenterSpy);
     }
+  });
+
+  it("localizes Horizon spans and desktop shortcut hints in zh-CN, uses scrollable Genesis SVG, and clears pinned localStorage on Escape while respecting IME keyCode 229 (#1609)", async () => {
+    await setLanguage("zh-CN");
+    renderAtlas();
+
+    // 1) zh-CN renders localized Horizon labels without hardcoded English
+    const pageText =
+      screen.getByTestId("evolution-atlas-page").textContent ?? "";
+    expect(pageText).not.toContain("Open PRs");
+    expect(pageText).not.toContain("Upcoming");
+    expect(pageText).toContain(zhCN.evolutionAtlas.horizonVersionSpan);
+    expect(pageText).toContain(zhCN.evolutionAtlas.horizonDateSpan);
+
+    // 2) Genesis SVG sits in an overflow-x-auto wrapper with readable min-width
+    const scrollWrap = screen.getByTestId("evolution-genesis-svg-scroll");
+    expect(scrollWrap.className).toContain("overflow-x-auto");
+    const svg = scrollWrap.querySelector("svg");
+    expect(svg?.getAttribute("class")).toContain("min-w-[780px]");
+
+    // 3) Desktop shortcut hints are localized in zh-CN inspector
+    fireEvent.click(screen.getByTestId("atlas-node-point-chat-screen-pointer"));
+    const inspector = screen.getByTestId("evolution-specimen-inspector");
+    const desktopNote = within(inspector).getByTestId(
+      "evolution-desktop-only-note",
+    );
+    expect(desktopNote.textContent).not.toContain("Global Hotkey");
+    expect(desktopNote.textContent).toContain(
+      zhCN.evolutionAtlas.shortcutHintPointChat,
+    );
+
+    // Non-causal dimmed card uses higher opacity-55 contrast (not opacity-35)
+    const nonCausalCard = screen.getByTestId("atlas-node-magpie-cockpit");
+    expect(nonCausalCard.className).toContain("opacity-55");
+    expect(nonCausalCard.className).not.toContain("opacity-35");
+
+    // 4) Pinning then pressing Escape with IME keyCode 229 keeps inspector open;
+    // real Escape closes AND clears pinned localStorage consistently.
+    fireEvent.click(within(inspector).getByTestId("evolution-inspector-pin"));
+    expect(
+      window.localStorage.getItem(EVOLUTION_ATLAS_INSPECTOR_PINNED_KEY),
+    ).toBe("pinned");
+
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(
+      screen.getByTestId("evolution-specimen-inspector"),
+    ).toBeInTheDocument();
+    expect(
+      window.localStorage.getItem(EVOLUTION_ATLAS_INSPECTOR_PINNED_KEY),
+    ).toBe("pinned");
+
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 27 });
+    expect(
+      screen.queryByTestId("evolution-specimen-inspector"),
+    ).not.toBeInTheDocument();
+    expect(
+      window.localStorage.getItem(EVOLUTION_ATLAS_INSPECTOR_PINNED_KEY),
+    ).toBe("collapsed");
   });
 });

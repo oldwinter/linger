@@ -218,4 +218,58 @@ describe("StudioApprovalDrawer", () => {
     );
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("filters null entries in cached snapshot.agents when resolving a decision (#1402)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        decisions: [
+          {
+            card: {
+              id: "dec-studio-1",
+              kind: "room_creation",
+              requester: {
+                display_name: "StudioLockAgent",
+                id: "actor-studio-lock",
+                kind: "agent",
+              },
+              room_creation: {
+                brief: "Approve room creation",
+                name: "Studio Room",
+              },
+              status: "pending",
+              title: "Create Studio Room",
+              version: 1,
+            },
+            decision_id: "dec-studio-1",
+            message_id: "msg-studio-1",
+            room_id: "room-studio-1",
+            room_name: "Studio Ops",
+          },
+        ],
+        waiting_work_items: [],
+      }))
+      .on("POST", "/v0/decisions/{decisionId}", () => ({ ok: true }));
+
+    const { onClose, queryClient } = renderDrawer(runtime);
+    const drawer = await screen.findByTestId("live-studio-approval-drawer");
+    const approveButton = await within(drawer).findByRole("button", {
+      name: "Approve",
+    });
+
+    queryClient.setQueryData(liveStudioSnapshotQueryKey(TENANT_ID), {
+      agents: [null, createNeedsYouAgent()],
+      generated_at: "2026-12-14T07:00:00Z",
+      handoff_edges: [],
+      studio_lighting: "day",
+    });
+
+    fireEvent.click(approveButton);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    const updated = queryClient.getQueryData<{
+      agents: LiveStudioAgentEntry[];
+    }>(liveStudioSnapshotQueryKey(TENANT_ID));
+    expect(updated?.agents).toHaveLength(1);
+    expect(updated?.agents[0]?.state).toBe("working");
+  });
 });

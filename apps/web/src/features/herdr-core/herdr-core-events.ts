@@ -11,6 +11,7 @@ import { terminalStatusWord } from "./tree";
 import type {
   HerdrCoreEventNotification,
   HerdrCoreEventSnapshot,
+  HerdrCoreMachine,
   HerdrCoreStatusResponse,
   HerdrCoreTerminal,
   HerdrCoreTerminalForeground,
@@ -40,10 +41,22 @@ function readString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function readOptionalString(value: unknown): string | null | undefined {
+  if (typeof value === "string") return value;
+  if (value === null) return null;
+  return undefined;
+}
+
 function readNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value)
     ? value
     : undefined;
+}
+
+function readOptionalNumber(value: unknown): number | null | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value === null) return null;
+  return undefined;
 }
 
 function normalizeLabels(value: unknown): Readonly<Record<string, string>> {
@@ -57,6 +70,53 @@ function normalizeLabels(value: unknown): Readonly<Record<string, string>> {
   return out;
 }
 
+export function normalizeTerminalStatus(
+  value: unknown,
+): HerdrCoreTerminalStatus | null {
+  if (!isRecord(value)) return null;
+  const state = readOptionalString(value.state);
+  const status = readOptionalString(value.status);
+  const msg = readOptionalString(value.msg);
+  const kind = readOptionalString(value.kind);
+  const app = readOptionalString(value.app);
+  const title = readOptionalString(value.title);
+  const progress = readOptionalNumber(value.progress);
+  const detail = readOptionalString(value.detail);
+  return {
+    ...(state !== undefined ? { state } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(msg !== undefined ? { msg } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(app !== undefined ? { app } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(progress !== undefined ? { progress } : {}),
+    ...(detail !== undefined ? { detail } : {}),
+  };
+}
+
+export function normalizeTerminalForeground(
+  value: unknown,
+): HerdrCoreTerminalForeground | null {
+  if (!isRecord(value)) return null;
+  const pid = readOptionalNumber(value.pid);
+  const name = readOptionalString(value.name);
+  const cwd = readOptionalString(value.cwd);
+  const command = readOptionalString(value.command);
+  const argv =
+    value.argv === null
+      ? null
+      : Array.isArray(value.argv)
+        ? value.argv.filter((item): item is string => typeof item === "string")
+        : undefined;
+  return {
+    ...(pid !== undefined ? { pid } : {}),
+    ...(name !== undefined ? { name } : {}),
+    ...(argv !== undefined ? { argv } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(command !== undefined ? { command } : {}),
+  };
+}
+
 function isTerminalLike(value: unknown): value is HerdrCoreTerminal {
   return (
     isRecord(value) &&
@@ -64,6 +124,73 @@ function isTerminalLike(value: unknown): value is HerdrCoreTerminal {
     value.address.trim().length > 0 &&
     typeof value.state === "string"
   );
+}
+
+function isMachineLike(value: unknown): value is HerdrCoreMachine {
+  return (
+    isRecord(value) && typeof value.name === "string" && value.name.length > 0
+  );
+}
+
+export function normalizeHerdrCoreTerminal(
+  value: unknown,
+): HerdrCoreTerminal | null {
+  if (!isRecord(value)) return null;
+  const raw: Record<string, unknown> = value;
+  if (!isTerminalLike(value)) return null;
+  const name = readOptionalString(raw.name);
+  const title = readString(raw.title);
+  const template = readOptionalString(raw.template);
+  const reason = readOptionalString(raw.reason);
+  const parent = readOptionalString(raw.parent);
+  const foregroundCwd = readOptionalString(raw.foreground_cwd);
+  const machine = readOptionalString(raw.machine);
+  return {
+    ...value,
+    cwd: readString(raw.cwd) ?? "",
+    labels: normalizeLabels(raw.labels),
+    cols: readNumber(raw.cols) ?? 80,
+    rows: readNumber(raw.rows) ?? 24,
+    created_ms: readNumber(raw.created_ms) ?? 0,
+    ...(raw.name !== undefined ? { name: name ?? null } : {}),
+    ...(raw.title !== undefined ? { title: title ?? "" } : {}),
+    ...(raw.template !== undefined ? { template: template ?? null } : {}),
+    ...(raw.reason !== undefined ? { reason: reason ?? null } : {}),
+    ...(raw.parent !== undefined ? { parent: parent ?? null } : {}),
+    ...(raw.foreground_cwd !== undefined
+      ? { foreground_cwd: foregroundCwd ?? null }
+      : {}),
+    ...(raw.machine !== undefined ? { machine: machine ?? null } : {}),
+    ...(raw.status !== undefined
+      ? {
+          status:
+            raw.status === null ? null : normalizeTerminalStatus(raw.status),
+        }
+      : {}),
+    ...(raw.foreground !== undefined
+      ? {
+          foreground:
+            raw.foreground === null
+              ? null
+              : normalizeTerminalForeground(raw.foreground),
+        }
+      : {}),
+  };
+}
+
+function normalizeTerminalList(value: unknown): HerdrCoreTerminal[] {
+  if (!Array.isArray(value)) return [];
+  const out: HerdrCoreTerminal[] = [];
+  for (const entry of value) {
+    const normalized = normalizeHerdrCoreTerminal(entry);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
+function normalizeMachineList(value: unknown): HerdrCoreMachine[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isMachineLike);
 }
 
 /**
@@ -77,12 +204,12 @@ export function applyHerdrCoreSnapshot(
   options: { readonly includeFinished: boolean },
 ): HerdrCoreTerminalsResponse {
   const byAddress = new Map<string, HerdrCoreTerminal>();
-  for (const term of snapshot.terminals) {
+  for (const term of normalizeTerminalList(snapshot?.terminals)) {
     if (!options.includeFinished && term.state !== "live") continue;
     byAddress.set(term.address, term);
   }
   if (options.includeFinished && prev) {
-    for (const existing of prev.terminals) {
+    for (const existing of normalizeTerminalList(prev.terminals)) {
       if (existing.state === "finished" && !byAddress.has(existing.address)) {
         byAddress.set(existing.address, existing);
       }
@@ -90,8 +217,12 @@ export function applyHerdrCoreSnapshot(
   }
   return {
     terminals: [...byAddress.values()],
-    machines: prev?.machines ?? [],
-    hidden_finished: prev?.hidden_finished ?? 0,
+    machines: normalizeMachineList(prev?.machines),
+    hidden_finished:
+      typeof prev?.hidden_finished === "number" &&
+      Number.isFinite(prev.hidden_finished)
+        ? prev.hidden_finished
+        : 0,
   };
 }
 
@@ -117,14 +248,14 @@ export function applyHerdrCoreEvent(
   }
 
   if (event.type === "created") {
-    if (!isTerminalLike(event.data)) {
+    const created = normalizeHerdrCoreTerminal(event.data);
+    if (!created) {
       return { next: prev, needsRefetch: true };
     }
-    const created = event.data;
     if (!options.includeFinished && created.state !== "live") {
       return { next: prev };
     }
-    const baseTerminals = prev?.terminals ?? [];
+    const baseTerminals = normalizeTerminalList(prev?.terminals);
     const idx = baseTerminals.findIndex((t) => t.address === created.address);
     const terminals =
       idx >= 0
@@ -133,7 +264,7 @@ export function applyHerdrCoreEvent(
     return {
       next: {
         terminals,
-        machines: prev?.machines ?? [],
+        machines: normalizeMachineList(prev?.machines),
         hidden_finished: prev?.hidden_finished ?? 0,
       },
     };
@@ -143,7 +274,8 @@ export function applyHerdrCoreEvent(
     return { next: prev, needsRefetch: Boolean(address) };
   }
 
-  const index = prev.terminals.findIndex((t) => t.address === address);
+  const prevTerminals = normalizeTerminalList(prev.terminals);
+  const index = prevTerminals.findIndex((t) => t.address === address);
 
   if (event.type === "removed") {
     if (index === -1) {
@@ -151,6 +283,8 @@ export function applyHerdrCoreEvent(
       return {
         next: {
           ...prev,
+          terminals: prevTerminals,
+          machines: normalizeMachineList(prev.machines),
           hidden_finished: Math.max(0, (prev.hidden_finished ?? 0) - 1),
         },
       };
@@ -158,7 +292,8 @@ export function applyHerdrCoreEvent(
     return {
       next: {
         ...prev,
-        terminals: prev.terminals.filter((t) => t.address !== address),
+        terminals: prevTerminals.filter((t) => t.address !== address),
+        machines: normalizeMachineList(prev.machines),
       },
     };
   }
@@ -168,14 +303,18 @@ export function applyHerdrCoreEvent(
     return { next: prev, needsRefetch: true };
   }
 
-  const existing = prev.terminals[index]!;
+  const existing = prevTerminals[index]!;
   let updated: HerdrCoreTerminal | null = null;
 
   switch (event.type) {
     case "status": {
       const nextStatus =
         data && "status" in data
-          ? ((data.status as HerdrCoreTerminalStatus | null) ?? null)
+          ? data.status === null
+            ? null
+            : isRecord(data.status)
+              ? normalizeTerminalStatus(data.status)
+              : existing.status
           : existing.status;
       const statusMs =
         readNumber(data?.status_ms) ??
@@ -220,12 +359,14 @@ export function applyHerdrCoreEvent(
     }
     case "foreground": {
       if (data) {
-        const fg = data as unknown as HerdrCoreTerminalForeground;
-        updated = {
-          ...existing,
-          foreground: fg,
-          ...(typeof fg.cwd === "string" ? { foreground_cwd: fg.cwd } : {}),
-        };
+        const fg = normalizeTerminalForeground(data);
+        if (fg) {
+          updated = {
+            ...existing,
+            foreground: fg,
+            ...(typeof fg.cwd === "string" ? { foreground_cwd: fg.cwd } : {}),
+          };
+        }
       }
       break;
     }
@@ -246,21 +387,22 @@ export function applyHerdrCoreEvent(
     case "finished": {
       const exitCode =
         data && "exit_code" in data
-          ? ((data.exit_code as number | null) ?? null)
+          ? (readNumber(data.exit_code) ?? null)
           : existing.exit_code;
       const signal =
         data && "signal" in data
-          ? ((data.signal as number | null) ?? null)
+          ? (readNumber(data.signal) ?? null)
           : existing.signal;
       const reason =
         data && "reason" in data
-          ? ((data.reason as string | null) ?? null)
+          ? (readString(data.reason) ?? null)
           : existing.reason;
       if (!options.includeFinished) {
         return {
           next: {
             ...prev,
-            terminals: prev.terminals.filter((t) => t.address !== address),
+            terminals: prevTerminals.filter((t) => t.address !== address),
+            machines: normalizeMachineList(prev.machines),
             hidden_finished: (prev.hidden_finished ?? 0) + 1,
           },
         };
@@ -286,9 +428,8 @@ export function applyHerdrCoreEvent(
   return {
     next: {
       ...prev,
-      terminals: prev.terminals.map((term, i) =>
-        i === index ? updated : term,
-      ),
+      machines: normalizeMachineList(prev.machines),
+      terminals: prevTerminals.map((term, i) => (i === index ? updated : term)),
     },
   };
 }
@@ -308,7 +449,8 @@ export function deriveStatusFromTerminals(
   let finishedCount = hiddenFinished;
   let blockedCount = 0;
   let workingCount = 0;
-  for (const term of terminals) {
+  for (const term of Array.isArray(terminals) ? terminals : []) {
+    if (!isTerminalLike(term)) continue;
     if (term.state === "live") {
       liveCount += 1;
       const word = terminalStatusWord(term);
@@ -500,11 +642,12 @@ export function useHerdrCoreEvents({
               terminalsQueryKey,
             );
           if (!current) return;
+          const currentTerminals = normalizeTerminalList(current.terminals);
           const next = applyHerdrCoreSnapshot(
             list,
             {
               seq: 0,
-              terminals: current.terminals.filter(
+              terminals: currentTerminals.filter(
                 (term) => term.state === "live",
               ),
             },

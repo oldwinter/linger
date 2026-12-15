@@ -871,134 +871,142 @@ export function LazyXtermView({
       {/* Top control bar */}
       <div
         className={cn(
-          "flex min-w-0 items-center justify-between",
+          "flex min-w-0 flex-wrap items-center justify-between overflow-hidden",
           compact
-            ? "gap-1 border-b border-border/60 px-1 py-0.5"
-            : "flex-wrap gap-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5",
+            ? "gap-1 border-b border-border/60 px-1 py-0.5 sm:flex-nowrap"
+            : "gap-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5",
         )}
         data-pane-density={compactHeader ? "compact" : "full"}
         data-pane-toolbar
       >
         {toolbar?.(writableNow, paneControls)}
         <div
-          className={cn(
-            "flex shrink-0 items-center gap-1.5",
-            !compact && "min-w-0 flex-wrap gap-2",
-          )}
+          className={
+            compact
+              ? "ml-auto flex max-w-full shrink-0 items-center gap-1.5"
+              : "contents"
+          }
         >
-          <span
+          <div
             className={cn(
-              "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
-              observe
-                ? "border-[var(--app-status-neutral-border)] bg-[var(--app-status-neutral-surface)] text-[var(--app-status-neutral-text)]"
-                : "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]",
+              "flex shrink-0 items-center gap-1.5",
+              !compact && "min-w-0 flex-wrap gap-2",
             )}
-            hidden={compact}
-            data-testid="herdr-pty-mode-badge"
-          >
-            <Icon icon={observe ? EyeIcon : FlashIcon} size={12} />
-            <span>
-              {observe ? t(m.observeModeBadge) : t(m.interactiveModeBadge)}
-            </span>
-          </span>
-
-          <span
-            className={cn(
-              "inline-flex items-center gap-1 text-[11px] font-medium",
-              phasePresentation.textClass,
-            )}
-            data-pty-phase={phase}
-            title={phasePresentation.label}
           >
             <span
-              aria-hidden="true"
               className={cn(
-                "size-1.5 rounded-full",
-                phasePresentation.dotClass,
+                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                observe
+                  ? "border-[var(--app-status-neutral-border)] bg-[var(--app-status-neutral-surface)] text-[var(--app-status-neutral-text)]"
+                  : "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]",
               )}
-            />
-            <span
-              className={
-                compact && (phase === "connected" || compactHeader)
-                  ? "sr-only"
-                  : undefined
-              }
+              hidden={compact}
+              data-testid="herdr-pty-mode-badge"
             >
-              {phasePresentation.label}
+              <Icon icon={observe ? EyeIcon : FlashIcon} size={12} />
+              <span>
+                {observe ? t(m.observeModeBadge) : t(m.interactiveModeBadge)}
+              </span>
             </span>
-          </span>
-        </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          <input
-            aria-label={t(m.uploadFileAction)}
-            className="hidden"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) void uploadFile(file);
-              event.target.value = "";
-            }}
-            ref={fileInputRef}
-            type="file"
-          />
-          {!compactHeader ? (
-            <>
-              <Button
-                aria-label={t(m.searchTerminalLabel)}
-                onClick={openSearch}
-                size={compact ? "compactIcon" : "compact"}
-                title={t(m.contextFind)}
-                tone="ghost"
+            <span
+              className={cn(
+                "inline-flex items-center gap-1 text-[11px] font-medium",
+                phasePresentation.textClass,
+              )}
+              data-pty-phase={phase}
+              title={phasePresentation.label}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 rounded-full",
+                  phasePresentation.dotClass,
+                )}
+              />
+              <span
+                className={
+                  compact && (phase === "connected" || compactHeader)
+                    ? "sr-only"
+                    : undefined
+                }
               >
-                <Icon icon={Search01Icon} size={13} />
-              </Button>
+                {phasePresentation.label}
+              </span>
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <input
+              aria-label={t(m.uploadFileAction)}
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void uploadFile(file);
+                event.target.value = "";
+              }}
+              ref={fileInputRef}
+              type="file"
+            />
+            {!compactHeader ? (
+              <>
+                <Button
+                  aria-label={t(m.searchTerminalLabel)}
+                  onClick={openSearch}
+                  size={compact ? "compactIcon" : "compact"}
+                  title={t(m.contextFind)}
+                  tone="ghost"
+                >
+                  <Icon icon={Search01Icon} size={13} />
+                </Button>
+                <Button
+                  aria-label={t(m.uploadFileAction)}
+                  loading={uploading}
+                  onClick={triggerUpload}
+                  size="compact"
+                  tone="secondary"
+                >
+                  <Icon icon={Attachment01Icon} size={13} />
+                  <span>
+                    {compact
+                      ? null
+                      : uploading
+                        ? t(m.uploadingFile)
+                        : t(m.uploadFileAction)}
+                  </span>
+                </Button>
+              </>
+            ) : null}
+            {phase === "closed" || phase === "error" ? (
               <Button
-                aria-label={t(m.uploadFileAction)}
-                loading={uploading}
-                onClick={triggerUpload}
-                size="compact"
+                aria-label={t(m.reconnectPty)}
+                onClick={triggerReconnect}
+                size={compactHeader ? "compactIcon" : "compact"}
+                title={t(m.reconnectPty)}
                 tone="secondary"
               >
-                <Icon icon={Attachment01Icon} size={13} />
-                <span>
-                  {compact
-                    ? null
-                    : uploading
-                      ? t(m.uploadingFile)
-                      : t(m.uploadFileAction)}
-                </span>
+                <Icon icon={RefreshIcon} size={13} />
+                {compactHeader ? null : <span>{t(m.reconnectPty)}</span>}
               </Button>
-            </>
-          ) : null}
-          {phase === "closed" || phase === "error" ? (
+            ) : null}
             <Button
-              aria-label={t(m.reconnectPty)}
-              onClick={triggerReconnect}
+              aria-label={
+                observe ? t(m.takeOverAction) : t(m.returnObserveAction)
+              }
+              data-testid="herdr-take-over-toggle"
+              data-voice-risk="confirm"
+              onClick={toggleMode}
               size={compactHeader ? "compactIcon" : "compact"}
-              title={t(m.reconnectPty)}
-              tone="secondary"
+              title={observe ? t(m.takeOverAction) : t(m.returnObserveAction)}
+              tone={observe ? "primary" : "secondary"}
             >
-              <Icon icon={RefreshIcon} size={13} />
-              {compactHeader ? null : <span>{t(m.reconnectPty)}</span>}
+              <Icon icon={observe ? FlashIcon : EyeIcon} size={13} />
+              <span className={compactHeader ? "sr-only" : undefined}>
+                {observe ? t(m.takeOverAction) : t(m.returnObserveAction)}
+              </span>
             </Button>
-          ) : null}
-          <Button
-            aria-label={
-              observe ? t(m.takeOverAction) : t(m.returnObserveAction)
-            }
-            data-testid="herdr-take-over-toggle"
-            data-voice-risk="confirm"
-            onClick={toggleMode}
-            size={compactHeader ? "compactIcon" : "compact"}
-            title={observe ? t(m.takeOverAction) : t(m.returnObserveAction)}
-            tone={observe ? "primary" : "secondary"}
-          >
-            <Icon icon={observe ? FlashIcon : EyeIcon} size={13} />
-            <span className={compactHeader ? "sr-only" : undefined}>
-              {observe ? t(m.takeOverAction) : t(m.returnObserveAction)}
-            </span>
-          </Button>
-          {toolbarTrailing?.(writableNow, paneControls)}
+            {toolbarTrailing?.(writableNow, paneControls)}
+          </div>
         </div>
       </div>
 

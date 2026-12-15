@@ -16,14 +16,18 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LiveStudioPage } from "./live-studio-page";
+import { normalizeLiveStudioTimelapse } from "./queries";
 import { resolveStudioLocalTimeOfDay } from "./studio-micro-office";
 import {
   classifyDecisionRisk,
   decisionDrawerTitle,
   summarizeDecisionCard,
 } from "./studio-decision-risk";
+import { readTimelapseThemePalette } from "./timelapse-palette";
+import { renderTimelapseFrame } from "./timelapse-renderer";
 import type {
   LiveStudioSnapshotResponse,
+  LiveStudioTimelapseEvent,
   LiveStudioTimelapseResponse,
 } from "./types";
 
@@ -1435,5 +1439,98 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(resolveStudioLocalTimeOfDay(new Date(2026, 11, 10, 2, 30))).toBe(
       "night",
     );
+  });
+
+  it("handles timelapse.events containing [null] and [null, validEvent] without crashing page or renderer (#1402)", async () => {
+    const valid = makeOvernightTimelapse(true);
+    const nullOnly = normalizeLiveStudioTimelapse({
+      events: [null as unknown as LiveStudioTimelapseEvent],
+      summary: valid.summary,
+    });
+    expect(nullOnly.events).toEqual([]);
+
+    const mixed = normalizeLiveStudioTimelapse({
+      events: [null as unknown as LiveStudioTimelapseEvent, valid.events[0]!],
+      summary: valid.summary,
+    });
+    expect(mixed.events).toHaveLength(1);
+
+    // Direct canvas renderer call with unfiltered [null, validEvent] must never dereference null ev.actor_id.
+    const ctxStub = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          if (prop === "measureText") return () => ({ width: 24 });
+          if (
+            prop === "createLinearGradient" ||
+            prop === "createRadialGradient"
+          ) {
+            return () => ({ addColorStop: () => {} });
+          }
+          return () => {};
+        },
+        set() {
+          return true;
+        },
+      },
+    ) as unknown as CanvasRenderingContext2D;
+    expect(() =>
+      renderTimelapseFrame(ctxStub, {
+        aspectRatio: "16:9",
+        data: {
+          ...valid,
+          events: [
+            null as unknown as LiveStudioTimelapseEvent,
+            valid.events[0]!,
+          ],
+        },
+        height: 540,
+        labels: {
+          activeWindow: "1h 10m",
+          brandMark: "LingerX",
+          dawnTitle: "Dawn",
+          idleReplayNote: "",
+          metrics: [],
+          redactedBadge: "Redacted",
+          titleNight: "Overnight",
+        },
+        palette: readTimelapseThemePalette(),
+        progress: 0.4,
+        redact: true,
+        width: 960,
+      }),
+    ).not.toThrow();
+
+    // End-to-end LiveStudioPage with timelapse.events: [null] shows empty state without crashing.
+    const runtimeNullOnly = createTestTeamHubRuntime();
+    runtimeNullOnly.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () => ({
+        events: [null],
+        summary: valid.summary,
+      }));
+    const firstView = renderStudio(runtimeNullOnly);
+    expect(await screen.findByTestId("live-studio-page")).toBeVisible();
+    expect(await screen.findByTestId("timelapse-empty-state")).toBeVisible();
+    expect(
+      screen.queryByTestId("morning-timelapse-banner"),
+    ).not.toBeInTheDocument();
+    firstView.view.unmount();
+
+    // End-to-end LiveStudioPage with timelapse.events: [null, validEvent] renders replay canvas cleanly.
+    const runtimeMixed = createTestTeamHubRuntime();
+    runtimeMixed.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () => ({
+        events: [null, ...valid.events],
+        summary: valid.summary,
+      }));
+    renderStudio(runtimeMixed);
+    expect(await screen.findByTestId("morning-timelapse-banner")).toBeVisible();
+    expect(await screen.findByTestId("timelapse-canvas")).toBeVisible();
   });
 });
