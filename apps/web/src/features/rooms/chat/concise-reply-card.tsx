@@ -218,7 +218,8 @@ export function ConciseReplyCard({
                   </span>
                   <Icon
                     className={cn(
-                      "shrink-0 text-app-muted transition-transform duration-150 motion-reduce:transition-none",
+                      "shrink-0 text-app-muted transition-transform",
+                      "duration-150 motion-reduce:transition-none",
                       isOpen && "rotate-180",
                     )}
                     icon={ArrowDown01Icon}

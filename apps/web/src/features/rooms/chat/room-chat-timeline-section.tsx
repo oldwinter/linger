@@ -1,6 +1,4 @@
 import {
-  lazy,
-  Suspense,
   type ComponentProps,
   lazy,
   Suspense,

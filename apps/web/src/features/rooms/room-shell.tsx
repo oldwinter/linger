@@ -794,7 +794,7 @@ function RoomShellContent({
           return false;
         }
         if (searchOpen) return !hasOtherOpenModal(".global-search");
-        return !hasOpenModal();
+        return !hasOpenModalDialog();
       },
       enabled: !inert,
     },
@@ -813,7 +813,7 @@ function RoomShellContent({
         return (
           !isEditableEventTarget(event.target) &&
           !isEditableEventTarget(document.activeElement) &&
-          !hasOpenModal()
+          !hasOpenModalDialog()
         );
       },
       enabled: !inert,
@@ -850,7 +850,7 @@ function RoomShellContent({
         return (
           !isEditableEventTarget(event.target) &&
           !isEditableEventTarget(document.activeElement) &&
-          !hasOpenModal()
+          !hasOpenModalDialog()
         );
       },
       enabled: !inert,
@@ -1029,7 +1029,7 @@ function RoomShellContent({
         onShortcutsSettings ||
         isEditableEventTarget(event.target) ||
         isEditableEventTarget(document.activeElement) ||
-        hasOpenModal()
+        hasOpenModalDialog()
       ) {
         return;
       }
@@ -1092,7 +1092,7 @@ function RoomShellContent({
         onShortcutsSettings ||
         isEditableEventTarget(event.target) ||
         isEditableEventTarget(document.activeElement) ||
-        hasOpenModal()
+        hasOpenModalDialog()
       ) {
         return;
       }
@@ -1480,10 +1480,6 @@ function RoomShellContent({
       </ExperimentalFeaturesProvider>
     </InterfaceContext>
   );
-}
-
-function hasOpenModal() {
-  return hasOpenModalDialog();
 }
 
 function hasOtherOpenModal(exemptSelector: string) {
