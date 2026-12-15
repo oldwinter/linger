@@ -510,8 +510,57 @@ data class RoutineRecordDto(
     val unknownResultsToModeRaw: String?
         get() = resultsToMode?.trim()?.takeIf { it.isNotEmpty() && RoutineResultsToMode.fromApi(it) == null }
 
+    val unsupportedScheduleDetail: String?
+        get() {
+            val cad = parsedCadence() ?: return null
+            return when (cadenceKind()) {
+                RoutineCadenceKind.ONCE_WAIT -> {
+                    val rawSrc = cad.waitEventSource?.trim().orEmpty()
+                    val src = RoutineWaitEventSource.fromApi(rawSrc)
+                    if (src == null || src !in RoutineWaitEventSource.userCreatable) {
+                        rawSrc.ifBlank { "once_wait" }
+                    } else {
+                        null
+                    }
+                }
+                RoutineCadenceKind.WEEKLY -> {
+                    val normalized = cad.weekdays.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                    val unknown = normalized.firstOrNull { it !in RoutineCadenceCodec.WEEKDAYS }
+                    when {
+                        unknown != null -> unknown
+                        normalized.isEmpty() -> "weekly"
+                        else -> null
+                    }
+                }
+                RoutineCadenceKind.EVERY_N_MINUTES -> {
+                    val mins = cad.intervalMinutes
+                    if (mins == null || mins !in 10..10080) {
+                        mins?.let { "${it}m" } ?: "every_n_minutes"
+                    } else {
+                        null
+                    }
+                }
+                RoutineCadenceKind.EVERY_N_HOURS -> {
+                    val hrs = cad.intervalHours
+                    if (hrs == null || hrs !in 1..168) {
+                        hrs?.let { "${it}h" } ?: "every_n_hours"
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+        }
+
+    val hasUnsupportedScheduleParameters: Boolean
+        get() = unsupportedScheduleDetail != null
+
     val isEditableSchedule: Boolean
-        get() = !isAppListener && !isWatchPr && !isQuotaReset && cadenceKind() !is RoutineCadenceKind.UNKNOWN
+        get() = !isAppListener &&
+            !isWatchPr &&
+            !isQuotaReset &&
+            cadenceKind() !is RoutineCadenceKind.UNKNOWN &&
+            !hasUnsupportedScheduleParameters
 
     fun parsedListener(): RoutineListenerDto? {
         val raw = listener ?: return null
@@ -701,6 +750,8 @@ data class RoutineFormDraft(
     val failLoudOnMissingSource: Boolean = true,
     val isWatchPr: Boolean = false,
     val isQuotaReset: Boolean = false,
+    val hasUnsupportedScheduleParameters: Boolean = false,
+    val unsupportedScheduleDetail: String = "",
     val watchPr: RoutineWatchPrStateDto? = null,
     val listenerApp: String? = null,
     val initialMentionActorId: String? = null,
@@ -719,7 +770,7 @@ data class RoutineFormDraft(
 ) {
     val isEditing: Boolean get() = editingId.isNotBlank()
 
-    val isReadOnly: Boolean get() = kind.isReadOnly || isWatchPr || isQuotaReset
+    val isReadOnly: Boolean get() = kind.isReadOnly || isWatchPr || isQuotaReset || hasUnsupportedScheduleParameters
 
     val hasPreservedUnknownOrchestration: Boolean
         get() = preservedUnknownRunsInMode != null || preservedUnknownResultsToMode != null
@@ -918,6 +969,8 @@ object RoutineCadenceCodec {
             failLoudOnMissingSource = rt.effectiveFailLoudOnMissingSource,
             isWatchPr = rt.isWatchPr,
             isQuotaReset = rt.isQuotaReset,
+            hasUnsupportedScheduleParameters = rt.hasUnsupportedScheduleParameters,
+            unsupportedScheduleDetail = rt.unsupportedScheduleDetail.orEmpty(),
             watchPr = rt.watchPr,
             listenerApp = listenerApp,
             initialMentionActorId = mention.ifEmpty { null },
@@ -955,22 +1008,26 @@ object RoutineCadenceCodec {
                 initialRunAtTimezone = tz
             }
         }
-        val days = cad.weekdays
+        val rawDays = cad.weekdays
             .map { it.trim().lowercase() }
-            .filter { it in WEEKDAYS }
-            .toSet()
-            .ifEmpty { setOf("monday") }
+            .filter { it.isNotEmpty() }
+        val hasUnknownWeekday = rawDays.any { it !in WEEKDAYS }
+        val days = when {
+            hasUnknownWeekday -> rawDays.toSet()
+            rawDays.isEmpty() -> if (kind == RoutineCadenceKind.WEEKLY) emptySet() else setOf("monday")
+            else -> rawDays.toSet()
+        }
         return baseWithMeta.copy(
             hour = hour,
             minute = minute,
             weekdays = days,
-            intervalHours = cad.intervalHours?.coerceIn(1, 168) ?: base.intervalHours,
-            intervalMinutes = cad.intervalMinutes?.coerceIn(10, 10080) ?: base.intervalMinutes,
+            intervalHours = cad.intervalHours ?: base.intervalHours,
+            intervalMinutes = cad.intervalMinutes ?: base.intervalMinutes,
             cronExpression = cad.cronExpression?.trim().orEmpty().ifEmpty { base.cronExpression },
             onceDate = onceDate,
             timezone = tz,
             waitEventSource = cad.waitEventSource?.trim()?.lowercase().orEmpty()
-                .ifEmpty { RoutineWaitEventSource.GITHUB.apiValue },
+                .ifEmpty { if (kind == RoutineCadenceKind.ONCE_WAIT) "" else RoutineWaitEventSource.GITHUB.apiValue },
             waitEventKey = cad.waitEventKey?.trim().orEmpty(),
             waitEventKindsText = cad.waitEventKinds.joinToString(", "),
             initialRunAt = initialRunAt,
@@ -983,7 +1040,11 @@ object RoutineCadenceCodec {
 
     fun validateForm(draft: RoutineFormDraft): RoutineFormError? {
         if (draft.kind is RoutineCadenceKind.UNKNOWN) return RoutineFormError.UNSUPPORTED_KIND
-        if (draft.kind is RoutineCadenceKind.APP_LISTENER || draft.isWatchPr || draft.isQuotaReset) {
+        if (draft.kind is RoutineCadenceKind.APP_LISTENER ||
+            draft.isWatchPr ||
+            draft.isQuotaReset ||
+            draft.hasUnsupportedScheduleParameters
+        ) {
             return RoutineFormError.READ_ONLY_AUTOMATION
         }
         if (!draft.isEditing && draft.roomId.isBlank()) return RoutineFormError.ROOM_REQUIRED

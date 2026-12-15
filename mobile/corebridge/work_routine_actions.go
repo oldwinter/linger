@@ -89,10 +89,13 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	roomID := strings.TrimSpace(p.RoomID)
+	roomID, err := validateSafePathID("room_id", p.RoomID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
 	name := strings.TrimSpace(p.Name)
 	instr := strings.TrimSpace(p.Instruction)
-	if roomID == "" || name == "" || instr == "" {
+	if name == "" || instr == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.create requires room_id, name, and instruction")
 	}
 	cadence, cadErr := normalizeRoutineCadence(p.Cadence)
@@ -213,9 +216,9 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	routineID := strings.TrimSpace(p.RoutineID)
-	if routineID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.update requires routine_id")
+	routineID, err := validateSafePathID("routine_id", p.RoutineID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 	var namePtr *string
 	if p.Name != nil {
@@ -362,9 +365,9 @@ func (r *Runtime) handleWorkRoutineRunNow(ctx context.Context, payload json.RawM
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	routineID := strings.TrimSpace(p.RoutineID)
-	if routineID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.runNow requires routine_id")
+	routineID, err := validateSafePathID("routine_id", p.RoutineID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 
 	if r.hasDemo() {
@@ -405,9 +408,9 @@ func (r *Runtime) handleWorkRoutineDelete(ctx context.Context, payload json.RawM
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	routineID := strings.TrimSpace(p.RoutineID)
-	if routineID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.delete requires routine_id")
+	routineID, err := validateSafePathID("routine_id", p.RoutineID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 
 	if r.hasDemo() {
@@ -455,9 +458,9 @@ func (r *Runtime) handleWorkRoutineRuns(ctx context.Context, payload json.RawMes
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	routineID := strings.TrimSpace(p.RoutineID)
-	if routineID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.runs requires routine_id")
+	routineID, err := validateSafePathID("routine_id", p.RoutineID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 	limit := p.Limit
 	if limit <= 0 {
@@ -506,10 +509,13 @@ func (r *Runtime) handleWorkRoutineRunCancel(ctx context.Context, payload json.R
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	routineID := strings.TrimSpace(p.RoutineID)
-	runID := strings.TrimSpace(p.RunID)
-	if routineID == "" || runID == "" {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.runCancel requires routine_id and run_id")
+	routineID, err := validateSafePathID("routine_id", p.RoutineID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	runID, err := validateSafePathID("run_id", p.RunID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
 	}
 
 	if r.hasDemo() {

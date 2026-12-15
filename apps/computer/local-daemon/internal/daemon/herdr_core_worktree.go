@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -36,12 +37,27 @@ type worktreeInfoResult struct {
 
 func (d *Daemon) createWorktreeForLaunch(
 	ctx context.Context,
+	agentID string,
 	spec herdrCoreWorktreeReq,
 	existingLabels map[string]string,
 ) (*worktreeInfoResult, map[string]any) {
 	mgr, errRes := d.worktreeManager()
 	if errRes != nil {
 		return nil, errRes
+	}
+	if agentID != ownerHerdrCoreAgentID {
+		authorizedRepo, authErr := d.authorizeWorktreePathForAgent(ctx, agentID, spec.RepoPath, false)
+		if authErr != nil {
+			return nil, authErr
+		}
+		spec.RepoPath = authorizedRepo
+		if strings.TrimSpace(spec.WorktreeRoot) != "" {
+			authorizedRoot, rootErr := d.authorizeWorktreePathForAgent(ctx, agentID, spec.WorktreeRoot, true)
+			if rootErr != nil {
+				return nil, rootErr
+			}
+			spec.WorktreeRoot = authorizedRoot
+		}
 	}
 	taskID := strings.TrimSpace(spec.TaskID)
 	if taskID == "" && existingLabels != nil {
@@ -138,7 +154,169 @@ func (d *Daemon) resolveWorktreeTargetPath(ctx context.Context, rawPath, address
 	}
 }
 
-func (d *Daemon) herdrCoreWorktreeCreate(ctx context.Context, arguments json.RawMessage) map[string]any {
+func forbiddenWorktreeResult(detail string) map[string]any {
+	return map[string]any{
+		"status": "forbidden",
+		"code":   worktree.CodeForbiddenPath,
+		"detail": detail,
+	}
+}
+
+func isWithinCanonicalRoot(target, root string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
+}
+
+func pathWithinAnyRoot(target string, roots []string) bool {
+	for _, root := range roots {
+		if isWithinCanonicalRoot(target, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func evalSymlinksExistingOrParent(rawPath string) (string, error) {
+	cleaned := filepath.Clean(rawPath)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	cur := cleaned
+	var missing []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", filepath.ErrBadPattern
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			out := filepath.Clean(resolved)
+			for i := len(missing) - 1; i >= 0; i-- {
+				out = filepath.Join(out, missing[i])
+			}
+			return filepath.Clean(out), nil
+		}
+	}
+}
+
+func (d *Daemon) authorizedWorkspaceGrantRoots(ctx context.Context, agentID string) []string {
+	if d == nil || d.assignments == nil || strings.TrimSpace(agentID) == "" {
+		return nil
+	}
+	rows, err := d.assignments.List(ctx)
+	if err != nil {
+		return nil
+	}
+	allowedTenants := map[string]struct{}{}
+	for _, owner := range d.owners {
+		if strings.TrimSpace(owner.TenantID) != "" {
+			allowedTenants[owner.TenantID] = struct{}{}
+		}
+	}
+	roots := make([]string, 0, len(rows))
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		if row.AgentID != agentID || row.State != "ready" || strings.TrimSpace(row.WorkspaceGrantID) == "" {
+			continue
+		}
+		if len(allowedTenants) > 0 {
+			if _, ok := allowedTenants[row.TenantID]; !ok {
+				continue
+			}
+		}
+		grantRoot, ok := d.lookupWorkspaceGrantRoot(row.TenantID, row.WorkspaceGrantID)
+		if !ok {
+			continue
+		}
+		absRoot, err := filepath.Abs(strings.TrimSpace(grantRoot))
+		if err != nil {
+			continue
+		}
+		canonicalRoot, err := filepath.EvalSymlinks(filepath.Clean(absRoot))
+		if err != nil {
+			continue
+		}
+		canonicalRoot = filepath.Clean(canonicalRoot)
+		if _, dup := seen[canonicalRoot]; !dup {
+			seen[canonicalRoot] = struct{}{}
+			roots = append(roots, canonicalRoot)
+		}
+	}
+	return roots
+}
+
+func (d *Daemon) isManagedWorktreeForRoots(ctx context.Context, canonicalTarget string, allowedRoots []string) bool {
+	if d == nil || d.worktrees == nil || len(allowedRoots) == 0 {
+		return false
+	}
+	items, err := d.worktrees.List(ctx, "")
+	if err != nil {
+		return false
+	}
+	for _, wt := range items {
+		wtPath, err := filepath.EvalSymlinks(filepath.Clean(wt.Path))
+		if err != nil {
+			continue
+		}
+		if !isWithinCanonicalRoot(canonicalTarget, filepath.Clean(wtPath)) {
+			continue
+		}
+		repoPath, err := filepath.EvalSymlinks(filepath.Clean(wt.RepoPath))
+		if err != nil {
+			continue
+		}
+		if pathWithinAnyRoot(filepath.Clean(repoPath), allowedRoots) {
+			return true
+		}
+	}
+	return false
+}
+
+// authorizeWorktreePathForAgent confines non-owner herdr_core worktree calls to
+// paths inside the calling Agent's active WorkspaceGrant roots (or managed
+// worktrees created from those granted repositories) after symlink resolution.
+func (d *Daemon) authorizeWorktreePathForAgent(ctx context.Context, agentID, rawTarget string, allowNonExistent bool) (string, map[string]any) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if agentID == ownerHerdrCoreAgentID {
+		return trimmed, nil
+	}
+	if strings.TrimSpace(agentID) == "" || trimmed == "" || strings.ContainsRune(trimmed, 0) || !filepath.IsAbs(trimmed) {
+		return "", forbiddenWorktreeResult("Target path is outside this Agent's authorized WorkspaceGrant")
+	}
+	var (
+		canonicalTarget string
+		err             error
+	)
+	if allowNonExistent {
+		canonicalTarget, err = evalSymlinksExistingOrParent(trimmed)
+	} else {
+		canonicalTarget, err = filepath.EvalSymlinks(filepath.Clean(trimmed))
+	}
+	if err != nil {
+		return "", forbiddenWorktreeResult("Target path cannot be resolved within this Agent's authorized WorkspaceGrant")
+	}
+	canonicalTarget = filepath.Clean(canonicalTarget)
+	allowedRoots := d.authorizedWorkspaceGrantRoots(ctx, agentID)
+	if len(allowedRoots) == 0 {
+		return "", forbiddenWorktreeResult("Agent has no authorized WorkspaceGrant for worktree access")
+	}
+	if !pathWithinAnyRoot(canonicalTarget, allowedRoots) && !d.isManagedWorktreeForRoots(ctx, canonicalTarget, allowedRoots) {
+		return "", forbiddenWorktreeResult("Target path is outside this Agent's authorized WorkspaceGrant")
+	}
+	if d.herdrCore == nil {
+		return "", map[string]any{
+			"status": herdrcore.AnswerUnavailable,
+			"detail": "herdr-core is not installed on this Computer",
+		}
+	}
+	return canonicalTarget, nil
+}
+
+func (d *Daemon) herdrCoreWorktreeCreate(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
 		RepoPath     string            `json:"repo_path"`
 		BaseRef      string            `json:"base_ref"`
@@ -167,11 +345,25 @@ func (d *Daemon) herdrCoreWorktreeCreate(ctx context.Context, arguments json.Raw
 	if errRes != nil {
 		return errRes
 	}
+	if agentID != ownerHerdrCoreAgentID {
+		authorizedRepo, authErr := d.authorizeWorktreePathForAgent(ctx, agentID, req.RepoPath, false)
+		if authErr != nil {
+			return authErr
+		}
+		req.RepoPath = authorizedRepo
+		if strings.TrimSpace(req.WorktreeRoot) != "" {
+			authorizedRoot, rootErr := d.authorizeWorktreePathForAgent(ctx, agentID, req.WorktreeRoot, true)
+			if rootErr != nil {
+				return rootErr
+			}
+			req.WorktreeRoot = authorizedRoot
+		}
+	}
 	if req.Launch != nil {
 		if d.herdrCore == nil {
 			return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
 		}
-		wtRes, wtErrRes := d.createWorktreeForLaunch(ctx, herdrCoreWorktreeReq{
+		wtRes, wtErrRes := d.createWorktreeForLaunch(ctx, agentID, herdrCoreWorktreeReq{
 			RepoPath:     req.RepoPath,
 			BaseRef:      req.BaseRef,
 			Branch:       req.Branch,
@@ -245,7 +437,7 @@ func (d *Daemon) herdrCoreWorktreeCreate(ctx context.Context, arguments json.Raw
 	return map[string]any{"worktree": info}
 }
 
-func (d *Daemon) herdrCoreWorktreeList(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreWorktreeList(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
 		RepoPath string `json:"repo_path"`
 		Address  string `json:"address"`
@@ -265,9 +457,39 @@ func (d *Daemon) herdrCoreWorktreeList(ctx context.Context, arguments json.RawMe
 		}
 		repoPath = resolved
 	}
+	var allowedRoots []string
+	if agentID != ownerHerdrCoreAgentID {
+		if repoPath != "" {
+			authorizedRepo, authErr := d.authorizeWorktreePathForAgent(ctx, agentID, repoPath, false)
+			if authErr != nil {
+				return authErr
+			}
+			repoPath = authorizedRepo
+		} else {
+			allowedRoots = d.authorizedWorkspaceGrantRoots(ctx, agentID)
+			if len(allowedRoots) == 0 {
+				return forbiddenWorktreeResult("Agent has no authorized WorkspaceGrant for worktree access")
+			}
+			if d.herdrCore == nil {
+				return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}
+			}
+		}
+	}
 	items, err := mgr.List(ctx, repoPath)
 	if err != nil {
 		return worktreeErrorResult(err)
+	}
+	if agentID != ownerHerdrCoreAgentID && len(allowedRoots) > 0 {
+		filtered := make([]worktree.Info, 0, len(items))
+		for _, item := range items {
+			wtPath, wtErr := filepath.EvalSymlinks(filepath.Clean(item.Path))
+			repoCanon, repoErr := filepath.EvalSymlinks(filepath.Clean(item.RepoPath))
+			if (wtErr == nil && pathWithinAnyRoot(filepath.Clean(wtPath), allowedRoots)) ||
+				(repoErr == nil && pathWithinAnyRoot(filepath.Clean(repoCanon), allowedRoots)) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
 	}
 	if items == nil {
 		items = []worktree.Info{}
@@ -275,7 +497,7 @@ func (d *Daemon) herdrCoreWorktreeList(ctx context.Context, arguments json.RawMe
 	return map[string]any{"worktrees": items}
 }
 
-func (d *Daemon) herdrCoreWorktreeStatus(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreWorktreeStatus(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
 		Path      string `json:"path"`
 		Address   string `json:"address"`
@@ -295,6 +517,10 @@ func (d *Daemon) herdrCoreWorktreeStatus(ctx context.Context, arguments json.Raw
 	if resolveErr != nil {
 		return resolveErr
 	}
+	targetPath, authErr := d.authorizeWorktreePathForAgent(ctx, agentID, targetPath, false)
+	if authErr != nil {
+		return authErr
+	}
 	includePR := true
 	if req.IncludePR != nil {
 		includePR = *req.IncludePR
@@ -310,7 +536,7 @@ func (d *Daemon) herdrCoreWorktreeStatus(ctx context.Context, arguments json.Raw
 	return structToMap(status)
 }
 
-func (d *Daemon) herdrCoreWorktreeTree(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreWorktreeTree(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
 		Path     string `json:"path"`
 		Address  string `json:"address"`
@@ -329,6 +555,10 @@ func (d *Daemon) herdrCoreWorktreeTree(ctx context.Context, arguments json.RawMe
 	if resolveErr != nil {
 		return resolveErr
 	}
+	targetPath, authErr := d.authorizeWorktreePathForAgent(ctx, agentID, targetPath, false)
+	if authErr != nil {
+		return authErr
+	}
 	tree, err := mgr.Tree(ctx, targetPath, req.RelPath, req.Query)
 	if err != nil {
 		return worktreeErrorResult(err)
@@ -336,7 +566,7 @@ func (d *Daemon) herdrCoreWorktreeTree(ctx context.Context, arguments json.RawMe
 	return structToMap(tree)
 }
 
-func (d *Daemon) herdrCoreWorktreeFile(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreWorktreeFile(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
 		Path     string `json:"path"`
 		Address  string `json:"address"`
@@ -355,6 +585,10 @@ func (d *Daemon) herdrCoreWorktreeFile(ctx context.Context, arguments json.RawMe
 	if resolveErr != nil {
 		return resolveErr
 	}
+	targetPath, authErr := d.authorizeWorktreePathForAgent(ctx, agentID, targetPath, false)
+	if authErr != nil {
+		return authErr
+	}
 	file, err := mgr.ReadFile(ctx, targetPath, req.RelPath, req.MaxBytes)
 	if err != nil {
 		return worktreeErrorResult(err)
@@ -362,7 +596,7 @@ func (d *Daemon) herdrCoreWorktreeFile(ctx context.Context, arguments json.RawMe
 	return structToMap(file)
 }
 
-func (d *Daemon) herdrCoreWorktreeRemove(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreWorktreeRemove(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
 		RepoPath     string `json:"repo_path"`
 		Path         string `json:"path"`
@@ -386,6 +620,20 @@ func (d *Daemon) herdrCoreWorktreeRemove(ctx context.Context, arguments json.Raw
 		}
 		targetPath = resolved
 	}
+	if agentID != ownerHerdrCoreAgentID {
+		authorizedTarget, authErr := d.authorizeWorktreePathForAgent(ctx, agentID, targetPath, false)
+		if authErr != nil {
+			return authErr
+		}
+		targetPath = authorizedTarget
+		if strings.TrimSpace(req.RepoPath) != "" {
+			authorizedRepo, repoErr := d.authorizeWorktreePathForAgent(ctx, agentID, req.RepoPath, false)
+			if repoErr != nil {
+				return repoErr
+			}
+			req.RepoPath = authorizedRepo
+		}
+	}
 	if err := mgr.Remove(ctx, worktree.RemoveOptions{
 		RepoPath:     req.RepoPath,
 		Path:         targetPath,
@@ -400,7 +648,7 @@ func (d *Daemon) herdrCoreWorktreeRemove(ctx context.Context, arguments json.Raw
 	}
 }
 
-func (d *Daemon) herdrCoreWorktreePrune(ctx context.Context, arguments json.RawMessage) map[string]any {
+func (d *Daemon) herdrCoreWorktreePrune(ctx context.Context, agentID string, arguments json.RawMessage) map[string]any {
 	var req struct {
 		RepoPath string `json:"repo_path"`
 	}
@@ -410,6 +658,13 @@ func (d *Daemon) herdrCoreWorktreePrune(ctx context.Context, arguments json.RawM
 	mgr, errRes := d.worktreeManager()
 	if errRes != nil {
 		return errRes
+	}
+	if agentID != ownerHerdrCoreAgentID {
+		authorizedRepo, authErr := d.authorizeWorktreePathForAgent(ctx, agentID, req.RepoPath, false)
+		if authErr != nil {
+			return authErr
+		}
+		req.RepoPath = authorizedRepo
 	}
 	res, err := mgr.Prune(ctx, req.RepoPath)
 	if err != nil {

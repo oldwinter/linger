@@ -437,10 +437,11 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        val resumeVoiceRoomId = VoicePackInstallReceiver.consumeResumeRoomId(intent)
         val tap = PushBridgeHost.extractNotificationTap(intent)
         tap.pushPayloadJson?.let(viewModel::notifyPushOpened)
         tap.deepLinkUri?.let(viewModel::handleDeepLink)
-        VoicePackInstallReceiver.consumeResumeRoomId(intent)?.let(viewModel::handleVoicePackResume)
+        resumeVoiceRoomId?.let(viewModel::handleVoicePackResume)
     }
 
     override fun onUserInteraction() {

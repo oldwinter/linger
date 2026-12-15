@@ -1080,4 +1080,55 @@ class WorkModelsTest {
         assertEquals("true", updatePayload!!["quiet_when_unchanged"]?.jsonPrimitive?.content)
         assertEquals("true", updatePayload["fail_loud_on_missing_source"]?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun `anti-downgrade locks unknown once_wait source unknown weekdays and out-of-range intervals without mutating them (#1359)`() {
+        val unknownWaitSource = RoutineRecordDto(
+            id = "rt_pd",
+            roomId = "room_1",
+            name = "Wait PagerDuty",
+            instruction = "Escalate incident",
+            cadence = CoreBridgeJson.parseToJsonElement(
+                """{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T14:00:00Z","wait_event_source":"pagerduty","wait_event_key":"inc_42"}""",
+            ),
+        )
+        assertFalse(unknownWaitSource.isEditableSchedule)
+        val pdDraft = RoutineCadenceCodec.fromRoutine(unknownWaitSource, deviceTz = "UTC")
+        assertTrue(pdDraft.isReadOnly)
+        assertEquals("pagerduty", pdDraft.waitEventSource)
+        assertEquals(RoutineFormError.READ_ONLY_AUTOMATION, RoutineCadenceCodec.validateForm(pdDraft))
+        assertNull(RoutineCadenceCodec.buildUpdatePayload(pdDraft))
+
+        val everyFiveMin = RoutineRecordDto(
+            id = "rt_5m",
+            roomId = "room_1",
+            name = "Fast poll",
+            instruction = "Check alerts",
+            cadence = CoreBridgeJson.parseToJsonElement(
+                """{"kind":"every_n_minutes","timezone":"UTC","interval_minutes":5}""",
+            ),
+        )
+        assertFalse(everyFiveMin.isEditableSchedule)
+        val fastDraft = RoutineCadenceCodec.fromRoutine(everyFiveMin, deviceTz = "UTC")
+        assertTrue(fastDraft.isReadOnly)
+        assertEquals(5, fastDraft.intervalMinutes)
+        assertEquals(RoutineFormError.READ_ONLY_AUTOMATION, RoutineCadenceCodec.validateForm(fastDraft))
+        assertNull(RoutineCadenceCodec.buildUpdatePayload(fastDraft))
+
+        val futureWeekday = RoutineRecordDto(
+            id = "rt_wd",
+            roomId = "room_1",
+            name = "Business days digest",
+            instruction = "Send digest",
+            cadence = CoreBridgeJson.parseToJsonElement(
+                """{"kind":"weekly","timezone":"UTC","hour":9,"minute":0,"weekdays":["business_days"]}""",
+            ),
+        )
+        assertFalse(futureWeekday.isEditableSchedule)
+        val wdDraft = RoutineCadenceCodec.fromRoutine(futureWeekday, deviceTz = "UTC")
+        assertTrue(wdDraft.isReadOnly)
+        assertEquals(setOf("business_days"), wdDraft.weekdays)
+        assertEquals(RoutineFormError.READ_ONLY_AUTOMATION, RoutineCadenceCodec.validateForm(wdDraft))
+        assertNull(RoutineCadenceCodec.buildUpdatePayload(wdDraft))
+    }
 }

@@ -506,6 +506,10 @@ type TenantRoutineListOptions struct {
 
 // ListTenantRoutines fetches accessible Routines across a Tenant via GET /v0/tenants/:tenantId/routines.
 func (c *Client) ListTenantRoutines(ctx context.Context, tenantID string, opts TenantRoutineListOptions) (RoutinePage, error) {
+	safeTenantID, err := validatePathSegmentID("tenant_id", tenantID)
+	if err != nil {
+		return RoutinePage{}, err
+	}
 	q := url.Values{}
 	if strings.TrimSpace(opts.RoomID) != "" {
 		q.Set("room_id", strings.TrimSpace(opts.RoomID))
@@ -520,33 +524,49 @@ func (c *Client) ListTenantRoutines(ctx context.Context, tenantID string, opts T
 		q.Set("cursor", strings.TrimSpace(opts.Cursor))
 	}
 	var out RoutinePage
-	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/tenants/%s/routines%s", url.PathEscape(tenantID), BuildQuery(q)), nil, &out)
+	err = c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/tenants/%s/routines%s", url.PathEscape(safeTenantID), BuildQuery(q)), nil, &out)
 	return out, err
 }
 
 // CreateRoomRoutineTyped creates a Routine in roomID.
 func (c *Client) CreateRoomRoutineTyped(ctx context.Context, roomID string, in RoutineCreateInput) (Routine, error) {
+	safeRoomID, err := validatePathSegmentID("room_id", roomID)
+	if err != nil {
+		return Routine{}, err
+	}
 	var out Routine
-	err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/rooms/%s/routines", url.PathEscape(roomID)), in, &out)
+	err = c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/rooms/%s/routines", url.PathEscape(safeRoomID)), in, &out)
 	return out, err
 }
 
 // UpdateRoutineTyped updates a Routine via PATCH /v0/routines/:routineId.
 func (c *Client) UpdateRoutineTyped(ctx context.Context, routineID string, in RoutineUpdateInput) (Routine, error) {
+	safeRoutineID, err := validatePathSegmentID("routine_id", routineID)
+	if err != nil {
+		return Routine{}, err
+	}
 	var out Routine
-	err := c.DoJSON(ctx, http.MethodPatch, fmt.Sprintf("/v0/routines/%s", url.PathEscape(routineID)), in, &out)
+	err = c.DoJSON(ctx, http.MethodPatch, fmt.Sprintf("/v0/routines/%s", url.PathEscape(safeRoutineID)), in, &out)
 	return out, err
 }
 
 // RunRoutineNowTyped triggers a Routine via POST /v0/routines/:routineId/run and returns the updated Routine.
 func (c *Client) RunRoutineNowTyped(ctx context.Context, routineID string) (Routine, error) {
+	safeRoutineID, err := validatePathSegmentID("routine_id", routineID)
+	if err != nil {
+		return Routine{}, err
+	}
 	var out Routine
-	err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/routines/%s/run", url.PathEscape(routineID)), struct{}{}, &out)
+	err = c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/routines/%s/run", url.PathEscape(safeRoutineID)), struct{}{}, &out)
 	return out, err
 }
 
 // ListRoutineRuns lists execution history runs for a Routine via GET /v0/routines/:routineId/runs.
 func (c *Client) ListRoutineRuns(ctx context.Context, routineID string, limit int, cursor string) (RoutineRunPage, error) {
+	safeRoutineID, err := validatePathSegmentID("routine_id", routineID)
+	if err != nil {
+		return RoutineRunPage{}, err
+	}
 	q := url.Values{}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
@@ -555,26 +575,38 @@ func (c *Client) ListRoutineRuns(ctx context.Context, routineID string, limit in
 		q.Set("cursor", strings.TrimSpace(cursor))
 	}
 	var out RoutineRunPage
-	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/routines/%s/runs%s", url.PathEscape(routineID), BuildQuery(q)), nil, &out)
+	err = c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/routines/%s/runs%s", url.PathEscape(safeRoutineID), BuildQuery(q)), nil, &out)
 	return out, err
 }
 
 // CancelRoutineRun cancels an in-progress Routine run via POST /v0/routines/:routineId/runs/:runId/cancel.
 // Returns the updated RoutineRun and exact HTTP status code (200 canceled immediately, 202 cancellation requested).
 func (c *Client) CancelRoutineRun(ctx context.Context, routineID, runID string) (RoutineRun, int, error) {
+	safeRoutineID, err := validatePathSegmentID("routine_id", routineID)
+	if err != nil {
+		return RoutineRun{}, 0, err
+	}
+	safeRunID, err := validatePathSegmentID("run_id", runID)
+	if err != nil {
+		return RoutineRun{}, 0, err
+	}
 	var out RoutineRun
-	status, err := c.DoJSONWithStatus(ctx, http.MethodPost, fmt.Sprintf("/v0/routines/%s/runs/%s/cancel", url.PathEscape(routineID), url.PathEscape(runID)), nil, nil, &out)
+	status, err := c.DoJSONWithStatus(ctx, http.MethodPost, fmt.Sprintf("/v0/routines/%s/runs/%s/cancel", url.PathEscape(safeRoutineID), url.PathEscape(safeRunID)), nil, nil, &out)
 	return out, status, err
 }
 
 // DeleteRoutineWithRevision deletes a Routine with the required expected_revision query parameter.
 func (c *Client) DeleteRoutineWithRevision(ctx context.Context, routineID string, expectedRevision int64) error {
+	safeRoutineID, err := validatePathSegmentID("routine_id", routineID)
+	if err != nil {
+		return err
+	}
 	if expectedRevision < 1 {
 		expectedRevision = 1
 	}
 	q := url.Values{}
 	q.Set("expected_revision", strconv.FormatInt(expectedRevision, 10))
-	return c.DoJSON(ctx, http.MethodDelete, fmt.Sprintf("/v0/routines/%s%s", url.PathEscape(routineID), BuildQuery(q)), nil, nil)
+	return c.DoJSON(ctx, http.MethodDelete, fmt.Sprintf("/v0/routines/%s%s", url.PathEscape(safeRoutineID), BuildQuery(q)), nil, nil)
 }
 
 // --- Pocket Notes ---

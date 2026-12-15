@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -139,6 +140,10 @@ internal fun WorkRoutineFormSheet(
                     )
                     draft.isWatchPr -> stringResource(R.string.work_routines_readonly_watch_pr)
                     draft.isQuotaReset -> stringResource(R.string.work_routines_readonly_quota_reset)
+                    draft.hasUnsupportedScheduleParameters -> stringResource(
+                        R.string.work_routines_readonly_unknown,
+                        draft.unsupportedScheduleDetail.ifBlank { draft.kind.apiValue.ifBlank { "unknown" } },
+                    )
                     else -> stringResource(R.string.work_routines_readonly_app_listener)
                 }
                 TownNoticeBanner(message = readonlyCopy, isError = false, isWarning = true)
@@ -562,6 +567,7 @@ internal fun WorkRoutineFormSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = TownTheme.spacing.touchTarget)
                         .clip(TownTheme.shapes.control)
                         .clickable(role = Role.Button) { showAdvanced = !showAdvanced }
                         .padding(vertical = 8.dp),

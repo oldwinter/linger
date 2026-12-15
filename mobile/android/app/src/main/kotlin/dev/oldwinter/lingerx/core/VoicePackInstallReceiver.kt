@@ -8,7 +8,6 @@ import android.content.pm.PackageInstaller
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import dev.oldwinter.lingerx.MainActivity
 import dev.oldwinter.lingerx.R
 import java.io.File
 
@@ -180,7 +179,7 @@ class VoicePackInstallReceiver : BroadcastReceiver() {
          * process and delivers `STATUS_SUCCESS` to a fresh background BroadcastReceiver
          * (`hasActiveInProcessListener == false`), direct `startActivity()` is blocked by
          * Background Activity Launch (BAL) restrictions. Posting a high-priority local
-         * notification lets the user tap right back into [MainActivity] to auto-resume the call,
+         * notification lets the user tap right back into [dev.oldwinter.lingerx.MainActivity] to auto-resume the call,
          * while preserving `PendingVoiceResume` for manual app return as well.
          */
         internal fun planOnReceive(
@@ -284,11 +283,31 @@ class VoicePackInstallReceiver : BroadcastReceiver() {
             }
         }
 
+        private val RESUME_ROOM_ID_REGEX: Regex = Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+        /** Validates a room ID carried across voice-pack resume intents and voice call launches. */
+        fun isValidResumeRoomId(raw: String?): Boolean {
+            if (raw == null) return false
+            if (raw.any { it.code < 0x20 || it.code == 0x7f }) return false
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed == "." || trimmed == ".." || trimmed.contains("..")) return false
+            return RESUME_ROOM_ID_REGEX.matches(trimmed)
+        }
+
         fun consumeResumeRoomId(intent: Intent?): String? {
-            val roomId = intent?.getStringExtra(EXTRA_RESUME_VOICE_ROOM_ID)?.trim().orEmpty()
-            if (roomId.isEmpty()) return null
-            intent?.removeExtra(EXTRA_RESUME_VOICE_ROOM_ID)
-            return roomId
+            if (intent == null) return null
+            val trusted = PushBridgeHost.hasValidInternalTapNonce(intent)
+            val rawRoomId = intent.getStringExtra(EXTRA_RESUME_VOICE_ROOM_ID)
+            intent.removeExtra(EXTRA_RESUME_VOICE_ROOM_ID)
+            return consumeResumeRoomId(trustedInternalTap = trusted, rawRoomId = rawRoomId)
+        }
+
+        /** Pure JVM-testable helper verifying internal tap nonce and room ID syntax. */
+        internal fun consumeResumeRoomId(trustedInternalTap: Boolean, rawRoomId: String?): String? {
+            if (!trustedInternalTap) return null
+            val trimmed = rawRoomId?.trim().orEmpty()
+            if (!isValidResumeRoomId(trimmed)) return null
+            return trimmed
         }
 
         fun cancelResumeNotification(context: Context) {
@@ -298,13 +317,16 @@ class VoicePackInstallReceiver : BroadcastReceiver() {
         }
 
         private fun buildResumeActivityIntent(context: Context, roomId: String): Intent =
-            Intent(context.applicationContext, MainActivity::class.java).apply {
+            Intent(context.applicationContext, PushNotificationTrampolineActivity::class.java).apply {
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP,
                 )
-                putExtra(EXTRA_RESUME_VOICE_ROOM_ID, roomId)
+                val safeRoomId = roomId.trim()
+                if (isValidResumeRoomId(safeRoomId)) {
+                    putExtra(EXTRA_RESUME_VOICE_ROOM_ID, safeRoomId)
+                }
             }
 
         private fun postResumeNotification(context: Context, roomId: String): Boolean {

@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
@@ -710,14 +712,87 @@ func (c *Client) buildRequest(ctx context.Context, method, fullURL string, body 
 	return req, nil
 }
 
-func (c *Client) resolveRequestURL(path string) (string, error) {
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.HasPrefix(path, "/\\") {
-		return "", fmt.Errorf("api: request path must be an absolute path starting with '/' (got %q)", redactSensitiveErrorText(path))
+// validatePathSegmentID validates a single path-segment resource identifier
+// before it is interpolated into an outbound TeamHub API URL.
+func validatePathSegmentID(field, raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("api: invalid %s: invalid UTF-8", field)
 	}
-	for i := 0; i < len(path); i++ {
-		if path[i] < 0x20 || path[i] == 0x7f {
-			return "", errors.New("api: request path contains control characters")
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", fmt.Errorf("api: invalid %s: control characters are not allowed", field)
 		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("api: %s is required", field)
+	}
+	if trimmed == "." || trimmed == ".." {
+		return "", fmt.Errorf("api: invalid %s: dot path segments are not allowed", field)
+	}
+	if strings.ContainsAny(trimmed, "/\\%?#\x00") {
+		return "", fmt.Errorf("api: invalid %s: path separators or reserved characters are not allowed", field)
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", fmt.Errorf("api: invalid %s: whitespace or control characters are not allowed", field)
+		}
+	}
+	return trimmed, nil
+}
+
+// validateRequestPath centrally enforces path safety on every outbound API
+// request: rejects dot-segments ("." / ".."), backslashes, fragments, raw
+// control bytes, and percent-encoded traversal or control/NUL bytes (%00-%1F,
+// %7F, %2e, %2f, %5c).
+func validateRequestPath(rawPath string) error {
+	if !strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, "//") || strings.HasPrefix(rawPath, "/\\") {
+		return fmt.Errorf("api: request path must be an absolute path starting with '/' (got %q)", redactSensitiveErrorText(rawPath))
+	}
+	for i := 0; i < len(rawPath); i++ {
+		if rawPath[i] < 0x20 || rawPath[i] == 0x7f {
+			return errors.New("api: request path contains control characters")
+		}
+	}
+	if strings.ContainsRune(rawPath, '#') {
+		return errors.New("api: request path must not contain a fragment")
+	}
+	pathPart, queryPart, hasQuery := strings.Cut(rawPath, "?")
+	if strings.ContainsRune(pathPart, '\\') {
+		return errors.New("api: request path must not contain backslashes")
+	}
+	for _, seg := range strings.Split(pathPart, "/") {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
+			return errors.New("api: request path contains dot traversal segment")
+		}
+		decoded, err := url.PathUnescape(seg)
+		if err != nil {
+			return errors.New("api: request path contains invalid percent encoding")
+		}
+		if decoded == "." || decoded == ".." {
+			return errors.New("api: request path contains encoded dot traversal segment")
+		}
+		if strings.ContainsAny(decoded, "/\\") {
+			return errors.New("api: request path contains encoded path separator")
+		}
+		for i := 0; i < len(decoded); i++ {
+			if decoded[i] < 0x20 || decoded[i] == 0x7f {
+				return errors.New("api: request path contains encoded control or NUL byte")
+			}
+		}
+	}
+	if hasQuery && strings.Contains(strings.ToLower(queryPart), "%00") {
+		return errors.New("api: request query contains encoded NUL byte")
+	}
+	return nil
+}
+
+func (c *Client) resolveRequestURL(path string) (string, error) {
+	if err := validateRequestPath(path); err != nil {
+		return "", err
 	}
 	base := c.BaseURL()
 	fullURL := base + path

@@ -790,7 +790,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openVoice(roomId: String) {
         val state = _uiState.value
-        if (state.minimizedVoice?.roomId == roomId && state.activeVoiceSession != null) {
+        if (state.core.biometricLocked) return
+        val cleanRoomId = roomId.trim()
+        if (!VoicePackInstallReceiver.isValidResumeRoomId(cleanRoomId)) return
+        if (state.minimizedVoice?.roomId == cleanRoomId && state.activeVoiceSession != null) {
             resumeVoice()
             return
         }
@@ -804,14 +807,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        val room = state.roomsScope.rooms.firstOrNull { it.id == roomId }
+        val room = state.roomsScope.rooms.firstOrNull { it.id == cleanRoomId }
         val roomName = room?.name ?: appString(R.string.common_default_room)
         val agentId = room?.directPeer?.id
             ?: room?.memberPreview?.firstOrNull { it.kind == "agent" }?.id
             ?: "act_scout"
         _uiState.update {
             it.copy(
-                route = AppRoute.Voice(roomId, roomName, agentId),
+                route = AppRoute.Voice(cleanRoomId, roomName, agentId),
                 activeVoiceSession = null,
                 minimizedVoice = null,
             )
@@ -820,7 +823,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (!state.nativeCoreActive) {
             localVoiceSeq += 1
             val session = VoicePreparedSessionDto(
-                allowed = true, sessionId = "vs_preview_$localVoiceSeq", roomId = roomId,
+                allowed = true, sessionId = "vs_preview_$localVoiceSeq", roomId = cleanRoomId,
                 purpose = "live", endpoint = "wss://demo.livekit.invalid", demo = true,
             )
             _uiState.update { it.copy(activeVoiceSession = session) }
@@ -833,8 +836,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         voiceController.beginPreparing()
         viewModelScope.launch(Dispatchers.IO) {
+            if (_uiState.value.core.biometricLocked) return@launch
             val resp = CoreBridge.dispatch("voice.prepareSession", buildJsonObject {
-                put("room_id", roomId)
+                put("room_id", cleanRoomId)
                 put("purpose", "live")
             })
             if (resp.ok && resp.data != null) {
@@ -2205,7 +2209,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun handleVoicePackResume(roomId: String? = null) {
-        voicePack.resolveAutoResumeRoom(roomId, _uiState.value.let { it.nativeCoreActive && it.core.isConnected })?.let(::openVoice)
+        val current = _uiState.value
+        if (current.core.biometricLocked) return
+        val safeRoomId = roomId?.trim()?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
+        if (roomId != null && safeRoomId == null) return
+        voicePack.resolveAutoResumeRoom(safeRoomId, current.nativeCoreActive && current.core.isConnected)?.let(::openVoice)
     }
     override fun onCleared() {
         drafts.flush(); toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release(); voiceController.disconnect(); CoreBridge.stop(); super.onCleared()

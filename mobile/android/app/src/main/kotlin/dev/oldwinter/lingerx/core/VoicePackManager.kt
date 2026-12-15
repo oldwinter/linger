@@ -70,9 +70,12 @@ class VoicePackManager(
         nowEpochMs: Long = System.currentTimeMillis(),
     ): String? {
         refreshStatus()
-        val explicit = explicitRoomId?.trim()?.takeIf { it.isNotEmpty() }
+        val explicit = explicitRoomId?.trim()?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
         if (explicit != null) pendingAutoResumeRoomId = explicit
-        val candidate = pendingAutoResumeRoomId ?: consumePendingVoiceResume(nowEpochMs) ?: return null
+        val candidate = (pendingAutoResumeRoomId ?: consumePendingVoiceResume(nowEpochMs))
+            ?.trim()
+            ?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
+            ?: return null
         if (!isReady()) return null
         if (!isReadyForCall) {
             pendingAutoResumeRoomId = candidate

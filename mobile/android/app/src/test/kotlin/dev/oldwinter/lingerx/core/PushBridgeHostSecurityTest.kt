@@ -48,4 +48,39 @@ class PushBridgeHostSecurityTest {
         assertEquals(64, nonce.length)
         assertTrue(nonce.all { it in '0'..'9' || it in 'a'..'f' })
     }
+
+    @Test
+    fun `consumeResumeRoomId drops untrusted external intent and malformed room ids (#1379)`() {
+        assertNull(
+            VoicePackInstallReceiver.consumeResumeRoomId(
+                trustedInternalTap = false,
+                rawRoomId = "room_victim_locked",
+            ),
+        )
+        assertNull(
+            VoicePackInstallReceiver.consumeResumeRoomId(
+                trustedInternalTap = true,
+                rawRoomId = "..",
+            ),
+        )
+        assertNull(
+            VoicePackInstallReceiver.consumeResumeRoomId(
+                trustedInternalTap = true,
+                rawRoomId = "room\u0000evil",
+            ),
+        )
+        assertNull(
+            VoicePackInstallReceiver.consumeResumeRoomId(
+                trustedInternalTap = true,
+                rawRoomId = "room/evil",
+            ),
+        )
+        assertEquals(
+            "room_victim_locked",
+            VoicePackInstallReceiver.consumeResumeRoomId(
+                trustedInternalTap = true,
+                rawRoomId = "room_victim_locked",
+            ),
+        )
+    }
 }
