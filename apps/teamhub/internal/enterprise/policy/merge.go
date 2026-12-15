@@ -343,6 +343,16 @@ func MergeEffectivePolicy(org OrgSecurityPolicy, personal PersonalSecurityPolicy
 		})
 	}
 
+	effAutoReviewLock := NormalizeAutoReviewLock(org.AutoReviewLock)
+	if effAutoReviewLock.Locked {
+		locked = append(locked, LockedField{
+			Field:    "autoreview_locked",
+			Reason:   "autoreview_locked_by_org",
+			OrgFloor: "true",
+			ReadOnly: true,
+		})
+	}
+
 	if locked == nil {
 		locked = []LockedField{}
 	}
@@ -365,6 +375,7 @@ func MergeEffectivePolicy(org OrgSecurityPolicy, personal PersonalSecurityPolicy
 		AllowWebSearch:               effWebSearch,
 		AllowLocalVaultMounts:        effLocalVaultMounts,
 		ModelSourcePolicy:            effModel,
+		AutoReviewLock:               effAutoReviewLock,
 		LockedFields:                 locked,
 	}
 }

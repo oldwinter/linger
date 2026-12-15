@@ -168,6 +168,9 @@ type Manager struct {
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.
 	verifyUserChromeFn func(context.Context, *browserConnection) error
+	// outboundBreaker enforces per-domain rate limits and 429/403 circuit
+	// breaking across browser calls (LingerX Track T07).
+	outboundBreaker OutboundBreaker
 }
 
 func New(options Options) (*Manager, error) {

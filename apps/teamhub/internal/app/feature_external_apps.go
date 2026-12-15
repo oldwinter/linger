@@ -64,6 +64,7 @@ func (a *App) registerExternalApps(ctx context.Context, cfg config.ExternalAppsC
 	a.agentConnectedApps = agentconnectedapps.New(a.pool, agentAuthorization, sources,
 		agentconnectedapps.WithNativeToolkit(client, sources.FeishuMailTools()))
 	a.agentConnectedApps.SetLogger(a.logger)
+	a.agentConnectedApps.SetOutboundGuard(a.outboundGuardService())
 	return nil
 }
 

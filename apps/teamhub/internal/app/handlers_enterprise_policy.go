@@ -304,6 +304,7 @@ func buildDaemonOrgPolicyControlPayload(
 		"privacy_org_glossary":              glossary,
 		"privacy_org_regex_rules":           rules,
 		"privacy_disallow_cloud_override":   org.PrivacyDisallowCloudOverride,
+		"autoreview_lock":                   org.AutoReviewLock,
 	}
 	if strings.TrimSpace(tenantID) != "" {
 		payload["tenant_id"] = strings.TrimSpace(tenantID)

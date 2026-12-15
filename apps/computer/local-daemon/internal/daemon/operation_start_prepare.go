@@ -200,7 +200,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 				if proxies.HasComputerTargetResolver() {
 					spec.ResolveComputerTarget = proxies.ResolveComputerTarget
 				}
-				spec.RegisterToolReviewer = wrapToolReviewerForPolicyMode(spec, proxies.RegisterToolReviewer)
+				spec.RegisterToolReviewer = d.wrapToolReviewerForAutoReview(wrapToolReviewerForPolicyMode(spec, proxies.RegisterToolReviewer))
 			}
 			spec.SupportsBackgroundWait = operationBackgroundWait
 			var gwFailureCode string
@@ -259,6 +259,27 @@ func wrapToolReviewerForPolicyMode(
 		}
 		reviewer.Mode = permission.PolicyModeReadOnlySweep
 		reviewer.Environment.PolicyMode = permission.PolicyModeReadOnlySweep
+		if base != nil {
+			return base(reviewer)
+		}
+		return func() {}, nil
+	}
+}
+
+func (d *Daemon) wrapToolReviewerForAutoReview(
+	base func(*permission.Reviewer) (func(), error),
+) func(*permission.Reviewer) (func(), error) {
+	if d == nil || d.localAiControl == nil {
+		return base
+	}
+	autoReviewer := d.localAiControl.NewPermissionAutoReviewer()
+	if autoReviewer == nil {
+		return base
+	}
+	return func(reviewer *permission.Reviewer) (func(), error) {
+		if reviewer != nil && reviewer.AutoReview == nil && reviewer.PolicyMode() != permission.PolicyModeReadOnlySweep {
+			reviewer.AutoReview = autoReviewer
+		}
 		if base != nil {
 			return base(reviewer)
 		}

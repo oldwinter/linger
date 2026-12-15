@@ -51,6 +51,9 @@ type Service struct {
 	// included, so the Daemon and Agent Service deadlines above it always see
 	// an answer.
 	Timeout time.Duration
+	// EnterpriseAutoReviewLock optionally checks Enterprise Policy Lock
+	// constraints on graduated autonomy and category Ask-First locks (Track T07).
+	EnterpriseAutoReviewLock EnterpriseAutoReviewLockChecker
 }
 
 // ReviewInput is the Daemon-assembled request, already decoded.
@@ -63,6 +66,7 @@ type ReviewInput struct {
 	Action      Action
 	Transcript  []TranscriptEntry
 	Evidence    Evidence
+	AutoReview  *AutoReviewHint
 }
 
 // Outcome is the verdict the Runtime acts on.
@@ -137,8 +141,19 @@ func (s *Service) Review(ctx context.Context, input ReviewInput) (Outcome, error
 	if err == nil {
 		return Outcome{Decision: DecisionNeedsApproval, InteractionID: pending, Message: fmt.Sprintf(approvalMessage, pending)}, nil
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	if !errors.Is(err, pgx.ErrNoRows) && err != nil {
 		return Outcome{}, err
+	}
+
+	autonomyView, autoAllowedNow := s.buildActionAutonomy(ctx, input, authority)
+	if autoAllowedNow {
+		return Outcome{Decision: DecisionAllow, ApprovalScope: "always"}, nil
+	}
+	if shouldSkipCloudJudgeWithLocalAutoReview(input.AutoReview) {
+		return s.openCardWithAutonomy(ctx, input, authority, digest, Verdict{
+			Decision:  DecisionNeedsApproval,
+			Rationale: input.AutoReview.Rationale,
+		}, autonomyView)
 	}
 
 	request := Request{
@@ -171,10 +186,10 @@ func (s *Service) Review(ctx context.Context, input ReviewInput) (Outcome, error
 		}
 		slog.WarnContext(ctx, "permission_review.human_fallback", "context_key", input.ContextKey,
 			"execution_run_ref", input.RunID, "request_id", input.RequestID, "error", err)
-		return s.openCard(ctx, input, authority, digest, Verdict{
+		return s.openCardWithAutonomy(ctx, input, authority, digest, Verdict{
 			Decision:  DecisionNeedsApproval,
 			Rationale: "The automatic permission review is unavailable. Review this exact action before approving it; it has not run.",
-		})
+		}, autonomyView)
 	}
 	switch verdict.Decision {
 	case DecisionAllow:
@@ -182,7 +197,7 @@ func (s *Service) Review(ctx context.Context, input ReviewInput) (Outcome, error
 	case DecisionDeny:
 		return Outcome{Decision: DecisionDeny, Message: fmt.Sprintf(denyMessage, verdict.Rationale)}, nil
 	}
-	return s.openCard(ctx, input, authority, digest, verdict)
+	return s.openCardWithAutonomy(ctx, input, authority, digest, verdict, autonomyView)
 }
 
 // ActionDigest is the identity an approval binds to: the exact tool call plus
@@ -632,8 +647,9 @@ func (s *Service) reviewComputerApp(ctx context.Context, input ReviewInput, a au
 	return s.openCardWithView(ctx, input, a, digest, card)
 }
 
-func (s *Service) openCard(ctx context.Context, input ReviewInput, a authority, digest string, verdict Verdict) (Outcome, error) {
+func (s *Service) openCardWithAutonomy(ctx context.Context, input ReviewInput, a authority, digest string, verdict Verdict, autonomy *typedcard.ActionAutonomyView) (Outcome, error) {
 	card := Card(input.Action, input.Evidence, input.Environment.Workspace, verdict.Rationale)
+	card.Autonomy = autonomy
 	return s.openCardWithView(ctx, input, a, digest, card)
 }
 

@@ -5180,3 +5180,52 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Zero-plaintext public-channel anti-leak audit telemetry for enterprise admins and auditors.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview
+    operation_id: getAutoReviewOverview
+    domain: privacy-router
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Owner-only Local Auto-review Gate, outbound circuit breaker, and graduated autonomy overview.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/config
+    operation_id: updateAutoReviewConfig
+    domain: privacy-router
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Agents must never weaken their own Auto-review Gate or outbound rate-limit thresholds.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/rules
+    operation_id: upsertAutoReviewRule
+    domain: privacy-router
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Agents must never author or override the human owner's personal Auto-review rules.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/rules/{ruleId}
+    operation_id: deleteAutoReviewRule
+    domain: privacy-router
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Agents must never delete the human owner's personal Auto-review rules.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/circuit-breaker/reset
+    operation_id: resetAutoReviewCircuitBreaker
+    domain: privacy-router
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Manual human recovery entry for tripped outbound rate-limit circuit breakers.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/autonomy/revoke
+    operation_id: revokeAutoReviewAutonomy
+    domain: privacy-router
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Owner-only revocation of graduated automatic approval categories.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/evaluate
+    operation_id: evaluateAutoReviewDryRun
+    domain: privacy-router
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Owner-only dry-run tester for Auto-review rules and prompt-injection heuristics.

@@ -19,6 +19,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 )
 
 const (
@@ -73,6 +74,7 @@ type ExternalAttributionResolver interface {
 type Service struct {
 	canvasSource        CanvasSourceReader
 	externalAttribution ExternalAttributionResolver
+	outboundGuard       *outboundguard.Service
 	nativeSelectors     []NativeToolkitSelector
 	pool                *pgxpool.Pool
 	contexts            *agentauth.Service
@@ -92,6 +94,15 @@ func (s *Service) RegisterNativeToolkitSelector(selector NativeToolkitSelector) 
 		return
 	}
 	s.nativeSelectors = append(s.nativeSelectors, selector)
+}
+
+// SetOutboundGuard installs the per-tenant outbound rate-limit circuit breaker
+// for external connector executions (LingerX Track T07).
+func (s *Service) SetOutboundGuard(guard *outboundguard.Service) {
+	if s == nil {
+		return
+	}
+	s.outboundGuard = guard
 }
 
 // SetExternalAttributionResolver installs the resolver used to enforce Sponsor
@@ -831,6 +842,16 @@ func (s *Service) executeWithAttribution(
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
+	guardTarget := "connector:" + strings.ToLower(strings.TrimSpace(connection.AppKey))
+	if s.outboundGuard != nil {
+		if check := s.outboundGuard.CheckAndConsume(routeTenantID(ctx), guardTarget); !check.Allowed {
+			return Result{}, &Error{
+				Code:      "outbound_circuit_open",
+				Message:   check.Message,
+				Retryable: false,
+			}
+		}
+	}
 	var execution composio.ToolExecution
 	if selection != nil {
 		execution, err = selection.ExecuteTool(
@@ -845,6 +866,9 @@ func (s *Service) executeWithAttribution(
 			ctx, connection.UpstreamConnectionID, connection.UserID,
 			input.ToolSlug, input.ToolVersion, input.Arguments,
 		)
+	}
+	if s.outboundGuard != nil {
+		s.recordConnectorOutboundStatus(routeTenantID(ctx), guardTarget, err)
 	}
 	// A native tool refuses malformed arguments, or a connection whose
 	// authorization no longer works, before it calls its provider.

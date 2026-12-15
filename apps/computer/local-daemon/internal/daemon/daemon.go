@@ -713,6 +713,11 @@ func New(options Options) (*Daemon, error) {
 				d.reconcileAirlockGateway()
 			})
 		}
+		if breakerAware, ok := d.localTools.(interface {
+			SetOutboundBreaker(localtools.OutboundBreaker)
+		}); ok {
+			breakerAware.SetOutboundBreaker(d.localAiControl)
+		}
 	}
 	if options.LocalModelsKit != nil {
 		d.SetLocalModelsKitUpdater(options.LocalModelsKit)

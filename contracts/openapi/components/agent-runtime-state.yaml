@@ -2423,6 +2423,53 @@ components:
             $ref: "#/components/schemas/RuntimePermissionTranscriptEntry"
         evidence:
           $ref: "#/components/schemas/RuntimePermissionEvidence"
+        auto_review:
+          $ref: "#/components/schemas/RuntimePermissionAutoReviewHint"
+    RuntimePermissionAutoReviewHint:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [allow, ask, block]
+        risk_tier:
+          type: string
+        action_category:
+          type: string
+        irreversible_boundary:
+          type: string
+        reason_code:
+          type: string
+        rationale:
+          type: string
+        engine:
+          type: string
+        local_zero_egress:
+          type: boolean
+        model_id:
+          type: string
+        injection_detected:
+          type: boolean
+        injection_signals:
+          type: array
+          items:
+            type: string
+        enterprise_locked:
+          type: boolean
+        can_remember:
+          type: boolean
+        clean_approval_streak:
+          type: integer
+          minimum: 0
+        suggest_auto_allow:
+          type: boolean
+        circuit_breaker_tripped:
+          type: boolean
+        circuit_breaker_target:
+          type: string
+        circuit_breaker_retry_at:
+          type: string
     RuntimePermissionAction:
       type: object
       additionalProperties: false

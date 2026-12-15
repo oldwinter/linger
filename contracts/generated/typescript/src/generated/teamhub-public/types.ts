@@ -7313,6 +7313,147 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read Local Auto-review Gate status, personal rules, Enterprise Policy Locks, Outbound Circuit Breaker alerts, and 3-run Graduated Autonomy streaks. */
+    get: operations["getAutoReviewOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/config": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update Local Auto-review and Outbound Rate-Limit Circuit Breaker thresholds (enforcing Enterprise Policy Lock ceilings). */
+    patch: operations["updateAutoReviewConfig"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/rules": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Create or update a personal natural-language Auto-review rule (Ask first always overrides Allow automatically). */
+    put: operations["upsertAutoReviewRule"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/rules/{ruleId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        ruleId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete a personal Auto-review rule by ID (organization-locked rules cannot be deleted). */
+    delete: operations["deleteAutoReviewRule"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/circuit-breaker/reset": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Manually reset a tripped Outbound Rate-Limit Circuit Breaker for one external domain/service or all tripped targets. */
+    post: operations["resetAutoReviewCircuitBreaker"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/autonomy/revoke": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Revoke graduated automatic approval for an action category and reset its clean-approval streak. */
+    post: operations["revokeAutoReviewAutonomy"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/autoreview/evaluate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Dry-run a sample tool invocation through the local Auto-review Gate without consuming quotas or executing any tool. */
+    post: operations["evaluateAutoReviewDryRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/local-arena/guard": {
     parameters: {
       query?: never;
@@ -16279,6 +16420,29 @@ export interface components {
       label: string;
       value: string;
     };
+    /** @enum {string} */
+    AutoReviewRiskTier: "low" | "medium" | "high" | "irreversible";
+    /** @enum {string} */
+    AutoReviewIrreversibleBoundary:
+      | "outbound_send"
+      | "destructive_delete"
+      | "payment_spend"
+      | "security_policy_mutation";
+    /** @enum {string} */
+    AutoReviewEngine: "local_model" | "deterministic_fallback" | "cloud_judge";
+    /** @description Graduated autonomy and local Auto-review metadata attached to an approval card (LingerX Track T07). Orthogonal to payload hash locks. */
+    ActionAutonomyView: {
+      action_category: string;
+      risk_tier: components["schemas"]["AutoReviewRiskTier"];
+      irreversible_boundary?: components["schemas"]["AutoReviewIrreversibleBoundary"];
+      can_remember: boolean;
+      clean_approval_streak: number;
+      required_streak: number;
+      suggest_auto_allow: boolean;
+      enterprise_locked?: boolean;
+      review_engine?: components["schemas"]["AutoReviewEngine"];
+      local_zero_egress?: boolean;
+    };
     /** @description The view of a connector_write decision: one external write a wrapped TeamHub CLI command asked to run. TeamHub builds it from the stored call it will run after approval, so message is what will actually be sent and input is the full call. */
     ConnectorWriteDecisionView: {
       /**
@@ -16302,6 +16466,7 @@ export interface components {
       can_remember?: boolean;
       /** @description Whether the Sponsor may edit the outbound message body or subject in-place before sending; TeamHub re-hashes the edited payload before execution. */
       editable_body?: boolean;
+      autonomy?: components["schemas"]["ActionAutonomyView"];
     };
     AgentChangeConfirmationChange: {
       /** @enum {string} */
@@ -16380,6 +16545,7 @@ export interface components {
       page?: components["schemas"]["RuntimePermissionPage"];
       screenshot?: components["schemas"]["RuntimePermissionScreenshot"];
       computer_app?: components["schemas"]["RuntimePermissionComputerApp"];
+      autonomy?: components["schemas"]["ActionAutonomyView"];
     };
     /** @description The view of an AnotherMe setup decision. A profile_setup_apps card lists the Connected App keys it offers; a profile_setup_sources card has no fields. */
     ProfileSetupDecisionView: {
@@ -17568,7 +17734,7 @@ export interface components {
       comment?: string;
       /** @description The Connection a connection_auth approval chose; only with its approve. */
       connection_id?: components["schemas"]["Id"];
-      /** @description Save "always_allow" for non-destructive writes on this connection; only valid with approve on a connector_write card with can_remember=true. */
+      /** @description Save "always_allow" or remember the eligible action category rule; only valid with approve on cards where remembering is permitted and not locked by irreversible boundaries or enterprise policy. */
       remember?: boolean;
       approval_scope?: components["schemas"]["DecisionApprovalScope"];
       answers?: {
@@ -21940,6 +22106,225 @@ export interface components {
     };
     SavingsReferenceModelRequest: {
       model_id: string;
+    };
+    AutoReviewLocalModelConfig: {
+      prefer_local_model: boolean;
+      endpoint_url?: string;
+      model_id?: string;
+      timeout_ms?: number;
+    };
+    AutoReviewCircuitBreakerConfig: {
+      enabled: boolean;
+      max_requests_per_minute: number;
+      max_requests_per_hour: number;
+      consecutive_error_threshold: number;
+      base_cooldown_seconds: number;
+      max_cooldown_seconds: number;
+    };
+    AutoReviewGateConfig: {
+      enabled: boolean;
+      local_model: components["schemas"]["AutoReviewLocalModelConfig"];
+      circuit_breaker: components["schemas"]["AutoReviewCircuitBreakerConfig"];
+    };
+    AutoReviewLocalModelStatus: {
+      ready: boolean;
+      provider?: string;
+      model_id?: string;
+      endpoint_url?: string;
+      zero_egress_verified: boolean;
+      fallback_reason?: string;
+    };
+    AutoReviewEnterpriseLock: {
+      locked: boolean;
+      policy_version?: string;
+      locked_ask_first_categories?: string[];
+      locked_block_categories?: string[];
+      disable_graduated_autonomy?: boolean;
+      require_local_model?: boolean;
+      max_outbound_requests_per_minute?: number;
+      max_outbound_requests_per_hour?: number;
+      max_consecutive_errors?: number;
+    };
+    /** @enum {string} */
+    AutoReviewRuleAction: "ask_first" | "allow_automatically";
+    AutoReviewPersonalRule: {
+      id: string;
+      label?: string;
+      instruction: string;
+      action: components["schemas"]["AutoReviewRuleAction"];
+      surfaces?: string[];
+      categories?: string[];
+      domains?: string[];
+      tools?: string[];
+      enabled: boolean;
+      source?: string;
+      created_at?: string;
+      updated_at?: string;
+    };
+    AutoReviewBreakerAlert: {
+      target: string;
+      /** @enum {string} */
+      reason:
+        | "minute_quota_exceeded"
+        | "hour_quota_exceeded"
+        | "consecutive_429_403"
+        | "upstream_rate_limited";
+      requests_last_minute: number;
+      requests_last_hour: number;
+      limit_per_minute: number;
+      limit_per_hour: number;
+      consecutive_errors: number;
+      last_status_code?: number;
+      tripped_at: string;
+      cooldown_until: string;
+      can_manual_reset: boolean;
+      source?: string;
+    };
+    AutoReviewBreakerTargetState: {
+      target: string;
+      /** @enum {string} */
+      state: "closed" | "open";
+      requests_last_minute: number;
+      requests_last_hour: number;
+      consecutive_errors: number;
+      last_status_code?: number;
+      trip_count: number;
+      trip_reason?: string;
+      tripped_at?: string;
+      cooldown_until?: string;
+      last_request_at?: string;
+      source?: string;
+    };
+    AutoReviewAutonomyCategoryState: {
+      category: string;
+      risk_tier: components["schemas"]["AutoReviewRiskTier"];
+      irreversible_boundary?: string;
+      clean_approval_streak: number;
+      required_streak: number;
+      suggest_auto_allow: boolean;
+      auto_allowed: boolean;
+      locked_ask_first: boolean;
+      last_approved_at?: string;
+      last_denied_at?: string;
+      promoted_at?: string;
+    };
+    /** @enum {string} */
+    AutoReviewDecision: "allow" | "ask" | "block";
+    AutoReviewAuditRecord: {
+      id: string;
+      timestamp: string;
+      surface: string;
+      tool: string;
+      action_category: string;
+      decision: components["schemas"]["AutoReviewDecision"];
+      risk_tier: components["schemas"]["AutoReviewRiskTier"];
+      irreversible_boundary?: string;
+      engine: components["schemas"]["AutoReviewEngine"];
+      reason_code: string;
+      target_domain?: string;
+      injection_detected?: boolean;
+      /** Format: int64 */
+      latency_ms: number;
+    };
+    AutoReviewOverviewResponse: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      supported: boolean;
+      config: components["schemas"]["AutoReviewGateConfig"];
+      local_model_status: components["schemas"]["AutoReviewLocalModelStatus"];
+      enterprise_lock: components["schemas"]["AutoReviewEnterpriseLock"];
+      personal_rules: components["schemas"]["AutoReviewPersonalRule"][];
+      circuit_breaker_alerts: components["schemas"]["AutoReviewBreakerAlert"][];
+      circuit_breaker_targets: components["schemas"]["AutoReviewBreakerTargetState"][];
+      autonomy_categories: components["schemas"]["AutoReviewAutonomyCategoryState"][];
+      irreversible_boundaries: components["schemas"]["AutoReviewIrreversibleBoundary"][];
+      recent_audits: components["schemas"]["AutoReviewAuditRecord"][];
+    };
+    AutoReviewConfigPatchRequest: {
+      enabled?: boolean;
+      local_model?: {
+        prefer_local_model?: boolean;
+        endpoint_url?: string;
+        model_id?: string;
+        timeout_ms?: number;
+      };
+      circuit_breaker?: {
+        enabled?: boolean;
+        max_requests_per_minute?: number;
+        max_requests_per_hour?: number;
+        consecutive_error_threshold?: number;
+        base_cooldown_seconds?: number;
+        max_cooldown_seconds?: number;
+      };
+    };
+    AutoReviewPersonalRuleInput: {
+      id?: string;
+      label?: string;
+      instruction: string;
+      action: components["schemas"]["AutoReviewRuleAction"];
+      surfaces?: string[];
+      categories?: string[];
+      domains?: string[];
+      tools?: string[];
+      enabled: boolean;
+    };
+    AutoReviewRuleMutationResponse: {
+      rule?: components["schemas"]["AutoReviewPersonalRule"];
+      deleted?: boolean;
+      rule_id?: string;
+      personal_rules: components["schemas"]["AutoReviewPersonalRule"][];
+    };
+    AutoReviewBreakerResetRequest: {
+      /** @description Domain or service target to recover, or "*" / omitted to reset all tripped targets. */
+      target?: string;
+    };
+    AutoReviewBreakerResetResponse: {
+      cleared: number;
+      target?: string;
+      circuit_breaker_alerts: components["schemas"]["AutoReviewBreakerAlert"][];
+      circuit_breaker_targets: components["schemas"]["AutoReviewBreakerTargetState"][];
+    };
+    AutoReviewAutonomyRevokeRequest: {
+      category: string;
+    };
+    AutoReviewAutonomyRevokeResponse: {
+      revoked: boolean;
+      category: string;
+      autonomy_categories: components["schemas"]["AutoReviewAutonomyCategoryState"][];
+    };
+    AutoReviewEvaluateRequest: {
+      surface: string;
+      tool: string;
+      command?: string;
+      input?: string;
+      target_url?: string;
+      target_domain?: string;
+      target_role?: string;
+      target_name?: string;
+    };
+    AutoReviewEvaluateResponse: {
+      decision: components["schemas"]["AutoReviewDecision"];
+      risk_tier: components["schemas"]["AutoReviewRiskTier"];
+      action_category: string;
+      irreversible_boundary?: string;
+      reason_code: string;
+      rationale: string;
+      engine: components["schemas"]["AutoReviewEngine"];
+      local_zero_egress: boolean;
+      model_id?: string;
+      injection_detected?: boolean;
+      injection_signals?: string[];
+      matched_rule_id?: string;
+      matched_rule_action?: string;
+      enterprise_locked?: boolean;
+      can_remember: boolean;
+      clean_approval_streak: number;
+      suggest_auto_allow: boolean;
+      circuit_breaker_tripped?: boolean;
+      circuit_breaker_target?: string;
+      circuit_breaker_retry_at?: string;
+      /** Format: int64 */
+      latency_ms: number;
     };
     /** @description Live 24 GB unified-memory guard status reported by local-arena. */
     JuryMemoryGuardStatus: {
@@ -39059,6 +39444,211 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["SavingsCockpitSnapshot"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getAutoReviewOverview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Combined local Auto-review, outbound circuit breaker, and graduated autonomy overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AutoReviewOverviewResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateAutoReviewConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AutoReviewConfigPatchRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Auto-review overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AutoReviewOverviewResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  upsertAutoReviewRule: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AutoReviewPersonalRuleInput"];
+      };
+    };
+    responses: {
+      /** @description Saved personal Auto-review rule and full list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AutoReviewRuleMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteAutoReviewRule: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        ruleId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deletion receipt and updated rule list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AutoReviewRuleMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  resetAutoReviewCircuitBreaker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AutoReviewBreakerResetRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated circuit breaker alerts and targets. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AutoReviewBreakerResetResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  revokeAutoReviewAutonomy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AutoReviewAutonomyRevokeRequest"];
+      };
+    };
+    responses: {
+      /** @description Revocation result and updated autonomy categories. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AutoReviewAutonomyRevokeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  evaluateAutoReviewDryRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AutoReviewEvaluateRequest"];
+      };
+    };
+    responses: {
+      /** @description Dry-run Auto-review verdict. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AutoReviewEvaluateResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

@@ -12,7 +12,12 @@ import (
 // cards; they are decisions, decided, expired and handed off by the decision
 // jobs.
 func (a *App) registerPermissionReview(cfg config.PermissionReviewConfig, models *roomagent.ModelCallClient, injected permissionreview.Judge) {
-	a.permissionReviews = &permissionreview.Service{Pool: a.pool, Cards: a.typedCards, Timeout: permissionReviewTimeout}
+	a.permissionReviews = &permissionreview.Service{
+		Pool:                     a.pool,
+		Cards:                    a.typedCards,
+		Timeout:                  permissionReviewTimeout,
+		EnterpriseAutoReviewLock: a.enterpriseAutoReviewLockChecker(),
+	}
 	switch {
 	case injected != nil:
 		a.permissionReviews.Judge = injected

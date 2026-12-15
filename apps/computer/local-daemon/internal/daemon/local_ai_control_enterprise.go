@@ -1177,6 +1177,7 @@ func (c *LocalAiController) executeUpdateOrgPolicy(rawPayload json.RawMessage) (
 	}
 	c.persistOrgPolicySnapshot(stateDir, storedOrg)
 	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
+	c.syncAutoReviewEnterpriseLock(effOrg, rawPayload)
 	if onChange != nil {
 		go onChange()
 	}
@@ -1195,6 +1196,7 @@ func (c *LocalAiController) clearOrgPolicy() map[string]any {
 	if strings.TrimSpace(stateDir) != "" {
 		_ = os.Remove(filepath.Join(stateDir, orgPolicyFileName))
 	}
+	c.syncAutoReviewEnterpriseLock(nil, nil)
 	return c.orgPolicyStatus()
 }
 
