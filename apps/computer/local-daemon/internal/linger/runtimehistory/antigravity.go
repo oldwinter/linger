@@ -190,10 +190,11 @@ func inspectAntigravity(ctx context.Context, request Request) (Page, error) {
 	if cursor != nil && cursor.SnapshotDigest != digest {
 		return Page{}, fail("snapshot_expired")
 	}
-	records, tail, err := parse(raw, request.CodexHome)
+	records, tail, err := parse(raw)
 	if err != nil {
 		return Page{}, err
 	}
+	roots := buildSanitizeRoots(request.CodexHome)
 	var turnLinks map[string]string
 	if root, openErr := os.OpenRoot(request.CodexHome); openErr == nil {
 		turnLinks = readTurnLinks(root, filepath.Join("brain", request.ThreadID, ".system_generated", "logs", turnLinksFileName))
@@ -309,10 +310,7 @@ func inspectAntigravity(ctx context.Context, request Request) (Page, error) {
 		RecordCount: len(records),
 		TailState:   tail,
 	}
-	selected := make([]Record, 0, end-start)
-	for _, item := range records[start:end] {
-		selected = append(selected, item.history)
-	}
+	selected := materializeSelectedRecords(records[start:end], roots)
 	selected = fitPage(selected, instructions, snapshot, previous)
 	return Page{
 		Status:         "available",

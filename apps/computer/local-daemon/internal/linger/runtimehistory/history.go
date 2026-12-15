@@ -210,7 +210,7 @@ func inspect(ctx context.Context, request Request) (Page, error) {
 			return Page{}, fail("rollout_too_large")
 		}
 	}
-	records, tailState, err := parse(decoded, canonicalHome)
+	records, tailState, err := parse(decoded)
 	if err != nil {
 		return Page{}, err
 	}
@@ -237,16 +237,14 @@ func inspect(ctx context.Context, request Request) (Page, error) {
 	if start < 0 {
 		start = 0
 	}
-	instructions := extractInstructions(records, canonicalHome)
+	roots := buildSanitizeRoots(canonicalHome)
+	instructions := extractInstructionsWithRoots(records, roots)
 	snapshot := Snapshot{ID: snapshotID(digest), SessionID: request.ThreadID, CapturedAt: capturedAt, RecordCount: len(records), TailState: tailState}
 	previousCursor := ""
 	if start > 0 {
 		previousCursor = encodeCursor(cursorPayload{Version: cursorVersion, SessionID: request.ThreadID, SnapshotBytes: len(raw), SnapshotDigest: digest, CapturedAt: capturedAt, BeforeOrdinal: start})
 	}
-	selected := make([]Record, 0, end-start)
-	for _, item := range records[start:end] {
-		selected = append(selected, item.history)
-	}
+	selected := materializeSelectedRecords(records[start:end], roots)
 	selected = fitPage(selected, instructions, snapshot, previousCursor)
 	return Page{Status: "available", ProviderKind: "codex", Source: "codex_rollout", Snapshot: &snapshot, Instructions: instructions, Records: selected, PreviousCursor: previousCursor}, nil
 }
@@ -382,41 +380,54 @@ func readFrozen(path string, frozenBytes int) ([]byte, error) {
 	return output, nil
 }
 
-func parse(source []byte, home string) ([]parsedRecord, string, error) {
+func parse(source []byte) ([]parsedRecord, string, error) {
 	hasNewline := len(source) > 0 && source[len(source)-1] == '\n'
-	lines := bytes.Split(source, []byte{'\n'})
+	remaining := source
 	if hasNewline {
-		lines = lines[:len(lines)-1]
+		remaining = remaining[:len(remaining)-1]
 	}
 	records := []parsedRecord{}
 	tail := "clean"
-	for ordinal, rawLine := range lines {
+	ordinal := 0
+	for {
+		var rawLine []byte
+		lastLine := false
+		if idx := bytes.IndexByte(remaining, '\n'); idx >= 0 {
+			rawLine = remaining[:idx]
+			remaining = remaining[idx+1:]
+		} else {
+			rawLine = remaining
+			lastLine = true
+		}
 		if ordinal > maxHistoryRecords {
 			return nil, "", fail("rollout_too_many_records")
 		}
 		line := bytes.TrimSuffix(rawLine, []byte{'\r'})
-		if len(line) == 0 {
-			continue
-		}
-		var value map[string]any
-		if err := json.Unmarshal(line, &value); err != nil {
-			if ordinal == len(lines)-1 && !hasNewline {
-				tail = "incomplete"
-			} else {
-				tail = "corrupt"
+		if len(line) > 0 {
+			var value map[string]any
+			if err := json.Unmarshal(line, &value); err != nil {
+				if lastLine && !hasNewline {
+					tail = "incomplete"
+				} else {
+					tail = "corrupt"
+				}
+				break
 			}
+			if len(records) >= maxHistoryRecords {
+				return nil, "", fail("rollout_too_many_records")
+			}
+			history := toRecordMetadata(value, ordinal)
+			records = append(records, parsedRecord{ordinal: ordinal, original: value, history: history})
+		}
+		if lastLine {
 			break
 		}
-		if len(records) >= maxHistoryRecords {
-			return nil, "", fail("rollout_too_many_records")
-		}
-		history := toRecord(value, ordinal, home)
-		records = append(records, parsedRecord{ordinal: ordinal, original: value, history: history})
+		ordinal++
 	}
 	return records, tail, nil
 }
 
-func toRecord(value map[string]any, ordinal int, home string) Record {
+func toRecordMetadata(value map[string]any, ordinal int) Record {
 	payload := objectValue(value["payload"])
 	recordType := stringValue(value, "type", 256)
 	if recordType == "" {
@@ -430,17 +441,57 @@ func toRecord(value map[string]any, ordinal int, home string) Record {
 	if len(nativeType) > 256 {
 		nativeType = nativeType[:256]
 	}
-	redactions := []RedactedField{}
-	sanitized := sanitize(value, home, "", false, recordType == "event_msg" && payloadType == "agent_reasoning", 0, &redactions)
-	encoded, _ := json.Marshal(sanitized)
-	if len(encoded) > maxNativeRecordBytes || len(redactions) > maxRedactedFields {
-		sanitized = omittedNativeRecord(len(encoded))
-		redactions = []RedactedField{{Path: "", Reason: "omitted_too_large", ByteCount: len(encoded)}}
+	return Record{
+		Ordinal:    ordinal,
+		TurnID:     nativeIndex(value, payload, "turn_id", 256),
+		Category:   categorize(recordType, payloadType),
+		NativeType: nativeType,
+		ToolCallID: nativeIndex(value, payload, "call_id", 256),
+		ToolName:   first(stringValue(payload, "name", 256), stringValue(payload, "tool_name", 256)),
+		Role:       stringValue(payload, "role", 64),
+		Phase:      nativeIndex(value, payload, "phase", 64),
 	}
-	return Record{Ordinal: ordinal, Timestamp: timestamp(value), TurnID: nativeIndex(value, payload, "turn_id", 256), Category: categorize(recordType, payloadType), NativeType: nativeType, ToolCallID: nativeIndex(value, payload, "call_id", 256), ToolName: first(stringValue(payload, "name", 256), stringValue(payload, "tool_name", 256)), Role: stringValue(payload, "role", 64), Phase: nativeIndex(value, payload, "phase", 64), NativeRecord: sanitized, RedactedFields: redactions}
 }
 
-func sanitize(value any, home, pointer string, inReasoning, displayReasoning bool, depth int, redactions *[]RedactedField) any {
+func materializeSelectedRecords(items []parsedRecord, roots []string) []Record {
+	selected := make([]Record, 0, len(items))
+	for _, item := range items {
+		rec := item.history
+		if rec.Timestamp == "" {
+			rec.Timestamp = timestamp(item.original)
+		}
+		payload := objectValue(item.original["payload"])
+		recordType := stringValue(item.original, "type", 256)
+		payloadType := stringValue(payload, "type", 256)
+		redactions := []RedactedField{}
+		sanitized := sanitizeWithRoots(item.original, roots, "", false, recordType == "event_msg" && payloadType == "agent_reasoning", 0, &redactions)
+		encoded, _ := json.Marshal(sanitized)
+		if len(encoded) > maxNativeRecordBytes || len(redactions) > maxRedactedFields {
+			sanitized = omittedNativeRecord(len(encoded))
+			redactions = []RedactedField{{Path: "", Reason: "omitted_too_large", ByteCount: len(encoded)}}
+		}
+		rec.NativeRecord = sanitized
+		rec.RedactedFields = redactions
+		selected = append(selected, rec)
+	}
+	return selected
+}
+
+func buildSanitizeRoots(home string) []string {
+	roots := make([]string, 0, 4)
+	for _, root := range []string{home, filepath.Dir(home)} {
+		if len(root) > 1 {
+			roots = append(roots, root)
+			if strings.Contains(root, `\`) {
+				roots = append(roots, strings.ReplaceAll(root, `\`, `\\`))
+			}
+		}
+	}
+	sort.Slice(roots, func(i, j int) bool { return len(roots[i]) > len(roots[j]) })
+	return roots
+}
+
+func sanitizeWithRoots(value any, roots []string, pointer string, inReasoning, displayReasoning bool, depth int, redactions *[]RedactedField) any {
 	if depth > maxJSONDepth {
 		*redactions = append(*redactions, RedactedField{Path: manifestPath(pointer), Reason: "omitted_too_large"})
 		return "[OMITTED_TOO_LARGE]"
@@ -454,7 +505,7 @@ func sanitize(value any, home, pointer string, inReasoning, displayReasoning boo
 		}
 		return typed
 	case string:
-		result := sanitizeString(typed, home, pointer, redactions)
+		result := sanitizeStringWithRoots(typed, roots, pointer, redactions)
 		if utf8.RuneCountInString(result) > maxJSONStringRunes {
 			*redactions = append(*redactions, RedactedField{Path: manifestPath(pointer), Reason: "omitted_too_large", ByteCount: len(result)})
 			return "[OMITTED_TOO_LARGE]"
@@ -467,7 +518,7 @@ func sanitize(value any, home, pointer string, inReasoning, displayReasoning boo
 		}
 		result := make([]any, len(typed))
 		for index, item := range typed {
-			result[index] = sanitize(item, home, fmt.Sprintf("%s/%d", pointer, index), inReasoning, displayReasoning, depth+1, redactions)
+			result[index] = sanitizeWithRoots(item, roots, fmt.Sprintf("%s/%d", pointer, index), inReasoning, displayReasoning, depth+1, redactions)
 		}
 		return result
 	case map[string]any:
@@ -514,7 +565,7 @@ func sanitize(value any, home, pointer string, inReasoning, displayReasoning boo
 				payloadKind := stringValue(objectValue(item), "type", 256)
 				childReasoning = payloadKind == "reasoning" || payloadKind == "agent_reasoning" || kind == "reasoning"
 			}
-			result[key] = sanitize(item, home, child, childReasoning, displayReasoning, depth+1, redactions)
+			result[key] = sanitizeWithRoots(item, roots, child, childReasoning, displayReasoning, depth+1, redactions)
 		}
 		if inReasoning && contentPresent {
 			result["content_present"] = true
@@ -526,19 +577,13 @@ func sanitize(value any, home, pointer string, inReasoning, displayReasoning boo
 }
 
 func sanitizeString(value, home, pointer string, redactions *[]RedactedField) string {
+	return sanitizeStringWithRoots(value, buildSanitizeRoots(home), pointer, redactions)
+}
+
+func sanitizeStringWithRoots(value string, roots []string, pointer string, redactions *[]RedactedField) string {
 	result := value
-	roots := make([]string, 0, 4)
-	for _, root := range []string{home, filepath.Dir(home)} {
-		roots = append(roots, root)
-		if strings.Contains(root, `\`) {
-			roots = append(roots, strings.ReplaceAll(root, `\`, `\\`))
-		}
-	}
-	sort.Slice(roots, func(i, j int) bool { return len(roots[i]) > len(roots[j]) })
 	for _, root := range roots {
-		if len(root) > 1 {
-			result = strings.ReplaceAll(result, root, "[REDACTED_PATH]")
-		}
+		result = strings.ReplaceAll(result, root, "[REDACTED_PATH]")
 	}
 	result = bearerRE.ReplaceAllString(result, "Bearer [REDACTED]")
 	result = openAIKeyRE.ReplaceAllString(result, "[REDACTED]")
@@ -559,7 +604,7 @@ func sanitizeString(value, home, pointer string, redactions *[]RedactedField) st
 	return result
 }
 
-func extractInstructions(records []parsedRecord, home string) Instructions {
+func extractInstructionsWithRoots(records []parsedRecord, roots []string) Instructions {
 	blocks := []InstructionBlock{}
 	bytesUsed := 0
 	appendBlock := func(block InstructionBlock) bool {
@@ -585,7 +630,7 @@ func extractInstructions(records []parsedRecord, home string) Instructions {
 					base, present = text, true
 				}
 			}
-			if present && !appendBlock(InstructionBlock{RecordOrdinal: record.ordinal, RecordType: "session_meta", Field: "base_instructions", Timestamp: timestamp(record.original), Text: sanitizeString(base, home, "", &[]RedactedField{})}) {
+			if present && !appendBlock(InstructionBlock{RecordOrdinal: record.ordinal, RecordType: "session_meta", Field: "base_instructions", Timestamp: timestamp(record.original), Text: sanitizeStringWithRoots(base, roots, "", &[]RedactedField{})}) {
 				return unavailableInstructions("instructions_too_large")
 			}
 			continue
@@ -607,7 +652,7 @@ func extractInstructions(records []parsedRecord, home string) Instructions {
 				continue
 			}
 			ordinal := index
-			if !appendBlock(InstructionBlock{RecordOrdinal: record.ordinal, ContentOrdinal: &ordinal, RecordType: "response_item", Field: "developer_message", Timestamp: timestamp(record.original), Text: sanitizeString(textValue, home, "", &[]RedactedField{})}) {
+			if !appendBlock(InstructionBlock{RecordOrdinal: record.ordinal, ContentOrdinal: &ordinal, RecordType: "response_item", Field: "developer_message", Timestamp: timestamp(record.original), Text: sanitizeStringWithRoots(textValue, roots, "", &[]RedactedField{})}) {
 				return unavailableInstructions("instructions_too_large")
 			}
 		}

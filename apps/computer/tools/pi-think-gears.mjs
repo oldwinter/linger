@@ -109,7 +109,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         typeof event.message.errorMessage === "string" &&
         typeof deps.extractStructuredFieldsFromText === "function"
       ) {
-        const parsedState = { statusCode: undefined, codes: [] };
+        const parsedState = { statusCode: undefined, tokens: new Set() };
         deps.extractStructuredFieldsFromText(
           event.message.errorMessage,
           parsedState,

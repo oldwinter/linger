@@ -1,7 +1,6 @@
 package localmodels
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -2829,9 +2828,7 @@ func (l *Library) tail(action Action, path string, exited <-chan int, events cha
 		}
 	}
 	defer file.Close()
-	reader := bufio.NewReader(file)
 	var (
-		pending    []byte
 		stderrRing []string
 		logged     int
 		suppressed int
@@ -2862,50 +2859,37 @@ func (l *Library) tail(action Action, path string, exited <-chan int, events cha
 		}
 		suppressed++
 	}
-	handleLine := func(raw []byte) {
+	handleLine := func(raw []byte) bool {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 {
-			return
+			return true
 		}
 		if event, ok := parseEvent(trimmed); ok {
-			events <- event
-			return
+			select {
+			case events <- event:
+				return true
+			case <-l.ctx.Done():
+				return false
+			}
 		}
 		recordNonEvent(trimmed)
+		return true
 	}
-	drain := func() {
-		for {
-			chunk, err := reader.ReadBytes('\n')
-			pending = append(pending, chunk...)
-			if len(pending) > maxEventLine {
-				pending = nil
-			}
-			if err != nil {
-				return
-			}
-			handleLine(pending)
-			pending = nil
-		}
-	}
+	tailer := newBoundedLineTailer(file, maxEventLine)
 	ticker := time.NewTicker(tailPollInterval)
 	defer ticker.Stop()
 	for {
-		drain()
+		if !tailer.Drain(handleLine) {
+			return jobTailResult{exitCode: -1, stderrTail: stderrRing, suppressed: suppressed}
+		}
 		select {
 		case code := <-exited:
-			drain()
-			handleLine(pending)
-			return jobTailResult{
-				exitCode:   code,
-				stderrTail: stderrRing,
-				suppressed: suppressed,
+			if !tailer.Drain(handleLine) || !tailer.Flush(handleLine) {
+				return jobTailResult{exitCode: -1, stderrTail: stderrRing, suppressed: suppressed}
 			}
+			return jobTailResult{exitCode: code, stderrTail: stderrRing, suppressed: suppressed}
 		case <-l.ctx.Done():
-			return jobTailResult{
-				exitCode:   -1,
-				stderrTail: stderrRing,
-				suppressed: suppressed,
-			}
+			return jobTailResult{exitCode: -1, stderrTail: stderrRing, suppressed: suppressed}
 		case <-ticker.C:
 		}
 	}
@@ -3313,11 +3297,13 @@ func (l *Library) reconcile(snapshot wire.LocalModelsSnapshot) {
 func (l *Library) pollAdopted(retryFailedRead bool) {
 	defer l.wg.Done()
 	delay := l.progressInterval
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	for {
 		select {
 		case <-l.ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-timer.C:
 		}
 		l.mu.Lock()
 		if l.closed {
@@ -3355,6 +3341,7 @@ func (l *Library) pollAdopted(retryFailedRead bool) {
 			if allActive {
 				l.applyDiskAdoptedJobs(activeJobs)
 				delay = l.progressInterval
+				timer.Reset(delay)
 				continue
 			}
 		}
@@ -3373,6 +3360,7 @@ func (l *Library) pollAdopted(retryFailedRead bool) {
 		} else {
 			delay = min(2*delay, maxRereadInterval)
 		}
+		timer.Reset(delay)
 	}
 }
 

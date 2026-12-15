@@ -548,6 +548,40 @@ it("applies reaction-gear thinking budgets only on local reasoning backends afte
     ),
   ).toBeUndefined();
 
+  // JSON-only HTTP 400 error (no "400 " prefix, outer status field after nested error.code/type)
+  // must not throw on missing state.tokens and must still auto-disable the model.
+  const localCtxJson400 = {
+    model: {
+      provider: "localmodels-lib-omlx",
+      id: "qwen3-14b",
+      reasoning: true,
+    },
+  };
+  emit("tool_result", cleanUiResult);
+  const firstOmlx = emit(
+    "before_provider_request",
+    { payload: { max_tokens: 4096 } },
+    localCtxJson400,
+  ) as Record<string, unknown>;
+  expect(firstOmlx.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  expect(() =>
+    emit("message_end", {
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage:
+          '{"error":{"type":"invalid_request_error","code":"invalid_param"},"status":400}',
+      },
+    }),
+  ).not.toThrow();
+  expect(
+    emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtxJson400,
+    ),
+  ).toBeUndefined();
+
   // Plain "localmodels" provider (used by local llama.cpp profiles) activates reaction gear after clean ui_exec.
   const plainLocalCtx = {
     model: {

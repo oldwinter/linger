@@ -465,6 +465,7 @@ func probeOMLXHealthLoopback(ctx context.Context, baseURL string, timeout time.D
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	client := wrapDirectLoopbackHTTPClient(baseClient, timeout)
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return false

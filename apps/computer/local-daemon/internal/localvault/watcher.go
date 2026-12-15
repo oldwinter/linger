@@ -123,6 +123,12 @@ func (w *debouncedWatcher) loop(ctx context.Context) {
 			debounceTimer = nil
 			debounceCh = nil
 			w.onSync(ctx)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			timer.Reset(w.nextPeriod())
 		case <-timer.C:
 			w.onSync(ctx)

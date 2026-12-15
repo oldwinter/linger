@@ -1,7 +1,6 @@
 package localmodels
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"log/slog"
@@ -622,33 +621,28 @@ func (l *Library) tailUpgrade(path string, exited <-chan int, events chan<- upgr
 		}
 	}
 	defer file.Close()
-	reader := bufio.NewReader(file)
-	var pending []byte
-	drain := func() {
-		for {
-			chunk, err := reader.ReadBytes('\n')
-			pending = append(pending, chunk...)
-			if len(pending) > maxEventLine {
-				pending = nil
+	handleLine := func(raw []byte) bool {
+		if event, ok := parseUpgradeEvent(bytes.TrimSpace(raw)); ok {
+			select {
+			case events <- event:
+				return true
+			case <-l.ctx.Done():
+				return false
 			}
-			if err != nil {
-				return
-			}
-			if event, ok := parseUpgradeEvent(bytes.TrimSpace(pending)); ok {
-				events <- event
-			}
-			pending = nil
 		}
+		return true
 	}
+	tailer := newBoundedLineTailer(file, maxEventLine)
 	ticker := time.NewTicker(tailPollInterval)
 	defer ticker.Stop()
 	for {
-		drain()
+		if !tailer.Drain(handleLine) {
+			return -1
+		}
 		select {
 		case code := <-exited:
-			drain()
-			if event, ok := parseUpgradeEvent(bytes.TrimSpace(pending)); ok {
-				events <- event
+			if !tailer.Drain(handleLine) || !tailer.Flush(handleLine) {
+				return -1
 			}
 			return code
 		case <-l.ctx.Done():

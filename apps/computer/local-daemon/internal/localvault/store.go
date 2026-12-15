@@ -93,12 +93,15 @@ CREATE INDEX IF NOT EXISTS vault_links_target_idx ON vault_links(raw_target);
 // VaultStore owns one vault's private SQLite FTS5 index inside LingerX's cache
 // directory. It never writes inside the user's vault directory.
 type VaultStore struct {
+	syncMu       sync.Mutex
 	mu           sync.RWMutex
 	db           *sql.DB
 	dbPath       string
 	closed       bool
 	lastSyncedAt time.Time
 	lastError    string
+	counts       storeCounts
+	countsValid  bool
 	now          func() time.Time
 }
 
@@ -163,29 +166,45 @@ type indexedFileCandidate struct {
 	mtimeNs   int64
 }
 
+type pendingStampUpdate struct {
+	noteID    int64
+	sizeBytes int64
+	mtimeNs   int64
+}
+
+type pendingNoteUpsert struct {
+	cand   indexedFileCandidate
+	shaHex string
+	parsed ParsedNote
+}
+
+func (s *VaultStore) setLastError(msg string) {
+	s.mu.Lock()
+	s.lastError = msg
+	s.mu.Unlock()
+}
+
 // Sync incrementally reconciles the SQLite FTS5 index with rootReal on disk.
-// Unchanged files are skipped by (rel_path, size_bytes, mtime_ns).
+// Unchanged files are skipped by (rel_path, size_bytes, mtime_ns). Filesystem
+// walking, hashing, and Markdown parsing run outside s.mu so concurrent Search
+// and Read queries never stall behind disk scans, and zero-change incremental
+// syncs skip SQLite write transactions entirely.
 func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal string, forceFull bool) (ReindexResult, error) {
 	started := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	existing := map[string]existingNoteStamp{}
+	s.mu.RLock()
 	if s.closed {
+		s.mu.RUnlock()
 		return ReindexResult{}, errors.New("vault store is closed")
 	}
-
-	root, err := os.OpenRoot(rootReal)
-	if err != nil {
-		s.lastError = err.Error()
-		return ReindexResult{}, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot open vault directory: %v", err), http.StatusBadRequest)
-	}
-	defer root.Close()
-
-	// Load existing file stamps in one quick pass.
-	existing := map[string]existingNoteStamp{}
 	if !forceFull {
 		rows, qerr := s.db.QueryContext(ctx, `SELECT note_id, rel_path, size_bytes, mtime_ns, content_sha256 FROM vault_notes`)
 		if qerr != nil {
-			s.lastError = qerr.Error()
+			s.mu.RUnlock()
+			s.setLastError(qerr.Error())
 			return ReindexResult{}, qerr
 		}
 		for rows.Next() {
@@ -193,12 +212,21 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 			var st existingNoteStamp
 			if err := rows.Scan(&st.noteID, &rel, &st.sizeBytes, &st.mtimeNs, &st.sha256); err != nil {
 				_ = rows.Close()
+				s.mu.RUnlock()
 				return ReindexResult{}, err
 			}
 			existing[rel] = st
 		}
 		_ = rows.Close()
 	}
+	s.mu.RUnlock()
+
+	root, err := os.OpenRoot(rootReal)
+	if err != nil {
+		s.setLastError(err.Error())
+		return ReindexResult{}, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot open vault directory: %v", err), http.StatusBadRequest)
+	}
+	defer root.Close()
 
 	var candidates []indexedFileCandidate
 	seen := map[string]bool{}
@@ -248,7 +276,7 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 		return nil
 	})
 	if walkErr != nil {
-		s.lastError = walkErr.Error()
+		s.setLastError(walkErr.Error())
 		return ReindexResult{}, walkErr
 	}
 
@@ -258,6 +286,79 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 		VaultName:    vaultName,
 		FilesScanned: len(candidates),
 		IndexedAt:    nowStr,
+	}
+
+	var removedIDs []int64
+	if !forceFull {
+		for rel, st := range existing {
+			if !seen[rel] {
+				removedIDs = append(removedIDs, st.noteID)
+			}
+		}
+	}
+
+	var stampUpdates []pendingStampUpdate
+	var upserts []pendingNoteUpsert
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return ReindexResult{}, ctx.Err()
+		}
+		if !forceFull {
+			if st, ok := existing[cand.relPath]; ok && st.sizeBytes == cand.sizeBytes && st.mtimeNs == cand.mtimeNs {
+				res.FilesSkipped++
+				continue
+			}
+		}
+		data, rerr := readRegularInsideRoot(root, cand.relPath, MaxNoteFileBytes)
+		if rerr != nil {
+			continue
+		}
+		sum := sha256.Sum256(data)
+		shaHex := hex.EncodeToString(sum[:])
+		if !forceFull {
+			if st, ok := existing[cand.relPath]; ok && st.sha256 == shaHex {
+				stampUpdates = append(stampUpdates, pendingStampUpdate{
+					noteID:    st.noteID,
+					sizeBytes: cand.sizeBytes,
+					mtimeNs:   cand.mtimeNs,
+				})
+				res.FilesSkipped++
+				continue
+			}
+		}
+		parsed := ParseMarkdown(cand.relPath, string(data))
+		upserts = append(upserts, pendingNoteUpsert{
+			cand:   cand,
+			shaHex: shaHex,
+			parsed: parsed,
+		})
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ReindexResult{}, errors.New("vault store is closed")
+	}
+
+	// Zero-change incremental syncs skip opening a write transaction and reuse
+	// cached aggregate counts so periodic polls do not fsync SQLite WAL.
+	if !forceFull && len(removedIDs) == 0 && len(stampUpdates) == 0 && len(upserts) == 0 {
+		if !s.countsValid {
+			if counts, cerr := s.readCountsLocked(ctx); cerr == nil {
+				s.counts = counts
+				s.countsValid = true
+			}
+		}
+		res.NoteCount = s.counts.notes
+		res.ChunkCount = s.counts.chunks
+		res.LinkCount = s.counts.links
+		if s.counts.indexedAt != "" {
+			res.IndexedAt = s.counts.indexedAt
+		}
+		res.DurationMs = time.Since(started).Milliseconds()
+		s.lastSyncedAt = s.now()
+		s.lastError = ""
+		return res, nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -280,57 +381,31 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 			}
 		}
 	} else {
-		// Remove deleted files.
-		for rel, st := range existing {
-			if seen[rel] {
-				continue
-			}
-			if err := deleteNoteInTx(ctx, tx, st.noteID); err != nil {
+		for _, noteID := range removedIDs {
+			if err := deleteNoteInTx(ctx, tx, noteID); err != nil {
 				return ReindexResult{}, err
 			}
 			res.FilesRemoved++
 		}
 	}
 
-	changedAny := forceFull || res.FilesRemoved > 0
-	for _, cand := range candidates {
-		if ctx.Err() != nil {
-			return ReindexResult{}, ctx.Err()
+	for _, upd := range stampUpdates {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE vault_notes SET mtime_ns = ?, size_bytes = ?, indexed_at = ? WHERE note_id = ?`,
+			upd.mtimeNs, upd.sizeBytes, nowStr, upd.noteID,
+		); err != nil {
+			return ReindexResult{}, err
 		}
-		if !forceFull {
-			if st, ok := existing[cand.relPath]; ok && st.sizeBytes == cand.sizeBytes && st.mtimeNs == cand.mtimeNs {
-				res.FilesSkipped++
-				continue
-			}
-		}
-		data, rerr := readRegularInsideRoot(root, cand.relPath, MaxNoteFileBytes)
-		if rerr != nil {
-			continue
-		}
-		sum := sha256.Sum256(data)
-		shaHex := hex.EncodeToString(sum[:])
-		if !forceFull {
-			if st, ok := existing[cand.relPath]; ok && st.sha256 == shaHex {
-				// Only mtime changed; update stamp without reparsing.
-				if _, err := tx.ExecContext(ctx,
-					`UPDATE vault_notes SET mtime_ns = ?, size_bytes = ?, indexed_at = ? WHERE note_id = ?`,
-					cand.mtimeNs, cand.sizeBytes, nowStr, st.noteID,
-				); err != nil {
-					return ReindexResult{}, err
-				}
-				res.FilesSkipped++
-				continue
-			}
-		}
+	}
 
-		parsed := ParseMarkdown(cand.relPath, string(data))
-		if err := upsertNoteInTx(ctx, tx, cand, shaHex, nowStr, parsed); err != nil {
+	for _, up := range upserts {
+		if err := upsertNoteInTx(ctx, tx, up.cand, up.shaHex, nowStr, up.parsed); err != nil {
 			return ReindexResult{}, err
 		}
 		res.FilesIndexed++
-		changedAny = true
 	}
 
+	changedAny := forceFull || res.FilesRemoved > 0 || res.FilesIndexed > 0
 	if changedAny {
 		if err := resolveAllLinksInTx(ctx, tx); err != nil {
 			return ReindexResult{}, err
@@ -350,6 +425,8 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	}
 
 	stats, _ := s.readCountsLocked(ctx)
+	s.counts = stats
+	s.countsValid = true
 	res.NoteCount = stats.notes
 	res.ChunkCount = stats.chunks
 	res.LinkCount = stats.links
@@ -361,11 +438,9 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 
 // SyncSingleFile reindexes one known relative file immediately (e.g. after append_inbox).
 func (s *VaultStore) SyncSingleFile(ctx context.Context, rootReal, relPath string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errors.New("vault store is closed")
-	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
 	root, err := os.OpenRoot(rootReal)
 	if err != nil {
 		return err
@@ -387,6 +462,12 @@ func (s *VaultStore) SyncSingleFile(ctx context.Context, rootReal, relPath strin
 		sizeBytes: info.Size(),
 		mtimeNs:   info.ModTime().UnixNano(),
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("vault store is closed")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -407,6 +488,7 @@ func (s *VaultStore) SyncSingleFile(ctx context.Context, rootReal, relPath strin
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.countsValid = false
 	s.lastSyncedAt = s.now()
 	return nil
 }
@@ -645,12 +727,15 @@ type storeCounts struct {
 
 func (s *VaultStore) readCountsLocked(ctx context.Context) (storeCounts, error) {
 	var c storeCounts
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vault_notes`).Scan(&c.notes)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vault_chunks`).Scan(&c.chunks)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vault_links`).Scan(&c.links)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT tag) FROM vault_tags`).Scan(&c.tags)
-	_ = s.db.QueryRowContext(ctx, `SELECT value FROM vault_meta WHERE key = 'indexed_at'`).Scan(&c.indexedAt)
-	return c, nil
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			(SELECT COUNT(*) FROM vault_notes),
+			(SELECT COUNT(*) FROM vault_chunks),
+			(SELECT COUNT(*) FROM vault_links),
+			(SELECT COUNT(DISTINCT tag) FROM vault_tags),
+			COALESCE((SELECT value FROM vault_meta WHERE key = 'indexed_at'), '')
+	`).Scan(&c.notes, &c.chunks, &c.links, &c.tags, &c.indexedAt)
+	return c, err
 }
 
 // Stats returns counts, index size, and last sync timestamp.
@@ -660,7 +745,12 @@ func (s *VaultStore) Stats(ctx context.Context) (notes, chunks, links, tags int,
 	if s.closed {
 		return 0, 0, 0, 0, 0, "", "closed"
 	}
-	c, _ := s.readCountsLocked(ctx)
+	var c storeCounts
+	if s.countsValid {
+		c = s.counts
+	} else {
+		c, _ = s.readCountsLocked(ctx)
+	}
 	if info, err := os.Stat(s.dbPath); err == nil {
 		indexBytes += info.Size()
 	}

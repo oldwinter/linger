@@ -175,6 +175,7 @@ func (s *ViewStore) publishProjection(ctx context.Context, workspace, staged str
 	})
 	retained := make(map[string]bool)
 	published := make(map[string]string)
+	dirtyDirs := make(map[string]struct{})
 	for _, mapping := range mappings {
 		targetRoot, err := safeJoin(workspace, mapping.TargetPath)
 		if err != nil {
@@ -287,9 +288,19 @@ func (s *ViewStore) publishProjection(ctx context.Context, workspace, staged str
 				}
 				s.rememberVerifiedProjectionFile(target, input)
 			}
-			if err := syncDirectory(root, filepath.Dir(relative)); err != nil {
-				return err
-			}
+			dirtyDirs[filepath.Dir(relative)] = struct{}{}
+		}
+	}
+	var (
+		retainedKeys   []string
+		retainedByFold map[string][]string
+	)
+	if len(previous.ReadOnlyFiles) > 0 && len(retained) > 0 {
+		retainedKeys = slices.Collect(maps.Keys(retained))
+		retainedByFold = make(map[string][]string, len(retainedKeys))
+		for _, key := range retainedKeys {
+			fold := strings.ToLower(key)
+			retainedByFold[fold] = append(retainedByFold[fold], key)
 		}
 	}
 	for workspacePath := range previous.ReadOnlyFiles {
@@ -315,7 +326,11 @@ func (s *ViewStore) publishProjection(ctx context.Context, workspace, staged str
 		}
 		// A file renamed only in letter case is the retained file itself on a
 		// case-insensitive file system.
-		if _, renamed := caseAlias(root, relative, info, slices.Collect(maps.Keys(retained))); renamed {
+		candidates := retainedKeys
+		if isASCIIString(relative) {
+			candidates = retainedByFold[strings.ToLower(relative)]
+		}
+		if _, renamed := caseAlias(root, relative, info, candidates); renamed {
 			continue
 		}
 		owned, err := ownedProjectionFile(workspaceRoot, workspacePath, previous, committedFiles)
@@ -336,20 +351,54 @@ func (s *ViewStore) publishProjection(ctx context.Context, workspace, staged str
 				return err
 			}
 		}
-		if err := syncDirectory(root, filepath.Dir(relative)); err != nil {
-			return err
-		}
+		dirtyDirs[filepath.Dir(relative)] = struct{}{}
 	}
-	if err := pruneProjectionDirectories(root, workspaceRelative, previous, protected, next); err != nil {
+	if err := s.syncDirtyDirs(root, dirtyDirs); err != nil {
+		return err
+	}
+	if err := s.pruneProjectionDirectories(root, workspaceRelative, previous, protected, next); err != nil {
 		return err
 	}
 	if err := protectReadOnlyProjection(root, workspaceRelative, next); err != nil {
 		return err
 	}
-	return syncDirectory(root, workspaceRelative)
+	return s.syncDir(root, workspaceRelative)
 }
 
-func pruneProjectionDirectories(root *os.Root, workspace string, previous, protected projectionOwnership, next []Mapping) error {
+func (s *ViewStore) syncDir(root *os.Root, relative string) error {
+	if s.projectionSyncDir != nil {
+		return s.projectionSyncDir(root, relative)
+	}
+	return syncDirectory(root, relative)
+}
+
+func (s *ViewStore) syncDirtyDirs(root *os.Root, dirty map[string]struct{}) error {
+	if len(dirty) == 0 {
+		return nil
+	}
+	dirs := make([]string, 0, len(dirty))
+	for dir := range dirty {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
+		if err := s.syncDir(root, dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isASCIIString(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *ViewStore) pruneProjectionDirectories(root *os.Root, workspace string, previous, protected projectionOwnership, next []Mapping) error {
 	candidates := make(map[string]bool)
 	retained := make(map[string]bool)
 	for _, mapping := range next {
@@ -379,6 +428,7 @@ func pruneProjectionDirectories(root *os.Root, workspace string, previous, prote
 		}
 		return len(ordered[left]) > len(ordered[right])
 	})
+	dirtyParents := make(map[string]struct{})
 	for _, candidate := range ordered {
 		if retained[candidate] || protected.writable(candidate) {
 			continue
@@ -422,11 +472,10 @@ func pruneProjectionDirectories(root *os.Root, workspace string, previous, prote
 				return err
 			}
 		}
-		if err := syncDirectory(root, filepath.Dir(relative)); err != nil {
-			return err
-		}
+		delete(dirtyParents, relative)
+		dirtyParents[filepath.Dir(relative)] = struct{}{}
 	}
-	return nil
+	return s.syncDirtyDirs(root, dirtyParents)
 }
 
 func projectionOrder(kind string) int {

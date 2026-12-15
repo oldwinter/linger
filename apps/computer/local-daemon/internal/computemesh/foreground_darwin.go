@@ -6,12 +6,28 @@ import (
 	"context"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
-const foregroundProbeTimeout = 400 * time.Millisecond
+const (
+	foregroundProbeTimeout  = 400 * time.Millisecond
+	foregroundASNCacheTTL   = 60 * time.Second
+	foregroundASNCacheLimit = 64
+)
+
+type cachedForegroundASN struct {
+	appName  string
+	bundleID string
+	cachedAt time.Time
+}
+
+var (
+	foregroundASNCacheMu sync.Mutex
+	foregroundASNCache   = make(map[string]cachedForegroundASN)
+)
 
 // ProbeForegroundContext inspects the active macOS foreground application via
 // rootless CoreServices `lsappinfo` (no Accessibility or Screen Recording
@@ -28,6 +44,17 @@ func ProbeForegroundContext(ctx context.Context) ForegroundContext {
 	if !strings.HasPrefix(asn, "ASN:") || strings.ContainsAny(asn, " \t\r\n") {
 		return ForegroundContext{}
 	}
+	now := time.Now()
+	foregroundASNCacheMu.Lock()
+	if cached, found := foregroundASNCache[asn]; found && now.Sub(cached.cachedAt) < foregroundASNCacheTTL {
+		foregroundASNCacheMu.Unlock()
+		return ForegroundContext{
+			ProcessName:  cached.appName,
+			IsFullscreen: IsHeavyGPUWorkloadApp(cached.appName, cached.bundleID),
+		}
+	}
+	foregroundASNCacheMu.Unlock()
+
 	infoOut, ok := runForegroundCmd(ctx, "/usr/bin/lsappinfo", "info", "-only", "name", "-only", "bundleID", asn)
 	if !ok {
 		return ForegroundContext{}
@@ -36,6 +63,16 @@ func ProbeForegroundContext(ctx context.Context) ForegroundContext {
 	if appName == "" {
 		return ForegroundContext{}
 	}
+	foregroundASNCacheMu.Lock()
+	if len(foregroundASNCache) >= foregroundASNCacheLimit {
+		clear(foregroundASNCache)
+	}
+	foregroundASNCache[asn] = cachedForegroundASN{
+		appName:  appName,
+		bundleID: bundleID,
+		cachedAt: now,
+	}
+	foregroundASNCacheMu.Unlock()
 	return ForegroundContext{
 		ProcessName:  appName,
 		IsFullscreen: IsHeavyGPUWorkloadApp(appName, bundleID),

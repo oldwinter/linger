@@ -123,10 +123,11 @@ func inspectPi(ctx context.Context, request Request) (Page, error) {
 	if cursor != nil && cursor.SnapshotDigest != digest {
 		return Page{}, fail("snapshot_expired")
 	}
-	records, tail, err := parse(raw, request.CodexHome)
+	records, tail, err := parse(raw)
 	if err != nil {
 		return Page{}, err
 	}
+	roots := buildSanitizeRoots(request.CodexHome)
 	if len(records) == 0 || stringValue(records[0].original, "type", 256) != "session" || stringValue(records[0].original, "id", 256) != request.ThreadID {
 		return Page{}, fail("transcript_session_mismatch")
 	}
@@ -225,7 +226,7 @@ func inspectPi(ctx context.Context, request Request) (Page, error) {
 					if !ok {
 						return Page{}, fail("instructions_invalid")
 					}
-					sections[name] = InstructionBlock{RecordOrdinal: item.ordinal, RecordType: kind, Field: name, Text: sanitizeString(text, request.CodexHome, name, &[]RedactedField{})}
+					sections[name] = InstructionBlock{RecordOrdinal: item.ordinal, RecordType: kind, Field: name, Text: sanitizeStringWithRoots(text, roots, name, &[]RedactedField{})}
 				}
 			}
 		}
@@ -268,10 +269,7 @@ func inspectPi(ctx context.Context, request Request) (Page, error) {
 		previous = encodeCursor(cursorPayload{Version: cursorVersion, SessionID: request.ThreadID, SnapshotBytes: len(raw), SnapshotDigest: digest, CapturedAt: captured, BeforeOrdinal: start})
 	}
 	snapshot := Snapshot{ID: snapshotID(digest), SessionID: request.ThreadID, CapturedAt: captured, RecordCount: len(records), TailState: tail}
-	selected := make([]Record, 0, end-start)
-	for _, item := range records[start:end] {
-		selected = append(selected, item.history)
-	}
+	selected := materializeSelectedRecords(records[start:end], roots)
 	selected = fitPage(selected, instructions, snapshot, previous)
 	return Page{Status: "available", ProviderKind: "pi", Source: "pi_session", Instructions: instructions, Snapshot: &snapshot, Records: selected, PreviousCursor: previous}, nil
 }

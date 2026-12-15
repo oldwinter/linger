@@ -1,12 +1,9 @@
 package native
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,7 +31,7 @@ func sameAntigravityTranscriptPath(left, right string) bool {
 	return errLeft == nil && errRight == nil && dirLeft == dirRight
 }
 
-func scanAntigravityTranscript(path, storeRoot, sessionID string, visit func(antigravityTranscriptEntry)) bool {
+func scanAntigravityTranscriptFiltered(path, storeRoot, sessionID string, prefilter func([]byte) bool, visit func(antigravityTranscriptEntry)) bool {
 	if path == "" {
 		return false
 	}
@@ -52,22 +49,21 @@ func scanAntigravityTranscript(path, storeRoot, sessionID string, visit func(ant
 		return false
 	}
 	defer file.Close()
-	reader := bufio.NewReaderSize(file, 64*1024)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+	err = forEachBoundedJSONLLine(
+		file,
+		maxBoundedJSONLLineBytes,
+		func(trimmed []byte) bool {
+			if prefilter != nil && !prefilter(trimmed) {
+				return true
+			}
 			var entry antigravityTranscriptEntry
 			if json.Unmarshal(trimmed, &entry) == nil {
 				visit(entry)
 			}
-		}
-		if errors.Is(err, io.EOF) {
 			return true
-		}
-		if err != nil {
-			return false
-		}
-	}
+		},
+	)
+	return err == nil
 }
 
 func inspectAntigravityCheckpoints(path string, minStep *int) (count int, hasAtOrAfter bool, ok bool) {
@@ -75,7 +71,7 @@ func inspectAntigravityCheckpoints(path string, minStep *int) (count int, hasAtO
 }
 
 func inspectAntigravityCheckpointsInStore(path, storeRoot, sessionID string, minStep *int) (count int, hasAtOrAfter bool, ok bool) {
-	ok = scanAntigravityTranscript(path, storeRoot, sessionID, func(entry antigravityTranscriptEntry) {
+	ok = scanAntigravityTranscriptFiltered(path, storeRoot, sessionID, mayContainAntigravityCheckpoint, func(entry antigravityTranscriptEntry) {
 		if entry.Type != "CHECKPOINT" {
 			return
 		}

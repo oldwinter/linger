@@ -1,11 +1,8 @@
 package native
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
-	"io"
 	"os"
 )
 
@@ -15,26 +12,31 @@ const (
 )
 
 type piSessionEntry struct {
-	Type             string          `json:"type"`
-	ID               string          `json:"id"`
-	ParentID         string          `json:"parentId"`
-	Message          *piContextMsg   `json:"message"`
-	Content          json.RawMessage `json:"content"`
-	Summary          string          `json:"summary"`
-	FirstKeptEntryID string          `json:"firstKeptEntryId"`
-	SystemMessage    *piContextMsg   `json:"systemMessage"`
-	TargetID         string          `json:"targetId"`
-	Replacement      json.RawMessage `json:"replacement"`
+	Type                 string          `json:"type"`
+	ID                   string          `json:"id"`
+	ParentID             string          `json:"parentId"`
+	Message              *piContextMsg   `json:"message"`
+	Content              json.RawMessage `json:"content"`
+	Summary              string          `json:"summary"`
+	FirstKeptEntryID     string          `json:"firstKeptEntryId"`
+	SystemMessage        *piContextMsg   `json:"systemMessage"`
+	TargetID             string          `json:"targetId"`
+	Replacement          json.RawMessage `json:"replacement"`
+	hasSummary           bool
+	hasPrecomputedTokens bool
+	precomputedTokens    int
 }
 
 type piContextMsg struct {
-	Role       string            `json:"role"`
-	Content    json.RawMessage   `json:"content"`
-	Sections   map[string]string `json:"sections"`
-	ToolsAdded json.RawMessage   `json:"toolsAdded"`
-	Command    string            `json:"command"`
-	Output     string            `json:"output"`
-	Summary    string            `json:"summary"`
+	Role                 string            `json:"role"`
+	Content              json.RawMessage   `json:"content"`
+	Sections             map[string]string `json:"sections"`
+	ToolsAdded           json.RawMessage   `json:"toolsAdded"`
+	Command              string            `json:"command"`
+	Output               string            `json:"output"`
+	Summary              string            `json:"summary"`
+	hasPrecomputedTokens bool
+	precomputedTokens    int
 }
 
 type piContentBlock struct {
@@ -95,34 +97,76 @@ func piSessionCanCompact(sessionFile string, keepRecentTokens int) (bool, error)
 }
 
 // piReadSessionEntries streams non-header JSONL entries from sessionFile using
-// ReadBytes so arbitrarily long lines never hit a fixed scanner token limit.
+// a bounded line scanner so oversized lines never OOM the daemon, and eagerly
+// condenses heavy payload blobs down to their token estimates.
 func piReadSessionEntries(sessionFile string) ([]piSessionEntry, error) {
 	file, err := os.Open(sessionFile)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	reader := bufio.NewReaderSize(file, 64<<10)
 	var entries []piSessionEntry
-	for {
-		line, err := reader.ReadBytes('\n')
-		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-			var entry piSessionEntry
-			if json.Unmarshal(trimmed, &entry) == nil && entry.Type != "" && entry.Type != "session" {
-				if entry.Type == "message" && entry.Message != nil && entry.Message.Role == "hookMessage" {
-					entry.Message.Role = "custom"
-				}
-				entries = append(entries, entry)
+	err = forEachBoundedJSONLLine(file, maxBoundedJSONLLineBytes, func(line []byte) bool {
+		var entry piSessionEntry
+		if json.Unmarshal(line, &entry) == nil && entry.Type != "" && entry.Type != "session" {
+			if entry.Type == "message" && entry.Message != nil && entry.Message.Role == "hookMessage" {
+				entry.Message.Role = "custom"
 			}
+			piCompactEntryMemory(&entry)
+			entries = append(entries, entry)
 		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
 	return entries, nil
+}
+
+func piCompactContextMsg(msg *piContextMsg) {
+	if msg == nil {
+		return
+	}
+	if msg.Role == "system" && piIsEmptyOrNullJSON(msg.Content) {
+		msg.Content = json.RawMessage(`""`)
+	} else if (msg.Role == "user" || msg.Role == "assistant" || msg.Role == "toolResult") && piIsEmptyOrNullJSON(msg.Content) {
+		msg.Content = json.RawMessage(`[]`)
+	}
+	msg.precomputedTokens = piEstimateTokens(*msg)
+	msg.hasPrecomputedTokens = true
+	msg.Content = nil
+	msg.Sections = nil
+	msg.ToolsAdded = nil
+	msg.Command = ""
+	msg.Output = ""
+	msg.Summary = ""
+}
+
+func piCompactEntryMemory(entry *piSessionEntry) {
+	switch entry.Type {
+	case "message":
+		piCompactContextMsg(entry.Message)
+	case "custom_message":
+		content := entry.Content
+		if piIsEmptyOrNullJSON(content) {
+			content = json.RawMessage(`[]`)
+		}
+		entry.precomputedTokens = piEstimateTokens(piContextMsg{Role: "custom", Content: content})
+		entry.hasPrecomputedTokens = true
+		entry.Content = nil
+	case "branch_summary":
+		if entry.Summary != "" {
+			entry.hasSummary = true
+			entry.precomputedTokens = piCeilDiv4(piUTF16Len(entry.Summary))
+			entry.hasPrecomputedTokens = true
+			entry.Summary = ""
+		}
+	case "compaction":
+		entry.precomputedTokens = piCeilDiv4(piUTF16Len(entry.Summary))
+		entry.hasPrecomputedTokens = true
+		entry.Summary = ""
+		piCompactContextMsg(entry.SystemMessage)
+	}
 }
 
 // piBuildSessionPath walks parentId pointers from the last entry to root.
@@ -250,6 +294,8 @@ func piProjectContextEntry(entry piSessionEntry, edit *piSessionEntry) []piConte
 				}
 			}
 			msg.Content = content
+			msg.hasPrecomputedTokens = false
+			msg.precomputedTokens = 0
 		}
 		out[i] = msg
 	}
@@ -263,25 +309,37 @@ func piEntryToContextMessages(entry piSessionEntry) []piContextMsg {
 			return nil
 		}
 		msg := *entry.Message
-		if msg.Role == "system" && piIsEmptyOrNullJSON(msg.Content) {
-			msg.Content = json.RawMessage(`""`)
-		} else if (msg.Role == "user" || msg.Role == "assistant" || msg.Role == "toolResult") && piIsEmptyOrNullJSON(msg.Content) {
-			msg.Content = json.RawMessage(`[]`)
+		if !msg.hasPrecomputedTokens {
+			if msg.Role == "system" && piIsEmptyOrNullJSON(msg.Content) {
+				msg.Content = json.RawMessage(`""`)
+			} else if (msg.Role == "user" || msg.Role == "assistant" || msg.Role == "toolResult") && piIsEmptyOrNullJSON(msg.Content) {
+				msg.Content = json.RawMessage(`[]`)
+			}
 		}
 		return []piContextMsg{msg}
 	case "custom_message":
+		if entry.hasPrecomputedTokens {
+			return []piContextMsg{{Role: "custom", hasPrecomputedTokens: true, precomputedTokens: entry.precomputedTokens}}
+		}
 		content := entry.Content
 		if piIsEmptyOrNullJSON(content) {
 			content = json.RawMessage(`[]`)
 		}
 		return []piContextMsg{{Role: "custom", Content: content}}
 	case "branch_summary":
-		if entry.Summary == "" {
+		if !entry.hasSummary && entry.Summary == "" {
 			return nil
+		}
+		if entry.hasPrecomputedTokens {
+			return []piContextMsg{{Role: "branchSummary", hasPrecomputedTokens: true, precomputedTokens: entry.precomputedTokens}}
 		}
 		return []piContextMsg{{Role: "branchSummary", Summary: entry.Summary}}
 	case "compaction":
 		summary := piContextMsg{Role: "compactionSummary", Summary: entry.Summary}
+		if entry.hasPrecomputedTokens {
+			summary.hasPrecomputedTokens = true
+			summary.precomputedTokens = entry.precomputedTokens
+		}
 		if entry.SystemMessage != nil {
 			return []piContextMsg{*entry.SystemMessage, summary}
 		}
@@ -429,6 +487,9 @@ func piHasCompactableMessages(entries []piProjectedEntry) bool {
 }
 
 func piEstimateTokens(msg piContextMsg) int {
+	if msg.hasPrecomputedTokens {
+		return msg.precomputedTokens
+	}
 	chars := 0
 	switch msg.Role {
 	case "system":
