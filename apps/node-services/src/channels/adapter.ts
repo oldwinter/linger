@@ -21,6 +21,13 @@ export interface ChannelCapabilities {
    * provider rate-limit (429) responses never permanently drop remaining parts.
    */
   readonly commitWatermarkAfterDelivery?: boolean;
+  /**
+   * When true, persist a Write-Ahead `inFlightIntent` into `outbound_progress`
+   * BEFORE every physical outbound POST so a crash mid-request or a failed
+   * post-send status write-back after an ambiguous 2xx response never causes
+   * a duplicate POST on restart or subsequent polls.
+   */
+  readonly persistInFlightIntentBeforeSend?: boolean;
 }
 
 export interface InboundChannelAttachment {
@@ -157,6 +164,7 @@ export type SendPreflight =
       readonly errorCode: string;
       readonly runtimeStatus?: ChannelRuntimeStatus;
       readonly cooldownSec?: number;
+      readonly cooldownUntil?: string;
     };
 
 export type SendOutcome =
@@ -192,7 +200,21 @@ export type SendOutcome =
       readonly errorCode: string;
       readonly runtimeStatus?: ChannelRuntimeStatus;
       readonly cooldownSec?: number;
+      readonly cooldownUntil?: string;
     };
+
+export type AdapterStatusWriteOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: "conflict" | "not_found" | "invalid" | "uncertain";
+      readonly status: number;
+    };
+
+export type AdapterStateReadResult =
+  | { readonly status: "ok"; readonly adapterState: Record<string, unknown> }
+  | { readonly status: "not_found" }
+  | { readonly status: "error" };
 
 export interface AdapterStatusUpdate {
   readonly runtimeStatus: ChannelRuntimeStatus;
@@ -203,6 +225,11 @@ export interface AdapterStatusUpdate {
   readonly preserveRuntimeStatus?: boolean;
   readonly errorCode?: string | null;
   readonly cooldownUntil?: string | null;
+  readonly conditionalRuntimeClear?: boolean;
+  readonly expectedRuntimeStatus?: ChannelRuntimeStatus;
+  readonly expectedRuntimeErrorCode?: string;
+  readonly expectedCooldownUntil?: string;
+  readonly expectedCooldownAbsent?: boolean;
   readonly adapterStatePatch?: Record<string, unknown>;
 }
 
@@ -214,6 +241,19 @@ export interface AdapterRunContext {
   onReaction?(reaction: InboundChannelReaction): Promise<boolean>;
   /** Returns false when TeamHub rejected or could not persist the status update. */
   onStatus(update: AdapterStatusUpdate): Promise<boolean | void>;
+  /**
+   * Optional detailed variant of `onStatus` that distinguishes definitive
+   * TeamHub rejections (409 CAS conflict, 404 not_found, 400 invalid) from
+   * uncertain transport/timeout/5xx failures where DB commit state is unknown.
+   */
+  onStatusDetailed?(
+    update: AdapterStatusUpdate,
+  ): Promise<AdapterStatusWriteOutcome>;
+  /**
+   * Optional authoritative read-back of this binding's persisted `adapter_state`
+   * from TeamHub to adjudicate uncertain state writes before mutating external UI.
+   */
+  readAdapterState?(signal?: AbortSignal): Promise<AdapterStateReadResult>;
   /** Redeems a one-time owner pairing code against TeamHub's write-once claim endpoint. */
   onClaimPairing?(input: PairingClaimInput): Promise<PairingClaimOutcome>;
   /** Handles a structured interactive card action (such as an inline button click) under CAS without falling through to chat. */

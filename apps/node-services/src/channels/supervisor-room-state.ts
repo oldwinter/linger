@@ -157,11 +157,22 @@ export function hydrateInitialRunnerRoomState(
           (rawQuestionDelivery.phase === "sent_question" &&
             rawQuestionDelivery.roomId === initialRoomState.roomId)))),
   );
+  const isResumablePartialQuestionWal = Boolean(
+    rawQuestionDelivery &&
+    rawQuestionDelivery.phase === "dispatching_question" &&
+    !rawQuestionDelivery.cardSent &&
+    !rawQuestionDelivery.ambiguousDelivery &&
+    rawQuestionDelivery.sentChunks > 0 &&
+    rawQuestionDelivery.resumePending === true &&
+    rawQuestionDelivery.nextState !== undefined &&
+    rawQuestionDelivery.nextPrompt !== undefined,
+  );
   const hydratedQuestionDelivery =
     rawQuestionDelivery && questionDeliveryMatchesCardOrTransition
       ? rawQuestionDelivery.phase === "dispatching_question" &&
         !rawQuestionDelivery.cardSent &&
-        !rawQuestionDelivery.ambiguousDelivery
+        !rawQuestionDelivery.ambiguousDelivery &&
+        !isResumablePartialQuestionWal
         ? { ...rawQuestionDelivery, uncertainRestart: true }
         : rawQuestionDelivery
       : undefined;
@@ -1115,6 +1126,59 @@ export function hasRecoverableSentQuestionWal(
 }
 
 /**
+ * Returns true when a partially-sent `dispatching_question` WAL explicitly
+ * recorded `resumePending: true` after a confirmed-not-sent failure (such as
+ * HTTP 429 or pre-send 503 on a suffix chunk/card) and can automatically
+ * resume sending ONLY the unsent remainder without Discord interaction replay.
+ */
+export function hasResumableDispatchingQuestionWal(
+  runner: OutboundRunnerState,
+): boolean {
+  const wal = runner.pendingQuestionDelivery;
+  return Boolean(
+    wal &&
+    wal.phase === "dispatching_question" &&
+    !wal.cardSent &&
+    !wal.ambiguousDelivery &&
+    !wal.uncertainRestart &&
+    wal.sentChunks > 0 &&
+    wal.resumePending === true &&
+    wal.nextState !== undefined &&
+    wal.nextPrompt !== undefined &&
+    hasUncommittedQuestionDelivery(runner),
+  );
+}
+
+/**
+ * Returns true when a zero-send `dispatching_question` WAL was proven not sent
+ * (`confirmedNotSent: true`) but its immediate DB cleanup failed transiently
+ * and needs background CAS cleanup.
+ */
+export function hasPendingZeroSendWalCleanup(
+  runner: OutboundRunnerState,
+): boolean {
+  const wal = runner.pendingQuestionDelivery;
+  return Boolean(
+    wal &&
+    wal.phase === "dispatching_question" &&
+    !wal.cardSent &&
+    !wal.ambiguousDelivery &&
+    wal.sentChunks === 0 &&
+    wal.confirmedNotSent === true,
+  );
+}
+
+export function hasRecoverableQuestionWal(
+  runner: OutboundRunnerState,
+): boolean {
+  return (
+    hasRecoverableSentQuestionWal(runner) ||
+    hasResumableDispatchingQuestionWal(runner) ||
+    hasPendingZeroSendWalCleanup(runner)
+  );
+}
+
+/**
  * Reports whether an inbound card callback targeting `probe` MUST be deferred
  * (never marked stale, never deleting inline buttons, never advancing offset)
  * because cold-start outbound replay or an unsettled card transition/dispatch
@@ -1358,6 +1422,21 @@ export function buildAdapterStatusReport(
       : update.cooldownUntil !== undefined
         ? { cooldown_until: update.cooldownUntil }
         : {}),
+    ...(update.conditionalRuntimeClear
+      ? { conditional_runtime_clear: true }
+      : {}),
+    ...(update.expectedRuntimeStatus
+      ? { expected_runtime_status: update.expectedRuntimeStatus }
+      : {}),
+    ...(update.expectedRuntimeErrorCode
+      ? { expected_runtime_error_code: update.expectedRuntimeErrorCode }
+      : {}),
+    ...(update.expectedCooldownUntil
+      ? { expected_cooldown_until: update.expectedCooldownUntil }
+      : {}),
+    ...(update.expectedCooldownAbsent
+      ? { expected_cooldown_absent: true }
+      : {}),
     ...(update.adapterStatePatch
       ? { adapter_state_patch: update.adapterStatePatch }
       : {}),

@@ -4,6 +4,9 @@ import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
 import type {
+  AdapterStateReadResult,
+  AdapterStatusUpdate,
+  AdapterStatusWriteOutcome,
   CardActionOutcome,
   CardCallbackDeferralProbe,
   ChannelAdapter,
@@ -26,9 +29,12 @@ import {
   isRateLimitErrorCode,
   syncRunnerRateLimitFromAdapterStatus,
 } from "./outbound-delivery-helpers.js";
+import { runConditionalAdapterStatusClear } from "./outbound-delivery-wal.js";
 import {
+  cleanupZeroSendQuestionWal,
   handlePendingCardReply,
   reconcilePendingQuestionDeliveryCommit,
+  resumePendingQuestionDelivery,
   type PendingCardReplyContext,
   type PendingCardReplyResult,
   type QuestionWalRecoveryResult,
@@ -50,7 +56,10 @@ import {
   checkCardActionTargetState,
   detectSupersededCardActionBlock,
   hasConfirmedRoomEpoch,
+  hasPendingZeroSendWalCleanup,
+  hasRecoverableQuestionWal,
   hasRecoverableSentQuestionWal,
+  hasResumableDispatchingQuestionWal,
   hydrateInitialRunnerRoomState,
   isPendingCardSuperseded,
   normalizeRoomEpoch,
@@ -74,6 +83,7 @@ import type {
   ChannelsTeamHubClient,
   EnabledBindingsSnapshot,
   InternalIMChannelBinding,
+  InternalIMChannelStatusReport,
 } from "./teamhub-client.js";
 
 const RECONCILE_POLL_MS = 60_000;
@@ -786,21 +796,11 @@ export class ChannelSupervisor {
               },
             },
           ),
-        onStatus: (update) => {
-          if (
-            this.#stopped ||
-            runner.controller.signal.aborted ||
-            this.#revokedBindings.has(runner.bindingId) ||
-            this.#runners.get(runner.bindingId) !== runner
-          ) {
-            return Promise.resolve(false);
-          }
-          syncRunnerRateLimitFromAdapterStatus(runner, update);
-          return this.#teamHub.reportStatus(
-            runner.bindingId,
-            buildAdapterStatusReport(update),
-          );
-        },
+        onStatus: (update) =>
+          this.#handleAdapterStatus(runner, update).then((res) => res.ok),
+        onStatusDetailed: (update) => this.#handleAdapterStatus(runner, update),
+        readAdapterState: (signal) =>
+          this.#readRunnerAdapterState(runner, signal),
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
@@ -826,6 +826,74 @@ export class ChannelSupervisor {
     (runner as { done: Promise<void> }).done = done;
     this.#runners.set(binding.id, runner);
     void this.#drainOutbound(runner);
+  }
+
+  async #reportAdapterStatusDetailed(
+    bindingId: string,
+    report: InternalIMChannelStatusReport,
+  ): Promise<AdapterStatusWriteOutcome> {
+    if (this.#teamHub.reportStatusDetailed) {
+      return this.#teamHub.reportStatusDetailed(bindingId, report);
+    }
+    const ok = await this.#teamHub.reportStatus(bindingId, report);
+    return ok ? { ok: true } : { ok: false, reason: "uncertain", status: 0 };
+  }
+
+  async #handleAdapterStatus(
+    runner: ActiveRunner,
+    update: AdapterStatusUpdate,
+  ): Promise<AdapterStatusWriteOutcome> {
+    if (
+      this.#stopped ||
+      runner.controller.signal.aborted ||
+      this.#revokedBindings.has(runner.bindingId) ||
+      this.#runners.get(runner.bindingId) !== runner
+    ) {
+      return { ok: false, reason: "not_found", status: 0 };
+    }
+    if (update.conditionalRuntimeClear) {
+      return runConditionalAdapterStatusClear(runner, update, {
+        teamHub: this.#teamHub,
+        buildReport: buildAdapterStatusReport,
+        reportDetailed: (bindingId, report) =>
+          this.#reportAdapterStatusDetailed(bindingId, report),
+      });
+    }
+    syncRunnerRateLimitFromAdapterStatus(runner, update);
+    return this.#reportAdapterStatusDetailed(
+      runner.bindingId,
+      buildAdapterStatusReport(update),
+    );
+  }
+
+  async #readRunnerAdapterState(
+    runner: ActiveRunner,
+    signal?: AbortSignal,
+  ): Promise<AdapterStateReadResult> {
+    if (
+      this.#stopped ||
+      runner.controller.signal.aborted ||
+      signal?.aborted ||
+      this.#revokedBindings.has(runner.bindingId) ||
+      this.#runners.get(runner.bindingId) !== runner
+    ) {
+      return { status: "not_found" };
+    }
+    const effectiveSig =
+      signal && signal !== runner.controller.signal
+        ? AbortSignal.any([runner.controller.signal, signal])
+        : runner.controller.signal;
+    const snapshot = this.#teamHub.listEnabledBindingsSnapshot
+      ? await this.#teamHub.listEnabledBindingsSnapshot(effectiveSig)
+      : await this.#teamHub
+          .listEnabledBindings(effectiveSig)
+          .then((bindings) => (bindings ? { bindings } : undefined));
+    if (!snapshot) return { status: "error" };
+    const current = snapshot.bindings.find(
+      (entry) => entry.id === runner.bindingId && entry.enabled,
+    );
+    if (!current) return { status: "not_found" };
+    return { status: "ok", adapterState: current.adapter_state };
   }
 
   #enqueueInbound(
@@ -900,7 +968,7 @@ export class ChannelSupervisor {
     probe: CardCallbackDeferralProbe,
   ): boolean {
     if (!shouldDeferRunnerCardCallback(runner, probe)) return false;
-    if (hasRecoverableSentQuestionWal(runner)) {
+    if (hasRecoverableQuestionWal(runner)) {
       this.#enqueueQuestionWalRecovery(runner);
     } else if (!runner.drainPromise) {
       void this.#drainOutbound(runner);
@@ -926,18 +994,20 @@ export class ChannelSupervisor {
   }
 
   #enqueueQuestionWalRecovery(runner: ActiveRunner): void {
-    if (!this.#isRunnerLive(runner) || !hasRecoverableSentQuestionWal(runner)) {
+    if (!this.#isRunnerLive(runner) || !hasRecoverableQuestionWal(runner)) {
       return;
     }
     const run = runner.inboundChain.then(async () => {
-      if (
-        !this.#isRunnerLive(runner) ||
-        !hasRecoverableSentQuestionWal(runner)
-      ) {
+      if (!this.#isRunnerLive(runner) || !hasRecoverableQuestionWal(runner)) {
         return;
       }
       const res = await this.#reconcilePendingQuestionDeliveryNow(runner);
-      if (res === "error" && hasRecoverableSentQuestionWal(runner)) {
+      if (
+        res === "error" &&
+        (hasRecoverableSentQuestionWal(runner) ||
+          hasPendingZeroSendWalCleanup(runner) ||
+          (!runner.retryTimer && hasResumableDispatchingQuestionWal(runner)))
+      ) {
         this.#scheduleRunnerRetry(runner, 250);
       }
     });
@@ -991,11 +1061,14 @@ export class ChannelSupervisor {
     if (!this.#isRunnerLive(runner, action.signal)) {
       return "error";
     }
-    if (hasRecoverableSentQuestionWal(runner)) {
+    if (hasRecoverableQuestionWal(runner)) {
       const walRecovery = await this.#reconcilePendingQuestionDeliveryNow(
         runner,
         action.signal,
       );
+      if (walRecovery === "deferred") {
+        return "error";
+      }
       if (walRecovery === "error") {
         return this.#isRunnerLive(runner, action.signal) ? "deferred" : "error";
       }
@@ -1162,6 +1235,9 @@ export class ChannelSupervisor {
       onBindingRevoked: (id) => {
         void this.revokeBinding(id, "teamhub_revoked");
       },
+      scheduleRetry: (delayMs) => {
+        this.#scheduleRunnerRetry(runner, delayMs);
+      },
     };
   }
 
@@ -1170,10 +1246,17 @@ export class ChannelSupervisor {
     callSignal?: AbortSignal,
   ): Promise<QuestionWalRecoveryResult> {
     const prevPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
+    const ctx = this.#pendingCardReplyContext(runner);
     try {
+      if (hasPendingZeroSendWalCleanup(runner)) {
+        return await cleanupZeroSendQuestionWal(runner, ctx, callSignal);
+      }
+      if (hasResumableDispatchingQuestionWal(runner)) {
+        return await resumePendingQuestionDelivery(runner, ctx, callSignal);
+      }
       return await reconcilePendingQuestionDeliveryCommit(
         runner,
-        this.#pendingCardReplyContext(runner),
+        ctx,
         undefined,
         callSignal,
       );
@@ -1225,7 +1308,10 @@ export class ChannelSupervisor {
       );
     } finally {
       this.#finalizeRoomEpochAfterCardReply(runner, prevPersistedRoom);
-      if (hasRecoverableSentQuestionWal(runner)) {
+      if (
+        hasRecoverableSentQuestionWal(runner) ||
+        hasPendingZeroSendWalCleanup(runner)
+      ) {
         this.#scheduleRunnerRetry(runner, 250);
       }
     }

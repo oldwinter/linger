@@ -357,14 +357,79 @@ WHERE binding_id = sqlc.arg(binding_id)::text;
 
 -- name: UpdateIMChannelRuntimeState :execrows
 UPDATE im_channel_bindings
-SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
+SET runtime_status = CASE
+        WHEN sqlc.narg(runtime_status)::text IS NOT NULL
+         AND (
+             NOT sqlc.arg(conditional_runtime_clear)::boolean
+             OR (
+                 (sqlc.narg(expected_runtime_status)::text IS NULL
+                     OR runtime_status = sqlc.narg(expected_runtime_status)::text)
+                 AND (sqlc.narg(expected_runtime_error_code)::text IS NULL
+                     OR COALESCE(runtime_error_code, '') = sqlc.narg(expected_runtime_error_code)::text)
+                 AND (
+                     (NOT sqlc.arg(expected_cooldown_absent)::boolean
+                         AND sqlc.narg(expected_cooldown_until)::timestamptz IS NULL)
+                     OR (sqlc.arg(expected_cooldown_absent)::boolean
+                         AND cooldown_until IS NULL
+                         AND (sqlc.narg(expected_runtime_status)::text IS NOT NULL OR runtime_status <> 'cooldown'))
+                     OR (sqlc.narg(expected_cooldown_until)::timestamptz IS NOT NULL
+                         AND cooldown_until IS NOT NULL
+                         AND cooldown_until = sqlc.narg(expected_cooldown_until)::timestamptz)
+                 )
+             )
+         )
+        THEN sqlc.narg(runtime_status)::text
+        ELSE runtime_status
+    END,
     runtime_error_code = CASE
-        WHEN sqlc.arg(set_runtime_error_code)::boolean THEN sqlc.narg(runtime_error_code)::text
+        WHEN sqlc.arg(set_runtime_error_code)::boolean
+         AND (
+             NOT sqlc.arg(conditional_runtime_clear)::boolean
+             OR (
+                 (sqlc.narg(expected_runtime_status)::text IS NULL
+                     OR runtime_status = sqlc.narg(expected_runtime_status)::text)
+                 AND (sqlc.narg(expected_runtime_error_code)::text IS NULL
+                     OR COALESCE(runtime_error_code, '') = sqlc.narg(expected_runtime_error_code)::text)
+                 AND (
+                     (NOT sqlc.arg(expected_cooldown_absent)::boolean
+                         AND sqlc.narg(expected_cooldown_until)::timestamptz IS NULL)
+                     OR (sqlc.arg(expected_cooldown_absent)::boolean
+                         AND cooldown_until IS NULL
+                         AND (sqlc.narg(expected_runtime_status)::text IS NOT NULL OR runtime_status <> 'cooldown'))
+                     OR (sqlc.narg(expected_cooldown_until)::timestamptz IS NOT NULL
+                         AND cooldown_until IS NOT NULL
+                         AND cooldown_until = sqlc.narg(expected_cooldown_until)::timestamptz)
+                 )
+             )
+         )
+        THEN sqlc.narg(runtime_error_code)::text
         ELSE runtime_error_code
     END,
     cooldown_until = CASE
-        WHEN sqlc.arg(clear_cooldown)::boolean THEN NULL
-        WHEN sqlc.narg(cooldown_until)::timestamptz IS NOT NULL THEN sqlc.narg(cooldown_until)::timestamptz
+        WHEN (
+             NOT sqlc.arg(conditional_runtime_clear)::boolean
+             OR (
+                 (sqlc.narg(expected_runtime_status)::text IS NULL
+                     OR runtime_status = sqlc.narg(expected_runtime_status)::text)
+                 AND (sqlc.narg(expected_runtime_error_code)::text IS NULL
+                     OR COALESCE(runtime_error_code, '') = sqlc.narg(expected_runtime_error_code)::text)
+                 AND (
+                     (NOT sqlc.arg(expected_cooldown_absent)::boolean
+                         AND sqlc.narg(expected_cooldown_until)::timestamptz IS NULL)
+                     OR (sqlc.arg(expected_cooldown_absent)::boolean
+                         AND cooldown_until IS NULL
+                         AND (sqlc.narg(expected_runtime_status)::text IS NOT NULL OR runtime_status <> 'cooldown'))
+                     OR (sqlc.narg(expected_cooldown_until)::timestamptz IS NOT NULL
+                         AND cooldown_until IS NOT NULL
+                         AND cooldown_until = sqlc.narg(expected_cooldown_until)::timestamptz)
+                 )
+             )
+        )
+        THEN CASE
+            WHEN sqlc.arg(clear_cooldown)::boolean THEN NULL
+            WHEN sqlc.narg(cooldown_until)::timestamptz IS NOT NULL THEN sqlc.narg(cooldown_until)::timestamptz
+            ELSE cooldown_until
+        END
         ELSE cooldown_until
     END,
     adapter_state_json = CASE

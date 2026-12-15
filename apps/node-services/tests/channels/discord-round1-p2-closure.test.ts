@@ -530,6 +530,20 @@ describe("PR #1603 Codex Round 1 Closure — P2-1 through P2-6", () => {
     );
     expect(firstTry).toBe(false);
     expect(reportsA[0]).toMatchObject({
+      adapter_state_patch: {
+        outbound_progress: {
+          inFlightIntent: {
+            stage: "chunk",
+            index: 0,
+            messageId: "msg_p2_6_1",
+            roomId: "room_p2_6",
+            roomSeq: 1,
+            roomEpoch: 1,
+          },
+        },
+      },
+    });
+    expect(reportsA.at(-1)).toMatchObject({
       runtime_status: "cooldown",
       runtime_error_code: "DISCORD_RATE_LIMITED",
     });

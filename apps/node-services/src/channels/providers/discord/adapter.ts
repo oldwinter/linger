@@ -297,6 +297,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         errorCode: "DISCORD_RATE_LIMITED",
         runtimeStatus: "cooldown",
         cooldownSec: Math.ceil(remainingCooldown / 1000),
+        cooldownUntil: new Date(this.#cooldownUntilMs).toISOString(),
       };
     }
     if (!this.#remoteUserId) {
@@ -385,12 +386,27 @@ export class DiscordBotAdapter implements ChannelAdapter {
           if (botUserId) this.#botId = botUserId;
           this.#fatalErrorCode = undefined;
           this.#fatalRuntimeStatus = undefined;
-          if (this.#cooldownUntilMs <= this.#nowMs()) {
-            await ctx.onStatus({
+          const capturedRateLimitGen = this.#rateLimitGeneration;
+          const capturedCooldownUntilMs = this.#cooldownUntilMs;
+          if (capturedCooldownUntilMs <= this.#nowMs()) {
+            const saved = await ctx.onStatus({
               runtimeStatus: "connected",
               errorCode: null,
               cooldownUntil: null,
+              conditionalRuntimeClear: true,
+              ...(capturedCooldownUntilMs > 0
+                ? {
+                    expectedRuntimeStatus: "cooldown" as const,
+                    expectedRuntimeErrorCode: "DISCORD_RATE_LIMITED",
+                    expectedCooldownUntil: new Date(
+                      capturedCooldownUntilMs,
+                    ).toISOString(),
+                  }
+                : { expectedCooldownAbsent: true }),
             });
+            if (saved !== false) {
+              this.#clearCooldownIfUnchanged(capturedRateLimitGen);
+            }
           }
         },
         onDispatch: (eventType, data) => {
@@ -926,12 +942,8 @@ export class DiscordBotAdapter implements ChannelAdapter {
     logEvent: string,
     signal?: AbortSignal,
   ): SendOutcome {
-    if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {
-      return { ok: false, retryable: false, errorCode: "AIRGAP_BLOCKED" };
-    }
-    if (err instanceof DiscordRequestAbortedError || signal?.aborted) {
-      return { ok: false, retryable: false, errorCode: "CHANNEL_ABORTED" };
-    }
+    // Non-idempotent 2xx body-read / size-limit / parse / missing-id failures
+    // MUST classify as ambiguousDelivery even if airgap or abort fired after 2xx.
     if (err instanceof DiscordAmbiguousDeliveryError) {
       this.#logger.log("warn", logEvent, {
         binding_id: this.#bindingId,
@@ -946,6 +958,30 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ambiguousDelivery: true,
         errorCode: "DISCORD_AMBIGUOUS_DELIVERY",
         runtimeStatus: "error",
+      };
+    }
+    if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: false,
+        errorCode: "AIRGAP_BLOCKED",
+      };
+    }
+    if (err instanceof DiscordRequestAbortedError) {
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: err.confirmedNotSent,
+        errorCode: "CHANNEL_ABORTED",
+      };
+    }
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: false,
+        errorCode: "CHANNEL_ABORTED",
       };
     }
     if (err instanceof DiscordApiError) {
@@ -972,6 +1008,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           errorCode: "DISCORD_RATE_LIMITED",
           runtimeStatus: "cooldown",
           cooldownSec: retrySec,
+          cooldownUntil: new Date(this.#cooldownUntilMs).toISOString(),
         };
       }
       if (

@@ -239,8 +239,40 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 		}
 	}
 
-	if arg.RuntimeStatus.Valid {
-		b.RuntimeStatus = arg.RuntimeStatus.String
+	applyRuntimeFields := true
+	if arg.ConditionalRuntimeClear {
+		if arg.ExpectedRuntimeStatus.Valid && b.RuntimeStatus != arg.ExpectedRuntimeStatus.String {
+			applyRuntimeFields = false
+		}
+		curErrCode := ""
+		if b.RuntimeErrorCode.Valid {
+			curErrCode = b.RuntimeErrorCode.String
+		}
+		if arg.ExpectedRuntimeErrorCode.Valid && curErrCode != arg.ExpectedRuntimeErrorCode.String {
+			applyRuntimeFields = false
+		}
+		if arg.ExpectedCooldownAbsent {
+			if b.CooldownUntil.Valid || (!arg.ExpectedRuntimeStatus.Valid && b.RuntimeStatus == "cooldown") {
+				applyRuntimeFields = false
+			}
+		} else if arg.ExpectedCooldownUntil.Valid {
+			if !b.CooldownUntil.Valid || !b.CooldownUntil.Time.UTC().Truncate(time.Microsecond).Equal(arg.ExpectedCooldownUntil.Time.UTC().Truncate(time.Microsecond)) {
+				applyRuntimeFields = false
+			}
+		}
+	}
+	if applyRuntimeFields {
+		if arg.RuntimeStatus.Valid {
+			b.RuntimeStatus = arg.RuntimeStatus.String
+		}
+		if arg.SetRuntimeErrorCode {
+			b.RuntimeErrorCode = arg.RuntimeErrorCode
+		}
+		if arg.ClearCooldown {
+			b.CooldownUntil = pgtype.Timestamptz{}
+		} else if arg.CooldownUntil.Valid {
+			b.CooldownUntil = arg.CooldownUntil
+		}
 	}
 	if roomSwitched {
 		baseState := decodeObjectJSON(b.AdapterStateJson)

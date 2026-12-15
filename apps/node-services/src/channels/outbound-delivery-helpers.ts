@@ -41,6 +41,15 @@ export interface AmbiguousOutboundStep {
   readonly errorCode: string;
 }
 
+export interface OutboundInFlightIntent {
+  readonly stage: AmbiguousOutboundStage;
+  readonly index: number;
+  readonly messageId?: string;
+  readonly roomId: string;
+  readonly roomSeq: number;
+  readonly roomEpoch?: number;
+}
+
 export interface OutboundEventProgress {
   readonly roomId: string;
   readonly roomSeq: number;
@@ -51,7 +60,14 @@ export interface OutboundEventProgress {
   readonly cardStatePatch?: Record<string, unknown>;
   readonly sentHtmlAttachments: number;
   readonly sentDocuments: number;
+  readonly inFlightIntent?: OutboundInFlightIntent;
   readonly ambiguousDelivery?: AmbiguousOutboundStep;
+  /**
+   * In-memory only (never serialized): true when `ambiguousDelivery` has been
+   * recorded locally after a 2xx missing-id/read-failure or hydrated intent
+   * crash, and TeamHub status write-back still needs confirmation.
+   */
+  readonly ambiguousPersistPending?: boolean;
 }
 
 const VALID_AMBIGUOUS_STAGES = new Set<string>([
@@ -83,16 +99,142 @@ function parseAmbiguousOutboundStep(
   return { stage, index, errorCode };
 }
 
+function parseOutboundInFlightIntent(
+  raw: unknown,
+): OutboundInFlightIntent | undefined {
+  if (!isRecord(raw)) return undefined;
+  const stage =
+    typeof raw.stage === "string" && VALID_AMBIGUOUS_STAGES.has(raw.stage)
+      ? (raw.stage as AmbiguousOutboundStage)
+      : undefined;
+  const index =
+    typeof raw.index === "number" &&
+    Number.isInteger(raw.index) &&
+    raw.index >= 0
+      ? raw.index
+      : undefined;
+  const roomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
+  const roomSeq =
+    typeof raw.roomSeq === "number" &&
+    Number.isSafeInteger(raw.roomSeq) &&
+    raw.roomSeq >= 1
+      ? raw.roomSeq
+      : undefined;
+  const messageId =
+    typeof raw.messageId === "string" && raw.messageId.trim()
+      ? raw.messageId.trim()
+      : undefined;
+  const roomEpoch =
+    typeof raw.roomEpoch === "number" &&
+    Number.isSafeInteger(raw.roomEpoch) &&
+    raw.roomEpoch >= 0
+      ? raw.roomEpoch
+      : undefined;
+  if (!stage || index === undefined || !roomId || roomSeq === undefined) {
+    return undefined;
+  }
+  return {
+    stage,
+    index,
+    ...(messageId ? { messageId } : {}),
+    roomId,
+    roomSeq,
+    ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+  };
+}
+
+export function withInFlightOutboundProgress(
+  progress: OutboundEventProgress,
+  intent: OutboundInFlightIntent,
+): OutboundEventProgress {
+  const next: OutboundEventProgress = {
+    roomId: progress.roomId,
+    roomSeq: progress.roomSeq,
+    sentChunks: progress.sentChunks,
+    cardSent: progress.cardSent,
+    cardPersisted: progress.cardPersisted,
+    ...(progress.cardPromptedAtMs !== undefined
+      ? { cardPromptedAtMs: progress.cardPromptedAtMs }
+      : {}),
+    ...(progress.cardStatePatch
+      ? { cardStatePatch: progress.cardStatePatch }
+      : {}),
+    sentHtmlAttachments: progress.sentHtmlAttachments,
+    sentDocuments: progress.sentDocuments,
+    inFlightIntent: intent,
+    ...(progress.ambiguousDelivery
+      ? { ambiguousDelivery: progress.ambiguousDelivery }
+      : {}),
+  };
+  return next;
+}
+
+export function clearInFlightOutboundProgress(
+  progress: OutboundEventProgress,
+): OutboundEventProgress {
+  if (!progress.inFlightIntent) return progress;
+  return {
+    roomId: progress.roomId,
+    roomSeq: progress.roomSeq,
+    sentChunks: progress.sentChunks,
+    cardSent: progress.cardSent,
+    cardPersisted: progress.cardPersisted,
+    ...(progress.cardPromptedAtMs !== undefined
+      ? { cardPromptedAtMs: progress.cardPromptedAtMs }
+      : {}),
+    ...(progress.cardStatePatch
+      ? { cardStatePatch: progress.cardStatePatch }
+      : {}),
+    sentHtmlAttachments: progress.sentHtmlAttachments,
+    sentDocuments: progress.sentDocuments,
+    ...(progress.ambiguousDelivery
+      ? { ambiguousDelivery: progress.ambiguousDelivery }
+      : {}),
+    ...(progress.ambiguousPersistPending
+      ? { ambiguousPersistPending: true }
+      : {}),
+  };
+}
+
+export function serializeOutboundEventProgress(
+  progress: OutboundEventProgress,
+): Record<string, unknown> {
+  return {
+    roomId: progress.roomId,
+    roomSeq: progress.roomSeq,
+    sentChunks: progress.sentChunks,
+    cardSent: progress.cardSent,
+    cardPersisted: progress.cardPersisted,
+    ...(progress.cardPromptedAtMs !== undefined
+      ? { cardPromptedAtMs: progress.cardPromptedAtMs }
+      : {}),
+    ...(progress.cardStatePatch
+      ? { cardStatePatch: progress.cardStatePatch }
+      : {}),
+    sentHtmlAttachments: progress.sentHtmlAttachments,
+    sentDocuments: progress.sentDocuments,
+    ...(progress.inFlightIntent
+      ? { inFlightIntent: progress.inFlightIntent }
+      : {}),
+    ...(progress.ambiguousDelivery
+      ? { ambiguousDelivery: progress.ambiguousDelivery }
+      : {}),
+  };
+}
+
 export function withAmbiguousOutboundProgress(
   progress: OutboundEventProgress | undefined,
   stage: AmbiguousOutboundStage,
   index: number,
   errorCode: string,
+  ambiguousPersistPending = true,
 ): OutboundEventProgress | undefined {
   if (!progress) return undefined;
+  const cleaned = clearInFlightOutboundProgress(progress);
   return {
-    ...progress,
+    ...cleaned,
     ambiguousDelivery: { stage, index, errorCode },
+    ...(ambiguousPersistPending ? { ambiguousPersistPending: true } : {}),
   };
 }
 
@@ -118,6 +260,7 @@ export function parseOutboundEventProgress(
     typeof raw.sentHtmlAttachments === "number" ? raw.sentHtmlAttachments : 0;
   const sentDocuments =
     typeof raw.sentDocuments === "number" ? raw.sentDocuments : 0;
+  const inFlightIntent = parseOutboundInFlightIntent(raw.inFlightIntent);
   const ambiguousDelivery = parseAmbiguousOutboundStep(raw.ambiguousDelivery);
   if (
     !roomId ||
@@ -142,6 +285,7 @@ export function parseOutboundEventProgress(
     ...(cardStatePatch ? { cardStatePatch } : {}),
     sentHtmlAttachments,
     sentDocuments,
+    ...(inFlightIntent ? { inFlightIntent } : {}),
     ...(ambiguousDelivery ? { ambiguousDelivery } : {}),
   };
 }
@@ -181,17 +325,25 @@ export interface OutboundRunnerState {
 export interface CapturedRateLimitSnapshot {
   readonly runnerGen: number;
   readonly adapterGen: number | undefined;
+  readonly code: string | undefined;
+  readonly cooldownUntil: string | undefined;
 }
 
 export interface ConditionalRateLimitClearResult {
   readonly shouldClear: boolean;
   readonly capturedCode: string | undefined;
+  readonly capturedCooldownUntil: string | undefined;
   readonly capturedRunnerGen: number;
   readonly capturedAdapterGen: number | undefined;
   readonly fields: {
     readonly runtime_status?: "connected";
     readonly clear_error_code?: true;
     readonly clear_cooldown?: true;
+    readonly conditional_runtime_clear?: true;
+    readonly expected_runtime_status?: "cooldown";
+    readonly expected_runtime_error_code?: string;
+    readonly expected_cooldown_until?: string;
+    readonly expected_cooldown_absent?: true;
   };
 }
 
@@ -201,7 +353,24 @@ export function captureOutboundRateLimitSnapshot(
   return {
     runnerGen: runner.outboundRateLimitGeneration ?? 0,
     adapterGen: runner.adapter.getRateLimitGeneration?.(),
+    code: runner.activeOutboundRateLimitErrorCode,
+    cooldownUntil: runner.activeOutboundRateLimitCooldownUntil,
   };
+}
+
+export function resolveFailureCooldownUntil(
+  failure: Pick<OutboundSendFailure, "cooldownUntil" | "cooldownSec">,
+): string | undefined {
+  if (
+    typeof failure.cooldownUntil === "string" &&
+    failure.cooldownUntil.trim()
+  ) {
+    return failure.cooldownUntil.trim();
+  }
+  if (failure.cooldownSec && failure.cooldownSec > 0) {
+    return new Date(Date.now() + failure.cooldownSec * 1000).toISOString();
+  }
+  return undefined;
 }
 
 function bumpRunnerRateLimitGeneration(runner: OutboundRunnerState): void {
@@ -252,24 +421,26 @@ export function recordRunnerSendFailureRateLimitState(
   runner: OutboundRunnerState,
   failure: Pick<
     OutboundSendFailure,
-    "runtimeStatus" | "errorCode" | "cooldownSec"
+    "runtimeStatus" | "errorCode" | "cooldownSec" | "cooldownUntil"
   >,
-): void {
+  canonicalCooldownUntil?: string,
+): string | undefined {
   if (
     failure.runtimeStatus === "cooldown" &&
     isRateLimitErrorCode(failure.errorCode)
   ) {
+    const resolvedUntil =
+      canonicalCooldownUntil ?? resolveFailureCooldownUntil(failure);
     runner.activeOutboundRateLimitErrorCode = failure.errorCode;
-    runner.activeOutboundRateLimitCooldownUntil =
-      failure.cooldownSec && failure.cooldownSec > 0
-        ? new Date(Date.now() + failure.cooldownSec * 1000).toISOString()
-        : undefined;
+    runner.activeOutboundRateLimitCooldownUntil = resolvedUntil;
     bumpRunnerRateLimitGeneration(runner);
+    return resolvedUntil;
   } else if (failure.runtimeStatus !== undefined) {
     runner.activeOutboundRateLimitErrorCode = undefined;
     runner.activeOutboundRateLimitCooldownUntil = undefined;
     bumpRunnerRateLimitGeneration(runner);
   }
+  return undefined;
 }
 
 export function resolveConditionalRateLimitClearFields(
@@ -282,7 +453,12 @@ export function resolveConditionalRateLimitClearFields(
   const currentAdapterGen = runner.adapter.getRateLimitGeneration?.();
   const capturedRunnerGen = captured ? captured.runnerGen : currentRunnerGen;
   const capturedAdapterGen = captured ? captured.adapterGen : currentAdapterGen;
-  const capturedCode = runner.activeOutboundRateLimitErrorCode;
+  const capturedCode = captured
+    ? captured.code
+    : runner.activeOutboundRateLimitErrorCode;
+  const capturedCooldownUntil = captured
+    ? captured.cooldownUntil
+    : runner.activeOutboundRateLimitCooldownUntil;
   if (
     !sentAnyOutbound ||
     !capturedCode ||
@@ -295,6 +471,7 @@ export function resolveConditionalRateLimitClearFields(
     return {
       shouldClear: false,
       capturedCode: undefined,
+      capturedCooldownUntil: undefined,
       capturedRunnerGen,
       capturedAdapterGen,
       fields: {},
@@ -303,12 +480,19 @@ export function resolveConditionalRateLimitClearFields(
   return {
     shouldClear: true,
     capturedCode,
+    capturedCooldownUntil,
     capturedRunnerGen,
     capturedAdapterGen,
     fields: {
       runtime_status: "connected",
       clear_error_code: true,
       clear_cooldown: true,
+      conditional_runtime_clear: true,
+      expected_runtime_status: "cooldown",
+      expected_runtime_error_code: capturedCode,
+      ...(capturedCooldownUntil
+        ? { expected_cooldown_until: capturedCooldownUntil }
+        : { expected_cooldown_absent: true }),
     },
   };
 }
@@ -317,7 +501,8 @@ export function resolveConditionalRateLimitClearFields(
  * Applies local rate-limit state clearing ONLY if neither runner nor adapter
  * generation advanced while the status report was in flight. If a newer
  * concurrent 429 landed during the clear report, re-asserts the newer cooldown
- * to TeamHub so an out-of-order clear cannot leave TeamHub unstamped.
+ * to TeamHub so an out-of-order clear cannot leave TeamHub unstamped even on
+ * older servers without conditional_runtime_clear.
  */
 export async function commitConditionalRateLimitClear(
   runner: OutboundRunnerState,
@@ -329,7 +514,7 @@ export async function commitConditionalRateLimitClear(
     readonly expected_outbound_room_epoch?: number;
   },
 ): Promise<void> {
-  if (!clearResult.shouldClear || !clearResult.capturedCode) {
+  if (!clearResult.shouldClear) {
     return;
   }
   const currentRunnerGen = runner.outboundRateLimitGeneration ?? 0;
@@ -340,16 +525,22 @@ export async function commitConditionalRateLimitClear(
       currentAdapterGen === clearResult.capturedAdapterGen);
   if (
     genUnchanged &&
+    clearResult.capturedCode &&
     runner.activeOutboundRateLimitErrorCode === clearResult.capturedCode
   ) {
     runner.activeOutboundRateLimitErrorCode = undefined;
     runner.activeOutboundRateLimitCooldownUntil = undefined;
+    bumpRunnerRateLimitGeneration(runner);
     return;
   }
   const newerCode = runner.activeOutboundRateLimitErrorCode;
   if (!genUnchanged && newerCode && isRateLimitErrorCode(newerCode)) {
     const cooldownUntil = runner.activeOutboundRateLimitCooldownUntil;
+    const adapterStillCoolingDown = Boolean(
+      runner.adapter.canSend && !runner.adapter.canSend().ok,
+    );
     const stillActive =
+      adapterStillCoolingDown ||
       !cooldownUntil ||
       !Number.isFinite(Date.parse(cooldownUntil)) ||
       Date.parse(cooldownUntil) > Date.now();
@@ -453,6 +644,7 @@ export interface OutboundSendFailure {
   readonly errorCode: string;
   readonly runtimeStatus?: ChannelRuntimeStatus;
   readonly cooldownSec?: number;
+  readonly cooldownUntil?: string;
   readonly ambiguousDelivery?: boolean;
   readonly confirmedNotSent?: boolean;
 }
@@ -463,7 +655,10 @@ export function isAmbiguousDeliveryOutcome(
   if (outcome.ambiguousDelivery !== undefined) {
     return outcome.ambiguousDelivery;
   }
-  return outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY";
+  return (
+    outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
+    outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY"
+  );
 }
 
 export function isConfirmedNotSentOutcome(
@@ -498,6 +693,7 @@ export function isConfirmedNotSentOutcome(
 export interface DocumentDeliveryResult {
   readonly delivered: boolean;
   readonly aborted?: boolean;
+  readonly confirmedNotSent?: boolean;
   readonly adapterStatePatch?: Record<string, unknown>;
   readonly fatalFailure?: OutboundSendFailure;
 }
@@ -528,6 +724,7 @@ export function isPermanentSendRejection(
     outcome.errorCode === "DISCORD_FORBIDDEN" ||
     outcome.errorCode === "DISCORD_RATE_LIMITED" ||
     outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
+    outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
     outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
     outcome.errorCode === "DISCORD_GATEWAY_FATAL"
@@ -619,6 +816,7 @@ export function shouldPauseOnSendFailure(
     outcome.errorCode === "DISCORD_FORBIDDEN" ||
     outcome.errorCode === "DISCORD_RATE_LIMITED" ||
     outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
+    outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
     outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
     outcome.errorCode === "DISCORD_GATEWAY_FATAL"
@@ -740,10 +938,11 @@ export function resolveAtomicCardWrite(
   return {};
 }
 
-function abortedSendOutcome(): SendOutcome {
+function abortedSendOutcome(confirmedNotSent = false): SendOutcome {
   return {
     ok: false,
     retryable: false,
+    confirmedNotSent,
     errorCode: isNodeAirgapBlockingOutbound()
       ? "AIRGAP_BLOCKED"
       : "CHANNEL_ABORTED",
@@ -760,18 +959,15 @@ export async function reportSendFailure(
     readonly expected_outbound_room_id?: string;
     readonly expected_outbound_room_epoch?: number;
   },
-): Promise<void> {
-  await ctx.teamHub.reportStatus(bindingId, {
+  canonicalCooldownUntil?: string,
+): Promise<boolean> {
+  const cooldownUntil =
+    canonicalCooldownUntil ?? resolveFailureCooldownUntil(failure);
+  return ctx.teamHub.reportStatus(bindingId, {
     ...roomCas,
     ...(failure.runtimeStatus ? { runtime_status: failure.runtimeStatus } : {}),
     runtime_error_code: failure.errorCode,
-    ...(failure.cooldownSec
-      ? {
-          cooldown_until: new Date(
-            Date.now() + failure.cooldownSec * 1000,
-          ).toISOString(),
-        }
-      : {}),
+    ...(cooldownUntil ? { cooldown_until: cooldownUntil } : {}),
     ...(adapterStatePatch ? { adapter_state_patch: adapterStatePatch } : {}),
   });
 }
@@ -925,7 +1121,7 @@ export async function sendTextWithRetry(
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
     if (!(await verifyBeforePhysicalAttempt(runner, auth))) {
-      return abortedSendOutcome();
+      return abortedSendOutcome(attempt === 0);
     }
     last = await runner.adapter.sendText(payload);
     if (last.ok || !last.retryable) {
@@ -963,7 +1159,7 @@ export async function sendCardWithRetry(
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
     if (!(await verifyBeforePhysicalAttempt(runner, auth, payload.signal))) {
-      return abortedSendOutcome();
+      return abortedSendOutcome(attempt === 0);
     }
     last = await runner.adapter.sendCard(payload);
     if (last.ok || !last.retryable) {
@@ -999,7 +1195,7 @@ export async function sendMediaWithRetry(
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
     if (!(await verifyBeforePhysicalAttempt(runner, auth, payload.signal))) {
-      return abortedSendOutcome();
+      return abortedSendOutcome(attempt === 0);
     }
     last = await runner.adapter.sendMedia(payload);
     if (last.ok || !last.retryable) {
@@ -1018,6 +1214,7 @@ export async function deliverDocument(
   fallbackMediaType: string | undefined,
   roomSeq: number,
   teamHubMessageId: string | undefined,
+  beforeMediaSend?: () => Promise<boolean>,
 ): Promise<DocumentDeliveryResult> {
   if (!(await verifyRunnerAuthorized(runner, ctx, eventRoomId))) {
     return { delivered: false, aborted: true };
@@ -1052,6 +1249,10 @@ export async function deliverDocument(
   );
   const mediaType = rawMediaType || (markdown ? "text/markdown" : undefined);
 
+  if (beforeMediaSend && !(await beforeMediaSend())) {
+    return { delivered: false, aborted: true };
+  }
+
   const outcome = await sendMediaWithRetry(
     runner,
     {
@@ -1069,7 +1270,11 @@ export async function deliverDocument(
   }
   if (!outcome.ok) {
     if (isAbortedSendOutcome(outcome)) {
-      return { delivered: false, aborted: true };
+      return {
+        delivered: false,
+        aborted: true,
+        confirmedNotSent: isConfirmedNotSentOutcome(outcome),
+      };
     }
     ctx.logger.log("warn", "channels.outbound_document_send_failed", {
       binding_id: runner.bindingId,

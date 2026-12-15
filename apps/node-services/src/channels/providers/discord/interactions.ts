@@ -1,4 +1,3 @@
-import { isRecord } from "@linger/service-kit";
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 
 import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
@@ -28,6 +27,17 @@ import {
   type ParsedDiscordCustomId,
 } from "./cards.js";
 import {
+  parsePersistedCheckboxUiSync,
+  reconcilePendingCheckboxSync,
+  resolveFailedCheckboxCommit,
+  serializeCheckboxUiSync,
+  writeAdapterStatusDetailed,
+  type CheckboxSyncHost,
+  type PersistedCheckboxUiSync,
+  type StrictComponentPatchResult,
+  type TrackedDiscordCardState,
+} from "./checkbox-sync.js";
+import {
   DISCORD_CHANNEL_TYPE_DM,
   DISCORD_INTERACTION_ACK_DEADLINE_MS,
   DISCORD_INTERACTION_MAX_ACK_DEADLINE_MS,
@@ -42,22 +52,7 @@ import {
 } from "./rest.js";
 import { constantTimeStringEqual } from "../../reaction-approval-lingerx.js";
 
-interface PersistedCheckboxUiSync {
-  readonly tag: string;
-  readonly decisionId: string;
-  readonly version: number;
-  readonly stepIndex: number;
-  readonly messageId: string;
-  readonly confirmedCheckboxes: readonly number[];
-  readonly targetCheckboxes: readonly number[];
-}
-
-interface TrackedDiscordCard {
-  readonly state: PendingCardState;
-  readonly messageId: string | undefined;
-  readonly selectedCheckboxes: Set<number>;
-  uiSyncPending: boolean;
-}
+type TrackedDiscordCard = TrackedDiscordCardState;
 
 export interface PreparedDiscordInteraction {
   readonly ix: DiscordInteraction;
@@ -68,70 +63,11 @@ export interface PreparedDiscordInteraction {
   readonly receivedAtMs: number;
 }
 
-type StrictComponentPatchResult =
-  | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly confirmedUnchanged: boolean;
-      readonly rateLimited: boolean;
-    };
-
 const MAX_HANDLED_DISCORD_CARD_STEPS = 200;
 const INTERACTION_TYPE_MESSAGE_COMPONENT = 3;
 const INTERACTION_CALLBACK_CHANNEL_MESSAGE = 4;
 const INTERACTION_CALLBACK_DEFERRED_UPDATE = 6;
 const DISCORD_FLAG_EPHEMERAL = 1 << 6;
-
-function parseIndexList(raw: unknown): number[] {
-  if (!Array.isArray(raw)) return [];
-  const unique = new Set<number>();
-  for (const item of raw) {
-    if (typeof item === "number" && Number.isInteger(item) && item >= 0) {
-      unique.add(item);
-    }
-  }
-  return [...unique].sort((a, b) => a - b);
-}
-
-function parsePersistedCheckboxUiSync(
-  raw: unknown,
-): PersistedCheckboxUiSync | undefined {
-  if (!isRecord(raw)) return undefined;
-  const tag = typeof raw.tag === "string" ? raw.tag.trim() : "";
-  const decisionId =
-    typeof raw.decisionId === "string" ? raw.decisionId.trim() : "";
-  const version =
-    typeof raw.version === "number" &&
-    Number.isInteger(raw.version) &&
-    raw.version >= 1
-      ? raw.version
-      : undefined;
-  const stepIndex =
-    typeof raw.stepIndex === "number" &&
-    Number.isInteger(raw.stepIndex) &&
-    raw.stepIndex >= 0
-      ? raw.stepIndex
-      : undefined;
-  const messageId = parseStringMessageId(raw.messageId);
-  if (
-    !tag ||
-    !decisionId ||
-    version === undefined ||
-    stepIndex === undefined ||
-    !messageId
-  ) {
-    return undefined;
-  }
-  return {
-    tag,
-    decisionId,
-    version,
-    stepIndex,
-    messageId,
-    confirmedCheckboxes: parseIndexList(raw.confirmedCheckboxes),
-    targetCheckboxes: parseIndexList(raw.targetCheckboxes),
-  };
-}
 
 export interface DiscordCardControllerOptions {
   readonly baseOrigin: string;
@@ -644,6 +580,33 @@ export class DiscordCardInteractionController {
 
     const { decisionId, messageId: matchedMessageId } = match;
 
+    if (
+      (parsed.kind === "checkbox_toggle" ||
+        parsed.kind === "checkbox_submit") &&
+      (tracked?.uiSyncPending === true ||
+        ref?.uiSyncPending === true ||
+        this.#hasPendingCheckboxSyncFor(
+          decisionId,
+          parsed.version,
+          parsed.stepIndex,
+          matchedMessageId,
+        ))
+    ) {
+      await reconcilePendingCheckboxSync(this.#checkboxSyncHost(), {
+        ix,
+        parsed,
+        tracked,
+        ref,
+        decisionId,
+        channelId,
+        matchedMessageId,
+        ctx,
+        signal,
+        isAborted,
+      });
+      return;
+    }
+
     if (parsed.kind === "checkbox_toggle") {
       if (
         !tracked ||
@@ -705,15 +668,15 @@ export class DiscordCardInteractionController {
       };
       // Phase 1: Durably record in-flight UI sync intent BEFORE PATCHing
       // Discord without mutating the confirmed `active_card_ref` snapshot.
-      const preSaved = await ctx.onStatus({
+      const preSave = await writeAdapterStatusDetailed(ctx, {
         runtimeStatus: "connected",
         preserveRuntimeStatus: true,
         adapterStatePatch: {
           dm_channel_id: channelId,
-          checkbox_ui_sync: pendingSync,
+          checkbox_ui_sync: serializeCheckboxUiSync(pendingSync),
         },
       });
-      if (preSaved === false || isAborted() || !isCardStillCurrent()) {
+      if (!preSave.ok || isAborted() || !isCardStillCurrent()) {
         if (!isAborted()) {
           await this.#sendEphemeralFollowupBestEffort(
             ix,
@@ -735,13 +698,15 @@ export class DiscordCardInteractionController {
         signal,
       );
       if (!patchRes.ok) {
+        // Fresh toggle (verified no prior pending reconcile existed): clear
+        // `checkbox_ui_sync` ONLY on confirmed non-mutation (e.g. 429/4xx).
         if (patchRes.confirmedUnchanged && !isAborted()) {
-          const cleared = await ctx.onStatus({
+          const clearRes = await writeAdapterStatusDetailed(ctx, {
             runtimeStatus: "connected",
             preserveRuntimeStatus: true,
             adapterStatePatch: { checkbox_ui_sync: null },
           });
-          if (cleared !== false && isCardStillCurrent()) {
+          if (clearRes.ok && isCardStillCurrent()) {
             this.#pendingCheckboxSync = undefined;
             tracked.uiSyncPending = false;
           }
@@ -773,7 +738,7 @@ export class DiscordCardInteractionController {
         messageId: matchedMessageId,
         selectedCheckboxes: sortedSelections,
       };
-      const saved = await ctx.onStatus({
+      const saveRes = await writeAdapterStatusDetailed(ctx, {
         runtimeStatus: "connected",
         preserveRuntimeStatus: true,
         adapterStatePatch: {
@@ -782,37 +747,25 @@ export class DiscordCardInteractionController {
           checkbox_ui_sync: null,
         },
       });
-      if (saved === false || isAborted()) {
-        if (!isAborted() && isCardStillCurrent()) {
-          const rollbackComponents = buildDiscordCardComponents(
-            tracked.state,
-            new Set(prevSelections),
-          );
-          if (rollbackComponents) {
-            const rolledBack = await this.#patchComponentsStrict(
-              channelId,
-              matchedMessageId,
-              rollbackComponents,
-              signal,
-            );
-            if (rolledBack.ok) {
-              const cleared = await ctx.onStatus({
-                runtimeStatus: "connected",
-                preserveRuntimeStatus: true,
-                adapterStatePatch: { checkbox_ui_sync: null },
-              });
-              if (cleared !== false && isCardStillCurrent()) {
-                this.#pendingCheckboxSync = undefined;
-                tracked.uiSyncPending = false;
-              }
-            }
-          }
-          await this.#sendEphemeralFollowupBestEffort(
-            ix,
-            "Could not save selection. Please tap again.",
-            signal,
-          );
-        }
+      if (!saveRes.ok) {
+        await resolveFailedCheckboxCommit(this.#checkboxSyncHost(), {
+          ix,
+          parsed,
+          tracked,
+          decisionId,
+          channelId,
+          matchedMessageId,
+          maxOptions: currentQuestion.options.length,
+          prevSelections,
+          sortedSelections,
+          pendingSync,
+          nextRef,
+          saveRes,
+          ctx,
+          signal,
+          isAborted,
+          isCardStillCurrent,
+        });
         return;
       }
       if (!isCardStillCurrent()) {
@@ -827,74 +780,6 @@ export class DiscordCardInteractionController {
     }
 
     if (!ctx.onCardAction) {
-      return;
-    }
-
-    if (
-      parsed.kind === "checkbox_submit" &&
-      (tracked?.uiSyncPending === true ||
-        ref?.uiSyncPending === true ||
-        this.#hasPendingCheckboxSyncFor(
-          decisionId,
-          parsed.version,
-          parsed.stepIndex,
-          matchedMessageId,
-        ))
-    ) {
-      const confirmedSet = new Set<number>(
-        tracked ? tracked.selectedCheckboxes : (ref?.selectedCheckboxes ?? []),
-      );
-      let synced = false;
-      if (tracked && channelId) {
-        const confirmedComponents = buildDiscordCardComponents(
-          tracked.state,
-          confirmedSet,
-        );
-        if (confirmedComponents) {
-          const reconcilePatch = await this.#patchComponentsStrict(
-            channelId,
-            matchedMessageId,
-            confirmedComponents,
-            signal,
-          );
-          if (reconcilePatch.ok && !isAborted()) {
-            const sortedConfirmed = [...confirmedSet].sort((a, b) => a - b);
-            const confirmedRef: DiscordPersistedCardRef = {
-              tag: parsed.tag,
-              decisionId,
-              kind: "question",
-              version: parsed.version,
-              stepIndex: parsed.stepIndex,
-              messageId: matchedMessageId,
-              selectedCheckboxes: sortedConfirmed,
-            };
-            const cleared = await ctx.onStatus({
-              runtimeStatus: "connected",
-              preserveRuntimeStatus: true,
-              adapterStatePatch: {
-                dm_channel_id: channelId,
-                active_card_ref: confirmedRef,
-                checkbox_ui_sync: null,
-              },
-            });
-            if (cleared !== false) {
-              tracked.uiSyncPending = false;
-              this.#pendingCheckboxSync = undefined;
-              this.#persistedCardRef = confirmedRef;
-              synced = true;
-            }
-          }
-        }
-      }
-      if (!isAborted()) {
-        await this.#sendEphemeralFollowupBestEffort(
-          ix,
-          synced
-            ? "Selections were refreshed to match saved state. Please review and tap Submit again."
-            : "Selections are still syncing. Please wait a moment and tap Submit again.",
-          signal,
-        );
-      }
       return;
     }
 
@@ -1015,6 +900,32 @@ export class DiscordCardInteractionController {
         this.#pendingCheckboxSync = undefined;
       }
     }
+  }
+
+  #checkboxSyncHost(): CheckboxSyncHost {
+    return {
+      getPendingSync: () => this.#pendingCheckboxSync,
+      setPendingSync: (sync) => {
+        this.#pendingCheckboxSync = sync;
+      },
+      setPersistedCardRef: (ref) => {
+        this.#persistedCardRef = ref;
+      },
+      isCardStillCurrent: (tracked, tag, version, stepIndex, messageId) => {
+        const liveTracked = this.#activeCards.get(tag);
+        return Boolean(
+          liveTracked === tracked &&
+          liveTracked.state.kind === "question" &&
+          liveTracked.state.version === version &&
+          liveTracked.state.currentIndex === stepIndex &&
+          liveTracked.messageId === messageId,
+        );
+      },
+      patchComponentsStrict: (channelId, messageId, components, signal) =>
+        this.#patchComponentsStrict(channelId, messageId, components, signal),
+      sendEphemeralFollowup: (ix, content, signal) =>
+        this.#sendEphemeralFollowupBestEffort(ix, content, signal),
+    };
   }
 
   #hasPendingCheckboxSyncFor(

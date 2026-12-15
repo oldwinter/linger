@@ -8,7 +8,7 @@ import {
   applyCommittedWatermarkCleanup,
   buildRoomSwitchStatusReport,
   buildWatermarkAdvanceReport,
-  hasRecoverableSentQuestionWal,
+  hasRecoverableQuestionWal,
   isRunnerOutboundCardSettled,
   isTipEventCardPersisted,
   recordCommittedRoomSwitchOnRunner,
@@ -342,7 +342,7 @@ export async function runSupervisorDrainLoop(
     if (drainedToTip && isRunnerOutboundCardSettled(runner)) {
       runner.initialOutboundSynced = true;
     }
-    if (hasRecoverableSentQuestionWal(runner)) {
+    if (hasRecoverableQuestionWal(runner)) {
       deps.enqueueQuestionWalRecovery(runner);
     }
   } while (

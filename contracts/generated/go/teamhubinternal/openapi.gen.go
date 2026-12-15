@@ -5719,18 +5719,33 @@ type InternalIMChannelStatusReport struct {
 	// ClearPendingCardDecisionId When set with clear_pending_card, clears pending_card only if its decisionId matches.
 	ClearPendingCardDecisionId *string `json:"clear_pending_card_decision_id,omitempty"`
 
+	// ConditionalRuntimeClear When true, runtime_status, clear_error_code, and clear_cooldown updates apply only if the persisted runtime/error/cooldown snapshot matches the supplied expected_* fields, while non-runtime fields in the same report still commit atomically.
+	ConditionalRuntimeClear *bool `json:"conditional_runtime_clear,omitempty"`
+
 	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
+
+	// ExpectedCooldownAbsent When true with conditional_runtime_clear, requires persisted cooldown_until to be NULL (and runtime_status != cooldown unless expected_runtime_status is explicitly supplied).
+	ExpectedCooldownAbsent *bool `json:"expected_cooldown_absent,omitempty"`
+
+	// ExpectedCooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpectedCooldownUntil *Timestamp `json:"expected_cooldown_until,omitempty"`
 
 	// ExpectedOutboundRoomEpoch Expected binding-level outbound_room_epoch for monotonic dual-field CAS; required together with expected_outbound_room_id whenever outbound_room_id changes.
 	ExpectedOutboundRoomEpoch *int64 `json:"expected_outbound_room_epoch,omitempty"`
 
 	// ExpectedOutboundRoomId Expected currently persisted outbound_room_id (empty string when none); required together with expected_outbound_room_epoch whenever outbound_room_id changes.
-	ExpectedOutboundRoomId *string                 `json:"expected_outbound_room_id,omitempty"`
-	OutboundRoomId         *string                 `json:"outbound_room_id,omitempty"`
-	OutboundRoomSeq        *int64                  `json:"outbound_room_seq,omitempty"`
-	PendingCard            *map[string]interface{} `json:"pending_card,omitempty"`
-	RuntimeErrorCode       *string                 `json:"runtime_error_code,omitempty"`
+	ExpectedOutboundRoomId *string `json:"expected_outbound_room_id,omitempty"`
+
+	// ExpectedRuntimeErrorCode Expected currently persisted runtime_error_code (empty string when none) when conditional_runtime_clear is true.
+	ExpectedRuntimeErrorCode *string `json:"expected_runtime_error_code,omitempty"`
+
+	// ExpectedRuntimeStatus Live operational state of one IM channel binding.
+	ExpectedRuntimeStatus *IMChannelRuntimeStatus `json:"expected_runtime_status,omitempty"`
+	OutboundRoomId        *string                 `json:"outbound_room_id,omitempty"`
+	OutboundRoomSeq       *int64                  `json:"outbound_room_seq,omitempty"`
+	PendingCard           *map[string]interface{} `json:"pending_card,omitempty"`
+	RuntimeErrorCode      *string                 `json:"runtime_error_code,omitempty"`
 
 	// RuntimeStatus Live operational state of one IM channel binding.
 	RuntimeStatus *IMChannelRuntimeStatus `json:"runtime_status,omitempty"`

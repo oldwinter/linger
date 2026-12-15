@@ -208,6 +208,11 @@ type StatusUpdate struct {
 	ClearErrorCode             bool
 	CooldownUntil              *time.Time
 	ClearCooldown              bool
+	ConditionalRuntimeClear    bool
+	ExpectedRuntimeStatus      *string
+	ExpectedRuntimeErrorCode   *string
+	ExpectedCooldownUntil      *time.Time
+	ExpectedCooldownAbsent     bool
 	AdapterStatePatch          map[string]any
 	OutboundRoomID             *string
 	ExpectedOutboundRoomID     *string
@@ -717,13 +722,37 @@ func (s *Service) ReportStatus(ctx context.Context, bindingID string, update Sta
 		pendingCardBytes = encoded
 	}
 	params := store.UpdateIMChannelRuntimeStateParams{
-		ID:                bindingID,
-		ClearCooldown:     update.ClearCooldown,
-		ClearPendingCard:  update.ClearPendingCard,
-		TouchInbound:      update.TouchInbound,
-		TouchOutbound:     update.TouchOutbound,
-		AdapterStatePatch: patchBytes,
-		PendingCardJson:   pendingCardBytes,
+		ID:                      bindingID,
+		ClearCooldown:           update.ClearCooldown,
+		ConditionalRuntimeClear: update.ConditionalRuntimeClear,
+		ExpectedCooldownAbsent:  update.ExpectedCooldownAbsent,
+		ClearPendingCard:        update.ClearPendingCard,
+		TouchInbound:            update.TouchInbound,
+		TouchOutbound:           update.TouchOutbound,
+		AdapterStatePatch:       patchBytes,
+		PendingCardJson:         pendingCardBytes,
+	}
+	if update.ExpectedCooldownAbsent && update.ExpectedCooldownUntil != nil {
+		return ErrInvalid
+	}
+	if update.ConditionalRuntimeClear &&
+		update.ExpectedRuntimeStatus == nil &&
+		update.ExpectedRuntimeErrorCode == nil &&
+		update.ExpectedCooldownUntil == nil &&
+		!update.ExpectedCooldownAbsent {
+		return ErrInvalid
+	}
+	if update.ExpectedRuntimeStatus != nil {
+		if !isValidRuntimeStatus(*update.ExpectedRuntimeStatus) {
+			return ErrInvalid
+		}
+		params.ExpectedRuntimeStatus = pgtype.Text{String: *update.ExpectedRuntimeStatus, Valid: true}
+	}
+	if update.ExpectedRuntimeErrorCode != nil {
+		params.ExpectedRuntimeErrorCode = pgtype.Text{String: strings.TrimSpace(*update.ExpectedRuntimeErrorCode), Valid: true}
+	}
+	if update.ExpectedCooldownUntil != nil {
+		params.ExpectedCooldownUntil = pgtype.Timestamptz{Time: update.ExpectedCooldownUntil.UTC().Truncate(time.Microsecond), Valid: true}
 	}
 	if update.ClearPendingCardDecisionID != nil && strings.TrimSpace(*update.ClearPendingCardDecisionID) != "" {
 		params.ClearPendingCardDecisionID = pgtype.Text{String: strings.TrimSpace(*update.ClearPendingCardDecisionID), Valid: true}
@@ -741,7 +770,7 @@ func (s *Service) ReportStatus(ctx context.Context, bindingID string, update Sta
 		params.RuntimeErrorCode = pgtype.Text{String: *update.RuntimeErrorCode, Valid: true}
 	}
 	if update.CooldownUntil != nil {
-		params.CooldownUntil = pgtype.Timestamptz{Time: update.CooldownUntil.UTC(), Valid: true}
+		params.CooldownUntil = pgtype.Timestamptz{Time: update.CooldownUntil.UTC().Truncate(time.Microsecond), Valid: true}
 	}
 	if update.OutboundRoomID != nil {
 		trimmed := strings.TrimSpace(*update.OutboundRoomID)

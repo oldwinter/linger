@@ -5198,6 +5198,16 @@ export interface components {
       clear_error_code?: boolean;
       cooldown_until?: components["schemas"]["Timestamp"];
       clear_cooldown?: boolean;
+      /** @description When true, runtime_status, clear_error_code, and clear_cooldown updates apply only if the persisted runtime/error/cooldown snapshot matches the supplied expected_* fields, while non-runtime fields in the same report still commit atomically. */
+      conditional_runtime_clear?: boolean;
+      /** @description Expected currently persisted runtime_status when conditional_runtime_clear is true. */
+      expected_runtime_status?: components["schemas"]["IMChannelRuntimeStatus"];
+      /** @description Expected currently persisted runtime_error_code (empty string when none) when conditional_runtime_clear is true. */
+      expected_runtime_error_code?: string;
+      /** @description Expected currently persisted cooldown_until timestamp when conditional_runtime_clear is true. */
+      expected_cooldown_until?: components["schemas"]["Timestamp"];
+      /** @description When true with conditional_runtime_clear, requires persisted cooldown_until to be NULL (and runtime_status != cooldown unless expected_runtime_status is explicitly supplied). */
+      expected_cooldown_absent?: boolean;
       adapter_state_patch?: {
         [key: string]: unknown;
       };

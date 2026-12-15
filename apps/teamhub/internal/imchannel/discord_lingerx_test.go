@@ -248,3 +248,137 @@ func TestDiscordProviderConfigureClaimLockoutAndRotation(t *testing.T) {
 		t.Fatalf("owner IngestInbound = %+v, %v", inRes, err)
 	}
 }
+
+func TestConditionalRuntimeClearCAS(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	fs := newFakeStore()
+	svc := New(fs, &fakeCollab{}, &fakeDecisions{}, testSecretBox(t), &fakeNode{}, nil)
+
+	bindingID := "imc_dc_cas_clear"
+	fs.bindings[bindingID] = store.ImChannelBinding{
+		ID:               bindingID,
+		TenantID:         "ten_1",
+		HumanActorID:     "act_1",
+		Provider:         "discord",
+		Enabled:          true,
+		RuntimeStatus:    "starting",
+		ConfigJson:       []byte(`{"bot_id":"123456789012345678","remote_user_id":"222333444555666777"}`),
+		AdapterStateJson: []byte(`{}`),
+	}
+
+	// 1. Invalid conditional clear (no expected_* predicate) returns ErrInvalid.
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:           strPtr("connected"),
+		ClearErrorCode:          true,
+		ClearCooldown:           true,
+		ConditionalRuntimeClear: true,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for empty conditional clear, got %v", err)
+	}
+
+	// 2. Contradictory expected_cooldown_absent + expected_cooldown_until returns ErrInvalid.
+	t1 := time.Date(2026, 12, 16, 4, 0, 10, 0, time.UTC)
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:           strPtr("connected"),
+		ClearErrorCode:          true,
+		ClearCooldown:           true,
+		ConditionalRuntimeClear: true,
+		ExpectedCooldownAbsent:  true,
+		ExpectedCooldownUntil:   &t1,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for contradictory cooldown expectations, got %v", err)
+	}
+
+	// 3. READY conditional clear with ExpectedCooldownAbsent transitions "starting" -> "connected".
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:           strPtr("connected"),
+		ClearErrorCode:          true,
+		ClearCooldown:           true,
+		ConditionalRuntimeClear: true,
+		ExpectedCooldownAbsent:  true,
+		AdapterStatePatch:       map[string]any{"ready_boot": true},
+	}); err != nil {
+		t.Fatalf("READY conditional clear from starting: %v", err)
+	}
+	if b := fs.bindings[bindingID]; b.RuntimeStatus != "connected" {
+		t.Fatalf("runtime_status = %q, want connected", b.RuntimeStatus)
+	}
+
+	// 4. Concurrent 429 writes cooldown T1.
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:    strPtr("cooldown"),
+		RuntimeErrorCode: strPtr("DISCORD_RATE_LIMITED"),
+		CooldownUntil:    &t1,
+	}); err != nil {
+		t.Fatalf("write 429 T1: %v", err)
+	}
+
+	// 5. Delayed READY clear (ExpectedCooldownAbsent=true) MUST NOT wipe 429 T1,
+	//    while still applying non-runtime adapter_state_patch.
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:           strPtr("connected"),
+		ClearErrorCode:          true,
+		ClearCooldown:           true,
+		ConditionalRuntimeClear: true,
+		ExpectedCooldownAbsent:  true,
+		AdapterStatePatch:       map[string]any{"late_ready_seen": true},
+	}); err != nil {
+		t.Fatalf("delayed READY conditional clear: %v", err)
+	}
+	if b := fs.bindings[bindingID]; b.RuntimeStatus != "cooldown" ||
+		!b.RuntimeErrorCode.Valid || b.RuntimeErrorCode.String != "DISCORD_RATE_LIMITED" ||
+		!b.CooldownUntil.Valid || !b.CooldownUntil.Time.Equal(t1) {
+		t.Fatalf("delayed READY clobbered cooldown T1: %+v", b)
+	}
+
+	// 6. Newer 429 T2 lands in DB before a stale T1 clear arrives.
+	t2 := time.Date(2026, 12, 16, 4, 5, 0, 0, time.UTC)
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:    strPtr("cooldown"),
+		RuntimeErrorCode: strPtr("DISCORD_RATE_LIMITED"),
+		CooldownUntil:    &t2,
+	}); err != nil {
+		t.Fatalf("write 429 T2: %v", err)
+	}
+
+	// 7. Delayed T1 clear carrying ExpectedCooldownUntil=T1 MUST keep T2 intact,
+	//    while still committing outbound_room_seq=7.
+	seq7 := int64(7)
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:            strPtr("connected"),
+		ClearErrorCode:           true,
+		ClearCooldown:            true,
+		ConditionalRuntimeClear:  true,
+		ExpectedRuntimeStatus:    strPtr("cooldown"),
+		ExpectedRuntimeErrorCode: strPtr("DISCORD_RATE_LIMITED"),
+		ExpectedCooldownUntil:    &t1,
+		OutboundRoomSeq:          &seq7,
+	}); err != nil {
+		t.Fatalf("stale T1 conditional clear: %v", err)
+	}
+	if b := fs.bindings[bindingID]; b.RuntimeStatus != "cooldown" ||
+		!b.RuntimeErrorCode.Valid || b.RuntimeErrorCode.String != "DISCORD_RATE_LIMITED" ||
+		!b.CooldownUntil.Valid || !b.CooldownUntil.Time.Equal(t2) ||
+		b.OutboundRoomSeq != 7 {
+		t.Fatalf("stale T1 clear corrupted T2 or skipped watermark: %+v", b)
+	}
+
+	// 8. Matching T2 snapshot clears cooldown atomically and commits watermark.
+	seq8 := int64(8)
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:            strPtr("connected"),
+		ClearErrorCode:           true,
+		ClearCooldown:            true,
+		ConditionalRuntimeClear:  true,
+		ExpectedRuntimeStatus:    strPtr("cooldown"),
+		ExpectedRuntimeErrorCode: strPtr("DISCORD_RATE_LIMITED"),
+		ExpectedCooldownUntil:    &t2,
+		OutboundRoomSeq:          &seq8,
+	}); err != nil {
+		t.Fatalf("matching T2 conditional clear: %v", err)
+	}
+	if b := fs.bindings[bindingID]; b.RuntimeStatus != "connected" ||
+		b.RuntimeErrorCode.Valid || b.CooldownUntil.Valid || b.OutboundRoomSeq != 8 {
+		t.Fatalf("matching T2 clear failed to clear runtime state: %+v", b)
+	}
+}

@@ -69,16 +69,26 @@ export type ChannelTeamHubCallResult<T> =
       readonly retryable: boolean;
     };
 
+export type StatusReportOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: "conflict" | "not_found" | "invalid" | "uncertain";
+      readonly status: number;
+    };
+
 export function isRetryableTeamHubStatus(status: number): boolean {
   return status === 0 || status === 408 || status === 429 || status >= 500;
 }
 
 export interface ChannelsTeamHubClient {
-  listEnabledBindings(): Promise<
-    readonly InternalIMChannelBinding[] | undefined
-  >;
+  listEnabledBindings(
+    signal?: AbortSignal,
+  ): Promise<readonly InternalIMChannelBinding[] | undefined>;
   /** Lists enabled bindings alongside TeamHub's monotonic binding lifecycle epoch. */
-  listEnabledBindingsSnapshot?(): Promise<EnabledBindingsSnapshot | undefined>;
+  listEnabledBindingsSnapshot?(
+    signal?: AbortSignal,
+  ): Promise<EnabledBindingsSnapshot | undefined>;
   /** Synchronously verifies that bindingId is still enabled and has not been revoked or rotated. */
   verifyBindingActive?(
     bindingId: string,
@@ -90,6 +100,11 @@ export interface ChannelsTeamHubClient {
     bindingId: string,
     report: InternalIMChannelStatusReport,
   ): Promise<boolean>;
+  /** Detailed variant distinguishing definitive 409/404/400 rejections from uncertain transport/5xx failures. */
+  reportStatusDetailed?(
+    bindingId: string,
+    report: InternalIMChannelStatusReport,
+  ): Promise<StatusReportOutcome>;
   ingestInbound(
     bindingId: string,
     request: InternalIMChannelInboundRequest,
@@ -252,21 +267,26 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     return "ok";
   }
 
-  async listEnabledBindings(): Promise<
-    readonly InternalIMChannelBinding[] | undefined
-  > {
-    const snap = await this.listEnabledBindingsSnapshot();
+  async listEnabledBindings(
+    signal?: AbortSignal,
+  ): Promise<readonly InternalIMChannelBinding[] | undefined> {
+    const snap = await this.listEnabledBindingsSnapshot(signal);
     return snap?.bindings;
   }
 
-  async listEnabledBindingsSnapshot(): Promise<
-    EnabledBindingsSnapshot | undefined
-  > {
+  async listEnabledBindingsSnapshot(
+    signal?: AbortSignal,
+  ): Promise<EnabledBindingsSnapshot | undefined> {
     const reqSeq = ++this.#requestSeq;
     const requestStartEpoch = getNodeAirgapLocalEpoch();
-    const res = await this.#request("/internal/v1/channels/bindings", {
-      method: "GET",
-    });
+    const res = await this.#request(
+      "/internal/v1/channels/bindings",
+      {
+        method: "GET",
+      },
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
     if (!res) {
       setNodeAirgapSyncState("failed");
       return undefined;
@@ -498,6 +518,14 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     bindingId: string,
     report: InternalIMChannelStatusReport,
   ): Promise<boolean> {
+    const outcome = await this.reportStatusDetailed(bindingId, report);
+    return outcome.ok;
+  }
+
+  async reportStatusDetailed(
+    bindingId: string,
+    report: InternalIMChannelStatusReport,
+  ): Promise<StatusReportOutcome> {
     const res = await this.#request(
       `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/status`,
       {
@@ -506,9 +534,23 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
         body: JSON.stringify(report),
       },
     );
-    if (!res) return false;
+    if (!res) {
+      return { ok: false, reason: "uncertain", status: 0 };
+    }
     await res.body?.cancel().catch(() => undefined);
-    return res.ok;
+    if (res.ok) {
+      return { ok: true };
+    }
+    if (res.status === 409) {
+      return { ok: false, reason: "conflict", status: 409 };
+    }
+    if (res.status === 404) {
+      return { ok: false, reason: "not_found", status: 404 };
+    }
+    if (res.status === 400) {
+      return { ok: false, reason: "invalid", status: 400 };
+    }
+    return { ok: false, reason: "uncertain", status: res.status };
   }
 
   async ingestInbound(

@@ -37,12 +37,16 @@ import {
 import {
   buildRoomCasFields,
   canMutateOwnQuestionWal,
+  clearZeroSendDispatchingQuestionWal,
   isQuestionWalBlocked,
+  markResumableQuestionWalOnAbort,
+  persistQuestionChunkProgress,
   reconcilePendingQuestionDeliveryCommit,
   recordRoomCasSuccess,
   resolveCurrentCardRefPatch,
   resolveEffectiveSignal,
   resolveMatchingOutboundProgressForCard,
+  resumePendingQuestionDelivery,
   type PendingCardReplyContext,
   type PendingCardReplyRunner,
 } from "./pending-question-wal.js";
@@ -57,7 +61,9 @@ import {
 } from "./supervisor-room-state.js";
 
 export {
+  cleanupZeroSendQuestionWal,
   reconcilePendingQuestionDeliveryCommit,
+  resumePendingQuestionDelivery,
   type PendingCardReplyContext,
   type PendingCardReplyRunner,
   type QuestionWalRecoveryResult,
@@ -129,6 +135,35 @@ export async function handlePendingCardReply(
         patchPersisted: true,
         outcomeKind: "next_question",
       };
+    }
+    card = runner.pendingCard;
+  } else if (
+    card.kind === "question" &&
+    runner.pendingQuestionDelivery?.phase === "dispatching_question" &&
+    !runner.pendingQuestionDelivery.cardSent &&
+    !runner.pendingQuestionDelivery.ambiguousDelivery &&
+    !runner.pendingQuestionDelivery.uncertainRestart &&
+    runner.pendingQuestionDelivery.sentChunks > 0 &&
+    runner.pendingQuestionDelivery.resumePending === true &&
+    runner.pendingQuestionDelivery.nextState !== undefined &&
+    runner.pendingQuestionDelivery.nextPrompt !== undefined &&
+    runner.pendingQuestionDelivery.decisionId === card.decisionId &&
+    runner.pendingQuestionDelivery.version === card.version &&
+    runner.pendingQuestionDelivery.stepIndex > card.currentIndex &&
+    runner.pendingQuestionDelivery.sourceExternalId !== externalId
+  ) {
+    const resumed = await resumePendingQuestionDelivery(
+      runner,
+      ctx,
+      effectiveSignal,
+    );
+    if (resumed === "error") {
+      throw new Error(
+        "Could not resume pending question delivery before processing reply",
+      );
+    }
+    if (resumed === "deferred") {
+      return { handled: true, patchPersisted: false, outcomeKind: "error" };
     }
     card = runner.pendingCard;
   }
@@ -491,9 +526,30 @@ export async function handlePendingCardReply(
 
     let qProgress: PendingQuestionDeliveryProgress;
     if (existingDelivery) {
-      qProgress = existingDelivery.confirmedNotSent
-        ? { ...existingDelivery, confirmedNotSent: false }
-        : existingDelivery;
+      const {
+        resumePending: existingResumePending,
+        confirmedNotSent: _existingConfirmedNotSent,
+        ...cleanExisting
+      } = existingDelivery;
+      qProgress = cleanExisting;
+      if (existingResumePending) {
+        const resumeRoomId = qProgress.roomId ?? cardRoomId;
+        const preSendCas = buildRoomCasFields(runner, resumeRoomId);
+        const preSendSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+          ...preSendCas.fields,
+          adapter_state_patch: {
+            pending_question_delivery:
+              serializePendingQuestionDeliveryProgress(qProgress),
+          },
+        });
+        if (!preSendSaved) {
+          throw new Error(
+            "Could not clear resumePending barrier before resuming question delivery",
+          );
+        }
+        recordRoomCasSuccess(runner, resumeRoomId, preSendCas);
+        runner.pendingQuestionDelivery = qProgress;
+      }
     } else {
       const preservedSentChunks = 0;
       const matchingProgress = resolveMatchingOutboundProgressForCard(
@@ -554,6 +610,7 @@ export async function handlePendingCardReply(
         sentChunks: preservedSentChunks,
         cardSent: false,
         nextState: walNextState,
+        nextPrompt: step.nextPrompt,
         ...(walRoomId ? { roomId: walRoomId } : {}),
         ...(walRoomSeq !== undefined ? { roomSeq: walRoomSeq } : {}),
         ...(card.messageId ? { messageId: card.messageId } : {}),
@@ -709,6 +766,7 @@ export async function handlePendingCardReply(
         ...(canClearWal ? { pending_question_delivery: null } : {}),
       };
       const termCas = buildRoomCasFields(runner, questionRoomId);
+      recordRunnerSendFailureRateLimitState(runner, outcome);
       const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
         ...termCas.fields,
         ...(outcome.runtimeStatus
@@ -721,7 +779,6 @@ export async function handlePendingCardReply(
       });
       if (saved) {
         recordRoomCasSuccess(runner, questionRoomId, termCas);
-        recordRunnerSendFailureRateLimitState(runner, outcome);
       }
       if (
         outcome.errorCode !== "TELEGRAM_BOT_BLOCKED" &&
@@ -745,6 +802,10 @@ export async function handlePendingCardReply(
       );
       const partialCas = buildRoomCasFields(runner, questionRoomId);
       if (isAmbiguousDeliveryOutcome(outcome)) {
+        recordRunnerSendFailureRateLimitState(runner, {
+          ...outcome,
+          runtimeStatus: outcome.runtimeStatus ?? "error",
+        });
         const ambiguousWal: PendingQuestionDeliveryProgress = {
           ...qProgress,
           ambiguousDelivery: true,
@@ -770,10 +831,6 @@ export async function handlePendingCardReply(
         if (partialSaved) {
           recordRoomCasSuccess(runner, questionRoomId, partialCas);
         }
-        recordRunnerSendFailureRateLimitState(runner, {
-          ...outcome,
-          runtimeStatus: outcome.runtimeStatus ?? "error",
-        });
         ctx.logger.log(
           "warn",
           "channels.next_question_ambiguous_delivery_paused",
@@ -791,20 +848,39 @@ export async function handlePendingCardReply(
           outcomeKind: "error",
         };
       }
+      const canonicalCooldown = recordRunnerSendFailureRateLimitState(
+        runner,
+        outcome,
+      );
+      const confirmedNotSent = isConfirmedNotSentOutcome(outcome);
       const confirmedNotSentZeroProgress =
-        qProgress.sentChunks === 0 &&
+        qProgress.sentChunks === 0 && !qProgress.cardSent && confirmedNotSent;
+      const confirmedNotSentPartialProgress =
+        qProgress.sentChunks > 0 &&
         !qProgress.cardSent &&
-        isConfirmedNotSentOutcome(outcome);
+        confirmedNotSent &&
+        qProgress.nextState !== undefined &&
+        qProgress.nextPrompt !== undefined;
+      const persistedPartialWal: PendingQuestionDeliveryProgress = {
+        ...qProgress,
+        ...(confirmedNotSentPartialProgress ? { resumePending: true } : {}),
+        ...(sendPatch ? { sendPatch } : {}),
+      };
       const partialPatch = canWritePartialWal
         ? {
             pending_question_delivery: confirmedNotSentZeroProgress
               ? null
-              : serializePendingQuestionDeliveryProgress({
-                  ...qProgress,
-                  ...(sendPatch ? { sendPatch } : {}),
-                }),
+              : serializePendingQuestionDeliveryProgress(persistedPartialWal),
           }
         : undefined;
+      if (
+        confirmedNotSentPartialProgress &&
+        canWritePartialWal &&
+        runner.pendingQuestionDelivery?.sourceExternalId ===
+          qProgress.sourceExternalId
+      ) {
+        runner.pendingQuestionDelivery = persistedPartialWal;
+      }
       const partialSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
         ...partialCas.fields,
         ...(outcome.runtimeStatus
@@ -813,13 +889,7 @@ export async function handlePendingCardReply(
         ...(outcome.runtimeStatus
           ? { runtime_error_code: outcome.errorCode }
           : {}),
-        ...(outcome.cooldownSec
-          ? {
-              cooldown_until: new Date(
-                Date.now() + outcome.cooldownSec * 1000,
-              ).toISOString(),
-            }
-          : {}),
+        ...(canonicalCooldown ? { cooldown_until: canonicalCooldown } : {}),
         ...(partialPatch ? { adapter_state_patch: partialPatch } : {}),
       });
       if (partialSaved) {
@@ -842,8 +912,15 @@ export async function handlePendingCardReply(
           ...qProgress,
           confirmedNotSent: true,
         };
+        ctx.scheduleRetry?.(500);
       }
-      recordRunnerSendFailureRateLimitState(runner, outcome);
+      if (confirmedNotSentPartialProgress) {
+        ctx.scheduleRetry?.(
+          outcome.cooldownSec && outcome.cooldownSec > 0
+            ? outcome.cooldownSec * 1000
+            : 1_000,
+        );
+      }
       throw new Error(
         `Failed to deliver next question prompt (${outcome.errorCode})`,
       );
@@ -879,6 +956,37 @@ export async function handlePendingCardReply(
       }
     };
 
+    const handleAbortedQuestionSend = async (
+      outcome: Extract<
+        Awaited<ReturnType<typeof sendTextWithRetry>>,
+        { readonly ok: false }
+      >,
+    ): Promise<never> => {
+      if (isConfirmedNotSentOutcome(outcome)) {
+        if (qProgress.sentChunks === 0 && !qProgress.cardSent) {
+          await clearZeroSendDispatchingQuestionWal(
+            runner,
+            ctx,
+            qProgress,
+            questionWalTarget,
+            questionRoomId,
+          );
+        } else if (qProgress.sentChunks > 0 && !qProgress.cardSent) {
+          await markResumableQuestionWalOnAbort(
+            runner,
+            ctx,
+            qProgress,
+            questionWalTarget,
+            questionRoomId,
+            sendPatch,
+          );
+        }
+      }
+      throw new Error(
+        "Channel binding is no longer authorized to send next question",
+      );
+    };
+
     let sentNextQuestionThisCall = false;
     const rateLimitSnapshot = captureOutboundRateLimitSnapshot(runner);
     if (!qProgress.cardSent) {
@@ -906,9 +1014,7 @@ export async function handlePendingCardReply(
           );
           if (!outcome.ok) {
             if (isAbortedSendOutcome(outcome)) {
-              throw new Error(
-                "Channel binding is no longer authorized to send next question",
-              );
+              await handleAbortedQuestionSend(outcome);
             }
             if (isPermanentSendRejection(outcome)) {
               return terminatePermanentlyRejectedQuestion(outcome);
@@ -921,8 +1027,16 @@ export async function handlePendingCardReply(
             sentChunks: i + 1,
             ...(sendPatch ? { sendPatch } : {}),
           };
-          if (canMutateOwnQuestionWal(runner, questionWalTarget, true)) {
-            runner.pendingQuestionDelivery = qProgress;
+          const chunkSaved = await persistQuestionChunkProgress(
+            runner,
+            ctx,
+            qProgress,
+            questionWalTarget,
+            questionRoomId,
+            effectiveSignal,
+          );
+          if (!chunkSaved) {
+            throw new Error("Could not persist next question chunk progress");
           }
         }
 
@@ -938,9 +1052,7 @@ export async function handlePendingCardReply(
         );
         if (!outcome.ok) {
           if (isAbortedSendOutcome(outcome)) {
-            throw new Error(
-              "Channel binding is no longer authorized to send next question",
-            );
+            await handleAbortedQuestionSend(outcome);
           }
           if (isPermanentSendRejection(outcome)) {
             return terminatePermanentlyRejectedQuestion(outcome);
@@ -989,9 +1101,7 @@ export async function handlePendingCardReply(
           );
           if (!outcome.ok) {
             if (isAbortedSendOutcome(outcome)) {
-              throw new Error(
-                "Channel binding is no longer authorized to send next question",
-              );
+              await handleAbortedQuestionSend(outcome);
             }
             if (isPermanentSendRejection(outcome)) {
               return terminatePermanentlyRejectedQuestion(outcome);
@@ -1010,7 +1120,19 @@ export async function handlePendingCardReply(
             sentChunks: i + 1,
             ...(sendPatch ? { sendPatch } : {}),
           };
-          if (canMutateOwnQuestionWal(runner, questionWalTarget, true)) {
+          if (i < promptChunks.length - 1) {
+            const chunkSaved = await persistQuestionChunkProgress(
+              runner,
+              ctx,
+              qProgress,
+              questionWalTarget,
+              questionRoomId,
+              effectiveSignal,
+            );
+            if (!chunkSaved) {
+              throw new Error("Could not persist next question chunk progress");
+            }
+          } else if (canMutateOwnQuestionWal(runner, questionWalTarget, true)) {
             runner.pendingQuestionDelivery = qProgress;
           }
         }

@@ -109,7 +109,9 @@ export const discordChannelPlugin: ChannelProviderPlugin = {
       ...(remoteUserId ? { remoteUserId } : {}),
       initialState: binding.adapter_state,
       ...(initialPendingCard ? { initialPendingCard } : {}),
-      ...(Number.isFinite(cooldownMs) && cooldownMs > Date.now()
+      ...(Number.isFinite(cooldownMs) &&
+      (cooldownMs > Date.now() ||
+        (binding.runtime_status === "cooldown" && cooldownMs > 0))
         ? { initialCooldownUntilMs: cooldownMs }
         : {}),
       logger: deps.logger,

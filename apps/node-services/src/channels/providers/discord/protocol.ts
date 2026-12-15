@@ -74,6 +74,7 @@ export const DISCORD_CAPABILITIES: ChannelCapabilities = Object.freeze({
   maxTextChars: DISCORD_MAX_TEXT_CHARS,
   supportsTyping: true,
   commitWatermarkAfterDelivery: true,
+  persistInFlightIntentBeforeSend: true,
 });
 
 const DISCORD_TOKEN_MIN_LEN = 8;
@@ -220,9 +221,15 @@ export class DiscordTransientError extends Error {
 }
 
 export class DiscordRequestAbortedError extends Error {
-  constructor(message = "Discord request aborted or unauthorized") {
+  readonly confirmedNotSent: boolean;
+
+  constructor(
+    message = "Discord request aborted or unauthorized",
+    confirmedNotSent = false,
+  ) {
     super(message);
     this.name = "DiscordRequestAbortedError";
+    this.confirmedNotSent = confirmedNotSent;
   }
 }
 

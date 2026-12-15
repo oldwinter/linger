@@ -1,0 +1,443 @@
+import type { PendingCardState } from "@linger/service-kit/channel-bridge";
+
+import type {
+  AdapterStatusUpdate,
+  AdapterStatusWriteOutcome,
+} from "./adapter.js";
+import {
+  clearInFlightOutboundProgress,
+  commitConditionalRateLimitClear,
+  isRunnerActive,
+  recordRunnerSendFailureRateLimitState,
+  reportSendFailure,
+  sendTextWithRetry,
+  serializeOutboundEventProgress,
+  withAmbiguousOutboundProgress,
+  withInFlightOutboundProgress,
+  type ConditionalRateLimitClearResult,
+  type OutboundDeliveryContext,
+  type OutboundEventProgress,
+  type OutboundInFlightIntent,
+  type OutboundRunnerState,
+} from "./outbound-delivery-helpers.js";
+import {
+  isQuestionDeliveryProtectedForEvent,
+  type PendingCardTransition,
+} from "./pending-card-codec.js";
+import type {
+  ChannelsTeamHubClient,
+  InternalIMChannelOutboundEvent,
+  InternalIMChannelStatusReport,
+} from "./teamhub-client.js";
+
+export interface OutboundRoomCasFields {
+  readonly outbound_room_id?: string;
+  readonly expected_outbound_room_id?: string;
+  readonly expected_outbound_room_epoch?: number;
+}
+
+/**
+ * Handles an outbound event paused on either an explicit `ambiguousDelivery`
+ * or a hydrated `inFlightIntent` left behind by a crash or failed post-send
+ * status write-back. Retries ONLY the TeamHub failure status write-back and
+ * NEVER re-POSTs the message/card/media to the external channel.
+ */
+export async function handlePausedAmbiguousOutbound(
+  runner: OutboundRunnerState,
+  event: InternalIMChannelOutboundEvent,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  progress: OutboundEventProgress,
+  roomCas: OutboundRoomCasFields,
+): Promise<false> {
+  let current = progress;
+  if (!current.ambiguousDelivery && current.inFlightIntent) {
+    const errorCode =
+      runner.adapter.provider === "discord"
+        ? "DISCORD_AMBIGUOUS_DELIVERY"
+        : "CHANNEL_AMBIGUOUS_DELIVERY";
+    const promoted = withAmbiguousOutboundProgress(
+      current,
+      current.inFlightIntent.stage,
+      current.inFlightIntent.index,
+      errorCode,
+      true,
+    );
+    if (promoted) {
+      current = promoted;
+      runner.outboundProgress = current;
+    }
+  }
+  const ambiguous = current.ambiguousDelivery;
+  if (!ambiguous) {
+    return false;
+  }
+  if (current.ambiguousPersistPending && isRunnerActive(runner, eventRoomId)) {
+    const failure = {
+      errorCode: ambiguous.errorCode,
+      runtimeStatus: "error" as const,
+      ambiguousDelivery: true,
+    };
+    recordRunnerSendFailureRateLimitState(runner, failure);
+    const persisted = await reportSendFailure(
+      ctx,
+      runner.bindingId,
+      failure,
+      { outbound_progress: serializeOutboundEventProgress(current) },
+      roomCas,
+    );
+    if (persisted && runner.outboundProgress === current) {
+      const { ambiguousPersistPending: _pending, ...settled } = current;
+      runner.outboundProgress = settled;
+    }
+  }
+  ctx.logger.log("warn", "channels.outbound_paused_ambiguous_delivery", {
+    binding_id: runner.bindingId,
+    room_seq: event.room_seq,
+    stage: ambiguous.stage,
+    index: ambiguous.index,
+    error_code: ambiguous.errorCode,
+  });
+  return false;
+}
+
+/**
+ * Write-Ahead Intent barrier: persists `inFlightIntent` (and optional
+ * `pending_card_transition`) into TeamHub BEFORE dispatching a non-idempotent
+ * external channel POST. If persistence fails, returns `undefined` so the
+ * caller aborts before ever touching the external API.
+ */
+export async function persistOutboundInFlightIntent(
+  runner: OutboundRunnerState,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  progress: OutboundEventProgress,
+  intent: OutboundInFlightIntent | undefined,
+  adapterStatePatch: Record<string, unknown> | undefined,
+  roomCas: OutboundRoomCasFields,
+  pendingTransition?: PendingCardTransition,
+): Promise<OutboundEventProgress | undefined> {
+  if (!isRunnerActive(runner, eventRoomId)) return undefined;
+  const nextProgress = intent
+    ? withInFlightOutboundProgress(progress, intent)
+    : progress;
+  const walPatch: Record<string, unknown> = {
+    ...adapterStatePatch,
+    outbound_progress: serializeOutboundEventProgress(nextProgress),
+    ...(pendingTransition
+      ? { pending_card_transition: pendingTransition }
+      : {}),
+  };
+  const walSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...roomCas,
+    adapter_state_patch: walPatch,
+  });
+  if (!walSaved || !isRunnerActive(runner, eventRoomId)) {
+    ctx.logger.log(
+      "warn",
+      intent
+        ? "channels.outbound_in_flight_intent_wal_failed"
+        : "channels.pending_card_transition_wal_failed",
+      {
+        binding_id: runner.bindingId,
+        room_seq: intent?.roomSeq ?? pendingTransition?.roomSeq,
+        ...(intent ? { stage: intent.stage, index: intent.index } : {}),
+        ...(pendingTransition
+          ? { decision_id: pendingTransition.decisionId }
+          : {}),
+      },
+    );
+    return undefined;
+  }
+  runner.outboundProgress = nextProgress;
+  if (pendingTransition) {
+    runner.pendingCardTransition = pendingTransition;
+    if (
+      runner.pendingCard &&
+      runner.pendingCard.decisionId !== pendingTransition.decisionId
+    ) {
+      runner.adapter.syncPendingCard?.(undefined);
+    }
+  }
+  return nextProgress;
+}
+
+/**
+ * Clears an in-flight intent when a send aborted with `confirmedNotSent === true`
+ * (for example, pre-send `/active` returning HTTP 503 or pre-send airgap block)
+ * so transient pre-send aborts never wedge the channel as ambiguous. When
+ * `confirmedNotSent` is false (mid-flight abort), keeps `inFlightIntent` intact
+ * so the next poll or restart fails closed without duplicating the POST.
+ */
+export async function clearAbortedOutboundIntent(
+  runner: OutboundRunnerState,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  progress: OutboundEventProgress | undefined,
+  confirmedNotSent: boolean,
+  adapterStatePatch: Record<string, unknown> | undefined,
+  roomCas: OutboundRoomCasFields,
+): Promise<OutboundEventProgress | undefined> {
+  if (!progress?.inFlightIntent || !confirmedNotSent) {
+    return progress;
+  }
+  const cleaned = clearInFlightOutboundProgress(progress);
+  runner.outboundProgress = cleaned;
+  const locallyAlive =
+    !runner.signal?.aborted &&
+    (!runner.isActive || runner.isActive()) &&
+    (!eventRoomId || runner.roomId === eventRoomId);
+  if (locallyAlive) {
+    await ctx.teamHub.reportStatus(runner.bindingId, {
+      ...roomCas,
+      adapter_state_patch: {
+        ...adapterStatePatch,
+        outbound_progress: serializeOutboundEventProgress(cleaned),
+      },
+    });
+  }
+  return cleaned;
+}
+
+/**
+ * Settles a decision card event whose TeamHub decision is already closed,
+ * atomically clearing any pre-transition active card, `active_card_ref`,
+ * `pending_question_delivery`, and `pending_card_transition` before advancing
+ * the outbound watermark.
+ */
+export async function settleClosedOutboundDecisionCard(
+  runner: OutboundRunnerState,
+  event: InternalIMChannelOutboundEvent,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  nextPendingCard: PendingCardState,
+  params: {
+    readonly progress: OutboundEventProgress | undefined;
+    readonly deferredWatermark: boolean;
+    readonly hasAdvancedQuestionWal: boolean;
+    readonly hasOlderSupersededCard: boolean;
+    readonly roomCas: OutboundRoomCasFields;
+  },
+): Promise<boolean> {
+  const matchesPendingTransition = Boolean(
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    (runner.pendingCardTransition.decisionId === nextPendingCard.decisionId ||
+      runner.pendingCardTransition.roomSeq <= event.room_seq),
+  );
+  const hadDispatchProgress = Boolean(
+    params.progress &&
+    (params.progress.cardSent || params.progress.sentChunks > 0),
+  );
+  const clearUnconditionally =
+    matchesPendingTransition ||
+    hadDispatchProgress ||
+    params.hasAdvancedQuestionWal ||
+    params.hasOlderSupersededCard;
+  const clearActiveCard =
+    clearUnconditionally ||
+    runner.pendingCard?.decisionId === nextPendingCard.decisionId;
+  const clearMatchingQuestionDelivery =
+    (clearUnconditionally ||
+      runner.pendingQuestionDelivery?.decisionId ===
+        nextPendingCard.decisionId) &&
+    !isQuestionDeliveryProtectedForEvent(
+      runner.pendingQuestionDelivery,
+      eventRoomId,
+      event.room_seq,
+      {
+        currentDecisionId: nextPendingCard.decisionId,
+        allowSelf: true,
+        initialOutboundSynced: runner.initialOutboundSynced,
+      },
+    );
+  const hasNewerTransition = Boolean(
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    runner.pendingCardTransition.roomSeq > event.room_seq &&
+    runner.pendingCardTransition.decisionId !== nextPendingCard.decisionId,
+  );
+  const closedPatch: Record<string, unknown> = {
+    ...(params.deferredWatermark
+      ? {
+          outbound_progress: null,
+          ...(!hasNewerTransition ? { pending_card_transition: null } : {}),
+        }
+      : {}),
+    ...(clearMatchingQuestionDelivery
+      ? { pending_question_delivery: null }
+      : {}),
+    ...(clearActiveCard ? { active_card_ref: null } : {}),
+  };
+  const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...params.roomCas,
+    outbound_room_seq: event.room_seq,
+    clear_pending_card: true,
+    ...(clearUnconditionally
+      ? {}
+      : { clear_pending_card_decision_id: nextPendingCard.decisionId }),
+    ...(Object.keys(closedPatch).length > 0
+      ? { adapter_state_patch: closedPatch }
+      : {}),
+  });
+  if (!ok || !isRunnerActive(runner, eventRoomId)) return false;
+  runner.outboundSeq = event.room_seq;
+  if (params.deferredWatermark) {
+    runner.outboundProgress = undefined;
+    runner.armedCardProgressKey = undefined;
+    if (
+      runner.pendingCardTransition &&
+      runner.pendingCardTransition.roomId === eventRoomId &&
+      (runner.pendingCardTransition.decisionId === nextPendingCard.decisionId ||
+        runner.pendingCardTransition.roomSeq <= event.room_seq)
+    ) {
+      runner.pendingCardTransition = undefined;
+    }
+  }
+  if (clearMatchingQuestionDelivery) {
+    runner.pendingQuestionDelivery = undefined;
+  }
+  if (clearActiveCard) {
+    runner.pendingCard = undefined;
+    runner.adapter.syncPendingCard?.(undefined);
+  }
+  return true;
+}
+
+/**
+ * Suspends an uncertain cold-start `dispatching_question` WAL without
+ * duplicating Q1 or Q2 and notifies the user to finish in Linger.
+ */
+export async function suspendUncertainOutboundQuestionWal(
+  runner: OutboundRunnerState,
+  event: InternalIMChannelOutboundEvent,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  nextPendingCard: PendingCardState,
+  deferredWatermark: boolean,
+  roomCas: OutboundRoomCasFields,
+): Promise<boolean> {
+  ctx.logger.log("warn", "channels.outbound_question_wal_uncertain_suspended", {
+    binding_id: runner.bindingId,
+    room_seq: event.room_seq,
+    decision_id: nextPendingCard.decisionId,
+    step_index: runner.pendingQuestionDelivery?.stepIndex,
+  });
+  const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...roomCas,
+    outbound_room_seq: event.room_seq,
+    clear_pending_card: true,
+    adapter_state_patch: {
+      active_card_ref: null,
+      pending_question_delivery: null,
+      ...(deferredWatermark
+        ? {
+            outbound_progress: null,
+            pending_card_transition: null,
+          }
+        : {}),
+    },
+  });
+  if (!ok || !isRunnerActive(runner, eventRoomId)) return false;
+  runner.outboundSeq = event.room_seq;
+  runner.outboundProgress = undefined;
+  runner.armedCardProgressKey = undefined;
+  if (
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    runner.pendingCardTransition.roomSeq <= event.room_seq
+  ) {
+    runner.pendingCardTransition = undefined;
+  }
+  runner.pendingQuestionDelivery = undefined;
+  runner.pendingCard = undefined;
+  runner.adapter.syncPendingCard?.(undefined);
+  await sendTextWithRetry(
+    runner,
+    "Please open Linger to complete this prompt.",
+    event.room_seq,
+    undefined,
+    { ctx, eventRoomId },
+  );
+  return true;
+}
+
+/**
+ * Runs a guarded conditional runtime clear (such as Discord `READY` clearing
+ * an expired cooldown or startup status) with monotonic generation capture
+ * BEFORE awaiting TeamHub and atomic server-side expected-snapshot CAS so an
+ * out-of-order clear can never erase a concurrent newer 429 cooldown.
+ */
+export async function runConditionalAdapterStatusClear(
+  runner: OutboundRunnerState,
+  update: AdapterStatusUpdate,
+  deps: {
+    readonly teamHub: Pick<ChannelsTeamHubClient, "reportStatus">;
+    readonly buildReport: (
+      next: AdapterStatusUpdate,
+    ) => InternalIMChannelStatusReport;
+    readonly reportDetailed: (
+      bindingId: string,
+      report: InternalIMChannelStatusReport,
+    ) => Promise<AdapterStatusWriteOutcome>;
+  },
+): Promise<AdapterStatusWriteOutcome> {
+  const cooldownMs = runner.activeOutboundRateLimitCooldownUntil
+    ? Date.parse(runner.activeOutboundRateLimitCooldownUntil)
+    : Number.NaN;
+  const cooldownActive =
+    (runner.adapter.canSend && !runner.adapter.canSend().ok) ||
+    (Number.isFinite(cooldownMs) && cooldownMs > Date.now());
+  const ambiguousPaused =
+    runner.outboundProgress?.ambiguousDelivery !== undefined ||
+    runner.pendingQuestionDelivery?.ambiguousDelivery === true;
+  if (cooldownActive || ambiguousPaused) {
+    if (update.adapterStatePatch) {
+      await deps.reportDetailed(runner.bindingId, {
+        adapter_state_patch: update.adapterStatePatch,
+      });
+    }
+    return { ok: false, reason: "conflict", status: 409 };
+  }
+  const capturedRunnerGen = runner.outboundRateLimitGeneration ?? 0;
+  const capturedAdapterGen = runner.adapter.getRateLimitGeneration?.();
+  const trackedCode = runner.activeOutboundRateLimitErrorCode;
+  const trackedCooldownUntil = runner.activeOutboundRateLimitCooldownUntil;
+  const report = deps.buildReport({
+    ...update,
+    conditionalRuntimeClear: true,
+    ...(trackedCode
+      ? {
+          expectedRuntimeStatus: "cooldown",
+          expectedRuntimeErrorCode: trackedCode,
+          ...(trackedCooldownUntil
+            ? { expectedCooldownUntil: trackedCooldownUntil }
+            : { expectedCooldownAbsent: true }),
+        }
+      : update.expectedCooldownUntil
+        ? { expectedCooldownUntil: update.expectedCooldownUntil }
+        : { expectedCooldownAbsent: true }),
+  });
+  const outcome = await deps.reportDetailed(runner.bindingId, report);
+  if (!outcome.ok) return outcome;
+  const hadConcurrentTransition =
+    (runner.outboundRateLimitGeneration ?? 0) !== capturedRunnerGen ||
+    (capturedAdapterGen !== undefined &&
+      runner.adapter.getRateLimitGeneration?.() !== capturedAdapterGen);
+  const clearResult: ConditionalRateLimitClearResult = {
+    shouldClear: true,
+    capturedCode: trackedCode,
+    capturedCooldownUntil: trackedCooldownUntil,
+    capturedRunnerGen,
+    capturedAdapterGen,
+    fields: {},
+  };
+  await commitConditionalRateLimitClear(runner, deps.teamHub, clearResult, {});
+  if (
+    hadConcurrentTransition ||
+    (runner.adapter.canSend && !runner.adapter.canSend().ok)
+  ) {
+    return { ok: false, reason: "conflict", status: 409 };
+  }
+  return outcome;
+}

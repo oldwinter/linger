@@ -57,6 +57,12 @@ export interface DiscordRestCallOptions {
    * request (including attempt 0 and every wake-up after an HTTP 429 wait).
    */
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
+  /**
+   * True for non-idempotent message/card creation POSTs: once an HTTP 2xx
+   * status line arrives, ANY body read, abort, size-limit, or JSON failure
+   * MUST classify as `DiscordAmbiguousDeliveryError` so callers never re-POST.
+   */
+  readonly nonIdempotentDelivery?: boolean;
 }
 
 function buildDiscordGuardedSignal(
@@ -131,7 +137,7 @@ async function assertBeforeDiscordAttempt(
     );
   }
   if (abortSignal?.aborted) {
-    throw new DiscordRequestAbortedError("Discord request aborted");
+    throw new DiscordRequestAbortedError("Discord request aborted", true);
   }
   if (!beforeAttempt) return;
   const authorized = await beforeAttempt(abortSignal).catch(() => false);
@@ -144,6 +150,7 @@ async function assertBeforeDiscordAttempt(
   if (!authorized || abortSignal?.aborted) {
     throw new DiscordRequestAbortedError(
       "Discord channel binding is no longer authorized",
+      true,
     );
   }
 }
@@ -225,6 +232,7 @@ async function discordRestCallOnce<T>(
       throw new Error(redactDiscordToken(String(err), options.botToken));
     }
 
+    const isAmbiguous2xx = Boolean(options.nonIdempotentDelivery && res.ok);
     let rawBytes: Uint8Array | undefined;
     try {
       rawBytes = await readBoundedBytes(res, DISCORD_MAX_API_RESPONSE_BYTES);
@@ -236,6 +244,11 @@ async function discordRestCallOnce<T>(
         0,
         true,
       );
+      if (isAmbiguous2xx) {
+        throw new DiscordAmbiguousDeliveryError(
+          `Discord ${options.path} 2xx response read failed: ${redactDiscordToken(String(err), options.botToken)}`,
+        );
+      }
       if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
         throw new AirgapBlockedError(
           "Air-Gapped Mode is active: Discord API requests are blocked.",
@@ -250,6 +263,11 @@ async function discordRestCallOnce<T>(
 
     if (!rawBytes) {
       reportActivity("failed", DISCORD_MAX_API_RESPONSE_BYTES, true);
+      if (isAmbiguous2xx) {
+        throw new DiscordAmbiguousDeliveryError(
+          `Discord ${options.path} 2xx response exceeded ${String(DISCORD_MAX_API_RESPONSE_BYTES)} bytes`,
+        );
+      }
       throw new Error(
         `Discord ${options.path} response exceeded ${String(DISCORD_MAX_API_RESPONSE_BYTES)} bytes`,
       );
@@ -258,15 +276,22 @@ async function discordRestCallOnce<T>(
     const receivedBytes = rawBytes.byteLength;
     if (res.status === 204 || (res.ok && receivedBytes === 0)) {
       reportActivity("complete", receivedBytes);
+      if (isAmbiguous2xx) {
+        throw new DiscordAmbiguousDeliveryError(
+          `Discord ${options.path} 2xx response had empty body`,
+        );
+      }
       return undefined as T;
     }
 
     let parsed: unknown;
+    let jsonParseFailed = false;
     if (receivedBytes > 0) {
       try {
         parsed = JSON.parse(textDecoder.decode(rawBytes));
       } catch {
         parsed = undefined;
+        jsonParseFailed = true;
       }
     }
 
@@ -288,6 +313,13 @@ async function discordRestCallOnce<T>(
         description: redactDiscordToken(rawMsg, options.botToken),
         ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
       });
+    }
+
+    if (isAmbiguous2xx && jsonParseFailed) {
+      reportActivity("failed", receivedBytes);
+      throw new DiscordAmbiguousDeliveryError(
+        `Discord ${options.path} 2xx response was not valid JSON`,
+      );
     }
 
     reportActivity("complete", receivedBytes);
@@ -360,6 +392,7 @@ export async function discordRestCall<T>(
       if (options.abortSignal?.aborted) {
         throw new DiscordRequestAbortedError(
           "Discord request aborted during rate-limit wait",
+          true,
         );
       }
     }
@@ -446,6 +479,7 @@ export async function discordUploadMultipart(options: {
       throw new Error(redactDiscordToken(String(err), options.botToken));
     }
 
+    const isAmbiguous2xx = res.ok;
     let rawBytes: Uint8Array | undefined;
     try {
       rawBytes = await readBoundedBytes(res, DISCORD_MAX_API_RESPONSE_BYTES);
@@ -456,6 +490,11 @@ export async function discordUploadMultipart(options: {
           : "failed",
         0,
       );
+      if (isAmbiguous2xx) {
+        throw new DiscordAmbiguousDeliveryError(
+          `Discord media upload 2xx response read failed: ${redactDiscordToken(String(err), options.botToken)}`,
+        );
+      }
       if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
         throw new AirgapBlockedError(
           "Air-Gapped Mode is active: Discord media upload is blocked.",
@@ -472,6 +511,11 @@ export async function discordUploadMultipart(options: {
 
     if (!rawBytes) {
       reportActivity("failed", DISCORD_MAX_API_RESPONSE_BYTES);
+      if (isAmbiguous2xx) {
+        throw new DiscordAmbiguousDeliveryError(
+          "Discord media upload 2xx response exceeded size limit",
+        );
+      }
       throw new Error("Discord media upload response exceeded size limit");
     }
 
@@ -609,6 +653,7 @@ export async function postDiscordChannelMessage(params: {
       ...(params.components ? { components: params.components } : {}),
     },
     activityKind: "text",
+    nonIdempotentDelivery: true,
     ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
     fetchImpl: params.fetchImpl,
     ...(params.sleepImpl ? { sleepImpl: params.sleepImpl } : {}),

@@ -232,6 +232,8 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 	}
 	update := imchannel.StatusUpdate{
 		CooldownUntil:              request.CooldownUntil,
+		ExpectedRuntimeErrorCode:   request.ExpectedRuntimeErrorCode,
+		ExpectedCooldownUntil:      request.ExpectedCooldownUntil,
 		OutboundRoomID:             request.OutboundRoomId,
 		ExpectedOutboundRoomID:     request.ExpectedOutboundRoomId,
 		OutboundRoomSeq:            request.OutboundRoomSeq,
@@ -242,6 +244,10 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 		v := string(*request.RuntimeStatus)
 		update.RuntimeStatus = &v
 	}
+	if request.ExpectedRuntimeStatus != nil {
+		v := string(*request.ExpectedRuntimeStatus)
+		update.ExpectedRuntimeStatus = &v
+	}
 	if request.RuntimeErrorCode != nil {
 		v := *request.RuntimeErrorCode
 		update.RuntimeErrorCode = &v
@@ -251,6 +257,12 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 	}
 	if request.ClearCooldown != nil {
 		update.ClearCooldown = *request.ClearCooldown
+	}
+	if request.ConditionalRuntimeClear != nil {
+		update.ConditionalRuntimeClear = *request.ConditionalRuntimeClear
+	}
+	if request.ExpectedCooldownAbsent != nil {
+		update.ExpectedCooldownAbsent = *request.ExpectedCooldownAbsent
 	}
 	if request.AdapterStatePatch != nil {
 		update.AdapterStatePatch = *request.AdapterStatePatch

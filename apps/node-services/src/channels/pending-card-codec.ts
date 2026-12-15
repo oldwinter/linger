@@ -660,6 +660,19 @@ export interface PendingQuestionDeliveryProgress {
    */
   readonly nextState?: PendingQuestionCardState;
   /**
+   * Exact formatted prompt text for `stepIndex`, persisted in the WAL so
+   * background/restart resume of a partially-sent multi-chunk question splits
+   * identically and sends ONLY remaining unsent chunks.
+   */
+  readonly nextPrompt?: string;
+  /**
+   * Durable marker set when a prefix chunk (`sentChunks > 0`) was already sent
+   * and the next chunk/card failed with a confirmed-not-sent outcome (e.g. HTTP
+   * 429 or pre-send active check 503), authorizing automatic background/restart
+   * resume of ONLY the unsent suffix without duplicating sent chunks.
+   */
+  readonly resumePending?: boolean;
+  /**
    * Durable marker set when a provider 2xx response lacked a message ID during
    * next-question delivery so subsequent retries or restarts never re-POST Q2.
    */
@@ -700,6 +713,8 @@ export function serializePendingQuestionDeliveryProgress(
     ...(progress.sendPatch ? { sendPatch: progress.sendPatch } : {}),
     ...(progress.sentAtMs !== undefined ? { sentAtMs: progress.sentAtMs } : {}),
     ...(progress.nextState ? { nextState: progress.nextState } : {}),
+    ...(progress.nextPrompt ? { nextPrompt: progress.nextPrompt } : {}),
+    ...(progress.resumePending ? { resumePending: true } : {}),
     ...(progress.ambiguousDelivery ? { ambiguousDelivery: true } : {}),
     ...(progress.ambiguousErrorCode
       ? { ambiguousErrorCode: progress.ambiguousErrorCode }
@@ -771,6 +786,11 @@ export function parsePendingQuestionDeliveryProgress(
     parsedNextCard.currentIndex === stepIndex
       ? parsedNextCard
       : undefined;
+  const nextPrompt =
+    typeof raw.nextPrompt === "string" && raw.nextPrompt.length > 0
+      ? raw.nextPrompt
+      : undefined;
+  const resumePending = raw.resumePending === true;
   const ambiguousDelivery = raw.ambiguousDelivery === true;
   const ambiguousErrorCode =
     typeof raw.ambiguousErrorCode === "string" && raw.ambiguousErrorCode.trim()
@@ -804,6 +824,8 @@ export function parsePendingQuestionDeliveryProgress(
     ...(sendPatch ? { sendPatch } : {}),
     ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     ...(nextState ? { nextState } : {}),
+    ...(nextPrompt ? { nextPrompt } : {}),
+    ...(resumePending ? { resumePending: true } : {}),
     ...(ambiguousDelivery ? { ambiguousDelivery: true } : {}),
     ...(ambiguousErrorCode ? { ambiguousErrorCode } : {}),
   };

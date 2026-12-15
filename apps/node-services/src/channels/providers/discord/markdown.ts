@@ -103,10 +103,51 @@ function firstNonWhitespaceAfter(text: string, start: number): number {
   let pos = start;
   while (pos < text.length) {
     const ch = text[pos];
-    if (ch !== "\n" && ch !== " " && ch !== "\t") break;
+    if (ch === undefined || ch.trim().length > 0) break;
     pos += 1;
   }
   return pos;
+}
+
+/**
+ * Inspects the remainder of an open fenced block right after `cut`.
+ * Skips trailing whitespace-only content inside the fence; if that reaches a
+ * matching closing fence (at a real line start) or EOF, swallows it so no
+ * empty or whitespace-only reopened fence chunk is ever emitted.
+ */
+function resolveFenceTailAfterCut(
+  tailRaw: string,
+  openTicksLen: number,
+  startsAtLineStart: boolean,
+): { readonly closed: boolean; readonly remaining: string } {
+  let pos = 0;
+  let atLineStart = startsAtLineStart;
+  while (pos < tailRaw.length) {
+    const nl = tailRaw.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? tailRaw.length : nl;
+    const line = tailRaw.slice(pos, lineEnd);
+    if (atLineStart) {
+      const closingMatch = FENCE_CLOSE_RE.exec(line)?.[1];
+      if (closingMatch && closingMatch.length >= openTicksLen) {
+        return {
+          closed: true,
+          remaining: nl === -1 ? "" : tailRaw.slice(nl + 1).trimStart(),
+        };
+      }
+    }
+    if (line.trim().length > 0) {
+      return {
+        closed: false,
+        remaining: tailRaw.slice(pos),
+      };
+    }
+    if (nl === -1) {
+      return { closed: true, remaining: "" };
+    }
+    pos = nl + 1;
+    atLineStart = true;
+  }
+  return { closed: true, remaining: "" };
 }
 
 /** Computes active fenced code block state right at `cutIndex` inside `text`. */
@@ -281,12 +322,16 @@ export function splitDiscordText(
         (maxBodyLen <= openContentStart || maxSafeCut <= openContentStart)
       ) {
         // Excess leading blank/whitespace lines inside a chunk-leading fence
-        // exceed the remaining budget: collapse them so the real body can fit.
-        if (openContentStart >= rest.length) {
-          rest = "";
-          continue;
-        }
-        rest = `${reopenPrefix}${rest.slice(openContentStart)}`.trim();
+        // exceed the remaining budget: collapse them so the real body can fit,
+        // or swallow the entire fence if it contains only whitespace before close/EOF.
+        const leadingTail = resolveFenceTailAfterCut(
+          rest.slice(openBodyStart),
+          openAtCut.ticks.length,
+          true,
+        );
+        rest = leadingTail.closed
+          ? leadingTail.remaining
+          : `${reopenPrefix}${leadingTail.remaining}`.trim();
         continue;
       }
 
@@ -305,7 +350,9 @@ export function splitDiscordText(
         }
         if (cut > openContentStart) {
           const headRaw = rest.slice(0, cut).replace(/\n+$/, "");
-          const tailRaw = rest.slice(cut).replace(/^\n+/, "");
+          const afterCut = rest.slice(cut);
+          const strippedLeadingNewlines = afterCut.startsWith("\n");
+          const tailRaw = afterCut.replace(/^\n+/, "");
           const bodyContent = headRaw.slice(openBodyStart);
           if (
             bodyContent.trim().length > 0 &&
@@ -316,17 +363,17 @@ export function splitDiscordText(
               rest = "";
               continue;
             }
-            const firstTailNl = tailRaw.indexOf("\n");
-            const firstTailLine =
-              firstTailNl === -1 ? tailRaw : tailRaw.slice(0, firstTailNl);
-            const closingMatch = FENCE_CLOSE_RE.exec(firstTailLine)?.[1];
-            if (closingMatch && closingMatch.length >= openAtCut.ticks.length) {
-              rest =
-                firstTailNl === -1
-                  ? ""
-                  : tailRaw.slice(firstTailNl + 1).trimStart();
+            const startsAtLineStart =
+              strippedLeadingNewlines || cut === 0 || rest[cut - 1] === "\n";
+            const tailResolution = resolveFenceTailAfterCut(
+              tailRaw,
+              openAtCut.ticks.length,
+              startsAtLineStart,
+            );
+            if (tailResolution.closed) {
+              rest = tailResolution.remaining;
             } else {
-              rest = `${reopenPrefix}${tailRaw}`.trim();
+              rest = `${reopenPrefix}${tailResolution.remaining}`.trim();
             }
             continue;
           }
