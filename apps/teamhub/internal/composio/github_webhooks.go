@@ -1,6 +1,7 @@
 package composio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -132,27 +133,43 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 		}
 		seenEndpoints[endpoint] = struct{}{}
 
-		var wire []struct {
-			ID     int64    `json:"id"`
-			Active bool     `json:"active"`
-			Events []string `json:"events"`
-			Config struct {
-				URL string `json:"url"`
-			} `json:"config"`
-		}
+		var rawPage json.RawMessage
 		headers, err := c.proxyWithHeaders(ctx, proxyRequest{
 			ConnectedAccountID: connectedAccountID,
 			Endpoint:           endpoint,
 			Method:             http.MethodGet,
-		}, &wire, "list GitHub repository webhooks")
+		}, &rawPage, "list GitHub repository webhooks")
 		if err != nil {
 			return nil, err
 		}
-		for _, item := range wire {
-			if item.ID <= 0 {
-				continue
+		trimmedPage := bytes.TrimSpace(rawPage)
+		if len(trimmedPage) == 0 || trimmedPage[0] != '[' {
+			return nil, fmt.Errorf("%w: GitHub webhook list response was not a JSON array", ErrWebhookListTruncated)
+		}
+		var rawItems []json.RawMessage
+		if err := json.Unmarshal(trimmedPage, &rawItems); err != nil {
+			return nil, fmt.Errorf("%w: GitHub webhook list response had malformed JSON array", ErrWebhookListTruncated)
+		}
+		for _, rawItem := range rawItems {
+			trimmedItem := bytes.TrimSpace(rawItem)
+			if len(trimmedItem) == 0 || trimmedItem[0] != '{' {
+				return nil, fmt.Errorf("%w: GitHub webhook list entry was not a JSON object", ErrWebhookListTruncated)
 			}
-			idStr := strconv.FormatInt(item.ID, 10)
+			var item struct {
+				ID     *int64   `json:"id"`
+				Active bool     `json:"active"`
+				Events []string `json:"events"`
+				Config struct {
+					URL string `json:"url"`
+				} `json:"config"`
+			}
+			if err := json.Unmarshal(trimmedItem, &item); err != nil {
+				return nil, fmt.Errorf("%w: GitHub webhook list entry was malformed", ErrWebhookListTruncated)
+			}
+			if item.ID == nil || *item.ID <= 0 {
+				return nil, fmt.Errorf("%w: GitHub webhook list entry had missing or invalid id", ErrWebhookListTruncated)
+			}
+			idStr := strconv.FormatInt(*item.ID, 10)
 			if _, dup := seenHookIDs[idStr]; dup {
 				continue
 			}
@@ -165,7 +182,7 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 			})
 		}
 
-		linkHeader := strings.TrimSpace(headerValue(headers, "link"))
+		linkHeader := strings.Trim(headerValue(headers, "link"), " \t")
 		if linkHeader != "" {
 			parsedLink := parseGitHubWebhookLinkHeader(linkHeader, basePath)
 			if parsedLink.malformed {
@@ -178,10 +195,10 @@ func (c *Client) listGitHubRepoWebhooks(ctx context.Context, connectedAccountID,
 				endpoint = parsedLink.nextEndpoint
 				continue
 			}
-			if len(wire) < perPage || parsedLink.hasPaginationRel {
+			if len(rawItems) < perPage || parsedLink.hasPaginationRel {
 				return out, nil
 			}
-		} else if len(wire) < perPage {
+		} else if len(rawItems) < perPage {
 			return out, nil
 		}
 
@@ -219,8 +236,8 @@ func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string) githubLinkPar
 			res.malformed = true
 			return res
 		}
-		rawTarget := strings.TrimSpace(rest[1:closeIdx])
-		if rawTarget == "" {
+		rawTarget := rest[1:closeIdx]
+		if rawTarget == "" || hasInvalidLinkTargetChars(rawTarget) {
 			res.malformed = true
 			return res
 		}
@@ -233,31 +250,50 @@ func parseGitHubWebhookLinkHeader(linkHeader, expectedPath string) githubLinkPar
 		}
 		rest = remaining
 
-		params, ok := splitUnquotedSemicolons(paramPart)
+		if paramPart == "" {
+			continue
+		}
+		// paramPart always begins with ';'. Every ';'-separated segment after
+		// it must be a single valid RFC 8288 key=value parameter so malformed
+		// parameters (such as `type="application/json" rel="next"` missing a
+		// semicolon) fail closed instead of dropping rel="next".
+		params, ok := splitUnquotedSemicolons(paramPart[1:])
 		if !ok {
 			res.malformed = true
 			return res
 		}
+		seenRel := false
 		for _, param := range params {
-			param = strings.TrimSpace(param)
+			param = strings.Trim(param, " \t")
 			if param == "" {
-				continue
+				res.malformed = true
+				return res
 			}
 			k, v, hasEq := strings.Cut(param, "=")
-			key := strings.TrimSpace(k)
-			if !hasEq || key == "" {
+			key := strings.Trim(k, " \t")
+			if !hasEq || !isRFC7230Token(key) {
+				res.malformed = true
+				return res
+			}
+			val, validVal := parseLinkParamValue(strings.Trim(v, " \t"))
+			if !validVal {
 				res.malformed = true
 				return res
 			}
 			if !strings.EqualFold(key, "rel") {
 				continue
 			}
-			relVal, ok := unquoteLinkParamValue(strings.TrimSpace(v))
-			if !ok {
+			if seenRel {
 				res.malformed = true
 				return res
 			}
-			for _, token := range strings.Fields(relVal) {
+			seenRel = true
+			relTokens := strings.Fields(val)
+			if len(relTokens) == 0 {
+				res.malformed = true
+				return res
+			}
+			for _, token := range relTokens {
 				switch strings.ToLower(token) {
 				case "prev", "first", "last":
 					res.hasPaginationRel = true
@@ -359,12 +395,41 @@ func splitUnquotedSemicolons(paramPart string) ([]string, bool) {
 	return out, true
 }
 
-func unquoteLinkParamValue(raw string) (string, bool) {
+func hasInvalidLinkTargetChars(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch <= 0x20 || ch >= 0x7f || ch == '<' || ch == '>' || ch == '"' {
+			return true
+		}
+	}
+	return false
+}
+
+func isRFC7230TokenChar(c byte) bool {
+	if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+		return true
+	}
+	return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+}
+
+func isRFC7230Token(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isRFC7230TokenChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseLinkParamValue(raw string) (string, bool) {
 	if raw == "" {
 		return "", false
 	}
 	if raw[0] != '"' {
-		if strings.ContainsRune(raw, '"') {
+		if !isRFC7230Token(raw) {
 			return "", false
 		}
 		return raw, true
@@ -378,6 +443,9 @@ func unquoteLinkParamValue(raw string) (string, bool) {
 	for i := 1; i < len(raw)-1; i++ {
 		ch := raw[i]
 		if escaped {
+			if ch != '\t' && ch != ' ' && (ch < 0x21 || ch == 0x7f) {
+				return "", false
+			}
 			b.WriteByte(ch)
 			escaped = false
 			continue
@@ -387,6 +455,9 @@ func unquoteLinkParamValue(raw string) (string, bool) {
 			continue
 		}
 		if ch == '"' {
+			return "", false
+		}
+		if ch != '\t' && (ch < 0x20 || ch == 0x7f) {
 			return "", false
 		}
 		b.WriteByte(ch)

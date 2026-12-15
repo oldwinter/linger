@@ -283,8 +283,12 @@ func findRemoteOrphanWebhooksByCallback(
 			}
 			var ids []string
 			for _, h := range hooks {
+				id := strings.TrimSpace(h.ID)
+				if id == "" {
+					return nil, fmt.Errorf("%w: GitHub webhook list entry missing id", composio.ErrWebhookListTruncated)
+				}
 				if matchesManagedWebhookCallbackURL(h.ConfigURL, row.CallbackUrl, row.WebhookEndpointID) {
-					ids = append(ids, h.ID)
+					ids = append(ids, id)
 				}
 			}
 			return ids, nil
@@ -295,8 +299,12 @@ func findRemoteOrphanWebhooksByCallback(
 			}
 			var ids []string
 			for _, h := range hooks {
+				id := strings.TrimSpace(h.ID)
+				if id == "" {
+					return nil, fmt.Errorf("%w: Linear webhook list entry missing id", composio.ErrWebhookListTruncated)
+				}
 				if matchesManagedWebhookCallbackURL(h.URL, row.CallbackUrl, row.WebhookEndpointID) {
-					ids = append(ids, h.ID)
+					ids = append(ids, id)
 				}
 			}
 			return ids, nil
@@ -464,7 +472,11 @@ func confirmRemoteWebhookAbsentByID(
 				return false, err
 			}
 			for _, h := range hooks {
-				if strings.TrimSpace(h.ID) == wantID {
+				id := strings.TrimSpace(h.ID)
+				if id == "" {
+					return false, fmt.Errorf("%w: GitHub webhook list entry missing id", composio.ErrWebhookListTruncated)
+				}
+				if id == wantID {
 					return false, nil
 				}
 			}
@@ -475,7 +487,11 @@ func confirmRemoteWebhookAbsentByID(
 				return false, err
 			}
 			for _, h := range hooks {
-				if strings.TrimSpace(h.ID) == wantID {
+				id := strings.TrimSpace(h.ID)
+				if id == "" {
+					return false, fmt.Errorf("%w: Linear webhook list entry missing id", composio.ErrWebhookListTruncated)
+				}
+				if id == wantID {
 					return false, nil
 				}
 			}

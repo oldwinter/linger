@@ -94,7 +94,7 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 			headers := map[string]string{}
 			var items []map[string]any
 			if page == 1 {
-				headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; rel="next", <https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; rel="last"`
+				headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; type="application/json"; rel="next", <https://api.github.com/repos/acme/repo/hooks?per_page=100&page=2>; rel="last"`
 				items = []map[string]any{{
 					"id": 101, "active": true, "events": []string{"pull_request"},
 					"config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_101"},
@@ -121,7 +121,25 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed with ErrWebhookListTruncated on page cap, invalid Link, or cycle", func(t *testing.T) {
+	t.Run("accepts explicit empty JSON array page", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": http.StatusOK, "data": []any{}})
+		}))
+		defer server.Close()
+
+		client := newWebhookListTestClient(t, server, "github")
+		hooks, err := client.ListGitHubRepoWebhooks(context.Background(), "ca_gh_1", "acme", "repo")
+		if err != nil {
+			t.Fatalf("ListGitHubRepoWebhooks empty array: %v", err)
+		}
+		if len(hooks) != 0 {
+			t.Fatalf("got %d hooks, want 0", len(hooks))
+		}
+	})
+
+	t.Run("fails closed with ErrWebhookListTruncated on page cap, invalid Link, null/non-array page, invalid ID, or cycle", func(t *testing.T) {
 		t.Parallel()
 		for _, mode := range []string{
 			"cap_full_page",
@@ -131,9 +149,24 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 			"short_page_missing_angle_rel_next",
 			"short_page_missing_angle_quoted_rel_next",
 			"short_page_unclosed_angle_rel_next",
+			"short_page_unclosed_angle_before_prev",
 			"prev_then_malformed_next",
 			"next_missing_pagination_param",
 			"next_non_numeric_page",
+			"short_page_missing_semicolon_type_then_rel_next",
+			"short_page_missing_semicolon_unquoted_type_then_rel_next",
+			"short_page_missing_semicolon_rel_next_then_type",
+			"short_page_malformed_quote_in_non_rel_param",
+			"short_page_trailing_semicolon_empty_param",
+			"null_page_body",
+			"object_page_body",
+			"number_page_body",
+			"null_item_entry",
+			"missing_id_entry",
+			"zero_id_entry",
+			"negative_id_entry",
+			"null_id_entry",
+			"string_id_entry",
 		} {
 			t.Run(mode, func(t *testing.T) {
 				t.Parallel()
@@ -145,41 +178,80 @@ func TestGitHubWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 					parsed, _ := url.Parse(req.Endpoint)
 					page, _ := strconv.Atoi(parsed.Query().Get("page"))
 					headers := map[string]string{}
-					items := []map[string]any{
+					var data any = []map[string]any{
 						{"id": int64(page*10 + 1), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}},
 						{"id": int64(page*10 + 2), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_b"}},
+					}
+					shortItems := []map[string]any{
+						{"id": int64(page*10 + 1), "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}},
 					}
 					switch mode {
 					case "cap_link_next":
 						headers["Link"] = fmt.Sprintf(`<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=%d>; rel="next"`, page+1)
-						items = items[:1]
+						data = shortItems
 					case "bad_link_path":
 						headers["Link"] = `<https://evil.example/other/path?page=2>; rel="next"`
-						items = items[:1]
+						data = shortItems
 					case "cycle":
 						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=1>; rel="next"`
-						items = items[:1]
+						data = shortItems
 					case "short_page_missing_angle_rel_next":
 						headers["Link"] = `https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel=next`
-						items = items[:1]
+						data = shortItems
 					case "short_page_missing_angle_quoted_rel_next":
 						headers["Link"] = `https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel="next"`
-						items = items[:1]
+						data = shortItems
 					case "short_page_unclosed_angle_rel_next":
 						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel="next"`
-						items = items[:1]
+						data = shortItems
+					case "short_page_unclosed_angle_before_prev":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel="next", <https://api.github.com/repos/acme/repo/hooks?per_page=2&page=1>; rel="prev"`
+						data = shortItems
 					case "prev_then_malformed_next":
 						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=1>; rel="prev", https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2; rel=next`
-						items = items[:1]
+						data = shortItems
 					case "next_missing_pagination_param":
 						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?foo=bar>; rel="next"`
-						items = items[:1]
+						data = shortItems
 					case "next_non_numeric_page":
 						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?page=abc>; rel="next"`
-						items = items[:1]
+						data = shortItems
+					case "short_page_missing_semicolon_type_then_rel_next":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2>; type="application/json" rel="next"`
+						data = shortItems
+					case "short_page_missing_semicolon_unquoted_type_then_rel_next":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2>; type=json rel=next`
+						data = shortItems
+					case "short_page_missing_semicolon_rel_next_then_type":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2>; rel="next" type="application/json"`
+						data = shortItems
+					case "short_page_malformed_quote_in_non_rel_param":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=2>; title="bad"junk; rel="prev"`
+						data = shortItems
+					case "short_page_trailing_semicolon_empty_param":
+						headers["Link"] = `<https://api.github.com/repos/acme/repo/hooks?per_page=2&page=1>; rel="prev";`
+						data = shortItems
+					case "null_page_body":
+						data = nil
+					case "object_page_body":
+						data = map[string]any{"hooks": []any{}}
+					case "number_page_body":
+						data = 123
+					case "null_item_entry":
+						data = []any{nil}
+					case "missing_id_entry":
+						data = []map[string]any{{"active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}}}
+					case "zero_id_entry":
+						data = []map[string]any{{"id": 0, "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}}}
+					case "negative_id_entry":
+						data = []map[string]any{{"id": -7, "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}}}
+					case "null_id_entry":
+						data = []map[string]any{{"id": nil, "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}}}
+					case "string_id_entry":
+						data = []map[string]any{{"id": "not-an-int", "active": true, "config": map[string]any{"url": "https://hub.example.test/hooks/v1/wh_a"}}}
 					}
 					w.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(w).Encode(map[string]any{"status": http.StatusOK, "headers": headers, "data": items})
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": http.StatusOK, "headers": headers, "data": data})
 				}))
 				defer server.Close()
 
@@ -256,7 +328,7 @@ func TestLinearWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed with ErrWebhookListTruncated on missing or malformed pageInfo, missing endCursor, cursor cycle, or page cap", func(t *testing.T) {
+	t.Run("fails closed with ErrWebhookListTruncated on missing or malformed pageInfo, missing endCursor, invalid node ID, cursor cycle, or page cap", func(t *testing.T) {
 		t.Parallel()
 		for _, mode := range []string{
 			"missing_cursor",
@@ -267,8 +339,16 @@ func TestLinearWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 			"missing_has_next_page",
 			"null_has_next_page",
 			"non_bool_has_next_page",
+			"null_data",
 			"missing_webhooks",
 			"null_nodes",
+			"non_array_nodes",
+			"null_node_element",
+			"missing_id_node",
+			"null_id_node",
+			"empty_id_node",
+			"blank_id_node",
+			"non_string_id_node",
 		} {
 			t.Run(mode, func(t *testing.T) {
 				t.Parallel()
@@ -290,7 +370,7 @@ func TestLinearWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 							"endCursor":   endCursor,
 						},
 					}
-					dataPayload := map[string]any{"webhooks": webhooksPayload}
+					var dataPayload any = map[string]any{"webhooks": webhooksPayload}
 					switch mode {
 					case "missing_cursor":
 						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": true, "endCursor": ""}
@@ -306,10 +386,33 @@ func TestLinearWebhookListFullPaginationAndTruncationFailClosed(t *testing.T) {
 						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": nil, "endCursor": nil}
 					case "non_bool_has_next_page":
 						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": "false", "endCursor": ""}
+					case "null_data":
+						dataPayload = nil
 					case "missing_webhooks":
 						dataPayload = map[string]any{}
 					case "null_nodes":
 						webhooksPayload["nodes"] = nil
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
+					case "non_array_nodes":
+						webhooksPayload["nodes"] = map[string]any{"id": "lin_wh_1"}
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
+					case "null_node_element":
+						webhooksPayload["nodes"] = []any{nil}
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
+					case "missing_id_node":
+						webhooksPayload["nodes"] = []any{map[string]any{"label": "Managed Linear", "url": "https://hub.example.test/hooks/v1/wh_other", "enabled": true}}
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
+					case "null_id_node":
+						webhooksPayload["nodes"] = []any{map[string]any{"id": nil, "url": "https://hub.example.test/hooks/v1/wh_other"}}
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
+					case "empty_id_node":
+						webhooksPayload["nodes"] = []any{map[string]any{"id": "", "url": "https://hub.example.test/hooks/v1/wh_other"}}
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
+					case "blank_id_node":
+						webhooksPayload["nodes"] = []any{map[string]any{"id": "   \t ", "url": "https://hub.example.test/hooks/v1/wh_other"}}
+						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
+					case "non_string_id_node":
+						webhooksPayload["nodes"] = []any{map[string]any{"id": 12345, "url": "https://hub.example.test/hooks/v1/wh_other"}}
 						webhooksPayload["pageInfo"] = map[string]any{"hasNextPage": false, "endCursor": nil}
 					}
 					w.Header().Set("Content-Type", "application/json")

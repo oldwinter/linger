@@ -508,11 +508,14 @@ func TestAutomationP2Round5StagedEndpointDeleteGuardProtectsUncertainProvisions(
 	if code, _, body := env.request(alice, http.MethodDelete, "/v0/tenants/"+acmeTenant+"/webhooks/"+uncEpID, nil, ""); code != http.StatusForbidden {
 		t.Fatalf("R5-P1-2 VIOLATION: HTTP DELETE on uncertain staged endpoint = %d (%s), want 403", code, body)
 	}
-	// Underlying SQL DeleteWebhookEndpoint guard MUST also refuse to delete (pgx.ErrNoRows).
+	// Underlying SQL DeleteWebhookEndpoint and batch DeleteWebhookEndpointsByIDs guards MUST also refuse to delete.
 	if _, err := store.New(env.pool).DeleteWebhookEndpoint(ctx, store.DeleteWebhookEndpointParams{
 		ID: uncEpID, TenantID: acmeTenant, OwnerActorID: "actor_acme_alice",
 	}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("R5-P1-2 VIOLATION: SQL DeleteWebhookEndpoint on uncertain staged endpoint = %v, want pgx.ErrNoRows", err)
+	}
+	if deleted, err := store.New(env.pool).DeleteWebhookEndpointsByIDs(ctx, []string{uncEpID}); err != nil || deleted != 0 {
+		t.Fatalf("R6-P2-1 VIOLATION: SQL DeleteWebhookEndpointsByIDs on uncertain staged endpoint = (%d, %v), want (0, nil)", deleted, err)
 	}
 	// Both webhook_endpoints and managed_oauth_webhook_provisions rows MUST remain intact.
 	if cnt := countRows(t, env, `SELECT count(*) FROM webhook_endpoints WHERE id = $1`, uncEpID); cnt != 1 {
@@ -547,6 +550,9 @@ func TestAutomationP2Round5StagedEndpointDeleteGuardProtectsUncertainProvisions(
 	}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("R5-P1-2 VIOLATION: SQL DeleteWebhookEndpoint on in_flight staged endpoint = %v, want pgx.ErrNoRows", err)
 	}
+	if deleted, err := store.New(env.pool).DeleteWebhookEndpointsByIDs(ctx, []string{inflightEpID}); err != nil || deleted != 0 {
+		t.Fatalf("R6-P2-1 VIOLATION: SQL DeleteWebhookEndpointsByIDs on in_flight staged endpoint = (%d, %v), want (0, nil)", deleted, err)
+	}
 	if cnt := countRows(t, env, `SELECT count(*) FROM managed_oauth_webhook_provisions WHERE id = $1 AND status = 'in_flight'`, inflightProvID); cnt != 1 {
 		t.Fatalf("R5-P1-2 VIOLATION: in_flight provision lost (cnt=%d)", cnt)
 	}
@@ -567,8 +573,11 @@ func TestAutomationP2Round5StagedEndpointDeleteGuardProtectsUncertainProvisions(
 	}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("R5-P1-2 VIOLATION: SQL DeleteWebhookEndpoint on unmapped staged managed endpoint = %v, want pgx.ErrNoRows", err)
 	}
+	if deleted, err := store.New(env.pool).DeleteWebhookEndpointsByIDs(ctx, []string{preProvEpID}); err != nil || deleted != 0 {
+		t.Fatalf("R6-P2-1 VIOLATION: SQL DeleteWebhookEndpointsByIDs on unmapped staged managed endpoint = (%d, %v), want (0, nil)", deleted, err)
+	}
 	if cnt := countRows(t, env, `SELECT count(*) FROM webhook_endpoints WHERE id = $1`, preProvEpID); cnt != 1 {
-		t.Fatalf("R5-P1-2 VIOLATION: unmapped staged managed endpoint lost (cnt=%d)", cnt)
+		t.Fatalf("R5-P1-2/R6-P2-1 VIOLATION: unmapped staged managed endpoint lost (cnt=%d)", cnt)
 	}
 
 	// 4. Deleting a completed active managed webhook (with managed_oauth_webhooks row) still succeeds cleanly.

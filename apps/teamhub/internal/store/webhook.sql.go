@@ -181,6 +181,14 @@ WHERE id = ANY($1::text[])
       WHERE p.webhook_endpoint_id = webhook_endpoints.id
         AND p.status IN ('in_flight', 'uncertain')
   )
+  AND (
+      managed = false
+      OR EXISTS (
+          SELECT 1
+          FROM managed_oauth_webhooks m
+          WHERE m.webhook_endpoint_id = webhook_endpoints.id
+      )
+  )
 `
 
 func (q *Queries) DeleteWebhookEndpointsByIDs(ctx context.Context, ids []string) (int64, error) {

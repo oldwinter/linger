@@ -583,6 +583,14 @@ WHERE id = ANY(sqlc.arg(ids)::text[])
       FROM managed_oauth_webhook_provisions p
       WHERE p.webhook_endpoint_id = webhook_endpoints.id
         AND p.status IN ('in_flight', 'uncertain')
+  )
+  AND (
+      managed = false
+      OR EXISTS (
+          SELECT 1
+          FROM managed_oauth_webhooks m
+          WHERE m.webhook_endpoint_id = webhook_endpoints.id
+      )
   );
 
 -- name: ListOwnerActiveOAuthConnectionsForProvider :many

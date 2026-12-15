@@ -437,28 +437,41 @@ func (c *Client) listLinearWebhooks(ctx context.Context, connectedAccountID stri
 		if afterCursor != "" {
 			vars = map[string]any{"after": afterCursor}
 		}
-		var data struct {
-			Webhooks *struct {
-				Nodes *[]struct {
-					ID      string `json:"id"`
-					Label   string `json:"label"`
-					URL     string `json:"url"`
-					Enabled bool   `json:"enabled"`
-					Team    *struct {
-						ID string `json:"id"`
-					} `json:"team"`
-				} `json:"nodes"`
-				PageInfo json.RawMessage `json:"pageInfo"`
-			} `json:"webhooks"`
-		}
-		if err := c.linearGraphQL(ctx, connectedAccountID, query, vars, &data, "list Linear webhooks"); err != nil {
+		var rawData json.RawMessage
+		if err := c.linearGraphQL(ctx, connectedAccountID, query, vars, &rawData, "list Linear webhooks"); err != nil {
 			return nil, err
 		}
-		if data.Webhooks == nil || data.Webhooks.Nodes == nil {
-			return nil, fmt.Errorf("%w: Linear webhook list response missing webhooks or nodes", ErrWebhookListTruncated)
+		trimmedData := bytes.TrimSpace(rawData)
+		if len(trimmedData) == 0 || trimmedData[0] != '{' {
+			return nil, fmt.Errorf("%w: Linear webhook list response missing data object", ErrWebhookListTruncated)
 		}
-		rawPageInfo := bytes.TrimSpace(data.Webhooks.PageInfo)
-		if len(rawPageInfo) == 0 || string(rawPageInfo) == "null" {
+		var data struct {
+			Webhooks json.RawMessage `json:"webhooks"`
+		}
+		if err := json.Unmarshal(trimmedData, &data); err != nil {
+			return nil, fmt.Errorf("%w: Linear webhook list response had malformed data", ErrWebhookListTruncated)
+		}
+		rawWebhooks := bytes.TrimSpace(data.Webhooks)
+		if len(rawWebhooks) == 0 || rawWebhooks[0] != '{' {
+			return nil, fmt.Errorf("%w: Linear webhook list response missing webhooks object", ErrWebhookListTruncated)
+		}
+		var webhooks struct {
+			Nodes    json.RawMessage `json:"nodes"`
+			PageInfo json.RawMessage `json:"pageInfo"`
+		}
+		if err := json.Unmarshal(rawWebhooks, &webhooks); err != nil {
+			return nil, fmt.Errorf("%w: Linear webhook list response had malformed webhooks", ErrWebhookListTruncated)
+		}
+		rawNodes := bytes.TrimSpace(webhooks.Nodes)
+		if len(rawNodes) == 0 || rawNodes[0] != '[' {
+			return nil, fmt.Errorf("%w: Linear webhook list response missing or non-array nodes", ErrWebhookListTruncated)
+		}
+		var rawNodeItems []json.RawMessage
+		if err := json.Unmarshal(rawNodes, &rawNodeItems); err != nil {
+			return nil, fmt.Errorf("%w: Linear webhook list response had malformed nodes array", ErrWebhookListTruncated)
+		}
+		rawPageInfo := bytes.TrimSpace(webhooks.PageInfo)
+		if len(rawPageInfo) == 0 || rawPageInfo[0] != '{' {
 			return nil, fmt.Errorf("%w: Linear webhook list response missing pageInfo", ErrWebhookListTruncated)
 		}
 		var pageInfo struct {
@@ -471,10 +484,29 @@ func (c *Client) listLinearWebhooks(ctx context.Context, connectedAccountID stri
 		if pageInfo.HasNextPage == nil {
 			return nil, fmt.Errorf("%w: Linear webhook list response missing pageInfo.hasNextPage", ErrWebhookListTruncated)
 		}
-		for _, node := range *data.Webhooks.Nodes {
-			id := strings.TrimSpace(node.ID)
+		for _, rawNode := range rawNodeItems {
+			trimmedNode := bytes.TrimSpace(rawNode)
+			if len(trimmedNode) == 0 || trimmedNode[0] != '{' {
+				return nil, fmt.Errorf("%w: Linear webhook list entry was not a JSON object", ErrWebhookListTruncated)
+			}
+			var node struct {
+				ID      *string `json:"id"`
+				Label   string  `json:"label"`
+				URL     string  `json:"url"`
+				Enabled bool    `json:"enabled"`
+				Team    *struct {
+					ID string `json:"id"`
+				} `json:"team"`
+			}
+			if err := json.Unmarshal(trimmedNode, &node); err != nil {
+				return nil, fmt.Errorf("%w: Linear webhook list entry was malformed", ErrWebhookListTruncated)
+			}
+			if node.ID == nil {
+				return nil, fmt.Errorf("%w: Linear webhook list entry missing id", ErrWebhookListTruncated)
+			}
+			id := strings.TrimSpace(*node.ID)
 			if id == "" {
-				continue
+				return nil, fmt.Errorf("%w: Linear webhook list entry had blank id", ErrWebhookListTruncated)
 			}
 			if _, dup := seenHookIDs[id]; dup {
 				continue
