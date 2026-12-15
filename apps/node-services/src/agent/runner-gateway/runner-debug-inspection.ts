@@ -126,6 +126,7 @@ export class RunnerDebugInspection {
   inspectLocalContext(options: {
     readonly context: LocalContextViewIdentity;
     readonly request: DebugHistoryInspectionRequest;
+    readonly detachedHistory?: boolean;
     readonly signal?: AbortSignal;
   }): Promise<DebugHistoryInspectionResult> {
     return this.#dispatchDebugInspection(options);
@@ -180,13 +181,14 @@ export class RunnerDebugInspection {
   async #dispatchDebugInspection(options: {
     readonly context: LocalContextViewIdentity;
     readonly request: DebugHistoryInspectionRequest;
+    readonly detachedHistory?: boolean;
     readonly signal?: AbortSignal;
   }): Promise<DebugHistoryInspectionResult> {
     options.signal?.throwIfAborted();
     const connection = this.owners
       .connections()
       .getConnection(options.context.computerId);
-    // Bound to the Context's current View, so it serves existing work.
+    // Bound to a verified ready Agent Runner on this Computer.
     if (!isServingConnection(connection)) {
       throw new LocalComputerOfflineError();
     }
@@ -204,6 +206,7 @@ export class RunnerDebugInspection {
       );
     }
     options.signal?.throwIfAborted();
+    const detachedHistory = options.detachedHistory === true;
     const command = parseAgentToDaemonEnvelope({
       type: "execute",
       kind: "debug_history",
@@ -219,7 +222,9 @@ export class RunnerDebugInspection {
       workspace_grant_id: options.context.workspaceGrantId,
       execution_context_key: options.context.executionContextKey,
       runtime_instance_id: options.context.runtimeInstanceId,
-      view_digest: options.context.viewDigest,
+      ...(detachedHistory
+        ? { detached_history: true as const }
+        : { view_digest: options.context.viewDigest }),
       request: options.request,
     });
     if (command.type !== "execute" || command.kind !== "debug_history") {

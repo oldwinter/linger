@@ -417,6 +417,7 @@ async function activateLocalContextRuntime(
               options.gateway.readReadyLocalAgentRunnerRevision(runnerOptions);
             return options.gateway.inspectLocalContext!({
               ...input,
+              detachedHistory: input.detachedHistory ?? true,
               signal,
               context: { ...input.context, runnerRevision: revision },
             });

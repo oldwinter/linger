@@ -427,6 +427,11 @@ export class RemoteRuntimeProvider implements AgentProvider {
         ...(options.cursor ? { cursor: options.cursor } : {}),
         ...(options.limit === undefined ? {} : { limit: options.limit }),
       },
+      // Activation and view sync compute viewDigest in Agent Service memory
+      // before prepare:provider or operation.start materializes it on the
+      // Daemon. Transcript reads only access RuntimeHome, so authorize them
+      // via the warm Runner Assignment identity instead of CurrentView.
+      detachedHistory: true,
       signal: options.signal,
     });
     options.signal?.throwIfAborted();
