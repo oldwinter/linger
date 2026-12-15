@@ -66,35 +66,13 @@
   "daemon_lineage_reaper_legacy_gaps": [],
   "mobile_deeplink_route_legacy_gaps": [],
   "teamhub_auth_rbac_legacy_gaps": [],
-  "mobile_corebridge_path_traversal_legacy_gaps": [
-    "corebridge:destructive-room-doc-id-validation",
-    "corebridge:work-routine-id-validation",
-    "mobile-api:resolve-request-url-dot-nul-guard",
-    "mobile-api:routine-path-segment-guard"
-  ],
-  "node_services_recovery_coordinator_legacy_gaps": [
-    "recovery-coordinator:cleanup-error-fail-queued-run",
-    "recovery-coordinator:resolve-activation-mode-try-boundary"
-  ],
+  "mobile_corebridge_path_traversal_legacy_gaps": [],
+  "node_services_recovery_coordinator_legacy_gaps": [],
   "teamhub_taint_and_global_rbac_legacy_gaps": [],
-  "daemon_cli_mobile_confinement_legacy_gaps": [
-    "daemon-permission:git-dash-c-workspace-confinement",
-    "mobile-android:voice-biometric-lock-guard",
-    "mobile-android:voice-pack-resume-intent-auth",
-    "mobile-corebridge:voice-prepare-session-biometric-lock",
-    "teamhub-cli:save-asset-realpath-symlink-guard"
-  ],
-  "desktop_companion_livekit_proxy_legacy_gaps": [
-    "livekit-proxy:arbitrary-access-token-bypass",
-    "livekit-proxy:unrestricted-http-method-and-path"
-  ],
+  "daemon_cli_mobile_confinement_legacy_gaps": [],
+  "desktop_companion_livekit_proxy_legacy_gaps": [],
   "teamhub_companion_ssrf_and_doc_idor_legacy_gaps": [],
-  "daemon_worktree_precheck_sweep_legacy_gaps": [
-    "herdr-worktree:workspace-grant-and-symlink-confinement",
-    "precheck-git:positional-arg-confine-path",
-    "read-only-sweep:malformed-json-fail-closed",
-    "read-only-sweep:read-grep-symlink-and-workspace-confinement"
-  ],
+  "daemon_worktree_precheck_sweep_legacy_gaps": [],
   "teamhub_enterprise_offboarding_sso_legacy_gaps": [],
   "teamhub_routine_taint_and_dedupe_legacy_gaps": [
     "agent-routines:external-non-owner-event-rules-redaction",
@@ -102,25 +80,22 @@
     "webhook-service:dedupe-lookup-insert-normalization-parity",
     "webhookverify:signed-dedupe-key-nul-utf8-length-normalization"
   ],
-  "briefing_and_live_panel_legacy_gaps": [
-    "briefing-cli:ancestor-symlink-and-wav-header-guard",
-    "briefing-daemon:no-unconditional-transcribe-or-bargein-allow"
-  ],
+  "briefing_and_live_panel_legacy_gaps": [],
   "im_approval_peerrelay_teambot_legacy_gaps": [
     "im-approval:always-verified-non-empty-sender",
     "im-approval:supervisor-owner-check-and-no-403-wipe",
     "typedcard:payload-lock-fail-closed-and-task-claim"
   ],
-  "autoreview_and_outbound_guard_legacy_gaps": [
-    "autoreview-daemon:model-verdict-and-local-proxy-hardening",
-    "autoreview-daemon:no-pre-switch-explicit-allow-bypass"
-  ],
+  "autoreview_and_outbound_guard_legacy_gaps": [],
   "openkitchen_airgap_and_teachtask_legacy_gaps": [
-    "openkitchen-airgap:flight-mode-blocks-blank-and-stops-browser",
-    "openkitchen-airgap:no-data-blob-scheme-exemption",
-    "teachtask-desktop:isolated-world-dom-observer-no-window-nonce",
     "teachtask-web:skill-markdown-and-dryrun-fence-sanitization"
   ],
   "openkitchen_concurrency_and_teachtask_privacy_legacy_gaps": [],
-  "wave4_web_null_and_enum_crash_legacy_gaps": []
+  "wave4_web_null_and_enum_crash_legacy_gaps": [],
+  "protected_routines_and_herdr_null_legacy_gaps": [
+    "event-upgrade:external-non-owner-suggestion-suppression",
+    "event-upgrade:no-humans0-cross-human-owner-fallback",
+    "herdr-web:terminals-null-element-filter",
+    "protected-routines:quiet-fail-loud-and-event-upgrade-authz"
+  ]
 }

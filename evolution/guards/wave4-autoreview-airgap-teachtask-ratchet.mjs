@@ -64,7 +64,7 @@ function loadWave4Files(repoRoot, guardId, rels) {
   return { missing, loaded };
 }
 
-function readBalancedParens(src, openIdx) {
+export function readBalancedParens(src, openIdx) {
   if (openIdx < 0 || src[openIdx] !== "(") return null;
   let depth = 0;
   let quote = null;
@@ -149,7 +149,7 @@ function isAlwaysFalseExpr(rawCond) {
 
 // Removes unreachable `if false { ... }` / `if (x && false) { ... }` branches
 // in both Go and TS/JS while keeping any attached `else { ... }` branch alive.
-function stripDeadFalseBranches(src) {
+export function stripDeadFalseBranches(src) {
   let cur = src;
   for (let pass = 0; pass < 5; pass += 1) {
     let changed = false;
@@ -244,7 +244,7 @@ function stripDeadFalseBranches(src) {
   return cur;
 }
 
-function findGoIfOpenBrace(code, afterIfIdx) {
+export function findGoIfOpenBrace(code, afterIfIdx) {
   let pDepth = 0;
   for (let i = afterIfIdx; i < code.length; i += 1) {
     const ch = code[i];
@@ -255,7 +255,7 @@ function findGoIfOpenBrace(code, afterIfIdx) {
   return -1;
 }
 
-function propagateGoAssignedVars(code, seedVars) {
+export function propagateGoAssignedVars(code, seedVars) {
   const vars = new Set(seedVars);
   for (let pass = 0; pass < 4; pass += 1) {
     let added = false;
