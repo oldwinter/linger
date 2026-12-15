@@ -502,3 +502,1721 @@ button.question-choice:focus-visible {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
 }
+
+/* The chat image viewer fills the screen and shows only the image over a
+   dark scrim, so the image keeps its own colours and edges. */
+.app-dialog.chat-image-viewer {
+  margin: 0;
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.app-dialog.chat-image-viewer::backdrop {
+  background: rgb(0 0 0 / 82%);
+}
+
+/* A new Agent reply: its bubble pops in, and as it settles its words sweep
+   in as if typed, fast at first. The words stay hidden until then. */
+.message-text-sweep {
+  animation: message-text-sweep var(--chat-sweep-duration) var(--ease-town-out)
+    var(--chat-sweep-delay) backwards;
+}
+
+/* The Town sweep, started where the first words begin to show (85%) rather
+   than fully masked, so no time passes on an empty bubble. */
+@keyframes message-text-sweep {
+  0%,
+  to {
+    -webkit-mask-image: linear-gradient(to bottom right, #000 25%, #0000 75%);
+    mask-image: linear-gradient(to bottom right, #000 25%, #0000 75%);
+    -webkit-mask-size: 400% 400%;
+    mask-size: 400% 400%;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+  }
+  0% {
+    -webkit-mask-position: 85% 85%;
+    mask-position: 85% 85%;
+  }
+  to {
+    -webkit-mask-position: 0 0;
+    mask-position: 0 0;
+  }
+}
+
+/* Live voice window: a new bubble and each newly arrived phrase fade in
+   whole, so the call does not pop in a packet at a time. */
+.voice-live-fade-in {
+  animation: voice-live-fade-in 200ms ease-out both;
+}
+
+@keyframes voice-live-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-live-fade-in {
+    animation: none;
+  }
+}
+
+.room-chat-column {
+  container-type: inline-size;
+}
+
+.room-chat-column .room-readable {
+  max-width: min(100%, var(--room-readable-width));
+}
+
+/* Body copy wraps at the chat card width, so long text lines up with the
+   cards around it; code, tables, figures and cards opt out below. Inside a
+   bubble the text leaves room for the bubble's own padding. */
+.message-row-body > :not(pre):not(table):not(figure):not(.agent-status-card) {
+  max-width: min(100%, var(--chat-card-width));
+}
+
+.room-message-bubble
+  .message-row-body
+  > :not(pre):not(table):not(figure):not(.agent-status-card) {
+  max-width: min(
+    100%,
+    calc(var(--chat-card-width) - 2 * var(--chat-bubble-padding-x))
+  );
+}
+
+/* On narrow screens a card takes the whole lane beside the avatar, and the
+   Message actions move up onto the author line instead of reserving room. */
+@media (max-width: 767px) {
+  .room-message-card.has-wide-card[data-current-actor] > .room-message-content {
+    width: calc(100% - 44px);
+    max-width: calc(100% - 44px);
+  }
+
+  .room-message-card.has-wide-card .room-message-body-main {
+    flex: 1 1 auto;
+  }
+
+  .room-message-card.has-wide-card .room-message-body-line > .message-row-meta {
+    top: -28px;
+    right: 0;
+    left: auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    max-width: none;
+    margin: 0;
+    transform: none;
+  }
+}
+
+@media (max-width: 479px) {
+  .room-message-card.has-wide-card[data-current-actor] {
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .room-message-card.has-wide-card[data-current-actor] > .room-message-content {
+    width: 100%;
+    max-width: 100%;
+  }
+}
+
+/* Structured cards stay compact so their actions sit beside their content. */
+.message-row .agent-status-card {
+  max-width: 640px;
+}
+
+/* Keep compact hover tools at the 32px minimum target. */
+.message-row-actions button {
+  min-width: 32px;
+  min-height: 32px;
+}
+
+/* The timeline fades out under the header's bottom edge instead of meeting it
+   at a hard divider line. */
+.room-timeline {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
+}
+
+.room-timeline {
+  padding-inline: 12px;
+}
+
+/* Opening a Room fades its whole lane in at once. Opacity alone never changes
+   layout, so the timeline keeps its height and the reader parked at the newest
+   Message is not nudged while the bottom-follow settles. */
+@keyframes room-lane-enter {
+  from {
+    opacity: 0;
+  }
+}
+
+.room-timeline[data-initial-scroll-ready="true"] > .room-readable {
+  animation: room-lane-enter var(--app-floating-duration) var(--app-out-quint)
+    both;
+}
+
+/* A Message that lands after the Room opened enters by role: Agent and peer
+   replies pop gently from the bottom left (paired with text sweep), while the
+   person's own sends glide up from the composer with zero overshoot so rapid
+   Enter bursts stay crisp and grounded. */
+@keyframes room-message-pop {
+  from {
+    transform: scale(0.6);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes room-own-message-send {
+  from {
+    transform: translateY(14px) scale(0.965);
+  }
+  to {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes room-message-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+.room-timeline[data-initial-scroll-ready="true"] [data-entering="true"] {
+  transform-origin: bottom left;
+  animation:
+    room-message-pop var(--chat-pop-duration) var(--chat-pop-spring) both,
+    room-message-fade var(--chat-pop-fade-duration) var(--ease-town-out) both;
+}
+
+.room-timeline[data-initial-scroll-ready="true"]
+  [data-entering="true"][data-current-actor="true"] {
+  transform-origin: bottom right;
+  animation:
+    room-own-message-send var(--chat-own-send-duration)
+      var(--chat-own-send-ease) both,
+    room-message-fade var(--chat-own-send-fade-duration) var(--ease-town-out)
+      both;
+}
+
+/* A question card's next step fades in while the card eases to its height. */
+@keyframes card-step-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.card-step-in {
+  animation: card-step-in var(--chat-step-duration) var(--ease-town) both;
+}
+
+.room-message-card {
+  /* Four 32px targets, three 2px gaps, 4px padding and a 4px bubble gap. */
+  --message-actions-room: 142px;
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--chat-avatar-size) minmax(0, 1fr);
+  column-gap: var(--chat-avatar-gap);
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  /* No side inset: avatars line up with the composer's outer edges. */
+  padding: var(--chat-row-padding-y) 0;
+  transition: background-color var(--app-micro-duration) ease;
+}
+
+/* Four 24px targets, three 2px gaps, 4px padding and a 4px bubble gap. */
+.room-message-card[data-has-reply="true"] {
+  --message-actions-room: 112px;
+}
+
+.room-message-card:hover,
+.room-message-card:focus-within {
+  background: transparent;
+}
+
+.room-message-card[data-current-actor] {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--chat-own-avatar-gap);
+  padding: var(--chat-own-row-padding-y) 0;
+  transform-origin: bottom left;
+}
+
+.room-message-card[data-group-start="true"] {
+  margin-top: var(--chat-group-gap);
+}
+
+.room-message-avatar {
+  flex: 0 0 36px;
+}
+
+.room-message-card[data-current-actor="false"][data-group-start="true"]
+  > .room-message-avatar {
+  padding-top: 8px;
+}
+
+/* Reserve room beside the bubble for the end-of-Message actions. */
+.room-message-card[data-current-actor] > .room-message-content {
+  flex: 0 1 auto;
+  width: max-content;
+  max-width: calc(100% - 44px - var(--message-actions-room));
+  padding: 0;
+}
+
+.room-message-card[data-current-actor="true"] {
+  justify-content: flex-end;
+  transform-origin: bottom right;
+}
+
+.room-message-card[data-current-actor="true"] > .room-message-content {
+  max-width: min(85%, calc(100% - 44px - var(--message-actions-room)));
+}
+
+.room-message-card[data-current-actor="true"] > .room-message-avatar {
+  order: 1;
+}
+
+/* Own Messages sit on the right even when a quote above is wider than the
+   bubble. */
+.room-message-card[data-current-actor="true"] .room-message-body-line {
+  justify-content: flex-end;
+}
+
+.room-message-card[data-current-actor] .room-message-header {
+  min-height: 20px;
+  margin-bottom: 4px;
+}
+
+.room-message-body-line {
+  position: relative;
+}
+
+/* Shrink non-bubbled message lines (cards, standalone files) to their content
+   width so side actions hug the card instead of floating at the lane edge. */
+.room-message-body-line:has(> .message-row-meta) {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-body-line:has(> .message-row-meta) {
+  margin-left: auto;
+}
+
+.room-message-body-main {
+  max-width: 100%;
+}
+
+.room-message-bubble {
+  /* Matches the secondary navigation row hover (muted at 70%). */
+  --room-bubble-background: var(--chat-bubble-bg);
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  border-radius: var(--chat-bubble-radius);
+  background: var(--room-bubble-background);
+  padding: var(--chat-bubble-padding-y) var(--chat-bubble-padding-x);
+  overflow-wrap: anywhere;
+  transition:
+    padding-bottom 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 220ms ease,
+    color 220ms ease;
+}
+
+/* Room under the text for Reaction chips straddling the bottom edge. */
+.room-message-bubble[data-has-reactions="true"] {
+  padding-bottom: 16px;
+}
+
+/* Chips sit half inside the bubble, left aligned with its text. */
+.room-message-bubble + .message-reactions {
+  margin-top: -14px;
+  padding-left: 12px;
+}
+
+/* Chips lift a little under the pointer. */
+.message-reaction-chip {
+  transition:
+    transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 180ms ease;
+}
+
+.message-reaction-chip:not(:disabled):hover {
+  transform: translateY(-1px);
+  box-shadow: var(--town-shadow-md);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .room-message-bubble,
+  .message-reaction-chip {
+    transition: none;
+  }
+}
+
+.room-message-bubble .message-row-body + .message-row-body {
+  margin-top: var(--chat-paragraph-gap);
+}
+
+.room-message-card[data-current-actor="true"] .room-message-bubble {
+  --room-bubble-background: var(--chat-own-bubble-bg);
+  margin-left: auto;
+  color: var(--chat-own-bubble-text);
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"] {
+  --room-bubble-background: var(--bot-bubble-bg, var(--chat-own-bubble-bg));
+  color: var(--bot-bubble-text, var(--chat-own-bubble-text));
+  box-shadow: var(--bot-bubble-border, none);
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  + .message-reactions {
+  align-items: flex-end;
+  padding-right: 12px;
+  padding-left: 0;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  :is(
+    .message-row-body,
+    .message-markdown,
+    .message-markdown a,
+    .message-markdown blockquote
+  ) {
+  color: inherit;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
+  :not(pre)
+  > code,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
+  > pre {
+  background: hsl(0 0% 100% / 0.14);
+  color: inherit;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"]
+  .message-markdown
+  :not(pre)
+  > code,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"]
+  .message-markdown
+  > pre {
+  background: var(--bot-bubble-code-bg, hsl(0 0% 100% / 0.14));
+  color: inherit;
+}
+
+/* Actions and compact sent time sit beside the Message, vertically centered
+   within the reserved side slot without changing bubble width or wrapping. */
+.room-message-body-line > .message-row-meta,
+.room-message-bubble > .message-row-meta {
+  position: absolute;
+  top: 50%;
+  left: 100%;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-width: calc(var(--message-actions-room) - 4px);
+  margin: 0 0 0 4px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.room-message-card[data-current-actor="true"]
+  :is(.room-message-body-line, .room-message-bubble)
+  > .message-row-meta {
+  right: 100%;
+  left: auto;
+  align-items: flex-end;
+  margin: 0 4px 0 0;
+}
+
+.room-message-body-line > .message-row-meta > .message-row-actions,
+.room-message-bubble > .message-row-meta > .message-row-actions {
+  background: var(--app-surface);
+}
+
+.room-conversation-time {
+  margin: var(--chat-time-divider-margin);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .room-timeline[data-initial-scroll-ready="true"] .message-row {
+    animation: none;
+  }
+
+  .message-composer-input {
+    transition: none;
+  }
+}
+
+/* The composer reads as a chat card: same border, surface and shadow. */
+.message-composer-box {
+  border: 1px solid var(--app-border);
+  border-radius: var(--composer-radius);
+  background: var(--composer-surface);
+  padding: 8px;
+  box-shadow: var(--chat-card-shadow);
+  transition: border-color var(--app-micro-duration) var(--app-emphasized-curve);
+}
+
+.message-composer-box:focus-within {
+  border-color: var(--app-border-strong);
+}
+
+/*
+ * Voice Mode turns the composer into one quiet line: no frame or fill, no
+ * editor, just the Voice Mode bar. Anything stacked above it (voice
+ * materials, reply context) keeps its own full-width row.
+ */
+.message-composer-box[data-voice-mode]:not([data-voice-prefix]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.message-composer-box[data-voice-mode]:not([data-voice-prefix])
+  > :not(.message-composer-toolbar) {
+  flex-basis: 100%;
+}
+
+.message-composer-box[data-voice-mode]:not([data-voice-prefix])
+  > .message-composer-editor {
+  display: none;
+}
+
+.message-composer-box[data-voice-mode]:not([data-voice-prefix])
+  > .message-composer-toolbar {
+  flex: 1;
+  min-width: 0;
+  margin-top: 0;
+}
+
+.composer-attach-button,
+.message-composer-send {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--composer-action-radius);
+}
+
+/* Composer toolbar controls (attach, model switch) share one look: a soft
+   secondary fill with muted text that darkens on hover. */
+.composer-attach-button,
+.agent-model-switch-trigger {
+  background: var(--composer-action-surface);
+  color: var(--app-muted);
+}
+
+.composer-attach-button:hover,
+.agent-model-switch-trigger:hover {
+  background: var(--composer-action-hover);
+  color: var(--app-ink);
+}
+
+.message-composer-send {
+  background: var(--composer-send);
+  color: var(--app-action-foreground);
+  transition:
+    background-color 140ms var(--ease-town-out),
+    scale 110ms var(--chat-own-send-ease);
+}
+
+.message-composer-send:hover {
+  background: var(--composer-send-hover);
+}
+
+/* Override the send fill tokens instead of setting background directly so the
+   coarse/narrow-viewport rule keeps its transparent hit box while ::before and
+   hover inherit the muted disabled surface without highlighting. */
+.message-composer-send:disabled {
+  --composer-send: var(--composer-action-surface);
+  --composer-send-hover: var(--composer-action-surface);
+  color: var(--app-muted);
+  opacity: 1;
+  box-shadow: none;
+  cursor: default;
+}
+
+.message-composer-send:active:not(:disabled) {
+  scale: 0.92;
+}
+
+.message-composer-editor {
+  container-name: composer-editor;
+  container-type: inline-size;
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 1.375;
+  letter-spacing: 0.02em;
+  word-spacing: 0;
+}
+
+.message-composer-input,
+.message-composer-highlight-content {
+  padding: 6px 8px;
+}
+
+.message-composer-input[data-command-hints="true"]:placeholder-shown {
+  padding-right: 176px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+@container composer-editor (max-width: 440px) {
+  .message-composer-input[data-command-hints="true"]:placeholder-shown {
+    padding-right: 76px;
+  }
+
+  .composer-command-hint-label {
+    display: none;
+  }
+}
+
+.message-composer-input {
+  min-height: 40px;
+  max-height: 400px;
+  /* A new line eases the field taller instead of jumping. */
+  transition: height var(--chat-resize-duration) var(--ease-town);
+  overflow-y: hidden;
+  font: inherit;
+  letter-spacing: inherit;
+  word-spacing: inherit;
+  color: transparent;
+  caret-color: var(--app-focus);
+  -webkit-text-fill-color: transparent;
+}
+
+/* Document comment pills keep one row until the draft wraps. */
+:where(.room-document-comment-composer)
+  .message-composer-box[data-compact="true"]:not([data-multiline="true"]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+:where(.room-document-comment-composer)
+  .message-composer-box[data-compact="true"]:not([data-multiline="true"])
+  > .message-composer-toolbar {
+  display: contents;
+}
+
+.room-document-comment-composer .message-composer-input {
+  min-height: 20px;
+  max-height: 160px;
+}
+
+.room-document-comment-composer .message-composer-input,
+.room-document-comment-composer .message-composer-highlight-content {
+  padding: 0 4px;
+}
+
+.message-composer-input::placeholder {
+  color: var(--app-placeholder);
+  -webkit-text-fill-color: var(--app-placeholder);
+}
+
+.message-composer-input::selection {
+  background: color-mix(in srgb, var(--app-info) 24%, transparent);
+}
+
+.message-composer-composition {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.message-composer-highlight-layer {
+  z-index: 2;
+  pointer-events: none;
+}
+
+.message-composer-highlight-content {
+  overflow-wrap: break-word;
+  font: inherit;
+  letter-spacing: inherit;
+  word-spacing: inherit;
+  transform-origin: left top;
+}
+
+.message-composer-reference {
+  position: relative;
+  z-index: 2;
+  display: inline;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  vertical-align: baseline;
+  box-shadow: 0 0 0 2px transparent;
+}
+
+.message-composer-reference[role="button"] {
+  pointer-events: auto;
+  cursor: pointer;
+  transition:
+    color var(--app-micro-duration) cubic-bezier(0.22, 1, 0.36, 1),
+    background-color var(--app-micro-duration) cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow var(--app-micro-duration) cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.message-composer-reference[data-reference-kind="actor"] {
+  color: var(--app-mention-text);
+  background: var(--app-mention-surface);
+  box-shadow: 0 0 0 2px var(--app-mention-surface);
+}
+
+/* An Agent mention keeps the text's exact width for caret alignment: the
+   "@" turns transparent under the Agent's avatar, the name takes its colour. */
+.message-composer-reference[data-agent="true"] {
+  background: transparent;
+  box-shadow: none;
+}
+.composer-agent-mention {
+  color: light-dark(
+    var(--agent-mention-ink),
+    color-mix(in srgb, var(--agent-mention-color) 45%, white)
+  );
+}
+.composer-agent-mention-at {
+  position: relative;
+  color: transparent;
+}
+.composer-agent-mention-avatar {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  width: 0.95em;
+  height: 0.95em;
+  transform: translate(-55%, -50%);
+}
+.composer-agent-mention-avatar > * {
+  width: 100%;
+  height: 100%;
+}
+
+.message-composer-reference[data-reference-kind="document"] {
+  color: hsl(var(--town-send));
+  background: hsl(var(--town-send) / 0.1);
+  box-shadow: 0 0 0 2px hsl(var(--town-send) / 0.1);
+}
+
+.message-composer-reference[data-reference-kind="skill"] {
+  pointer-events: auto;
+  color: var(--app-info);
+  background: color-mix(in srgb, var(--app-info) 14%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-info) 14%, transparent);
+  cursor: help;
+  transition:
+    color var(--app-micro-duration) cubic-bezier(0.22, 1, 0.36, 1),
+    background-color var(--app-micro-duration) cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow var(--app-micro-duration) cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.message-composer-reference[data-reference-kind="skill"]:hover,
+.message-composer-reference[data-reference-kind="skill"]:focus-visible {
+  color: var(--app-info-hover);
+  background: color-mix(in srgb, var(--app-info) 22%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-info) 22%, transparent);
+}
+
+.message-composer-reference[data-reference-kind="skill"]:focus-visible {
+  outline: 2px solid var(--app-focus);
+  outline-offset: 3px;
+}
+
+.message-composer-reference[role="button"][data-reference-kind="actor"]:hover {
+  background: var(--app-mention-hover);
+  box-shadow: 0 0 0 2px var(--app-mention-hover);
+}
+
+.message-composer-reference[role="button"][data-reference-kind="document"]:hover {
+  color: hsl(var(--town-send-hover));
+  background: hsl(var(--town-send) / 0.16);
+  box-shadow: 0 0 0 2px hsl(var(--town-send) / 0.16);
+}
+
+.message-composer-reference[role="button"]:active {
+  box-shadow: 0 0 0 2px currentColor;
+}
+
+.message-composer-reference[role="button"]:focus-visible {
+  outline: 2px solid var(--app-focus);
+  outline-offset: 3px;
+}
+
+/* The first-visit greeting: the figure pops in, then its words rise under it. */
+.another-me-intro-avatar {
+  animation: another-me-intro-pop 520ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.another-me-intro-text {
+  animation: another-me-intro-rise 420ms ease-out 320ms both;
+}
+
+@keyframes another-me-intro-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.82);
+  }
+}
+
+@keyframes another-me-intro-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .another-me-intro-avatar,
+  .another-me-intro-text {
+    animation: none;
+  }
+}
+
+.room-composer-dock {
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+  background: var(--app-work-surface);
+}
+
+.room-message-card.has-typed-card,
+.room-message-card.has-typed-card:hover,
+.room-message-card.has-typed-card:focus-within {
+  background: transparent;
+  box-shadow: none;
+}
+
+.typed-card-tone {
+  color: hsl(var(--town-muted-foreground));
+}
+
+.typed-card-link {
+  display: inline-flex;
+  height: 2rem;
+  align-items: center;
+  gap: 0.375rem;
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  background: transparent;
+  padding: 0 0.75rem;
+  color: var(--app-ink);
+  font-size: 0.75rem;
+  font-weight: 470;
+  letter-spacing: 0.02em;
+  transition:
+    border-color var(--app-micro-duration) ease,
+    background-color var(--app-micro-duration) ease;
+}
+
+.typed-card-link:hover {
+  border-color: hsl(var(--town-foreground) / 0.15);
+  background: hsl(var(--town-accent));
+}
+
+.typed-card-link:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--app-ring);
+}
+
+/* A Message opened from global search: tinted with an accent bar, then the
+   tint fades over three seconds and the row reads like its neighbours. The
+   tint is a pseudo-element behind the row's content because the timeline's
+   entrance animation already owns the row's own animation property. */
+.message-row-focused {
+  isolation: isolate;
+}
+
+.message-row-focused::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background-color: hsl(var(--town-info) / 0.06);
+  box-shadow: inset 2px 0 0 var(--app-info);
+  pointer-events: none;
+  animation: message-row-focus-fade 3s ease-out forwards;
+}
+
+.message-row-focused[data-focus-pulse="odd"]::after {
+  animation-name: message-row-focus-fade-alt;
+}
+
+@keyframes message-row-focus-fade {
+  0%,
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes message-row-focus-fade-alt {
+  0%,
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-row-focused::after {
+    animation: none;
+  }
+}
+
+/* The keyword global search matched inside that Message, marked in the accent
+   tint so it reads the same in every browser's selection palette. */
+::highlight(search-term) {
+  background-color: hsl(var(--town-comment-amber) / 0.35);
+}
+
+.message-row-actions {
+  pointer-events: none;
+  border-radius: 8px;
+  padding: 0 2px;
+  background: transparent;
+  opacity: 0;
+  transition: opacity var(--app-micro-duration) ease;
+}
+
+.message-row-actions .message-inline-action-button {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--app-muted);
+  transition:
+    background-color var(--app-micro-duration) var(--app-emphasized-curve),
+    color var(--app-micro-duration) var(--app-emphasized-curve);
+}
+
+.message-inline-action-button[aria-expanded="true"],
+.message-inline-action-button:hover {
+  background: hsl(var(--town-accent));
+  color: hsl(var(--town-accent-foreground));
+}
+
+.room-message-content {
+  padding-right: 8px;
+  padding-left: 8px;
+}
+
+.room-message-card .room-message-author {
+  color: var(--app-ink);
+  font-weight: 400;
+}
+
+.room-message-card time {
+  color: var(--app-muted);
+}
+
+.message-row-sent-at {
+  max-width: 100%;
+  overflow: hidden;
+  padding-inline: 4px;
+  color: var(--app-muted);
+  font-size: 0.6875rem;
+  line-height: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity var(--app-micro-duration) ease,
+    visibility 0s linear var(--app-micro-duration);
+}
+
+.message-row:hover .message-row-actions,
+.message-row:focus-within .message-row-actions {
+  pointer-events: auto;
+  opacity: 1;
+}
+
+/* A copy or Pocket Note confirmation stays visible after the pointer leaves
+   the Message's tools. */
+.message-row-actions[data-pocket-note-status],
+.message-row-actions[data-text-copy-status] {
+  pointer-events: auto;
+  opacity: 1;
+}
+
+.message-row:hover .message-row-sent-at,
+.message-row:focus-within .message-row-sent-at {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition-delay: 0s;
+}
+
+.room-message-author:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.room-message-mention-icon {
+  width: 0;
+  margin-right: 0;
+  opacity: 0;
+  transition:
+    width 120ms ease,
+    margin-right 120ms ease,
+    opacity 120ms ease;
+}
+
+.room-message-author:hover .room-message-mention-icon,
+.room-message-author:focus-visible .room-message-mention-icon {
+  width: 13px;
+  margin-right: 0.2rem;
+  opacity: 1;
+}
+
+.message-action-tooltip {
+  position: absolute;
+  top: calc(100% + 0.375rem);
+  left: 50%;
+  z-index: 20;
+  width: max-content;
+  max-width: 16rem;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: hsl(var(--town-primary));
+  color: hsl(var(--town-primary-foreground));
+  font-size: 0.75rem;
+  font-weight: 400;
+  line-height: 18px;
+  letter-spacing: 0.02em;
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(-0.5rem) scale(0.95);
+  transition:
+    opacity 150ms ease,
+    transform 150ms ease;
+  white-space: normal;
+}
+
+/* Open tooltips upward to keep them clear of the newest Message. */
+.message-row-actions-beside .message-action-tooltip {
+  top: auto;
+  bottom: calc(100% + 0.375rem);
+  transform: translateX(-50%) translateY(0.5rem) scale(0.95);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-action-tooltip {
+    transition: none;
+  }
+}
+
+.message-action-tooltip-trigger:hover .message-action-tooltip,
+.message-action-tooltip-trigger:focus-within .message-action-tooltip {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+
+/* The open Reaction picker replaces its trigger's hint. */
+[data-reaction-picker-open] .message-action-tooltip {
+  display: none;
+}
+
+/* Reclaim the side action gutter whenever the chat column itself is narrow
+   (for example at 1024px with expanded navigation or in a 3-column split with
+   the right panel open), placing row actions below the message instead of
+   squeezing cards or clipping actions. */
+@container (max-width: 560px) {
+  .room-message-card,
+  .room-message-card[data-has-read-aloud="true"] {
+    --message-actions-room: 0px;
+  }
+
+  .room-message-card[data-has-reply="true"] {
+    --message-actions-room: 0px;
+  }
+
+  .room-message-card.has-wide-card > .room-message-content {
+    width: calc(100% - 44px);
+    max-width: calc(100% - 44px);
+  }
+
+  .room-message-bubble:has(> .message-row-actions) {
+    margin-bottom: 36px;
+  }
+
+  .room-message-bubble > .message-row-actions {
+    top: calc(100% + 2px);
+    right: auto;
+    left: 0;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    transform: none;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    > .message-row-actions {
+    right: 0;
+    left: auto;
+    margin: 0;
+    transform: none;
+  }
+
+  .room-message-body-line:has(> .message-row-actions) {
+    flex-direction: column;
+    align-items: flex-start;
+    width: 100%;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line:has(> .message-row-actions) {
+    align-items: flex-end;
+  }
+
+  .room-message-card .room-message-body-line > .message-row-actions,
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line
+    > .message-row-actions,
+  .room-message-card.has-wide-card
+    .room-message-body-line
+    > .message-row-actions {
+    position: static;
+    top: auto;
+    right: auto;
+    left: auto;
+    margin: 2px 0 0;
+    padding: 0;
+    background: transparent;
+    transform: none;
+  }
+
+  .room-message-bubble[data-has-reactions="true"] {
+    padding-bottom: var(--chat-bubble-padding-y);
+  }
+
+  .room-message-bubble + .message-reactions {
+    margin-top: 4px;
+    padding-left: 0;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    + .message-reactions {
+    padding-right: 0;
+  }
+}
+
+@media (pointer: coarse), (max-width: 47.999rem) {
+  .typed-card-link {
+    min-height: 2.75rem;
+    height: auto;
+  }
+
+  .composer-attach-button,
+  .message-composer-send {
+    width: 2.75rem;
+    height: 2.75rem;
+    margin: -0.375rem;
+    background: transparent;
+  }
+
+  .composer-attach-button::before,
+  .message-composer-send::before {
+    position: absolute;
+    top: 0.375rem;
+    left: 0.375rem;
+    width: 2rem;
+    height: 2rem;
+    border-radius: var(--composer-action-radius);
+    content: "";
+  }
+
+  .composer-attach-button::before {
+    background: var(--composer-action-surface);
+  }
+
+  .message-composer-send::before {
+    background: var(--composer-send);
+  }
+
+  .composer-attach-button:hover,
+  .message-composer-send:hover {
+    background: transparent;
+  }
+
+  .composer-attach-button:hover::before {
+    background: var(--composer-action-hover);
+  }
+
+  .message-composer-send:hover::before {
+    background: var(--composer-send-hover);
+  }
+
+  .composer-attach-button > svg,
+  .message-composer-send > svg {
+    z-index: 1;
+  }
+
+  .actor-profile-inline-trigger,
+  button.agent-mention {
+    display: inline-flex;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .room-message-card[data-current-actor="false"][data-group-start="true"]
+    > .room-message-avatar {
+    padding-top: 32px;
+  }
+
+  .room-message-content {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .message-row > div > div:first-child {
+    padding-right: 0;
+  }
+
+  .message-row-body {
+    padding-right: 0;
+  }
+
+  .message-composer-editor {
+    font-size: 16px;
+  }
+
+  .room-message-card,
+  .room-message-card[data-has-reply="true"] {
+    --message-actions-room: 0px;
+  }
+
+  .room-message-bubble:has(> .message-row-meta) {
+    margin-bottom: 30px;
+  }
+
+  .room-message-bubble > .message-row-meta {
+    top: calc(100% + 2px);
+    right: auto;
+    left: 0;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    max-width: none;
+    margin: 0;
+    transform: none;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    > .message-row-meta {
+    right: 0;
+    left: auto;
+    flex-direction: row-reverse;
+    align-items: center;
+    margin: 0;
+  }
+
+  .room-message-body-line:has(> .message-row-meta) {
+    flex-direction: column;
+    align-items: flex-start;
+    width: 100%;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line:has(> .message-row-meta) {
+    align-items: flex-end;
+  }
+
+  .room-message-body-line > .message-row-meta {
+    position: static;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    margin: 2px 0 0;
+    transform: none;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line
+    > .message-row-meta {
+    flex-direction: row-reverse;
+    align-items: center;
+    margin: 2px 0 0;
+  }
+
+  .room-message-bubble > .message-row-meta > .message-row-actions,
+  .room-message-body-line > .message-row-meta > .message-row-actions {
+    background: transparent;
+  }
+
+  .room-message-bubble[data-has-reactions="true"] {
+    padding-bottom: var(--chat-bubble-padding-y);
+  }
+
+  .room-message-bubble + .message-reactions {
+    margin-top: 4px;
+    padding-left: 0;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    + .message-reactions {
+    padding-right: 0;
+  }
+}
+
+@media (pointer: coarse), (max-width: 48rem) {
+  .room-message-card {
+    --message-actions-room: 0px;
+  }
+
+  .room-message-card[data-current-actor="true"] > .room-message-content {
+    max-width: min(88%, calc(100% - 44px));
+  }
+
+  .message-row-actions button {
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  .room-message-body-line {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .room-message-card[data-current-actor="true"] .room-message-body-line {
+    align-items: flex-end;
+  }
+
+  .room-message-card .room-message-body-line > .message-row-meta,
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line
+    > .message-row-meta,
+  .room-message-card.has-wide-card .room-message-body-line > .message-row-meta {
+    position: static;
+    right: auto;
+    left: auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    margin: 2px 0 0;
+    transform: none;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line
+    > .message-row-meta {
+    flex-direction: row-reverse;
+  }
+
+  .room-message-bubble:has(> .message-row-meta) {
+    margin-bottom: 44px;
+  }
+
+  .room-message-bubble:has(> .message-row-meta) + .message-reactions {
+    margin-top: 0;
+  }
+
+  .room-message-bubble > .message-row-meta {
+    top: 100%;
+    right: auto;
+    left: 0;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    max-width: none;
+    margin: 0;
+    transform: none;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    > .message-row-meta {
+    top: 100%;
+    right: 0;
+    left: auto;
+    flex-direction: row-reverse;
+    align-items: center;
+    margin: 0;
+    transform: none;
+  }
+
+  .message-row-sent-at {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  .message-row-actions {
+    gap: 2px;
+    padding: 0;
+    background: transparent;
+    pointer-events: auto;
+    opacity: 1;
+  }
+
+  .message-row-actions .message-inline-action-button {
+    position: relative;
+    width: 40px !important;
+    height: 40px !important;
+    margin: 0;
+    background: transparent !important;
+    transition-property: color;
+  }
+
+  .message-row-actions .message-inline-action-button::before {
+    position: absolute;
+    inset: 6px;
+    border-radius: 8px;
+    content: "";
+  }
+
+  .message-row-actions
+    .message-inline-action-button[aria-expanded="true"]::before,
+  .message-row-actions .message-inline-action-button:hover::before {
+    background: hsl(var(--town-foreground) / 0.05);
+  }
+
+  .message-row-actions .message-inline-action-button > svg,
+  .message-row-actions .message-inline-action-button > span {
+    position: relative;
+    z-index: 1;
+  }
+
+  .message-row-actions .message-inline-action-button > img {
+    position: relative;
+    z-index: 1;
+  }
+
+  .message-action-tooltip {
+    display: none;
+  }
+}
+
+@media (min-width: 48rem) {
+  .room-composer-dock {
+    padding-bottom: 12px;
+  }
+}
+
+@media (pointer: coarse) {
+  .composer-attach-button,
+  .message-composer-send {
+    width: 44px !important;
+    height: 44px !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .room-timeline[data-initial-scroll-ready="true"] > .room-readable,
+  .room-timeline[data-initial-scroll-ready="true"] .message-row,
+  .room-timeline[data-initial-scroll-ready="true"] [data-entering="true"],
+  .message-text-sweep,
+  .card-step-in {
+    animation: none;
+  }
+
+  .room-timeline[data-initial-scroll-ready="true"]
+    [data-entering="true"][data-current-actor="true"] {
+    animation: room-message-fade 0.12s var(--ease-town-out) both;
+  }
+
+  .message-composer-send,
+  .message-composer-send:active:not(:disabled) {
+    scale: none;
+    transition: none;
+  }
+
+  .message-composer-box,
+  .message-composer-reference[role="button"],
+  .message-row-actions,
+  .message-row-sent-at,
+  .room-message-card,
+  .typed-card-link {
+    transition: none;
+  }
+}
+
+/* An Agent reply sits in its own, lighter bubble. */
+.room-message-card[data-author-kind="agent"] .room-message-bubble {
+  --room-bubble-background: var(--chat-agent-bubble-bg);
+}
+
+:root[data-theme="dark"]
+  .room-message-card[data-current-actor="true"]
+  .room-message-bubble {
+  box-shadow: var(--town-shadow-outline);
+}
+
+:root[data-theme="dark"]
+  .room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"] {
+  box-shadow: var(--bot-bubble-border, var(--town-shadow-outline));
+}
+
+:root[data-theme="dark"]
+  .message-row-actions
+  .message-inline-action-button[aria-expanded="true"]::before,
+:root[data-theme="dark"]
+  .message-row-actions
+  .message-inline-action-button:hover::before {
+  background: rgb(255 255 255 / 8%);
+}
+
+:root[data-theme="dark"]
+  .message-composer-box:not([data-voice-mode]):focus-within {
+  border-color: hsl(var(--town-input-hover));
+}
+
+.app-shell[data-interface="simple"] .room-chat-column {
+  max-width: 52rem;
+  margin-inline: auto;
+}
+
+.app-shell[data-interface="simple"] .room-composer-dock {
+  background: transparent;
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+.app-shell[data-interface="simple"] .room-chat-column.first-chat {
+  overflow-y: auto;
+}
+
+.app-shell[data-interface="simple"]
+  .room-chat-column.first-chat
+  .room-composer-dock {
+  margin-block: auto;
+  padding-top: 1.25rem;
+  width: 100%;
+}
+
+/* In-place 320ms blur-morph for live single-line Activity and inline status. */
+@keyframes activity-blur-out {
+  0% {
+    opacity: 1;
+    filter: blur(0px);
+  }
+  55% {
+    opacity: 0.3;
+    filter: blur(3.8px);
+  }
+  100% {
+    opacity: 0;
+    filter: blur(4.8px);
+  }
+}
+
+@keyframes activity-blur-in {
+  0% {
+    opacity: 0;
+    filter: blur(4.8px);
+  }
+  42% {
+    opacity: 0.35;
+    filter: blur(3.2px);
+  }
+  100% {
+    opacity: 1;
+    filter: blur(0px);
+  }
+}
+
+@keyframes activity-shimmer-sweep {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+@keyframes activity-stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Gentle 1.8s shimmer sweep while an Activity or inline status is live. */
+.activity-shimmer,
+.town-status-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--app-activity-muted) 0%,
+    var(--app-activity-muted) 34%,
+    var(--app-activity-shimmer-peak) 50%,
+    var(--app-activity-muted) 66%,
+    var(--app-activity-muted) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: activity-shimmer-sweep 1.8s linear infinite;
+}
+
+.activity-morph-stack {
+  position: relative;
+  display: inline-grid;
+  align-items: center;
+  min-height: 21px;
+}
+
+.activity-morph-stack > span {
+  grid-area: 1 / 1;
+}
+
+.activity-morph-in,
+.town-status-roll-in {
+  animation: activity-blur-in var(--activity-morph-duration, 320ms)
+    cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.activity-morph-out,
+.town-status-roll-out {
+  animation: activity-blur-out var(--activity-morph-duration, 320ms)
+    cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  pointer-events: none;
+}
+
+.activity-stage-enter {
+  animation: activity-stage-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.activity-accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-accordion[data-open="true"] {
+  grid-template-rows: 1fr;
+}
+
+.activity-accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+  visibility: hidden;
+  transition: visibility 0s linear 240ms;
+}
+
+.activity-accordion[data-open="true"] > .activity-accordion-inner {
+  visibility: visible;
+  transition: visibility 0s linear 0s;
+}
+
+.activity-doc-card {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-accordion[data-open="false"] .activity-doc-card {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+.activity-scroll-fab {
+  box-shadow: var(--app-activity-fab-shadow);
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.activity-scroll-fab:hover {
+  box-shadow: var(--app-activity-fab-shadow-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .town-status-roll-in,
+  .activity-morph-in,
+  .activity-stage-enter {
+    animation: none;
+  }
+
+  .town-status-roll-out,
+  .activity-morph-out {
+    display: none;
+  }
+
+  .activity-accordion,
+  .activity-doc-card,
+  .activity-scroll-fab {
+    transition: none;
+  }
+
+  .town-status-shimmer,
+  .activity-shimmer {
+    animation: none;
+    background: none;
+    color: var(--app-activity-muted);
+  }
+}
+
+@keyframes file-download-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.file-download-bar-indeterminate {
+  width: 35%;
+  animation: file-download-indeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1)
+    infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .file-download-bar-indeterminate {
+    width: 100%;
+    animation: none;
+    opacity: 0.45;
+  }
+}

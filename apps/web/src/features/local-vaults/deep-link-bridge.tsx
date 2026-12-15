@@ -22,7 +22,6 @@ import {
   consumePendingDesktopDeepLinks,
   subscribeDesktopDeepLink,
 } from "./desktop-bridge";
-import LocalVaultCitationsCard from "./local-vault-citations-card";
 import { resolveSettingsSectionPath, type DesktopDeepLinkEvent } from "./types";
 
 export interface DeepLinkShellBridgeProps {
@@ -206,7 +205,6 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
   return (
     <>
       <DeepLinkComposerPortal />
-      <LocalVaultCitationsPortal />
       <DeepLinkAirgapConfirmBanner
         onOpenSettings={() => {
           void navigate(
@@ -214,88 +212,6 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
           );
         }}
       />
-    </>
-  );
-}
-
-const citationHostKeys = new WeakMap<HTMLElement, number>();
-let nextCitationHostKey = 1;
-
-function getCitationHostKey(el: HTMLElement): number {
-  const existing = citationHostKeys.get(el);
-  if (existing !== undefined) return existing;
-  const assigned = nextCitationHostKey++;
-  citationHostKeys.set(el, assigned);
-  return assigned;
-}
-
-function LocalVaultCitationsPortal() {
-  const [targets, setTargets] = useState<
-    readonly {
-      readonly el: HTMLElement;
-      readonly key: number;
-      readonly markdown: string;
-    }[]
-  >([]);
-
-  useEffect(() => {
-    let frame = 0;
-    const sync = () => {
-      frame = 0;
-      const nodes = document.querySelectorAll<HTMLElement>("[data-lv-cites]");
-      const next: {
-        readonly el: HTMLElement;
-        readonly key: number;
-        readonly markdown: string;
-      }[] = [];
-      for (const el of nodes) {
-        const markdown = el.getAttribute("data-lv-cites") ?? "";
-        if (markdown) {
-          next.push({ el, key: getCitationHostKey(el), markdown });
-        }
-      }
-      setTargets((prev) => {
-        if (
-          prev.length === next.length &&
-          prev.every(
-            (item, idx) =>
-              item.el === next[idx]?.el &&
-              item.markdown === next[idx]?.markdown,
-          )
-        ) {
-          return prev;
-        }
-        return next;
-      });
-    };
-    const schedule = () => {
-      if (frame === 0) frame = window.requestAnimationFrame(sync);
-    };
-    sync();
-    const observer = new MutationObserver(schedule);
-    observer.observe(document.body, {
-      attributeFilter: ["data-lv-cites"],
-      attributes: true,
-      childList: true,
-      subtree: true,
-    });
-    return () => {
-      observer.disconnect();
-      if (frame !== 0) window.cancelAnimationFrame(frame);
-    };
-  }, []);
-
-  if (targets.length === 0) return null;
-  return (
-    <>
-      {targets.map(({ el, key, markdown }) =>
-        el.isConnected
-          ? createPortal(
-              <LocalVaultCitationsCard key={key} markdown={markdown} />,
-              el,
-            )
-          : null,
-      )}
     </>
   );
 }

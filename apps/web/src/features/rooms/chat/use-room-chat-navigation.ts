@@ -22,7 +22,6 @@ import { useRoomOutletContext } from "../room-connectivity";
 import { messageLinkId } from "../message-link";
 import { readSourceJumpNonce } from "../source-jump";
 import { artifactPreviewCache } from "../files/artifact-preview-cache";
-import { prefetchArtifactPreview } from "../files/artifact-preview-loader";
 import { documentCardVersionQueryKey } from "../files/use-document-card-metadata";
 import type { RoomComposerDocumentContext } from "../room-drafts";
 
@@ -90,8 +89,13 @@ export function useRoomChatNavigation(
       if (
         knownVersion?.id === knownVersionId &&
         knownVersion.document_id === knownDocument.id
-      )
-        prefetchArtifactPreview({ client, version: knownVersion });
+      ) {
+        void import("../files/artifact-preview-loader")
+          .then(({ prefetchArtifactPreview }) => {
+            prefetchArtifactPreview({ client, version: knownVersion });
+          })
+          .catch(() => undefined);
+      }
     }
 
     function previewDocument(target: {

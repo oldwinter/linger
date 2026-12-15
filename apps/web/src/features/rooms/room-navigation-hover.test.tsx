@@ -3,10 +3,15 @@ import { resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 
 // Only the local rules are needed; jsdom cannot load Tailwind's CSS import.
-const navigationStyles = readFileSync(
-  resolve(import.meta.dirname, "../../app/globals.css"),
-  "utf8",
-).replace(/^@import .*;$/gm, "");
+const navigationStyles = [
+  readFileSync(resolve(import.meta.dirname, "../../app/globals.css"), "utf8"),
+  readFileSync(
+    resolve(import.meta.dirname, "../../app/room-chat-surface.css"),
+    "utf8",
+  ),
+]
+  .join("\n")
+  .replace(/^@import .*;$/gm, "");
 let stylesheet: HTMLStyleElement;
 
 // The shared test setup removes head nodes after each test, so each test

@@ -47,6 +47,7 @@ import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { useAgentComputerDirectory } from "../use-agent-computer-directory";
 import { roomSettingsMessages as m } from "../room-settings.messages";
 import { roomSurfaceMessages } from "../room-surface.messages";
+import { agentStatusAvatarMessages } from "./agent-status-avatar.messages";
 import { ActorAvatar } from "./actor-avatar";
 import { agentInfoMessages } from "./agent-info.messages";
 import { availabilityLabel } from "./agent-availability-text";
@@ -309,7 +310,7 @@ export function RoomMembersSection({
               >
                 <button
                   aria-describedby={status ? statusId : undefined}
-                  aria-label={t(agentInfoMessages.openProfile, {
+                  aria-label={t(agentStatusAvatarMessages.openProfile, {
                     name: displayName,
                   })}
                   className="flex min-h-11 min-w-0 flex-1 items-center gap-2.5 py-1.5 pl-3.5 pr-2 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"

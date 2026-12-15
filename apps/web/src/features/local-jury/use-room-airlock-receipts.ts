@@ -1,10 +1,10 @@
 import { useEffect, useRef } from "react";
 
+import type { AirlockAuditEvent } from "@/features/privacy-router/api";
 import {
   ENTITY_CATEGORIES,
-  type AirlockAuditEvent,
   type EntityCategory,
-} from "@/features/privacy-router/api";
+} from "@/features/privacy-router/entity-categories";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
 import {

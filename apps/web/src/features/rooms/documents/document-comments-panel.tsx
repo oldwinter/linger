@@ -1,3 +1,4 @@
+import "./room-document-blocknote.css";
 import { formatDateTime } from "@/lib/date-format";
 import { isImeComposition } from "@/lib/ime";
 import { useQuery, useQueryClient } from "@tanstack/react-query";

@@ -2,7 +2,7 @@ import { useCallback, useContext, useSyncExternalStore } from "react";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { useT } from "@/i18n/use-translation";
 
-import { agentInfoMessages } from "./agent-info.messages";
+import { agentStatusAvatarMessages } from "./agent-status-avatar.messages";
 import { ActorAvatar } from "./actor-avatar";
 import { AgentLiveActivities } from "./agent-live-activities";
 import {
@@ -60,7 +60,9 @@ export function AgentStatusAvatar({
       onTriggerClick={!live ? () => openProfile(actorId) : undefined}
       placement="bottom-start"
       label={t(
-        live ? agentInfoMessages.openStatus : agentInfoMessages.openProfile,
+        live
+          ? agentStatusAvatarMessages.openStatus
+          : agentStatusAvatarMessages.openProfile,
         { name },
       )}
       trigger={avatar}
@@ -93,7 +95,7 @@ export function AgentStatusAvatar({
         ...(context.onOpenActivityLog
           ? [
               {
-                label: t(agentInfoMessages.viewActivity),
+                label: t(agentStatusAvatarMessages.viewActivity),
                 onSelect: () => context.onOpenActivityLog?.(actorId),
               },
             ]

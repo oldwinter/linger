@@ -2,7 +2,7 @@ import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { formatLocale, type Translation } from "@/i18n/language";
 import { dateTimeFormat } from "@/lib/date-format";
 
-import { settledCardNotice } from "../cards/card-notice";
+import { settledCardNotice } from "../cards/settled-card-notice";
 import { knownRoomMessageCard } from "../cards/room-message-card";
 import { chatMessages } from "./chat.messages";
 

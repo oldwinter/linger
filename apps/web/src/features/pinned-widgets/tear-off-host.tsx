@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
+import { desktopPinnedCards } from "@/app/desktop-shell";
 import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Button } from "@/components/ui/button";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
@@ -8,6 +9,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { mirrorStyles } from "@/features/rooms/chat/voice-mode/voice-pip";
 import { useT } from "@/i18n/use-translation";
+import { useFloatingLivePanel } from "./live-panel-floating-store";
 import { closeTearOff, useTearOff } from "./tear-off";
 import { tearOffMessages as m } from "./tear-off-entry.messages";
 
@@ -51,15 +53,21 @@ export function TearOffHost({
   rooms: TeamHubRoomListItem[];
 }) {
   const enabled = useExperimentalFeature("tear-off-pinned-cards");
+  const floatingLivePanel = useFloatingLivePanel();
+  const shouldMountLivePanelHost = Boolean(
+    desktopPinnedCards() || floatingLivePanel?.tenantId === tenantId,
+  );
   useEffect(() => {
     if (!enabled) closeTearOff();
   }, [enabled]);
   return (
     <>
       {enabled ? <TearOffHostActive tenantId={tenantId} rooms={rooms} /> : null}
-      <Suspense fallback={null}>
-        <LazyLivePanelFloatingHost rooms={rooms} tenantId={tenantId} />
-      </Suspense>
+      {shouldMountLivePanelHost ? (
+        <Suspense fallback={null}>
+          <LazyLivePanelFloatingHost rooms={rooms} tenantId={tenantId} />
+        </Suspense>
+      ) : null}
     </>
   );
 }

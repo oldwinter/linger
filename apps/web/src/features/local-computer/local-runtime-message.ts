@@ -1,7 +1,7 @@
 import type { TeamHubLocalRuntimeType } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 
-import { appNames } from "./computer-readiness";
+import { appNames } from "./runtime-app-names";
 import { localRuntimeMessageMessages as m } from "./local-runtime-message.messages";
 
 /**

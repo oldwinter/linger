@@ -10,6 +10,30 @@ import type {
 import { roomRuntimePresentationEventsQueryOptions } from "./runtime-presentation-events-query";
 import { createRuntimePresentationEventsSync } from "./runtime-presentation-events-sync";
 
+interface RoomRuntimePresentationsResult {
+  readonly eventsByRunStatusId: Record<
+    string,
+    readonly TeamHubRuntimePresentationEventRecord[]
+  >;
+  readonly progressVersion: string;
+}
+
+function sameRuntimePresentations(
+  prev: RoomRuntimePresentationsResult | null,
+  next: RoomRuntimePresentationsResult,
+): boolean {
+  if (!prev || prev.progressVersion !== next.progressVersion) return false;
+  const prevKeys = Object.keys(prev.eventsByRunStatusId);
+  const nextKeys = Object.keys(next.eventsByRunStatusId);
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (const key of nextKeys) {
+    if (prev.eventsByRunStatusId[key] !== next.eventsByRunStatusId[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function useRoomRuntimePresentations({
   activeRunStatuses,
   runStatuses,
@@ -45,17 +69,52 @@ export function useRoomRuntimePresentations({
     }
     return runStatusIds;
   }, [runStatuses, eagerlySyncedRunStatuses, releasedSyncs]);
-  const queries = useQueries({
-    queries: observedRunStatusIds.map((runStatusId) => ({
-      ...roomRuntimePresentationEventsQueryOptions(
-        client,
-        tenantId,
-        roomId,
-        runStatusId,
-      ),
-      enabled: false,
-    })),
+  const previousResultRef = useRef<RoomRuntimePresentationsResult | null>(null);
+  const queryOptions = useMemo(
+    () =>
+      observedRunStatusIds.map((runStatusId) => ({
+        ...roomRuntimePresentationEventsQueryOptions(
+          client,
+          tenantId,
+          roomId,
+          runStatusId,
+        ),
+        enabled: false,
+      })),
+    [client, observedRunStatusIds, roomId, tenantId],
+  );
+  const eventQueries = useQueries({
+    queries: queryOptions,
   });
+
+  const combined = useMemo<RoomRuntimePresentationsResult>(() => {
+    const eventsByRunStatusId: Record<
+      string,
+      readonly TeamHubRuntimePresentationEventRecord[]
+    > = {};
+    const publishedOrdinals: string[] = [];
+    const queryIndexByRunStatusId = new Map(
+      observedRunStatusIds.map((runStatusId, index) => [runStatusId, index]),
+    );
+    for (const runStatus of runStatuses) {
+      const index = queryIndexByRunStatusId.get(runStatus.id);
+      const page = index === undefined ? undefined : eventQueries[index]?.data;
+      if (!page) continue;
+      eventsByRunStatusId[runStatus.id] = page.items;
+      publishedOrdinals.push(
+        `${runStatus.id}:${page.published_through_ordinal}`,
+      );
+    }
+    const next: RoomRuntimePresentationsResult = {
+      eventsByRunStatusId,
+      progressVersion: publishedOrdinals.join("|"),
+    };
+    if (sameRuntimePresentations(previousResultRef.current, next)) {
+      return previousResultRef.current!;
+    }
+    previousResultRef.current = next;
+    return next;
+  }, [eventQueries, observedRunStatusIds, runStatuses]);
 
   useEffect(() => {
     const sync = createRuntimePresentationEventsSync({
@@ -129,27 +188,5 @@ export function useRoomRuntimePresentations({
     sync.retain(retainedRunStatusIds);
   }, [runStatuses, runStatusesToSync, eagerlySyncedRunStatuses, releasedSyncs]);
 
-  return useMemo(() => {
-    const eventsByRunStatusId: Record<
-      string,
-      readonly TeamHubRuntimePresentationEventRecord[]
-    > = {};
-    const publishedOrdinals: string[] = [];
-    const queryIndexByRunStatusId = new Map(
-      observedRunStatusIds.map((runStatusId, index) => [runStatusId, index]),
-    );
-    for (const runStatus of runStatuses) {
-      const index = queryIndexByRunStatusId.get(runStatus.id);
-      const page = index === undefined ? undefined : queries[index]?.data;
-      if (!page) continue;
-      eventsByRunStatusId[runStatus.id] = page.items;
-      publishedOrdinals.push(
-        `${runStatus.id}:${page.published_through_ordinal}`,
-      );
-    }
-    return {
-      eventsByRunStatusId,
-      progressVersion: publishedOrdinals.join("|"),
-    };
-  }, [runStatuses, observedRunStatusIds, queries]);
+  return combined;
 }

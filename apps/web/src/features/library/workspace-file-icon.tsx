@@ -1,4 +1,3 @@
-import "@/app/library-surface.css";
 import {
   Doc02Icon,
   Folder01Icon,
@@ -14,6 +13,7 @@ import {
 } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
+import { cn } from "@/lib/cn";
 import {
   artifactFileKind,
   type ArtifactFileKind,
@@ -117,7 +117,12 @@ export function WorkspaceFileIcon({
   return (
     <span
       aria-hidden="true"
-      className={`workspace-file-icon ${icon.tone} ${className}`}
+      className={cn(
+        "workspace-file-icon grid shrink-0 place-items-center rounded-[6px]",
+        compact ? "h-5 w-6" : "size-8",
+        icon.tone,
+        className,
+      )}
       data-kind={kind}
       data-compact={compact || undefined}
     >

@@ -36,7 +36,10 @@ export function RoomActionReceiptCollector({
   >;
   readonly tenantId: string;
 }) {
-  const activity = useActivity(client, tenantId);
+  const hasActiveRun = runStatuses.some((run) => run.status === "active");
+  const activity = useActivity(client, tenantId, {
+    pollIntervalMs: hasActiveRun ? 1000 : false,
+  });
   const activityData = activity.query.data;
   const networkEvents = Array.isArray(activityData?.events)
     ? activityData.events

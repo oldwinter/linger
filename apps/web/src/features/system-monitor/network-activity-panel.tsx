@@ -110,19 +110,25 @@ export default function NetworkActivityPanel({
 }) {
   const t = useT();
   const airgap = useAirgap();
-  const activity = useActivity(client, tenantId);
-  const { query, control, local } = activity;
-  const live = query.data;
   const state = useLocation().state as
     | (Selection & { turnOnly?: boolean })
     | null;
   const [turnOnly, setTurn] = useState(Boolean(state?.turnOnly));
   const [outside, setOutside] = useState(false);
-  const [paused, setPaused] = useState<typeof live>();
+  const [paused, setPaused] = useState<{
+    readonly data: NonNullable<ReturnType<typeof useActivity>["query"]["data"]>;
+    readonly at: number;
+  }>();
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string>();
-  const data = paused ?? live;
-  const at = (data?.at ?? Date.now()) - offset * 1000;
+  const activity = useActivity(client, tenantId, {
+    pollIntervalMs: paused ? false : 1000,
+  });
+  const { query, control, local } = activity;
+  const live = query.data;
+  const data = paused?.data ?? live;
+  const observedAt = paused?.at ?? (activity.observedAt || Date.now());
+  const at = observedAt - offset * 1000;
   const current = data?.events
     .slice()
     .reverse()
@@ -143,7 +149,7 @@ export default function NetworkActivityPanel({
   const recent = offset
     ? activityWindow(
         data?.events ?? [],
-        data?.at ?? at,
+        observedAt,
         selection,
         turnOnly,
         outside,
@@ -307,7 +313,9 @@ export default function NetworkActivityPanel({
         <Button
           size="compact"
           disabled={!live}
-          onClick={() => (paused ? reset() : setPaused(live))}
+          onClick={() =>
+            paused ? reset() : live && setPaused({ data: live, at: observedAt })
+          }
         >
           {t(paused ? m.resume : m.pause)}
         </Button>
@@ -316,12 +324,12 @@ export default function NetworkActivityPanel({
         </span>
         <Timeline
           events={recent}
-          end={data?.at ?? at}
+          end={observedAt}
           offset={offset}
           clock={clock(at)}
           disabled={!live}
           seek={(value) => {
-            setPaused(data);
+            if (data) setPaused({ data, at: observedAt });
             setOffset(value);
             setSelected(undefined);
           }}

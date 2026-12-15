@@ -1,3 +1,4 @@
+import "@/app/room-chat-surface.css";
 import { LinkSquare02Icon } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 

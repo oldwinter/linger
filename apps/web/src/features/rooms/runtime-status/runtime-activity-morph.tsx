@@ -1,3 +1,4 @@
+import "@/app/room-chat-surface.css";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { Icon, type IconSvgElement } from "@/components/ui/icon";

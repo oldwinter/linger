@@ -77,7 +77,6 @@ export const connectorMessages = defineMessages("connectors", {
   manageApp: "Manage {app}",
   disconnect: "Disconnect",
   actionsFor: "Actions for {app}",
-  appIcon: "{name} icon",
 
   // Dialog that manages one app's accounts
   addAnotherAccount: "Add another {app} account",

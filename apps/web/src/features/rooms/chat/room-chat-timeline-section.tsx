@@ -9,15 +9,16 @@ import {
 } from "react";
 
 import { isRunWorking } from "@/features/teamhub/run-status";
-import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubMessage,
+  TeamHubWorkItem,
+} from "@/features/teamhub/teamhub-types";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { useRoomOutletContext } from "../room-connectivity";
 import { chatMessages } from "./chat.messages";
 import { composerMessages } from "./composer.messages";
-import { DirectRoomWorkItemInspector } from "./direct-room-work-item-inspector";
-import { DirectRoomWorkItemsEmptyState } from "./direct-room-work-items-empty-state";
 
 import { EarlierConversationBar } from "./earlier-conversation-bar";
 import {
@@ -47,6 +48,16 @@ const LazyMeetingCompanionRecapCard = lazy(async () => ({
   default: (
     await import("@/features/voice-companion/meeting-companion-recap-card")
   ).MeetingCompanionRecapCard,
+}));
+
+const LazyDirectRoomWorkItemInspector = lazy(async () => ({
+  default: (await import("./direct-room-work-item-inspector"))
+    .DirectRoomWorkItemInspector,
+}));
+
+const LazyDirectRoomWorkItemsEmptyState = lazy(async () => ({
+  default: (await import("./direct-room-work-items-empty-state"))
+    .DirectRoomWorkItemsEmptyState,
 }));
 
 const RoomActionReceiptCollector = lazy(async () => ({
@@ -300,6 +311,27 @@ export function RoomChatTimelineSection({
   const allMeetingRecaps = useTenantMeetingCompanionRecaps(tenantId);
   const roomMeetingRecaps =
     interfaceMode?.anotherMeRoomId === room.id ? allMeetingRecaps : [];
+  const handleSaveToHelper = useCallback(
+    (message: TeamHubMessage) => {
+      if (!onSaveHelperSnippet) return;
+      const text = message.raw_message?.trim();
+      if (!text) return;
+      const author =
+        actions.actorDisplayNames[message.author.id] ??
+        message.author.display_name;
+      onSaveHelperSnippet({
+        content: text,
+        initialTopic: text.slice(0, 36).trim(),
+        sourceLabel: author || room.name,
+        sourceMessageId: message.id,
+        sourceRoomId: message.room_id,
+      });
+    },
+    [actions.actorDisplayNames, onSaveHelperSnippet, room.name],
+  );
+  const onSaveToHelper = onSaveHelperSnippet ? handleSaveToHelper : undefined;
+  const voiceCallSummaries = useRoomVoiceCallSummaries(tenantId, room.id);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {asOf !== undefined ? (
@@ -322,12 +354,14 @@ export function RoomChatTimelineSection({
         awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
         emptyState={
           showDirectEmptyWorkItems && directAgentPeer ? (
-            <DirectRoomWorkItemsEmptyState
-              activeItems={directRoomWorkItems.active}
-              onInspect={inspectWorkItem}
-              peer={directAgentPeer}
-              recentlyCompletedItems={directRoomWorkItems.recentlyCompleted}
-            />
+            <Suspense fallback={null}>
+              <LazyDirectRoomWorkItemsEmptyState
+                activeItems={directRoomWorkItems.active}
+                onInspect={inspectWorkItem}
+                peer={directAgentPeer}
+                recentlyCompletedItems={directRoomWorkItems.recentlyCompleted}
+              />
+            </Suspense>
           ) : (
             <MessageTimelineEmptyState
               members={emptyStateMembers}
@@ -376,24 +410,7 @@ export function RoomChatTimelineSection({
         onCreateIssueMessage={setCreateIssueMessage}
         onForkToSideChat={onForkToSideChat}
         onForwardMessage={setForwardMessage}
-        onSaveToHelper={
-          onSaveHelperSnippet
-            ? (message) => {
-                const text = message.raw_message?.trim();
-                if (!text) return;
-                const author =
-                  actions.actorDisplayNames[message.author.id] ??
-                  message.author.display_name;
-                onSaveHelperSnippet({
-                  content: text,
-                  initialTopic: text.slice(0, 36).trim(),
-                  sourceLabel: author || room.name,
-                  sourceMessageId: message.id,
-                  sourceRoomId: message.room_id,
-                });
-              }
-            : undefined
-        }
+        onSaveToHelper={onSaveToHelper}
         onMentionAuthor={isChannelRoom ? undefined : interactions.mentionAuthor}
         onOpenMessageFile={navigation.openMessageFile}
         onOpenArtifact={navigation.previewArtifact}
@@ -436,16 +453,20 @@ export function RoomChatTimelineSection({
         unreadDividerRef={timeline.unreadDividerRef}
         viewportOnScroll={viewportOnScroll}
         viewportRef={timeline.timelineRef}
-        voiceCallSummaries={useRoomVoiceCallSummaries(tenantId, room.id)}
+        voiceCallSummaries={voiceCallSummaries}
         meetingCompanionRecaps={roomMeetingRecaps}
       />
-      <DirectRoomWorkItemInspector
-        currentActorId={currentActorId}
-        item={inspectedWorkItem}
-        onClose={() => setWorkItemInspection(null)}
-        roomId={room.id}
-        tenantId={tenantId}
-      />
+      {inspectedWorkItem ? (
+        <Suspense fallback={null}>
+          <LazyDirectRoomWorkItemInspector
+            currentActorId={currentActorId}
+            item={inspectedWorkItem}
+            onClose={() => setWorkItemInspection(null)}
+            roomId={room.id}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
       {agentStreaming.runStatuses.length > 0 ? (
         <Suspense fallback={null}>
           <RoomActionReceiptCollector

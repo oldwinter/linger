@@ -1,3 +1,4 @@
+import "@/app/room-chat-surface.css";
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { useLocation } from "react-router";
 
@@ -10,14 +11,22 @@ import { useT } from "@/i18n/use-translation";
 import { useRoomOutletContext } from "../room-connectivity";
 import { composerMessages } from "./composer.messages";
 import { RoomReadStateSync } from "./room-read-state-sync";
-import { AnotherMeIntro } from "./another-me-intro";
-import { MessageVoiceSelectionControl } from "./voice-mode/message-voice-selection-control";
+import { useOptionalVoiceMaterials as readVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
 import { useRoomChatData } from "./use-room-chat-data";
 import { useRoomChatConversationState } from "./use-room-chat-conversation-state";
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { RoomChatTimelineSection } from "./room-chat-timeline-section";
 import { RoomChatComposerSection } from "./room-chat-composer-section";
+
+const LazyAnotherMeIntro = lazy(async () => ({
+  default: (await import("./another-me-intro")).AnotherMeIntro,
+}));
+
+const LazyMessageVoiceSelectionControl = lazy(async () => ({
+  default: (await import("./voice-mode/message-voice-selection-control"))
+    .MessageVoiceSelectionControl,
+}));
 
 const MessageForwardDialog = lazy(async () => {
   const module = await import("./message-forward-dialog");
@@ -68,7 +77,9 @@ export function RoomChatImpl() {
     registerComposerFocuser,
   } = useRoomOutletContext();
   const voiceModeSession = useOptionalVoiceModeSession();
+  const voiceMaterials = readVoiceMaterials();
   const voiceSelectionActive = Boolean(voiceModeSession?.session);
+  const voiceMaterialsActive = voiceMaterials?.voiceModeEntered === true;
   const location = useLocation();
   const mode = useInterfaceMode();
   const initialChat = Boolean(
@@ -131,11 +142,13 @@ export function RoomChatImpl() {
   return (
     <div className="room-chat-layout flex min-h-0 flex-1">
       {onboarding.introPlaying && onboarding.agent ? (
-        <AnotherMeIntro
-          agent={onboarding.agent}
-          humanName={currentActor?.display_name ?? ""}
-          onDone={onboarding.finishIntro}
-        />
+        <Suspense fallback={null}>
+          <LazyAnotherMeIntro
+            agent={onboarding.agent}
+            humanName={currentActor?.display_name ?? ""}
+            onDone={onboarding.finishIntro}
+          />
+        </Suspense>
       ) : null}
       {actions.arrivedTask ? (
         <Suspense fallback={null}>
@@ -206,7 +219,11 @@ export function RoomChatImpl() {
             />
           </Suspense>
         ) : null}
-        <MessageVoiceSelectionControl root={timeline.timelineElement} />
+        {voiceMaterialsActive ? (
+          <Suspense fallback={null}>
+            <LazyMessageVoiceSelectionControl root={timeline.timelineElement} />
+          </Suspense>
+        ) : null}
         {!room.archived_at &&
         !room.direct_peer_archived &&
         onSaveHelperSnippet &&

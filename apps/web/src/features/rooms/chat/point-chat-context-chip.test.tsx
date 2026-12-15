@@ -225,15 +225,15 @@ describe("PointChatContextChip", () => {
     ]);
   });
 
-  it("clamps unlayered globals.css message body max-width with min(100%, ...) so chip cannot overflow 390px viewports (#1101)", () => {
-    const globalsCss = readFileSync(
-      resolve(import.meta.dirname, "../../../app/globals.css"),
+  it("clamps unlayered room-chat-surface.css message body max-width with min(100%, ...) so chip cannot overflow 390px viewports (#1101)", () => {
+    const roomChatSurfaceCss = readFileSync(
+      resolve(import.meta.dirname, "../../../app/room-chat-surface.css"),
       "utf8",
     );
-    expect(globalsCss).toMatch(
+    expect(roomChatSurfaceCss).toMatch(
       /\.message-row-body\s*>\s*:not\(pre\):not\(table\):not\(figure\):not\(\.agent-status-card\)\s*\{\s*max-width:\s*min\(100%,\s*var\(--chat-card-width\)\);/u,
     );
-    expect(globalsCss).toMatch(
+    expect(roomChatSurfaceCss).toMatch(
       /\.room-message-bubble\s+\.message-row-body\s*>\s*:not\(pre\):not\(table\):not\(figure\):not\(\.agent-status-card\)\s*\{\s*max-width:\s*min\(\s*100%,\s*calc\(var\(--chat-card-width\)\s*-\s*2\s*\*\s*var\(--chat-bubble-padding-x\)\)\s*,?\s*\);/u,
     );
   });

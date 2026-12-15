@@ -33,6 +33,7 @@ import {
   reactionCategoryLabel,
   type ReactionCatalogEntry,
   reactionName,
+  reactionQueryNeedsAnnotations,
   searchReactionCatalog,
   useReactionCatalog,
 } from "./reaction-catalog";
@@ -97,9 +98,11 @@ export function MessageReactionPicker({
   onSelect: (id: TeamHubMessageReactionId) => void;
 }) {
   const { language, t } = useTranslation();
-  const catalog = useReactionCatalog();
   const [expanded, setExpanded] = useState(false);
   const [query, setQuery] = useState("");
+  const catalog = useReactionCatalog({
+    includeAnnotations: reactionQueryNeedsAnnotations(query),
+  });
   const [activeIndex, setActiveIndex] = useState(0);
   const [position, setPosition] = useState({
     left: VIEWPORT_MARGIN,

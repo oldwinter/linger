@@ -1,3 +1,4 @@
+import "@/app/room-chat-surface.css";
 import type {
   TeamHubMessageDeliveryMode,
   TeamHubVoiceLiveTurnMarker,
@@ -30,7 +31,6 @@ import {
   type RefObject,
   type ReactNode,
   forwardRef,
-  lazy,
   Suspense,
   useCallback,
   useEffect,
@@ -44,7 +44,6 @@ import { Icon } from "@/components/ui/icon";
 import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
-import { ModalDialog } from "@/components/ui/modal-dialog";
 import { cn } from "@/lib/cn";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import {
@@ -68,7 +67,6 @@ import type {
 import type { ComposerAttachment } from "./composer-attachment-drafts";
 import { ComposerAttachButton } from "./composer-attach-button";
 import { composerMessages } from "./composer.messages";
-import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
 import type {
   VoiceModePresentation,
@@ -81,9 +79,12 @@ import {
 } from "./voice-mode/voice-mode-session";
 import { useVoicePackAvailability } from "./voice-mode/use-voice-pack-availability";
 
-const VoiceModeControls = lazy(async () => ({
-  default: (await import("./voice-mode/voice-mode-controls")).VoiceModeControls,
-}));
+import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
+import { ComposerSlashMenu } from "./composer-slash-menu";
+import {
+  LazyImageAttachmentDialog,
+  LazyVoiceModeControls as VoiceModeControls,
+} from "./message-composer-lazy";
 
 import { ActorAvatar } from "../members/actor-avatar";
 import type { AgentComputerIdentity } from "../agent-computer-identity";
@@ -93,7 +94,6 @@ import {
   useComposerPeek,
   type ComposerPeekAgent,
 } from "./composer-agent-peek";
-import { ComposerSlashMenu } from "./composer-slash-menu";
 import { buildMentionTokenMap } from "./message-mentions";
 import {
   composerSkillHighlights,
@@ -757,7 +757,9 @@ function MessageComposerView({
         data-attachment-enabled={attachmentEnabled || undefined}
         data-compact={compact || undefined}
       >
-        {voiceModeTarget ? <VoiceMaterialsPreview /> : null}
+        {voiceModeTarget && voiceMaterialRows ? (
+          <VoiceMaterialsPreview />
+        ) : null}
         {controller.unresolvedDocuments.map(({ reference, issue }) => (
           <div
             className="flex flex-wrap items-center gap-1 px-2 py-1 text-xs text-app-muted"
@@ -2045,11 +2047,13 @@ function AttachmentPreview({
           <Icon icon={Cancel01Icon} size={14} />
         </button>
         {previewOpen ? (
-          <ImageAttachmentDialog
-            file={file}
-            objectUrl={objectUrl}
-            onClose={() => setPreviewOpen(false)}
-          />
+          <Suspense fallback={null}>
+            <LazyImageAttachmentDialog
+              file={file}
+              objectUrl={objectUrl}
+              onClose={() => setPreviewOpen(false)}
+            />
+          </Suspense>
         ) : null}
       </div>
     );
@@ -2120,49 +2124,6 @@ function AttachmentPreview({
         <Icon icon={Cancel01Icon} size={14} />
       </button>
     </div>
-  );
-}
-
-function ImageAttachmentDialog({
-  file,
-  objectUrl,
-  onClose,
-}: {
-  file: File;
-  objectUrl: string;
-  onClose: () => void;
-}) {
-  const t = useT();
-  return (
-    <ModalDialog
-      ariaLabel={t(composerMessages.previewFile, { name: file.name })}
-      className="overflow-hidden"
-      closeOnBackdrop
-      onClose={onClose}
-      size="xl"
-    >
-      <div className="flex items-center justify-between px-3 py-2">
-        <p className="truncate text-sm font-semibold text-app-ink">
-          {file.name}
-        </p>
-        <Button
-          data-voice-close
-          aria-label={t(composerMessages.closeImagePreview)}
-          onClick={onClose}
-          size="compactIcon"
-          tone="ghost"
-        >
-          <Icon icon={Cancel01Icon} size={16} />
-        </Button>
-      </div>
-      <div className="flex max-h-[calc(100vh-88px)] items-center justify-center overflow-auto bg-app-surface-soft p-4">
-        <img
-          alt={file.name}
-          className="max-h-[calc(100vh-120px)] max-w-full object-contain"
-          src={objectUrl}
-        />
-      </div>
-    </ModalDialog>
   );
 }
 
