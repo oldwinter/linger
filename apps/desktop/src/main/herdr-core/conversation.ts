@@ -58,3 +58,26 @@ export function matchesBlockedPrompt(
     current.status_ms === guard.status_ms
   );
 }
+
+// The caller holds a fresh terminal.get result. Check both the legacy turn
+// and the exact prompt against that same snapshot before terminal.send.
+export function terminalSendConflict(
+  current: HerdrCoreTerminal,
+  expectedStatus: "blocked" | "done" | "error",
+  turn: unknown,
+  blocked: unknown,
+): string | undefined {
+  const actual = terminalStatusWord(current);
+  if (actual !== expectedStatus)
+    return `Terminal status is "${actual ?? "none"}", expected "${expectedStatus}".`;
+  if (expectedStatus === "blocked") {
+    if (
+      typeof turn === "number" &&
+      Number.isInteger(turn) &&
+      current.turn !== turn
+    )
+      return `Terminal turn is ${String(current.turn ?? "unknown")}, expected ${turn}.`;
+    if (blocked !== undefined && !matchesBlockedPrompt(current, blocked))
+      return "The blocked prompt changed.";
+  }
+}

@@ -20,7 +20,11 @@ import {
   startHerdrCoreServer,
   type HerdrCoreDetectorDeps,
 } from "./detector.js";
-import { readTerminalScreen, matchesBlockedPrompt } from "./conversation.js";
+import {
+  readTerminalScreen,
+  matchesBlockedPrompt,
+  terminalSendConflict,
+} from "./conversation.js";
 import {
   callHerdrCoreRpc,
   FrameKind,
@@ -1532,43 +1536,14 @@ export class HerdrCoreLocalBridge {
             );
             return;
           }
-          const actualStatus = terminalStatusWord(current);
-          if (actualStatus !== rawIf) {
-            writeError(
-              res,
-              409,
-              "CONFLICT",
-              `Terminal "${address}" status is "${actualStatus ?? "none"}", expected "${rawIf}".`,
-              extraHeaders,
-            );
-            return;
-          }
-          if (
-            rawIf === "blocked" &&
-            typeof body.data.turn === "number" &&
-            Number.isInteger(body.data.turn) &&
-            current.turn !== body.data.turn
-          ) {
-            writeError(
-              res,
-              409,
-              "CONFLICT",
-              `Terminal "${address}" turn is ${String(current.turn ?? "unknown")}, expected ${body.data.turn}.`,
-              extraHeaders,
-            );
-            return;
-          }
-          if (
-            body.data.blocked !== undefined &&
-            !matchesBlockedPrompt(current, body.data.blocked)
-          ) {
-            writeError(
-              res,
-              409,
-              "CONFLICT",
-              "The blocked prompt changed.",
-              extraHeaders,
-            );
+          const conflict = terminalSendConflict(
+            current,
+            rawIf,
+            body.data.turn,
+            body.data.blocked,
+          );
+          if (conflict) {
+            writeError(res, 409, "CONFLICT", conflict, extraHeaders);
             return;
           }
           if (rawIf === "blocked" && body.data.force === undefined) {

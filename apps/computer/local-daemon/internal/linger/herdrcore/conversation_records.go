@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
-
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 )
 
 type transcriptObject map[string]any
@@ -75,16 +73,8 @@ func (t *timeline) add(kind, text, name string) {
 	id := strconv.FormatInt(t.offset, 10) + "." + strconv.Itoa(t.part)
 	t.part++
 	item := ConversationEntry{ID: id, Kind: kind, Name: clip(RedactSecrets(name), 120)}
-	item.Text = item.boundedText(text)
+	item.Text, item.Truncated = redactTail(text)
 	t.items = append(t.items, item)
-}
-
-func (entry *ConversationEntry) boundedText(text string) string {
-	clean := RedactSecrets(text)
-	if len(clean) > maxTailBytes {
-		entry.Truncated = true
-	}
-	return redact.Tail(clean, maxTailBytes)
 }
 
 func editDiff(input transcriptObject) string {
@@ -148,19 +138,22 @@ func (t *timeline) result(id string, content any) {
 		return
 	}
 	delete(t.calls, id)
-	if text, ok := content.(string); ok {
-		t.items[index].Result = t.items[index].boundedText(text)
-		return
-	}
-	var lines []string
-	blocks, _ := content.([]any)
-	for _, value := range blocks {
-		block, _ := value.(map[string]any)
-		if block["type"] == "text" {
-			lines = append(lines, transcriptObject(block).text("text"))
+	text, ok := content.(string)
+	if !ok {
+		var lines []string
+		blocks, _ := content.([]any)
+		for _, value := range blocks {
+			block, _ := value.(map[string]any)
+			if block["type"] == "text" {
+				lines = append(lines, transcriptObject(block).text("text"))
+			}
 		}
+		text = strings.Join(lines, "\n")
 	}
-	t.items[index].Result = t.items[index].boundedText(strings.Join(lines, "\n"))
+	item := &t.items[index]
+	result, shortened := redactTail(text)
+	item.Result = result
+	item.Truncated = item.Truncated || shortened
 }
 
 func (t *timeline) claude(record transcriptObject) {

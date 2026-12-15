@@ -653,17 +653,14 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 		Wait:     req.Wait,
 		Timeout:  normalizeHerdrCoreTimeoutSeconds(req.Timeout),
 	}
-	if req.Blocked != nil && strings.TrimSpace(req.If) != herdrcore.StatusBlocked {
+	condition := herdrcore.SendCondition(strings.TrimSpace(req.If))
+	if req.Blocked != nil && condition != herdrcore.StatusBlocked {
 		return map[string]any{"status": "invalid_arguments", "detail": "blocked guard requires if=blocked"}
 	}
-	switch strings.TrimSpace(req.If) {
+	switch condition {
 	case "":
-	case string(herdrcore.SendIfIdle):
-		cond := herdrcore.SendIfIdle
-		params.If = &cond
-	case string(herdrcore.SendIfWorking):
-		cond := herdrcore.SendIfWorking
-		params.If = &cond
+	case herdrcore.SendIfIdle, herdrcore.SendIfWorking:
+		params.If = &condition
 	case herdrcore.StatusBlocked:
 		// herdr-core v0.1.21 rejects if="blocked" with invalid_params.
 		// Check liveness, turn and any supplied prompt identity first, then
@@ -678,14 +675,10 @@ func (d *Daemon) herdrCoreSend(ctx context.Context, arguments json.RawMessage) m
 		if term.Status == nil || term.Status.State != herdrcore.StatusBlocked {
 			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "Terminal is not blocked"}
 		}
-		if req.Turn != nil && term.Turn != *req.Turn {
-			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "Terminal turn has moved on"}
-		}
-		if req.Blocked != nil && !req.Blocked.Matches(term) {
+		if (req.Turn != nil && term.Turn != *req.Turn) || (req.Blocked != nil && !req.Blocked.Matches(term)) {
 			return map[string]any{"status": herdrcore.AnswerTerminalNotBlocked, "detail": "The blocked prompt changed"}
 		}
 		params.Force = true
-		params.If = nil
 	default:
 		return map[string]any{"status": "invalid_arguments", "detail": "if must be one of idle, working, or blocked"}
 	}
