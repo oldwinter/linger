@@ -511,12 +511,16 @@ func (s *Service) ClearAll() (int, error) {
 		}
 	}
 
-	for _, name := range []string{encryptedVaultFile, metadataIndexFile} {
+	for _, name := range []string{encryptedVaultFile, metadataIndexFile, fallbackKeyFile} {
 		path := filepath.Join(s.dir, name)
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 0, fmt.Errorf("remove vault file: %w", err)
 		}
 	}
+	ZeroBytes(s.masterKey)
+	s.masterKey = nil
+	s.keyFingerprint = ""
+	s.backend = BackendUnavailable
 	s.scrubber.Clear()
 	return removed, nil
 }

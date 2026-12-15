@@ -409,3 +409,142 @@ func TestHasControlEndpointDetectsLongPathUnixSocket(t *testing.T) {
 		t.Fatalf("expected hasControlEndpoint(%q) to detect long-path socket at %q", longDir, sockPath)
 	}
 }
+
+func TestResolveAgentRefStripsLeadingAtOnBothSidesAndAlignsAgentsTable(t *testing.T) {
+	t.Parallel()
+
+	atResearch := "@research"
+	atActor := "@actor_anotherme_54438948e0a8bbe757bb334f6daadd29"
+	plainNotes := "notes"
+	purpose := "on_demand_qa"
+	status := "active"
+	agents := []tenantAgentItem{
+		{
+			Actor: struct {
+				ID          string  `json:"id"`
+				DisplayName string  `json:"display_name"`
+				Handle      *string `json:"handle,omitempty"`
+			}{
+				ID:          "actor_anotherme_54438948e0a8bbe757bb334f6daadd29",
+				DisplayName: "Linger",
+				Handle:      &atActor,
+			},
+			Status: &status,
+		},
+		{
+			Actor: struct {
+				ID          string  `json:"id"`
+				DisplayName string  `json:"display_name"`
+				Handle      *string `json:"handle,omitempty"`
+			}{
+				ID:          "actor_research_1234567890abcdef",
+				DisplayName: "Research Helper",
+				Handle:      &atResearch,
+			},
+			HelperPurpose: &purpose,
+			Status:        &status,
+		},
+		{
+			Actor: struct {
+				ID          string  `json:"id"`
+				DisplayName string  `json:"display_name"`
+				Handle      *string `json:"handle,omitempty"`
+			}{
+				ID:          "actor_notes",
+				DisplayName: "Notes",
+				Handle:      &plainNotes,
+			},
+			Status: &status,
+		},
+	}
+
+	// Both with and without leading '@' resolve TeamHub's @-prefixed actor.handle (#1564).
+	for _, tc := range []struct {
+		ref    string
+		wantID string
+	}{
+		{"@research", "actor_research_1234567890abcdef"},
+		{"research", "actor_research_1234567890abcdef"},
+		{"@RESEARCH", "actor_research_1234567890abcdef"},
+		{"@actor_anotherme_54438948e0a8bbe757bb334f6daadd29", "actor_anotherme_54438948e0a8bbe757bb334f6daadd29"},
+		{"actor_anotherme_54438948e0a8bbe757bb334f6daadd29", "actor_anotherme_54438948e0a8bbe757bb334f6daadd29"},
+		{"@notes", "actor_notes"},
+		{"notes", "actor_notes"},
+	} {
+		got, err := resolveAgentRef(agents, tc.ref)
+		if err != nil {
+			t.Fatalf("resolveAgentRef(%q) failed: %v", tc.ref, err)
+		}
+		if got.Actor.ID != tc.wantID {
+			t.Fatalf("resolveAgentRef(%q) = %q, want %q", tc.ref, got.Actor.ID, tc.wantID)
+		}
+	}
+	if _, err := resolveAgentRef(agents, "@"); err == nil {
+		t.Fatal("expected bare '@' reference to fail cleanly")
+	}
+
+	// Verify `linger agents list` aligns long ID and HANDLE columns cleanly via tabwriter (#1564).
+	rawKey := make([]byte, 32)
+	if _, err := rand.Read(rawKey); err != nil {
+		t.Fatal(err)
+	}
+	encodedKey := base64.StdEncoding.EncodeToString(rawKey)
+	var serverURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v0/local/identity", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Nonce string `json:"nonce"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"proof": computeLocalIdentityProof(rawKey, req.Nonce, serverURL),
+		})
+	})
+	mux.HandleFunc("/v0/local/session", func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "teamhub_session", Value: "tok", Path: "/"})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"identity": map[string]any{
+				"actors": []map[string]string{{"tenant_id": "ten_1"}},
+			},
+		})
+	})
+	mux.HandleFunc("/v0/auth/logout", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/v0/tenants/ten_1/agents", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": agents, "page": map[string]any{}})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	serverURL = ts.URL
+
+	var out, errBuf bytes.Buffer
+	rt := &Runtime{
+		Stdout:     &out,
+		Stderr:     &errBuf,
+		Env:        map[string]string{"LINGER_SERVER_URL": ts.URL, "LINGER_LOCAL_IDENTITY_KEY": encodedKey},
+		HTTPClient: ts.Client(),
+	}
+	if code := Run(context.Background(), []string{"agents", "list"}, rt); code != 0 {
+		t.Fatalf("agents list table failed (%d): %s %s", code, out.String(), errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected header + 3 agent rows, got %d lines:\n%s", len(lines), out.String())
+	}
+	headerHandleCol := strings.Index(lines[0], "HANDLE")
+	headerPurposeCol := strings.Index(lines[0], "PURPOSE")
+	headerStatusCol := strings.Index(lines[0], "STATUS")
+	headerNameCol := strings.Index(lines[0], "NAME")
+	for rowIdx, line := range lines[1:] {
+		if got := strings.Index(line, "@"); rowIdx < 2 && got != headerHandleCol {
+			t.Fatalf("row %d HANDLE column misaligned (got col %d, header col %d):\n%s", rowIdx, got, headerHandleCol, out.String())
+		}
+		if got := strings.Index(line, "active"); got != headerStatusCol {
+			t.Fatalf("row %d STATUS column misaligned (got col %d, header col %d):\n%s", rowIdx, got, headerStatusCol, out.String())
+		}
+		if headerPurposeCol <= headerHandleCol || headerNameCol <= headerStatusCol {
+			t.Fatalf("unexpected column header offsets:\n%s", out.String())
+		}
+	}
+}

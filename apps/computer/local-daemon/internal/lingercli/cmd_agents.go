@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"text/tabwriter"
 )
 
 type agentsCommand struct{}
@@ -103,7 +104,8 @@ func (c *agentsCommand) Run(ctx context.Context, rt *Runtime, args []string) int
 		_, _ = fmt.Fprintln(rt.Stdout, "No agents found.")
 		return 0
 	}
-	_, _ = fmt.Fprintf(rt.Stdout, "%-24s %-18s %-14s %-10s %s\n", "ID", "HANDLE", "PURPOSE", "STATUS", "NAME")
+	tw := tabwriter.NewWriter(rt.Stdout, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ID\tHANDLE\tPURPOSE\tSTATUS\tNAME")
 	for _, item := range items {
 		handle := "-"
 		if item.Actor.Handle != nil && *item.Actor.Handle != "" {
@@ -117,8 +119,9 @@ func (c *agentsCommand) Run(ctx context.Context, rt *Runtime, args []string) int
 		if item.Status != nil && *item.Status != "" {
 			st = *item.Status
 		}
-		_, _ = fmt.Fprintf(rt.Stdout, "%-24s %-18s %-14s %-10s %s\n", item.Actor.ID, handle, p, st, item.Actor.DisplayName)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", item.Actor.ID, handle, p, st, item.Actor.DisplayName)
 	}
+	_ = tw.Flush()
 	return 0
 }
 

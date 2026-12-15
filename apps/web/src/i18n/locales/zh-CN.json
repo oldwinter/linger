@@ -4712,6 +4712,7 @@
     "notNow": "稍后再说",
     "notesCheckFailed": "未能确认是否有新版本。请检查网络连接或代理设置后重新检查。",
     "notesEmptyFallback": "此版本暂未提供详细更新说明，包含常规改进与稳定性修复。",
+    "notesLatestFallbackLead": "暂未包含当前版本的详细说明，以下展示最近发布的版本说明（v{version}）：",
     "notesLeadDefault": "此更新带来以下改进与问题修复：",
     "notesLoading": "正在加载更新说明…",
     "notesUpToDate": "当前已运行最新可用版本的 LingerX。",
@@ -4745,6 +4746,7 @@
     "tryAgain": "重试更新",
     "updateNow": "立即更新",
     "updatingCta": "正在更新…",
+    "viewReleaseNotes": "查看发布说明",
     "waitingCta": "等待空闲…"
   },
   "desktopUpdatesSettings": {

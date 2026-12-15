@@ -37,8 +37,10 @@ import {
 } from "./desktop-update-panel-trigger";
 import { desktopUpdateMessages as m } from "./desktop-update.messages";
 import {
+  compareSemver,
   mergeReleaseHighlights,
   normalizeSemver,
+  parseSemver,
   rankHighlightsForUser,
   readModuleActivity,
   recordModuleVisit,
@@ -129,6 +131,37 @@ function findReleaseEntry(
         normalizeVersion(entry.version) === target,
     ) ?? null
   );
+}
+
+/**
+ * Picks the most recent valid release entry at or below `targetVersion` (or the
+ * newest entry in the feed) so "About > Changelog" never degenerates into a
+ * bare status line when an exact version entry is temporarily absent (#1572).
+ */
+function findFallbackReleaseEntry(
+  feed: DesktopChangelogFeed | null | undefined,
+  version: unknown,
+): DesktopChangelogEntry | null {
+  if (!feed || !Array.isArray(feed.releases) || !feed.releases.length) {
+    return null;
+  }
+  const valid = feed.releases
+    .filter(
+      (entry): entry is DesktopChangelogEntry =>
+        entry !== null &&
+        typeof entry === "object" &&
+        Boolean(parseSemver(entry.version)),
+    )
+    .sort((a, b) => compareSemver(b.version, a.version));
+  if (valid.length === 0) return null;
+  const target = normalizeVersion(version);
+  if (target && parseSemver(target)) {
+    const atOrBelow = valid.find(
+      (entry) => compareSemver(entry.version, target) <= 0,
+    );
+    if (atOrBelow) return atOrBelow;
+  }
+  return valid[0] ?? null;
 }
 
 /**
@@ -656,6 +689,16 @@ export function DesktopUpdateRuntime() {
     () => findReleaseEntry(changelog, targetVersion),
     [changelog, targetVersion],
   );
+  const isViewingInstalledChangelog =
+    !rollbackNotice &&
+    (state === undefined || state.kind === "idle" || state.kind === "checking");
+  const fallbackChangelogEntry = useMemo(
+    () =>
+      !changelogEntry && isViewingInstalledChangelog
+        ? findFallbackReleaseEntry(changelog, targetVersion)
+        : null,
+    [changelog, changelogEntry, isViewingInstalledChangelog, targetVersion],
+  );
 
   const showDeferredStrip = Boolean(
     deferredUpgrade && deferredUpgrade.phase !== "idle",
@@ -962,6 +1005,7 @@ export function DesktopUpdateRuntime() {
             changelogEntry={changelogEntry}
             changelogLoading={changelogLoading}
             currentVersion={currentVersion}
+            fallbackChangelogEntry={fallbackChangelogEntry}
             onCancelDownload={handleCancelDownload}
             onCancelWait={handleCancelWait}
             onCheck={handleCheck}

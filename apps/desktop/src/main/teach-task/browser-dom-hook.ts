@@ -8,6 +8,8 @@ import {
 } from "../../shared/teach-task.js";
 
 export const BROWSER_DOM_HOOK_PREFIX = "__LINGER_TEACH_DOM__:";
+export const TEACH_TASK_ISOLATED_WORLD_ID = 9_417;
+export const BROWSER_DOM_OBSERVER_SYMBOL_KEY = "linger.teachTask.domObserver";
 const MAX_HOOK_MESSAGE_CHARS = 8_192;
 
 const domEventSchema = z
@@ -105,8 +107,16 @@ export function buildBrowserDomObserverScript(nonce: string): string {
   const NONCE = ${safeNonce};
   const PREFIX = ${safePrefix};
   const PLACEHOLDER = ${safePlaceholder};
-  const KEY = "__lingerTeachDomObserver_" + NONCE;
-  if (window[KEY]) return true;
+  const REGISTRY_KEY = Symbol.for(${JSON.stringify(BROWSER_DOM_OBSERVER_SYMBOL_KEY)});
+  const existing = globalThis[REGISTRY_KEY];
+  if (typeof existing === "function") {
+    try {
+      if (existing("check", NONCE) === true) return true;
+    } catch {
+      // Ignore foreign handler errors.
+    }
+    return false;
+  }
 
   const SENSITIVE_NAME_RE = ${sensitiveNameReLiteral};
   const SENSITIVE_AC = new Set(["current-password", "new-password", "one-time-code", "cc-number", "cc-csc", "cc-exp"]);
@@ -336,6 +346,7 @@ export function buildBrowserDomObserverScript(nonce: string): string {
   }
 
   const inputTimers = new WeakMap();
+  const activeTimerIds = new Set();
 
   function emitInputLike(el, kind) {
     if (!el || el.nodeType !== 1) return;
@@ -405,11 +416,16 @@ export function buildBrowserDomObserverScript(nonce: string): string {
     const tag = (el.tagName || "").toLowerCase();
     if (tag !== "input" && tag !== "textarea" && !isContentEditableEl(el)) return;
     const prev = inputTimers.get(el);
-    if (prev) clearTimeout(prev);
+    if (prev) {
+      clearTimeout(prev);
+      activeTimerIds.delete(prev);
+    }
     const timer = setTimeout(() => {
+      activeTimerIds.delete(timer);
       inputTimers.delete(el);
       emitInputLike(el, "input");
     }, 450);
+    activeTimerIds.add(timer);
     inputTimers.set(el, timer);
   };
 
@@ -425,6 +441,7 @@ export function buildBrowserDomObserverScript(nonce: string): string {
       const prev = inputTimers.get(el);
       if (prev) {
         clearTimeout(prev);
+        activeTimerIds.delete(prev);
         inputTimers.delete(el);
       }
       emitInputLike(el, "input");
@@ -450,13 +467,27 @@ export function buildBrowserDomObserverScript(nonce: string): string {
   document.addEventListener("change", onChange, true);
   document.addEventListener("submit", onSubmit, true);
 
-  window[KEY] = () => {
-    document.removeEventListener("click", onClick, true);
-    document.removeEventListener("input", onInput, true);
-    document.removeEventListener("change", onChange, true);
-    document.removeEventListener("submit", onSubmit, true);
-    delete window[KEY];
+  const control = (action, candidateNonce) => {
+    if (candidateNonce !== NONCE) return false;
+    if (action === "check") return true;
+    if (action === "teardown") {
+      document.removeEventListener("click", onClick, true);
+      document.removeEventListener("input", onInput, true);
+      document.removeEventListener("change", onChange, true);
+      document.removeEventListener("submit", onSubmit, true);
+      for (const timer of activeTimerIds) clearTimeout(timer);
+      activeTimerIds.clear();
+      delete globalThis[REGISTRY_KEY];
+      return true;
+    }
+    return false;
   };
+  Object.defineProperty(globalThis, REGISTRY_KEY, {
+    value: control,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
   return true;
 })();`;
 }
@@ -511,8 +542,9 @@ export function buildBrowserPasswordFieldCheckScript(): string {
 export function buildBrowserDomTeardownScript(nonce: string): string {
   const safeNonce = JSON.stringify(nonce);
   return `(() => {
-  const key = "__lingerTeachDomObserver_" + ${safeNonce};
-  const cleanup = window[key];
-  if (typeof cleanup === "function") cleanup();
+  const REGISTRY_KEY = Symbol.for(${JSON.stringify(BROWSER_DOM_OBSERVER_SYMBOL_KEY)});
+  const control = globalThis[REGISTRY_KEY];
+  if (typeof control === "function") return Boolean(control("teardown", ${safeNonce}));
+  return false;
 })();`;
 }

@@ -361,9 +361,15 @@ func resolveAgentRef(agents []tenantAgentItem, ref string) (tenantAgentItem, err
 		}
 	}
 	var handleMatches []tenantAgentItem
-	for _, a := range agents {
-		if a.Actor.Handle != nil && strings.EqualFold(*a.Actor.Handle, stripped) {
-			handleMatches = append(handleMatches, a)
+	if stripped != "" {
+		for _, a := range agents {
+			if a.Actor.Handle == nil {
+				continue
+			}
+			normalizedHandle := strings.TrimPrefix(strings.TrimSpace(*a.Actor.Handle), "@")
+			if normalizedHandle != "" && strings.EqualFold(normalizedHandle, stripped) {
+				handleMatches = append(handleMatches, a)
+			}
 		}
 	}
 	if len(handleMatches) == 1 {

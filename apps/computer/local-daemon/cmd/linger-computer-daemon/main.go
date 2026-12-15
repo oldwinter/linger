@@ -493,7 +493,8 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	localVaults, credentialVault, closeVaults, err := openDaemonVaults(computer.StateDirectory)
+	allowHeadlessVaultFallback := computer.Desktop == nil && computer.AllowHeadlessVaultPrivateFSFallback
+	localVaults, credentialVault, closeVaults, err := openDaemonVaults(computer.StateDirectory, allowHeadlessVaultFallback)
 	if err != nil {
 		return err
 	}

@@ -178,6 +178,9 @@ type Manager struct {
 	outboundBreaker OutboundBreaker
 	// credentialVault holds the optional Local Fill-Not-Reveal Vault service.
 	credentialVault *vault.Service
+	// vaultInjectionInFlight counts active credential injections across this
+	// Manager so screenshot frames stay suppressed during sensitive DOM fills.
+	vaultInjectionInFlight atomic.Int32
 	// secureFormClientFn is a test seam for ExecuteSecureFormFill.
 	secureFormClientFn func(ctx context.Context, agentID, operationID string) (secureFormBrowserClient, func(), error)
 }
@@ -327,14 +330,19 @@ type operation struct {
 	// holding cuaMu. cuaUnconfirmed means a failed open left a client whose
 	// cleanup is unconfirmed; it stays in cua for close and blocks any second
 	// client.
-	cuaMu              sync.Mutex
-	cuaUnconfirmed     bool
-	pauseGate          *pauseGate
-	openKitchenGate    *pauseGate
-	openKitchenStopped atomic.Bool
-	outputGuard        *toolOutputGuard
-	secretScrubber     *vault.SecretScrubber
-	unknown            bool
+	cuaMu                 sync.Mutex
+	cuaUnconfirmed        bool
+	pauseGate             *pauseGate
+	openKitchenGate       *pauseGate
+	openKitchenStopped    atomic.Bool
+	outputGuard           *toolOutputGuard
+	secretScrubber        *vault.SecretScrubber
+	vaultBrowserCallFn    func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error)
+	vaultFillInFlight     atomic.Int32
+	vaultScreenGuardMu    sync.Mutex
+	vaultScreenGuardURL   string
+	vaultScreenGuardUntil time.Time
+	unknown               bool
 	// chromeInputs counts the inputs this task sent the Computer's own
 	// Chrome, chromeBlocked names the check it reported there, and
 	// chromeSites are the sites it opened there; see paceAgentChrome.
@@ -698,8 +706,8 @@ func (op *operation) computerCall(ctx context.Context, name string, args json.Ra
 }
 
 func (op *operation) browserCall(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
-	if res, handled, err := op.handleVaultTool(ctx, name, args); handled {
-		return res, err
+	if name == vaultListToolName {
+		return op.vaultListCall(args)
 	}
 	if err := op.refuseBrowserOnChromeSite(name, args); err != nil {
 		return nil, err

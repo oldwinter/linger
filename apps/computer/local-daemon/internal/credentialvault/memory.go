@@ -1,6 +1,10 @@
 package credentialvault
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html"
 	"net/url"
 	"runtime"
 	"sort"
@@ -87,7 +91,7 @@ type scrubberEntry struct {
 
 const (
 	defaultScrubberTTL        = 30 * time.Minute
-	defaultScrubberMaxEntries = 128
+	defaultScrubberMaxEntries = 512
 	minScrubSecretBytes       = 4
 )
 
@@ -162,20 +166,68 @@ func (s *SecretScrubber) Register(secret []byte) {
 	})
 }
 
-func collectScrubVariants(secret []byte) [][]byte {
-	rawCopy := make([]byte, len(secret))
-	copy(rawCopy, secret)
-	variants := [][]byte{rawCopy}
-	rawStr := string(secret)
-	if escaped := url.QueryEscape(rawStr); escaped != rawStr && len(escaped) >= minScrubSecretBytes {
-		variants = append(variants, []byte(escaped))
-	}
-	if strings.ContainsAny(rawStr, `"\`) {
-		jsonEsc := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(rawStr)
-		if jsonEsc != rawStr && len(jsonEsc) >= minScrubSecretBytes {
-			variants = append(variants, []byte(jsonEsc))
+func jsEncodeURIComponent(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' {
+			b.WriteByte(c)
+			continue
 		}
+		_, _ = fmt.Fprintf(&b, "%%%02X", c)
 	}
+	return b.String()
+}
+
+func jsonStringInner(s string, escapeHTML bool) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(s); err != nil {
+		return ""
+	}
+	encoded := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(encoded) < 2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' {
+		return ""
+	}
+	return string(encoded[1 : len(encoded)-1])
+}
+
+func collectScrubVariants(secret []byte) [][]byte {
+	rawStr := string(secret)
+	seen := make(map[string]struct{}, 10)
+	variants := make([][]byte, 0, 10)
+	add := func(cand string) {
+		if len(cand) < minScrubSecretBytes {
+			return
+		}
+		if _, dup := seen[cand]; dup {
+			return
+		}
+		seen[cand] = struct{}{}
+		variants = append(variants, []byte(cand))
+	}
+
+	add(rawStr)
+	queryEsc := url.QueryEscape(rawStr)
+	add(queryEsc)
+	add(strings.ReplaceAll(queryEsc, "+", "%20"))
+	add(url.PathEscape(rawStr))
+	add(jsEncodeURIComponent(rawStr))
+	add(jsonStringInner(rawStr, true))
+	add(jsonStringInner(rawStr, false))
+	add(html.EscapeString(rawStr))
+	add(strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+		"'", "&apos;",
+	).Replace(rawStr))
 	return variants
 }
 
@@ -216,6 +268,76 @@ func (s *SecretScrubber) ScrubBytes(raw []byte) []byte {
 		return raw
 	}
 	return []byte(scrubbed)
+}
+
+// ScrubJSONBytes decodes JSON string escapes (such as \u0026, \u003c, \u003e,
+// or arbitrary \uXXXX escapes) before scrubbing every string value recursively,
+// then re-encodes without HTML escaping and applies a final raw-byte pass.
+// When no registered secrets are present, raw is returned unchanged.
+func (s *SecretScrubber) ScrubJSONBytes(raw []byte) []byte {
+	if s == nil || len(raw) == 0 || s.Count() == 0 {
+		return raw
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return s.ScrubBytes(raw)
+	}
+	scrubbedVal, changed := s.scrubJSONValue(decoded)
+	if !changed {
+		return s.ScrubBytes(raw)
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(scrubbedVal); err != nil {
+		return s.ScrubBytes(raw)
+	}
+	out := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	return s.ScrubBytes(out)
+}
+
+func (s *SecretScrubber) scrubJSONValue(v any) (any, bool) {
+	switch typed := v.(type) {
+	case string:
+		scrubbed := s.ScrubString(typed)
+		return scrubbed, scrubbed != typed
+	case []any:
+		changed := false
+		for i, item := range typed {
+			next, itemChanged := s.scrubJSONValue(item)
+			if itemChanged {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		changed := false
+		out := typed
+		for k, val := range typed {
+			nextKey := s.ScrubString(k)
+			nextVal, valChanged := s.scrubJSONValue(val)
+			if nextKey != k {
+				if !changed {
+					out = make(map[string]any, len(typed))
+					for origK, origV := range typed {
+						out[origK] = origV
+					}
+				}
+				delete(out, k)
+				out[nextKey] = nextVal
+				changed = true
+				continue
+			}
+			if valChanged {
+				out[k] = nextVal
+				changed = true
+			}
+		}
+		return out, changed
+	default:
+		return v, false
+	}
 }
 
 // Clear zeroes and drops all tracked secret buffers immediately.

@@ -397,3 +397,151 @@ func TestEncryptedVaultAtRestAndDomainIsolation(t *testing.T) {
 		t.Fatalf("expected 0 entries after clear, got %d", st.EntryCount)
 	}
 }
+
+func TestSecretScrubberBlocksJSONHTMLEscapeAndEncodeURIComponentBypasses(t *testing.T) {
+	t.Parallel()
+
+	scrubber := NewSecretScrubber(time.Minute, 32)
+	htmlPass := `MyP@ss&word<2026>!`
+	spacePass := `correct horse battery`
+	scrubber.Register([]byte(htmlPass))
+	scrubber.Register([]byte(spacePass))
+
+	// 1. Go default json.Marshal HTML-escapes &, <, > as \u0026, \u003c, \u003e.
+	rawSnap, err := json.Marshal(map[string]any{
+		"content": []any{
+			map[string]string{
+				"type": "text",
+				"text": "### Page\n- Page URL: https://erp.acme.com/search\n### Snapshot\n```yaml\n- textbox \"Search\": \"" + htmlPass + "\"\n```",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+
+	// Both ScrubString (on raw HTML-escaped JSON) and ScrubJSONBytes must leave zero plaintext after JSON decoding.
+	for name, out := range map[string][]byte{
+		"ScrubBytes":     scrubber.ScrubBytes(rawSnap),
+		"ScrubJSONBytes": scrubber.ScrubJSONBytes(rawSnap),
+	} {
+		var decoded struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(out, &decoded); err != nil {
+			t.Fatalf("%s produced invalid JSON: %v (%s)", name, err, string(out))
+		}
+		if len(decoded.Content) != 1 || strings.Contains(decoded.Content[0].Text, htmlPass) || strings.Contains(string(out), `\u0026`) {
+			t.Fatalf("%s leaked HTML-escaped secret: raw=%s decoded=%q", name, string(out), decoded.Content[0].Text)
+		}
+	}
+
+	// 2. Arbitrary \uXXXX JSON unicode escape (e.g. \u004d for 'M') must still be caught by ScrubJSONBytes.
+	unicodeEscapedJSON := []byte(`{"content":[{"type":"text","text":"\u004dyP@ss\u0026word\u003c2026\u003e!"}]}`)
+	scrubbedUnicode := scrubber.ScrubJSONBytes(unicodeEscapedJSON)
+	var decodedUnicode struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(scrubbedUnicode, &decodedUnicode); err != nil {
+		t.Fatalf("unmarshal scrubbed unicode JSON: %v", err)
+	}
+	if strings.Contains(decodedUnicode.Content[0].Text, htmlPass) || !strings.Contains(decodedUnicode.Content[0].Text, RedactedPlaceholder) {
+		t.Fatalf("ScrubJSONBytes failed to scrub arbitrary JSON unicode escapes: %q", decodedUnicode.Content[0].Text)
+	}
+
+	// 3. JS encodeURIComponent (%20 for spaces) and HTML entities (&amp;, &lt;, &gt;) must be scrubbed.
+	for name, sample := range map[string]string{
+		"encodeURIComponent": "https://erp.acme.com/echo?q=correct%20horse%20battery",
+		"htmlEntities":       "<div>MyP@ss&amp;word&lt;2026&gt;!</div>",
+	} {
+		scrubbed := scrubber.ScrubString(sample)
+		if strings.Contains(scrubbed, "correct%20horse") || strings.Contains(scrubbed, "MyP@ss") || !strings.Contains(scrubbed, RedactedPlaceholder) {
+			t.Fatalf("ScrubString(%s) failed to redact: %q", name, scrubbed)
+		}
+	}
+}
+
+func TestClearAllDeletesFallbackKeyAndZeroesInMemoryMasterKey(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	svc, err := NewService(ServiceOptions{
+		StateDirectory:         stateDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	if _, err := svc.SaveEntry(SaveEntryRequest{
+		VaultRef: "vault_clear_test",
+		Kind:     KindLogin,
+		Title:    "Clear Test",
+		Domains:  []string{"erp.acme.com"},
+		Username: "alice",
+		Password: "ClearMePassword!1",
+	}); err != nil {
+		t.Fatalf("SaveEntry: %v", err)
+	}
+
+	fallbackPath := filepath.Join(stateDir, vaultSubdirName, fallbackKeyFile)
+	if _, err := os.Stat(fallbackPath); err != nil {
+		t.Fatalf("expected fallback key file before ClearAll: %v", err)
+	}
+
+	removed, err := svc.ClearAll()
+	if err != nil {
+		t.Fatalf("ClearAll: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("ClearAll removed=%d, want 1", removed)
+	}
+	if _, err := os.Stat(fallbackPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fallback key file must be removed by ClearAll, stat err=%v", err)
+	}
+
+	// Also verify in-memory masterKey and keyFingerprint are cleared on a safe_storage service.
+	strictDir := t.TempDir()
+	strictSvc, err := NewService(ServiceOptions{
+		StateDirectory:         strictDir,
+		AllowPrivateFSFallback: false,
+	})
+	if err != nil {
+		t.Fatalf("NewService strict: %v", err)
+	}
+	defer strictSvc.Close()
+	if err := strictSvc.UnlockWithMasterKey(testMasterKey(t), BackendSafeStorage); err != nil {
+		t.Fatalf("UnlockWithMasterKey: %v", err)
+	}
+	if _, err := strictSvc.SaveEntry(SaveEntryRequest{
+		VaultRef: "vault_strict_clear",
+		Kind:     KindLogin,
+		Title:    "Strict",
+		Domains:  []string{"erp.acme.com"},
+		Username: "bob",
+		Password: "StrictPassword!2",
+	}); err != nil {
+		t.Fatalf("SaveEntry strict: %v", err)
+	}
+	if _, err := strictSvc.ClearAll(); err != nil {
+		t.Fatalf("ClearAll strict: %v", err)
+	}
+	// After ClearAll, strict service has wiped in-memory key and refuses writes with VAULT_LOCKED.
+	_, err = strictSvc.SaveEntry(SaveEntryRequest{
+		VaultRef: "vault_after_clear",
+		Kind:     KindLogin,
+		Title:    "After Clear",
+		Domains:  []string{"erp.acme.com"},
+		Username: "bob",
+		Password: "StrictPassword!3",
+	})
+	var vErr *VaultError
+	if !errors.As(err, &vErr) || vErr.Code != "VAULT_LOCKED" {
+		t.Fatalf("expected VAULT_LOCKED after ClearAll wipes masterKey, got %v", err)
+	}
+}

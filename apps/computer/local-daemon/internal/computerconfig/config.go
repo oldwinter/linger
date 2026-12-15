@@ -43,6 +43,10 @@ type Config struct {
 	// LocalModels locates the localmodels tool the installer prepared; nil
 	// when this Computer has none.
 	LocalModels *LocalModels
+	// AllowHeadlessVaultPrivateFSFallback permits an owner-only privatefs key
+	// for the Local Credential Vault ONLY in explicitly configured headless
+	// deployments (ignored whenever Desktop owns this Daemon).
+	AllowHeadlessVaultPrivateFSFallback bool
 	// UIFeatures holds rollout toggles parsed from LINGER_COMPUTER_UI_FEATURES.
 	UIFeatures UIFeatures
 }
@@ -102,19 +106,20 @@ type WorkspaceGrant struct {
 }
 
 type encodedConfig struct {
-	RunnerID            string              `json:"runner_id"`
-	DisplayName         string              `json:"display_name"`
-	Gateway             encodedGateway      `json:"gateway"`
-	StateDirectory      string              `json:"state_directory"`
-	RuntimePaths        map[string]string   `json:"runtime_paths,omitempty"`
-	EnabledRuntimes     json.RawMessage     `json:"enabled_runtimes,omitempty"`
-	PreferredRuntime    string              `json:"preferred_runtime,omitempty"`
-	EnvPassthrough      []string            `json:"env_passthrough,omitempty"`
-	WorkspaceGrants     []WorkspaceGrant    `json:"workspace_grants"`
-	CredentialExpiresAt string              `json:"credential_expires_at,omitempty"`
-	Codex               *encodedCodex       `json:"codex,omitempty"`
-	Desktop             *encodedDesktop     `json:"desktop,omitempty"`
-	LocalModels         *encodedLocalModels `json:"local_models,omitempty"`
+	RunnerID                            string              `json:"runner_id"`
+	DisplayName                         string              `json:"display_name"`
+	Gateway                             encodedGateway      `json:"gateway"`
+	StateDirectory                      string              `json:"state_directory"`
+	RuntimePaths                        map[string]string   `json:"runtime_paths,omitempty"`
+	EnabledRuntimes                     json.RawMessage     `json:"enabled_runtimes,omitempty"`
+	PreferredRuntime                    string              `json:"preferred_runtime,omitempty"`
+	EnvPassthrough                      []string            `json:"env_passthrough,omitempty"`
+	WorkspaceGrants                     []WorkspaceGrant    `json:"workspace_grants"`
+	CredentialExpiresAt                 string              `json:"credential_expires_at,omitempty"`
+	Codex                               *encodedCodex       `json:"codex,omitempty"`
+	Desktop                             *encodedDesktop     `json:"desktop,omitempty"`
+	LocalModels                         *encodedLocalModels `json:"local_models,omitempty"`
+	AllowHeadlessVaultPrivateFSFallback bool                `json:"allow_headless_vault_privatefs_fallback,omitempty"`
 }
 
 type encodedLocalModels struct {
@@ -277,7 +282,8 @@ func Load(path string, environment map[string]string) (Config, error) {
 		EnabledRuntimes: enabledRuntimes, PreferredRuntime: value.PreferredRuntime,
 		EnvPassthrough:  slices.Clone(value.EnvPassthrough),
 		WorkspaceGrants: value.WorkspaceGrants, Owners: owners, Desktop: desktop, LocalModels: localModels,
-		UIFeatures: UIFeaturesFromEnv(environment),
+		AllowHeadlessVaultPrivateFSFallback: desktop == nil && value.AllowHeadlessVaultPrivateFSFallback,
+		UIFeatures:                          UIFeaturesFromEnv(environment),
 	}, nil
 }
 

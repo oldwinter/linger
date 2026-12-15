@@ -32,6 +32,7 @@ export interface DesktopUpdateSheetProps {
   readonly state: DesktopUpdateState | undefined;
   readonly rollbackNotice: DesktopVersionInfo["rollbackNotice"];
   readonly changelogEntry: DesktopChangelogEntry | null;
+  readonly fallbackChangelogEntry?: DesktopChangelogEntry | null;
   readonly changelogLoading: boolean;
   readonly onClose: () => void;
   readonly onDismissRollback: () => void;
@@ -178,6 +179,7 @@ export function DesktopUpdateSheet({
   state,
   rollbackNotice,
   changelogEntry,
+  fallbackChangelogEntry = null,
   changelogLoading,
   onClose,
   onDismissRollback,
@@ -314,7 +316,21 @@ export function DesktopUpdateSheet({
   const fallbackBlock = normalizeNotesBlock(
     changelogEntry ? (isZh ? changelogEntry.en : changelogEntry.zh) : undefined,
   );
-  const notesBlock = preferredBlock ?? fallbackBlock;
+  const exactNotesBlock = preferredBlock ?? fallbackBlock;
+  const recentFallbackEntry =
+    !exactNotesBlock && kind === "idle" ? fallbackChangelogEntry : null;
+  const recentFallbackBlock = recentFallbackEntry
+    ? (normalizeNotesBlock(
+        isZh ? recentFallbackEntry.zh : recentFallbackEntry.en,
+      ) ??
+      normalizeNotesBlock(
+        isZh ? recentFallbackEntry.en : recentFallbackEntry.zh,
+      ))
+    : null;
+  const notesBlock = exactNotesBlock ?? recentFallbackBlock;
+  const isShowingLatestFallback = Boolean(
+    !exactNotesBlock && recentFallbackBlock && recentFallbackEntry,
+  );
   const hasBullets = Boolean(
     notesBlock &&
     (notesBlock.highlights.length > 0 || notesBlock.fixes.length > 0),
@@ -421,6 +437,13 @@ export function DesktopUpdateSheet({
               <p className="linger-upd-notes-lead">{t(m.notesLoading)}</p>
             ) : notesBlock ? (
               <>
+                {isShowingLatestFallback && recentFallbackEntry ? (
+                  <p className="linger-upd-notes-lead">
+                    {t(m.notesLatestFallbackLead, {
+                      version: recentFallbackEntry.version,
+                    })}
+                  </p>
+                ) : null}
                 {leadText ? (
                   <p className="linger-upd-notes-lead">{leadText}</p>
                 ) : null}
@@ -675,6 +698,15 @@ export function DesktopUpdateSheet({
               </>
             ) : (
               <>
+                {kind === "idle" && !exactNotesBlock && onOpenDownloadPage ? (
+                  <button
+                    className="linger-upd-btn linger-upd-btn-white"
+                    onClick={onOpenDownloadPage}
+                    type="button"
+                  >
+                    {t(m.viewReleaseNotes)}
+                  </button>
+                ) : null}
                 <button
                   className="linger-upd-btn linger-upd-btn-white"
                   data-voice-close

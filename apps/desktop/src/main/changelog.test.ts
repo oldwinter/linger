@@ -95,6 +95,22 @@ describe("ChangelogClient", () => {
 
     const bundled = loadBundledChangelog(desktopDir, latestVersion);
     expect(parseChangelogFeed(bundled)).not.toBeNull();
+
+    // Ensure recent shipped releases (0.6.0 - 0.8.0) remain present in releases.json
+    // so About > Changelog and What's New are never blank (#1572).
+    for (const requiredVersion of ["0.8.0", "0.7.1", "0.7.0", "0.6.0"]) {
+      const entry = parsed?.releases.find((r) => r.version === requiredVersion);
+      expect(
+        entry,
+        `missing ${requiredVersion} in releases.json`,
+      ).toBeDefined();
+      expect(entry!.zh.highlights.length).toBeGreaterThan(0);
+      expect(entry!.en.highlights.length).toBeGreaterThan(0);
+    }
+    const bundled080 = parseChangelogFeed(
+      loadBundledChangelog(desktopDir, "0.8.0"),
+    );
+    expect(bundled080?.releases.some((r) => r.version === "0.8.0")).toBe(true);
   });
 
   it("rejects feeds with unknown icons or non-https highlight image URLs", () => {

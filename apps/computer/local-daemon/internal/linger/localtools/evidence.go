@@ -416,15 +416,85 @@ var (
 	pageLink  = regexp.MustCompile(`(?m)^\s*- /url: (.+)$`)
 )
 
+// isPageStateBrowserTool reports whether toolName is a Playwright MCP tool
+// whose response includes authoritative top-level `### Page` metadata rather
+// than untrusted page logs, network dumps, or non-page tool output.
+func isPageStateBrowserTool(name string) bool {
+	switch name {
+	case "browser_console_messages",
+		"browser_network_requests",
+		"browser_take_screenshot",
+		"browser_close",
+		"browser_evaluate",
+		"browser_run_code",
+		vaultListToolName,
+		vaultFillToolName:
+		return false
+	default:
+		return true
+	}
+}
+
+// extractStructuredPageSection returns ONLY the body of the first unfenced
+// `### Page` markdown section emitted by Playwright MCP, stopping at the next
+// unfenced `### ` heading. Lines inside fenced code blocks (such as YAML
+// snapshots or Playwright code blocks) are ignored so untrusted page content
+// cannot spoof `- Page URL: ...` headers.
+func extractStructuredPageSection(text string) string {
+	if text == "" {
+		return ""
+	}
+	inFence := false
+	collecting := false
+	var section []string
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			if collecting {
+				break
+			}
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if !collecting {
+			if trimmed == "### Page" {
+				collecting = true
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "### ") {
+			break
+		}
+		section = append(section, line)
+	}
+	if len(section) == 0 {
+		return ""
+	}
+	return strings.Join(section, "\n")
+}
+
+// observeTool records page state only from Playwright tools that emit
+// authoritative structured `### Page` headers.
+func (p *browserPages) observeTool(name string, result json.RawMessage) {
+	if !isPageStateBrowserTool(name) {
+		return
+	}
+	p.observe(result)
+}
+
 // observe records the page state and elements of one Playwright result.
 func (p *browserPages) observe(result json.RawMessage) {
 	var reply struct {
+		IsError bool `json:"isError"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
 	}
-	if json.Unmarshal(result, &reply) != nil {
+	if json.Unmarshal(result, &reply) != nil || reply.IsError {
 		return
 	}
 	p.mu.Lock()
@@ -433,14 +503,20 @@ func (p *browserPages) observe(result json.RawMessage) {
 		if item.Type != "text" {
 			continue
 		}
-		if match := pageURL.FindStringSubmatch(item.Text); match != nil {
-			if address := strings.TrimSpace(match[1]); address != p.url {
-				p.url, p.links = address, nil
+		pageSection := extractStructuredPageSection(item.Text)
+		if pageSection != "" {
+			if match := pageURL.FindStringSubmatch(pageSection); match != nil {
+				if address := strings.TrimSpace(match[1]); address != p.url {
+					p.url, p.links = address, nil
+				}
+				p.title = ""
 			}
-			p.title = ""
+			if match := pageTitle.FindStringSubmatch(pageSection); match != nil {
+				p.title = strings.TrimSpace(match[1])
+			}
 		}
-		if match := pageTitle.FindStringSubmatch(item.Text); match != nil {
-			p.title = strings.TrimSpace(match[1])
+		if pageSection == "" && !strings.Contains(item.Text, "### Snapshot") {
+			continue
 		}
 		matches := pageRef.FindAllStringSubmatch(item.Text, -1)
 		if p.refs == nil || len(p.refs)+len(matches) > maxPageRefs {

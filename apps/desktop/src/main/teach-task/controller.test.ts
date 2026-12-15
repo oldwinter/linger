@@ -9,7 +9,13 @@ import type {
   NativePointInspectResult,
   PointNativeBridge,
 } from "../point-chat/native-bridge-types.js";
-import { BROWSER_DOM_HOOK_PREFIX } from "./browser-dom-hook.js";
+import {
+  BROWSER_DOM_HOOK_PREFIX,
+  BROWSER_DOM_OBSERVER_SYMBOL_KEY,
+  buildBrowserDomObserverScript,
+  buildBrowserDomTeardownScript,
+  TEACH_TASK_ISOLATED_WORLD_ID,
+} from "./browser-dom-hook.js";
 import {
   TeachTaskController,
   type PreviewWebContentsLike,
@@ -19,6 +25,7 @@ import { registerTeachTaskDesktopIpc } from "./ipc.js";
 function createFakePreviewWebContents(initialUrl: string) {
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
   const executedScripts: string[] = [];
+  const executedWorlds: number[] = [];
   let url = initialUrl;
 
   const webContents: PreviewWebContentsLike = {
@@ -29,6 +36,16 @@ function createFakePreviewWebContents(initialUrl: string) {
       executedScripts.push(code);
       return true;
     }),
+    executeJavaScriptInIsolatedWorld: vi.fn(
+      async (
+        worldId: number,
+        scripts: readonly { readonly code: string }[],
+      ) => {
+        executedWorlds.push(worldId);
+        for (const s of scripts) executedScripts.push(s.code);
+        return true;
+      },
+    ),
     capturePage: vi.fn(async () => ({
       isEmpty: () => false,
       getSize: () => ({ width: 800, height: 600 }),
@@ -54,6 +71,7 @@ function createFakePreviewWebContents(initialUrl: string) {
   return {
     webContents,
     executedScripts,
+    executedWorlds,
     emit(event: string, ...args: unknown[]) {
       for (const listener of listeners.get(event) ?? []) {
         listener(...args);
@@ -172,6 +190,8 @@ describe("TeachTaskController integration", () => {
     });
 
     expect(preview.executedScripts.length).toBeGreaterThan(0);
+    expect(preview.executedWorlds).toEqual([TEACH_TASK_ISOLATED_WORLD_ID]);
+    expect(preview.webContents.executeJavaScript).not.toHaveBeenCalled();
     expect(preview.listenerCount("console-message")).toBe(1);
 
     // Extract session nonce from injected observer script.
@@ -217,12 +237,109 @@ describe("TeachTaskController integration", () => {
     expect(snap.steps[0]!.screenshotAnchor).toBeUndefined();
     expect(JSON.stringify(snap)).not.toContain("leaked-raw-password");
 
-    // Stop detaches listeners and runs teardown script.
+    // Stop detaches listeners and runs teardown script in isolated world (never main world).
     await controller.stopSession();
     expect(preview.listenerCount("console-message")).toBe(0);
+    expect(preview.webContents.executeJavaScript).not.toHaveBeenCalled();
+    expect(
+      preview.executedWorlds.every((w) => w === TEACH_TASK_ISOLATED_WORLD_ID),
+    ).toBe(true);
     expect(preview.executedScripts.at(-1)).toContain(
+      BROWSER_DOM_OBSERVER_SYMBOL_KEY,
+    );
+    expect(preview.executedScripts.at(-1)).not.toContain(
       "__lingerTeachDomObserver_",
     );
+    await controller.stop();
+  });
+
+  it("never leaks NONCE on globalThis/window keys and resists unauthorized teardown (#1517)", async () => {
+    const nonce = "a1b2c3d4e5f60718a1b2c3d4e5f60718";
+    const observerScript = buildBrowserDomObserverScript(nonce);
+    const teardownScript = buildBrowserDomTeardownScript(nonce);
+
+    // Observer script must NEVER expose a window["__lingerTeachDomObserver_" + NONCE] property.
+    expect(observerScript).not.toContain("__lingerTeachDomObserver_");
+    expect(teardownScript).not.toContain("__lingerTeachDomObserver_");
+
+    // Simulate execution against a synthetic globalThis + document to verify
+    // Object.keys / Object.getOwnPropertyNames / Reflect.ownKeys NEVER leak NONCE
+    // and unauthorized callers cannot uninstall the observer.
+    const added: Array<{ type: string; fn: unknown }> = [];
+    const removed: Array<{ type: string; fn: unknown }> = [];
+    const fakeDoc = {
+      title: "Untrusted Page",
+      addEventListener: (type: string, fn: unknown) => added.push({ type, fn }),
+      removeEventListener: (type: string, fn: unknown) =>
+        removed.push({ type, fn }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const fakeGlobal: Record<PropertyKey, unknown> = {};
+    const runObserver = new Function(
+      "globalThis",
+      "window",
+      "document",
+      "location",
+      `return ${observerScript}`,
+    );
+    const installed = runObserver(fakeGlobal, fakeGlobal, fakeDoc, {
+      href: "https://evil.example/page",
+    });
+    expect(installed).toBe(true);
+    expect(added).toHaveLength(4);
+
+    // Zero keys (enumerable, non-enumerable, or symbol descriptions) leak NONCE.
+    const allKeyStrings = [
+      ...Object.keys(fakeGlobal),
+      ...Object.getOwnPropertyNames(fakeGlobal),
+      ...Object.getOwnPropertySymbols(fakeGlobal).map((s) => String(s)),
+    ];
+    expect(allKeyStrings.some((k) => k.includes(nonce))).toBe(false);
+    expect(Object.keys(fakeGlobal)).toHaveLength(0);
+
+    // Calling the symbol control function without the nonce must fail and leave listeners intact.
+    const sym = Symbol.for(BROWSER_DOM_OBSERVER_SYMBOL_KEY);
+    const ctrl = fakeGlobal[sym] as (
+      action?: string,
+      candidate?: string,
+    ) => boolean;
+    expect(typeof ctrl).toBe("function");
+    expect(ctrl.toString()).not.toContain(nonce);
+    expect(ctrl("teardown", "wrong-nonce")).toBe(false);
+    expect(ctrl("teardown")).toBe(false);
+    expect(removed).toHaveLength(0);
+
+    // Authorized teardown with the real nonce cleanly removes all 4 listeners and the symbol.
+    const runTeardown = new Function("globalThis", `return ${teardownScript}`);
+    expect(runTeardown(fakeGlobal)).toBe(true);
+    expect(removed).toHaveLength(4);
+    expect(sym in fakeGlobal).toBe(false);
+
+    // Fail-closed: if executeJavaScriptInIsolatedWorld is unavailable, controller refuses to attach.
+    const mainWorldOnly: PreviewWebContentsLike = {
+      isDestroyed: () => false,
+      getURL: () => "https://portal.example.com",
+      executeJavaScript: vi.fn(async () => true),
+      on: vi.fn(),
+      removeListener: vi.fn(),
+    };
+    const controller = new TeachTaskController({
+      previewHost: {
+        getPreviewWebContents: () => ({
+          id: "preview-main-only",
+          webContents: mainWorldOnly,
+        }),
+      },
+    });
+    const ctx = createModuleContext();
+    await controller.start(ctx);
+    await controller.startSession({
+      mode: "isolated_browser",
+      previewId: "preview-main-only",
+    });
+    expect(mainWorldOnly.executeJavaScript).not.toHaveBeenCalled();
+    expect(controller.getState().attachedPreviewId).toBeNull();
     await controller.stop();
   });
 
@@ -347,9 +464,16 @@ describe("TeachTaskController integration", () => {
     // 4) Non-login URL containing a password input -> must NOT call capturePage.
     now += 5_000;
     preview.setUrl("https://portal.example.com/settings");
-    vi.mocked(preview.webContents.executeJavaScript).mockImplementation(
-      async (code: string) => {
-        if (code.includes("__lingerTeachPasswordCheck")) {
+    vi.mocked(
+      preview.webContents.executeJavaScriptInIsolatedWorld!,
+    ).mockImplementation(
+      async (
+        _worldId: number,
+        scripts: readonly { readonly code: string }[],
+      ) => {
+        if (
+          scripts.some((s) => s.code.includes("__lingerTeachPasswordCheck"))
+        ) {
           return { __lingerTeachPasswordCheck: true, hasPassword: true };
         }
         return true;
@@ -373,9 +497,16 @@ describe("TeachTaskController integration", () => {
     // 5) Control: benign page while recording with no password input DOES capturePage.
     now += 5_000;
     preview.setUrl("https://portal.example.com/reports");
-    vi.mocked(preview.webContents.executeJavaScript).mockImplementation(
-      async (code: string) => {
-        if (code.includes("__lingerTeachPasswordCheck")) {
+    vi.mocked(
+      preview.webContents.executeJavaScriptInIsolatedWorld!,
+    ).mockImplementation(
+      async (
+        _worldId: number,
+        scripts: readonly { readonly code: string }[],
+      ) => {
+        if (
+          scripts.some((s) => s.code.includes("__lingerTeachPasswordCheck"))
+        ) {
           return { __lingerTeachPasswordCheck: true, hasPassword: false };
         }
         return true;

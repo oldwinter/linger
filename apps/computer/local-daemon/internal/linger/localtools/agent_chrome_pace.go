@@ -617,7 +617,11 @@ func (op *operation) refuseBrowserOnChromeSite(name string, args json.RawMessage
 	}
 	// Arguments that do not decode name no URL, so there is no site to refuse.
 	_ = json.Unmarshal(args, &params)
-	site := siteOf(params.URL)
+	return op.refuseBrowserOnURL(params.URL)
+}
+
+func (op *operation) refuseBrowserOnURL(rawURL string) error {
+	site := siteOf(rawURL)
 	if site == "" {
 		return nil
 	}
@@ -627,8 +631,10 @@ func (op *operation) refuseBrowserOnChromeSite(name string, args json.RawMessage
 	if opened {
 		return fmt.Errorf("COMPUTER_BROWSER_REFUSED: this task uses %s in the Computer's own browser, so the browser tools stay off that site; keep working with the computer tools in that browser", site)
 	}
-	if err := op.manager.coolingSite([]string{site}); err != nil {
-		return fmt.Errorf("COMPUTER_BROWSER_REFUSED: %w", err)
+	if op.manager != nil {
+		if err := op.manager.coolingSite([]string{site}); err != nil {
+			return fmt.Errorf("COMPUTER_BROWSER_REFUSED: %w", err)
+		}
 	}
 	return nil
 }
