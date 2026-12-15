@@ -390,3 +390,298 @@ func TestApplyRuntimeDiscoveryAndMonitorPreserveAdoptedBAndInvalidateNewAccountO
 		t.Fatalf("MonitorRuntimeDiagnostics returned %v, want nil or context.Canceled", monitorErr)
 	}
 }
+
+type runtimeIdentityTestViews struct{ root string }
+
+func (v runtimeIdentityTestViews) ValidatedView(context.Context, string, json.RawMessage) (lingercontext.ViewRecord, error) {
+	return lingercontext.ViewRecord{WorkspacePath: v.root}, nil
+}
+
+func TestResolvedStaleASnapshotBeforeBConfirmationHitsBCooldownAfterConfirmationAndSkippedReplayPreservesB(t *testing.T) {
+	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"APPDATA":         filepath.Join(home, "AppData", "Roaming"),
+		"PATH":            "/usr/bin",
+	}
+	hostDir := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(hostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jwtHeader := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	hostClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"sub-host-a","email":"account-a@example.com"}`))
+	hostToken := `{"access_token":"ya29.host-a","refresh_token":"1//host-a","id_token":"` + jwtHeader + `.` + hostClaims + `.sig","token_type":"Bearer"}`
+	if err := os.WriteFile(filepath.Join(hostDir, "antigravity-oauth-token"), []byte(hostToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrapperBClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"sub-wrapper-b-snapshot"}`))
+	wrapperBToken := `{"access_token":"ya29.wrapper-b","refresh_token":"1//wrapper-b","id_token":"` + jwtHeader + `.` + wrapperBClaims + `.sig","token_type":"Bearer"}`
+	wrapperBIdentity, ok := localworkspace.ParseAntigravityPublicIdentity([]byte(wrapperBToken))
+	if !ok || wrapperBIdentity.AccountKeyHash == "" {
+		t.Fatalf("ParseAntigravityPublicIdentity(wrapperB) = (%+v, ok=%v)", wrapperBIdentity, ok)
+	}
+
+	agyBin := filepath.Join(root, "agy-locked")
+	if err := os.WriteFile(agyBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agyCanonical, err := filepath.EvalSymlinks(agyBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeDiscovery := func(version, email, keyHash string, cached bool, codexStatus string) provider.DiscoveryResult {
+		agyDiag := provider.RuntimeDiagnostic{
+			Type:                     "antigravity",
+			Status:                   "ready",
+			Protocol:                 "acp",
+			Version:                  version,
+			CheckedAt:                now,
+			ExecutablePath:           agyCanonical,
+			EntryPath:                agyBin,
+			AccountEmail:             email,
+			AccountKeyHash:           keyHash,
+			AccountIdentityKnown:     true,
+			AccountObservationCached: cached,
+			ExecutableOverride:       "~/.lingerx/tools/agy-locked",
+			ExecutableOverrideSource: "env",
+			Models: []provider.RuntimeModel{
+				{ID: "claude-opus-4-6", Label: "Claude Opus 4.6"},
+				{ID: "gemini-4-neon", Label: "Gemini 4 Neon"},
+			},
+		}
+		diags := []provider.RuntimeDiagnostic{agyDiag}
+		if codexStatus != "" {
+			diags = append(diags, provider.RuntimeDiagnostic{
+				Type:           "codex",
+				Status:         codexStatus,
+				Protocol:       "app-server",
+				Version:        "0.120.0",
+				CheckedAt:      now,
+				ExecutablePath: agyCanonical,
+			})
+		}
+		return provider.DiscoveryResult{
+			Diagnostics:   diags,
+			Installations: provider.InstallationsFromDiagnostics(diags),
+		}
+	}
+
+	initial := makeDiscovery("1.5.26", "account-a@example.com", "hash-account-a", false, "authentication_required")
+	initialProviders, initialRuntimes := providerInstallations(initial, env, "")
+	providerCatalog := lingercontext.NewProviderCatalog(initialProviders)
+	computer := computerconfig.Config{
+		ComputerID: "comp-1",
+		Owners:     []computerconfig.Owner{{TenantID: "ten-1", OwnerActorID: "act-1"}},
+	}
+	initialDiagJSON, err := provider.DiagnosticsJSON(provider.GatewayDiagnostics(initial.Diagnostics))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	identity, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	stream := &mainTestStream{
+		commands: []protocol.Command{{Type: "runner.welcome", ConnectionEpoch: 1}},
+		wait:     release,
+	}
+
+	tracker := provider.NewQuotaCooldownTracker(clock)
+	var backendCalls atomic.Int32
+	var succeedNext atomic.Bool
+	executor := provider.Executor{
+		RuntimeHomeRoot: filepath.Join(root, "runtime-homes"),
+		QuotaCooldown:   tracker,
+		Now:             clock,
+		AntigravityCredentialFingerprint: func(map[string]string) string {
+			return "unchanged-host-fp"
+		},
+		NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+			return fakeRuntimeIdentityBackend{
+				onStart: func(_ context.Context, _ string, runSpec native.RunSpec) (*native.Run, error) {
+					backendCalls.Add(1)
+					appDataDir := localworkspace.AntigravityAppDataDir(runSpec.RuntimeHome)
+					if err := os.MkdirAll(appDataDir, 0o700); err != nil {
+						return nil, err
+					}
+					if err := os.WriteFile(filepath.Join(appDataDir, "antigravity-oauth-token"), []byte(wrapperBToken), 0o600); err != nil {
+						return nil, err
+					}
+					events := make(chan native.Event)
+					outcome := make(chan native.Outcome, 1)
+					close(events)
+					if succeedNext.Load() {
+						outcome <- native.Outcome{Status: "completed", Output: "ok-after-c"}
+					} else {
+						outcome <- native.Outcome{Status: "failed", Error: "Individual quota reached. Resets in 2h."}
+					}
+					close(outcome)
+					return &native.Run{Events: events, Outcome: outcome}, nil
+				},
+			}, nil
+		},
+	}
+
+	localDaemon, err := daemon.New(daemon.Options{
+		ComputerID:                computer.ComputerID,
+		ControlPlane:              mainTestControlPlane{stream: stream},
+		IdentityStore:             mainTestIdentityStore{value: identity},
+		OperationResolver:         mainTestResolver{},
+		Ledger:                    daemon.NewMemoryLedger(),
+		Registrations:             registration.NewMemoryStore(),
+		Assignments:               assignment.NewMemoryStore(),
+		Runtimes:                  initialRuntimes,
+		RuntimeDiagnostics:        initialDiagJSON,
+		AntigravityAccountKeyHash: antigravityAccountKeyHashFromDiagnostics(initial.Diagnostics),
+		RuntimeObservations:       runtimeObservations(computer, provider.GatewayDiagnostics(initial.Diagnostics), 1),
+		Executor:                  executor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := &controlController{daemon: localDaemon, diagnostics: initial.Diagnostics}
+	inventory, err := newRuntimeInventory(computer, provider.NewRejectedModels(nil), initialRuntimes, initial.Diagnostics, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory.start(t.Context(), localDaemon)
+
+	resolver := lingercontext.ExecutionResolver{
+		ProviderLookup: providerCatalog.Lookup,
+		WorkspaceGrants: map[string]lingercontext.WorkspaceGrant{
+			"grant-1": {GrantID: "grant-1", TenantID: "ten-1", Path: root},
+		},
+		Views: runtimeIdentityTestViews{root: root},
+		Registrations: map[string]lingercontext.RegistrationBinding{
+			"reg-agy": {
+				RegistrationID: "reg-agy",
+				TenantID:       "ten-1",
+				OwnerActorID:   "act-1",
+				ProviderType:   "antigravity",
+				Status:         registration.StatusOnline,
+			},
+		},
+	}
+	resolveSpec := func(t *testing.T, model, prompt string) provider.OperationSpec {
+		t.Helper()
+		payload := json.RawMessage(`{"kind":"run.start","runtime":{"type":"antigravity","model":"` + model + `"},"input":{"type":"text","text":"` + prompt + `"}}`)
+		spec, resolveErr := resolver.Resolve(t.Context(), protocol.Command{
+			TenantID:           "ten-1",
+			RegistrationID:     "reg-agy",
+			AssignmentRevision: 1,
+			WorkspaceGrantID:   "grant-1",
+			RuntimeType:        "antigravity",
+			AgentID:            "agt-1",
+			OperationID:        prompt,
+			ContextViewRef:     json.RawMessage(`{"receipt_ref":"r1"}`),
+		}, payload)
+		if resolveErr != nil {
+			t.Fatalf("Resolve(%s): %v", prompt, resolveErr)
+		}
+		spec.ScopeID = "scope-" + prompt
+		spec.TaskID = "task-" + prompt
+		return spec
+	}
+
+	// 1. Live ops adopt B on BOTH primary (3p) and catch-all (all) buckets.
+	specAdopt3P := resolveSpec(t, "claude-opus-4-6", "adopt-3p")
+	execAdopt3P, err := executor.Start(t.Context(), specAdopt3P, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Start(adopt-3p): %v", err)
+	}
+	if res := <-execAdopt3P.Result; res.FailureCode != "rate_limited" || res.CooldownBlocked {
+		t.Fatalf("adopt-3p result = %+v, want initial 429", res)
+	}
+	specAdoptAll := resolveSpec(t, "", "adopt-all")
+	execAdoptAll, err := executor.Start(t.Context(), specAdoptAll, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Start(adopt-all): %v", err)
+	}
+	if res := <-execAdoptAll.Result; res.FailureCode != "rate_limited" || res.CooldownBlocked {
+		t.Fatalf("adopt-all result = %+v, want initial 429", res)
+	}
+	genAfterAdopt := tracker.Generation("antigravity")
+	if genAfterAdopt != 1 {
+		t.Fatalf("generation after adopting B = %d, want 1", genAfterAdopt)
+	}
+
+	// 2. Capture TWO OperationSpec snapshots from ExecutionResolver BEFORE B confirmation
+	// (carrying stale discovery hash-account-a & account-a@example.com).
+	preConfirm3P := resolveSpec(t, "claude-opus-4-6", "pre-confirm-3p")
+	preConfirmGemini := resolveSpec(t, "gemini-4-neon", "pre-confirm-gemini")
+	if preConfirm3P.AccountKeyHash != "hash-account-a" || preConfirmGemini.AccountKeyHash != "hash-account-a" {
+		t.Fatalf("pre-confirm snapshots = (%q, %q), want stale hash-account-a", preConfirm3P.AccountKeyHash, preConfirmGemini.AccountKeyHash)
+	}
+
+	// 3. A skipped-Antigravity applyRuntimeDiscovery (codex changed, antigravity cached stale A)
+	// AND a cached inventory.republish() MUST BOTH preserve adopted B's identity and cooldowns.
+	cachedTick := makeDiscovery("1.5.26", "account-a@example.com", "hash-account-a", true, "ready")
+	if err := applyRuntimeDiscovery(t.Context(), cachedTick, env, "", providerCatalog, controller, inventory); err != nil {
+		t.Fatalf("applyRuntimeDiscovery(cached antigravity): %v", err)
+	}
+	inventory.republish()
+	if tracker.Generation("antigravity") != genAfterAdopt {
+		t.Fatalf("generation after cached replay/republish = %d, want %d", tracker.Generation("antigravity"), genAfterAdopt)
+	}
+
+	// 4. Discovery now CONFIRMS B (replacing ProviderCatalog with hashB and marking B confirmed).
+	freshConfirmB := makeDiscovery("1.5.26", "", wrapperBIdentity.AccountKeyHash, false, "ready")
+	if err := applyRuntimeDiscovery(t.Context(), freshConfirmB, env, "", providerCatalog, controller, inventory); err != nil {
+		t.Fatalf("applyRuntimeDiscovery(confirm B): %v", err)
+	}
+	if tracker.Generation("antigravity") != genAfterAdopt {
+		t.Fatalf("generation after B confirmation = %d, want %d", tracker.Generation("antigravity"), genAfterAdopt)
+	}
+
+	// 5. Execute BOTH pre-confirmation stale-A snapshots right AFTER B confirmation:
+	// the retained hash-account-a -> hashB alias MUST hit B's cooldown in BOTH buckets
+	// without leaking account-a@example.com or launching subprocesses!
+	for label, snap := range map[string]provider.OperationSpec{
+		"3p":     preConfirm3P,
+		"gemini": preConfirmGemini,
+	} {
+		execSnap, startErr := executor.Start(t.Context(), snap, func(context.Context, protocol.Event) error { return nil })
+		if startErr != nil {
+			t.Fatalf("Start(pre-confirm %s): %v", label, startErr)
+		}
+		resSnap := <-execSnap.Result
+		if !resSnap.CooldownBlocked || resSnap.FailureCode != "rate_limited" {
+			t.Fatalf("pre-confirm %s after B confirmation = %+v, want CooldownBlocked fast-fail", label, resSnap)
+		}
+		if resSnap.AccountEmail != "" || !resSnap.AccountIdentityKnown {
+			t.Fatalf("pre-confirm %s identity = (%q, known=%v), want empty authoritative email", label, resSnap.AccountEmail, resSnap.AccountIdentityKnown)
+		}
+	}
+	if backendCalls.Load() != 2 {
+		t.Fatalf("backendCalls = %d, want 2 (pre-confirm stale-A snapshots must fast-fail)", backendCalls.Load())
+	}
+
+	// 6. Switch B -> C simultaneously with CLI version change 1.5.26 -> 1.5.27:
+	// must invalidate strictly once AND clear the retained hash-account-a -> hashB alias.
+	localDaemon.NotifyAntigravityCredentialsChanged()
+	freshSwitchC := makeDiscovery("1.5.27", "c@example.com", "hash-account-c", false, "ready")
+	if err := applyRuntimeDiscovery(t.Context(), freshSwitchC, env, "", providerCatalog, controller, inventory); err != nil {
+		t.Fatalf("applyRuntimeDiscovery(switch C v1.5.27): %v", err)
+	}
+	if tracker.Generation("antigravity") != genAfterAdopt+1 {
+		t.Fatalf("generation after simultaneous B->C + version bump = %d, want %d (single invalidation)", tracker.Generation("antigravity"), genAfterAdopt+1)
+	}
+	succeedNext.Store(true)
+	execAfterC, err := executor.Start(t.Context(), preConfirm3P, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Start(after C switch): %v", err)
+	}
+	resAfterC := <-execAfterC.Result
+	if resAfterC.CooldownBlocked || resAfterC.Status != "completed" {
+		t.Fatalf("after C switch, stale-A alias must be cleared: got %+v", resAfterC)
+	}
+}

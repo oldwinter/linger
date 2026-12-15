@@ -239,6 +239,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, probeStarted, now, options.RefreshInterval, stabilityWindow)
 				observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, options.BackfillRuntimes, probeStarted, false)
 				merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
+				backfillFresh := antigravityObservationAccepted(found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes)
+				merged = withAntigravityObservationCached(merged, !backfillFresh)
 				recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes, transientFailures, now)
 				shaped := shape(merged)
 				if err := options.OnChanged(shaped); err != nil {
@@ -332,6 +334,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		var err error
 		var probedTypes []string
 		var rawObserved []RuntimeDiagnostic
+		antigravityFresh := false
 		forceFull := requested || envChanged || executablesChanged || antigravityCredChanged || terminalPathChanged
 		busyUnderMemoryPressure := options.RuntimeBusy != nil && options.RuntimeBusy() &&
 			options.MemoryPressure != nil && isElevatedMemoryPressure(options.MemoryPressure())
@@ -407,6 +410,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				if len(rawObserved) > 0 {
 					recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, rawObserved, next.Diagnostics, probedTypes, transientFailures, time.Now())
 					refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, probedTypes)
+					antigravityFresh = antigravityObservationAccepted(rawObserved, next.Diagnostics, probedTypes)
 				}
 			}
 		} else {
@@ -428,6 +432,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, urgentFullTypes, urgentStarted, catalogReconciled)
 					merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 					baseResult = retainReadyRuntimesDuringTransientFailures(current, published, merged, transientFailures, envChanged)
+					antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes)
 					recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes, transientFailures, doneNow)
 					refreshObservedCredentialsFor(prevCredFingerprints, baseResult.Diagnostics, activeDiscovery, urgentFullTypes)
 				}
@@ -474,6 +479,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						if len(authProbed) > 0 {
 							recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, rawAuthObserved, next.Diagnostics, authProbed, transientFailures, doneNow)
 							refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, authProbed)
+							antigravityFresh = markAntigravityObservationFresh(antigravityFresh, rawAuthObserved, next.Diagnostics, authProbed)
 						}
 					}
 				}
@@ -496,6 +502,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, changed, envChanged, installStarted, doneNow, options.RefreshInterval, stabilityWindow)
 						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, changed, installStarted, catalogReconciled)
 						next = withRuntimeDiagnostics(next, found.Diagnostics, changed)
+						antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, next.Diagnostics, changed)
 						recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, next.Diagnostics, changed, transientFailures, doneNow)
 						refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, changed)
 					}
@@ -509,11 +516,13 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			}
 			return err
 		}
-		observedConflict := antigravityObservedAccountConflicts(next.Diagnostics, options.QuotaCooldown)
+		next = withAntigravityObservationCached(next, !antigravityFresh)
+		observedConflict := antigravityObservedAccountConflicts(next.Diagnostics, antigravityFresh, options.QuotaCooldown)
 		notifyAntigravityAccountSwitch(
 			current.Diagnostics,
 			next.Diagnostics,
 			antigravityCredChanged,
+			antigravityFresh,
 			observedConflict,
 			options.QuotaCooldown,
 			options.OnCredentialsChanged,

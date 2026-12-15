@@ -1763,7 +1763,7 @@ func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, run
 	}
 	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
 	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
-	if err := i.publishLocked(ctx); err != nil {
+	if err := i.publishLocked(ctx, !antigravityObservationCached(clonedDiagnostics)); err != nil {
 		return nil, false, err
 	}
 	return previousDiagnostics, true, nil
@@ -1790,7 +1790,7 @@ func gatewayDiagnosticsPayload(visible []provider.RuntimeDiagnostic) ([]byte, er
 	return provider.DiagnosticsJSON(normalized)
 }
 
-func (i *runtimeInventory) publishLocked(ctx context.Context) error {
+func (i *runtimeInventory) publishLocked(ctx context.Context, antigravityFresh bool) error {
 	visible := i.visibleDiagnosticsLocked(i.diagnostics)
 	gatewayPayload, err := gatewayDiagnosticsPayload(visible)
 	if err != nil {
@@ -1803,7 +1803,7 @@ func (i *runtimeInventory) publishLocked(ctx context.Context) error {
 			return err
 		}
 		i.revision++
-		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityIdentity(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash); err != nil {
+		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityObservation(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash, antigravityFresh); err != nil {
 			return err
 		}
 	}

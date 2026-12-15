@@ -1003,6 +1003,7 @@ func TestAntigravityInternalIdentityFieldsNeverSerializeToWireJSON(t *testing.T)
 		AccountEmail:             "",
 		AccountKeyHash:           localHash,
 		AccountIdentityKnown:     true,
+		AccountObservationCached: true,
 		ExecutableOverride:       "~/.lingerx/tools/agy-locked",
 		ExecutableOverrideSource: "env",
 		Models:                   []RuntimeModel{{ID: "gemini-4-neon", Label: "Gemini 4 Neon"}},
@@ -1084,6 +1085,8 @@ func TestAntigravityInternalIdentityFieldsNeverSerializeToWireJSON(t *testing.T)
 			"account_key_hash",
 			"AccountIdentityKnown",
 			"account_identity_known",
+			"AccountObservationCached",
+			"account_observation_cached",
 		} {
 			if strings.Contains(payload, forbidden) {
 				t.Fatalf("%s leaked internal field %q: %s", label, forbidden, payload)

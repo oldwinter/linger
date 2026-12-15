@@ -669,7 +669,7 @@ func (d *Daemon) Reconciled() bool {
 }
 
 func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, diagnostics json.RawMessage, observations []transport.RegistrationObservation) error {
-	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, "", false)
+	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, "", false, true)
 }
 
 // UpdateRuntimeInventoryWithAntigravityIdentity updates the Daemon's runtime
@@ -684,7 +684,21 @@ func (d *Daemon) UpdateRuntimeInventoryWithAntigravityIdentity(
 	observations []transport.RegistrationObservation,
 	antigravityAccountKeyHash string,
 ) error {
-	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, antigravityAccountKeyHash, true)
+	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, antigravityAccountKeyHash, true, true)
+}
+
+// UpdateRuntimeInventoryWithAntigravityObservation updates the Daemon's runtime
+// inventory while explicitly marking whether the Antigravity diagnostic came
+// from a fresh accepted probe (false for cached/replayed ticks and republishes).
+func (d *Daemon) UpdateRuntimeInventoryWithAntigravityObservation(
+	ctx context.Context,
+	runtimes []string,
+	diagnostics json.RawMessage,
+	observations []transport.RegistrationObservation,
+	antigravityAccountKeyHash string,
+	freshObservation bool,
+) error {
+	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, antigravityAccountKeyHash, true, freshObservation)
 }
 
 func (d *Daemon) updateRuntimeInventory(
@@ -694,6 +708,7 @@ func (d *Daemon) updateRuntimeInventory(
 	observations []transport.RegistrationObservation,
 	antigravityAccountKeyHash string,
 	hasAccountKeyHash bool,
+	freshAntigravityObservation bool,
 ) error {
 	if err := validateRuntimeInventoryScope(d.enabledRuntimes, runtimes, diagnostics, observations); err != nil {
 		return err
@@ -708,6 +723,7 @@ func (d *Daemon) updateRuntimeInventory(
 		nextAccountKeyHash = ""
 	}
 	nextState := antigravityIdentityStateFromJSON(diagnostics, nextAccountKeyHash)
+	nextState.cached = !freshAntigravityObservation
 	shouldInvalidate := d.reconcileAntigravityStateLocked(nextState, true)
 	d.runtimes = append([]string(nil), runtimes...)
 	d.runtimeDiagnostics = append(json.RawMessage(nil), diagnostics...)

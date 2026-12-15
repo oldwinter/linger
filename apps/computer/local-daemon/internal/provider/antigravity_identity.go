@@ -2,6 +2,8 @@ package provider
 
 import (
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -362,12 +364,62 @@ func antigravityDiagnosticAccountChanged(previous, next []RuntimeDiagnostic) boo
 	return AntigravityAccountIdentityChanged(prev.AccountEmail, prev.AccountKeyHash, curr.AccountEmail, curr.AccountKeyHash)
 }
 
-func antigravityObservedAccountConflicts(next []RuntimeDiagnostic, tracker *QuotaCooldownTracker) bool {
-	if tracker == nil {
+func antigravityObservationAccepted(rawObserved, final []RuntimeDiagnostic, probedTypes []string) bool {
+	if len(probedTypes) > 0 && !slices.Contains(probedTypes, "antigravity") {
+		return false
+	}
+	raw := findRuntimeDiagnostic(rawObserved, "antigravity")
+	curr := findRuntimeDiagnostic(final, "antigravity")
+	if raw == nil || curr == nil {
+		return false
+	}
+	if raw.Status != curr.Status {
+		return false
+	}
+	if curr.Status == "ready" {
+		if curr.authProbeDegraded {
+			return false
+		}
+		if len(raw.Models) == 0 && len(curr.Models) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func markAntigravityObservationFresh(alreadyFresh bool, rawObserved, final []RuntimeDiagnostic, probedTypes []string) bool {
+	if alreadyFresh {
+		return true
+	}
+	return antigravityObservationAccepted(rawObserved, final, probedTypes)
+}
+
+func withAntigravityObservationCached(result DiscoveryResult, cached bool) DiscoveryResult {
+	index := slices.IndexFunc(result.Diagnostics, func(diag RuntimeDiagnostic) bool {
+		return diag.Type == "antigravity"
+	})
+	if index < 0 {
+		return result
+	}
+	diagnostics := slices.Clone(result.Diagnostics)
+	diagnostics[index].AccountObservationCached = cached
+	installations := maps.Clone(result.Installations)
+	if inst, ok := installations["antigravity"]; ok {
+		inst.AccountObservationCached = cached
+		installations["antigravity"] = inst
+	}
+	return DiscoveryResult{
+		Diagnostics:   diagnostics,
+		Installations: installations,
+	}
+}
+
+func antigravityObservedAccountConflicts(next []RuntimeDiagnostic, freshObservation bool, tracker *QuotaCooldownTracker) bool {
+	if !freshObservation || tracker == nil {
 		return false
 	}
 	curr := findRuntimeDiagnostic(next, "antigravity")
-	if curr == nil || curr.Status != "ready" {
+	if curr == nil || curr.Status != "ready" || curr.AccountObservationCached {
 		return false
 	}
 	return tracker.HasConflictingObservedAccount("antigravity", curr.AccountKeyHash)
@@ -383,11 +435,12 @@ func shouldSkipUnchangedMonitorPublish(
 func notifyAntigravityAccountSwitch(
 	previous, next []RuntimeDiagnostic,
 	alreadyNotified bool,
+	freshObservation bool,
 	observedConflict bool,
 	tracker *QuotaCooldownTracker,
 	onCredentialsChanged func(string),
 ) {
-	if alreadyNotified || onCredentialsChanged == nil {
+	if alreadyNotified || !freshObservation || onCredentialsChanged == nil {
 		return
 	}
 	if observedConflict {

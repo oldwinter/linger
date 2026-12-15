@@ -42,6 +42,10 @@ type RuntimeDiagnostic struct {
 	// wrapper switch detection; never serialized on the wire or logged.
 	AccountKeyHash       string `json:"-"`
 	AccountIdentityKnown bool   `json:"-"`
+	// AccountObservationCached marks a replayed or retained diagnostic that did
+	// not come from a fresh accepted probe in the current refresh cycle, so
+	// callers must not treat it as a fresh identity confirmation or conflict.
+	AccountObservationCached bool `json:"-"`
 	// Internal provenance: only an authentication probe failure may be
 	// retried without rerunning version and protocol discovery.
 	authProbeFailed bool

@@ -13,6 +13,7 @@ type antigravityIdentityState struct {
 	version        string
 	accountEmail   string
 	accountKeyHash string
+	cached         bool
 }
 
 func normalizeAntigravityIdentityState(present bool, status, version, accountEmail, accountKeyHash string) antigravityIdentityState {
@@ -40,7 +41,9 @@ func antigravityIdentityStateFromJSON(raw json.RawMessage, accountKeyHash string
 func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagnostic) antigravityIdentityState {
 	for _, diag := range diagnostics {
 		if diag.Type == "antigravity" {
-			return normalizeAntigravityIdentityState(true, diag.Status, diag.Version, diag.AccountEmail, diag.AccountKeyHash)
+			state := normalizeAntigravityIdentityState(true, diag.Status, diag.Version, diag.AccountEmail, diag.AccountKeyHash)
+			state.cached = diag.AccountObservationCached
+			return state
 		}
 	}
 	return antigravityIdentityState{}
@@ -66,6 +69,9 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) (changed
 }
 
 func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, finalizeConfirm bool) bool {
+	if next.cached {
+		return false
+	}
 	prev := d.antigravityState
 	changed, accountOnly := antigravityIdentityTransition(prev, next)
 	d.antigravityState = next
@@ -82,7 +88,7 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 			if finalizeConfirm {
 				tracker.ConfirmObservedAccount("antigravity", next.accountKeyHash)
 			}
-			if !changed || accountOnly {
+			if !changed || accountOnly || pendingCred {
 				return false
 			}
 			return true
@@ -94,7 +100,7 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	if !changed {
 		return false
 	}
-	if accountOnly && pendingCred {
+	if pendingCred {
 		if tracker == nil || tracker.Generation("antigravity") == pendingGen {
 			return false
 		}

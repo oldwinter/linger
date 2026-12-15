@@ -72,8 +72,17 @@ func antigravityAccountKeyHashFromDiagnostics(diagnostics []provider.RuntimeDiag
 	return ""
 }
 
+func antigravityObservationCached(diagnostics []provider.RuntimeDiagnostic) bool {
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Type == "antigravity" {
+			return diagnostic.AccountObservationCached
+		}
+	}
+	return false
+}
+
 func (i *runtimeInventory) reconcileAntigravityBeforeCatalog(diagnostics []provider.RuntimeDiagnostic) {
-	if i == nil {
+	if i == nil || antigravityObservationCached(diagnostics) {
 		return
 	}
 	i.mu.Lock()
@@ -85,7 +94,7 @@ func (i *runtimeInventory) reconcileAntigravityBeforeCatalog(diagnostics []provi
 }
 
 func (i *runtimeInventory) confirmAntigravityAfterCatalog(diagnostics []provider.RuntimeDiagnostic) {
-	if i == nil {
+	if i == nil || antigravityObservationCached(diagnostics) {
 		return
 	}
 	keyHash := antigravityAccountKeyHashFromDiagnostics(diagnostics)
@@ -101,9 +110,12 @@ func (i *runtimeInventory) confirmAntigravityAfterCatalog(diagnostics []provider
 }
 
 func (i *runtimeInventory) syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes []string, clonedDiagnostics []provider.RuntimeDiagnostic) {
+	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
+	if antigravityObservationCached(clonedDiagnostics) {
+		return
+	}
 	nextKeyHash := antigravityAccountKeyHashFromDiagnostics(clonedDiagnostics)
 	changed := i.publishedAntigravityKeyHash != nextKeyHash
-	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
 	i.publishedAntigravityKeyHash = nextKeyHash
 	if changed && i.daemon != nil {
 		i.daemon.SyncAntigravityAccountKeyHash(nextKeyHash)
