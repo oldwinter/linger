@@ -8,6 +8,7 @@ import { clearAllChatNoticeDismissals } from "@/features/rooms/chat/chat-notice-
 import { clearRoomDrafts } from "@/features/rooms/room-drafts";
 import { clearTeamHubQueries } from "@/features/rooms/room-queries";
 import { clearGlobalSearchHistory } from "@/features/search/global-search-recent-storage";
+import { clearAllTeachTaskStorage } from "@/features/teach-task/teach-task-storage";
 import { clearAllRecentWikiPages } from "@/features/wiki/recent-wiki-pages-storage";
 import { clearAllWikiDisplayState } from "@/features/wiki/wiki-display-storage";
 import { clearAllWikiRefreshDismissals } from "@/features/wiki/wiki-refresh-dismissal";
@@ -25,6 +26,7 @@ export function clearLocalAuthenticatedStorage() {
   clearAllWikiDisplayState();
   clearAllChatNoticeDismissals();
   clearAllWikiRefreshDismissals();
+  clearAllTeachTaskStorage();
 }
 
 export function clearLocalAuthenticatedState(queryClient: QueryClient) {

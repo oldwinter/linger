@@ -1,0 +1,151 @@
+import { describe, expect, it } from "vitest";
+
+import { TEACH_TASK_MASK_PLACEHOLDER } from "../../shared/teach-task.js";
+import {
+  classifyFieldMaskReason,
+  containsSecretValuePattern,
+  sanitizeTeachTaskStep,
+  scrubTeachTaskUrl,
+} from "./privacy.js";
+
+describe("Local Teach-a-Task hard privacy masking", () => {
+  it("masks password inputs and blocks screenshot anchors", () => {
+    const result = sanitizeTeachTaskStep({
+      kind: "input",
+      appName: "Isolated Browser",
+      url: "https://portal.example.com/login",
+      targetLabel: "Account Password",
+      inputType: "password",
+      rawValue: "MySuperSecretPassword!123",
+    });
+
+    expect(result.masked).toBe(true);
+    expect(result.maskReason).toBe("password_field");
+    expect(result.inputKind).toBe("secret_masked");
+    expect(result.valueSummary).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+    expect(result.allowScreenshotAnchor).toBe(false);
+    expect(result.riskFlags).toContain("credential_use");
+    expect(JSON.stringify(result)).not.toContain("MySuperSecretPassword!123");
+  });
+
+  it("masks verification code, OTP, and CAPTCHA fields including localized labels", () => {
+    const englishOtp = sanitizeTeachTaskStep({
+      kind: "input",
+      appName: "Isolated Browser",
+      targetLabel: "SMS Verification Code",
+      autocomplete: "one-time-code",
+      rawValue: "482910",
+    });
+    expect(englishOtp.masked).toBe(true);
+    expect(englishOtp.maskReason).toBe("verification_code");
+    expect(englishOtp.inputKind).toBe("otp_masked");
+    expect(englishOtp.valueSummary).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+    expect(englishOtp.allowScreenshotAnchor).toBe(false);
+    expect(JSON.stringify(englishOtp)).not.toContain("482910");
+
+    const localizedOtp = sanitizeTeachTaskStep({
+      kind: "input",
+      appName: "Isolated Browser",
+      targetLabel: "\u77ed\u4fe1\u9a8c\u8bc1\u7801",
+      rawValue: "931204",
+    });
+    expect(localizedOtp.masked).toBe(true);
+    expect(localizedOtp.maskReason).toBe("verification_code");
+    expect(localizedOtp.valueSummary).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+    expect(JSON.stringify(localizedOtp)).not.toContain("931204");
+  });
+
+  it("masks native accessibility secure text roles and isSecure flag fail-closed", () => {
+    const axSecure = sanitizeTeachTaskStep({
+      kind: "input",
+      appName: "Safari",
+      targetLabel: "Passcode",
+      targetRole: "AXSecureTextField",
+      isSecure: true,
+      rawValue: "top-secret-pin",
+    });
+
+    expect(axSecure.masked).toBe(true);
+    expect(axSecure.maskReason).toBe("secure_ax_role");
+    expect(axSecure.valueSummary).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+    expect(axSecure.allowScreenshotAnchor).toBe(false);
+    expect(JSON.stringify(axSecure)).not.toContain("top-secret-pin");
+  });
+
+  it("masks common secret value patterns even inside ordinary text fields", () => {
+    const secrets = [
+      "sk-proj-abc1234567890XYZ123456",
+      "ghp_1234567890abcdefghij1234567890",
+      "AKIAIOSFODNN7EXAMPLE",
+      "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc1234567890",
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE",
+      "postgres://admin:hunter2@db.internal:5432/prod",
+    ];
+
+    for (const secret of secrets) {
+      expect(containsSecretValuePattern(secret)).toBe(true);
+      const res = sanitizeTeachTaskStep({
+        kind: "input",
+        appName: "Isolated Browser",
+        targetLabel: "Notes",
+        rawValue: secret,
+      });
+      expect(res.masked).toBe(true);
+      expect(res.valueSummary).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+      expect(res.allowScreenshotAnchor).toBe(false);
+      expect(JSON.stringify(res)).not.toContain(secret);
+    }
+  });
+
+  it("fail-closes sensitive password manager apps and strips metadata", () => {
+    const res = sanitizeTeachTaskStep({
+      kind: "click",
+      appName: "1Password",
+      bundleId: "com.1password.1password",
+      windowTitle: "Corporate Vault - AWS Root",
+      targetLabel: "Copy Password",
+      rawValue: "secret-vault-value",
+    });
+
+    expect(res.masked).toBe(true);
+    expect(res.maskReason).toBe("sensitive_app");
+    expect(res.windowTitle).toBeUndefined();
+    expect(res.url).toBeUndefined();
+    expect(res.allowScreenshotAnchor).toBe(false);
+    expect(res.valueSummary).toBe(TEACH_TASK_MASK_PLACEHOLDER);
+    expect(JSON.stringify(res)).not.toContain("Corporate Vault");
+  });
+
+  it("scrubs URL userinfo and sensitive query params while preserving benign params", () => {
+    const scrubbed = scrubTeachTaskUrl(
+      "https://alice:s3cr3t@app.example.com/reports?token=xyz999&code=123456&range=week#access_token=abc",
+    );
+    expect(scrubbed).toBeDefined();
+    expect(scrubbed).not.toContain("alice");
+    expect(scrubbed).not.toContain("s3cr3t");
+    expect(scrubbed).not.toContain("xyz999");
+    expect(scrubbed).not.toContain("123456");
+    expect(scrubbed).not.toContain("access_token=abc");
+    expect(scrubbed).toContain("range=week");
+  });
+
+  it("detects outbound send, submit, payment, and destructive risk flags", () => {
+    const res = sanitizeTeachTaskStep({
+      kind: "submit",
+      appName: "Isolated Browser",
+      url: "https://shop.example.com/checkout",
+      targetLabel: "Pay & Send Receipt",
+    });
+
+    expect(res.riskFlags).toEqual(
+      expect.arrayContaining(["form_submit", "payment", "outbound_send"]),
+    );
+    expect(
+      classifyFieldMaskReason({
+        appName: "Isolated Browser",
+        targetLabel: "Search Orders",
+        rawValue: "INV-2026-04",
+      }),
+    ).toBeUndefined();
+  });
+});

@@ -2,6 +2,7 @@ import {
   ArrowLeft01Icon,
   ArrowRight01Icon,
   ArrowUpRight01Icon,
+  MagicWand01Icon,
   RotateClockwiseIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -24,6 +25,10 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { shouldOpenUrlExternally } from "../url-preview-policy";
+import {
+  teachTaskEntryMessages,
+  useOptionalTeachTask,
+} from "@/features/teach-task/entry";
 import { urlPreviewMessages as m } from "./url-preview.messages";
 
 const previewSandbox = "allow-forms allow-scripts";
@@ -151,6 +156,7 @@ function PreviewToolbar({
   onForward,
   onReload,
   onSubmit,
+  previewViewId,
 }: {
   address: string;
   canGoBack: boolean;
@@ -163,8 +169,10 @@ function PreviewToolbar({
   onForward: () => void;
   onReload: () => void;
   onSubmit: () => void;
+  previewViewId?: string;
 }) {
   const t = useT();
+  const teachTask = useOptionalTeachTask();
   return (
     <>
       <div className="flex h-11 shrink-0 items-center gap-0.5 bg-card px-2">
@@ -217,6 +225,27 @@ function PreviewToolbar({
             />
           </div>
         </form>
+        {teachTask ? (
+          <button
+            aria-label={t(teachTaskEntryMessages.actionLabel)}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+            data-testid="teach-task-browser-entry"
+            onClick={() =>
+              teachTask.openStudio({
+                entry: "isolated_browser",
+                ...(currentUrl ? { initialUrl: currentUrl } : {}),
+                ...(previewViewId ? { previewViewId } : {}),
+              })
+            }
+            title={t(teachTaskEntryMessages.browserEntryTooltip)}
+            type="button"
+          >
+            <Icon icon={MagicWand01Icon} size={13} />
+            <span className="hidden sm:inline">
+              {t(teachTaskEntryMessages.actionLabel)}
+            </span>
+          </button>
+        ) : null}
         {currentUrl ? (
           <a
             aria-label={t(m.openInNewTab)}
@@ -356,6 +385,7 @@ function NativeUrlPreview({
         onForward={() => command("forward")}
         onReload={() => command("reload")}
         onSubmit={submit}
+        previewViewId={id}
       />
       <div className="min-h-0 flex-1 bg-card">
         {!request ? (

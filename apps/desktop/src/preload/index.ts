@@ -31,6 +31,10 @@ import type {
   WorldRadioPowerEvent,
 } from "../shared/world-radio.js";
 import { POINT_CHAT_IPC } from "../shared/point-chat.js";
+import {
+  TEACH_TASK_IPC,
+  type TeachTaskSessionSnapshot,
+} from "../shared/teach-task.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -550,6 +554,31 @@ const api: LingerDesktopApi = {
     clearSiteSession: (domain) =>
       ipcRenderer.invoke(IPC.openKitchenClearSiteSession, domain),
     clearAllSessions: () => ipcRenderer.invoke(IPC.openKitchenClearAllSessions),
+  },
+  teachTask: {
+    getState: () => ipcRenderer.invoke(TEACH_TASK_IPC.getState),
+    startSession: (options) =>
+      ipcRenderer.invoke(TEACH_TASK_IPC.startSession, options),
+    pauseSession: () => ipcRenderer.invoke(TEACH_TASK_IPC.pauseSession),
+    resumeSession: () => ipcRenderer.invoke(TEACH_TASK_IPC.resumeSession),
+    stopSession: () => ipcRenderer.invoke(TEACH_TASK_IPC.stopSession),
+    discardSession: () => ipcRenderer.invoke(TEACH_TASK_IPC.discardSession),
+    attachPreviewView: (previewId) =>
+      ipcRenderer.invoke(TEACH_TASK_IPC.attachPreviewView, previewId),
+    captureNativePoint: (point) =>
+      ipcRenderer.invoke(TEACH_TASK_IPC.captureNativePoint, point),
+    recordManualStep: (step) =>
+      ipcRenderer.invoke(TEACH_TASK_IPC.recordManualStep, step),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        snapshot: TeachTaskSessionSnapshot,
+      ): void => callback(snapshot);
+      ipcRenderer.on(TEACH_TASK_IPC.stateEvent, listener);
+      return () => {
+        ipcRenderer.off(TEACH_TASK_IPC.stateEvent, listener);
+      };
+    },
   },
 };
 

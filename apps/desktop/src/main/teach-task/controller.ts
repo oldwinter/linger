@@ -1,0 +1,518 @@
+// Desktop main-process module for Local Teach-a-Task demonstration recording.
+// Reuses Point & Chat's PointNativeBridge for native accessibility context and
+// attaches an isolated DOM observer to active PreviewViews WebContentsViews.
+// Zero runtime "electron" imports.
+import { randomBytes } from "node:crypto";
+
+import type { PointChatBounds } from "../../shared/point-chat.js";
+import type {
+  TeachTaskActionResult,
+  TeachTaskManualStepInput,
+  TeachTaskNativePointInput,
+  TeachTaskScreenshotAnchor,
+  TeachTaskSessionSnapshot,
+  TeachTaskStartOptions,
+} from "../../shared/teach-task.js";
+import type { Module, ModuleContext } from "../modules.js";
+import {
+  loadPointNativeBridge,
+  type PointNativeBridge,
+  type PointNativeBridgeLoadOptions,
+} from "../point-chat/native-bridge-types.js";
+import {
+  buildBrowserDomObserverScript,
+  buildBrowserDomTeardownScript,
+  parseBrowserDomHookMessage,
+} from "./browser-dom-hook.js";
+import { classifyFieldMaskReason } from "./privacy.js";
+import { TeachTaskRecorder } from "./recorder.js";
+
+const PREVIEW_ANCHOR_MAX_WIDTH = 640;
+const PREVIEW_ANCHOR_JPEG_QUALITY = 68;
+const PREVIEW_ANCHOR_MIN_GAP_MS = 2_000;
+
+export interface PreviewWebContentsLike {
+  isDestroyed(): boolean;
+  getURL(): string;
+  getTitle?(): string;
+  executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
+  capturePage?(): Promise<{
+    isEmpty?(): boolean;
+    getSize(): { width: number; height: number };
+    resize(options: { width: number; quality?: "good" | "better" | "best" }): {
+      getSize(): { width: number; height: number };
+      toJPEG(quality: number): Buffer;
+    };
+    toJPEG(quality: number): Buffer;
+  }>;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener(
+    event: string,
+    listener: (...args: unknown[]) => void,
+  ): unknown;
+}
+
+export interface TeachTaskPreviewHost {
+  getPreviewWebContents(previewId?: string): {
+    readonly id: string;
+    readonly webContents: PreviewWebContentsLike;
+  } | null;
+}
+
+export interface TeachTaskControllerOptions {
+  readonly nativeBridge?: PointNativeBridge;
+  readonly nativeBridgeOptions?: PointNativeBridgeLoadOptions;
+  readonly previewHost?: TeachTaskPreviewHost;
+  readonly captureRegionAnchor?: (
+    bounds: PointChatBounds,
+  ) => Promise<TeachTaskScreenshotAnchor | undefined>;
+  readonly maxDurationMs?: number;
+  readonly now?: () => number;
+  readonly uuid?: () => string;
+}
+
+export interface TeachTaskDesktopHost {
+  getState(): TeachTaskSessionSnapshot;
+  startSession(options?: TeachTaskStartOptions): Promise<TeachTaskActionResult>;
+  pauseSession(): TeachTaskActionResult;
+  resumeSession(): Promise<TeachTaskActionResult>;
+  stopSession(): Promise<TeachTaskActionResult>;
+  discardSession(): Promise<TeachTaskActionResult>;
+  attachPreviewView(previewId: string | null): Promise<TeachTaskActionResult>;
+  captureNativePoint(
+    point: TeachTaskNativePointInput,
+  ): Promise<TeachTaskActionResult>;
+  recordManualStep(step: TeachTaskManualStepInput): TeachTaskActionResult;
+}
+
+interface AttachedPreviewBinding {
+  readonly previewId: string;
+  readonly nonce: string;
+  readonly webContents: PreviewWebContentsLike;
+  readonly cleanup: () => void;
+}
+
+export class TeachTaskController implements Module, TeachTaskDesktopHost {
+  readonly name = "TeachTask";
+  readonly dependsOn = ["Config"];
+  readonly startAfter = ["WindowManager", "PointChat"];
+
+  readonly #options: TeachTaskControllerOptions;
+  readonly #now: () => number;
+  readonly #recorder: TeachTaskRecorder;
+
+  #ctx: ModuleContext | undefined;
+  #nativeBridge: PointNativeBridge | undefined;
+  #attachedPreview: AttachedPreviewBinding | undefined;
+  #lastPreviewAnchorAtMs = 0;
+
+  constructor(options: TeachTaskControllerOptions = {}) {
+    this.#options = options;
+    this.#now = options.now ?? (() => Date.now());
+    this.#nativeBridge = options.nativeBridge;
+    this.#recorder = new TeachTaskRecorder({
+      maxDurationMs: options.maxDurationMs,
+      now: this.#now,
+      uuid: options.uuid,
+      onChange: (snapshot) => {
+        if (snapshot.status === "stopped" || snapshot.status === "idle") {
+          void this.#detachPreview();
+        }
+        this.#ctx?.bus.emit("teach-task.changed", snapshot);
+      },
+    });
+  }
+
+  async start(ctx: ModuleContext): Promise<void> {
+    this.#ctx = ctx;
+  }
+
+  async stop(): Promise<void> {
+    await this.#detachPreview();
+    this.#recorder.dispose();
+    if (!this.#options.nativeBridge && this.#nativeBridge?.dispose) {
+      await Promise.resolve(this.#nativeBridge.dispose()).catch(
+        () => undefined,
+      );
+      this.#nativeBridge = undefined;
+    }
+    this.#ctx = undefined;
+  }
+
+  getState(): TeachTaskSessionSnapshot {
+    return this.#recorder.getSnapshot();
+  }
+
+  async startSession(
+    options: TeachTaskStartOptions = {},
+  ): Promise<TeachTaskActionResult> {
+    await this.#detachPreview();
+    this.#lastPreviewAnchorAtMs = 0;
+    const snapshot = this.#recorder.start(options);
+    if (options.mode !== "native_ax") {
+      await this.#tryAttachPreview(options.previewId);
+    }
+    if (options.mode !== "isolated_browser") {
+      const bridge = await this.#ensureNativeBridge();
+      void bridge?.warmup?.().catch(() => undefined);
+    }
+    return { ok: true, snapshot: this.#recorder.getSnapshot() ?? snapshot };
+  }
+
+  pauseSession(): TeachTaskActionResult {
+    const snapshot = this.#recorder.pause();
+    return { ok: true, snapshot };
+  }
+
+  async resumeSession(): Promise<TeachTaskActionResult> {
+    const snapshot = this.#recorder.resume();
+    if (
+      snapshot.status === "recording" &&
+      snapshot.attachedPreviewId &&
+      !this.#attachedPreview
+    ) {
+      await this.#tryAttachPreview(snapshot.attachedPreviewId);
+    }
+    return { ok: true, snapshot: this.#recorder.getSnapshot() };
+  }
+
+  async stopSession(): Promise<TeachTaskActionResult> {
+    await this.#detachPreview();
+    const snapshot = this.#recorder.stop("user");
+    return { ok: true, snapshot };
+  }
+
+  async discardSession(): Promise<TeachTaskActionResult> {
+    await this.#detachPreview();
+    const snapshot = this.#recorder.discard();
+    return { ok: true, snapshot };
+  }
+
+  async attachPreviewView(
+    previewId: string | null,
+  ): Promise<TeachTaskActionResult> {
+    await this.#detachPreview();
+    if (!previewId) {
+      return { ok: true, snapshot: this.#recorder.setAttachedPreview(null) };
+    }
+    const attached = await this.#tryAttachPreview(previewId);
+    return {
+      ok: attached,
+      snapshot: this.#recorder.getSnapshot(),
+      ...(attached
+        ? {}
+        : { error: "No active isolated browser preview found." }),
+    };
+  }
+
+  async captureNativePoint(
+    point: TeachTaskNativePointInput,
+  ): Promise<TeachTaskActionResult> {
+    const current = this.#recorder.getSnapshot();
+    if (current.status !== "recording") {
+      return {
+        ok: false,
+        snapshot: current,
+        error: "Recording is not active.",
+      };
+    }
+
+    const bridge = await this.#ensureNativeBridge();
+    if (!bridge) {
+      return {
+        ok: false,
+        snapshot: current,
+        error: "Native accessibility pickup is unavailable on this computer.",
+      };
+    }
+
+    const inspected = await bridge
+      .inspect({
+        x: point.x,
+        y: point.y,
+        excludePid: this.#options.nativeBridgeOptions?.excludePid,
+      })
+      .catch(() => null);
+
+    if (!inspected || !inspected.found) {
+      return {
+        ok: false,
+        snapshot: this.#recorder.getSnapshot(),
+        error: "No accessible screen element found at the selected position.",
+      };
+    }
+
+    const maskReason = classifyFieldMaskReason({
+      appName: inspected.appName,
+      bundleId: inspected.bundleId,
+      windowTitle: inspected.windowTitle,
+      targetLabel: inspected.label,
+      targetRole: inspected.role,
+      rawValue: inspected.text,
+      isSecure: inspected.isSecure,
+    });
+
+    let screenshotAnchor: TeachTaskScreenshotAnchor | undefined;
+    if (!maskReason && this.#options.captureRegionAnchor) {
+      screenshotAnchor = await this.#options
+        .captureRegionAnchor(inspected.bounds)
+        .catch(() => undefined);
+    }
+
+    const snapshot = this.#recorder.appendStep({
+      kind: point.kind ?? "click",
+      source: "native_ax",
+      appName: inspected.appName,
+      bundleId: inspected.bundleId,
+      windowTitle: inspected.windowTitle,
+      url: inspected.browserUrl,
+      targetLabel: inspected.label,
+      targetRole: inspected.role,
+      rawValue: inspected.selectedText || inspected.text,
+      isSecure: inspected.isSecure,
+      screenshotAnchor,
+    });
+
+    return { ok: true, snapshot };
+  }
+
+  recordManualStep(step: TeachTaskManualStepInput): TeachTaskActionResult {
+    const current = this.#recorder.getSnapshot();
+    if (current.status !== "recording") {
+      return {
+        ok: false,
+        snapshot: current,
+        error: "Recording is not active.",
+      };
+    }
+    const snapshot = this.#recorder.appendStep({
+      kind: step.kind,
+      source: "manual",
+      appName: step.appName || "Isolated Browser",
+      windowTitle: step.windowTitle,
+      url: step.url,
+      targetLabel: step.targetLabel,
+      targetRole: step.targetRole,
+      targetSelectorHint: step.targetSelectorHint,
+      inputType: step.inputType,
+      inputKind: step.inputKind,
+      rawValue: step.value,
+      isSecure: step.isSecure,
+    });
+    return { ok: true, snapshot };
+  }
+
+  async #ensureNativeBridge(): Promise<PointNativeBridge | undefined> {
+    if (this.#nativeBridge) return this.#nativeBridge;
+    if (!this.#options.nativeBridgeOptions) return undefined;
+    const loaded = await loadPointNativeBridge({
+      ...this.#options.nativeBridgeOptions,
+      log: this.#ctx?.log,
+    }).catch(() => undefined);
+    if (loaded) {
+      this.#nativeBridge = loaded;
+    }
+    return this.#nativeBridge;
+  }
+
+  #resolvePreviewHost(): TeachTaskPreviewHost | undefined {
+    if (this.#options.previewHost) return this.#options.previewHost;
+    try {
+      const wm = this.#ctx?.get<Module & Partial<TeachTaskPreviewHost>>(
+        "WindowManager",
+      );
+      if (wm && typeof wm.getPreviewWebContents === "function") {
+        const getPreviewWebContents = wm.getPreviewWebContents.bind(wm);
+        return { getPreviewWebContents };
+      }
+    } catch {
+      // WindowManager absent in isolated unit tests.
+    }
+    return undefined;
+  }
+
+  async #tryAttachPreview(previewId?: string): Promise<boolean> {
+    const host = this.#resolvePreviewHost();
+    const target = host?.getPreviewWebContents(previewId);
+    if (!target || target.webContents.isDestroyed()) {
+      return false;
+    }
+
+    const nonce = randomBytes(16).toString("hex");
+    const contents = target.webContents;
+    const inject = (): void => {
+      if (contents.isDestroyed()) return;
+      void contents
+        .executeJavaScript(buildBrowserDomObserverScript(nonce), false)
+        .catch(() => undefined);
+    };
+
+    const onConsole = (...args: unknown[]): void => {
+      // Electron console-message signature: (event, level, message, ...)
+      const message =
+        typeof args[2] === "string"
+          ? args[2]
+          : typeof (args[0] as { message?: unknown } | undefined)?.message ===
+              "string"
+            ? (args[0] as { message: string }).message
+            : "";
+      const parsed = parseBrowserDomHookMessage(message, nonce);
+      if (!parsed) return;
+      void this.#recordPreviewDomEvent(contents, parsed);
+    };
+
+    const onNavigate = (): void => {
+      if (contents.isDestroyed()) return;
+      const url = contents.getURL();
+      const title = contents.getTitle?.();
+      inject();
+      void this.#recordPreviewNavigation(contents, url, title);
+    };
+
+    const onDomReady = (): void => {
+      inject();
+    };
+
+    const onDestroyed = (): void => {
+      if (this.#attachedPreview?.previewId === target.id) {
+        this.#attachedPreview = undefined;
+      }
+    };
+
+    contents.on("console-message", onConsole);
+    contents.on("did-navigate", onNavigate);
+    contents.on("did-navigate-in-page", onNavigate);
+    contents.on("dom-ready", onDomReady);
+    contents.on("destroyed", onDestroyed);
+
+    this.#attachedPreview = {
+      previewId: target.id,
+      nonce,
+      webContents: contents,
+      cleanup: () => {
+        if (!contents.isDestroyed()) {
+          contents.removeListener("console-message", onConsole);
+          contents.removeListener("did-navigate", onNavigate);
+          contents.removeListener("did-navigate-in-page", onNavigate);
+          contents.removeListener("dom-ready", onDomReady);
+          contents.removeListener("destroyed", onDestroyed);
+          void contents
+            .executeJavaScript(buildBrowserDomTeardownScript(nonce), false)
+            .catch(() => undefined);
+        }
+      },
+    };
+
+    this.#recorder.setAttachedPreview(target.id, contents.getURL());
+    inject();
+    return true;
+  }
+
+  async #detachPreview(): Promise<void> {
+    const binding = this.#attachedPreview;
+    if (!binding) return;
+    this.#attachedPreview = undefined;
+    binding.cleanup();
+  }
+
+  async #capturePreviewAnchor(
+    contents: PreviewWebContentsLike,
+  ): Promise<TeachTaskScreenshotAnchor | undefined> {
+    if (contents.isDestroyed() || typeof contents.capturePage !== "function") {
+      return undefined;
+    }
+    const now = this.#now();
+    if (now - this.#lastPreviewAnchorAtMs < PREVIEW_ANCHOR_MIN_GAP_MS) {
+      return undefined;
+    }
+    this.#lastPreviewAnchorAtMs = now;
+    try {
+      const image = await contents.capturePage();
+      if (!image || image.isEmpty?.()) return undefined;
+      const size = image.getSize();
+      if (size.width <= 0 || size.height <= 0) return undefined;
+      const scaled =
+        size.width > PREVIEW_ANCHOR_MAX_WIDTH
+          ? image.resize({ width: PREVIEW_ANCHOR_MAX_WIDTH, quality: "good" })
+          : image;
+      const outSize = scaled.getSize();
+      const jpeg = scaled.toJPEG(PREVIEW_ANCHOR_JPEG_QUALITY);
+      return {
+        dataUrl: `data:image/jpeg;base64,${jpeg.toString("base64")}`,
+        width: outSize.width,
+        height: outSize.height,
+        capturedAtMs: now,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #recordPreviewNavigation(
+    contents: PreviewWebContentsLike,
+    url: string,
+    title?: string,
+  ): Promise<void> {
+    const maskReason = classifyFieldMaskReason({
+      appName: "Isolated Browser",
+      windowTitle: title,
+      targetLabel: title || url,
+    });
+    const anchor = maskReason
+      ? undefined
+      : await this.#capturePreviewAnchor(contents);
+    this.#recorder.appendStep({
+      kind: "navigate",
+      source: "browser_dom",
+      appName: "Isolated Browser",
+      windowTitle: title,
+      url,
+      targetLabel: title || url,
+      screenshotAnchor: anchor,
+    });
+  }
+
+  async #recordPreviewDomEvent(
+    contents: PreviewWebContentsLike,
+    event: NonNullable<ReturnType<typeof parseBrowserDomHookMessage>>,
+  ): Promise<void> {
+    const maskReason = classifyFieldMaskReason({
+      appName: "Isolated Browser",
+      windowTitle: event.windowTitle,
+      targetLabel: event.targetLabel,
+      targetRole: event.targetRole,
+      targetSelectorHint: event.targetSelectorHint,
+      fieldName: event.fieldName,
+      fieldId: event.fieldId,
+      placeholder: event.placeholder,
+      inputType: event.inputType,
+      autocomplete: event.autocomplete,
+      rawValue: event.value,
+      preMasked: event.preMasked,
+    });
+
+    const anchor =
+      maskReason || event.kind === "input"
+        ? undefined
+        : await this.#capturePreviewAnchor(contents);
+
+    this.#recorder.appendStep({
+      kind: event.kind,
+      source: "browser_dom",
+      appName: "Isolated Browser",
+      windowTitle: event.windowTitle,
+      url: event.url,
+      targetLabel: event.targetLabel,
+      targetRole: event.targetRole,
+      targetSelectorHint: event.targetSelectorHint,
+      fieldName: event.fieldName,
+      fieldId: event.fieldId,
+      placeholder: event.placeholder,
+      inputType: event.inputType,
+      autocomplete: event.autocomplete,
+      rawValue: event.value,
+      preMasked: event.preMasked,
+      screenshotAnchor: anchor,
+    });
+  }
+}

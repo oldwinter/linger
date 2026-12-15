@@ -382,8 +382,149 @@ export interface DesktopPointChatApi {
   ): () => void;
 }
 
+export interface DesktopTeachTaskScreenshotAnchor {
+  readonly dataUrl: string;
+  readonly width: number;
+  readonly height: number;
+  readonly capturedAtMs: number;
+}
+
+export interface DesktopTeachTaskRecordedStep {
+  readonly id: string;
+  readonly sequence: number;
+  readonly kind:
+    | "navigate"
+    | "click"
+    | "input"
+    | "select"
+    | "submit"
+    | "shortcut"
+    | "checkpoint";
+  readonly source: "browser_dom" | "native_ax" | "manual";
+  readonly timestampMs: number;
+  readonly elapsedMs: number;
+  readonly appName: string;
+  readonly bundleId?: string;
+  readonly windowTitle?: string;
+  readonly url?: string;
+  readonly targetLabel: string;
+  readonly targetRole?: string;
+  readonly targetSelectorHint?: string;
+  readonly inputKind?:
+    | "text"
+    | "secret_masked"
+    | "otp_masked"
+    | "search"
+    | "select"
+    | "checkbox"
+    | "date"
+    | "file";
+  readonly valueSummary?: string;
+  readonly masked: boolean;
+  readonly maskReason?:
+    | "password_field"
+    | "verification_code"
+    | "secret_pattern"
+    | "sensitive_app"
+    | "secure_ax_role";
+  readonly screenshotAnchor?: DesktopTeachTaskScreenshotAnchor;
+  readonly riskFlags: readonly (
+    | "outbound_send"
+    | "form_submit"
+    | "payment"
+    | "destructive"
+    | "credential_use"
+  )[];
+}
+
+export interface DesktopTeachTaskSessionSnapshot {
+  readonly sessionId: string | null;
+  readonly status: "idle" | "recording" | "paused" | "stopped";
+  readonly mode: "isolated_browser" | "native_ax" | "hybrid";
+  readonly recordMicrophone: false;
+  readonly startedAtMs: number | null;
+  readonly elapsedMs: number;
+  readonly maxDurationMs: number;
+  readonly attachedPreviewId: string | null;
+  readonly attachedUrl: string | null;
+  readonly maskedFieldCount: number;
+  readonly stopReason?: "user" | "max_duration" | "error";
+  readonly steps: readonly DesktopTeachTaskRecordedStep[];
+}
+
+export interface DesktopTeachTaskActionResult {
+  readonly ok: boolean;
+  readonly snapshot: DesktopTeachTaskSessionSnapshot;
+  readonly error?: string;
+}
+
+export interface DesktopTeachTaskApi {
+  getState(): Promise<DesktopTeachTaskSessionSnapshot>;
+  startSession(options?: {
+    readonly mode?: "isolated_browser" | "native_ax" | "hybrid";
+    readonly previewId?: string;
+    readonly initialUrl?: string;
+  }): Promise<DesktopTeachTaskActionResult>;
+  pauseSession(): Promise<DesktopTeachTaskActionResult>;
+  resumeSession(): Promise<DesktopTeachTaskActionResult>;
+  stopSession(): Promise<DesktopTeachTaskActionResult>;
+  discardSession(): Promise<DesktopTeachTaskActionResult>;
+  attachPreviewView(
+    previewId: string | null,
+  ): Promise<DesktopTeachTaskActionResult>;
+  captureNativePoint(point: {
+    readonly x: number;
+    readonly y: number;
+    readonly kind?: "click" | "checkpoint";
+  }): Promise<DesktopTeachTaskActionResult>;
+  recordManualStep(step: {
+    readonly kind:
+      | "navigate"
+      | "click"
+      | "input"
+      | "select"
+      | "submit"
+      | "shortcut"
+      | "checkpoint";
+    readonly appName?: string;
+    readonly windowTitle?: string;
+    readonly url?: string;
+    readonly targetLabel: string;
+    readonly targetRole?: string;
+    readonly targetSelectorHint?: string;
+    readonly inputType?: string;
+    readonly inputKind?:
+      | "text"
+      | "secret_masked"
+      | "otp_masked"
+      | "search"
+      | "select"
+      | "checkbox"
+      | "date"
+      | "file";
+    readonly value?: string;
+    readonly isSecure?: boolean;
+  }): Promise<DesktopTeachTaskActionResult>;
+  onState(
+    callback: (snapshot: DesktopTeachTaskSessionSnapshot) => void,
+  ): () => void;
+}
+
 export interface DesktopShellApi {
   readonly pointChat?: DesktopPointChatApi;
+  readonly teachTask?: DesktopTeachTaskApi;
+}
+
+/** Local Teach-a-Task demonstration recorder bridge when running in LingerX Desktop. */
+export function desktopTeachTask(): DesktopTeachTaskApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (window as { lingerDesktop?: DesktopShellApi })
+    .lingerDesktop?.teachTask;
+  return typeof candidate?.getState === "function" &&
+    typeof candidate?.startSession === "function" &&
+    typeof candidate?.stopSession === "function"
+    ? candidate
+    : undefined;
 }
 
 /** Configurable global Point & Chat bridge when running in LingerX Desktop. */

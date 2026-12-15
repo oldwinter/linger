@@ -220,6 +220,20 @@ function keepToWeb(contents: WebContents): () => void {
   };
 }
 
+const activePreviewRegistries = new Set<PreviewViews>();
+
+/** Returns an active isolated preview WebContents across open windows. */
+export function getActivePreviewWebContents(
+  id?: string,
+): { readonly id: string; readonly webContents: WebContents } | null {
+  const list = [...activePreviewRegistries];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const found = list[i]!.getWebContents(id);
+    if (found) return found;
+  }
+  return null;
+}
+
 /**
  * The link preview panel's native views. The Linger page lays each one over
  * its panel and hides it while a menu or dialog covers the panel. The page
@@ -236,6 +250,7 @@ export class PreviewViews {
 
   /** Registers the preload API handlers; returns their removal. */
   register(): () => void {
+    activePreviewRegistries.add(this);
     const handle = (
       channel: string,
       run: (id: string, ...args: unknown[]) => unknown,
@@ -260,6 +275,7 @@ export class PreviewViews {
         IPC.previewClose,
       ])
         ipcMain.removeHandler(channel);
+      activePreviewRegistries.delete(this);
       this.closeAll();
     };
   }
@@ -267,6 +283,27 @@ export class PreviewViews {
   /** The page that owns the views navigated away or its window closed. */
   closeAll(): void {
     for (const id of [...this.#previews.keys()]) this.#close(id);
+  }
+
+  /** Returns the active preview WebContents (matching id when given, or most recent). */
+  getWebContents(
+    id?: string,
+  ): { readonly id: string; readonly webContents: WebContents } | null {
+    if (id) {
+      const matched = this.#previews.get(id);
+      if (matched && !matched.view.webContents.isDestroyed()) {
+        return { id, webContents: matched.view.webContents };
+      }
+      return null;
+    }
+    const entries = [...this.#previews.entries()];
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const [entryId, preview] = entries[i]!;
+      if (!preview.view.webContents.isDestroyed()) {
+        return { id: entryId, webContents: preview.view.webContents };
+      }
+    }
+    return null;
   }
 
   #fromPage(event: IpcMainInvokeEvent): boolean {

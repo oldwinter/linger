@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 
 import type { Language } from "../i18n/language.js";
 import type { IMessageStatus } from "../shared/api.js";
+import type { TeachTaskSessionSnapshot } from "../shared/teach-task.js";
 import type {
   WorldRadioCommand,
   WorldRadioDesktopState,
@@ -105,6 +106,7 @@ export interface BusEvents {
   ];
   "quick-panel.shown": [mode: "ask" | "dispatch" | "note"];
   "point-chat.state-changed": [];
+  "teach-task.changed": [snapshot: TeachTaskSessionSnapshot];
   "shortcuts.changed": [];
   "status.changed": [status: { tone: string; label: string }];
   "update.changed": [state: string];

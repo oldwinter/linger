@@ -1,0 +1,396 @@
+// @vitest-environment jsdom
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ComposerTools } from "@/features/rooms/interface-mode/mode-controls";
+import { useInterfacePreferences } from "@/features/rooms/interface-mode/use-interface-preferences";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
+import { UrlPreviewPanel } from "@/features/rooms/task-sidebar/url-preview-panel";
+import { RoutinesPage } from "@/features/routines/routines-page";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { TeachTaskProvider } from "./teach-task-context";
+import { clearAllTeachTaskStorage } from "./teach-task-storage";
+import { TEACH_TASK_MASK_PLACEHOLDER } from "./types";
+
+const TENANT_ID = "tenant-1";
+
+function sampleRooms(): TeamHubRoomListItem[] {
+  return [
+    {
+      id: "room-dm",
+      tenant_id: TENANT_ID,
+      name: "Direct",
+      description: "",
+      kind: "direct",
+      direct_peer: {
+        id: "actor-anotherme",
+        tenant_id: TENANT_ID,
+        kind: "agent",
+        display_name: "Another Me",
+      },
+      direct_peer_active: true,
+      created_by: {
+        id: "actor-human",
+        tenant_id: TENANT_ID,
+        kind: "human",
+        display_name: "Alice",
+      },
+      latest_room_seq: 1,
+      read_through_room_seq: 1,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+  ];
+}
+
+function setupTeamHubMocks(
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+) {
+  const uploadedSkillMarkdowns: string[] = [];
+  let vaultMirrorSyncCount = 0;
+
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+    items: [
+      {
+        actor: {
+          id: "actor-anotherme",
+          tenant_id: TENANT_ID,
+          kind: "agent",
+          display_name: "Another Me",
+        },
+        status: "active",
+        agent_type: "anotherme",
+      },
+    ],
+  }));
+
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+    items: sampleRooms(),
+  }));
+
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+    items: [],
+  }));
+
+  runtime.server.on("GET", "/v0/rooms/{roomId}/members", () => ({
+    items: [
+      {
+        actor: {
+          id: "actor-anotherme",
+          tenant_id: TENANT_ID,
+          kind: "agent",
+          display_name: "Another Me",
+        },
+        role: "member",
+      },
+    ],
+  }));
+
+  runtime.server.on(
+    "POST",
+    "/v0/tenants/{tenantId}/agents/{agentId}/skill-packages",
+    async (routeReq) => {
+      const rawText = await routeReq.request.text().catch(() => "");
+      uploadedSkillMarkdowns.push(rawText);
+      return {
+        binding_version: 1,
+        enabled: true,
+        config: {},
+        skill: {
+          skill_id: "skill-guided-1",
+          manifest_version: "1.0.0",
+          name: "workspace-example-com-workflow",
+        },
+      };
+    },
+  );
+
+  runtime.server.on("POST", "/v0/rooms/{roomId}/side-chats", () => ({
+    id: "side-chat-dry-1",
+    parent_room_id: "room-dm",
+    kind: "btw",
+    memory_excluded: true,
+  }));
+
+  runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
+    items: [
+      {
+        id: "msg-dry-1",
+        author: {
+          id: "actor-anotherme",
+          kind: "agent",
+          display_name: "Another Me",
+        },
+        raw_message:
+          "Safe dry run succeeded. Credentials stayed masked and approval redlines paused before submit.",
+      },
+    ],
+  }));
+
+  const originalFetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes(`/v0/tenants/${TENANT_ID}/vault-mirror/sync`)) {
+      vaultMirrorSyncCount += 1;
+      return new Response(
+        JSON.stringify({
+          synced_files: 1,
+          mirrored_at: new Date().toISOString(),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes(`/v0/tenants/${TENANT_ID}/vault-mirror/tree`)) {
+      return new Response(
+        JSON.stringify({
+          entries: [
+            {
+              relative_path:
+                "agents/another-me/skills/workspace-example-com-workflow/SKILL.md",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(input, init);
+  });
+
+  return {
+    uploadedSkillMarkdowns,
+    getVaultMirrorSyncCount: () => vaultMirrorSyncCount,
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  clearAllTeachTaskStorage();
+});
+
+describe("Local Teach-a-Task Studio and all 3 entry points", () => {
+  it("exposes Show Assistant How in composer quick menu and isolated browser toolbar", async () => {
+    const runtime = createTestTeamHubRuntime();
+    setupTeamHubMocks(runtime);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function EntryHarness() {
+      const preferences = useInterfacePreferences("acc-1");
+      return (
+        <InterfaceContext
+          value={{
+            ...preferences,
+            ComposerTools,
+            Invitation: () => null,
+            rooms: sampleRooms(),
+            pending: 0,
+            openSearch: vi.fn(),
+            openActions: vi.fn(),
+            openSettings: vi.fn(),
+            createRoom: vi.fn(),
+            direct: true,
+            inChat: true,
+            busy: false,
+          }}
+        >
+          <ComposerTools attach={vi.fn()} />
+          <UrlPreviewPanel url="https://reports.example.com/weekly" />
+        </InterfaceContext>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
+            <TeachTaskProvider
+              accountId="acc-1"
+              activeRoomId="room-dm"
+              anotherMeActorId="actor-anotherme"
+              anotherMeRoomId="room-dm"
+              rooms={sampleRooms()}
+              tenantId={TENANT_ID}
+            >
+              <EntryHarness />
+            </TeachTaskProvider>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Composer `+` quick menu exposes "Show Assistant How"
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add a file or use a tool" }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Show Assistant How" }),
+    ).toBeVisible();
+
+    // 2. Isolated browser toolbar exposes "Show Assistant How" and opens Studio with its URL
+    const browserEntry = screen.getByTestId("teach-task-browser-entry");
+    fireEvent.click(browserEntry);
+
+    expect(await screen.findByTestId("teach-task-studio")).toBeVisible();
+    expect(screen.getByTestId("teach-task-sandbox-url-input")).toHaveValue(
+      "https://reports.example.com/weekly",
+    );
+  });
+
+  it("completes the full Teach-a-Task loop from /automations: record with privacy mask -> 6-section Skill save + Vault Mirror -> safe dry run -> prefilled Automation", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const { uploadedSkillMarkdowns, getVaultMirrorSyncCount } =
+      setupTeamHubMocks(runtime);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
+            <Routes>
+              <Route
+                element={
+                  <TeachTaskProvider
+                    accountId="acc-1"
+                    activeRoomId="room-dm"
+                    anotherMeActorId="actor-anotherme"
+                    anotherMeRoomId="room-dm"
+                    rooms={sampleRooms()}
+                    tenantId={TENANT_ID}
+                  >
+                    <RoutinesPage />
+                  </TeachTaskProvider>
+                }
+                path="/t/:tenantId/automations"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 3. Entry from /automations header
+    const automationsEntry = await screen.findByTestId(
+      "teach-task-automations-entry",
+    );
+    fireEvent.click(automationsEntry);
+
+    const studio = await screen.findByTestId("teach-task-studio");
+    expect(
+      within(studio).getByTestId("teach-task-privacy-banner"),
+    ).toHaveTextContent("Mic off");
+    expect(
+      within(studio).getByTestId("teach-task-privacy-banner"),
+    ).toHaveTextContent("10 min max");
+
+    // Stage 1: Start recording and interact with password, OTP, export, and submit
+    fireEvent.click(screen.getByTestId("teach-task-start-button"));
+
+    fireEvent.change(screen.getByTestId("teach-task-demo-password"), {
+      target: { value: "UltraSecretPassword!88" },
+    });
+    fireEvent.change(screen.getByTestId("teach-task-demo-otp"), {
+      target: { value: "592014" },
+    });
+    fireEvent.click(screen.getByTestId("teach-task-demo-export"));
+    fireEvent.submit(
+      screen.getByTestId("teach-task-demo-submit").closest("form")!,
+    );
+
+    const feed = screen.getByTestId("teach-task-recorded-feed");
+    expect(feed).toHaveTextContent(TEACH_TASK_MASK_PLACEHOLDER);
+    expect(feed.textContent).not.toContain("UltraSecretPassword!88");
+    expect(feed.textContent).not.toContain("592014");
+    expect(screen.getByTestId("teach-task-masked-count")).toHaveTextContent(
+      "2 sensitive input(s) hidden",
+    );
+
+    // Stage 2: Stop & generate 6-section Skill Card
+    fireEvent.click(screen.getByTestId("teach-task-stop-generate-button"));
+
+    expect(await screen.findByTestId("teach-task-draft-editor")).toBeVisible();
+    for (let i = 1; i <= 6; i += 1) {
+      expect(screen.getByTestId(`teach-task-section-${i}`)).toBeVisible();
+    }
+    // External send, form submit, and payment redlines default checked ON.
+    expect(
+      screen.getByTestId("teach-task-redline-confirmExternalSend"),
+    ).toBeChecked();
+    expect(
+      screen.getByTestId("teach-task-redline-confirmFormSubmit"),
+    ).toBeChecked();
+    expect(
+      screen.getByTestId("teach-task-redline-confirmPayment"),
+    ).toBeChecked();
+
+    // Inspect generated SKILL.md preview before saving
+    fireEvent.click(
+      screen.getByRole("button", { name: "View Full Skill Document" }),
+    );
+    const mdPreview = screen.getByTestId("teach-task-markdown-preview");
+    expect(mdPreview).toHaveTextContent(TEACH_TASK_MASK_PLACEHOLDER);
+    expect(mdPreview).toHaveTextContent("## 1. Scenario & Preconditions");
+    expect(mdPreview).toHaveTextContent("## 6. Approval Redlines");
+    expect(mdPreview.textContent).not.toContain("UltraSecretPassword!88");
+    expect(mdPreview.textContent).not.toContain("592014");
+
+    // Save as personal Skill + mirror to Agent Vault
+    fireEvent.click(screen.getByTestId("teach-task-save-skill-button"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("teach-task-saved-skill-status"),
+      ).toHaveTextContent("Mirrored to Agent Vault");
+    });
+    expect(uploadedSkillMarkdowns).toHaveLength(1);
+    expect(uploadedSkillMarkdowns[0]).toContain('name="package"');
+    expect(getVaultMirrorSyncCount()).toBe(1);
+
+    // Stage 3: Safe sample dry run -> promote to /automations
+    fireEvent.click(screen.getByTestId("teach-task-next-verify-button"));
+    expect(await screen.findByTestId("teach-task-dry-run-panel")).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("teach-task-sample-input"), {
+      target: { value: "Sample expense batch #DEMO-101" },
+    });
+    fireEvent.click(screen.getByTestId("teach-task-dry-run-button"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("teach-task-pass-count")).toHaveTextContent(
+        "1 verified safe run(s)",
+      );
+    });
+    expect(screen.getByTestId("teach-task-dry-run-history")).toHaveTextContent(
+      "Safe dry run succeeded",
+    );
+
+    // Click "Turn into Scheduled / Event Automation" -> prefilled RoutineDialog opens on /automations
+    fireEvent.click(screen.getByTestId("teach-task-promote-automation-button"));
+
+    expect(
+      await screen.findByTestId("routine-teach-task-prefill-banner"),
+    ).toHaveTextContent("1 verified safe test run(s)");
+  });
+});

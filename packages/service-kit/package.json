@@ -87,6 +87,11 @@
       "linger-production": "./dist/request-log.js",
       "default": "./src/request-log.ts"
     },
+    "./teach-task-privacy": {
+      "types": "./src/teach-task-privacy.ts",
+      "linger-production": "./dist/teach-task-privacy.js",
+      "default": "./src/teach-task-privacy.ts"
+    },
     "./prompt-fence": {
       "types": "./src/prompt-fence.ts",
       "linger-production": "./dist/prompt-fence.js",

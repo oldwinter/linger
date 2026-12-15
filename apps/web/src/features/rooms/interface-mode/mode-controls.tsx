@@ -26,6 +26,10 @@ import { roomListMessages } from "../room-list.messages";
 import { roomChatPath } from "../room-routes";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { onboardingLxEntryMessages } from "@/features/onboarding-lx/onboarding-lx-entry.messages";
+import {
+  teachTaskEntryMessages,
+  useOptionalTeachTask,
+} from "@/features/teach-task/entry";
 import { useInterfaceMode } from "./workspace-context";
 import { modeMessages as m } from "./mode.messages";
 import type { RoomTool } from "./discovery";
@@ -182,12 +186,25 @@ function useTools() {
 export function ComposerTools({ attach }: { attach: () => void }) {
   const t = useT();
   const tools = useTools();
+  const teachTask = useOptionalTeachTask();
   return (
     <ActionMenu
       label={t(m.add)}
       placement="top-start"
       trigger={<Icon icon={PlusSignIcon} size={16} />}
-      items={[{ label: t(m.attach), onSelect: attach }, ...tools]}
+      items={[
+        { label: t(m.attach), onSelect: attach },
+        ...(teachTask
+          ? [
+              {
+                label: t(teachTaskEntryMessages.actionLabel),
+                onSelect: () =>
+                  teachTask.openStudio({ entry: "composer_menu" }),
+              },
+            ]
+          : []),
+        ...tools,
+      ]}
     />
   );
 }

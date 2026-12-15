@@ -68,10 +68,19 @@ import {
 import { deleteRoomRoutine } from "./routine-mutations";
 import { routinesMessages as m } from "./routines.messages";
 
+export interface RoutineDialogPrefill {
+  readonly name?: string;
+  readonly instruction?: string;
+  readonly mode?: AutomationEditorMode;
+  readonly banner?: ReactNode;
+}
+
 export interface RoutineDialogProps {
   meetingRoom?: string;
   agentScoped?: boolean;
   client: TeamHubClient;
+  /** Optional prefill for creating a new Automation from a guided Skill. */
+  initialPrefill?: RoutineDialogPrefill;
   /** The Agent a new Automation wakes; an existing one keeps its own. */
   mentionActorId?: string;
   mentionOptions: TeamHubActorRef[];
@@ -183,6 +192,7 @@ export default function RoutineDialogContent({
   agentScoped = false,
   meetingRoom,
   client,
+  initialPrefill,
   mentionActorId,
   mentionOptions,
   onClose,
@@ -204,11 +214,21 @@ export default function RoutineDialogContent({
           weekdays: ["friday"],
           time: "17:00",
         }
-      : initialDraft(routine),
+      : !routine && initialPrefill
+        ? {
+            ...emptyRoutineDraft(),
+            ...(initialPrefill.mode ? { mode: initialPrefill.mode } : {}),
+            ...(initialPrefill.instruction
+              ? { instruction: initialPrefill.instruction }
+              : {}),
+          }
+        : initialDraft(routine),
   );
   const [draft, setDraft] = useState<RoutineDraft>(() => initial);
   const [name, setName] = useState(
-    routine?.name ?? (meetingRoom ? t(modeMessages.routineName) : ""),
+    routine?.name ??
+      initialPrefill?.name ??
+      (meetingRoom ? t(modeMessages.routineName) : ""),
   );
   const [mention, setMention] = useState(
     routine ? (routine.mention_actor_id ?? "") : (mentionActorId ?? ""),
@@ -832,6 +852,14 @@ export default function RoutineDialogContent({
           {roomContext ? (
             <div className="rounded-lg border border-border bg-app-surface-soft px-3 py-2">
               {roomContext}
+            </div>
+          ) : null}
+          {!routine && initialPrefill?.banner ? (
+            <div
+              className="rounded-lg border border-(--app-status-success-text)/30 bg-(--app-status-success-surface) px-3 py-2 text-xs text-foreground"
+              data-testid="routine-teach-task-prefill-banner"
+            >
+              {initialPrefill.banner}
             </div>
           ) : null}
           {meetingRoom && (
