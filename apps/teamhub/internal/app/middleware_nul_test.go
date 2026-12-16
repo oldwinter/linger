@@ -152,22 +152,22 @@ func TestRejectTextNULBeforeDatabaseAccess(t *testing.T) {
 	for _, tc := range []struct {
 		method, target, body string
 	}{
-		{"PUT", "/v0/web-search/backends/tavily/key", `{"api_key":"test","decision_id":"dec_\u0000bad"}`},
-		{"GET", "/v0/tenants/t/work-items?cursor=" + cursor, ""},
-		{"GET", "/v0/rooms/r/work-items?cursor=" + cursor, ""},
-		{"GET", "/v0/work-items/w/comments?cursor=" + cursor, ""},
-		{"GET", "/v0/work-items/w/timeline?cursor=" + cursor, ""},
-		{"POST", "/api/agent/v1/work-items/query", `{"cursor":"` + cursor + `"}`},
-		{"PUT", "/v0/tenants/t/voice-settings", `{"tts_voice":"af_heart\u0000bad"}`},
-		{"PUT", "/v0/tenants/t/me/pocket-notes/today", `{"text":"hello\u0000world"}`},
-		{"POST", "/api/agent/v1/proactive/subscriptions/list", `{"task_id":"wi_\u0000bad"}`},
-		{"POST", "/api/agent/v1/proactive/subscriptions/drop", `{"subscription_id":"tsub_00000000000000000000000000000001","reason":"drop\u0000reason"}`},
-		{"POST", "/v0/work-items/w/subscriptions/tsub_00000000000000000000000000000001/drop", `{"reason":"drop\u0000reason"}`},
-		{"POST", "/api/agent/v1/proactive/shadow-divergences", `{"rule_id":"pr_1","matter":"a\u0000b","shadow_action":"track","taken_action":"notify"}`},
-		{"POST", "/v0/voice-captures/c/questions", `{"question":"a\u0000b"}`},
-		{"GET", "/v0/work-items/w%00bad/comments", ""},
-		{"GET", "/v0/tenants/t/work-items?assignee_actor_id=a%00bad", ""},
-		{"POST", "/api/agent/v1/work-items/query", `{"parent_work_item_id":"wi_\u0000bad"}`},
+		{http.MethodPut, "/v0/web-search/backends/tavily/key", `{"api_key":"test","decision_id":"dec_\u0000bad"}`},
+		{http.MethodGet, "/v0/tenants/t/work-items?cursor=" + cursor, ""},
+		{http.MethodGet, "/v0/rooms/r/work-items?cursor=" + cursor, ""},
+		{http.MethodGet, "/v0/work-items/w/comments?cursor=" + cursor, ""},
+		{http.MethodGet, "/v0/work-items/w/timeline?cursor=" + cursor, ""},
+		{http.MethodPost, "/api/agent/v1/work-items/query", `{"cursor":"` + cursor + `"}`},
+		{http.MethodPut, "/v0/tenants/t/voice-settings", `{"tts_voice":"af_heart\u0000bad"}`},
+		{http.MethodPut, "/v0/tenants/t/me/pocket-notes/today", `{"text":"hello\u0000world"}`},
+		{http.MethodPost, "/api/agent/v1/proactive/subscriptions/list", `{"task_id":"wi_\u0000bad"}`},
+		{http.MethodPost, "/api/agent/v1/proactive/subscriptions/drop", `{"subscription_id":"tsub_00000000000000000000000000000001","reason":"drop\u0000reason"}`},
+		{http.MethodPost, "/v0/work-items/w/subscriptions/tsub_00000000000000000000000000000001/drop", `{"reason":"drop\u0000reason"}`},
+		{http.MethodPost, "/api/agent/v1/proactive/shadow-divergences", `{"rule_id":"pr_1","matter":"a\u0000b","shadow_action":"track","taken_action":"notify"}`},
+		{http.MethodPost, "/v0/voice-captures/c/questions", `{"question":"a\u0000b"}`},
+		{http.MethodGet, "/v0/work-items/w%00bad/comments", ""},
+		{http.MethodGet, "/v0/tenants/t/work-items?assignee_actor_id=a%00bad", ""},
+		{http.MethodPost, "/api/agent/v1/work-items/query", `{"parent_work_item_id":"wi_\u0000bad"}`},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
@@ -200,7 +200,7 @@ func TestRejectJSONNULPreservesLiteralEscapes(t *testing.T) {
 		c.Status(http.StatusNoContent)
 	})
 	rec := httptest.NewRecorder()
-	engine.ServeHTTP(rec, httptest.NewRequest("POST", "/", strings.NewReader(`{"text":"literal \\u0000"}`)))
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"text":"literal \\u0000"}`)))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("literal escape rejected: %d", rec.Code)
 	}
