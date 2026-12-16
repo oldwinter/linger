@@ -89,7 +89,7 @@ func TestLineageRecordBatchLiveActiveOpRaceInterleaving(t *testing.T) {
 	doneA := make(chan struct{})
 	go func() {
 		defer close(doneA)
-		snapshotLineageDescendantsFromSnapshot(601, LineageTags{
+		snapshotLineageDescendantsFromSnapshot(601, tokenA, LineageTags{
 			DaemonInstance: instID,
 			DaemonPID:      selfPID,
 			OperationID:    opA,

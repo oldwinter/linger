@@ -103,11 +103,14 @@ func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 			StartToken: startToken,
 			Name:       darwinCommString(kp.Proc.P_comm),
 		}
-		if raw, err := unix.SysctlRaw("kern.procargs2", pid); err == nil && len(raw) >= 4 {
-			execPath, args, env := parseDarwinProcArgs2(raw)
+		if raw, envErr := unix.SysctlRaw("kern.procargs2", pid); envErr != nil || len(raw) < 4 {
+			info.EnvReadFailed = true
+		} else {
+			execPath, args, env, envOK := parseDarwinProcArgs2(raw)
 			info.ExecPath = execPath
 			info.Args = args
 			info.Env = env
+			info.EnvReadFailed = !envOK
 		}
 		info.CWD = darwinProcessCWD(pid)
 		out = append(out, info)
@@ -117,18 +120,20 @@ func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 
 // parseDarwinProcArgs2 parses the raw buffer returned by sysctl(kern.procargs2, pid):
 // [int32 argc][exec_path\0][\0 padding][argc NUL-terminated args][NUL-terminated envp...]
-func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[string]string) {
+// envOK is true only when the buffer is well-formed and reaches the NUL-terminated
+// environment section without truncation.
+func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[string]string, envOK bool) {
 	if len(raw) < 4 {
-		return "", nil, nil
+		return "", nil, nil, false
 	}
 	argc := int(int32(binary.LittleEndian.Uint32(raw[:4])))
 	if argc < 0 || argc > 1<<16 {
-		return "", nil, nil
+		return "", nil, nil, false
 	}
 	pos := 4
 	endExec := bytes.IndexByte(raw[pos:], 0)
 	if endExec < 0 {
-		return string(raw[pos:]), nil, nil
+		return string(raw[pos:]), nil, nil, false
 	}
 	execPath = string(raw[pos : pos+endExec])
 	pos += endExec + 1
@@ -136,27 +141,32 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 	for pos < len(raw) && raw[pos] == 0 {
 		pos++
 	}
+	if argc > 0 && pos >= len(raw) {
+		return execPath, nil, nil, false
+	}
 	args = make([]string, 0, argc)
-	for i := 0; i < argc && pos < len(raw); i++ {
+	for i := 0; i < argc; i++ {
+		if pos >= len(raw) {
+			return execPath, args, nil, false
+		}
 		idx := bytes.IndexByte(raw[pos:], 0)
 		if idx < 0 {
 			args = append(args, string(raw[pos:]))
-			pos = len(raw)
-			break
+			return execPath, args, nil, false
 		}
 		args = append(args, string(raw[pos:pos+idx]))
 		pos += idx + 1
 	}
+	if pos >= len(raw) {
+		return execPath, args, nil, false
+	}
 	for pos < len(raw) {
 		idx := bytes.IndexByte(raw[pos:], 0)
-		var token string
 		if idx < 0 {
-			token = string(raw[pos:])
-			pos = len(raw)
-		} else {
-			token = string(raw[pos : pos+idx])
-			pos += idx + 1
+			return execPath, args, env, false
 		}
+		token := string(raw[pos : pos+idx])
+		pos += idx + 1
 		if token == "" {
 			continue
 		}
@@ -169,7 +179,7 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 		}
 		env[strings.ToUpper(k)] = v
 	}
-	return execPath, args, env
+	return execPath, args, env, true
 }
 
 func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
@@ -199,8 +209,14 @@ func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
 		StartToken: startToken,
 		Name:       darwinCommString(kp.Proc.P_comm),
 	}
-	if raw, err := unix.SysctlRaw("kern.procargs2", pid); err == nil && len(raw) >= 4 {
-		info.ExecPath, info.Args, info.Env = parseDarwinProcArgs2(raw)
+	if raw, envErr := unix.SysctlRaw("kern.procargs2", pid); envErr != nil || len(raw) < 4 {
+		info.EnvReadFailed = true
+	} else {
+		execPath, args, env, envOK := parseDarwinProcArgs2(raw)
+		info.ExecPath = execPath
+		info.Args = args
+		info.Env = env
+		info.EnvReadFailed = !envOK
 	}
 	info.CWD = darwinProcessCWD(pid)
 	return info, true
@@ -275,11 +291,11 @@ func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	return ok && token == expectedStartToken
 }
 
-func signalVerifiedLineageProcess(
+func signalVerifiedLineageProcessAtomic(
 	pid int,
 	expectedStartToken string,
 	sig syscall.Signal,
-	revalidate func() bool,
+	runCritical func(send func() bool) bool,
 ) bool {
 	if pid <= 1 || expectedStartToken == "" {
 		return false
@@ -287,8 +303,11 @@ func signalVerifiedLineageProcess(
 	if !verifyProcessIdentity(pid, expectedStartToken) {
 		return false
 	}
-	if revalidate != nil && !revalidate() {
-		return false
+	send := func() bool {
+		return syscall.Kill(pid, sig) == nil
 	}
-	return syscall.Kill(pid, sig) == nil
+	if runCritical != nil {
+		return runCritical(send)
+	}
+	return send()
 }

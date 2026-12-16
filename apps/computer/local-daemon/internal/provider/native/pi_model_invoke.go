@@ -219,12 +219,12 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 		return Outcome{}, "", ErrPiModelAuthenticationRequired
 	}
 	reportedModel = piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
-	if !piModelMatchesRequested(model, reportedModel) {
+	if strings.TrimSpace(catalog.Model.ID) == "" || !piModelMatchesRequested(model, reportedModel) {
 		cancelProbe()
 		if requiredEndpoint != nil {
 			return Outcome{}, "", errors.New("Pi local reply model changed before the request")
 		}
-		return Outcome{}, "", fmt.Errorf("Pi resolved model %q does not match requested model %q", reportedModel, strings.TrimSpace(model))
+		return Outcome{}, "", fmt.Errorf("%w: Pi resolved model %q does not match requested model %q", errPiModelMismatch, reportedModel, strings.TrimSpace(model))
 	}
 	if requiredEndpoint != nil && (reportedModel != model || proc.providerEndpoints[catalog.Model.Provider] != *requiredEndpoint) {
 		cancelProbe()

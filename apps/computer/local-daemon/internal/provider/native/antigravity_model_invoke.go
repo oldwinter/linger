@@ -377,7 +377,7 @@ func startAntigravityPrintProcess(
 		cancel: cancel,
 	}
 	go func() {
-		waitErr := cmd.Wait()
+		waitErr := process.Wait(cmd)
 		p.waitMu.Lock()
 		p.waitErr = waitErr
 		p.waitMu.Unlock()

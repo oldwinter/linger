@@ -218,17 +218,29 @@ func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType,
 	isDefault := isDefaultPiModelSelector(model)
 	postEnsureNotLoadedMisses := 0
 	requiredLease := false
+	lastResolvedModelID := ""
 	for attempt := 0; attempt < maxLocalModelLeaseAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", func() {}, "", err
 		}
 
 		targetModel, needsLease := d.resolveLocalModelLeaseTarget(model, guard)
+		if targetModel != "" {
+			lastResolvedModelID = targetModel
+		}
 		if !needsLease {
-			if requiredLease && !isDefault {
+			if !requiredLease {
+				return "", func() {}, "", nil
+			}
+			// Irreversible lease invariant: once ANY attempt resolved this
+			// request to a local model (including "" or "pi-default"), NEVER
+			// downgrade to an unleased (noop, nil) return on retry after a
+			// health failure or unload cleared the default. Attempt recovery
+			// against lastResolvedModelID or fail closed.
+			if lastResolvedModelID == "" {
 				return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
 			}
-			return "", func() {}, "", nil
+			targetModel = lastResolvedModelID
 		}
 		requiredLease = true
 		if guard.HasPendingUnload() {
@@ -236,20 +248,28 @@ func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType,
 				return "", func() {}, "", err
 			}
 			targetModel, needsLease = d.resolveLocalModelLeaseTarget(model, guard)
+			if targetModel != "" {
+				lastResolvedModelID = targetModel
+			}
 			if !needsLease {
-				if !isDefault {
+				if lastResolvedModelID == "" {
 					return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
 				}
-				return "", func() {}, "", nil
+				targetModel = lastResolvedModelID
 			}
 		}
 
 		leaseTarget := targetModel
 		if !isDefault {
 			leaseTarget = strings.TrimSpace(model)
+		} else if leaseTarget == "" {
+			leaseTarget = lastResolvedModelID
 		}
 
 		leasedModel, release, acquired := guard.AcquireUseChecked(leaseTarget)
+		if acquired && leasedModel != "" {
+			lastResolvedModelID = leasedModel
+		}
 		if !acquired {
 			if isDefault && leaseTarget == "" {
 				if guard.HasPendingUnload() {

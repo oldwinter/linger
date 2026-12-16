@@ -10,9 +10,9 @@ import (
 
 func setLineageRegistryDirPlatform(string) {}
 
-func trackLineageProcessPlatform(int, LineageTags) {}
+func trackLineageProcessPlatform(int, string, LineageTags) {}
 
-func snapshotLineageDescendantsPlatform(int, LineageTags) {}
+func snapshotLineageDescendantsPlatform(int, string, LineageTags) {}
 
 func snapshotOperationLineagePlatform(string) {}
 

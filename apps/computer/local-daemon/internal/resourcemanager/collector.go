@@ -115,7 +115,7 @@ func NewService(deps Dependencies) *Service {
 	}
 
 	homeDir, _ := os.UserHomeDir()
-	daemonStartedAtMs := resolveDaemonProcessStartMs(deps.DaemonPID, deps.Now())
+	daemonStartedAtMs := resolveDaemonProcessStartMs(deps.DaemonPID, lookupProcessStartTimeMsPlatform)
 	svc := &Service{
 		deps:              deps,
 		prevCPU:           make(map[cpuSampleKey]cpuSamplePoint),
@@ -139,13 +139,13 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
-func resolveDaemonProcessStartMs(pid int, fallbackNow time.Time) int64 {
-	if pid == os.Getpid() {
-		if startedMs, ok := lookupProcessStartTimeMsPlatform(pid); ok && startedMs > 0 {
+func resolveDaemonProcessStartMs(pid int, lookup func(int) (int64, bool)) int64 {
+	if pid == os.Getpid() && lookup != nil {
+		if startedMs, ok := lookup(pid); ok && startedMs > 0 {
 			return startedMs
 		}
 	}
-	return fallbackNow.UnixMilli()
+	return 0
 }
 
 // RecordOperationHygieneReport updates lightweight tracked orphan state when an

@@ -2727,10 +2727,14 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 				releaseUnloadFirst()
 			}
 		}()
-		forceUnload := action.Force || action.ForceTerminate
+		// Per contracts/runner-gateway/envelope.schema.json, load.force ONLY
+		// overrides memory safety limits; it MUST NEVER bypass active
+		// inference use leases when unloading UnloadFirst targets or resetting
+		// a HEALTH_CHECK_FAILED model before reload.
+		const forceBypassLeases = false
 		if len(action.UnloadFirst) > 0 {
 			l.mu.Lock()
-			release, reserveErr := l.tryReserveUnloadLocked(action.UnloadFirst, forceUnload)
+			release, reserveErr := l.tryReserveUnloadLocked(action.UnloadFirst, forceBypassLeases)
 			if reserveErr != nil {
 				l.mu.Unlock()
 				answer.give(&wire.LocalModelActionRefusal{
@@ -2755,7 +2759,7 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 		if needsReset {
 			if !slices.Contains(action.UnloadFirst, action.Model) {
 				var reserveErr error
-				releaseReset, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, forceUnload)
+				releaseReset, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, forceBypassLeases)
 				if reserveErr != nil {
 					l.mu.Unlock()
 					answer.give(&wire.LocalModelActionRefusal{

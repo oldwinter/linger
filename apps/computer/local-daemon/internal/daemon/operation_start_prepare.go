@@ -131,7 +131,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		compactWaitMs = time.Since(waitStartedAt).Milliseconds()
 		joinProvider()
 		compactionSpec := spec
-		if pinnedLocalModel != "" && isDefaultPiModelSelector(compactionSpec.Model) {
+		if pinnedLocalModel != "" {
 			compactionSpec.Model = pinnedLocalModel
 		}
 		d.applyLocalModelPiProfile(&compactionSpec)
@@ -185,7 +185,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 			err = errors.New(cleanupUnconfirmedMessage)
 		}
 		if err == nil {
-			if pinnedLocalModel != "" && isDefaultPiModelSelector(spec.Model) {
+			if pinnedLocalModel != "" {
 				spec.Model = pinnedLocalModel
 			}
 			d.applyLocalModelPiProfile(&spec)

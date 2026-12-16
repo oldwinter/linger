@@ -490,12 +490,12 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 		_ = liveForeignSleep.Wait()
 	})
 
-	trackLineageProcessPlatform(staleSleep.Process.Pid, LineageTags{
+	trackLineageProcessPlatform(staleSleep.Process.Pid, "", LineageTags{
 		DaemonInstance: "daemon-crashed-1302",
 		DaemonPID:      deadPID,
 		OperationID:    "op-crashed-1302",
 	})
-	trackLineageProcessPlatform(liveForeignSleep.Process.Pid, LineageTags{
+	trackLineageProcessPlatform(liveForeignSleep.Process.Pid, "", LineageTags{
 		DaemonInstance: "daemon-live-foreign-1302",
 		DaemonPID:      liveForeignDaemon.Process.Pid,
 		OperationID:    "op-live-foreign-1302",
@@ -820,7 +820,7 @@ func TestLineageRegistryNeverOverwritesForeignDaemonProcessForSameOp(t *testing.
 		},
 	}
 
-	snapshotLineageDescendantsFromSnapshot(0, LineageTags{
+	snapshotLineageDescendantsFromSnapshot(0, "", LineageTags{
 		DaemonInstance: "daemon-500-local",
 		DaemonPID:      500,
 		OperationID:    "op-shared",

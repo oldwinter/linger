@@ -77,7 +77,13 @@ func TestInvokePiModelAndSessionRejectMismatchedResolvedModelWithoutPrompt(t *te
 				if err == nil {
 					t.Fatalf("expected fail-closed error when Pi get_state returned %q for requested %q", tc.reportedState, requestedModelA)
 				}
-				commands, _ := os.ReadFile(commandsFile)
+				commands, readErr := os.ReadFile(commandsFile)
+				if readErr != nil {
+					t.Fatalf("read commands log %q: %v", commandsFile, readErr)
+				}
+				if !strings.Contains(string(commands), "get_state") {
+					t.Fatalf("expected Pi get_state to execute before failing closed; commands=%q", string(commands))
+				}
 				if strings.Contains(string(commands), "prompt") {
 					t.Fatalf("must NOT send prompt when Pi resolved wrong model %q; commands=%q", tc.reportedState, string(commands))
 				}
@@ -95,6 +101,7 @@ func TestInvokePiModelAndSessionRejectMismatchedResolvedModelWithoutPrompt(t *te
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				recordFile := filepath.Join(t.TempDir(), "session-record.jsonl")
+				commandsFile := filepath.Join(t.TempDir(), "session-commands.log")
 				sessions := &PiModelSessions{}
 				defer sessions.Close()
 				_, err := sessions.Run(t.Context(), PiModelRuntime{
@@ -104,6 +111,7 @@ func TestInvokePiModelAndSessionRejectMismatchedResolvedModelWithoutPrompt(t *te
 					Root:       t.TempDir(),
 					Environment: map[string]string{
 						fixtureEnvKey:                 "pi-model-session",
+						piFakeLogEnv:                  commandsFile,
 						piSessionFixtureRecordEnv:     recordFile,
 						piSessionFixtureStateModelEnv: tc.reportedState,
 					},
@@ -115,9 +123,18 @@ func TestInvokePiModelAndSessionRejectMismatchedResolvedModelWithoutPrompt(t *te
 				if err == nil {
 					t.Fatalf("expected PiModelSessions.Run to fail closed when get_state returned %q for requested %q", tc.reportedState, requestedModelA)
 				}
-				recorded, _ := os.ReadFile(recordFile)
-				if strings.Contains(string(recorded), `"prompt"`) || len(strings.TrimSpace(string(recorded))) > 0 {
-					t.Fatalf("must NOT send prompt on session model mismatch; recorded=%q", string(recorded))
+				commands, readErr := os.ReadFile(commandsFile)
+				if readErr != nil {
+					t.Fatalf("read session commands log %q: %v", commandsFile, readErr)
+				}
+				if !strings.Contains(string(commands), "get_state") {
+					t.Fatalf("expected session get_state to execute before failing closed; commands=%q", string(commands))
+				}
+				if strings.Contains(string(commands), "prompt") {
+					t.Fatalf("must NOT send prompt on session model mismatch; commands=%q", string(commands))
+				}
+				if recorded, err := os.ReadFile(recordFile); err == nil && len(strings.TrimSpace(string(recorded))) > 0 {
+					t.Fatalf("must NOT record prompt on session model mismatch; recorded=%q", string(recorded))
 				}
 			})
 		}

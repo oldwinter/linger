@@ -235,7 +235,7 @@ func (m *Manager) ensureDaemonHostedEmbeddedCuaLocked(ctx context.Context) (stri
 		m.cuaEmbeddedMu.Unlock()
 		_ = stdin.Close()
 		_ = process.Signal(cmd, syscall.SIGKILL)
-		_ = cmd.Wait()
+		_ = process.Wait(cmd)
 		process.Release(cmd)
 		_ = os.RemoveAll(directory)
 		return "", errors.New("Cua manager is closing")
@@ -248,7 +248,7 @@ func (m *Manager) ensureDaemonHostedEmbeddedCuaLocked(ctx context.Context) (stri
 	m.cuaEmbeddedMu.Unlock()
 
 	go func() {
-		_ = cmd.Wait()
+		_ = process.Wait(cmd)
 		process.Release(cmd)
 		m.cuaEmbeddedMu.Lock()
 		if m.cuaEmbeddedCmd == cmd {

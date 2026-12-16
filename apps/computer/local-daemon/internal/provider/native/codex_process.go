@@ -221,7 +221,7 @@ func (p *codexProcess) logger() *slog.Logger {
 // reap waits for the leader. An exit before any termination action is
 // external; later actions never change that.
 func (p *codexProcess) reap() {
-	err := p.cmd.Wait()
+	err := process.Wait(p.cmd)
 	p.mu.Lock()
 	p.waitErr, p.state, p.reaped = err, p.cmd.ProcessState, true
 	p.external = !p.terminated

@@ -55,6 +55,7 @@ type piFakeProcess struct {
 	mode        string
 	sessionDir  string
 	sessionID   string
+	modelSpec   string
 	thinking    string
 	out         sync.Mutex
 	cleared     bool
@@ -138,6 +139,8 @@ func piFake(mode string, args []string) int {
 			f.sessionDir = args[i+1]
 		case "--session-id":
 			f.sessionID = args[i+1]
+		case "--model":
+			f.modelSpec = args[i+1]
 		case "--thinking":
 			f.thinking = args[i+1]
 		}
@@ -256,10 +259,34 @@ func (f *piFakeProcess) handle(id, kind, message, level string) int {
 		}
 		stateData := map[string]any{"sessionId": f.sessionID}
 		providerName := "localmodels-byok"
-		if rawProvider, ok := os.LookupEnv("PI_FAKE_STATE_PROVIDER"); ok {
+		modelID := "model"
+		if p, id, ok := strings.Cut(f.modelSpec, "/"); ok && p != "" && id != "" {
+			providerName = p
+			modelID = id
+		}
+		if modelFile := os.Getenv("PI_FAKE_STATE_MODEL_FILE"); modelFile != "" {
+			if rawOverride, err := os.ReadFile(modelFile); err == nil {
+				trimmed := strings.TrimSpace(string(rawOverride))
+				if p, id, ok := strings.Cut(trimmed, "/"); ok {
+					providerName = p
+					modelID = id
+				} else {
+					providerName = "localmodels"
+					modelID = trimmed
+				}
+			}
+		} else if override, hasOverride := os.LookupEnv("PI_FAKE_STATE_MODEL"); hasOverride {
+			if p, id, ok := strings.Cut(strings.TrimSpace(override), "/"); ok {
+				providerName = p
+				modelID = id
+			} else {
+				providerName = "localmodels"
+				modelID = strings.TrimSpace(override)
+			}
+		} else if rawProvider, ok := os.LookupEnv("PI_FAKE_STATE_PROVIDER"); ok {
 			providerName = rawProvider
 		}
-		modelMeta := map[string]any{"provider": providerName, "id": "model"}
+		modelMeta := map[string]any{"provider": providerName, "id": modelID}
 		if rawWindow := os.Getenv("PI_FAKE_CONTEXT_WINDOW"); rawWindow != "" {
 			if window, err := strconv.Atoi(rawWindow); err == nil && window > 0 {
 				modelMeta["contextWindow"] = window
@@ -694,10 +721,31 @@ func piFakeInvokeClamp(args []string) int {
 		_ = os.WriteFile(path+".node_path", []byte(os.Getenv(piNodePathKey)), 0o600)
 	}
 	thinking := "medium"
+	stateProvider := "localmodels"
+	stateModelID := "Spark-X2.6-4B-Q8_0"
 	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "--thinking" {
+		switch args[i] {
+		case "--thinking":
 			thinking = args[i+1]
+		case "--model":
+			if p, id, ok := strings.Cut(strings.TrimSpace(args[i+1]), "/"); ok && p != "" && id != "" {
+				stateProvider = p
+				stateModelID = id
+			}
 		}
+	}
+	if override, hasOverride := os.LookupEnv("PI_FAKE_STATE_MODEL"); hasOverride {
+		if p, id, ok := strings.Cut(strings.TrimSpace(override), "/"); ok {
+			stateProvider = p
+			stateModelID = id
+		} else {
+			stateProvider = "localmodels"
+			stateModelID = strings.TrimSpace(override)
+		}
+	}
+	activeModel := piQualifiedModel(stateProvider, stateModelID)
+	if activeModel == "" {
+		activeModel = "localmodels/Spark-X2.6-4B-Q8_0"
 	}
 	send := func(value any) {
 		encoded, _ := json.Marshal(value)
@@ -741,17 +789,6 @@ func piFakeInvokeClamp(args []string) int {
 			}
 			if os.Getenv("PI_FAKE_DISABLE_OFF") == "1" {
 				thinkingMap["off"] = nil
-			}
-			stateProvider := "localmodels"
-			stateModelID := "Spark-X2.6-4B-Q8_0"
-			if override, hasOverride := os.LookupEnv("PI_FAKE_STATE_MODEL"); hasOverride {
-				if p, id, ok := strings.Cut(strings.TrimSpace(override), "/"); ok {
-					stateProvider = p
-					stateModelID = id
-				} else {
-					stateProvider = "localmodels"
-					stateModelID = strings.TrimSpace(override)
-				}
 			}
 			modelData := map[string]any{
 				"provider":         stateProvider,
@@ -802,7 +839,7 @@ func piFakeInvokeClamp(args []string) int {
 				send(map[string]any{"type": "agent_start"})
 				send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 				send(map[string]any{"type": "message_end", "message": map[string]any{
-					"role": "assistant", "model": "localmodels/Spark-X2.6-4B-Q8_0",
+					"role": "assistant", "model": activeModel,
 					"stopReason": "length", "content": []any{},
 					"usage": map[string]any{"input": inputTokens, "output": outputTokens, "cacheRead": 0, "cacheWrite": 0},
 				}})
@@ -814,7 +851,7 @@ func piFakeInvokeClamp(args []string) int {
 				send(map[string]any{"type": "response", "id": command.ID, "command": "prompt", "success": true, "data": map[string]any{"disposition": "started"}})
 				send(map[string]any{"type": "agent_start"})
 				send(map[string]any{"type": "message_end", "message": map[string]any{
-					"role": "assistant", "model": "localmodels/Spark-X2.6-4B-Q8_0",
+					"role": "assistant", "model": activeModel,
 					"stopReason": "error", "errorMessage": "Unexpected reasoning effort " + thinking,
 					"content": []any{},
 				}})
@@ -826,7 +863,7 @@ func piFakeInvokeClamp(args []string) int {
 			send(map[string]any{"type": "agent_start"})
 			send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 			send(map[string]any{"type": "message_end", "message": map[string]any{
-				"role": "assistant", "model": "localmodels/Spark-X2.6-4B-Q8_0", "stopReason": "stop",
+				"role": "assistant", "model": activeModel, "stopReason": "stop",
 				"content": []any{map[string]any{"type": "text", "text": `{"ok":true,"effort":"` + thinking + `"}`}},
 				"usage":   map[string]any{"input": 5, "output": 4, "cacheRead": 0, "cacheWrite": 0},
 			}})

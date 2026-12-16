@@ -21,8 +21,10 @@ type groupSignalOps struct {
 	isProtectedResident  func(pid int, opID string, ancestorPIDs []int) bool
 	liveResidentPIDs     func() []int
 	killGroup            func(pgid int, sig syscall.Signal) error
+	killPID              func(pid int, sig syscall.Signal) error
 	probeGroup           func(pgid int) error
 	signalProc           verifiedProcessSignaler
+	signalAtomic         func(pid int, expectedStartToken string, sig syscall.Signal, runCritical func(send func() bool) bool) bool
 }
 
 var (
@@ -42,7 +44,7 @@ func defaultGroupSignalOps() groupSignalOps {
 		liveResidentPIDs:     currentLiveResidentPIDs,
 		killGroup:            killProcessGroup,
 		probeGroup:           probeProcessGroup,
-		signalProc:           signalVerifiedLineageProcess,
+		signalAtomic:         signalVerifiedLineageProcessAtomic,
 	}
 }
 
@@ -87,8 +89,8 @@ func normalizeGroupSignalOps(ops groupSignalOps) groupSignalOps {
 	if ops.probeGroup == nil {
 		ops.probeGroup = probeProcessGroup
 	}
-	if ops.signalProc == nil {
-		ops.signalProc = signalVerifiedLineageProcess
+	if ops.signalAtomic == nil && ops.signalProc == nil && ops.killPID == nil {
+		ops.signalAtomic = signalVerifiedLineageProcessAtomic
 	}
 	return ops
 }
@@ -107,28 +109,36 @@ func (ops groupSignalOps) snapshotWithStatus() (lineageSnapshotResult, error) {
 	return snapshotLineageProcessesWithStatus()
 }
 
-func (ops groupSignalOps) snapshotRegistryAndActiveOps() ([]TrackedLineageEntry, map[string]bool) {
+// withRegistryLock executes fn inside the lineageRegistry.mu critical section
+// along with live active operations so final ownership checks and non-blocking
+// signal delivery share one atomic linearization point with concurrent
+// recordBatch writes.
+func (ops groupSignalOps) withRegistryLock(fn func(entries []TrackedLineageEntry, activeOps map[string]bool)) {
 	activeFn := ops.activeOps
 	if activeFn == nil {
 		activeFn = currentActiveOperationIDs
 	}
 	if ops.snapshotRegistryWith != nil {
-		var entries []TrackedLineageEntry
-		var active map[string]bool
 		ops.snapshotRegistryWith(func(snap []TrackedLineageEntry) {
-			entries = snap
-			active = activeFn()
+			fn(snap, activeFn())
 		})
-		return entries, active
+		return
 	}
 	if ops.registry != nil {
-		return ops.registry(), activeFn()
+		fn(ops.registry(), activeFn())
+		return
 	}
+	snapshotTrackedLineageWithPlatform(func(snap []TrackedLineageEntry) {
+		fn(snap, activeFn())
+	})
+}
+
+func (ops groupSignalOps) snapshotRegistryAndActiveOps() ([]TrackedLineageEntry, map[string]bool) {
 	var entries []TrackedLineageEntry
 	var active map[string]bool
-	snapshotTrackedLineageWithPlatform(func(snap []TrackedLineageEntry) {
+	ops.withRegistryLock(func(snap []TrackedLineageEntry, liveActive map[string]bool) {
 		entries = snap
-		active = activeFn()
+		active = liveActive
 	})
 	return entries, active
 }
@@ -209,12 +219,110 @@ func excludePIDFromSlice(pids []int, skip int) []int {
 	return out
 }
 
+func hasMatchingOwnerRegistryEntry(
+	pid int,
+	startToken string,
+	ownerOpID string,
+	targetInstance string,
+	targetPID int,
+	tracked bool,
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+) bool {
+	if !tracked || ownerOpID == "" || pid <= 1 || startToken == "" || len(regIndex) == 0 {
+		return false
+	}
+	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
+		if entry.OperationID != ownerOpID {
+			continue
+		}
+		if entry.DaemonPID <= 1 || (targetPID > 1 && entry.DaemonPID != targetPID) {
+			continue
+		}
+		if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func hasVerifiedUntrackedHelperRootAncestor(
+	ancInfos []lineageProcessInfo,
+	rootPID int,
+	rootStartToken string,
+	ownerOpID string,
+	tracked bool,
+	isProtectedResident func(pid int, opID string, ancestorPIDs []int) bool,
+) bool {
+	// An untracked, non-resident standalone helper (e.g. process.Run executing
+	// /bin/sh -c 'sleep ...' on macOS where SIP strips kern.procargs2 envp)
+	// cannot host sibling operations; a direct PPID descendant of its live
+	// birth-verified root process is proven to belong to this helper launch.
+	if tracked || ownerOpID != "" || rootPID <= 1 || rootStartToken == "" {
+		return false
+	}
+	if isProtectedResident != nil && isProtectedResident(rootPID, "", nil) {
+		return false
+	}
+	for _, anc := range ancInfos {
+		if isVerifiedRootProcess(anc, rootPID, rootStartToken) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasProvenOwnerIdentity(
+	p lineageProcessInfo,
+	ancInfos []lineageProcessInfo,
+	rootPID int,
+	rootStartToken string,
+	ownerOpID string,
+	targetInstance string,
+	targetPID int,
+	tracked bool,
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+	isProtectedResident func(pid int, opID string, ancestorPIDs []int) bool,
+) bool {
+	if isVerifiedRootProcess(p, rootPID, rootStartToken) {
+		return true
+	}
+	if hasMatchingOwnerRegistryEntry(p.PID, p.StartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex) {
+		return true
+	}
+	if tracked && ownerOpID != "" && p.envKnown() && p.isManaged() &&
+		p.envValue(EnvOperationID) == ownerOpID &&
+		!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
+		return true
+	}
+	if hasVerifiedUntrackedHelperRootAncestor(ancInfos, rootPID, rootStartToken, ownerOpID, tracked, isProtectedResident) {
+		return true
+	}
+	return false
+}
+
+func isRootStatusReusedOrUnverified(rootPID int, rootStartToken string, byPID map[int]lineageProcessInfo) (reused, notLiveVerified bool) {
+	if rootPID <= 1 {
+		return false, false
+	}
+	rootProc, exists := byPID[rootPID]
+	if exists && !isVerifiedRootProcess(rootProc, rootPID, rootStartToken) {
+		return true, true
+	}
+	if rootStartToken == "" || !exists || !isVerifiedRootProcess(rootProc, rootPID, rootStartToken) {
+		return false, true
+	}
+	return false, false
+}
+
 func isProcessProtectedFromGroupOwner(
 	p lineageProcessInfo,
 	ancInfos []lineageProcessInfo,
 	ancPIDs []int,
 	rootPID int,
 	rootStartToken string,
+	rootReused bool,
+	rootNotLiveVerified bool,
 	selfPID int,
 	selfAncestors map[int]bool,
 	ownerOpID string,
@@ -228,11 +336,24 @@ func isProcessProtectedFromGroupOwner(
 	if p.PID <= 1 || p.PID == selfPID || selfAncestors[p.PID] || p.isDaemonBinary() {
 		return true
 	}
-	// If this process holds the launch's rootPID, it MUST match the immutable
-	// pinned birth StartToken captured at Start(); missing or mismatched token
-	// means rootPID was reused (or exited) and MUST NEVER be signaled or exempt.
+	// If this process (or any ancestor) holds the launch's rootPID, it MUST
+	// match the immutable pinned birth StartToken captured at Start(); missing
+	// or mismatched token means rootPID was reused (or exited) and neither
+	// rootPID nor any descendant spawned under the reused root may be signaled.
 	if rootPID > 1 && p.PID == rootPID && !isVerifiedRootProcess(p, rootPID, rootStartToken) {
 		return true
+	}
+	for _, anc := range ancInfos {
+		if rootPID > 1 && anc.PID == rootPID && !isVerifiedRootProcess(anc, rootPID, rootStartToken) {
+			return true
+		}
+	}
+	if rootPID > 1 && rootStartToken == "" {
+		for _, ancPID := range ancPIDs {
+			if ancPID == rootPID {
+				return true
+			}
+		}
 	}
 	if tracked {
 		if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) ||
@@ -290,7 +411,62 @@ func isProcessProtectedFromGroupOwner(
 			}
 		}
 	}
+	provenOwner := hasProvenOwnerIdentity(p, ancInfos, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex, isProtectedResident)
+	// Fail closed when environment read failed/truncated: never pretend an
+	// unreadable environment is a verified untagged process. Only a pinned
+	// birth-verified root or verified (PID, StartToken) registry entry for
+	// this owner may bypass unknown-environment protection.
+	if !p.envKnown() && !provenOwner {
+		return true
+	}
+	// Fail closed when rootPID was reused (or exited/unverified on a tracked
+	// operation): refuse to expand through the process group to unproven
+	// members such as children spawned by a reused rootPID. Only previously
+	// proven orphans of this operation remain eligible.
+	if (rootReused || (tracked && ownerOpID != "" && rootNotLiveVerified)) && !provenOwner {
+		return true
+	}
 	return false
+}
+
+func inspectOwnedPIDContext(
+	pid int,
+	startToken string,
+	rootPID int,
+	rootStartToken string,
+	ops groupSignalOps,
+) (live lineageProcessInfo, selfAncestors map[int]bool, liveAncInfos []lineageProcessInfo, liveAncPIDs []int, liveRootReused bool, liveRootNotVerified bool, ok bool) {
+	live, liveOK := ops.inspectPID(pid)
+	if !liveProcessMatchesKillableIdentity(live, liveOK, pid, startToken) {
+		return lineageProcessInfo{}, nil, nil, nil, false, false, false
+	}
+	if live.PID <= 1 || live.PID == ops.selfPID {
+		return lineageProcessInfo{}, nil, nil, nil, false, false, false
+	}
+	if rootPID > 1 && live.PID == rootPID && !isVerifiedRootProcess(live, rootPID, rootStartToken) {
+		return lineageProcessInfo{}, nil, nil, nil, false, false, false
+	}
+	selfAncestors = walkLiveSelfAncestors(ops.selfPID, ops.inspectPID)
+	if selfAncestors[live.PID] {
+		return lineageProcessInfo{}, nil, nil, nil, false, false, false
+	}
+	liveAncInfos, liveAncPIDs = walkLiveLineageAncestors(live, ops.inspectPID)
+	if rootPID > 1 {
+		var rootProc lineageProcessInfo
+		var rootExists bool
+		if live.PID == rootPID {
+			rootProc, rootExists = live, true
+		} else {
+			rootProc, rootExists = ops.inspectPID(rootPID)
+		}
+		if rootExists && !isVerifiedRootProcess(rootProc, rootPID, rootStartToken) {
+			liveRootReused = true
+			liveRootNotVerified = true
+		} else if rootStartToken == "" || !rootExists || !isVerifiedRootProcess(rootProc, rootPID, rootStartToken) {
+			liveRootNotVerified = true
+		}
+	}
+	return live, selfAncestors, liveAncInfos, liveAncPIDs, liveRootReused, liveRootNotVerified, true
 }
 
 func makeOwnedPIDRevalidator(
@@ -305,21 +481,10 @@ func makeOwnedPIDRevalidator(
 	ops groupSignalOps,
 ) func() bool {
 	return func() bool {
-		live, ok := ops.inspectPID(pid)
-		if !liveProcessMatchesKillableIdentity(live, ok, pid, startToken) {
+		live, selfAncestors, liveAncInfos, liveAncPIDs, liveRootReused, liveRootNotVerified, ok := inspectOwnedPIDContext(pid, startToken, rootPID, rootStartToken, ops)
+		if !ok {
 			return false
 		}
-		if live.PID <= 1 || live.PID == ops.selfPID {
-			return false
-		}
-		if rootPID > 1 && live.PID == rootPID && !isVerifiedRootProcess(live, rootPID, rootStartToken) {
-			return false
-		}
-		selfAncestors := walkLiveSelfAncestors(ops.selfPID, ops.inspectPID)
-		if selfAncestors[live.PID] {
-			return false
-		}
-		liveAncInfos, liveAncPIDs := walkLiveLineageAncestors(live, ops.inspectPID)
 		// Read registry and live activeOps atomically inside lineageRegistry.mu
 		// so another operation cannot activate and claim this PID between reads.
 		freshReg, freshActive := ops.snapshotRegistryAndActiveOps()
@@ -330,6 +495,8 @@ func makeOwnedPIDRevalidator(
 			liveAncPIDs,
 			rootPID,
 			rootStartToken,
+			liveRootReused,
+			liveRootNotVerified,
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
@@ -341,6 +508,75 @@ func makeOwnedPIDRevalidator(
 			ops.isProtectedResident,
 		)
 	}
+}
+
+func signalOwnedPID(
+	pid int,
+	startToken string,
+	sig syscall.Signal,
+	rootPID int,
+	rootStartToken string,
+	ownerOpID string,
+	targetInstance string,
+	targetPID int,
+	tracked bool,
+	ops groupSignalOps,
+) bool {
+	if ops.signalProc != nil {
+		revalidate := makeOwnedPIDRevalidator(pid, startToken, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
+		return ops.signalProc(pid, startToken, sig, revalidate)
+	}
+	// Perform all slow OS inspection outside lineageRegistry.mu, then execute
+	// the final registry+activeOps ownership check AND the non-blocking signal
+	// syscall inside the exact same lineageRegistry.mu critical section.
+	live, selfAncestors, liveAncInfos, liveAncPIDs, liveRootReused, liveRootNotVerified, ok := inspectOwnedPIDContext(pid, startToken, rootPID, rootStartToken, ops)
+	if !ok {
+		return false
+	}
+	runCritical := func(send func() bool) bool {
+		sent := false
+		ops.withRegistryLock(func(freshReg []TrackedLineageEntry, freshActive map[string]bool) {
+			freshRegIndex := indexRegistryEntriesByIdentity(freshReg)
+			if isProcessProtectedFromGroupOwner(
+				live,
+				liveAncInfos,
+				liveAncPIDs,
+				rootPID,
+				rootStartToken,
+				liveRootReused,
+				liveRootNotVerified,
+				ops.selfPID,
+				selfAncestors,
+				ownerOpID,
+				targetInstance,
+				targetPID,
+				tracked,
+				freshActive,
+				freshRegIndex,
+				ops.isProtectedResident,
+			) {
+				return
+			}
+			sent = send()
+		})
+		return sent
+	}
+	if ops.killPID != nil {
+		return runCritical(func() bool {
+			return ops.killPID(pid, sig) == nil
+		})
+	}
+	signalAtomic := ops.signalAtomic
+	if signalAtomic == nil {
+		signalAtomic = signalVerifiedLineageProcessAtomic
+	}
+	return signalAtomic(pid, startToken, sig, runCritical)
+}
+
+type pgidMemberSnapshot struct {
+	proc     lineageProcessInfo
+	ancInfos []lineageProcessInfo
+	ancPIDs  []int
 }
 
 func signalOwnedGroupWith(
@@ -377,27 +613,45 @@ func signalOwnedGroupWith(
 		byPID[p.PID] = p
 	}
 	selfAncestors := buildAncestors(ops.selfPID, byPID)
-	// Read lineage registry and live activeOps atomically inside lineageRegistry.mu.
+	rootReused, rootNotLiveVerified := isRootStatusReusedOrUnverified(rootPID, rootStartToken, byPID)
+
+	// Read lineage registry and live activeOps atomically inside lineageRegistry.mu
+	// for the pre-check phase. Slow OS probes stay outside the mutex.
 	regEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 	regIndex := indexRegistryEntriesByIdentity(regEntries)
 
-	// Fail closed: any incomplete process-table enumeration forbids -pgid
-	// group signaling because an omitted process could belong to another active
-	// operation or live resident in the same PGID.
-	hasProtected := snapResult.incomplete || pgid == ops.selfPID || pgid == syscall.Getpgrp()
+	// Fail closed: any incomplete process-table enumeration or reused rootPID
+	// forbids -pgid group signaling because an omitted or reused process could
+	// belong to another active operation, live resident, or unrelated tree.
+	hasProtected := snapResult.incomplete || pgid == ops.selfPID || pgid == syscall.Getpgrp() || rootReused
+	var pgidMembers []pgidMemberSnapshot
 	var eligible []lineageProcessInfo
 	for _, p := range snapshot {
 		if p.PGID != pgid {
 			continue
 		}
 		ancInfos := collectAncestorInfos(p.PID, byPID)
+		if !p.envKnown() && !hasProvenOwnerIdentity(p, ancInfos, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex, ops.isProtectedResident) {
+			if live, ok := ops.inspectPID(p.PID); ok && live.StartToken == p.StartToken && live.envKnown() {
+				p = live
+				byPID[p.PID] = live
+				ancInfos = collectAncestorInfos(p.PID, byPID)
+			}
+		}
 		ancPIDs := collectAncestorsSlice(p.PID, byPID)
+		pgidMembers = append(pgidMembers, pgidMemberSnapshot{
+			proc:     p,
+			ancInfos: ancInfos,
+			ancPIDs:  ancPIDs,
+		})
 		if isProcessProtectedFromGroupOwner(
 			p,
 			ancInfos,
 			ancPIDs,
 			rootPID,
 			rootStartToken,
+			rootReused,
+			rootNotLiveVerified,
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
@@ -417,33 +671,39 @@ func signalOwnedGroupWith(
 	// Guard against a single-scan miss of an active sibling op registered in pgid.
 	// Fail closed: if an active sibling entry is missing from snapshot and
 	// inspectPID fails, ONLY an explicit ProbeExited proves it is not in pgid.
+	confirmedNotInPGID := make(map[lineageTargetKey]bool)
 	if !hasProtected && len(activeOps) > 0 {
 		for _, entry := range regEntries {
 			if entry.OperationID == "" || entry.OperationID == ownerOpID || !activeOps[entry.OperationID] {
 				continue
 			}
+			key := lineageTargetKey{pid: entry.PID, startToken: entry.StartToken}
 			if p, seen := byPID[entry.PID]; seen {
-				if p.StartToken == entry.StartToken && p.PGID == pgid {
+				if (p.StartToken == "" || p.StartToken == entry.StartToken) && p.PGID == pgid {
 					hasProtected = true
 					break
 				}
+				confirmedNotInPGID[key] = true
 				continue
 			}
 			if live, ok := ops.inspectPID(entry.PID); ok {
-				if live.StartToken == entry.StartToken && live.PGID == pgid {
+				if (live.StartToken == "" || live.StartToken == entry.StartToken) && live.PGID == pgid {
 					hasProtected = true
 					break
 				}
+				confirmedNotInPGID[key] = true
 				continue
 			}
 			if ops.probe(entry.PID, entry.StartToken) != ProbeExited {
 				hasProtected = true
 				break
 			}
+			confirmedNotInPGID[key] = true
 		}
 	}
 
 	// Guard against a single-scan miss of any live provider resident process.
+	confirmedResidentNotInPGID := make(map[int]bool)
 	if !hasProtected && ops.liveResidentPIDs != nil {
 		for _, resPID := range ops.liveResidentPIDs() {
 			if resPID <= 1 {
@@ -458,27 +718,103 @@ func signalOwnedGroupWith(
 				break
 			}
 			if isVerifiedRootProcess(live, rootPID, rootStartToken) {
+				confirmedResidentNotInPGID[resPID] = true
 				continue
 			}
 			if live.PGID == pgid {
 				hasProtected = true
 				break
 			}
+			confirmedResidentNotInPGID[resPID] = true
 		}
 	}
 
+	// Atomic critical section for whole-group -pgid delivery: re-verify live
+	// lineage registry entries + live active operations AND execute the
+	// non-blocking killGroup(-pgid, sig) under the SAME lineageRegistry.mu hold
+	// so no concurrent operation B can activate and claim a PGID member between
+	// verification and signal delivery.
 	if !hasProtected {
-		return ops.killGroup(pgid, sig)
+		var groupKillErr error
+		groupKillSent := false
+		ops.withRegistryLock(func(freshReg []TrackedLineageEntry, freshActive map[string]bool) {
+			freshRegIndex := indexRegistryEntriesByIdentity(freshReg)
+			finalProtected := false
+			for _, m := range pgidMembers {
+				if isProcessProtectedFromGroupOwner(
+					m.proc,
+					m.ancInfos,
+					m.ancPIDs,
+					rootPID,
+					rootStartToken,
+					rootReused,
+					rootNotLiveVerified,
+					ops.selfPID,
+					selfAncestors,
+					ownerOpID,
+					targetInstance,
+					targetPID,
+					tracked,
+					freshActive,
+					freshRegIndex,
+					ops.isProtectedResident,
+				) {
+					finalProtected = true
+					break
+				}
+			}
+			if !finalProtected && len(freshActive) > 0 {
+				for _, entry := range freshReg {
+					if entry.OperationID == "" || entry.OperationID == ownerOpID || !freshActive[entry.OperationID] {
+						continue
+					}
+					if p, seen := byPID[entry.PID]; seen {
+						if (p.StartToken == "" || p.StartToken == entry.StartToken) && p.PGID == pgid {
+							finalProtected = true
+							break
+						}
+						continue
+					}
+					key := lineageTargetKey{pid: entry.PID, startToken: entry.StartToken}
+					if !confirmedNotInPGID[key] {
+						// A new active sibling op entry appeared after our pre-lock scan.
+						finalProtected = true
+						break
+					}
+				}
+			}
+			if !finalProtected && ops.liveResidentPIDs != nil {
+				for _, resPID := range ops.liveResidentPIDs() {
+					if resPID <= 1 {
+						continue
+					}
+					if _, seen := byPID[resPID]; seen {
+						continue
+					}
+					if !confirmedResidentNotInPGID[resPID] {
+						// A new live resident appeared after our pre-lock scan.
+						finalProtected = true
+						break
+					}
+				}
+			}
+			if !finalProtected {
+				groupKillErr = ops.killGroup(pgid, sig)
+				groupKillSent = true
+			}
+		})
+		if groupKillSent {
+			return groupKillErr
+		}
 	}
 
 	// Shared or unverified PGID: strictly forbid -pgid group signaling and
-	// deliver signals per-PID with live pre-signal revalidation.
+	// deliver signals per-PID with atomic pre-signal revalidation + kill.
 	for _, p := range eligible {
 		if p.StartToken == "" {
 			continue
 		}
-		revalidate := makeOwnedPIDRevalidator(p.PID, p.StartToken, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
-		ops.signalProc(p.PID, p.StartToken, sig, revalidate)
+		signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
 	}
 	return nil
 }
@@ -528,8 +864,7 @@ func signalUnverifiedGroupPerPID(
 		if live.PGID != pgid {
 			continue
 		}
-		revalidate := makeOwnedPIDRevalidator(live.PID, expectedStartToken, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
-		ops.signalProc(live.PID, expectedStartToken, sig, revalidate)
+		signalOwnedPID(live.PID, expectedStartToken, sig, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
 	}
 }
 
@@ -572,6 +907,7 @@ func isOwnedGroupEmptyWith(
 	}
 	ownerOpID := tags.OperationID
 	selfAncestors := buildAncestors(ops.selfPID, byPID)
+	rootReused, rootNotLiveVerified := isRootStatusReusedOrUnverified(rootPID, rootStartToken, byPID)
 	regEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 	regIndex := indexRegistryEntriesByIdentity(regEntries)
 
@@ -583,12 +919,40 @@ func isOwnedGroupEmptyWith(
 		sawMember = true
 		ancInfos := collectAncestorInfos(p.PID, byPID)
 		ancPIDs := collectAncestorsSlice(p.PID, byPID)
+		// If environment could not be read and this member is neither proven
+		// owned by this launch nor proven to belong to a reused root / foreign
+		// owner / resident, fail closed so WaitEmpty never falsely confirms
+		// cleanup while an identity-unknown process remains in pgid.
+		if !p.envKnown() && !hasProvenOwnerIdentity(p, ancInfos, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex, ops.isProtectedResident) {
+			if !rootReused && !isProcessProtectedFromGroupOwner(
+				lineageProcessInfo{PID: p.PID, PPID: p.PPID, PGID: p.PGID, UID: p.UID, StartToken: p.StartToken, Name: p.Name, ExecPath: p.ExecPath, Args: p.Args, Env: p.Env, CWD: p.CWD},
+				ancInfos,
+				ancPIDs,
+				rootPID,
+				rootStartToken,
+				false,
+				false,
+				ops.selfPID,
+				selfAncestors,
+				ownerOpID,
+				targetInstance,
+				targetPID,
+				tracked,
+				activeOps,
+				regIndex,
+				ops.isProtectedResident,
+			) {
+				return false, nil
+			}
+		}
 		if !isProcessProtectedFromGroupOwner(
 			p,
 			ancInfos,
 			ancPIDs,
 			rootPID,
 			rootStartToken,
+			rootReused,
+			rootNotLiveVerified,
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
@@ -616,6 +980,8 @@ func isOwnedGroupEmptyWith(
 				collectAncestorsSlice(rootPID, byPID),
 				rootPID,
 				rootStartToken,
+				rootReused,
+				rootNotLiveVerified,
 				ops.selfPID,
 				selfAncestors,
 				ownerOpID,

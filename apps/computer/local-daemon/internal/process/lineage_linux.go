@@ -83,8 +83,12 @@ func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 		if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil && len(cmdline) > 0 {
 			info.Args = parseNulSeparated(cmdline)
 		}
-		if envBytes, err := os.ReadFile(filepath.Join(procDir, "environ")); err == nil && len(envBytes) > 0 {
-			info.Env = parseLinuxEnviron(envBytes)
+		if envBytes, envErr := os.ReadFile(filepath.Join(procDir, "environ")); envErr != nil || len(envBytes) == 0 {
+			info.EnvReadFailed = true
+		} else {
+			env, envOK := parseLinuxEnviron(envBytes)
+			info.Env = env
+			info.EnvReadFailed = !envOK
 		}
 		out = append(out, info)
 	}
@@ -124,7 +128,10 @@ func parseNulSeparated(raw []byte) []string {
 	return out
 }
 
-func parseLinuxEnviron(raw []byte) map[string]string {
+func parseLinuxEnviron(raw []byte) (map[string]string, bool) {
+	if len(raw) == 0 || raw[len(raw)-1] != 0 {
+		return nil, false
+	}
 	var env map[string]string
 	for _, entry := range bytes.Split(raw, []byte{0}) {
 		if len(entry) == 0 {
@@ -139,7 +146,7 @@ func parseLinuxEnviron(raw []byte) map[string]string {
 		}
 		env[strings.ToUpper(k)] = v
 	}
-	return env
+	return env, true
 }
 
 func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
@@ -180,8 +187,12 @@ func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
 	if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil && len(cmdline) > 0 {
 		info.Args = parseNulSeparated(cmdline)
 	}
-	if envBytes, err := os.ReadFile(filepath.Join(procDir, "environ")); err == nil && len(envBytes) > 0 {
-		info.Env = parseLinuxEnviron(envBytes)
+	if envBytes, envErr := os.ReadFile(filepath.Join(procDir, "environ")); envErr != nil || len(envBytes) == 0 {
+		info.EnvReadFailed = true
+	} else {
+		env, envOK := parseLinuxEnviron(envBytes)
+		info.Env = env
+		info.EnvReadFailed = !envOK
 	}
 	return info, true
 }
@@ -254,11 +265,11 @@ func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	return ok && startToken == expectedStartToken
 }
 
-func signalVerifiedLineageProcess(
+func signalVerifiedLineageProcessAtomic(
 	pid int,
 	expectedStartToken string,
 	sig syscall.Signal,
-	revalidate func() bool,
+	runCritical func(send func() bool) bool,
 ) bool {
 	if pid <= 1 || expectedStartToken == "" {
 		return false
@@ -271,15 +282,18 @@ func signalVerifiedLineageProcess(
 		if !verifyProcessIdentity(pid, expectedStartToken) {
 			return false
 		}
-		if revalidate != nil && !revalidate() {
-			return false
+		send := func() bool {
+			// Confirm pidfd still references a live task after reading /proc/<pid>
+			// so a reaped-and-reused PID cannot slip past the handle check.
+			if unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
+				return false
+			}
+			return unix.PidfdSendSignal(pidfd, sig, nil, 0) == nil
 		}
-		// Confirm pidfd still references a live task after reading /proc/<pid>
-		// so a reaped-and-reused PID cannot slip past the handle check.
-		if unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
-			return false
+		if runCritical != nil {
+			return runCritical(send)
 		}
-		return unix.PidfdSendSignal(pidfd, sig, nil, 0) == nil
+		return send()
 	}
 	if errors.Is(openErr, unix.ESRCH) {
 		return false
@@ -288,10 +302,13 @@ func signalVerifiedLineageProcess(
 		if !verifyProcessIdentity(pid, expectedStartToken) {
 			return false
 		}
-		if revalidate != nil && !revalidate() {
-			return false
+		send := func() bool {
+			return syscall.Kill(pid, sig) == nil
 		}
-		return syscall.Kill(pid, sig) == nil
+		if runCritical != nil {
+			return runCritical(send)
+		}
+		return send()
 	}
 	return false
 }

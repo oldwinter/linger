@@ -80,6 +80,20 @@ func liveProcessMatchesKillableIdentity(live lineageProcessInfo, ok bool, pid in
 	return ok && live.PID == pid && live.StartToken == startToken && !live.isDaemonBinary()
 }
 
+func signalVerifiedLineageProcess(
+	pid int,
+	expectedStartToken string,
+	sig syscall.Signal,
+	revalidate func() bool,
+) bool {
+	return signalVerifiedLineageProcessAtomic(pid, expectedStartToken, sig, func(send func() bool) bool {
+		if revalidate != nil && !revalidate() {
+			return false
+		}
+		return send()
+	})
+}
+
 // IsProcessGoneErr reports whether err indicates a target PID no longer exists
 // in procfs or the kernel process table.
 func IsProcessGoneErr(err error) bool {

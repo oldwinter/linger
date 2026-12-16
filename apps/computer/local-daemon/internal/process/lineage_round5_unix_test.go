@@ -66,7 +66,7 @@ func TestLineageSnapshotAndRecordBatchProtectUntaggedActiveOpB(t *testing.T) {
 
 	// Operation A runs ancestor descendant snapshot: it MUST NOT overwrite op-B's
 	// ownership of PID 610 or absorb PID 611 / 612 / 620.
-	snapshotLineageDescendantsFromSnapshot(601, LineageTags{
+	snapshotLineageDescendantsFromSnapshot(601, tokenA, LineageTags{
 		DaemonInstance: instID,
 		DaemonPID:      selfPID,
 		OperationID:    opA,

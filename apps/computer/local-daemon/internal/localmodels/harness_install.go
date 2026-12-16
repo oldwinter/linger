@@ -346,7 +346,7 @@ func (t Tool) runHarnessApply(
 		}
 	}
 
-	waitErr := cmd.Wait()
+	waitErr := process.Wait(cmd)
 	stderrBytes := <-stderrDone
 	if waitErr != nil {
 		if ctx.Err() != nil {

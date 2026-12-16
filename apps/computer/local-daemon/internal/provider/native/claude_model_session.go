@@ -444,7 +444,7 @@ func startClaudeModelProcess(inv Invocation, dir string, logger *slog.Logger, ar
 		cancel:      cancel,
 	}
 	go func() {
-		waitErr := cmd.Wait()
+		waitErr := process.Wait(cmd)
 		p.waitMu.Lock()
 		p.waitErr = waitErr
 		p.waitMu.Unlock()

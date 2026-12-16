@@ -58,6 +58,7 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		err = cmd.Start()
 	}
 	var trackedPID int
+	var trackedToken string
 	var trackedTags LineageTags
 	if err == nil {
 		err = lease.resource.attach(cmd)
@@ -69,24 +70,52 @@ func start(cmd *exec.Cmd, options runOptions) error {
 				lease.lineageTracked = true
 				lease.lineageTags = tags
 				trackedPID = cmd.Process.Pid
+				trackedToken = lease.lineageRootToken
 				trackedTags = tags
 			}
 		}
 	}
 	lease.mu.Unlock()
 	if trackedPID > 1 {
-		trackLineageProcessPlatform(trackedPID, trackedTags)
+		trackLineageProcessPlatform(trackedPID, trackedToken, trackedTags)
 	}
 	if err != nil {
 		// Wait must run outside the lock: it may wait for a concurrent Cancel.
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			_ = Wait(cmd)
 		}
 		Release(cmd)
 		return fmt.Errorf("start owned command: %w", err)
 	}
 	return nil
+}
+
+// MarkRootExited records that cmd's root process has been reaped so its
+// numeric PID may now be reused by the OS and must never again be trusted as
+// this launch's birth-verified root process.
+func MarkRootExited(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if v, ok := launches.Load(cmd); ok {
+		lease := v.(*ownership)
+		lease.mu.Lock()
+		lease.rootExited = true
+		lease.mu.Unlock()
+	}
+}
+
+// Wait waits for an owned command started via Start or StartDirectChild and
+// immediately invalidates its pinned root birth identity on exit so subsequent
+// Signal or WaitEmpty calls never treat a recycled PID as the original root.
+func Wait(cmd *exec.Cmd) error {
+	if cmd == nil {
+		return os.ErrProcessDone
+	}
+	err := cmd.Wait()
+	MarkRootExited(cmd)
+	return err
 }
 
 func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
@@ -110,10 +139,11 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 	lease.mu.Unlock()
 	if tracked && (signal == syscall.SIGTERM || signal == syscall.SIGKILL) {
 		snapshotRootPID := rootPID
-		if rootToken == "" {
+		snapshotRootToken := rootToken
+		if snapshotRootToken == "" {
 			snapshotRootPID = 0
 		}
-		snapshotLineageDescendantsPlatform(snapshotRootPID, tags)
+		snapshotLineageDescendantsPlatform(snapshotRootPID, snapshotRootToken, tags)
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
@@ -201,14 +231,7 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	defer Release(cmd)
 	finished := make(chan error, 1)
 	go func() {
-		waitErr := cmd.Wait()
-		if v, ok := launches.Load(cmd); ok {
-			lease := v.(*ownership)
-			lease.mu.Lock()
-			lease.rootExited = true
-			lease.mu.Unlock()
-		}
-		finished <- waitErr
+		finished <- Wait(cmd)
 	}()
 	var result error
 	select {

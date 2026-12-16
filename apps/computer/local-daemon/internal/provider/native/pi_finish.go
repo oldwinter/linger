@@ -144,7 +144,7 @@ func (t *piTurn) startup(prompt string) error {
 	if !t.reused && !t.oneShot {
 		ctx, cancel := context.WithTimeout(t.runCtx, piStartupBudget)
 		defer cancel()
-		state, err := t.proc.sessionState(ctx)
+		state, err := t.proc.sessionStateForModel(ctx, t.requestedModel)
 		if err != nil {
 			return err
 		}

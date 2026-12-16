@@ -302,7 +302,7 @@ func executeClause(
 
 	waitDone := make(chan error, 1)
 	go func() {
-		waitDone <- cmd.Wait()
+		waitDone <- process.Wait(cmd)
 	}()
 
 	var waitErr error

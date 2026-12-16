@@ -154,7 +154,7 @@ func (p *claudeProcess) startOwned(cmd *exec.Cmd) {
 		close(p.stderrDone)
 	}()
 	go func() {
-		err := cmd.Wait()
+		err := process.Wait(cmd)
 		p.mu.Lock()
 		p.waitErr, p.state = err, cmd.ProcessState
 		p.mu.Unlock()

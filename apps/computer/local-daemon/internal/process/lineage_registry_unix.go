@@ -417,12 +417,13 @@ func ancestorRegistryKeys(ancestors []lineageProcessInfo) []string {
 	return keys
 }
 
-func trackLineageProcessPlatform(pid int, tags LineageTags) {
-	trackLineageProcessIntoStore(pid, tags, inspectLiveLineageProcess, lineageRegistry)
+func trackLineageProcessPlatform(pid int, expectedStartToken string, tags LineageTags) {
+	trackLineageProcessIntoStore(pid, expectedStartToken, tags, inspectLiveLineageProcess, lineageRegistry)
 }
 
 func trackLineageProcessIntoStore(
 	pid int,
+	expectedStartToken string,
 	tags LineageTags,
 	inspectFn func(int) (lineageProcessInfo, bool),
 	store *lineageRegistryStore,
@@ -438,6 +439,9 @@ func trackLineageProcessIntoStore(
 	}
 	liveProc, ok := inspectFn(pid)
 	if !ok || liveProc.StartToken == "" {
+		return
+	}
+	if expectedStartToken != "" && liveProc.StartToken != expectedStartToken {
 		return
 	}
 	if processOwnedByDifferentOrMissingDaemon(liveProc, tags.DaemonInstance, tags.DaemonPID) {
@@ -477,7 +481,10 @@ func trackLineageProcessIntoStore(
 	}})
 }
 
-func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
+func snapshotLineageDescendantsPlatform(rootPID int, rootStartToken string, tags LineageTags) {
+	if rootStartToken == "" {
+		rootPID = 0
+	}
 	if rootPID <= 1 && tags.OperationID == "" {
 		return
 	}
@@ -485,7 +492,7 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 	if err != nil || len(snapshot) == 0 {
 		return
 	}
-	snapshotLineageDescendantsFromSnapshot(rootPID, tags, os.Getpid(), snapshot, lineageRegistry)
+	snapshotLineageDescendantsFromSnapshot(rootPID, rootStartToken, tags, os.Getpid(), snapshot, lineageRegistry)
 }
 
 func registryEntriesAsTracked(entries []lineageRegistryEntry) []TrackedLineageEntry {
@@ -540,6 +547,7 @@ func hasForeignRegistryDaemon(
 
 func snapshotLineageDescendantsFromSnapshot(
 	rootPID int,
+	rootStartToken string,
 	tags LineageTags,
 	selfPID int,
 	snapshot []lineageProcessInfo,
@@ -638,8 +646,16 @@ func snapshotLineageDescendantsFromSnapshot(
 		}
 		return false
 	}
-	if rootPID > 1 {
-		if p, ok := byPID[rootPID]; ok && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() && !isForeignOrOtherOp(p) {
+	// Never seed or expand through an exited or reused rootPID: rootPID is
+	// trusted ONLY when rootStartToken is non-empty and matches the live
+	// process's immutable birth StartToken.
+	isUnverifiedRoot := func(p lineageProcessInfo) bool {
+		return rootPID > 1 && p.PID == rootPID && !isVerifiedRootProcess(p, rootPID, rootStartToken)
+	}
+	if rootPID > 1 && rootStartToken != "" {
+		if p, ok := byPID[rootPID]; ok &&
+			isVerifiedRootProcess(p, rootPID, rootStartToken) &&
+			p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() && !isForeignOrOtherOp(p) {
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
 		}
 	}
@@ -677,17 +693,26 @@ func snapshotLineageDescendantsFromSnapshot(
 		return
 	}
 	// Expand descendants strictly within the target daemon and operation boundary:
-	// never absorb a child tagged with a foreign daemon, missing ownerPID, or
-	// another operation (via live env, lineage registry, ancestors, or PGID).
+	// never absorb a child tagged with a foreign daemon, missing ownerPID,
+	// another operation (via live env, lineage registry, ancestors, or PGID),
+	// or any descendant of an exited/reused rootPID.
 	allowChild := func(p lineageProcessInfo) bool {
-		return !isForeignOrOtherOp(p)
+		if isUnverifiedRoot(p) || isForeignOrOtherOp(p) {
+			return false
+		}
+		for _, anc := range collectAncestorInfos(p.PID, byPID) {
+			if isUnverifiedRoot(anc) {
+				return false
+			}
+		}
+		return true
 	}
 	expandDescendantsFiltered(snapshot, matched, selfPID, ancestors, allowChild)
 	now := time.Now().UTC()
 	batch := make([]lineageRegistryEntry, 0, len(matched))
 	for _, target := range matched {
 		p := target.info
-		if isForeignOrOtherOp(p) {
+		if isUnverifiedRoot(p) || isForeignOrOtherOp(p) {
 			continue
 		}
 		batch = append(batch, lineageRegistryEntry{
@@ -704,7 +729,7 @@ func snapshotLineageDescendantsFromSnapshot(
 }
 
 func snapshotOperationLineagePlatform(opID string) {
-	snapshotLineageDescendantsPlatform(0, LineageTags{
+	snapshotLineageDescendantsPlatform(0, "", LineageTags{
 		DaemonInstance: CurrentDaemonInstanceID(),
 		DaemonPID:      os.Getpid(),
 		OperationID:    opID,

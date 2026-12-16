@@ -115,16 +115,17 @@ type PiModelSessions struct {
 }
 
 type piModelSession struct {
-	opTemp        *localworkspace.OperationTemp
-	proc          *piProcess
-	model         string
-	localEngine   string
-	contextWindow int
-	maxTokens     int
-	turns         int
-	logger        *slog.Logger
-	abortOnce     sync.Once
-	stopOnce      sync.Once
+	opTemp         *localworkspace.OperationTemp
+	proc           *piProcess
+	requestedModel string
+	model          string
+	localEngine    string
+	contextWindow  int
+	maxTokens      int
+	turns          int
+	logger         *slog.Logger
+	abortOnce      sync.Once
+	stopOnce       sync.Once
 }
 
 func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
@@ -196,6 +197,7 @@ func (s *PiModelSessions) Run(
 ) (PiModelAnswer, error) {
 	sig := piModelSessionSignature(runtime, call)
 	cfg := s.poolConfig()
+	reused := true
 	entry, err := s.pool.acquire(
 		cfg,
 		call.Session,
@@ -204,6 +206,7 @@ func (s *PiModelSessions) Run(
 		runtime.Root,
 		runtime.Logger,
 		func() (*piModelSession, error) {
+			reused = false
 			return startPiModelSession(ctx, runtime, call)
 		},
 	)
@@ -212,7 +215,7 @@ func (s *PiModelSessions) Run(
 	}
 
 	sess := entry.session
-	answer, totalInput, cancelTriggered, err := sess.runTurn(ctx, call)
+	answer, totalInput, cancelTriggered, err := sess.runTurn(ctx, runtime.Model, reused, call)
 
 	shouldRetire := err != nil ||
 		cancelTriggered ||
@@ -331,11 +334,12 @@ func startPiModelSession(
 	proc.run()
 
 	sess := &piModelSession{
-		opTemp:      opTemp,
-		proc:        proc,
-		model:       strings.TrimSpace(runtime.Model),
-		localEngine: normalizePiLocalEngine(runtime.LocalEngine),
-		logger:      logger,
+		opTemp:         opTemp,
+		proc:           proc,
+		requestedModel: strings.TrimSpace(runtime.Model),
+		model:          strings.TrimSpace(runtime.Model),
+		localEngine:    normalizePiLocalEngine(runtime.LocalEngine),
+		logger:         logger,
 	}
 
 	watcher := watchSessionCancel(ctx, sess.stop)
@@ -358,11 +362,11 @@ func startPiModelSession(
 		return nil, ErrPiModelAuthenticationRequired
 	}
 	reported := piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
-	if !piModelMatchesRequested(runtime.Model, reported) {
+	if strings.TrimSpace(catalog.Model.ID) == "" || !piModelMatchesRequested(runtime.Model, reported) {
 		cancelProbe()
 		watcher.disarm()
 		sess.stop()
-		return nil, fmt.Errorf("Pi session resolved model %q does not match requested model %q", reported, strings.TrimSpace(runtime.Model))
+		return nil, fmt.Errorf("%w: Pi session resolved model %q does not match requested model %q", errPiModelMismatch, reported, strings.TrimSpace(runtime.Model))
 	}
 	if clamped, ok := piStateThinkingLevel(catalog, thinking); ok {
 		if _, err := proc.call(probeCtx, "set_thinking_level", map[string]any{"level": clamped}, nil); err != nil {
@@ -429,7 +433,41 @@ type piSessionTurnOutcome struct {
 	settled   bool
 }
 
-func (s *piModelSession) runTurn(ctx context.Context, call PiModelCall) (answer PiModelAnswer, totalInput int64, cancelTriggered bool, err error) {
+func (s *piModelSession) verifyLiveModel(ctx context.Context, requestedModel string) error {
+	target := strings.TrimSpace(requestedModel)
+	if target == "" {
+		target = s.requestedModel
+	}
+	probeCtx, cancelProbe := context.WithTimeout(ctx, piProbeBudget)
+	defer cancelProbe()
+	state, err := s.proc.call(probeCtx, "get_state", nil, nil)
+	var catalog piCatalogState
+	if err != nil || json.Unmarshal(state.Data, &catalog) != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return errors.New("Pi background model state could not be read")
+	}
+	if !IsManagedPiProvider(catalog.Model.Provider) {
+		return ErrPiModelAuthenticationRequired
+	}
+	reported := piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
+	if strings.TrimSpace(catalog.Model.ID) == "" || !piModelMatchesRequested(target, reported) {
+		return fmt.Errorf("%w: Pi session resolved model %q does not match requested model %q", errPiModelMismatch, reported, target)
+	}
+	if reported != "" {
+		s.model = reported
+	}
+	if window := piModelPositiveInt(catalog.Model.ContextWindow); window > 0 {
+		s.contextWindow = window
+	}
+	if maxTokens := piModelPositiveInt(catalog.Model.MaxTokens); maxTokens > 0 {
+		s.maxTokens = maxTokens
+	}
+	return nil
+}
+
+func (s *piModelSession) runTurn(ctx context.Context, requestedModel string, reused bool, call PiModelCall) (answer PiModelAnswer, totalInput int64, cancelTriggered bool, err error) {
 	if s.proc == nil || !s.proc.alive() {
 		return PiModelAnswer{Model: s.model}, 0, false, &PiModelFailureError{Message: "Pi session process is no longer running"}
 	}
@@ -442,6 +480,15 @@ func (s *piModelSession) runTurn(ctx context.Context, call PiModelCall) (answer 
 			cancelTriggered = true
 		}
 	}()
+
+	// Reused resident sessions MUST re-verify Pi's live model via get_state
+	// before every prompt so any in-process model drift fails closed and
+	// evicts the drifted session without ever dispatching a prompt.
+	if reused || s.turns > 0 {
+		if err := s.verifyLiveModel(runCtx, requestedModel); err != nil {
+			return PiModelAnswer{Model: s.model}, 0, watcher.disarm(), err
+		}
+	}
 
 	turn := newPiTurn(runCtx, cancel, s.proc, s.turns > 0, releaseFence{}, s.logger)
 	turn.strataPinActive = s.proc.strataPinActive

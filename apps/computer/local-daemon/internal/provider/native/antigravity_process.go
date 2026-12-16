@@ -150,7 +150,7 @@ func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFr
 	}
 	p.conn = newACPConn(stdinWrite, p.handleFrame)
 	go func() {
-		p.waitErr = cmd.Wait()
+		p.waitErr = process.Wait(cmd)
 		close(p.exited)
 	}()
 	go func() {

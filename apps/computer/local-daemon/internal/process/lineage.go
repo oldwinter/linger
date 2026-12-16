@@ -305,16 +305,21 @@ type ReapReport struct {
 }
 
 type lineageProcessInfo struct {
-	PID        int
-	PPID       int
-	PGID       int
-	UID        uint32
-	StartToken string
-	Name       string
-	ExecPath   string
-	Args       []string
-	Env        map[string]string
-	CWD        string
+	PID           int
+	PPID          int
+	PGID          int
+	UID           uint32
+	StartToken    string
+	Name          string
+	ExecPath      string
+	Args          []string
+	Env           map[string]string
+	EnvReadFailed bool
+	CWD           string
+}
+
+func (p lineageProcessInfo) envKnown() bool {
+	return !p.EnvReadFailed
 }
 
 type lineageSnapshotResult struct {
@@ -388,7 +393,7 @@ func TrackOperationProcess(opID string, pid int) {
 	if opID == "" || pid <= 1 {
 		return
 	}
-	trackLineageProcessPlatform(pid, LineageTags{
+	trackLineageProcessPlatform(pid, "", LineageTags{
 		DaemonInstance: CurrentDaemonInstanceID(),
 		DaemonPID:      os.Getpid(),
 		OperationID:    opID,

@@ -360,7 +360,7 @@ func startBrowserCaptureOAuth(
 	exitedCh := make(chan struct{})
 	var waitErr error
 	go func() {
-		waitErr = cmd.Wait()
+		waitErr = process.Wait(cmd)
 		close(exitedCh)
 	}()
 
@@ -687,7 +687,7 @@ func startAntigravityPTYOAuth(ctx context.Context, executable string, env map[st
 	exitedCh := make(chan struct{})
 	var waitErr error
 	go func() {
-		waitErr = cmd.Wait()
+		waitErr = process.Wait(cmd)
 		close(exitedCh)
 	}()
 
