@@ -32,6 +32,8 @@ import {
 } from "../../shared/point-chat.js";
 import { isValidGlobalAccelerator } from "../global-shortcut.js";
 import type { Module, ModuleContext } from "../modules.js";
+import { sanitizeExternalHttpUrl } from "../navigation.js";
+import { openWithXdg } from "../open-url.js";
 import { currentShellColors } from "../shell-theme.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import type { WindowManagerModule } from "../window-manager.js";
@@ -206,21 +208,11 @@ export async function openExternalPointChatUrl(
   rawUrl: string,
   airgapEnabled: boolean,
 ): Promise<boolean> {
-  let parsed: URL;
+  const href = sanitizeExternalHttpUrl(rawUrl);
+  if (!href || (airgapEnabled && !isAirgapPermittedUrl(href))) return false;
   try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    return false;
-  }
-  const href = parsed.toString();
-  if (airgapEnabled && !isAirgapPermittedUrl(href)) {
-    return false;
-  }
-  try {
-    await shell.openExternal(href);
+    if (process.platform === "linux") await openWithXdg(href);
+    else await shell.openExternal(href);
     return true;
   } catch {
     return false;
