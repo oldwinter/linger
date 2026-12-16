@@ -610,17 +610,6 @@ func (t *QuotaCooldownTracker) resolveObservedIdentityForExecutable(
 	return discHash, "", false, false, gen
 }
 
-func (t *QuotaCooldownTracker) adoptObservedIdentityForExecutableIfGeneration(
-	runtime, baseScope, executablePath, supersededDiscoveryHash, accountKeyHash, accountEmail string,
-	accountIdentityKnown bool,
-	expectedGeneration uint64,
-) bool {
-	return t.adoptObservedIdentityForExecutableWithWrapperIfGeneration(
-		runtime, baseScope, executablePath, supersededDiscoveryHash, accountKeyHash, accountEmail,
-		accountIdentityKnown, false, expectedGeneration,
-	)
-}
-
 func (t *QuotaCooldownTracker) adoptObservedIdentityForExecutableWithWrapperIfGeneration(
 	runtime, baseScope, executablePath, supersededDiscoveryHash, accountKeyHash, accountEmail string,
 	accountIdentityKnown, wrapper bool,
@@ -662,18 +651,6 @@ func (t *QuotaCooldownTracker) adoptObservedAndRecordIfGeneration(
 ) (entered bool, active QuotaCooldown, applied bool) {
 	return t.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
 		runtime, baseScope, "", supersededDiscoveryHash, accountKeyHash, accountEmail, accountIdentityKnown, false, scopeKey, event, expectedGeneration,
-	)
-}
-
-func (t *QuotaCooldownTracker) adoptObservedAndRecordForExecutableIfGeneration(
-	runtime, baseScope, executablePath, supersededDiscoveryHash, accountKeyHash, accountEmail string,
-	accountIdentityKnown bool,
-	scopeKey string,
-	event QuotaLimitEvent,
-	expectedGeneration uint64,
-) (entered bool, active QuotaCooldown, applied bool) {
-	return t.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
-		runtime, baseScope, executablePath, supersededDiscoveryHash, accountKeyHash, accountEmail, accountIdentityKnown, false, scopeKey, event, expectedGeneration,
 	)
 }
 

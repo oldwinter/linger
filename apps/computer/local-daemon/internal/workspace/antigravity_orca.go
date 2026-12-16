@@ -469,13 +469,6 @@ func isAntigravityHostUserHome(environment map[string]string) bool {
 	return cleanEnv == cleanHost
 }
 
-func probeAntigravityKeychainAndOrca(
-	environment map[string]string,
-) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, AntigravityPublicIdentity, antigravityOrcaIdentityStatus) {
-	meta, status, orcaID, orcaStatus, _ := probeAntigravityKeychainAndOrcaContextWithGen(context.Background(), environment)
-	return meta, status, orcaID, orcaStatus
-}
-
 func probeAntigravityKeychainAndOrcaContext(
 	ctx context.Context,
 	environment map[string]string,

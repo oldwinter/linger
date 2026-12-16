@@ -124,7 +124,7 @@ func isAntigravityScriptWrapperFile(path string) bool {
 	// Shebang scripts (`#!`) wrapping `agy` under the same basename are custom
 	// wrappers, whereas compiled native binaries (Mach-O, ELF, PE) are treated
 	// as official `agy` binaries.
-	return header[0] == '#' && header[1] == '!'
+	return strings.HasPrefix(string(header[:n]), "#!")
 }
 
 // AntigravityPublicIdentity holds strictly non-secret identity metadata
