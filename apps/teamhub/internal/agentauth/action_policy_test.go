@@ -16,8 +16,25 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 205 {
-		t.Fatalf("expected 205 actions (204 prior + 1 get_agent_skill_package) in policy table, got %d", len(all))
+	if len(all) != 211 {
+		t.Fatalf("expected 211 actions in policy table, got %d", len(all))
+	}
+	for _, tc := range []struct {
+		action      string
+		write, task bool
+	}{
+		{"check_web_site_authorization", false, true},
+		{"read_web_local_search", false, true},
+		{"request_web_site_authorization", true, true},
+		{"record_web_site_receipt", true, true},
+		{"record_web_search_notice", true, true},
+		{"update_web_local_search", true, false},
+	} {
+		policy, ok := LookupActionPolicy(tc.action)
+		if !ok || policy.ExternalNonOwnerAllowed || policy.ReadOnlySweepAllowed || !policy.GeneralAgentAllowed ||
+			policy.Stage1SensitiveWrite != tc.write || policy.TaskContextAllowed != tc.task {
+			t.Fatalf("unexpected %s policy: %+v", tc.action, policy)
+		}
 	}
 	if policy, ok := LookupActionPolicy("manage_event_listener_routine"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected manage_event_listener_routine policy: ok=%v policy=%+v", ok, policy)

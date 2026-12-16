@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -17,6 +19,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -68,39 +72,60 @@ type WebSiteAccessReceiptResult struct {
 // (eTLD+1) from an absolute http(s) URL or bare domain name. IP literals,
 // localhost, and bare intranet labels without a public suffix are rejected.
 func NormalizeSiteDomain(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 2048 || strings.ContainsAny(trimmed, "\r\n\x00") {
+	if !strings.Contains(raw, "://") {
+		if strings.ContainsAny(raw, "/?#@") {
+			return "", ErrInvalid
+		}
+		raw = "https://" + raw
+	}
+	return WebSiteURLDomain(raw)
+}
+
+// WebSiteURLDomain requires an absolute URL for both the authorization check
+// and the card, so a bare hostname cannot pass the check and fail in draft.
+func WebSiteURLDomain(raw string) (string, error) {
+	if len(raw) > 2048 || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
 		return "", ErrInvalid
 	}
-	host := trimmed
-	if strings.Contains(trimmed, "://") {
-		parsed, err := url.Parse(trimmed)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || strings.ContainsAny(parsed.Host, "[]%") || strings.HasSuffix(parsed.Host, ":") {
+		return "", ErrInvalid
+	}
+	if port := parsed.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 			return "", ErrInvalid
-		}
-		if parsed.User != nil {
-			return "", ErrInvalid
-		}
-		host = parsed.Hostname()
-	} else {
-		if strings.ContainsAny(trimmed, "/?#@") {
-			return "", ErrInvalid
-		}
-		if h, _, err := net.SplitHostPort(trimmed); err == nil {
-			host = h
 		}
 	}
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if host == "" || len(host) > 253 || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
-		net.ParseIP(host) != nil {
+	// Decision cards show the domain verbatim. Until they can distinguish
+	// internationalized names, deny both Unicode and encoded IDN labels.
+	host := strings.TrimSuffix(parsed.Hostname(), ".")
+	if strings.IndexFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) >= 0 {
+		return "", ErrInvalid
+	}
+	host = strings.ToLower(host)
+	if len(host) > 253 || netaddr.ValidatePublicHostSyntax(host) != nil || net.ParseIP(host) != nil {
+		return "", ErrInvalid
+	}
+	if ascii, err := idna.Lookup.ToASCII(host); err != nil || ascii != host {
+		return "", ErrInvalid
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "xn--") {
+			return "", ErrInvalid
+		}
+	}
+	// The PSL falls back to the last label for unknown intranet suffixes.
+	// Check only the TLD here so private suffixes such as github.io still work.
+	if _, icann := publicsuffix.PublicSuffix(labels[len(labels)-1]); !icann {
 		return "", ErrInvalid
 	}
 	domain, err := publicsuffix.EffectiveTLDPlusOne(host)
-	if err != nil || domain == "" || len(domain) > 253 {
+	if err != nil || netaddr.ValidatePublicHostSyntax(domain) != nil {
 		return "", ErrInvalid
 	}
-	return strings.ToLower(domain), nil
+	return domain, nil
 }
 
 func (command WebSiteAuthDecision) draft() (decisionDraft, error) {
@@ -112,12 +137,7 @@ func (command WebSiteAuthDecision) draft() (decisionDraft, error) {
 	if err != nil {
 		return decisionDraft{}, ErrInvalid
 	}
-	rawURL := strings.TrimSpace(command.URL)
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || len(rawURL) > 2048 {
-		return decisionDraft{}, ErrInvalid
-	}
-	urlDomain, err := NormalizeSiteDomain(rawURL)
+	urlDomain, err := WebSiteURLDomain(command.URL)
 	if err != nil || urlDomain != siteDomain {
 		return decisionDraft{}, ErrInvalid
 	}
@@ -125,7 +145,7 @@ func (command WebSiteAuthDecision) draft() (decisionDraft, error) {
 		kind:       DecisionKindWebSiteAuth,
 		text:       prompt,
 		request:    struct{}{},
-		view:       webSiteAuthView{Prompt: prompt, SiteDomain: siteDomain, URL: rawURL},
+		view:       webSiteAuthView{Prompt: prompt, SiteDomain: siteDomain, URL: command.URL},
 		lifetime:   webSiteAuthDecisionTTL,
 		connection: true,
 	}, nil
@@ -292,7 +312,7 @@ func (s *Service) RevokeWebSiteAuthorizationByAccount(ctx context.Context, accou
 // the same (room, agent, run, site) increment page_count and update the
 // existing room_notice row so a Run produces one clean receipt per site.
 func (s *Service) RecordWebSiteAccessReceipt(
-	ctx context.Context, tenantID, roomID, agentActorID, runKey, siteDomain string, increment int,
+	ctx context.Context, tenantID, roomID, humanActorID, agentActorID, runKey, siteDomain string, increment int,
 ) (WebSiteAccessReceiptResult, error) {
 	normalized, err := NormalizeSiteDomain(siteDomain)
 	if err != nil {
@@ -301,8 +321,11 @@ func (s *Service) RecordWebSiteAccessReceipt(
 	if increment < 1 || increment > 20 || strings.TrimSpace(roomID) == "" || strings.TrimSpace(agentActorID) == "" {
 		return WebSiteAccessReceiptResult{}, ErrInvalid
 	}
+	if strings.IndexFunc(runKey, unicode.IsControl) >= 0 || !utf8.ValidString(runKey) || utf8.RuneCountInString(runKey) > 128 {
+		return WebSiteAccessReceiptResult{}, ErrInvalid
+	}
 	runKey = strings.TrimSpace(runKey)
-	if runKey == "" || utf8.RuneCountInString(runKey) > 128 {
+	if runKey == "" {
 		runKey = "adhoc:" + idgen.New("receipt")
 	}
 
@@ -314,6 +337,20 @@ func (s *Service) RecordWebSiteAccessReceipt(
 
 	queries := store.New(tx)
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "web-site-receipt|"+roomID+"|"+agentActorID+"|"+runKey+"|"+normalized); err != nil {
+		return WebSiteAccessReceiptResult{}, err
+	}
+	// Hold the active grant through the notice write, including increments
+	// of existing receipts, so a concurrent revocation cannot race the check.
+	var grantID string
+	err = tx.QueryRow(ctx, `SELECT id FROM web_site_authorizations
+	WHERE tenant_id=$1 AND human_actor_id=$2 AND agent_actor_id=$3
+	  AND lower(site_domain)=lower($4) AND status='active'
+	  AND (expires_at IS NULL OR expires_at > clock_timestamp())
+	FOR SHARE`, tenantID, humanActorID, agentActorID, normalized).Scan(&grantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return WebSiteAccessReceiptResult{}, ErrForbidden
+	}
+	if err != nil {
 		return WebSiteAccessReceiptResult{}, err
 	}
 	author, err := queries.GetActor(ctx, store.GetActorParams{ID: agentActorID, TenantID: tenantID})

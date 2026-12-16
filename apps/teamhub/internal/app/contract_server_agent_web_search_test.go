@@ -1,10 +1,13 @@
 package app
 
 import (
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 )
 
@@ -83,5 +86,26 @@ func TestFenceWebPageWrapsMarkdownAndTitleWithRandomizedNonce(t *testing.T) {
 	}
 	if strings.Count(first.Title, "</untrusted_data>") != 1 {
 		t.Fatalf("unbalanced untrusted_data closing tag in title: %q", first.Title)
+	}
+}
+
+func TestWebSearchSettingsRequireEnterpriseAdminAndPolicy(t *testing.T) {
+	const tenant = "tenant_web_search"
+	app := &App{
+		cfg: config.Config{Enterprise: config.EnterpriseConfig{Mode: true}},
+		enterprise: newEnterpriseUnitTestService(t, tenant, ent.UpdateSecurityPolicyInput{
+			AllowWebSearch: false, MaxSessionTTLHours: 24, AuditRetentionDays: 365, DLPRedactSecrets: true,
+		}),
+	}
+	for _, tc := range []struct{ role, code string }{
+		{ent.RoleMember, "FORBIDDEN"},
+		{ent.RoleOwner, "POLICY_LOCKED"},
+		{ent.RoleAdmin, "POLICY_LOCKED"},
+	} {
+		c, rec := makeEnterpriseTestContext(http.MethodPut, "/v0/web-search/settings", `{"allow_provider_open":true}`, tc.role, tenant, nil)
+		app.updateWebSearchSettings(c)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), tc.code) {
+			t.Fatalf("role %s: %d %s", tc.role, rec.Code, rec.Body.String())
+		}
 	}
 }

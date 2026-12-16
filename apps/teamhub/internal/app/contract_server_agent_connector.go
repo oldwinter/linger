@@ -173,6 +173,10 @@ func (a *App) postConnectorCard(c *gin.Context, token, action, prompt string, co
 	if a.writeAgentAuthError(c, "request connector authorization", err) {
 		return "", typedcard.CreateResult{}, false
 	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Only the owner can request a connection decision")
+		return "", typedcard.CreateResult{}, false
+	}
 	if auth.IsReadOnlySweep() {
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Decision card creation is forbidden during a read-only sweep")
 		return "", typedcard.CreateResult{}, false
