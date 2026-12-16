@@ -475,10 +475,10 @@ func (t *QuotaCooldownTracker) MatchesObservedAccount(runtime, discoveredAccount
 	return ok && obs.accountKeyHash != "" && obs.accountKeyHash == discHash
 }
 
-// HasConflictingObservedAccount reports whether a live execution previously
-// adopted an unconfirmed effective account identity for `runtime` that differs
-// from the nonempty `discoveredAccountKeyHash` reported by a later fresh
-// discovery refresh.
+// HasConflictingObservedAccount reports whether the tracker holds an active
+// observed effective account identity (unconfirmed or confirmed) for `runtime`
+// that differs from the nonempty `discoveredAccountKeyHash` reported by a later
+// fresh discovery refresh.
 func (t *QuotaCooldownTracker) HasConflictingObservedAccount(runtime, discoveredAccountKeyHash string) bool {
 	if t == nil {
 		return false
@@ -491,7 +491,7 @@ func (t *QuotaCooldownTracker) HasConflictingObservedAccount(runtime, discovered
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	obs, ok := t.observedIdentities[target]
-	return ok && !obs.confirmed && obs.accountKeyHash != "" && obs.accountKeyHash != discHash
+	return ok && obs.accountKeyHash != "" && obs.accountKeyHash != discHash
 }
 
 // ConfirmObservedAccount marks a matching pre-refresh observed identity for

@@ -100,6 +100,11 @@ type RuntimeMonitorOptions struct {
 	// cooldown, while a conflicting discovery refresh invalidates the stale
 	// adopted account.
 	QuotaCooldown *QuotaCooldownTracker
+	// HasPendingAntigravityCredentialReconciliation optionally reports whether
+	// the caller holds an unconsumed Antigravity credential-change notification
+	// that must be reconciled on the next fresh accepted Antigravity probe even
+	// when diagnostics match what was last published.
+	HasPendingAntigravityCredentialReconciliation func() bool
 }
 
 const transientRuntimeFailureThreshold = 3
@@ -135,6 +140,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	if options.InitialPublished != nil {
 		published = *options.InitialPublished
 	}
+	antigravityTracker := newAntigravityMonitorTracker(current.Diagnostics)
 	activeDiscovery := resolveDiscovery()
 	prevEnv := maps.Clone(activeDiscovery.Environment)
 	prevPaths := maps.Clone(activeDiscovery.ConfiguredPaths)
@@ -241,9 +247,11 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 				backfillFresh := antigravityObservationAccepted(found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes)
 				merged = withAntigravityObservationCached(merged, !backfillFresh)
+				antigravityTracker.recordBackfill(backfillFresh, merged.Diagnostics)
 				recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes, transientFailures, now)
 				shaped := shape(merged)
 				if err := options.OnChanged(shaped); err != nil {
+					antigravityTracker.recordPublishOutcome(backfillFresh, err)
 					if options.OnError != nil {
 						options.OnError(err)
 						requested = true
@@ -251,6 +259,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						return err
 					}
 				} else {
+					antigravityTracker.recordPublishOutcome(backfillFresh, nil)
 					current, published = merged, shaped
 					if fp, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
 						prevAntigravityCred, hasPrevAntigravityCred = fp, ok
@@ -295,9 +304,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			backoff.reset("antigravity")
 			delete(lastReadyVerifiedAt, "antigravity")
 			requested = true
-			if options.OnCredentialsChanged != nil {
-				options.OnCredentialsChanged("antigravity")
-			}
+			antigravityTracker.notifyHostCredentialsChanged(options.OnCredentialsChanged)
 		} else if !antigravityCredInconclusive && !hasPrevAntigravityCred && hasNextAntigravityCred {
 			prevAntigravityCred, hasPrevAntigravityCred = nextAntigravityCred, true
 		}
@@ -517,18 +524,16 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			return err
 		}
 		next = withAntigravityObservationCached(next, !antigravityFresh)
-		observedConflict := antigravityObservedAccountConflicts(next.Diagnostics, antigravityFresh, options.QuotaCooldown)
-		notifyAntigravityAccountSwitch(
-			current.Diagnostics,
+		observedConflict, forceAntigravityReconcile := antigravityTracker.reconcilePostProbe(
 			next.Diagnostics,
 			antigravityCredChanged,
 			antigravityFresh,
-			observedConflict,
 			options.QuotaCooldown,
 			options.OnCredentialsChanged,
+			options.HasPendingAntigravityCredentialReconciliation,
 		)
 		shaped := shape(next)
-		if shouldSkipUnchangedMonitorPublish(envChanged, catalogReconciled, antigravityCredChanged, observedConflict, published.Diagnostics, shaped.Diagnostics) {
+		if shouldSkipUnchangedMonitorPublish(envChanged, catalogReconciled, antigravityCredChanged, observedConflict, forceAntigravityReconcile, published.Diagnostics, shaped.Diagnostics) {
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next
@@ -542,12 +547,14 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			continue
 		}
 		if err := options.OnChanged(shaped); err != nil {
+			antigravityTracker.recordPublishOutcome(antigravityFresh, err)
 			if options.OnError != nil {
 				options.OnError(err)
 				continue
 			}
 			return err
 		}
+		antigravityTracker.recordPublishOutcome(antigravityFresh, nil)
 		current, published = next, shaped
 		catalogReconciled = false
 		if cred, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {

@@ -49,31 +49,42 @@ func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagn
 	return antigravityIdentityState{}
 }
 
-func antigravityIdentityTransition(prev, next antigravityIdentityState) (changed bool, accountOnly bool) {
-	if !prev.present && !next.present {
-		return false, false
-	}
-	if prev.status != next.status {
-		return true, false
-	}
-	if prev.status != "ready" {
-		return false, false
-	}
-	if prev.version != next.version {
-		return true, false
-	}
-	if provider.AntigravityAccountIdentityChanged(prev.accountEmail, prev.accountKeyHash, next.accountEmail, next.accountKeyHash) {
-		return true, true
-	}
-	return false, false
+type antigravityTransition struct {
+	changed            bool
+	readyToReady       bool
+	versionChanged     bool
+	accountChanged     bool
+	accountHashChanged bool
 }
 
-func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, finalizeConfirm bool) bool {
+func antigravityIdentityTransition(prev, next antigravityIdentityState) antigravityTransition {
+	if !prev.present && !next.present {
+		return antigravityTransition{}
+	}
+	if prev.status != next.status {
+		return antigravityTransition{changed: true}
+	}
+	if prev.status != "ready" {
+		return antigravityTransition{}
+	}
+	versionChanged := prev.version != next.version
+	accountChanged := provider.AntigravityAccountIdentityChanged(prev.accountEmail, prev.accountKeyHash, next.accountEmail, next.accountKeyHash)
+	accountHashChanged := prev.accountKeyHash != next.accountKeyHash
+	return antigravityTransition{
+		changed:            versionChanged || accountChanged,
+		readyToReady:       true,
+		versionChanged:     versionChanged,
+		accountChanged:     accountChanged,
+		accountHashChanged: accountHashChanged,
+	}
+}
+
+func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, finalizeConfirm bool) string {
 	if next.cached {
-		return false
+		return ""
 	}
 	prev := d.antigravityState
-	changed, accountOnly := antigravityIdentityTransition(prev, next)
+	tr := antigravityIdentityTransition(prev, next)
 	d.antigravityState = next
 	d.antigravityAccountKeyHash = next.accountKeyHash
 
@@ -88,24 +99,49 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 			if finalizeConfirm {
 				tracker.ConfirmObservedAccount("antigravity", next.accountKeyHash)
 			}
-			if !changed || accountOnly || pendingCred {
-				return false
+			if !tr.changed || pendingCred {
+				return ""
 			}
-			return true
+			if tr.readyToReady {
+				if !tr.versionChanged {
+					return ""
+				}
+				if tr.accountHashChanged {
+					// Incoming fresh ready-to-ready hash switch (e.g. B -> C)
+					// matches a live-adopted account alongside a simultaneous
+					// CLI version bump: stop stale parked residents from the
+					// previous CLI version while preserving the live-adopted
+					// account and its active cooldowns.
+					return "version_changed"
+				}
+			}
+			return "credentials_changed"
 		}
 		if tracker.HasConflictingObservedAccount("antigravity", next.accountKeyHash) {
-			return true
+			return "credentials_changed"
 		}
 	}
-	if !changed {
-		return false
+	if !tr.changed {
+		return ""
 	}
 	if pendingCred {
 		if tracker == nil || tracker.Generation("antigravity") == pendingGen {
-			return false
+			return ""
 		}
 	}
-	return true
+	return "credentials_changed"
+}
+
+// HasPendingAntigravityCredentialNotification reports whether an external
+// Antigravity credential-change notification is awaiting reconciliation by the
+// next fresh accepted Antigravity discovery observation.
+func (d *Daemon) HasPendingAntigravityCredentialNotification() bool {
+	if d == nil {
+		return false
+	}
+	d.inventoryMu.RLock()
+	defer d.inventoryMu.RUnlock()
+	return d.hasAntigravityPendingCredGen
 }
 
 // NotifyAntigravityCredentialsChanged invalidates Antigravity residents and
@@ -132,10 +168,10 @@ func (d *Daemon) NotifyAntigravityCredentialsChanged() {
 func (d *Daemon) ReconcileAntigravityDiscoveryBeforeCatalog(diagnostics []provider.RuntimeDiagnostic) {
 	next := antigravityIdentityStateFromDiagnostics(diagnostics)
 	d.inventoryMu.Lock()
-	shouldInvalidate := d.reconcileAntigravityStateLocked(next, false)
+	invalidateReason := d.reconcileAntigravityStateLocked(next, false)
 	d.inventoryMu.Unlock()
-	if shouldInvalidate {
-		d.InvalidateAntigravityResidents("credentials_changed")
+	if invalidateReason != "" {
+		d.InvalidateAntigravityResidents(invalidateReason)
 	}
 }
 
@@ -163,11 +199,12 @@ func (d *Daemon) SyncAntigravityAccountKeyHash(antigravityAccountKeyHash string)
 	} else {
 		next.accountKeyHash = ""
 	}
-	shouldInvalidate := d.reconcileAntigravityStateLocked(next, true)
+	next.cached = false
+	invalidateReason := d.reconcileAntigravityStateLocked(next, true)
 	d.inventoryMu.Unlock()
 
-	if shouldInvalidate {
-		d.InvalidateAntigravityResidents("credentials_changed")
+	if invalidateReason != "" {
+		d.InvalidateAntigravityResidents(invalidateReason)
 	}
 }
 

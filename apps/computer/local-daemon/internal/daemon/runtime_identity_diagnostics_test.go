@@ -698,6 +698,233 @@ func TestDaemonSimultaneousAccountSwitchAndVersionChangeInvalidatesCooldownOnce(
 			t.Fatalf("generation after confirming live-adopted B with version change = %d, want %d (must preserve B cooldown)", tracker.Generation("antigravity"), genAfterLiveAdoptB)
 		}
 	})
+
+	t.Run("live-adopted hash switch with simultaneous CLI version change preserves C while pure upgrade invalidates", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"APPDATA":         filepath.Join(home, "AppData", "Roaming"),
+		}
+		hostDir := ws.AntigravityUserAppDataDir(env)
+		if err := os.MkdirAll(hostDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		jwtHeader := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+		hostClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"sub-host-b","email":"account-b@example.com"}`))
+		hostToken := `{"access_token":"ya29.host-b","refresh_token":"1//host-b","id_token":"` + jwtHeader + `.` + hostClaims + `.sig","token_type":"Bearer"}`
+		if err := os.WriteFile(filepath.Join(hostDir, "antigravity-oauth-token"), []byte(hostToken), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wrapperCClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"sub-wrapper-c-ver-bump"}`))
+		wrapperCToken := `{"access_token":"ya29.wrapper-c","refresh_token":"1//wrapper-c","id_token":"` + jwtHeader + `.` + wrapperCClaims + `.sig","token_type":"Bearer"}`
+		wrapperCIdentity, ok := ws.ParseAntigravityPublicIdentity([]byte(wrapperCToken))
+		if !ok || wrapperCIdentity.AccountKeyHash == "" {
+			t.Fatalf("ParseAntigravityPublicIdentity(wrapperC) = (%+v, ok=%v)", wrapperCIdentity, ok)
+		}
+
+		tracker := provider.NewQuotaCooldownTracker(clock)
+		initialDiag := makeDiag("1.5.26", "account-b@example.com", "hash-account-b", false)
+		initialDiagJSON, err := provider.DiagnosticsJSON(initialDiag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var backendCalls atomic.Int32
+		d, err := newTestDaemon(t, Options{
+			ComputerID:                "computer-1",
+			ControlPlane:              fakeControlPlane{stream: &fakeStream{}},
+			IdentityStore:             fakeStore{},
+			OperationResolver:         fakeOperationResolver{},
+			Runtimes:                  []string{"antigravity"},
+			RuntimeDiagnostics:        initialDiagJSON,
+			AntigravityAccountKeyHash: "hash-account-b",
+			Executor: provider.Executor{
+				RuntimeHomeRoot: filepath.Join(root, "runtime-homes"),
+				QuotaCooldown:   tracker,
+				Now:             clock,
+				AntigravityCredentialFingerprint: func(map[string]string) string {
+					return "unchanged-host-fp"
+				},
+				NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+					return &fakeExecutorRuntime{
+						onStart: func(_ context.Context, _ string, runSpec native.RunSpec) (*native.Run, error) {
+							backendCalls.Add(1)
+							appDataDir := ws.AntigravityAppDataDir(runSpec.RuntimeHome)
+							if err := os.MkdirAll(appDataDir, 0o700); err != nil {
+								return nil, err
+							}
+							if err := os.WriteFile(filepath.Join(appDataDir, "antigravity-oauth-token"), []byte(wrapperCToken), 0o600); err != nil {
+								return nil, err
+							}
+							events := make(chan native.Event)
+							outcome := make(chan native.Outcome, 1)
+							close(events)
+							outcome <- native.Outcome{Status: "failed", Error: "Individual quota reached. Resets in 2h."}
+							close(outcome)
+							return &native.Run{Events: events, Outcome: outcome}, nil
+						},
+					}, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Live op adopts C and records C's 429 cooldown BEFORE monitor runs (no NotifyAntigravityCredentialsChanged).
+		spec := provider.OperationSpec{
+			OperationKind:        "run.start",
+			Provider:             "antigravity",
+			ExecutablePath:       "/usr/bin/agy-locked",
+			WorkingDirectory:     root,
+			Environment:          env,
+			AccountEmail:         "account-b@example.com",
+			AccountKeyHash:       "hash-account-b",
+			AccountIdentityKnown: true,
+			Model:                "claude-opus-4-6",
+			Prompt:               "op-adopt-c",
+			TaskID:               "op_adopt_c",
+			TenantID:             "ten-1",
+			OwnerActorID:         "act-1",
+			AgentID:              "agt-1",
+			ScopeID:              "scope-adopt-c",
+		}
+		exec1, err := d.executor.Start(context.Background(), spec, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(op-adopt-c): %v", err)
+		}
+		res1 := <-exec1.Result
+		if res1.FailureCode != "rate_limited" || res1.CooldownBlocked {
+			t.Fatalf("res1 = %+v, want initial 429 adopting C", res1)
+		}
+		genAfterAdoptC := tracker.Generation("antigravity")
+		if genAfterAdoptC != 1 {
+			t.Fatalf("generation after adopting C = %d, want 1", genAfterAdoptC)
+		}
+
+		// 2. Fresh monitor commit delivers (C, v1.5.27) WITHOUT prior NotifyAntigravityCredentialsChanged:
+		// must PRESERVE live-adopted C's cooldown and generation.
+		diagCV27 := makeDiag("1.5.27", "", wrapperCIdentity.AccountKeyHash, false)
+		diagCV27JSON, err := provider.DiagnosticsJSON(diagCV27)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.ReconcileAntigravityDiscoveryBeforeCatalog(diagCV27)
+		d.ConfirmAntigravityObservedAccount(wrapperCIdentity.AccountKeyHash)
+		if err := d.UpdateRuntimeInventoryWithAntigravityObservation(context.Background(), []string{"antigravity"}, diagCV27JSON, nil, wrapperCIdentity.AccountKeyHash, true); err != nil {
+			t.Fatalf("UpdateRuntimeInventoryWithAntigravityObservation(C v1.5.27): %v", err)
+		}
+		if tracker.Generation("antigravity") != genAfterAdoptC {
+			t.Fatalf("generation after ready-to-ready B->C + version bump = %d, want %d (must preserve live-adopted C)", tracker.Generation("antigravity"), genAfterAdoptC)
+		}
+		specRetryC := spec
+		specRetryC.AccountEmail = ""
+		specRetryC.AccountKeyHash = wrapperCIdentity.AccountKeyHash
+		specRetryC.Prompt, specRetryC.TaskID, specRetryC.ScopeID = "op-retry-c", "op_retry_c", "scope-retry-c"
+		execRetryC, err := d.executor.Start(context.Background(), specRetryC, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Start(op-retry-c): %v", err)
+		}
+		if resRetry := <-execRetryC.Result; !resRetry.CooldownBlocked || resRetry.FailureCode != "rate_limited" {
+			t.Fatalf("retry after (C, v1.5.27) = %+v, want preserved C cooldown fast-fail", resRetry)
+		}
+		if backendCalls.Load() != 1 {
+			t.Fatalf("backendCalls = %d, want 1", backendCalls.Load())
+		}
+
+		// 3. Subsequent pure CLI version upgrade (C, v1.5.27) -> (C, v1.5.28) must invalidate ONCE.
+		diagCV28 := makeDiag("1.5.28", "", wrapperCIdentity.AccountKeyHash, false)
+		diagCV28JSON, err := provider.DiagnosticsJSON(diagCV28)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.ReconcileAntigravityDiscoveryBeforeCatalog(diagCV28)
+		d.ConfirmAntigravityObservedAccount(wrapperCIdentity.AccountKeyHash)
+		if err := d.UpdateRuntimeInventoryWithAntigravityObservation(context.Background(), []string{"antigravity"}, diagCV28JSON, nil, wrapperCIdentity.AccountKeyHash, true); err != nil {
+			t.Fatalf("UpdateRuntimeInventoryWithAntigravityObservation(C v1.5.28): %v", err)
+		}
+		if tracker.Generation("antigravity") != genAfterAdoptC+1 {
+			t.Fatalf("generation after pure CLI upgrade (C v1.5.27 -> v1.5.28) = %d, want %d", tracker.Generation("antigravity"), genAfterAdoptC+1)
+		}
+	})
+
+	t.Run("unchanged fresh observation consumes deferred pending credential token before next pure CLI upgrade", func(t *testing.T) {
+		tracker := provider.NewQuotaCooldownTracker(clock)
+		initialDiag := makeDiag("1.5.26", "account-a@example.com", "hash-account-a", false)
+		initialDiagJSON, err := provider.DiagnosticsJSON(initialDiag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:                "computer-1",
+			ControlPlane:              fakeControlPlane{stream: &fakeStream{}},
+			IdentityStore:             fakeStore{},
+			OperationResolver:         fakeOperationResolver{},
+			Runtimes:                  []string{"antigravity"},
+			RuntimeDiagnostics:        initialDiagJSON,
+			AntigravityAccountKeyHash: "hash-account-a",
+			Executor: provider.Executor{
+				QuotaCooldown: tracker,
+				Now:           clock,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Deferred credential notification arms the pending token.
+		d.NotifyAntigravityCredentialsChanged()
+		if !d.HasPendingAntigravityCredentialNotification() {
+			t.Fatal("expected HasPendingAntigravityCredentialNotification=true after NotifyAntigravityCredentialsChanged")
+		}
+		genAfterNotify := tracker.Generation("antigravity")
+		const scopeA = "antigravity:auth:host:acct:a:bucket:3p"
+		tracker.Record(scopeA, provider.QuotaLimitEvent{
+			Runtime: "antigravity", ModelBucket: provider.AntigravityQuotaBucket3P, AccountEmail: "account-a@example.com",
+			AccountIdentityKnown: true, ResetsAt: now.Add(2 * time.Hour), ParsedResetTime: true,
+		})
+
+		// 2. Cached/timeout tick must leave the pending token armed and preserve cooldown.
+		cachedA := makeDiag("1.5.26", "account-a@example.com", "hash-account-a", true)
+		d.ReconcileAntigravityDiscoveryBeforeCatalog(cachedA)
+		if !d.HasPendingAntigravityCredentialNotification() {
+			t.Fatal("cached tick unexpectedly consumed pending credential notification")
+		}
+		if tracker.Generation("antigravity") != genAfterNotify {
+			t.Fatalf("cached tick bumped generation to %d, want %d", tracker.Generation("antigravity"), genAfterNotify)
+		}
+
+		// 3. First unchanged fresh observation consumes the pending token without spurious invalidation.
+		freshA := makeDiag("1.5.26", "account-a@example.com", "hash-account-a", false)
+		d.ReconcileAntigravityDiscoveryBeforeCatalog(freshA)
+		if d.HasPendingAntigravityCredentialNotification() {
+			t.Fatal("unchanged fresh observation left pending credential notification armed")
+		}
+		if tracker.Generation("antigravity") != genAfterNotify {
+			t.Fatalf("unchanged fresh observation bumped generation to %d, want %d", tracker.Generation("antigravity"), genAfterNotify)
+		}
+		if _, active := tracker.Active(scopeA); !active {
+			t.Fatal("unchanged fresh observation cleared active A cooldown")
+		}
+
+		// 4. Subsequent pure CLI version upgrade (1.5.26 -> 1.5.27) MUST invalidate once.
+		diagAV27 := makeDiag("1.5.27", "account-a@example.com", "hash-account-a", false)
+		diagAV27JSON, err := provider.DiagnosticsJSON(diagAV27)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.ReconcileAntigravityDiscoveryBeforeCatalog(diagAV27)
+		if err := d.UpdateRuntimeInventoryWithAntigravityObservation(context.Background(), []string{"antigravity"}, diagAV27JSON, nil, "hash-account-a", true); err != nil {
+			t.Fatalf("UpdateRuntimeInventoryWithAntigravityObservation(A v1.5.27): %v", err)
+		}
+		if tracker.Generation("antigravity") != genAfterNotify+1 {
+			t.Fatalf("generation after pure CLI version upgrade = %d, want %d", tracker.Generation("antigravity"), genAfterNotify+1)
+		}
+		if _, active := tracker.Active(scopeA); active {
+			t.Fatal("A cooldown survived pure CLI version upgrade after unchanged fresh reconciliation")
+		}
+	})
 }
 
 func TestDaemonOptionsAntigravityAccountKeyHashHasJSONOmitTag(t *testing.T) {

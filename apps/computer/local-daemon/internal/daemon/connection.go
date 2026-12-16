@@ -724,7 +724,7 @@ func (d *Daemon) updateRuntimeInventory(
 	}
 	nextState := antigravityIdentityStateFromJSON(diagnostics, nextAccountKeyHash)
 	nextState.cached = !freshAntigravityObservation
-	shouldInvalidate := d.reconcileAntigravityStateLocked(nextState, true)
+	invalidateReason := d.reconcileAntigravityStateLocked(nextState, true)
 	d.runtimes = append([]string(nil), runtimes...)
 	d.runtimeDiagnostics = append(json.RawMessage(nil), diagnostics...)
 	if observations != nil {
@@ -735,8 +735,8 @@ func (d *Daemon) updateRuntimeInventory(
 	payload := append(json.RawMessage(nil), d.runtimeDiagnostics...)
 	d.inventoryMu.Unlock()
 
-	if shouldInvalidate {
-		d.InvalidateAntigravityResidents("credentials_changed")
+	if invalidateReason != "" {
+		d.InvalidateAntigravityResidents(invalidateReason)
 	}
 
 	d.connectionMu.Lock()

@@ -414,6 +414,110 @@ func withAntigravityObservationCached(result DiscoveryResult, cached bool) Disco
 	}
 }
 
+// antigravityMonitorTracker tracks fresh Antigravity identity observations and
+// deferred credential-change reconciliation across MonitorRuntimeDiagnostics
+// ticks so neither a cached/timeout tick nor a failed Gateway publish can drop
+// a pending credential reconciliation or miss a subsequent fresh account switch.
+type antigravityMonitorTracker struct {
+	lastFresh            *RuntimeDiagnostic
+	pendingCredReconcile bool
+	lastApplyFailed      bool
+}
+
+func newAntigravityMonitorTracker(initial []RuntimeDiagnostic) antigravityMonitorTracker {
+	return antigravityMonitorTracker{
+		lastFresh: cloneRuntimeDiagnosticPtr(findRuntimeDiagnostic(initial, "antigravity")),
+	}
+}
+
+func cloneRuntimeDiagnosticPtr(diag *RuntimeDiagnostic) *RuntimeDiagnostic {
+	if diag == nil {
+		return nil
+	}
+	copied := *diag
+	return &copied
+}
+
+func (m *antigravityMonitorTracker) noteCredentialsNotified() {
+	m.pendingCredReconcile = true
+}
+
+func (m *antigravityMonitorTracker) notifyHostCredentialsChanged(onCredentialsChanged func(string)) {
+	if onCredentialsChanged == nil {
+		return
+	}
+	onCredentialsChanged("antigravity")
+	m.noteCredentialsNotified()
+}
+
+func (m *antigravityMonitorTracker) recordBackfill(fresh bool, diagnostics []RuntimeDiagnostic) {
+	if fresh {
+		m.noteFreshObservation(diagnostics)
+	}
+}
+
+func (m *antigravityMonitorTracker) noteFreshObservation(diagnostics []RuntimeDiagnostic) {
+	m.lastFresh = cloneRuntimeDiagnosticPtr(findRuntimeDiagnostic(diagnostics, "antigravity"))
+}
+
+func (m *antigravityMonitorTracker) previousFreshDiagnostics() []RuntimeDiagnostic {
+	if m.lastFresh == nil {
+		return nil
+	}
+	return []RuntimeDiagnostic{*m.lastFresh}
+}
+
+func (m *antigravityMonitorTracker) needsFreshReconciliation(
+	freshObservation bool,
+	hasExternalPending func() bool,
+) bool {
+	if !freshObservation {
+		return false
+	}
+	if m.pendingCredReconcile || m.lastApplyFailed {
+		return true
+	}
+	return hasExternalPending != nil && hasExternalPending()
+}
+
+func (m *antigravityMonitorTracker) reconcilePostProbe(
+	next []RuntimeDiagnostic,
+	alreadyNotified bool,
+	freshObservation bool,
+	tracker *QuotaCooldownTracker,
+	onCredentialsChanged func(string),
+	hasExternalPending func() bool,
+) (observedConflict, forceReconcile bool) {
+	observedConflict = antigravityObservedAccountConflicts(next, freshObservation, tracker)
+	if notifyAntigravityAccountSwitch(
+		m.previousFreshDiagnostics(),
+		next,
+		alreadyNotified,
+		freshObservation,
+		observedConflict,
+		tracker,
+		onCredentialsChanged,
+	) {
+		m.noteCredentialsNotified()
+	}
+	if freshObservation {
+		m.noteFreshObservation(next)
+	}
+	return observedConflict, m.needsFreshReconciliation(freshObservation, hasExternalPending)
+}
+
+func (m *antigravityMonitorTracker) recordPublishOutcome(freshObservation bool, err error) {
+	if !freshObservation {
+		return
+	}
+	if err != nil {
+		m.lastApplyFailed = true
+		return
+	}
+	m.pendingCredReconcile = false
+	m.lastApplyFailed = false
+}
+
 func antigravityObservedAccountConflicts(next []RuntimeDiagnostic, freshObservation bool, tracker *QuotaCooldownTracker) bool {
 	if !freshObservation || tracker == nil {
 		return false
@@ -426,10 +530,10 @@ func antigravityObservedAccountConflicts(next []RuntimeDiagnostic, freshObservat
 }
 
 func shouldSkipUnchangedMonitorPublish(
-	envChanged, catalogReconciled, antigravityCredChanged, observedConflict bool,
+	envChanged, catalogReconciled, antigravityCredChanged, observedConflict, forceAntigravityReconcile bool,
 	published, shaped []RuntimeDiagnostic,
 ) bool {
-	return !envChanged && !catalogReconciled && !antigravityCredChanged && !observedConflict && sameRuntimeDiagnostics(published, shaped)
+	return !envChanged && !catalogReconciled && !antigravityCredChanged && !observedConflict && !forceAntigravityReconcile && sameRuntimeDiagnostics(published, shaped)
 }
 
 func notifyAntigravityAccountSwitch(
@@ -439,25 +543,26 @@ func notifyAntigravityAccountSwitch(
 	observedConflict bool,
 	tracker *QuotaCooldownTracker,
 	onCredentialsChanged func(string),
-) {
+) bool {
 	if alreadyNotified || !freshObservation || onCredentialsChanged == nil {
-		return
+		return false
 	}
 	if observedConflict {
 		onCredentialsChanged("antigravity")
-		return
+		return true
 	}
 	if !antigravityDiagnosticAccountChanged(previous, next) {
-		return
+		return false
 	}
 	if tracker != nil {
 		if curr := findRuntimeDiagnostic(next, "antigravity"); curr != nil &&
 			curr.Status == "ready" &&
 			tracker.MatchesObservedAccount("antigravity", curr.AccountKeyHash) {
-			return
+			return false
 		}
 	}
 	onCredentialsChanged("antigravity")
+	return true
 }
 
 func appendOperationIdentityLogAttrs(attrs []any, accountEmail, overridePath string) []any {

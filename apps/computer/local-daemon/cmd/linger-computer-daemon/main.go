@@ -1179,6 +1179,7 @@ func run(args []string) (resultErr error) {
 			},
 			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
 			QuotaCooldown:  localDaemon.QuotaCooldown(),
+			HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
 			Refresh:        runtimeRefresh,
 			RefreshRuntime: runtimeRefreshTarget,
 			OnCredentialsChanged: func(runtimeType string) {
@@ -1695,6 +1696,7 @@ type runtimeInventory struct {
 	diagnostics                 []provider.RuntimeDiagnostic
 	revision                    uint64
 	hasPublished                bool
+	hasDirtyDaemonInventory     bool
 	publishedRuntimes           []string
 	publishedGateway            []byte
 	publishedDiagnostics        []provider.RuntimeDiagnostic
@@ -1757,7 +1759,7 @@ func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, run
 	}
 	clonedRuntimes := slices.Clone(runtimes)
 	clonedDiagnostics := slices.Clone(diagnostics)
-	if i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
+	if !i.hasDirtyDaemonInventory && i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
 		i.syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes, clonedDiagnostics)
 		return nil, false, nil
 	}
@@ -1804,9 +1806,11 @@ func (i *runtimeInventory) publishLocked(ctx context.Context, antigravityFresh b
 		}
 		i.revision++
 		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityObservation(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash, antigravityFresh); err != nil {
+			i.hasDirtyDaemonInventory = true
 			return err
 		}
 	}
+	i.hasDirtyDaemonInventory = false
 	i.hasPublished = true
 	i.publishedRuntimes = slices.Clone(i.runtimes)
 	i.publishedGateway = gatewayPayload
