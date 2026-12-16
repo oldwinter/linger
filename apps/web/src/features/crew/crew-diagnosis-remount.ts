@@ -12,13 +12,14 @@ import {
 } from "./crew-diagnosis-freshness";
 import {
   applyOverviewJobUpdate,
+  beginSyncTarget,
+  chargeSyncAttemptOnce,
   clearPendingCompletedSyncJob,
   clearSyncState,
   clearSyncTimer,
   jobSyncTargetKey,
   MAX_REMOUNT_RECONCILE_ATTEMPTS,
   MAX_SYNC_ATTEMPTS,
-  recordSyncAttemptDispatch,
   REMOUNT_RECONCILE_BACKOFF_MS,
   retireDeliveredCompletedJob,
   retireTerminalSuggestionHandled,
@@ -122,16 +123,23 @@ function scheduleSyncTimer(
   ops: RemountReconcileOps,
   options: { readonly requireConsumers: boolean },
 ): void {
-  if (rec.syncTimer !== null) return;
+  const expectedTargetKey = rec.syncTargetKey;
+  if (rec.syncTimer !== null) {
+    if (rec.syncTimerTargetKey === expectedTargetKey) {
+      return;
+    }
+    clearSyncTimer(rec);
+  }
   if (
     options.requireConsumers ? !ops.hasActiveConsumers(rec) : rec.pollingStopped
   ) {
     return;
   }
-  const expectedTargetKey = rec.syncTargetKey;
+  rec.syncTimerTargetKey = expectedTargetKey;
   rec.syncTimer = setTimeout(
     () => {
       rec.syncTimer = null;
+      rec.syncTimerTargetKey = null;
       if (rec.syncTargetKey !== expectedTargetKey) return;
       triggerSyncReconcileIfNeeded(rec, ops);
     },
@@ -190,18 +198,14 @@ async function reconcileUnreconciledPendingStart(
   const expectedToken = rec.runToken;
   const attemptSettledBeforeGet = marker.attempt.settledFlag;
 
-  let dispatched = false;
+  let dispatchedFlightId: number | null = null;
   let scheduleRetryAfterMiss = false;
 
   const handleMiss = (error?: unknown, allowAutoRetry = true): void => {
     if (error !== undefined) {
       marker.lastError = error;
     }
-    if (!dispatched) {
-      recordSyncAttemptDispatch(rec);
-    } else {
-      stampSyncBackoffFromNow(rec);
-    }
+    chargeSyncAttemptOnce(rec, targetKey, dispatchedFlightId);
     if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
       settleExhaustedUnsettledStart(rec, marker, ops);
       return;
@@ -220,9 +224,9 @@ async function reconcileUnreconciledPendingStart(
       {
         isCancelReconcile: false,
         joinFreshInFlight: true,
-        onDispatch: () => {
-          dispatched = true;
-          recordSyncAttemptDispatch(rec);
+        onDispatch: (physicalFlightId) => {
+          dispatchedFlightId = physicalFlightId;
+          chargeSyncAttemptOnce(rec, targetKey, physicalFlightId);
         },
         shouldContinue: () =>
           rec.unreconciledPendingStart === marker &&
@@ -243,13 +247,15 @@ async function reconcileUnreconciledPendingStart(
     }
 
     if (fetched.kind === "aborted") {
-      if (dispatched) {
+      if (dispatchedFlightId !== null) {
         stampSyncBackoffFromNow(rec);
         if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
           settleExhaustedUnsettledStart(rec, marker, ops);
         } else if (ops.hasActiveConsumers(rec)) {
           scheduleRetryAfterMiss = true;
         }
+      } else if (ops.hasActiveConsumers(rec)) {
+        scheduleRetryAfterMiss = true;
       }
       return;
     }
@@ -287,6 +293,7 @@ async function reconcileUnreconciledPendingStart(
       overview,
       {
         expectedToken,
+        flightId: dispatchedFlightId ?? fetched.physicalFlightId,
         onAcceptWriteCache: () => {
           writeOverviewCacheIfFresh(
             queryClient,
@@ -298,7 +305,7 @@ async function reconcileUnreconciledPendingStart(
         },
         promoteFromUnreconciledStart: true,
         source: "reconcile",
-        syncAttemptAlreadyCounted: dispatched,
+        syncAttemptAlreadyCounted: dispatchedFlightId !== null,
         unreconciledStartBaselineJobId: marker.baselineJobId,
       },
       ops.reconcileOps,
@@ -407,15 +414,11 @@ async function reconcilePendingCompletedSyncJob(
   const accountId = rec.activeAccountId;
   const expectedToken = rec.runToken;
 
-  let dispatched = false;
+  let dispatchedFlightId: number | null = null;
   let scheduleRetryAfterMiss = false;
 
   const handleMiss = (error?: unknown): void => {
-    if (!dispatched) {
-      recordSyncAttemptDispatch(rec);
-    } else {
-      stampSyncBackoffFromNow(rec);
-    }
+    chargeSyncAttemptOnce(rec, targetKey, dispatchedFlightId);
     if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
       pending.lastReconciledMountEpoch = rec.mountEpoch;
       clearSyncTimer(rec);
@@ -436,9 +439,9 @@ async function reconcilePendingCompletedSyncJob(
       {
         isCancelReconcile: false,
         joinFreshInFlight: true,
-        onDispatch: () => {
-          dispatched = true;
-          recordSyncAttemptDispatch(rec);
+        onDispatch: (physicalFlightId) => {
+          dispatchedFlightId = physicalFlightId;
+          chargeSyncAttemptOnce(rec, targetKey, physicalFlightId);
         },
         shouldContinue: () =>
           rec.pendingCompletedSyncJob?.jobId === pending.jobId &&
@@ -462,7 +465,11 @@ async function reconcilePendingCompletedSyncJob(
     }
 
     if (fetched.kind === "aborted") {
-      if (dispatched) {
+      const canReschedule =
+        rec.state.phase !== "running"
+          ? ops.hasActiveConsumers(rec)
+          : !rec.pollingStopped;
+      if (dispatchedFlightId !== null) {
         stampSyncBackoffFromNow(rec);
         if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
           pending.lastReconciledMountEpoch = rec.mountEpoch;
@@ -472,13 +479,11 @@ async function reconcilePendingCompletedSyncJob(
             pending.job,
             SYNC_MISMATCH_ERROR,
           );
-        } else if (
-          rec.state.phase !== "running"
-            ? ops.hasActiveConsumers(rec)
-            : !rec.pollingStopped
-        ) {
+        } else if (canReschedule) {
           scheduleRetryAfterMiss = true;
         }
+      } else if (canReschedule) {
+        scheduleRetryAfterMiss = true;
       }
       return;
     }
@@ -568,6 +573,7 @@ async function reconcilePendingCompletedSyncJob(
         overview,
         {
           expectedToken,
+          flightId: fetched.physicalFlightId,
           onAcceptWriteCache: () => {
             writeOverviewCacheIfFresh(
               queryClient,
@@ -663,6 +669,9 @@ export function triggerSyncReconcileIfNeeded(
   rec: RemountScopeRecord,
   ops: RemountReconcileOps,
 ): void {
+  if (rec.syncTimer !== null && rec.syncTimerTargetKey !== rec.syncTargetKey) {
+    clearSyncTimer(rec);
+  }
   if (
     rec.activeSyncRequestSeq !== null ||
     rec.syncTimer !== null ||
@@ -684,7 +693,7 @@ export function triggerSyncReconcileIfNeeded(
     if (!ops.hasActiveConsumers(rec)) return;
     const targetKey = unsettledSyncTargetKey(marker.attemptId);
     if (rec.syncTargetKey !== targetKey) {
-      rec.syncTargetKey = targetKey;
+      beginSyncTarget(rec, targetKey);
     }
     if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
       settleExhaustedUnsettledStart(rec, marker, ops);
@@ -734,7 +743,7 @@ export function triggerSyncReconcileIfNeeded(
 
   const targetKey = jobSyncTargetKey(pendingCompleted.jobId);
   if (rec.syncTargetKey !== targetKey) {
-    rec.syncTargetKey = targetKey;
+    beginSyncTarget(rec, targetKey);
   }
 
   const isFailedRecovery = rec.state.phase === "failed";

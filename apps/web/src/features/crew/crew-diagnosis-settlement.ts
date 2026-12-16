@@ -160,7 +160,11 @@ export async function reconcilePendingCancelAfterStartError(
         const applied = applyOverviewJobUpdate(
           rec,
           cached,
-          { expectedToken, source: "reconcile" },
+          {
+            expectedToken,
+            flightId: fetched.physicalFlightId,
+            source: "reconcile",
+          },
           ops,
         );
         if (rec.runToken === expectedToken && rec.state.phase === "running") {
@@ -224,6 +228,7 @@ export async function reconcilePendingCancelAfterStartError(
       overview,
       {
         expectedToken,
+        flightId: fetched.physicalFlightId,
         onAcceptWriteCache: () => {
           writeOverviewCacheIfFresh(
             queryClient,
@@ -696,6 +701,7 @@ export async function executeServerCancel(
       freshOverview,
       {
         expectedToken: cancelToken,
+        flightId: fetched.physicalFlightId,
         onAcceptWriteCache: () => {
           writeOverviewCacheIfFresh(
             queryClient,

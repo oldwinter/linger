@@ -36,10 +36,18 @@ export interface OverviewApplyOutcome {
 }
 
 export type SingleFlightOverviewResult =
-  | { readonly kind: "aborted" }
+  | { readonly kind: "aborted"; readonly physicalFlightId?: number }
   | { readonly kind: "busy" }
-  | { readonly kind: "ok"; readonly overview: CrewOverview }
-  | { readonly kind: "error"; readonly error: unknown };
+  | {
+      readonly kind: "ok";
+      readonly overview: CrewOverview;
+      readonly physicalFlightId: number;
+    }
+  | {
+      readonly kind: "error";
+      readonly error: unknown;
+      readonly physicalFlightId?: number;
+    };
 
 export interface DiagnosisCancelOptions {
   readonly accountId: string | undefined;
@@ -105,12 +113,14 @@ export interface ReconcileScopeRecord extends DiagnosisFreshnessContext {
   readonly pendingCancelIntentsByAttempt: Map<number, PendingCancelIntent>;
   pendingCompletedSyncJob: PendingCompletedSyncJob | null;
   lastDeliveredSuggestionId: string | null;
+  lastChargedSyncFlightId: number | null;
   syncTargetKey: string | null;
   syncAttemptsUsed: number;
   syncNextAllowedAt: number;
   syncRequestSeq: number;
   activeSyncRequestSeq: number | null;
   syncTimer: ReturnType<typeof setTimeout> | null;
+  syncTimerTargetKey: string | null;
   readonly cancelledStartAttemptIds: Set<number>;
   unreconciledPendingStart: {
     readonly attempt: PendingStartState;
@@ -129,7 +139,7 @@ export interface DiagnosisReconcileOps {
     options?: {
       readonly isCancelReconcile?: boolean;
       readonly joinFreshInFlight?: boolean;
-      readonly onDispatch?: () => void;
+      readonly onDispatch?: (physicalFlightId: number) => void;
       readonly shouldContinue?: () => boolean;
       readonly waitForInFlight?: boolean;
     },
@@ -219,6 +229,7 @@ export function clearSyncTimer(rec: ReconcileScopeRecord): void {
     clearTimeout(rec.syncTimer);
     rec.syncTimer = null;
   }
+  rec.syncTimerTargetKey = null;
 }
 
 export function clearSyncState(
@@ -232,6 +243,7 @@ export function clearSyncState(
     rec.syncTargetKey = null;
     rec.syncAttemptsUsed = 0;
     rec.syncNextAllowedAt = 0;
+    rec.lastChargedSyncFlightId = null;
   }
 }
 
@@ -245,21 +257,59 @@ export function beginSyncTarget(
   rec.syncTargetKey = targetKey;
   rec.syncAttemptsUsed = 0;
   rec.syncNextAllowedAt = 0;
+  rec.lastChargedSyncFlightId = null;
 }
 
 export function adoptSyncTargetCarryingBudget(
   rec: ReconcileScopeRecord,
   targetKey: string,
 ): void {
+  clearSyncTimer(rec);
+  rec.syncRequestSeq += 1;
+  rec.activeSyncRequestSeq = null;
   rec.syncTargetKey = targetKey;
 }
 
+function ensureSyncTargetForJob(
+  rec: ReconcileScopeRecord,
+  targetKey: string,
+): void {
+  if (rec.syncTargetKey === targetKey) return;
+  if (
+    rec.syncTargetKey !== null &&
+    rec.syncTargetKey.startsWith("unsettled:") &&
+    rec.syncAttemptsUsed > 0
+  ) {
+    adoptSyncTargetCarryingBudget(rec, targetKey);
+    return;
+  }
+  beginSyncTarget(rec, targetKey);
+}
+
 /**
- * Unconditionally increments the unified retry budget and stamps the
- * wall-clock backoff deadline (`>= 1000ms`) on EVERY sync GET dispatch
- * (Pillar 2 / R7 I2 + I3).
+ * Charges at most ONE retry attempt per physical HTTP overview GET for the
+ * active sync target (Pillar 2 / R7 I2 + I3 + R8 P2-4). Joined callers sharing
+ * the same `flightId` are idempotent no-ops on `syncAttemptsUsed` while still
+ * stamping the wall-clock backoff deadline (`>= 1000ms`).
  */
-export function recordSyncAttemptDispatch(rec: ReconcileScopeRecord): number {
+export function chargeSyncAttemptOnce(
+  rec: ReconcileScopeRecord,
+  targetKey: string | null,
+  flightId: number | null | undefined,
+): number {
+  if (
+    targetKey !== null &&
+    rec.syncTargetKey !== null &&
+    rec.syncTargetKey !== targetKey
+  ) {
+    return stampSyncBackoffFromNow(rec);
+  }
+  if (flightId != null && rec.lastChargedSyncFlightId === flightId) {
+    return stampSyncBackoffFromNow(rec);
+  }
+  if (flightId != null) {
+    rec.lastChargedSyncFlightId = flightId;
+  }
   rec.syncAttemptsUsed += 1;
   const backoffMs = SYNC_BACKOFF_BASE_MS * rec.syncAttemptsUsed;
   rec.syncNextAllowedAt = Math.max(
@@ -488,6 +538,7 @@ export function applyOverviewJobUpdate(
   overview: CrewOverview,
   options: {
     readonly expectedToken?: number;
+    readonly flightId?: number | null;
     readonly onAcceptWriteCache?: () => void;
     readonly promoteFromUnreconciledStart?: boolean;
     readonly source: OverviewUpdateSource;
@@ -498,6 +549,7 @@ export function applyOverviewJobUpdate(
 ): OverviewApplyOutcome {
   const {
     expectedToken,
+    flightId = null,
     onAcceptWriteCache,
     promoteFromUnreconciledStart = false,
     source,
@@ -769,8 +821,36 @@ export function applyOverviewJobUpdate(
           );
           return { accepted: true, advanced: true, retryDelayMs: undefined };
         }
-        // R7 I4: Same-job completed overview omitting suggestion_id MUST keep
-        // J1 unconsumed and pendingCompletedSyncJob intact for late S1 recovery.
+        // R7 I4 + R8 P2-2: Same-job completed overview omitting suggestion_id
+        // MUST keep J1 unconsumed and pendingCompletedSyncJob intact for late
+        // S1 recovery, and on a real GET (poll/reconcile) MUST still schedule
+        // bounded sync retry or transition to sync failed when exhausted.
+        if (source === "hydrate") {
+          return { accepted: false, advanced: false, retryDelayMs: undefined };
+        }
+        ops.clearPollTimer(rec);
+        if (rec.unreconciledPendingStart) {
+          rec.unreconciledPendingStart.attempt.detachedByForeignHydrate = true;
+          rec.unreconciledPendingStart = null;
+        }
+        const targetKey = jobSyncTargetKey(matchingPendingCompleted.jobId);
+        ensureSyncTargetForJob(rec, targetKey);
+        matchingPendingCompleted.lastReconciledMountEpoch = rec.mountEpoch;
+        if (syncAttemptAlreadyCounted && flightId === null) {
+          stampSyncBackoffFromNow(rec);
+        } else {
+          chargeSyncAttemptOnce(rec, targetKey, flightId);
+        }
+        if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
+          clearSyncTimer(rec);
+          ops.settleToFailed(
+            rec,
+            matchingPendingCompleted.job,
+            SYNC_MISMATCH_ERROR,
+          );
+          return { accepted: false, advanced: true, retryDelayMs: undefined };
+        }
+        ops.triggerSyncReconcile(rec);
         return { accepted: false, advanced: false, retryDelayMs: undefined };
       }
 
@@ -853,13 +933,7 @@ export function applyOverviewJobUpdate(
       if (!isRecoverableTrackingPhase && !isPendingSyncRecovery) {
         return { accepted: false, advanced: false, retryDelayMs: undefined };
       }
-      if (rec.syncTargetKey !== targetKey) {
-        if (rec.syncTargetKey !== null && rec.syncAttemptsUsed > 0) {
-          adoptSyncTargetCarryingBudget(rec, targetKey);
-        } else {
-          beginSyncTarget(rec, targetKey);
-        }
-      }
+      ensureSyncTargetForJob(rec, targetKey);
       recordPendingCompletedSyncJob(rec, job);
       if (isRecoverableTrackingPhase) {
         const needsStateSync =
@@ -901,20 +975,14 @@ export function applyOverviewJobUpdate(
       rec.unreconciledPendingStart.attempt.detachedByForeignHydrate = true;
       rec.unreconciledPendingStart = null;
     }
-    if (rec.syncTargetKey !== targetKey) {
-      if (rec.syncTargetKey !== null && rec.syncAttemptsUsed > 0) {
-        adoptSyncTargetCarryingBudget(rec, targetKey);
-      } else {
-        beginSyncTarget(rec, targetKey);
-      }
-    }
+    ensureSyncTargetForJob(rec, targetKey);
     recordPendingCompletedSyncJob(rec, job, {
       lastReconciledMountEpoch: rec.mountEpoch,
     });
-    if (!syncAttemptAlreadyCounted) {
-      recordSyncAttemptDispatch(rec);
-    } else {
+    if (syncAttemptAlreadyCounted && flightId === null) {
       stampSyncBackoffFromNow(rec);
+    } else {
+      chargeSyncAttemptOnce(rec, targetKey, flightId);
     }
     onAcceptWriteCache?.();
 
@@ -1066,7 +1134,7 @@ export async function settleTerminalServerJob(
   const mySeq = rec.syncRequestSeq;
   rec.activeSyncRequestSeq = mySeq;
 
-  let dispatched = false;
+  let dispatchedFlightId: number | null = null;
   try {
     const fetched = await ops.fetchOverviewSingleFlight(
       rec,
@@ -1074,9 +1142,9 @@ export async function settleTerminalServerJob(
       tenantId,
       expectedToken,
       {
-        onDispatch: () => {
-          dispatched = true;
-          recordSyncAttemptDispatch(rec);
+        onDispatch: (physicalFlightId) => {
+          dispatchedFlightId = physicalFlightId;
+          chargeSyncAttemptOnce(rec, targetKey, physicalFlightId);
         },
         shouldContinue: () =>
           rec.activeSyncRequestSeq === mySeq && rec.syncTargetKey === targetKey,
@@ -1091,7 +1159,26 @@ export async function settleTerminalServerJob(
     }
     if (rec.consumedTerminalJobIds.has(serverJob.job_id)) return;
 
-    if (fetched.kind === "aborted") return;
+    if (fetched.kind === "aborted") {
+      if (rec.activeSyncRequestSeq === mySeq) {
+        rec.activeSyncRequestSeq = null;
+      }
+      if (
+        expectedSuggestionId &&
+        rec.pendingCompletedSyncJob?.jobId === serverJob.job_id
+      ) {
+        if (dispatchedFlightId !== null) {
+          stampSyncBackoffFromNow(rec);
+        }
+        if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
+          clearSyncTimer(rec);
+          ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+        } else {
+          ops.triggerSyncReconcile(rec);
+        }
+      }
+      return;
+    }
     if (fetched.kind === "busy") {
       if (rec.activeSyncRequestSeq === mySeq) {
         rec.activeSyncRequestSeq = null;
@@ -1121,17 +1208,34 @@ export async function settleTerminalServerJob(
         rec.activeSyncRequestSeq = null;
       }
       if (cached && !rec.consumedTerminalJobIds.has(serverJob.job_id)) {
-        applyOverviewJobUpdate(
+        const cachedApplied = applyOverviewJobUpdate(
           rec,
           cached,
           {
             expectedToken,
+            flightId: dispatchedFlightId ?? fetched.physicalFlightId,
             promoteFromUnreconciledStart: true,
             source: "reconcile",
-            syncAttemptAlreadyCounted: dispatched,
+            syncAttemptAlreadyCounted: dispatchedFlightId !== null,
           },
           ops,
         );
+        if (
+          !cachedApplied.accepted &&
+          expectedSuggestionId &&
+          rec.pendingCompletedSyncJob?.jobId === serverJob.job_id &&
+          rec.syncTargetKey === targetKey &&
+          rec.state.phase === "running" &&
+          rec.syncTimer === null
+        ) {
+          stampSyncBackoffFromNow(rec);
+          if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
+            clearSyncTimer(rec);
+            ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+          } else {
+            ops.triggerSyncReconcile(rec);
+          }
+        }
       } else if (expectedSuggestionId) {
         stampSyncBackoffFromNow(rec);
         if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
@@ -1223,6 +1327,7 @@ export async function settleTerminalServerJob(
       fetched.overview,
       {
         expectedToken,
+        flightId: dispatchedFlightId ?? fetched.physicalFlightId,
         onAcceptWriteCache: () => {
           writeOverviewCacheIfFresh(
             queryClient,
@@ -1234,7 +1339,7 @@ export async function settleTerminalServerJob(
         },
         promoteFromUnreconciledStart: true,
         source: "reconcile",
-        syncAttemptAlreadyCounted: dispatched,
+        syncAttemptAlreadyCounted: dispatchedFlightId !== null,
       },
       ops,
     );

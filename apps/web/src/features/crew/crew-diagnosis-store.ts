@@ -31,7 +31,6 @@ import {
   clearPendingCancelIntentForIntent,
   clearPendingCompletedSyncJob,
   clearSyncState,
-  clearSyncTimer,
   isPollingEligibleRunningServerJob,
   unsettledSyncTargetKey,
   type DiagnosisCancelOptions,
@@ -155,6 +154,7 @@ function getOrCreateRecord(scopeKey: string): InternalScopeRecord {
       hostConsumers: 0,
       inFlightOverview: null,
       lastAcceptedOverviewSeq: 0,
+      lastChargedSyncFlightId: null,
       lastDeliveredSuggestionId: null,
       latestStartAttemptId: 0,
       missingJobPolls: 0,
@@ -178,6 +178,7 @@ function getOrCreateRecord(scopeKey: string): InternalScopeRecord {
       syncRequestSeq: 0,
       syncTargetKey: null,
       syncTimer: null,
+      syncTimerTargetKey: null,
       unreconciledPendingStart: null,
     };
     records.set(scopeKey, rec);
@@ -466,7 +467,7 @@ async function fetchOverviewSingleFlight(
   options?: {
     readonly isCancelReconcile?: boolean;
     readonly joinFreshInFlight?: boolean;
-    readonly onDispatch?: () => void;
+    readonly onDispatch?: (physicalFlightId: number) => void;
     readonly shouldContinue?: () => boolean;
     readonly waitForInFlight?: boolean;
   },
@@ -672,6 +673,7 @@ async function pollDiagnosisOnce(
       overview,
       {
         expectedToken,
+        flightId: flight.physicalFlightId,
         onAcceptWriteCache: () => {
           rec.lastAcceptedOverviewSeq = Math.max(
             rec.lastAcceptedOverviewSeq,
@@ -727,9 +729,10 @@ function cleanupWhenAllConsumersUnmounted(rec: InternalScopeRecord): void {
   if (hasActiveConsumers(rec)) return;
   invalidateActivePoll(rec);
   clearNoticeTimer(rec);
-  // Pillar 2 (R7 I2): clear ONLY the active timer handle on unmount; NEVER
-  // clear `syncNextAllowedAt`, `syncAttemptsUsed`, or `syncTargetKey`.
-  clearSyncTimer(rec);
+  // Pillar 2 (R7 I2 + R8 P2-1): detach active sync flight & clear timer handle
+  // on unmount while preserving `syncNextAllowedAt`, `syncAttemptsUsed`,
+  // `syncTargetKey`, and `lastChargedSyncFlightId` across remounts.
+  clearSyncState(rec, { resetBackoff: false });
   rec.pollingStopped = true;
 
   // Invariant (F6 + P2-5): order-independent cleanup once all mounted

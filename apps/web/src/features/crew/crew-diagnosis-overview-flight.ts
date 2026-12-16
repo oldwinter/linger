@@ -19,6 +19,7 @@ export interface InFlightOverviewRequest {
   readonly controller: AbortController;
   readonly isCancelReconcile: boolean;
   readonly owner: "poll" | "query" | "reconcile";
+  readonly physicalFlightId: number;
   readonly runToken: number;
   readonly seq: number;
   invalidated: boolean;
@@ -38,6 +39,16 @@ export interface OverviewFlightScopeRecord extends DiagnosisFreshnessContext {
 }
 
 const MAX_QUERY_INVALIDATION_RETRIES = 3;
+// Monotonic ID assigned once per actual physical HTTP GET /overview request so
+// joined callers never double-charge the unified sync retry budget (R8 P2-4).
+let nextPhysicalFlightId = 1;
+
+function allocatePhysicalFlightId(): number {
+  const id = nextPhysicalFlightId;
+  nextPhysicalFlightId += 1;
+  return id;
+}
+
 // Tracks the underlying unsettled HTTP GET per scope independently of scope
 // record deletion (`resetCrewDiagnosisScope`) so A -> B -> A bounces and
 // last-waiter aborts never overlap a second concurrent GET on the same scope.
@@ -122,12 +133,15 @@ export function startOverviewFlight<TRec extends OverviewFlightScopeRecord>(
     readonly isCancelReconcile: boolean;
     readonly onOrphanSettled: (scopeKey: string) => void;
     readonly owner: "poll" | "query" | "reconcile";
+    readonly physicalFlightId?: number;
     readonly tenantId: string;
   },
 ): InFlightOverviewRequest {
   const scopeKey = rec.state.scopeKey;
   rec.nextOverviewReqSeq += 1;
   const seq = rec.nextOverviewReqSeq;
+  const physicalFlightId =
+    options.physicalFlightId ?? allocatePhysicalFlightId();
   const controller = new AbortController();
   let resolveSettled!: (outcome: OverviewFlightOutcome) => void;
   const settled = new Promise<OverviewFlightOutcome>((resolve) => {
@@ -140,6 +154,7 @@ export function startOverviewFlight<TRec extends OverviewFlightScopeRecord>(
     invalidated: false,
     isCancelReconcile: options.isCancelReconcile,
     owner: options.owner,
+    physicalFlightId,
     runToken: rec.runToken,
     seq,
     settled,
@@ -317,7 +332,7 @@ export async function runReconcileOverviewSingleFlight<
     ) => void;
     readonly isCancelReconcile: boolean;
     readonly joinFreshInFlight: boolean;
-    readonly onDispatch?: () => void;
+    readonly onDispatch?: (physicalFlightId: number) => void;
     readonly onFlightSettled: (scopeKey: string) => void;
     readonly shouldContinue?: () => boolean;
     readonly tenantId: string;
@@ -350,24 +365,35 @@ export async function runReconcileOverviewSingleFlight<
     rec.inFlightOverview.runToken === expectedToken
   ) {
     const existing = rec.inFlightOverview;
-    onDispatch?.();
+    onDispatch?.(existing.physicalFlightId);
     existing.waiters += 1;
     const outcome = await existing.settled;
     existing.waiters = Math.max(0, existing.waiters - 1);
     if (rec.runToken !== expectedToken || existing.invalidated) {
       if (existing.waiters === 0) onFlightSettled(scopeKey);
-      return { kind: "aborted" };
+      return {
+        kind: "aborted",
+        physicalFlightId: existing.physicalFlightId,
+      };
     }
     if (outcome.kind === "error") {
       if (existing.waiters === 0) onFlightSettled(scopeKey);
-      return { error: outcome.error, kind: "error" };
+      return {
+        error: outcome.error,
+        kind: "error",
+        physicalFlightId: existing.physicalFlightId,
+      };
     }
     rec.lastAcceptedOverviewSeq = Math.max(
       rec.lastAcceptedOverviewSeq,
       existing.seq,
     );
     if (existing.waiters === 0) onFlightSettled(scopeKey);
-    return { kind: "ok", overview: outcome.overview };
+    return {
+      kind: "ok",
+      overview: outcome.overview,
+      physicalFlightId: existing.physicalFlightId,
+    };
   }
 
   invalidateActivePoll(rec, { forceCancelReconcile: isCancelReconcile });
@@ -400,7 +426,8 @@ export async function runReconcileOverviewSingleFlight<
     return { kind: "aborted" };
   }
 
-  onDispatch?.();
+  const physicalFlightId = allocatePhysicalFlightId();
+  onDispatch?.(physicalFlightId);
   rec.pollEpoch += 1;
   const myEpoch = rec.pollEpoch;
   const flight = startOverviewFlight(rec, {
@@ -408,6 +435,7 @@ export async function runReconcileOverviewSingleFlight<
     isCancelReconcile,
     onOrphanSettled: onFlightSettled,
     owner: "reconcile",
+    physicalFlightId,
     tenantId,
   });
 
@@ -421,15 +449,15 @@ export async function runReconcileOverviewSingleFlight<
     flight.invalidated ||
     flight.controller.signal.aborted
   ) {
-    result = { kind: "aborted" };
+    result = { kind: "aborted", physicalFlightId };
   } else if (outcome.kind === "error") {
-    result = { error: outcome.error, kind: "error" };
+    result = { error: outcome.error, kind: "error", physicalFlightId };
   } else {
     rec.lastAcceptedOverviewSeq = Math.max(
       rec.lastAcceptedOverviewSeq,
       flight.seq,
     );
-    result = { kind: "ok", overview: outcome.overview };
+    result = { kind: "ok", overview: outcome.overview, physicalFlightId };
   }
 
   if (flight.waiters === 0) {
