@@ -42,7 +42,7 @@ const VIOLATION_MESSAGES = {
   "event-upgrade:report-source-failure-protected-auth":
     "reminder/event_upgrade.go ReportSourceFailure must enforce authorizeProtectedRoutineUpdateTx before claimIdempotency or mutating routine run state (#1688).",
   "oauth-webhook:multi-connection-fail-closed":
-    "webhook/oauth_provision.go ProvisionOAuthWebhook must fail closed when len(connections) > 1 instead of silently picking connections[0] (#1689).",
+    "webhook/oauth_provision.go EnsureManagedOAuthWebhook must fail closed when len(connections) > 1 instead of silently picking connections[0] (#1689).",
   "oauth-webhook:public-origin-cgnat-and-zero-cidr-ssrf":
     "webhook/oauth_provision.go validatePublicWebhookOrigin must reject RFC 6598 CGNAT (100.64.0.0/10), IPv4-mapped non-public IPs, and 0.0.0.0/8 beyond net.IP.IsPrivate() (#1689).",
   "wrapped:model-null-array-element-guard":
@@ -134,7 +134,9 @@ function inspectRRuleAndRoutineGaps(loaded, gaps) {
 
 function inspectOAuthWebhookGaps(loaded, gaps) {
   const oauthSrc = stripGoSourceComments(loaded.oauthProvision);
-  const provFn = liveGoFn(oauthSrc, "ProvisionOAuthWebhook");
+  const provFn =
+    liveGoFn(oauthSrc, "EnsureManagedOAuthWebhook") ||
+    liveGoFn(oauthSrc, "ProvisionOAuthWebhook");
   const provScope = `${provFn}\n${collectCalledGoHelperBodies(oauthSrc, provFn, 2)}`;
   const blindPickIdx = provFn.search(/\bconnections\s*\[\s*0\s*\]/);
   const beforePick =
@@ -154,8 +156,10 @@ function inspectOAuthWebhookGaps(loaded, gaps) {
   const originFn = liveGoFn(oauthSrc, "validatePublicWebhookOrigin");
   const originScope = `${originFn}\n${collectCalledGoHelperBodies(oauthSrc, originFn, 2)}`;
   const delegatesToGuard =
-    /\b(?:secguard|netguard|urlguard)\.[A-Za-z0-9_]+/.test(originScope) ||
-    /\b(?:IsBlockedIP|IsPublicIP|ValidatePublicIP|ValidatePublicURL|isNonPublicIP|isBlockedWebhookIP|isPublicWebhookIP)\s*\(/.test(
+    /\b(?:secguard|netguard|netaddr|urlguard)\.[A-Za-z0-9_]+/.test(
+      originScope,
+    ) ||
+    /\b(?:IsBlockedIP|IsPublicIP|ValidatePublicIP|ValidatePublicURL|ValidatePublicHostSyntax|isNonPublicIP|isBlockedWebhookIP|isPublicWebhookIP)\s*\(/.test(
       originScope,
     );
   const usesNetipCgnatAndZero =
@@ -209,13 +213,25 @@ function inspectWrappedLingerxGaps(loaded, gaps) {
   );
   const liveQuery = queryFn ? stripDeadFalseBranches(queryFn) : "";
   const refetchMatch =
-    /\brefetchInterval\s*:\s*(\([^)]*\)\s*=>|function\b)|refetchInterval\s*\(/.exec(
+    /\brefetchInterval\s*:\s*(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>|\brefetchInterval\s*:\s*function\b|\brefetchInterval\s*\(/.exec(
       liveQuery,
     );
+  const refetchWindow = refetchMatch
+    ? liveQuery.slice(refetchMatch.index, refetchMatch.index + 400)
+    : "";
+  const calledHelpers = new Set(
+    [...refetchWindow.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)].map((h) => h[1]),
+  );
+  let helperScope = liveQuery;
+  for (const name of calledHelpers) {
+    const body = extractTsFnG58(queriesStripped, name);
+    if (body) helperScope += `\n${stripDeadFalseBranches(body)}`;
+  }
   const has429StopOrBackoff =
     Boolean(refetchMatch) &&
-    /\b429\b/.test(liveQuery) &&
-    (/\breturn\s+false\b/.test(liveQuery) || /Math\.min\s*\(/.test(liveQuery));
+    /\b429\b/.test(helperScope) &&
+    (/\breturn\s+false\b|:\s*false\b/.test(refetchWindow) ||
+      /Math\.min\s*\(/.test(helperScope));
   if (!liveQuery || !has429StopOrBackoff) {
     gaps.push("wrapped:local-telemetry-429-poll-backoff");
   }
@@ -229,12 +245,14 @@ function inspectWrappedLingerxGaps(loaded, gaps) {
   const copyBody = extractCallbackBody(pageStripped, "handleCopySummaryImage");
   const hasSyncRefLock = (body) => {
     const m =
-      /\bif\s*\([^)]*\b([A-Za-z_]\w*Ref)\.current\b[^)]*\)\s*return\b/.exec(
-        body,
-      );
+      /\bif\s*\([^)]*\b([A-Za-z_]\w*)\.current\b[^)]*\)\s*return\b/.exec(body);
     if (!m) return false;
     const refName = m[1];
+    const declaredRef = new RegExp(
+      `\\bconst\\s+${refName}\\s*=\\s*useRef(?:<[^>]*>)?\\s*\\(\\s*false\\s*\\)`,
+    ).test(pageStripped);
     return (
+      declaredRef &&
       new RegExp(`\\b${refName}\\.current\\s*=\\s*true\\b`).test(body) &&
       new RegExp(
         `\\bfinally\\s*\\{[\\s\\S]*?\\b${refName}\\.current\\s*=\\s*false\\b`,
