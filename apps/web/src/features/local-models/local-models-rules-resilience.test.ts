@@ -26,6 +26,36 @@ import {
   modelView,
 } from "./local-models-test-support";
 
+it.each([
+  [76.3, false, false],
+  [10, false, false],
+  [9, false, true],
+  [76.3, true, true],
+] as const)(
+  "reports disk pressure with %s GiB free and download failure %s",
+  (free, failed, warning) => {
+    const computer = labView().computer;
+    const model = localModel({
+      id: "large",
+      name: "Large",
+      state: failed ? "failed" : "absent",
+      availability: {
+        downloadable: false,
+        reason: { code: "DISK_INSUFFICIENT", need_bytes: gb(120) },
+      },
+      ...(failed ? { error: { code: "DISK_INSUFFICIENT" } } : {}),
+    });
+    const view = labView({
+      computer: {
+        ...computer,
+        host: { ...computer.host!, disk_free_bytes: gb(free) },
+      },
+      models: [modelView(model)],
+    });
+    expect(diskStorageSummary(view).lowDisk).toBe(warning);
+  },
+);
+
 describe("local-models Go null slice resilience (#1196)", () => {
   it("handles null pool holders, external_holders, host gpus, pools, and models without throwing", () => {
     const nullPool = {

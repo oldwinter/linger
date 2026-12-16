@@ -10,6 +10,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -676,11 +677,21 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     });
 
     const miniBar = await screen.findByTestId("bot-fm-mini-bar");
+    expect(miniBar).toHaveAccessibleName("World Radio companion audio bar");
+    expect(
+      within(miniBar).getByRole("link", { name: "Open full view" }),
+    ).toHaveAttribute("href", "/t/tenant-a/radio");
     expect(miniBar).toHaveClass("overflow-hidden");
     expect(miniBar).toHaveClass("min-w-0");
     expect(miniBar).toHaveClass("max-w-full");
 
+    const playbackButton = within(miniBar).getByRole("button", {
+      name: "Pause World Radio",
+    });
     const stationBtn = await screen.findByTestId("world-radio-minibar-station");
+    expect(
+      screen.getByTestId("world-radio-transparency-pill"),
+    ).toHaveTextContent(/↓ [0-9]+ kbps/u);
     expect(stationBtn.parentElement).toHaveClass("overflow-hidden");
     expect(stationBtn.parentElement).toHaveClass("min-w-0");
 
@@ -707,16 +718,15 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     expect(getWorldRadioState().muted).toBe(true);
     expect(getBotFmState().muted).toBe(true);
 
-    const muteBtn = screen.getByRole("button", { name: "Unmute Bot FM" });
+    const muteBtn = screen.getByRole("button", { name: "Unmute World Radio" });
     expect(muteBtn).toHaveAttribute("aria-pressed", "true");
 
     fireEvent.click(muteBtn);
     expect(getWorldRadioState().muted).toBe(false);
     expect(getBotFmState().muted).toBe(false);
-    expect(screen.getByRole("button", { name: "Mute Bot FM" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
+    expect(
+      screen.getByRole("button", { name: "Mute World Radio" }),
+    ).toHaveAttribute("aria-pressed", "false");
 
     // 2. Open Popover in pure World Radio mode and click Pause inside Popover:
     // mini-bar MUST stay mounted with a Play resume button and Dismiss button.
@@ -726,7 +736,7 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     const popover = await screen.findByTestId("world-radio-popover");
     expect(popover).toBeVisible();
 
-    const popoverPauseBtn = screen.getByRole("button", {
+    const popoverPauseBtn = within(popover).getByRole("button", {
       name: "Pause World Radio",
     });
     fireEvent.click(popoverPauseBtn);
@@ -741,19 +751,24 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     );
 
     // Clicking primary Play on the paused pure-World-Radio mini-bar resumes World Radio (NOT Bot FM).
-    const miniBarPlayBtn = screen.getByRole("button", {
-      name: "Play Bot FM",
-    });
+    expect(
+      screen.getByTestId("world-radio-transparency-pill"),
+    ).toHaveTextContent("↓ 0 B · ↑ 0 B");
+    expect(playbackButton).toHaveAccessibleName("Play World Radio");
     await act(async () => {
-      fireEvent.click(miniBarPlayBtn);
+      fireEvent.click(playbackButton);
       await new Promise((r) => setTimeout(r, 30));
     });
     expect(getWorldRadioState().playbackStatus).toBe("playing");
     expect(getBotFmState().enabled).toBe(false);
 
     // Pause again, then click Dismiss (X): unmounts mini-bar AND resets popoverOpen to false.
-    fireEvent.click(screen.getByRole("button", { name: "Pause World Radio" }));
-    const dismissBtn = screen.getByRole("button", { name: "Hide Bot FM bar" });
+    fireEvent.click(
+      within(popover).getByRole("button", { name: "Pause World Radio" }),
+    );
+    const dismissBtn = screen.getByRole("button", {
+      name: "Hide World Radio bar",
+    });
     fireEvent.click(dismissBtn);
     expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
     expect(getWorldRadioState().popoverOpen).toBe(false);

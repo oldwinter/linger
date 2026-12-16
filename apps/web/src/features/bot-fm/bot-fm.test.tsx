@@ -30,6 +30,7 @@ import {
   dispatchBotFmActivityEvent,
   enableBotFm,
   getBotFmState,
+  notifyWorldRadioPlaybackActive,
   pauseBotFmForExclusiveAudio,
   previewBotFmEarcon,
   registerBotFmExclusiveAudioListener,
@@ -330,6 +331,27 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
       expect(osc.stopped).toBe(true);
       expect(osc.disconnected).toBe(true);
     }
+  });
+
+  it("links a paused radio session back to the stage even from Briefing", () => {
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
+    notifyWorldRadioPlaybackActive(false, { hasSession: true });
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <MemoryRouter initialEntries={["/t/tenant-a/briefing"]}>
+          <BotFmMiniBar tenantId="tenant-a" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.getByRole("link", { name: "Open full view" }),
+    ).toHaveAttribute("href", "/t/tenant-a/radio");
+    expect(
+      screen.getByRole("button", { name: "Play World Radio" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Hide World Radio bar" }),
+    ).toBeVisible();
   });
 
   it("hides the mini bar by default when idle, strictly lazy-loads audio on Play, persists across Room switches, deep-links to ?tab=bot-fm, and hides Open full view on /briefing", async () => {

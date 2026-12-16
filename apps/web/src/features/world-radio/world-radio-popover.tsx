@@ -63,6 +63,7 @@ import type {
   WorldRadioLanguageFilterMode,
   WorldRadioSolarPhase,
 } from "./types";
+import { radioControls } from "./world-radio-controls.messages";
 import { worldRadioMessages as m } from "./world-radio.messages";
 import { WorldRadioGlobe } from "./world-radio-globe";
 import { resolveWorldRadioGlobeTheme } from "./world-radio-themes";
@@ -185,7 +186,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
         onClick={() => setWorldRadioPopoverOpen(false)}
       />
       <section
-        aria-label={t(m.brandName)}
+        aria-label={t(radioControls.brandName)}
         className="wr-popover"
         data-globe-theme={resolvedGlobeTheme}
         data-testid="world-radio-popover"
@@ -241,7 +242,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
                 <h2 className="wr-popover-city">
                   {radio.sourceMode === "local-ambient"
                     ? t(m.sourceLocalAmbient)
-                    : (station?.city ?? t(m.brandName))}
+                    : (station?.city ?? t(radioControls.brandName))}
                 </h2>
               </div>
               {station && radio.sourceMode === "world-radio" ? (
@@ -255,7 +256,11 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
             </div>
             <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
               <button
-                aria-label={isPlaying ? t(m.pauseStation) : t(m.playStation)}
+                aria-label={
+                  isPlaying
+                    ? t(radioControls.pauseStation)
+                    : t(radioControls.playStation)
+                }
                 className="wr-chip"
                 data-active={isPlaying}
                 onClick={() => void toggleWorldRadioPlayback()}

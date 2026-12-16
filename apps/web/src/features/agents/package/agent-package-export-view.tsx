@@ -1,6 +1,7 @@
 import "@/app/library-surface.css";
 import {
   ArrowRight01Icon,
+  Cancel01Icon,
   CheckmarkCircle02Icon,
   Download01Icon,
   Folder01Icon,
@@ -175,6 +176,7 @@ export function AgentPackageExportView({
   }, [roomsQuery.data?.items, routinesQuery.data?.items]);
 
   const [manualSelection, setManualSelection] = useState<string[] | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [agentFilterQuery, setAgentFilterQuery] = useState("");
   const [includeMemory, setIncludeMemory] = useState(true);
   const [includeSkills, setIncludeSkills] = useState(true);
@@ -569,7 +571,7 @@ export function AgentPackageExportView({
             <SettingsCard divided={false}>
               {exportableAgents.length > 6 ? (
                 <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5">
-                  <label className="relative flex min-w-0 flex-1 items-center">
+                  <div className="relative flex min-w-0 flex-1 items-center">
                     <Icon
                       className="pointer-events-none absolute left-2.5 text-muted-foreground"
                       icon={Search01Icon}
@@ -577,16 +579,30 @@ export function AgentPackageExportView({
                     />
                     <input
                       aria-label={t(m.filterAgentsPlaceholder)}
-                      className="h-8 w-full rounded-lg border border-border bg-background pr-3 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none"
+                      className="h-8 w-full rounded-lg border border-border bg-background px-8 text-xs text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none [&::-webkit-search-cancel-button]:appearance-none"
                       data-testid="export-agent-search"
                       onChange={(event) =>
                         setAgentFilterQuery(event.target.value)
                       }
                       placeholder={t(m.filterAgentsPlaceholder)}
+                      ref={searchRef}
                       type="search"
                       value={agentFilterQuery}
                     />
-                  </label>
+                    {agentFilterQuery ? (
+                      <button
+                        aria-label={t(m.clearAgentFilterAction)}
+                        className="absolute right-0.5 inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => {
+                          setAgentFilterQuery("");
+                          searchRef.current?.focus();
+                        }}
+                        type="button"
+                      >
+                        <Icon icon={Cancel01Icon} size={14} />
+                      </button>
+                    ) : null}
+                  </div>
                   {agentFilterQuery.trim().length > 0 ? (
                     <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                       {t(m.filteredAgentsSummary, {

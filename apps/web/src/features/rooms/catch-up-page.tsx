@@ -207,19 +207,26 @@ export function CatchUpPage() {
   });
 
   useEffect(() => {
-    if (started.current || !accountId || !rooms.data) return;
+    if (started.current || !accountId || !rooms.data || rooms.isFetching)
+      return;
     started.current = true;
     const stored = readCatchUpWalk(accountId, tenantId);
     const fresh = beginCatchUp(rooms.data.items);
-    const storedFinished =
-      stored !== undefined && stored.index >= stored.rooms.length;
-    const next =
-      stored && !(storedFinished && fresh.rooms.length > 0) ? stored : fresh;
-    if (next !== stored && next.rooms.length > 0) {
-      writeCatchUpWalk(accountId, tenantId, next);
-    }
+    // Keep a walk in progress only while its unread membership is unchanged.
+    // An all-clear return can still finish the review and save its Pocket Note.
+    const unread = new Set(fresh.rooms.map((room) => room.id));
+    const resume =
+      stored &&
+      stored.index > 0 &&
+      (!unread.size ||
+        (stored.index < stored.rooms.length &&
+          stored.rooms.length === unread.size &&
+          stored.rooms.every((room) => unread.has(room.id))));
+    const next = resume ? stored : fresh;
+    if (!next.rooms.length) clearCatchUpWalk(accountId, tenantId);
+    else if (!resume) writeCatchUpWalk(accountId, tenantId, next);
     setWalk(next);
-  }, [accountId, rooms.data, tenantId]);
+  }, [accountId, rooms.data, rooms.isFetching, tenantId]);
 
   const allRooms = useMemo(
     () =>
@@ -748,11 +755,12 @@ export function CatchUpPage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [navigate]);
 
-  const remainingAfterCurrent = Math.max(
+  const remaining = orderedEntries.reduce(
+    (count, entry, index) =>
+      index >= activeIndex && !entry.cleared ? count + 1 : count,
     0,
-    orderedEntries.length - activeIndex - 1,
   );
-  const completedCount = Math.min(activeIndex, orderedEntries.length);
+  const completedCount = orderedEntries.length - remaining;
 
   const scopeItems: Array<{
     id: CatchUpScopeFilter;
@@ -791,6 +799,7 @@ export function CatchUpPage() {
   return (
     <RoomDeckPageShell style={preferences.style}>
       <SubpageHeader
+        className="sm:flex-row sm:items-start sm:gap-4"
         backLabel={t(m.backToChats)}
         backTo={chatsPath}
         description={t(dm.catchUpDescription)}
@@ -929,7 +938,7 @@ export function CatchUpPage() {
           ) : current && cardRoom ? (
             <section
               aria-label={current.name}
-              className="flex flex-col gap-3.5"
+              className="flex flex-col gap-3.5 sm:gap-2"
             >
               {/* Style-specific queue progress instrument */}
               {preferences.style === "orbital-dial" ? (
@@ -943,7 +952,7 @@ export function CatchUpPage() {
                   code={`${String(activeIndex + 1).padStart(2, "0")}/${String(orderedEntries.length).padStart(2, "0")}`}
                   reducedMotion={reducedMotion}
                   subtitle={t(dm.queueRemaining, {
-                    count: remainingAfterCurrent + 1,
+                    count: remaining,
                   })}
                   tag={t(dm.flapQueueTag)}
                   title={current.name}
@@ -953,7 +962,7 @@ export function CatchUpPage() {
                   <div className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
                     <motionElem.div
                       animate={{
-                        width: `${Math.round(((activeIndex + 1) / Math.max(orderedEntries.length, 1)) * 100)}%`,
+                        width: `${Math.round((completedCount / Math.max(orderedEntries.length, 1)) * 100)}%`,
                       }}
                       className="h-full rounded-full bg-app-focus"
                       initial={false}
@@ -964,7 +973,7 @@ export function CatchUpPage() {
                   </div>
                   <span className="font-mono text-2xs text-app-subtle tabular-nums">
                     {t(dm.queueRemaining, {
-                      count: remainingAfterCurrent + 1,
+                      count: remaining,
                     })}
                   </span>
                 </div>
@@ -1174,7 +1183,10 @@ export function CatchUpPage() {
 
                 return preferences.style === "index-deck" ? (
                   <IndexDeckStack
-                    depth={Math.min(2, remainingAfterCurrent)}
+                    depth={Math.min(
+                      2,
+                      Math.max(0, remaining - (currentEntry?.cleared ? 0 : 1)),
+                    )}
                     reducedMotion={reducedMotion}
                   >
                     {cardNode}

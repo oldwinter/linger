@@ -264,10 +264,10 @@ export function RoomDeckPageShell({
   return (
     <LazyMotion features={domAnimation}>
       <main
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-canvas px-4 py-5 sm:px-6 sm:py-6"
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-canvas px-4 py-5 sm:px-6 sm:py-3"
         data-deck-style={style}
       >
-        <div className="mx-auto flex w-full min-w-0 max-w-2xl flex-col gap-4">
+        <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-4 sm:gap-2.5">
           {children}
         </div>
       </main>

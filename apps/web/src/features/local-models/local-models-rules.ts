@@ -1242,13 +1242,9 @@ export function diskStorageSummary(
     (sum, entry) => sum + entry.model.download_bytes,
     0,
   );
-  const diskInsufficientInLibrary = entries.some(
-    (entry) =>
-      entry.model.availability?.reason?.code === "DISK_INSUFFICIENT" ||
-      entry.model.error?.code === "DISK_INSUFFICIENT",
-  );
+  // An unavailable catalog model can exceed an otherwise healthy disk.
   const lowDisk =
-    diskInsufficientInLibrary ||
+    entries.some((entry) => entry.model.error?.code === "DISK_INSUFFICIENT") ||
     (diskFreeBytes !== undefined && diskFreeBytes < LOW_DISK_THRESHOLD_BYTES);
 
   return {

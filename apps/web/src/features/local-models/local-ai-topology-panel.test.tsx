@@ -255,6 +255,15 @@ describe("LocalAiTopologyPanel", () => {
 
     expect(screen.getByText("Local AI Routing Topology")).toBeVisible();
     expect(screen.getByText("1 resident")).toBeVisible();
+    const network = screen.getByRole("link", { name: "Network activity" });
+    expect(network).toHaveAttribute(
+      "href",
+      "/t/tenant-1/settings/system?tab=network",
+    );
+    expect(network.parentElement).toBe(
+      screen.getByRole("link", { name: "System Monitor" }).parentElement,
+    );
+    expect(network.closest("[data-local-ai-topology]")).not.toBeNull();
     expect(
       container.querySelector("[data-topology-matrix]"),
     ).not.toBeInTheDocument();

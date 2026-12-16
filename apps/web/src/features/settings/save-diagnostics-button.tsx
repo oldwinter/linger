@@ -1,7 +1,9 @@
+import { Download01Icon } from "@hugeicons/core-free-icons";
 import { useState } from "react";
 
 import { desktopDiagnostics } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
 import { settingsMessages } from "./settings.messages";
@@ -11,7 +13,11 @@ import { settingsMessages } from "./settings.messages";
  * surfaces. The desktop app writes the zip and shows it in its folder; the
  * page only reports a failure.
  */
-export function SaveDiagnosticsButton() {
+export function SaveDiagnosticsButton({
+  tone = "ghost",
+}: {
+  tone?: "ghost" | "secondary";
+}) {
   const t = useT();
   const [api] = useState(desktopDiagnostics);
   const [saving, setSaving] = useState(false);
@@ -29,7 +35,8 @@ export function SaveDiagnosticsButton() {
 
   return (
     <div className="flex flex-col items-start gap-1">
-      <Button loading={saving} onClick={save} size="compact" tone="ghost">
+      <Button loading={saving} onClick={save} size="compact" tone={tone}>
+        {tone === "secondary" ? <Icon icon={Download01Icon} size={14} /> : null}
         {t(settingsMessages.saveDiagnostics)}
       </Button>
       {failed ? (

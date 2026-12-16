@@ -2,7 +2,6 @@ import { defineMessages } from "@/i18n/messages";
 
 export const worldRadioMessages = defineMessages("worldRadio", {
   // General & Navigation
-  brandName: "World Radio",
   breakStageTitle: "World Radio Break",
   openBreakStage: "Open 5-min Break Stage",
   openPopoverLabel: "Open World Radio tuner",
@@ -11,8 +10,6 @@ export const worldRadioMessages = defineMessages("worldRadio", {
   backToWorkspace: "Back",
 
   // Playback & Controls
-  playStation: "Play World Radio",
-  pauseStation: "Pause World Radio",
   roamNext: "Roam next station",
   muteAudio: "Mute audio",
   unmuteAudio: "Unmute audio",
@@ -27,6 +24,7 @@ export const worldRadioMessages = defineMessages("worldRadio", {
 
   // Transparency Pill
   telemetryStream: "↓ {kbps} kbps · ↑ 0 B",
+  telemetryIdle: "↓ 0 B · ↑ 0 B",
   telemetryLocal: "Local · 0 B",
   openNetworkActivity: "Inspect network activity",
 
@@ -104,6 +102,7 @@ export const worldRadioMessages = defineMessages("worldRadio", {
   aiTuneRemoveChip: "Remove filter {label}",
 
   // On-Device 15s Translate
+  translatePlayFirst: "Play a station first to capture the last 15 seconds.",
   translateRecentButton: "Understand last 15s",
   translateBusy: "Transcribing locally…",
   translateBadgeOnDevice: "On-device ASR · ↑ 0 B",

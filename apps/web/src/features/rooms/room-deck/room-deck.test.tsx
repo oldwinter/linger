@@ -17,6 +17,7 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { roomMessagesQueryKey } from "../room-queries";
+import { roomDeckMessages } from "./room-deck.messages";
 import { RoomDeckToolbar } from "./room-deck-chrome";
 import {
   clearRoomDeckPreferences,
@@ -79,6 +80,10 @@ function emptyContext(
     ...overrides,
   };
 }
+
+it("labels the awake filter by computer placement", () => {
+  expect(translate(roomDeckMessages.awakeFilterLocal)).toBe("Local computer");
+});
 
 describe("room-deck preferences", () => {
   beforeEach(() => {
@@ -360,6 +365,7 @@ describe("OrbitalSurpriseDial, RoomSpotlightCard, RoomQuickPeek & chrome (#999, 
       </LazyMotion>,
     );
 
+    expect(screen.getByText("Dial key")).toBeVisible();
     expect(screen.getByTestId("orbital-dial-title")).toHaveTextContent(
       "Scale Room #030",
     );

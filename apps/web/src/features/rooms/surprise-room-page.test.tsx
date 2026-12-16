@@ -133,8 +133,11 @@ describe("Surprise me", () => {
       </QueryClientProvider>,
     );
 
-    // Wait for rooms to load, then switch across all 3 visual themes.
     await screen.findByRole("button", { name: "Spin" });
+    expect(screen.getByRole("status")).toHaveClass("sr-only");
+    expect(
+      screen.getByRole("heading", { name: "Ready when you are." }),
+    ).toBeVisible();
     fireEvent.click(screen.getByRole("radio", { name: "Orbital Dial" }));
     expect(
       document.querySelector('[data-deck-visual="orbital-dial"]'),

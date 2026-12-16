@@ -675,6 +675,21 @@ describe("World Radio Phases 1-3", () => {
     expect(screen.getByTestId("world-radio-stage-globe")).toBeInTheDocument();
     expect(screen.getByTestId("world-radio-vernier-dial")).toBeInTheDocument();
 
+    expect(
+      screen.getByRole("link", { name: "Inspect network activity" }),
+    ).toHaveTextContent("↓ 0 B · ↑ 0 B");
+    const translate = screen.getByTestId("world-radio-translate-15s");
+    expect(translate).toBeDisabled();
+    expect(translate).toHaveAccessibleDescription(
+      "Play a station first to capture the last 15 seconds.",
+    );
+    expect(translate).toHaveAttribute(
+      "title",
+      "Play a station first to capture the last 15 seconds.",
+    );
+    fireEvent.click(translate);
+    expect(getWorldRadioState().lastTranslation).toBeNull();
+
     // Test AI natural-language tuner form
     const input = screen.getByTestId("world-radio-ai-tuner-input");
     fireEvent.change(input, { target: { value: "Tokyo jazz" } });

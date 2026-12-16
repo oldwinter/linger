@@ -21,6 +21,7 @@ import {
   toggleWorldRadioFavorite,
   useWorldRadioState,
 } from "./store";
+import { radioTelemetry } from "./world-radio-telemetry";
 import { worldRadioMessages as m } from "./world-radio.messages";
 import { WorldRadioFftBars } from "./world-radio-fft-bars";
 
@@ -129,11 +130,7 @@ export function WorldRadioMiniBarEnhancement({
         data-testid="world-radio-transparency-pill"
         to={networkHref}
       >
-        {radio.sourceMode === "world-radio" && station
-          ? t(m.telemetryStream, {
-              kbps: radio.streamBitrateKbps ?? station.bitrate,
-            })
-          : t(m.telemetryLocal)}
+        {radioTelemetry(radio, t)}
       </Link>
 
       <button

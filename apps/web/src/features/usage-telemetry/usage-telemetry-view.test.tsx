@@ -90,9 +90,9 @@ function makeSummary(
         total_tokens: 100_000,
         cache_hit_pct: 64.5,
         runs: 10,
-        estimated_cloud_cost_usd: 1.42,
-        estimated_cached_cost_usd: 0.12,
-        estimated_uncached_cost_usd: 1.3,
+        estimated_cloud_cost_usd: 2922.37,
+        estimated_cached_cost_usd: 2150.93,
+        estimated_uncached_cost_usd: 771.44,
         pricing_estimated: false,
         local_savings_usd: 0,
       },
@@ -185,7 +185,10 @@ describe("UsageTelemetryView", () => {
     const modelTable = screen.getByTestId("usage-by-model-table");
     expect(modelTable).toHaveTextContent("claude-sonnet-4-5");
     expect(modelTable).toHaveTextContent("Pricing catalog 2026-12-v1");
-    expect(modelTable).toHaveTextContent("$1.30 base · $0.12 cache");
+    expect(modelTable.parentElement).toHaveClass("grid-cols-1");
+    expect(modelTable.parentElement).not.toHaveClass("2xl:grid-cols-2");
+    expect(modelTable).toHaveTextContent("$2922.37");
+    expect(modelTable).toHaveTextContent("$771.44 base · $2150.93 cache");
     expect(
       screen.getByTestId("usage-model-estimated-rate-badge"),
     ).toHaveTextContent("Est.");

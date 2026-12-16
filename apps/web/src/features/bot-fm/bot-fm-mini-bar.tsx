@@ -14,6 +14,7 @@ import { useLiveAtmosphere } from "@/app/live-atmosphere";
 import { Icon } from "@/components/ui/icon";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { radioControls } from "@/features/world-radio/world-radio-controls.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { botFmMessages as m } from "./bot-fm.messages";
@@ -152,7 +153,6 @@ function BotFmMiniBarActive({
   }
 
   const briefingBasePath = `/t/${encodeURIComponent(tenantId)}/briefing`;
-  const briefingHref = `${briefingBasePath}?tab=bot-fm`;
   const isOnBriefingPage =
     normalizedPathname === briefingBasePath ||
     normalizedPathname === `/t/${tenantId}/briefing`;
@@ -160,6 +160,12 @@ function BotFmMiniBarActive({
   const isPlayingAny = botFm.enabled || worldRadioActive;
   const isPureWorldRadioBar =
     worldRadioSession && !botFm.enabled && !botFm.hasActiveSession;
+
+  const radioBar = worldRadioActive || isPureWorldRadioBar;
+  const controls = radioBar ? radioControls : m;
+  const fullViewHref = radioBar
+    ? `/t/${encodeURIComponent(tenantId)}/radio`
+    : `${briefingBasePath}?tab=bot-fm`;
 
   const statusText =
     botFm.audioStatus === "suspended"
@@ -177,7 +183,7 @@ function BotFmMiniBarActive({
                 : t(m.statusOff);
 
   const handlePrimaryPlayPause = () => {
-    if (worldRadioActive || isPureWorldRadioBar) {
+    if (radioBar) {
       void import("@/features/world-radio/store").then((mod) =>
         mod.toggleWorldRadioPlayback(),
       );
@@ -188,7 +194,7 @@ function BotFmMiniBarActive({
 
   return (
     <section
-      aria-label={t(m.miniBarLabel)}
+      aria-label={t(controls.miniBarLabel)}
       className="flex min-h-11 w-full min-w-0 max-w-full shrink-0 items-center gap-1 overflow-hidden border-t border-app-border bg-app-surface px-2 py-1 text-xs text-app-ink transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) motion-reduce:transition-none sm:gap-1.5 sm:px-2.5"
       data-atmosphere-phase={
         atmosphere.effectiveEnabled ? atmosphere.phase : undefined
@@ -212,7 +218,11 @@ function BotFmMiniBarActive({
       }
     >
       <button
-        aria-label={isPlayingAny ? t(m.pauseButton) : t(m.playButton)}
+        aria-label={
+          isPlayingAny
+            ? t(radioBar ? radioControls.pauseStation : m.pauseButton)
+            : t(radioBar ? radioControls.playStation : m.playButton)
+        }
         className="group flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         data-voice-risk="confirm"
         onClick={handlePrimaryPlayPause}
@@ -231,7 +241,9 @@ function BotFmMiniBarActive({
       </button>
 
       <button
-        aria-label={botFm.muted ? t(m.unmuteButton) : t(m.muteButton)}
+        aria-label={
+          botFm.muted ? t(controls.unmuteButton) : t(controls.muteButton)
+        }
         aria-pressed={botFm.muted}
         className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-app-muted transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
         data-voice-risk="confirm"
@@ -244,7 +256,7 @@ function BotFmMiniBarActive({
         />
       </button>
 
-      {(worldRadioActive || isPureWorldRadioBar) && !isOnRadioStage ? (
+      {radioBar ? (
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden sm:gap-1.5">
           <Suspense fallback={null}>
             <LazyWorldRadioMiniBarEnhancement
@@ -286,12 +298,12 @@ function BotFmMiniBarActive({
         </div>
       )}
 
-      {!isOnBriefingPage ? (
+      {radioBar || !isOnBriefingPage ? (
         <Link
           aria-label={t(m.openFullView)}
           className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none sm:px-2 md:min-h-8"
           title={t(m.openFullView)}
-          to={briefingHref}
+          to={fullViewHref}
         >
           <span className="hidden sm:inline">{t(m.openFullView)}</span>
           <Icon icon={ArrowRight01Icon} size={12} />
@@ -300,7 +312,7 @@ function BotFmMiniBarActive({
 
       {!isPlayingAny ? (
         <button
-          aria-label={t(m.hideBarButton)}
+          aria-label={t(controls.hideBarButton)}
           className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
           data-voice-close="true"
           onClick={dismissBotFmBar}
