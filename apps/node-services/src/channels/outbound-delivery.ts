@@ -49,6 +49,7 @@ import {
   clearAbortedOutboundIntent,
   createOutboundDeliveryStepWal,
   handlePausedAmbiguousOutbound,
+  persistCleanOutboundProgressCheckpoint,
   settleClosedOutboundDecisionCard,
   skipPermanentlyRejectedOutboundEvent,
   suspendUncertainOutboundQuestionWal,
@@ -350,6 +351,26 @@ export async function deliverChannelEvent(
     );
   }
 
+  // If a prior step (e.g. chunk 0) succeeded 2xx or failed confirmed-not-sent,
+  // clearing `inFlightIntent` locally while TeamHub returned 503 for its clean
+  // checkpoint, DB may still hold that prior step's old `inFlightIntent`.
+  // Flush and confirm the clean checkpoint BEFORE entering the next step's
+  // preflight, auth `GET /active`, or media download.
+  if (deferredWatermark && progress?.checkpointPersistPending) {
+    const flushed = await persistCleanOutboundProgressCheckpoint(
+      runner,
+      ctx,
+      eventRoomId,
+      progress,
+      undefined,
+      roomCas(),
+    );
+    if (!flushed) {
+      return false;
+    }
+    progress = flushed;
+  }
+
   // Check adapter pre-flight readiness BEFORE advancing outbound_room_seq so
   // local cooldowns or an unknown recipient never permanently burn messages.
   if (!skipCardSend && runner.adapter.canSend) {
@@ -475,11 +496,12 @@ export async function deliverChannelEvent(
         ? { ...failure, runtimeStatus: failure.runtimeStatus ?? "error" }
         : failure,
     );
+    const hadInFlightIntent = Boolean(progress?.inFlightIntent);
+    const preserveInFlightAmbiguity =
+      ambiguousStep !== undefined &&
+      (isAmbiguous ||
+        (persistInFlightIntent && !isConfirmedNotSentOutcome(failure)));
     if (deferredWatermark && progress) {
-      const preserveInFlightAmbiguity =
-        ambiguousStep !== undefined &&
-        (isAmbiguous ||
-          (persistInFlightIntent && !isConfirmedNotSentOutcome(failure)));
       if (preserveInFlightAmbiguity) {
         progress = withAmbiguousOutboundProgress(
           progress,
@@ -508,6 +530,23 @@ export async function deliverChannelEvent(
       roomCas(),
       canonicalCooldown,
     );
+    if (
+      !persisted &&
+      deferredWatermark &&
+      progress &&
+      hadInFlightIntent &&
+      !preserveInFlightAmbiguity
+    ) {
+      const pendingCheckpoint: OutboundEventProgress = {
+        ...progress,
+        checkpointPersistPending: true,
+        ...(adapterStatePatch
+          ? { pendingCheckpointPatch: adapterStatePatch }
+          : {}),
+      };
+      progress = pendingCheckpoint;
+      runner.outboundProgress = pendingCheckpoint;
+    }
     if (
       persisted &&
       deferredWatermark &&
@@ -1086,6 +1125,9 @@ export async function deliverChannelEvent(
         adapterStatePatch,
         roomCas(),
       );
+      if (progress?.checkpointPersistPending) {
+        return false;
+      }
     }
     const htmlFallbackBarrier = makeStepBarrier("html_fallback", i);
     const fallback = await sendTextWithRetry(
@@ -1198,6 +1240,9 @@ export async function deliverChannelEvent(
           adapterStatePatch,
           roomCas(),
         );
+        if (progress?.checkpointPersistPending) {
+          return false;
+        }
       }
       const docFallbackBarrier = makeStepBarrier("document_fallback", i);
       const fallback = await sendTextWithRetry(

@@ -112,6 +112,22 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 			}
 		}
 	}
+	if arg.ExpectedOutboundIntentID.Valid {
+		prog, progIsObj := existingState["outbound_progress"].(map[string]any)
+		if !progIsObj {
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+		}
+		intent, intentIsObj := prog["inFlightIntent"].(map[string]any)
+		if !intentIsObj {
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+		}
+		if _, hasAmbig := prog["ambiguousDelivery"].(map[string]any); hasAmbig {
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+		}
+		if strings.TrimSpace(stringField(intent, "intentId")) != strings.TrimSpace(arg.ExpectedOutboundIntentID.String) {
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+		}
+	}
 	currentRoom := ""
 	if b.OutboundRoomID.Valid {
 		currentRoom = strings.TrimSpace(b.OutboundRoomID.String)

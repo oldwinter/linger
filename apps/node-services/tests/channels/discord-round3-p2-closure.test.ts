@@ -448,6 +448,7 @@ describe("Discord Wave 1B-1 Round 3 P2 invariant closure (R3-P2-1..4)", () => {
       parseOutboundEventProgress(dbSnapshotAfterCrash.outbound_progress)
         ?.inFlightIntent,
     ).toEqual({
+      intentId: expect.any(String),
       stage: "chunk",
       index: 0,
       messageId: "msg_r3_p2_3",

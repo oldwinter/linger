@@ -1136,15 +1136,28 @@ WHERE im_channel_bindings.id = target.binding_id
               ))
       )
   )
-  -- Explicit expected_outbound_room_id CAS: whenever supplied, MUST match current persisted room.
+  -- Explicit outbound_progress.inFlightIntent identity CAS: whenever supplied,
+  -- DB MUST currently hold an outbound_progress object with an inFlightIntent
+  -- whose intentId matches exactly and NO ambiguousDelivery marker.
   AND (
       $24::text IS NULL
-      OR COALESCE(btrim(outbound_room_id), '') = btrim($24::text)
+      OR (
+          jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') = 'object'
+          AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent') = 'object'
+          AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS DISTINCT FROM 'object'
+          AND btrim(COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent'->>'intentId', ''))
+              = btrim($24::text)
+      )
+  )
+  -- Explicit expected_outbound_room_id CAS: whenever supplied, MUST match current persisted room.
+  AND (
+      $25::text IS NULL
+      OR COALESCE(btrim(outbound_room_id), '') = btrim($25::text)
   )
   -- Explicit monotonic outbound_room_epoch CAS: whenever supplied, MUST match current room epoch.
   AND (
-      $25::bigint IS NULL
-      OR outbound_room_epoch = $25::bigint
+      $26::bigint IS NULL
+      OR outbound_room_epoch = $26::bigint
   )
   -- Mandatory dual-field CAS for ANY outbound_room_id change (both initial assignment
   -- from NULL/empty and cross-room switches): caller MUST explicitly provide BOTH
@@ -1154,10 +1167,10 @@ WHERE im_channel_bindings.id = target.binding_id
       $13::text IS NULL
       OR COALESCE(btrim(outbound_room_id), '') = btrim($13::text)
       OR (
-          $24::text IS NOT NULL
-          AND COALESCE(btrim(outbound_room_id), '') = btrim($24::text)
-          AND $25::bigint IS NOT NULL
-          AND outbound_room_epoch = $25::bigint
+          $25::text IS NOT NULL
+          AND COALESCE(btrim(outbound_room_id), '') = btrim($25::text)
+          AND $26::bigint IS NOT NULL
+          AND outbound_room_epoch = $26::bigint
       )
   )
   AND (
@@ -1170,10 +1183,10 @@ WHERE im_channel_bindings.id = target.binding_id
           AND btrim(outbound_room_id) <> ''
           AND $13::text IS NOT NULL
           AND btrim(outbound_room_id) <> btrim($13::text)
-          AND $24::text IS NOT NULL
-          AND btrim(outbound_room_id) = btrim($24::text)
-          AND $25::bigint IS NOT NULL
-          AND outbound_room_epoch = $25::bigint
+          AND $25::text IS NOT NULL
+          AND btrim(outbound_room_id) = btrim($25::text)
+          AND $26::bigint IS NOT NULL
+          AND outbound_room_epoch = $26::bigint
           -- Decision-scoped card clears (clear_pending_card_decision_id) MUST NEVER
           -- initiate a cross-room switch or wipe another room's active card.
           AND $16::text IS NULL
@@ -1432,6 +1445,7 @@ type UpdateIMChannelRuntimeStateParams struct {
 	ExpectedQuestionWalDecisionID       pgtype.Text        `json:"expected_question_wal_decision_id"`
 	ExpectedQuestionWalSourceExternalID pgtype.Text        `json:"expected_question_wal_source_external_id"`
 	ExpectedQuestionWalStepIndex        pgtype.Int8        `json:"expected_question_wal_step_index"`
+	ExpectedOutboundIntentID            pgtype.Text        `json:"expected_outbound_intent_id"`
 	ExpectedOutboundRoomID              pgtype.Text        `json:"expected_outbound_room_id"`
 	ExpectedOutboundRoomEpoch           pgtype.Int8        `json:"expected_outbound_room_epoch"`
 }
@@ -1468,6 +1482,7 @@ func (q *Queries) UpdateIMChannelRuntimeState(ctx context.Context, arg UpdateIMC
 		arg.ExpectedQuestionWalDecisionID,
 		arg.ExpectedQuestionWalSourceExternalID,
 		arg.ExpectedQuestionWalStepIndex,
+		arg.ExpectedOutboundIntentID,
 		arg.ExpectedOutboundRoomID,
 		arg.ExpectedOutboundRoomEpoch,
 	)

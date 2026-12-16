@@ -742,6 +742,19 @@ WHERE im_channel_bindings.id = target.binding_id
               ))
       )
   )
+  -- Explicit outbound_progress.inFlightIntent identity CAS: whenever supplied,
+  -- DB MUST currently hold an outbound_progress object with an inFlightIntent
+  -- whose intentId matches exactly and NO ambiguousDelivery marker.
+  AND (
+      sqlc.narg(expected_outbound_intent_id)::text IS NULL
+      OR (
+          jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') = 'object'
+          AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent') = 'object'
+          AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS DISTINCT FROM 'object'
+          AND btrim(COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent'->>'intentId', ''))
+              = btrim(sqlc.narg(expected_outbound_intent_id)::text)
+      )
+  )
   -- Explicit expected_outbound_room_id CAS: whenever supplied, MUST match current persisted room.
   AND (
       sqlc.narg(expected_outbound_room_id)::text IS NULL

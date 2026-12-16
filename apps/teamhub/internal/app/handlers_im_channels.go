@@ -237,6 +237,7 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 		ExpectedQuestionWalDecisionID:       request.ExpectedQuestionWalDecisionId,
 		ExpectedQuestionWalSourceExternalID: request.ExpectedQuestionWalSourceExternalId,
 		ExpectedQuestionWalStepIndex:        request.ExpectedQuestionWalStepIndex,
+		ExpectedOutboundIntentID:            request.ExpectedOutboundIntentId,
 		OutboundRoomID:                      request.OutboundRoomId,
 		ExpectedOutboundRoomID:              request.ExpectedOutboundRoomId,
 		OutboundRoomSeq:                     request.OutboundRoomSeq,

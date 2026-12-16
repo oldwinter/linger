@@ -5226,6 +5226,8 @@ export interface components {
        * @description Expected stepIndex inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409.
        */
       expected_question_wal_step_index?: number;
+      /** @description Expected intentId inside currently persisted adapter_state.outbound_progress.inFlightIntent for atomic intent-identity CAS revocation; rejects cleared, replaced, or ambiguous outbound progress with 409. */
+      expected_outbound_intent_id?: string;
       adapter_state_patch?: {
         [key: string]: unknown;
       };

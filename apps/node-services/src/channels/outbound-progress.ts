@@ -18,6 +18,7 @@ export interface AmbiguousOutboundStep {
 }
 
 export interface OutboundInFlightIntent {
+  readonly intentId?: string;
   readonly stage: AmbiguousOutboundStage;
   readonly index: number;
   readonly messageId?: string;
@@ -44,6 +45,20 @@ export interface OutboundEventProgress {
    * crash, and TeamHub status write-back still needs confirmation.
    */
   readonly ambiguousPersistPending?: boolean;
+  /**
+   * In-memory only (never serialized): true when an intermediate completed step
+   * or confirmed-not-sent failure cleared `inFlightIntent` in memory, but
+   * persisting the clean checkpoint to TeamHub failed transiently (e.g. HTTP
+   * 503). The next retry MUST flush and confirm this clean checkpoint BEFORE
+   * entering the next step's auth `GET /active` or media download.
+   */
+  readonly checkpointPersistPending?: boolean;
+  /**
+   * In-memory only (never serialized): optional adapter state patch captured
+   * alongside a pending intermediate checkpoint so retry flushes it together
+   * with `outbound_progress`.
+   */
+  readonly pendingCheckpointPatch?: Record<string, unknown>;
 }
 
 const VALID_AMBIGUOUS_STAGES = new Set<string>([
@@ -79,6 +94,10 @@ function parseOutboundInFlightIntent(
   raw: unknown,
 ): OutboundInFlightIntent | undefined {
   if (!isRecord(raw)) return undefined;
+  const intentId =
+    typeof raw.intentId === "string" && raw.intentId.trim()
+      ? raw.intentId.trim()
+      : undefined;
   const stage =
     typeof raw.stage === "string" && VALID_AMBIGUOUS_STAGES.has(raw.stage)
       ? (raw.stage as AmbiguousOutboundStage)
@@ -110,6 +129,7 @@ function parseOutboundInFlightIntent(
     return undefined;
   }
   return {
+    ...(intentId ? { intentId } : {}),
     stage,
     index,
     ...(messageId ? { messageId } : {}),
@@ -168,6 +188,12 @@ export function clearInFlightOutboundProgress(
     ...(progress.ambiguousPersistPending
       ? { ambiguousPersistPending: true }
       : {}),
+    ...(progress.checkpointPersistPending
+      ? { checkpointPersistPending: true }
+      : {}),
+    ...(progress.pendingCheckpointPatch
+      ? { pendingCheckpointPatch: progress.pendingCheckpointPatch }
+      : {}),
   };
 }
 
@@ -205,7 +231,11 @@ export function withAmbiguousOutboundProgress(
   ambiguousPersistPending = true,
 ): OutboundEventProgress | undefined {
   if (!progress) return undefined;
-  const cleaned = clearInFlightOutboundProgress(progress);
+  const {
+    checkpointPersistPending: _cpPending,
+    pendingCheckpointPatch: _cpPatch,
+    ...cleaned
+  } = clearInFlightOutboundProgress(progress);
   return {
     ...cleaned,
     ambiguousDelivery: { stage, index, errorCode },

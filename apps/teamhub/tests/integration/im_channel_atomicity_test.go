@@ -684,6 +684,70 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 				t.Fatalf("%s: PG READY clear clobbered DISCORD_DM_BLOCKED: %+v", tc.name, resR7)
 			}
 		}
+
+		// R8-P1-2 (Real PG): expected_outbound_intent_id CAS revokes ONLY the
+		// exact armed intentId and rejects mismatched/cleared/ambiguous progress with ErrStaleCardState.
+		intentTok1 := "pg_intent_r8_tok_1"
+		intentOther := "pg_intent_r8_other"
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": intentTok1, "stage": "chunk", "index": 0,
+						"roomId": curRoom, "roomSeq": 1, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG seed outbound inFlightIntent: %v", err)
+		}
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentOther,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG mismatched expected_outbound_intent_id err = %v, want ErrStaleCardState", err)
+		}
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentTok1,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG matching expected_outbound_intent_id revoke failed: %v", err)
+		}
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentTok1,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG re-revoking cleared outbound_progress err = %v, want ErrStaleCardState", err)
+		}
 	}
 
 	// 4. Round-6 P1-1 (Real PG): node == nil on SetEnabled(false) and Disconnect preserves im_channel_pending_revokes and returns 503.

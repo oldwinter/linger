@@ -187,6 +187,33 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
             return false;
           }
         }
+        if (report.expected_outbound_intent_id !== undefined) {
+          const curProg = app.persistedAdapterState.outbound_progress;
+          if (
+            !curProg ||
+            typeof curProg !== "object" ||
+            Array.isArray(curProg)
+          ) {
+            return false;
+          }
+          const progRec = curProg as Record<string, unknown>;
+          if (
+            progRec.ambiguousDelivery &&
+            typeof progRec.ambiguousDelivery === "object"
+          ) {
+            return false;
+          }
+          const intentRec = progRec.inFlightIntent;
+          if (
+            !intentRec ||
+            typeof intentRec !== "object" ||
+            Array.isArray(intentRec) ||
+            (intentRec as Record<string, unknown>).intentId !==
+              report.expected_outbound_intent_id
+          ) {
+            return false;
+          }
+        }
         const currentRoom = app.persistedOutboundRoomId ?? "";
         if (
           report.expected_outbound_room_id !== undefined &&

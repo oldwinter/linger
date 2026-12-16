@@ -1,3 +1,5 @@
+import { AirgapBlockedError } from "@linger/service-kit/airgap";
+
 import type { ChannelCapabilities } from "../../adapter.js";
 
 export const DISCORD_API_ORIGIN = "https://discord.com";
@@ -231,6 +233,15 @@ export class DiscordRequestAbortedError extends Error {
     super(message);
     this.name = "DiscordRequestAbortedError";
     this.confirmedNotSent = confirmedNotSent;
+  }
+}
+
+export class DiscordPreSendAirgapError extends AirgapBlockedError {
+  readonly confirmedNotSent = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "DiscordPreSendAirgapError";
   }
 }
 

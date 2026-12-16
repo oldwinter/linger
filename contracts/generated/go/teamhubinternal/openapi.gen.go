@@ -5743,6 +5743,9 @@ type InternalIMChannelStatusReport struct {
 	// ExpectedCooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	ExpectedCooldownUntil *Timestamp `json:"expected_cooldown_until,omitempty"`
 
+	// ExpectedOutboundIntentId Expected intentId inside currently persisted adapter_state.outbound_progress.inFlightIntent for atomic intent-identity CAS revocation; rejects cleared, replaced, or ambiguous outbound progress with 409.
+	ExpectedOutboundIntentId *string `json:"expected_outbound_intent_id,omitempty"`
+
 	// ExpectedOutboundRoomEpoch Expected binding-level outbound_room_epoch for monotonic dual-field CAS; required together with expected_outbound_room_id whenever outbound_room_id changes.
 	ExpectedOutboundRoomEpoch *int64 `json:"expected_outbound_room_epoch,omitempty"`
 

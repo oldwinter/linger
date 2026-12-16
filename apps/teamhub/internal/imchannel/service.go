@@ -217,6 +217,7 @@ type StatusUpdate struct {
 	ExpectedQuestionWalDecisionID       *string
 	ExpectedQuestionWalSourceExternalID *string
 	ExpectedQuestionWalStepIndex        *int64
+	ExpectedOutboundIntentID            *string
 	AdapterStatePatch                   map[string]any
 	OutboundRoomID                      *string
 	ExpectedOutboundRoomID              *string
@@ -798,6 +799,13 @@ func (s *Service) ReportStatusWithResult(ctx context.Context, bindingID string, 
 			return StatusReportResult{}, ErrInvalid
 		}
 		params.ExpectedQuestionWalStepIndex = pgtype.Int8{Int64: *update.ExpectedQuestionWalStepIndex, Valid: true}
+	}
+	if update.ExpectedOutboundIntentID != nil {
+		trimmed := strings.TrimSpace(*update.ExpectedOutboundIntentID)
+		if trimmed == "" {
+			return StatusReportResult{}, ErrInvalid
+		}
+		params.ExpectedOutboundIntentID = pgtype.Text{String: trimmed, Valid: true}
 	}
 	if update.ClearPendingCardDecisionID != nil && strings.TrimSpace(*update.ClearPendingCardDecisionID) != "" {
 		params.ClearPendingCardDecisionID = pgtype.Text{String: strings.TrimSpace(*update.ClearPendingCardDecisionID), Valid: true}

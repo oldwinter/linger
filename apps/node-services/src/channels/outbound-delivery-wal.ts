@@ -1,13 +1,17 @@
+import { randomUUID } from "node:crypto";
+
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 
-import type {
-  AdapterStatusUpdate,
-  AdapterStatusWriteOutcome,
-  AuthoritativeChannelRuntimeState,
-  ChannelRuntimeStatus,
-  OutboundBeforePhysicalSendHook,
-  OutboundDisarmPhysicalSendHook,
-  SendPreflight,
+import {
+  CLEARABLE_TRANSIENT_RUNTIME_ERROR_CODES,
+  isClearableAuthoritativeRuntimeState,
+  type AdapterStatusUpdate,
+  type AdapterStatusWriteOutcome,
+  type AuthoritativeChannelRuntimeState,
+  type ChannelRuntimeStatus,
+  type OutboundBeforePhysicalSendHook,
+  type OutboundDisarmPhysicalSendHook,
+  type SendPreflight,
 } from "./adapter.js";
 import {
   clearInFlightOutboundProgress,
@@ -114,11 +118,119 @@ export async function handlePausedAmbiguousOutbound(
   return false;
 }
 
+const ABORTED_INTENT_CLEANUP_TIMEOUT_MS = 2_500;
+
+function combineOptionalAbortSignals(
+  a?: AbortSignal,
+  b?: AbortSignal,
+): AbortSignal | undefined {
+  if (a && b && a !== b) {
+    return AbortSignal.any([a, b]);
+  }
+  return a ?? b;
+}
+
+function buildIntentRoomCas(
+  intent: OutboundInFlightIntent,
+  fallback: OutboundRoomCasFields,
+): OutboundRoomCasFields {
+  return {
+    outbound_room_id: intent.roomId,
+    expected_outbound_room_id: intent.roomId,
+    ...(intent.roomEpoch !== undefined
+      ? { expected_outbound_room_epoch: intent.roomEpoch }
+      : fallback.expected_outbound_room_epoch !== undefined
+        ? {
+            expected_outbound_room_epoch: fallback.expected_outbound_room_epoch,
+          }
+        : {}),
+  };
+}
+
+/**
+ * Atomically revokes an armed `inFlightIntent` by its exact `intentId` and
+ * room CAS when 0 physical external POSTs were ever issued (for example,
+ * pause/stop/abort/airgap while arming or immediately before POST). Uses an
+ * independent short timeout signal so an already-aborted business
+ * `AbortSignal` never blocks cleanup, and ONLY revokes this exact intent.
+ */
+async function revokeUnpostedOutboundIntent(
+  runner: OutboundRunnerState,
+  ctx: OutboundDeliveryContext,
+  progressWithIntent: OutboundEventProgress,
+  adapterStatePatch: Record<string, unknown> | undefined,
+  roomCas: OutboundRoomCasFields,
+): Promise<{
+  readonly progress: OutboundEventProgress;
+  readonly revoked: boolean;
+  readonly conflicted: boolean;
+}> {
+  const intent = progressWithIntent.inFlightIntent;
+  const {
+    checkpointPersistPending: _cpPending,
+    pendingCheckpointPatch: _cpPatch,
+    ...cleaned
+  } = clearInFlightOutboundProgress(progressWithIntent);
+  if (!intent) {
+    return { progress: cleaned, revoked: true, conflicted: false };
+  }
+  const cleanupReport: InternalIMChannelStatusReport = {
+    ...buildIntentRoomCas(intent, roomCas),
+    ...(intent.intentId
+      ? { expected_outbound_intent_id: intent.intentId }
+      : {}),
+    adapter_state_patch: {
+      ...adapterStatePatch,
+      outbound_progress: serializeOutboundEventProgress(cleaned),
+    },
+  };
+  let revoked: boolean;
+  let conflicted = false;
+  try {
+    if (ctx.teamHub.reportStatusDetailed) {
+      const res = await ctx.teamHub.reportStatusDetailed(
+        runner.bindingId,
+        cleanupReport,
+        AbortSignal.timeout(ABORTED_INTENT_CLEANUP_TIMEOUT_MS),
+      );
+      revoked = res.ok;
+      conflicted = !res.ok && res.reason === "conflict";
+    } else {
+      revoked = await ctx.teamHub.reportStatus(runner.bindingId, cleanupReport);
+    }
+  } catch {
+    revoked = false;
+  }
+  const currentLocal = runner.outboundProgress;
+  if (
+    !conflicted &&
+    currentLocal &&
+    currentLocal.roomId === progressWithIntent.roomId &&
+    currentLocal.roomSeq === progressWithIntent.roomSeq &&
+    (!intent.intentId ||
+      currentLocal.inFlightIntent?.intentId === intent.intentId)
+  ) {
+    runner.outboundProgress = cleaned;
+  }
+  if (!revoked && !conflicted) {
+    ctx.logger.log("warn", "channels.outbound_in_flight_intent_revoke_failed", {
+      binding_id: runner.bindingId,
+      room_seq: intent.roomSeq,
+      stage: intent.stage,
+      index: intent.index,
+      ...(intent.intentId ? { intent_id: intent.intentId } : {}),
+    });
+  }
+  return { progress: cleaned, revoked, conflicted };
+}
+
 /**
  * Write-Ahead Intent barrier: persists `inFlightIntent` (and optional
  * `pending_card_transition`) into TeamHub BEFORE dispatching a non-idempotent
- * external channel POST. If persistence fails, returns `undefined` so the
- * caller aborts before ever touching the external API.
+ * external channel POST. If persistence fails or the runner pauses/aborts
+ * before the response returns (0 physical POSTs), atomically CAS-revokes our
+ * exact `intentId` with an independent short timeout and returns `undefined`
+ * so the caller aborts before ever touching the external API.
  */
 export async function persistOutboundInFlightIntent(
   runner: OutboundRunnerState,
@@ -129,8 +241,11 @@ export async function persistOutboundInFlightIntent(
   adapterStatePatch: Record<string, unknown> | undefined,
   roomCas: OutboundRoomCasFields,
   pendingTransition?: PendingCardTransition,
+  callSignal?: AbortSignal,
 ): Promise<OutboundEventProgress | undefined> {
-  if (!isRunnerActive(runner, eventRoomId)) return undefined;
+  if (callSignal?.aborted || !isRunnerActive(runner, eventRoomId)) {
+    return undefined;
+  }
   const nextProgress = intent
     ? withInFlightOutboundProgress(progress, intent)
     : progress;
@@ -141,11 +256,37 @@ export async function persistOutboundInFlightIntent(
       ? { pending_card_transition: pendingTransition }
       : {}),
   };
-  const walSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+  const armReport: InternalIMChannelStatusReport = {
     ...roomCas,
     adapter_state_patch: walPatch,
-  });
-  if (!walSaved || !isRunnerActive(runner, eventRoomId)) {
+  };
+  const armSignal = combineOptionalAbortSignals(runner.signal, callSignal);
+  let walSaved: boolean;
+  let walUncertain: boolean;
+  if (ctx.teamHub.reportStatusDetailed) {
+    const res = await ctx.teamHub.reportStatusDetailed(
+      runner.bindingId,
+      armReport,
+      armSignal,
+    );
+    walSaved = res.ok;
+    walUncertain = !res.ok && res.reason === "uncertain";
+  } else {
+    walSaved = await ctx.teamHub.reportStatus(runner.bindingId, armReport);
+    walUncertain = !walSaved;
+  }
+  const abortedOrInactive =
+    Boolean(callSignal?.aborted) || !isRunnerActive(runner, eventRoomId);
+  if (!walSaved || abortedOrInactive) {
+    if (intent && (walSaved || walUncertain)) {
+      await revokeUnpostedOutboundIntent(
+        runner,
+        ctx,
+        nextProgress,
+        adapterStatePatch,
+        roomCas,
+      );
+    }
     ctx.logger.log(
       "warn",
       intent
@@ -177,10 +318,11 @@ export async function persistOutboundInFlightIntent(
 
 /**
  * Persists a clean resumable `outbound_progress` checkpoint (`inFlightIntent`
- * cleared) to TeamHub under same-room CAS. Used both after a confirmed 2xx
- * intermediate chunk/attachment when further steps remain in the same event AND
- * before sleeping for an inline HTTP 429 retry so a cold restart during a
- * preflight auth `GET` or 429 wait never halts the channel as ambiguous.
+ * cleared) to TeamHub under same-room CAS. Used after a confirmed 2xx
+ * intermediate chunk/attachment when further steps remain in the same event,
+ * when flushing a previously failed intermediate checkpoint before entering
+ * the next step's auth `GET`, and before sleeping for an inline HTTP 429 retry
+ * so a cold restart never halts the channel as ambiguous.
  */
 export async function persistCleanOutboundProgressCheckpoint(
   runner: OutboundRunnerState,
@@ -189,13 +331,25 @@ export async function persistCleanOutboundProgressCheckpoint(
   progress: OutboundEventProgress,
   adapterStatePatch: Record<string, unknown> | undefined,
   roomCas: OutboundRoomCasFields,
+  expectedIntentId?: string,
 ): Promise<OutboundEventProgress | undefined> {
   if (!isRunnerActive(runner, eventRoomId)) return undefined;
-  const cleaned = clearInFlightOutboundProgress(progress);
+  const {
+    checkpointPersistPending: _cpPending,
+    pendingCheckpointPatch,
+    ...cleaned
+  } = clearInFlightOutboundProgress(progress);
+  const mergedPatch =
+    pendingCheckpointPatch || adapterStatePatch
+      ? { ...pendingCheckpointPatch, ...adapterStatePatch }
+      : undefined;
   const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
     ...roomCas,
+    ...(expectedIntentId
+      ? { expected_outbound_intent_id: expectedIntentId }
+      : {}),
     adapter_state_patch: {
-      ...adapterStatePatch,
+      ...mergedPatch,
       outbound_progress: serializeOutboundEventProgress(cleaned),
     },
   });
@@ -260,6 +414,7 @@ export function createOutboundDeliveryStepWal(params: {
     stage: AmbiguousOutboundStage,
     index: number,
     includePendingTransition = false,
+    callSignal?: AbortSignal,
   ): Promise<boolean> => {
     const progress = getProgress();
     if (!deferredWatermark || !progress) return true;
@@ -284,6 +439,7 @@ export function createOutboundDeliveryStepWal(params: {
     }
     const intent: OutboundInFlightIntent | undefined = persistInFlightIntent
       ? {
+          intentId: randomUUID(),
           stage,
           index,
           ...(messageId ? { messageId } : {}),
@@ -303,6 +459,7 @@ export function createOutboundDeliveryStepWal(params: {
       getAdapterStatePatch(),
       roomCas(),
       pendingTransition,
+      callSignal,
     );
     if (!updated) return false;
     setProgress(updated);
@@ -346,7 +503,12 @@ export function createOutboundDeliveryStepWal(params: {
       ) {
         return true;
       }
-      const ok = await persistIntent(stage, index, includePendingTransition);
+      const ok = await persistIntent(
+        stage,
+        index,
+        includePendingTransition,
+        callSignal,
+      );
       if (!ok) {
         isArmed = false;
         return false;
@@ -393,6 +555,7 @@ export function createOutboundDeliveryStepWal(params: {
               cur,
               getAdapterStatePatch(),
               roomCas(),
+              cur.inFlightIntent.intentId,
             );
             if (!disarmed) {
               return false;
@@ -415,15 +578,31 @@ export function createOutboundDeliveryStepWal(params: {
     if (!persistInFlightIntent || !progress || !hasMoreSteps) {
       return true;
     }
+    const patch = getAdapterStatePatch();
     const checkpointed = await persistCleanOutboundProgressCheckpoint(
       runner,
       ctx,
       eventRoomId,
       progress,
-      getAdapterStatePatch(),
+      patch,
       roomCas(),
     );
-    if (!checkpointed) return false;
+    if (!checkpointed) {
+      const pendingCheckpoint: OutboundEventProgress = {
+        ...clearInFlightOutboundProgress(progress),
+        checkpointPersistPending: true,
+        ...(patch ? { pendingCheckpointPatch: patch } : {}),
+      };
+      setProgress(pendingCheckpoint);
+      if (
+        runner.outboundProgress &&
+        runner.outboundProgress.roomId === progress.roomId &&
+        runner.outboundProgress.roomSeq === progress.roomSeq
+      ) {
+        runner.outboundProgress = pendingCheckpoint;
+      }
+      return false;
+    }
     setProgress(checkpointed);
     return true;
   };
@@ -433,8 +612,10 @@ export function createOutboundDeliveryStepWal(params: {
 
 /**
  * Clears an in-flight intent when a send aborted with `confirmedNotSent === true`
- * (for example, pre-send `/active` returning HTTP 503 or pre-send airgap block)
- * so transient pre-send aborts never wedge the channel as ambiguous. When
+ * (for example, pre-send `/active` returning HTTP 503, pause/stop/airgap before
+ * physical POST, or pre-send cancellation) using exact `intentId` + room CAS
+ * and an independent short timeout signal so transient pre-send aborts never
+ * wedge the channel as ambiguous and never wipe a newer intent. When
  * `confirmedNotSent` is false (mid-flight abort), keeps `inFlightIntent` intact
  * so the next poll or restart fails closed without duplicating the POST.
  */
@@ -450,22 +631,35 @@ export async function clearAbortedOutboundIntent(
   if (!progress?.inFlightIntent || !confirmedNotSent) {
     return progress;
   }
-  const cleaned = clearInFlightOutboundProgress(progress);
-  runner.outboundProgress = cleaned;
-  const locallyAlive =
-    !runner.signal?.aborted &&
-    (!runner.isActive || runner.isActive()) &&
-    (!eventRoomId || runner.roomId === eventRoomId);
-  if (locallyAlive) {
-    await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...roomCas,
-      adapter_state_patch: {
-        ...adapterStatePatch,
-        outbound_progress: serializeOutboundEventProgress(cleaned),
-      },
-    });
+  const result = await revokeUnpostedOutboundIntent(
+    runner,
+    ctx,
+    progress,
+    adapterStatePatch,
+    roomCas,
+  );
+  if (
+    !result.revoked &&
+    !result.conflicted &&
+    isRunnerActive(runner, eventRoomId)
+  ) {
+    const pendingCheckpoint: OutboundEventProgress = {
+      ...result.progress,
+      checkpointPersistPending: true,
+      ...(adapterStatePatch
+        ? { pendingCheckpointPatch: adapterStatePatch }
+        : {}),
+    };
+    if (
+      runner.outboundProgress &&
+      runner.outboundProgress.roomId === progress.roomId &&
+      runner.outboundProgress.roomSeq === progress.roomSeq
+    ) {
+      runner.outboundProgress = pendingCheckpoint;
+    }
+    return pendingCheckpoint;
   }
-  return cleaned;
+  return result.progress;
 }
 
 /**
@@ -758,19 +952,6 @@ export async function skipPermanentlyRejectedOutboundEvent(
   return true;
 }
 
-const NON_CLEARABLE_RUNTIME_ERROR_CODES = new Set<string>([
-  "DISCORD_AMBIGUOUS_DELIVERY",
-  "CHANNEL_AMBIGUOUS_DELIVERY",
-  "DISCORD_DM_BLOCKED",
-  "DISCORD_FORBIDDEN",
-  "DISCORD_UNAUTHORIZED",
-  "DISCORD_DISALLOWED_INTENTS",
-  "DISCORD_INVALID_INTENTS",
-  "DISCORD_GATEWAY_FATAL",
-  "TELEGRAM_BOT_BLOCKED",
-  "TELEGRAM_UNAUTHORIZED",
-]);
-
 function isAdapterPreflightBlockingRuntimeUpdate(
   preflight: SendPreflight | undefined,
   targetStatus: ChannelRuntimeStatus,
@@ -793,45 +974,11 @@ function isAdapterPreflightBlockingRuntimeUpdate(
   if (
     preflight.runtimeStatus === "auth_expired" ||
     preflight.runtimeStatus === "conflict" ||
-    NON_CLEARABLE_RUNTIME_ERROR_CODES.has(preflight.errorCode)
+    !CLEARABLE_TRANSIENT_RUNTIME_ERROR_CODES.has(preflight.errorCode)
   ) {
     return true;
   }
   return targetStatus === "connected" && preflight.runtimeStatus === "error";
-}
-
-function isClearableAuthoritativeRuntimeState(
-  state: AuthoritativeChannelRuntimeState,
-  nowMs: number,
-  targetStatus: ChannelRuntimeStatus,
-): boolean {
-  if (state.cooldownUntil) {
-    const parsedUntil = Date.parse(state.cooldownUntil);
-    if (Number.isFinite(parsedUntil) && parsedUntil > nowMs) {
-      return false;
-    }
-  }
-  if (
-    state.runtimeStatus === "auth_expired" ||
-    state.runtimeStatus === "conflict"
-  ) {
-    return false;
-  }
-  if (
-    state.errorCode &&
-    NON_CLEARABLE_RUNTIME_ERROR_CODES.has(state.errorCode)
-  ) {
-    return false;
-  }
-  if (targetStatus !== "connected" && state.runtimeStatus === "connected") {
-    return true;
-  }
-  return (
-    state.runtimeStatus === "starting" ||
-    state.runtimeStatus === "disconnected" ||
-    state.runtimeStatus === "cooldown" ||
-    state.runtimeStatus === "error"
-  );
 }
 
 function adoptAuthoritativeFutureCooldown(

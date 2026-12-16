@@ -259,6 +259,87 @@ export interface AuthoritativeChannelRuntimeState {
   readonly cooldownUntil?: string;
 }
 
+/**
+ * Explicit allowlist of transient gateway/network/API error codes that a
+ * subsequent healthy `READY` / reconnect or transient network update may clear
+ * via exact-snapshot CAS. Permanent, outbound-rejection, auth, intent,
+ * ambiguous-delivery, pairing, and unknown error codes (including
+ * `DISCORD_SEND_REJECTED` and `DISCORD_DM_BLOCKED`) are NEVER clearable here.
+ */
+export const CLEARABLE_TRANSIENT_RUNTIME_ERROR_CODES: ReadonlySet<string> =
+  new Set<string>([
+    "DISCORD_NETWORK_ERROR",
+    "TELEGRAM_NETWORK_ERROR",
+    "WECHAT_NETWORK_ERROR",
+    "WECHAT_API_ERROR",
+  ]);
+
+export function isRateLimitRuntimeErrorCode(
+  errorCode: string | null | undefined,
+): errorCode is string {
+  return (
+    errorCode === "DISCORD_RATE_LIMITED" ||
+    errorCode === "TELEGRAM_RATE_LIMITED" ||
+    errorCode === "WECHAT_SESSION_COOLDOWN"
+  );
+}
+
+/**
+ * Returns true ONLY when an authoritative TeamHub runtime snapshot represents
+ * clean startup/disconnect, an expired rate-limit cooldown, an allowlisted
+ * transient gateway/network error, or (when transitioning to a non-connected
+ * transient error) a clean connected state.
+ */
+export function isClearableAuthoritativeRuntimeState(
+  state: AuthoritativeChannelRuntimeState,
+  nowMs: number,
+  targetStatus: ChannelRuntimeStatus,
+): boolean {
+  let hasExpiredCooldown = false;
+  if (state.cooldownUntil) {
+    const parsedUntil = Date.parse(state.cooldownUntil);
+    if (!Number.isFinite(parsedUntil) || parsedUntil > nowMs) {
+      return false;
+    }
+    hasExpiredCooldown = true;
+  }
+  if (
+    state.runtimeStatus === "auth_expired" ||
+    state.runtimeStatus === "conflict"
+  ) {
+    return false;
+  }
+  const errorCode = state.errorCode?.trim() ?? "";
+  if (errorCode === "") {
+    if (targetStatus !== "connected" && state.runtimeStatus === "connected") {
+      return true;
+    }
+    return (
+      state.runtimeStatus === "starting" ||
+      state.runtimeStatus === "disconnected" ||
+      (state.runtimeStatus === "cooldown" && hasExpiredCooldown)
+    );
+  }
+  if (CLEARABLE_TRANSIENT_RUNTIME_ERROR_CODES.has(errorCode)) {
+    return (
+      state.runtimeStatus === "starting" ||
+      state.runtimeStatus === "disconnected" ||
+      state.runtimeStatus === "cooldown" ||
+      state.runtimeStatus === "error" ||
+      (targetStatus !== "connected" && state.runtimeStatus === "connected")
+    );
+  }
+  if (isRateLimitRuntimeErrorCode(errorCode)) {
+    return (
+      state.runtimeStatus === "cooldown" ||
+      state.runtimeStatus === "error" ||
+      state.runtimeStatus === "starting" ||
+      state.runtimeStatus === "disconnected"
+    );
+  }
+  return false;
+}
+
 export type AdapterStatusWriteOutcome =
   | {
       readonly ok: true;

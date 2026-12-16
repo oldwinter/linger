@@ -1,11 +1,10 @@
 import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
-import type {
-  AdapterRunContext,
-  AdapterStatusUpdate,
-  AdapterStatusWriteOutcome,
-  AuthoritativeChannelRuntimeState,
-  ChannelRuntimeStatus,
-  SendPreflight,
+import {
+  isClearableAuthoritativeRuntimeState,
+  type AdapterRunContext,
+  type AdapterStatusUpdate,
+  type AdapterStatusWriteOutcome,
+  type SendPreflight,
 } from "../../adapter.js";
 import { writeAdapterStatusDetailed } from "./checkbox-sync.js";
 
@@ -14,51 +13,6 @@ const MAX_RECOVERY_TIMER_DELAY_MS = 2_147_483_647;
 const DEFAULT_RECOVERY_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_RECOVERY_RETRY_MAX_DELAY_MS = 30_000;
 const DEFAULT_MAX_RECOVERY_TRANSIENT_RETRIES = 6;
-
-const NON_CLEARABLE_DISCORD_ERROR_CODES = new Set<string>([
-  "DISCORD_AMBIGUOUS_DELIVERY",
-  "CHANNEL_AMBIGUOUS_DELIVERY",
-  "DISCORD_DM_BLOCKED",
-  "DISCORD_FORBIDDEN",
-  "DISCORD_UNAUTHORIZED",
-  "DISCORD_DISALLOWED_INTENTS",
-  "DISCORD_INVALID_INTENTS",
-  "DISCORD_GATEWAY_FATAL",
-]);
-
-function isClearableDiscordRuntimeSnapshot(
-  state: AuthoritativeChannelRuntimeState,
-  nowMs: number,
-  targetStatus: ChannelRuntimeStatus,
-): boolean {
-  if (state.cooldownUntil) {
-    const parsedUntil = Date.parse(state.cooldownUntil);
-    if (Number.isFinite(parsedUntil) && parsedUntil > nowMs) {
-      return false;
-    }
-  }
-  if (
-    state.runtimeStatus === "auth_expired" ||
-    state.runtimeStatus === "conflict"
-  ) {
-    return false;
-  }
-  if (
-    state.errorCode &&
-    NON_CLEARABLE_DISCORD_ERROR_CODES.has(state.errorCode)
-  ) {
-    return false;
-  }
-  if (targetStatus !== "connected" && state.runtimeStatus === "connected") {
-    return true;
-  }
-  return (
-    state.runtimeStatus === "starting" ||
-    state.runtimeStatus === "disconnected" ||
-    state.runtimeStatus === "cooldown" ||
-    state.runtimeStatus === "error"
-  );
-}
 
 function parseFutureCooldownMs(
   cooldownUntil: string | undefined,
@@ -333,7 +287,7 @@ export class DiscordRuntimeStatusController {
         return;
       }
       if (
-        isClearableDiscordRuntimeSnapshot(
+        isClearableAuthoritativeRuntimeState(
           snapshot,
           this.#nowMs(),
           params.runtimeStatus,
@@ -606,7 +560,11 @@ export class DiscordRuntimeStatusController {
         return;
       }
       if (
-        isClearableDiscordRuntimeSnapshot(snapshot, this.#nowMs(), "connected")
+        isClearableAuthoritativeRuntimeState(
+          snapshot,
+          this.#nowMs(),
+          "connected",
+        )
       ) {
         res = await writeGuardedStatus({
           runtimeStatus: "connected",

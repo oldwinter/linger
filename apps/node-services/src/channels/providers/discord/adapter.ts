@@ -48,6 +48,7 @@ import {
   DISCORD_MAX_TEXT_CHARS,
   DiscordAmbiguousDeliveryError,
   DiscordApiError,
+  DiscordPreSendAirgapError,
   DiscordRequestAbortedError,
   discordSnowflakeToTimestampMs,
   extractDiscordBotIdFromToken,
@@ -958,6 +959,14 @@ export class DiscordBotAdapter implements ChannelAdapter {
         runtimeStatus: "error",
       };
     }
+    if (err instanceof DiscordPreSendAirgapError) {
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: "AIRGAP_BLOCKED",
+      };
+    }
     if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {
       return {
         ok: false,
@@ -975,10 +984,15 @@ export class DiscordBotAdapter implements ChannelAdapter {
       };
     }
     if (signal?.aborted) {
+      const confirmedNotSentByApi =
+        err instanceof DiscordApiError &&
+        err.httpStatus >= 400 &&
+        err.httpStatus < 500 &&
+        err.httpStatus !== 408;
       return {
         ok: false,
         retryable: false,
-        confirmedNotSent: false,
+        confirmedNotSent: confirmedNotSentByApi,
         errorCode: "CHANNEL_ABORTED",
       };
     }

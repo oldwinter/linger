@@ -724,4 +724,108 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	if startBlockedRes.RuntimeCleared || startBlockedRes.RuntimeStatus != "starting" || startBlockedRes.RuntimeErrorCode != "DISCORD_DM_BLOCKED" {
 		t.Fatalf("starting + DISCORD_DM_BLOCKED was swallowed: %+v", startBlockedRes)
 	}
+
+	// 7. R8-P1-2: expected_outbound_intent_id CAS revokes ONLY the exact matching
+	//    inFlightIntent and rejects cleared, replaced, or ambiguous progress with 409.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId":              "room_R2",
+				"roomSeq":             1,
+				"sentChunks":          0,
+				"cardSent":            false,
+				"cardPersisted":       false,
+				"sentHtmlAttachments": 0,
+				"sentDocuments":       0,
+				"inFlightIntent": map[string]any{
+					"intentId":  "intent_r8_tok_1",
+					"stage":     "chunk",
+					"index":     0,
+					"roomId":    "room_R2",
+					"roomSeq":   1,
+					"roomEpoch": 2,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed outbound inFlightIntent tok_1: %v", err)
+	}
+	// Wrong intentId MUST fail with ErrStaleCardState (409) and keep tok_1 intact.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		ExpectedOutboundIntentID:  strPtr("intent_r8_other"),
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+			},
+		},
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("mismatched expected_outbound_intent_id err = %v, want ErrStaleCardState", err)
+	}
+	// Exact intentId MUST revoke tok_1 cleanly.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		ExpectedOutboundIntentID:  strPtr("intent_r8_tok_1"),
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("matching expected_outbound_intent_id revoke failed: %v", err)
+	}
+	// Re-revoking already-cleared progress MUST reject with ErrStaleCardState (409).
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		ExpectedOutboundIntentID:  strPtr("intent_r8_tok_1"),
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+			},
+		},
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("re-revoking cleared outbound_progress err = %v, want ErrStaleCardState", err)
+	}
+	// Ambiguous progress MUST NOT be revoked even if inFlightIntent matched.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				"inFlightIntent":    map[string]any{"intentId": "intent_r8_ambig", "stage": "chunk", "index": 0, "roomId": "room_R2", "roomSeq": 1},
+				"ambiguousDelivery": map[string]any{"stage": "chunk", "index": 0, "errorCode": "DISCORD_AMBIGUOUS_DELIVERY"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed ambiguous progress: %v", err)
+	}
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		ExpectedOutboundIntentID:  strPtr("intent_r8_ambig"),
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+			},
+		},
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("revoking ambiguousDelivery progress err = %v, want ErrStaleCardState", err)
+	}
 }

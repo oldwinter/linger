@@ -2,16 +2,17 @@ import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
-import type {
-  AdapterStatusUpdate,
-  ChannelAdapter,
-  ChannelRuntimeStatus,
-  OutboundBeforeAttemptCheck,
-  OutboundBeforePhysicalSendHook,
-  OutboundChannelCard,
-  OutboundChannelMedia,
-  OutboundDisarmPhysicalSendHook,
-  SendOutcome,
+import {
+  isRateLimitRuntimeErrorCode,
+  type AdapterStatusUpdate,
+  type ChannelAdapter,
+  type ChannelRuntimeStatus,
+  type OutboundBeforeAttemptCheck,
+  type OutboundBeforePhysicalSendHook,
+  type OutboundChannelCard,
+  type OutboundChannelMedia,
+  type OutboundDisarmPhysicalSendHook,
+  type SendOutcome,
 } from "./adapter.js";
 import {
   clearInFlightOutboundProgress,
@@ -147,11 +148,7 @@ function bumpRunnerRateLimitGeneration(runner: OutboundRunnerState): void {
 export function isRateLimitErrorCode(
   errorCode: string | null | undefined,
 ): errorCode is string {
-  return (
-    errorCode === "DISCORD_RATE_LIMITED" ||
-    errorCode === "TELEGRAM_RATE_LIMITED" ||
-    errorCode === "WECHAT_SESSION_COOLDOWN"
-  );
+  return isRateLimitRuntimeErrorCode(errorCode);
 }
 
 export function syncRunnerRateLimitFromAdapterStatus(

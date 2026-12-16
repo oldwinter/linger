@@ -23,6 +23,7 @@ import {
   DISCORD_USER_AGENT,
   DiscordAmbiguousDeliveryError,
   DiscordApiError,
+  DiscordPreSendAirgapError,
   DiscordRequestAbortedError,
   isValidDiscordBotToken,
   redactDiscordToken,
@@ -143,7 +144,7 @@ async function assertBeforeDiscordAttempt(
 ): Promise<void> {
   if (isNodeAirgapBlockingOutbound()) {
     recordNodeAirgapBlocked("channel", activityKind, DISCORD_API_HOST);
-    throw new AirgapBlockedError(
+    throw new DiscordPreSendAirgapError(
       "Air-Gapped Mode is active: Discord API requests are blocked.",
     );
   }
@@ -154,7 +155,7 @@ async function assertBeforeDiscordAttempt(
   const authorized = await beforeAttempt(abortSignal).catch(() => false);
   if (isNodeAirgapBlockingOutbound()) {
     recordNodeAirgapBlocked("channel", activityKind, DISCORD_API_HOST);
-    throw new AirgapBlockedError(
+    throw new DiscordPreSendAirgapError(
       "Air-Gapped Mode is active: Discord API requests are blocked.",
     );
   }
@@ -171,7 +172,7 @@ async function discordRestCallOnce<T>(
 ): Promise<T> {
   if (isNodeAirgapBlockingOutbound()) {
     recordNodeAirgapBlocked("channel", options.activityKind, DISCORD_API_HOST);
-    throw new AirgapBlockedError(
+    throw new DiscordPreSendAirgapError(
       "Air-Gapped Mode is active: Discord API requests are blocked.",
     );
   }
@@ -410,7 +411,7 @@ export async function discordRestCall<T>(
           options.activityKind,
           DISCORD_API_HOST,
         );
-        throw new AirgapBlockedError(
+        throw new DiscordPreSendAirgapError(
           "Air-Gapped Mode is active: Discord API requests are blocked.",
         );
       }
@@ -447,7 +448,7 @@ export async function discordRestCall<T>(
             options.activityKind,
             DISCORD_API_HOST,
           );
-          throw new AirgapBlockedError(
+          throw new DiscordPreSendAirgapError(
             "Air-Gapped Mode is active: Discord API retry aborted.",
           );
         }
@@ -480,7 +481,7 @@ export async function discordRestCall<T>(
         guardedWait.cleanup();
       }
       if (isNodeAirgapBlockingOutbound() || guardedWait.isAirgapAborted()) {
-        throw new AirgapBlockedError(
+        throw new DiscordPreSendAirgapError(
           "Air-Gapped Mode is active: Discord API retry aborted.",
         );
       }
@@ -519,7 +520,7 @@ export async function discordUploadMultipart(options: {
       .catch(() => false);
     if (isNodeAirgapBlockingOutbound()) {
       recordNodeAirgapBlocked("channel", "media", DISCORD_API_HOST);
-      throw new AirgapBlockedError(
+      throw new DiscordPreSendAirgapError(
         "Air-Gapped Mode is active: Discord media upload is blocked.",
       );
     }
