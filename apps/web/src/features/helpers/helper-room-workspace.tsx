@@ -39,6 +39,7 @@ import {
   HelperRestoreDialog,
 } from "./helper-lifecycle-dialogs";
 import type { HandoffCandidate } from "./helper-model";
+import { latestHelperAgent } from "./helper-overview";
 import {
   HelperSaveSnippetDialog,
   type HelperSnippetDraft,
@@ -127,7 +128,10 @@ export function HelperRoomWorkspace({
     retry: false,
   });
 
-  const resolvedAgent = overviewQuery.data?.agent ?? directAgent;
+  const resolvedAgent = latestHelperAgent(
+    overviewQuery.data?.agent,
+    directAgent,
+  );
 
   const safeRooms = useMemo<readonly TeamHubRoomListItem[]>(
     () => (Array.isArray(rooms) ? rooms : []),

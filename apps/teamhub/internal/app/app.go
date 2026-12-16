@@ -765,6 +765,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	if err := a.registerExternalChannels(cfg); err != nil {
 		return err
 	}
+	a.registerRoutineExternalDelivery(core.runtimeState)
 	a.registerAgentTools(cfg, deps, agentAuthorization, core.models)
 	a.registerAccounts(deps)
 	if err := a.registerCompanion(cfg, deps); err != nil {
@@ -1154,6 +1155,7 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool) error {
 	}
 	if runs(ReminderJobs) {
 		reminder.AddJobWorkers(riverWorkers, a.reminders, nil, a.logger)
+		webhook.AddJobWorkers(riverWorkers, a.webhooks, a.logger)
 	}
 	proactive.AddEventWorker(riverWorkers, a.proactive, a.logger)
 	reminder.AddWorker(riverWorkers, a.pool, a.logger)

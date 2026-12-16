@@ -115,7 +115,17 @@ export const FFMPEG_COMPONENTS = Object.freeze({
     "vorbis",
     "flac",
   ],
-  muxers: ["hls", "mpegts", "mp4", "ipod", "pcm_s16le", "adts", "wav", "null"],
+  muxers: [
+    "hls",
+    "segment",
+    "mpegts",
+    "mp4",
+    "ipod",
+    "pcm_s16le",
+    "adts",
+    "wav",
+    "null",
+  ],
   demuxers: [
     "pcm_s16le",
     "mpegts",
@@ -175,7 +185,17 @@ export const FFMPEG_CONFIGURE = Object.freeze([
 export const FFMPEG_NEEDS = Object.freeze({
   encoders: ["aac", "pcm_s16le"],
   decoders: ["aac", "mp3", "opus", "pcm_s16le", "vorbis", "flac"],
-  muxers: ["hls", "mpegts", "mp4", "ipod", "s16le", "adts", "wav", "null"],
+  muxers: [
+    "hls",
+    "segment",
+    "mpegts",
+    "mp4",
+    "ipod",
+    "s16le",
+    "adts",
+    "wav",
+    "null",
+  ],
   demuxers: [
     "s16le",
     "mpegts",

@@ -799,4 +799,68 @@ describe("live-center-model", () => {
       "wi-inprog-1",
     ]);
   });
+
+  it("excludes archived and inactive direct-peer assistants from attentionEntries and agentOptions (#1654)", () => {
+    const archivedPeerActor = {
+      display_name: "Retired Bot",
+      id: "actor-retired",
+      kind: "agent" as const,
+      tenant_id: "tenant-a",
+    };
+    const inactivePeerActor = {
+      display_name: "Paused Bot",
+      id: "actor-paused",
+      kind: "agent" as const,
+      tenant_id: "tenant-a",
+    };
+    const archivedDirectRoom: TeamHubRoomListItem = {
+      ...rooms[0]!,
+      direct_peer: archivedPeerActor,
+      direct_peer_active: false,
+      direct_peer_archived: true,
+      id: "room-retired",
+      name: "Retired Bot",
+    };
+    const inactiveDirectRoom: TeamHubRoomListItem = {
+      ...rooms[0]!,
+      direct_peer: inactivePeerActor,
+      direct_peer_active: false,
+      id: "room-paused",
+      name: "Paused Bot",
+    };
+
+    const model = buildLiveCenterModel({
+      agents: [
+        ...agents,
+        {
+          actor: archivedPeerActor,
+          archived_at: "2026-12-10T00:00:00Z",
+          status: "archived",
+        } as unknown as TeamHubTenantAgent,
+        {
+          actor: inactivePeerActor,
+        } as unknown as TeamHubTenantAgent,
+      ],
+      failedRoomIds: ["room-retired", "room-paused"],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: emptyInbox,
+      nowMs: NOW_MS,
+      rooms: [...rooms, archivedDirectRoom, inactiveDirectRoom],
+      runningRoomIds: [],
+      runningTasks: [],
+      workItems: [],
+    });
+
+    expect(model.attentionEntries).toEqual([]);
+    expect(model.counts.needsYou).toBe(0);
+    expect(model.agentOptions.map((option) => option.actorId)).not.toContain(
+      "actor-retired",
+    );
+    expect(model.agentOptions.map((option) => option.actorId)).not.toContain(
+      "actor-paused",
+    );
+    expect(model.agentOptions.map((option) => option.actorId)).toEqual(
+      expect.arrayContaining(["actor-codex", "actor-atlas"]),
+    );
+  });
 });

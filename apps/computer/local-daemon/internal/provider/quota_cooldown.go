@@ -17,20 +17,36 @@ const quotaCooldownLogThrottle = 1 * time.Minute
 // QuotaCooldown holds the active rate-limit / quota cooldown window for a
 // single-account subscription runtime scope (and model bucket for Antigravity).
 type QuotaCooldown struct {
-	Runtime         string
-	ModelBucket     string
-	ResetsAt        time.Time
-	ParsedResetTime bool
-	BlockedCount    int
+	Runtime              string
+	ModelBucket          string
+	AccountEmail         string
+	AccountIdentityKnown bool `json:"-"`
+	ResetsAt             time.Time
+	ParsedResetTime      bool
+	BlockedCount         int
+}
+
+type observedAccountIdentity struct {
+	baseScope               string
+	accountKeyHash          string
+	accountEmail            string
+	accountIdentityKnown    bool
+	supersededDiscoveryHash string
+	confirmed               bool
+	hasAdoptionLineage      bool
+	adoptedFromGen          uint64
+	adoptedToGen            uint64
 }
 
 type quotaCooldownEntry struct {
-	runtime         string
-	modelBucket     string
-	resetsAt        time.Time
-	parsedResetTime bool
-	blockedCount    int
-	lastBlockedLog  time.Time
+	runtime              string
+	modelBucket          string
+	accountEmail         string
+	accountIdentityKnown bool
+	resetsAt             time.Time
+	parsedResetTime      bool
+	blockedCount         int
+	lastBlockedLog       time.Time
 }
 
 // QuotaCooldownTracker tracks in-memory account-level quota cooldowns for
@@ -38,17 +54,37 @@ type quotaCooldownEntry struct {
 // run.start operations sharing the same credential scope fail fast without
 // spawning provider subprocesses until ResetsAt elapses or Clear is called.
 type QuotaCooldownTracker struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	entries map[string]*quotaCooldownEntry
+	mu                 sync.Mutex
+	now                func() time.Time
+	entries            map[string]*quotaCooldownEntry
+	generations        map[string]uint64
+	observedIdentities map[string]observedAccountIdentity
 }
 
 // NewQuotaCooldownTracker creates an empty tracker using optional clock `now`.
 func NewQuotaCooldownTracker(now func() time.Time) *QuotaCooldownTracker {
 	return &QuotaCooldownTracker{
-		now:     now,
-		entries: make(map[string]*quotaCooldownEntry),
+		now:                now,
+		entries:            make(map[string]*quotaCooldownEntry),
+		generations:        make(map[string]uint64),
+		observedIdentities: make(map[string]observedAccountIdentity),
 	}
+}
+
+// Generation returns the monotonic invalidation generation for `runtime`.
+// Operations capture this at start and skip stale completion cooldown updates
+// if ClearRuntime advances the generation while they are in flight.
+func (t *QuotaCooldownTracker) Generation(runtime string) uint64 {
+	if t == nil {
+		return 0
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	if target == "" {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.generations[target]
 }
 
 func (t *QuotaCooldownTracker) currentTime() time.Time {
@@ -80,45 +116,79 @@ func (t *QuotaCooldownTracker) Active(scopeKey string) (QuotaCooldown, bool) {
 		return QuotaCooldown{}, false
 	}
 	return QuotaCooldown{
-		Runtime:         entry.runtime,
-		ModelBucket:     entry.modelBucket,
-		ResetsAt:        entry.resetsAt,
-		ParsedResetTime: entry.parsedResetTime,
-		BlockedCount:    entry.blockedCount,
+		Runtime:              entry.runtime,
+		ModelBucket:          entry.modelBucket,
+		AccountEmail:         entry.accountEmail,
+		AccountIdentityKnown: entry.accountIdentityKnown,
+		ResetsAt:             entry.resetsAt,
+		ParsedResetTime:      entry.parsedResetTime,
+		BlockedCount:         entry.blockedCount,
 	}, true
 }
 
 // Record enters or extends a cooldown window for `scopeKey`. `entered` is true
 // when the scope newly entered cooldown or extended its reset deadline.
 func (t *QuotaCooldownTracker) Record(scopeKey string, event QuotaLimitEvent) (entered bool, active QuotaCooldown) {
+	entered, active, _ = t.recordWithGenerationCheck(scopeKey, event, "", 0, false)
+	return entered, active
+}
+
+// RecordIfGeneration enters or extends a cooldown window for `scopeKey` only if
+// `expectedRuntime`'s generation still matches `expectedGeneration`.
+func (t *QuotaCooldownTracker) RecordIfGeneration(scopeKey string, event QuotaLimitEvent, expectedRuntime string, expectedGeneration uint64) (entered bool, active QuotaCooldown, applied bool) {
+	return t.recordWithGenerationCheck(scopeKey, event, expectedRuntime, expectedGeneration, true)
+}
+
+func (t *QuotaCooldownTracker) recordWithGenerationCheck(scopeKey string, event QuotaLimitEvent, expectedRuntime string, expectedGeneration uint64, checkGeneration bool) (entered bool, active QuotaCooldown, applied bool) {
 	if t == nil {
-		return false, QuotaCooldown{}
+		return false, QuotaCooldown{}, false
 	}
 	key := strings.TrimSpace(scopeKey)
 	if key == "" {
-		return false, QuotaCooldown{}
+		return false, QuotaCooldown{}, false
 	}
 	now := t.currentTime()
-	resetsAt := clampQuotaReset(event.ResetsAt, now)
-	runtime := strings.ToLower(strings.TrimSpace(event.Runtime))
-	modelBucket := strings.ToLower(strings.TrimSpace(event.ModelBucket))
+	expectedTarget := strings.ToLower(strings.TrimSpace(expectedRuntime))
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if checkGeneration && expectedTarget != "" && t.generations[expectedTarget] != expectedGeneration {
+		if !t.matchesAdoptionLineageKeyLocked(expectedTarget, key, expectedGeneration) {
+			return false, QuotaCooldown{}, false
+		}
+	}
+	entered, active = t.recordEntryLocked(key, event, now)
+	return entered, active, true
+}
+
+func (t *QuotaCooldownTracker) recordEntryLocked(key string, event QuotaLimitEvent, now time.Time) (entered bool, active QuotaCooldown) {
+	if t.entries == nil {
+		t.entries = make(map[string]*quotaCooldownEntry)
+	}
+	resetsAt := clampQuotaReset(event.ResetsAt, now)
+	runtime := strings.ToLower(strings.TrimSpace(event.Runtime))
+	modelBucket := strings.ToLower(strings.TrimSpace(event.ModelBucket))
+	accountEmail := SanitizePublicAccountEmail(event.AccountEmail)
+	accountIdentityKnown := event.AccountIdentityKnown || accountEmail != ""
+
 	existing, exists := t.entries[key]
 	if !exists || !existing.resetsAt.After(now) {
 		entry := &quotaCooldownEntry{
-			runtime:         runtime,
-			modelBucket:     modelBucket,
-			resetsAt:        resetsAt,
-			parsedResetTime: event.ParsedResetTime,
+			runtime:              runtime,
+			modelBucket:          modelBucket,
+			accountEmail:         accountEmail,
+			accountIdentityKnown: accountIdentityKnown,
+			resetsAt:             resetsAt,
+			parsedResetTime:      event.ParsedResetTime,
 		}
 		t.entries[key] = entry
 		return true, QuotaCooldown{
-			Runtime:         entry.runtime,
-			ModelBucket:     entry.modelBucket,
-			ResetsAt:        entry.resetsAt,
-			ParsedResetTime: entry.parsedResetTime,
+			Runtime:              entry.runtime,
+			ModelBucket:          entry.modelBucket,
+			AccountEmail:         entry.accountEmail,
+			AccountIdentityKnown: entry.accountIdentityKnown,
+			ResetsAt:             entry.resetsAt,
+			ParsedResetTime:      entry.parsedResetTime,
 		}
 	}
 	if resetsAt.After(existing.resetsAt) {
@@ -129,12 +199,21 @@ func (t *QuotaCooldownTracker) Record(scopeKey string, event QuotaLimitEvent) (e
 	if existing.modelBucket == "" && modelBucket != "" {
 		existing.modelBucket = modelBucket
 	}
+	if accountEmail != "" {
+		existing.accountEmail = accountEmail
+		existing.accountIdentityKnown = true
+	} else if event.AccountIdentityKnown {
+		existing.accountEmail = ""
+		existing.accountIdentityKnown = true
+	}
 	return entered, QuotaCooldown{
-		Runtime:         existing.runtime,
-		ModelBucket:     existing.modelBucket,
-		ResetsAt:        existing.resetsAt,
-		ParsedResetTime: existing.parsedResetTime,
-		BlockedCount:    existing.blockedCount,
+		Runtime:              existing.runtime,
+		ModelBucket:          existing.modelBucket,
+		AccountEmail:         existing.accountEmail,
+		AccountIdentityKnown: existing.accountIdentityKnown,
+		ResetsAt:             existing.resetsAt,
+		ParsedResetTime:      existing.parsedResetTime,
+		BlockedCount:         existing.blockedCount,
 	}
 }
 
@@ -166,6 +245,16 @@ func (t *QuotaCooldownTracker) NoteBlocked(scopeKey string) (blockedCount int, s
 // Clear removes any active cooldown for `scopeKey` (for example after a run
 // completes successfully or credentials change).
 func (t *QuotaCooldownTracker) Clear(scopeKey string) bool {
+	return t.clearWithGenerationCheck(scopeKey, "", 0, false)
+}
+
+// ClearIfGeneration removes any active cooldown for `scopeKey` only if
+// `expectedRuntime`'s generation still matches `expectedGeneration`.
+func (t *QuotaCooldownTracker) ClearIfGeneration(scopeKey string, expectedRuntime string, expectedGeneration uint64) bool {
+	return t.clearWithGenerationCheck(scopeKey, expectedRuntime, expectedGeneration, true)
+}
+
+func (t *QuotaCooldownTracker) clearWithGenerationCheck(scopeKey string, expectedRuntime string, expectedGeneration uint64, checkGeneration bool) bool {
 	if t == nil {
 		return false
 	}
@@ -173,8 +262,12 @@ func (t *QuotaCooldownTracker) Clear(scopeKey string) bool {
 	if key == "" {
 		return false
 	}
+	expectedTarget := strings.ToLower(strings.TrimSpace(expectedRuntime))
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if checkGeneration && expectedTarget != "" && t.generations[expectedTarget] != expectedGeneration {
+		return false
+	}
 	if _, ok := t.entries[key]; !ok {
 		return false
 	}
@@ -183,8 +276,10 @@ func (t *QuotaCooldownTracker) Clear(scopeKey string) bool {
 }
 
 // ClearRuntime removes all active cooldown entries belonging to `runtime`
-// (across all account fingerprints, isolated homes, and model buckets) and
-// returns how many entries were cleared.
+// (across all account fingerprints, isolated homes, and model buckets), clears
+// any adopted pre-refresh observed identity for `runtime`, advances the
+// runtime's generation so stale in-flight completions are ignored, and returns
+// how many entries were cleared.
 func (t *QuotaCooldownTracker) ClearRuntime(runtime string) int {
 	if t == nil {
 		return 0
@@ -193,9 +288,18 @@ func (t *QuotaCooldownTracker) ClearRuntime(runtime string) int {
 	if target == "" {
 		return 0
 	}
-	prefix := target + ":"
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.generations == nil {
+		t.generations = make(map[string]uint64)
+	}
+	t.generations[target]++
+	delete(t.observedIdentities, target)
+	return t.clearRuntimeEntriesLocked(target)
+}
+
+func (t *QuotaCooldownTracker) clearRuntimeEntriesLocked(target string) int {
+	prefix := target + ":"
 	removed := 0
 	for key, entry := range t.entries {
 		if entry.runtime == target || key == target || strings.HasPrefix(key, prefix) {
@@ -204,6 +308,215 @@ func (t *QuotaCooldownTracker) ClearRuntime(runtime string) int {
 		}
 	}
 	return removed
+}
+
+func (t *QuotaCooldownTracker) setObservedIdentityLocked(
+	target, baseScope, supersededDiscoveryHash, accountKeyHash, accountEmail string,
+	accountIdentityKnown bool,
+	adoptedFromGen, adoptedToGen uint64,
+) {
+	if t.observedIdentities == nil {
+		t.observedIdentities = make(map[string]observedAccountIdentity)
+	}
+	scope := strings.TrimSpace(baseScope)
+	superseded := strings.TrimSpace(supersededDiscoveryHash)
+	if prev, ok := t.observedIdentities[target]; ok && prev.confirmed &&
+		prev.baseScope == scope && prev.accountKeyHash != "" &&
+		superseded == prev.supersededDiscoveryHash {
+		superseded = prev.accountKeyHash
+	}
+	email := SanitizePublicAccountEmail(accountEmail)
+	t.observedIdentities[target] = observedAccountIdentity{
+		baseScope:               scope,
+		accountKeyHash:          strings.TrimSpace(accountKeyHash),
+		accountEmail:            email,
+		accountIdentityKnown:    accountIdentityKnown || email != "",
+		supersededDiscoveryHash: superseded,
+		confirmed:               false,
+		hasAdoptionLineage:      true,
+		adoptedFromGen:          adoptedFromGen,
+		adoptedToGen:            adoptedToGen,
+	}
+}
+
+func (t *QuotaCooldownTracker) matchesAdoptionLineageKeyLocked(target, scopeKey string, expectedGeneration uint64) bool {
+	obs, ok := t.observedIdentities[target]
+	if !ok || !obs.hasAdoptionLineage || obs.accountKeyHash == "" {
+		return false
+	}
+	if t.generations[target] != obs.adoptedToGen || expectedGeneration != obs.adoptedFromGen {
+		return false
+	}
+	prefix := quotaCooldownIdentityScopePrefix(obs.baseScope, obs.accountKeyHash)
+	return prefix != "" && strings.HasPrefix(scopeKey, prefix) && len(scopeKey) > len(prefix)
+}
+
+func (t *QuotaCooldownTracker) matchesAdoptionLineageLocked(target, baseScope, accountKeyHash, scopeKey string, expectedGeneration uint64) bool {
+	obs, ok := t.observedIdentities[target]
+	if !ok || !obs.hasAdoptionLineage || obs.accountKeyHash == "" {
+		return false
+	}
+	if t.generations[target] != obs.adoptedToGen || expectedGeneration != obs.adoptedFromGen {
+		return false
+	}
+	if obs.baseScope != baseScope || obs.accountKeyHash != accountKeyHash {
+		return false
+	}
+	prefix := quotaCooldownIdentityScopePrefix(obs.baseScope, obs.accountKeyHash)
+	return prefix != "" && strings.HasPrefix(scopeKey, prefix) && len(scopeKey) > len(prefix)
+}
+
+func (t *QuotaCooldownTracker) resolveObservedIdentity(
+	runtime, baseScope, discoveryAccountKeyHash string,
+) (accountKeyHash, accountEmail string, accountIdentityKnown, adopted bool, generation uint64) {
+	discHash := strings.TrimSpace(discoveryAccountKeyHash)
+	if t == nil {
+		return discHash, "", false, false, 0
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	if target == "" {
+		return discHash, "", false, false, 0
+	}
+	scope := strings.TrimSpace(baseScope)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	gen := t.generations[target]
+	if obs, ok := t.observedIdentities[target]; ok && obs.accountKeyHash != "" && obs.baseScope == scope {
+		if !obs.hasAdoptionLineage || gen == obs.adoptedToGen {
+			if discHash == obs.supersededDiscoveryHash || discHash == obs.accountKeyHash {
+				return obs.accountKeyHash, obs.accountEmail, obs.accountIdentityKnown, true, gen
+			}
+		}
+	}
+	return discHash, "", false, false, gen
+}
+
+func (t *QuotaCooldownTracker) adoptObservedIdentityIfGeneration(
+	runtime, baseScope, supersededDiscoveryHash, accountKeyHash, accountEmail string,
+	accountIdentityKnown bool,
+	expectedGeneration uint64,
+) bool {
+	if t == nil {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	acctHash := strings.TrimSpace(accountKeyHash)
+	if target == "" || acctHash == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.generations[target] != expectedGeneration {
+		return false
+	}
+	if t.generations == nil {
+		t.generations = make(map[string]uint64)
+	}
+	nextGen := expectedGeneration + 1
+	t.generations[target] = nextGen
+	t.clearRuntimeEntriesLocked(target)
+	t.setObservedIdentityLocked(target, baseScope, supersededDiscoveryHash, acctHash, accountEmail, accountIdentityKnown, expectedGeneration, nextGen)
+	return true
+}
+
+func (t *QuotaCooldownTracker) adoptObservedAndRecordIfGeneration(
+	runtime, baseScope, supersededDiscoveryHash, accountKeyHash, accountEmail string,
+	accountIdentityKnown bool,
+	scopeKey string,
+	event QuotaLimitEvent,
+	expectedGeneration uint64,
+) (entered bool, active QuotaCooldown, applied bool) {
+	if t == nil {
+		return false, QuotaCooldown{}, false
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	acctHash := strings.TrimSpace(accountKeyHash)
+	key := strings.TrimSpace(scopeKey)
+	scope := strings.TrimSpace(baseScope)
+	if target == "" || acctHash == "" || key == "" {
+		return false, QuotaCooldown{}, false
+	}
+	now := t.currentTime()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.generations[target] != expectedGeneration {
+		if !t.matchesAdoptionLineageLocked(target, scope, acctHash, key, expectedGeneration) {
+			return false, QuotaCooldown{}, false
+		}
+		entered, active = t.recordEntryLocked(key, event, now)
+		return entered, active, true
+	}
+	if t.generations == nil {
+		t.generations = make(map[string]uint64)
+	}
+	nextGen := expectedGeneration + 1
+	t.generations[target] = nextGen
+	t.clearRuntimeEntriesLocked(target)
+	t.setObservedIdentityLocked(target, scope, supersededDiscoveryHash, acctHash, accountEmail, accountIdentityKnown, expectedGeneration, nextGen)
+	entered, active = t.recordEntryLocked(key, event, now)
+	return entered, active, true
+}
+
+// MatchesObservedAccount reports whether `discoveredAccountKeyHash` confirms an
+// effective account identity already observed and adopted by a live execution
+// for `runtime`.
+func (t *QuotaCooldownTracker) MatchesObservedAccount(runtime, discoveredAccountKeyHash string) bool {
+	if t == nil {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	discHash := strings.TrimSpace(discoveredAccountKeyHash)
+	if target == "" || discHash == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	obs, ok := t.observedIdentities[target]
+	return ok && obs.accountKeyHash != "" && obs.accountKeyHash == discHash
+}
+
+// HasConflictingObservedAccount reports whether the tracker holds an active
+// observed effective account identity (unconfirmed or confirmed) for `runtime`
+// that differs from the nonempty `discoveredAccountKeyHash` reported by a later
+// fresh discovery refresh.
+func (t *QuotaCooldownTracker) HasConflictingObservedAccount(runtime, discoveredAccountKeyHash string) bool {
+	if t == nil {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	discHash := strings.TrimSpace(discoveredAccountKeyHash)
+	if target == "" || discHash == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	obs, ok := t.observedIdentities[target]
+	return ok && obs.accountKeyHash != "" && obs.accountKeyHash != discHash
+}
+
+// ConfirmObservedAccount marks a matching pre-refresh observed identity for
+// `runtime` as confirmed once discovery and the provider catalog have caught up
+// to `discoveredAccountKeyHash`, preserving active cooldown entries, generation
+// counter, pre-adoption merge lineage, and the superseded-hash lookup alias
+// until ClearRuntime or a subsequent account adoption replaces it.
+func (t *QuotaCooldownTracker) ConfirmObservedAccount(runtime, discoveredAccountKeyHash string) bool {
+	if t == nil {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	discHash := strings.TrimSpace(discoveredAccountKeyHash)
+	if target == "" || discHash == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	obs, ok := t.observedIdentities[target]
+	if !ok || obs.accountKeyHash == "" || obs.accountKeyHash != discHash {
+		return false
+	}
+	obs.confirmed = true
+	t.observedIdentities[target] = obs
+	return true
 }
 
 func effectiveQuotaModel(spec OperationSpec) string {
@@ -261,6 +574,25 @@ func quotaCooldownScopeKeyFor(
 	antigravityCredFingerprint func(map[string]string) string,
 	bucket string,
 ) string {
+	credFingerprint := ""
+	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
+		if antigravityCredFingerprint == nil {
+			antigravityCredFingerprint = localworkspace.AntigravityAccountIdentityFingerprint
+		}
+		credFingerprint = strings.TrimSpace(antigravityCredFingerprint(spec.Environment))
+	}
+	return quotaCooldownScopeKeyWithFingerprint(spec, credFingerprint, bucket)
+}
+
+func quotaCooldownScopeKeyWithFingerprint(
+	spec OperationSpec,
+	credFingerprint string,
+	bucket string,
+) string {
+	return quotaCooldownScopeKeyWithIdentity(spec, credFingerprint, spec.AccountKeyHash, bucket)
+}
+
+func quotaCooldownBaseScopeKey(spec OperationSpec, credFingerprint string) string {
 	runtime := strings.ToLower(strings.TrimSpace(spec.Provider))
 	if runtime == "" {
 		return ""
@@ -294,32 +626,60 @@ func quotaCooldownScopeKeyFor(
 	if runtime != "antigravity" {
 		return base
 	}
-	if antigravityCredFingerprint == nil {
-		antigravityCredFingerprint = localworkspace.AntigravityAccountIdentityFingerprint
-	}
-	if credRev := strings.TrimSpace(antigravityCredFingerprint(spec.Environment)); credRev != "" {
+	if credRev := strings.TrimSpace(credFingerprint); credRev != "" {
 		sum := sha256.Sum256([]byte(credRev))
 		base += ":auth:" + hex.EncodeToString(sum[:6])
 	}
+	return base
+}
+
+func quotaCooldownIdentityScopePrefix(baseScope, accountKeyHash string) string {
+	base := strings.TrimSpace(baseScope)
+	acctHash := strings.TrimSpace(accountKeyHash)
+	if base == "" || acctHash == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(acctHash))
+	return base + ":acct:" + hex.EncodeToString(sum[:6]) + ":bucket:"
+}
+
+func quotaCooldownScopeKeyWithIdentity(
+	spec OperationSpec,
+	credFingerprint string,
+	accountKeyHash string,
+	bucket string,
+) string {
+	runtime := strings.ToLower(strings.TrimSpace(spec.Provider))
+	if runtime == "" {
+		return ""
+	}
+	base := quotaCooldownBaseScopeKey(spec, credFingerprint)
+	if runtime != "antigravity" {
+		return base
+	}
 	normBucket := normalizeQuotaBucket(runtime, bucket)
+	if acctHash := strings.TrimSpace(accountKeyHash); acctHash != "" {
+		return quotaCooldownIdentityScopePrefix(base, acctHash) + normBucket
+	}
 	return base + ":bucket:" + normBucket
 }
 
-func activeQuotaCooldownForSpec(
+func activeQuotaCooldownForSpecWithIdentity(
 	tracker *QuotaCooldownTracker,
 	spec OperationSpec,
-	antigravityCredFingerprint func(map[string]string) string,
+	credFingerprint string,
+	accountKeyHash string,
 ) (scopeKey string, active QuotaCooldown, cooling bool) {
 	if tracker == nil {
 		return "", QuotaCooldown{}, false
 	}
 	bucket := quotaCooldownBucketForSpec(spec)
-	primaryKey := quotaCooldownScopeKeyFor(spec, antigravityCredFingerprint, bucket)
+	primaryKey := quotaCooldownScopeKeyWithIdentity(spec, credFingerprint, accountKeyHash, bucket)
 	if cd, ok := tracker.Active(primaryKey); ok {
 		return primaryKey, cd, true
 	}
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && bucket != AntigravityQuotaBucketAll {
-		allKey := quotaCooldownScopeKeyFor(spec, antigravityCredFingerprint, AntigravityQuotaBucketAll)
+		allKey := quotaCooldownScopeKeyWithIdentity(spec, credFingerprint, accountKeyHash, AntigravityQuotaBucketAll)
 		if cd, ok := tracker.Active(allKey); ok {
 			return allKey, cd, true
 		}

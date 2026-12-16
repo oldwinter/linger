@@ -37,13 +37,28 @@ func TestTerminalRuntimeFailure(t *testing.T) {
 		{"unknown code", `{"type":"failed","failure":{"code":"secret","runtime_type":"codex"}}`, false},
 		{"success", `{"type":"succeeded","failure":{"code":"execution_failed","runtime_type":"codex"}}`, false},
 		{"rate limited with quota reset and profile", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"claude","quota_resets_at":"2026-12-04T20:00:00Z","profile_id":"subacct_work","detail":"Claude subscription quota resets at 2026-12-04T20:00:00Z"}}`, true},
+		{"rate limited with account email and executable override", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"antigravity","quota_resets_at":"2026-12-20T01:10:23Z","account_email":"oldwinter9@gmail.com","executable_override":"~/.lingerx/tools/agy-locked","executable_override_source":"env"}}`, true},
+		{"rate limited with config executable override", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"antigravity","account_email":"oldwinter9@gmail.com","executable_override":"~/.lingerx/tools/agy-locked","executable_override_source":"config"}}`, true},
+		{"invalid account_email without at-sign rejected", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"antigravity","account_email":"not-an-email"}}`, false},
+		{"invalid account_email with control char rejected", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"antigravity","account_email":"user@example.com\n"}}`, false},
+		{"invalid executable_override with control char rejected", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"antigravity","executable_override":"~/.lingerx/tools/agy\nlocked"}}`, false},
+		{"invalid executable_override_source rejected", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"antigravity","executable_override":"~/.lingerx/tools/agy-locked","executable_override_source":"unknown"}}`, false},
 		{"invalid quota_resets_at timestamp rejected", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"claude","quota_resets_at":"not-a-timestamp"}}`, false},
 		{"invalid profile_id control char rejected", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"claude","profile_id":"bad\nprofile"}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := terminalRuntimeFailure(json.RawMessage(tc.raw))
+			failure, err := terminalRuntimeFailure(json.RawMessage(tc.raw))
 			if (err == nil) != tc.valid {
 				t.Fatalf("error=%v, valid=%v", err, tc.valid)
+			}
+			if tc.name == "rate limited with account email and executable override" {
+				model := PublicRuntimeFailureModel(failure)
+				if model == nil ||
+					model.AccountEmail == nil || *model.AccountEmail != "oldwinter9@gmail.com" ||
+					model.ExecutableOverride == nil || *model.ExecutableOverride != "~/.lingerx/tools/agy-locked" ||
+					model.ExecutableOverrideSource == nil || string(*model.ExecutableOverrideSource) != "env" {
+					t.Fatalf("unexpected projected failure model: %+v", model)
+				}
 			}
 		})
 	}

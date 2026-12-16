@@ -101,6 +101,7 @@
         "HERMES_HOME",
         "PI_CODING_AGENT_DIR",
         "HERDR_SOCKET_PATH",
+        "LINGER_ANTIGRAVITY_HOOK_PROCESS",
         "LINGER_ANTIGRAVITY_PATH",
         "LINGER_CLI_NODE_PATH",
         "LINGER_CLI_RELEASE_ID",
@@ -228,6 +229,8 @@
         "LINGER_LOCALMODELS_TOOL_JSON",
         "LINGER_NATIVE_DEPENDENCIES_JSON",
         "LINGER_NATIVE_VOICE_TOOLS_JSON",
+        "LINGER_RUNTIME_HTTP_PROXY",
+        "LINGER_RUNTIME_HTTPS_PROXY",
         "LINGER_SYSTEM_HTTPS_PROXY",
         "LINGER_SYSTEM_NO_PROXY",
         "LINGER_VOICE_RUNTIME_DIR",
@@ -238,7 +241,7 @@
     },
     "voice-workers": {
       "owner": "runtime",
-      "description": "Private port, internal local-ASR and local-TTS relay URL/tokens, NODE_PATH and the random per-process Bridge socket token assigned by the node-services voice supervisor to its ASR, recorder, Live, Bridge and Companion child processes; never user configuration settings.",
+      "description": "The local launcher selects idle-only job prewarming. The voice supervisor assigns the private port, internal local-ASR and local-TTS relay URL/tokens, NODE_PATH and the random per-process Bridge socket token to its ASR, recorder, Live, Bridge and Companion child processes; never user configuration settings.",
       "names": [
         "NODE_PATH",
         "NODE_SERVICES_INTERNAL_TOKEN",
@@ -250,6 +253,7 @@
         "VOICE_LOCAL_LLM_URL",
         "VOICE_LOCAL_TTS_TOKEN",
         "VOICE_LOCAL_TTS_URL",
+        "VOICE_WARM_ONLY_WHEN_IDLE",
         "VOICE_WORKER_PORT"
       ]
     },

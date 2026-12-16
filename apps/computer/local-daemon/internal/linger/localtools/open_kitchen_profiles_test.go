@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -197,7 +198,18 @@ func TestOpenKitchenSingleSiteSignOutBlocksWildcardsAndClearsOfflineSPAStorage(t
 		"notexample.com",
 	})
 
-	// Populate offline SPA storage (Local Storage, IndexedDB, Service Worker, Session Storage).
+	// Per-origin storage can be removed safely with the browser closed.
+	for _, store := range []string{"Local Storage", "WebStorage"} {
+		for _, host := range []string{"app.example.com", "github.com"} {
+			name := filepath.Join(profileDir, "Default", store, "https_"+host+"_0.localstorage")
+			if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(name, []byte(host), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	idbExample := filepath.Join(profileDir, "Default", "IndexedDB", "https_app.example.com_0.indexeddb.leveldb")
 	idbGithub := filepath.Join(profileDir, "Default", "IndexedDB", "https_github.com_0.indexeddb.leveldb")
 	for _, dir := range []string{idbExample, idbGithub} {
@@ -211,19 +223,6 @@ func TestOpenKitchenSingleSiteSignOutBlocksWildcardsAndClearsOfflineSPAStorage(t
 	if err := os.WriteFile(filepath.Join(idbGithub, "000001.ldb"), []byte("github-idb"), 0o600); err != nil {
 		t.Fatalf("write idb github: %v", err)
 	}
-	shared := []string{"Local Storage/leveldb", "Session Storage", "Service Worker/Database",
-		"Service Worker/CacheStorage", "Service Worker/ScriptCache", "WebStorage/1"}
-	const mixed = "_https://app.example.com\x00\x01first\x00_https://github.com\x00second"
-	for _, store := range shared {
-		dir := filepath.Join(profileDir, "Default", store)
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "000003.log"), []byte(mixed), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	// 1. Underscore / percent / invalid wildcard domains MUST be rejected without deleting any cookies.
 	for _, bad := range []string{"______.com", "%github.com", "a_b.com", "-bad.com", "localhost"} {
 		if err := m.ClearOpenKitchenSiteSession(t.Context(), bad); err == nil {
@@ -247,25 +246,73 @@ func TestOpenKitchenSingleSiteSignOutBlocksWildcardsAndClearsOfflineSPAStorage(t
 	if afterCounts["github.com"] != 1 || afterCounts["google.com"] != 1 || afterCounts["python.org"] != 1 || afterCounts["notexample.com"] != 1 {
 		t.Fatalf("unrelated cookies were damaged: %+v", afterCounts)
 	}
+	for _, store := range []string{"Local Storage", "WebStorage"} {
+		dir := filepath.Join(profileDir, "Default", store)
+		if _, err := os.Stat(filepath.Join(dir, "https_app.example.com_0.localstorage")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("target entry in %s still present: %v", store, err)
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "https_github.com_0.localstorage")); err != nil || string(data) != "github.com" {
+			t.Errorf("unrelated entry in %s changed: %v", store, err)
+		}
+	}
 	if _, err := os.Stat(idbExample); !os.IsNotExist(err) {
 		t.Fatalf("example.com IndexedDB still exists: %v", err)
-	}
-	for _, store := range shared {
-		if data, err := os.ReadFile(filepath.Join(profileDir, "Default", store, "000003.log")); err != nil || string(data) != mixed {
-			t.Errorf("shared %s changed during single-site sign-out: %v", store, err)
-		}
 	}
 	if _, err := os.Stat(idbGithub); err != nil {
 		t.Fatalf("github.com IndexedDB was unexpectedly removed: %v", err)
 	}
 }
 
+func TestOpenKitchenOfflineSharedStorageRequiresLiveSignOut(t *testing.T) {
+	for _, store := range []string{
+		"Local Storage/leveldb/000003.ldb", "Local Storage/leveldb/000004.sst", "Local Storage/leveldb/000005.log",
+		"Session Storage/000003.log", "Service Worker/Database/000001.ldb",
+		"Service Worker/CacheStorage/index", "Service Worker/ScriptCache/index", "WebStorage/1/data",
+	} {
+		t.Run(store, func(t *testing.T) {
+			stateDir := t.TempDir()
+			m, err := New(Options{StateDirectory: stateDir, Environment: map[string]string{"HOME": t.TempDir()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			m.recordOpenKitchenVisitedSite("https://example.com")
+			profile := filepath.Join(stateDir, "computer-tools", "browser-profiles", "agent-a", "Default")
+			cookies := filepath.Join(profile, "Network", "Cookies")
+			createTestCookiesDB(t, cookies, []string{"example.com", "github.com"})
+			file := filepath.Join(profile, store)
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			const mixed = "_https://app.example.com\x00\x01first\x00_https://github.com\x00second"
+			if err := os.WriteFile(file, []byte(mixed), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.ClearOpenKitchenSiteSession(t.Context(), "example.com"); !errors.Is(err, errSharedSiteStorage) {
+				t.Fatalf("expected live sign-out requirement, got %v", err)
+			}
+			if data, err := os.ReadFile(file); err != nil || string(data) != mixed {
+				t.Errorf("shared store changed: %v", err)
+			}
+			if counts := inspectSQLiteCookieDomains(t.Context(), cookies); counts["example.com"] != 1 || counts["github.com"] != 1 {
+				t.Errorf("unexpected partial cookie removal: %v", counts)
+			}
+			if _, ok := m.loadPersistedSitesLocked()["example.com"]; !ok {
+				t.Error("failed sign-out removed saved site")
+			}
+		})
+	}
+}
+
 func TestOpenKitchenSignOutWithOnlyNewTab(t *testing.T) {
 	profile := t.TempDir()
 	for name, data := range map[string]string{
-		"Local Storage/leveldb/0001.ldb": "_https://app.example.com\x00key\x00https://notexample.com",
-		"Local Storage/leveldb/0002.log": "META:http://docs.example.com:8123\x00https://example.com.evil.test",
-		"WebStorage/17/data":             "https://files.example.com:443/path\x00https://github.com",
+		"Local Storage/leveldb/0001.ldb":    "_https://app.example.com\x00key\x00https://notexample.com",
+		"Local Storage/leveldb/0002.log":    "META:http://docs.example.com:8123\x00https://example.com.evil.test",
+		"Local Storage/leveldb/0003.sst":    "META:https://table.example.com",
+		"Session Storage/000003.log":        "https://session.example.com",
+		"Service Worker/CacheStorage/index": "https://cache.example.com",
+		"WebStorage/17/data":                "https://files.example.com:443/path\x00https://github.com",
 	} {
 		file := filepath.Join(profile, "Default", name)
 		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
@@ -276,7 +323,7 @@ func TestOpenKitchenSignOutWithOnlyNewTab(t *testing.T) {
 		}
 	}
 	extra := discoverProfileOriginsForDomain(profile, "example.com")
-	if len(extra) != 3 {
+	if len(extra) != 6 {
 		t.Fatalf("unexpected stored origins %v", extra)
 	}
 	for _, failure := range []string{"", "Storage.clearDataForOrigin", "Network.deleteCookies", "Storage.getCookies"} {
@@ -368,10 +415,10 @@ func TestOpenKitchenSignOutWithOnlyNewTab(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !slices.Equal(deleted, []string{"one"}) || len(cleared) != 7 {
+			if err != nil || !slices.Equal(deleted, []string{"one"}) || len(cleared) != 10 {
 				t.Fatalf("unexpected sign-out: %v, origins %v, cookies %v", err, cleared, deleted)
 			}
-			for _, origin := range []string{"https://app.example.com", "http://docs.example.com:8123", "https://files.example.com"} {
+			for _, origin := range []string{"https://app.example.com", "http://docs.example.com:8123", "https://files.example.com", "https://table.example.com", "https://session.example.com", "https://cache.example.com"} {
 				if !slices.Contains(cleared, origin) {
 					t.Errorf("missing stored origin %q", origin)
 				}

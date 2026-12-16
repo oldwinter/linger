@@ -24,7 +24,7 @@ import { Icon } from "@/components/ui/icon";
 import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
 import { useRoomRenderTiming } from "../room-render-timing";
 import { cn } from "@/lib/cn";
-import { type Translate } from "@/i18n/language";
+import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { LazyRoomOpenKitchenDockSlot } from "./lazy-room-open-kitchen-dock-slot";
 import { useT } from "@/i18n/use-translation";
@@ -47,7 +47,6 @@ import {
   type RuntimePlanPresentation,
   type RuntimeStatusMark,
 } from "@/features/rooms/runtime-status/runtime-presentation-events";
-import { RuntimeFailureDiagnosticsDetails } from "@/features/rooms/runtime-status/failure-diagnostics-card";
 import {
   activityPhaseLabel,
   activityStatusLine,
@@ -68,8 +67,6 @@ import {
   runtimeFailureMessage,
 } from "../runtime-status/runtime-failure-message";
 import {
-  interruptedRunNoticeCopy,
-  renderRestartResumeAction,
   RestartResumePill,
   resumableAbortFallback,
   type ResumeRoomRunFn,
@@ -85,20 +82,20 @@ import {
   type OpenActionCenterTab,
 } from "./background-tasks-indicator";
 import { CancelTaskButton } from "./cancel-task-button";
-import { ChatTimelineNotice } from "./chat-notice-bar";
 import {
   DockQueueAndElapsedBadges,
   StatusLineRoll,
 } from "./dock-elapsed-badges";
 import { liveRunCapsuleMessages } from "./live-run-capsule.messages";
 import type { MessageComposition } from "./message-composer";
-import { AgentRunResendButton, AgentRunStopButton } from "./room-run-controls";
+import { AgentRunStopButton } from "./room-run-controls";
 import {
   useAgentStatusLine,
   type AgentStatusLineContent,
   type AgentStatusLineItem,
   type AgentStatusLineShown,
 } from "./agent-status-line";
+import { TerminalRunNoticeRows } from "./terminal-run-notice-rows";
 
 const LiveRunDetailsPanel = lazy(async () => ({
   default: (await import("./live-run-capsule")).LiveRunDetailsPanel,
@@ -261,7 +258,7 @@ interface AgentRuntimeStatusSegment {
   unconfirmedFollowUps?: true;
 }
 
-type AgentRunStatusView = AgentRuntimeStatusSegment & {
+export type AgentRunStatusView = AgentRuntimeStatusSegment & {
   runStatus: TeamHubRunStatus;
   highlightedSegmentKey: string;
   history: readonly AgentRuntimeStatusSegment[];
@@ -515,7 +512,9 @@ function resolveAgentRuntimeStatusSegment({
               ? "Waiting for your input"
               : phase?.kind === "recovery"
                 ? "Recovering"
-                : phase?.kind === "response" && phase.title !== "awaiting_model"
+                : phase?.kind === "response" &&
+                    phase.title !== "awaiting_model" &&
+                    phase.title !== "prefilling_context"
                   ? "Responding"
                   : phase
                     ? "Working"
@@ -573,11 +572,18 @@ function resolveAgentRuntimeStatusSegment({
                   phase.kind,
                   phase.title,
                   phase.entries,
-                  { activityId: phase.activityId },
+                  {
+                    activityId: phase.activityId,
+                    progress: phase.progress,
+                  },
                 ).summary,
                 ...(isRuntimePhaseNotice(phase)
                   ? { indicator: "clock" as const }
                   : { iconKind: phase.kind }),
+                ...(phase.kind === "response" &&
+                phase.title === "prefilling_context"
+                  ? { progressKey: `prefilling_context:${phase.activityId}` }
+                  : {}),
                 activityId: phase.activityId,
                 phase: true,
               }
@@ -720,11 +726,6 @@ function statusLineQueue(
       activity.kind === "tool" && activity.activityId.startsWith("phase-");
     if (compose && activity.outcome === "succeeded" && mark !== lastActivity)
       continue;
-    const appearance = {
-      activityId: activity.activityId,
-      iconKind: activity.kind,
-      ...(compose ? { transient: "compose" as const } : {}),
-    };
     const phaseLabel = activityPhaseLabel(t, activity);
     const named = phaseLabel
       ? { steps: [phaseLabel] }
@@ -734,6 +735,11 @@ function statusLineQueue(
           toolInputFromEntries(activity.entries),
           activity.title,
         );
+    const appearance = {
+      activityId: activity.activityId,
+      iconKind: named.iconKind ?? activity.kind,
+      ...(compose ? { transient: "compose" as const } : {}),
+    };
     if (named.title) {
       items.push({
         key: `${activity.activityId}:title`,
@@ -934,161 +940,7 @@ export function AgentTerminalRunNotices({
   );
 }
 
-export function TerminalRunNoticeRows({
-  onOpenAgentActivity,
-  redeliverRoomRun,
-  resumeRoomRun,
-  rows,
-  scopeKey,
-  t,
-}: {
-  onOpenAgentActivity?: (
-    actorId: string,
-    runStatusId?: string,
-    runId?: string,
-  ) => void;
-  redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
-  resumeRoomRun?: ResumeRoomRunFn;
-  rows: readonly AgentRunStatusView[];
-  scopeKey: readonly string[];
-  t: Translate;
-}) {
-  const [expandedRunIds, setExpandedRunIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  if (rows.length === 0) return null;
-  const toggleExpanded = (runId: string) => {
-    setExpandedRunIds((current) => {
-      const next = new Set(current);
-      if (next.has(runId)) next.delete(runId);
-      else next.add(runId);
-      return next;
-    });
-  };
-  return (
-    <>
-      {rows.map((row) => {
-        const line = row.line;
-        const isResumable = Boolean(row.runStatus.resume_available);
-        const isDanger = !isResumable && line.tone === "danger";
-        const text = isResumable
-          ? interruptedRunNoticeCopy(t, row.runStatus).text
-          : statusLineText(line, t);
-        const runId = row.runStatus.run_id;
-        const failure = row.failure ?? row.runStatus.failure;
-        const canExpandDiagnostics = row.state === "Failed" && !isResumable;
-        const expanded = canExpandDiagnostics && expandedRunIds.has(runId);
-        const openActivity = onOpenAgentActivity
-          ? () =>
-              onOpenAgentActivity(
-                row.runStatus.agent.id,
-                row.runStatus.id,
-                row.runStatus.run_id,
-              )
-          : undefined;
-        const resumeButton = renderRestartResumeAction(
-          row.runStatus,
-          resumeRoomRun,
-          scopeKey,
-        );
-        const resendButton =
-          row.unconfirmedFollowUps && runId && redeliverRoomRun ? (
-            <AgentRunResendButton
-              controlKey={row.runStatus.agent.id}
-              name={row.runStatus.agent.display_name}
-              redeliver={() => redeliverRoomRun(runId)}
-              runId={runId}
-              scopeKey={scopeKey}
-            />
-          ) : null;
-        const expandButton = canExpandDiagnostics ? (
-          <button
-            aria-expanded={expanded}
-            aria-label={t(
-              expanded
-                ? m.failureDetailsToggleCollapse
-                : m.failureDetailsToggleExpand,
-            )}
-            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-card text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="failed-run-details-toggle"
-            onClick={() => toggleExpanded(runId)}
-            title={t(
-              expanded
-                ? m.failureDetailsToggleCollapse
-                : m.failureDetailsToggleExpand,
-            )}
-            type="button"
-          >
-            <Icon
-              className={cn(
-                "shrink-0 transition-transform duration-150",
-                expanded && "rotate-180",
-              )}
-              icon={ArrowDown01Icon}
-              size={13}
-            />
-          </button>
-        ) : null;
-        const action =
-          resumeButton || resendButton || expandButton ? (
-            <span className="inline-flex shrink-0 flex-wrap items-center gap-1">
-              {resumeButton}
-              {resendButton}
-              {expandButton}
-            </span>
-          ) : undefined;
-        return (
-          <div key={row.runStatus.id}>
-            <ChatTimelineNotice
-              action={action}
-              onClick={openActivity}
-              role={isDanger ? "alert" : "status"}
-              title={t(m.labeled, {
-                label: row.runStatus.agent.display_name,
-                value: text,
-              })}
-              tone={isDanger ? "danger" : "warning"}
-            >
-              {t(m.labeled, {
-                label: row.runStatus.agent.display_name,
-                value: text,
-              })}
-              {isDanger ? (
-                <span className="ml-1.5 underline decoration-app-border-strong underline-offset-2">
-                  {t(m.details)}
-                </span>
-              ) : null}
-            </ChatTimelineNotice>
-            {expanded ? (
-              <div
-                className="mx-auto mt-1 mb-1.5 w-full max-w-md rounded-xl border border-border bg-app-surface-soft/70 px-3 py-2.5 text-left"
-                data-testid="failed-run-details-panel"
-              >
-                <RuntimeFailureDiagnosticsDetails
-                  agentDisplayName={row.runStatus.agent.display_name}
-                  attemptCount={row.runStatus.attempt_count}
-                  compact
-                  failedAt={
-                    row.runStatus.finished_at ?? row.runStatus.updated_at
-                  }
-                  failure={failure}
-                  onViewLogs={openActivity}
-                  roomId={row.runStatus.room_id}
-                  runId={row.runStatus.run_id}
-                  showHeadline={false}
-                  stopReason={row.runStatus.stop_reason}
-                  viewLogsLabel={t(m.viewFullLogs)}
-                  visibilityKind={row.runStatus.visibility_kind}
-                  visibilityTitle={row.runStatus.visibility_title}
-                />
-              </div>
-            ) : null}
-          </div>
-        );
-      })}
-    </>
-  );
-}
+export { TerminalRunNoticeRows } from "./terminal-run-notice-rows";
 
 export interface RoomExecutionDockProps {
   /** Timestamp when each Agent's runtime config changed; stale Failed/Stopped dock entries older than this are omitted. */
@@ -2321,6 +2173,7 @@ function StatusLineText({
     <span
       className={cn(
         "block min-w-0 truncate leading-4",
+        content.progressKey && "tabular-nums",
         content.tone === "live" && !settled && "town-status-shimmer",
         content.tone === "muted" && "text-app-subtle",
         content.tone === "danger" && "text-app-ink",

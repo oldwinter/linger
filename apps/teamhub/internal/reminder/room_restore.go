@@ -67,6 +67,10 @@ func advancePastDueReminderInTx(
 			LastFireDetail: skippedDetail,
 		})
 	}
+	if record.CadenceKind.String == "rrule" {
+		_, err := advanceRRuleScheduleTx(ctx, tx, queries, record, record.NextRunAt.Time, now, skippedDetail)
+		return err
+	}
 	next, err := nextOccurrenceAt(cadenceFromRecord(record), record.NextRunAt.Time, now)
 	if err != nil {
 		return err

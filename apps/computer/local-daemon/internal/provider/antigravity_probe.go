@@ -23,21 +23,41 @@ func probeAntigravityAuthentication(ctx context.Context, executable string, envi
 		native.NewInvocation(executable, nil).WithEnvironment(environment),
 		native.AntigravityProbeOptions{
 			TempBase:           options.tempBase,
+			SkipModelCatalog:   options.skipModelCatalog,
 			SkipContextWindows: options.skipAntigravityContextWindows,
 		},
 	)
+	return antigravityProbeOutcome(probeCtx, started, probe, err, options.skipModelCatalog)
+}
+
+func antigravityProbeOutcome(ctx context.Context, started time.Time, probe native.AntigravityProbe, err error, skipModelCatalog bool) runtimeProbeOutcome {
+	logFailure := func(event string) {
+		deadline, _ := ctx.Deadline()
+		fields := []any{"runtime_type", "antigravity", "stage", probe.Stage,
+			"duration_ms", time.Since(started).Milliseconds(), "budget_ms", max(0, deadline.Sub(started).Milliseconds())}
+		if err != nil {
+			fields = append(fields, "error", redact.Text(err.Error()))
+		}
+		slog.Warn(event, fields...)
+	}
+	// A failed process cleanup cannot invalidate an explicit ACP sign-out.
+	if probe.AuthenticationRequired {
+		if err != nil {
+			logFailure("runner.runtime_auth.probe_failed")
+		}
+		return runtimeProbeOutcome{Status: "authentication_required", Code: "RUNTIME_AUTHENTICATION_REQUIRED", Message: "Open agy and sign in with Google, or set GEMINI_API_KEY, as the Computer user"}
+	}
 	if err != nil {
 		if errors.Is(err, native.ErrAntigravityProbePrepare) {
-			slog.Warn("runner.runtime_auth.prepare_failed", "runtime_type", "antigravity", "error", redact.Text(err.Error()))
+			logFailure("runner.runtime_auth.prepare_failed")
 			return runtimeProbeOutcome{
 				Status:  "error",
 				Code:    "RUNTIME_DIAGNOSTIC_FAILED",
 				Message: "Antigravity diagnostic environment could not be prepared",
 			}
 		}
-		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded)
-		canceled := !timedOut && (errors.Is(err, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled))
-		logAuthProbeFailure("antigravity", options.attempt, time.Since(started), effectiveTimeout, timedOut, canceled, err)
+		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		logFailure("runner.runtime_auth.probe_failed")
 		message := "Antigravity authentication could not be verified"
 		if timedOut {
 			message = "Antigravity authentication check timed out"
@@ -49,18 +69,24 @@ func probeAntigravityAuthentication(ctx context.Context, executable string, envi
 			timedOut: timedOut,
 		}
 	}
-	if probe.AuthenticationRequired {
-		return runtimeProbeOutcome{Status: "authentication_required", Code: "RUNTIME_AUTHENTICATION_REQUIRED", Message: "Open agy and sign in with Google, or set GEMINI_API_KEY, as the Computer user"}
+	if skipModelCatalog {
+		return runtimeProbeOutcome{Status: "ready"}
 	}
-	if !options.skipModelCatalog && len(probe.Models.Models) == 0 {
-		slog.Warn("runner.runtime_auth.empty_catalog", "runtime_type", "antigravity")
+	if len(probe.Models.Models) == 0 {
+		logFailure("runner.runtime_auth.empty_catalog")
 		return runtimeProbeOutcome{
 			Status:  "error",
 			Code:    "RUNTIME_DIAGNOSTIC_FAILED",
 			Message: "Antigravity returned no selectable models",
 		}
 	}
-	return runtimeProbeOutcome{Status: "ready", catalog: &probe.Models}
+	return runtimeProbeOutcome{
+		Status:               "ready",
+		accountEmail:         probe.AccountEmail,
+		accountIdentityKnown: probe.AccountIdentityKnown,
+		accountKeyHash:       probe.AccountKeyHash,
+		catalog:              &probe.Models,
+	}
 }
 
 // antigravityLiveReply runs the live-check prompt as one ACP turn in HOME.

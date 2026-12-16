@@ -15,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/eventupgrade"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
@@ -161,6 +162,41 @@ func TestCrossAgentRoutineTargetSelection(t *testing.T) {
 	}
 }
 
+func TestAgentRoutineExternalNonOwnerOmitsPrivateEventMetadata(t *testing.T) {
+	value := reminder.Reminder{ID: "routine", CreatedByActorID: "alice", EventOwnerActorID: "alice",
+		Cadence: reminder.Cadence{Kind: "event_listener", Timezone: "UTC", EventRules: []reminder.EventRule{
+			{Source: "webhook", Event: "call", WebhookID: "wh_0123456789abcdef", Contains: "private"},
+			{Source: "gmail", Event: "new_mail", From: []string{"private@example.com"}, Subject: "confidential"},
+		}}, EventUpgradeSuggestion: &eventupgrade.Suggestion{SourceLabel: "private", WaitEventKey: "hook:private"}}
+	auth := agentauth.Authorization{Principal: &agentcredential.Principal{UserArtifactOwnerActorID: "alice"}}
+	auth.ExternalAttribution.ExternalNonOwner = true
+	model := (&App{}).agentRoutineModelForAuth(auth, value)
+	raw, err := json.Marshal(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"event_rules", "event_upgrade_suggestion", "wh_", "private", "confidential"} {
+		if strings.Contains(string(raw), key) {
+			t.Fatalf("unexpected %s in response %s", key, raw)
+		}
+	}
+	if len(value.Cadence.EventRules) != 2 || value.EventUpgradeSuggestion == nil {
+		t.Fatal("projection mutated source")
+	}
+}
+
+func TestRoutineInvalidPrecheckReturnsBadRequest(t *testing.T) {
+	for _, action := range []string{"create", "update"} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Set("request_id", "precheck-test")
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		if !(&App{}).writeReminderError(c, action, reminder.ErrPrecheckInvalid) || recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "single-quoted") {
+			t.Fatalf("%s: %d %s", action, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
 func TestAgentRoutineModelIncludesCreatedByActorID(t *testing.T) {
 	t.Parallel()
 
@@ -202,8 +238,17 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 	if resp.RoomId != "room_1" {
 		t.Fatalf("room_id=%q", resp.RoomId)
 	}
-	if len(resp.Cadences) != 8 {
-		t.Fatalf("expected 8 cadences (including event_listener), got %d", len(resp.Cadences))
+	if len(resp.Cadences) != 9 {
+		t.Fatalf("expected 9 cadences (including rrule and event_listener), got %d", len(resp.Cadences))
+	}
+	hasRRuleCadence := false
+	for _, cadence := range resp.Cadences {
+		if cadence.Kind == teamhubagentapi.AgentRoutineCadenceOptionKindRrule {
+			hasRRuleCadence = true
+		}
+	}
+	if !hasRRuleCadence {
+		t.Fatalf("expected rrule cadence in trigger-options")
 	}
 	if resp.Limits.MaxEventRulesPerRoutine == nil || *resp.Limits.MaxEventRulesPerRoutine != reminder.MaxEventRulesPerRoutine ||
 		resp.Limits.MaxFoldedEventsPerRun == nil || *resp.Limits.MaxFoldedEventsPerRun != reminder.MaxFoldedEventsPerRun {
@@ -211,6 +256,28 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 	}
 	if resp.EventListenerSources == nil || len(*resp.EventListenerSources) != 8 {
 		t.Fatalf("expected 8 event_listener_sources, got %+v", resp.EventListenerSources)
+	}
+	eventSourcesByName := map[string]teamhubagentapi.AgentRoutineEventListenerSourceOption{}
+	for _, src := range *resp.EventListenerSources {
+		eventSourcesByName[string(src.Source)] = src
+	}
+	slackEvents := map[string]bool{}
+	for _, ev := range eventSourcesByName["slack"].Events {
+		slackEvents[ev.Kind] = true
+	}
+	for _, want := range []string{"mention", "message", "reaction"} {
+		if !slackEvents[want] {
+			t.Fatalf("trigger-options slack source missing event %q: %+v", want, eventSourcesByName["slack"].Events)
+		}
+	}
+	linearEvents := map[string]bool{}
+	for _, ev := range eventSourcesByName["linear"].Events {
+		linearEvents[ev.Kind] = true
+	}
+	for _, want := range []string{"assigned", "mentioned", "issue_created", "issue_moved"} {
+		if !linearEvents[want] {
+			t.Fatalf("trigger-options linear source missing event %q: %+v", want, eventSourcesByName["linear"].Events)
+		}
 	}
 	if resp.Limits.MinIntervalMinutes != 10 || resp.Limits.OnceWaitDefaultTtlSeconds != int(reminder.DefaultOnceWaitTTL.Seconds()) {
 		t.Fatalf("unexpected limits: %+v", resp.Limits)

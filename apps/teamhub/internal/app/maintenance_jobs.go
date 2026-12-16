@@ -8,6 +8,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/restartresume"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
@@ -255,7 +256,11 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		return err
 	})
 	addSweepWorker[scheduleRepairArgs](workers, func(ctx context.Context) error {
-		return a.reminders.EnqueueOverdueOccurrences(ctx)
+		if err := a.reminders.EnqueueOverdueOccurrences(ctx); err != nil {
+			return err
+		}
+		_, err := a.reminders.SweepStrandedExternalDeliveries(ctx, reminder.DefaultStrandedExternalDeliveryStaleAfter)
+		return err
 	})
 	addSweepWorker[retentionArgs](workers, func(ctx context.Context) error { return a.retention.Sweep(ctx) })
 	addSweepWorker[lookAroundSweepArgs](workers, func(ctx context.Context) error {

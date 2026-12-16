@@ -4286,6 +4286,24 @@ func (e EnterpriseSSOProtocol) Valid() bool {
 	}
 }
 
+// Defines values for ExecutableOverrideSource.
+const (
+	ExecutableOverrideSourceConfig ExecutableOverrideSource = "config"
+	ExecutableOverrideSourceEnv    ExecutableOverrideSource = "env"
+)
+
+// Valid indicates whether the value is a known member of the ExecutableOverrideSource enum.
+func (e ExecutableOverrideSource) Valid() bool {
+	switch e {
+	case ExecutableOverrideSourceConfig:
+		return true
+	case ExecutableOverrideSourceEnv:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExternalAccessRequestDecisionViewProvider.
 const (
 	ExternalAccessRequestDecisionViewProviderGithub ExternalAccessRequestDecisionViewProvider = "github"
@@ -11459,6 +11477,7 @@ const (
 	RoutineCadenceKindEveryNMinutes RoutineCadenceKind = "every_n_minutes"
 	RoutineCadenceKindOnce          RoutineCadenceKind = "once"
 	RoutineCadenceKindOnceWait      RoutineCadenceKind = "once_wait"
+	RoutineCadenceKindRrule         RoutineCadenceKind = "rrule"
 	RoutineCadenceKindWeekly        RoutineCadenceKind = "weekly"
 )
 
@@ -11478,6 +11497,8 @@ func (e RoutineCadenceKind) Valid() bool {
 	case RoutineCadenceKindOnce:
 		return true
 	case RoutineCadenceKindOnceWait:
+		return true
+	case RoutineCadenceKindRrule:
 		return true
 	case RoutineCadenceKindWeekly:
 		return true
@@ -11504,6 +11525,21 @@ func (e RoutineChangedPayloadChangeKind) Valid() bool {
 	case RoutineChangedPayloadChangeKindFired:
 		return true
 	case RoutineChangedPayloadChangeKindUpdated:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineEventRuleOn.
+const (
+	RoutineEventRuleOnMine RoutineEventRuleOn = "mine"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventRuleOn enum.
+func (e RoutineEventRuleOn) Valid() bool {
+	switch e {
+	case RoutineEventRuleOnMine:
 		return true
 	default:
 		return false
@@ -11600,12 +11636,40 @@ func (e RoutineEventUpgradeSuggestionSourceKind) Valid() bool {
 	}
 }
 
+// Defines values for RoutineExternalDeliveryStatus.
+const (
+	RoutineExternalDeliveryStatusBlockedAirgap    RoutineExternalDeliveryStatus = "blocked_airgap"
+	RoutineExternalDeliveryStatusBlockedForbidden RoutineExternalDeliveryStatus = "blocked_forbidden"
+	RoutineExternalDeliveryStatusDelivered        RoutineExternalDeliveryStatus = "delivered"
+	RoutineExternalDeliveryStatusFailed           RoutineExternalDeliveryStatus = "failed"
+	RoutineExternalDeliveryStatusPending          RoutineExternalDeliveryStatus = "pending"
+)
+
+// Valid indicates whether the value is a known member of the RoutineExternalDeliveryStatus enum.
+func (e RoutineExternalDeliveryStatus) Valid() bool {
+	switch e {
+	case RoutineExternalDeliveryStatusBlockedAirgap:
+		return true
+	case RoutineExternalDeliveryStatusBlockedForbidden:
+		return true
+	case RoutineExternalDeliveryStatusDelivered:
+		return true
+	case RoutineExternalDeliveryStatusFailed:
+		return true
+	case RoutineExternalDeliveryStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineFireStatus.
 const (
 	RoutineFireStatusDeadlineTriggered   RoutineFireStatus = "deadline_triggered"
 	RoutineFireStatusEventTriggered      RoutineFireStatus = "event_triggered"
 	RoutineFireStatusFailedMissingSource RoutineFireStatus = "failed_missing_source"
 	RoutineFireStatusFired               RoutineFireStatus = "fired"
+	RoutineFireStatusRruleCompleted      RoutineFireStatus = "rrule_completed"
 	RoutineFireStatusSkippedClosed       RoutineFireStatus = "skipped_closed"
 	RoutineFireStatusSkippedInactive     RoutineFireStatus = "skipped_inactive"
 	RoutineFireStatusSkippedMissedGrace  RoutineFireStatus = "skipped_missed_grace"
@@ -11624,6 +11688,8 @@ func (e RoutineFireStatus) Valid() bool {
 	case RoutineFireStatusFailedMissingSource:
 		return true
 	case RoutineFireStatusFired:
+		return true
+	case RoutineFireStatusRruleCompleted:
 		return true
 	case RoutineFireStatusSkippedClosed:
 		return true
@@ -11698,14 +11764,20 @@ func (e RoutineReasoningEffort) Valid() bool {
 
 // Defines values for RoutineResultsToMode.
 const (
-	RoutineResultsToModeNone   RoutineResultsToMode = "none"
-	RoutineResultsToModeRoom   RoutineResultsToMode = "room"
-	RoutineResultsToModeThread RoutineResultsToMode = "thread"
+	RoutineResultsToModeExternalChannel RoutineResultsToMode = "external_channel"
+	RoutineResultsToModeLinearIssue     RoutineResultsToMode = "linear_issue"
+	RoutineResultsToModeNone            RoutineResultsToMode = "none"
+	RoutineResultsToModeRoom            RoutineResultsToMode = "room"
+	RoutineResultsToModeThread          RoutineResultsToMode = "thread"
 )
 
 // Valid indicates whether the value is a known member of the RoutineResultsToMode enum.
 func (e RoutineResultsToMode) Valid() bool {
 	switch e {
+	case RoutineResultsToModeExternalChannel:
+		return true
+	case RoutineResultsToModeLinearIssue:
+		return true
 	case RoutineResultsToModeNone:
 		return true
 	case RoutineResultsToModeRoom:
@@ -11891,6 +11963,48 @@ func (e RoutineWatchPrStatePausedReason) Valid() bool {
 	case RoutineWatchPrStatePausedReasonReadyToMerge:
 		return true
 	case RoutineWatchPrStatePausedReasonStopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineWebhookProvisioningProvider.
+const (
+	RoutineWebhookProvisioningProviderGitHub RoutineWebhookProvisioningProvider = "github"
+	RoutineWebhookProvisioningProviderLinear RoutineWebhookProvisioningProvider = "linear"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWebhookProvisioningProvider enum.
+func (e RoutineWebhookProvisioningProvider) Valid() bool {
+	switch e {
+	case RoutineWebhookProvisioningProviderGitHub:
+		return true
+	case RoutineWebhookProvisioningProviderLinear:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineWebhookProvisioningStatus.
+const (
+	RoutineWebhookProvisioningStatusActive           RoutineWebhookProvisioningStatus = "active"
+	RoutineWebhookProvisioningStatusAirGappedBlocked RoutineWebhookProvisioningStatus = "air_gapped_blocked"
+	RoutineWebhookProvisioningStatusManualRequired   RoutineWebhookProvisioningStatus = "manual_required"
+	RoutineWebhookProvisioningStatusReused           RoutineWebhookProvisioningStatus = "reused"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWebhookProvisioningStatus enum.
+func (e RoutineWebhookProvisioningStatus) Valid() bool {
+	switch e {
+	case RoutineWebhookProvisioningStatusActive:
+		return true
+	case RoutineWebhookProvisioningStatusAirGappedBlocked:
+		return true
+	case RoutineWebhookProvisioningStatusManualRequired:
+		return true
+	case RoutineWebhookProvisioningStatusReused:
 		return true
 	default:
 		return false
@@ -14861,6 +14975,7 @@ const (
 	WorkItemActiveAutomationCadenceKindEveryNMinutes WorkItemActiveAutomationCadenceKind = "every_n_minutes"
 	WorkItemActiveAutomationCadenceKindOnce          WorkItemActiveAutomationCadenceKind = "once"
 	WorkItemActiveAutomationCadenceKindOnceWait      WorkItemActiveAutomationCadenceKind = "once_wait"
+	WorkItemActiveAutomationCadenceKindRrule         WorkItemActiveAutomationCadenceKind = "rrule"
 	WorkItemActiveAutomationCadenceKindWeekly        WorkItemActiveAutomationCadenceKind = "weekly"
 )
 
@@ -14881,6 +14996,8 @@ func (e WorkItemActiveAutomationCadenceKind) Valid() bool {
 		return true
 	case WorkItemActiveAutomationCadenceKindOnceWait:
 		return true
+	case WorkItemActiveAutomationCadenceKindRrule:
+		return true
 	case WorkItemActiveAutomationCadenceKindWeekly:
 		return true
 	default:
@@ -14893,6 +15010,7 @@ const (
 	WorkItemActiveAutomationLastFireStatusDeadlineTriggered  WorkItemActiveAutomationLastFireStatus = "deadline_triggered"
 	WorkItemActiveAutomationLastFireStatusEventTriggered     WorkItemActiveAutomationLastFireStatus = "event_triggered"
 	WorkItemActiveAutomationLastFireStatusFired              WorkItemActiveAutomationLastFireStatus = "fired"
+	WorkItemActiveAutomationLastFireStatusRruleCompleted     WorkItemActiveAutomationLastFireStatus = "rrule_completed"
 	WorkItemActiveAutomationLastFireStatusSkippedClosed      WorkItemActiveAutomationLastFireStatus = "skipped_closed"
 	WorkItemActiveAutomationLastFireStatusSkippedInactive    WorkItemActiveAutomationLastFireStatus = "skipped_inactive"
 	WorkItemActiveAutomationLastFireStatusSkippedMissedGrace WorkItemActiveAutomationLastFireStatus = "skipped_missed_grace"
@@ -14908,6 +15026,8 @@ func (e WorkItemActiveAutomationLastFireStatus) Valid() bool {
 	case WorkItemActiveAutomationLastFireStatusEventTriggered:
 		return true
 	case WorkItemActiveAutomationLastFireStatusFired:
+		return true
+	case WorkItemActiveAutomationLastFireStatusRruleCompleted:
 		return true
 	case WorkItemActiveAutomationLastFireStatusSkippedClosed:
 		return true
@@ -16738,6 +16858,14 @@ type AgentRuntimeActivityKind string
 // AgentRuntimeActivityOutcome defines model for AgentRuntimeActivityOutcome.
 type AgentRuntimeActivityOutcome string
 
+// AgentRuntimeActivityProgress defines model for AgentRuntimeActivityProgress.
+type AgentRuntimeActivityProgress struct {
+	Cached  *int64 `json:"cached,omitempty"`
+	Done    *int64 `json:"done,omitempty"`
+	Percent *int   `json:"percent,omitempty"`
+	Total   *int64 `json:"total,omitempty"`
+}
+
 // AgentRuntimeActivityStartedEvent defines model for AgentRuntimeActivityStartedEvent.
 type AgentRuntimeActivityStartedEvent struct {
 	// ActivityId Opaque identity of one logical activity within a local Run. Provider-native item identifiers must not cross the Runtime adapter boundary.
@@ -16745,17 +16873,19 @@ type AgentRuntimeActivityStartedEvent struct {
 	Content    *[]AgentRuntimeActivityContentBlock `json:"content,omitempty"`
 
 	// Kind Runtime-neutral kind of an activity. Each Runtime adapter classifies its own tools; a single shell command gets the kind its program shows. Clients present an activity by kind, not by tool name.
-	Kind  AgentRuntimeActivityKind `json:"kind"`
-	Title string                   `json:"title"`
-	Type  string                   `json:"type"`
+	Kind     AgentRuntimeActivityKind      `json:"kind"`
+	Progress *AgentRuntimeActivityProgress `json:"progress,omitempty"`
+	Title    string                        `json:"title"`
+	Type     string                        `json:"type"`
 }
 
 // AgentRuntimeActivityUpdatedEvent defines model for AgentRuntimeActivityUpdatedEvent.
 type AgentRuntimeActivityUpdatedEvent struct {
 	// ActivityId Opaque identity of one logical activity within a local Run. Provider-native item identifiers must not cross the Runtime adapter boundary.
-	ActivityId AgentRuntimeActivityId `json:"activity_id"`
-	Detail     string                 `json:"detail"`
-	Type       string                 `json:"type"`
+	ActivityId AgentRuntimeActivityId        `json:"activity_id"`
+	Detail     string                        `json:"detail"`
+	Progress   *AgentRuntimeActivityProgress `json:"progress,omitempty"`
+	Type       string                        `json:"type"`
 }
 
 // AgentRuntimeConfig The local Runtime an Agent runs is placement.runtime_type.
@@ -16805,10 +16935,18 @@ type AgentRuntimeEstimatedContextBreakdownMethod string
 
 // AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 type AgentRuntimeExecutionFailure struct {
-	Code AgentRuntimeExecutionFailureCode `json:"code"`
+	// AccountEmail Optional non-secret active login email associated with the Runtime failure.
+	AccountEmail *string                          `json:"account_email,omitempty"`
+	Code         AgentRuntimeExecutionFailureCode `json:"code"`
 
 	// Detail Optional redacted, single-line diagnostic detail explaining why the Run failed, for display in the Activity log. Must contain no credentials or control characters.
 	Detail *string `json:"detail,omitempty"`
+
+	// ExecutableOverride Optional home-redacted executable path when the failing Runtime used an explicit custom override.
+	ExecutableOverride *string `json:"executable_override,omitempty"`
+
+	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+	ExecutableOverrideSource *ExecutableOverrideSource `json:"executable_override_source,omitempty"`
 
 	// ProfileId Optional subscription account profile identifier associated with the failure.
 	ProfileId *string `json:"profile_id,omitempty"`
@@ -21011,6 +21149,9 @@ type ErrorResponse struct {
 	Error Error `json:"error"`
 }
 
+// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+type ExecutableOverrideSource string
+
 // ExportEnterpriseAuditReportRequest defines model for ExportEnterpriseAuditReportRequest.
 type ExportEnterpriseAuditReportRequest struct {
 	FromSeq   *int64 `json:"from_seq,omitempty"`
@@ -23899,13 +24040,22 @@ type LocalComputerPage struct {
 
 // LocalComputerRuntime defines model for LocalComputerRuntime.
 type LocalComputerRuntime struct {
+	// AccountEmail Optional non-secret active login email observed for this Runtime on the Computer.
+	AccountEmail *string `json:"account_email,omitempty"`
+
 	// AvailableVersion Newer pinned version available for one-click update on this Computer when strictly higher than the active version.
 	AvailableVersion *string                          `json:"available_version,omitempty"`
 	ErrorCode        *LocalRuntimeDiagnosticErrorCode `json:"error_code,omitempty"`
-	Message          *string                          `json:"message,omitempty"`
-	Models           []AgentModel                     `json:"models"`
-	Status           LocalRuntimeDiagnosticStatus     `json:"status"`
-	Type             LocalRuntimeType                 `json:"type"`
+
+	// ExecutableOverride Optional home-redacted executable path when this Runtime is launched through an explicit custom override.
+	ExecutableOverride *string `json:"executable_override,omitempty"`
+
+	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+	ExecutableOverrideSource *ExecutableOverrideSource    `json:"executable_override_source,omitempty"`
+	Message                  *string                      `json:"message,omitempty"`
+	Models                   []AgentModel                 `json:"models"`
+	Status                   LocalRuntimeDiagnosticStatus `json:"status"`
+	Type                     LocalRuntimeType             `json:"type"`
 
 	// Version Observed diagnostic value; never a compatibility gate.
 	Version *string `json:"version,omitempty"`
@@ -29601,7 +29751,10 @@ type Routine struct {
 	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
-	Revision                int64                   `json:"revision"`
+
+	// ResultsToTarget External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).
+	ResultsToTarget *string `json:"results_to_target,omitempty"`
+	Revision        int64   `json:"revision"`
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoomId     Id                 `json:"room_id"`
@@ -29610,6 +29763,9 @@ type Routine struct {
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp            `json:"updated_at"`
 	WatchPr   *RoutineWatchPrState `json:"watch_pr,omitempty"`
+
+	// WebhookProvisioning Redacted status summaries for automatic GitHub/Linear OAuth webhook provisioning attempted on create or update.
+	WebhookProvisioning *[]RoutineWebhookProvisioningSummary `json:"webhook_provisioning,omitempty"`
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId *Id `json:"work_item_id,omitempty"`
@@ -29635,6 +29791,9 @@ type RoutineCadence struct {
 
 	// Minute Local minute for daily and weekly cadences.
 	Minute *int `json:"minute,omitempty"`
+
+	// Rrule RFC 5545 RRULE recurrence rule evaluated in timezone (minimum 10-minute spacing; supports FREQ=HOURLY|DAILY|WEEKLY|MONTHLY, INTERVAL, BYDAY, BYHOUR, BYMINUTE, BYMONTHDAY, UNTIL, COUNT, WKST).
+	Rrule *string `json:"rrule,omitempty"`
 
 	// RunAt The one moment a once cadence fires, or the deadline of a once_wait cadence; the Routine is done (disabled) afterwards.
 	RunAt *time.Time `json:"run_at,omitempty"`
@@ -29700,7 +29859,10 @@ type RoutineCreateRequest struct {
 	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
-	RunsInMode              *RoutineRunsInMode      `json:"runs_in_mode,omitempty"`
+
+	// ResultsToTarget External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).
+	ResultsToTarget *string            `json:"results_to_target,omitempty"`
+	RunsInMode      *RoutineRunsInMode `json:"runs_in_mode,omitempty"`
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId *Id `json:"work_item_id,omitempty"`
@@ -29711,7 +29873,7 @@ type RoutineEventRule struct {
 	// Contains Optional case-insensitive substring match against event title, summary, or body.
 	Contains *string `json:"contains,omitempty"`
 
-	// Event Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated).
+	// Event Canonical event name within source (for example pr_opened, ci_failed, assigned, mentioned, issue_created, issue_moved, call, mention, message, reaction, new_mail, updated).
 	Event string `json:"event"`
 
 	// Except Optional actor denylist (for example bots or service accounts).
@@ -29723,10 +29885,13 @@ type RoutineEventRule struct {
 	// In Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams).
 	In *[]string `json:"in,omitempty"`
 
-	// Label Optional case-insensitive label filter for github.labeled.
+	// Label Optional case-insensitive label filter for github.labeled and linear.* rules.
 	Label *string `json:"label,omitempty"`
 
-	// Project Optional Linear project name or identifier filter.
+	// On Optional reaction target qualifier (`mine` is supported on slack.reaction to match only reactions to the owner's or bot's messages).
+	On *RoutineEventRuleOn `json:"on,omitempty"`
+
+	// Project Optional Linear project name, slug, or identifier filter.
 	Project *string                `json:"project,omitempty"`
 	Source  RoutineEventRuleSource `json:"source"`
 
@@ -29736,6 +29901,9 @@ type RoutineEventRule struct {
 	// WebhookId Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers).
 	WebhookId *string `json:"webhook_id,omitempty"`
 }
+
+// RoutineEventRuleOn Optional reaction target qualifier (`mine` is supported on slack.reaction to match only reactions to the owner's or bot's messages).
+type RoutineEventRuleOn string
 
 // RoutineEventRuleSource defines model for RoutineEventRuleSource.
 type RoutineEventRuleSource string
@@ -29775,6 +29943,9 @@ type RoutineEventUpgradeSuggestion struct {
 // RoutineEventUpgradeSuggestionSourceKind defines model for RoutineEventUpgradeSuggestion.SourceKind.
 type RoutineEventUpgradeSuggestionSourceKind string
 
+// RoutineExternalDeliveryStatus defines model for RoutineExternalDeliveryStatus.
+type RoutineExternalDeliveryStatus string
+
 // RoutineFireStatus defines model for RoutineFireStatus.
 type RoutineFireStatus string
 
@@ -29807,6 +29978,10 @@ type RoutineRun struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt    Timestamp `json:"created_at"`
 	ErrorMessage *string   `json:"error_message,omitempty"`
+
+	// ExternalDeliveryDetail Optional sanitized outcome note for cross-channel external results delivery.
+	ExternalDeliveryDetail *string                        `json:"external_delivery_detail,omitempty"`
+	ExternalDeliveryStatus *RoutineExternalDeliveryStatus `json:"external_delivery_status,omitempty"`
 
 	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	FinishedAt *Timestamp `json:"finished_at,omitempty"`
@@ -29885,7 +30060,10 @@ type RoutineUpdateRequest struct {
 	// ReasoningEffortOverride Set a reasoning effort override, or null to clear it.
 	ReasoningEffortOverride *RoutineUpdateRequestReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode                        `json:"results_to_mode,omitempty"`
-	RunsInMode              *RoutineRunsInMode                           `json:"runs_in_mode,omitempty"`
+
+	// ResultsToTarget Set external delivery target for external_channel or linear_issue, or null to clear when switching back to a local results_to_mode.
+	ResultsToTarget *string            `json:"results_to_target,omitempty"`
+	RunsInMode      *RoutineRunsInMode `json:"runs_in_mode,omitempty"`
 
 	// WorkItemId Set a linked same-Tenant Work Item ID, or null to clear it.
 	WorkItemId *string `json:"work_item_id,omitempty"`
@@ -29971,6 +30149,20 @@ type RoutineWatchPrStopResponse struct {
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoutineId *Id  `json:"routine_id,omitempty"`
 	Stopped   bool `json:"stopped"`
+}
+
+// RoutineWebhookProvisioningProvider defines model for RoutineWebhookProvisioningProvider.
+type RoutineWebhookProvisioningProvider string
+
+// RoutineWebhookProvisioningStatus defines model for RoutineWebhookProvisioningStatus.
+type RoutineWebhookProvisioningStatus string
+
+// RoutineWebhookProvisioningSummary Redacted status summary of automatic GitHub/Linear OAuth webhook provisioning. Never exposes raw webhook IDs, ingest paths, secrets, or tokens.
+type RoutineWebhookProvisioningSummary struct {
+	Hint     string                             `json:"hint"`
+	Provider RoutineWebhookProvisioningProvider `json:"provider"`
+	Status   RoutineWebhookProvisioningStatus   `json:"status"`
+	Target   string                             `json:"target"`
 }
 
 // RoutineWeekday defines model for RoutineWeekday.

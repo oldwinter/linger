@@ -187,3 +187,51 @@ func TestExternalThreadMuteCoordsAndMentionCheck(t *testing.T) {
 		t.Fatal("bot mention must not count as explicit human mention")
 	}
 }
+
+func TestSlackNonMentionDoesNotCoalesceOrSuppressSubsequentMention(t *testing.T) {
+	t.Parallel()
+
+	grant := &reminder.GrantReference{
+		ID: "g_1", Revision: 1, ConnectionID: "conn_1", AgentActorID: "agent_1", TenantID: "t_1",
+	}
+	nonMention := Event{
+		Grant: grant, TenantID: "t_1", OwnerActorID: "u_1",
+		Source: reminder.ListenerSlack, ExternalID: "C01:1700.1", State: "m1", Kind: "message",
+		Slack:   &SlackRef{ChannelID: "C01", Channel: "ops", MessageID: "1700.1", EventKind: "message", Text: "heads up"},
+		Summary: "heads up",
+	}
+	mention := Event{
+		Grant: grant, TenantID: "t_1", OwnerActorID: "u_1",
+		Source: reminder.ListenerSlack, ExternalID: "C01:1700.1", State: "m2", Kind: "mention",
+		Slack:   &SlackRef{ChannelID: "C01", Channel: "ops", MessageID: "1700.2", EventKind: "message", IsMention: true, Text: "<@U_OWNER> check"},
+		Summary: "<@U_OWNER> check",
+	}
+
+	// Even when non-mention and mention share a thread and coalesce into one envelope,
+	// filterSlackMentionFallback evaluates ALL expanded items and preserves the mention wake.
+	coalesced := CoalesceEvents([]Event{nonMention, mention})
+	if len(coalesced) != 1 {
+		t.Fatalf("expected same-thread burst to coalesce into 1 envelope, got %d: %+v", len(coalesced), coalesced)
+	}
+	filtered, ok := filterSlackMentionFallback(coalesced[0])
+	if !ok {
+		t.Fatalf("preceding non-mention suppressed subsequent mention wake: %+v", coalesced[0])
+	}
+	if filtered.Kind != "mention" || filtered.State != "m2" || filtered.Summary != "<@U_OWNER> check" {
+		t.Fatalf("rebuilt mention event mismatch: %+v", filtered)
+	}
+
+	// Pure non-mention bursts must still be skipped for normal mention fallback.
+	if _, ok := filterSlackMentionFallback(nonMention); ok {
+		t.Fatal("pure non-mention Slack message must not trigger mention fallback")
+	}
+
+	// Distinct kinds sharing the same State must not be deduplicated away by pairKey.
+	sameStateMention := mention
+	sameStateMention.State = nonMention.State
+	coalescedSameState := CoalesceEvents([]Event{nonMention, sameStateMention})
+	filteredSameState, ok := filterSlackMentionFallback(coalescedSameState[0])
+	if !ok || filteredSameState.Kind != "mention" {
+		t.Fatalf("mention sharing State with non-mention was dropped: %+v", coalescedSameState[0])
+	}
+}

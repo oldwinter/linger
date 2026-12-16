@@ -1076,6 +1076,24 @@ func (e EnsureAgentExecutionContextRequestTargetResidency) Valid() bool {
 	}
 }
 
+// Defines values for ExecutableOverrideSource.
+const (
+	ExecutableOverrideSourceConfig ExecutableOverrideSource = "config"
+	ExecutableOverrideSourceEnv    ExecutableOverrideSource = "env"
+)
+
+// Valid indicates whether the value is a known member of the ExecutableOverrideSource enum.
+func (e ExecutableOverrideSource) Valid() bool {
+	switch e {
+	case ExecutableOverrideSourceConfig:
+		return true
+	case ExecutableOverrideSourceEnv:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for FinishAgentLocalRunRequestTerminalType.
 const (
 	FinishAgentLocalRunRequestTerminalTypeCanceled  FinishAgentLocalRunRequestTerminalType = "canceled"
@@ -2845,14 +2863,20 @@ func (e RoomChannel) Valid() bool {
 
 // Defines values for RoutineResultsToMode.
 const (
-	RoutineResultsToModeNone   RoutineResultsToMode = "none"
-	RoutineResultsToModeRoom   RoutineResultsToMode = "room"
-	RoutineResultsToModeThread RoutineResultsToMode = "thread"
+	RoutineResultsToModeExternalChannel RoutineResultsToMode = "external_channel"
+	RoutineResultsToModeLinearIssue     RoutineResultsToMode = "linear_issue"
+	RoutineResultsToModeNone            RoutineResultsToMode = "none"
+	RoutineResultsToModeRoom            RoutineResultsToMode = "room"
+	RoutineResultsToModeThread          RoutineResultsToMode = "thread"
 )
 
 // Valid indicates whether the value is a known member of the RoutineResultsToMode enum.
 func (e RoutineResultsToMode) Valid() bool {
 	switch e {
+	case RoutineResultsToModeExternalChannel:
+		return true
+	case RoutineResultsToModeLinearIssue:
+		return true
 	case RoutineResultsToModeNone:
 		return true
 	case RoutineResultsToModeRoom:
@@ -3761,6 +3785,7 @@ const (
 	WorkItemActiveAutomationCadenceKindEveryNMinutes WorkItemActiveAutomationCadenceKind = "every_n_minutes"
 	WorkItemActiveAutomationCadenceKindOnce          WorkItemActiveAutomationCadenceKind = "once"
 	WorkItemActiveAutomationCadenceKindOnceWait      WorkItemActiveAutomationCadenceKind = "once_wait"
+	WorkItemActiveAutomationCadenceKindRrule         WorkItemActiveAutomationCadenceKind = "rrule"
 	WorkItemActiveAutomationCadenceKindWeekly        WorkItemActiveAutomationCadenceKind = "weekly"
 )
 
@@ -3781,6 +3806,8 @@ func (e WorkItemActiveAutomationCadenceKind) Valid() bool {
 		return true
 	case WorkItemActiveAutomationCadenceKindOnceWait:
 		return true
+	case WorkItemActiveAutomationCadenceKindRrule:
+		return true
 	case WorkItemActiveAutomationCadenceKindWeekly:
 		return true
 	default:
@@ -3793,6 +3820,7 @@ const (
 	WorkItemActiveAutomationLastFireStatusDeadlineTriggered  WorkItemActiveAutomationLastFireStatus = "deadline_triggered"
 	WorkItemActiveAutomationLastFireStatusEventTriggered     WorkItemActiveAutomationLastFireStatus = "event_triggered"
 	WorkItemActiveAutomationLastFireStatusFired              WorkItemActiveAutomationLastFireStatus = "fired"
+	WorkItemActiveAutomationLastFireStatusRruleCompleted     WorkItemActiveAutomationLastFireStatus = "rrule_completed"
 	WorkItemActiveAutomationLastFireStatusSkippedClosed      WorkItemActiveAutomationLastFireStatus = "skipped_closed"
 	WorkItemActiveAutomationLastFireStatusSkippedInactive    WorkItemActiveAutomationLastFireStatus = "skipped_inactive"
 	WorkItemActiveAutomationLastFireStatusSkippedMissedGrace WorkItemActiveAutomationLastFireStatus = "skipped_missed_grace"
@@ -3808,6 +3836,8 @@ func (e WorkItemActiveAutomationLastFireStatus) Valid() bool {
 	case WorkItemActiveAutomationLastFireStatusEventTriggered:
 		return true
 	case WorkItemActiveAutomationLastFireStatusFired:
+		return true
+	case WorkItemActiveAutomationLastFireStatusRruleCompleted:
 		return true
 	case WorkItemActiveAutomationLastFireStatusSkippedClosed:
 		return true
@@ -4401,6 +4431,14 @@ type AgentRuntimeActivityKind string
 // AgentRuntimeActivityOutcome defines model for AgentRuntimeActivityOutcome.
 type AgentRuntimeActivityOutcome string
 
+// AgentRuntimeActivityProgress defines model for AgentRuntimeActivityProgress.
+type AgentRuntimeActivityProgress struct {
+	Cached  *int64 `json:"cached,omitempty"`
+	Done    *int64 `json:"done,omitempty"`
+	Percent *int   `json:"percent,omitempty"`
+	Total   *int64 `json:"total,omitempty"`
+}
+
 // AgentRuntimeActivityStartedEvent defines model for AgentRuntimeActivityStartedEvent.
 type AgentRuntimeActivityStartedEvent struct {
 	// ActivityId Opaque identity of one logical activity within a local Run. Provider-native item identifiers must not cross the Runtime adapter boundary.
@@ -4408,17 +4446,19 @@ type AgentRuntimeActivityStartedEvent struct {
 	Content    *[]AgentRuntimeActivityContentBlock `json:"content,omitempty"`
 
 	// Kind Runtime-neutral kind of an activity. Each Runtime adapter classifies its own tools; a single shell command gets the kind its program shows. Clients present an activity by kind, not by tool name.
-	Kind  AgentRuntimeActivityKind `json:"kind"`
-	Title string                   `json:"title"`
-	Type  string                   `json:"type"`
+	Kind     AgentRuntimeActivityKind      `json:"kind"`
+	Progress *AgentRuntimeActivityProgress `json:"progress,omitempty"`
+	Title    string                        `json:"title"`
+	Type     string                        `json:"type"`
 }
 
 // AgentRuntimeActivityUpdatedEvent defines model for AgentRuntimeActivityUpdatedEvent.
 type AgentRuntimeActivityUpdatedEvent struct {
 	// ActivityId Opaque identity of one logical activity within a local Run. Provider-native item identifiers must not cross the Runtime adapter boundary.
-	ActivityId AgentRuntimeActivityId `json:"activity_id"`
-	Detail     string                 `json:"detail"`
-	Type       string                 `json:"type"`
+	ActivityId AgentRuntimeActivityId        `json:"activity_id"`
+	Detail     string                        `json:"detail"`
+	Progress   *AgentRuntimeActivityProgress `json:"progress,omitempty"`
+	Type       string                        `json:"type"`
 }
 
 // AgentRuntimeCommandId defines model for AgentRuntimeCommandId.
@@ -4537,10 +4577,18 @@ type AgentRuntimeEstimatedContextBreakdownMethod string
 
 // AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 type AgentRuntimeExecutionFailure struct {
-	Code AgentRuntimeExecutionFailureCode `json:"code"`
+	// AccountEmail Optional non-secret active login email associated with the Runtime failure.
+	AccountEmail *string                          `json:"account_email,omitempty"`
+	Code         AgentRuntimeExecutionFailureCode `json:"code"`
 
 	// Detail Optional redacted, single-line diagnostic detail explaining why the Run failed, for display in the Activity log. Must contain no credentials or control characters.
 	Detail *string `json:"detail,omitempty"`
+
+	// ExecutableOverride Optional home-redacted executable path when the failing Runtime used an explicit custom override.
+	ExecutableOverride *string `json:"executable_override,omitempty"`
+
+	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+	ExecutableOverrideSource *ExecutableOverrideSource `json:"executable_override_source,omitempty"`
 
 	// ProfileId Optional subscription account profile identifier associated with the failure.
 	ProfileId *string `json:"profile_id,omitempty"`
@@ -5383,6 +5431,9 @@ type ErrorDetail struct {
 type ErrorResponse struct {
 	Error Error `json:"error"`
 }
+
+// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+type ExecutableOverrideSource string
 
 // FinishAgentLocalRunRequest defines model for FinishAgentLocalRunRequest.
 type FinishAgentLocalRunRequest struct {

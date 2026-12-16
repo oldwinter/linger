@@ -78,15 +78,176 @@ func normalizeModelOverride(value *string) (*string, error) {
 	return &trimmed, nil
 }
 
-func normalizePrecheckCommand(value *string) (*string, error) {
+// The optional shell runner also processes pre-existing server-side commands.
+func normalizeStoredPrecheckCommand(value *string) (*string, error) {
 	if value == nil {
 		return nil, nil
 	}
 	trimmed := strings.TrimSpace(*value)
-	if trimmed == "" || utf8.RuneCountInString(trimmed) > 1000 || strings.ContainsAny(trimmed, "\r\n\x00") {
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > 1000 || hasInvalidRoutineText(*value) || strings.ContainsAny(*value, "\r\n") {
 		return nil, ErrPrecheckInvalid
 	}
 	return &trimmed, nil
+}
+
+func normalizePrecheckCommand(value *string) (*string, error) {
+	trimmed, err := normalizeStoredPrecheckCommand(value)
+	if err != nil || trimmed == nil {
+		return nil, err
+	}
+	if len(*trimmed) > 1000 || strings.ContainsAny(*trimmed, "\u2018\u2019\u201c\u201d") {
+		return nil, ErrPrecheckInvalid
+	}
+	if err := validatePrecheckPolicy(*trimmed); err != nil {
+		return nil, err
+	}
+	return trimmed, nil
+}
+
+// Mirror the daemon's shell-free syntax before storing a precheck. Workspace
+// path resolution and executable-specific flag checks stay on the Computer.
+func validatePrecheckPolicy(raw string) error {
+	if strings.Contains(raw, "$(") || strings.ContainsRune(raw, '`') {
+		return ErrPrecheckInvalid
+	}
+	var args []string
+	clauses := 0
+	for len(raw) > 0 {
+		raw = strings.TrimLeft(raw, " \t")
+		if raw == "" {
+			break
+		}
+		switch raw[0] {
+		case ';', '&', '|':
+			if !readOnlyPrecheckClause(args) {
+				return ErrPrecheckInvalid
+			}
+			clauses++
+			if clauses >= 16 {
+				return ErrPrecheckInvalid
+			}
+			args = nil
+			if raw[0] == ';' {
+				raw = raw[1:]
+			} else if strings.HasPrefix(raw, "&&") || strings.HasPrefix(raw, "||") {
+				raw = raw[2:]
+			} else {
+				return ErrPrecheckInvalid
+			}
+			continue
+		}
+		var word strings.Builder
+		redirect := ""
+		for _, op := range []string{"2>&1", "2>/dev/null"} {
+			if strings.HasPrefix(raw, op) && (len(raw) == len(op) || strings.ContainsRune(" \t;|&", rune(raw[len(op)]))) {
+				redirect = op
+				break
+			}
+		}
+		if redirect != "" {
+			word.WriteString(redirect)
+			raw = raw[len(redirect):]
+		} else {
+			for len(raw) > 0 && !strings.ContainsRune(" \t;|&", rune(raw[0])) {
+				ch := raw[0]
+				raw = raw[1:]
+				switch ch {
+				case '\'':
+					literal, rest, ok := strings.Cut(raw, "'")
+					if !ok {
+						return ErrPrecheckInvalid
+					}
+					word.WriteString(literal)
+					raw = rest
+				case '"', '<', '>', '$', '(', ')', '{', '}', '\\', '*', '?', '#':
+					return ErrPrecheckInvalid
+				case '[', ']', '!':
+					if word.Len() != 0 {
+						return ErrPrecheckInvalid
+					}
+					word.WriteByte(ch)
+					if ch == '!' && strings.HasPrefix(raw, "=") {
+						word.WriteByte('=')
+						raw = raw[1:]
+					}
+					if len(raw) > 0 && !strings.ContainsRune(" \t;|&", rune(raw[0])) {
+						return ErrPrecheckInvalid
+					}
+				case '~':
+					if word.Len() == 0 || strings.HasSuffix(word.String(), "=") {
+						return ErrPrecheckInvalid
+					}
+					word.WriteByte(ch)
+				default:
+					if ch < 32 || ch == 127 {
+						return ErrPrecheckInvalid
+					}
+					word.WriteByte(ch)
+				}
+			}
+		}
+		args = append(args, word.String())
+	}
+	if !readOnlyPrecheckClause(args) {
+		return ErrPrecheckInvalid
+	}
+	return nil
+}
+
+func readOnlyPrecheckClause(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	program, args := argv[0], argv[1:]
+	if len(args) > 0 && (args[len(args)-1] == "2>&1" || args[len(args)-1] == "2>/dev/null") {
+		args = args[:len(args)-1]
+	}
+	for _, arg := range args {
+		if arg == "2>&1" || arg == "2>/dev/null" {
+			return false
+		}
+	}
+	switch program {
+	case "true", "false":
+		return len(args) == 0
+	case "ls", "stat", "test", "jq":
+		return true
+	case "[":
+		return len(args) > 0 && args[len(args)-1] == "]"
+	case "git":
+		for len(args) > 0 && args[0] == "-C" {
+			if len(args) < 3 {
+				return false
+			}
+			args = args[2:]
+		}
+		return len(args) > 0 && slices.Contains([]string{"status", "diff", "show", "log", "rev-parse", "ls-files", "ls-tree", "show-ref", "describe", "grep", "blame", "rev-list", "merge-base", "shortlog", "cat-file"}, args[0])
+	case "gh":
+		if len(args) < 2 {
+			return false
+		}
+		switch args[0] {
+		case "pr":
+			return slices.Contains([]string{"list", "view", "checks", "diff", "status"}, args[1])
+		case "issue":
+			return slices.Contains([]string{"list", "view", "status"}, args[1])
+		case "run", "workflow", "release", "repo":
+			return args[1] == "list" || args[1] == "view"
+		case "search":
+			return slices.Contains([]string{"prs", "issues", "repos", "code", "commits"}, args[1])
+		}
+	case "teamhub":
+		if len(args) < 2 {
+			return false
+		}
+		for _, verb := range args[1:min(3, len(args))] {
+			if verb == "suggest" {
+				return false
+			}
+		}
+		return slices.Contains([]string{"list", "get", "show", "view", "search", "read", "status", "history", "query", "peek", "inspect"}, args[1])
+	}
+	return false
 }
 
 func normalizeReasoningEffortOverride(value *string) (*string, error) {
@@ -154,11 +315,17 @@ func normalizeResultsToMode(value *string) (string, error) {
 		return ResultsToRoom, nil
 	}
 	switch trimmed {
-	case ResultsToRoom, ResultsToThread, ResultsToNone:
+	case ResultsToRoom, ResultsToThread, ResultsToNone, ResultsToExternalChannel, ResultsToLinearIssue:
 		return trimmed, nil
 	default:
 		return "", ErrOrchestrationModeInvalid
 	}
+}
+
+// IsExternalResultsToMode reports whether mode delivers Run output to an
+// external destination outside Linger Rooms.
+func IsExternalResultsToMode(mode string) bool {
+	return mode == ResultsToExternalChannel || mode == ResultsToLinearIssue
 }
 
 // ValidateOrchestrationCombination rejects invalid combinations of runs_in_mode,
@@ -170,8 +337,8 @@ func ValidateOrchestrationCombination(runsInMode, resultsToMode string, hasMenti
 	if resultsToMode == "" {
 		resultsToMode = ResultsToRoom
 	}
-	if resultsToMode == ResultsToNone && !hasMention {
-		return fmt.Errorf("%w: results_to_mode=none requires an Agent mention", ErrOrchestrationModeInvalid)
+	if (resultsToMode == ResultsToNone || IsExternalResultsToMode(resultsToMode)) && !hasMention {
+		return fmt.Errorf("%w: results_to_mode=%s requires an Agent mention", ErrOrchestrationModeInvalid, resultsToMode)
 	}
 	if runsInMode == RunsInFreshSession && !hasMention {
 		return fmt.Errorf("%w: runs_in_mode=fresh_session requires an Agent mention", ErrOrchestrationModeInvalid)
@@ -288,6 +455,7 @@ const (
 
 func hasExtraCadenceFields(cadence Cadence) bool {
 	return strings.TrimSpace(cadence.CronExpression) != "" ||
+		strings.TrimSpace(cadence.RRule) != "" ||
 		strings.TrimSpace(cadence.WaitEventSource) != "" ||
 		strings.TrimSpace(cadence.WaitEventKey) != "" ||
 		len(cadence.WaitEventKinds) > 0 ||
@@ -298,7 +466,7 @@ func hasExtraCadenceFields(cadence Cadence) bool {
 // persisted Routine cadence kinds without leading/trailing whitespace.
 func IsCanonicalCadenceKind(kind string) bool {
 	switch kind {
-	case "daily", "weekly", "every_n_minutes", "once", "cron", "once_wait", "event_listener":
+	case "daily", "weekly", "every_n_minutes", "once", "cron", "rrule", "once_wait", "event_listener":
 		return true
 	default:
 		return false
@@ -309,6 +477,16 @@ func IsCanonicalCadenceKind(kind string) bool {
 // Agent-facing Routine schedule kinds without leading/trailing whitespace.
 func IsCanonicalScheduleKind(kind string) bool {
 	return IsCanonicalCadenceKind(kind) || kind == "every_n_hours"
+}
+
+// Reject host-dependent zone aliases on input. Existing Routines can still
+// advance until their cadence is edited with an explicit timezone.
+func validateCadenceInput(cadence Cadence) (Cadence, error) {
+	zone := strings.TrimSpace(cadence.Timezone)
+	if zone == "Local" || strings.EqualFold(zone, "localtime") {
+		return Cadence{}, fmt.Errorf("%w: timezone", ErrInvalid)
+	}
+	return validateCadence(cadence)
 }
 
 func validateCadence(cadence Cadence) (Cadence, error) {
@@ -363,6 +541,7 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 	case "cron":
 		if cadence.Hour != nil || cadence.Minute != nil || cadence.Weekdays != nil ||
 			cadence.IntervalMinutes != nil || cadence.RunAt != nil ||
+			strings.TrimSpace(cadence.RRule) != "" ||
 			strings.TrimSpace(cadence.WaitEventSource) != "" ||
 			strings.TrimSpace(cadence.WaitEventKey) != "" ||
 			len(cadence.WaitEventKinds) > 0 ||
@@ -381,10 +560,54 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 			Timezone:       timezone,
 			CronExpression: parsed.Canonical(),
 		}, nil
+	case "rrule":
+		if cadence.Hour != nil || cadence.Minute != nil || cadence.Weekdays != nil ||
+			cadence.IntervalMinutes != nil || cadence.RunAt != nil ||
+			strings.TrimSpace(cadence.CronExpression) != "" ||
+			strings.TrimSpace(cadence.WaitEventSource) != "" ||
+			strings.TrimSpace(cadence.WaitEventKey) != "" ||
+			len(cadence.WaitEventKinds) > 0 ||
+			len(cadence.EventRules) > 0 {
+			return Cadence{}, ErrInvalid
+		}
+		parsed, err := ParseRRule(cadence.RRule)
+		if err != nil {
+			return Cadence{}, err
+		}
+		loc, err := time.LoadLocation(timezone)
+		if err != nil {
+			return Cadence{}, fmt.Errorf("%w: timezone", ErrInvalid)
+		}
+		var dtstart time.Time
+		if cadence.RRuleDTStart != nil {
+			dtstart = cadence.RRuleDTStart.UTC().Truncate(time.Second)
+			if _, serr := parsed.unboundedCopy().Next(dtstart.Add(-time.Second), dtstart, loc); serr != nil {
+				return Cadence{}, fmt.Errorf("%w: no satisfiable occurrence for dtstart", ErrRRuleInvalid)
+			}
+			if parsed.ViolatesMinIntervalAfter(minIntervalMinutes, time.Time{}, dtstart, loc, cadence.RRuleFireCount) {
+				return Cadence{}, fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
+			}
+		} else if parsed.Count == nil && !parsed.HasUntil {
+			if parsed.ViolatesMinInterval(minIntervalMinutes, dtstart, loc) {
+				return Cadence{}, fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
+			}
+		}
+		out := Cadence{
+			Kind:           kind,
+			Timezone:       timezone,
+			RRule:          parsed.Canonical(),
+			RRuleFireCount: cadence.RRuleFireCount,
+		}
+		if cadence.RRuleDTStart != nil {
+			dt := dtstart
+			out.RRuleDTStart = &dt
+		}
+		return out, nil
 	case "once_wait":
 		if cadence.RunAt == nil || cadence.Hour != nil || cadence.Minute != nil ||
 			cadence.Weekdays != nil || cadence.IntervalMinutes != nil ||
 			strings.TrimSpace(cadence.CronExpression) != "" ||
+			strings.TrimSpace(cadence.RRule) != "" ||
 			len(cadence.EventRules) > 0 {
 			return Cadence{}, ErrInvalid
 		}
@@ -413,6 +636,7 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 		if cadence.Hour != nil || cadence.Minute != nil || cadence.Weekdays != nil ||
 			cadence.IntervalMinutes != nil || cadence.RunAt != nil ||
 			strings.TrimSpace(cadence.CronExpression) != "" ||
+			strings.TrimSpace(cadence.RRule) != "" ||
 			strings.TrimSpace(cadence.WaitEventSource) != "" ||
 			strings.TrimSpace(cadence.WaitEventKey) != "" ||
 			len(cadence.WaitEventKinds) > 0 {
@@ -436,6 +660,7 @@ func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cad
 func ParseSchedule(schedule Schedule) (Cadence, error) {
 	kind := schedule.Kind
 	extraPresent := strings.TrimSpace(schedule.CronExpression) != "" ||
+		strings.TrimSpace(schedule.RRule) != "" ||
 		strings.TrimSpace(schedule.WaitEventSource) != "" ||
 		strings.TrimSpace(schedule.WaitEventKey) != "" ||
 		len(schedule.WaitEventKinds) > 0 ||
@@ -455,7 +680,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 		if kind == "weekly" {
 			cadence.Weekdays = schedule.Weekdays
 		}
-		return validateCadence(cadence)
+		return validateCadenceInput(cadence)
 	case "every_n_minutes":
 		if strings.TrimSpace(schedule.Time) != "" || strings.TrimSpace(schedule.Timezone) != "" || schedule.Weekdays != nil || schedule.RunAt != nil || schedule.IntervalHours != nil || extraPresent {
 			return Cadence{}, ErrInvalid
@@ -464,7 +689,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 			return Cadence{}, ErrIntervalInvalid
 		}
 		minutes := *schedule.IntervalMinutes
-		return validateCadence(Cadence{Kind: kind, Timezone: "UTC", IntervalMinutes: &minutes})
+		return validateCadenceInput(Cadence{Kind: kind, Timezone: "UTC", IntervalMinutes: &minutes})
 	case "every_n_hours":
 		if strings.TrimSpace(schedule.Time) != "" || strings.TrimSpace(schedule.Timezone) != "" || schedule.Weekdays != nil || schedule.RunAt != nil || schedule.IntervalMinutes != nil || extraPresent {
 			return Cadence{}, ErrInvalid
@@ -473,7 +698,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 			return Cadence{}, ErrIntervalInvalid
 		}
 		minutes := *schedule.IntervalHours * 60
-		return validateCadence(Cadence{Kind: "every_n_minutes", Timezone: "UTC", IntervalMinutes: &minutes})
+		return validateCadenceInput(Cadence{Kind: "every_n_minutes", Timezone: "UTC", IntervalMinutes: &minutes})
 	case "once":
 		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
 			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt == nil || extraPresent {
@@ -483,10 +708,11 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 		if timezone == "" {
 			timezone = "UTC"
 		}
-		return validateCadence(Cadence{Kind: kind, Timezone: timezone, RunAt: schedule.RunAt})
+		return validateCadenceInput(Cadence{Kind: kind, Timezone: timezone, RunAt: schedule.RunAt})
 	case "cron":
 		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
 			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt != nil ||
+			strings.TrimSpace(schedule.RRule) != "" ||
 			strings.TrimSpace(schedule.WaitEventSource) != "" ||
 			strings.TrimSpace(schedule.WaitEventKey) != "" ||
 			len(schedule.WaitEventKinds) > 0 ||
@@ -497,15 +723,35 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 		if timezone == "" {
 			timezone = "UTC"
 		}
-		return validateCadence(Cadence{
+		return validateCadenceInput(Cadence{
 			Kind:           kind,
 			Timezone:       timezone,
 			CronExpression: schedule.CronExpression,
+		})
+	case "rrule":
+		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
+			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt != nil ||
+			strings.TrimSpace(schedule.CronExpression) != "" ||
+			strings.TrimSpace(schedule.WaitEventSource) != "" ||
+			strings.TrimSpace(schedule.WaitEventKey) != "" ||
+			len(schedule.WaitEventKinds) > 0 ||
+			len(schedule.EventRules) > 0 {
+			return Cadence{}, ErrInvalid
+		}
+		timezone := strings.TrimSpace(schedule.Timezone)
+		if timezone == "" {
+			timezone = "UTC"
+		}
+		return validateCadenceInput(Cadence{
+			Kind:     kind,
+			Timezone: timezone,
+			RRule:    schedule.RRule,
 		})
 	case "once_wait":
 		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
 			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil ||
 			strings.TrimSpace(schedule.CronExpression) != "" ||
+			strings.TrimSpace(schedule.RRule) != "" ||
 			len(schedule.EventRules) > 0 {
 			return Cadence{}, ErrInvalid
 		}
@@ -518,7 +764,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 			deadline := time.Now().UTC().Add(DefaultOnceWaitTTL).Truncate(time.Second)
 			runAt = &deadline
 		}
-		return validateCadence(Cadence{
+		return validateCadenceInput(Cadence{
 			Kind:            kind,
 			Timezone:        timezone,
 			RunAt:           runAt,
@@ -531,6 +777,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil ||
 			schedule.RunAt != nil ||
 			strings.TrimSpace(schedule.CronExpression) != "" ||
+			strings.TrimSpace(schedule.RRule) != "" ||
 			strings.TrimSpace(schedule.WaitEventSource) != "" ||
 			strings.TrimSpace(schedule.WaitEventKey) != "" ||
 			len(schedule.WaitEventKinds) > 0 {
@@ -540,7 +787,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 		if timezone == "" {
 			timezone = "UTC"
 		}
-		return validateCadence(Cadence{
+		return validateCadenceInput(Cadence{
 			Kind:       kind,
 			Timezone:   timezone,
 			EventRules: schedule.EventRules,
@@ -560,6 +807,9 @@ func ScheduleFromCadence(cadence Cadence) Schedule {
 	}
 	if cadence.Kind == "cron" {
 		return Schedule{Kind: cadence.Kind, Timezone: cadence.Timezone, CronExpression: cadence.CronExpression}
+	}
+	if cadence.Kind == "rrule" {
+		return Schedule{Kind: cadence.Kind, Timezone: cadence.Timezone, RRule: cadence.RRule}
 	}
 	if cadence.Kind == "once_wait" {
 		return Schedule{
@@ -661,9 +911,59 @@ func nextRunAt(cadence Cadence, after time.Time) (time.Time, error) {
 			return time.Time{}, err
 		}
 		return parsed.Next(after, loc)
+	case "rrule":
+		loc, err := time.LoadLocation(normalized.Timezone)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%w: timezone", ErrInvalid)
+		}
+		parsed, err := ParseRRule(normalized.RRule)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if parsed.Count != nil && normalized.RRuleFireCount >= *parsed.Count {
+			return time.Time{}, ErrRRuleExhausted
+		}
+		dtstart := after.Truncate(time.Second)
+		if normalized.RRuleDTStart != nil {
+			dtstart = normalized.RRuleDTStart.UTC().Truncate(time.Second)
+		}
+		if parsed.ViolatesMinIntervalAfter(minIntervalMinutes, after, dtstart, loc, normalized.RRuleFireCount) {
+			return time.Time{}, fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
+		}
+		return parsed.Next(after, dtstart, loc)
 	default:
 		return time.Time{}, ErrInvalid
 	}
+}
+
+// validateRRuleCadenceAt verifies that an RRULE cadence with its resolved
+// anchor (RRuleDTStart) and consumed RRuleFireCount satisfies the minimum
+// 10-minute interval across all actual remaining firing points after now.
+func validateRRuleCadenceAt(cadence Cadence, now time.Time) error {
+	normalized, err := validateCadenceWithOptions(cadence, true)
+	if err != nil {
+		return err
+	}
+	if normalized.Kind != "rrule" {
+		return nil
+	}
+	parsed, err := ParseRRule(normalized.RRule)
+	if err != nil {
+		return err
+	}
+	loc, err := time.LoadLocation(normalized.Timezone)
+	if err != nil {
+		return fmt.Errorf("%w: timezone", ErrInvalid)
+	}
+	afterUTC := now.UTC()
+	dtstart := afterUTC.Truncate(time.Second)
+	if normalized.RRuleDTStart != nil {
+		dtstart = normalized.RRuleDTStart.UTC().Truncate(time.Second)
+	}
+	if parsed.ViolatesMinIntervalAfter(minIntervalMinutes, afterUTC, dtstart, loc, normalized.RRuleFireCount) {
+		return fmt.Errorf("%w: minimum interval is %d minutes", ErrRRuleInvalid, minIntervalMinutes)
+	}
+	return nil
 }
 
 // nextOccurrenceAt advances a fired or skipped occurrence to the next future

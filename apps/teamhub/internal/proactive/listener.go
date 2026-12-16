@@ -283,28 +283,50 @@ func EventFromListener(listened reminder.ListenerEvent) (Event, bool) {
 			event.Kind = "mention"
 		}
 		event.ExternalID = channelID + ":" + threadOrMsg
-		event.State = firstNonEmpty(listened.MessageID, listened.EventID)
-		event.Actor = slackActorFromSender(listened.Sender)
-		if event.Actor != nil && listened.IsSelfActor {
-			event.Actor.IsSelf = true
+		if event.Kind == "reaction" {
+			event.State = firstNonEmpty(listened.EventID, listened.MessageID+":rx:"+strings.TrimSpace(listened.Reaction)+":"+strings.TrimSpace(listened.Sender))
+		} else {
+			event.State = firstNonEmpty(listened.MessageID, listened.EventID)
+		}
+		if listened.IsBot {
+			botID := firstNonEmpty(strings.TrimSpace(listened.BotID), strings.TrimSpace(listened.Sender))
+			event.Actor = &EventActor{Kind: EventActorBot, ID: botID, Handle: botID, IsSelf: listened.IsSelfActor}
+		} else {
+			event.Actor = slackActorFromSender(listened.Sender)
+			if event.Actor != nil && listened.IsSelfActor {
+				event.Actor.IsSelf = true
+			}
 		}
 		event.Slack = &SlackRef{
-			Channel:   strings.TrimSpace(listened.Channel),
-			ChannelID: channelID,
-			ThreadID:  strings.TrimSpace(listened.ThreadID),
-			MessageID: strings.TrimSpace(listened.MessageID),
-			Sender:    strings.TrimSpace(listened.Sender),
-			EventKind: event.Kind,
-			IsMention: listened.IsMention || event.Kind == "mention",
-			Reaction:  strings.TrimSpace(listened.Reaction),
-			IsOnMine:  listened.IsOnMine,
+			Channel:        strings.TrimSpace(listened.Channel),
+			ChannelID:      channelID,
+			WorkspaceID:    strings.TrimSpace(listened.WorkspaceID),
+			ThreadID:       strings.TrimSpace(listened.ThreadID),
+			MessageID:      strings.TrimSpace(listened.MessageID),
+			Sender:         strings.TrimSpace(listened.Sender),
+			Text:           strings.TrimSpace(listened.Text),
+			EventKind:      event.Kind,
+			IsMention:      listened.IsMention || event.Kind == "mention",
+			Reaction:       strings.TrimSpace(listened.Reaction),
+			IsOnMine:       listened.IsOnMine,
+			TargetAuthorID: strings.TrimSpace(listened.TargetAuthorID),
+			TargetBotID:    strings.TrimSpace(listened.TargetBotID),
 		}
 		channel := ""
 		if listened.Channel != "" {
 			channel = "#" + listened.Channel
 		}
-		event.Summary = lookupSummary([][2]string{{"Message ID", listened.MessageID}, {"Channel", channel}, {"Channel ID", channelID}, {"Thread ID", listened.ThreadID}},
-			[2]string{"Sender", listened.Sender}, [2]string{"Content", listened.Text})
+		if event.Kind == "reaction" {
+			reactionDisplay := ""
+			if rx := strings.TrimSpace(listened.Reaction); rx != "" {
+				reactionDisplay = ":" + rx + ":"
+			}
+			event.Summary = lookupSummary([][2]string{{"Message ID", listened.MessageID}, {"Channel", channel}, {"Channel ID", channelID}, {"Thread ID", listened.ThreadID}},
+				[2]string{"Reaction", reactionDisplay}, [2]string{"Sender", listened.Sender}, [2]string{"Content", listened.Text})
+		} else {
+			event.Summary = lookupSummary([][2]string{{"Message ID", listened.MessageID}, {"Channel", channel}, {"Channel ID", channelID}, {"Thread ID", listened.ThreadID}},
+				[2]string{"Sender", listened.Sender}, [2]string{"Content", listened.Text})
+		}
 	default:
 		return Event{}, false
 	}

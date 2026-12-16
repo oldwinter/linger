@@ -245,3 +245,142 @@ func TestCredentialVaultAndTOTPRedaction(t *testing.T) {
 		t.Fatalf("ordinary vault_ref should remain visible: got %q", mapped["vault_ref"])
 	}
 }
+
+func TestRound41RedactBypassVectors(t *testing.T) {
+	cases := []struct {
+		name   string
+		input  string
+		want   string
+		secret string
+	}{
+		{
+			name:   "H02_hunk_header_secret",
+			input:  "@@ -1,2 +1,2 @@ -sk-ant-api03-HUNKDUMMY1234567890abcdef",
+			want:   "@@ -1,2 +1,2 @@ -[REDACTED API KEY]",
+			secret: "HUNKDUMMY1234567890abcdef",
+		},
+		{
+			name:   "H03_indented_minus_sk",
+			input:  " -sk-ant-api03-INDENTDUMMY1234567890abcdef",
+			want:   " -[REDACTED API KEY]",
+			secret: "INDENTDUMMY1234567890abcdef",
+		},
+		{
+			name:   "H05_combined_diff_minus_minus",
+			input:  "--sk-ant-api03-MERGEDUMMY1234567890abcdef",
+			want:   "--[REDACTED API KEY]",
+			secret: "MERGEDUMMY1234567890abcdef",
+		},
+		{
+			name:   "H06_combined_diff_plus_minus",
+			input:  "+-sk-ant-api03-PMDUMMY1234567890abcdef12",
+			want:   "+-[REDACTED API KEY]",
+			secret: "PMDUMMY1234567890abcdef12",
+		},
+		{
+			name:   "H12_double_escaped_json_pw",
+			input:  `{\\"password\\":\\"DOUBLE_ESC_PW_999\\"}`,
+			want:   `{\\"password\\":\\"[REDACTED]\\"}`,
+			secret: "DOUBLE_ESC_PW_999",
+		},
+		{
+			name:   "H12_triple_slash_double_json_marshal_pw",
+			input:  `{\\\"password\\\":\\\"TRIPLE_ESC_PW_999\\\"}`,
+			want:   `{\\\"password\\\":\\\"[REDACTED]\\\"}`,
+			secret: "TRIPLE_ESC_PW_999",
+		},
+		{
+			name:   "H12_double_json_marshal_embedded_quote",
+			input:  `{\\\"password\\\":\\\"left\\\\\\\"right\\\",\\\"ok\\\":1}`,
+			want:   `{\\\"password\\\":\\\"[REDACTED]\\\",\\\"ok\\\":1}`,
+			secret: "left",
+		},
+		{
+			name:   "H14_array_brackets_pw",
+			input:  "a[password][]=ARRAY_BRACKET_PW_999&z=1",
+			want:   "a[password][]=[REDACTED]",
+			secret: "ARRAY_BRACKET_PW_999",
+		},
+		{
+			name:   "H14_indexed_array_brackets_pw",
+			input:  "a[password][0]=INDEXED_PW_999 ok=1",
+			want:   "a[password][0]=[REDACTED] ok=1",
+			secret: "INDEXED_PW_999",
+		},
+		{
+			name:   "H15_urlencoded_brackets_pw",
+			input:  "user%5Bpassword%5D=URLENC_BRACKET_PW_999&z=1",
+			want:   "user%5Bpassword%5D=[REDACTED]",
+			secret: "URLENC_BRACKET_PW_999",
+		},
+		{
+			name:   "H15_urlencoded_array_brackets_pw",
+			input:  "a%5bpassword%5d%5b%5d=URLENC_ARR_PW_999 ok=1",
+			want:   "a%5bpassword%5d%5b%5d=[REDACTED] ok=1",
+			secret: "URLENC_ARR_PW_999",
+		},
+		{
+			name:   "H19_sk_test_token",
+			input:  "sk_test_DUMMY1234567890abcdefghij",
+			want:   "[REDACTED STRIPE KEY]",
+			secret: "DUMMY1234567890abcdefghij",
+		},
+		{
+			name:   "H26_pat_token",
+			input:  "pat_DUMMY1234567890abcdefghij1234",
+			want:   "[REDACTED API KEY]",
+			secret: "DUMMY1234567890abcdefghij1234",
+		},
+		{
+			name:   "H28_bearer_double_quote",
+			input:  `Bearer "BEARER_DQ_SECRET_999"`,
+			want:   `Bearer "[REDACTED]"`,
+			secret: "BEARER_DQ_SECRET_999",
+		},
+		{
+			name:   "H29_bearer_single_quote",
+			input:  `Bearer 'BEARER_SQ_SECRET_999'`,
+			want:   `Bearer '[REDACTED]'`,
+			secret: "BEARER_SQ_SECRET_999",
+		},
+		{
+			name:   "H30_basic_double_quote",
+			input:  `Basic "dXNlcjpCQVNJQ19TUV9TRUNSRVQ="`,
+			want:   `Basic "[REDACTED]"`,
+			secret: "dXNlcjpCQVNJQ19TUV9TRUNSRVQ=",
+		},
+		{
+			name:   "bearer_escaped_quote",
+			input:  `Bearer \"BEARER_ESC_SECRET_999\"`,
+			want:   `Bearer \"[REDACTED]\"`,
+			secret: "BEARER_ESC_SECRET_999",
+		},
+		{
+			name:   "combined_diff_private_key",
+			input:  "--" + "-----BEGIN RSA PRIVATE KEY-----\n--fixture\n--" + "-----END RSA PRIVATE KEY-----\nok",
+			want:   "--[REDACTED PRIVATE KEY]\nok",
+			secret: "fixture",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Text(tc.input)
+			if strings.Contains(got, tc.secret) {
+				t.Fatalf("Text(%q) leaked %q: %q", tc.input, tc.secret, got)
+			}
+			if got != tc.want {
+				t.Fatalf("Text(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			if again := Text(got); again != got {
+				t.Fatalf("Text not idempotent: %q -> %q", got, again)
+			}
+		})
+	}
+
+	// Ensure a trailing quote after "Bearer " in JSON does not swallow subsequent fields.
+	benign := `{"msg":"missing Bearer ","ok":true}`
+	if got := Text(benign); got != benign {
+		t.Fatalf("ordinary JSON with trailing Bearer space changed: got %q, want %q", got, benign)
+	}
+}

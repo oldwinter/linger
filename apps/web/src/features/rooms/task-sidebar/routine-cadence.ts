@@ -40,6 +40,7 @@ export type RunsInModeValue = TeamHubRoutineRunsInMode | (string & {});
 export type ResultsToModeValue = TeamHubRoutineResultsToMode | (string & {});
 export type AutomationEditorMode =
   | "recurring"
+  | "rrule"
   | "once"
   | "once_wait"
   | "watch_pr"
@@ -74,6 +75,7 @@ const EDITABLE_CADENCE_KINDS = new Set<string>([
   "every_n_minutes",
   "once",
   "cron",
+  "rrule",
   "once_wait",
   "event_listener",
 ]);
@@ -104,6 +106,8 @@ export interface RoutineDraft {
   /** Local date-time formatted from sourceRunAtIso at load time. */
   sourceRunAtLocal?: string;
   cronExpression: string;
+  /** Preserved verbatim when editing an `rrule` Automation's metadata. */
+  rruleExpression: string;
   waitEventSource: WaitEventSourceValue;
   waitEventKey: string;
   /** Comma-separated optional event kinds (includes workflow_finished even when a conclusion is active). */
@@ -143,6 +147,7 @@ export const emptyRoutineDraft = (): RoutineDraft => ({
   intervalMinutes: 30,
   runAt: "",
   cronExpression: "0 9 * * 1-5",
+  rruleExpression: "",
   waitEventSource: "github",
   waitEventKey: "",
   waitEventKindsText: "",
@@ -224,6 +229,9 @@ export function isCompletedOneShotRoutine(
     );
     return !Number.isNaN(at) && at <= nowMs;
   }
+  if (routine.cadence.kind === "rrule") {
+    return routine.last_fire_status === "rrule_completed";
+  }
   return false;
 }
 
@@ -232,11 +240,95 @@ export function isInspectableRoutine(
   routine: TeamHubScheduledRoutine,
 ): boolean {
   const kind = routine?.cadence?.kind;
-  return kind === "cron" || kind === "once_wait" || kind === "event_listener";
+  return (
+    kind === "cron" ||
+    kind === "rrule" ||
+    kind === "once_wait" ||
+    kind === "event_listener"
+  );
 }
 
 const SENSITIVE_RULE_VALUE_RE =
   /\/hooks\/v1\/[^\s"'`]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}/iu;
+
+const EXTERNAL_TARGET_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const LINEAR_ISSUE_KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,15}-[1-9]\d*$/u;
+const EXTERNAL_SECRET_PREFIXES = [
+  "xox[baprs]-",
+  "sk_[a-z0-9]+_",
+  "gh[pousr]_",
+  "lin_api_",
+  "whsec_",
+  "hooks\\.slack\\.com",
+  "bearer_",
+] as const;
+const EXTERNAL_SECRET_PREFIX_RE = new RegExp(
+  `^(?:${EXTERNAL_SECRET_PREFIXES.join("|")})`,
+  "iu",
+);
+
+function isSafeExternalToken(token: string): boolean {
+  return (
+    EXTERNAL_TARGET_TOKEN_RE.test(token) &&
+    !EXTERNAL_SECRET_PREFIX_RE.test(token) &&
+    !SENSITIVE_RULE_VALUE_RE.test(token)
+  );
+}
+
+/**
+ * Validates and sanitizes an external delivery target (`results_to_target`)
+ * before rendering it in chips, badges, selects, or search projections.
+ * Secret-shaped or malformed targets return `""` so callers fall back to a
+ * generic localized label without leaking raw strings.
+ */
+export function sanitizeExternalTargetDisplay(
+  raw: string | null | undefined,
+  mode?: string | null,
+): string {
+  if (typeof raw !== "string") return "";
+  let cleaned = raw.trim();
+  if (!cleaned || cleaned.length > 256 || /[\s\r\n\0/\\]/u.test(cleaned)) {
+    return "";
+  }
+  if (SENSITIVE_RULE_VALUE_RE.test(cleaned)) {
+    return "";
+  }
+  if (mode === "linear_issue") {
+    cleaned = cleaned.replace(/^linear:/iu, "").trim();
+    const colonIdx = cleaned.indexOf(":");
+    if (colonIdx === -1) {
+      return LINEAR_ISSUE_KEY_RE.test(cleaned) ? cleaned.toUpperCase() : "";
+    }
+    const scope = cleaned.slice(0, colonIdx).trim();
+    const issueKey = cleaned.slice(colonIdx + 1).trim();
+    if (
+      issueKey.includes(":") ||
+      !isSafeExternalToken(scope) ||
+      !LINEAR_ISSUE_KEY_RE.test(issueKey)
+    ) {
+      return "";
+    }
+    return `${scope}:${issueKey.toUpperCase()}`;
+  }
+  cleaned = cleaned
+    .replace(/^channel:/iu, "")
+    .replace(/^#/u, "")
+    .trim();
+  const colonIdx = cleaned.indexOf(":");
+  if (colonIdx === -1) {
+    return isSafeExternalToken(cleaned) ? cleaned : "";
+  }
+  const scope = cleaned.slice(0, colonIdx).trim();
+  const channel = cleaned.slice(colonIdx + 1).trim();
+  if (
+    channel.includes(":") ||
+    !isSafeExternalToken(scope) ||
+    !isSafeExternalToken(channel)
+  ) {
+    return "";
+  }
+  return `${scope}:${channel}`;
+}
 
 function formatSafeRuleValue(raw: string, maxLen = 48): string {
   const trimmed = raw.trim();
@@ -273,6 +365,9 @@ export function formatEventRuleChip(
   }
   if (typeof rule.label === "string" && rule.label.trim()) {
     parts.push(`label=${formatSafeRuleValue(rule.label)}`);
+  }
+  if (typeof rule.on === "string" && rule.on.trim()) {
+    parts.push(`on=${formatSafeRuleValue(rule.on)}`);
   }
   if (Array.isArray(rule.from) && rule.from.length > 0) {
     const senders = rule.from.filter((v): v is string => typeof v === "string");
@@ -790,13 +885,15 @@ export function draftFromRoutine(
   const mode: AutomationEditorMode =
     kind === "event_listener"
       ? "event_listener"
-      : isWatchPr
-        ? "watch_pr"
-        : kind === "once"
-          ? "once"
-          : kind === "once_wait"
-            ? "once_wait"
-            : "recurring";
+      : kind === "rrule"
+        ? "rrule"
+        : isWatchPr
+          ? "watch_pr"
+          : kind === "once"
+            ? "once"
+            : kind === "once_wait"
+              ? "once_wait"
+              : "recurring";
   const eventRules = routineEventRules(routine.cadence).map((rule) => ({
     ...rule,
     ...(Array.isArray(rule.in) ? { in: [...rule.in] } : {}),
@@ -844,7 +941,11 @@ export function draftFromRoutine(
     kind,
     time: kind === "once" && runAt ? runAt.slice(11, 16) : `${hour}:${minute}`,
     weekdays,
-    timezone: routine.cadence.timezone || browserTimeZone(),
+    timezone:
+      !routine.cadence.timezone ||
+      /^local(time)?$/i.test(routine.cadence.timezone.trim())
+        ? browserTimeZone()
+        : routine.cadence.timezone,
     intervalHours,
     intervalMinutes,
     runAt,
@@ -855,6 +956,10 @@ export function draftFromRoutine(
       routine.cadence.cron_expression.trim()
         ? routine.cadence.cron_expression
         : base.cronExpression,
+    rruleExpression:
+      typeof routine.cadence.rrule === "string"
+        ? routine.cadence.rrule.trim()
+        : "",
     waitEventSource: waitSource,
     waitEventKey:
       typeof routine.cadence.wait_event_key === "string"
@@ -1022,6 +1127,13 @@ export function cadenceFromDraft(
       cron_expression: draft.cronExpression.trim().replace(/\s+/gu, " "),
     };
   }
+  if (draft.kind === "rrule") {
+    return {
+      kind: "rrule",
+      timezone,
+      rrule: draft.rruleExpression.trim() || "FREQ=DAILY",
+    };
+  }
   if (draft.kind === "event_listener") {
     return {
       kind: "event_listener",
@@ -1092,6 +1204,13 @@ export function hasCadenceDraftChanged(
   initial: RoutineDraft,
   current: RoutineDraft,
 ): boolean {
+  if (
+    initial.mode === "rrule" ||
+    current.mode === "rrule" ||
+    current.kind === "rrule"
+  ) {
+    return false;
+  }
   if (initial.mode !== current.mode) return true;
   if (initial.timezone.trim() !== current.timezone.trim()) return true;
   if (current.mode === "watch_pr") {
@@ -1154,10 +1273,22 @@ export function validateOrchestrationModes(
   hasMention: boolean,
   t: Translate = translate,
 ): string | null {
+  if (!KNOWN_RUNS_IN_MODES.has(runsInMode)) {
+    return null;
+  }
   if (
-    !KNOWN_RUNS_IN_MODES.has(runsInMode) ||
-    !KNOWN_RESULTS_TO_MODES.has(resultsToMode)
+    resultsToMode === "external_channel" ||
+    resultsToMode === "linear_issue"
   ) {
+    if (runsInMode === "new_thread") {
+      return t(m.resultsToNewThreadLockedHint);
+    }
+    if (!hasMention) {
+      return t(m.orchestrationRequiresAgentHint);
+    }
+    return null;
+  }
+  if (!KNOWN_RESULTS_TO_MODES.has(resultsToMode)) {
     return null;
   }
   if (runsInMode === "new_thread" && resultsToMode !== "thread") {
@@ -1200,6 +1331,11 @@ export function cadenceLabel(
   if (cadence.kind === "cron") {
     return t(m.cronSchedule, {
       expression: cadence.cron_expression ?? "* * * * *",
+    });
+  }
+  if (cadence.kind === "rrule") {
+    return t(m.rruleSchedule, {
+      expression: cadence.rrule ?? "FREQ=DAILY",
     });
   }
   if (cadence.kind === "event_listener") {

@@ -218,6 +218,20 @@ func TestDocumentSecurityHardeningPostgres(t *testing.T) {
 	svc := NewWithRuntime(pool, runtime, objects)
 	svc.ConfigureAssets(AssetOptions{StorageReserveBytes: 1})
 	comments := NewCommentService(pool, runtime)
+	t.Run("reject invalid IDs on duplicate, version thread, and reply", func(t *testing.T) {
+		segments := []Segment{{Type: "text", Content: "A comment"}}
+		for _, bad := range []string{"invalid\x00id", "invalid\xffid"} {
+			if _, err := svc.Duplicate(ctx, DuplicateDocumentInput{AccountID: accAlice, DocumentID: docFile, TargetFolderID: &bad}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("target folder = %v", err)
+			}
+			if _, err := comments.CreateThread(ctx, CreateThreadInput{AccountID: accAlice, DocumentID: docFile, DocumentVersionID: bad, Segments: segments}); !errors.Is(err, ErrCommentInvalidInput) {
+				t.Fatalf("version = %v", err)
+			}
+			if _, err := comments.Reply(ctx, ReplyInput{AccountID: accAlice, ThreadID: "thread", ParentCommentID: &bad, Segments: segments}); !errors.Is(err, ErrCommentInvalidInput) {
+				t.Fatalf("parent = %v", err)
+			}
+		}
+	})
 
 	t.Run("comment current_context blocks unbound deleting and cross-tenant rooms", func(t *testing.T) {
 		countRoomEvents := func(roomID string) int {

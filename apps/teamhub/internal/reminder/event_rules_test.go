@@ -2,6 +2,7 @@ package reminder
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,10 +144,9 @@ func TestParseEventRuleDSLRejectsInvalidInputs(t *testing.T) {
 		"github.comment from=me",            // from=me only on github.pr_opened
 		"github.comment label=bug",          // label only on github.labeled
 		"github.comment project=core",       // project only on linear
-		"slack.mention on=mine",             // on=mine removed (unwired)
-		"slack.message in=#ops",             // slack.message unwired in Track 3A
-		"slack.reaction in=#ops",            // slack.reaction unwired in Track 3A
-		"slack.reaction on=mine",            // slack.reaction + on=mine unwired in Track 3A
+		"slack.mention on=mine",             // on=mine only on slack.reaction
+		"slack.message on=mine",             // on=mine only on slack.reaction
+		"slack.reaction on=other",           // on only accepts 'mine'
 		"github.comment webhook_id=wh_1234", // webhook_id only on webhook
 		"webhook.call from=alice",           // from unsupported on webhook
 		"webhook.call except=bot",           // except unsupported on webhook
@@ -176,20 +176,242 @@ func TestParseEventRuleDSLRejectsInvalidInputs(t *testing.T) {
 		t.Fatalf("expected ErrEventRuleInvalid for 9 rules, got %v", err)
 	}
 
-	// Verify EventListenerCatalog only declares wired Slack mention without unwired message/reaction/on.
+	// Verify EventListenerCatalog advertises wired Slack mention/message/reaction and on filter,
+	// plus wired Linear assigned/mentioned/issue_created/issue_moved and label filter.
 	for _, spec := range EventListenerCatalog() {
-		if spec.Source != "slack" {
-			continue
-		}
-		if len(spec.Events) != 1 || spec.Events[0].Event != "mention" {
-			t.Fatalf("slack catalog events = %+v, want only [mention]", spec.Events)
-		}
-		for _, f := range spec.FilterKeys {
-			if f == "on" {
-				t.Fatalf("slack catalog must not advertise unwired filter %q", f)
+		switch spec.Source {
+		case "slack":
+			gotEvents := make([]string, 0, len(spec.Events))
+			for _, e := range spec.Events {
+				gotEvents = append(gotEvents, e.Event)
+			}
+			for _, want := range []string{"mention", "message", "reaction"} {
+				if !slices.Contains(gotEvents, want) {
+					t.Fatalf("slack catalog missing event %q: %+v", want, gotEvents)
+				}
+			}
+			if !slices.Contains(spec.FilterKeys, "on") {
+				t.Fatalf("slack catalog missing filter 'on': %+v", spec.FilterKeys)
+			}
+		case "linear":
+			gotEvents := make([]string, 0, len(spec.Events))
+			for _, e := range spec.Events {
+				gotEvents = append(gotEvents, e.Event)
+			}
+			for _, want := range []string{"assigned", "mentioned", "issue_created", "issue_moved"} {
+				if !slices.Contains(gotEvents, want) {
+					t.Fatalf("linear catalog missing event %q: %+v", want, gotEvents)
+				}
+			}
+			if !slices.Contains(spec.FilterKeys, "label") || !slices.Contains(spec.FilterKeys, "project") {
+				t.Fatalf("linear catalog missing label/project filters: %+v", spec.FilterKeys)
 			}
 		}
 	}
+}
+
+func TestSlackAndLinearNativeEventRulesMatching(t *testing.T) {
+	t.Parallel()
+
+	ownerIdentities := []OwnerExternalIdentity{
+		{Provider: "slack", WorkspaceID: "T_ACME", RemoteUserID: "U_OWNER", BotID: "B_BOT", BotHandle: "linger-bot"},
+		{Provider: "linear", WorkspaceID: "org_acme", RemoteUserID: "lin_owner_1", IdentityLabel: "owner@example.com"},
+	}
+
+	t.Run("slack.message matches channel, thread subject, contains, and blocks self and bot", func(t *testing.T) {
+		rule, err := ParseEventRuleDSL(`slack.message in=#ops subject=1700000000.000100 contains="deploy" except=U_NOISY`)
+		if err != nil {
+			t.Fatalf("ParseEventRuleDSL failed: %v", err)
+		}
+		if got := FormatEventRuleDSL(rule); got != "slack.message in=ops subject=1700000000.000100 contains=deploy except=u_noisy" {
+			t.Fatalf("FormatEventRuleDSL = %q", got)
+		}
+
+		ev := EventListenerEvent{
+			Source: "slack", Event: "message", Events: []string{"message"},
+			Scope: "ops", AltScopes: []string{"C_OPS"},
+			Subject: "C_OPS:1700000000.000100", AltSubjects: []string{"1700000000.000100"},
+			Text: "Ready to deploy v2.4", ActorKind: "human", ActorID: "U_ALICE", ActorHandle: "U_ALICE",
+		}
+		if !MatchEventRule(rule, ev, ownerIdentities) {
+			t.Fatalf("expected slack.message rule to match")
+		}
+
+		// Self actor must be blocked.
+		selfEv := ev
+		selfEv.ActorID = "U_OWNER"
+		selfEv.ActorHandle = "U_OWNER"
+		if MatchEventRule(rule, selfEv, ownerIdentities) {
+			t.Fatalf("expected owner self slack.message to be blocked")
+		}
+
+		// Known bot actor must be blocked.
+		botEv := ev
+		botEv.ActorID = "B_BOT"
+		botEv.ActorHandle = "B_BOT"
+		if MatchEventRule(rule, botEv, ownerIdentities) {
+			t.Fatalf("expected known bot slack.message to be blocked")
+		}
+
+		// Except filter must exclude noisy user.
+		noisyEv := ev
+		noisyEv.ActorID = "U_NOISY"
+		noisyEv.ActorHandle = "U_NOISY"
+		if MatchEventRule(rule, noisyEv, ownerIdentities) {
+			t.Fatalf("expected except=U_NOISY to exclude event")
+		}
+	})
+
+	t.Run("slack.reaction with on=mine only triggers for owner or bot authored target messages", func(t *testing.T) {
+		rule, err := ParseEventRuleDSL(`slack.reaction in=#ops on=mine contains="eyes"`)
+		if err != nil {
+			t.Fatalf("ParseEventRuleDSL failed: %v", err)
+		}
+		if rule.On != "mine" {
+			t.Fatalf("expected rule.On == 'mine', got %q", rule.On)
+		}
+		if got := FormatEventRuleDSL(rule); got != "slack.reaction in=ops contains=eyes on=mine" {
+			t.Fatalf("FormatEventRuleDSL = %q", got)
+		}
+
+		mineEv := EventListenerEvent{
+			Source: "slack", Event: "reaction", Events: []string{"reaction"},
+			WorkspaceID: "T_ACME", Scope: "ops", Reaction: "eyes", IsOnMine: true, TargetAuthorID: "U_OWNER",
+			ActorKind: "human", ActorID: "U_BOB", ActorHandle: "U_BOB",
+		}
+		if !MatchEventRule(rule, mineEv, ownerIdentities) {
+			t.Fatalf("expected on=mine reaction on owner message to match")
+		}
+
+		// Target authored by owner's bot also satisfies on=mine via ownerIdentities.
+		botTargetEv := mineEv
+		botTargetEv.IsOnMine = false
+		botTargetEv.TargetAuthorID = "B_BOT"
+		if !MatchEventRule(rule, botTargetEv, ownerIdentities) {
+			t.Fatalf("expected on=mine reaction on bot-authored message to match")
+		}
+
+		// Reaction on someone else's message must NOT match on=mine.
+		otherEv := mineEv
+		otherEv.IsOnMine = false
+		otherEv.TargetAuthorID = "U_CHARLIE"
+		if MatchEventRule(rule, otherEv, ownerIdentities) {
+			t.Fatalf("expected reaction on third-party message to be rejected by on=mine")
+		}
+
+		// Self reaction must be blocked.
+		selfReact := mineEv
+		selfReact.ActorID = "U_OWNER"
+		selfReact.ActorHandle = "U_OWNER"
+		if MatchEventRule(rule, selfReact, ownerIdentities) {
+			t.Fatalf("expected owner self-reaction to be blocked")
+		}
+
+		// P2-1: Pure bot TargetBotID matches within the matching workspace,
+		// cross-workspace collisions are rejected, and display labels never satisfy on=mine.
+		scopedIdentities := []OwnerExternalIdentity{
+			{Provider: "slack", WorkspaceID: "T_ACME", RemoteUserID: "U_OWNER", BotID: "B_BOT", BotHandle: "linger-bot", IdentityLabel: "Acme Owner"},
+		}
+		pureBotEv := EventListenerEvent{
+			Source: "slack", Event: "reaction", Events: []string{"reaction"},
+			WorkspaceID: "T_ACME", Scope: "ops", Reaction: "eyes",
+			TargetBotID: "B_BOT",
+			ActorKind:   "human", ActorID: "U_BOB", ActorHandle: "U_BOB",
+		}
+		if !MatchEventRule(rule, pureBotEv, scopedIdentities) {
+			t.Fatalf("expected on=mine to match pure bot TargetBotID in same workspace")
+		}
+		crossWorkspaceEv := pureBotEv
+		crossWorkspaceEv.WorkspaceID = "T_OTHER"
+		if MatchEventRule(rule, crossWorkspaceEv, scopedIdentities) {
+			t.Fatalf("expected cross-workspace bot ID collision to be rejected by on=mine")
+		}
+		labelSpoofEv := EventListenerEvent{
+			Source: "slack", Event: "reaction", Events: []string{"reaction"},
+			WorkspaceID: "T_ACME", Scope: "ops", Reaction: "eyes",
+			TargetAuthorID: "Acme Owner",
+			ActorKind:      "human", ActorID: "U_BOB", ActorHandle: "U_BOB",
+		}
+		if MatchEventRule(rule, labelSpoofEv, scopedIdentities) {
+			t.Fatalf("expected display label in TargetAuthorID NOT to satisfy on=mine")
+		}
+		handleSpoofEv := labelSpoofEv
+		handleSpoofEv.TargetAuthorID = "linger-bot"
+		if MatchEventRule(rule, handleSpoofEv, scopedIdentities) {
+			t.Fatalf("expected bot handle display label NOT to satisfy on=mine")
+		}
+
+		// R2-P2-6: Co-room bot owned by another user (AntiSelfOnly=true) MUST
+		// suppress self/bot loops yet NEVER satisfy on=mine; missing workspace ID
+		// must also fail closed for on=mine.
+		mixedIdentities := []OwnerExternalIdentity{
+			{Provider: "slack", WorkspaceID: "T_ACME", RemoteUserID: "U_OWNER", BotID: "B_OWNER_BOT", AntiSelfOnly: false},
+			{Provider: "slack", WorkspaceID: "T_ACME", BotID: "B_PEER_BOT", BotHandle: "peer-bot", AntiSelfOnly: true},
+		}
+		peerBotTargetEv := EventListenerEvent{
+			Source: "slack", Event: "reaction", Events: []string{"reaction"},
+			WorkspaceID: "T_ACME", Scope: "ops", Reaction: "eyes",
+			TargetBotID: "B_PEER_BOT",
+			ActorKind:   "human", ActorID: "U_CHARLIE", ActorHandle: "U_CHARLIE",
+		}
+		if MatchEventRule(rule, peerBotTargetEv, mixedIdentities) {
+			t.Fatal("R2-P2-6 VIOLATION: co-room third-party bot (AntiSelfOnly=true) matched on=mine")
+		}
+		peerBotActorEv := EventListenerEvent{
+			Source: "slack", Event: "reaction", Events: []string{"reaction"},
+			WorkspaceID: "T_ACME", Scope: "ops", Reaction: "eyes",
+			TargetBotID: "B_OWNER_BOT",
+			ActorKind:   "human", ActorID: "B_PEER_BOT", ActorHandle: "B_PEER_BOT",
+		}
+		if MatchEventRule(rule, peerBotActorEv, mixedIdentities) {
+			t.Fatal("co-room bot acting as event actor must still be suppressed by anti-bot-loop")
+		}
+		missingWorkspaceEv := peerBotTargetEv
+		missingWorkspaceEv.WorkspaceID = ""
+		missingWorkspaceEv.TargetBotID = "B_OWNER_BOT"
+		if MatchEventRule(rule, missingWorkspaceEv, mixedIdentities) {
+			t.Fatal("R2-P2-6 VIOLATION: missing workspace ID must NOT satisfy on=mine")
+		}
+	})
+
+	t.Run("linear canonical events with project normalization, label, and team scope", func(t *testing.T) {
+		for _, dsl := range []string{
+			`linear.assigned in=ENG project=q4-launch label=urgent`,
+			`linear.mentioned in=ENG project="Q4 Launch" subject=ENG-42`,
+			`linear.issue_created in=ENG project=proj_123 label=bug`,
+			`linear.issue_moved in=ENG project=q4-launch contains="In Review"`,
+		} {
+			rule, err := ParseEventRuleDSL(dsl)
+			if err != nil {
+				t.Fatalf("ParseEventRuleDSL(%q) failed: %v", dsl, err)
+			}
+			ev := EventListenerEvent{
+				Source:      "linear",
+				Event:       rule.Event,
+				Events:      []string{rule.Event, "issue_updated"},
+				Scope:       "eng",
+				AltScopes:   []string{"team-uuid-1", "Engineering"},
+				Subject:     "eng-42",
+				Project:     "Q4 Launch",
+				ProjectID:   "proj_123",
+				ProjectSlug: "q4-launch",
+				Labels:      []string{"bug", "urgent"},
+				Summary:     "Moved to In Review",
+				ActorKind:   "human",
+				ActorID:     "lin_teammate",
+				ActorEmail:  "teammate@example.com",
+			}
+			if !MatchEventRule(rule, ev, ownerIdentities) {
+				t.Fatalf("expected rule %q to match linear event", dsl)
+			}
+			// Self actor blocked on linear events.
+			selfEv := ev
+			selfEv.ActorID = "lin_owner_1"
+			if MatchEventRule(rule, selfEv, ownerIdentities) {
+				t.Fatalf("expected owner self linear event to be blocked for %q", dsl)
+			}
+		}
+	})
 }
 
 func TestMatchEventRuleAntiSelfTriggerAndFilters(t *testing.T) {

@@ -464,4 +464,63 @@ describe("command manifest", () => {
       }
     }
   });
+
+  it("forces judge whenever external --results-to is passed to automation/routine create or update while keeping room/thread/none allow", () => {
+    const guarded = [
+      ["automation", "create"],
+      ["automation", "update"],
+      ["routine", "create"],
+      ["routine", "update"],
+    ] as const;
+
+    for (const cmd of guarded) {
+      const def = commandDefinitions.find(
+        (item) => item.command.join(" ") === cmd.join(" "),
+      )!;
+
+      // Safe local delivery modes remain "allow".
+      for (const safeArgs of [
+        ["--name", "Standup", "--in", "30m", "--results-to", "room"],
+        ["--name", "Standup", "--in", "30m", "--results-to=thread"],
+        ["--name", "Standup", "--in", "30m", "--results-to", "none"],
+        ["routine_1", "--results-to=ROOM"],
+        ["--name", "Note", "--content", "discuss --results-to channel:C123"],
+      ]) {
+        expect(
+          resolveCommandApprovalForArgs(def, safeArgs),
+          `expected ${cmd.join(" ")} ${safeArgs.join(" ")} to stay allow`,
+        ).toBe("allow");
+      }
+
+      // Any external channel / Linear / malformed / duplicate / missing value MUST force "judge".
+      for (const judgeArgs of [
+        ["--name", "Digest", "--in", "30m", "--results-to", "channel:ext_ch_1"],
+        ["--results-to", "channel:ext_ch_1", "--name", "Digest", "--in", "30m"],
+        ["--name", "Digest", "--results-to=channel:ext_ch_1"],
+        ["--name", "Digest", "--results-to", "linear:ENG-42"],
+        ["--name", "Digest", "--results-to=linear:ENG-42"],
+        ["--name", "Digest", "--RESULTS-TO=LINEAR:ENG-42"],
+        ["--name", "Digest", "--results-to", '"channel:ext_ch_1"'],
+        ["--name", "Digest", '--results-to="linear:ENG-42"'],
+        [
+          "--name",
+          "Digest",
+          "--results-to",
+          "room",
+          "--results-to",
+          "channel:ext_ch_1",
+        ],
+        ["--name", "Digest", "--results-to", ""],
+        ["--name", "Digest", "--results-to="],
+        ["--name", "Digest", "--results-to"],
+        ["routine_1", "--", "--results-to", "channel:ext_ch_1"],
+        ["routine_1", "--results-to-target", "ext_ch_1"],
+      ]) {
+        expect(
+          resolveCommandApprovalForArgs(def, judgeArgs),
+          `expected ${cmd.join(" ")} ${judgeArgs.join(" ")} to force judge`,
+        ).toBe("judge");
+      }
+    }
+  });
 });

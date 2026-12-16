@@ -48,6 +48,8 @@ type OperationSpec struct {
 	SupportsBackgroundWait bool
 	// SupportsPrestartRuntimeStages enables queued retry and compaction observations.
 	SupportsPrestartRuntimeStages bool
+	// SupportsActivityProgress enables structured progress metadata on activity events.
+	SupportsActivityProgress bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin                           string
@@ -55,6 +57,11 @@ type OperationSpec struct {
 	OperationKind                           string
 	Provider                                string
 	ExecutablePath                          string
+	AccountEmail                            string
+	AccountKeyHash                          string `json:"-"`
+	AccountIdentityKnown                    bool   `json:"-"`
+	ExecutableOverride                      string
+	ExecutableOverrideSource                string
 	WorkingDirectory, CLIWorkspaceDirectory string
 	WorktreeIsolation                       *WorktreeBinding
 	Model                                   string
@@ -73,6 +80,11 @@ type OperationSpec struct {
 	LocalVaultIDs                           []string
 	MCPReady                                func(context.Context) error
 	TrustedLocalMCPTools                    []string
+	// ColdCachePreviousContext applies only to a fresh retry requested by this Daemon.
+	ColdCachePreviousContext bool
+	// OnSessionStarted observes native turn starts and successful results, including
+	// session IDs assigned by the runtime. It may be called more than once.
+	OnSessionStarted func(sessionID string)
 	// LocalEvidence describes the target of a local browser or desktop
 	// call for the permission review.
 	LocalEvidence func(ctx context.Context, tool, input string) *permission.Evidence
@@ -284,6 +296,17 @@ type Result struct {
 	// CooldownBlocked reports that the operation failed fast against an active
 	// provider quota cooldown without spawning a provider subprocess.
 	CooldownBlocked bool
+	// AccountEmail holds strictly non-secret active account email observed for
+	// the operation when relevant to diagnostics (e.g. Antigravity quota/auth).
+	AccountEmail string
+	// AccountIdentityKnown reports that AccountEmail (even when empty) was
+	// authoritatively resolved for the operation's effective account, so callers
+	// must not backfill from stale discovery or host account metadata.
+	AccountIdentityKnown bool `json:"-"`
+	// ExecutableOverride and ExecutableOverrideSource carry sanitized metadata
+	// when the operation ran through an explicit custom executable override.
+	ExecutableOverride       string
+	ExecutableOverrideSource string
 }
 
 type Execution struct {
@@ -466,55 +489,20 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if execution := airgapBlockedExecution(spec); execution != nil {
 		return execution, nil
 	}
+	pinned := pinOperationIdentityStart(e, spec)
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
-		scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint())
-		if cooling {
-			blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey)
-			if shouldLog {
-				logger := e.Logger
-				if logger == nil {
-					logger = slog.Default()
-				}
-				retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
-				logger.Warn("runner.quota_cooldown.active",
-					"provider", spec.Provider,
-					"model_bucket", active.ModelBucket,
-					"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
-					"retry_after_seconds", retryAfterSec,
-					"blocked_count", blockedCount,
-				)
-			}
-			reason := FormatQuotaWaitReason(spec.Provider, active.ResetsAt)
-			resultCh := make(chan Result, 1)
-			execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
-			execution.markReady()
-			resultCh <- Result{
-				Status:          "failed",
-				FailureCode:     "rate_limited",
-				Error:           reason,
-				PublicDetail:    reason,
-				CooldownBlocked: true,
-				QuotaLimit: &QuotaLimitEvent{
-					Runtime:           spec.Provider,
-					ModelBucket:       active.ModelBucket,
-					ResetsAt:          active.ResetsAt,
-					ParsedResetTime:   active.ParsedResetTime,
-					RawMessage:        reason,
-					FallbackAvailable: false,
-				},
-			}
-			close(resultCh)
-			return execution, nil
+		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, spec, pinned.credFingerprint, pinned.accountKeyHash); cooling {
+			return buildQuotaCooldownBlockedExecution(e, spec, scopeKey, active), nil
 		}
 	}
-	exec, err := e.startSingle(ctx, spec, emit)
+	exec, err := e.startSingle(ctx, spec, emit, pinned)
 	if err == nil {
 		started = true
 	}
 	return exec, err
 }
 
-func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
+func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc, pinned pinnedOperationIdentity) (*Execution, error) {
 	var ownedPiOverlayDir string
 	var piExtGwOverlayDir string
 	var releaseGatewayOnce sync.Once
@@ -713,6 +701,14 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			return nil, err
 		}
 		environment["LINGER_PI_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
+		for k := range environment {
+			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) {
+				delete(environment, k)
+			}
+		}
+		if (spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind) && spec.SupportsActivityProgress && native.IsPolyStrataLocalEngine(spec.LocalEngine) {
+			environment[native.PiPrefillProgressEnvKey] = "1"
+		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
 		antigravityHome, antigravityErr := localworkspace.PrepareAntigravityRuntimeHome(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
@@ -838,6 +834,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if runtimeHome != nil {
 		runtimeHomePathForProfile = runtimeHome.Path
 	}
+	pinOperationRuntimeHomeIdentity(&pinned, spec, runtimeHomePathForProfile, environment)
 	var sandboxCleanupsMu sync.Mutex
 	var sandboxCleanups []func()
 	registerSandboxCleanup := func(fn func()) {
@@ -908,6 +905,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		executionCtx, cancelExecution := context.WithCancel(ctx)
 		defer cancelExecution()
 		finish := func(result Result) {
+			if result.Status == "completed" && spec.OnSessionStarted != nil {
+				spec.OnSessionStarted(result.SessionID)
+			}
 			releaseGateway()
 			runSandboxCleanups()
 			logger.Info("runtime.readiness", append([]any{"kind", spec.OperationKind}, readiness.LogAttrs()...)...)
@@ -1032,7 +1032,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			exportCtx, cancelExport := context.WithTimeout(executionCtx, previousContextExportTimeout)
 			relPath, exported := exportPreviousContext(exportCtx, e.RuntimeHomeRoot, spec)
 			cancelExport()
-			if exported {
+			if spec.ColdCachePreviousContext {
+				prompt = injectColdCachePreviousContextHint(prompt, relPath)
+			} else if exported {
 				prompt = injectPreviousContextHint(prompt, relPath)
 			}
 		}
@@ -1055,6 +1057,15 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				// is authored here so it is safe to publish.
 				failureCode = "authentication_required"
 				publicDetail = err.Error()
+			}
+			if failureCode == "authentication_required" {
+				accountEmail, accountIdentityKnown, overridePath, overrideSource := resolveCompletedOperationFailureIdentity(spec, runtimeHomePath, pinned)
+				finish(Result{
+					Status: "failed", FailureCode: failureCode, Error: err.Error(), PublicDetail: publicDetail,
+					AccountEmail: accountEmail, AccountIdentityKnown: accountIdentityKnown,
+					ExecutableOverride: overridePath, ExecutableOverrideSource: overrideSource,
+				})
+				return
 			}
 			finish(Result{Status: "failed", FailureCode: failureCode, Error: err.Error(), PublicDetail: publicDetail})
 			return
@@ -1083,6 +1094,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			canYield:                      spec.OperationKind == "run.start",
 			supportsBackgroundWait:        spec.SupportsBackgroundWait,
 			supportsPrestartRuntimeStages: spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:      spec.SupportsActivityProgress,
 			requireRunStarted:             nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
@@ -1177,6 +1189,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				if spec.OperationKind == "run.start" && message.Kind == native.EventStatus && message.Status == "running" && message.TurnID == "" {
 					continue
 				}
+				if spec.OnSessionStarted != nil && message.Kind == native.EventStatus && message.TurnID != "" {
+					spec.OnSessionStarted(message.SessionID)
+				}
 				if message.Kind == native.EventText && (message.Body != "" || message.Output != "") {
 					emittedResponseText = true
 				}
@@ -1213,11 +1228,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			finish(Result{Status: "failed", Error: "provider result channel closed without a result"})
 			return
 		}
+		// A stopped Pi turn can release its resources without exiting its process.
+		cleanupConfirmed := providerResult.ExitConfirmed || (providerResult.Parked && providerResult.Status == "cancelled")
 		if executionFailure != "" {
 			finish(Result{
 				Status:             "failed",
 				Error:              executionFailure,
-				CleanupConfirmed:   providerResult.ExitConfirmed,
+				CleanupConfirmed:   cleanupConfirmed,
 				CleanupUnconfirmed: providerResult.ExitUnconfirmed,
 			})
 			return
@@ -1246,7 +1263,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			FailureCode:        providerResult.FailureCode,
 			ModelRejected:      providerResult.ModelRejected,
 			OfferedModelsCount: providerResult.OfferedModelsCount,
-			CleanupConfirmed:   providerResult.ExitConfirmed,
+			CleanupConfirmed:   cleanupConfirmed,
 			CleanupUnconfirmed: providerResult.ExitUnconfirmed,
 			Status:             providerResult.Status,
 			Output:             providerResult.Output,
@@ -1258,46 +1275,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			NativeResume:       providerResult.NativeResume,
 			CompactionCount:    providerResult.CompactionCount,
 			TurnID:             providerResult.TurnID,
-			PreparedParked:     providerResult.Parked,
+			PreparedParked:     spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}
-		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
-			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil
-			if result.Status == "completed" {
-				if useSingleAccountCooldown {
-					credFn := e.antigravityCredentialFingerprint()
-					bucket := quotaCooldownBucketForSpec(spec)
-					e.QuotaCooldown.Clear(quotaCooldownScopeKeyFor(spec, credFn, bucket))
-					if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && bucket != AntigravityQuotaBucketAll {
-						e.QuotaCooldown.Clear(quotaCooldownScopeKeyFor(spec, credFn, AntigravityQuotaBucketAll))
-					}
-				}
-			} else if event, isQuota := classifyQuotaFailure(spec.Provider, "", result, e.currentTime()); isQuota {
-				bucket := quotaCooldownBucketForFailure(spec, result)
-				event.ModelBucket = bucket
-				result.FailureCode = "rate_limited"
-				result.QuotaLimit = &event
-				if strings.TrimSpace(result.PublicDetail) == "" {
-					result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
-				}
-				if useSingleAccountCooldown {
-					scopeKey := quotaCooldownScopeKeyFor(spec, e.antigravityCredentialFingerprint(), bucket)
-					if entered, active := e.QuotaCooldown.Record(scopeKey, event); entered {
-						logger := e.Logger
-						if logger == nil {
-							logger = slog.Default()
-						}
-						retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
-						logger.Warn("runner.quota_cooldown.entered",
-							"provider", spec.Provider,
-							"model_bucket", active.ModelBucket,
-							"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
-							"retry_after_seconds", retryAfterSec,
-							"parsed_reset_time", active.ParsedResetTime,
-						)
-					}
-				}
-			}
-		}
+		applyCompletedOperationIdentityAndCooldown(e, spec, runtimeHomePath, pinned, &result)
 		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
 		finish(result)
 	}()

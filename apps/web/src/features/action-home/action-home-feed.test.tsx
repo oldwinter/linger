@@ -4,6 +4,12 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import {
+  formatLocale,
+  resetLanguageForTest,
+  setLanguage,
+} from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -330,8 +336,82 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
   });
 
   afterEach(() => {
+    resetLanguageForTest();
     vi.restoreAllMocks();
     clearAllActionHomeLocalState();
+  });
+
+  it("scrolls eight chat cards independently of both toggles and localizes system waits", async () => {
+    await setLanguage("zh-CN");
+    const iso = "2026-12-19T22:15:38Z";
+    const reasons = [
+      `Antigravity subscription quota resets at ${iso}`,
+      "Interrupted by LingerX update, restart, or Computer reconnect (process_interrupted); waiting to resume automatically.",
+      `Other Provider subscription quota resets at ${iso}`,
+      "Waiting for a document",
+      "Claude subscription quota resets at an unknown time",
+    ];
+    const items = Array.from(
+      { length: 8 },
+      (_, i): ActionHomeItem => ({
+        can_mute: false,
+        category: "waiting_work_item",
+        created_at: "2026-12-15T09:10:00Z",
+        fact: `Project — Task ${i} — ${reasons[i] ?? "Review"}`,
+        id: `waiting:${i}`,
+        priority: "high",
+        source: "needs_you",
+        verb_kind: "resume",
+        work_item: { state: "waiting", version: 1, work_item_id: String(i) },
+      }),
+    );
+    const harness = createHarness(items);
+    harness.renderWithProviders(<SimpleChatActionStrip tenantId="tenant_1" />);
+    const section = await screen.findByTestId("action-home-section");
+    const list = await screen.findByTestId("action-home-card-list");
+    const scroller = list.parentElement!;
+    const toggle = screen.getByTestId("action-home-expand-toggle");
+    expect(section).toHaveClass(
+      "max-h-[38dvh]",
+      "sm:max-h-[42dvh]",
+      "shrink-0",
+      "overflow-hidden",
+    );
+    expect(scroller).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+    expect(scroller).not.toContainElement(
+      screen.getByTestId("action-home-strip-toggle"),
+    );
+    expect(scroller).not.toContainElement(toggle);
+    expect(list.children).toHaveLength(2);
+    fireEvent.click(toggle);
+    expect(list.children).toHaveLength(8);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const localTime = new Date(iso).toLocaleString(formatLocale("zh-CN"), {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    for (const [index, provider] of [
+      [0, "Antigravity"],
+      [2, "Other Provider"],
+    ] as const) {
+      expect(list.children[index]).toHaveTextContent(
+        zhCN.actionHome.factQuotaReset
+          .replace("{title}", `Project — Task ${index}`)
+          .replace("{provider}", provider)
+          .replace("{time}", localTime),
+      );
+    }
+    expect(list.children[1]).toHaveTextContent(
+      zhCN.actionHome.factInterrupted.replace("{title}", "Project — Task 1"),
+    );
+    expect(list).not.toHaveTextContent(iso);
+    expect(list).not.toHaveTextContent("process_interrupted");
+    expect(list.children[3]).toHaveTextContent(items[3]!.fact);
+    expect(list.children[4]).toHaveTextContent(items[4]!.fact);
+    fireEvent.click(toggle);
+    expect(list.children).toHaveLength(2);
   });
 
   it("renders all four sources with verb buttons and executes actions in place with undo", async () => {

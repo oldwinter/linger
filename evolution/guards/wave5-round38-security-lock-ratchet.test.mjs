@@ -71,7 +71,15 @@ func canHonorAutoReviewExplicitAllow(req Request, ws string, outcome AutoReviewO
       return false
     }
   }
+  const browserName = strings.TrimPrefix(toolLower, "mcp__browser__")
+  if browserName == "browser_evaluate" || browserName == "browser_run_code" ||
+    browserName == "browser_file_upload" || browserName == "browser_install" {
+    return false
+  }
+  if strings.HasPrefix(toolLower, "mcp__computer__") { return false }
   if canonical == "applypatch" {
+    if strings.Contains(patch, "*** Delete File:") { return false }
+    if !CodexPatchAllowed(patch, ws, ws) { return false }
     if ps, ok := extractFileWriteTargets(req.Input); ok {
       for _, p := range ps {
         if !autoReviewFileTargetAllowed(p, ws) { return false }
@@ -413,6 +421,28 @@ describe("Guard 53 isolated 17/17 #1631 regression & spoof proofs", () => {
       "heuristics.go",
     ],
     [
+      "G53-2A heuristics clobbers matchScope = rawTool before switch",
+      GUARD53_FILES.heuristics,
+      (s) =>
+        mustReplace(
+          s,
+          'matchScope := strings.TrimSpace(toolTokens + " " + innerTokens)',
+          'matchScope := strings.TrimSpace(toolTokens + " " + innerTokens)\n  matchScope = rawTool',
+        ),
+      "heuristics.go",
+    ],
+    [
+      "G53-2A heuristics clobbers innerTokens before matchScope",
+      GUARD53_FILES.heuristics,
+      (s) =>
+        mustReplace(
+          s,
+          'matchScope := strings.TrimSpace(toolTokens + " " + innerTokens)',
+          'innerTokens = ""\n  matchScope := strings.TrimSpace(toolTokens + " " + innerTokens)',
+        ),
+      "heuristics.go",
+    ],
+    [
       "G53-2B heuristics hoists connectedAppReadRe DecisionAllow before payment",
       GUARD53_FILES.heuristics,
       (s) =>
@@ -422,6 +452,34 @@ describe("Guard 53 isolated 17/17 #1631 regression & spoof proofs", () => {
           `  case connectedAppReadRe.MatchString(toolTokens):
     return ActionClassification{DefaultDecision: DecisionAllow}
   case paymentHintRe.MatchString(matchScope):`,
+        ),
+      "heuristics.go",
+    ],
+    [
+      "G53-2B heuristics hoists connectedAppReadRe if-return before switch",
+      GUARD53_FILES.heuristics,
+      (s) =>
+        mustReplace(
+          s,
+          "  switch {",
+          `  if connectedAppReadRe.MatchString(matchScope) {
+    return ActionClassification{DefaultDecision: DecisionAllow}
+  }
+  switch {`,
+        ),
+      "heuristics.go",
+    ],
+    [
+      "G53-2B heuristics hoists DecisionAllow if-return before switch without connectedAppReadRe",
+      GUARD53_FILES.heuristics,
+      (s) =>
+        mustReplace(
+          s,
+          "  switch {",
+          `  if strings.HasPrefix(rawTool, "get_") {
+    return ActionClassification{DefaultDecision: DecisionAllow}
+  }
+  switch {`,
         ),
       "heuristics.go",
     ],
@@ -532,6 +590,157 @@ describe("Guard 53 isolated 17/17 #1631 regression & spoof proofs", () => {
   for (const [label, rel, mutate, expectedSubstr] of isolatedCases) {
     test(`isolates regression: ${label}`, () => {
       const files = { ...base, [rel]: mutate(base[rel]) };
+      withTempRepo(files, (dir) => {
+        const res = checkGuard53(dir);
+        assert.equal(res.ok, false, `expected guard failure for ${label}`);
+        assert.equal(
+          res.violations.length,
+          1,
+          `expected 1 violation for ${label}, got: ${res.violations.join(" | ")}`,
+        );
+        assert.ok(
+          res.violations[0].includes(expectedSubstr),
+          `expected "${expectedSubstr}" in "${res.violations[0]}"`,
+        );
+      });
+    });
+  }
+});
+
+describe("Guard 53 real-source G53-2A/2B pre-switch & reassignment hardening (#1631/#1637)", () => {
+  function loadLiveGuard53Files() {
+    const files = {};
+    for (const rel of Object.values(GUARD53_FILES)) {
+      files[rel] = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    }
+    return files;
+  }
+
+  const liveMutations = [
+    [
+      "G53-2B: hoisted pre-switch connectedAppReadRe DecisionAllow in real heuristics.go",
+      (s) =>
+        mustReplace(
+          s,
+          "\tswitch {\n\tcase paymentHintRe.MatchString(matchScope)",
+          "\tif connectedAppReadRe.MatchString(matchScope) {\n\t\treturn ActionClassification{DefaultDecision: DecisionAllow}\n\t}\n\tswitch {\n\tcase paymentHintRe.MatchString(matchScope)",
+        ),
+    ],
+    [
+      "G53-2B: hoisted pre-switch connectedAppReadRe delegating to helper without inline DecisionAllow",
+      (s) =>
+        mustReplace(
+          s,
+          "\tswitch {\n\tcase paymentHintRe.MatchString(matchScope)",
+          "\tif connectedAppReadRe.MatchString(toolTokens) {\n\t\treturn allowConnectedAppRead(domain)\n\t}\n\tswitch {\n\tcase paymentHintRe.MatchString(matchScope)",
+        ),
+    ],
+    [
+      "G53-2A: matchScope = rawTool reassignment before switch in real heuristics.go",
+      (s) =>
+        mustReplace(
+          s,
+          '\tmatchScope := strings.TrimSpace(toolTokens + " " + innerTokens)\n',
+          '\tmatchScope := strings.TrimSpace(toolTokens + " " + innerTokens)\n\tmatchScope = rawTool\n',
+        ),
+    ],
+    [
+      "G53-2A: matchScope = toolTokens drops innerTokens before switch in real heuristics.go",
+      (s) =>
+        mustReplace(
+          s,
+          '\tmatchScope := strings.TrimSpace(toolTokens + " " + innerTokens)\n',
+          '\tmatchScope := strings.TrimSpace(toolTokens + " " + innerTokens)\n\tmatchScope = toolTokens\n',
+        ),
+    ],
+    [
+      "G53-2A: toolTokens = rawTool clobbers normalized tool tokens before matchScope",
+      (s) =>
+        mustReplace(
+          s,
+          "\ttoolTokens := normalizeIdentifierTokens(rawTool)\n",
+          "\ttoolTokens := normalizeIdentifierTokens(rawTool)\n\ttoolTokens = rawTool\n",
+        ),
+    ],
+    [
+      "G53-2A: switch init statement clobbers matchScope = rawTool",
+      (s) =>
+        mustReplace(
+          s,
+          "\tswitch {\n\tcase paymentHintRe.MatchString(matchScope)",
+          "\tswitch matchScope = rawTool; {\n\tcase paymentHintRe.MatchString(matchScope)",
+        ),
+    ],
+  ];
+
+  for (const [label, mutate] of liveMutations) {
+    test(`rejects real-source bypass: ${label}`, () => {
+      const files = loadLiveGuard53Files();
+      files[GUARD53_FILES.heuristics] = mutate(files[GUARD53_FILES.heuristics]);
+      withTempRepo(files, (dir) => {
+        const res = checkGuard53(dir);
+        assert.equal(res.ok, false, `expected guard failure for ${label}`);
+        assert.equal(
+          res.violations.length,
+          1,
+          `expected 1 violation for ${label}, got: ${res.violations.join(" | ")}`,
+        );
+        assert.ok(
+          res.violations[0].includes("heuristics.go"),
+          `expected heuristics.go violation for ${label}, got: ${res.violations[0]}`,
+        );
+      });
+    });
+  }
+
+  test("preserves non-clobbering matchScope refinement and swapped token order without false positive", () => {
+    const files = loadLiveGuard53Files();
+    files[GUARD53_FILES.heuristics] = mustReplace(
+      files[GUARD53_FILES.heuristics],
+      '\tmatchScope := strings.TrimSpace(toolTokens + " " + innerTokens)\n',
+      '\tmatchScope := strings.TrimSpace(innerTokens + " " + toolTokens)\n\tmatchScope = strings.TrimSpace(matchScope)\n',
+    );
+    withTempRepo(files, (dir) => {
+      const res = checkGuard53(dir);
+      assert.equal(res.ok, true, res.violations.join("\n"));
+    });
+  });
+
+  // #1652 Guard 53 residual live-source regression proofs
+  const g53ResidualLive = [
+    [
+      "G53-R41: autoreview_lingerx.go applypatch drops target check",
+      GUARD53_FILES.autoReview,
+      (s) =>
+        mustReplace(
+          s,
+          "\t\tif !CodexPatchAllowed(patch, workspace, workspace) {\n\t\t\treturn false\n\t\t}",
+          "\t\t_ = workspace",
+        ),
+      "autoreview_lingerx.go",
+    ],
+    [
+      "G53-R41: autoreview_lingerx.go drops browser_evaluate block into return true",
+      GUARD53_FILES.autoReview,
+      (s) => mustReplace(s, 'browserName == "browser_evaluate" || ', ""),
+      "autoreview_lingerx.go",
+    ],
+    [
+      "G53-R41: agentconnectedapps/service.go weakens if hold with WritePolicyAlwaysAllow",
+      GUARD53_FILES.connAppSvc,
+      (s) =>
+        mustReplace(
+          s,
+          "\tif hold {\n\t\treturn s.prepareConfirmation(",
+          "\tif hold && writePolicy != externalsource.WritePolicyAlwaysAllow {\n\t\treturn s.prepareConfirmation(",
+        ),
+      "Connector autonomy",
+    ],
+  ];
+  for (const [label, rel, mutate, expectedSubstr] of g53ResidualLive) {
+    test(`rejects real-source bypass: ${label}`, () => {
+      const files = loadLiveGuard53Files();
+      files[rel] = mutate(files[rel]);
       withTempRepo(files, (dir) => {
         const res = checkGuard53(dir);
         assert.equal(res.ok, false, `expected guard failure for ${label}`);

@@ -1436,6 +1436,7 @@ func (l *Library) resetStateAfterStop(stateDir string) {
 	l.mu.Lock()
 	l.specs = nil
 	l.healthURLs = make(map[string]cachedHealthEndpoint)
+	clear(l.piInstances)
 	l.diskEngines = make(map[string]string)
 	l.thinkingControls = make(map[string]string)
 	l.lastRefreshAt = time.Time{}

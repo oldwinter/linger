@@ -55,6 +55,12 @@ function hasLiveGoIf(liveCode, condPred, bodyPred) {
   return false;
 }
 
+function hasTopLevelDisjunct(cond, pred) {
+  return splitTopLevelOp(unwrapOuterParens(cond), "||").some(
+    (d) => !isAlwaysFalseExpr(d) && pred(unwrapOuterParens(d)),
+  );
+}
+
 function goVarBoundAndCheckedFailClosed(liveFn, callRe, returnCheckRe) {
   const call = callRe.exec(liveFn);
   if (!call) return false;
@@ -75,19 +81,33 @@ function goVarBoundAndCheckedFailClosed(liveFn, callRe, returnCheckRe) {
     ),
   );
   const after = reassignIdx >= 0 ? rawAfter.slice(0, reassignIdx) : rawAfter;
+  // Require a pure `err != nil` disjunct (reject weakened `err != nil && doc == nil`, #1652 G54-1A).
   return hasLiveGoIf(
     after,
-    (cond) => new RegExp(`\\b${errVar}\\s*!=\\s*nil\\b`).test(cond),
+    (cond) =>
+      hasTopLevelDisjunct(cond, (d) =>
+        new RegExp(`^${errVar}\\s*!=\\s*nil$`).test(d),
+      ),
     (body) => returnCheckRe.test(stripDeadFalseBranches(body)),
   );
 }
 
 function verifyWatermarkFailClosedAndBarriers(verifyGo, watermarkGo) {
   const violations = [];
+  const parseHelperFn = readGoFnBlock(verifyGo, "parseHTMLWithScripting");
+  const parseHelperOk =
+    !parseHelperFn ||
+    /\bParseOptionEnableScripting\s*\(\s*scripting\s*\)/.test(
+      stripDeadFalseBranches(parseHelperFn),
+    );
+  const dualScriptingRe =
+    /\[\]bool\s*\{\s*(?:false\s*,\s*true|true\s*,\s*false)\s*\}/;
   const verifyFn = readGoFnBlock(verifyGo, "verifyTopLevelHTMLWatermark");
   const liveVerify = verifyFn ? stripDeadFalseBranches(verifyFn) : "";
   const verifyFailsClosed =
     Boolean(liveVerify) &&
+    parseHelperOk &&
+    dualScriptingRe.test(liveVerify) &&
     goVarBoundAndCheckedFailClosed(
       liveVerify,
       /\b(?:parseHTMLWithScripting|ParseWithOptions)\s*\(/,
@@ -98,13 +118,14 @@ function verifyWatermarkFailClosedAndBarriers(verifyGo, watermarkGo) {
   const liveTail = tailFn ? stripDeadFalseBranches(tailFn) : "";
   const tailFailsClosed =
     Boolean(liveTail) &&
+    dualScriptingRe.test(liveTail) &&
     goVarBoundAndCheckedFailClosed(
       liveTail,
       /\b(?:parseHTMLWithScripting|ParseWithOptions)\s*\(/,
       /\breturn\s+false\b/,
     );
 
-  let barriersOk = false;
+  let barriersDeclared = false;
   const mapMatch = /\bhtmlScopeBarrierTags\s*=\s*map\[string\]bool\s*\{/.exec(
     watermarkGo,
   );
@@ -114,18 +135,41 @@ function verifyWatermarkFailClosedAndBarriers(verifyGo, watermarkGo) {
       mapMatch.index + mapMatch[0].length - 1,
     );
     if (mapBody) {
-      barriersOk = ["html", "select", "object", "marquee", "applet"].every(
-        (tag) =>
-          new RegExp(`${goStringLiteralPattern(tag)}\\s*:\\s*true\\b`).test(
-            mapBody,
-          ),
+      barriersDeclared = [
+        "html",
+        "select",
+        "object",
+        "marquee",
+        "applet",
+      ].every((tag) =>
+        new RegExp(`${goStringLiteralPattern(tag)}\\s*:\\s*true\\b`).test(
+          mapBody,
+        ),
       );
     }
   }
+  const pushFn = readGoFnBlock(watermarkGo, "push");
+  const livePush = pushFn ? stripDeadFalseBranches(pushFn) : "";
+  const barriersUsed =
+    Boolean(livePush) &&
+    hasLiveGoIf(
+      livePush,
+      (cond) =>
+        hasTopLevelDisjunct(
+          cond,
+          (d) =>
+            !/&&/.test(d) && /\bhtmlScopeBarrierTags\s*\[\s*tag\s*\]/.test(d),
+        ),
+      (body) =>
+        /\bs\.barrierIndices\s*=\s*append\s*\(\s*s\.barrierIndices\s*,/.test(
+          stripDeadFalseBranches(body),
+        ),
+    );
+  const barriersOk = barriersDeclared && barriersUsed;
 
   if (!verifyFailsClosed || !tailFailsClosed || !barriersOk) {
     violations.push(
-      "externalchannel watermark verification must fail closed (return false) on HTML parser errors (512-node nesting cap) in both verifyTopLevelHTMLWatermark and hasVisibleTopLevelTailWatermark and retain WHATWG scope barriers html/select/object/marquee/applet (#1185).",
+      "externalchannel watermark verification must fail closed on pure err != nil under both scripting=false/true in verifyTopLevelHTMLWatermark and hasVisibleTopLevelTailWatermark, and actively consult htmlScopeBarrierTags[tag] in htmlOpenStack.push (#1185/#1652).",
     );
   }
   return violations;
@@ -133,12 +177,22 @@ function verifyWatermarkFailClosedAndBarriers(verifyGo, watermarkGo) {
 
 function verifyTeamHubShellFlagsAndSensitivePaths(permReviewGo) {
   const violations = [];
+  const canonFn = readGoFnBlock(permReviewGo, "canonicalizeShellFlag");
+  const liveCanon = canonFn ? stripDeadFalseBranches(canonFn) : "";
+  const canonOk =
+    Boolean(liveCanon) &&
+    /\bstrings\.ToLower\s*\(/.test(liveCanon) &&
+    /\bstrings\.TrimLeft\s*\([^\n]*,\s*"-"\s*\)/.test(liveCanon) &&
+    /'-'/.test(liveCanon) &&
+    /'_'/.test(liveCanon) &&
+    /\breturn\s+normFlag\s*,\s*[A-Za-z_]\w*\.String\s*\(\s*\)/.test(liveCanon);
+
   const flagFn = readGoFnBlock(permReviewGo, "isDangerousShellFlag");
   const liveFlag = flagFn
     ? stripDeadFalseBranches(flagFn).replace(/,\s*\n\s*/g, ", ")
     : "";
   let flagsHardened = false;
-  if (liveFlag) {
+  if (liveFlag && canonOk) {
     const canonMatch =
       /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*,\s*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*canonicalizeShellFlag\s*\(/m.exec(
         liveFlag,
@@ -149,9 +203,20 @@ function verifyTeamHubShellFlagsAndSensitivePaths(permReviewGo) {
       hasLiveGoIf(
         liveFlag,
         (cond) =>
-          new RegExp(`\\b${compactVar}\\b`).test(cond) &&
-          new RegExp(goStringLiteralPattern("config.")).test(cond) &&
-          new RegExp(goStringLiteralPattern("npmconfig")).test(cond),
+          hasTopLevelDisjunct(
+            cond,
+            (d) =>
+              !/&&/.test(d) &&
+              new RegExp(`\\b${compactVar}\\b`).test(d) &&
+              new RegExp(goStringLiteralPattern("config.")).test(d),
+          ) &&
+          hasTopLevelDisjunct(
+            cond,
+            (d) =>
+              !/&&/.test(d) &&
+              new RegExp(`\\b${compactVar}\\b`).test(d) &&
+              new RegExp(goStringLiteralPattern("npmconfig")).test(d),
+          ),
         (body) => /\breturn\s+true\b/.test(stripDeadFalseBranches(body)),
       );
     const swMatch = compactVar
@@ -194,23 +259,97 @@ function verifyTeamHubShellFlagsAndSensitivePaths(permReviewGo) {
         });
       }
     }
+    const exeSwMatch = /\bswitch\s+exe\s*\{/.exec(liveFlag);
+    let exeShortFlagsBlocked = false;
+    if (exeSwMatch) {
+      const exeBody = readBalancedBraces(
+        liveFlag,
+        exeSwMatch.index + exeSwMatch[0].length - 1,
+      );
+      if (exeBody) {
+        const exeTrueHeaders = extractCasesG54(exeBody)
+          .filter((c) =>
+            /\breturn\s+true\b/.test(stripDeadFalseBranches(c.body)),
+          )
+          .map((c) => c.header)
+          .join("\n");
+        exeShortFlagsBlocked = [
+          "go",
+          "make",
+          "pytest",
+          "npm",
+          "pnpm",
+          "yarn",
+          "bun",
+          "git",
+          "cargo",
+        ].every((tool) =>
+          new RegExp(goStringLiteralPattern(tool)).test(exeTrueHeaders),
+        );
+      }
+    }
     flagsHardened =
-      Boolean(compactVar) && blocksConfigPrefixes && rceFlagsBlocked;
+      Boolean(compactVar) &&
+      blocksConfigPrefixes &&
+      rceFlagsBlocked &&
+      exeShortFlagsBlocked;
   }
   if (!flagsHardened) {
     violations.push(
-      "permissionreview isDangerousShellFlag must canonicalize shell flags, reject config./npmconfig overrides, and block RCE flags (vettool, scriptshell, onloadscript, initmodule, nodeoptions, require, import, loader, preload) (#1512).",
+      "permissionreview isDangerousShellFlag must canonicalize shell flags (stripping -/_), reject config./npmconfig overrides, block RCE long flags, and enforce per-exe short-flag blocks across go/make/pytest/npm/pnpm/yarn/bun/git/cargo (#1512/#1652).",
     );
   }
 
   const pathFn = readGoFnBlock(permReviewGo, "isSensitiveOrEscapingFilePath");
-  const livePath = pathFn ? stripDeadFalseBranches(pathFn) : "";
+  const livePath = pathFn
+    ? stripDeadFalseBranches(pathFn).replace(/,\s*\n\s*/g, ", ")
+    : "";
+  let candidateSwitchOk = false;
+  if (livePath) {
+    const candSw = /\bswitch\s+candidate\s*\{/.exec(livePath);
+    if (candSw) {
+      const candBody = readBalancedBraces(
+        livePath,
+        candSw.index + candSw[0].length - 1,
+      );
+      if (candBody) {
+        const candTrueHeaders = extractCasesG54(candBody)
+          .filter((c) =>
+            /\breturn\s+true\b/.test(stripDeadFalseBranches(c.body)),
+          )
+          .map((c) => c.header)
+          .join("\n");
+        candidateSwitchOk = [
+          ".ssh",
+          ".aws",
+          ".gnupg",
+          ".kube",
+          ".git",
+          ".bashrc",
+          ".zshrc",
+          ".profile",
+          ".gitconfig",
+          ".netrc",
+        ].every((name) =>
+          new RegExp(goStringLiteralPattern(name)).test(candTrueHeaders),
+        );
+      }
+    }
+  }
+  const hasTrailingSlashWrap =
+    /\b(?:lowerWrapped|wrapped)\s*:?=\s*"\/"\s*\+\s*(?:clean|strings\.Join\s*\([^)]+\))\s*\+\s*"\/"/.test(
+      livePath,
+    );
   const segLoopNormalizes =
     Boolean(livePath) &&
+    hasTrailingSlashWrap &&
+    candidateSwitchOk &&
     /\bstrings\.Split\s*\([^\n]*,\s*"\/"\s*\)/.test(livePath) &&
     hasLiveGoIf(
       livePath,
-      (cond) => /\bseg\s*==\s*""/.test(cond) && /\bseg\s*==\s*"\."/.test(cond),
+      (cond) =>
+        hasTopLevelDisjunct(cond, (d) => /^seg\s*==\s*""$/.test(d)) &&
+        hasTopLevelDisjunct(cond, (d) => /^seg\s*==\s*"\."$/.test(d)),
       (body) => /\bcontinue\b/.test(stripDeadFalseBranches(body)),
     ) &&
     hasLiveGoIf(
@@ -221,21 +360,45 @@ function verifyTeamHubShellFlagsAndSensitivePaths(permReviewGo) {
     hasLiveGoIf(
       livePath,
       (cond) =>
-        new RegExp(goStringLiteralPattern("/.git/hooks/")).test(cond) &&
-        new RegExp(goStringLiteralPattern("/.git/config/")).test(cond),
+        hasTopLevelDisjunct(
+          cond,
+          (d) =>
+            !/&&/.test(d) &&
+            new RegExp(goStringLiteralPattern("/.git/hooks/")).test(d),
+        ) &&
+        hasTopLevelDisjunct(
+          cond,
+          (d) =>
+            !/&&/.test(d) &&
+            new RegExp(goStringLiteralPattern("/.git/config/")).test(d),
+        ),
       (body) => /\breturn\s+true\b/.test(stripDeadFalseBranches(body)),
     ) &&
     /\bstrings\.TrimRight\s*\(\s*seg\s*,\s*"\. "\s*\)/.test(livePath) &&
     hasLiveGoIf(
       livePath,
       (cond) =>
-        new RegExp(goStringLiteralPattern(".env")).test(cond) &&
-        /\bsegTrim\b/.test(cond),
+        hasTopLevelDisjunct(
+          cond,
+          (d) =>
+            !/&&/.test(d) &&
+            new RegExp(`^seg\\s*==\\s*${goStringLiteralPattern(".env")}$`).test(
+              d,
+            ),
+        ) &&
+        hasTopLevelDisjunct(
+          cond,
+          (d) =>
+            !/&&/.test(d) &&
+            new RegExp(
+              `^segTrim\\s*==\\s*${goStringLiteralPattern(".env")}$`,
+            ).test(d),
+        ),
       (body) => /\breturn\s+true\b/.test(stripDeadFalseBranches(body)),
     );
   if (!segLoopNormalizes) {
     violations.push(
-      "permissionreview isSensitiveOrEscapingFilePath must collapse empty/dot segments, reject empty paths, check /.git/hooks/ and /.git/config/, and trim trailing dots/spaces when matching .env (#1512).",
+      "permissionreview isSensitiveOrEscapingFilePath must wrap clean path with trailing '/', collapse empty/dot segments, check /.git/hooks/ and /.git/config/, trim trailing dots/spaces on .env, and block sensitive dotfiles (.ssh/.bashrc/.zshrc/etc.) in switch candidate (#1512/#1652).",
     );
   }
   return violations;
@@ -291,6 +454,36 @@ function verifyTeamBotUnicodeAndSharedTreeNulLocks(
       return hasCf && hasMongolian;
     });
   }
+  const quoteFn = readGoFnBlock(leakUnicodeGo, "quoteWordWithFormatInfix");
+  const liveQuote = quoteFn ? stripDeadFalseBranches(quoteFn) : "";
+  const quoteInfixOk =
+    Boolean(liveQuote) &&
+    /\bfor\s+[^\n]*\brange\s+word\b/.test(liveQuote) &&
+    /\\p\{Cf\}\\x\{180e\}/.test(liveQuote) &&
+    /\bregexp\.QuoteMeta\s*\(/.test(liveQuote);
+
+  const decodeFn = readGoFnBlock(
+    leakUnicodeGo,
+    "decodeSpaceAndFormatHTMLEntities",
+  );
+  const decodeMapFn = readGoFnBlock(
+    leakUnicodeGo,
+    "decodeSpaceAndFormatHTMLEntitiesWithMap",
+  );
+  const liveDecode = decodeFn ? stripDeadFalseBranches(decodeFn) : "";
+  const liveDecodeMap = decodeMapFn ? stripDeadFalseBranches(decodeMapFn) : "";
+  const decodeBodiesOk =
+    Boolean(liveDecode) &&
+    /\bconsumeHTMLSpaceOrFormatEntity\s*\(/.test(liveDecode) &&
+    /\bhtml\.UnescapeString\s*\(/.test(liveDecode) &&
+    /\breturn\s+[A-Za-z_]\w*\.String\s*\(\s*\)\s*,\s*true\b/.test(liveDecode) &&
+    Boolean(liveDecodeMap) &&
+    /\bconsumeHTMLSpaceOrFormatEntity\s*\(/.test(liveDecodeMap) &&
+    /\bhtml\.UnescapeString\s*\(/.test(liveDecodeMap) &&
+    /\breturn\s+[A-Za-z_]\w*\.String\s*\(\s*\)\s*,\s*origStart\s*,\s*origEnd\s*,\s*true\b/.test(
+      liveDecodeMap,
+    );
+
   const liveLeakGuard = stripDeadFalseBranches(leakGuardGo);
   const requiredUnicodeCallers = [
     "decodeSpaceAndFormatHTMLEntities",
@@ -301,9 +494,30 @@ function verifyTeamBotUnicodeAndSharedTreeNulLocks(
   const allCallersLive = requiredUnicodeCallers.every((name) =>
     goCallsHelperAndUsesResult(liveLeakGuard, name),
   );
-  if (!invisibleCheckOk || !allCallersLive) {
+  const postRedactionCfRecheckOk = hasLiveGoIf(
+    liveLeakGuard,
+    (cond) => /\brawMatched\b/.test(cond) && /\bneedSanitized\b/.test(cond),
+    (body) => {
+      const liveB = stripDeadFalseBranches(body);
+      return (
+        /\bdecodeSpaceAndFormatHTMLEntities\s*\(\s*sanitized\s*\)/.test(
+          liveB,
+        ) &&
+        /\bstripInvisibleFormatChars\s*\(/.test(liveB) &&
+        /\breplaceInvisibleFormatCharsWithSpace\s*\(/.test(liveB) &&
+        /\bviews\s*=\s*append\s*\(\s*views\s*,/.test(liveB)
+      );
+    },
+  );
+  if (
+    !invisibleCheckOk ||
+    !quoteInfixOk ||
+    !decodeBodiesOk ||
+    !allCallersLive ||
+    !postRedactionCfRecheckOk
+  ) {
     violations.push(
-      "teambot leak_guard must keep isInvisibleFormatChar checking unicode.Cf + U+180E and actively invoke/consume decodeSpaceAndFormatHTMLEntities, stripInvisibleFormatChars, quoteWordWithFormatInfix, and decodeSpaceAndFormatHTMLEntitiesWithMap (#1491).",
+      "teambot leak_guard must keep non-empty isInvisibleFormatChar/quoteWordWithFormatInfix/decodeSpaceAndFormatHTMLEntities(*WithMap) implementations and retain the post-redaction Cf second-pass recheck on sanitized text (#1491/#1652).",
     );
   }
 
@@ -320,30 +534,35 @@ function verifyTeamBotUnicodeAndSharedTreeNulLocks(
       name: "GetSharedTree",
       requiredIds: ["accountID", "tenantID"],
       needsParent: false,
+      extraRe: null,
       dbRe: /\bs\.pool\.Query\s*\(/,
     },
     {
       name: "CreateSharedFolder",
       requiredIds: ["input.AccountID", "input.TenantID"],
       needsParent: true,
+      extraRe: /^!\s*validFolderName\s*\(\s*input\.Name\s*\)$/,
       dbRe: /\bs\.pool\.BeginTx\s*\(/,
     },
     {
       name: "UpdateSharedFolder",
       requiredIds: ["input.AccountID", "input.TenantID", "input.FolderID"],
       needsParent: true,
+      extraRe: /^!\s*folderUpdateNameValid\s*\(\s*input\.Name\s*\)$/,
       dbRe: /\bs\.pool\.BeginTx\s*\(/,
     },
     {
       name: "DeleteSharedFolder",
       requiredIds: ["input.AccountID", "input.TenantID", "input.FolderID"],
       needsParent: false,
+      extraRe: null,
       dbRe: /\bs\.pool\.BeginTx\s*\(/,
     },
     {
       name: "MoveSharedDocument",
       requiredIds: ["input.AccountID", "input.TenantID", "input.DocumentID"],
       needsParent: true,
+      extraRe: null,
       dbRe: /\bs\.pool\.BeginTx\s*\(/,
     },
   ];
@@ -361,12 +580,18 @@ function verifyTeamBotUnicodeAndSharedTreeNulLocks(
       preDb,
       (cond) =>
         spec.requiredIds.every((idExpr) =>
-          new RegExp(
-            `\\binvalidDocumentText\\s*\\(\\s*${escapeRegex(idExpr)}\\s*\\)`,
-          ).test(cond),
+          hasTopLevelDisjunct(cond, (d) =>
+            new RegExp(
+              `^invalidDocumentText\\s*\\(\\s*${escapeRegex(idExpr)}\\s*\\)$`,
+            ).test(d),
+          ),
         ) &&
         (!spec.needsParent ||
-          /\binvalidOptionalParentID\s*\(\s*input\.ParentID\s*\)/.test(cond)),
+          hasTopLevelDisjunct(cond, (d) =>
+            /^invalidOptionalParentID\s*\(\s*input\.ParentID\s*\)$/.test(d),
+          )) &&
+        (!spec.extraRe ||
+          hasTopLevelDisjunct(cond, (d) => spec.extraRe.test(d))),
       (body) => /\breturn\b[^\n]*\bErrInvalidInput\b/.test(body),
     );
     if (!guardsInvalid) badMethods.push(spec.name);
@@ -425,6 +650,31 @@ function verifyDaemonAutoReviewAndVaultLocks(
       liveFileTarget,
     );
 
+  const shellCmdFn = readGoFnBlock(
+    autoReviewGo,
+    "autoReviewShellCommandAllowed",
+  );
+  const liveShellCmd = shellCmdFn ? stripDeadFalseBranches(shellCmdFn) : "";
+  const shellCwdConfined =
+    Boolean(liveShellCmd) &&
+    hasLiveGoIf(
+      liveShellCmd,
+      (cond) => /\bcwd\s*!=\s*""/.test(cond),
+      (body) => {
+        const liveB = stripDeadFalseBranches(body);
+        return (
+          hasLiveGoIf(
+            liveB,
+            (c) =>
+              /!\s*autoReviewPathConfined\s*\(\s*cwd\s*,\s*workspace\s*\)/.test(
+                c,
+              ),
+            (b) => /\breturn\s+false\b/.test(stripDeadFalseBranches(b)),
+          ) && /\bworkspace\s*=\s*cwd\b/.test(liveB)
+        );
+      },
+    );
+
   const shellStepFn = readGoFnBlock(autoReviewGo, "autoReviewShellStepAllowed");
   const liveShellStep = shellStepFn ? stripDeadFalseBranches(shellStepFn) : "";
   let shellStepOk = false;
@@ -442,25 +692,24 @@ function verifyDaemonAutoReviewAndVaultLocks(
             /\bdefault\b/.test(c.header) &&
             /\breturn\s+false\b/.test(stripDeadFalseBranches(c.body)),
         );
+        const strictReadOnlyExes = new Set([
+          "pwd",
+          "ls",
+          "cat",
+          "head",
+          "tail",
+          "wc",
+        ]);
         const allowedHeaders = clauses
           .filter((c) => !/\bdefault\b/.test(c.header))
           .map((c) => c.header)
           .join("\n");
-        const forbiddenExes = [
-          "npm",
-          "pnpm",
-          "yarn",
-          "go",
-          "make",
-          "sh",
-          "bash",
-          "python",
-          "node",
-        ];
-        const noExecRunners = forbiddenExes.every(
-          (exe) =>
-            !new RegExp(goStringLiteralPattern(exe)).test(allowedHeaders),
+        const listedExes = [...allowedHeaders.matchAll(/"([^"]+)"/g)].map(
+          (m) => m[1],
         );
+        const onlyReadOnlyExes =
+          listedExes.length > 0 &&
+          listedExes.every((exe) => strictReadOnlyExes.has(exe));
         const checksOperands = hasLiveGoIf(
           liveShellStep.slice(swMatch.index + swBody.length),
           (cond) =>
@@ -469,17 +718,17 @@ function verifyDaemonAutoReviewAndVaultLocks(
             ),
           (body) => /\breturn\s+false\b/.test(body),
         );
-        shellStepOk = defaultFailsClosed && noExecRunners && checksOperands;
+        shellStepOk = defaultFailsClosed && onlyReadOnlyExes && checksOperands;
       }
     }
   }
-  if (!confinedOk || !fileTargetOk || !shellStepOk) {
+  if (!confinedOk || !fileTargetOk || !shellCwdConfined || !shellStepOk) {
     violations.push(
-      "local-daemon permission/autoreview_lingerx.go must keep lexical+resolved autoReviewPathConfined, ordinaryWorkspacePath check in autoReviewFileTargetAllowed, and read-only fail-closed autoReviewShellStepAllowed with per-operand confinement (#1610/#1510).",
+      "local-daemon permission/autoreview_lingerx.go must keep lexical+resolved autoReviewPathConfined, ordinaryWorkspacePath check, cwd confinement in autoReviewShellCommandAllowed, and strict read-only allowlist (pwd/ls/cat/head/tail/wc only) in autoReviewShellStepAllowed (#1610/#1510/#1652).",
     );
   }
 
-  // 2. #1544: ScrubString -> scrubEncodedEchoes (numeric HTML + double URL decoding)
+  // 2. #1544: ScrubString -> scrubEncodedEchoes (multi-pass numeric HTML + double URL decoding)
   const scrubFn = readGoFnBlock(memoryGo, "ScrubString");
   const echoFn = readGoFnBlock(memoryGo, "scrubEncodedEchoes");
   const liveScrub = scrubFn ? stripDeadFalseBranches(scrubFn) : "";
@@ -493,30 +742,40 @@ function verifyDaemonAutoReviewAndVaultLocks(
       liveScrub,
     ) &&
     /\breturn\s+out\s*\}\s*$/.test(liveScrub);
+  const rangePassMatch = /\bfor\s+range\s+(\d+)\s*\{/.exec(liveEcho);
+  const loopPassMatch = /\bfor\s+\w+\s*:=\s*0\s*;\s*\w+\s*<\s*(\d+)\s*;/.exec(
+    liveEcho,
+  );
+  const multiPassCount = Number(
+    rangePassMatch?.[1] ?? loopPassMatch?.[1] ?? "0",
+  );
   const echoDecodesBoth =
     Boolean(liveEcho) &&
+    multiPassCount >= 2 &&
     /\bhtml\.UnescapeString\s*\(/.test(liveEcho) &&
     /\burl\.QueryUnescape\s*\(/.test(liveEcho) &&
     /\bRedactedPlaceholder\b/.test(liveEcho);
   if (!scrubCallsEcho || !echoDecodesBoth) {
     violations.push(
-      "credentialvault/memory.go ScrubString must invoke scrubEncodedEchoes for both encodedEcho and encodedQueryEcho, decoding HTML entities and URL escapes back to original spans (#1544).",
+      "credentialvault/memory.go ScrubString must invoke multi-pass (>=2) scrubEncodedEchoes for both encodedEcho and encodedQueryEcho, decoding HTML entities and URL escapes back to original spans (#1544/#1652).",
     );
   }
 
-  // 3. #1543: extractStructuredPageSection selects the LAST unfenced ### Page (resetting section = section[:0])
+  // 3. #1543: extractStructuredPageSection selects the LAST unfenced ### Page (resetting section = section[:0], NO early break)
   const extractFn = readGoFnBlock(evidenceGo, "extractStructuredPageSection");
   const liveExtract = extractFn ? stripDeadFalseBranches(extractFn) : "";
   const inFenceIdx = liveExtract.search(/\bif\s+inFence\s*\{\s*continue\s*\}/);
   const pageHeaderIdx = liveExtract.search(
     new RegExp(goStringLiteralPattern("### Page")),
   );
+  const afterInFence = inFenceIdx >= 0 ? liveExtract.slice(inFenceIdx) : "";
   const lastUnfencedWins =
     Boolean(liveExtract) &&
     inFenceIdx >= 0 &&
     pageHeaderIdx > inFenceIdx &&
+    !/\bbreak\b/.test(afterInFence) &&
     hasLiveGoIf(
-      liveExtract.slice(inFenceIdx),
+      afterInFence,
       (cond) => new RegExp(goStringLiteralPattern("### Page")).test(cond),
       (body) =>
         /\bsection\s*=\s*(?:section\s*\[\s*:\s*0\s*\]|nil\b)/.test(body) &&
@@ -524,19 +783,32 @@ function verifyDaemonAutoReviewAndVaultLocks(
     );
   if (!lastUnfencedWins) {
     violations.push(
-      'localtools/evidence.go extractStructuredPageSection must reset section = section[:0] on each unfenced "### Page" heading so Playwright\'s final authoritative metadata wins (#1543).',
+      'localtools/evidence.go extractStructuredPageSection must reset section = section[:0] on each unfenced "### Page" heading without breaking early so Playwright\'s final authoritative metadata wins (#1543/#1652).',
     );
   }
 
-  // 4. #1543 & #1544: sameVaultOrigin on all 3 fill paths + ExecuteSecureFormFill screenshot guards before injection
+  // 4. #1543 & #1544: sameVaultOrigin (live.User != nil + MatchDomain + returned MatchExpectedPageURL) on all 3 fill paths + screenshot guards
   const sameOriginFn = readGoFnBlock(credVaultGo, "sameVaultOrigin");
   const liveSameOrigin = sameOriginFn
     ? stripDeadFalseBranches(sameOriginFn)
     : "";
   const sameOriginBodyOk =
     Boolean(liveSameOrigin) &&
-    /\bMatchDomain\s*\(\s*evalURL\b/.test(liveSameOrigin) &&
-    /\bMatchExpectedPageURL\s*\(\s*evalURL\b/.test(liveSameOrigin);
+    hasLiveGoIf(
+      liveSameOrigin,
+      (cond) =>
+        hasTopLevelDisjunct(cond, (d) => /^err\s*!=\s*nil$/.test(d)) &&
+        hasTopLevelDisjunct(cond, (d) => /^live\.User\s*!=\s*nil$/.test(d)) &&
+        hasTopLevelDisjunct(cond, (d) =>
+          /^!\s*(?:credentialvault\.)?MatchDomain\s*\(\s*evalURL\s*,\s*live\.Hostname\s*\(\s*\)\s*\)$/.test(
+            d,
+          ),
+        ),
+      (body) => /\breturn\s+false\b/.test(stripDeadFalseBranches(body)),
+    ) &&
+    /\breturn\s+(?:credentialvault\.)?MatchExpectedPageURL\s*\(\s*evalURL\s*,[^\n]*\)\s*==\s*nil\b/.test(
+      liveSameOrigin,
+    );
 
   const missingOriginPaths = [];
   for (const fnName of [
@@ -558,9 +830,29 @@ function verifyDaemonAutoReviewAndVaultLocks(
   }
   if (!sameOriginBodyOk || missingOriginPaths.length > 0) {
     violations.push(
-      `localtools/credential_vault.go must enforce sameVaultOrigin(liveURL, evalURL) across all 3 fill paths (missing: ${missingOriginPaths.join(", ") || "sameVaultOrigin"}) (#1543).`,
+      `localtools/credential_vault.go must keep live.User != nil + MatchDomain + returned MatchExpectedPageURL == nil in sameVaultOrigin and enforce it across all 3 fill paths (missing: ${missingOriginPaths.join(", ") || "sameVaultOrigin"}) (#1543/#1652).`,
     );
   }
+
+  const suppressFn = readGoFnBlock(credVaultGo, "isVaultScreenshotSuppressed");
+  const liveSuppress = suppressFn ? stripDeadFalseBranches(suppressFn) : "";
+  const suppressChecksAll =
+    Boolean(liveSuppress) &&
+    hasLiveGoIf(
+      liveSuppress,
+      (c) => /\bvaultFillInFlight\.Load\s*\(\s*\)\s*>\s*0/.test(c),
+      (b) => /\breturn\s+true\b/.test(stripDeadFalseBranches(b)),
+    ) &&
+    hasLiveGoIf(
+      liveSuppress,
+      (c) => /\bvaultInjectionInFlight\.Load\s*\(\s*\)\s*>\s*0/.test(c),
+      (b) => /\breturn\s+true\b/.test(stripDeadFalseBranches(b)),
+    ) &&
+    hasLiveGoIf(
+      liveSuppress,
+      (c) => /\bpooledVaultGuards\.Load\s*\(/.test(c),
+      (b) => /\breturn\s+true\b/.test(stripDeadFalseBranches(b)),
+    );
 
   const execFillFn = readGoFnBlock(credVaultGo, "ExecuteSecureFormFill");
   const liveExecFill = execFillFn
@@ -614,9 +906,9 @@ function verifyDaemonAutoReviewAndVaultLocks(
     }
     secureFormScreenshotGuarded = injectIdx > 0 && armsOp && armsPooled;
   }
-  if (!secureFormScreenshotGuarded) {
+  if (!secureFormScreenshotGuarded || !suppressChecksAll) {
     violations.push(
-      "localtools/credential_vault.go ExecuteSecureFormFill must arm both op.recordVaultSecretFilled(liveURL) and m.guardPooledVaultFill(client.agentID) before dispatching secure form browser injection (#1544).",
+      "localtools/credential_vault.go ExecuteSecureFormFill must arm both op.recordVaultSecretFilled(liveURL) and m.guardPooledVaultFill(client.agentID) before injection, and isVaultScreenshotSuppressed must check vaultFillInFlight, vaultInjectionInFlight, and pooledVaultGuards (#1544/#1652).",
     );
   }
 
@@ -645,19 +937,27 @@ function hasLiveTsIf(liveCode, condPred, bodyPred) {
   return false;
 }
 
-function tsFnHasNonNullFilter(fileSrc, fnName, targetRe) {
+function tsFnFiltersAndReturnsItems(fileSrc, fnName) {
   const fn = extractTsFnG54(fileSrc, fnName);
   if (!fn) return false;
   const liveFn = stripDeadFalseBranches(fn);
-  const m = targetRe.exec(liveFn);
-  if (!m) return false;
-  return hasRealNonNullFilterCall(liveFn, m.index + m[0].length - 1, fileSrc);
+  const bindMatch = /\bconst\s+(\w+)\s*=\s*rawItems\.filter\s*\(/.exec(liveFn);
+  if (!bindMatch) return false;
+  const itemsVar = escapeRegex(bindMatch[1]);
+  const openIdx = bindMatch.index + bindMatch[0].length - 1;
+  if (!hasRealNonNullFilterCall(liveFn, openIdx, fileSrc)) return false;
+  const afterBind = liveFn.slice(openIdx);
+  // Require the filtered variable to be returned in `{ ...obj, items }` with no trailing spread overwrite (#1652 G54-8C).
+  const objRe = new RegExp(
+    `\\{\\s*\\.\\.\\.\\w+\\s*,\\s*(?:items\\s*:\\s*${itemsVar}|${itemsVar})\\s*,?\\s*\\}`,
+  );
+  return objRe.test(afterBind);
 }
 
 function verifyWebRound39NullLocks(loaded) {
   const violations = [];
 
-  // 1. #1607: xterm-attach-session guards JSON.parse(event.data) against null, non-object, and array
+  // 1. #1607: xterm-attach-session guards JSON.parse(event.data) via top-level || disjuncts (#1652 G54-8B)
   const liveXterm = stripDeadFalseBranches(loaded.xtermSession);
   const parseMatch = /\b(\w+)\s*=\s*JSON\.parse\s*\(\s*event\.data\s*\)/.exec(
     liveXterm,
@@ -674,19 +974,23 @@ function verifyWebRound39NullLocks(loaded) {
     xtermGuarded = hasLiveTsIf(
       guardWindow,
       (cond) =>
-        new RegExp(`!\\s*${v}\\b`).test(cond) &&
-        new RegExp(`typeof\\s+${v}\\s*!==?\\s*["']object["']`).test(cond) &&
-        new RegExp(`Array\\.isArray\\s*\\(\\s*${v}\\s*\\)`).test(cond),
+        hasTopLevelDisjunct(cond, (d) => new RegExp(`^!\\s*${v}$`).test(d)) &&
+        hasTopLevelDisjunct(cond, (d) =>
+          new RegExp(`^typeof\\s+${v}\\s*!==?\\s*["']object["']$`).test(d),
+        ) &&
+        hasTopLevelDisjunct(cond, (d) =>
+          new RegExp(`^Array\\.isArray\\s*\\(\\s*${v}\\s*\\)$`).test(d),
+        ),
       (body) => /\breturn\b/.test(body),
     );
   }
   if (!xtermGuarded) {
     violations.push(
-      "herdr-core/xterm-attach-session.ts must reject null, non-object, and array JSON.parse(event.data) frames with early return before dispatching message types (#1607).",
+      "herdr-core/xterm-attach-session.ts must reject null, non-object, and array JSON.parse(event.data) frames via top-level || disjuncts with early return before dispatching message types (#1607/#1652).",
     );
   }
 
-  // 2. #1607/#1608: herdr-core-events normalizers reject non-record values (with verified isRecord import)
+  // 2. #1607/#1608: herdr-core-events normalizers, status-pill.tsx, and launch-terminal-dialog.tsx
   const hasImportedIsRecord =
     /\bimport\s+[^;]*\bisRecord\b[^;]*from\s+["']@linger\/service-kit["']/.test(
       loaded.herdrEvents,
@@ -705,48 +1009,129 @@ function verifyWebRound39NullLocks(loaded) {
         liveFn,
         (cond) =>
           (hasImportedIsRecord &&
-            /!\s*isRecord\s*\(\s*value\s*\)/.test(cond)) ||
-          (/!\s*value\b/.test(cond) &&
-            /typeof\s+value\s*!==?\s*["']object["']/.test(cond)),
+            hasTopLevelDisjunct(cond, (d) =>
+              /^!\s*isRecord\s*\(\s*value\s*\)$/.test(d),
+            )) ||
+          (hasTopLevelDisjunct(cond, (d) => /^!\s*value$/.test(d)) &&
+            hasTopLevelDisjunct(cond, (d) =>
+              /^typeof\s+value\s*!==?\s*["']object["']$/.test(d),
+            )),
         (body) => /\breturn\s+null\b/.test(body),
       );
     if (!guarded) missingNormalizers.push(fnName);
   }
-  if (missingNormalizers.length > 0) {
+
+  const trimFn = extractTsFnG54(loaded.statusPill, "trimOptionalString");
+  const pillFn = extractTsFnG54(loaded.statusPill, "HerdrCoreStatusPill");
+  const liveTrim = trimFn ? stripDeadFalseBranches(trimFn) : "";
+  const livePill = pillFn ? stripDeadFalseBranches(pillFn) : "";
+  const statusPillOk =
+    Boolean(liveTrim) &&
+    hasLiveTsIf(
+      liveTrim,
+      (c) => /typeof\s+value\s*!==?\s*["']string["']/.test(c),
+      (b) => /\breturn\s+undefined\b/.test(b),
+    ) &&
+    Boolean(livePill) &&
+    /\btrimOptionalString\s*\(\s*terminal\.status\?\.msg\s*\)/.test(livePill) &&
+    /\btypeof\s+rawProgress\s*===?\s*["']number["']\s*&&\s*Number\.isFinite\s*\(\s*rawProgress\s*\)/.test(
+      livePill,
+    );
+
+  const fmtCmdFn = extractTsFnG54(loaded.launchDialog, "formatTemplateCommand");
+  const liveFmtCmd = fmtCmdFn ? stripDeadFalseBranches(fmtCmdFn) : "";
+  const liveDialog = stripDeadFalseBranches(loaded.launchDialog);
+  const tplFilter = /\btemplates\.filter\s*\(/.exec(liveDialog);
+  const machFilter = /\bmachines\.filter\s*\(/.exec(liveDialog);
+  const launchDialogOk =
+    Boolean(liveFmtCmd) &&
+    /\btypeof\s+command\s*===?\s*["']string["']/.test(liveFmtCmd) &&
+    /\bArray\.isArray\s*\(\s*command\s*\)/.test(liveFmtCmd) &&
+    Boolean(tplFilter) &&
+    hasRealNonNullFilterCall(
+      liveDialog,
+      tplFilter.index + tplFilter[0].length - 1,
+      loaded.launchDialog,
+    ) &&
+    Boolean(machFilter) &&
+    hasRealNonNullFilterCall(
+      liveDialog,
+      machFilter.index + machFilter[0].length - 1,
+      loaded.launchDialog,
+    );
+
+  if (missingNormalizers.length > 0 || !statusPillOk || !launchDialogOk) {
     violations.push(
-      `herdr-core/herdr-core-events.ts must guard non-record payloads in ${missingNormalizers.join(", ")} (#1607/#1608).`,
+      `herdr-core-events.ts (${missingNormalizers.join(", ") || "ok"}), status-pill.tsx, and launch-terminal-dialog.tsx must guard non-record/non-string payloads (#1607/#1608/#1652).`,
     );
   }
 
-  // 3. #1606: rooms/bootstrap-queries filters null entries in tenants, rooms, and members
+  // 3. #1606: rooms/bootstrap-queries (all 4 functions including requireTenantAgentPageScope) & webhooks-management-section.tsx
   const missingRoomFilters = [];
   for (const fnName of [
     "teamHubTenantsQueryOptions",
     "tenantRoomsQueryOptions",
     "requireMemberPageScope",
+    "requireTenantAgentPageScope",
   ]) {
-    if (
-      !tsFnHasNonNullFilter(
-        loaded.bootstrapQueries,
-        fnName,
-        /\brawItems\.filter\s*\(/,
-      )
-    ) {
+    if (!tsFnFiltersAndReturnsItems(loaded.bootstrapQueries, fnName)) {
       missingRoomFilters.push(fnName);
     }
   }
-  if (missingRoomFilters.length > 0) {
+  const liveWebhooks = stripDeadFalseBranches(loaded.webhooksSection);
+  const webhookFiltersOk = [
+    /\btenantsQuery\.data\.items\.filter\s*\(/,
+    /\broomsQuery\.data\??\.items\s*:\s*\[\]\s*\)\s*\.filter\s*\(/,
+    /\bagentsQuery\.data\??\.items\s*:\s*\[\]\s*\)\s*\.filter\s*\(/,
+    /\bcurrent\.items\.filter\s*\(/,
+  ].every((re) => {
+    const m = re.exec(liveWebhooks);
+    return (
+      Boolean(m) &&
+      hasRealNonNullFilterCall(
+        liveWebhooks,
+        m.index + m[0].length - 1,
+        loaded.webhooksSection,
+      )
+    );
+  });
+  if (missingRoomFilters.length > 0 || !webhookFiltersOk) {
     violations.push(
-      `rooms/bootstrap-queries.ts must apply verified non-null item filtering in ${missingRoomFilters.join(", ")} (#1606).`,
+      `rooms/bootstrap-queries.ts (failed: ${missingRoomFilters.join(", ") || "none"}) and webhooks-management-section.tsx must apply and return verified non-null filtered items (#1606/#1652).`,
     );
   }
 
-  // 4. #1402: live-studio filters null timelapse.events and current.agents
-  const timelapseOk = tsFnHasNonNullFilter(
+  // 4. #1402: live-studio filters null timelapse.events (with no trailing ...source overwrite!) and current.agents
+  const tlFn = extractTsFnG54(
     loaded.liveStudioQueries,
     "normalizeLiveStudioTimelapse",
-    /\bsource\.events\.filter\s*\(/,
   );
+  const liveTl = tlFn ? stripDeadFalseBranches(tlFn) : "";
+  let timelapseOk = false;
+  if (liveTl) {
+    const retObjMatch = /\breturn\s*\{/.exec(liveTl);
+    const retObj = retObjMatch
+      ? readBalancedBraces(
+          liveTl,
+          retObjMatch.index + retObjMatch[0].length - 1,
+        )
+      : "";
+    const evFilterMatch = retObj
+      ? /\bsource\.events\.filter\s*\(/.exec(retObj)
+      : null;
+    const eventsKeyIdx = retObj ? retObj.search(/\bevents\s*:/) : -1;
+    const trailingSpreadOverwritesEvents =
+      eventsKeyIdx >= 0 &&
+      /\.\.\.\s*\(?\s*source\b/.test(retObj.slice(eventsKeyIdx));
+    timelapseOk =
+      Boolean(evFilterMatch) &&
+      !trailingSpreadOverwritesEvents &&
+      hasRealNonNullFilterCall(
+        retObj,
+        evFilterMatch.index + evFilterMatch[0].length - 1,
+        loaded.liveStudioQueries,
+      );
+  }
   const liveDrawer = stripDeadFalseBranches(loaded.approvalDrawer);
   const rawAgentsMap = /\bcurrent\.agents\s*\.map\s*\(/.test(liveDrawer);
   const agentsFilterMatch = /\bcurrent\.agents\s*\.filter\s*\(/.exec(
@@ -762,7 +1147,7 @@ function verifyWebRound39NullLocks(loaded) {
     );
   if (!timelapseOk || !drawerAgentsOk) {
     violations.push(
-      "live-studio/queries.ts (normalizeLiveStudioTimelapse) and studio-approval-drawer.tsx (current.agents) must apply verified non-null filters (#1402).",
+      "live-studio/queries.ts (normalizeLiveStudioTimelapse, with no trailing ...source overwrite) and studio-approval-drawer.tsx (current.agents) must apply verified non-null filters (#1402/#1652).",
     );
   }
 
@@ -797,7 +1182,11 @@ export function checkRound39SecurityAndNullBoundaryLock(
       "apps/computer/local-daemon/internal/linger/localtools/evidence.go",
     xtermSession: "apps/web/src/features/herdr-core/xterm-attach-session.ts",
     herdrEvents: "apps/web/src/features/herdr-core/herdr-core-events.ts",
+    statusPill: "apps/web/src/features/herdr-core/status-pill.tsx",
+    launchDialog: "apps/web/src/features/herdr-core/launch-terminal-dialog.tsx",
     bootstrapQueries: "apps/web/src/features/rooms/bootstrap-queries.ts",
+    webhooksSection:
+      "apps/web/src/features/webhooks/webhooks-management-section.tsx",
     liveStudioQueries: "apps/web/src/features/live-studio/queries.ts",
     approvalDrawer:
       "apps/web/src/features/live-studio/studio-approval-drawer.tsx",

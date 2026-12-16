@@ -294,8 +294,8 @@ func TestReplayRetainedEventsDowngradesFailureDetailForOlderServiceAndRetainsFor
 	if _, err := d.ledger.Begin(t.Context(), operationIdentity(execCmd)); err != nil {
 		t.Fatal(err)
 	}
-	_, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	_, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
 	d.activeOperations[execCmd.OperationID] = &activeOperation{identity: operationIdentity(execCmd), cancel: cancel}
 	d.operationStream = streamA
 	d.finishOperation(t.Context(), execCmd, provider.OperationSpec{
@@ -440,8 +440,8 @@ func TestLedgerRetainsCanonicalFailureWhenRecordedDisconnectedOrOnOlderConnectio
 	if _, err := d.ledger.Begin(t.Context(), operationIdentity(disconnectedExecCmd)); err != nil {
 		t.Fatal(err)
 	}
-	_, cancelDisconnected := context.WithCancel(t.Context())
-	defer cancelDisconnected()
+	_, cancelDisconnected := context.WithCancelCause(t.Context())
+	defer cancelDisconnected(nil)
 	d.activeOperations[disconnectedExecCmd.OperationID] = &activeOperation{
 		identity: operationIdentity(disconnectedExecCmd),
 		cancel:   cancelDisconnected,
@@ -468,8 +468,8 @@ func TestLedgerRetainsCanonicalFailureWhenRecordedDisconnectedOrOnOlderConnectio
 	if _, err := d.ledger.Begin(t.Context(), operationIdentity(oldExecCmd)); err != nil {
 		t.Fatal(err)
 	}
-	_, cancelOld := context.WithCancel(t.Context())
-	defer cancelOld()
+	_, cancelOld := context.WithCancelCause(t.Context())
+	defer cancelOld(nil)
 	d.activeOperations[oldExecCmd.OperationID] = &activeOperation{
 		identity: operationIdentity(oldExecCmd),
 		cancel:   cancelOld,

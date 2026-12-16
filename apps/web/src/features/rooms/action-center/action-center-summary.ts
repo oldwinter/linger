@@ -66,6 +66,17 @@ export interface ActionCenterSummary {
   waitingCount: number;
 }
 
+export function isRoomArchivedOrInactiveDirectPeer(
+  room: TeamHubRoomListItem | undefined,
+): boolean {
+  if (!room) return false;
+  return Boolean(
+    room.archived_at ||
+    room.direct_peer_archived ||
+    (room.kind === "direct" && room.direct_peer_active === false),
+  );
+}
+
 /**
  * Picks the first non-empty Action Center tab in priority order so opening the
  * drawer without an explicit target never lands on an empty tab while active
@@ -174,11 +185,11 @@ export function computeActionCenterSummary({
 
   const archivedRoomIds = new Set<string>();
   for (const room of rooms) {
-    if (room.archived_at) archivedRoomIds.add(room.id);
+    if (isRoomArchivedOrInactiveDirectPeer(room)) archivedRoomIds.add(room.id);
   }
   const activeRooms = rooms.filter(
     (room) =>
-      !room.archived_at &&
+      !isRoomArchivedOrInactiveDirectPeer(room) &&
       !(room.parent_room_id && archivedRoomIds.has(room.parent_room_id)),
   );
   const runningSet = new Set(runningRoomIds);

@@ -119,9 +119,10 @@ func NewDaemonPrecheckRunner(cfg DaemonPrecheckConfig) PrecheckRunner {
 		normalized, err := normalizePrecheckCommand(routine.PrecheckCommand)
 		if err != nil || normalized == nil {
 			return PrecheckResult{
-				Passed:   false,
-				ExitCode: -1,
-				Detail:   "precheck command is invalid",
+				Passed:           false,
+				ExitCode:         -1,
+				RejectedByPolicy: true,
+				Detail:           "use a read-only command with single-quoted arguments",
 			}, nil
 		}
 		if routine.MentionActorID == nil || strings.TrimSpace(*routine.MentionActorID) == "" {
@@ -290,9 +291,10 @@ func NewDaemonPrecheckRunner(cfg DaemonPrecheckConfig) PrecheckRunner {
 				detail = sanitizePrecheckDetail([]byte(detail), false)
 			}
 			return PrecheckResult{
-				Passed:   false,
-				ExitCode: decoded.ExitCode,
-				Detail:   detail,
+				Passed:           false,
+				ExitCode:         decoded.ExitCode,
+				Detail:           detail,
+				RejectedByPolicy: decoded.RejectedByPolicy,
 			}, nil
 		}
 

@@ -27,7 +27,6 @@ import (
 
 const (
 	antigravityModelInvokeMaxBuffer = modelSessionMaxBuffer
-	antigravityModelMaxLineBytes    = 4 << 20
 	antigravityModelPartialBytes    = modelSessionPartialBytes
 	antigravityModelBlankRun        = modelSessionBlankRun
 )
@@ -305,41 +304,6 @@ func antigravityLooksLikeAuthPrompt(text string) bool {
 		strings.Contains(lower, "accounts.google.com/o/oauth2/auth")
 }
 
-// readAntigravityStreamLine reads one NDJSON line up to limit bytes. When a
-// line exceeds limit, it drains the remainder of the line and returns
-// oversized=true without error.
-func readAntigravityStreamLine(reader *bufio.Reader, limit int) (line []byte, oversized bool, err error) {
-	for {
-		chunk, readErr := reader.ReadSlice('\n')
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			if !oversized {
-				if len(line)+len(chunk) > limit {
-					oversized = true
-					line = line[:0]
-				} else {
-					line = append(line, chunk...)
-				}
-			}
-			continue
-		}
-		if !oversized {
-			if len(line)+len(chunk) > limit {
-				oversized = true
-				line = line[:0]
-			} else {
-				line = append(line, chunk...)
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) && (len(line) > 0 || oversized) {
-				return bytes.TrimRight(line, "\r\n"), oversized, nil
-			}
-			return bytes.TrimRight(line, "\r\n"), oversized, readErr
-		}
-		return bytes.TrimRight(line, "\r\n"), oversized, nil
-	}
-}
-
 var antigravityPrintResidents = newResidentTable[*antigravityPrintProcess]("antigravity_print")
 
 type antigravityPrintProcess struct {
@@ -563,6 +527,7 @@ type antigravityTurnStream struct {
 
 func readAntigravityTurnStream(
 	reader *bufio.Reader,
+	logger *slog.Logger,
 	maxOutputChars int,
 	stopOnResult bool,
 	onDelta func(string),
@@ -573,8 +538,9 @@ func readAntigravityTurnStream(
 		tracker = newOutputLimitTracker(antigravityModelInvokeMaxBuffer, maxOutputChars, antigravityModelBlankRun)
 	)
 	for {
-		line, oversized, readErr := readAntigravityStreamLine(reader, antigravityModelMaxLineBytes)
+		line, oversized, readErr := readModelStreamLine(reader, modelStreamMaxLineBytes)
 		if oversized {
+			logger.Warn("antigravity.output_limited", "stage", "frame", "max_bytes", modelStreamMaxLineBytes)
 			out.overflowed = true
 			onOverflow()
 			break
@@ -593,7 +559,10 @@ func readAntigravityTurnStream(
 							out.stepUsage = out.stepUsage.add(*ev.StepUpdate.Usage)
 						}
 						if delta := ev.StepUpdate.TextDelta; delta != "" {
+							size := tracker.buf.Len() + len(delta)
 							if tracker.observe(delta) {
+								logger.Warn("antigravity.output_limited", "stage", "stream", "bytes", size, "chars", tracker.runes,
+									"max_output_chars", maxOutputChars, "blank_limit_reached", tracker.blankStop)
 								out.overflowed = true
 								onOverflow()
 							} else if onDelta != nil {
@@ -614,6 +583,15 @@ func readAntigravityTurnStream(
 	}
 	out.streamed = tracker.text()
 	return out
+}
+
+func antigravityResultTooLarge(logger *slog.Logger, output string, maxChars int) bool {
+	if len(output) <= antigravityModelInvokeMaxBuffer && (maxChars <= 0 || utf8.RuneCountInString(output) <= maxChars) {
+		return false
+	}
+	logger.Warn("antigravity.output_limited", "stage", "result", "bytes", len(output),
+		"chars", utf8.RuneCountInString(output), "max_output_chars", maxChars)
+	return true
 }
 
 // InvokeAntigravityModel runs one stateless, tool-disabled headless Antigravity
@@ -759,7 +737,7 @@ func invokeAntigravityModelAttempt(
 	}()
 
 	reader := bufio.NewReaderSize(proc.stdout, 64<<10)
-	turnStream := readAntigravityTurnStream(reader, opts.MaxOutputChars, false, opts.OnDelta, func() {
+	turnStream := readAntigravityTurnStream(reader, logger, opts.MaxOutputChars, false, opts.OnDelta, func() {
 		proc.stop()
 	})
 	if turnStream.model != "" {
@@ -889,7 +867,7 @@ func invokeAntigravityModelAttempt(
 		attachUsage(&out, finalResult.Usage)
 		return out, reportedModel, false, nil
 	}
-	if len(output) > antigravityModelInvokeMaxBuffer || (opts.MaxOutputChars > 0 && utf8.RuneCountInString(output) > opts.MaxOutputChars) {
+	if antigravityResultTooLarge(logger, output, opts.MaxOutputChars) {
 		out := failed("output_limited", "Antigravity background reply exceeds output limit")
 		out.Output = truncateBytes(output, antigravityModelPartialBytes)
 		attachUsage(&out, finalResult.Usage)

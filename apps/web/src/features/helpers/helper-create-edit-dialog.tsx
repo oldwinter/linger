@@ -31,7 +31,7 @@ import {
 } from "@/features/local-computer/local-computer-placement-section";
 import { writeRoomComposerDraft } from "@/features/rooms/room-drafts";
 import {
-  tenantAgentsQueryOptions,
+  tenantAgentsQueryKey,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
 import { roomChatPath } from "@/features/rooms/room-routes";
@@ -57,7 +57,9 @@ import {
   commitReuseExperienceHandoff,
   createHelperWithPlacement,
   formatHelperHandoffCandidateLabel,
+  helperOverviewQueryKey,
   helperOverviewQueryOptions,
+  resolveHelperProfile,
   previewHelperHandoff,
   updateHelperProfile,
 } from "./helper-contract";
@@ -76,6 +78,7 @@ import {
   HELPER_PURPOSE_META,
   HelperPurposeIconTile,
 } from "./helper-purpose-badge";
+import { latestHelperAgent } from "./helper-overview";
 import { HELPER_INPUT_CLASS, HELPER_TEXTAREA_CLASS } from "./helper-ui-styles";
 import { helpersMessages as m } from "./helpers.messages";
 import { helperUiMsg as sm } from "./ui.messages";
@@ -155,9 +158,18 @@ export interface HelperReuseSource {
   readonly experienceCandidates: readonly string[];
 }
 
+function isConfigurationConflict(error: unknown) {
+  return (
+    error instanceof TeamHubError &&
+    (error.code === "AGENT_CONFIGURATION_CONFLICT" ||
+      (error.status === 409 &&
+        (error.code === "CONFLICT" || error.code === "HTTP_409")))
+  );
+}
+
 export function HelperCreateEditDialog({
   accountId,
-  editTarget,
+  editTarget: initialTarget,
   existingHelpers = [],
   mode,
   onClose,
@@ -185,7 +197,7 @@ export function HelperCreateEditDialog({
   const intentInputRef = useRef<HTMLTextAreaElement>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
 
-  const isEdit = mode === "edit" && Boolean(editTarget);
+  const isEdit = mode === "edit" && Boolean(initialTarget);
   const isReuse = mode === "reuse" && Boolean(reuseSource);
   const needsPlacement = !isEdit;
   const speechSupported = useMemo(
@@ -206,57 +218,84 @@ export function HelperCreateEditDialog({
   );
   const defaultSafetyRedline = presetNeverTexts[0]?.text ?? "";
 
-  const [intent, setIntent] = useState(() =>
-    isEdit ? (editTarget?.description ?? "") : "",
-  );
-  const [purpose, setPurpose] = useState<HelperPurpose>(() =>
-    isEdit ? (editTarget?.purpose ?? "goal") : "goal",
-  );
-  const [manualPurpose, setManualPurpose] = useState<boolean>(
-    isEdit || isReuse,
-  );
-  const [name, setName] = useState(() =>
-    isEdit ? (editTarget?.name ?? "") : "",
-  );
-  const [nameManuallyEdited, setNameManuallyEdited] = useState<boolean>(isEdit);
-  const [expectationManuallyEdited, setExpectationManuallyEdited] =
-    useState<boolean>(isEdit);
-  const [neverRules, setNeverRules] = useState<readonly string[]>(() => {
-    if (isEdit) {
-      return extractNeverRedlinesFromInstructions(editTarget?.instructions);
-    }
-    return defaultSafetyRedline ? [defaultSafetyRedline] : [];
+  const shouldFetchDirectory =
+    mode === "create" &&
+    existingHelpers.length === 0 &&
+    typeof client.api?.GET === "function";
+  const placementState = useLocalComputerPlacement({
+    client,
+    enabled: needsPlacement,
+    tenantId,
   });
-  const [customNeverDraft, setCustomNeverDraft] = useState("");
-  const [expectationsByPurpose, setExpectationsByPurpose] = useState<
-    Record<HelperPurpose, string>
-  >(() => ({
-    goal:
-      isEdit && (editTarget?.purpose ?? "goal") === "goal"
-        ? (editTarget?.expectation ?? "")
-        : "",
-    ongoing:
-      isEdit && editTarget?.purpose === "ongoing"
-        ? (editTarget?.expectation ?? "")
-        : "",
-    reference:
-      isEdit && editTarget?.purpose === "reference"
-        ? (editTarget?.expectation ?? "")
-        : "",
-  }));
-
+  const { directoryAgents } = placementState;
   // Hydrate authoritative routines in edit mode if the caller did not pass them
   // (e.g., opened from the sidebar before entering the helper's room).
   const editOverviewQuery = useQuery({
-    ...helperOverviewQueryOptions(client, tenantId, editTarget?.actorId ?? ""),
+    ...helperOverviewQueryOptions(
+      client,
+      tenantId,
+      initialTarget?.actorId ?? "",
+    ),
     enabled:
       isEdit &&
-      Boolean(editTarget?.actorId) &&
-      editTarget?.enabledRoutines === undefined &&
+      Boolean(initialTarget?.actorId) &&
+      initialTarget?.enabledRoutines === undefined &&
       typeof client.api?.GET === "function",
     retry: false,
     staleTime: 10_000,
   });
+
+  // Sidebar edit intents are snapshots. Refresh untouched fields and the
+  // revision together while retaining any changes already typed in the form.
+  const editTarget = useMemo(() => {
+    if (!isEdit || !initialTarget) return undefined;
+    const agent = latestHelperAgent(
+      editOverviewQuery.data?.agent,
+      directoryAgents?.find(
+        (item) => item?.actor?.id === initialTarget.actorId,
+      ),
+    );
+    if (
+      !agent ||
+      agent.actor?.id !== initialTarget.actorId ||
+      !(agent.configuration_revision > initialTarget.configurationRevision)
+    ) {
+      return initialTarget;
+    }
+    return {
+      ...initialTarget,
+      ...resolveHelperProfile({ agent }),
+      instructions: agent.instructions ?? "",
+    };
+  }, [directoryAgents, editOverviewQuery.data, initialTarget, isEdit]);
+
+  const [draftIntent, setIntent] = useState<string>();
+  const intent = draftIntent ?? editTarget?.description ?? "";
+  const [draftPurpose, setPurpose] = useState<HelperPurpose>();
+  const purpose = draftPurpose ?? editTarget?.purpose ?? "goal";
+  const [manualPurpose, setManualPurpose] = useState<boolean>(
+    isEdit || isReuse,
+  );
+  const [draftName, setName] = useState<string>();
+  const name = draftName ?? editTarget?.name ?? "";
+  const [nameManuallyEdited, setNameManuallyEdited] = useState<boolean>(isEdit);
+  const [expectationManuallyEdited, setExpectationManuallyEdited] =
+    useState<boolean>(isEdit);
+  const [draftNeverRules, setNeverRules] = useState<
+    readonly string[] | undefined
+  >(() =>
+    isEdit ? undefined : defaultSafetyRedline ? [defaultSafetyRedline] : [],
+  );
+  const neverRules = useMemo(
+    () =>
+      draftNeverRules ??
+      extractNeverRedlinesFromInstructions(editTarget?.instructions),
+    [draftNeverRules, editTarget?.instructions],
+  );
+  const [customNeverDraft, setCustomNeverDraft] = useState("");
+  const [expectationsByPurpose, setExpectationsByPurpose] = useState<
+    Partial<Record<HelperPurpose, string>>
+  >({});
 
   const resolvedEnabledRoutines = useMemo(() => {
     const source =
@@ -320,12 +359,6 @@ export function HelperCreateEditDialog({
   const [confirmConversion, setConfirmConversion] = useState(false);
   const [pauseRemindersOnConvert, setPauseRemindersOnConvert] = useState(true);
 
-  const placementState = useLocalComputerPlacement({
-    client,
-    enabled: needsPlacement,
-    tenantId,
-  });
-
   useEffect(() => {
     if (!isEdit) {
       intentInputRef.current?.focus();
@@ -339,15 +372,6 @@ export function HelperCreateEditDialog({
     };
   }, []);
 
-  const shouldFetchDirectory =
-    mode === "create" &&
-    existingHelpers.length === 0 &&
-    typeof client.api?.GET === "function";
-  const directoryAgentsQuery = useQuery({
-    ...tenantAgentsQueryOptions(client, tenantId),
-    enabled: shouldFetchDirectory,
-    retry: false,
-  });
   const directoryRoomsQuery = useQuery({
     ...tenantRoomsQueryOptions(client, tenantId),
     enabled: shouldFetchDirectory,
@@ -356,14 +380,10 @@ export function HelperCreateEditDialog({
   const resolvedExistingHelpers = useMemo(() => {
     if (existingHelpers.length > 0) return existingHelpers;
     return buildHelperDirectory({
-      agents: directoryAgentsQuery.data?.items ?? [],
+      agents: directoryAgents ?? [],
       rooms: directoryRoomsQuery.data?.items ?? [],
     });
-  }, [
-    directoryAgentsQuery.data?.items,
-    directoryRoomsQuery.data?.items,
-    existingHelpers,
-  ]);
+  }, [directoryAgents, directoryRoomsQuery.data?.items, existingHelpers]);
 
   const existingHelperOptionById = useMemo(
     () =>
@@ -403,7 +423,12 @@ export function HelperCreateEditDialog({
     });
   }, [editTarget, isEdit, purpose, resolvedEnabledRoutines.length]);
 
-  const currentExpectation = expectationsByPurpose[purpose] ?? "";
+  const currentExpectation =
+    expectationsByPurpose[purpose] ??
+    (purpose === (editTarget?.purpose ?? "goal")
+      ? editTarget?.expectation
+      : undefined) ??
+    "";
   const cadenceChangedWithRoutines = Boolean(
     isEdit &&
     editTarget &&
@@ -495,6 +520,25 @@ export function HelperCreateEditDialog({
         tenantId,
       });
     },
+    onError: async (error) => {
+      if (
+        !editTarget ||
+        !(error instanceof TeamHubError) ||
+        (error.status !== 409 && !isConfigurationConflict(error))
+      )
+        return;
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: tenantAgentsQueryKey(tenantId),
+        }),
+        // The dialog observer can be disabled when its caller supplied routines.
+        queryClient.invalidateQueries({
+          queryKey: helperOverviewQueryKey(tenantId, editTarget.actorId),
+          refetchType: "none",
+        }),
+        editOverviewQuery.refetch(),
+      ]);
+    },
     onSettled: () => {
       submitPendingRef.current = false;
     },
@@ -530,7 +574,7 @@ export function HelperCreateEditDialog({
       if (parsed.neverRules.length > 0) {
         setNeverRules((current) =>
           dedupeRuleLines(
-            [...current, ...parsed.neverRules],
+            [...(current ?? neverRules), ...parsed.neverRules],
             MAX_NEVER_REDLINES,
           ),
         );
@@ -541,7 +585,7 @@ export function HelperCreateEditDialog({
   function toggleNeverRule(ruleText: string) {
     const clean = ruleText.trim();
     if (!clean) return;
-    setNeverRules((current) => {
+    setNeverRules((current = neverRules) => {
       const exists = current.some(
         (item) => item.toLowerCase() === clean.toLowerCase(),
       );
@@ -558,7 +602,7 @@ export function HelperCreateEditDialog({
     const clean = customNeverDraft.trim();
     if (!clean) return;
     setNeverRules((current) =>
-      dedupeRuleLines([...current, clean], MAX_NEVER_REDLINES),
+      dedupeRuleLines([...(current ?? neverRules), clean], MAX_NEVER_REDLINES),
     );
     setCustomNeverDraft("");
   }
@@ -663,11 +707,18 @@ export function HelperCreateEditDialog({
     !(isEdit && editTarget?.isWorking) &&
     (!isReuse || confirmedReuseExperiences.length > 0);
 
-  const errorMessage = mutation.error
-    ? mutation.error instanceof TeamHubError && mutation.error.message
-      ? mutation.error.message
-      : t(isEdit ? m.saveFailed : m.createFailed)
-    : null;
+  const errorAlert = mutation.error ? (
+    <p
+      className="w-full text-xs text-app-danger [overflow-wrap:anywhere]"
+      role="alert"
+    >
+      {isEdit && isConfigurationConflict(mutation.error)
+        ? t(m.configurationConflict)
+        : mutation.error instanceof TeamHubError && mutation.error.message
+          ? mutation.error.message
+          : t(isEdit ? m.saveFailed : m.createFailed)}
+    </p>
+  ) : null;
 
   const title = isEdit
     ? t(m.editHelperTitle)
@@ -703,7 +754,8 @@ export function HelperCreateEditDialog({
         size="sm"
         title={t(m.convertPurposeTitle)}
         footer={
-          <>
+          <div className="flex w-full flex-wrap justify-end gap-2">
+            {errorAlert}
             <Button
               disabled={mutation.isPending}
               onClick={() => setConfirmConversion(false)}
@@ -725,7 +777,7 @@ export function HelperCreateEditDialog({
             >
               {t(m.convertPurposeConfirm)}
             </Button>
-          </>
+          </div>
         }
       >
         <div
@@ -772,11 +824,6 @@ export function HelperCreateEditDialog({
               </p>
             ) : null}
           </div>
-          {errorMessage ? (
-            <p className="text-xs text-app-danger" role="alert">
-              {errorMessage}
-            </p>
-          ) : null}
         </div>
       </ModalDialog>
     );
@@ -793,6 +840,7 @@ export function HelperCreateEditDialog({
       title={title}
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          {errorAlert}
           {mode === "create" && onOpenAdvancedTemplates ? (
             <button
               className="text-xs text-app-muted transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -1332,12 +1380,6 @@ export function HelperCreateEditDialog({
             }
             tenantId={tenantId}
           />
-        ) : null}
-
-        {errorMessage ? (
-          <p className="text-xs text-app-danger" role="alert">
-            {errorMessage}
-          </p>
         ) : null}
       </form>
     </ModalDialog>

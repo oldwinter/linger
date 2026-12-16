@@ -2,10 +2,12 @@ package lingercontext
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -80,5 +82,34 @@ func TestProviderCatalogRejectsChangedEntryUntilDiscoveryReplacesInstallation(t 
 	again, ok, err := catalog.Lookup(context.Background(), "claude")
 	if err != nil || !ok || !reflect.DeepEqual(again.Models, wantModels) {
 		t.Fatalf("lookup mutated catalog models = %+v, want %+v", again.Models, wantModels)
+	}
+}
+
+func TestProviderInstallationLocalIdentityFieldsNeverSerializeToJSON(t *testing.T) {
+	const localHash = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef"
+	inst := ProviderInstallation{
+		Type:                     "antigravity",
+		ExecutablePath:           "/usr/bin/agy-locked",
+		AccountEmail:             "",
+		AccountKeyHash:           localHash,
+		AccountIdentityKnown:     true,
+		ExecutableOverride:       "~/.lingerx/tools/agy-locked",
+		ExecutableOverrideSource: "env",
+	}
+	raw, err := json.Marshal(inst)
+	if err != nil {
+		t.Fatalf("json.Marshal(ProviderInstallation): %v", err)
+	}
+	text := string(raw)
+	for _, forbidden := range []string{
+		localHash,
+		"AccountKeyHash",
+		"account_key_hash",
+		"AccountIdentityKnown",
+		"account_identity_known",
+	} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("ProviderInstallation JSON leaked %q: %s", forbidden, text)
+		}
 	}
 }

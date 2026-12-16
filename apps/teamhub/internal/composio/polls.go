@@ -13,13 +13,25 @@ import (
 // Polling reads for Routine listeners. Every source is fetched incrementally
 // through the managed-auth proxy; the caller owns the cursor semantics.
 
+// SlackReaction captures one emoji reaction summary attached to a Slack message.
+type SlackReaction struct {
+	Name  string
+	Users []string
+	Count int
+}
+
 // Slack: conversations.history with `oldest` is the incremental read. The
 // cursor is the newest message ts seen.
 type SlackMessage struct {
-	User     string
-	Text     string
-	Ts       string
-	ThreadTs string
+	User        string
+	BotID       string
+	Subtype     string
+	Text        string
+	Ts          string
+	ThreadTs    string
+	ReplyCount  int
+	LatestReply string
+	Reactions   []SlackReaction
 }
 
 type SlackMessagePage struct {
@@ -46,11 +58,19 @@ func (c *Client) ListSlackChannelMessagesPage(ctx context.Context, connectedAcco
 		slackResponse
 		HasMore  bool `json:"has_more"`
 		Messages []struct {
-			Ts       string `json:"ts"`
-			ThreadTs string `json:"thread_ts"`
-			User     string `json:"user"`
-			Text     string `json:"text"`
-			Subtype  string `json:"subtype"`
+			Ts          string `json:"ts"`
+			ThreadTs    string `json:"thread_ts"`
+			User        string `json:"user"`
+			BotID       string `json:"bot_id"`
+			Text        string `json:"text"`
+			Subtype     string `json:"subtype"`
+			ReplyCount  int    `json:"reply_count"`
+			LatestReply string `json:"latest_reply"`
+			Reactions   []struct {
+				Name  string   `json:"name"`
+				Users []string `json:"users"`
+				Count int      `json:"count"`
+			} `json:"reactions"`
 		} `json:"messages"`
 	}
 	if err := c.slackProxy(ctx, connectedAccountID, "/conversations.history", parameters, &wire, "list Slack channel messages"); err != nil {
@@ -70,10 +90,188 @@ func (c *Client) ListSlackChannelMessagesPage(ctx context.Context, connectedAcco
 		default:
 			continue // join/leave/topic noise is not message content
 		}
-		out = append(out, SlackMessage{User: m.User, Text: m.Text, Ts: m.Ts, ThreadTs: m.ThreadTs})
+		var reactions []SlackReaction
+		if len(m.Reactions) > 0 {
+			reactions = make([]SlackReaction, 0, len(m.Reactions))
+			for _, rx := range m.Reactions {
+				name := strings.TrimSpace(rx.Name)
+				if name == "" {
+					continue
+				}
+				users := make([]string, 0, len(rx.Users))
+				for _, u := range rx.Users {
+					if trimmed := strings.TrimSpace(u); trimmed != "" {
+						users = append(users, trimmed)
+					}
+				}
+				reactions = append(reactions, SlackReaction{Name: name, Users: users, Count: rx.Count})
+			}
+		}
+		out = append(out, SlackMessage{
+			User:        m.User,
+			BotID:       m.BotID,
+			Subtype:     m.Subtype,
+			Text:        m.Text,
+			Ts:          m.Ts,
+			ThreadTs:    m.ThreadTs,
+			ReplyCount:  m.ReplyCount,
+			LatestReply: strings.TrimSpace(m.LatestReply),
+			Reactions:   reactions,
+		})
 	}
 	page.Messages = out
 	return page, nil
+}
+
+// ListSlackChannelRecentMessages reads a bounded recent window of channel
+// messages WITHOUT an `oldest` cutoff so delayed reactions added to older
+// messages and updated thread `latest_reply` markers remain observable.
+func (c *Client) ListSlackChannelRecentMessages(ctx context.Context, connectedAccountID, channelID string, limit int) (SlackMessagePage, error) {
+	return c.ListSlackChannelMessagesPage(ctx, connectedAccountID, channelID, "", "", limit)
+}
+
+// ListSlackThreadRepliesPage reads normal (non-broadcast) replies inside one
+// Slack thread via /conversations.replies using an independent thread cursor.
+func (c *Client) ListSlackThreadRepliesPage(ctx context.Context, connectedAccountID, channelID, threadTs, oldest, pageCursor string, limit int) (SlackMessagePage, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 25
+	}
+	parameters := []proxyParameter{
+		{Name: "channel", Value: channelID, Type: "query"},
+		{Name: "ts", Value: threadTs, Type: "query"},
+		{Name: "limit", Value: strconv.Itoa(limit), Type: "query"},
+	}
+	if oldest != "" {
+		parameters = append(parameters, proxyParameter{Name: "oldest", Value: oldest, Type: "query"})
+	}
+	if pageCursor != "" {
+		parameters = append(parameters, proxyParameter{Name: "cursor", Value: pageCursor, Type: "query"})
+	}
+	var wire struct {
+		slackResponse
+		HasMore  bool `json:"has_more"`
+		Messages []struct {
+			Ts        string `json:"ts"`
+			ThreadTs  string `json:"thread_ts"`
+			User      string `json:"user"`
+			BotID     string `json:"bot_id"`
+			Text      string `json:"text"`
+			Subtype   string `json:"subtype"`
+			Reactions []struct {
+				Name  string   `json:"name"`
+				Users []string `json:"users"`
+				Count int      `json:"count"`
+			} `json:"reactions"`
+		} `json:"messages"`
+	}
+	if err := c.slackProxy(ctx, connectedAccountID, "/conversations.replies", parameters, &wire, "list Slack thread replies"); err != nil {
+		return SlackMessagePage{}, err
+	}
+	if wire.HasMore && wire.ResponseMetadata.NextCursor == "" {
+		return SlackMessagePage{}, errors.New("Slack thread replies returned an incomplete page without a cursor")
+	}
+	page := SlackMessagePage{NextCursor: wire.ResponseMetadata.NextCursor}
+	out := make([]SlackMessage, 0, len(wire.Messages))
+	for _, m := range wire.Messages {
+		if m.Ts > page.Newest {
+			page.Newest = m.Ts
+		}
+		switch m.Subtype {
+		case "", "thread_broadcast", "bot_message", "file_share", "me_message":
+		default:
+			continue
+		}
+		var reactions []SlackReaction
+		if len(m.Reactions) > 0 {
+			reactions = make([]SlackReaction, 0, len(m.Reactions))
+			for _, rx := range m.Reactions {
+				name := strings.TrimSpace(rx.Name)
+				if name == "" {
+					continue
+				}
+				users := make([]string, 0, len(rx.Users))
+				for _, u := range rx.Users {
+					if trimmed := strings.TrimSpace(u); trimmed != "" {
+						users = append(users, trimmed)
+					}
+				}
+				reactions = append(reactions, SlackReaction{Name: name, Users: users, Count: rx.Count})
+			}
+		}
+		out = append(out, SlackMessage{
+			User:      m.User,
+			BotID:     m.BotID,
+			Subtype:   m.Subtype,
+			Text:      m.Text,
+			Ts:        m.Ts,
+			ThreadTs:  m.ThreadTs,
+			Reactions: reactions,
+		})
+	}
+	page.Messages = out
+	return page, nil
+}
+
+// GetSlackMessageReactions fetches current reactions on a specific Slack
+// message via /reactions.get so delayed reactions on tracked historical
+// messages outside the recent history window are still detected.
+func (c *Client) GetSlackMessageReactions(ctx context.Context, connectedAccountID, channelID, timestamp string) (SlackMessage, error) {
+	parameters := []proxyParameter{
+		{Name: "channel", Value: channelID, Type: "query"},
+		{Name: "timestamp", Value: timestamp, Type: "query"},
+		{Name: "full", Value: "true", Type: "query"},
+	}
+	var wire struct {
+		slackResponse
+		Message struct {
+			Ts          string `json:"ts"`
+			ThreadTs    string `json:"thread_ts"`
+			ReplyCount  int    `json:"reply_count"`
+			LatestReply string `json:"latest_reply"`
+			User        string `json:"user"`
+			BotID       string `json:"bot_id"`
+			Text        string `json:"text"`
+			Subtype     string `json:"subtype"`
+			Reactions   []struct {
+				Name  string   `json:"name"`
+				Users []string `json:"users"`
+				Count int      `json:"count"`
+			} `json:"reactions"`
+		} `json:"message"`
+	}
+	if err := c.slackProxy(ctx, connectedAccountID, "/reactions.get", parameters, &wire, "get Slack message reactions"); err != nil {
+		return SlackMessage{}, err
+	}
+	m := wire.Message
+	var reactions []SlackReaction
+	for _, rx := range m.Reactions {
+		name := strings.TrimSpace(rx.Name)
+		if name == "" {
+			continue
+		}
+		users := make([]string, 0, len(rx.Users))
+		for _, u := range rx.Users {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				users = append(users, trimmed)
+			}
+		}
+		reactions = append(reactions, SlackReaction{Name: name, Users: users, Count: rx.Count})
+	}
+	ts := strings.TrimSpace(m.Ts)
+	if ts == "" {
+		ts = timestamp
+	}
+	return SlackMessage{
+		User:        m.User,
+		BotID:       m.BotID,
+		Subtype:     m.Subtype,
+		Text:        m.Text,
+		Ts:          ts,
+		ThreadTs:    m.ThreadTs,
+		ReplyCount:  m.ReplyCount,
+		LatestReply: m.LatestReply,
+		Reactions:   reactions,
+	}, nil
 }
 
 // Slack channels the connection can see; a listener reads all of them.

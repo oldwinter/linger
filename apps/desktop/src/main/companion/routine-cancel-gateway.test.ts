@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { silentLog, tempDirectory } from "../test-support.js";
 import { ALLOWED_V0_ROUTE_SPECS } from "./allowed-routes.js";
-import { CompanionGateway, isAllowedV0Route } from "./gateway.js";
+import {
+  CompanionGateway,
+  isAllowedV0Route,
+  normalizeRequestPath,
+} from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -167,19 +171,36 @@ describe("CompanionGateway routine run cancel allowlist", () => {
       });
       expect(blocked.status, `${method} ${blockedPath}`).toBe(403);
     }
+    for (const path of [
+      "/v0/routines/rt_1/runs/run_1/cancel/",
+      "/v0/routines//rt_1/runs/run_1/cancel",
+      "//v0/routines/rt_1/runs/run_1/cancel",
+      "///v0/routines///rt_1///runs///run_1///cancel///",
+      "/v0/routines/%20/runs/run_1/cancel",
+      "/v0/routines/rt_1/runs/1/cancel?x=%00",
+    ]) {
+      expect(normalizeRequestPath(path).ok, path).toBe(false);
+      expect(isAllowedV0Route("POST", path), path).toBe(false);
+      const blocked = await httpReq(listenPort, "POST", path, {
+        authorization: `Bearer ${paired.token}`,
+      });
+      expect(blocked.status, path).toBe(404);
+    }
+    expect(isAllowedV0Route("POST", "/v0/routines/ /runs/run_1/cancel")).toBe(
+      false,
+    );
+    expect(normalizeRequestPath("/").ok).toBe(true);
     expect(upstreamHits).toEqual([]);
 
-    const allowed = await httpReq(
-      listenPort,
-      "POST",
-      "/v0/routines/rt_1/runs/run_1/cancel",
-      { authorization: `Bearer ${paired.token}` },
-    );
+    const valid = "/v0/routines/rt_1/runs/run_1/cancel?x=a%20b";
+    const allowed = await httpReq(listenPort, "POST", valid, {
+      authorization: `Bearer ${paired.token}`,
+    });
     expect(allowed.status).toBe(202);
     expect(JSON.parse(allowed.body)).toMatchObject({
       id: "run_1",
       routine_id: "rt_1",
     });
-    expect(upstreamHits).toEqual(["POST /v0/routines/rt_1/runs/run_1/cancel"]);
+    expect(upstreamHits).toEqual([`POST ${valid}`]);
   });
 });

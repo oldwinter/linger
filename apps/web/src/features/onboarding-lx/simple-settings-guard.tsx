@@ -53,7 +53,7 @@ export function SimpleSettingsReturnBar({
 
   return (
     <div
-      className="sticky top-0 z-20 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-app-surface px-4 py-2"
+      className="olx-settings-return-bar sticky top-0 z-20 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-app-surface px-4 py-2"
       data-testid="simple-settings-return-bar"
     >
       <button

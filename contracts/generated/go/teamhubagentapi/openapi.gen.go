@@ -1877,6 +1877,7 @@ const (
 	EventTriggered      AgentRoutineLastFireStatus = "event_triggered"
 	FailedMissingSource AgentRoutineLastFireStatus = "failed_missing_source"
 	Fired               AgentRoutineLastFireStatus = "fired"
+	RruleCompleted      AgentRoutineLastFireStatus = "rrule_completed"
 	SkippedClosed       AgentRoutineLastFireStatus = "skipped_closed"
 	SkippedInactive     AgentRoutineLastFireStatus = "skipped_inactive"
 	SkippedMissedGrace  AgentRoutineLastFireStatus = "skipped_missed_grace"
@@ -1895,6 +1896,8 @@ func (e AgentRoutineLastFireStatus) Valid() bool {
 	case FailedMissingSource:
 		return true
 	case Fired:
+		return true
+	case RruleCompleted:
 		return true
 	case SkippedClosed:
 		return true
@@ -1951,6 +1954,7 @@ const (
 	AgentRoutineCadenceOptionKindEveryNMinutes AgentRoutineCadenceOptionKind = "every_n_minutes"
 	AgentRoutineCadenceOptionKindOnce          AgentRoutineCadenceOptionKind = "once"
 	AgentRoutineCadenceOptionKindOnceWait      AgentRoutineCadenceOptionKind = "once_wait"
+	AgentRoutineCadenceOptionKindRrule         AgentRoutineCadenceOptionKind = "rrule"
 	AgentRoutineCadenceOptionKindWatchPr       AgentRoutineCadenceOptionKind = "watch_pr"
 	AgentRoutineCadenceOptionKindWeekly        AgentRoutineCadenceOptionKind = "weekly"
 )
@@ -1969,6 +1973,8 @@ func (e AgentRoutineCadenceOptionKind) Valid() bool {
 	case AgentRoutineCadenceOptionKindOnce:
 		return true
 	case AgentRoutineCadenceOptionKindOnceWait:
+		return true
+	case AgentRoutineCadenceOptionKindRrule:
 		return true
 	case AgentRoutineCadenceOptionKindWatchPr:
 		return true
@@ -2039,6 +2045,7 @@ const (
 	AgentRoutineScheduleKindEveryNMinutes AgentRoutineScheduleKind = "every_n_minutes"
 	AgentRoutineScheduleKindOnce          AgentRoutineScheduleKind = "once"
 	AgentRoutineScheduleKindOnceWait      AgentRoutineScheduleKind = "once_wait"
+	AgentRoutineScheduleKindRrule         AgentRoutineScheduleKind = "rrule"
 	AgentRoutineScheduleKindWeekly        AgentRoutineScheduleKind = "weekly"
 )
 
@@ -2058,6 +2065,8 @@ func (e AgentRoutineScheduleKind) Valid() bool {
 	case AgentRoutineScheduleKindOnce:
 		return true
 	case AgentRoutineScheduleKindOnceWait:
+		return true
+	case AgentRoutineScheduleKindRrule:
 		return true
 	case AgentRoutineScheduleKindWeekly:
 		return true
@@ -2102,6 +2111,7 @@ const (
 	EveryNMinutes AgentRoutineScheduleInputKind = "every_n_minutes"
 	Once          AgentRoutineScheduleInputKind = "once"
 	OnceWait      AgentRoutineScheduleInputKind = "once_wait"
+	Rrule         AgentRoutineScheduleInputKind = "rrule"
 	Weekly        AgentRoutineScheduleInputKind = "weekly"
 )
 
@@ -2121,6 +2131,8 @@ func (e AgentRoutineScheduleInputKind) Valid() bool {
 	case Once:
 		return true
 	case OnceWait:
+		return true
+	case Rrule:
 		return true
 	case Weekly:
 		return true
@@ -4409,6 +4421,21 @@ func (e RoomJuryVerdictFormat) Valid() bool {
 	}
 }
 
+// Defines values for RoutineEventRuleOn.
+const (
+	RoutineEventRuleOnMine RoutineEventRuleOn = "mine"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventRuleOn enum.
+func (e RoutineEventRuleOn) Valid() bool {
+	switch e {
+	case RoutineEventRuleOnMine:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineEventRuleSource.
 const (
 	RoutineEventRuleSourceCalendar   RoutineEventRuleSource = "calendar"
@@ -4499,6 +4526,33 @@ func (e RoutineEventUpgradeSuggestionSourceKind) Valid() bool {
 	}
 }
 
+// Defines values for RoutineExternalDeliveryStatus.
+const (
+	RoutineExternalDeliveryStatusBlockedAirgap    RoutineExternalDeliveryStatus = "blocked_airgap"
+	RoutineExternalDeliveryStatusBlockedForbidden RoutineExternalDeliveryStatus = "blocked_forbidden"
+	RoutineExternalDeliveryStatusDelivered        RoutineExternalDeliveryStatus = "delivered"
+	RoutineExternalDeliveryStatusFailed           RoutineExternalDeliveryStatus = "failed"
+	RoutineExternalDeliveryStatusPending          RoutineExternalDeliveryStatus = "pending"
+)
+
+// Valid indicates whether the value is a known member of the RoutineExternalDeliveryStatus enum.
+func (e RoutineExternalDeliveryStatus) Valid() bool {
+	switch e {
+	case RoutineExternalDeliveryStatusBlockedAirgap:
+		return true
+	case RoutineExternalDeliveryStatusBlockedForbidden:
+		return true
+	case RoutineExternalDeliveryStatusDelivered:
+		return true
+	case RoutineExternalDeliveryStatusFailed:
+		return true
+	case RoutineExternalDeliveryStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineReasoningEffort.
 const (
 	RoutineReasoningEffortHigh   RoutineReasoningEffort = "high"
@@ -4525,14 +4579,20 @@ func (e RoutineReasoningEffort) Valid() bool {
 
 // Defines values for RoutineResultsToMode.
 const (
-	RoutineResultsToModeNone   RoutineResultsToMode = "none"
-	RoutineResultsToModeRoom   RoutineResultsToMode = "room"
-	RoutineResultsToModeThread RoutineResultsToMode = "thread"
+	RoutineResultsToModeExternalChannel RoutineResultsToMode = "external_channel"
+	RoutineResultsToModeLinearIssue     RoutineResultsToMode = "linear_issue"
+	RoutineResultsToModeNone            RoutineResultsToMode = "none"
+	RoutineResultsToModeRoom            RoutineResultsToMode = "room"
+	RoutineResultsToModeThread          RoutineResultsToMode = "thread"
 )
 
 // Valid indicates whether the value is a known member of the RoutineResultsToMode enum.
 func (e RoutineResultsToMode) Valid() bool {
 	switch e {
+	case RoutineResultsToModeExternalChannel:
+		return true
+	case RoutineResultsToModeLinearIssue:
+		return true
 	case RoutineResultsToModeNone:
 		return true
 	case RoutineResultsToModeRoom:
@@ -4664,6 +4724,48 @@ func (e RoutineWaitEventSource) Valid() bool {
 	case RoutineWaitEventSourceQuotaReset:
 		return true
 	case RoutineWaitEventSourceWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineWebhookProvisioningProvider.
+const (
+	RoutineWebhookProvisioningProviderGitHub RoutineWebhookProvisioningProvider = "github"
+	RoutineWebhookProvisioningProviderLinear RoutineWebhookProvisioningProvider = "linear"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWebhookProvisioningProvider enum.
+func (e RoutineWebhookProvisioningProvider) Valid() bool {
+	switch e {
+	case RoutineWebhookProvisioningProviderGitHub:
+		return true
+	case RoutineWebhookProvisioningProviderLinear:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineWebhookProvisioningStatus.
+const (
+	RoutineWebhookProvisioningStatusActive           RoutineWebhookProvisioningStatus = "active"
+	RoutineWebhookProvisioningStatusAirGappedBlocked RoutineWebhookProvisioningStatus = "air_gapped_blocked"
+	RoutineWebhookProvisioningStatusManualRequired   RoutineWebhookProvisioningStatus = "manual_required"
+	RoutineWebhookProvisioningStatusReused           RoutineWebhookProvisioningStatus = "reused"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWebhookProvisioningStatus enum.
+func (e RoutineWebhookProvisioningStatus) Valid() bool {
+	switch e {
+	case RoutineWebhookProvisioningStatusActive:
+		return true
+	case RoutineWebhookProvisioningStatusAirGappedBlocked:
+		return true
+	case RoutineWebhookProvisioningStatusManualRequired:
+		return true
+	case RoutineWebhookProvisioningStatusReused:
 		return true
 	default:
 		return false
@@ -5435,6 +5537,7 @@ const (
 	WorkItemActiveAutomationCadenceKindEveryNMinutes WorkItemActiveAutomationCadenceKind = "every_n_minutes"
 	WorkItemActiveAutomationCadenceKindOnce          WorkItemActiveAutomationCadenceKind = "once"
 	WorkItemActiveAutomationCadenceKindOnceWait      WorkItemActiveAutomationCadenceKind = "once_wait"
+	WorkItemActiveAutomationCadenceKindRrule         WorkItemActiveAutomationCadenceKind = "rrule"
 	WorkItemActiveAutomationCadenceKindWeekly        WorkItemActiveAutomationCadenceKind = "weekly"
 )
 
@@ -5455,6 +5558,8 @@ func (e WorkItemActiveAutomationCadenceKind) Valid() bool {
 		return true
 	case WorkItemActiveAutomationCadenceKindOnceWait:
 		return true
+	case WorkItemActiveAutomationCadenceKindRrule:
+		return true
 	case WorkItemActiveAutomationCadenceKindWeekly:
 		return true
 	default:
@@ -5467,6 +5572,7 @@ const (
 	WorkItemActiveAutomationLastFireStatusDeadlineTriggered  WorkItemActiveAutomationLastFireStatus = "deadline_triggered"
 	WorkItemActiveAutomationLastFireStatusEventTriggered     WorkItemActiveAutomationLastFireStatus = "event_triggered"
 	WorkItemActiveAutomationLastFireStatusFired              WorkItemActiveAutomationLastFireStatus = "fired"
+	WorkItemActiveAutomationLastFireStatusRruleCompleted     WorkItemActiveAutomationLastFireStatus = "rrule_completed"
 	WorkItemActiveAutomationLastFireStatusSkippedClosed      WorkItemActiveAutomationLastFireStatus = "skipped_closed"
 	WorkItemActiveAutomationLastFireStatusSkippedInactive    WorkItemActiveAutomationLastFireStatus = "skipped_inactive"
 	WorkItemActiveAutomationLastFireStatusSkippedMissedGrace WorkItemActiveAutomationLastFireStatus = "skipped_missed_grace"
@@ -5482,6 +5588,8 @@ func (e WorkItemActiveAutomationLastFireStatus) Valid() bool {
 	case WorkItemActiveAutomationLastFireStatusEventTriggered:
 		return true
 	case WorkItemActiveAutomationLastFireStatusFired:
+		return true
+	case WorkItemActiveAutomationLastFireStatusRruleCompleted:
 		return true
 	case WorkItemActiveAutomationLastFireStatusSkippedClosed:
 		return true
@@ -6773,7 +6881,10 @@ type AgentCreateRoutineRequest struct {
 	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
-	RunsInMode              *RoutineRunsInMode      `json:"runs_in_mode,omitempty"`
+
+	// ResultsToTarget External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).
+	ResultsToTarget *string            `json:"results_to_target,omitempty"`
+	RunsInMode      *RoutineRunsInMode `json:"runs_in_mode,omitempty"`
 
 	// Schedule Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset).
 	Schedule AgentRoutineScheduleInput `json:"schedule"`
@@ -9302,6 +9413,9 @@ type AgentRoutine struct {
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
 
+	// ResultsToTarget External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).
+	ResultsToTarget *string `json:"results_to_target,omitempty"`
+
 	// Revision Monotonic revision, sent back as expected_revision to update.
 	Revision int64 `json:"revision"`
 
@@ -9313,6 +9427,9 @@ type AgentRoutine struct {
 	// TrackingItemId Tracking Item this Routine serves, when it serves one.
 	TrackingItemId *string            `json:"tracking_item_id,omitempty"`
 	WatchPr        *AgentWatchPrState `json:"watch_pr,omitempty"`
+
+	// WebhookProvisioning Redacted status summaries for automatic GitHub/Linear OAuth webhook provisioning attempted on create, update, or watch-pr.
+	WebhookProvisioning *[]RoutineWebhookProvisioningSummary `json:"webhook_provisioning,omitempty"`
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId *Id `json:"work_item_id,omitempty"`
@@ -9368,6 +9485,10 @@ type AgentRoutineEventListenerSourceOption struct {
 	// FilterKeys Supported `--on` filter keys for this source (for example in, subject, contains, from, except, label, project, on, webhook_id).
 	FilterKeys []string               `json:"filter_keys"`
 	Source     RoutineEventRuleSource `json:"source"`
+
+	// WebhookProvisioningHint Redacted summary of automatic OAuth webhook provisioning readiness for GitHub and Linear sources.
+	WebhookProvisioningHint   *string                           `json:"webhook_provisioning_hint,omitempty"`
+	WebhookProvisioningStatus *RoutineWebhookProvisioningStatus `json:"webhook_provisioning_status,omitempty"`
 }
 
 // AgentRoutineIdRequest defines model for AgentRoutineIdRequest.
@@ -9432,6 +9553,9 @@ type AgentRoutineSchedule struct {
 	IntervalMinutes *int                     `json:"interval_minutes,omitempty"`
 	Kind            AgentRoutineScheduleKind `json:"kind"`
 
+	// Rrule RFC 5545 RRULE recurrence rule evaluated in timezone (defaults to UTC; minimum 10-minute spacing).
+	Rrule *string `json:"rrule,omitempty"`
+
 	// RunAt The one moment a once Routine fires, or the deadline of a once_wait Routine (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
 	RunAt *time.Time `json:"run_at,omitempty"`
 
@@ -9474,6 +9598,9 @@ type AgentRoutineScheduleInput struct {
 	// IntervalMinutes Repeat interval in minutes for every_n_minutes (10 to 10080, in 10-minute increments). Do not send a clock or timezone with it.
 	IntervalMinutes *int                          `json:"interval_minutes,omitempty"`
 	Kind            AgentRoutineScheduleInputKind `json:"kind"`
+
+	// Rrule RFC 5545 RRULE recurrence rule evaluated in timezone (defaults to UTC; minimum 10-minute spacing).
+	Rrule *string `json:"rrule,omitempty"`
 
 	// RunAt The one moment a once Routine fires, or the deadline of a once_wait Routine (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
 	RunAt *time.Time `json:"run_at,omitempty"`
@@ -10279,6 +10406,9 @@ type AgentUpdateRoutineRequest struct {
 	// ReasoningEffortOverride Omit to keep, set to override reasoning effort, or null to clear.
 	ReasoningEffortOverride *AgentUpdateRoutineRequestReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode                             `json:"results_to_mode,omitempty"`
+
+	// ResultsToTarget Set external delivery target for external_channel or linear_issue, or null to clear when switching back to a local results_to_mode.
+	ResultsToTarget *string `json:"results_to_target,omitempty"`
 
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoutineId  Id                 `json:"routine_id"`
@@ -12318,7 +12448,7 @@ type RoutineEventRule struct {
 	// Contains Optional case-insensitive substring match against event title, summary, or body.
 	Contains *string `json:"contains,omitempty"`
 
-	// Event Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated).
+	// Event Canonical event name within source (for example pr_opened, ci_failed, assigned, mentioned, issue_created, issue_moved, call, mention, message, reaction, new_mail, updated).
 	Event string `json:"event"`
 
 	// Except Optional actor denylist (for example bots or service accounts).
@@ -12330,10 +12460,13 @@ type RoutineEventRule struct {
 	// In Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams).
 	In *[]string `json:"in,omitempty"`
 
-	// Label Optional case-insensitive label filter for github.labeled.
+	// Label Optional case-insensitive label filter for github.labeled and linear.* rules.
 	Label *string `json:"label,omitempty"`
 
-	// Project Optional Linear project name or identifier filter.
+	// On Optional reaction target qualifier (`mine` is supported on slack.reaction to match only reactions to the owner's or bot's messages).
+	On *RoutineEventRuleOn `json:"on,omitempty"`
+
+	// Project Optional Linear project name, slug, or identifier filter.
 	Project *string                `json:"project,omitempty"`
 	Source  RoutineEventRuleSource `json:"source"`
 
@@ -12343,6 +12476,9 @@ type RoutineEventRule struct {
 	// WebhookId Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers).
 	WebhookId *string `json:"webhook_id,omitempty"`
 }
+
+// RoutineEventRuleOn Optional reaction target qualifier (`mine` is supported on slack.reaction to match only reactions to the owner's or bot's messages).
+type RoutineEventRuleOn string
 
 // RoutineEventRuleSource defines model for RoutineEventRuleSource.
 type RoutineEventRuleSource string
@@ -12377,6 +12513,9 @@ type RoutineEventUpgradeSuggestion struct {
 // RoutineEventUpgradeSuggestionSourceKind defines model for RoutineEventUpgradeSuggestion.SourceKind.
 type RoutineEventUpgradeSuggestionSourceKind string
 
+// RoutineExternalDeliveryStatus defines model for RoutineExternalDeliveryStatus.
+type RoutineExternalDeliveryStatus string
+
 // RoutineReasoningEffort defines model for RoutineReasoningEffort.
 type RoutineReasoningEffort string
 
@@ -12391,6 +12530,10 @@ type RoutineRun struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt    Timestamp `json:"created_at"`
 	ErrorMessage *string   `json:"error_message,omitempty"`
+
+	// ExternalDeliveryDetail Optional sanitized outcome note for cross-channel external results delivery.
+	ExternalDeliveryDetail *string                        `json:"external_delivery_detail,omitempty"`
+	ExternalDeliveryStatus *RoutineExternalDeliveryStatus `json:"external_delivery_status,omitempty"`
 
 	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	FinishedAt *Timestamp `json:"finished_at,omitempty"`
@@ -12436,6 +12579,20 @@ type RoutineRunsInMode string
 
 // RoutineWaitEventSource defines model for RoutineWaitEventSource.
 type RoutineWaitEventSource string
+
+// RoutineWebhookProvisioningProvider defines model for RoutineWebhookProvisioningProvider.
+type RoutineWebhookProvisioningProvider string
+
+// RoutineWebhookProvisioningStatus defines model for RoutineWebhookProvisioningStatus.
+type RoutineWebhookProvisioningStatus string
+
+// RoutineWebhookProvisioningSummary Redacted status summary of automatic GitHub/Linear OAuth webhook provisioning. Never exposes raw webhook IDs, ingest paths, secrets, or tokens.
+type RoutineWebhookProvisioningSummary struct {
+	Hint     string                             `json:"hint"`
+	Provider RoutineWebhookProvisioningProvider `json:"provider"`
+	Status   RoutineWebhookProvisioningStatus   `json:"status"`
+	Target   string                             `json:"target"`
+}
 
 // SecureFormFieldSchema Metadata schema for one field rendered in an inline Secure Form card. Carries no field value.
 type SecureFormFieldSchema struct {

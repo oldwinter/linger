@@ -82,6 +82,7 @@ import {
 import { checkDaemonMemoryPressureAndDesktopDeferredReloadBoundary } from "./wave5-daemon-desktop-stability-ratchet.mjs";
 import { checkRound38AutoReviewSweepPrivacyAndTeamHubBoundary } from "./wave5-round38-security-lock-ratchet.mjs";
 import { checkRound39SecurityAndNullBoundaryLock } from "./wave5-round39-security-lock-ratchet.mjs";
+import { checkRound40SessionDiffPreviewAndRecoveryLock } from "./wave5-round40-security-lock-ratchet.mjs";
 import { checkRoutineSourceFailureAndPrecheckPolicyBoundary } from "./wave5-routine-source-precheck-ratchet.mjs";
 import {
   checkCredentialVaultFillNotRevealAndKeychainBoundary,
@@ -1034,6 +1035,7 @@ export function runAllAntiRegressionRatchets(
       repoRoot,
       baseline,
     ),
+    checkRound40SessionDiffPreviewAndRecoveryLock(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(

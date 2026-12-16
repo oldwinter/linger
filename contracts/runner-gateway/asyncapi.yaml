@@ -166,6 +166,10 @@ info:
     stage requires prestart_runtime_stages. These stages are startup observations
     and do not establish native work. Retained events replay to services without
     the feature as working status at their original sequence numbers.
+    Structured activity progress (RunActivityProgress on activity.started and
+    activity.updated, including the prefilling_context response phase) travels
+    only after a runner.welcome whose service_features names activity_progress.
+    On replay to a peer without that feature, the Daemon strips progress fields.
     execute with kind download_source reads or sets the Computer's model
     download source. It is sent only to Computer 0.75.0 and later; an older
     Computer closes the connection on a command kind it cannot decode.
@@ -186,9 +190,12 @@ info:
     reports status.runtime "antigravity" on ModelSourceStatus only after a
     runner.welcome whose service_features names antigravity_model_source
     (otherwise it returns a MODEL_SOURCE_UNSUPPORTED failure instead of a value
-    older Agent Services reject), and reports available_version on
+    older Agent Services reject), reports available_version on
     RuntimeDiagnostic only after runner.welcome names
-    runtime_available_version.
+    runtime_available_version, and reports non-secret account_email,
+    executable_override, and executable_override_source on RuntimeDiagnostic
+    and RuntimeExecutionFailure only after runner.welcome names
+    runtime_identity_diagnostics.
     Reasoning efforts beyond the legacy 7-value set travel in
     runner.runtime_diagnostics and ModelSourceStatus only after a
     runner.welcome whose service_features names dynamic_reasoning_efforts;

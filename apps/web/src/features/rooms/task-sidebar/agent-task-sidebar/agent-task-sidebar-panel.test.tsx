@@ -579,6 +579,7 @@ function renderPanel(
   props?: {
     onOpenAgentSettings?: (tab?: AgentSettingsDestination) => void;
     queryClient?: QueryClient;
+    roomArchived?: boolean;
   },
 ) {
   const queryClient =
@@ -599,6 +600,7 @@ function renderPanel(
             isDirectRoom
             mentionOptions={[AGENT_ACTOR]}
             onOpenAgentSettings={onOpenAgentSettings}
+            roomArchived={props?.roomArchived}
             roomId={ROOM_ID}
             roomName="Codex"
             tenantId={TENANT_ID}
@@ -619,6 +621,20 @@ describe("AgentTaskSidebarPanel", () => {
     cleanup();
     resetLanguageForTest();
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "shows an archived subtitle in %s even without an active registration",
+    async (language) => {
+      await setLanguage(language);
+      const { runtime } = setupRuntime({ decisions: [], items: [] });
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+      }));
+      renderPanel(runtime, { roomArchived: true });
+      const subtitle = language === "en" ? "Archived" : zhCN.chat.roomArchived;
+      expect(await screen.findByTitle(subtitle)).toHaveTextContent(subtitle);
+    },
+  );
 
   it("renders status groups in priority order and hides empty groups", async () => {
     const { runtime } = setupRuntime();

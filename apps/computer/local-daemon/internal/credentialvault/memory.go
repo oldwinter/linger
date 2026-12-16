@@ -2,6 +2,7 @@ package credentialvault
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -213,6 +215,11 @@ func collectScrubVariants(secret []byte) [][]byte {
 		variants = append(variants, []byte(cand))
 	}
 
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding} {
+		encoded := enc.EncodeToString(secret)
+		add(encoded)
+		add(strings.TrimRight(encoded, "="))
+	}
 	add(rawStr)
 	queryEsc := url.QueryEscape(rawStr)
 	add(queryEsc)
@@ -260,7 +267,7 @@ func (s *SecretScrubber) ScrubString(text string) string {
 			out = strings.ReplaceAll(out, tok, RedactedPlaceholder)
 		}
 	}
-	if !strings.ContainsAny(out, "%&") {
+	if !strings.ContainsAny(out, "%&\\") {
 		return out
 	}
 	out = scrubEncodedEchoes(out, tokens, encodedEcho)
@@ -271,7 +278,9 @@ func (s *SecretScrubber) ScrubString(text string) string {
 	return out
 }
 
-var encodedEcho = regexp.MustCompile(`%[0-9a-fA-F]{2}|&(?:#[xX][0-9a-fA-F]+|#[0-9]+|amp|quot|apos|lt|gt);`)
+var encodedEcho = regexp.MustCompile(`%[[:xdigit:]]{2}` +
+	`|&(?:#[xX][[:xdigit:]]+|#[0-9]+|[A-Za-z][A-Za-z0-9]{1,31});` +
+	`|\\(?:\\|x[[:xdigit:]]{2}|u[dD][89aAbB][[:xdigit:]]{2}\\u[dD][c-fC-F][[:xdigit:]]{2}|u[[:xdigit:]]{4})`)
 
 var encodedQueryEcho = regexp.MustCompile(encodedEcho.String() + `|\+`)
 
@@ -302,10 +311,26 @@ func scrubEncodedEchoes(text string, tokens []string, escapes *regexp.Regexp) st
 			write += copy(buf[write:], buf[read:start])
 			part := string(buf[start:end])
 			var decoded string
-			if part[0] == '&' {
+			switch part[0] {
+			case '&':
 				decoded = html.UnescapeString(part)
-			} else {
+			case '\\':
+				// Nested JSON strings can retain escapes after the outer
+				// transport is decoded. JS hex escapes denote code points.
+				if part[1] == 'x' {
+					value, _ := strconv.ParseUint(part[2:], 16, 8)
+					decoded = string(rune(value))
+				} else {
+					_ = json.Unmarshal([]byte(`"`+part+`"`), &decoded)
+				}
+			default:
 				decoded, _ = url.QueryUnescape(part)
+			}
+			if decoded == part || decoded == "" {
+				copy(offsets[write:], offsets[start:end])
+				write += copy(buf[write:], buf[start:end])
+				read = end
+				continue
 			}
 			for i := range len(decoded) {
 				offsets[write+i] = offsets[start]

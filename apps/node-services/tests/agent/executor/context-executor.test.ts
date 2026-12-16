@@ -1096,16 +1096,15 @@ describe("ContextExecutor Runtime", () => {
 
   it("retains the failed cleanup handle and retries it before creating another writer", async () => {
     const provider = new RecordingProvider();
-    const close = vi
-      .spyOn(provider, "close")
-      .mockRejectedValueOnce(new Error("writer stop unconfirmed"));
+    const error = new Error("writer stop unconfirmed");
+    const close = vi.spyOn(provider, "close").mockRejectedValueOnce(error);
     const harness = await createHarness(provider);
     await harness.create(harness.createOptions);
     await harness.executor.start();
-    await expect(harness.executor.trySuspendAfterIdle(0)).rejects.toThrow(
-      "writer stop unconfirmed",
+    await expect(harness.executor.trySuspendAfterIdle(0)).rejects.toBe(error);
+    await expect(harness.executor.start()).rejects.toBeInstanceOf(
+      ContextRuntimeCleanupError,
     );
-    await harness.executor.start();
     expect(harness.activations).toHaveLength(1);
     expect(harness.deactivations).toBe(1);
     await expect(harness.executor.trySuspendAfterIdle(0)).resolves.toEqual({

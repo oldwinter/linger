@@ -77,18 +77,26 @@ func RuntimeDiscoveryOptions(request RuntimeDiscoveryRequest) (provider.Discover
 		return provider.DiscoveryOptions{}, errors.New("TempBase must be absolute")
 	}
 	selected := map[string]string{}
+	selectedSources := map[string]string{}
 	for _, runtimeType := range allRuntimeTypes {
+		fromEnv := strings.TrimSpace(SelectedRuntimePath(request.Environment, runtimeType))
 		explicit := strings.TrimSpace(request.ConfiguredPaths[runtimeType])
 		if explicit != "" {
 			if request.RequireAbsolutePaths && !filepath.IsAbs(explicit) {
 				return provider.DiscoveryOptions{}, fmt.Errorf("--%s-path must be absolute", runtimeType)
 			}
 			selected[runtimeType] = explicit
+			if fromEnv != "" && filepath.Clean(fromEnv) == filepath.Clean(explicit) {
+				selectedSources[runtimeType] = "env"
+			} else {
+				selectedSources[runtimeType] = "config"
+			}
 			continue
 		}
-		if fromEnv := strings.TrimSpace(SelectedRuntimePath(request.Environment, runtimeType)); fromEnv != "" {
+		if fromEnv != "" {
 			if !request.RequireAbsolutePaths || filepath.IsAbs(fromEnv) {
 				selected[runtimeType] = fromEnv
+				selectedSources[runtimeType] = "env"
 			}
 		}
 	}
@@ -102,13 +110,14 @@ func RuntimeDiscoveryOptions(request RuntimeDiscoveryRequest) (provider.Discover
 		filteredEnv["LINGER_TOOLS_NODE_PATH"] = toolsNode
 	}
 	return provider.DiscoveryOptions{
-		ConfiguredPaths:  selected,
-		ManagedPaths:     request.ManagedPaths,
-		BundledPaths:     request.BundledPaths,
-		Environment:      filteredEnv,
-		Runtimes:         request.Runtimes,
-		SkipModelCatalog: request.SkipModelCatalog,
-		Timeout:          request.Timeout,
-		TempBase:         tempBase,
+		ConfiguredPaths:       selected,
+		ConfiguredPathSources: selectedSources,
+		ManagedPaths:          request.ManagedPaths,
+		BundledPaths:          request.BundledPaths,
+		Environment:           filteredEnv,
+		Runtimes:              request.Runtimes,
+		SkipModelCatalog:      request.SkipModelCatalog,
+		Timeout:               request.Timeout,
+		TempBase:              tempBase,
 	}, nil
 }

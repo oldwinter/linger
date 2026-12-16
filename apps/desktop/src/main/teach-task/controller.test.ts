@@ -103,6 +103,47 @@ function createModuleContext(): ModuleContext {
 }
 
 describe("TeachTaskController integration", () => {
+  it.each([false, true])(
+    "keeps only the newest preview on back-to-back starts (first available: %s)",
+    async (firstAvailable) => {
+      const first = createFakePreviewWebContents("https://first.example");
+      const second = createFakePreviewWebContents("https://second.example");
+      const controller = new TeachTaskController({
+        previewHost: {
+          getPreviewWebContents: (id) => {
+            if (id === "p1" && firstAvailable)
+              return { id, webContents: first.webContents };
+            if (id === "p2") return { id, webContents: second.webContents };
+            return null;
+          },
+        },
+      });
+      await controller.start(createModuleContext());
+      try {
+        const [, latest] = await Promise.all([
+          controller.startSession({
+            mode: "isolated_browser",
+            previewId: "p1",
+          }),
+          controller.startSession({
+            mode: "isolated_browser",
+            previewId: "p2",
+          }),
+        ]);
+        expect(controller.getState()).toMatchObject({
+          status: "recording",
+          sessionId: latest.snapshot.sessionId,
+          attachedPreviewId: "p2",
+        });
+        expect(first.listenerCount("console-message")).toBe(0);
+        expect(second.listenerCount("console-message")).toBe(1);
+      } finally {
+        await controller.stop();
+      }
+      expect(second.listenerCount("console-message")).toBe(0);
+    },
+  );
+
   it("reuses PointNativeBridge and suppresses screenshots on secure AX fields", async () => {
     const inspect = vi.fn();
     const nativeBridge: PointNativeBridge = {
@@ -580,6 +621,7 @@ describe("TeachTaskController integration", () => {
     await controller.startSession({ mode: "native_ax" });
     const session1Id = controller.getState().sessionId;
     const inflightCapture = controller.captureNativePoint({ x: 100, y: 100 });
+    await vi.waitFor(() => expect(inspect).toHaveBeenCalledOnce());
 
     await controller.discardSession();
     await controller.startSession({ mode: "native_ax" });

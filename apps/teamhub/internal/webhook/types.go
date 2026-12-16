@@ -50,6 +50,7 @@ const (
 var (
 	ErrNotFound                 = errors.New("webhook endpoint was not found")
 	ErrForbidden                = errors.New("webhook operation is forbidden")
+	ErrManagedWebhookForbidden  = errors.New("managed OAuth webhook endpoint cannot be inspected or mutated manually")
 	ErrInvalid                  = errors.New("webhook input is invalid")
 	ErrSecretStorageUnavailable = errors.New("webhook secret encryption storage is unavailable")
 	ErrSignatureInvalid         = errors.New("webhook signature verification failed")
@@ -121,6 +122,7 @@ type Endpoint struct {
 	Filters          FilterConfig `json:"filters"`
 	RateLimitPerHour int          `json:"rate_limit_per_hour"`
 	Enabled          bool         `json:"enabled"`
+	Managed          bool         `json:"-"`
 	CreatedByActorID string       `json:"created_by_actor_id"`
 	CreatedAt        time.Time    `json:"created_at"`
 	UpdatedAt        time.Time    `json:"updated_at"`

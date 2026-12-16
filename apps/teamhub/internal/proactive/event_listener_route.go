@@ -77,16 +77,33 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 			}
 		}
 	case "linear":
-		canonical := reminder.NormalizeLinearEventKind(event.Kind)
-		out.Event = canonical
-		out.Events = []string{canonical, strings.ToLower(strings.TrimSpace(event.Kind))}
+		kinds := ResolveLinearCanonicalEventKinds(event)
+		out.Events = kinds
+		if len(kinds) > 0 {
+			out.Event = kinds[0]
+		} else {
+			out.Event = reminder.NormalizeLinearEventKind(event.Kind)
+		}
 		if event.Linear != nil {
 			out.Scope = strings.ToLower(strings.TrimSpace(event.Linear.TeamKey))
+			if teamID := strings.TrimSpace(event.Linear.TeamID); teamID != "" {
+				out.AltScopes = append(out.AltScopes, teamID)
+			}
+			if teamName := strings.TrimSpace(event.Linear.TeamName); teamName != "" {
+				out.AltScopes = append(out.AltScopes, teamName)
+			}
 			out.Project = strings.TrimSpace(event.Linear.ProjectName)
 			out.ProjectID = strings.TrimSpace(event.Linear.ProjectID)
-			if event.Linear.EventType != "" {
-				out.Events = append(out.Events, reminder.NormalizeLinearEventKind(event.Linear.EventType))
+			out.ProjectSlug = strings.TrimSpace(event.Linear.ProjectSlug)
+			if len(event.Linear.Labels) > 0 {
+				out.Labels = append([]string(nil), event.Linear.Labels...)
+				out.Label = event.Linear.Labels[0]
 			}
+			out.AssigneeID = strings.TrimSpace(event.Linear.AssigneeID)
+			out.AssigneeName = strings.TrimSpace(event.Linear.AssigneeName)
+			out.AssigneeEmail = strings.TrimSpace(event.Linear.AssigneeEmail)
+			out.Title = strings.TrimSpace(event.Linear.Title)
+			out.Text = strings.TrimSpace(event.Linear.Body)
 		}
 		if key, ok := matchableSubscriptionKey(event); ok && key.SourceType == SubscriptionSourceLinear {
 			out.Subject = key.NormalizedKey
@@ -123,18 +140,36 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 				threadOrMsg := firstNonEmpty(event.Slack.ThreadID, event.Slack.MessageID)
 				if threadOrMsg != "" {
 					out.Subject = event.Slack.ChannelID + ":" + threadOrMsg
+					if event.Slack.ThreadID != "" && !slices.Contains(out.AltSubjects, event.Slack.ThreadID) {
+						out.AltSubjects = append(out.AltSubjects, event.Slack.ThreadID)
+					}
+					if event.Slack.MessageID != "" && !slices.Contains(out.AltSubjects, event.Slack.MessageID) {
+						out.AltSubjects = append(out.AltSubjects, event.Slack.MessageID)
+					}
 				}
 			}
+			out.WorkspaceID = strings.TrimSpace(event.Slack.WorkspaceID)
+			out.Text = strings.TrimSpace(event.Slack.Text)
+			out.Reaction = strings.TrimSpace(event.Slack.Reaction)
+			out.IsOnMine = event.Slack.IsOnMine
+			out.TargetAuthorID = strings.TrimSpace(event.Slack.TargetAuthorID)
+			out.TargetBotID = strings.TrimSpace(event.Slack.TargetBotID)
 			if out.ActorHandle == "" && event.Slack.Sender != "" {
 				out.ActorHandle = event.Slack.Sender
 				out.ActorID = event.Slack.Sender
 			}
 		}
-		if evKind == "mention" || (event.Slack != nil && event.Slack.IsMention) {
+		switch {
+		case evKind == "reaction":
+			out.Event = "reaction"
+			out.Events = []string{"reaction"}
+		case evKind == "mention" || (event.Slack != nil && event.Slack.IsMention):
 			out.Event = "mention"
-			out.Events = []string{"mention"}
-		} else {
-			// Only slack.mention is wired in Track 3A; drop unwired Slack kinds.
+			out.Events = []string{"mention", "message"}
+		case evKind == "message":
+			out.Event = "message"
+			out.Events = []string{"message"}
+		default:
 			return reminder.EventListenerEvent{}, false
 		}
 	case "gmail", "outlook", "feishu_mail":
@@ -178,6 +213,52 @@ func BuildEventListenerEvent(owner Owner, event Event) (reminder.EventListenerEv
 	}
 
 	return out, true
+}
+
+// ResolveLinearCanonicalEventKinds maps a Linear proactive Event into every
+// canonical Linear persistent event listener kind it satisfies (such as
+// assigned, mentioned, issue_created, issue_moved, plus raw issue_updated /
+// comment_created compatibility kinds).
+func ResolveLinearCanonicalEventKinds(event Event) []string {
+	var kinds []string
+	add := func(raw string) {
+		norm := reminder.NormalizeLinearEventKind(raw)
+		if norm != "" && !slices.Contains(kinds, norm) {
+			kinds = append(kinds, norm)
+		}
+	}
+	rawKind := strings.ToLower(strings.TrimSpace(event.Kind))
+	rawType := rawKind
+	if event.Linear != nil && strings.TrimSpace(event.Linear.EventType) != "" {
+		rawType = strings.ToLower(strings.TrimSpace(event.Linear.EventType))
+	}
+
+	if event.Linear != nil {
+		if event.Linear.StateChanged {
+			add("issue_moved")
+		}
+		if event.Linear.AssigneeChanged {
+			add("assigned")
+		}
+		if event.Linear.HasMention {
+			add("mentioned")
+		}
+	}
+	if rawKind == "assigned" || rawType == "assigned" {
+		add("assigned")
+	}
+	if rawKind == "mentioned" || rawType == "mentioned" {
+		add("mentioned")
+	}
+	if rawKind == "issue_moved" || rawType == "issue_moved" {
+		add("issue_moved")
+	}
+	add(rawType)
+	add(rawKind)
+	if rawKind != "" && !slices.Contains(kinds, rawKind) {
+		kinds = append(kinds, rawKind)
+	}
+	return kinds
 }
 
 func extractBareWebhookSubject(ref *WebhookRef, webhookEndpointID string) string {

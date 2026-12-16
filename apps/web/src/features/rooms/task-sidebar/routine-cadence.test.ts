@@ -19,6 +19,7 @@ import {
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
   routineEventRules,
+  sanitizeExternalTargetDisplay,
   validateCronExpressionClient,
   validateOrchestrationModes,
   waitEventSourceLabel,
@@ -28,6 +29,30 @@ import type {
   TeamHubRoutineCadence,
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
+
+describe("editing a legacy Routine timezone", () => {
+  it.each(["Local", "localtime", " LOCALTIME "])(
+    "submits the browser zone instead of %s",
+    (timezone) => {
+      const routine = {
+        instruction: "Check",
+        cadence: { kind: "daily", timezone, hour: 9, minute: 15 },
+      } as Parameters<typeof draftFromRoutine>[0];
+      const cadence = cadenceFromDraft(draftFromRoutine(routine));
+      expect(cadence.timezone).toBe(emptyRoutineDraft().timezone);
+      expect(cadence.hour).toBe(9);
+      expect(cadence.minute).toBe(15);
+    },
+  );
+
+  it("keeps an explicit timezone", () => {
+    const routine = {
+      instruction: "Check",
+      cadence: { kind: "daily", timezone: "Asia/Tokyo", hour: 9, minute: 15 },
+    } as Parameters<typeof draftFromRoutine>[0];
+    expect(draftFromRoutine(routine).timezone).toBe("Asia/Tokyo");
+  });
+});
 
 describe("once Routine cadence", () => {
   it("displays dates in English while using the local time", () => {
@@ -639,5 +664,74 @@ describe("persistent event_listener cadence compatibility and redaction", () => 
       day: "—",
       distance: "",
     });
+  });
+
+  it("treats rrule routines as lossless metadata-editable and sanitizes external targets (P2-8, P2-10)", () => {
+    const rruleRoutine = {
+      id: "rt-rrule-1",
+      room_id: "room-1",
+      created_by_actor_id: "actor-1",
+      mention_actor_id: "actor-agent-1",
+      name: "Monthly First Monday",
+      instruction: "Prepare monthly review.",
+      cadence: {
+        kind: "rrule" as const,
+        timezone: "America/New_York",
+        rrule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+      },
+      results_to_mode: "external_channel" as const,
+      results_to_target: "channel:T_ACME:C_OPS_1",
+      enabled: true,
+      revision: 3,
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    } as TeamHubScheduledRoutine;
+
+    expect(isEditableRoutine(rruleRoutine)).toBe(true);
+    expect(isInspectableRoutine(rruleRoutine)).toBe(true);
+
+    const draft = draftFromRoutine(rruleRoutine);
+    expect(draft.mode).toBe("rrule");
+    expect(draft.rruleExpression).toBe(
+      "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+    );
+    expect(
+      hasCadenceDraftChanged(draft, { ...draft, instruction: "Edited copy" }),
+    ).toBe(false);
+    expect(
+      validateOrchestrationModes("room", "external_channel", true),
+    ).toBeNull();
+    expect(
+      validateOrchestrationModes("room", "external_channel", false),
+    ).not.toBeNull();
+    expect(
+      validateOrchestrationModes("new_thread", "linear_issue", true),
+    ).not.toBeNull();
+
+    // P2-8: sanitizeExternalTargetDisplay accepts canonical tokens and strips secret-shaped/malformed strings.
+    expect(
+      sanitizeExternalTargetDisplay(
+        "channel:T_ACME:C_OPS_1",
+        "external_channel",
+      ),
+    ).toBe("T_ACME:C_OPS_1");
+    expect(sanitizeExternalTargetDisplay("linear:eng-42", "linear_issue")).toBe(
+      "ENG-42",
+    );
+    expect(
+      sanitizeExternalTargetDisplay(
+        "channel:xoxb-1234567890-secret",
+        "external_channel",
+      ),
+    ).toBe("");
+    expect(
+      sanitizeExternalTargetDisplay(
+        "linear:lin_api_secret12345",
+        "linear_issue",
+      ),
+    ).toBe("");
+    expect(
+      sanitizeExternalTargetDisplay("channel:foo/bar", "external_channel"),
+    ).toBe("");
   });
 });

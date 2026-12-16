@@ -155,7 +155,7 @@ export function ActionHomeFeed({
       className={cn(
         "flex min-w-0 flex-col gap-2.5",
         variant === "chat-strip"
-          ? "border-b border-border/75 bg-app-surface/75 px-4 py-2.5"
+          ? "max-h-[38dvh] shrink-0 overflow-hidden border-b border-border/75 bg-app-surface/75 px-4 py-2.5 sm:max-h-[42dvh]"
           : variant === "live-center"
             ? "rounded-xl border border-border/80 bg-app-surface-soft/40 p-2.5"
             : "w-full rounded-2xl border border-border/80 bg-app-surface-soft/45 p-3.5 sm:p-4",
@@ -166,7 +166,7 @@ export function ActionHomeFeed({
       data-testid="action-home-section"
     >
       {/* Header hairline */}
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+      <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <h2
             className={cn(
@@ -251,6 +251,7 @@ export function ActionHomeFeed({
         <div
           className={cn(
             "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs",
+            variant === "chat-strip" && "min-h-0 overflow-y-auto",
             controller.receipt.tone === "danger"
               ? ACTION_HOME_RECEIPT_DANGER
               : "border-border bg-card text-foreground",
@@ -368,32 +369,43 @@ export function ActionHomeFeed({
       ) : (
         <>
           <div
-            className={cn(
-              "grid min-w-0 gap-2",
-              variant === "home" || variant === "briefing"
-                ? "grid-cols-1 sm:grid-cols-2"
-                : "grid-cols-1",
-            )}
-            data-testid="action-home-card-list"
+            className={
+              variant === "chat-strip"
+                ? "min-h-0 flex-1 overflow-y-auto overscroll-contain"
+                : "contents"
+            }
           >
-            {visibleItems.map((item) => (
-              <ActionHomeCard
-                busy={controller.busyItemIds.has(item.id)}
-                compact={isCompact}
-                item={item}
-                key={item.id}
-                onExecuteVerb={(target, verb) =>
-                  void controller.executeVerb(target, verb)
-                }
-                onIgnoreOnce={(target) => void controller.ignoreOnce(target)}
-                onMuteSimilar={(target) => void controller.muteSimilar(target)}
-              />
-            ))}
+            <div
+              className={cn(
+                "grid min-w-0 gap-2",
+                variant === "home" || variant === "briefing"
+                  ? "grid-cols-1 sm:grid-cols-2"
+                  : "grid-cols-1",
+              )}
+              data-testid="action-home-card-list"
+            >
+              {visibleItems.map((item) => (
+                <ActionHomeCard
+                  busy={controller.busyItemIds.has(item.id)}
+                  compact={isCompact}
+                  item={item}
+                  key={item.id}
+                  onExecuteVerb={(target, verb) =>
+                    void controller.executeVerb(target, verb)
+                  }
+                  onIgnoreOnce={(target) => void controller.ignoreOnce(target)}
+                  onMuteSimilar={(target) =>
+                    void controller.muteSimilar(target)
+                  }
+                />
+              ))}
+            </div>
           </div>
 
           {hiddenCount > 0 || (expanded && totalItems > visibleLimit) ? (
-            <div className="flex justify-start">
+            <div className="flex shrink-0 justify-start">
               <button
+                aria-expanded={expanded}
                 className={ACTION_HOME_EXPAND_BTN}
                 data-testid="action-home-expand-toggle"
                 onClick={() => setExpanded((current) => !current)}

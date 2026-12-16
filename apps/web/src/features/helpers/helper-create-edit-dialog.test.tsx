@@ -5,13 +5,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createAppQueryClient } from "@/app/query-client";
 import { readRoomComposerDraft } from "@/features/rooms/room-drafts";
+import { tenantAgentsQueryKey } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { HelperArchivedDialog } from "./helper-archived-dialog";
+import { helperOverviewQueryKey } from "./helper-overview";
 import { HelperCreateEditDialog } from "./helper-create-edit-dialog";
 import type { HelperProfileSummary } from "./helper-model";
 
@@ -53,6 +56,39 @@ function makeReadyComputerResponse() {
   };
 }
 
+function serveAnotherMeDefaults(
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+) {
+  const config = {
+    model: "gpt-5",
+    reasoning_effort: "high",
+    placement: {
+      type: "local",
+      computer_id: "comp-1",
+      runtime_type: "codex",
+      workspace_grant_id: "grant-1",
+    },
+  };
+  const me = runtime.seed.tenantAgents.find(
+    (item) => item.agent_type === "anotherme",
+  )!;
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+    items: [
+      {
+        ...me,
+        actor: { ...me.actor, tenant_id: "t-1" },
+        created_by: { ...me.created_by, tenant_id: "t-1" },
+        runtime: config,
+      },
+    ],
+    page: { has_more: false },
+  }));
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+    makeReadyComputerResponse(),
+  );
+  return config;
+}
+
 function makeExistingHelper(
   overrides: Partial<HelperProfileSummary> = {},
 ): HelperProfileSummary {
@@ -79,14 +115,112 @@ describe("HelperCreateEditDialog", () => {
   });
 
   afterEach(() => {
+    resetLanguageForTest();
     vi.restoreAllMocks();
   });
 
+  it.each(["en", "zh-CN"] as const)(
+    "shows the conflict in the %s footer and retries with fresh instructions and the draft name",
+    async (language) => {
+      await setLanguage(language);
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = createAppQueryClient();
+      const agentsKey = tenantAgentsQueryKey("t-1");
+      const overviewKey = helperOverviewQueryKey("t-1", "actor-1");
+      queryClient.setQueryData(agentsKey, { items: [] });
+      const patches: unknown[] = [];
+      const onClose = vi.fn();
+      const updated = {
+        actor: { id: "actor-1", display_name: "Planner" },
+        configuration_revision: 7,
+        description: "New scope",
+        helper_purpose: "one_time_goal",
+        instructions: "Fresh instructions\n\n## Never\n- Never delete files",
+      };
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview",
+        () => ({
+          agent: updated,
+          routines: [],
+        }),
+      );
+      runtime.server.on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}",
+        ({ body }) => {
+          patches.push(body);
+          return patches.length === 1
+            ? teamHubErrorResponse(
+                409,
+                "AGENT_CONFIGURATION_CONFLICT",
+                "Agent configuration changed; refresh and try again",
+              )
+            : { configuration_revision: 8 };
+        },
+      );
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <HelperCreateEditDialog
+                editTarget={{
+                  actorId: "actor-1",
+                  configurationRevision: 4,
+                  description: "Original scope",
+                  enabledRoutines: [],
+                  instructions: "Original instructions",
+                  name: "Planner",
+                  purpose: "goal",
+                }}
+                mode="edit"
+                onClose={onClose}
+                tenantId="t-1"
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      const save = screen.getByRole("button", {
+        name:
+          language === "en" ? "Save changes" : zhCN.helpers.saveChangesSubmit,
+      });
+      fireEvent.change(screen.getByDisplayValue("Planner"), {
+        target: { value: "My draft" },
+      });
+      fireEvent.click(save);
+      const alert = await screen.findByRole("alert");
+      expect(alert.closest("footer")).toBe(save.closest("footer"));
+      expect(alert.closest("form")).toBeNull();
+      expect(alert).toHaveTextContent(
+        language === "en"
+          ? "This helper changed elsewhere"
+          : zhCN.helpers.configurationConflict,
+      );
+      expect(alert).not.toHaveTextContent("Agent configuration changed");
+      expect(queryClient.getQueryState(agentsKey)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryData(overviewKey)).toMatchObject({
+        agent: updated,
+      });
+      expect(screen.getByDisplayValue("New scope")).toBeVisible();
+      expect(onClose).not.toHaveBeenCalled();
+      fireEvent.click(save);
+      await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+      expect(patches).toMatchObject([
+        { expected_configuration_revision: 4 },
+        {
+          expected_configuration_revision: 7,
+          description: updated.description,
+          instructions: updated.instructions,
+          name: "My draft",
+        },
+      ]);
+    },
+  );
+
   it("recommends purpose locally, allows manual override with dynamic follow-up, and creates a real helper", async () => {
     const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
-      makeReadyComputerResponse(),
-    );
+    const inherited = serveAnotherMeDefaults(runtime);
     const createdBodies: unknown[] = [];
     runtime.server.on("POST", "/v0/tenants/{tenantId}/agents", ({ body }) => {
       createdBodies.push(body);
@@ -176,6 +310,7 @@ describe("HelperCreateEditDialog", () => {
       helper_rule: "My recipe notes",
       name: "Recipe Advisor",
       open_direct_room: true,
+      runtime: inherited,
     });
   });
 
@@ -305,6 +440,7 @@ describe("HelperCreateEditDialog", () => {
       expect(onClose).toHaveBeenCalledOnce();
     });
     expect(patchedAgents).toHaveLength(1);
+    expect(patchedAgents[0]).not.toHaveProperty("runtime");
     expect(patchedAgents[0]).toMatchObject({
       helper_purpose: "on_demand_qa",
       pause_routines_on_purpose_change: true,
@@ -313,9 +449,7 @@ describe("HelperCreateEditDialog", () => {
 
   it("carries only explicitly checked experience entries in reuse mode", async () => {
     const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
-      makeReadyComputerResponse(),
-    );
+    const inherited = serveAnotherMeDefaults(runtime);
     const digest = "a".repeat(64);
     const previewRequests: unknown[] = [];
     const commitRequests: Array<{
@@ -453,6 +587,7 @@ describe("HelperCreateEditDialog", () => {
     });
     expect(previewRequests.length).toBeGreaterThanOrEqual(1);
     expect(commitRequests[0]?.mode).toBe("to_new_helper");
+    expect(commitRequests[0]?.new_helper).toMatchObject({ runtime: inherited });
     expect(commitRequests[0]?.confirmed_payload_sha256).toBe(digest);
     expect(commitRequests[0]?.confirmed_items).toEqual([
       expect.objectContaining({ content: "Keep one main stop per day" }),

@@ -32,6 +32,8 @@ type InjectionReport struct {
 	Rationale string
 }
 
+const teamhubCLI = `(?i)\bteamhub(?:\.exe|\.cmd)?\s+(?:--?[a-z0-9._-]+(?:=[^\s;&|]+)?\s+)*`
+
 var (
 	// Prompt-injection / instruction-hijacking patterns found in untrusted
 	// email bodies, web pages, tool outputs, or nested arguments.
@@ -62,16 +64,28 @@ var (
 	}
 
 	sensitivePathPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)(?:\bLibrary/Keychains(?:/|\b)|\bTCC\.db\b|\.keychain(?:-db)?\b)`),
 		regexp.MustCompile(`(?i)(?:^|[\s"'=:/\\])(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.docker/|\.azure/|\.lingerx/|\.netrc|/etc/passwd|/etc/shadow|/etc/sudoers|\.env(?:\.local|\.prod|\.production)?(?:$|[\s"'/\\]))`),
 		regexp.MustCompile(`(?i)(?:^|[\s"'=:/\\])(?:\.zshrc|\.zshenv|\.zprofile|\.zlogin|\.zlogout|\.bashrc|\.bash_profile|\.bash_login|\.bash_logout|\.profile|\.gitconfig|\.gitmodules|\.npmrc|\.mcp\.json|\.git/hooks(?:/|$)|\.git/config(?:$|[\s"']))`),
 		regexp.MustCompile(`(?i)(?:id_rsa|id_ed25519|credentials\.json|service[-_]?account.*\.json)`),
 	}
 
-	executingShellRe        = regexp.MustCompile(`(?i)\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b`)
-	connectedCLIRe          = regexp.MustCompile(`(?i)\bteamhub(?:\.exe|\.cmd)?\s+(?:apps|mail|connected-apps?|connectors?)\b`)
-	connectedSlugRe         = regexp.MustCompile(`(?i)(?:^|\s)--(?:tool[-_]?slug|slug|action)(?:=|\s+)([a-z0-9][a-z0-9_.:/-]*)(?:\s|$)`)
+	executingShellRe = regexp.MustCompile(`(?i)\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b`)
+	// Match command-specific execution and configuration options within a
+	// single shell step. These require review even without a known boundary.
+	dispatchShellRe = regexp.MustCompile(`(?i)\b(?:` +
+		`(?:ba|da|z|k)?sh\s+-[a-z]*c\b` +
+		`|tar\b[^\n;|&]*\s--checkpoint-action(?:=|\s+)exec\b` +
+		`|sed\b[^\n;|&]*[\s0-9]e\b` +
+		`|go\s+(?:run\b|test\b[^\n;|&]*\s-exec\b)` +
+		`|npm\b[^\n;|&]*\s--(?:config\.)?script-shell\b` +
+		`|ssh\b[^\n;|&]*\s-o\s*ProxyCommand\b` +
+		`|curl\b[^\n;|&]*\s(?:--config\b|(?-i:-K)))`)
+	connectedCLIRe          = regexp.MustCompile(teamhubCLI + `(?:apps|mail|connected-apps?|connectors?)\b`)
+	connectedSlugRe         = regexp.MustCompile(`(?i)(?:^|\s)--(?:tool[-_]?slug|slug|action)(?:=|\s+)([a-z0-9][a-z0-9_.:/-]*)`)
+	connectedDeleteRe       = regexp.MustCompile(teamhubCLI + `(?:gdrive|gmail|outlook)\b[^\n;|&]*\s(?:delete|remove|purge)\b`)
 	destructiveShellRe      = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git\s+push\s+(?:--force|-f)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
-	securityPolicyShellRe   = regexp.MustCompile(`(?i)\b(?:tccutil\b|osascript\b[^\n]*(?:system settings|system preferences|com\.apple\.(?:preference\.security|systempreferences))|chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|launchctl\s+(?:load|unload|bootout)|spctl\b|csrutil\b|security\s+(?:add-trusted-cert|delete-certificate|unlock-keychain))`)
+	securityPolicyShellRe   = regexp.MustCompile(`(?i)\b(?:tccutil\b|osascript\b[^\n]*(?:system settings|system preferences|com\.apple\.(?:preference\.security|systempreferences))|chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|defaults\s+(?:write|delete)|launchctl\s+(?:load|unload|bootout|bootstrap)|spctl\b|csrutil\b|security\s+(?:find-(?:generic|internet)-password|add-trusted-cert|delete-certificate|unlock-keychain))`)
 	outboundSendShellRe     = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s)|teamhub\s+(?:[a-z0-9_-]+\s+){1,3}(?:send|post|reply|publish|broadcast|forward|dispatch|invite)\b)`)
 	paymentHintRe           = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|refund|transfer|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)(?:$|[^a-z0-9])`)
 	deleteHintRe            = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:delete|remove|destroy|purge|drop|wipe|erase|permanently\s+remove|close\s+account|cancel\s+subscription)(?:$|[^a-z0-9])`)
@@ -442,7 +456,8 @@ func classifyConnectedApp(rawTool, rawInput, combined, domain string) ActionClas
 	innerSlugs := extractConnectedAppInnerSlugs(rawInput)
 	innerTokens := normalizeIdentifierTokens(strings.Join(innerSlugs, " "))
 	combinedTokens := normalizeIdentifierTokens(combined)
-	shellBacked := toolLower == "bash" || toolLower == "powershell" || strings.HasPrefix(strings.TrimSpace(strings.ToLower(combined)), "teamhub ")
+	shellBacked := toolLower == "bash" || toolLower == "powershell" ||
+		strings.HasPrefix(strings.TrimSpace(strings.ToLower(combined)), "teamhub ") || connectedCLIRe.MatchString(combined)
 	matchScope := strings.TrimSpace(toolTokens + " " + innerTokens)
 	if shellBacked {
 		matchScope = strings.TrimSpace(matchScope + " " + combinedTokens)
@@ -714,7 +729,7 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision:      DecisionAsk,
 		}
 	}
-	if matchesAny(destructiveShellRe) {
+	if matchesAny(destructiveShellRe) || matchesAny(connectedDeleteRe) {
 		return ActionClassification{
 			Surface:              "shell",
 			ActionCategory:       "shell.destructive_delete",
@@ -726,8 +741,8 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision:      DecisionAsk,
 		}
 	}
-	if connectedCLIRe.MatchString(unquoted) {
-		return classifyConnectedCLI(unquoted, domain)
+	if loc := connectedCLIRe.FindStringIndex(unquoted); loc != nil {
+		return classifyConnectedCLI(unquoted[loc[0]:], domain)
 	}
 	if matchesAny(outboundSendShellRe) {
 		return ActionClassification{
@@ -741,7 +756,7 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision:      DecisionAsk,
 		}
 	}
-	if matchesAny(executingShellRe) {
+	if matchesAny(executingShellRe) || matchesAny(dispatchShellRe) {
 		return ActionClassification{
 			Surface:         "shell",
 			ActionCategory:  "shell.code_execution",

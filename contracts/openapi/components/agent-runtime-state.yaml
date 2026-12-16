@@ -1441,6 +1441,20 @@ components:
           maxLength: 128
           description: >-
             Optional subscription account profile identifier associated with the failure.
+        account_email:
+          type: string
+          minLength: 1
+          maxLength: 254
+          description: >-
+            Optional non-secret active login email associated with the Runtime failure.
+        executable_override:
+          type: string
+          minLength: 1
+          maxLength: 240
+          description: >-
+            Optional home-redacted executable path when the failing Runtime used an explicit custom override.
+        executable_override_source:
+          $ref: "./domain.yaml#/components/schemas/ExecutableOverrideSource"
     AgentRuntimeStoppedStatusChangedEvent:
       type: object
       additionalProperties: false
@@ -1558,6 +1572,26 @@ components:
       description: >-
         One explicitly projected, bounded public detail block. Provider-native payloads must be
         redacted and normalized before entering this field.
+    AgentRuntimeActivityProgress:
+      type: object
+      additionalProperties: false
+      properties:
+        done:
+          type: integer
+          format: int64
+          minimum: 0
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+        cached:
+          type: integer
+          format: int64
+          minimum: 0
+        percent:
+          type: integer
+          minimum: 0
+          maximum: 100
     AgentRuntimeActivityStartedEvent:
       type: object
       additionalProperties: false
@@ -1579,6 +1613,8 @@ components:
           maxItems: 6
           items:
             $ref: "#/components/schemas/AgentRuntimeActivityContentBlock"
+        progress:
+          $ref: "#/components/schemas/AgentRuntimeActivityProgress"
     AgentRuntimeActivityUpdatedEvent:
       type: object
       additionalProperties: false
@@ -1593,6 +1629,8 @@ components:
           type: string
           minLength: 1
           maxLength: 200
+        progress:
+          $ref: "#/components/schemas/AgentRuntimeActivityProgress"
     AgentRuntimeActivityFinishedEvent:
       type: object
       additionalProperties: false

@@ -11176,6 +11176,8 @@ export interface components {
         | "playout_done"
         | "session_failure";
       turn_id?: components["schemas"]["Id"];
+      /** @description On a cascaded user_turn, text contains only newly spoken words. This is the preceding unheard turn ID for a continuation, or null for an independent turn. When absent, the provider may send a cumulative transcript. */
+      continuation_of?: string | null;
       /** @description Identifies one background update the runtime said, for its own subtitle bubble. */
       speech_id?: string;
       call_id?: string;
@@ -11183,6 +11185,7 @@ export interface components {
       tool?: "read_page" | "page_action" | "end_voice_mode";
       text?: string;
       interrupted?: boolean;
+      /** @description On reply_done, timeout_before_tool or timeout_after_tool asks the client to append a localized notice that speech could not deliver. A timeout after a tool call does not imply the action failed. */
       code?: string;
     };
     DocumentOpenResult: {
@@ -12234,6 +12237,7 @@ export interface components {
         | "every_n_minutes"
         | "once"
         | "cron"
+        | "rrule"
         | "once_wait"
         | "event_listener";
       enabled: boolean;
@@ -12247,7 +12251,8 @@ export interface components {
         | "skipped_missed_grace"
         | "skipped_closed"
         | "event_triggered"
-        | "deadline_triggered";
+        | "deadline_triggered"
+        | "rrule_completed";
     };
     WorkItemAssignment: {
       actor: components["schemas"]["ActorRef"];
@@ -12451,6 +12456,7 @@ export interface components {
       | "every_n_minutes"
       | "once"
       | "cron"
+      | "rrule"
       | "once_wait"
       | "event_listener";
     /** @enum {string} */
@@ -12482,7 +12488,7 @@ export interface components {
     /** @description Structured persistent event listener rule matching `<source>.<event>` with optional AND filter conditions. */
     RoutineEventRule: {
       source: components["schemas"]["RoutineEventRuleSource"];
-      /** @description Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated). */
+      /** @description Canonical event name within source (for example pr_opened, ci_failed, assigned, mentioned, issue_created, issue_moved, call, mention, message, reaction, new_mail, updated). */
       event: string;
       /** @description Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams). */
       in?: string[];
@@ -12494,10 +12500,15 @@ export interface components {
       from?: string[];
       /** @description Optional actor denylist (for example bots or service accounts). */
       except?: string[];
-      /** @description Optional case-insensitive label filter for github.labeled. */
+      /** @description Optional case-insensitive label filter for github.labeled and linear.* rules. */
       label?: string;
-      /** @description Optional Linear project name or identifier filter. */
+      /** @description Optional Linear project name, slug, or identifier filter. */
       project?: string;
+      /**
+       * @description Optional reaction target qualifier (`mine` is supported on slack.reaction to match only reactions to the owner's or bot's messages).
+       * @enum {string}
+       */
+      on?: "mine";
       /** @description Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers). */
       webhook_id?: string;
     };
@@ -12522,6 +12533,8 @@ export interface components {
       run_at?: string;
       /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone. */
       cron_expression?: string;
+      /** @description RFC 5545 RRULE recurrence rule evaluated in timezone (minimum 10-minute spacing; supports FREQ=HOURLY|DAILY|WEEKLY|MONTHLY, INTERVAL, BYDAY, BYHOUR, BYMINUTE, BYMONTHDAY, UNTIL, COUNT, WKST). */
+      rrule?: string;
       wait_event_source?: components["schemas"]["RoutineWaitEventSource"];
       /** @description Normalized external event subject key watched by a once_wait Routine. */
       wait_event_key?: string;
@@ -12548,7 +12561,27 @@ export interface components {
     /** @enum {string} */
     RoutineRunsInMode: "room" | "new_thread" | "fresh_session";
     /** @enum {string} */
-    RoutineResultsToMode: "room" | "thread" | "none";
+    RoutineResultsToMode:
+      | "room"
+      | "thread"
+      | "none"
+      | "external_channel"
+      | "linear_issue";
+    /** @enum {string} */
+    RoutineWebhookProvisioningProvider: "github" | "linear";
+    /** @enum {string} */
+    RoutineWebhookProvisioningStatus:
+      | "active"
+      | "reused"
+      | "manual_required"
+      | "air_gapped_blocked";
+    /** @description Redacted status summary of automatic GitHub/Linear OAuth webhook provisioning. Never exposes raw webhook IDs, ingest paths, secrets, or tokens. */
+    RoutineWebhookProvisioningSummary: {
+      provider: components["schemas"]["RoutineWebhookProvisioningProvider"];
+      target: string;
+      status: components["schemas"]["RoutineWebhookProvisioningStatus"];
+      hint: string;
+    };
     /** @enum {string} */
     RoutineEventUpgradeReasonCode:
       | "github_pr_polling"
@@ -12589,7 +12622,8 @@ export interface components {
       | "skipped_quiet"
       | "failed_missing_source"
       | "event_triggered"
-      | "deadline_triggered";
+      | "deadline_triggered"
+      | "rrule_completed";
     RoutineWatchPrState: {
       /** @description Canonical lowercase GitHub PR reference (owner/repo#n). */
       pr_subject: string;
@@ -12628,6 +12662,10 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
+      /** @description External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123). */
+      results_to_target?: string;
+      /** @description Redacted status summaries for automatic GitHub/Linear OAuth webhook provisioning attempted on create or update. */
+      webhook_provisioning?: components["schemas"]["RoutineWebhookProvisioningSummary"][];
       /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences. */
       precheck_command?: string;
       /** @description When true (default), runs with no new changes or owner action stay silent without posting chat messages or unread badges and are logged as skipped_quiet. */
@@ -12895,6 +12933,11 @@ export interface components {
       /** @description When changing helper_purpose away from ongoing_help (or changing ongoing_help cadence preference), pauses enabled Routines in the Helper's Direct Room. Defaults to true when leaving ongoing_help. */
       pause_routines_on_purpose_change?: boolean;
     };
+    /**
+     * @description Where an explicit custom executable override originated (environment variable or Computer config).
+     * @enum {string}
+     */
+    ExecutableOverrideSource: "env" | "config";
     AgentModel: {
       id: string;
       label: string;
@@ -12917,6 +12960,11 @@ export interface components {
       version?: string;
       /** @description Newer pinned version available for one-click update on this Computer when strictly higher than the active version. */
       available_version?: string;
+      /** @description Optional non-secret active login email observed for this Runtime on the Computer. */
+      account_email?: string;
+      /** @description Optional home-redacted executable path when this Runtime is launched through an explicit custom override. */
+      executable_override?: string;
+      executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
       error_code?: components["schemas"]["LocalRuntimeDiagnosticErrorCode"];
       message?: string;
       models: components["schemas"]["AgentModel"][];
@@ -17282,6 +17330,11 @@ export interface components {
       quota_resets_at?: string;
       /** @description Optional subscription account profile identifier associated with the failure. */
       profile_id?: string;
+      /** @description Optional non-secret active login email associated with the Runtime failure. */
+      account_email?: string;
+      /** @description Optional home-redacted executable path when the failing Runtime used an explicit custom override. */
+      executable_override?: string;
+      executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
     };
     TenantFailedRoomRun: {
       /** @description Visible parent Room ID that this failure belongs to (matching failed_room_ids). */
@@ -17725,6 +17778,8 @@ export interface components {
       missed_run_grace_minutes?: number;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
+      /** @description External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123). */
+      results_to_target?: string;
       /** @description Optional shell precheck command evaluated before waking an Agent. Not supported for event_listener cadences. */
       precheck_command?: string;
       /** @description Defaults to true when omitted. Stay quiet without posting chat messages when unchanged. */
@@ -17791,6 +17846,8 @@ export interface components {
       missed_run_grace_minutes?: number | null;
       runs_in_mode?: components["schemas"]["RoutineRunsInMode"];
       results_to_mode?: components["schemas"]["RoutineResultsToMode"];
+      /** @description Set external delivery target for external_channel or linear_issue, or null to clear when switching back to a local results_to_mode. */
+      results_to_target?: string | null;
       /** @description Set a precheck command, or null to clear it. Not supported for event_listener cadences. */
       precheck_command?: string | null;
       /** @description Update whether unchanged runs stay quiet without posting chat messages. */
@@ -17821,6 +17878,13 @@ export interface components {
       | "skipped_quiet"
       | "failed_missing_source"
       | "canceled";
+    /** @enum {string} */
+    RoutineExternalDeliveryStatus:
+      | "pending"
+      | "delivered"
+      | "failed"
+      | "blocked_airgap"
+      | "blocked_forbidden";
     RoutineRun: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
@@ -17839,6 +17903,9 @@ export interface components {
       message_id?: components["schemas"]["Id"];
       /** @description Number of subsequent matching events folded into this running execution (0 when no events were folded). */
       folded_event_count?: number;
+      external_delivery_status?: components["schemas"]["RoutineExternalDeliveryStatus"];
+      /** @description Optional sanitized outcome note for cross-channel external results delivery. */
+      external_delivery_detail?: string;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -18533,6 +18600,15 @@ export interface components {
       label?: string;
       content: string;
     };
+    AgentRuntimeActivityProgress: {
+      /** Format: int64 */
+      done?: number;
+      /** Format: int64 */
+      total?: number;
+      /** Format: int64 */
+      cached?: number;
+      percent?: number;
+    };
     AgentRuntimeActivityStartedEvent: {
       /** @constant */
       type: "activity.started";
@@ -18540,12 +18616,14 @@ export interface components {
       kind: components["schemas"]["AgentRuntimeActivityKind"];
       title: string;
       content?: components["schemas"]["AgentRuntimeActivityContentBlock"][];
+      progress?: components["schemas"]["AgentRuntimeActivityProgress"];
     };
     AgentRuntimeActivityUpdatedEvent: {
       /** @constant */
       type: "activity.updated";
       activity_id: components["schemas"]["AgentRuntimeActivityId"];
       detail: string;
+      progress?: components["schemas"]["AgentRuntimeActivityProgress"];
     };
     /** @enum {string} */
     AgentRuntimeActivityOutcome:

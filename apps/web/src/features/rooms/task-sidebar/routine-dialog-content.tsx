@@ -1,8 +1,4 @@
-import {
-  ArrowDown01Icon,
-  ArrowRight01Icon,
-  CommandLineIcon,
-} from "@hugeicons/core-free-icons";
+import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { type ReactNode, useId, useMemo, useRef, useState } from "react";
 
@@ -32,6 +28,8 @@ import { translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
+import { RoutinePrecheckField, validRoutinePrecheck } from "./routine-precheck";
+import { precheckMessages } from "./routine-precheck.messages";
 import { modeMessages } from "../interface-mode/mode.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import {
@@ -60,10 +58,12 @@ import {
   DIALOG_FIELD_CLASS as FIELD,
   DIALOG_SMALL_FIELD_CLASS as SMALL_FIELD,
   EventWaitEditor,
+  formatExternalResultsToOptionLabel,
   localDay,
   OnceEditor,
   type OnceMode,
   RecurringEditor,
+  RoutineWorkItemSelector,
   WatchPrEditor,
 } from "./routine-dialog-editors";
 import { deleteRoomRoutine } from "./routine-mutations";
@@ -146,13 +146,19 @@ function countConfiguredAdvanced(
   },
 ): number {
   let count = 0;
-  if (draft.timezone && draft.timezone !== browserTimeZone()) count += 1;
+  if (
+    !options.isEventListener &&
+    draft.timezone &&
+    draft.timezone !== browserTimeZone()
+  )
+    count += 1;
   if (draft.modelOverride.trim()) count += 1;
   if (draft.reasoningEffortOverride) count += 1;
   if (draft.workItemId.trim()) count += 1;
   if (!options.isCreatingWatchPr) {
     if (!options.isEventListener && draft.precheckCommand.trim()) count += 1;
-    if (draft.missedRunGraceMinutes.trim()) count += 1;
+    if (!options.isEventListener && draft.missedRunGraceMinutes.trim())
+      count += 1;
     if (draft.runsInMode !== "room") count += 1;
     if (draft.resultsToMode !== "room") count += 1;
   }
@@ -260,6 +266,7 @@ export default function RoutineDialogContent({
   const isEditingEventListener = Boolean(
     routine && routine.cadence.kind === "event_listener",
   );
+  const isEditingRrule = Boolean(routine && routine.cadence.kind === "rrule");
   const isEditingWatchPr = Boolean(
     routine && routine.cadence.kind === "once_wait" && routine.watch_pr,
   );
@@ -395,9 +402,16 @@ export default function RoutineDialogContent({
         );
       }
 
-      const graceMinutes = parseOptionalGraceMinutes(
-        draft.missedRunGraceMinutes,
-      );
+      if (
+        !isEventListenerMode &&
+        trimmedPrecheck !== (routine?.precheck_command ?? "") &&
+        !validRoutinePrecheck(draft.precheckCommand)
+      ) {
+        throw new Error(t(precheckMessages.invalid));
+      }
+      const graceMinutes = isEventListenerMode
+        ? null
+        : parseOptionalGraceMinutes(draft.missedRunGraceMinutes);
       const orchestrationError = validateOrchestrationModes(
         draft.runsInMode,
         draft.resultsToMode,
@@ -429,7 +443,8 @@ export default function RoutineDialogContent({
             trimmedPrecheck !== (routine.precheck_command ?? "")
               ? { precheck_command: trimmedPrecheck || null }
               : {}),
-            ...(graceMinutes !== (routine.missed_run_grace_minutes ?? null)
+            ...(!isEventListenerMode &&
+            graceMinutes !== (routine.missed_run_grace_minutes ?? null)
               ? { missed_run_grace_minutes: graceMinutes }
               : {}),
             ...(draft.runsInMode !== initialRunsIn
@@ -441,6 +456,10 @@ export default function RoutineDialogContent({
               ? {
                   results_to_mode:
                     draft.resultsToMode as TeamHubRoutineResultsToMode,
+                  ...(KNOWN_RESULTS_TO_MODES.has(draft.resultsToMode) &&
+                  routine.results_to_target
+                    ? { results_to_target: null }
+                    : {}),
                 }
               : {}),
             ...(trimmedWorkItem !==
@@ -518,9 +537,10 @@ export default function RoutineDialogContent({
           throw new Error(translate(m.instructionRequired));
         }
         const nextName = name.trim() || routineName(draft);
-        const nextCadence = cadenceChanged
-          ? cadenceFromDraft(draft)
-          : undefined;
+        const nextCadence =
+          !isEditingEventListener && cadenceChanged
+            ? cadenceFromDraft(draft)
+            : undefined;
         if (
           nextCadence &&
           nextCadence.kind === "once" &&
@@ -652,9 +672,14 @@ export default function RoutineDialogContent({
 
   function handleModeChange(nextMode: AutomationEditorMode) {
     if (busy || nextMode === draft.mode) return;
-    // Existing routines cannot convert between regular automations, watch-pr, or event listeners.
-    if (isEditingWatchPr || isEditingEventListener) return;
-    if (routine && (nextMode === "watch_pr" || nextMode === "event_listener")) {
+    // Existing routines cannot convert between regular automations, watch-pr, event listeners, or RRULE.
+    if (isEditingWatchPr || isEditingEventListener || isEditingRrule) return;
+    if (
+      routine &&
+      (nextMode === "watch_pr" ||
+        nextMode === "event_listener" ||
+        nextMode === "rrule")
+    ) {
       return;
     }
     setConfirmingDelete(false);
@@ -769,7 +794,9 @@ export default function RoutineDialogContent({
   const activePrimaryModeTab: PrimaryModeTab =
     draft.mode === "watch_pr" || draft.mode === "event_listener"
       ? "once_wait"
-      : draft.mode;
+      : draft.mode === "rrule"
+        ? "recurring"
+        : draft.mode;
 
   return (
     <ModalDialog
@@ -928,6 +955,18 @@ export default function RoutineDialogContent({
                   })}
                 </span>
               </div>
+            ) : isEditingRrule ? (
+              <div
+                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs"
+                data-testid="routine-rrule-mode-locked"
+              >
+                <span className="font-medium text-foreground">
+                  {t(m.badgeRrule)}
+                </span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {draft.timezone}
+                </span>
+              </div>
             ) : (
               <SegmentedTabs
                 className="w-full"
@@ -1021,6 +1060,15 @@ export default function RoutineDialogContent({
                 <p className="text-[11px] leading-4 text-muted-foreground">
                   {t(m.eventListenerEditHint)}
                 </p>
+              </div>
+            ) : draft.mode === "rrule" ? (
+              <div
+                className="flex flex-col gap-2 rounded-lg border border-border bg-app-surface-soft/60 p-3"
+                data-testid="routine-rrule-readonly"
+              >
+                <code className="inline-flex max-w-full items-center break-all rounded-md border border-border bg-card px-2 py-1 font-mono text-[11px] text-foreground">
+                  {draft.rruleExpression}
+                </code>
               </div>
             ) : (
               <WatchPrEditor
@@ -1146,61 +1194,62 @@ export default function RoutineDialogContent({
                 data-testid="routine-advanced-section"
                 id={advancedSectionId}
               >
-                {/* Timezone */}
-                <div className="flex flex-col gap-1.5 text-xs">
-                  <span className="font-medium text-foreground">
-                    {t(m.timezoneLabel)}
-                  </span>
-                  {customTimezoneMode ? (
-                    <div className="flex items-center gap-1.5">
-                      <input
+                {!isEventListenerMode ? (
+                  <div className="flex flex-col gap-1.5 text-xs">
+                    <span className="font-medium text-foreground">
+                      {t(m.timezoneLabel)}
+                    </span>
+                    {customTimezoneMode ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          aria-label={t(m.timezoneLabel)}
+                          className={`${SMALL_FIELD} h-8 flex-1 font-mono`}
+                          onChange={(event) => {
+                            setTimezoneEdited(true);
+                            update({ timezone: event.target.value });
+                          }}
+                          placeholder={t(m.timezoneCustomPlaceholder)}
+                          type="text"
+                          value={draft.timezone}
+                        />
+                        <Button
+                          onClick={() => setCustomTimezoneMode(false)}
+                          size="compact"
+                          tone="ghost"
+                          type="button"
+                        >
+                          {t(commonMessages.cancel)}
+                        </Button>
+                      </div>
+                    ) : (
+                      <Select
                         aria-label={t(m.timezoneLabel)}
-                        className={`${SMALL_FIELD} h-8 flex-1 font-mono`}
-                        onChange={(event) => {
+                        className="h-8 w-full text-xs font-normal"
+                        disabled={busy || isEditingRrule}
+                        onValueChange={(value) => {
+                          if (value === CUSTOM_TZ_OPTION) {
+                            setCustomTimezoneMode(true);
+                            return;
+                          }
                           setTimezoneEdited(true);
-                          update({ timezone: event.target.value });
+                          update({ timezone: value });
                         }}
-                        placeholder={t(m.timezoneCustomPlaceholder)}
-                        type="text"
-                        value={draft.timezone}
-                      />
-                      <Button
-                        onClick={() => setCustomTimezoneMode(false)}
-                        size="compact"
-                        tone="ghost"
-                        type="button"
+                        value={draft.timezone || browserTimeZone()}
                       >
-                        {t(commonMessages.cancel)}
-                      </Button>
-                    </div>
-                  ) : (
-                    <Select
-                      aria-label={t(m.timezoneLabel)}
-                      className="h-8 w-full text-xs font-normal"
-                      disabled={busy}
-                      onValueChange={(value) => {
-                        if (value === CUSTOM_TZ_OPTION) {
-                          setCustomTimezoneMode(true);
-                          return;
-                        }
-                        setTimezoneEdited(true);
-                        update({ timezone: value });
-                      }}
-                      value={draft.timezone || browserTimeZone()}
-                    >
-                      {timezoneOptions.map((tz) => (
-                        <SelectItem key={tz} value={tz}>
-                          {tz === browserTimeZone()
-                            ? t(m.timezoneLocal, { tz })
-                            : tz}
+                        {timezoneOptions.map((tz) => (
+                          <SelectItem key={tz} value={tz}>
+                            {tz === browserTimeZone()
+                              ? t(m.timezoneLocal, { tz })
+                              : tz}
+                          </SelectItem>
+                        ))}
+                        <SelectItem value={CUSTOM_TZ_OPTION}>
+                          {t(m.timezoneCustomPlaceholder)}
                         </SelectItem>
-                      ))}
-                      <SelectItem value={CUSTOM_TZ_OPTION}>
-                        {t(m.timezoneCustomPlaceholder)}
-                      </SelectItem>
-                    </Select>
-                  )}
-                </div>
+                      </Select>
+                    )}
+                  </div>
+                ) : null}
 
                 {/* Model override & Thinking effort */}
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1257,74 +1306,57 @@ export default function RoutineDialogContent({
                   </p>
                 ) : (
                   <>
-                    {/* Precheck command */}
                     {!isEventListenerMode ? (
-                      <label className="flex flex-col gap-1 text-xs">
-                        <span className="inline-flex items-center gap-1 font-medium text-foreground">
-                          <Icon
-                            className="text-muted-foreground"
-                            icon={CommandLineIcon}
-                            size={12}
-                          />
-                          <span>{t(m.precheckCommandLabel)}</span>
-                        </span>
-                        <input
-                          className={`${SMALL_FIELD} h-8 w-full font-mono`}
-                          maxLength={1000}
-                          onChange={(event) =>
-                            update({ precheckCommand: event.target.value })
-                          }
-                          placeholder={t(m.precheckCommandPlaceholder)}
-                          type="text"
+                      <>
+                        <RoutinePrecheckField
+                          fieldClass={`${SMALL_FIELD} h-8 w-full font-mono`}
                           value={draft.precheckCommand}
-                        />
-                        <span className="text-[11px] font-normal leading-4 text-muted-foreground">
-                          {t(m.precheckSecurityHint)}
-                        </span>
-                      </label>
-                    ) : null}
-
-                    {/* Missed-run grace window */}
-                    <div className="flex flex-col gap-1.5 text-xs">
-                      <label
-                        className="font-medium text-foreground"
-                        htmlFor={`${formId}-grace`}
-                      >
-                        {t(m.missedRunGraceLabel)}
-                      </label>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <input
-                          className={`${SMALL_FIELD} h-8 w-36 tabular-nums`}
-                          id={`${formId}-grace`}
-                          max={10080}
-                          min={1}
-                          onChange={(event) =>
-                            update({
-                              missedRunGraceMinutes: event.target.value,
-                            })
+                          onChange={(precheckCommand) =>
+                            update({ precheckCommand })
                           }
-                          placeholder={t(m.missedRunGracePlaceholder)}
-                          type="number"
-                          value={draft.missedRunGraceMinutes}
                         />
-                        {GRACE_PRESETS.map(([presetValue, label]) => (
-                          <button
-                            aria-pressed={
-                              draft.missedRunGraceMinutes === presetValue
-                            }
-                            className="select-pill"
-                            key={presetValue || "none"}
-                            onClick={() =>
-                              update({ missedRunGraceMinutes: presetValue })
-                            }
-                            type="button"
+                        {/* Missed-run grace window */}
+                        <div className="flex flex-col gap-1.5 text-xs">
+                          <label
+                            className="font-medium text-foreground"
+                            htmlFor={`${formId}-grace`}
                           >
-                            {label || t(m.missedRunGraceNone)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
+                            {t(m.missedRunGraceLabel)}
+                          </label>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              className={`${SMALL_FIELD} h-8 w-36 tabular-nums`}
+                              id={`${formId}-grace`}
+                              max={10080}
+                              min={1}
+                              onChange={(event) =>
+                                update({
+                                  missedRunGraceMinutes: event.target.value,
+                                })
+                              }
+                              placeholder={t(m.missedRunGracePlaceholder)}
+                              type="number"
+                              value={draft.missedRunGraceMinutes}
+                            />
+                            {GRACE_PRESETS.map(([presetValue, label]) => (
+                              <button
+                                aria-pressed={
+                                  draft.missedRunGraceMinutes === presetValue
+                                }
+                                className="select-pill"
+                                key={presetValue || "none"}
+                                onClick={() =>
+                                  update({ missedRunGraceMinutes: presetValue })
+                                }
+                                type="button"
+                              >
+                                {label || t(m.missedRunGraceNone)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    ) : null}
                     {/* Orchestration modes: runs_in_mode + results_to_mode */}
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                       <div className="flex flex-col gap-1 text-xs">
@@ -1398,7 +1430,11 @@ export default function RoutineDialogContent({
                           {draft.resultsToMode &&
                           !KNOWN_RESULTS_TO_MODES.has(draft.resultsToMode) ? (
                             <SelectItem value={draft.resultsToMode}>
-                              {draft.resultsToMode}
+                              {formatExternalResultsToOptionLabel(
+                                draft.resultsToMode,
+                                routine?.results_to_target,
+                                t,
+                              )}
                             </SelectItem>
                           ) : null}
                         </Select>
@@ -1418,55 +1454,16 @@ export default function RoutineDialogContent({
                 )}
 
                 {/* Linked Work Item */}
-                {tenantId || draft.workItemId ? (
-                  <div className="flex flex-col gap-1.5 text-xs">
-                    <span className="font-medium text-foreground">
-                      {t(m.workItemLabel)}
-                    </span>
-                    {tenantId ? (
-                      <input
-                        aria-label={t(m.workItemSearchPlaceholder)}
-                        className={`${SMALL_FIELD} h-8 w-full`}
-                        onChange={(event) =>
-                          setWorkItemSearch(event.target.value)
-                        }
-                        placeholder={t(m.workItemSearchPlaceholder)}
-                        type="search"
-                        value={workItemSearch}
-                      />
-                    ) : null}
-                    <Select
-                      aria-label={t(m.workItemLabel)}
-                      className="h-8 w-full text-xs font-normal"
-                      disabled={busy}
-                      onValueChange={(value) =>
-                        update({
-                          workItemId: value === NONE_OPTION ? "" : value,
-                        })
-                      }
-                      value={draft.workItemId || NONE_OPTION}
-                    >
-                      <SelectItem value={NONE_OPTION}>
-                        {t(m.workItemNone)}
-                      </SelectItem>
-                      {workItems.map((item) => (
-                        <SelectItem key={item.id} value={item.id}>
-                          #{item.number} {item.title}
-                        </SelectItem>
-                      ))}
-                      {draft.workItemId &&
-                      !workItems.some(
-                        (item) => item.id === draft.workItemId,
-                      ) ? (
-                        <SelectItem value={draft.workItemId}>
-                          {t(m.workItemCurrentFallback, {
-                            id: draft.workItemId,
-                          })}
-                        </SelectItem>
-                      ) : null}
-                    </Select>
-                  </div>
-                ) : null}
+                <RoutineWorkItemSelector
+                  busy={busy}
+                  noneOption={NONE_OPTION}
+                  onSearchChange={setWorkItemSearch}
+                  onSelectWorkItem={(workItemId) => update({ workItemId })}
+                  tenantId={tenantId}
+                  workItemId={draft.workItemId}
+                  workItemSearch={workItemSearch}
+                  workItems={workItems}
+                />
               </div>
             ) : null}
           </div>

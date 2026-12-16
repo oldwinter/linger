@@ -1368,10 +1368,12 @@ export class ContextExecutor<TRuntimeSettings> {
       isStopped: () => this.#stopped || this.#activationAborted,
       createCancelledError: () => new ActivationCancelledError(),
       hasActivatedRuntime: () => this.#activatedRuntime !== null,
-      isProviderReady: () => this.#providerReady,
+      isProviderReady: () => this.isRuntimeReady(),
       getDeactivationPromise: () => this.#deactivationPromise,
       getActivationPromise: () => this.#activationPromise,
       getUnreleasedRuntimeError: () => this.#unreleasedRuntimeError(),
+      failBlockedRuns: () =>
+        this.#failQueuedRuns({ code: "cleanup_unconfirmed" }, randomUUID()),
       discardStaleRuntimeSession: () => this.#discardStaleRuntimeSession(),
       beginActivation: (mode) => this.#beginActivation(mode, options),
     });
@@ -1407,7 +1409,8 @@ export class ContextExecutor<TRuntimeSettings> {
     if (!Number.isSafeInteger(idleForMs) || idleForMs < 0) {
       throw new TypeError("idleForMs must be a non-negative safe integer");
     }
-    if (!this.#providerReady || !this.#isIdle()) {
+    const retry = this.#deactivationCleanupFailure && !this.isBusy();
+    if (!retry && !this.#isIdle()) {
       return { status: "not_idle" };
     }
     const now = Date.now();
@@ -2168,16 +2171,13 @@ export class ContextExecutor<TRuntimeSettings> {
         runtimeName: activated.runtimeName,
         durationMs,
       });
-    } catch (error) {
-      const modelFailure =
+    } catch (activationError) {
+      let error = activationError;
+      let failure =
         !signal.aborted && !this.#stopped
           ? localComputerRunFailure(error)
           : null;
-      if (!modelFailure) {
-        activationSettled = true;
-      }
-      if (error instanceof ContextRuntimeCleanupError)
-        this.#activationCleanupFailure = error;
+      if (!failure) activationSettled = true;
       if (activated) {
         if (this.#activatedRuntime === activated) {
           this.#providerReady = false;
@@ -2187,14 +2187,21 @@ export class ContextExecutor<TRuntimeSettings> {
         try {
           await activated.deactivate();
         } catch (cleanupError) {
-          this.#activationCleanupFailure = new ContextRuntimeCleanupError([
-            error,
+          error = new ContextRuntimeCleanupError([
+            activationError,
             cleanupError,
           ]);
-          throw this.#activationCleanupFailure;
+          activationSettled = true;
         }
       }
       this.#providerReady = false;
+      if (error instanceof ContextRuntimeCleanupError) {
+        this.#activationCleanupFailure = error;
+        failure = {
+          code: "cleanup_unconfirmed",
+          detail: "Runtime cleanup could not be confirmed.",
+        };
+      }
       const waitingForComputer = isLocalComputerOfflineError(error);
       // A cancelled activation is expected, not a failure to alert on.
       const quiet = waitingForComputer || signal.aborted;
@@ -2219,8 +2226,8 @@ export class ContextExecutor<TRuntimeSettings> {
       const preOpenedRunId = preOpenedSession
         ? preOpenedStatus.opening?.runId
         : undefined;
-      if (modelFailure) {
-        await this.#failQueuedRuns(modelFailure, activationId, preOpenedRunId);
+      if (failure) {
+        await this.#failQueuedRuns(failure, activationId, preOpenedRunId);
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
           preOpenedSession.publish([
@@ -2237,10 +2244,9 @@ export class ContextExecutor<TRuntimeSettings> {
   }
 
   /**
-   * Activation cannot succeed until the Agent's configuration changes, so
-   * every queued Run would wait silently. Finish each one as failed with the
-   * public cause, so the Room shows it on the Human's message. A later input
-   * activates again and meets the current configuration.
+   * Invalid configuration or unconfirmed cleanup prevents activation from
+   * progressing. Finish each queued Run with the public cause so the Room
+   * shows it on the Human's message.
    */
   async #failQueuedRuns(
     failure: RuntimeExecutionFailure,
@@ -2404,23 +2410,19 @@ export class ContextExecutor<TRuntimeSettings> {
       return false;
     }
 
+    this.#providerReady = false;
     try {
       await activated.deactivate();
-      this.#providerReady = false;
       this.#execution = null;
       this.#activatedRuntime = null;
       this.#idleSince = null;
       this.#deactivationCleanupFailure = null;
     } catch (error) {
-      // A failed cleanup is not proof that the native writer stopped. Retain
-      // the handle so another stop cannot falsely report success and permit
-      // a replacement Context to start alongside it.
-      if (!this.#providerReady) {
-        this.#deactivationCleanupFailure =
-          error instanceof ContextRuntimeCleanupError
-            ? error
-            : new ContextRuntimeCleanupError([error]);
-      }
+      // Keep the handle for cleanup retries. A new writer must wait for release.
+      this.#deactivationCleanupFailure =
+        error instanceof ContextRuntimeCleanupError
+          ? error
+          : new ContextRuntimeCleanupError([error]);
       failures.push(error);
     }
     if (failures.length === 1) throw failures[0];

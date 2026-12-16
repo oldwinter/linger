@@ -26,7 +26,7 @@ import {
   sampleTerminal,
 } from "./terminal-test-fixtures";
 import type { HerdrCoreConversation, HerdrCoreTerminal } from "./types";
-import { reportsCodingAssistant } from "./tree";
+import { reportsCodingAssistant, supportsConversationView } from "./tree";
 
 afterEach(() => {
   cleanup();
@@ -145,6 +145,29 @@ describe("terminal coding assistant conversations", () => {
         foreground: { name: "Claude.EXE" },
       }),
     ).toBe(true);
+  });
+
+  it("excludes remote machine/id coding assistants from conversation view support (#1627)", () => {
+    const localCodex = sampleTerminal({
+      address: "t-local",
+      argv: ["codex"],
+      status: { app: "codex" },
+    });
+    const remoteCodex = sampleTerminal({
+      address: "vps/t-remote",
+      argv: ["codex"],
+      status: { app: "codex" },
+    });
+    const localShell = sampleTerminal({
+      address: "t-shell",
+      argv: ["zsh"],
+      coding_assistant: false,
+      status: null,
+    });
+    expect(supportsConversationView(localCodex)).toBe(true);
+    expect(supportsConversationView(remoteCodex)).toBe(false);
+    expect(supportsConversationView(localShell)).toBe(false);
+    expect(supportsConversationView(undefined)).toBe(false);
   });
 
   it("skips conversation lookups for a known shell and resumes on assistant status", async () => {

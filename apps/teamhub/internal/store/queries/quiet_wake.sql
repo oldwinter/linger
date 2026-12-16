@@ -235,3 +235,49 @@ FROM deleted
 WHERE routine_runs.id = deleted.routine_run_id
   AND routine_runs.tenant_id = deleted.tenant_id
   AND routine_runs.status = 'running';
+
+-- name: ListUndeliveredWakeRoomIDsForWebhookEndpoints :many
+SELECT DISTINCT room_id
+FROM proactive_pending_wakes
+WHERE webhook_endpoint_id = ANY(sqlc.arg(webhook_endpoint_ids)::text[])
+  AND delivered_at IS NULL
+ORDER BY room_id ASC;
+
+-- name: CancelUndeliveredWakesForWebhookEndpoints :exec
+WITH deleted AS (
+    DELETE FROM proactive_pending_wakes
+    WHERE webhook_endpoint_id = ANY(sqlc.arg(webhook_endpoint_ids)::text[])
+      AND delivered_at IS NULL
+    RETURNING routine_run_id, tenant_id
+)
+UPDATE routine_runs
+SET status = 'canceled',
+    finished_at = clock_timestamp(),
+    summary = sqlc.arg(summary)::text,
+    updated_at = clock_timestamp()
+FROM deleted
+WHERE routine_runs.id = deleted.routine_run_id
+  AND routine_runs.tenant_id = deleted.tenant_id
+  AND routine_runs.status = 'running';
+
+-- name: ListRunningRoutineRunsForWebhookEndpoints :many
+SELECT DISTINCT
+       rr.id,
+       rr.tenant_id,
+       rr.room_id,
+       rr.routine_id,
+       rr.run_session_id,
+       rr.message_id
+FROM routine_runs rr
+WHERE rr.status = 'running'
+  AND (
+      rr.webhook_endpoint_id = ANY(sqlc.arg(webhook_endpoint_ids)::text[])
+      OR EXISTS (
+          SELECT 1
+          FROM proactive_pending_wakes wake
+          WHERE wake.routine_run_id = rr.id
+            AND wake.tenant_id = rr.tenant_id
+            AND wake.webhook_endpoint_id = ANY(sqlc.arg(webhook_endpoint_ids)::text[])
+      )
+  )
+ORDER BY rr.id ASC;

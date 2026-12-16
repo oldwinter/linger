@@ -14,6 +14,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TestRouteHandler } from "@/test/teamhub-test-server";
 
 import { RemindersPanel } from "./reminders-panel";
+import { validRoutinePrecheck } from "./routine-precheck";
 
 const AGENT = "agent-1";
 
@@ -352,6 +353,47 @@ describe("RemindersPanel dialog and classification regressions", () => {
     });
   });
 
+  it.each([
+    'gh pr list --jq "length"',
+    "git status | jq .",
+    "ls $(pwd)",
+    "gh pr merge 42",
+    "git push",
+    "ls > out",
+    "echo ok",
+    "test $HOME",
+    "gh pr list \u201clength\u201d",
+  ])("rejects an unsupported precheck %s", (cmd) => {
+    expect(validRoutinePrecheck(cmd)).toBe(false);
+  });
+
+  it("explains the precheck policy, blocks invalid edits and saves a literal jq filter", async () => {
+    const existing = createReminder();
+    const updateRoutine = vi.fn<TestRouteHandler>(() => existing);
+    renderPanel({ listRoomRoutines: list([existing]), updateRoutine }, false);
+    const dialog = await openRoutine(/Daily brief/);
+    fireEvent.click(within(dialog).getByTestId("routine-advanced-toggle"));
+    const input = within(dialog).getByLabelText("Precheck command");
+    expect(
+      within(dialog).getByText(/Double quotes, pipes and variable expansion/),
+    ).toBeVisible();
+    fireEvent.change(input, { target: { value: 'gh pr list --jq "length"' } });
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    const save = within(dialog).getByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(updateRoutine).not.toHaveBeenCalled();
+    const valid =
+      "gh pr list --json number --jq 'if length > 0 then length else halt_error(1) end'";
+    fireEvent.change(input, { target: { value: valid } });
+    expect(input).toHaveAttribute("aria-invalid", "false");
+    fireEvent.click(save);
+    await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
+    expect(sentBody(updateRoutine, 0)).toMatchObject({
+      precheck_command: valid,
+    });
+  });
+
   it("omits unchanged cadence, enabled, and unknown enum fields when renaming a routine", async () => {
     const futureEnumRoutine = {
       ...createReminder(),
@@ -503,6 +545,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
     const staleEventListener = {
       ...createReminder(),
       id: "routine_evt_stale_watch",
+      missed_run_grace_minutes: 15,
       name: "Stale Watch Listener",
       instruction: "Inspect CI",
       cadence: {
@@ -513,6 +556,12 @@ describe("RemindersPanel dialog and classification regressions", () => {
             source: "github" as const,
             event: "ci_failed",
             in: ["oldwinter/linger"],
+          },
+          {
+            source: "webhook" as const,
+            event: "call",
+            webhook_id: "[redacted]",
+            contains: "token=[redacted]",
           },
         ],
       },
@@ -557,7 +606,9 @@ describe("RemindersPanel dialog and classification regressions", () => {
       "routine-advanced-section",
     );
     expect(
-      within(advancedSection).queryByLabelText(/Precheck command/i),
+      within(advancedSection).queryByLabelText(
+        /Precheck command|time ?zone|missed-run grace/i,
+      ),
     ).toBeNull();
 
     fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
@@ -572,5 +623,64 @@ describe("RemindersPanel dialog and classification regressions", () => {
     });
     expect(body).not.toHaveProperty("cadence");
     expect(body).not.toHaveProperty("precheck_command");
+    expect(JSON.stringify(body)).not.toContain("[redacted]");
+  });
+
+  it("allows lossless metadata-only edits on RRULE routines without overwriting cadence or external targets (P2-10)", async () => {
+    const rruleRoutine: TeamHubRoutine = {
+      ...createReminder(),
+      id: "routine_rrule_edit",
+      name: "Monthly Digest",
+      instruction: "Summarize key metrics",
+      mention_actor_id: "agent-1",
+      cadence: {
+        kind: "rrule",
+        timezone: "America/New_York",
+        rrule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+      },
+      results_to_mode: "external_channel",
+      results_to_target: "channel:T_ACME:C_OPS",
+      enabled: true,
+      revision: 9,
+    };
+    const updateRoutine = vi.fn<TestRouteHandler>(() => ({
+      ...rruleRoutine,
+      name: "Renamed Monthly Digest",
+      revision: 10,
+    }));
+
+    renderPanel(
+      { listRoomRoutines: list([rruleRoutine]), updateRoutine },
+      false,
+    );
+
+    const section = await screen.findByRole("region", { name: "Recurring" });
+    expect(within(section).getByText("RRULE")).toBeVisible();
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Edit automation" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit automation",
+    });
+    expect(
+      within(dialog).getByTestId("routine-rrule-mode-locked"),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByTestId("routine-rrule-readonly"),
+    ).toHaveTextContent("FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0");
+
+    fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
+      target: { value: "Renamed Monthly Digest" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
+    const body = sentBody(updateRoutine, 0);
+    expect(body).toEqual({
+      expected_revision: 9,
+      name: "Renamed Monthly Digest",
+    });
+    expect(body).not.toHaveProperty("cadence");
+    expect(body).not.toHaveProperty("results_to_mode");
+    expect(body).not.toHaveProperty("results_to_target");
   });
 });

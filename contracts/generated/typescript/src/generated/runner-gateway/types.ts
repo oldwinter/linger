@@ -97,13 +97,15 @@ export type ServiceFeature =
   | "local_gateway_v1"
   | "model_invoke_delta"
   | "antigravity_model_source"
+  | "activity_progress"
   | "runner_draining"
   | "routine_precheck"
   | "look_around_probe"
   | "agent_task_worktree"
   | "model_invoke_failure_code"
   | "local_health_tuning"
-  | "host_memory_pressure";
+  | "host_memory_pressure"
+  | "runtime_identity_diagnostics";
 export type JsonValue =
   | null
   | boolean
@@ -1811,11 +1813,13 @@ export type RunEvent =
             RunActivityContentBlock,
             RunActivityContentBlock,
           ];
+      progress?: RunActivityProgress;
     }
   | {
       type: "activity.updated";
       activity_id: Id;
       detail: string;
+      progress?: RunActivityProgress;
     }
   | {
       type: "activity.finished";
@@ -2530,6 +2534,9 @@ export interface RuntimeDiagnostic {
   checked_at: Timestamp;
   version?: string;
   available_version?: string;
+  account_email?: string;
+  executable_override?: string;
+  executable_override_source?: "env" | "config";
   /**
    * @maxItems 100
    */
@@ -5033,6 +5040,12 @@ export interface RunActivityContentBlock {
   label?: string;
   content: string;
 }
+export interface RunActivityProgress {
+  done?: NonNegativeInteger;
+  total?: NonNegativeInteger;
+  cached?: NonNegativeInteger;
+  percent?: number;
+}
 export interface RunTokenCounts1 {
   input: NonNegativeInteger;
   cache_read: NonNegativeInteger;
@@ -5089,6 +5102,9 @@ export interface RuntimeExecutionFailure {
   detail?: string;
   quota_resets_at?: string;
   profile_id?: string;
+  account_email?: string;
+  executable_override?: string;
+  executable_override_source?: "env" | "config";
 }
 export interface RuntimeFailureDiagnostics {
   exitCode?: number;

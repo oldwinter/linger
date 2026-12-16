@@ -90,6 +90,21 @@ function findLiveGoIfBody(liveCode, condPred) {
   return null;
 }
 
+function hasClobberingGoAssign(slice, varName, rhsPreserves) {
+  const escVar = escReG53(varName);
+  const assignRe = new RegExp(
+    `(?<![.\\w])${escVar}(?:\\s*,\\s*[A-Za-z_]\\w*)*\\s*:?=(?!=)([^\\n;{}]+)`,
+    "g",
+  );
+  let am;
+  while ((am = assignRe.exec(slice)) !== null) {
+    if (!rhsPreserves(am[1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function verifyDaemonAutoReviewAndSweepLocks(
   autoReviewGo,
   heuristicsGo,
@@ -127,6 +142,57 @@ function verifyDaemonAutoReviewAndSweepLocks(
           /\bIrreversibleBoundary\b/.test(c) &&
           /\bInjectionDetected\b/.test(c) &&
           /\bEnterpriseLocked\b/.test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      );
+
+    const browserAllowMatch =
+      /\bif\b[^{]*(?:mcp__browser__|browser_)[^{]*\{[^}]*\breturn\s+true\b/.exec(
+        liveExplicit,
+      );
+    const preBrowserAllow = browserAllowMatch
+      ? liveExplicit.slice(0, browserAllowMatch.index)
+      : liveExplicit;
+    const blocksPrivilegedBrowser =
+      hasLiveGoIf(
+        preBrowserAllow,
+        (c) => {
+          const liveDisj = splitOpG53(c, "||").filter((x) => !isFalseG53(x));
+          return [
+            "browser_evaluate",
+            "browser_run_code",
+            "browser_file_upload",
+            "browser_install",
+          ].every((tool) =>
+            liveDisj.some((x) => new RegExp(goStrLitG53(tool)).test(x)),
+          );
+        },
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      ) &&
+      hasLiveGoIf(
+        preBrowserAllow,
+        (c) => new RegExp(goStrLitG53("mcp__computer__")).test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      );
+
+    const applyPatchBranch = findLiveGoIfBody(liveExplicit, (c) =>
+      new RegExp(`\\bcanonical\\s*==\\s*${goStrLitG53("applypatch")}`).test(c),
+    );
+    const checksApplyPatch =
+      Boolean(applyPatchBranch) &&
+      hasLiveGoIf(
+        applyPatchBranch,
+        (c) => new RegExp(goStrLitG53("*** Delete File:")).test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      ) &&
+      hasLiveGoIf(
+        applyPatchBranch,
+        (c) => /!\s*CodexPatchAllowed\s*\(/.test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      ) &&
+      /\bextractFileWriteTargets\s*\(/.test(applyPatchBranch) &&
+      hasLiveGoIf(
+        applyPatchBranch,
+        (c) => /!\s*autoReviewFileTargetAllowed\s*\(/.test(c),
         (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
       );
 
@@ -179,6 +245,8 @@ function verifyDaemonAutoReviewAndSweepLocks(
     autoReviewHardened =
       endsFailClosed &&
       checksHintRiskGate &&
+      blocksPrivilegedBrowser &&
+      checksApplyPatch &&
       checksWriteTargets &&
       delegatesShell &&
       parsesBothShells &&
@@ -191,92 +259,144 @@ function verifyDaemonAutoReviewAndSweepLocks(
   }
 
   // 2. heuristics.go classifyConnectedApp (#1510, #1631 G53-2A/2B):
-  //    - Feeds toolTokens + innerTokens into matchScope and passes matchScope to payment/delete/send/security checks
+  //    - Feeds toolTokens + innerTokens into matchScope before switch without clobbering reassignments
+  //    - Forbids any pre-switch connectedAppReadRe / DecisionAllow bypass
   //    - Matches all irreversible categories returning DecisionAsk BEFORE any connectedAppReadRe DecisionAllow case
   const connFn = extractGoFnG53(heuristicsGo, "classifyConnectedApp");
   let heuristicsHardened = false;
   if (connFn) {
     const liveConn = stripDeadG53(connFn);
-    const toolTokMatch =
-      /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*normalizeIdentifierTokens\s*\(\s*rawTool\s*\)/m.exec(
-        liveConn,
-      );
-    const innerSlugMatch =
-      /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*extractConnectedAppInnerSlugs\s*\(/m.exec(
-        liveConn,
-      );
-    const innerTokMatch = innerSlugMatch
-      ? new RegExp(
-          `(?:^|[\\n;{])[ \\t]*(?!_\\b)([A-Za-z_]\\w*)\\s*:?=\\s*normalizeIdentifierTokens\\s*\\([^\\n]*\\b${escReG53(innerSlugMatch[1])}\\b`,
-          "m",
-        ).exec(liveConn)
-      : null;
-    const scopeMatch =
-      toolTokMatch && innerTokMatch
-        ? new RegExp(
-            `(?:^|[\\n;{])[ \\t]*(?!_\\b)([A-Za-z_]\\w*)\\s*:?=\\s*[^\\n;{}]*\\b${escReG53(toolTokMatch[1])}\\b[^\\n;{}]*\\b${escReG53(innerTokMatch[1])}\\b`,
-            "m",
-          ).exec(liveConn)
-        : null;
-    const scopeVar = scopeMatch ? escReG53(scopeMatch[1]) : null;
     const swMatch = /\bswitch\b[^{]*\{/.exec(liveConn);
-    let switchOrderOk = false;
-    if (scopeVar && swMatch) {
-      const swBody = readBracesG53(
-        liveConn,
-        swMatch.index + swMatch[0].length - 1,
-      );
-      if (swBody) {
-        const clauses = extractCasesG53(swBody);
-        const findCaseIdx = (re) =>
-          clauses.findIndex(
-            (c) =>
-              re.test(c.header) &&
-              /\bDefaultDecision\s*:\s*DecisionAsk\b/.test(
-                stripDeadG53(c.body),
-              ),
-          );
-        const payIdx = findCaseIdx(
-          new RegExp(
-            `\\bpaymentHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
-          ),
+    if (swMatch) {
+      const swBraceIdx = swMatch.index + swMatch[0].length - 1;
+      const preSwitch = liveConn.slice(0, swBraceIdx);
+      const preSwitchAllowsEarly =
+        /\bconnectedAppReadRe\.MatchString\b/.test(preSwitch) ||
+        /\bDecisionAllow\b/.test(preSwitch);
+
+      const toolTokMatch =
+        /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*normalizeIdentifierTokens\s*\(\s*rawTool\s*\)/m.exec(
+          preSwitch,
         );
-        const delIdx = findCaseIdx(
-          new RegExp(
-            `\\bdeleteHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
-          ),
+      const innerSlugMatch =
+        /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*extractConnectedAppInnerSlugs\s*\(/m.exec(
+          preSwitch,
         );
-        const sendIdx = findCaseIdx(
-          new RegExp(
-            `\\bconnectedAppSendRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
-          ),
+      const toolTokEnd = toolTokMatch
+        ? toolTokMatch.index + toolTokMatch[0].length
+        : -1;
+      const innerSlugEnd = innerSlugMatch
+        ? innerSlugMatch.index + innerSlugMatch[0].length
+        : -1;
+      const innerTokRel = innerSlugMatch
+        ? new RegExp(
+            `(?:^|[\\n;{])[ \\t]*(?!_\\b)([A-Za-z_]\\w*)\\s*:?=\\s*normalizeIdentifierTokens\\s*\\([^\\n]*\\b${escReG53(innerSlugMatch[1])}\\b`,
+            "m",
+          ).exec(preSwitch.slice(innerSlugEnd))
+        : null;
+      const innerTokStart = innerTokRel ? innerSlugEnd + innerTokRel.index : -1;
+      const innerTokEnd = innerTokRel
+        ? innerTokStart + innerTokRel[0].length
+        : -1;
+      const scopeSearchStart =
+        toolTokMatch && innerTokRel ? Math.max(toolTokEnd, innerTokEnd) : -1;
+      const toolTokVar = toolTokMatch ? escReG53(toolTokMatch[1]) : null;
+      const innerSlugVar = innerSlugMatch ? escReG53(innerSlugMatch[1]) : null;
+      const innerTokVar = innerTokRel ? escReG53(innerTokRel[1]) : null;
+      const scopeRel =
+        scopeSearchStart >= 0 && toolTokVar && innerTokVar
+          ? new RegExp(
+              `(?:^|[\\n;{])[ \\t]*(?!_\\b)([A-Za-z_]\\w*)\\s*:?=\\s*[^\\n;{}]*(?:\\b${toolTokVar}\\b[^\\n;{}]*\\b${innerTokVar}\\b|\\b${innerTokVar}\\b[^\\n;{}]*\\b${toolTokVar}\\b)`,
+              "m",
+            ).exec(preSwitch.slice(scopeSearchStart))
+          : null;
+      const scopeStart = scopeRel ? scopeSearchStart + scopeRel.index : -1;
+      const scopeEnd = scopeRel ? scopeStart + scopeRel[0].length : -1;
+      const scopeVar = scopeRel ? escReG53(scopeRel[1]) : null;
+
+      const scopeChainIntact =
+        Boolean(scopeVar && toolTokVar && innerSlugVar && innerTokVar) &&
+        !hasClobberingGoAssign(
+          preSwitch.slice(toolTokEnd, scopeStart),
+          toolTokMatch[1],
+          (rhs) => new RegExp(`\\b${toolTokVar}\\b`).test(rhs),
+        ) &&
+        !hasClobberingGoAssign(
+          preSwitch.slice(innerSlugEnd, innerTokStart),
+          innerSlugMatch[1],
+          (rhs) => new RegExp(`\\b${innerSlugVar}\\b`).test(rhs),
+        ) &&
+        !hasClobberingGoAssign(
+          preSwitch.slice(innerTokEnd, scopeStart),
+          innerTokRel[1],
+          (rhs) => new RegExp(`\\b${innerTokVar}\\b`).test(rhs),
+        ) &&
+        !hasClobberingGoAssign(
+          preSwitch.slice(scopeEnd),
+          scopeRel[1],
+          (rhs) =>
+            new RegExp(`\\b${scopeVar}\\b`).test(rhs) ||
+            (new RegExp(`\\b${toolTokVar}\\b`).test(rhs) &&
+              new RegExp(`\\b${innerTokVar}\\b`).test(rhs)),
         );
-        const secIdx = findCaseIdx(
-          new RegExp(
-            `\\bsecurityMutateHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
-          ),
-        );
-        const readAllowIdx = clauses.findIndex(
-          (c) =>
-            /\bconnectedAppReadRe\.MatchString\b/.test(c.header) ||
-            /\bDefaultDecision\s*:\s*DecisionAllow\b/.test(
-              stripDeadG53(c.body),
+
+      let switchOrderOk = false;
+      if (scopeChainIntact && !preSwitchAllowsEarly) {
+        const swBody = readBracesG53(liveConn, swBraceIdx);
+        if (swBody) {
+          const clauses = extractCasesG53(swBody);
+          const findCaseIdx = (re) =>
+            clauses.findIndex(
+              (c) =>
+                re.test(c.header) &&
+                /\bDefaultDecision\s*:\s*DecisionAsk\b/.test(
+                  stripDeadG53(c.body),
+                ),
+            );
+          const payIdx = findCaseIdx(
+            new RegExp(
+              `\\bpaymentHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
             ),
-        );
-        const maxIrrev = Math.max(payIdx, delIdx, sendIdx, secIdx);
-        switchOrderOk =
-          payIdx >= 0 &&
-          delIdx >= 0 &&
-          sendIdx >= 0 &&
-          secIdx >= 0 &&
-          (readAllowIdx < 0 || readAllowIdx > maxIrrev);
+          );
+          const delIdx = findCaseIdx(
+            new RegExp(
+              `\\bdeleteHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
+            ),
+          );
+          const sendIdx = findCaseIdx(
+            new RegExp(
+              `\\bconnectedAppSendRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
+            ),
+          );
+          const secIdx = findCaseIdx(
+            new RegExp(
+              `\\bsecurityMutateHintRe\\.MatchString\\s*\\(\\s*${scopeVar}\\s*\\)`,
+            ),
+          );
+          const readAllowIdx = clauses.findIndex((c) => {
+            const liveBody = stripDeadG53(c.body);
+            return (
+              /\bconnectedAppReadRe\.MatchString\b/.test(c.header) ||
+              /\bconnectedAppReadRe\.MatchString\b/.test(liveBody) ||
+              /\bDecisionAllow\b/.test(liveBody)
+            );
+          });
+          const maxIrrev = Math.max(payIdx, delIdx, sendIdx, secIdx);
+          switchOrderOk =
+            payIdx >= 0 &&
+            delIdx >= 0 &&
+            sendIdx >= 0 &&
+            secIdx >= 0 &&
+            (readAllowIdx < 0 || readAllowIdx > maxIrrev);
+        }
       }
+      heuristicsHardened =
+        scopeChainIntact && !preSwitchAllowsEarly && switchOrderOk;
     }
-    heuristicsHardened = Boolean(scopeVar) && switchOrderOk;
   }
   if (!heuristicsHardened) {
     violations.push(
-      "autoreview/heuristics.go classifyConnectedApp must feed normalized toolTokens + innerTokens into matchScope and evaluate payment/delete/send/security DecisionAsk cases before any read-only DecisionAllow (#1510/#1631).",
+      "autoreview/heuristics.go classifyConnectedApp must feed normalized toolTokens + innerTokens into matchScope without clobbering reassignment and evaluate payment/delete/send/security DecisionAsk cases before any pre-switch or switch-case read-only DecisionAllow (#1510/#1631).",
     );
   }
 
@@ -722,9 +842,15 @@ function verifyTeamHubRound38Locks(loaded) {
     const lockedRe = new RegExp(`\\b${escReG53(lockedVar)}\\b`);
     const disableRe = new RegExp(`\\b${escReG53(disableVar)}\\b`);
     const overwritesHoldFalse = /\bhold\s*=\s*false\b/.test(gateSlice);
+    const enforcesUnconditionalHold = hasLiveGoIf(
+      afterBind,
+      (c) => /^\s*hold\s*$/.test(c.trim()),
+      (b) => /\breturn\b[^\n]*\bprepareConfirmation\s*\(/.test(stripDeadG53(b)),
+    );
     autonomyGateOk =
       prepareIdx > 0 &&
       !overwritesHoldFalse &&
+      enforcesUnconditionalHold &&
       hasLiveGoIf(
         gateSlice,
         (c) => irrevRe.test(c),

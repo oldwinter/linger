@@ -35,6 +35,11 @@ var (
 	ErrIntervalInvalid = fmt.Errorf("%w: interval", ErrInvalid)
 	// ErrCronInvalid is a malformed or unschedulable 5-field cron expression.
 	ErrCronInvalid = fmt.Errorf("%w: cron", ErrInvalid)
+	// ErrRRuleInvalid is a malformed or unschedulable RFC 5545 RRULE expression.
+	ErrRRuleInvalid = fmt.Errorf("%w: rrule", ErrInvalid)
+	// ErrRRuleExhausted reports that an RRULE has no remaining future occurrences
+	// (COUNT or UNTIL reached).
+	ErrRRuleExhausted = fmt.Errorf("%w: rrule exhausted", ErrRRuleInvalid)
 	// ErrWaitEventInvalid is a malformed once_wait event specification.
 	ErrWaitEventInvalid = fmt.Errorf("%w: once_wait", ErrInvalid)
 	// ErrEventRuleInvalid is a malformed event_listener rule specification.
@@ -55,6 +60,11 @@ var (
 	// ErrOrchestrationModeInvalid reports an invalid runs_in_mode, results_to_mode,
 	// or unsupported combination of orchestration modes and target Room.
 	ErrOrchestrationModeInvalid = fmt.Errorf("%w: orchestration mode", ErrInvalid)
+	// ErrExternalDeliveryInvalid reports a malformed external results_to target.
+	ErrExternalDeliveryInvalid = fmt.Errorf("%w: external results_to target", ErrOrchestrationModeInvalid)
+	// ErrExternalDeliveryForbidden reports that the caller does not own or have
+	// active authorization for the target external channel or Linear connection.
+	ErrExternalDeliveryForbidden = fmt.Errorf("%w: external results_to target is not owned or authorized", ErrForbidden)
 	// ErrWebhookRevoked reports that the webhook endpoint behind queued data is
 	// deleted, disabled, or no longer owned by the Human.
 	ErrWebhookRevoked = errors.New("webhook endpoint is no longer authorized")
@@ -88,6 +98,8 @@ type Schedule struct {
 	RunAt *time.Time
 	// CronExpression is a standard 5-field cron expression for "cron" Routines.
 	CronExpression string
+	// RRule is a practical RFC 5545 recurrence rule for "rrule" Routines.
+	RRule string
 	// WaitEventSource, WaitEventKey, and WaitEventKinds configure a "once_wait"
 	// Routine that fires on the first matching event or at RunAt, whichever comes
 	// first.
@@ -118,6 +130,9 @@ type Cadence struct {
 	IntervalMinutes *int        `json:"interval_minutes,omitempty"`
 	RunAt           *time.Time  `json:"run_at,omitempty"`
 	CronExpression  string      `json:"cron_expression,omitempty"`
+	RRule           string      `json:"rrule,omitempty"`
+	RRuleDTStart    *time.Time  `json:"rrule_dtstart,omitempty"`
+	RRuleFireCount  int         `json:"rrule_fire_count,omitempty"`
 	WaitEventSource string      `json:"wait_event_source,omitempty"`
 	WaitEventKey    string      `json:"wait_event_key,omitempty"`
 	WaitEventKinds  []string    `json:"wait_event_kinds,omitempty"`
@@ -126,10 +141,11 @@ type Cadence struct {
 
 // PrecheckResult reports the outcome of running a Routine's precheck command.
 type PrecheckResult struct {
-	Passed   bool
-	ExitCode int
-	Detail   string
-	Output   string
+	RejectedByPolicy bool
+	Passed           bool
+	ExitCode         int
+	Detail           string
+	Output           string
 }
 
 // PrecheckRunner runs a Routine's optional precheck command before waking an
@@ -154,9 +170,21 @@ const (
 
 // Supported Routine result delivery modes (results_to_mode).
 const (
-	ResultsToRoom   = "room"
-	ResultsToThread = "thread"
-	ResultsToNone   = "none"
+	ResultsToRoom            = "room"
+	ResultsToThread          = "thread"
+	ResultsToNone            = "none"
+	ResultsToExternalChannel = "external_channel"
+	ResultsToLinearIssue     = "linear_issue"
+)
+
+// Supported Routine Run external delivery statuses.
+const (
+	ExternalDeliveryPending          = "pending"
+	ExternalDeliveryDispatching      = "dispatching"
+	ExternalDeliveryDelivered        = "delivered"
+	ExternalDeliveryFailed           = "failed"
+	ExternalDeliveryBlockedAirgap    = "blocked_airgap"
+	ExternalDeliveryBlockedForbidden = "blocked_forbidden"
 )
 
 // Supported Routine execution history trigger kinds.
@@ -218,6 +246,8 @@ type RoutineRun struct {
 	MessageID               *string    `json:"message_id,omitempty"`
 	FoldedEventCount        int        `json:"folded_event_count,omitempty"`
 	FoldKey                 string     `json:"-"`
+	ExternalDeliveryStatus  *string    `json:"external_delivery_status,omitempty"`
+	ExternalDeliveryDetail  string     `json:"external_delivery_detail,omitempty"`
 	CreatedAt               time.Time  `json:"created_at"`
 	UpdatedAt               time.Time  `json:"updated_at"`
 }
@@ -256,6 +286,9 @@ type Reminder struct {
 	MissedRunGraceMinutes         *int                     `json:"missed_run_grace_minutes,omitempty"`
 	RunsInMode                    string                   `json:"runs_in_mode"`
 	ResultsToMode                 string                   `json:"results_to_mode"`
+	ResultsToTarget               *string                  `json:"results_to_target,omitempty"`
+	ResultsToOwnerActorID         string                   `json:"-"`
+	ResultsToBindingSnapshot      []byte                   `json:"-"`
 	QuietWhenUnchanged            bool                     `json:"quiet_when_unchanged"`
 	FailLoudOnMissingSource       bool                     `json:"fail_loud_on_missing_source"`
 	LastQuietRunAt                *time.Time               `json:"last_quiet_run_at,omitempty"`
@@ -293,6 +326,7 @@ type CreateInput struct {
 	MissedRunGraceMinutes   *int
 	RunsInMode              *string
 	ResultsToMode           *string
+	ResultsToTarget         *string
 	QuietWhenUnchanged      *bool
 	FailLoudOnMissingSource *bool
 	Enabled                 *bool
@@ -316,6 +350,7 @@ type UpdateInput struct {
 	MissedRunGraceMinutes   **int
 	RunsInMode              *string
 	ResultsToMode           *string
+	ResultsToTarget         **string
 	QuietWhenUnchanged      *bool
 	FailLoudOnMissingSource *bool
 	Enabled                 *bool

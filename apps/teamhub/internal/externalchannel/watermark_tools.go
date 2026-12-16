@@ -67,7 +67,9 @@ var outboundWatermarkFields = map[string][]string{
 	"DISCORDBOT_CREATE_MESSAGE":                         {"content"},
 }
 
-var htmlTagHintPattern = regexp.MustCompile(`(?i)(<!--|<!(?:doctype\b|\[cdata\[|[a-z])|<\?[a-z]|</?\s*(html|head|body|div|p|span|br|hr|table|tbody|thead|tfoot|tr|td|th|caption|colgroup|col|ul|ol|li|dl|dt|dd|a|img|h[1-6]|style|script|noscript|noembed|noframes|plaintext|frameset|frame|xmp|textarea|title|iframe|template|math|svg|blockquote|pre|listing|center|section|article|header|footer|main|nav|aside|figure|figcaption|details|summary|dialog|form|input|select|option|button|label|fieldset|legend|object|embed|param|source|track|bgsound|basefont|marquee|area|base|link|meta|wbr|font|strong|em|code|small|sub|sup|mark|strike|s|tt|var|ruby|b|i|u)(?:[\s/>]|$))`)
+// HTML tag names start with an ASCII letter, including custom and future
+// elements. Keep angle-bracket email addresses without attributes as text.
+var htmlTagHintPattern = regexp.MustCompile(`<[!?]|</?\s*[A-Za-z](?:[^<\s/>]*[\s/]|[^@<\s/>]*(?:>|$))`)
 
 // ApplyToolArgumentsWatermark returns a shallow-copied argument map with the
 // deterministic attribution watermark ("asked by <name> via <agent>") appended

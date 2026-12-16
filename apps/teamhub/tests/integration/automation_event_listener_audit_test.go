@@ -889,7 +889,8 @@ func TestEventListenerP1QuietWakeBudgetIdempotentRetryAndDeleteCancelsWake(t *te
 //     does NOT falsely trigger `from=bob contains=deploy` and DOES trigger `from=bob contains=hello`.
 //   - P1-10 & P1-04: Standard webhook with subject_from="deploy.env" matches bare `subject=deploy/prod`;
 //     without subject_from NEVER matches `subject=<delivery_id>`.
-//   - P1-11: trigger-options omits slack.message/slack.reaction/on=mine; API rejects them with 400.
+//   - P1-11: trigger-options accurately advertises wired Slack events (mention, message, reaction)
+//     and rejects unwired Slack event kinds with 400.
 //   - P1-12: Mixed-case GitHub login matches `from=me` and blocks self-comment; Linear self-comment blocked.
 //   - P1-13: Repo-level GitHub `status` (no PR#), PR-linked `workflow_run` matching run URL,
 //     and `pull_request` synchronize+dirty matching a listener with both rules triggers AT MOST ONCE.
@@ -920,17 +921,23 @@ func TestEventListenerP1CoalesceWebhookBareSubjectGitHubEdgeCasesAndP201SkipThro
 	}
 	token := issued.AccessToken
 
-	// P1-11: trigger-options omits unwired slack.message / slack.reaction / on=mine, and API rejects them.
+	// P1-11: trigger-options accurately advertises wired Slack events (mention, message, reaction)
+	// and API rejects unwired Slack event kinds with 400.
 	optStatus, _, optBody := taskWorkerJSONRequest(t, env, http.MethodGet, "/api/agent/v1/routines/trigger-options", token, nil, taskDelegationRoomContext(directRoom))
 	if optStatus != http.StatusOK {
 		t.Fatalf("trigger-options: %d %s", optStatus, string(optBody))
 	}
-	for _, unwired := range []string{`"slack.message"`, `"slack.reaction"`, `"on_mine"`, `"on=mine"`} {
+	for _, wired := range []string{`"message"`, `"reaction"`} {
+		if !strings.Contains(string(optBody), wired) {
+			t.Fatalf("P1-11 VIOLATION: trigger-options omitted wired Slack event %s: %s", wired, string(optBody))
+		}
+	}
+	for _, unwired := range []string{`"slack.huddle"`, `"huddle"`} {
 		if strings.Contains(string(optBody), unwired) {
 			t.Fatalf("P1-11 VIOLATION: trigger-options advertised unwired %s: %s", unwired, string(optBody))
 		}
 	}
-	for _, badEvent := range []string{"message", "reaction"} {
+	for _, badEvent := range []string{"huddle", "channel_created"} {
 		st, _, bd := env.request(alice, http.MethodPost, "/v0/rooms/"+directRoom+"/routines", map[string]any{
 			"name":        "Unwired Slack " + badEvent,
 			"instruction": "Should fail",

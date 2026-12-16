@@ -25,18 +25,19 @@ WHERE room_id=sqlc.arg(room_id)::text AND tenant_id=sqlc.arg(tenant_id)::text
 INSERT INTO room_reminders (
     id, tenant_id, room_id, created_by_actor_id, name, instruction, mention_actor_id,
     cadence_kind, timezone, hour, minute, weekdays, interval_minutes, run_at,
-    cron_expression, model_override, precheck_command,
+    cron_expression, rrule, rrule_dtstart, rrule_fire_count, model_override, precheck_command,
     wait_event_source, wait_event_key, wait_event_kinds, event_rules, event_owner_actor_id,
     enabled, next_run_at, template_agent_actor_id, template_routine_key, "trigger",
     tracking_item_id, tracking_purpose,
     work_item_id, reasoning_effort_override, missed_run_grace_minutes,
-    runs_in_mode, results_to_mode,
+    runs_in_mode, results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot,
     quiet_when_unchanged, fail_loud_on_missing_source
 ) VALUES (
     sqlc.arg(id), sqlc.arg(tenant_id), sqlc.arg(room_id), sqlc.arg(created_by_actor_id),
     sqlc.arg(name), sqlc.arg(instruction), sqlc.narg(mention_actor_id), sqlc.narg(cadence_kind), sqlc.arg(timezone),
     sqlc.narg(hour), sqlc.narg(minute), sqlc.narg(weekdays)::text[], sqlc.narg(interval_minutes),
-    sqlc.narg(run_at), sqlc.narg(cron_expression), sqlc.narg(model_override), sqlc.narg(precheck_command),
+    sqlc.narg(run_at), sqlc.narg(cron_expression), sqlc.narg(rrule), sqlc.narg(rrule_dtstart), sqlc.arg(rrule_fire_count),
+    sqlc.narg(model_override), sqlc.narg(precheck_command),
     sqlc.narg(wait_event_source), sqlc.narg(wait_event_key), sqlc.narg(wait_event_kinds)::text[], sqlc.narg(event_rules)::jsonb, sqlc.narg(event_owner_actor_id),
     sqlc.arg(enabled), sqlc.narg(next_run_at), sqlc.narg(template_agent_actor_id),
     sqlc.narg(template_routine_key), sqlc.narg(trigger_spec)::jsonb,
@@ -44,6 +45,9 @@ INSERT INTO room_reminders (
     sqlc.narg(work_item_id), sqlc.narg(reasoning_effort_override), sqlc.narg(missed_run_grace_minutes),
     coalesce(nullif(sqlc.arg(runs_in_mode)::text, ''), 'room'),
     coalesce(nullif(sqlc.arg(results_to_mode)::text, ''), 'room'),
+    sqlc.narg(results_to_target),
+    sqlc.narg(results_to_owner_actor_id),
+    sqlc.narg(results_to_binding_snapshot)::jsonb,
     sqlc.arg(quiet_when_unchanged)::boolean,
     sqlc.arg(fail_loud_on_missing_source)::boolean
 )
@@ -143,6 +147,7 @@ LIMIT sqlc.arg(list_limit)::int;
 -- name: UpdateRoomReminder :one
 UPDATE room_reminders
 SET name=sqlc.arg(name),
+    event_upgrade_rollback_cadence=CASE WHEN sqlc.arg(cadence_changed)::boolean THEN NULL ELSE event_upgrade_rollback_cadence END,
     instruction=sqlc.arg(instruction),
     mention_actor_id=sqlc.narg(mention_actor_id),
     cadence_kind=sqlc.arg(cadence_kind),
@@ -153,6 +158,9 @@ SET name=sqlc.arg(name),
     interval_minutes=sqlc.narg(interval_minutes),
     run_at=sqlc.narg(run_at),
     cron_expression=sqlc.narg(cron_expression),
+    rrule=sqlc.narg(rrule),
+    rrule_dtstart=sqlc.narg(rrule_dtstart),
+    rrule_fire_count=sqlc.arg(rrule_fire_count),
     model_override=sqlc.narg(model_override),
     precheck_command=sqlc.narg(precheck_command),
     wait_event_source=sqlc.narg(wait_event_source),
@@ -165,6 +173,9 @@ SET name=sqlc.arg(name),
     missed_run_grace_minutes=sqlc.narg(missed_run_grace_minutes),
     runs_in_mode=coalesce(nullif(sqlc.arg(runs_in_mode)::text, ''), 'room'),
     results_to_mode=coalesce(nullif(sqlc.arg(results_to_mode)::text, ''), 'room'),
+    results_to_target=sqlc.narg(results_to_target),
+    results_to_owner_actor_id=sqlc.narg(results_to_owner_actor_id),
+    results_to_binding_snapshot=sqlc.narg(results_to_binding_snapshot)::jsonb,
     quiet_when_unchanged=sqlc.arg(quiet_when_unchanged)::boolean,
     fail_loud_on_missing_source=sqlc.arg(fail_loud_on_missing_source)::boolean,
     enabled=sqlc.arg(enabled),
@@ -310,6 +321,33 @@ RETURNING *;
 UPDATE room_reminders
 SET enabled=false,
     next_run_at=NULL,
+    revision=revision+1,
+    updated_at=clock_timestamp()
+WHERE id=sqlc.arg(id)::text
+  AND enabled
+  AND next_run_at=sqlc.arg(expected_next_run_at)::timestamptz
+RETURNING *;
+
+-- name: AdvanceRoomReminderRRuleSchedule :one
+-- Advances an RRULE Routine to its next occurrence while incrementing its fire count.
+UPDATE room_reminders
+SET next_run_at=sqlc.arg(next_run_at)::timestamptz,
+    rrule_fire_count=rrule_fire_count + sqlc.arg(fire_delta)::integer,
+    updated_at=clock_timestamp()
+WHERE id=sqlc.arg(id)::text
+  AND enabled
+  AND next_run_at=sqlc.arg(expected_next_run_at)::timestamptz
+RETURNING *;
+
+-- name: FinishRoomReminderRRuleSchedule :one
+-- Disables an RRULE Routine once its COUNT or UNTIL bound has been exhausted.
+UPDATE room_reminders
+SET enabled=false,
+    next_run_at=NULL,
+    rrule_fire_count=rrule_fire_count + sqlc.arg(fire_delta)::integer,
+    last_fire_status='rrule_completed',
+    last_fire_at=sqlc.arg(last_fire_at)::timestamptz,
+    last_fire_detail=sqlc.arg(last_fire_detail)::text,
     revision=revision+1,
     updated_at=clock_timestamp()
 WHERE id=sqlc.arg(id)::text
@@ -520,6 +558,7 @@ WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
   AND reminder.enabled
   AND reminder.wait_event_source = sqlc.arg(wait_event_source)::text
   AND reminder.wait_event_key = sqlc.arg(wait_event_key)::text
+  AND reminder.event_owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND EXISTS (
       SELECT 1
       FROM active_room_members member
@@ -716,6 +755,7 @@ SET name = sqlc.arg(name)::text,
     reasoning_effort_override = sqlc.narg(reasoning_effort_override)::text,
     work_item_id = sqlc.narg(work_item_id)::text,
     wait_event_kinds = sqlc.arg(wait_event_kinds)::text[],
+    event_owner_actor_id = COALESCE(sqlc.narg(event_owner_actor_id)::text, event_owner_actor_id),
     quiet_when_unchanged = sqlc.arg(quiet_when_unchanged)::boolean,
     fail_loud_on_missing_source = sqlc.arg(fail_loud_on_missing_source)::boolean,
     enabled = true,
@@ -796,6 +836,7 @@ WHERE id = sqlc.arg(id)::text
             AND reg.status <> 'active'
       )
   )
+  AND room_reminders.event_owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND EXISTS (
       SELECT 1
       FROM active_room_members member
@@ -834,11 +875,14 @@ WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
 -- checks cover every wired source.
 SELECT 'connection'::text AS origin,
        lower(conn.provider)::text AS provider,
+       conn.id::text AS connection_id,
+       coalesce(conn.remote_team_id, '')::text AS workspace_id,
        coalesce(conn.remote_user_id, '')::text AS external_user_id,
        coalesce(conn.identity_label, '')::text AS identity_label,
        coalesce(conn.remote_principal_key, '')::text AS principal_key,
        ''::text AS bot_id,
-       ''::text AS bot_handle
+       ''::text AS bot_handle,
+       false::boolean AS anti_self_only
 FROM actors owner_actor
 JOIN external_connections conn
   ON conn.account_id = owner_actor.account_id
@@ -850,6 +894,8 @@ WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
 UNION ALL
 SELECT 'channel_binding'::text AS origin,
        lower(binding.provider)::text AS provider,
+       ''::text AS connection_id,
+       coalesce(binding.workspace_id, '')::text AS workspace_id,
        CASE
            WHEN binding.created_by_actor_id = sqlc.arg(owner_actor_id)::text
              OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
@@ -860,7 +906,12 @@ SELECT 'channel_binding'::text AS origin,
        ''::text AS identity_label,
        ''::text AS principal_key,
        coalesce(binding.external_bot_id, '')::text AS bot_id,
-       coalesce(binding.external_bot_handle, '')::text AS bot_handle
+       coalesce(binding.external_bot_handle, '')::text AS bot_handle,
+       (NOT (
+           binding.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+           OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
+           OR (reg.agent_type <> 'anotherme' AND reg.created_by_actor_id = sqlc.arg(owner_actor_id)::text)
+       ))::boolean AS anti_self_only
 FROM external_channel_bindings binding
 JOIN agent_registrations reg
   ON reg.actor_id = binding.agent_actor_id
@@ -905,6 +956,7 @@ WHERE id = sqlc.arg(id)::text
   AND enabled
   AND lower(wait_event_source) = sqlc.arg(wait_event_source)::text
   AND lower(wait_event_key) = sqlc.arg(wait_event_key)::text
+  AND room_reminders.event_owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND EXISTS (
       SELECT 1
       FROM rooms room
@@ -969,7 +1021,9 @@ FOR KEY SHARE OF wi;
 INSERT INTO routine_runs (
     id, tenant_id, room_id, routine_id, trigger_kind, status,
     started_at, finished_at, summary, error_message,
-    trigger_payload_summary, run_session_id, message_id, fold_key, routine_revision
+    trigger_payload_summary, run_session_id, message_id, fold_key, routine_revision,
+    results_to_mode, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot,
+    webhook_endpoint_id
 ) VALUES (
     sqlc.arg(id)::text,
     sqlc.arg(tenant_id)::text,
@@ -985,7 +1039,12 @@ INSERT INTO routine_runs (
     sqlc.narg(run_session_id)::text,
     sqlc.narg(message_id)::text,
     sqlc.narg(fold_key)::text,
-    sqlc.narg(routine_revision)::bigint
+    sqlc.narg(routine_revision)::bigint,
+    coalesce(nullif(sqlc.arg(results_to_mode)::text, ''), 'room'),
+    sqlc.narg(results_to_target)::text,
+    sqlc.narg(results_to_owner_actor_id)::text,
+    sqlc.narg(results_to_binding_snapshot)::jsonb,
+    sqlc.narg(webhook_endpoint_id)::text
 )
 RETURNING *;
 
@@ -1338,6 +1397,23 @@ WHERE message.id = sqlc.arg(message_id)::text
   AND message.tenant_id = sqlc.arg(tenant_id)::text
 ON CONFLICT DO NOTHING;
 
+-- name: CancelRoutineRunMessagesForRoomAgents :execrows
+INSERT INTO room_agent_message_cancellations(tenant_id, room_id, agent_actor_id, message_id)
+SELECT message.tenant_id, message.room_id, membership.actor_id, message.id
+FROM routine_run_messages rrm
+JOIN messages message
+  ON message.id = rrm.message_id
+ AND message.tenant_id = rrm.tenant_id
+JOIN active_room_members membership
+  ON membership.room_id = coalesce((SELECT parent_room_id FROM rooms WHERE id = message.room_id), message.room_id)
+JOIN actors agent
+  ON agent.id = membership.actor_id
+ AND agent.tenant_id = message.tenant_id
+ AND agent.kind = 'agent'
+WHERE rrm.routine_run_id = sqlc.arg(routine_run_id)::text
+  AND rrm.tenant_id = sqlc.arg(tenant_id)::text
+ON CONFLICT DO NOTHING;
+
 -- name: RoutineRunMessageCancellationExists :one
 SELECT EXISTS (
     SELECT 1
@@ -1619,6 +1695,7 @@ SELECT EXISTS (
 UPDATE routine_runs
 SET folded_event_count = folded_event_count + 1,
     summary = CASE WHEN sqlc.arg(summary)::text <> '' THEN sqlc.arg(summary)::text ELSE summary END,
+    webhook_endpoint_id = COALESCE(webhook_endpoint_id, sqlc.narg(webhook_endpoint_id)::text),
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
   AND routine_id = sqlc.arg(routine_id)::text
@@ -1654,22 +1731,25 @@ RETURNING *;
 
 -- name: ApplyRoomReminderEventUpgrade :one
 UPDATE room_reminders
-SET cadence_kind = 'once_wait',
+SET cadence_kind = 'event_listener',
     hour = NULL,
     minute = NULL,
     weekdays = NULL,
     interval_minutes = NULL,
     cron_expression = NULL,
-    run_at = sqlc.arg(run_at)::timestamptz,
-    wait_event_source = sqlc.arg(wait_event_source)::text,
-    wait_event_key = sqlc.arg(wait_event_key)::text,
-    wait_event_kinds = sqlc.narg(wait_event_kinds)::text[],
-    event_rules = NULL,
-    event_owner_actor_id = NULL,
-    next_run_at = sqlc.arg(next_run_at)::timestamptz,
+    rrule = NULL,
+    rrule_dtstart = NULL,
+    rrule_fire_count = 0,
+    run_at = NULL,
+    precheck_command = NULL,
+    wait_event_source = NULL,
+    wait_event_key = NULL,
+    wait_event_kinds = NULL,
+    event_rules = sqlc.arg(event_rules)::jsonb,
+    event_owner_actor_id = sqlc.arg(event_owner_actor_id)::text,
+    next_run_at = NULL,
     event_upgrade_rollback_cadence = sqlc.arg(rollback_cadence)::jsonb,
     event_upgrade_dismissed_at = NULL,
-    enabled = true,
     revision = revision + 1,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
@@ -1694,8 +1774,8 @@ SET cadence_kind = sqlc.arg(cadence_kind)::text,
     event_rules = NULL,
     event_owner_actor_id = NULL,
     next_run_at = sqlc.narg(next_run_at),
+    precheck_command = sqlc.narg(precheck_command),
     event_upgrade_rollback_cadence = NULL,
-    enabled = true,
     revision = revision + 1,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
@@ -1753,9 +1833,18 @@ FOR NO KEY UPDATE;
 -- name: RecordRoomReminderQuietRunOutcome :exec
 UPDATE room_reminders
 SET last_quiet_run_at = sqlc.arg(ran_at)::timestamptz,
-    last_fire_status = 'skipped_quiet',
-    last_fire_at = sqlc.arg(ran_at)::timestamptz,
-    last_fire_detail = sqlc.arg(detail)::text,
+    last_fire_status = CASE
+        WHEN last_fire_status IN ('rrule_completed', 'skipped_closed') THEN last_fire_status
+        ELSE 'skipped_quiet'
+    END,
+    last_fire_at = CASE
+        WHEN last_fire_status IN ('rrule_completed', 'skipped_closed') THEN last_fire_at
+        ELSE sqlc.arg(ran_at)::timestamptz
+    END,
+    last_fire_detail = CASE
+        WHEN last_fire_status IN ('rrule_completed', 'skipped_closed') THEN last_fire_detail
+        ELSE sqlc.arg(detail)::text
+    END,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text;
@@ -1773,3 +1862,439 @@ WHERE rr.enabled = true
   AND rr.cadence_kind IN ('every_n_minutes', 'every_n_hours', 'cron', 'daily', 'weekly')
 ORDER BY rr.updated_at DESC, rr.id ASC
 LIMIT sqlc.arg(list_limit)::int;
+
+-- name: HasActiveEventListenerForSource :one
+-- Reports whether owner_actor_id has at least one enabled event_listener
+-- Routine in tenant_id watching the specified event source (e.g. 'slack').
+SELECT EXISTS (
+    SELECT 1
+    FROM room_reminders reminder
+    JOIN rooms room
+      ON room.id = reminder.room_id
+     AND room.tenant_id = reminder.tenant_id
+     AND room.deleted_at IS NULL
+     AND room.archived_at IS NULL
+    WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
+      AND reminder.cadence_kind = 'event_listener'
+      AND reminder.enabled
+      AND reminder.event_owner_actor_id = sqlc.arg(owner_actor_id)::text
+      AND reminder.event_rules IS NOT NULL
+      AND jsonb_typeof(reminder.event_rules) = 'array'
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(reminder.event_rules) AS rule_elem
+          WHERE lower(coalesce(rule_elem->>'source', '')) = lower(sqlc.arg(source)::text)
+      )
+)::boolean;
+
+-- name: GetRoomReminderByID :one
+SELECT *
+FROM room_reminders
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: GetRoutineRunByID :one
+SELECT *
+FROM routine_runs
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: GetRoutineRunLocalRunTerminal :one
+-- Fetches the terminal payload of the Agent Local Run linked to a Routine Run
+-- so external results_to delivery can publish the full redacted final response.
+SELECT run.terminal
+FROM routine_runs rr
+JOIN agent_local_runs run
+  ON run.run_id = rr.run_session_id
+JOIN agent_execution_contexts ctx
+  ON ctx.context_key = run.context_key
+ AND ctx.tenant_id = rr.tenant_id
+WHERE rr.id = sqlc.arg(routine_run_id)::text
+  AND rr.tenant_id = sqlc.arg(tenant_id)::text
+  AND rr.run_session_id IS NOT NULL
+LIMIT 1;
+
+-- name: ListRoutineRunLocalRunInputsForProvenance :many
+-- Lists every input (initial and steer) linked to a Local Run so external
+-- results_to delivery can verify exclusive single-run provenance before
+-- reading finalResponse.
+SELECT rel.relation AS run_relation,
+       inp.source_kind,
+       coalesce(inp.source_message_id, '')::text AS source_message_id,
+       inp.payload
+FROM agent_local_run_inputs rel
+JOIN agent_runtime_inputs inp
+  ON inp.context_key = rel.context_key
+ AND inp.input_id = rel.input_id
+JOIN agent_execution_contexts ctx
+  ON ctx.context_key = rel.context_key
+WHERE rel.run_id = sqlc.arg(run_id)::text
+  AND ctx.tenant_id = sqlc.arg(tenant_id)::text
+ORDER BY rel.relation ASC, rel.ordinal ASC, rel.input_id ASC;
+
+-- name: ListRoutineRunIDsLinkedToLocalRunOrMessages :many
+-- Lists every routine_runs.id linked to run_id or any of message_ids so
+-- external delivery can fail closed if multiple routine runs shared a Local Run.
+SELECT DISTINCT rr.id
+FROM routine_runs rr
+WHERE rr.tenant_id = sqlc.arg(tenant_id)::text
+  AND (
+    rr.run_session_id = sqlc.arg(run_id)::text
+    OR (
+      cardinality(sqlc.arg(message_ids)::text[]) > 0
+      AND (
+        rr.message_id = ANY(sqlc.arg(message_ids)::text[])
+        OR EXISTS (
+          SELECT 1
+          FROM routine_run_messages rrm
+          WHERE rrm.routine_run_id = rr.id
+            AND rrm.tenant_id = rr.tenant_id
+            AND rrm.message_id = ANY(sqlc.arg(message_ids)::text[])
+        )
+      )
+    )
+  )
+ORDER BY rr.id ASC;
+
+-- name: CountMessagesOwnedByRoutineRun :one
+-- Counts how many of message_ids belong exclusively to (routine_run_id, routine_id)
+-- with matching fired_routine_id on messages.
+SELECT count(DISTINCT m.id)::bigint
+FROM messages m
+WHERE m.tenant_id = sqlc.arg(tenant_id)::text
+  AND m.id = ANY(sqlc.arg(message_ids)::text[])
+  AND m.fired_routine_id = sqlc.arg(routine_id)::text
+  AND (
+    EXISTS (
+      SELECT 1
+      FROM routine_runs rr
+      WHERE rr.id = sqlc.arg(routine_run_id)::text
+        AND rr.tenant_id = m.tenant_id
+        AND rr.routine_id = sqlc.arg(routine_id)::text
+        AND rr.message_id = m.id
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM routine_run_messages rrm
+      JOIN routine_runs rr
+        ON rr.id = rrm.routine_run_id
+       AND rr.tenant_id = rrm.tenant_id
+      WHERE rrm.routine_run_id = sqlc.arg(routine_run_id)::text
+        AND rrm.tenant_id = m.tenant_id
+        AND rr.routine_id = sqlc.arg(routine_id)::text
+        AND rrm.message_id = m.id
+    )
+  );
+
+-- name: InsertPendingRoutineExternalDelivery :one
+INSERT INTO routine_external_deliveries (
+    id, tenant_id, routine_id, routine_run_id, owner_actor_id,
+    delivery_mode, target_ref, provider, workspace_id, external_channel_id,
+    binding_snapshot, idempotency_key, status
+) VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(routine_id)::text,
+    sqlc.arg(routine_run_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(delivery_mode)::text,
+    sqlc.arg(target_ref)::text,
+    sqlc.arg(provider)::text,
+    sqlc.arg(workspace_id)::text,
+    sqlc.arg(external_channel_id)::text,
+    sqlc.arg(binding_snapshot)::jsonb,
+    sqlc.arg(idempotency_key)::text,
+    'pending'
+)
+ON CONFLICT (routine_run_id) DO NOTHING
+RETURNING *;
+
+-- name: GetRoutineExternalDeliveryByRunID :one
+SELECT *
+FROM routine_external_deliveries
+WHERE routine_run_id = sqlc.arg(routine_run_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: LockRoutineExternalDeliveryByRunID :one
+SELECT *
+FROM routine_external_deliveries
+WHERE routine_run_id = sqlc.arg(routine_run_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+FOR UPDATE;
+
+-- name: MarkRoutineExternalDeliveryDispatching :one
+UPDATE routine_external_deliveries
+SET provider = sqlc.arg(provider)::text,
+    workspace_id = sqlc.arg(workspace_id)::text,
+    external_channel_id = sqlc.arg(external_channel_id)::text,
+    bot_actor_id = sqlc.arg(bot_actor_id)::text,
+    status = 'dispatching',
+    dispatch_attempts = dispatch_attempts + 1,
+    dispatched_at = clock_timestamp(),
+    error_detail = '',
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND status = 'pending'
+RETURNING *;
+
+-- name: ResetRoutineExternalDeliveryPending :one
+UPDATE routine_external_deliveries
+SET status = 'pending',
+    error_detail = sqlc.arg(error_detail)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND status IN ('pending', 'dispatching')
+RETURNING *;
+
+-- name: UpdateRoutineExternalDeliveryOutcome :one
+UPDATE routine_external_deliveries
+SET provider = sqlc.arg(provider)::text,
+    workspace_id = sqlc.arg(workspace_id)::text,
+    external_channel_id = sqlc.arg(external_channel_id)::text,
+    external_message_id = sqlc.arg(external_message_id)::text,
+    bot_actor_id = sqlc.arg(bot_actor_id)::text,
+    status = sqlc.arg(status)::text,
+    error_detail = sqlc.arg(error_detail)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+RETURNING *;
+
+-- name: UpdateRoutineRunExternalDeliveryStatus :exec
+UPDATE routine_runs
+SET external_delivery_status = sqlc.arg(external_delivery_status)::text,
+    external_delivery_detail = sqlc.arg(external_delivery_detail)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: ListStrandedDispatchingExternalDeliveries :many
+SELECT *
+FROM routine_external_deliveries
+WHERE status = 'dispatching'
+  AND coalesce(dispatched_at, updated_at) <= sqlc.arg(cutoff)::timestamptz
+ORDER BY coalesce(dispatched_at, updated_at) ASC, id ASC
+LIMIT sqlc.arg(list_limit)::int;
+
+-- name: ListStrandedPendingExternalDeliveries :many
+SELECT d.*
+FROM routine_external_deliveries d
+WHERE d.status = 'pending'
+  AND d.updated_at <= sqlc.arg(cutoff)::timestamptz
+  AND NOT EXISTS (
+      SELECT 1
+      FROM river_job j
+      WHERE j.kind = 'reminder.external_delivery'
+        AND j.finalized_at IS NULL
+        AND j.args->>'routine_run_id' = d.routine_run_id
+        AND j.args->>'tenant_id' = d.tenant_id
+  )
+ORDER BY d.updated_at ASC, d.id ASC
+LIMIT sqlc.arg(list_limit)::int;
+
+-- name: HasActiveExternalDeliveryRiverJob :one
+SELECT EXISTS (
+    SELECT 1
+    FROM river_job j
+    WHERE j.kind = 'reminder.external_delivery'
+      AND j.finalized_at IS NULL
+      AND j.args->>'routine_run_id' = sqlc.arg(routine_run_id)::text
+      AND j.args->>'tenant_id' = sqlc.arg(tenant_id)::text
+)::boolean;
+
+-- name: HasRoutineExternalDeliveryReceipt :one
+-- Anti-loop check: reports whether an inbound Slack message ts or Linear
+-- comment ID was written by LingerX external results_to delivery, matching the
+-- exact 6-tuple (tenant, owner, provider, workspace, channel, message) without
+-- wildcarding missing workspace or channel values.
+SELECT EXISTS (
+    SELECT 1
+    FROM routine_external_deliveries
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+      AND provider = sqlc.arg(provider)::text
+      AND workspace_id = sqlc.arg(workspace_id)::text
+      AND external_channel_id = sqlc.arg(external_channel_id)::text
+      AND external_message_id = sqlc.arg(external_message_id)::text
+      AND status = 'delivered'
+)::boolean;
+
+-- name: ListOwnerActiveExternalChannelBindings :many
+-- Active external_channel_bindings strictly owned or sponsored by owner_actor_id
+-- for double-stage external results_to authorization.
+SELECT binding.id,
+       binding.agent_actor_id,
+       binding.provider,
+       binding.workspace_id,
+       binding.workspace_name,
+       binding.external_bot_id,
+       binding.external_bot_handle,
+       binding.owner_external_user_id,
+       binding.default_room_id,
+       binding.credentials_ciphertext,
+       binding.credential_metadata_json,
+       binding.created_by_actor_id,
+       binding.revision AS binding_revision,
+       binding.updated_at AS binding_updated_at,
+       encode(sha256(coalesce(binding.credentials_ciphertext, ''::bytea)), 'hex')::text AS credential_digest
+FROM external_channel_bindings binding
+JOIN agent_registrations reg
+  ON reg.actor_id = binding.agent_actor_id
+ AND reg.tenant_id = binding.tenant_id
+ AND reg.status = 'active'
+WHERE binding.tenant_id = sqlc.arg(tenant_id)::text
+  AND binding.enabled = true
+  AND (
+      binding.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
+      OR (reg.agent_type <> 'anotherme' AND reg.created_by_actor_id = sqlc.arg(owner_actor_id)::text)
+  )
+ORDER BY binding.id ASC;
+
+-- name: GetOwnerExternalChannelBindingByID :one
+SELECT binding.id,
+       binding.agent_actor_id,
+       binding.provider,
+       binding.workspace_id,
+       binding.workspace_name,
+       binding.external_bot_id,
+       binding.external_bot_handle,
+       binding.owner_external_user_id,
+       binding.default_room_id,
+       binding.credential_metadata_json,
+       binding.created_by_actor_id,
+       binding.revision AS binding_revision,
+       binding.updated_at AS binding_updated_at,
+       encode(sha256(coalesce(binding.credentials_ciphertext, ''::bytea)), 'hex')::text AS credential_digest
+FROM external_channel_bindings binding
+JOIN agent_registrations reg
+  ON reg.actor_id = binding.agent_actor_id
+ AND reg.tenant_id = binding.tenant_id
+ AND reg.status = 'active'
+WHERE binding.id = sqlc.arg(id)::text
+  AND binding.tenant_id = sqlc.arg(tenant_id)::text
+  AND binding.enabled = true
+  AND (
+      binding.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
+      OR (reg.agent_type <> 'anotherme' AND reg.created_by_actor_id = sqlc.arg(owner_actor_id)::text)
+  );
+
+-- name: ListOwnerExternalChannelLinksForChannel :many
+-- Lists every active, unmuted external_conversation_links binding matching
+-- channel_id for owner_actor_id so Stage-1 fails closed on ambiguity.
+SELECT DISTINCT
+       binding.id AS binding_id,
+       binding.agent_actor_id,
+       binding.provider,
+       binding.workspace_id,
+       binding.external_bot_id,
+       binding.external_bot_handle,
+       binding.credential_metadata_json,
+       binding.revision AS binding_revision,
+       binding.updated_at AS binding_updated_at,
+       encode(sha256(coalesce(binding.credentials_ciphertext, ''::bytea)), 'hex')::text AS credential_digest,
+       link.channel_id
+FROM external_conversation_links link
+JOIN external_channel_bindings binding
+  ON binding.id = link.binding_id
+ AND binding.tenant_id = link.tenant_id
+ AND binding.enabled = true
+ AND binding.workspace_id = link.workspace_id
+JOIN agent_registrations reg
+  ON reg.actor_id = binding.agent_actor_id
+ AND reg.tenant_id = binding.tenant_id
+ AND reg.status = 'active'
+WHERE link.tenant_id = sqlc.arg(tenant_id)::text
+  AND link.channel_id = sqlc.arg(channel_id)::text
+  AND link.muted_at IS NULL
+  AND (
+      binding.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
+      OR (reg.agent_type <> 'anotherme' AND reg.created_by_actor_id = sqlc.arg(owner_actor_id)::text)
+  )
+ORDER BY binding.id ASC;
+
+-- name: HasActiveExternalConversationLinkForBindingChannel :one
+SELECT EXISTS (
+    SELECT 1
+    FROM external_conversation_links link
+    WHERE link.tenant_id = sqlc.arg(tenant_id)::text
+      AND link.binding_id = sqlc.arg(binding_id)::text
+      AND link.channel_id = sqlc.arg(channel_id)::text
+      AND link.workspace_id = sqlc.arg(workspace_id)::text
+      AND link.muted_at IS NULL
+)::boolean;
+
+-- name: GetOwnerActiveIMChannelBindingByID :one
+SELECT id, tenant_id, account_id, human_actor_id, provider, enabled,
+       coalesce(outbound_room_id, '')::text AS outbound_room_id,
+       encode(sha256(sealed_credentials), 'hex')::text AS credential_digest
+FROM im_channel_bindings
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND human_actor_id = sqlc.arg(owner_actor_id)::text
+  AND enabled = true;
+
+-- name: ListOwnerActiveGrantedExternalConnectionsByProvider :many
+-- Lists every active OAuth connection owned by owner_actor_id with an active
+-- external_connection_agent_grants row for agent_actor_id so Stage-1 requires
+-- an explicit grant and fails closed on multi-workspace ambiguity.
+SELECT conn.id,
+       conn.account_id,
+       conn.provider,
+       conn.upstream_connection_id,
+       conn.revision AS connection_revision,
+       coalesce(conn.remote_team_id, '')::text AS workspace_id,
+       coalesce(conn.remote_user_id, '')::text AS remote_user_id,
+       coalesce(conn.identity_label, '')::text AS identity_label,
+       grant_row.id AS grant_id,
+       grant_row.revision AS grant_revision,
+       grant_row.agent_actor_id AS grant_agent_actor_id
+FROM actors owner_actor
+JOIN external_connections conn
+  ON conn.account_id = owner_actor.account_id
+JOIN external_connection_agent_grants grant_row
+  ON grant_row.connection_id = conn.id
+ AND grant_row.tenant_id = owner_actor.tenant_id
+ AND grant_row.represented_human_actor_id = owner_actor.id
+ AND grant_row.agent_actor_id = sqlc.arg(agent_actor_id)::text
+ AND grant_row.status = 'active'
+WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
+  AND owner_actor.tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor.kind = 'human'
+  AND lower(conn.provider) = lower(sqlc.arg(provider)::text)
+  AND conn.status = 'active'
+ORDER BY conn.id ASC, grant_row.id ASC;
+
+-- name: GetOwnerActiveGrantedExternalConnectionByID :one
+-- Exact Stage-2 re-verification of a pinned OAuth connection, workspace, and
+-- agent grant; never falls back to another workspace or connection.
+SELECT conn.id,
+       conn.account_id,
+       conn.provider,
+       conn.upstream_connection_id,
+       conn.revision AS connection_revision,
+       coalesce(conn.remote_team_id, '')::text AS workspace_id,
+       coalesce(conn.remote_user_id, '')::text AS remote_user_id,
+       grant_row.id AS grant_id,
+       grant_row.revision AS grant_revision,
+       grant_row.agent_actor_id AS grant_agent_actor_id
+FROM actors owner_actor
+JOIN external_connections conn
+  ON conn.account_id = owner_actor.account_id
+JOIN external_connection_agent_grants grant_row
+  ON grant_row.connection_id = conn.id
+ AND grant_row.tenant_id = owner_actor.tenant_id
+ AND grant_row.represented_human_actor_id = owner_actor.id
+ AND grant_row.agent_actor_id = sqlc.arg(agent_actor_id)::text
+ AND grant_row.id = sqlc.arg(grant_id)::text
+ AND grant_row.status = 'active'
+WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
+  AND owner_actor.tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor.kind = 'human'
+  AND conn.id = sqlc.arg(connection_id)::text
+  AND lower(conn.provider) = lower(sqlc.arg(provider)::text)
+  AND conn.status = 'active';

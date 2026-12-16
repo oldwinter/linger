@@ -3628,6 +3628,7 @@ describe("RunLoop", () => {
     ).resolves.toBe("canceled");
 
     const run = new FakeRun();
+    const cancel = vi.spyOn(run, "cancel");
     harness.provider.runs.push(run);
     const runningRunId = enqueue(harness.state, message("running"));
     harness.execution.start();
@@ -3647,6 +3648,7 @@ describe("RunLoop", () => {
       initialMessageIds: ["queued"],
     });
     expect(run.cancelCalls).toBe(1);
+    expect(cancel).toHaveBeenCalledWith("user_stop");
     expect(harness.state.hasQueuedRuns()).toBe(false);
     await harness.execution.drain({ cancelActive: false });
     harness.state.close();
@@ -4642,6 +4644,7 @@ describe("RunLoop", () => {
   it("stop drain cancels the active Run and leaves queued work durable", async () => {
     const harness = createHarness();
     const run = new FakeRun();
+    const cancel = vi.spyOn(run, "cancel");
     harness.provider.runs.push(run);
     const runningRunId = enqueue(harness.state, message("running"));
     harness.execution.start();
@@ -4658,7 +4661,7 @@ describe("RunLoop", () => {
       status: "queued",
       initialMessageIds: ["queued"],
     });
-    expect(run.cancelCalls).toBe(1);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(harness.provider.starts).toHaveLength(1);
     expect(harness.execution.activeOperations).toBe(0);
     harness.state.close();

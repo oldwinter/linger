@@ -42,7 +42,7 @@ export type { CascadedContextCompactionConfig } from "./cascaded-context-summari
  * seen enough" without ever telling the result the user is waiting for.
  */
 const AFTER_TOOL_RULE =
-  "The user is waiting for the outcome. If another tool can advance the remaining work, return only its tool_calls now, with no spoken words. This includes switching sources and completing the next requested action. Do not repeat a successful action to recover from a later failure. Otherwise tell the user, in their language, the final result itself: the facts these results hold (for news, the two or three items that matter), never only that you found, read or looked at them. If you need the user to choose or confirm, ask that one question. For partial completion, include what is already done.";
+  "The user is waiting for the outcome. If another tool can advance the remaining work, return only its tool_calls now, with no spoken words. This includes switching sources and completing the next requested action. Do not repeat a successful action to recover from a later failure. Otherwise give the final result itself in the requested language: the facts these results hold (for news, the two or three items that matter), never only that you found, read or looked at them. If you need the user to choose or confirm, ask that one question. For partial completion, include what is already done. A speed change only adjusts the rate. For a pending reading, put the passage itself in speech now. Follow the original USER request for the text and its language, even if the conversation is in a different language. Do not translate unless explicitly requested. Never report that it played.";
 
 export interface ConversationMessage {
   readonly role: "user" | "assistant" | "system";
@@ -102,6 +102,11 @@ export interface OpenedLlmTurnStream {
   readonly consumedSeededDeltaUpToId: number;
 }
 
+export const toolRecognitionTimeout = {
+  code: "cascaded_asr_timeout",
+  detail: "Tool call withheld because speech recognition timed out.",
+} as const;
+
 export interface ConsumeTurnLlmParams {
   readonly prepared: OpenedLlmTurnStream;
   readonly turnId: string;
@@ -113,13 +118,15 @@ export interface ConsumeTurnLlmParams {
   readonly canStartCompaction?: () => boolean;
   readonly onFirstToken: (atMs: number) => void;
   readonly onSpeechDelta: (text: string) => void;
+  readonly toolHold?: () => Promise<void> | undefined;
+  readonly toolsBlocked?: () => boolean;
   readonly onToolCalls: (
     calls: readonly LiveFunctionCall[],
     plannedSpeech: string,
   ) => void;
   readonly onProviderError: (code: string, detail: string) => void;
   readonly onLlmCompleted: () => void;
-  readonly onFlushSpeech: () => void;
+  readonly onFlushSpeech: (timedOutWithoutCalls: boolean) => void;
   readonly onFinally: () => void;
 }
 
@@ -150,10 +157,10 @@ export function formatToolResultSummary(
     .join("\n\n");
 }
 
-export function formatInterruptionNote(heardText: string): string {
-  return heardText
-    ? `SYSTEM: Your previous spoken reply was interrupted by the user; they only heard: "${heardText}" [interrupted]`
-    : "SYSTEM: Your previous spoken reply was interrupted by the user before any audio was heard [interrupted].";
+export function formatInterruptionNote(playbackPrefix: string): string {
+  return playbackPrefix
+    ? `Your previous reply was interrupted. Recorded playback prefix: "${playbackPrefix}" [interrupted]. The exact last word is unknown.`
+    : "Your previous reply was interrupted. No transcript prefix is confirmed. Some audio may have played [interrupted].";
 }
 
 export function truncateSpokenRounds(
@@ -491,8 +498,16 @@ export class CascadedLlmController {
     this.#compaction = undefined;
   }
 
-  resetSession(): void {
+  resetSession(reason = "session_invalidated"): void {
     this.abortWarmup();
+    safeLogInfo(
+      {
+        voice_session_id: this.#sessionId,
+        reason,
+        session_epoch: this.#sessionEpoch + 1,
+      },
+      "voice.live.session_reset",
+    );
     this.#sessionEpoch += 1;
     this.#localTimeRule = this.#resolveLocalTimeRule?.();
     this.#sessionSeeded = false;
@@ -850,6 +865,7 @@ export class CascadedLlmController {
     let emittedAnyOutput = false;
     let emittedToolCalls = false;
     let llmErrored = false;
+    let timedOut = false;
     let suppressedAfterToolChars = 0;
     let emittedOutputTokens = 0;
     const deferredAfterToolDeltas: string[] = [];
@@ -891,6 +907,17 @@ export class CascadedLlmController {
             }
           } else if (ev.type === "tool_calls" && ev.calls.length > 0) {
             if (!params.allowTools) continue;
+            let hold;
+            while ((hold = params.toolHold?.())) await hold;
+            if (params.signal.aborted || !params.isActive()) break;
+            if (params.toolsBlocked?.()) {
+              llmErrored = true;
+              params.onProviderError(
+                toolRecognitionTimeout.code,
+                toolRecognitionTimeout.detail,
+              );
+              break;
+            }
             for (const call of ev.calls) {
               emittedOutputTokens +=
                 estimateTextTokens(call.name) +
@@ -941,7 +968,9 @@ export class CascadedLlmController {
               break;
             }
             llmErrored = true;
+            timedOut = ev.code === "timed_out";
             params.onProviderError(ev.code, ev.message.slice(0, 200));
+            break;
           }
         }
         if (retryStaleSession && !params.signal.aborted && params.isActive()) {
@@ -1000,7 +1029,7 @@ export class CascadedLlmController {
           sessionInstanceId,
           llmErrored,
         });
-        params.onFlushSpeech();
+        params.onFlushSpeech(timedOut && !emittedToolCalls);
         if (params.afterTool) {
           this.compactToolResultsInHistory();
         }

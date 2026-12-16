@@ -362,6 +362,36 @@ func (s *Service) CreateForTargetAgent(
 	if err := validateRunsInRoomTx(ctx, queries, direct.Room.ID, normalized.runsInMode); err != nil {
 		return Result{}, err
 	}
+	var resultsToOwnerActorID string
+	var resultsToBindingSnapshot []byte
+	if IsExternalResultsToMode(normalized.resultsToMode) {
+		if auth.ExternalAttribution.ExternalNonOwner {
+			return Result{}, ErrExternalDeliveryForbidden
+		}
+		if auth.ParticipantTaskID != "" || auth.RoomID != "" {
+			linked, linkErr := hasActiveNonOwnerExternalLinkTx(ctx, queries, auth.TenantID, auth.AgentActorID, auth.ParticipantTaskID, auth.RoomID)
+			if linkErr != nil {
+				return Result{}, linkErr
+			}
+			if linked {
+				return Result{}, ErrExternalDeliveryForbidden
+			}
+		}
+		var mentionActorID string
+		if input.MentionActorID != nil {
+			mentionActorID = strings.TrimSpace(*input.MentionActorID)
+		}
+		route, err := ResolveExternalDeliveryRouteTx(ctx, queries, auth.TenantID, resolved.sponsor.ID, mentionActorID, normalized.resultsToMode, *normalized.resultsToTarget)
+		if err != nil {
+			return Result{}, err
+		}
+		snapBytes, err := marshalBindingSnapshot(route.toSnapshot())
+		if err != nil {
+			return Result{}, err
+		}
+		resultsToOwnerActorID = resolved.sponsor.ID
+		resultsToBindingSnapshot = snapBytes
+	}
 	if err := validateReminderWorkItemTx(ctx, queries, auth.TenantID, auth.AgentActorID, normalized.workItemID); err != nil {
 		return Result{}, err
 	}
@@ -380,7 +410,8 @@ func (s *Service) CreateForTargetAgent(
 		return Result{}, err
 	}
 	var eventOwnerActorID string
-	if normalized.cadence.Kind == "event_listener" {
+	if normalized.cadence.Kind == "event_listener" ||
+		(normalized.cadence.Kind == "once_wait" && !strings.EqualFold(normalized.cadence.WaitEventSource, "quota_reset")) {
 		eventOwnerActorID = resolved.sponsor.ID
 	}
 	record, err := queries.CreateRoomReminder(ctx, store.CreateRoomReminderParams{
@@ -395,6 +426,9 @@ func (s *Service) CreateForTargetAgent(
 		IntervalMinutes:   optionalInt4(normalized.cadence.IntervalMinutes),
 		RunAt:             optionalTimestamptz(normalized.cadence.RunAt),
 		CronExpression:    optionalNonEmptyText(normalized.cadence.CronExpression),
+		Rrule:             optionalNonEmptyText(normalized.cadence.RRule),
+		RruleDtstart:      optionalTimestamptz(normalized.cadence.RRuleDTStart),
+		RruleFireCount:    0,
 		ModelOverride:     optionalText(normalized.modelOverride),
 		PrecheckCommand:   optionalText(normalized.precheckCommand),
 		WaitEventSource:   optionalNonEmptyText(normalized.cadence.WaitEventSource),
@@ -405,13 +439,16 @@ func (s *Service) CreateForTargetAgent(
 		Enabled:           normalized.enabled,
 		NextRunAt:         optionalTimestamptz(next),
 		TrackingItemID:    normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
-		WorkItemID:              optionalText(normalized.workItemID),
-		ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
-		MissedRunGraceMinutes:   optionalInt4(normalized.missedRunGraceMinutes),
-		RunsInMode:              normalized.runsInMode,
-		ResultsToMode:           normalized.resultsToMode,
-		QuietWhenUnchanged:      normalized.quietWhenUnchanged,
-		FailLoudOnMissingSource: normalized.failLoudOnMissingSource,
+		WorkItemID:               optionalText(normalized.workItemID),
+		ReasoningEffortOverride:  optionalText(normalized.reasoningEffortOverride),
+		MissedRunGraceMinutes:    optionalInt4(normalized.missedRunGraceMinutes),
+		RunsInMode:               normalized.runsInMode,
+		ResultsToMode:            normalized.resultsToMode,
+		ResultsToTarget:          optionalText(normalized.resultsToTarget),
+		ResultsToOwnerActorID:    optionalNonEmptyText(resultsToOwnerActorID),
+		ResultsToBindingSnapshot: resultsToBindingSnapshot,
+		QuietWhenUnchanged:       normalized.quietWhenUnchanged,
+		FailLoudOnMissingSource:  normalized.failLoudOnMissingSource,
 	})
 	if err != nil {
 		return Result{}, err
@@ -423,7 +460,7 @@ func (s *Service) CreateForTargetAgent(
 	if err != nil {
 		return Result{}, err
 	}
-	s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, auth.TenantID, direct.Room.ID, resolved.sponsor.ID, &result.Value)
+	s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, auth.TenantID, resolved.sponsor.ID, &result.Value)
 	body, err := json.Marshal(result.Value)
 	if err != nil {
 		return Result{}, err

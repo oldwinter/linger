@@ -41,15 +41,16 @@ func providerPrepareTimeoutFor(runtimeType string) time.Duration {
 // finishes; its parked process is then owned by the native resident table and
 // lives like any parked process.
 type providerPrepare struct {
-	id          string
-	agentID     string
-	runtimeType string
-	contextKey  string
-	startedAt   time.Time
-	cancel      context.CancelFunc
-	done        chan struct{}
-	mu          sync.Mutex
-	canceled    bool
+	id           string
+	agentID      string
+	runtimeType  string
+	contextKey   string
+	startedAt    time.Time
+	cancel       context.CancelFunc
+	done         chan struct{}
+	mu           sync.Mutex
+	canceled     bool
+	cancelSource string
 }
 
 type providerPrepareRequest struct {
@@ -151,9 +152,14 @@ func (d *Daemon) runProviderPrepare(ctx context.Context, stream transport.Stream
 	d.providerPrepareMu.Unlock()
 	entry.mu.Lock()
 	canceled := entry.canceled
+	cancelSource := entry.cancelSource
 	entry.mu.Unlock()
 	close(entry.done)
 	if canceled {
+		if cancelSource == "host_memory_pressure" && outcome == "ready" {
+			// Evict a resident that finished parking while memory pressure canceled this prewarm.
+			_, _ = native.EvictIdleResidents("host_memory_pressure")
+		}
 		// A process the prepare parked anyway stays like any parked process; an
 		// Agent stop or drain that canceled it also stops what is parked.
 		outcome, reason = "canceled", "Provider prepare canceled"
@@ -210,6 +216,7 @@ func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Co
 		}
 	}
 	d.applyLocalModelPiProfile(&spec)
+	spec.SupportsActivityProgress = d.activityProgress.Load()
 	spec.ContextWindow = d.resolveLocalModelContextWindow(spec.Provider, spec.Model, spec.ContextWindow)
 	d.executor.SyncPiCompactionSettings(spec)
 	result, err := d.executor.PrepareProvider(ctx, spec)
@@ -243,6 +250,7 @@ func (d *Daemon) cancelProviderPrepares(match func(*providerPrepare) bool, sourc
 		}
 		entry.mu.Lock()
 		entry.canceled = true
+		entry.cancelSource = source
 		entry.mu.Unlock()
 		entry.cancel()
 		slog.Info("runner.provider.prepare", "phase", "cancel_requested", "prepare_id", entry.id,

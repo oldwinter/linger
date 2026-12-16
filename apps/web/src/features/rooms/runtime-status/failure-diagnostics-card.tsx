@@ -8,7 +8,7 @@ import { Suspense, useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { getAirgapCloudBlockedCard } from "./airgap-blocked-slot";
 import type { TeamHubRunVisibilityKind } from "@/features/teamhub/teamhub-types";
-import { formatLocale } from "@/i18n/language";
+import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
@@ -17,7 +17,9 @@ import { openPanelTab } from "../task-sidebar/panel-tab-store";
 import type { TenantFailedRoomRun } from "../use-room-activity";
 import {
   formatFailureTimestamp,
+  formatQuotaResetRemaining,
   formatRuntimeFailureDiagnostics,
+  runtimeExecutableOverrideHint,
   runtimeFailureDiagnostic,
   runtimeFailureMessage,
   runtimeRunTriggerLabel,
@@ -26,6 +28,40 @@ import type { RuntimeExecutionFailure } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
 
 const COPY_FEEDBACK_MS = 2_000;
+const QUOTA_RESET_TICK_MS = 60_000;
+
+/**
+ * Returns a live-updating localized remaining-wait string until `iso` and
+ * automatically clears once the reset deadline passes. Schedules no timer when
+ * there is no valid future timestamp, and aligns each tick to the minute /
+ * exact deadline boundary.
+ */
+export function useQuotaResetRemaining(
+  iso: string | undefined,
+  t: Translate,
+): string | undefined {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const targetMs = iso ? Date.parse(iso) : Number.NaN;
+  const currentNowMs = Date.now();
+  const remaining = formatQuotaResetRemaining(iso, t, currentNowMs);
+
+  useEffect(() => {
+    if (!Number.isFinite(targetMs)) return;
+    const baselineMs = Date.now();
+    const diffMs = targetMs - (baselineMs > nowMs ? baselineMs : nowMs);
+    if (diffMs <= 0) return;
+    const delayMs =
+      diffMs <= QUOTA_RESET_TICK_MS
+        ? diffMs
+        : diffMs % QUOTA_RESET_TICK_MS || QUOTA_RESET_TICK_MS;
+    const timer = window.setTimeout(() => {
+      setNowMs(Date.now());
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [nowMs, targetMs]);
+
+  return remaining;
+}
 
 export function CopyDiagnosticsButton({
   className,
@@ -156,6 +192,18 @@ export function RuntimeFailureDiagnosticsDetails({
     failure?.quota_resets_at,
     locale,
   );
+  const quotaResetRemaining = useQuotaResetRemaining(
+    failure?.quota_resets_at,
+    t,
+  );
+  const quotaResetLine = formattedQuotaReset
+    ? quotaResetRemaining
+      ? t(m.failureQuotaResetsAtWithRemaining, {
+          remaining: quotaResetRemaining,
+          time: formattedQuotaReset,
+        })
+      : t(m.failureQuotaResetsAt, { time: formattedQuotaReset })
+    : undefined;
   const triggerLabel = runtimeRunTriggerLabel(
     t,
     visibilityKind,
@@ -168,6 +216,9 @@ export function RuntimeFailureDiagnosticsDetails({
       : t(m.failureInThreadUnnamed)
     : undefined;
   const trimmedActivity = latestActivity?.trim();
+  const trimmedAccountEmail = failure?.account_email?.trim();
+  const trimmedExecutableOverride = failure?.executable_override?.trim();
+  const executableOverrideHint = runtimeExecutableOverrideHint(t, failure);
   const trimmedProfile = failure?.profile_id?.trim();
 
   const diagnosticsText = formatRuntimeFailureDiagnostics({
@@ -198,7 +249,9 @@ export function RuntimeFailureDiagnosticsDetails({
     triggerLabel ||
     formattedFailedAt ||
     (attemptCount !== undefined && attemptCount > 1) ||
-    formattedQuotaReset ||
+    trimmedAccountEmail ||
+    quotaResetLine ||
+    trimmedExecutableOverride ||
     trimmedProfile ||
     trimmedActivity ||
     runId,
@@ -291,10 +344,54 @@ export function RuntimeFailureDiagnosticsDetails({
               {t(m.failureAttempts, { count: attemptCount })}
             </div>
           ) : null}
-          {formattedQuotaReset ? (
-            <div className="col-span-2 text-(--app-status-warning-text)">
-              {t(m.failureQuotaResetsAt, { time: formattedQuotaReset })}
+          {trimmedAccountEmail ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(
+                  failure?.code === "rate_limited"
+                    ? m.failureRateLimitAccountLabel
+                    : m.failureAccountLabel,
+                )}
+              </dt>
+              <dd
+                className="min-w-0 truncate font-mono font-medium text-foreground select-text"
+                data-runtime-failure-account=""
+                title={trimmedAccountEmail}
+              >
+                {trimmedAccountEmail}
+              </dd>
+            </>
+          ) : null}
+          {quotaResetLine ? (
+            <div
+              className="col-span-2 text-(--app-status-warning-text)"
+              data-runtime-failure-quota-reset=""
+            >
+              {quotaResetLine}
             </div>
+          ) : null}
+          {trimmedExecutableOverride ? (
+            <>
+              <dt className="shrink-0 text-app-subtle">
+                {t(m.failureExecutableOverrideLabel)}
+              </dt>
+              <dd
+                className="min-w-0 space-y-0.5"
+                data-runtime-failure-executable-override=""
+              >
+                <div
+                  className="truncate font-mono text-foreground select-text"
+                  title={trimmedExecutableOverride}
+                >
+                  {trimmedExecutableOverride}
+                </div>
+                {executableOverrideHint ? (
+                  <p className="text-[10.5px] leading-4 text-app-subtle">
+                    {executableOverrideHint}
+                  </p>
+                ) : null}
+              </dd>
+            </>
           ) : null}
           {trimmedProfile ? (
             <>

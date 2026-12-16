@@ -52,6 +52,12 @@ export const routineRunsMessages = defineMessages("routineRuns", {
   lastQuietRunBanner:
     "Last quiet run: {when} — ran normally with no chat notification.",
   reconnectSourceLink: "Reconnect or troubleshoot source",
+  externalDeliveryPending: "Delivery pending",
+  externalDeliveryDelivered: "Delivered externally",
+  externalDeliveryFailed: "Delivery failed",
+  externalDeliveryBlockedAirgap: "Delivery blocked (Air-Gapped)",
+  externalDeliveryBlockedForbidden: "Delivery blocked (unauthorized)",
+  externalDeliveryDetailLabel: "External delivery",
   // Cancel action
   cancelRunAction: "Cancel run",
   cancelingRun: "Canceling…",

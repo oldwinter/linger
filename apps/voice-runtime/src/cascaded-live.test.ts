@@ -1,11 +1,16 @@
 import { once } from "node:events";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { WebSocketServer } from "ws";
+import { sanitizeTextForSpeech } from "./tts-text.js";
 import type { ASREvent, ASRProvider, ASRStream } from "./asr.js";
 import {
   CascadedLiveSession,
   type CascadedLiveTurnMetrics,
 } from "./cascaded-live.js";
+import {
+  CascadedTtsPlayer,
+  createCascadedClauseChunker,
+} from "./cascaded-live-tts.js";
 import { buildCascadedLocalAsrOptions } from "./live-agent.js";
 import { LocalASRProvider } from "./local-asr.js";
 import { SonioxASRProvider } from "./soniox.js";
@@ -173,6 +178,545 @@ function syntheticSpeechPcm(durationSec: number): Int16Array {
 }
 
 describe("CascadedLiveSession", () => {
+  describe.each(["audio", "tool"])(
+    "pending %s during shared speech",
+    (kind) => {
+      async function startPendingReply(
+        mode: "delayed" | "cloud" | "local" | "patient" = "delayed",
+        opening?: "playing" | "buffered" | "after-tool" | "after-onset",
+      ) {
+        const local = mode === "local" || mode === "patient";
+        const asr = createFakeAsr();
+        const transcribe = vi.fn(async () => ({ text: "" }));
+        const started = createDeferred();
+        const emit = createDeferred();
+        const ready = createDeferred();
+        const calls: CascadedLlmTurnInput[] = [];
+        const seen: LiveEvent[] = [];
+        const session = await CascadedLiveSession.open({
+          asr: local
+            ? new LocalASRProvider({
+                ...buildCascadedLocalAsrOptions({ modelId: "qwen3-asr-0.6b" }),
+                warmUp: false,
+                transcribe,
+              })
+            : asr.provider,
+          turnControllerOptions: {
+            requireFinalForCommit: mode !== "cloud",
+            patientCommitSilenceMs: 950,
+          },
+          externalVad: true,
+          setup: {
+            instructions: "Speak.",
+            history: [],
+            tools: [
+              {
+                name: "search",
+                description: "Search.",
+                parameters: { type: "object" },
+              },
+            ],
+          },
+          eotDetector: {
+            predict: async () => (mode === "patient" ? 0.3 : 0.9),
+          },
+          llmStream: async function* (
+            input,
+          ): AsyncIterable<CascadedLlmStreamEvent> {
+            calls.push(input);
+            if (opening === "after-tool" && calls.length === 1) {
+              yield {
+                type: "tool_calls",
+                calls: [{ callId: "first", name: "search", arguments: "{}" }],
+              };
+              yield { type: "done" };
+              return;
+            }
+            if (calls.length > (opening === "after-tool" ? 2 : 1)) {
+              yield { type: "done" };
+              return;
+            }
+            const intro = {
+              type: "delta",
+              text: "I will check the draft of the document for you right now. ",
+            } as const;
+            if (opening === "playing") yield intro;
+            started.resolve();
+            await emit.promise;
+            if (opening === "buffered") yield intro;
+            if (kind === "tool") {
+              ready.resolve();
+              yield {
+                type: "tool_calls",
+                calls: [{ callId: "t1", name: "search", arguments: "{}" }],
+              };
+            } else
+              yield { type: "delta", text: "This is the original answer." };
+            yield { type: "done", statefulSession: true };
+          },
+          tts: {
+            synthesize: async () => {
+              ready.resolve();
+              return { pcm: syntheticSpeechPcm(0.2), sampleRate: 24000 };
+            },
+          },
+        });
+        const events = (async () => {
+          for await (const event of session.events()) seen.push(event);
+        })();
+        const output = () =>
+          seen.filter(
+            (event) =>
+              event.type ===
+              (kind === "audio" ? "audio_started" : "function_calls"),
+          );
+        let throughSample = 0;
+        async function feed(speech: boolean, count: number) {
+          for (let i = 0; i < count; i++) {
+            throughSample += 512;
+            await session.appendAudio(new Int16Array(768), {
+              pcm16k: new Int16Array(512),
+              vadActivities: [
+                { speech, levelDb: speech ? -20 : -Infinity, throughSample },
+              ],
+            });
+          }
+        }
+        async function produce() {
+          emit.resolve();
+          await ready.promise;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        onTestFinished(async () => {
+          vi.useRealTimers();
+          emit.resolve();
+          await session.close();
+          await events;
+        });
+        if (opening === "after-onset") await feed(true, 7);
+        session.respond();
+        if (opening === "after-tool") {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(seen.filter((e) => e.type === "function_calls")).toHaveLength(
+            1,
+          );
+          expect(seen.at(-1)?.type).toBe("response_finished");
+          seen.length = 0;
+          await feed(true, 7);
+        } else {
+          await started.promise;
+        }
+        if (opening === "playing") {
+          await ready.promise;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(seen.some((e) => e.type === "audio_started")).toBe(true);
+        }
+        if (opening !== "after-tool" && opening !== "after-onset")
+          await feed(true, local || mode === "cloud" ? 1 : 7);
+        return { session, asr, calls, feed, produce, output, seen, transcribe };
+      }
+
+      it.each(["empty", "speech"])(
+        "waits for a delayed %s result on mute",
+        async (result) => {
+          const { session, asr, calls, produce, output, seen } =
+            await startPendingReply();
+          await produce();
+          session.mute();
+          await asr.waitForFinalize();
+          await vi.advanceTimersByTimeAsync(3200);
+          expect(output()).toHaveLength(0);
+          if (result === "speech") {
+            await asr.push({
+              kind: "final",
+              text: "New speech.",
+              startOffsetMs: 0,
+              endOffsetMs: 224,
+            });
+            await flushMicrotasks();
+            expect(calls[0]!.signal.aborted).toBe(true);
+            expect(output()).toHaveLength(0);
+            return;
+          }
+          await asr.push({
+            kind: "finalization_ack",
+            startOffsetMs: 0,
+            endOffsetMs: 224,
+          });
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(calls).toHaveLength(1);
+          expect(calls[0]!.signal.aborted).toBe(false);
+          expect(output()).toHaveLength(1);
+          const completed = seen.findIndex(
+            (e) => e.type === "transcript_completed",
+          );
+          expect(completed).toBeGreaterThan(-1);
+          expect(completed).toBeLessThan(seen.indexOf(output()[0]!));
+          expect(
+            seen.filter((e) => e.type === "response_finished"),
+          ).toHaveLength(1);
+        },
+      );
+
+      it.each(["empty", "speech"])(
+        "holds the tool follow-up until the intervening input resolves to %s",
+        async (result) => {
+          const { session, calls, asr, feed, produce, output, seen } =
+            await startPendingReply("cloud", "after-tool");
+          session.sendToolResults([{ callId: "first", output: "Result." }]);
+          await produce();
+          expect(output()).toHaveLength(0);
+          expect(
+            seen.some(
+              (e) => e.type === "text_delta" || e.type === "audio_delta",
+            ),
+          ).toBe(false);
+          await feed(false, 10);
+          expect(asr.getFinalizeCount()).toBe(1);
+          await asr.push(
+            result === "empty"
+              ? { kind: "finalization_ack", startOffsetMs: 0, endOffsetMs: 224 }
+              : {
+                  kind: "final",
+                  text: "Stop.",
+                  startOffsetMs: 0,
+                  endOffsetMs: 224,
+                },
+          );
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(output()).toHaveLength(result === "empty" ? 1 : 0);
+          expect(calls[1]!.signal.aborted).toBe(result === "speech");
+          expect(
+            seen.filter(
+              (e) =>
+                e.type === "speech_started" && e.source === "recognized_input",
+            ),
+          ).toHaveLength(result === "speech" ? 1 : 0);
+        },
+      );
+
+      it("holds a reply started with shared input already open", async () => {
+        const { produce, output } = await startPendingReply(
+          "delayed",
+          "after-onset",
+        );
+        await produce();
+        expect(output()).toHaveLength(0);
+      });
+
+      it("requests an empty cloud boundary and rejects a stale acknowledgement after speech resumes", async () => {
+        const { asr, feed, produce, output, seen } =
+          await startPendingReply("cloud");
+        await produce();
+        await feed(false, 10);
+        expect(asr.getFinalizeCount()).toBe(1);
+        await feed(true, 1);
+        await feed(false, 10);
+        await asr.push({
+          kind: "finalization_ack",
+          startOffsetMs: 0,
+          endOffsetMs: 352,
+        });
+        expect(output()).toHaveLength(0);
+        expect(seen.some((e) => e.type === "transcript_completed")).toBe(false);
+        await asr.push({
+          kind: "finalization_ack",
+          startOffsetMs: 352,
+          endOffsetMs: 704,
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(output()).toHaveLength(1);
+        expect(seen.some((e) => e.type === "provider_error")).toBe(false);
+      });
+
+      it("keeps audio released across a silent local segment close without admitting tools", async () => {
+        const { feed, produce, output, transcribe } =
+          await startPendingReply("patient");
+        await feed(false, 21);
+        await produce();
+        expect(output()).toHaveLength(kind === "audio" ? 1 : 0);
+        await feed(false, 11);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(output()).toHaveLength(1);
+        expect(transcribe).not.toHaveBeenCalled();
+      });
+
+      if (kind === "tool") {
+        it.each(["empty", "speech", "timeout"])(
+          "holds a tool after playback starts until %s",
+          async (result) => {
+            const { session, asr, feed, produce, output, seen } =
+              await startPendingReply("delayed", "playing");
+            await produce();
+            expect(output()).toHaveLength(0);
+            if (result === "timeout") await feed(false, 190);
+            else {
+              session.mute();
+              await asr.waitForFinalize();
+              await asr.push(
+                result === "speech"
+                  ? {
+                      kind: "final",
+                      text: "Stop.",
+                      startOffsetMs: 0,
+                      endOffsetMs: 224,
+                    }
+                  : {
+                      kind: "finalization_ack",
+                      startOffsetMs: 0,
+                      endOffsetMs: 224,
+                    },
+              );
+            }
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(output()).toHaveLength(result === "empty" ? 1 : 0);
+            expect(seen.filter((e) => e.type === "audio_started")).toHaveLength(
+              1,
+            );
+          },
+        );
+
+        it.each(["before", "after"])(
+          "blocks a chained tool when recognition times out %s the result",
+          async (timing) => {
+            const { session, feed, produce, output, seen } =
+              await startPendingReply("delayed", "after-tool");
+            if (timing === "before") await feed(false, 190);
+            session.sendToolResults([{ callId: "first", output: "Result." }]);
+            await produce();
+            if (timing === "after") await feed(false, 190);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(output()).toHaveLength(0);
+            expect(
+              seen.filter((e) => e.type === "provider_error"),
+            ).toMatchObject([{ code: "cascaded_asr_timeout" }]);
+          },
+        );
+
+        it("drops the buffered tool introduction and settles the reply on recognition timeout", async () => {
+          const { feed, produce, output, seen } = await startPendingReply(
+            "delayed",
+            "buffered",
+          );
+          await produce();
+          await feed(false, 190);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(output()).toHaveLength(0);
+          expect(
+            seen.filter(
+              (e) =>
+                e.type === "audio_started" ||
+                e.type === "text_delta" ||
+                e.type === "audio_delta",
+            ),
+          ).toHaveLength(0);
+          expect(seen.filter((e) => e.type === "provider_error")).toMatchObject(
+            [{ code: "cascaded_asr_timeout" }],
+          );
+          expect(seen.filter((e) => e.type === "response_finished")).toEqual([
+            { type: "response_finished", canceled: false },
+          ]);
+        });
+      }
+
+      if (kind === "audio") {
+        it("keeps the heard answer in the next prompt if playback drained before confirmation", async () => {
+          const { session, asr, calls, feed, produce } =
+            await startPendingReply("delayed", "playing");
+          session.setPlaybackPositionReader(() => ({
+            playing: false,
+            playedMs: 2000,
+          }));
+          await produce();
+          await feed(false, 10);
+          await asr.push({
+            kind: "final",
+            text: "Tell me more.",
+            startOffsetMs: 0,
+            endOffsetMs: 224,
+          });
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(calls[1]?.input).toContain("I will check the draft");
+        });
+      }
+
+      it("releases only audio early for an isolated subthreshold onset", async () => {
+        const { feed, produce, output, transcribe } =
+          await startPendingReply("local");
+        await produce();
+        await feed(false, 2);
+        expect(output()).toHaveLength(0);
+        await feed(false, 1);
+        await flushMicrotasks();
+        expect(output()).toHaveLength(kind === "audio" ? 1 : 0);
+        await feed(false, 20);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(transcribe).not.toHaveBeenCalled();
+        expect(output()).toHaveLength(1);
+      });
+
+      it("preserves the onset and renews the hold when speech resumes before playback", async () => {
+        const { feed, produce, output, transcribe } =
+          await startPendingReply("local");
+        await feed(false, 3);
+        // Two more windows only reach the decode floor if the first was kept.
+        await feed(true, 2);
+        await produce();
+        expect(output()).toHaveLength(0);
+        await feed(false, 20);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(transcribe).toHaveBeenCalledTimes(1);
+        expect(output()).toHaveLength(1);
+      });
+
+      it.each([
+        "no acknowledgement",
+        "stalled mic",
+        "late output",
+        "muted frames",
+      ])(
+        "settles without dispatching unconfirmed tools on timeout with %s",
+        async (scenario) => {
+          const { session, feed, produce, output, seen, calls } =
+            await startPendingReply();
+          if (scenario !== "late output") await produce();
+          if (scenario === "stalled mic")
+            await vi.advanceTimersByTimeAsync(6500);
+          else if (scenario === "muted frames") {
+            session.mute();
+            for (let i = 0; i < 7; i++) {
+              await vi.advanceTimersByTimeAsync(1000);
+              await feed(false, 1);
+            }
+          } else await feed(false, 190);
+          if (scenario === "late output") await produce();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(
+            seen.filter((e) => e.type === "response_finished"),
+          ).toHaveLength(1);
+          expect(calls).toHaveLength(1);
+          expect(output()).toHaveLength(kind === "audio" ? 1 : 0);
+          if (kind === "tool") {
+            expect(seen).toContainEqual(
+              expect.objectContaining({
+                type: "provider_error",
+                code: "cascaded_asr_timeout",
+              }),
+            );
+          }
+        },
+      );
+    },
+  );
+
+  it.each(["empty", "speech"])(
+    "keeps a buffered MOSS opening and caption together until a delayed %s result",
+    async (result) => {
+      const asr = createFakeAsr();
+      let requests = 0;
+      const opening = createDeferred();
+      const finish = createDeferred();
+      const seen: LiveEvent[] = [];
+      const metrics: CascadedLiveTurnMetrics[] = [];
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "performance"],
+      });
+      const session = await CascadedLiveSession.open({
+        asr: asr.provider,
+        externalVad: true,
+        onTurnMetrics: (m) => metrics.push(m),
+        turnControllerOptions: { requireFinalForCommit: true },
+        eotDetector: { predict: async () => 0.9 },
+        setup: { instructions: "Speak.", history: [], tools: [] },
+        llmStream: async function* () {
+          yield {
+            type: "delta",
+            text:
+              ++requests === 1
+                ? "This is the original answer."
+                : "This is a new answer.",
+          };
+          yield { type: "done" };
+        },
+        tts: {
+          modelId: "moss-tts-nano-100m",
+          synthesize: async () => {
+            throw new Error("Expected streaming synthesis");
+          },
+          synthesizeStream: async function* () {
+            yield { pcm: syntheticSpeechPcm(0.08), sampleRate: 24000 };
+            opening.resolve();
+            await finish.promise;
+            yield { pcm: syntheticSpeechPcm(0.08), sampleRate: 24000 };
+          },
+        },
+      });
+      const events = (async () => {
+        for await (const event of session.events()) seen.push(event);
+      })();
+      onTestFinished(async () => {
+        vi.useRealTimers();
+        finish.resolve();
+        await session.close();
+        await events;
+      });
+      session.respond();
+      await opening.promise;
+      for (let i = 1; i <= 7; i++) {
+        await session.appendAudio(new Int16Array(768), {
+          pcm16k: new Int16Array(512),
+          vadActivities: [
+            { speech: true, levelDb: -20, throughSample: 512 * i },
+          ],
+        });
+      }
+      session.mute();
+      await asr.waitForFinalize();
+      const output = () =>
+        seen.filter(
+          (e) =>
+            e.type === "audio_started" ||
+            e.type === "text_delta" ||
+            e.type === "audio_delta",
+        );
+      // The prebuffer timer expires after onset, before recognition settles.
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(output()).toHaveLength(0);
+      finish.resolve();
+      await vi.advanceTimersByTimeAsync(2800);
+      expect(output()).toHaveLength(0);
+      await asr.push(
+        result === "speech"
+          ? {
+              kind: "final",
+              text: "Another question.",
+              startOffsetMs: 0,
+              endOffsetMs: 224,
+            }
+          : { kind: "finalization_ack", startOffsetMs: 0, endOffsetMs: 224 },
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(requests).toBe(result === "speech" ? 2 : 1);
+      if (result === "empty") expect(metrics[0]?.v2vLatencyMs).toBe(4300);
+      expect(
+        output()
+          .slice(0, 3)
+          .map((e) => e.type),
+      ).toEqual(["audio_started", "text_delta", "audio_delta"]);
+      expect(output().filter((e) => e.type === "audio_started")).toHaveLength(
+        1,
+      );
+      expect(
+        seen.filter((e) => e.type === "text_delta").map((e) => e.text),
+      ).toEqual([
+        result === "speech"
+          ? "This is a new answer."
+          : "This is the original answer.",
+      ]);
+    },
+  );
+
   it("runs a full turn with acoustic EOT commit, incremental TTS, and metrics", async () => {
     const asr = createFakeAsr();
     // 10 speech windows (320 ms) followed by 8 silence windows (256 ms).
@@ -474,6 +1018,7 @@ describe("CascadedLiveSession", () => {
     expect(seenInputs[1]).toContain("[tool_result call_id=call_search]");
     expect(seenInputs[1]).toContain("## Current Response");
     expect(seenInputs[1]).toContain("the final result itself");
+    expect(seenInputs[1]).toContain("put the passage itself in speech");
 
     await session.close();
   });
@@ -837,6 +1382,91 @@ describe("CascadedLiveSession", () => {
     await session.close();
   });
 
+  it.each([
+    { waits: [54, 40], releaseMs: 94 },
+    // Two fast blocks and the leading silence can fill the track before
+    // the first stall in actual synthesis.
+    { waits: [61, 251], releaseMs: 312 },
+    { waits: [612], releaseMs: 1320 },
+    { waits: [1500], releaseMs: 1320 },
+    { waits: [300, 80, 80, 80], releaseMs: 540 },
+    { waits: [612, 100, 0, 0, 0, 0, 0], releaseMs: 712 },
+    { waits: [612], releaseMs: 612, short: true },
+    { waits: [612], releaseMs: 1320, cancel: true },
+  ])(
+    "starts MOSS on time and absorbs a slow opening without leaking canceled audio (%o)",
+    async ({ waits, releaseMs, short, cancel }) => {
+      vi.useFakeTimers();
+      const abort = new AbortController();
+      const finish = createDeferred();
+      const events: string[] = [];
+      let samples = 0;
+      const player = new CascadedTtsPlayer("session", "connection", {
+        modelId: "moss-tts-nano-100m",
+        synthesize: async () => {
+          throw new Error("Expected streaming synthesis");
+        },
+        synthesizeStream: async function* () {
+          const frame = {
+            pcm: new Int16Array(1920).fill(6000),
+            sampleRate: 24_000,
+          };
+          yield frame;
+          for (const wait of waits) {
+            if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+            yield frame;
+          }
+          if (short) return;
+          await finish.promise;
+          yield frame;
+        },
+      });
+      try {
+        const done = player.consumeClauses({
+          turnState: player.createTurnState({
+            turnId: "speech",
+            basePlaybackOffsetMs: 0,
+            update: false,
+            spokenLedger: [],
+          }),
+          pendingClauses: [
+            { index: 0, text: "Count to twenty.", pauseAfterMs: 0 },
+          ],
+          isLlmFinished: () => true,
+          waitForClause: async () => {},
+          isActive: () => true,
+          signal: abort.signal,
+          onAudioStarted: () => events.push("start"),
+          onTextDelta: () => events.push("caption"),
+          onAudioDelta: (pcm) => {
+            samples += pcm.length;
+            events.push("audio");
+          },
+          onProviderError: (error) => events.push(error),
+        });
+        await vi.advanceTimersByTimeAsync(releaseMs - 1);
+        expect(events).toEqual([]);
+        if (cancel) abort.abort();
+        await vi.advanceTimersByTimeAsync(1);
+        if (!cancel)
+          expect(events.slice(0, 3)).toEqual(["start", "caption", "audio"]);
+        finish.resolve();
+        await vi.advanceTimersByTimeAsync(1500);
+        await done;
+        if (cancel) expect(events).toEqual([]);
+        else {
+          expect(events.filter((e) => e === "start")).toHaveLength(1);
+          expect(events.filter((e) => e === "caption")).toHaveLength(1);
+          const expectedMs = 100 + 80 * (waits.length + (short ? 1 : 2));
+          expect(samples).toBe(expectedMs * 24);
+        }
+      } finally {
+        finish.resolve();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("merges short opening fragments for MOSS streaming TTS and caps runaway audio duration", async () => {
     const asr = createFakeAsr();
     const vad = createScriptedVad([]);
@@ -855,8 +1485,7 @@ describe("CascadedLiveSession", () => {
         tenantId: "tenant_1",
       },
       llmStream: async function* () {
-        // Short openers below MOSS firstClauseMinWeight (80) merge through
-        // complete sentences before the first synthesis starts.
+        // Keep a short interjection attached to the first full sentence.
         yield {
           type: "delta",
           text: "\u5f53\u7136\u5440\u3002\u6211\u662f Linger\uff0c\u4f60\u7684\u529e\u516c\u642d\u5b50\u3002\u6bd4\u5982\u4f60\u5f00\u5b8c\u4f1a\uff0c\u6211\u53ef\u4ee5\u5e2e\u4f60\u7ffb\u4e00\u4e0b\u8bb0\u5f55\u3002\u6709\u9700\u8981\u968f\u65f6\u53eb\u6211\u5c31\u884c\u3002",
@@ -894,15 +1523,11 @@ describe("CascadedLiveSession", () => {
       (ev) => ev.type === "response_finished",
     );
 
-    // Must merge short opening sentences below the 80-weight MOSS floor into
-    // one coherent opening clause before splitting the trailing sentence.
-    expect(synthesizedClauses).toHaveLength(2);
-    expect(synthesizedClauses[0]).toBe(
-      "\u5f53\u7136\u5440\u3002\u6211\u662f Linger\uff0c\u4f60\u7684\u529e\u516c\u642d\u5b50\u3002\u6bd4\u5982\u4f60\u5f00\u5b8c\u4f1a\uff0c\u6211\u53ef\u4ee5\u5e2e\u4f60\u7ffb\u4e00\u4e0b\u8bb0\u5f55\u3002",
-    );
-    expect(synthesizedClauses[1]).toBe(
+    expect(synthesizedClauses).toEqual([
+      "\u5f53\u7136\u5440\u3002\u6211\u662f Linger\uff0c\u4f60\u7684\u529e\u516c\u642d\u5b50\u3002",
+      "\u6bd4\u5982\u4f60\u5f00\u5b8c\u4f1a\uff0c\u6211\u53ef\u4ee5\u5e2e\u4f60\u7ffb\u4e00\u4e0b\u8bb0\u5f55\u3002",
       "\u6709\u9700\u8981\u968f\u65f6\u53eb\u6211\u5c31\u884c\u3002",
-    );
+    ]);
 
     // Runaway 25 s stream on clause 1 must be capped cleanly and aborted
     // upstream without failing the turn.
@@ -927,6 +1552,7 @@ describe("CascadedLiveSession", () => {
     let activeStreams = 0;
     let maxConcurrentStreams = 0;
     let phantomChunkEmitted = false;
+    const seenInputs: string[] = [];
 
     const session = await CascadedLiveSession.open({
       voiceSessionId: "vs_moss_silence_breaker",
@@ -939,7 +1565,8 @@ describe("CascadedLiveSession", () => {
         history: [{ role: "user", text: "Check meetings." }],
         tenantId: "tenant_1",
       },
-      llmStream: async function* () {
+      llmStream: async function* (input) {
+        seenInputs.push(input.input);
         // Long run-on exceeding MOSS firstClauseForceWeight (210) hits a forced
         // comma split so TTS closes the trailing comma with a period while UI
         // preserves the original comma.
@@ -1013,6 +1640,17 @@ describe("CascadedLiveSession", () => {
     expect(phantomChunkEmitted).toBe(false);
     expect(events.some((ev) => ev.type === "provider_error")).toBe(false);
 
+    // The provisional caption includes the capped clause. The final caption
+    // and the next turn must agree on which clause actually finished.
+    const completed = synthesizedClauses[1]!;
+    expect(events.find((event) => event.type === "audio_done")).toEqual({
+      type: "audio_done",
+      completedText: completed,
+    });
+    session.respond();
+    await collectUntil(iter, (event) => event.type === "response_finished");
+    expect(seenInputs[1]).toContain(completed);
+    expect(seenInputs[1]).not.toContain(synthesizedClauses[0]!.slice(0, 8));
     await session.close();
   });
 
@@ -1168,6 +1806,255 @@ describe("CascadedLiveSession", () => {
     await session.close();
   });
 
+  it.each([
+    { mode: "silent", usesTool: false, noAudio: false },
+    { mode: "partial", usesTool: false, noAudio: false },
+    { mode: "after tool", usesTool: true, noAudio: false },
+    { mode: "tool dispatched", usesTool: true, noAudio: false },
+    { mode: "no audio", usesTool: false, noAudio: true },
+    { mode: "no audio after tool", usesTool: true, noAudio: true },
+  ])(
+    "reports a timeout ($mode) and retains its status for the next user question",
+    async ({ mode, usesTool, noAudio }) => {
+      const asr = createFakeAsr();
+      const utterance = [
+        ...Array<boolean>(6).fill(true),
+        ...Array<boolean>(12).fill(false),
+      ];
+      const calls: CascadedLlmTurnInput[] = [];
+      const session = await CascadedLiveSession.open({
+        asr: asr.provider,
+        vad: createScriptedVad([...utterance, ...utterance]),
+        eotDetector: { predict: async () => 0.9 },
+        turnControllerOptions: {
+          requireFinalForCommit: true,
+          preemptSilenceMs: 160,
+          fastCommitSilenceMs: 200,
+          shortUtteranceSilenceMs: 200,
+        },
+        setup: {
+          instructions: "Speak briefly.",
+          tools: [
+            {
+              name: "remind",
+              description: "Create a reminder.",
+              parameters: {},
+            },
+          ],
+          history: [],
+        },
+        llmStream: async function* (input) {
+          calls.push(input);
+          if (usesTool && calls.length === 1) {
+            yield {
+              type: "tool_calls",
+              calls: [{ callId: "c1", name: "remind", arguments: "{}" }],
+            };
+            if (mode === "tool dispatched")
+              yield { type: "error", code: "timed_out", message: "late" };
+            else yield { type: "done", statefulSession: true };
+          } else if (calls.length === (usesTool ? 3 : 2)) {
+            yield { type: "delta", text: "I can explain." };
+            yield { type: "done" };
+          } else {
+            if (mode === "partial")
+              yield {
+                type: "delta",
+                text: "Here is the first part of the answer. Unfinished",
+              };
+            yield {
+              type: "error",
+              code: "timed_out",
+              message: "internal detail",
+            };
+          }
+        },
+        tts: {
+          synthesize: async () => {
+            if (noAudio) throw new Error("No synthesizer");
+            return { pcm: syntheticSpeechPcm(0.1), sampleRate: 24_000 };
+          },
+        },
+      });
+      onTestFinished(() => session.close());
+      const iter = session.events()[Symbol.asyncIterator]();
+      const say = async (text: string, startOffsetMs: number) => {
+        for (let i = 0; i < 6; i++)
+          await session.appendAudio(new Int16Array(768));
+        await asr.push({
+          kind: "final",
+          text,
+          startOffsetMs,
+          endOffsetMs: startOffsetMs + 192,
+        });
+        for (let i = 0; i < 12; i++)
+          await session.appendAudio(new Int16Array(768));
+        return collectUntil(iter, (ev) => ev.type === "response_finished");
+      };
+      let events = await say("Remind me to leave.", 0);
+      if (usesTool) {
+        expect(events.filter((e) => e.type === "function_calls")).toHaveLength(
+          1,
+        );
+        expect(events.at(-1)).not.toHaveProperty("timeoutCode");
+        expect(events.some((e) => e.type === "text_delta")).toBe(false);
+        session.sendToolResults([
+          { callId: "c1", output: '{"status":"created"}' },
+        ]);
+        events = await collectUntil(
+          iter,
+          (ev) => ev.type === "response_finished",
+        );
+      }
+      expect(events.some((e) => e.type === "function_calls")).toBe(false);
+      expect(events.some((e) => e.type === "audio_delta")).toBe(!noAudio);
+      const caption = events
+        .filter((e) => e.type === "text_delta")
+        .map((e) => e.text)
+        .join("");
+      if (!noAudio) {
+        expect(caption).toContain("timed out");
+        expect(caption).toContain(
+          usesTool ? "check the result" : "didn't take any action",
+        );
+        expect(caption).not.toContain("internal detail");
+        if (mode === "partial") {
+          expect(caption).toContain("first part");
+          expect(caption).not.toContain("Unfinished");
+        }
+      }
+      if (noAudio)
+        expect(events.at(-1)).toMatchObject({
+          timeoutCode: usesTool ? "timeout_after_tool" : "timeout_before_tool",
+        });
+      else expect(events.at(-1)).not.toHaveProperty("timeoutCode");
+      await say("What happened?", 576);
+      expect(calls).toHaveLength(usesTool ? 3 : 2);
+      const next = calls.at(-1)!.input;
+      expect(next.match(/USER: Remind me to leave\./gu)).toHaveLength(1);
+      expect(next).toContain("USER: What happened?");
+      expect(next).toContain("SYSTEM: The previous reply timed out");
+      if (usesTool) {
+        expect(next).toContain("[tool_result call_id=c1]");
+        expect(next).not.toContain("No tool was called");
+      } else expect(next).toContain("No tool was called");
+    },
+  );
+
+  it("keeps a background update timeout out of the user's reply and history", async () => {
+    const calls: CascadedLlmTurnInput[] = [];
+    const session = await CascadedLiveSession.open({
+      asr: createFakeAsr().provider,
+      vad: createScriptedVad([]),
+      setup: { instructions: "Speak briefly.", tools: [], history: [] },
+      llmStream: async function* (input) {
+        calls.push(input);
+        yield { type: "error", code: "timed_out", message: "timeout" };
+      },
+      tts: {
+        synthesize: async () => ({
+          pcm: syntheticSpeechPcm(0.1),
+          sampleRate: 24_000,
+        }),
+      },
+    });
+    onTestFinished(() => session.close());
+    const iter = session.events()[Symbol.asyncIterator]();
+    session.tell("Report progress.", false, "update");
+    const events = await collectUntil(
+      iter,
+      (ev) => ev.type === "response_finished",
+    );
+    expect(events.at(-1)).toMatchObject({ updateId: "update" });
+    expect(events.at(-1)).not.toHaveProperty("timeoutCode");
+    expect(events.some((ev) => ev.type === "audio_delta")).toBe(false);
+    session.respond();
+    await collectUntil(iter, (ev) => ev.type === "response_finished");
+    expect(calls[1]?.input).not.toContain("The previous reply timed out");
+  });
+
+  it("carries the unheard question before a delayed worker consumes the shared onset", async () => {
+    const asr = createFakeAsr();
+    const calls: CascadedLlmTurnInput[] = [];
+    const session = await CascadedLiveSession.open({
+      asr: asr.provider,
+      externalVad: true,
+      setup: { instructions: "Speak.", tools: [], history: [] },
+      eotDetector: { predict: async () => 0.9 },
+      llmStream: async function* (input) {
+        calls.push(input);
+        if (calls.length === 1) {
+          await new Promise<void>((resolve) =>
+            input.signal.addEventListener("abort", () => resolve(), {
+              once: true,
+            }),
+          );
+          return;
+        }
+        yield { type: "done" };
+      },
+      tts: {
+        synthesize: async () => ({
+          pcm: syntheticSpeechPcm(0.2),
+          sampleRate: 24000,
+        }),
+      },
+    });
+    onTestFinished(() => session.close());
+    // Delay all reads until both utterances have committed.
+    for (const [index, text] of [
+      "First question.",
+      "Additional request.",
+    ].entries()) {
+      await session.appendAudio(new Int16Array(768), {
+        pcm16k: new Int16Array(512),
+        vadActivities: [
+          { speech: true, levelDb: -20, throughSample: 512 * (index + 1) },
+        ],
+      });
+      await asr.push({
+        kind: "final",
+        text,
+        startOffsetMs: 32 * index,
+        endOffsetMs: 32 * (index + 1),
+      });
+      session.mute();
+      session.unmute();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.signal.aborted).toBe(true);
+    expect(calls[1]!.input).toContain("First question. Additional request.");
+    const seen = await collectUntil(
+      session.events()[Symbol.asyncIterator](),
+      (e) => e.type === "response_finished" && !e.canceled,
+    );
+    const starts = seen.filter((e) => e.type === "speech_started");
+    expect(starts.map((e) => e.source)).toEqual([
+      "shared_vad",
+      "shared_vad",
+      "recognized_input",
+    ]);
+    expect(starts[2]!.itemId).toBe(starts[1]!.itemId);
+    expect(seen.filter((e) => e.type === "transcript_completed")).toMatchObject(
+      [
+        {
+          itemId: starts[0]!.itemId,
+          text: "First question.",
+          continuationOf: null,
+        },
+        {
+          itemId: starts[1]!.itemId,
+          text: "Additional request.",
+          continuationOf: starts[0]!.itemId,
+        },
+      ],
+    );
+    expect(seen.indexOf(starts[2]!)).toBeLessThan(
+      seen.findIndex((e) => e.type === "response_finished"),
+    );
+  });
+
   it("keeps listening while the LLM is thinking and merges continued speech into one turn", async () => {
     const asr = createFakeAsr();
     // Utterance part 1: 6 speech + 12 silence -> commits -> slow cold LLM starts.
@@ -1221,7 +2108,9 @@ describe("CascadedLiveSession", () => {
               { once: true },
             );
           });
-          if (input.signal.aborted) return;
+          // A late provider timeout can race the cancellation.
+          yield { type: "error", code: "timed_out", message: "late" };
+          return;
         }
         yield { type: "delta", text: "Good evening, tomorrow will be sunny." };
         yield { type: "done", effort: "none" };
@@ -1250,7 +2139,10 @@ describe("CascadedLiveSession", () => {
     for (let i = 0; i < 12; i += 1) {
       await session.appendAudio(frame32ms);
     }
-    await collectUntil(iter, (ev) => ev.type === "response_started");
+    const first = await collectUntil(
+      iter,
+      (ev) => ev.type === "response_started",
+    );
     expect(llmCalls).toHaveLength(1);
 
     // User keeps speaking while the cold LLM has not emitted any audio yet.
@@ -1288,11 +2180,15 @@ describe("CascadedLiveSession", () => {
     const completed = events.find((ev) => ev.type === "transcript_completed");
     expect(completed).toMatchObject({
       type: "transcript_completed",
-      text: "Hello, good evening. Can you check tomorrow's weather?",
+      text: "Can you check tomorrow's weather?",
+      continuationOf: first.find((ev) => ev.type === "transcript_completed")!
+        .itemId,
     });
     expect(llmCalls[1]?.input).toContain(
       "Hello, good evening. Can you check tomorrow's weather?",
     );
+    expect(llmCalls[1]?.input).not.toContain("The previous reply timed out");
+    expect(events.some((ev) => ev.type === "provider_error")).toBe(false);
 
     await session.close();
   });
@@ -1458,7 +2354,182 @@ describe("CascadedLiveSession", () => {
     await session.close();
   });
 
-  it("merges consecutive short sentences for MOSS into continuous synthesis calls", async () => {
+  it("keeps Kokoro sentence endings ahead of a comma in the next sentence", () => {
+    const first = "This opening has enough words to stand on its own.";
+    for (const sentence of [
+      " and we can pick up right where you left off.",
+      "\u6771\u4eac".repeat(6) + "\u3002",
+    ]) {
+      for (const streamed of [false, true]) {
+        const chunker = createCascadedClauseChunker(1, "kokoro-v1.0-int8");
+        const input = first + sentence + " I'm good, all caught up on my end.";
+        const parts = (streamed ? [...input] : [input]).flatMap((s) =>
+          chunker.push(s),
+        );
+        expect([...parts, ...chunker.flush()].map((p) => p.text)).toEqual([
+          first,
+          sentence.trim(),
+          "I'm good, all caught up on my end.",
+        ]);
+      }
+    }
+  });
+
+  it("keeps filenames, initials and titles intact at early speech boundaries", () => {
+    const first = "This opening has enough words to stand on its own.";
+    for (const [engine, input, phrase] of [
+      [
+        "kokoro-v1.0-int8",
+        first +
+          " For further details you should refer to results.pdf in your inbox.",
+        "results.pdf",
+      ],
+      [
+        "kokoro-v1.0-int8",
+        first +
+          " For further details you should refer to the U.S. Department of Transportation website.",
+        "U.S. Department",
+      ],
+      [
+        "moss-tts-nano-100m",
+        "I'll introduce you to our local expert Dr. Green who can walk you through the whole process in detail at the first appointment tomorrow morning.",
+        "Dr. Green",
+      ],
+    ] as const) {
+      for (const streamed of [false, true]) {
+        const chunker = createCascadedClauseChunker(1, engine);
+        const parts = (streamed ? [...input] : [input]).flatMap((s) =>
+          chunker.push(s),
+        );
+        expect(
+          [...parts, ...chunker.flush()].some((p) => p.text.includes(phrase)),
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("starts complete MOSS openings with contractions", () => {
+    for (const apostrophe of ["'", "\u2019"]) {
+      const opening = "I" + apostrophe + "ll walk you through the details.";
+      const chunker = createCascadedClauseChunker(1, "moss-tts-nano-100m");
+      expect(chunker.push(opening)).toEqual([]);
+      const parts = chunker.push(" " + "word ".repeat(18));
+      expect(parts.map((p) => p.text)).toEqual([opening]);
+    }
+  });
+
+  it("starts a complete MOSS opening while a long next sentence is still streaming", () => {
+    const opening = "\u3072\u3068\u3064\u305a\u3064\u6570\u3048\u3002";
+    const continuation = "\u3042\u3001".repeat(18) + "\u3044\u3002";
+    for (const streamed of [true, false]) {
+      const chunker = createCascadedClauseChunker(1, "moss-tts-nano-100m");
+      const text = opening + continuation;
+      const clauses = (streamed ? [...text] : [text]).flatMap((delta) =>
+        chunker.push(delta),
+      );
+      expect(clauses.map((c) => c.text)).toEqual([opening, continuation]);
+      expect(chunker.flush()).toEqual([]);
+    }
+  });
+
+  it("starts a long spoken list at a full item while the rest is arriving", () => {
+    const prefix = "\u3042\u3001".repeat(12);
+    const text = prefix + "\u3044\u3001".repeat(8) + "\u3046\u3002";
+    for (const stream of [[text], [...text]]) {
+      const chunker = createCascadedClauseChunker(1, "moss-tts-nano-100m");
+      const result = stream.flatMap((fragment) => chunker.push(fragment));
+      expect(result.map((c) => c.text)).toEqual([
+        prefix,
+        text.slice(prefix.length),
+      ]);
+      expect([...result, ...chunker.flush()].map((c) => c.text).join("")).toBe(
+        text,
+      );
+    }
+  });
+
+  it("does not expose a silent span or split one ordinary list separator", () => {
+    for (const text of [
+      "\u3042".repeat(23) + "\u3001\u3044\u3002",
+      "See https://example.org/" +
+        "\u3042\u3001".repeat(16) +
+        "\u3044 and let me know.",
+      'Checking. <tool_call>{"item":"' +
+        "\u3042\u3001".repeat(16) +
+        '\u3044"}</tool_call>',
+    ]) {
+      const chunker = createCascadedClauseChunker(1, "moss-tts-nano-100m");
+      const out = [...text].flatMap((fragment) => chunker.push(fragment));
+      out.push(...chunker.flush());
+      expect(out.map((c) => c.text)).toEqual([sanitizeTextForSpeech(text)]);
+    }
+  });
+
+  it("holds short interjections and never splits a single long MOSS sentence at a comma", () => {
+    const chunker = createCascadedClauseChunker(1, "moss-tts-nano-100m");
+    const first = "Yes. ";
+    const rest =
+      "We can read a whole sequence of short words, keeping the delivery smooth until the end.";
+    expect(chunker.push(first + rest.slice(0, -1))).toEqual([]);
+    expect(chunker.push(".").map((c) => c.text)).toEqual([first + rest]);
+  });
+
+  it.each([
+    ...[
+      "The project site is https://myexample.org?view=reports",
+      "The saved file is called myreport.docx",
+      "**The proposed launch window is open.**",
+      'The reviewer replied "We can ship."',
+    ].map(
+      (prefix) =>
+        prefix +
+        " The next sentence is long enough to make the model start speaking while more words arrive.",
+    ),
+    'Checking this now. <tool_call>{"note":"How did it go? ' +
+      "a".repeat(85) +
+      '"}</tool_call>',
+  ])("keeps the MOSS opening intact when punctuation belongs to %s", (text) => {
+    const chunker = createCascadedClauseChunker(1, "moss-tts-nano-100m");
+    const spoken = [...text].flatMap((delta) => chunker.push(delta));
+    spoken.push(...chunker.flush());
+    expect(spoken.map((c) => c.text)).toEqual([sanitizeTextForSpeech(text)]);
+  });
+
+  it.each([
+    [
+      "moss-tts-nano-100m",
+      "The department will issue another detailed statement after the final report has been submitted tomorrow. ",
+    ],
+    ["kokoro-v1.0-int8", "\u6771\u4eac".repeat(14) + "\u3002 "],
+  ])(
+    "never exposes private spans in the tail after an early cut for %s",
+    (model, body) => {
+      const opening = "I can walk you through the report. ";
+      for (const hidden of [
+        "https://example.org/view?mode=reports",
+        '<tool_call>{"note":"How did it go? This part must not be spoken"}</tool_call>',
+        '<function=example>{"note":"How did it go? This part must not be spoken"}</function>',
+        "~~~\nHow did it go? This part must not be spoken\n~~~",
+      ]) {
+        const text = opening + body + "See " + hidden + " now.";
+        for (const deltas of [Array.from(text), [text]]) {
+          const chunker = createCascadedClauseChunker(1, model);
+          const parts = [
+            ...deltas.flatMap((delta) => chunker.push(delta)),
+            ...chunker.flush(),
+          ];
+          expect(
+            parts
+              .map((c) => c.text)
+              .join("")
+              .replace(/\s/gu, ""),
+          ).toBe(sanitizeTextForSpeech(text).replace(/\s/gu, ""));
+        }
+      }
+    },
+  );
+
+  it("keeps MOSS sentence pauses even when later sentences are already buffered", async () => {
     const asr = createFakeAsr();
     const vad = createScriptedVad([]);
     const synthesizedClauses: string[] = [];
@@ -1524,16 +2595,13 @@ describe("CascadedLiveSession", () => {
     session.respond();
     await collectUntil(iter, (ev) => ev.type === "response_finished");
 
-    // Clause 0 absorbs the short opening sentences up to the 80-weight MOSS
-    // prosody floor; the remaining buffered sentences merge into ONE continuous
-    // MOSS synthesis call.
-    expect(synthesizedClauses).toHaveLength(2);
-    expect(synthesizedClauses[0]).toBe(
-      "\u597d\u7684\u3002\u6211\u5e2e\u4f60\u770b\u4e86\u4e00\u4e0b\u4eca\u5929\u4e0b\u5348\u7684\u5b89\u6392\u3002\u4e09\u70b9\u6709\u4e2a\u4ea7\u54c1\u8bc4\u5ba1\u3002",
-    );
-    expect(synthesizedClauses[1]).toBe(
-      "\u56db\u70b9\u534a\u8981\u548c\u8bbe\u8ba1\u5bf9\u4e00\u4e0b\u7a3f\u5b50\u3002\u53e6\u5916\u6709\u4e00\u5c01\u90ae\u4ef6\u9700\u8981\u4f60\u786e\u8ba4\u3002\u9700\u8981\u6211\u5148\u8d77\u8349\u56de\u590d\u5417\uff1f",
-    );
+    expect(synthesizedClauses).toEqual([
+      "\u597d\u7684\u3002\u6211\u5e2e\u4f60\u770b\u4e86\u4e00\u4e0b\u4eca\u5929\u4e0b\u5348\u7684\u5b89\u6392\u3002",
+      "\u4e09\u70b9\u6709\u4e2a\u4ea7\u54c1\u8bc4\u5ba1\u3002",
+      "\u56db\u70b9\u534a\u8981\u548c\u8bbe\u8ba1\u5bf9\u4e00\u4e0b\u7a3f\u5b50\u3002",
+      "\u53e6\u5916\u6709\u4e00\u5c01\u90ae\u4ef6\u9700\u8981\u4f60\u786e\u8ba4\u3002",
+      "\u9700\u8981\u6211\u5148\u8d77\u8349\u56de\u590d\u5417\uff1f",
+    ]);
 
     await session.close();
   });
@@ -3203,6 +4271,7 @@ describe("CascadedLiveSession", () => {
     const call1Event = round1.find((ev) => ev.type === "function_calls");
     expect(call1Event).toEqual({
       type: "function_calls",
+      replySignal: expect.any(AbortSignal),
       calls: [{ callId: "call_1", name: "search_meetings", arguments: "{}" }],
       update: false,
       plannedSpeech: "Let me check your meetings.",
@@ -3219,6 +4288,7 @@ describe("CascadedLiveSession", () => {
     const call2Event = round2.find((ev) => ev.type === "function_calls");
     expect(call2Event).toEqual({
       type: "function_calls",
+      replySignal: expect.any(AbortSignal),
       calls: [{ callId: "call_2", name: "check_reminders", arguments: "{}" }],
       update: false,
     });
@@ -3638,6 +4708,84 @@ describe("CascadedLiveSession", () => {
 
     await session.close();
   });
+
+  it.each([
+    { stateful: true, generating: false, playedMs: 800 },
+    { stateful: false, generating: false, playedMs: 800 },
+    { stateful: false, generating: true, playedMs: 800 },
+    { stateful: false, generating: false, playedMs: 0 },
+    { stateful: false, generating: true, playedMs: 0 },
+  ])(
+    "records only an audible first MOSS interruption without guessing words (%o)",
+    async ({ stateful, generating, playedMs }) => {
+      const prompts: string[] = [];
+      const session = await CascadedLiveSession.open({
+        voiceSessionId: "vs_moss_partial",
+        asr: createFakeAsr().provider,
+        vad: createScriptedVad([]),
+        eotDetector: { predict: async () => 0.9 },
+        setup: {
+          instructions: "Speak briefly.",
+          tools: [],
+          history: [{ role: "user", text: "Any updates?" }],
+          tenantId: "tenant_1",
+        },
+        llmStream: async function* ({ input, signal }) {
+          prompts.push(input);
+          yield {
+            type: "delta",
+            text: "The bridge has reopened and the last train has just left the station.",
+          };
+          if (generating && prompts.length === 1) {
+            if (!signal.aborted) {
+              await new Promise<void>((resolve) =>
+                signal.addEventListener("abort", () => resolve(), {
+                  once: true,
+                }),
+              );
+            }
+            return;
+          }
+          yield {
+            type: "done",
+            effort: "none",
+            statefulSession: stateful,
+            sessionInstanceId: "partial",
+          };
+        },
+        tts: {
+          modelId: "moss-tts-nano-100m",
+          synthesize: async () => ({
+            pcm: syntheticSpeechPcm(1),
+            sampleRate: 24_000,
+          }),
+        },
+      });
+
+      try {
+        const iter = session.events()[Symbol.asyncIterator]();
+        session.respond();
+        await collectUntil(
+          iter,
+          (ev) =>
+            ev.type === (generating ? "audio_delta" : "response_finished"),
+        );
+        session.cancel({ playedMs, localSpeech: true });
+        if (generating)
+          await collectUntil(iter, (ev) => ev.type === "response_finished");
+        session.respond();
+        await collectUntil(iter, (ev) => ev.type === "response_finished");
+        expect(prompts[1]).not.toContain("The bridge");
+        expect(prompts[1]?.match(/\[interrupted\]/g) ?? []).toHaveLength(
+          playedMs ? 1 : 0,
+        );
+        if (playedMs)
+          expect(prompts[1]).toContain("Some audio may have played");
+      } finally {
+        await session.close();
+      }
+    },
+  );
 
   it("drops committed history entry completely when post-TTS barge-in occurs at playedMs = 0", async () => {
     const asr = createFakeAsr();
@@ -4283,7 +5431,7 @@ describe("CascadedLiveSession", () => {
       openPrewarmedSpy.mockRestore();
     }
 
-    // Verify asr_timeout commits #carriedUserText instead of stranding it silently.
+    // A silent ASR timeout resumes the unheard question without another bubble.
     const asr = createFakeAsr();
     // Utterance 1: 6 speech + 12 silence -> commits and launches slow LLM.
     // Interruption/noise while LLM thinks: 4 speech + 40 silence (exceeds maxAsrWaitMs = 800 ms) with NO ASR text.
@@ -4368,7 +5516,8 @@ describe("CascadedLiveSession", () => {
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "transcript_completed",
-        text: "Check my inbox.",
+        text: "",
+        continuationOf: expect.any(String),
       }),
     );
 
@@ -4572,6 +5721,197 @@ describe("CascadedLiveSession", () => {
     await session.close();
   });
 
+  it.each([
+    { elapsed: 700, wait: 0 },
+    { elapsed: 1150, pause: 160, wait: 0 },
+    { elapsed: 1050, pause: 160, longTail: true, wait: 0 },
+    { elapsed: 1050, pause: 160, longer: true, wait: 1000 },
+    { elapsed: 700, pause: 160, longer: true, wait: 240 },
+    { elapsed: 500, pause: 160, longer: true, wait: 0 },
+    { elapsed: 900, longer: true, wait: 500, early: true },
+    { elapsed: 1150, wait: 300 },
+    { elapsed: 1100, longer: true, wait: 1000 },
+    { elapsed: 2200, wait: 1000 },
+    { elapsed: 2200, wait: 1000, finish: true },
+    { elapsed: 2200, wait: 1000, cancel: true },
+    { elapsed: 2200, wait: 0, update: true },
+  ])(
+    "keeps the microphone open until slow Kokoro speech can start (%o)",
+    async ({
+      elapsed,
+      wait,
+      pause,
+      longer,
+      cancel,
+      finish,
+      update,
+      longTail,
+      early,
+    }) => {
+      vi.useFakeTimers();
+      const abort = new AbortController();
+      const synthesizing = createDeferred();
+      const resume = createDeferred();
+      const third = createDeferred();
+      const events: string[] = [];
+      let calls = 0;
+      const player = new CascadedTtsPlayer("session", "connection", {
+        modelId: "kokoro-v1.0-int8",
+        synthesize: async () => {
+          if (++calls === 1)
+            await new Promise((resolve) => setTimeout(resolve, elapsed));
+          else if (calls === 2) {
+            synthesizing.resolve();
+            await resume.promise;
+          } else if (early) await third.promise;
+          return { pcm: syntheticSpeechPcm(1), sampleRate: 24_000 };
+        },
+      });
+      const state = player.createTurnState({
+        turnId: "one",
+        basePlaybackOffsetMs: 0,
+        update: Boolean(update),
+        spokenLedger: [],
+      });
+      try {
+        const done = player.consumeClauses({
+          turnState: state,
+          pendingClauses: Array.from(
+            { length: longTail ? 4 : 3 },
+            (_, index) => ({
+              index,
+              text: longTail
+                ? "x".repeat(index === 3 ? 60 : 50)
+                : "One complete phrase of the reply.".repeat(
+                    longer && index ? 2 : 1,
+                  ),
+              pauseAfterMs: pause ?? 0,
+            }),
+          ),
+          isLlmFinished: () => true,
+          waitForClause: async () => {},
+          isActive: () => true,
+          signal: abort.signal,
+          onAudioStarted: () => events.push("start"),
+          onTextDelta: () => events.push("text"),
+          onAudioDelta: () => events.push("frame"),
+          onProviderError: (detail) => events.push(detail),
+        });
+        await vi.advanceTimersByTimeAsync(elapsed);
+        await synthesizing.promise;
+        if (wait) {
+          await vi.advanceTimersByTimeAsync(wait - 1);
+          expect(events).toEqual([]);
+          if (early) {
+            resume.resolve();
+            await vi.advanceTimersByTimeAsync(1);
+            expect(calls).toBe(3);
+            expect(events.slice(0, 3)).toEqual(["start", "text", "frame"]);
+            third.resolve();
+          } else if (cancel) abort.abort();
+          else if (finish) {
+            resume.resolve();
+            await done;
+          } else await vi.advanceTimersByTimeAsync(1);
+        }
+        if (!cancel)
+          expect(events.slice(0, 3)).toEqual(["start", "text", "frame"]);
+        resume.resolve();
+        await done;
+        await vi.advanceTimersByTimeAsync(1500);
+        if (cancel) expect(events).toEqual([]);
+        else {
+          expect(events.filter((e) => e === "start")).toHaveLength(1);
+          const count = longTail ? 4 : 3;
+          expect(events.filter((e) => e === "text")).toHaveLength(count);
+          expect(events.filter((e) => e === "frame")).toHaveLength(
+            50 * count + ((count - 1) * (pause ?? 0)) / 20,
+          );
+        }
+      } finally {
+        resume.resolve();
+        third.resolve();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("lets Kokoro synthesize a long unspaced continuation before it finishes streaming", () => {
+    const opening = "\u3053\u308c\u304b\u3089\u8aad\u307f\u307e\u3059\u3002";
+    const word = "\u6771\u4eac";
+    const body = word.repeat(15);
+    const tail = "\u3002";
+    const chunker = createCascadedClauseChunker(1, "kokoro-v1.0-int8");
+    const first = chunker.push(opening);
+    expect(first.map((c) => c.text)).toEqual([opening]);
+    const early = [...body].flatMap((ch) => chunker.push(ch));
+    expect(early).toHaveLength(1);
+    expect(early[0]!.text.endsWith(word)).toBe(true);
+    const rest = [...chunker.push(tail), ...chunker.flush()];
+    expect([...early, ...rest].map((c) => c.text).join("")).toBe(body + tail);
+  });
+
+  it("does not introduce early cuts into a Kokoro URL or a mixed-script identifier", () => {
+    const chunker = createCascadedClauseChunker(1, "kokoro-v1.0-int8");
+    chunker.push("Here are the details of the meeting.");
+    const id = "v3-" + "\u3042".repeat(29);
+    expect(chunker.push(id)).toEqual([]);
+    expect(chunker.flush().map((c) => c.text)).toEqual([id]);
+    expect(chunker.push("https://example.org/" + "\u3042".repeat(28))).toEqual(
+      [],
+    );
+    expect(chunker.flush()).toEqual([]);
+  });
+
+  it("starts the next Kokoro clause while text is streaming and keeps queued clauses short", async () => {
+    // Whole-clause synthesis must finish before the preceding audio runs out.
+    // Simulate a list in an unspaced script and a busy synthesizer.
+    const opening = "\u3042\u3001".repeat(7);
+    const second = "\u3044\u3001".repeat(7);
+    const third = "\u3046\u3001".repeat(7);
+    const last = "\u3048\u3001".repeat(6) + "\u304a\u3002";
+    const ready = createDeferred();
+    const batches: string[] = [];
+    let started = 0;
+    const session = await CascadedLiveSession.open({
+      voiceSessionId: "vs_kokoro_list",
+      asr: createFakeAsr().provider,
+      vad: createScriptedVad([]),
+      eotDetector: { predict: async () => 0.9 },
+      setup: {
+        instructions: "Speak naturally.",
+        tools: [],
+        history: [{ role: "user", text: "Read the list." }],
+        tenantId: "tenant_1",
+      },
+      llmStream: async function* () {
+        for (const text of opening + second) yield { type: "delta", text };
+        await flushMicrotasks();
+        started = batches.length;
+        yield { type: "delta", text: third + last };
+        ready.resolve();
+        yield { type: "done", effort: "none" };
+      },
+      tts: {
+        modelId: "kokoro-v1.0-int8",
+        synthesize: async ({ text }) => {
+          batches.push(text);
+          if (batches.length > 1) await ready.promise;
+          return { pcm: syntheticSpeechPcm(0.4), sampleRate: 24_000 };
+        },
+      },
+    });
+    try {
+      const iter = session.events()[Symbol.asyncIterator]();
+      session.respond();
+      await collectUntil(iter, (ev) => ev.type === "response_finished");
+      expect(started).toBe(2);
+      expect(batches).toEqual([opening, second, third, last]);
+    } finally {
+      await session.close();
+    }
+  });
+
   it("softens exclamation marks and drawl tildes before MOSS synthesis while keeping the emitted transcript unchanged", async () => {
     const asr = createFakeAsr();
     const vad = createScriptedVad([]);
@@ -4617,7 +5957,8 @@ describe("CascadedLiveSession", () => {
     );
 
     expect(synthesizedClauses).toEqual([
-      "\u306f\u3044\u3002\u5348\u5f8c3~5\u6642\u306b\u4f1a\u8b70\u304c\u3042\u308a\u307e\u3059\u3002\u30ea\u30de\u30a4\u30f3\u30c9\u3057\u307e\u3057\u3087\u3046\u304b\uff1f",
+      "\u306f\u3044\u3002\u5348\u5f8c3~5\u6642\u306b\u4f1a\u8b70\u304c\u3042\u308a\u307e\u3059\u3002",
+      "\u30ea\u30de\u30a4\u30f3\u30c9\u3057\u307e\u3057\u3087\u3046\u304b\uff1f",
       "\u4e86\u89e3",
     ]);
     const replyText = events
@@ -5529,6 +6870,322 @@ describe("CascadedLiveSession", () => {
       await collectUntil(iter, (ev) => ev.type === "response_finished");
       await flushMicrotasks(12);
       expect(summaryCalls).toBe(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("removes unanswered user history entry when an LLM turn errors with zero speech and zero tool calls", async () => {
+    const asr = createFakeAsr();
+    // 5 turns, each 8 speech windows (256 ms) + 12 silence windows (384 ms).
+    const vad = createScriptedVad(
+      Array.from({ length: 5 }, () => [
+        ...Array<boolean>(8).fill(true),
+        ...Array<boolean>(12).fill(false),
+      ]).flat(),
+    );
+    const llmCalls: CascadedLlmTurnInput[] = [];
+
+    const session = await CascadedLiveSession.open({
+      voiceSessionId: "vs_err_rollback",
+      asr: asr.provider,
+      vad,
+      eotDetector: { predict: async () => 0.9 },
+      setup: {
+        instructions: "Speak concisely.",
+        tools: [],
+        history: [],
+        tenantId: "tenant_1",
+        liveEngine: "cascaded",
+      },
+      llmStream: async function* (input) {
+        llmCalls.push(input);
+        if (llmCalls.length === 1) {
+          yield { type: "delta", text: "You have standup at ten." };
+          yield {
+            type: "done",
+            effort: "none",
+            statefulSession: true,
+            sessionInstanceId: "inst_ok_1",
+          };
+          return;
+        }
+        if (llmCalls.length === 2) {
+          // Turn 2 errors via provider error event with zero speech and zero tool calls.
+          yield {
+            type: "error",
+            code: "invalid_output",
+            message: "Model output was not JSON",
+          };
+          return;
+        }
+        if (llmCalls.length === 3) {
+          yield { type: "delta", text: "Standup is at ten sharp." };
+          yield {
+            type: "done",
+            effort: "none",
+            statefulSession: true,
+            sessionInstanceId: "inst_ok_2",
+          };
+          return;
+        }
+        if (llmCalls.length === 4) {
+          // Turn 4 errors via thrown exception with zero speech and zero tool calls.
+          throw new Error("upstream stream reset");
+        }
+        yield { type: "delta", text: "Your afternoon is free." };
+        yield { type: "done", effort: "none", statefulSession: false };
+      },
+      tts: {
+        synthesize: async () => ({
+          pcm: syntheticSpeechPcm(0.1),
+          sampleRate: 24_000,
+        }),
+      },
+    });
+
+    try {
+      const iter = session.events()[Symbol.asyncIterator]();
+      const frame32ms = new Int16Array(768);
+      let offsetMs = 0;
+
+      const speakTurn = async (text: string): Promise<LiveEvent[]> => {
+        for (let i = 0; i < 8; i += 1) {
+          await session.appendAudio(frame32ms);
+        }
+        await asr.push({
+          kind: "final",
+          text,
+          startOffsetMs: offsetMs,
+          endOffsetMs: offsetMs + 256,
+        });
+        offsetMs += 640;
+        for (let i = 0; i < 12; i += 1) {
+          await session.appendAudio(frame32ms);
+        }
+        return collectUntil(iter, (ev) => ev.type === "response_finished");
+      };
+
+      // Turn 1 succeeds and seeds epoch 0.
+      await speakTurn("What is on my schedule?");
+      expect(llmCalls).toHaveLength(1);
+      expect(llmCalls[0]?.sessionKey).toMatch(/:0$/);
+
+      // Turn 2 fails with invalid_output (0 speech, 0 tool calls).
+      const turn2Events = await speakTurn("Check my pending follow-ups.");
+      expect(
+        turn2Events.some(
+          (ev) => ev.type === "provider_error" && ev.code === "invalid_output",
+        ),
+      ).toBe(true);
+      expect(llmCalls).toHaveLength(2);
+
+      // Turn 3 re-seeds on epoch 1 WITHOUT Turn 2's orphaned USER entry.
+      await speakTurn("What time is standup again?");
+      expect(llmCalls).toHaveLength(3);
+      expect(llmCalls[2]?.sessionKey).toMatch(/:1$/);
+      expect(llmCalls[2]?.expectedSessionInstanceId).toBeUndefined();
+      expect(llmCalls[2]?.input).toContain("## Conversation");
+      expect(llmCalls[2]?.input).toContain("USER: What is on my schedule?");
+      expect(llmCalls[2]?.input).toContain(
+        "ASSISTANT: You have standup at ten.",
+      );
+      expect(llmCalls[2]?.input).toContain("USER: What time is standup again?");
+      expect(llmCalls[2]?.input).not.toContain("Check my pending follow-ups.");
+
+      // Turn 4 throws an exception (0 speech, 0 tool calls).
+      const turn4Events = await speakTurn("Check something broken.");
+      expect(
+        turn4Events.some(
+          (ev) =>
+            ev.type === "provider_error" && ev.code === "cascaded_llm_error",
+        ),
+      ).toBe(true);
+      expect(llmCalls).toHaveLength(4);
+
+      // Turn 5 re-seeds on epoch 2 WITHOUT Turn 4's orphaned USER entry.
+      await speakTurn("How is my afternoon?");
+      expect(llmCalls).toHaveLength(5);
+      expect(llmCalls[4]?.sessionKey).toMatch(/:2$/);
+      expect(llmCalls[4]?.input).toContain("USER: How is my afternoon?");
+      expect(llmCalls[4]?.input).not.toContain("Check something broken.");
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("keeps the user in history when the LLM errors after a capped first clause starts playing", async () => {
+    const asr = createFakeAsr();
+    const capped = createDeferred();
+    const inputs: string[] = [];
+    const clause =
+      "The launch is on track for Friday and the team is finishing the final checks.";
+    const session = await CascadedLiveSession.open({
+      asr: asr.provider,
+      vad: createScriptedVad([
+        ...Array<boolean>(8).fill(true),
+        ...Array<boolean>(12).fill(false),
+      ]),
+      eotDetector: { predict: async () => 0.9 },
+      setup: { instructions: "Speak briefly.", tools: [], history: [] },
+      llmStream: async function* (input) {
+        inputs.push(input.input);
+        if (inputs.length === 1) {
+          yield { type: "delta", text: clause };
+          await capped.promise;
+          yield {
+            type: "error",
+            code: "invalid_output",
+            message: "Truncated output",
+          };
+          return;
+        }
+        yield { type: "done" };
+      },
+      tts: {
+        modelId: "moss-tts-nano-100m",
+        synthesize: async () => ({
+          pcm: syntheticSpeechPcm(0.2),
+          sampleRate: 24_000,
+        }),
+        synthesizeStream: async function* ({ signal }) {
+          signal.addEventListener("abort", () => capped.resolve(), {
+            once: true,
+          });
+          yield { pcm: syntheticSpeechPcm(4), sampleRate: 24_000 };
+          yield { pcm: new Int16Array(3 * 24_000), sampleRate: 24_000 };
+        },
+      },
+    });
+
+    try {
+      const iter = session.events()[Symbol.asyncIterator]();
+      const frame = new Int16Array(768);
+      for (let i = 0; i < 8; i += 1) await session.appendAudio(frame);
+      await asr.push({
+        kind: "final",
+        text: "Give me the project update.",
+        startOffsetMs: 0,
+        endOffsetMs: 256,
+      });
+      for (let i = 0; i < 12; i += 1) await session.appendAudio(frame);
+
+      const events = await collectUntil(
+        iter,
+        (event) => event.type === "response_finished",
+      );
+      expect(events.some((event) => event.type === "audio_delta")).toBe(true);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "provider_error",
+          code: "invalid_output",
+        }),
+      );
+      expect(events).toContainEqual({ type: "audio_done", completedText: "" });
+
+      session.respond();
+      await collectUntil(iter, (event) => event.type === "response_finished");
+      expect(inputs[1]).toContain("USER: Give me the project update.");
+      expect(inputs[1]).not.toContain(clause);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("keeps both user and spoken assistant entries intact when an LLM turn errors after speaking partial speech", async () => {
+    const asr = createFakeAsr();
+    const vad = createScriptedVad([
+      ...Array<boolean>(8).fill(true),
+      ...Array<boolean>(12).fill(false),
+      ...Array<boolean>(8).fill(true),
+      ...Array<boolean>(12).fill(false),
+    ]);
+    const llmCalls: CascadedLlmTurnInput[] = [];
+
+    const session = await CascadedLiveSession.open({
+      voiceSessionId: "vs_partial_err_keep",
+      asr: asr.provider,
+      vad,
+      eotDetector: { predict: async () => 0.9 },
+      setup: {
+        instructions: "Speak concisely.",
+        tools: [],
+        history: [],
+        tenantId: "tenant_1",
+        liveEngine: "cascaded",
+      },
+      llmStream: async function* (input) {
+        llmCalls.push(input);
+        if (llmCalls.length === 1) {
+          yield {
+            type: "delta",
+            text: "The launch is on track for Friday. ",
+          };
+          yield {
+            type: "error",
+            code: "invalid_output",
+            message: "truncated json tail",
+          };
+          return;
+        }
+        yield { type: "delta", text: "Tuesday looks clear as well." };
+        yield { type: "done", effort: "none", statefulSession: false };
+      },
+      tts: {
+        synthesize: async () => ({
+          pcm: syntheticSpeechPcm(0.1),
+          sampleRate: 24_000,
+        }),
+      },
+    });
+
+    try {
+      const iter = session.events()[Symbol.asyncIterator]();
+      const frame32ms = new Int16Array(768);
+
+      // Turn 1 speaks partial speech before erroring.
+      for (let i = 0; i < 8; i += 1) {
+        await session.appendAudio(frame32ms);
+      }
+      await asr.push({
+        kind: "final",
+        text: "Give me the project update.",
+        startOffsetMs: 0,
+        endOffsetMs: 256,
+      });
+      for (let i = 0; i < 12; i += 1) {
+        await session.appendAudio(frame32ms);
+      }
+      const turn1Events = await collectUntil(
+        iter,
+        (ev) => ev.type === "response_finished",
+      );
+      expect(turn1Events.some((ev) => ev.type === "audio_started")).toBe(true);
+      expect(turn1Events.some((ev) => ev.type === "provider_error")).toBe(true);
+
+      // Turn 2 re-seeds with BOTH Turn 1's user message AND the partial spoken reply.
+      for (let i = 0; i < 8; i += 1) {
+        await session.appendAudio(frame32ms);
+      }
+      await asr.push({
+        kind: "final",
+        text: "And what about Tuesday?",
+        startOffsetMs: 640,
+        endOffsetMs: 900,
+      });
+      for (let i = 0; i < 12; i += 1) {
+        await session.appendAudio(frame32ms);
+      }
+      await collectUntil(iter, (ev) => ev.type === "response_finished");
+
+      expect(llmCalls).toHaveLength(2);
+      expect(llmCalls[1]?.sessionKey).toMatch(/:1$/);
+      expect(llmCalls[1]?.input).toContain("## Conversation");
+      expect(llmCalls[1]?.input).toContain("USER: Give me the project update.");
+      expect(llmCalls[1]?.input).toContain(
+        "ASSISTANT: The launch is on track for Friday.",
+      );
+      expect(llmCalls[1]?.input).toContain("USER: And what about Tuesday?");
     } finally {
       await session.close();
     }

@@ -186,10 +186,10 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	if !d.runtimeEnabled(spec.Provider) {
 		return finishDeferred(d.finishFailure(ctx, deferred, command, operationCodeRuntimeNotEnabled, "Runtime is not enabled on this Computer"))
 	}
-	operationCtx, cancelOperation := context.WithCancel(ctx)
+	operationCtx, cancelOperation := context.WithCancelCause(ctx)
 	prepared := d.takePreparedOperation(command.OperationID)
-	cancel := func() {
-		cancelOperation()
+	cancel := func(cause error) {
+		cancelOperation(cause)
 		if prepared != nil {
 			prepared.suppressReceipt()
 			prepared.cancelFrom("operation_lifecycle")
@@ -215,7 +215,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 			credentials, command.Payload)
 		if prepErr != nil {
 			d.discardPreparedOperationAsync(prepared, "cli_run_context_failure")
-			cancel()
+			cancel(nil)
 			return finishDeferred(d.finishFailureWithDetail(ctx, deferred, command, operationCodeExecutionFailed, prepErr.Error(), "cli_run_context", preAdmissionFailureReason(prepErr, "prepare_failed")))
 		}
 	}
@@ -224,7 +224,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	acceptedAppendMs := time.Since(acceptedAppendStartedAt).Milliseconds()
 	if err != nil {
 		d.discardPreparedOperationAsync(prepared, "admission_failure")
-		cancel()
+		cancel(nil)
 		return err
 	}
 	if prepared != nil {
@@ -243,6 +243,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	// remount cannot downgrade an already-accepted Operation.
 	modelGatewayUnavailable := d.modelGatewayUnavailable.Load()
 	spec.SupportsPrestartRuntimeStages = d.prestartRuntimeStages.Load()
+	spec.SupportsActivityProgress = d.activityProgress.Load()
 	operationBackgroundWait := d.operationBackgroundWait.Load()
 	localModelLoadingStatus := d.localModelLoadingStatus.Load()
 	localModelUnavailable := d.localModelUnavailable.Load()
@@ -292,7 +293,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		if stopRenew != nil {
 			defer stopRenew()
 		}
-		d.startAcceptedOperation(startCtx, command, spec, prepared, acceptedRevision, modelGatewayUnavailable, operationBackgroundWait, wrappedEmit, cancel)
+		d.startAcceptedOperation(startCtx, command, spec, prepared, acceptedRevision, modelGatewayUnavailable, operationBackgroundWait, wrappedEmit)
 	}()
 	return acceptanceSendErr
 }

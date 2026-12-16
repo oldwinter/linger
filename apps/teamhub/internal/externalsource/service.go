@@ -71,18 +71,48 @@ type Provider interface {
 	ListGoogleCalendarEvents(context.Context, string, string, string, time.Time, time.Time, int) (composio.GoogleCalendarEventPage, error)
 }
 
+// RemoteWebhookCleaner deletes provider-hosted webhooks before an external connection is revoked.
+type RemoteWebhookCleaner = composio.RemoteWebhookDeleter
+
 type Service struct {
-	managed             *managedCatalog
-	feishu              *feishuCatalog
-	pool                *pgxpool.Pool
-	provider            Provider
-	contextProvider     *composio.Client
-	appImportLimits     composio.AppImportLimits
-	logger              *slog.Logger
-	writeMailWikiSource func(context.Context, MailWikiSource) error
-	mailImported        func(context.Context, pgx.Tx, MailImported) error
-	connectionChecksMu  sync.Mutex
-	connectionChecks    map[string]struct{}
+	managed              *managedCatalog
+	feishu               *feishuCatalog
+	pool                 *pgxpool.Pool
+	provider             Provider
+	contextProvider      *composio.Client
+	remoteWebhookCleaner RemoteWebhookCleaner
+	appImportLimits      composio.AppImportLimits
+	logger               *slog.Logger
+	writeMailWikiSource  func(context.Context, MailWikiSource) error
+	mailImported         func(context.Context, pgx.Tx, MailImported) error
+	connectionChecksMu   sync.Mutex
+	connectionChecks     map[string]struct{}
+}
+
+// SetRemoteWebhookCleaner overrides the remote webhook cleaner used during
+// connection disconnect cleanup (primarily for tests). Production defaults to
+// the configured Composio client.
+func (s *Service) SetRemoteWebhookCleaner(cleaner RemoteWebhookCleaner) {
+	if s == nil {
+		return
+	}
+	s.remoteWebhookCleaner = cleaner
+}
+
+func (s *Service) effectiveRemoteWebhookCleaner() RemoteWebhookCleaner {
+	if s == nil {
+		return nil
+	}
+	if s.remoteWebhookCleaner != nil {
+		return s.remoteWebhookCleaner
+	}
+	if s.contextProvider != nil {
+		return s.contextProvider
+	}
+	if s.managed != nil && s.managed.client != nil {
+		return s.managed.client
+	}
+	return nil
 }
 
 type Connection struct {

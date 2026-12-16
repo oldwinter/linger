@@ -23,6 +23,7 @@ import type { AgentLogger } from "../../../src/agent/observability/agent-log.js"
 import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import { LocalRuntimeAdmissionUnavailableError } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import { createTestFeatureAssembly } from "../test-support/executor-features.js";
+import { Deferred } from "../test-support/fake-activator.js";
 import { createStandaloneExecutor } from "../test-support/standalone-executor.js";
 import { createTeamHubRuntimeStateClientFake } from "../test-support/teamhub-runtime-state-client.js";
 
@@ -239,6 +240,8 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
   async function createDriftExecutorHarness(
     isPlacementCurrentForActivation: (activationNumber: number) => boolean,
     hooks?: {
+      readonly initialThreadId?: string;
+      readonly onCheckpoint?: () => void;
       readonly onActivate?: (activationNumber: number) => Promise<void> | void;
       readonly onDeactivate?: (
         activationNumber: number,
@@ -291,7 +294,10 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
         stored
           ? { available: true, session: structuredClone(stored) }
           : { available: false },
-      checkpointSession: async ({ checkpoint }) => save(checkpoint),
+      checkpointSession: async ({ checkpoint }) => {
+        hooks?.onCheckpoint?.();
+        return save(checkpoint);
+      },
       getRun: async (_key, id) => structuredClone(runs.get(id)!),
       claimRun: async () => {
         const run = [...runs.values()].find(
@@ -343,7 +349,7 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
         activations.push(request);
         await hooks?.onActivate?.(activationNumber);
         const runtimeSession = (request.previousSession ?? {
-          threadId: "",
+          threadId: hooks?.initialThreadId ?? "",
         }) as {
           threadId: string;
         };
@@ -439,11 +445,125 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
         });
       },
       async close() {
-        await shell.stop();
-        await rm(root, { recursive: true, force: true });
+        try {
+          await shell.stop();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
       },
     };
   }
+
+  it.each(["cold start", "resume", "rollback"] as const)(
+    "fails all queued Runs before rejecting unconfirmed cleanup during %s",
+    async (phase) => {
+      const cleanup = new Error("private teardown diagnostic");
+      const checkpoint = new Error("private checkpoint diagnostic");
+      const direct = new ContextRuntimeCleanupError([cleanup]);
+      const activation = phase === "resume" ? 2 : 1;
+      const onFinishRun = vi.fn();
+      const harness = await createDriftExecutorHarness(() => true, {
+        initialThreadId: "thread-1",
+        onActivate(number) {
+          if (phase !== "rollback" && number === activation) throw direct;
+        },
+        onCheckpoint() {
+          if (phase === "rollback") throw checkpoint;
+        },
+        onDeactivate() {
+          if (phase === "rollback") throw cleanup;
+        },
+        onFinishRun,
+      });
+      try {
+        if (phase === "resume") {
+          await harness.shell.start();
+          await harness.shell.suspend();
+        }
+        harness.enqueue("first");
+        harness.enqueue("second");
+        const failure = await harness.shell
+          .start()
+          .catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(ContextRuntimeCleanupError);
+        if (phase === "rollback") {
+          expect(failure).toMatchObject({ errors: [checkpoint, cleanup] });
+        } else {
+          expect(failure).toBe(direct);
+        }
+        for (const run of harness.runs.values()) {
+          expect(run).toMatchObject({
+            status: "failed",
+            attempt_count: 1,
+            terminal: {
+              type: "failed",
+              failure: { code: "cleanup_unconfirmed" },
+            },
+          });
+          expect(JSON.stringify(run.terminal)).not.toContain("private");
+          expect(onFinishRun).toHaveBeenCalledWith(run.run_id);
+        }
+        harness.enqueue("late");
+        await expect(harness.shell.start()).rejects.toBe(failure);
+        expect(harness.runs.get("late")).toMatchObject({
+          status: "failed",
+          attempt_count: 1,
+          terminal: { failure: { code: "cleanup_unconfirmed" } },
+        });
+        expect(harness.activations).toHaveLength(activation);
+        expect(onFinishRun).toHaveBeenCalledTimes(3);
+        expect(harness.startRunCalls).toBe(0);
+      } finally {
+        await expect(harness.close()).rejects.toBeInstanceOf(
+          ContextRuntimeCleanupError,
+        );
+      }
+    },
+  );
+
+  it.each(["during", "after"])(
+    "settles Runs arriving %s failed suspension and retains the handle for stop",
+    async (timing) => {
+      const cleanup = new Error("private suspension diagnostic");
+      const entered = new Deferred();
+      const release = new Deferred();
+      const harness = await createDriftExecutorHarness(() => true, {
+        async onDeactivate(_, attempt) {
+          if (attempt !== 1) return;
+          entered.resolve();
+          await release.promise;
+          throw cleanup;
+        },
+      });
+      try {
+        await harness.shell.start();
+        const suspended = expect(harness.shell.suspend()).rejects.toBe(cleanup);
+        await entered.promise;
+        if (timing === "after") {
+          release.resolve();
+          await suspended;
+        }
+        harness.enqueue("late");
+        const start = expect(harness.shell.start()).rejects.toBeInstanceOf(
+          ContextRuntimeCleanupError,
+        );
+        release.resolve();
+        await Promise.all([suspended, start]);
+        expect(harness.runs.get("late")).toMatchObject({
+          status: "failed",
+          attempt_count: 1,
+          terminal: { failure: { code: "cleanup_unconfirmed" } },
+        });
+        expect(harness.activations).toHaveLength(1);
+        expect(harness.startRunCalls).toBe(0);
+        expect(harness.releasedHandles.size).toBe(0);
+      } finally {
+        release.resolve();
+        await harness.close();
+      }
+      expect(harness.releasedHandles).toEqual(new Set([1]));
+    },
+  );
 
   it("caps cross-activation pre-claim placement drift reactivations and persists a structured failure", async () => {
     // Placement stays drifted across every reactivation.

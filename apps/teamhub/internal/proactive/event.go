@@ -122,6 +122,23 @@ func (e Event) authorize(ctx context.Context, queries *store.Queries) error {
 	return e.Grant.Check(ctx, queries)
 }
 
+// authorizeLocked re-checks external authority inside a routing transaction,
+// acquiring FOR SHARE on webhook_endpoints when admitted by a webhook endpoint
+// so concurrent Delete/Disconnect settlement (which locks webhook_endpoints
+// FOR UPDATE before settling and deleting) serializes cleanly.
+func (e Event) authorizeLocked(ctx context.Context, queries *store.Queries) error {
+	if computerID := strings.TrimSpace(e.ComputerID); computerID != "" {
+		return reminder.CheckComputer(ctx, queries, e.TenantID, e.OwnerActorID, computerID)
+	}
+	if webhookID := strings.TrimSpace(e.WebhookEndpointID); webhookID != "" {
+		return reminder.CheckWebhookEndpointLocked(ctx, queries, e.TenantID, e.OwnerActorID, webhookID)
+	}
+	if e.Grant == nil || e.Grant.TenantID != e.TenantID {
+		return reminder.ErrGrantRevoked
+	}
+	return e.Grant.Check(ctx, queries)
+}
+
 func revoked(err error) bool {
 	return errors.Is(err, reminder.ErrGrantRevoked) ||
 		errors.Is(err, reminder.ErrComputerRemoved) ||
@@ -249,6 +266,10 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 	}
 	var outcome FastRouteOutcome
 	onceWaitDispatch, err := s.routeOnceWaitEvent(ctx, owner, event)
+	if revoked(err) {
+		outcome.Revoked = true
+		return outcome, nil
+	}
 	if err != nil {
 		return FastRouteOutcome{}, err
 	}
@@ -325,6 +346,9 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		}
 	}
 	onceWaitDispatch, waitErr := s.routeOnceWaitEvent(ctx, owner, event)
+	if revoked(waitErr) {
+		return Outcome{Candidate: candidate, Skipped: "authorization_revoked"}, nil
+	}
 	if waitErr != nil {
 		return Outcome{}, waitErr
 	}
@@ -387,6 +411,23 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	}
 	if skippedEventListeners > 0 {
 		return Outcome{Candidate: candidate, Skipped: "event_listener_skipped_overlap", RoutedTasks: routed.outcomes}, nil
+	}
+	// Non-mention Slack messages and reactions are admitted solely for
+	// persistent `--on` event_listener rules; evaluate EVERY expanded item in a
+	// coalesced thread burst so a preceding non-mention never suppresses a
+	// subsequent mention wake.
+	if strings.EqualFold(strings.TrimSpace(event.Source), reminder.ListenerSlack) {
+		filtered, hasMention := filterSlackMentionFallback(event)
+		if !hasMention {
+			return Outcome{Candidate: candidate, Skipped: "slack_listener_only", CoalescedCount: 1 + len(event.FollowUps)}, nil
+		}
+		if filtered.State != event.State || filtered.Kind != event.Kind || len(filtered.FollowUps) != len(event.FollowUps) {
+			event = filtered
+			candidate = Candidate{
+				Source: "event", Kind: event.Kind, Content: strings.TrimSpace(event.Summary), DueAt: event.OccursAt,
+				SourceKey: SourceKey("event", eventMatter(event.Source, event.ExternalID, event.State), Day(now)),
+			}
+		}
 	}
 	// Deterministic 0-token external thread mute swallow: if the thread was
 	// muted via --leave-thread and this is not an explicit human @mention,
@@ -589,7 +630,7 @@ func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, bo
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(s.pool).WithTx(tx)
-	if err := event.authorize(ctx, queries); err != nil {
+	if err := event.authorizeLocked(ctx, queries); err != nil {
 		return err
 	}
 	chat, err := queries.GetAnotherMeChat(ctx, store.GetAnotherMeChatParams{

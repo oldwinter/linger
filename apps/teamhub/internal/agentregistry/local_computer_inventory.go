@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
@@ -37,11 +38,14 @@ var defaultLocalRuntimeModels = map[string]httpapi.AgentModel{
 }
 
 type storedRuntimeDiagnostic struct {
-	Type             string `json:"type"`
-	Status           string `json:"status"`
-	Version          string `json:"version"`
-	AvailableVersion string `json:"available_version"`
-	Error            *struct {
+	Type                     string `json:"type"`
+	Status                   string `json:"status"`
+	Version                  string `json:"version"`
+	AvailableVersion         string `json:"available_version"`
+	AccountEmail             string `json:"account_email"`
+	ExecutableOverride       string `json:"executable_override"`
+	ExecutableOverrideSource string `json:"executable_override_source"`
+	Error                    *struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
@@ -196,6 +200,16 @@ func projectStoredRuntimesWithLocalSnapshot(raw, localSnapshot []byte) ([]httpap
 		if diagnostic.AvailableVersion != "" {
 			runtime.AvailableVersion = &diagnostic.AvailableVersion
 		}
+		if email := strings.TrimSpace(diagnostic.AccountEmail); isValidStoredRuntimeEmail(email) {
+			runtime.AccountEmail = &email
+		}
+		if override := strings.TrimSpace(diagnostic.ExecutableOverride); override != "" && utf8.RuneCountInString(override) <= 240 && !hasStoredControlChar(override) {
+			runtime.ExecutableOverride = &override
+			src := httpapi.ExecutableOverrideSource(strings.TrimSpace(diagnostic.ExecutableOverrideSource))
+			if src.Valid() {
+				runtime.ExecutableOverrideSource = &src
+			}
+		}
 		if diagnostic.Error != nil {
 			code := httpapi.LocalRuntimeDiagnosticErrorCode(diagnostic.Error.Code)
 			if code.Valid() {
@@ -230,6 +244,23 @@ func storedPreferredRuntime(raw []byte) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+func hasStoredControlChar(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidStoredRuntimeEmail(value string) bool {
+	if value == "" || len(value) > 254 || hasStoredControlChar(value) || strings.ContainsAny(value, " \t\r\n") {
+		return false
+	}
+	at := strings.IndexByte(value, '@')
+	return at > 0 && at < len(value)-1 && strings.LastIndexByte(value, '@') == at
 }
 
 func isValidReasoningEffortToken(value string) bool {

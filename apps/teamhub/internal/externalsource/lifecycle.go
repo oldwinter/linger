@@ -3,14 +3,19 @@ package externalsource
 import (
 	"context"
 	"errors"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/feishu"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pgutil"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 )
 
 // ErrStaleRevision reports a Connection revision that changed since the caller read it.
@@ -116,8 +121,11 @@ func (s *Service) disconnectOnce(ctx context.Context, accountID, connectionID st
 }
 
 // stopConnectionAccessTx ends the Connection's mailbox snapshot, drops its
-// mail evidence, and revokes its Agent grants. A running import stops at its
-// next fence, since the caller also changes the revision.
+// mail evidence, durably enqueues remote GitHub/Linear webhook cleanup,
+// settles undelivered pending wakes and linked running routine_runs in
+// canonical lock order before deleting managed webhook endpoints, and revokes
+// Agent grants. A running import stops at its next fence, since the caller
+// also changes the revision.
 func stopConnectionAccessTx(ctx context.Context, tx pgx.Tx, connectionID string) error {
 	if _, err := tx.Exec(ctx, `UPDATE external_connections SET mail_import_status=NULL,mail_import_revision=NULL,mail_import_tenant_id=NULL,mail_import_error_code=NULL,mail_import_cursor=NULL,mail_import_read=NULL,mail_import_provider_calls=NULL,mail_synced_until=NULL WHERE id=$1`, connectionID); err != nil {
 		return err
@@ -125,7 +133,60 @@ func stopConnectionAccessTx(ctx context.Context, tx pgx.Tx, connectionID string)
 	if _, err := tx.Exec(ctx, `DELETE FROM external_mail_import_documents WHERE connection_id=$1`, connectionID); err != nil {
 		return err
 	}
+	if err := retireManagedOAuthWebhooksTx(ctx, tx, connectionID, "", "canceled: external OAuth connection disconnected", "external OAuth connection disconnected"); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE external_connection_agent_grants SET status='revoked',write_policy='auto',revision=revision+1,revoked_at=now(),updated_at=now() WHERE connection_id=$1 AND status='active'`, connectionID)
+	return err
+}
+
+// retireManagedOAuthWebhooksTx durably enqueues remote GitHub/Linear webhook
+// cleanups, settles undelivered pending wakes and linked running routine_runs
+// in canonical lock order, and deletes local managed webhook_endpoints rows
+// belonging to connectionID. When overrideUpstreamID is non-empty (e.g. during
+// reauthorization), cleanups are bound to overrideUpstreamID so the outgoing
+// upstream token drains them before revocation.
+func retireManagedOAuthWebhooksTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	connectionID, overrideUpstreamID, summary, cancelReason string,
+) error {
+	queries := store.New(tx)
+	managedWebhooks, err := queries.ListManagedOAuthWebhooksByConnection(ctx, connectionID)
+	if err != nil || len(managedWebhooks) == 0 {
+		return err
+	}
+	hookSet := make(map[string]struct{}, len(managedWebhooks))
+	hookIDs := make([]string, 0, len(managedWebhooks))
+	for _, mw := range managedWebhooks {
+		cleanupUpstream := strings.TrimSpace(overrideUpstreamID)
+		if cleanupUpstream == "" {
+			cleanupUpstream = strings.TrimSpace(mw.UpstreamConnectionID)
+		}
+		if cleanupUpstream != "" && strings.TrimSpace(mw.RemoteWebhookID) != "" {
+			if _, cerr := queries.InsertManagedOAuthWebhookCleanup(ctx, store.InsertManagedOAuthWebhookCleanupParams{
+				ID:                   idgen.New("mwhc"),
+				TenantID:             mw.TenantID,
+				OwnerActorID:         mw.OwnerActorID,
+				ExternalConnectionID: pgtype.Text{String: connectionID, Valid: true},
+				UpstreamConnectionID: cleanupUpstream,
+				Provider:             mw.Provider,
+				TargetScope:          mw.TargetScope,
+				RemoteWebhookID:      mw.RemoteWebhookID,
+			}); cerr != nil {
+				return cerr
+			}
+		}
+		if _, exists := hookSet[mw.WebhookEndpointID]; !exists {
+			hookSet[mw.WebhookEndpointID] = struct{}{}
+			hookIDs = append(hookIDs, mw.WebhookEndpointID)
+		}
+	}
+	sort.Strings(hookIDs)
+	if err := webhook.SettleEndpointsTx(ctx, tx, queries, hookIDs, true, summary, cancelReason); err != nil {
+		return err
+	}
+	_, err = queries.DeleteWebhookEndpointsByIDs(ctx, hookIDs)
 	return err
 }
 
@@ -484,6 +545,13 @@ func (s *Service) reconcileDuplicateConnection(ctx context.Context, connection C
 		}
 		if canonicalUpdate.RowsAffected() != 1 {
 			return duplicateConnectionNone, ErrStaleRevision
+		}
+		// Retire managed OAuth webhooks bound to the previous revision BEFORE
+		// activating and revoking duplicate.upstream so old local endpoints are
+		// settled and old remote webhook IDs are durably queued for deletion
+		// under duplicate.upstream instead of being orphaned on recovery.
+		if err = retireManagedOAuthWebhooksTx(ctx, tx, duplicateID, duplicate.upstream, "canceled: external OAuth connection recovered", "external OAuth connection recovered"); err != nil {
+			return duplicateConnectionNone, err
 		}
 		if err = s.connectionActivatedTx(ctx, tx, connection.AccountID, duplicateID, duplicate.status); err != nil {
 			return duplicateConnectionNone, err

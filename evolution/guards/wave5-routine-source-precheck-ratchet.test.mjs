@@ -160,7 +160,7 @@ describe("evolution/guards Guard 52 live repository checks (#1550/#1551/#1539)",
   test("passes live repo with current baseline and zero premature ratchet-downs", () => {
     const res = checkGuard52(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.deepEqual(res.measured.observedGaps, GUARD52_ALL_GAPS);
+    assert.deepEqual(res.measured.observedGaps, []);
     assert.deepEqual(res.ratchetDownCandidates, []);
   });
 

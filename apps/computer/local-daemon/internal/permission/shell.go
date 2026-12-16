@@ -185,14 +185,19 @@ func isBareShellTeamHub(word string) bool {
 // prose, and reads the raw command because a heredoc or a nested shell hides
 // the script from parseShell.
 var (
-	tccutilCommand  = regexp.MustCompile(`(^|[^A-Za-z0-9_.-])tccutil([^A-Za-z0-9_.-]|$)`)
-	privacySettings = []string{"System Settings", "System Preferences", "com.apple.preference.security", "com.apple.systempreferences", "x-apple.systempreferences"}
+	tccutilCommand       = regexp.MustCompile(`(^|[^A-Za-z0-9_.-])tccutil([^A-Za-z0-9_.-]|$)`)
+	privacyCommandQuotes = strings.NewReplacer("\\\n", "", "\\", "", "'", "", "\"", "")
+	privacySettings      = []string{"system settings", "system preferences", "com.apple.preference.security", "com.apple.systempreferences", "x-apple.systempreferences"}
 )
 
 // SystemPrivacyUI reports whether a shell command changes macOS privacy
 // grants or drives the System Settings app, which only the user may do.
 func SystemPrivacyUI(command string) bool {
-	if tccutilCommand.MatchString(command) {
+	// macOS application and executable names are case-insensitive on the
+	// default volume. Inspect joined literal fragments even in nested scripts.
+	raw := strings.ToLower(command)
+	command = privacyCommandQuotes.Replace(raw)
+	if tccutilCommand.MatchString(raw) || tccutilCommand.MatchString(command) {
 		return true
 	}
 	if !strings.Contains(command, "osascript") {
@@ -217,11 +222,16 @@ func RunAloneMessage(confirm string) string {
 
 // teamhubCommand returns the longest allowed command path the words start
 // with, or nil. Before any command prefix is allowed, any `--precheck` token
-// (either `--precheck` or `--precheck=...`, in any position) globally returns
-// nil so the invocation falls through to the permission reviewer; conditional
-// judge_flags on the matched command are also enforced.
+// (either `--precheck` or `--precheck=...`, in any position) and any external
+// `--results-to` target (anything other than `room`, `thread`, or `none`, in
+// any position) globally return nil so the invocation falls through to the
+// permission reviewer; conditional judge_flags on the matched command are also
+// enforced.
 func teamhubCommand(words []string, commands []TeamHubCommand) *TeamHubCommand {
 	if len(words) > 1 && teamhubArgsHavePrecheckFlag(words[1:]) {
+		return nil
+	}
+	if len(words) > 1 && teamhubArgsHaveExternalResultsToFlag(words[1:]) {
 		return nil
 	}
 	if len(words) > 1 && isMutatingTeamHubHerdrCorePath(words[1:]) {
@@ -250,6 +260,44 @@ func teamhubArgsHavePrecheckFlag(args []string) bool {
 	for _, arg := range args {
 		lower := strings.ToLower(arg)
 		if lower == "--precheck" || strings.HasPrefix(lower, "--precheck=") {
+			return true
+		}
+	}
+	return false
+}
+
+func isLocalResultsToValue(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "room", "thread", "none":
+		return true
+	default:
+		return false
+	}
+}
+
+// teamhubArgsHaveExternalResultsToFlag reports whether args contain any
+// `--results-to` flag whose target is outside local delivery modes (`room`,
+// `thread`, `none`), or any direct `--results-to-target` flag. Missing, empty,
+// malformed, or duplicate flags fail closed so every cross-channel delivery
+// mutation is escalated to the permission judge.
+func teamhubArgsHaveExternalResultsToFlag(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		trimmed := strings.TrimSpace(args[i])
+		lower := strings.ToLower(trimmed)
+		if lower == "--results-to" {
+			if i+1 >= len(args) || !isLocalResultsToValue(args[i+1]) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(lower, "--results-to=") {
+			val := trimmed[len("--results-to="):]
+			if !isLocalResultsToValue(val) {
+				return true
+			}
+			continue
+		}
+		if lower == "--results-to-target" || strings.HasPrefix(lower, "--results-to-target=") {
 			return true
 		}
 	}

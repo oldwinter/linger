@@ -2018,6 +2018,8 @@ export interface components {
         | "playout_done"
         | "session_failure";
       turn_id?: components["schemas"]["Id"];
+      /** @description On a cascaded user_turn, text contains only newly spoken words. This is the preceding unheard turn ID for a continuation, or null for an independent turn. When absent, the provider may send a cumulative transcript. */
+      continuation_of?: string | null;
       /** @description Identifies one background update the runtime said, for its own subtitle bubble. */
       speech_id?: string;
       call_id?: string;
@@ -2025,6 +2027,7 @@ export interface components {
       tool?: "read_page" | "page_action" | "end_voice_mode";
       text?: string;
       interrupted?: boolean;
+      /** @description On reply_done, timeout_before_tool or timeout_after_tool asks the client to append a localized notice that speech could not deliver. A timeout after a tool call does not imply the action failed. */
       code?: string;
     };
     /** @description Reliable LiveKit data packet on topic linger.voice.live sent by the VoiceSession publisher to Voice Runtime. tool_result answers one tool_request; context silently tells the live model where the Human is, such as the page they opened; audio_stats reports how the browser received the reply audio and sent the microphone since its previous report, only for Voice Runtime to log. These packets only steer the conversation and never authorize writes. */
@@ -2753,7 +2756,12 @@ export interface components {
       next_cursor?: string;
     };
     /** @enum {string} */
-    RoutineResultsToMode: "room" | "thread" | "none";
+    RoutineResultsToMode:
+      | "room"
+      | "thread"
+      | "none"
+      | "external_channel"
+      | "linear_issue";
     /** @description Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery. */
     AgentLocalRunRecoveryContext: {
       /** @enum {string} */
@@ -2797,6 +2805,11 @@ export interface components {
       epoch: components["schemas"]["AgentServiceEpoch"];
       run_id: string;
     };
+    /**
+     * @description Where an explicit custom executable override originated (environment variable or Computer config).
+     * @enum {string}
+     */
+    ExecutableOverrideSource: "env" | "config";
     /** @description Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one. */
     AgentRuntimeExecutionFailure: {
       /** @enum {string} */
@@ -2835,6 +2848,11 @@ export interface components {
       quota_resets_at?: string;
       /** @description Optional subscription account profile identifier associated with the failure. */
       profile_id?: string;
+      /** @description Optional non-secret active login email associated with the Runtime failure. */
+      account_email?: string;
+      /** @description Optional home-redacted executable path when the failing Runtime used an explicit custom override. */
+      executable_override?: string;
+      executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
     };
     AgentRuntimeSessionCheckpoint: {
       expected_revision: components["schemas"]["AgentRuntimeInt64"];
@@ -3073,6 +3091,15 @@ export interface components {
       label?: string;
       content: string;
     };
+    AgentRuntimeActivityProgress: {
+      /** Format: int64 */
+      done?: number;
+      /** Format: int64 */
+      total?: number;
+      /** Format: int64 */
+      cached?: number;
+      percent?: number;
+    };
     AgentRuntimeActivityStartedEvent: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -3083,6 +3110,7 @@ export interface components {
       kind: components["schemas"]["AgentRuntimeActivityKind"];
       title: string;
       content?: components["schemas"]["AgentRuntimeActivityContentBlock"][];
+      progress?: components["schemas"]["AgentRuntimeActivityProgress"];
     };
     AgentRuntimeActivityUpdatedEvent: {
       /**
@@ -3092,6 +3120,7 @@ export interface components {
       type: "activity.updated";
       activity_id: components["schemas"]["AgentRuntimeActivityId"];
       detail: string;
+      progress?: components["schemas"]["AgentRuntimeActivityProgress"];
     };
     /** @enum {string} */
     AgentRuntimeActivityOutcome:
@@ -4630,6 +4659,7 @@ export interface components {
         | "every_n_minutes"
         | "once"
         | "cron"
+        | "rrule"
         | "once_wait"
         | "event_listener";
       enabled: boolean;
@@ -4643,7 +4673,8 @@ export interface components {
         | "skipped_missed_grace"
         | "skipped_closed"
         | "event_triggered"
-        | "deadline_triggered";
+        | "deadline_triggered"
+        | "rrule_completed";
     };
     AgentWorkItemAssignment: {
       actor: components["schemas"]["AgentActorRef"];

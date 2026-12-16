@@ -78,7 +78,7 @@ func (i *runtimeInventory) republish() {
 	if i.ctx == nil {
 		return
 	}
-	if err := i.publishLocked(i.ctx); err != nil {
+	if err := i.publishLocked(i.ctx, false); err != nil {
 		slog.Warn("Runtime model catalog refresh failed", "error", err)
 	}
 }

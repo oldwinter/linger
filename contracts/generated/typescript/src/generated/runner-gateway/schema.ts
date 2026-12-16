@@ -404,6 +404,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "activity_progress",
         "runner_draining",
         "routine_precheck",
         "look_around_probe",
@@ -411,6 +412,7 @@ export const runnerGatewayEnvelopeSchema = {
         "model_invoke_failure_code",
         "local_health_tuning",
         "host_memory_pressure",
+        "runtime_identity_diagnostics",
       ],
     },
     ReasoningEffort: {
@@ -476,6 +478,19 @@ export const runnerGatewayEnvelopeSchema = {
           type: "string",
           minLength: 1,
           maxLength: 120,
+        },
+        account_email: {
+          type: "string",
+          minLength: 1,
+          maxLength: 254,
+        },
+        executable_override: {
+          type: "string",
+          minLength: 1,
+          maxLength: 240,
+        },
+        executable_override_source: {
+          enum: ["env", "config"],
         },
         models: {
           type: "array",
@@ -10777,6 +10792,26 @@ export const runnerGatewayEnvelopeSchema = {
         },
       },
     },
+    RunActivityProgress: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        done: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        total: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        cached: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        percent: {
+          type: "integer",
+          minimum: 0,
+          maximum: 100,
+        },
+      },
+    },
     RunActivityContentBlock: {
       type: "object",
       additionalProperties: false,
@@ -10947,6 +10982,9 @@ export const runnerGatewayEnvelopeSchema = {
                 $ref: "#/$defs/RunActivityContentBlock",
               },
             },
+            progress: {
+              $ref: "#/$defs/RunActivityProgress",
+            },
           },
         },
         {
@@ -10964,6 +11002,9 @@ export const runnerGatewayEnvelopeSchema = {
               type: "string",
               minLength: 1,
               maxLength: 200,
+            },
+            progress: {
+              $ref: "#/$defs/RunActivityProgress",
             },
           },
         },
@@ -11603,6 +11644,19 @@ export const runnerGatewayEnvelopeSchema = {
           type: "string",
           minLength: 1,
           maxLength: 128,
+        },
+        account_email: {
+          type: "string",
+          minLength: 1,
+          maxLength: 254,
+        },
+        executable_override: {
+          type: "string",
+          minLength: 1,
+          maxLength: 240,
+        },
+        executable_override_source: {
+          enum: ["env", "config"],
         },
       },
     },

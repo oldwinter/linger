@@ -17,12 +17,20 @@ import {
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
-import type { RuntimeActivityEntry } from "./runtime-presentation-events";
+import type {
+  RuntimeActivityEntry,
+  RuntimeActivityPresentation,
+  RuntimeActivityProgress,
+} from "./runtime-presentation-events";
 import {
   runtimeStatusMessages as m,
   statusActionDetailMessages,
+  statusActionFailedDetailMessages,
+  statusActionFailedMessages,
   statusActionMessages,
 } from "./runtime-status.messages";
+import { extractTeamHubWebOpenSite } from "./teamhub-command";
+import { commandFromActivityEntries } from "./teamhub-error";
 
 const presentations = {
   command: { glyph: CommandLineIcon, label: m.toolCommand },
@@ -221,6 +229,14 @@ const settledSummaries: Record<ToolCategory, Message<string>> = {
   tool: m.summaryToolDone,
 };
 
+const failedSummaries: Readonly<
+  Partial<Record<ToolCategory, Message<string>>>
+> = {
+  search: m.summarySearchFailed,
+  browser: m.summaryBrowserFailed,
+  message: m.summaryMessageFailed,
+};
+
 interface StatusAction {
   id: string;
   target?: string;
@@ -229,6 +245,7 @@ interface StatusAction {
 
 const fixedActions: Readonly<Partial<Record<string, Message<string>>>> = {
   ...statusActionMessages,
+  ...statusActionFailedMessages,
   read_files: m.summaryRead,
   read_files_done: m.summaryReadDone,
   teamhub_read_messages: m.readingMessages,
@@ -236,8 +253,10 @@ const fixedActions: Readonly<Partial<Record<string, Message<string>>>> = {
 };
 
 type DetailMessage = Message<`${string}{${"target" | "count"}}${string}`>;
-const actionDetails: Readonly<Partial<Record<string, DetailMessage>>> =
-  statusActionDetailMessages;
+const actionDetails: Readonly<Partial<Record<string, DetailMessage>>> = {
+  ...statusActionDetailMessages,
+  ...statusActionFailedDetailMessages,
+};
 
 const mediaActions = new Set([
   "media_check_models",
@@ -245,41 +264,62 @@ const mediaActions = new Set([
   "media_generate",
 ]);
 
+function normalizeStatusAction(
+  action: StatusAction,
+  command?: string | string[],
+): { action: StatusAction; upgradedBrowse: boolean } {
+  if (action.id === "teamhub_open_web") {
+    const site =
+      action.target ||
+      (command ? extractTeamHubWebOpenSite(command) : undefined);
+    return {
+      action: { id: "fetch_web", ...(site ? { target: site } : {}) },
+      upgradedBrowse: true,
+    };
+  }
+  return { action, upgradedBrowse: false };
+}
+
 export function formatStatusAction(
   t: Translate,
   { id, target, count }: StatusAction,
-  { active }: { active: boolean },
+  { active, failed = false }: { active: boolean; failed?: boolean },
 ): string | undefined {
-  const suffix = active ? "" : "_done";
+  const suffixes = active ? [""] : failed ? ["_failed", "_done"] : ["_done"];
   if (id === "read_files" && target) {
     return t(active ? m.readFileActive : m.readFileDone, { name: target });
   }
   const detailId = id === "search_web" && target ? "search_text" : id;
-  const detailKey = target
-    ? `${detailId}_target${suffix}`
-    : count !== undefined && count > 1
-      ? `${detailId}_count${suffix}`
-      : "";
-  if (Object.hasOwn(actionDetails, detailKey)) {
-    return t(actionDetails[detailKey]!, {
-      target: target ?? "",
-      count: count ?? 0,
-    });
+  for (const suffix of suffixes) {
+    const detailKey = target
+      ? `${detailId}_target${suffix}`
+      : count !== undefined && count > 1
+        ? `${detailId}_count${suffix}`
+        : "";
+    if (Object.hasOwn(actionDetails, detailKey)) {
+      return t(actionDetails[detailKey]!, {
+        target: target ?? "",
+        count: count ?? 0,
+      });
+    }
   }
   if (mediaActions.has(id) && target !== "image" && target !== "video") {
     return undefined;
   }
-  const key = mediaActions.has(id)
-    ? `${id}_${target}${suffix}`
-    : `${id}${suffix}`;
-  return Object.hasOwn(fixedActions, key) ? t(fixedActions[key]!) : undefined;
+  for (const suffix of suffixes) {
+    const key = mediaActions.has(id)
+      ? `${id}_${target}${suffix}`
+      : `${id}${suffix}`;
+    if (Object.hasOwn(fixedActions, key)) return t(fixedActions[key]!);
+  }
+  return undefined;
 }
 
 // The active English sources also serve as the old Daemon's wire spellings.
 const legacyFixedActions = new Map(
   Object.entries(fixedActions).flatMap(
     ([id, message]): [string, StatusAction][] => {
-      if (!message || id.endsWith("_done")) return [];
+      if (!message || id.endsWith("_done") || id.endsWith("_failed")) return [];
       const media = /^(media_.+)_(image|video)$/.exec(id);
       return [
         [message.source, media ? { id: media[1]!, target: media[2]! } : { id }],
@@ -340,46 +380,63 @@ export function parseLegacyStatusStep(text: string): StatusAction | undefined {
   return named;
 }
 
-function activitySteps(
+function activityStepsInfo(
   t: Translate,
   fields: Record<string, unknown>,
   active: boolean,
+  failed: boolean,
+  command?: string | string[],
 ) {
   const legacy = Array.isArray(fields.status_steps) ? fields.status_steps : [];
   const structured = Array.isArray(fields.status_actions)
     ? fields.status_actions
     : [];
-  return (structured.length > 0 ? structured : legacy).flatMap(
+  let lastUpgradedBrowse = false;
+  const steps = (structured.length > 0 ? structured : legacy).flatMap(
     (value, index) => {
       const raw = legacy[index];
       const text = typeof raw === "string" && raw.trim() ? raw : "";
       const action = inputFields(value);
-      const summary =
-        typeof action.id === "string"
-          ? formatStatusAction(
-              t,
-              {
-                id: action.id,
-                target: firstNonEmptyString(action.target),
-                count:
-                  typeof action.count === "number" &&
-                  Number.isSafeInteger(action.count)
-                    ? action.count
-                    : undefined,
-              },
-              { active },
-            )
-          : undefined;
-      if (summary) return [summary];
+      let resolved: StatusAction | undefined;
+      if (typeof action.id === "string") {
+        resolved = {
+          id: action.id,
+          target: firstNonEmptyString(action.target),
+          count:
+            typeof action.count === "number" &&
+            Number.isSafeInteger(action.count)
+              ? action.count
+              : undefined,
+        };
+      }
+      if (resolved) {
+        const normalized = normalizeStatusAction(resolved, command);
+        const summary = formatStatusAction(t, normalized.action, {
+          active,
+          failed,
+        });
+        if (summary) {
+          lastUpgradedBrowse = normalized.upgradedBrowse;
+          return [summary];
+        }
+      }
       if (!text) return [];
       const parsed = parseLegacyStatusStep(text);
-      return parsed
-        ? [formatStatusAction(t, parsed, { active }) ?? text]
-        : active
-          ? [text]
-          : [];
+      if (parsed) {
+        const normalized = normalizeStatusAction(parsed, command);
+        const summary =
+          formatStatusAction(t, normalized.action, { active, failed }) ?? text;
+        lastUpgradedBrowse = normalized.upgradedBrowse;
+        return [summary];
+      }
+      if (active) {
+        lastUpgradedBrowse = false;
+        return [text];
+      }
+      return [];
     },
   );
+  return { steps, upgradedBrowse: lastUpgradedBrowse };
 }
 
 function readTarget(fields: Record<string, unknown>) {
@@ -463,6 +520,34 @@ interface PhaseActivity {
   activityId?: string;
   title?: string;
   entries?: readonly RuntimeActivityEntry[];
+  progress?: RuntimeActivityProgress;
+}
+
+function prefillProgressPercent(
+  progress?: RuntimeActivityProgress,
+): number | undefined {
+  if (!progress) return undefined;
+  const total = progress.total;
+  if (typeof total !== "number" || !Number.isFinite(total) || total <= 0) {
+    return undefined;
+  }
+  let raw: number | undefined;
+  if (
+    typeof progress.percent === "number" &&
+    Number.isFinite(progress.percent)
+  ) {
+    raw = progress.percent;
+  } else if (
+    typeof progress.done === "number" &&
+    Number.isFinite(progress.done)
+  ) {
+    raw = (progress.done / total) * 100;
+  }
+  if (raw === undefined || !Number.isFinite(raw)) return undefined;
+  const clamped = Math.floor(raw);
+  if (clamped < 0) return 0;
+  if (clamped > 99) return 99;
+  return clamped;
 }
 
 /** Reads machine titles even when the Room omits activity content. */
@@ -470,7 +555,7 @@ export function activityPhaseLabel(
   t: Translate,
   activity: PhaseActivity,
 ): string | undefined {
-  const { kind, title, activityId, entries } = activity;
+  const { kind, title, activityId, entries, progress } = activity;
   if (kind === "recovery") {
     if (title === "context_compaction") return t(m.compactingContext);
     if (title === "kv_cache_degraded") {
@@ -491,6 +576,12 @@ export function activityPhaseLabel(
   }
   if (kind === "response") {
     if (title === "awaiting_model") return t(m.awaitingModel);
+    if (title === "prefilling_context") {
+      const percent = prefillProgressPercent(progress);
+      return percent !== undefined
+        ? t(m.prefillingContextPercent, { percent })
+        : t(m.prefillingContext);
+    }
     if (title === "responding") return t(m.stateTyping);
   }
   const message =
@@ -506,31 +597,63 @@ export function activityPhaseLabel(
   return undefined;
 }
 
+function fieldCommand(fields: Record<string, unknown>) {
+  const cmd = fields.cmd ?? fields.command;
+  if (typeof cmd === "string" && cmd.trim()) return cmd;
+  if (
+    Array.isArray(cmd) &&
+    cmd.length > 0 &&
+    cmd.every((item): item is string => typeof item === "string")
+  ) {
+    return cmd;
+  }
+  return undefined;
+}
+
 /** How a tool call is shown in the Activity log. */
 export function toolPresentation(
   t: Translate,
   kind: string,
   name?: string,
   entries?: readonly RuntimeActivityEntry[],
-  options?: { active?: boolean; activityId?: string },
+  options?: {
+    active?: boolean;
+    activityId?: string;
+    outcome?: RuntimeActivityPresentation["outcome"];
+    progress?: RuntimeActivityProgress;
+  },
 ) {
   const active = options?.active ?? true;
-  const { category, glyph } = toolAppearance(kind);
-  const label: Message<string> = presentations[category].label;
+  const failed = !active && options?.outcome === "failed";
   const fields = inputFields(toolInputFromEntries(entries));
-  const steps = activitySteps(t, fields, active);
+  const command = commandFromActivityEntries(entries) ?? fieldCommand(fields);
+  const { steps, upgradedBrowse } = activityStepsInfo(
+    t,
+    fields,
+    active,
+    failed,
+    command,
+  );
+  const effectiveKind = upgradedBrowse && kind === "read" ? "browse" : kind;
+  const { category, glyph } = toolAppearance(effectiveKind);
+  const label: Message<string> = presentations[category].label;
   const summary =
     activityPhaseLabel(t, {
-      kind,
+      kind: effectiveKind,
       title: name,
       entries,
       activityId: options?.activityId,
+      progress: options?.progress,
     }) ??
     firstNonEmptyString(fields.status_title) ??
     inputTargetSummary(t, category, fields, active, steps) ??
     steps.at(-1) ??
     (category === "tool" && name ? toolNameLabel(name) : undefined) ??
-    t(active ? activeSummaries[category] : settledSummaries[category]);
+    t(
+      active
+        ? activeSummaries[category]
+        : (failed && failedSummaries[category]) || settledSummaries[category],
+    );
 
   return { category, glyph, label: t(label), summary };
 }
@@ -678,6 +801,8 @@ export interface ActivityStatusLine {
   title?: string;
   /** The steps the Activity takes, in order. */
   steps: readonly string[];
+  /** Effective activity kind when legacy metadata upgrades the icon (e.g. `browse`). */
+  iconKind?: string;
 }
 
 /**
@@ -693,15 +818,23 @@ export function activityStatusLine(
   const fields = inputFields(input);
   const title = firstNonEmptyString(fields.status_title);
   if (title) return { steps: [], title };
-  const category = toolAppearance(kind).category;
-  const steps = activitySteps(t, fields, true);
+  const { steps, upgradedBrowse } = activityStepsInfo(
+    t,
+    fields,
+    true,
+    false,
+    fieldCommand(fields),
+  );
+  const iconKind = upgradedBrowse && kind === "read" ? "browse" : undefined;
+  const category = toolAppearance(iconKind ?? kind).category;
   const target = inputTargetSummary(t, category, fields, true, steps);
-  if (target) return { steps: [target] };
-  if (steps.length > 0) return { steps };
+  if (target) return { steps: [target], ...(iconKind ? { iconKind } : {}) };
+  if (steps.length > 0) return { steps, ...(iconKind ? { iconKind } : {}) };
   if (category === "tool" && toolName?.startsWith("mcp__"))
     return { steps: [toolNameLabel(toolName)] };
   return {
     steps: category === "command" ? [] : [t(activeSummaries[category])],
+    ...(iconKind ? { iconKind } : {}),
   };
 }
 

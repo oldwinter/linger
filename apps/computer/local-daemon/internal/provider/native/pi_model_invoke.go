@@ -63,25 +63,28 @@ func WritePiOMLXCacheStoreOffExtension(scratchDir string) (string, error) {
 	return extPath, nil
 }
 
-// WritePiStructuredOutputExtension writes schema.json and the embedded minimal
+// WritePiStructuredOutputExtension writes the request options and the embedded minimal
 // before_provider_request extension into scratchDir and returns the extension
 // path to pass to `pi --extension`.
-func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage) (string, error) {
-	return writePiStructuredOutputExtension(scratchDir, schema, nil)
+func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, reasoningBudget int) (string, error) {
+	return writePiStructuredOutputExtension(scratchDir, schema, nil, reasoningBudget)
 }
 
 // An explicit message list excludes Pi's runtime metadata (including its
 // working directory) from requests that produce public text.
-func writePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, messages []map[string]string) (string, error) {
+func writePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, messages []map[string]string, reasoningBudget int) (string, error) {
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}
-	config, err := json.Marshal(map[string]any{"schema": schema, "messages": messages})
+	options, err := json.Marshal(struct {
+		Schema                json.RawMessage     `json:"schema"`
+		Messages              []map[string]string `json:"messages,omitempty"`
+		ReasoningBudgetTokens int                 `json:"reasoning_budget_tokens,omitempty"`
+	}{schema, messages, reasoningBudget})
 	if err != nil {
 		return "", err
 	}
-	schemaPath := filepath.Join(scratchDir, "schema.json")
-	if err := privatefs.WriteFile(schemaPath, config, true); err != nil {
+	if err := privatefs.WriteFile(filepath.Join(scratchDir, "structured.json"), options, true); err != nil {
 		return "", err
 	}
 	extPath := filepath.Join(scratchDir, "pi_structured_output.mjs")

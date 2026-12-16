@@ -276,10 +276,12 @@ function renderUnifiedShell(
           initialEntries={[options.route ?? "/t/ten_1/rooms/room_1"]}
         >
           <InterfaceContext value={interfaceCtxValue}>
+            {/* Pair from an existing chat without racing the lazy first-run guide. */}
             <OnboardingLxProvider
               accountId="acct_1"
               activeRoomId="room_1"
               anotherMeRoomId="room_1"
+              hasChatHistory
               inChat={!options.includeSettings}
               inert={false}
               roomCount={1}
