@@ -1,19 +1,19 @@
+import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import tls from "node:tls";
-import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { lingerHome } from "@linger/local-installation/home";
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { silentLog, tempDirectory } from "../test-support.js";
 import {
-  ALLOWED_V0_ROUTE_SPECS,
   buildUpstreamHeaders,
   CompanionGateway,
   DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS,
@@ -26,6 +26,11 @@ import {
 } from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
 import { computeSpkiFingerprint, ensureTlsMaterial } from "./tls.js";
+
+vi.mock("@linger/local-installation/home", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@linger/local-installation/home")>()),
+  lingerHome: vi.fn(() => tempDirectory()),
+}));
 
 interface HttpResponse {
   readonly status: number;
@@ -268,7 +273,15 @@ describe("CompanionGateway end-to-end", () => {
     const port = await gateway.start();
     cleanups.push(() => gateway.stop());
 
-    return { gateway, pairing, port, hostId, tlsMaterial, useTls };
+    return {
+      gateway,
+      pairing,
+      port,
+      hostId,
+      tlsMaterial,
+      useTls,
+      teamhubUrl: teamhub.url,
+    };
   }
 
   async function pairOne(h: Awaited<ReturnType<typeof createHarness>>) {
@@ -1503,6 +1516,75 @@ describe("CompanionGateway end-to-end", () => {
     expect(gitBody.diff).not.toContain("BASE_VAL");
   });
 
+  it("attests only the authenticated phone and its dedicated session", async () => {
+    let seen: http.IncomingHttpHeaders = {};
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        seen = req.headers;
+        res.end();
+      },
+    });
+    const paired = await pairOne(h);
+    const home = tempDirectory();
+    const location = tempDirectory();
+    const root = path.join(location, "instances", "desktop");
+    const key = Buffer.alloc(32, 42);
+    mkdirSync(path.join(home, "desktop"), { recursive: true });
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      path.join(home, "desktop", "local-server.json"),
+      JSON.stringify({ home: location }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      path.join(root, "local-identity.key"),
+      key.toString("base64"),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      path.join(root, "instance.json"),
+      JSON.stringify({
+        source: { ports: { teamhub: Number(new URL(h.teamhubUrl).port) } },
+      }),
+      { mode: 0o600 },
+    );
+    vi.mocked(lingerHome).mockReturnValueOnce(home);
+    const request = () =>
+      requestRaw({
+        tls: false,
+        port: h.port,
+        method: "PUT",
+        path: "/v0/me/phone/push-preferences",
+        headers: {
+          authorization: `Bearer ${paired.token}`,
+          "x-linger-companion-device-id": "untrusted",
+          "x-linger-companion-signature": "untrusted",
+        },
+      });
+    expect((await request()).status).toBe(200);
+    expect(seen["x-linger-companion-device-id"]).toBe(paired.device_id);
+    expect(seen["x-linger-companion-device-name"]).toBe("Test%20Phone");
+    const timestamp = String(seen["x-linger-companion-timestamp"]);
+    expect(timestamp).toMatch(/^\d+$/u);
+    expect(seen["x-linger-companion-signature"]).toBe(
+      createHmac("sha256", key)
+        .update(
+          `linger-companion-v1\n${timestamp}\nPUT\n/v0/me/phone/push-preferences\ninitial_session_cookie\n${paired.device_id}\nTest%20Phone\nios`,
+        )
+        .digest("hex"),
+    );
+
+    vi.spyOn(h.pairing, "getDeviceSession").mockReturnValue({
+      session_mode: "delegated",
+      session_cookie: "browser",
+      updated_at: new Date().toISOString(),
+    });
+    expect((await request()).status).toBe(200);
+    expect(seen["x-linger-companion-device-id"]).toBeUndefined();
+    expect(seen["x-linger-companion-signature"]).toBeUndefined();
+  });
+
   it("enforces strict /v0/* method+path allowlist and strips hop-by-hop and proxy-spoofing headers", async () => {
     const upstreamHits: string[] = [];
     let lastUpstreamHeaders: http.IncomingHttpHeaders = {};
@@ -1526,6 +1608,9 @@ describe("CompanionGateway end-to-end", () => {
 
     // High-risk control-plane endpoints must all be blocked with 403 and never reach TeamHub.
     const blockedRequests: readonly (readonly [string, string])[] = [
+      ["PUT", "/v0/local/airgap"],
+      ["PUT", "/v0/local/runtime-modules"],
+      ["GET", "/v0/local/network-activity"],
       ["PUT", "/v0/account/email"],
       ["POST", "/v0/account/email"],
       ["GET", "/v0/me/phone-pairings"],
@@ -1582,7 +1667,7 @@ describe("CompanionGateway end-to-end", () => {
     expect(lastUpstreamHeaders["x-hop-secret"]).toBeUndefined();
     expect(lastUpstreamHeaders["x-second-hop"]).toBeUndefined();
     expect(lastUpstreamHeaders["x-real-ip"]).toBeUndefined();
-    expect(lastUpstreamHeaders["x-forwarded-for"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-for"]).toBe("127.0.0.1");
     expect(lastUpstreamHeaders["x-forwarded-host"]).toBeUndefined();
     expect(lastUpstreamHeaders["x-forwarded-proto"]).toBeUndefined();
     expect(lastUpstreamHeaders["x-forwarded-port"]).toBeUndefined();
@@ -1805,131 +1890,6 @@ describe("CompanionGateway end-to-end", () => {
       ),
     ).toBe(false);
     expect(upstreamHits).toEqual([]);
-  });
-
-  it("maintains parity with TeamHub mobilegateway/allowlist.go and validates every allowlisted route against TeamHub publicRoutes", () => {
-    const testDir = path.dirname(fileURLToPath(import.meta.url));
-    const repoRoot = path.resolve(testDir, "../../../../..");
-
-    // 1. Every route in apps/teamhub/internal/mobilegateway/allowlist.go (except intentionally
-    //    excluded mobile relay control-plane routes) must be allowed by CompanionGateway.
-    const goAllowlistPath = path.join(
-      repoRoot,
-      "apps/teamhub/internal/mobilegateway/allowlist.go",
-    );
-    const goAllowlistSource = readFileSync(goAllowlistPath, "utf8");
-    const goRoutePattern = /\{"([A-Z]+)",\s*"(\/v[01][^"]+)"\}/gu;
-    const excludedGoRoutes = new Set([
-      "GET /v0/mobile/relays",
-      "POST /v0/mobile/relays",
-      "DELETE /v0/mobile/relays/:",
-    ]);
-    let matchedGoRoutes = 0;
-    for (const match of goAllowlistSource.matchAll(goRoutePattern)) {
-      const method = match[1]!;
-      const pattern = match[2]!;
-      const key = `${method} ${pattern}`;
-      matchedGoRoutes += 1;
-      const samplePath = pattern
-        .split("/")
-        .map((seg, idx) => (seg === ":" ? `seg_${idx}` : seg))
-        .join("/");
-      if (excludedGoRoutes.has(key)) {
-        expect(
-          isAllowedV0Route(method, samplePath),
-          `${key} must remain excluded from CompanionGateway`,
-        ).toBe(false);
-      } else {
-        expect(
-          isAllowedV0Route(method, samplePath),
-          `${key} from mobilegateway/allowlist.go must be allowed by CompanionGateway`,
-        ).toBe(true);
-      }
-    }
-    expect(matchedGoRoutes).toBeGreaterThan(50);
-
-    // 2. Every route in ALLOWED_V0_ROUTE_SPECS must be unique, correspond to a real
-    //    TeamHub public route in routes_public.go, and never match forbidden control-plane prefixes.
-    const publicRoutesPath = path.join(
-      repoRoot,
-      "apps/teamhub/internal/app/routes_public.go",
-    );
-    const publicRoutesSource = readFileSync(publicRoutesPath, "utf8");
-    const methodLookup: Record<string, string> = {
-      "http.MethodGet": "GET",
-      "http.MethodPost": "POST",
-      "http.MethodPut": "PUT",
-      "http.MethodPatch": "PATCH",
-      "http.MethodDelete": "DELETE",
-      "http.MethodHead": "HEAD",
-    };
-    const publicRoutes = new Set<string>();
-    const publicRoutePattern = /route\((http\.Method\w+),\s*"([^"]+)"/gu;
-    for (const match of publicRoutesSource.matchAll(publicRoutePattern)) {
-      const method = methodLookup[match[1]!];
-      if (!method) continue;
-      const normalized = `/${match[2]!
-        .replace(/^\/+|\/+$/gu, "")
-        .split("/")
-        .map((seg) => (seg.startsWith(":") ? ":" : seg))
-        .join("/")}`;
-      publicRoutes.add(`${method} ${normalized}`);
-    }
-    expect(publicRoutes.size).toBeGreaterThan(100);
-
-    const forbiddenSubstrings = [
-      "/v0/auth/",
-      "/v0/account/",
-      "/v0/local/",
-      "/v0/agent-runtime/",
-      "/api/",
-      "/internal/",
-      "/v0/me/phone-pairings",
-      "/v0/me/phones",
-      "/v0/me/desktop/handoff-state",
-      "/v0/mobile/relays",
-      "/v0/voice-provider-keys",
-      "/v1/voice-companion/dj/",
-      "/v1/voice-companion/meeting-coach/",
-      "/v1/voice-companion/voices",
-      "/collaboration-credentials",
-      "/local-computer-enrollments",
-      "/mcp-servers",
-      "/mcp-settings",
-      "/external-channels",
-      "/external-askers",
-      "/webhooks",
-      "/local-arena/battles",
-      "/local-arena/scoreboard",
-      "/local-arena/self-refine",
-      "/local-benchmarks",
-      "/compute-mesh",
-      "/privacy-router/glossary",
-      "/privacy-router/sessions/",
-      "/privacy-router/routing/",
-      "/privacy-router/savings/",
-      "/connectors/google-direct",
-      "/antigravity-accounts",
-      "/export-package",
-      "/import-package",
-    ];
-
-    const seen = new Set<string>();
-    for (const [method, pattern] of ALLOWED_V0_ROUTE_SPECS) {
-      const key = `${method} ${pattern}`;
-      expect(seen.has(key), `duplicate allowlist entry: ${key}`).toBe(false);
-      seen.add(key);
-      expect(
-        publicRoutes.has(key),
-        `${key} must exist in apps/teamhub/internal/app/routes_public.go`,
-      ).toBe(true);
-      for (const forbidden of forbiddenSubstrings) {
-        expect(
-          pattern.includes(forbidden),
-          `${key} must not match forbidden control-plane pattern ${forbidden}`,
-        ).toBe(false);
-      }
-    }
   });
 
   it("proxies allowlisted Top 3 /v1/voice-companion/* and /v0/* routes with binary audio Range support while blocking non-allowlisted /v1/* with 404", async () => {

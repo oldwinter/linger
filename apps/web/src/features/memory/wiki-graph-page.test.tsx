@@ -387,11 +387,14 @@ describe("WikiGraphPage", () => {
       "Wiki update paused — sign in to your local Runtime to resume.",
     );
     expect(screen.getByTitle("Personal knowledge graph")).toBe(frame);
-    expect(frame).toHaveAttribute("srcdoc", html);
+    expect(frame.getAttribute("srcdoc")).toContain(
+      "<title>Existing graph</title>",
+    );
   });
   it("renders the tenant-scoped graph in a script-only sandbox", async () => {
     const runtime = await loggedInRuntime();
-    const html = "<!doctype html><title>Knowledge Graph</title>";
+    const html =
+      '<!doctype html><script src="https://example.org/legacy.js"></script><title>Knowledge Graph</title>';
     const getGraph = vi
       .spyOn(runtime.client, "getPersonalKnowledgeGraphVisualization")
       .mockResolvedValue(html);
@@ -400,7 +403,14 @@ describe("WikiGraphPage", () => {
     const frame = await screen.findByTitle("Personal knowledge graph");
     expect(getGraph).toHaveBeenCalledWith("tenant-northstar");
     expect(frame).toHaveAttribute("sandbox", "allow-scripts");
-    expect(frame).toHaveAttribute("srcdoc", html);
+    expect(frame).toHaveAttribute("referrerpolicy", "no-referrer");
+    const source = frame.getAttribute("srcdoc")!;
+    expect(source).toMatch(
+      /^<!doctype html><meta http-equiv="Content-Security-Policy"/u,
+    );
+    expect(source.split("<script")[0]).toContain("script-src 'unsafe-inline';");
+    expect(source.split("<script")[0]).toContain("connect-src 'none';");
+    expect(source).toContain("<title>Knowledge Graph</title>");
     expect(
       screen.getByRole("navigation", { name: "Wiki directory" }),
     ).toBeVisible();
@@ -582,7 +592,10 @@ describe("WikiGraphPage", () => {
 
     expect(
       await screen.findByTitle("Personal knowledge graph"),
-    ).toHaveAttribute("srcdoc", graphHtml);
+    ).toHaveAttribute(
+      "srcdoc",
+      expect.stringContaining("<title>Stale graph</title>"),
+    );
     expect(
       await screen.findByText("Another Me is writing your Wiki"),
     ).toBeVisible();
@@ -599,7 +612,7 @@ describe("WikiGraphPage", () => {
     await waitFor(() =>
       expect(screen.getByTitle("Personal knowledge graph")).toHaveAttribute(
         "srcdoc",
-        graphHtml,
+        expect.stringContaining("<title>Published graph</title>"),
       ),
     );
     expect(getGraph.mock.calls.length).toBeGreaterThan(graphCallsBeforePublish);

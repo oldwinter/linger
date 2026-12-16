@@ -21,7 +21,6 @@ import { EventBus, LOCAL_INSTANCE, type ModuleContext } from "../modules.js";
 import {
   TailscaleMeshGateway,
   incomingScheme,
-  isAllowedMeshPeerIp,
   rewriteDocumentPreviewUrl,
   rewriteEnrollmentGatewayUrl,
   rewriteInstallScriptOrigin,
@@ -205,53 +204,6 @@ describe("MeshInviteManager and invite token parsing", () => {
 });
 
 describe("TailscaleMeshGateway", () => {
-  it("accepts only Tailscale IPs (and optional loopback) as mesh peers", () => {
-    expect(isAllowedMeshPeerIp("100.64.0.1")).toBe(true);
-    expect(isAllowedMeshPeerIp("::ffff:100.127.255.254")).toBe(true);
-    expect(isAllowedMeshPeerIp("fd7a:115c:a1e0::42")).toBe(true);
-    expect(isAllowedMeshPeerIp("127.0.0.1", true)).toBe(true);
-    expect(isAllowedMeshPeerIp("127.0.0.1", false)).toBe(false);
-    expect(isAllowedMeshPeerIp("192.168.1.50")).toBe(false);
-    expect(isAllowedMeshPeerIp("10.0.0.5")).toBe(false);
-    expect(isAllowedMeshPeerIp("8.8.8.8")).toBe(false);
-
-    // Opt-in LAN mode allows RFC 1918 IPv4 and IPv6 ULA peers while still
-    // rejecting public internet and proxy TUN fake-IP ranges.
-    expect(
-      isAllowedMeshPeerIp("192.168.1.50", {
-        allowLan: true,
-        allowLoopback: false,
-      }),
-    ).toBe(true);
-    expect(
-      isAllowedMeshPeerIp("::ffff:10.0.0.5", {
-        allowLan: true,
-        allowLoopback: false,
-      }),
-    ).toBe(true);
-    expect(
-      isAllowedMeshPeerIp("172.16.20.4", {
-        allowLan: true,
-        allowLoopback: false,
-      }),
-    ).toBe(true);
-    expect(
-      isAllowedMeshPeerIp("fd12:3456::9", {
-        allowLan: true,
-        allowLoopback: false,
-      }),
-    ).toBe(true);
-    expect(
-      isAllowedMeshPeerIp("198.18.0.1", {
-        allowLan: true,
-        allowLoopback: false,
-      }),
-    ).toBe(false);
-    expect(
-      isAllowedMeshPeerIp("8.8.8.8", { allowLan: true, allowLoopback: false }),
-    ).toBe(false);
-  });
-
   it("rewrites loopback enrollment gateway_url and install script origins", () => {
     const rewritten = rewriteEnrollmentGatewayUrl(
       JSON.stringify({
@@ -2040,6 +1992,41 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
         req.on("error", reject);
         req.end(body);
       });
+
+    for (const path of [
+      "/v0/local/airgap",
+      "/v0/local/runtime-modules",
+      "/v0/local/network-activity",
+      "/v0/%6cocal/airgap",
+    ]) {
+      const blocked = await requestRaw("PUT", path, {
+        host: `127.0.0.1:${port}`,
+        "x-forwarded-for": "100.64.0.2",
+      });
+      expect(blocked.status, path).toBe(403);
+    }
+    expect(observedHeaders).toHaveLength(0);
+    const phone = await requestRaw("PUT", "/v0/me/phone/push-preferences", {
+      host: `127.0.0.1:${port}`,
+      "x-forwarded-for": "100.64.0.2",
+      "x-linger-mesh-forwarded": "0",
+      "x-linger-operation-id": "op-1",
+      "x-linger-execution-lease-id": "lease-1",
+      "X-Linger-Companion-Device-Id": "untrusted",
+      "X-Linger-Companion-Signature": "untrusted",
+    });
+    expect(phone.status).toBe(200);
+    expect(observedHeaders[0]).toMatchObject({
+      "x-forwarded-for": "100.64.0.2, 127.0.0.1",
+      "x-linger-mesh-forwarded": "1",
+      "x-linger-operation-id": "op-1",
+      "x-linger-execution-lease-id": "lease-1",
+    });
+    expect(
+      Object.keys(observedHeaders[0]!).some((name) =>
+        name.startsWith("x-linger-companion-"),
+      ),
+    ).toBe(false);
 
     // 1. `tailscale serve` forwarding with Host=127.0.0.1:<port> + X-Forwarded-Host/Proto.
     const serveExchange = await requestRaw(

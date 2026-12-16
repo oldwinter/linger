@@ -208,6 +208,11 @@ vi.mock("../../shell/point-chat-card.html", () => ({
   default: "<!doctype html><html><body></body></html>",
 }));
 
+vi.mock("../open-url.js", () => ({
+  openWithXdg: vi.fn(async () => undefined),
+}));
+const { openWithXdg } = await import("../open-url.js");
+const { openExternalPointChatUrl } = await import("./controller-helpers.js");
 const { PointChatController } = await import("./controller.js");
 const { AppIconCache, captureScreenRegion, computeThumbnailCropRect } =
   await import("./screen-crop.js");
@@ -900,9 +905,9 @@ describe("Point & Chat Wave 5 adversarial security, concurrency, and UX regressi
       POINT_CHAT_IPC.cardOpenExternalUrl,
     )!;
     expect(await openExt(cardEv, "https://docs.example.com/guide")).toBe(true);
-    expect(mockState.openExternal).toHaveBeenCalledWith(
-      "https://docs.example.com/guide",
-    );
+    expect(
+      process.platform === "linux" ? openWithXdg : mockState.openExternal,
+    ).toHaveBeenCalledWith("https://docs.example.com/guide");
     expect(await openExt(cardEv, "javascript:alert(1)")).toBe(false);
     expect(await openExt(cardEv, "file:///etc/passwd")).toBe(false);
 
@@ -1238,5 +1243,39 @@ describe("Point & Chat Wave 5 adversarial security, concurrency, and UX regressi
 
     expect(getSourcesSpy).not.toHaveBeenCalled();
     expect(cropSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("Point & Chat external navigation", () => {
+  it("rejects unsafe URLs and respects Air-Gapped Mode before launching", async () => {
+    vi.mocked(openWithXdg).mockClear();
+    mockState.openExternal.mockClear();
+    for (const url of [
+      "https://user:password@example.com/path",
+      "https://example.com/\t\npath",
+      "https://example.com/" + "x".repeat(8192),
+      "file:///tmp/file",
+      "javascript:alert(1)",
+    ]) {
+      expect(await openExternalPointChatUrl(url, false)).toBe(false);
+    }
+    expect(await openExternalPointChatUrl("https://example.com", true)).toBe(
+      false,
+    );
+    expect(mockState.openExternal).not.toHaveBeenCalled();
+    expect(openWithXdg).not.toHaveBeenCalled();
+  });
+
+  it("routes normalized Linux URLs through the sanitized xdg launcher", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    try {
+      expect(await openExternalPointChatUrl("https://EXAMPLE.com", false)).toBe(
+        true,
+      );
+      expect(openWithXdg).toHaveBeenCalledWith("https://example.com/");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
   });
 });

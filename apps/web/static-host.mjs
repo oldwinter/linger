@@ -8,6 +8,13 @@ import { fileURLToPath, URL } from "node:url";
 import Negotiator from "negotiator";
 import sirv from "sirv";
 
+// Client correlation and Local MCP Relay routing fields carry no phone identity.
+const clientLingerHeaders = new Set([
+  "x-linger-latency-id",
+  "x-linger-operation-id",
+  "x-linger-execution-lease-id",
+]);
+
 const reservedPathPrefixes = [
   "/__internal",
   "/api/agent",
@@ -497,12 +504,34 @@ export function createServiceProxy(routes) {
     )?.[1];
   };
   const forward = (request, target) => {
+    const peer = request.socket.remoteAddress ?? "";
+    const localProxy = isLoopbackAddress(peer);
+    const chain = localProxy && request.headers["x-forwarded-for"];
     const headers = {
       ...request.headers,
       host: target.host,
-      "x-forwarded-for": request.socket.remoteAddress ?? "",
+      "x-forwarded-for": chain ? `${chain}, ${peer}` : peer,
     };
-    if (!headers["x-forwarded-host"] && request.headers.host) {
+    // Only the authenticated Companion Gateway connects directly to TeamHub.
+    for (const name of Object.keys(headers)) {
+      if (name.startsWith("x-linger-") && !clientLingerHeaders.has(name)) {
+        delete headers[name];
+      }
+    }
+    if (
+      localProxy &&
+      request.headers["x-linger-mesh-forwarded"] !== undefined
+    ) {
+      headers["x-linger-mesh-forwarded"] = "1";
+    }
+    if (
+      headers["x-forwarded-for"]
+        .split(",")
+        .some((ip) => !isLoopbackAddress(ip.trim()))
+    ) {
+      headers["x-linger-remote-forwarded"] = "1";
+    }
+    if ((!localProxy || !headers["x-forwarded-host"]) && request.headers.host) {
       headers["x-forwarded-host"] = request.headers.host;
     }
     return httpRequest({

@@ -1,12 +1,14 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
+import { posix } from "node:path";
 import type { Duplex } from "node:stream";
 
 import {
   discoverAddresses,
   extractHostName,
   isAllowedHostHeader,
+  isLoopbackHost,
   isPrivateLanIpv6,
   isRfc1918Ipv4,
   isTailscaleIpv4,
@@ -16,6 +18,13 @@ import {
 import type { Logger } from "../log.js";
 import type { MeshInviteManager } from "./invite.js";
 
+// Client correlation and Local MCP Relay routing fields carry no phone identity.
+const clientLingerHeaders = new Set([
+  "x-linger-latency-id",
+  "x-linger-operation-id",
+  "x-linger-execution-lease-id",
+]);
+
 const ADDRESS_CACHE_TTL_MS = 10_000;
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 const MAX_ENROLLMENT_EXCHANGE_BYTES = 128 * 1024;
@@ -23,7 +32,6 @@ const MAX_INSTALL_SCRIPT_BYTES = 512 * 1024;
 const DEFAULT_STOP_TIMEOUT_MS = 2_000;
 const DEFAULT_REDEEM_RATE_LIMIT_MAX = 10;
 const DEFAULT_REDEEM_RATE_LIMIT_WINDOW_MS = 60_000;
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
 export interface TailscaleMeshGatewayOptions {
   readonly bindHost?: string;
@@ -83,12 +91,13 @@ export function isAllowedMeshPeerIp(
   return false;
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  const normalized = hostname
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/gu, "");
-  return LOOPBACK_HOSTS.has(normalized) || normalized.startsWith("127.");
+function isLocalOnlyPath(rawUrl = "/"): boolean {
+  try {
+    const path = decodeURIComponent(rawUrl.split("?", 1)[0] ?? "/");
+    return /^\/v0\/local(?:\/|$)/u.test(posix.normalize(path));
+  } catch {
+    return true;
+  }
 }
 
 function firstHeaderValue(
@@ -155,7 +164,7 @@ export function rewriteEnrollmentGatewayUrl(
   } catch {
     return bodyText;
   }
-  if (!isLoopbackHostname(gateway.hostname)) return bodyText;
+  if (!isLoopbackHost(gateway.hostname)) return bodyText;
   const wsScheme = scheme === "https" ? "wss" : "ws";
   const pathname = gateway.pathname || "/v1/runner-gateway";
   record.gateway_url = `${wsScheme}://${requestHost}${pathname}`;
@@ -187,7 +196,7 @@ export function rewriteDocumentPreviewUrl(
   } catch {
     return bodyText;
   }
-  if (!isLoopbackHostname(preview.hostname)) return bodyText;
+  if (!isLoopbackHost(preview.hostname)) return bodyText;
   record.preview_url = `${scheme}://${requestHost}${preview.pathname}${preview.search}${preview.hash}`;
   return JSON.stringify(record);
 }
@@ -431,8 +440,6 @@ export class TailscaleMeshGateway {
     }
     const discovered = (this.#options.getAddresses ?? discoverAddresses)();
     const ips = new Set<string>([
-      "127.0.0.1",
-      "::1",
       ...discovered.tailscale,
       ...(this.#allowLanPeers ? discovered.lan : []),
     ]);
@@ -440,35 +447,17 @@ export class TailscaleMeshGateway {
     return ips;
   }
 
-  #isValidHost(hostHeader: string | undefined): boolean {
-    if (!hostHeader) return false;
-    const host = extractHostName(hostHeader);
-    if (!host) return false;
-    const bareHost = host.endsWith(".") ? host.slice(0, -1) : host;
-    const probedDns = this.#options
-      .getTailscaleDnsName?.()
-      ?.trim()
-      .toLowerCase()
-      .replace(/\.$/u, "");
-    if (probedDns && bareHost === probedDns) {
-      return true;
-    }
-    const activeCustomHost =
+  #isValidHost(hostHeader: string, peerAddress: string): boolean {
+    const customHost =
       this.#options.getCustomHost?.() ?? this.#options.customHost;
-    if (
-      isAllowedHostHeader(hostHeader, {
-        localIps: this.#localIps(),
-        hostname: this.#hostname,
-        ...(activeCustomHost ? { customHost: activeCustomHost } : {}),
-      })
-    ) {
-      return true;
-    }
-    // Permit any Tailscale IP belonging to this machine.
-    return (
-      (isTailscaleIpv4(bareHost) || isTailscaleIpv6(bareHost)) &&
-      this.#localIps().has(bareHost)
-    );
+    const dnsName = this.#options.getTailscaleDnsName?.();
+    return isAllowedHostHeader(hostHeader, {
+      peerAddress,
+      localIps: this.#localIps(),
+      hostname: this.#hostname,
+      ...(customHost ? { customHost } : {}),
+      ...(dnsName ? { tailscaleDnsNames: [dnsName] } : {}),
+    });
   }
 
   #checkPeerAndHost(req: IncomingMessage): {
@@ -494,7 +483,7 @@ export class TailscaleMeshGateway {
       };
     }
     const rawHost = req.headers.host;
-    if (!rawHost || !this.#isValidHost(rawHost)) {
+    if (!rawHost || !this.#isValidHost(rawHost, peerIp)) {
       return {
         ok: false,
         status: 403,
@@ -509,7 +498,7 @@ export class TailscaleMeshGateway {
     if (peerIp === "127.0.0.1" || peerIp === "::1") {
       const forwardedHost = firstHeaderValue(req.headers["x-forwarded-host"]);
       if (forwardedHost) {
-        if (!this.#isValidHost(forwardedHost)) {
+        if (!this.#isValidHost(forwardedHost, peerIp)) {
           return {
             ok: false,
             status: 403,
@@ -520,10 +509,7 @@ export class TailscaleMeshGateway {
         }
         const rawHostName = extractHostName(rawHost) ?? "";
         const forwardedHostName = extractHostName(forwardedHost) ?? "";
-        if (
-          isLoopbackHostname(rawHostName) ||
-          !isLoopbackHostname(forwardedHostName)
-        ) {
+        if (isLoopbackHost(rawHostName) || !isLoopbackHost(forwardedHostName)) {
           requestHost = forwardedHost;
         }
       }
@@ -560,8 +546,19 @@ export class TailscaleMeshGateway {
     peerIp: string,
   ): http.OutgoingHttpHeaders {
     const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    for (const name of Object.keys(headers)) {
+      if (name.startsWith("x-linger-") && !clientLingerHeaders.has(name)) {
+        delete headers[name];
+      }
+    }
+    delete headers.forwarded;
+    delete headers["x-real-ip"];
     headers.host = upstream.host;
-    headers["x-forwarded-for"] = peerIp;
+    headers["x-linger-mesh-forwarded"] = "1";
+    const chain = isLoopbackHost(peerIp) && req.headers["x-forwarded-for"];
+    headers["x-forwarded-for"] = chain
+      ? [chain, peerIp].flat().join(", ")
+      : peerIp;
     headers["x-forwarded-host"] = requestHost;
     headers["x-forwarded-proto"] = scheme;
 
@@ -596,6 +593,11 @@ export class TailscaleMeshGateway {
 
     const pathname = (req.url ?? "/").split("?", 1)[0] ?? "/";
 
+    // Mesh is a remote display even via loopback Tailscale Serve.
+    if (isLocalOnlyPath(pathname)) {
+      sendJson(res, 403, { ok: false, error: "MESH_PATH_FORBIDDEN" });
+      return;
+    }
     if (pathname === "/__mesh/health" && req.method === "GET") {
       const upstreamOrigin = this.#options.getUpstreamOrigin();
       sendJson(res, upstreamOrigin ? 200 : 503, {
@@ -845,7 +847,7 @@ export class TailscaleMeshGateway {
 
   #handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const gate = this.#checkPeerAndHost(req);
-    if (!gate.ok) {
+    if (!gate.ok || isLocalOnlyPath(req.url)) {
       socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n");
       return;
     }

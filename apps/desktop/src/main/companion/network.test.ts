@@ -226,3 +226,33 @@ describe("companion network address discovery", () => {
     );
   });
 });
+
+describe("gateway Host validation", () => {
+  it.each(["192.168.1.50", "100.64.0.2", "::ffff:192.168.1.50"])(
+    "rejects loopback Host from %s even if listed locally",
+    (peerAddress) => {
+      const options = {
+        peerAddress,
+        localIps: new Set(["127.0.0.1", "::1", "192.168.1.1"]),
+        hostname: "localhost",
+        customHost: "127.0.0.2",
+      };
+      for (const host of [
+        "localhost.:48220",
+        "127.0.0.1",
+        "127.0.0.2",
+        "[::1]:48220",
+        "[::ffff:127.0.0.1]",
+      ]) {
+        expect(isAllowedHostHeader(host, options)).toBe(false);
+      }
+      expect(isAllowedHostHeader("192.168.1.1", options)).toBe(true);
+      expect(
+        isAllowedHostHeader("localhost", {
+          ...options,
+          peerAddress: "::ffff:127.0.0.1",
+        }),
+      ).toBe(true);
+    },
+  );
+});

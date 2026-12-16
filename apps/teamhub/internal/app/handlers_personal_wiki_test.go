@@ -1,6 +1,7 @@
 package app
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -89,5 +90,16 @@ func TestPersonalWikiModelMapsDiagnostics(t *testing.T) {
 		model.Diagnostics.Collections.Ideas == nil || *model.Diagnostics.Collections.Ideas != 4 ||
 		model.Diagnostics.Collections.Total != 17 {
 		t.Fatalf("unexpected collection counts: %+v", model.Diagnostics.Collections)
+	}
+}
+
+func TestPersonalWikiGraphCSP(t *testing.T) {
+	for _, directive := range []string{"sandbox allow-scripts;", "default-src 'none';", "script-src 'unsafe-inline';", "connect-src 'none';"} {
+		if !strings.Contains(personalWikiGraphCSP, directive) {
+			t.Errorf("missing offline graph policy %q", directive)
+		}
+	}
+	if strings.Contains(personalWikiGraphCSP, "https:") {
+		t.Fatal("graph policy allows external resources")
 	}
 }

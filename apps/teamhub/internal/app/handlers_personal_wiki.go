@@ -92,6 +92,8 @@ func (a *App) refreshPersonalWiki(c *gin.Context) {
 	c.JSON(status, resp)
 }
 
+const personalWikiGraphCSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+
 func (a *App) getPersonalKnowledgeGraphVisualization(c *gin.Context) {
 	wiki, err := a.currentPersonalWiki(c)
 	if a.writePersonalWikiError(c, "authorize Personal Knowledge Graph", err) {
@@ -116,7 +118,7 @@ func (a *App) getPersonalKnowledgeGraphVisualization(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "GRAPH_UNAVAILABLE", "Personal Knowledge Graph is unavailable")
 		return
 	}
-	c.Header("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
+	c.Header("Content-Security-Policy", personalWikiGraphCSP)
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Data(http.StatusOK, "text/html; charset=utf-8", html)
 }
