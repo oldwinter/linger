@@ -1254,6 +1254,9 @@ func scanRunSignals(rows rowScanner) ([]RunSignal, error) {
 			sig.UpdatedAt = updatedAt.Time.UTC()
 		}
 		sig.ErrorMessage, sig.QuotaRateLimited = parseRunTerminal(terminalRaw)
+		if len(usageRaw) > 0 {
+			sig.UsageRaw = append([]byte(nil), usageRaw...)
+		}
 		sig.CompactionCount, sig.TotalTokens, sig.LastContextUsedTokens = parseRunUsageMetrics(usageRaw)
 		runs = append(runs, sig)
 	}

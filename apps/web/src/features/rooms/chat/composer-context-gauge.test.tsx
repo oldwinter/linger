@@ -487,4 +487,118 @@ describe("ComposerContextGauge", () => {
     expect(popover).toHaveTextContent("Context occupancy unavailable");
     expect(popover).toHaveTextContent("804K tok");
   });
+
+  it("filters legacy multi-tool 804K aggregate liveUsage even while agentWorking is true", async () => {
+    renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "antigravity",
+            model: "gemini-4-neon",
+            link: "subscription",
+            availability: "unavailable",
+            context_window: 1_000_000,
+            compaction_count: 1,
+            instruction_tier: "full",
+            is_local: false,
+            session_usage: {
+              input: 40_000,
+              cache_read: 760_000,
+              cache_write: 0,
+              output: 4_000,
+              reasoning: 0,
+              total_tokens: 804_000,
+              run_count: 1,
+            },
+          },
+        ],
+      },
+      {
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          request_count: 1,
+          tool_count: 6,
+          tool_error_count: 0,
+          tool_total_ms: 4_200,
+          last_usage: {
+            input: 40_000,
+            cache_read: 760_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+          cumulative_usage: {
+            input: 40_000,
+            cache_read: 760_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+        },
+      },
+    );
+
+    const trigger = await screen.findByTestId("composer-context-gauge-trigger");
+    expect(trigger).toHaveAttribute("data-availability", "unavailable");
+    expect(trigger).not.toHaveAttribute("data-live-mid-turn", "true");
+    expect(
+      screen.queryByTestId("composer-context-gauge-pct"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    const popover = screen.getByTestId("composer-context-popover");
+    expect(popover).toHaveTextContent("Context occupancy unavailable");
+    expect(popover).not.toHaveTextContent("80%");
+    expect(popover).not.toHaveTextContent("80.4%");
+  });
+
+  it("still overlays single-request multi-tool liveUsage for non-ACP runtimes during active turns", async () => {
+    renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "claude-sonnet-4-6",
+            link: "subscription",
+            availability: "unavailable",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+          },
+        ],
+      },
+      {
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          request_count: 1,
+          tool_count: 2,
+          tool_error_count: 0,
+          tool_total_ms: 900,
+          last_usage: {
+            input: 20_000,
+            cache_read: 120_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+          cumulative_usage: {
+            input: 20_000,
+            cache_read: 120_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+        },
+      },
+    );
+
+    const pct = await screen.findByTestId("composer-context-gauge-pct");
+    expect(pct).toHaveTextContent("72%");
+    expect(
+      screen.getByTestId("composer-context-gauge-trigger"),
+    ).toHaveAttribute("data-live-mid-turn", "true");
+  });
 });

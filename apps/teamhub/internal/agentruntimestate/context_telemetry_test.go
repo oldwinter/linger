@@ -395,4 +395,132 @@ func TestBuildRoomAgentContextTelemetryRejectsOverWindowAndLegacyACPCumulative(t
 			t.Fatalf("LastUsage = %+v, want configured model explicit last 46000", got.LastUsage)
 		}
 	})
+
+	t.Run("multi_prompt_acp_cumulative_usage_updated_is_not_recovered_as_exact", func(t *testing.T) {
+		// Two multi-tool prompts without transcript/used produced request_count=2
+		// and tool_count=6 with dirty 804K in last_usage; recovery must refuse it.
+		got := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID:       "actor_agy",
+			RuntimeType:        "antigravity",
+			RuntimeModel:       "gemini-4-neon",
+			RuntimeDiagnostics: agyDiag,
+			HasContext:         true,
+			HasSession:         true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_multi_prompt",
+				Status:     "succeeded",
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+				Usage:      []byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":60000,"cache_read":1140000,"cache_write":0,"output":4000}]}`),
+			}},
+			UsageUpdatedByRunID: map[string][]byte{
+				"run_multi_prompt": []byte(`{"type":"usage.updated","model":"gemini-4-neon","request_count":2,"tool_count":6,"last_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000},"cumulative_usage":{"input":60000,"cache_read":1140000,"cache_write":0,"output":4000}}`),
+			},
+		})
+		if got.Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable || got.LastUsage != nil {
+			t.Fatalf("expected multi-prompt ACP dirty 804K not recovered, got availability=%q last=%+v", got.Availability, got.LastUsage)
+		}
+	})
+
+	t.Run("run_b_empty_op_array_keeps_run_a_usage_updated_paired_to_run_a", func(t *testing.T) {
+		got := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID:       "actor_agy",
+			RuntimeType:        "antigravity",
+			RuntimeModel:       "gemini-4-neon",
+			RuntimeDiagnostics: agyDiag,
+			HasContext:         true,
+			HasSession:         true,
+			Runs: []RoomContextRunUsageRow{
+				{
+					RunID:      "run_a",
+					Status:     "succeeded",
+					FinishedAt: pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+					Usage:      []byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":40000,"cache_read":760000,"cache_write":0,"output":4000,"last":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}]}`),
+				},
+				{
+					RunID:     "run_b",
+					Status:    "running",
+					CreatedAt: pgtype.Timestamptz{Time: now, Valid: true},
+					Usage:     []byte(`{"op_2":[]}`),
+				},
+			},
+			UsageUpdatedByRunID: map[string][]byte{
+				"run_a": []byte(`{"type":"usage.updated","model":"gemini-4-neon","request_count":1,"tool_count":6,"last_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000},"cumulative_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}`),
+			},
+		})
+		if got.Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable || got.LastUsage != nil {
+			t.Fatalf("expected Run A dirty cumulative to remain unavailable when Run B has empty op array, got availability=%q last=%+v", got.Availability, got.LastUsage)
+		}
+	})
+
+	t.Run("later_operation_after_compaction_replaces_larger_earlier_operation", func(t *testing.T) {
+		claudeDiag := []byte(`[{"type":"claude","status":"ready","models":[{"id":"claude-sonnet-4-6","link":"subscription"}]}]`)
+		got := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID:       "actor_claude",
+			RuntimeType:        "claude",
+			RuntimeModel:       "claude-sonnet-4-6",
+			RuntimeDiagnostics: claudeDiag,
+			HasContext:         true,
+			HasSession:         true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_compacted_ops",
+				Status:     "succeeded",
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+				Usage: []byte(`{
+					"op_1":[{"model":"claude-sonnet-4-6","provider":"anthropic","input":20000,"cache_read":158000,"cache_write":0,"output":2000,"last":{"input":20000,"cache_read":158000,"cache_write":0,"output":2000}}],
+					"op_2":[{"model":"claude-sonnet-4-6","provider":"anthropic","input":5000,"cache_read":34000,"cache_write":0,"output":1000,"last":{"input":5000,"cache_read":34000,"cache_write":0,"output":1000}}]
+				}`),
+			}},
+		})
+		if got.Availability != httpapi.RoomContextTelemetryAvailabilityExact || got.LastUsage == nil {
+			t.Fatalf("expected exact post-compaction op_2 usage, got availability=%q last=%+v", got.Availability, got.LastUsage)
+		}
+		if got.LastUsage.ContextUsedTokens != 40_000 {
+			t.Fatalf("ContextUsedTokens = %d, want 40000 from later op_2 (not 180000 max from op_1)", got.LastUsage.ContextUsedTokens)
+		}
+	})
+
+	t.Run("legitimate_single_tool_single_step_and_byor_used_only_are_preserved", func(t *testing.T) {
+		singleTool := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID:       "actor_agy",
+			RuntimeType:        "antigravity",
+			RuntimeModel:       "gemini-4-neon",
+			RuntimeDiagnostics: agyDiag,
+			HasContext:         true,
+			HasSession:         true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_single_tool",
+				Status:     "succeeded",
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+				Usage:      []byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":5000,"cache_read":39000,"cache_write":0,"output":1000,"last":{"input":5000,"cache_read":39000,"cache_write":0,"output":1000}}]}`),
+			}},
+			UsageUpdatedByRunID: map[string][]byte{
+				"run_single_tool": []byte(`{"type":"usage.updated","model":"gemini-4-neon","request_count":1,"tool_count":1,"last_usage":{"input":5000,"cache_read":39000,"cache_write":0,"output":1000},"cumulative_usage":{"input":5000,"cache_read":39000,"cache_write":0,"output":1000}}`),
+			},
+		})
+		if singleTool.Availability != httpapi.RoomContextTelemetryAvailabilityExact || singleTool.LastUsage == nil || singleTool.LastUsage.ContextUsedTokens != 45_000 {
+			t.Fatalf("legitimate single-tool single-step turn should stay exact 45000, got availability=%q last=%+v", singleTool.Availability, singleTool.LastUsage)
+		}
+
+		byorDiag := []byte(`[{"type":"gemini","status":"ready","models":[{"id":"gemini-2.5-pro","context_window":1000000}]}]`)
+		byorUsedOnly := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID:       "actor_gemini",
+			RuntimeType:        "gemini",
+			RuntimeModel:       "gemini-2.5-pro",
+			RuntimeDiagnostics: byorDiag,
+			HasContext:         true,
+			HasSession:         true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_byor_used",
+				Status:     "succeeded",
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+				Usage:      []byte(`{"op_1":[{"model":"gemini-2.5-pro","provider":"gemini","input":180000,"cache_read":0,"cache_write":0,"output":0,"last":{"input":180000,"cache_read":0,"cache_write":0,"output":0}}]}`),
+			}},
+			UsageUpdatedByRunID: map[string][]byte{
+				"run_byor_used": []byte(`{"type":"usage.updated","model":"gemini-2.5-pro","request_count":1,"tool_count":4,"last_usage":{"input":180000,"cache_read":0,"cache_write":0,"output":0},"cumulative_usage":{"input":180000,"cache_read":0,"cache_write":0,"output":0}}`),
+			},
+		})
+		if byorUsedOnly.Availability != httpapi.RoomContextTelemetryAvailabilityExact || byorUsedOnly.LastUsage == nil || byorUsedOnly.LastUsage.ContextUsedTokens != 180_000 {
+			t.Fatalf("BYOR usage_update.used-only reading should stay exact 180000, got availability=%q last=%+v", byorUsedOnly.Availability, byorUsedOnly.LastUsage)
+		}
+	})
 }

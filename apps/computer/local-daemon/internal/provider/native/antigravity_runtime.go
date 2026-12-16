@@ -498,6 +498,7 @@ type antigravityTurn struct {
 	preTokens             *int64
 	promptToolCalls       int
 	promptUsedTokens      *int64
+	promptUsedObservedAt  time.Time
 	promptFirstItemAt     time.Time
 	latestContextSize     int64
 	textID                string
@@ -1562,15 +1563,22 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			}
 			return promptErrOutcome(res.err)
 		}
+		if res.gen < activeGen {
+			gotUsage, nonzeroUsage := recordSupersededPromptBillingUsage(modelName, res.raw, totalUsage)
+			if gotUsage {
+				hasUsage = true
+			}
+			if nonzeroUsage {
+				hasNonzeroUsage = true
+			}
+			continue
+		}
 		reason, gotUsage, nonzeroUsage := t.recordPromptUsage(modelName, res.raw, totalUsage, lastUsage, appDataDir, sessionID, &stepTranscriptOffset)
 		if gotUsage {
 			hasUsage = true
 		}
 		if nonzeroUsage {
 			hasNonzeroUsage = true
-		}
-		if res.gen < activeGen {
-			continue
 		}
 		stopReason = reason
 		if stopReason != "end_turn" {
@@ -1728,6 +1736,7 @@ func (t *antigravityTurn) launchPrompt(sessionID, text string, gen uint64, queue
 	t.mu.Lock()
 	t.promptToolCalls = 0
 	t.promptUsedTokens = nil
+	t.promptUsedObservedAt = time.Time{}
 	t.promptFirstItemAt = time.Time{}
 	t.mu.Unlock()
 	release, err := t.proc.conn.sendRequestCallback("session/prompt", map[string]any{
@@ -2047,12 +2056,18 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 			t.toolProgress(update, observed)
 		}
 	case "usage_update":
-		if update.Used != nil && *update.Used > 0 {
-			used := *update.Used
+		if update.Used != nil {
 			t.mu.Lock()
-			t.promptUsedTokens = &used
-			if t.compaction && t.preTokens == nil {
-				t.preTokens = &used
+			if *update.Used > 0 {
+				used := *update.Used
+				t.promptUsedTokens = &used
+				t.promptUsedObservedAt = observed
+				if t.compaction && t.preTokens == nil {
+					t.preTokens = &used
+				}
+			} else {
+				t.promptUsedTokens = nil
+				t.promptUsedObservedAt = time.Time{}
 			}
 			t.mu.Unlock()
 		}
@@ -2358,12 +2373,15 @@ func (t *antigravityTurn) recordTurnLink(force bool) {
 	offset := t.transcriptOffset
 	turnID := t.turnID
 	t.mu.Unlock()
-	if appDataDir == "" || sessionID == "" || turnID == "" {
+	if appDataDir == "" || sessionID == "" || turnID == "" || offset < 0 {
 		return
 	}
 	if !force {
 		// ACP can stream many chunks between transcript writes.
 		size := antigravityTranscriptOffset(appDataDir, sessionID)
+		if size < 0 {
+			return
+		}
 		t.mu.Lock()
 		if t.turnLinked || t.sessionID != sessionID || t.turnID != turnID || size == t.transcriptSizeChecked {
 			t.mu.Unlock()

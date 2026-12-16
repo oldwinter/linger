@@ -36,6 +36,14 @@ const BYOR_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
   "hermes",
 ]);
 
+const ACP_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
+  "antigravity",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+]);
+
 const RUNTIME_DISPLAY_LABEL: Record<TeamHubLocalRuntimeType, string> = {
   antigravity: "Antigravity",
   claude: "Claude",
@@ -172,8 +180,12 @@ export function ComposerContextGauge({
   if (!baseEntry) return null;
 
   const safeBaseEntry = sanitizeEntryOccupancy(baseEntry);
-  const entry = applyLiveUsageToEntry(safeBaseEntry, liveUsage, agentWorking);
-  const isLiveMidTurn = Boolean(agentWorking && liveUsage);
+  const { entry, liveOverlayApplied } = applyLiveUsageToEntry(
+    safeBaseEntry,
+    liveUsage,
+    agentWorking,
+  );
+  const isLiveMidTurn = Boolean(agentWorking && liveOverlayApplied);
   const lastUsage = entry.last_usage;
   const contextWindow = entry.context_window;
   const occupancyPct =
@@ -339,13 +351,31 @@ function sanitizeEntryOccupancy(
   return entry;
 }
 
+function isUsedOnlyLiveUsage(
+  counts: TeamHubUsageUpdatedEvent["last_usage"],
+): boolean {
+  return (
+    Math.max(0, counts.input) > 0 &&
+    Math.max(0, counts.cache_read) <= 0 &&
+    Math.max(0, counts.cache_write) <= 0 &&
+    Math.max(0, counts.output) <= 0
+  );
+}
+
 function isLegacyAggregateLiveUsage(
   liveUsage: TeamHubUsageUpdatedEvent,
+  runtimeType?: TeamHubLocalRuntimeType,
 ): boolean {
-  if (liveUsage.tool_count <= 0 || liveUsage.request_count !== 1) {
+  if (runtimeType && !ACP_RUNTIMES.has(runtimeType)) {
+    return false;
+  }
+  if (liveUsage.tool_count < 2 || liveUsage.request_count !== 1) {
     return false;
   }
   const last = liveUsage.last_usage;
+  if (isUsedOnlyLiveUsage(last)) {
+    return false;
+  }
   const cumulative = liveUsage.cumulative_usage;
   return (
     Math.max(0, last.input) === Math.max(0, cumulative.input) &&
@@ -359,8 +389,11 @@ function applyLiveUsageToEntry(
   entry: TeamHubRoomAgentContextTelemetry,
   liveUsage: TeamHubUsageUpdatedEvent | undefined,
   agentWorking: boolean,
-): TeamHubRoomAgentContextTelemetry {
-  if (!liveUsage) return entry;
+): {
+  readonly entry: TeamHubRoomAgentContextTelemetry;
+  readonly liveOverlayApplied: boolean;
+} {
+  if (!liveUsage) return { entry, liveOverlayApplied: false };
   const liveCounts = liveUsage.last_usage;
   const input = Math.max(0, liveCounts.input);
   const cacheRead = Math.max(0, liveCounts.cache_read);
@@ -380,7 +413,7 @@ function applyLiveUsageToEntry(
       entry.context_window,
     )
   ) {
-    return entry;
+    return { entry, liveOverlayApplied: false };
   }
   const kvHitRatio = liveUsage.kv_hit_ratio ?? entry.last_usage?.kv_hit_ratio;
   const cumulativeKvHitRatio =
@@ -397,30 +430,33 @@ function applyLiveUsageToEntry(
       cumulativeKvHitRatio === entry.last_usage.cumulative_kv_hit_ratio &&
       kvDegradedReason === entry.last_usage.kv_degraded_reason
     ) {
-      return entry;
+      return { entry, liveOverlayApplied: false };
     }
     return {
-      ...entry,
-      last_usage: {
-        ...entry.last_usage,
-        ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
-        ...(cumulativeKvHitRatio !== undefined
-          ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
-          : {}),
-        ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+      entry: {
+        ...entry,
+        last_usage: {
+          ...entry.last_usage,
+          ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
+          ...(cumulativeKvHitRatio !== undefined
+            ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
+            : {}),
+          ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+        },
       },
+      liveOverlayApplied: false,
     };
   }
 
   if (!agentWorking && entry.availability === "stale_post_compaction") {
-    return entry;
+    return { entry, liveOverlayApplied: false };
   }
 
   if (
     contextUsedTokens === 0 ||
-    (!agentWorking && isLegacyAggregateLiveUsage(liveUsage))
+    isLegacyAggregateLiveUsage(liveUsage, entry.runtime_type)
   ) {
-    return entry;
+    return { entry, liveOverlayApplied: false };
   }
 
   const contextWindow = entry.context_window;
@@ -433,23 +469,26 @@ function applyLiveUsageToEntry(
     promptTotal > 0 ? (cacheRead / promptTotal) * 100 : undefined;
 
   return {
-    ...entry,
-    availability: "exact",
-    last_usage: {
-      input,
-      cache_read: cacheRead,
-      cache_write: cacheWrite,
-      output,
-      ...(reasoning > 0 ? { reasoning } : {}),
-      context_used_tokens: contextUsedTokens,
-      ...(occupancyPct !== undefined ? { occupancy_pct: occupancyPct } : {}),
-      ...(cacheHitPct !== undefined ? { cache_hit_pct: cacheHitPct } : {}),
-      ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
-      ...(cumulativeKvHitRatio !== undefined
-        ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
-        : {}),
-      ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+    entry: {
+      ...entry,
+      availability: "exact",
+      last_usage: {
+        input,
+        cache_read: cacheRead,
+        cache_write: cacheWrite,
+        output,
+        ...(reasoning > 0 ? { reasoning } : {}),
+        context_used_tokens: contextUsedTokens,
+        ...(occupancyPct !== undefined ? { occupancy_pct: occupancyPct } : {}),
+        ...(cacheHitPct !== undefined ? { cache_hit_pct: cacheHitPct } : {}),
+        ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
+        ...(cumulativeKvHitRatio !== undefined
+          ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
+          : {}),
+        ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+      },
     },
+    liveOverlayApplied: true,
   };
 }
 

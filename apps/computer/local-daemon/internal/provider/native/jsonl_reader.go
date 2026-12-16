@@ -88,3 +88,79 @@ func forEachBoundedJSONLLine(r io.Reader, maxLineBytes int, visit func(trimmed [
 		}
 	}
 }
+
+// forEachCompleteBoundedJSONLLine streams only newline-terminated lines from r,
+// returning the exact byte count consumed through the last '\n' and whether
+// non-whitespace trailing bytes without a '\n' were left unread at EOF.
+func forEachCompleteBoundedJSONLLine(
+	r io.Reader,
+	maxLineBytes int,
+	visit func(trimmed []byte) bool,
+) (consumed int64, hasTrailingPartial bool, err error) {
+	if maxLineBytes <= 0 {
+		maxLineBytes = maxBoundedJSONLLineBytes
+	}
+	reader := bufio.NewReaderSize(r, jsonlReadBufSize)
+	var pending []byte
+	var lineBytes int64
+	discardLine := false
+	sawNonSpaceDiscarded := false
+	for {
+		frag, readErr := reader.ReadSlice('\n')
+		lineBytes += int64(len(frag))
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			if !discardLine {
+				if len(pending)+len(frag) > maxLineBytes {
+					if len(bytes.TrimSpace(pending)) > 0 || len(bytes.TrimSpace(frag)) > 0 {
+						sawNonSpaceDiscarded = true
+					}
+					pending = nil
+					discardLine = true
+				} else {
+					pending = append(pending, frag...)
+				}
+			} else if !sawNonSpaceDiscarded && len(bytes.TrimSpace(frag)) > 0 {
+				sawNonSpaceDiscarded = true
+			}
+			continue
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return consumed, false, readErr
+		}
+		if errors.Is(readErr, io.EOF) {
+			if discardLine {
+				hasTrailingPartial = sawNonSpaceDiscarded || len(bytes.TrimSpace(frag)) > 0
+			} else {
+				hasTrailingPartial = len(bytes.TrimSpace(pending)) > 0 || len(bytes.TrimSpace(frag)) > 0
+			}
+			return consumed, hasTrailingPartial, nil
+		}
+		consumed += lineBytes
+		lineBytes = 0
+		if discardLine {
+			discardLine = false
+			sawNonSpaceDiscarded = false
+			pending = nil
+			continue
+		}
+		var line []byte
+		if len(pending) == 0 {
+			if len(frag) <= maxLineBytes {
+				line = frag
+			}
+		} else if len(pending)+len(frag) <= maxLineBytes {
+			pending = append(pending, frag...)
+			line = pending
+		}
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			if !visit(trimmed) {
+				return consumed, false, nil
+			}
+		}
+		if cap(pending) > jsonlReadBufSize {
+			pending = nil
+		} else {
+			pending = pending[:0]
+		}
+	}
+}

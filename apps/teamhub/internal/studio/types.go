@@ -94,6 +94,7 @@ type RunSignal struct {
 	CompactionCount       int64
 	TotalTokens           int64
 	LastContextUsedTokens int64
+	UsageRaw              []byte
 	StartedAt             *time.Time
 	FinishedAt            *time.Time
 	CreatedAt             time.Time

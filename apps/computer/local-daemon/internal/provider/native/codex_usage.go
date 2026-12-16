@@ -296,6 +296,7 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 		case record.Type == "compacted" || payload.Type == "context_compacted":
 			if belongs {
 				out.compactions++
+				out.last = nil
 			}
 		case record.Type == "event_msg" && payload.Type == "token_count" && payload.Info != nil:
 			if payload.Info.Model != "" {
@@ -321,7 +322,7 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 			case hasLast:
 				out.usage, out.hasUsage = last, true
 			}
-			if hasLast {
+			if hasLast && !last.zero() {
 				lastCopy := last
 				out.last = &lastCopy
 			}
@@ -346,15 +347,33 @@ func codexUsageTotal(raw json.RawMessage) (int64, bool) {
 	return total.Input + total.Output, ok
 }
 
-// advanceTotal records a thread's reported total and reports whether it
-// grew. Totals live with the process, which keeps a thread across turns.
+// resetTotal clears a thread's tracked usage total (for example after context
+// compaction) so post-compaction usage snapshots are never dropped as repeats.
+func (p *codexProcess) resetTotal(thread string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.responseTotals != nil {
+		delete(p.responseTotals, thread)
+	}
+}
+
+// advanceTotal records a thread's reported total and reports whether it changed
+// to a new positive value. Equal totals are duplicate repeats and ignored; a
+// positive decrease after compaction resets the baseline and still counts as a
+// new model response.
 func (p *codexProcess) advanceTotal(thread string, sum int64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.responseTotals == nil {
 		p.responseTotals = map[string]int64{}
 	}
-	if sum <= p.responseTotals[thread] {
+	if sum <= 0 {
+		if sum == 0 {
+			p.responseTotals[thread] = 0
+		}
+		return false
+	}
+	if sum == p.responseTotals[thread] {
 		return false
 	}
 	p.responseTotals[thread] = sum
@@ -404,6 +423,8 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 	op.mu.Unlock()
 	if streamedLast != nil && !streamedLast.zero() {
 		last = streamedLast
+	} else if last != nil && last.zero() {
+		last = nil
 	}
 	thread := op.proc.boundThread()
 	model := op.spec.Model
@@ -415,12 +436,12 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 		if rollout, ok := codexScanRolloutContext(ctx, op.proc.home, thread, op.startedAt, op.resumed); ok {
 			if rollout.hasUsage && !rollout.usage.zero() {
 				usage, compactions = &rollout.usage, rollout.compactions
-				if rollout.last != nil {
-					last = rollout.last
-				}
-				if model == "" {
-					model = rollout.model
-				}
+			}
+			if rollout.last != nil && !rollout.last.zero() {
+				last = rollout.last
+			}
+			if model == "" && rollout.model != "" {
+				model = rollout.model
 			}
 		}
 	}
@@ -431,7 +452,7 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 	if usage != nil && usage.receipt() != (TokenCount{}) {
 		out.Usage = map[string]TokenCount{model: usage.receipt()}
 	}
-	if last != nil {
+	if last != nil && last.receipt() != (TokenCount{}) {
 		out.LastUsage = map[string]TokenCount{model: last.receipt()}
 	}
 	count := compactions

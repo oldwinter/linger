@@ -36,39 +36,64 @@ func parseRunUsageMetrics(raw []byte) (compactions int64, totalTokens int64, las
 			if usage.CompactionCount != nil && *usage.CompactionCount > 0 {
 				compactions += *usage.CompactionCount
 			}
-			entryTotal := max(usage.Input, 0) + max(usage.CacheRead, 0) + max(usage.CacheWrite, 0) + max(usage.Output, 0)
-			totalTokens += entryTotal
-			var stepUsed int64
-			if usage.Last != nil {
-				stepUsed = max(usage.Last.Input, 0) + max(usage.Last.CacheRead, 0) + max(usage.Last.CacheWrite, 0) + max(usage.Last.Output, 0)
-			} else {
-				stepUsed = entryTotal
-			}
-			if stepUsed > lastContextUsedTokens {
-				lastContextUsedTokens = stepUsed
-			}
+			totalTokens += max(usage.Input, 0) + max(usage.CacheRead, 0) + max(usage.CacheWrite, 0) + max(usage.Output, 0)
 		}
+	}
+	// Never backfill cumulative RunTokenCounts into LastContextUsedTokens when
+	// explicit Last is absent; runtime-aware projection handles safe fallback.
+	selected := agentruntimestate.SelectRunContextUsage(raw, "antigravity", "")
+	if selected.Last != nil {
+		lastContextUsedTokens = max(selected.Last.Input, 0) +
+			max(selected.Last.CacheRead, 0) +
+			max(selected.Last.CacheWrite, 0) +
+			max(selected.Last.Output, 0)
 	}
 	return compactions, totalTokens, lastContextUsedTokens
 }
 
 func applyAgentContextTelemetry(
 	entry *httpapi.LiveStudioAgentEntry,
-	contextWindow int64,
+	profile AgentProfile,
 	agentRuns []RunSignal,
 ) {
-	if contextWindow <= 0 {
+	if profile.ContextWindow <= 0 {
 		return
 	}
-	cw := contextWindow
+	cw := profile.ContextWindow
 	entry.ContextWindow = &cw
-	var latestContextUsed int64
+	var latestCounts *agentruntimestate.RunTokenCounts
 	for _, run := range agentRuns {
-		if run.LastContextUsedTokens > 0 {
-			latestContextUsed = run.LastContextUsedTokens
+		if len(run.UsageRaw) > 0 {
+			selected := agentruntimestate.SelectRunContextUsage(run.UsageRaw, profile.LocalRuntimeType, profile.RuntimeModel)
+			if !selected.HasEntries {
+				continue
+			}
+			// Stop at the latest run that recorded usage: if its single-step
+			// Last is missing (e.g. ACP cumulative-only run) or over-window,
+			// degrade to nil rather than resurrecting an older run's occupancy.
+			if selected.Last != nil && !agentruntimestate.IsOverWindowContextUsage(*selected.Last, cw) {
+				latestCounts = selected.Last
+			}
 			break
 		}
+		if run.LastContextUsedTokens <= 0 && run.TotalTokens <= 0 {
+			continue
+		}
+		if run.LastContextUsedTokens > 0 {
+			candidate := agentruntimestate.RunTokenCounts{Input: run.LastContextUsedTokens}
+			if !agentruntimestate.IsOverWindowContextUsage(candidate, cw) {
+				latestCounts = &candidate
+			}
+		}
+		break
 	}
+	if latestCounts == nil {
+		return
+	}
+	latestContextUsed := max(latestCounts.Input, 0) +
+		max(latestCounts.CacheRead, 0) +
+		max(latestCounts.CacheWrite, 0) +
+		max(latestCounts.Output, 0)
 	if latestContextUsed <= 0 {
 		return
 	}

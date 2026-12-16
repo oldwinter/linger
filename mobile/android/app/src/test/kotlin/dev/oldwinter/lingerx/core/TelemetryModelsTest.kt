@@ -99,6 +99,7 @@ class TelemetryModelsTest {
         // Over-window legacy 13M / 1M payload must degrade cleanly to UNAVAILABLE instead of red 100%.
         val overWindowItem = RoomAgentContextTelemetryDto(
             agentActorId = "a_over",
+            runtimeType = "antigravity",
             availability = ContextAvailability.EXACT,
             contextWindow = 1_000_000L,
             lastUsage = RoomContextLastUsageDto(
@@ -117,7 +118,30 @@ class TelemetryModelsTest {
         assertNull(degraded.occupancyPct)
         assertFalse(degraded.showNumericPercentInComposer)
         assertEquals(ContextOccupancyTone.UNAVAILABLE, degraded.tone)
+        assertFalse(degraded.isByorUnavailable)
         assertTrue(ContextBarMapper.build(overWindowItem).bar.segments.isEmpty())
+
+        // External BYOR without session totals uses BYOR-specific unavailable copy;
+        // once session totals exist or on non-BYOR runtimes, generic unavailable copy is used.
+        val byorEmpty = ContextGaugeMapper.fromAgent(
+            RoomAgentContextTelemetryDto(
+                agentActorId = "a_byor_empty",
+                runtimeType = "gemini",
+                availability = ContextAvailability.UNAVAILABLE,
+            ),
+        )
+        assertTrue(byorEmpty.isByorUnavailable)
+
+        val byorWithSession = ContextGaugeMapper.fromAgent(
+            RoomAgentContextTelemetryDto(
+                agentActorId = "a_byor_session",
+                runtimeType = "gemini",
+                availability = ContextAvailability.UNAVAILABLE,
+                sessionUsage = RoomContextSessionUsageDto(totalTokens = 50_000L, runCount = 1),
+            ),
+        )
+        assertFalse(byorWithSession.isByorUnavailable)
+        assertFalse(unavailable.isByorUnavailable)
 
         // ContextBarMapper must not double-count reasoning (already included in output).
         val validBar = ContextBarMapper.build(

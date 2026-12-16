@@ -2,6 +2,7 @@ package native
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -44,6 +45,105 @@ func acpPromptUsageMatchesSingleStep(promptCount TokenCount, observedUsed int64,
 	return toolCalls == 0
 }
 
+func isAntigravityDefaultModelAlias(model string) bool {
+	trimmed := strings.TrimSpace(model)
+	return trimmed == "" || strings.EqualFold(trimmed, "default") || strings.EqualFold(trimmed, antigravityDefaultModel)
+}
+
+func normalizeAntigravityTranscriptModel(model string) string {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	if normalized == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(normalized, "/"); idx >= 0 && idx+1 < len(normalized) {
+		normalized = normalized[idx+1:]
+	}
+	normalized = strings.ReplaceAll(normalized, "_", "-")
+	normalized = strings.TrimPrefix(normalized, "model-")
+	return strings.TrimSpace(normalized)
+}
+
+func (t *antigravityTurn) resolveTranscriptPrimaryModel(model string) string {
+	if !isAntigravityDefaultModelAlias(model) {
+		return strings.TrimSpace(model)
+	}
+	if t != nil && t.proc != nil {
+		t.proc.mu.Lock()
+		applied := strings.TrimSpace(t.proc.appliedModel)
+		fallback := strings.TrimSpace(t.proc.defaultModel)
+		t.proc.mu.Unlock()
+		if !isAntigravityDefaultModelAlias(applied) {
+			return applied
+		}
+		if !isAntigravityDefaultModelAlias(fallback) {
+			return fallback
+		}
+	}
+	return ""
+}
+
+func filterAntigravityPrimarySteps(
+	steps []antigravityTranscriptStep,
+	lastCheckpointStepIndex int,
+	primaryModel string,
+) (allPrimary, postCompactionPrimary []antigravityTranscriptStep) {
+	if len(steps) == 0 {
+		return nil, nil
+	}
+	normalizedPrimary := normalizeAntigravityTranscriptModel(primaryModel)
+	if normalizedPrimary == "" {
+		// When the primary model ID is unknown (e.g. antigravity-default without
+		// a resolved session model), only trust transcript steps if they do not
+		// mix multiple distinct non-empty model IDs.
+		var seenModel string
+		for _, step := range steps {
+			m := normalizeAntigravityTranscriptModel(step.Model)
+			if m == "" {
+				continue
+			}
+			if seenModel == "" {
+				seenModel = m
+			} else if seenModel != m {
+				return nil, nil
+			}
+		}
+	}
+	for i, step := range steps {
+		stepNorm := normalizeAntigravityTranscriptModel(step.Model)
+		if normalizedPrimary != "" && stepNorm != "" && stepNorm != normalizedPrimary {
+			continue
+		}
+		allPrimary = append(allPrimary, step)
+		if i >= lastCheckpointStepIndex {
+			postCompactionPrimary = append(postCompactionPrimary, step)
+		}
+	}
+	return allPrimary, postCompactionPrimary
+}
+
+// recordSupersededPromptBillingUsage records cumulative billing totals from a
+// superseded prompt generation without mutating active generation occupancy,
+// transcript cursor, or request clock state.
+func recordSupersededPromptBillingUsage(model string, raw json.RawMessage, total map[string]TokenCount) (bool, bool) {
+	var result struct {
+		Usage *antigravityTokens `json:"usage"`
+	}
+	_ = json.Unmarshal(raw, &result)
+	if result.Usage == nil {
+		return false, false
+	}
+	count := result.Usage.count()
+	prev := total[model]
+	total[model] = TokenCount{
+		Input:      prev.Input + count.Input,
+		Output:     prev.Output + count.Output,
+		CacheRead:  prev.CacheRead + count.CacheRead,
+		CacheWrite: prev.CacheWrite + count.CacheWrite,
+		Reasoning:  prev.Reasoning + count.Reasoning,
+	}
+	return true, result.Usage.nonzero()
+}
+
 func (t *antigravityTurn) recordPromptUsage(
 	model string,
 	raw json.RawMessage,
@@ -69,37 +169,58 @@ func (t *antigravityTurn) recordPromptUsage(
 		Reasoning:  prev.Reasoning + count.Reasoning,
 	}
 
-	var steps []antigravityTranscriptStep
-	if stepTranscriptOffset != nil && appDataDir != "" && sessionID != "" {
-		scan, nextOffset := scanAntigravityTurnTranscript(appDataDir, sessionID, *stepTranscriptOffset)
-		if nextOffset > *stepTranscriptOffset {
-			*stepTranscriptOffset = nextOffset
-		}
-		steps = scan.Steps
+	var scan antigravityTurnTranscriptScan
+	if stepTranscriptOffset != nil && *stepTranscriptOffset >= 0 && appDataDir != "" && sessionID != "" {
+		var nextOffset int64
+		scan, nextOffset = scanAntigravityTurnTranscript(appDataDir, sessionID, *stepTranscriptOffset)
+		*stepTranscriptOffset = nextOffset
 	}
+	primaryModel := t.resolveTranscriptPrimaryModel(model)
+	allPrimarySteps, postCompactionPrimarySteps := filterAntigravityPrimarySteps(
+		scan.Steps,
+		scan.LastCheckpointStepIndex,
+		primaryModel,
+	)
 
 	t.mu.Lock()
 	var observedUsed int64
 	if t.promptUsedTokens != nil && *t.promptUsedTokens > 0 {
 		observedUsed = *t.promptUsedTokens
 	}
+	observedUsedAt := t.promptUsedObservedAt
 	contextSize := t.latestContextSize
 	toolCalls := t.promptToolCalls
 	firstItemAt := t.promptFirstItemAt
 	t.mu.Unlock()
 
+	if scan.Checkpoints > 0 && !scan.LastCheckpointAt.IsZero() && !observedUsedAt.IsZero() &&
+		scan.LastCheckpointAt.Sub(observedUsedAt) > time.Second {
+		observedUsed = 0
+	}
+
+	emitSteps := allPrimarySteps
+	if scan.Checkpoints > 0 && len(postCompactionPrimarySteps) == 0 {
+		// Compaction occurred in this turn and no complete post-compaction
+		// primary-model step was recorded yet; never fall back to pre-compaction steps.
+		emitSteps = nil
+	}
+
 	now := time.Now()
 	switch {
-	case len(steps) > 1:
+	case len(emitSteps) > 1:
 		// Multi-step turn with exact per-step PLANNER_RESPONSE records: keep
 		// PromptResponse.usage in total for billing, and emit each individual
 		// LLM request so LastUsage, RunTimeline, and system telemetry reflect
 		// single-step context occupancy rather than the turn-cumulative sum.
-		last[model] = steps[len(steps)-1].Usage
+		finalStep := emitSteps[len(emitSteps)-1]
+		if scan.Checkpoints > 0 && len(postCompactionPrimarySteps) > 0 {
+			finalStep = postCompactionPrimarySteps[len(postCompactionPrimarySteps)-1]
+		}
+		last[model] = finalStep.Usage
 		prevObserved := firstItemAt
-		for i, step := range steps {
+		for i, step := range emitSteps {
 			observedAt := now
-			if i < len(steps)-1 && !step.CreatedAt.IsZero() && !step.CreatedAt.After(now) {
+			if i < len(emitSteps)-1 && !step.CreatedAt.IsZero() && !step.CreatedAt.After(now) {
 				observedAt = step.CreatedAt
 				if !prevObserved.IsZero() && observedAt.Before(prevObserved) {
 					observedAt = prevObserved
@@ -111,20 +232,20 @@ func (t *antigravityTurn) recordPromptUsage(
 			response := t.requests.respond(ModelResponse{Model: model, Usage: step.Usage}, observedAt)
 			t.emit(Event{Kind: EventModelResponse, ObservedAt: observedAt, Response: &response})
 		}
-	case len(steps) == 1:
-		stepCount := steps[0].Usage
+	case len(emitSteps) == 1:
+		stepCount := emitSteps[0].Usage
 		stepPrompt := tokenCountPrompt(stepCount)
 		rpcPrompt := tokenCountPrompt(count)
 		chosen := stepCount
-		if rpcPrompt <= stepPrompt+max(stepPrompt/5, 2048) && !tokenCountExceedsContextWindow(count, contextSize) {
-			// Single-step turn without subagent inflation: prefer ACP's count
-			// so thoughtTokens and cachedWriteTokens are preserved.
+		if scan.Checkpoints == 0 && rpcPrompt <= stepPrompt+max(stepPrompt/5, 2048) && !tokenCountExceedsContextWindow(count, contextSize) {
+			// Single-step turn without subagent inflation or compaction: prefer
+			// ACP's count so thoughtTokens and cachedWriteTokens are preserved.
 			chosen = count
 		}
 		last[model] = chosen
 		response := t.requests.respond(ModelResponse{Model: model, Usage: chosen}, now)
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
-	case acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
+	case scan.Checkpoints == 0 && acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
 		last[model] = count
 		response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
@@ -134,14 +255,11 @@ func (t *antigravityTurn) recordPromptUsage(
 		response := t.requests.respond(ModelResponse{Model: model, Usage: usedCount}, now)
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	default:
-		// Multi-step cumulative PromptResponse.usage without per-step transcript
-		// data or a usable usage_update.used count: omit LastUsage so cumulative
-		// turn tokens are never mistaken for current context window occupancy.
+		// Multi-step cumulative PromptResponse.usage (or post-compaction turn)
+		// without per-step transcript data or a usable usage_update.used count:
+		// keep count in Outcome.Usage for totals only, omit LastUsage, and never
+		// emit a cumulative EventModelResponse.
 		delete(last, model)
-		if !tokenCountExceedsContextWindow(count, contextSize) {
-			response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
-			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
-		}
 	}
 	return result.StopReason, true, result.Usage.nonzero()
 }

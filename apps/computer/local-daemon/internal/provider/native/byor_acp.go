@@ -781,6 +781,7 @@ type byorACPTurn struct {
 	transcript              acpTranscriptBuffer
 	requests                *modelRequestClock
 	activeModel             string
+	prompting               bool
 	discoveredContextWindow int
 	latestUsedTokens        *int64
 	toolCallCount           int
@@ -874,6 +875,32 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	update := envelope.Update
 	rawSize := envelope.Update.Size
 	observed := time.Now()
+	if update.SessionUpdate == "usage_update" {
+		size, hasSize := parseAntigravityContextWindow(rawSize)
+		t.mu.Lock()
+		if hasSize && size > 0 {
+			t.discoveredContextWindow = size
+			if t.activeModel != "" {
+				RecordBYORContextWindow(t.spec.Kind, t.activeModel, size)
+			}
+		}
+		if t.prompting && update.Used != nil {
+			if *update.Used > 0 {
+				used := *update.Used
+				t.latestUsedTokens = &used
+			} else {
+				t.latestUsedTokens = nil
+			}
+		}
+		t.mu.Unlock()
+		return
+	}
+	t.mu.Lock()
+	prompting := t.prompting
+	t.mu.Unlock()
+	if !prompting {
+		return
+	}
 	switch update.SessionUpdate {
 	case "agent_message_chunk":
 		text := acpContentText(update.Content, "user")
@@ -929,20 +956,6 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.emitToolResult(update, observed)
 	case "tool_call_update":
 		t.emitToolResult(update, observed)
-	case "usage_update":
-		size, hasSize := parseAntigravityContextWindow(rawSize)
-		t.mu.Lock()
-		if hasSize && size > 0 {
-			t.discoveredContextWindow = size
-			if t.activeModel != "" {
-				RecordBYORContextWindow(t.spec.Kind, t.activeModel, size)
-			}
-		}
-		if update.Used != nil && *update.Used > 0 {
-			used := *update.Used
-			t.latestUsedTokens = &used
-		}
-		t.mu.Unlock()
 	}
 }
 
@@ -1085,6 +1098,15 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	t.emit(Event{Kind: EventStatus, SentAt: time.Now(), SessionID: session.SessionID, TurnID: turnID})
 
 	effectivePrompt := byorComposePrompt(prompt, t.runSpec, resumed)
+	t.mu.Lock()
+	t.prompting = true
+	t.toolCallCount = 0
+	t.latestUsedTokens = nil
+	t.output.Reset()
+	t.textID = ""
+	t.sawActivity = false
+	clear(t.tools)
+	t.mu.Unlock()
 	if t.requests != nil {
 		t.requests.begin("", time.Now())
 	}
@@ -1093,6 +1115,9 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		"prompt":    []any{map[string]any{"type": "text", "text": effectivePrompt}},
 	})
 	if err != nil {
+		t.mu.Lock()
+		t.prompting = false
+		t.mu.Unlock()
 		if errors.Is(err, context.Canceled) {
 			return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn was cancelled"}
 		}
@@ -1110,6 +1135,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	_ = json.Unmarshal(rawPrompt, &promptRes)
 
 	t.mu.Lock()
+	t.prompting = false
 	output := t.output.String()
 	latestUsed := t.latestUsedTokens
 	discoveredSize := t.discoveredContextWindow

@@ -452,6 +452,8 @@ fun RoomContextBreakdownContent(
                         )
                     gauge.availability == ContextAvailability.STALE_POST_COMPACTION ->
                         stringResource(R.string.telemetry_context_headline_stale)
+                    gauge.isByorUnavailable ->
+                        stringResource(R.string.telemetry_context_headline_unavailable_byor)
                     else ->
                         stringResource(R.string.telemetry_context_headline_unavailable)
                 }
@@ -491,7 +493,13 @@ fun RoomContextBreakdownContent(
         // Honest hint when unavailable or stale post-compaction
         if (gauge.availability == ContextAvailability.UNAVAILABLE) {
             Text(
-                text = stringResource(R.string.telemetry_context_unavailable_hint),
+                text = stringResource(
+                    if (gauge.isByorUnavailable) {
+                        R.string.telemetry_context_unavailable_hint_byor
+                    } else {
+                        R.string.telemetry_context_unavailable_hint
+                    },
+                ),
                 style = TownTheme.typography.meta,
                 color = colors.inkMuted,
             )

@@ -201,6 +201,27 @@ func (t *Tracker) RecordModelResponse(
 	gatewayMs float64,
 	contextWindow uint64,
 ) {
+	t.RecordModelResponseWithContextUsage(
+		id, client, modelID, modelName,
+		startedAt, firstItemAt, completedAt,
+		promptTokens, cachedTokens, outputTokens,
+		promptTokens, outputTokens,
+		gatewayMs, contextWindow,
+	)
+}
+
+// RecordModelResponseWithContextUsage records a completed model request where
+// cumulative billing/throughput totals (promptTokens, outputTokens) differ from
+// the final single-step context occupancy footprint (contextPromptTokens,
+// contextOutputTokens).
+func (t *Tracker) RecordModelResponseWithContextUsage(
+	id, client, modelID, modelName string,
+	startedAt, firstItemAt, completedAt time.Time,
+	promptTokens, cachedTokens, outputTokens int64,
+	contextPromptTokens, contextOutputTokens int64,
+	gatewayMs float64,
+	contextWindow uint64,
+) {
 	if t == nil {
 		return
 	}
@@ -226,6 +247,8 @@ func (t *Tracker) RecordModelResponse(
 	inTok := uint64(max(promptTokens, 0))
 	cacheTok := min(uint64(max(cachedTokens, 0)), inTok)
 	outTok := uint64(max(outputTokens, 0))
+	ctxInTok := uint64(max(contextPromptTokens, 0))
+	ctxOutTok := uint64(max(contextOutputTokens, 0))
 
 	totalMs := float64(max(completedAt.Sub(startedAt).Milliseconds(), 0))
 	var ttftMs *float64
@@ -245,11 +268,11 @@ func (t *Tracker) RecordModelResponse(
 		decodeTokS = &rate
 	}
 	var ctxPct *float64
-	if contextWindow > 0 && (inTok+outTok) > 0 {
+	if contextWindow > 0 && (ctxInTok+ctxOutTok) > 0 {
 		promptLimit := contextWindow + max(contextWindow/20, 4096)
 		totalLimit := contextWindow + max(contextWindow/5, 16384)
-		if inTok <= promptLimit && (inTok+outTok) <= totalLimit {
-			pct := round1(clampFloat((float64(inTok+outTok)/float64(contextWindow))*100, 0, 100))
+		if ctxInTok <= promptLimit && (ctxInTok+ctxOutTok) <= totalLimit {
+			pct := round1(clampFloat((float64(ctxInTok+ctxOutTok)/float64(contextWindow))*100, 0, 100))
 			ctxPct = &pct
 		}
 	}

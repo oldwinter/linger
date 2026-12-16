@@ -85,6 +85,7 @@ type AntigravityModelAnswer struct {
 	CacheWrite        int64
 	Output            int64
 	Reasoning         int64
+	LastUsage         *TokenCount
 	SessionRetained   bool
 	SessionInstanceID string
 }
@@ -400,6 +401,10 @@ func (s *antigravityModelSession) runTurn(ctx context.Context, call AntigravityM
 
 	deltaUsage := antigravitySessionTurnUsage(finalResult, s.prevUsage, stepUsage)
 	answer = antigravityAnswerFromUsage(s.model, deltaUsage)
+	if turnStream.stepUsageCount > 1 && turnStream.lastStepUsage.nonzero() {
+		lastCount := turnStream.lastStepUsage.count()
+		answer.LastUsage = &lastCount
+	}
 	totalInput = deltaUsage.totalInputTokens()
 
 	if s.proc.stderr.sawAuthPrompt() {

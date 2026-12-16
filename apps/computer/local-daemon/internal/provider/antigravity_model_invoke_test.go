@@ -718,6 +718,7 @@ func TestAttachNativeModelInvokeOutcomeUnifiedAndFailureUsage(t *testing.T) {
 				Reasoning:  20,
 			},
 		},
+		nil,
 	)
 	wantCompleted := ModelInvokeUsage{
 		InputTokens:           103000,
@@ -729,6 +730,48 @@ func TestAttachNativeModelInvokeOutcomeUnifiedAndFailureUsage(t *testing.T) {
 	if completed.Model != "gemini-2.5-pro" || completed.Usage == nil || *completed.Usage != wantCompleted {
 		t.Fatalf("completed = %+v (usage=%+v), want usage=%+v", completed, completed.Usage, wantCompleted)
 	}
+	if completed.LastUsage != nil {
+		t.Fatalf("expected nil LastUsage when native LastUsage omitted, got %+v", completed.LastUsage)
+	}
+
+	multiStep := attachNativeModelInvokeOutcome(
+		ModelInvokeResult{Outcome: ModelInvokeCompleted},
+		"gemini-4-neon",
+		map[string]native.TokenCount{
+			"gemini-4-neon": {
+				Input:     12_000,
+				CacheRead: 10_400,
+				Output:    700,
+				Reasoning: 150,
+			},
+		},
+		map[string]native.TokenCount{
+			"gemini-4-neon": {
+				Input:     2_000,
+				CacheRead: 10_400,
+				Output:    300,
+				Reasoning: 50,
+			},
+		},
+	)
+	wantTotal := ModelInvokeUsage{
+		InputTokens:       22_400,
+		CachedInputTokens: 10_400,
+		OutputTokens:      700,
+		ReasoningTokens:   150,
+	}
+	wantLast := ModelInvokeUsage{
+		InputTokens:       12_400,
+		CachedInputTokens: 10_400,
+		OutputTokens:      300,
+		ReasoningTokens:   50,
+	}
+	if multiStep.Usage == nil || *multiStep.Usage != wantTotal {
+		t.Fatalf("multiStep.Usage = %+v, want %+v", multiStep.Usage, wantTotal)
+	}
+	if multiStep.LastUsage == nil || *multiStep.LastUsage != wantLast {
+		t.Fatalf("multiStep.LastUsage = %+v, want %+v", multiStep.LastUsage, wantLast)
+	}
 
 	failed := attachNativeModelInvokeOutcome(
 		ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "aborted after partial"},
@@ -736,6 +779,7 @@ func TestAttachNativeModelInvokeOutcomeUnifiedAndFailureUsage(t *testing.T) {
 		map[string]native.TokenCount{
 			"anthropic/claude-sonnet-4": {Input: 40, CacheRead: 10, CacheWrite: 5, Output: 12, Reasoning: 4},
 		},
+		nil,
 	)
 	wantFailed := ModelInvokeUsage{
 		InputTokens:           55,
@@ -752,8 +796,9 @@ func TestAttachNativeModelInvokeOutcomeUnifiedAndFailureUsage(t *testing.T) {
 		ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "no usage"},
 		"anthropic/claude-sonnet-4",
 		map[string]native.TokenCount{"anthropic/claude-sonnet-4": {}},
+		map[string]native.TokenCount{"anthropic/claude-sonnet-4": {}},
 	)
-	if zeroFailed.Usage != nil || zeroFailed.Model != "anthropic/claude-sonnet-4" {
-		t.Fatalf("zeroFailed = %+v, want nil usage with preserved model", zeroFailed)
+	if zeroFailed.Usage != nil || zeroFailed.LastUsage != nil || zeroFailed.Model != "anthropic/claude-sonnet-4" {
+		t.Fatalf("zeroFailed = %+v, want nil usage and lastUsage with preserved model", zeroFailed)
 	}
 }

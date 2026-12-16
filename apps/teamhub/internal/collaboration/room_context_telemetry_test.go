@@ -262,6 +262,75 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 	})
 }
 
+func TestRoomContextTelemetryPairsUsageUpdatedToSelectedRunWhenNewRunHasEmptyOpArray(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	db := &roomContextTelemetryFakeDB{
+		rooms: map[string]store.Room{
+			"room_agy": {ID: "room_agy", TenantID: "tenant_1"},
+		},
+		baseRowsByRoom: map[string][][]any{
+			"room_agy": {
+				{
+					"actor_agy",
+					"Ratchet",
+					"antigravity",
+					"gemini-4-neon",
+					[]byte(`[{"type":"antigravity","models":[{"id":"gemini-4-neon","context_window":1000000,"link":"subscription"}]}]`),
+					[]byte(`{}`),
+					"ctx_agy",
+					true,
+					pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
+					[]byte(`{}`),
+					pgtype.Timestamptz{Time: now, Valid: true},
+				},
+			},
+		},
+		usageRows: [][]any{
+			{
+				"ctx_agy",
+				"run_a_legacy",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":40000,"cache_read":760000,"cache_write":0,"output":4000,"last":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}]}`),
+				[]byte(nil),
+				pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			},
+			{
+				"ctx_agy",
+				"run_b_starting",
+				"running",
+				[]byte(`{"op_2":[]}`),
+				[]byte(nil),
+				pgtype.Timestamptz{Time: now, Valid: true},
+				pgtype.Timestamptz{},
+				pgtype.Timestamptz{Time: now, Valid: true},
+			},
+		},
+		kvEventRows: [][]any{
+			{
+				"run_a_legacy",
+				[]byte(`{"type":"usage.updated","model":"gemini-4-neon","request_count":1,"tool_count":6,"last_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000},"cumulative_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}`),
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.RoomContextTelemetry(t.Context(), "acc_1", "room_agy", "")
+	if err != nil {
+		t.Fatalf("RoomContextTelemetry returned error: %v", err)
+	}
+	if len(got.Items) != 1 {
+		t.Fatalf("len(Items) = %d, want 1", len(got.Items))
+	}
+	item := got.Items[0]
+	if item.Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable || item.LastUsage != nil {
+		t.Fatalf("expected Run A dirty cumulative to stay unavailable when Run B wrote empty op array, got availability=%q last=%+v", item.Availability, item.LastUsage)
+	}
+}
+
 func TestTenantUsageSummaryPassesTenantIsolationAndFilters(t *testing.T) {
 	t.Parallel()
 

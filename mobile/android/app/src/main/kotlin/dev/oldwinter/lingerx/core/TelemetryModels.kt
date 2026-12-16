@@ -462,6 +462,7 @@ data class ContextGaugePresentation(
     val isLocal: Boolean,
     val instructionTier: String,
     val compactionCount: Long,
+    val isByorUnavailable: Boolean = false,
 )
 
 object TelemetryFormat {
@@ -539,6 +540,16 @@ object ContextGaugeMapper {
     const val WARN_THRESHOLD_PCT: Double = 65.0
     const val BAD_THRESHOLD_PCT: Double = 85.0
     const val COMPACTION_NEAR_RATIO: Double = 0.90
+
+    private val BYOR_RUNTIMES = setOf("gemini", "cursor", "opencode", "hermes")
+
+    fun isByorUnavailable(item: RoomAgentContextTelemetryDto?): Boolean {
+        if (item == null) return false
+        val runtime = item.runtimeType?.trim()?.lowercase(Locale.US) ?: return false
+        if (runtime !in BYOR_RUNTIMES) return false
+        val session = item.sessionUsage
+        return session == null || (session.totalTokens <= 0L && session.runCount <= 0)
+    }
 
     fun isOverWindowContextUsage(
         usage: RoomContextLastUsageDto?,
@@ -645,6 +656,7 @@ object ContextGaugeMapper {
             isLocal = item.isLocal,
             instructionTier = item.instructionTier.ifBlank { "full" },
             compactionCount = max(0L, item.compactionCount),
+            isByorUnavailable = effectiveAvailability == ContextAvailability.UNAVAILABLE && isByorUnavailable(item),
         )
     }
 }

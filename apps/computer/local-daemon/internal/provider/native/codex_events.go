@@ -429,13 +429,20 @@ func (op *codexOperation) item(method string, item *codexItem) {
 	case "contextCompaction":
 		event := Event{Kind: EventCompaction}
 		if !started {
-			op.mu.Lock()
-			op.compactions++
-			op.mu.Unlock()
+			status := codexStatus(item.Status)
 			event.Status = "succeeded"
-			switch status := codexStatus(item.Status); status {
+			switch status {
 			case "failed", "canceled", "declined":
 				event.Status = status
+			}
+			op.mu.Lock()
+			op.compactions++
+			if event.Status == "succeeded" {
+				op.streamedLastUsage = nil
+			}
+			op.mu.Unlock()
+			if event.Status == "succeeded" && op.proc != nil {
+				op.proc.resetTotal(op.proc.boundThread())
 			}
 		}
 		op.emit(event)

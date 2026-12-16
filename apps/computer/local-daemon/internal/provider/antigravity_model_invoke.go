@@ -196,7 +196,7 @@ func invokeAntigravityModel(
 	default:
 		result = ModelInvokeResult{Outcome: ModelInvokeCompleted, Text: answer.Output}
 	}
-	return attachNativeModelInvokeOutcome(result, reportedModel, answer.Usage)
+	return attachNativeModelInvokeOutcome(result, reportedModel, answer.Usage, answer.LastUsage)
 }
 
 func (m ModelInvoker) antigravitySessionInvoke(
@@ -261,6 +261,7 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		OutputTokens:          answerOut,
 		ReasoningTokens:       min(max(answer.Reasoning, 0), answerOut),
 	}
+	answerLastUsage := nonZeroModelInvokeUsage(modelInvokeUsageFromTokenCount(answer.LastUsage))
 	switch {
 	case errors.Is(err, native.ErrModelSessionMismatch):
 		return ModelInvokeResult{
@@ -272,11 +273,12 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		return ModelInvokeResult{}, false
 	case errors.Is(err, native.ErrAntigravityModelOutputLimit):
 		return ModelInvokeResult{
-			Outcome: ModelInvokeOutputLimited,
-			Reason:  "Model reply exceeded its output limit",
-			Text:    answer.Text,
-			Model:   model,
-			Usage:   nonZeroModelInvokeUsage(answerUsage),
+			Outcome:   ModelInvokeOutputLimited,
+			Reason:    "Model reply exceeded its output limit",
+			Text:      answer.Text,
+			Model:     model,
+			Usage:     nonZeroModelInvokeUsage(answerUsage),
+			LastUsage: answerLastUsage,
 		}, true
 	case err != nil:
 		result := classifyAntigravityModelSessionFailure(ctx, invokeCtx, err)
@@ -285,20 +287,23 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		}
 		result.Model = model
 		result.Usage = nonZeroModelInvokeUsage(answerUsage)
+		result.LastUsage = answerLastUsage
 		return result, true
 	case len(answer.Text) > ModelInvokeMaxTextBytes:
 		return ModelInvokeResult{
-			Outcome: ModelInvokeOutputLimited,
-			Reason:  "Antigravity background reply exceeds 1 MiB",
-			Model:   model,
-			Usage:   nonZeroModelInvokeUsage(answerUsage),
+			Outcome:   ModelInvokeOutputLimited,
+			Reason:    "Antigravity background reply exceeds 1 MiB",
+			Model:     model,
+			Usage:     nonZeroModelInvokeUsage(answerUsage),
+			LastUsage: answerLastUsage,
 		}, true
 	case strings.TrimSpace(answer.Text) == "":
 		return ModelInvokeResult{
-			Outcome: ModelInvokeFailed,
-			Reason:  "Runtime exited without a reply",
-			Model:   model,
-			Usage:   nonZeroModelInvokeUsage(answerUsage),
+			Outcome:   ModelInvokeFailed,
+			Reason:    "Runtime exited without a reply",
+			Model:     model,
+			Usage:     nonZeroModelInvokeUsage(answerUsage),
+			LastUsage: answerLastUsage,
 		}, true
 	}
 	return ModelInvokeResult{
@@ -306,6 +311,7 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		Text:              answer.Text,
 		Model:             model,
 		Usage:             nonZeroModelInvokeUsage(answerUsage),
+		LastUsage:         answerLastUsage,
 		StatefulSession:   answer.SessionRetained,
 		SessionInstanceID: answer.SessionInstanceID,
 	}, true

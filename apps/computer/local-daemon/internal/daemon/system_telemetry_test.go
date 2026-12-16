@@ -295,3 +295,74 @@ func TestTelemetryTrackerOmitsContextUsedPctForOverWindowAggregate(t *testing.T)
 		t.Fatalf("over-window aggregate ContextUsedPct = %v, want nil", summary.Requests[1].ContextUsedPct)
 	}
 }
+
+func TestRunModelInvokeUsesLastUsageForContextOccupancyPct(t *testing.T) {
+	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(40_000) })
+	d := &Daemon{
+		computerID:       "comp-1",
+		telemetryTracker: tracker,
+		modelInvokes:     map[string]*modelInvoke{},
+		runtimeDiagnostics: json.RawMessage(`[
+			{"type":"antigravity","status":"ready","models":[
+				{"id":"gemini-4-neon","label":"Gemini 4 Neon","context_window":100000}
+			]}
+		]`),
+		modelInvoker: &stubModelInvoker{
+			result: provider.ModelInvokeResult{
+				Outcome: provider.ModelInvokeCompleted,
+				Model:   "gemini-4-neon",
+				Text:    "done",
+				// Multi-step cumulative billing total = 23,100 (22,400 prompt + 700 output).
+				Usage: &provider.ModelInvokeUsage{
+					InputTokens:       22_400,
+					CachedInputTokens: 10_400,
+					OutputTokens:      700,
+					ReasoningTokens:   150,
+				},
+				// Final single-step context footprint = 12,700 (12,400 prompt + 300 output).
+				LastUsage: &provider.ModelInvokeUsage{
+					InputTokens:       12_400,
+					CachedInputTokens: 10_400,
+					OutputTokens:      300,
+					ReasoningTokens:   50,
+				},
+			},
+		},
+	}
+
+	stream := &telemetryTestStream{}
+	ctx, cancel := context.WithCancel(context.Background())
+	entry := &modelInvoke{id: "inv-agy-multistep", cancel: cancel}
+	d.modelInvokes[entry.id] = entry
+
+	d.runModelInvoke(ctx, stream, protocol.Command{
+		CommandID:       "cmd-agy-1",
+		RunnerID:        "comp-1",
+		RuntimeType:     "antigravity",
+		ProtocolVersion: protocol.Version,
+	}, modelInvokeRequest{
+		InvokeID:        "inv-agy-multistep",
+		Model:           "gemini-4-neon",
+		Mode:            provider.ModelInvokeText,
+		ReasoningEffort: "low",
+		Input:           "hello",
+		TimeoutMS:       5000,
+	}, entry, time.UnixMilli(39_000))
+
+	summary := tracker.Summary()
+	if len(summary.Requests) != 1 {
+		t.Fatalf("requests len = %d, want 1", len(summary.Requests))
+	}
+	req := summary.Requests[0]
+	// ContextUsedPct must reflect final step 12,700 / 100,000 = 12.7%, NOT cumulative 23.1%.
+	if req.ContextUsedPct == nil || *req.ContextUsedPct != 12.7 {
+		t.Fatalf("ContextUsedPct = %v, want 12.7 (must use LastUsage 12,700, not cumulative 23,100)", req.ContextUsedPct)
+	}
+	// Cumulative totals stay preserved for session totals and billing.
+	if summary.TotalTokensSession != 23_100 {
+		t.Fatalf("TotalTokensSession = %d, want 23100", summary.TotalTokensSession)
+	}
+	if req.PromptTokens != 22_400 || req.DecodedTokens != 700 {
+		t.Fatalf("req prompt/decoded = (%d, %d), want (22400, 700)", req.PromptTokens, req.DecodedTokens)
+	}
+}

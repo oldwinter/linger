@@ -8,8 +8,10 @@
     <string name="telemetry_context_open_inspector">打开房间检视器</string>
     <string name="telemetry_context_headline_exact">%1$s / %2$s · %3$s</string>
     <string name="telemetry_context_headline_stale">已压缩 · 等待下一轮更新</string>
-    <string name="telemetry_context_headline_unavailable">不可用（BYOR）</string>
-    <string name="telemetry_context_unavailable_hint">该运行时未上报上下文窗口 token 占用。</string>
+    <string name="telemetry_context_headline_unavailable">当前上下文占用暂不可用</string>
+    <string name="telemetry_context_headline_unavailable_byor">不可用（BYOR）</string>
+    <string name="telemetry_context_unavailable_hint">最近一轮未采集到单步上下文占用，会话累计用量仍准确记录。</string>
+    <string name="telemetry_context_unavailable_hint_byor">此外部 BYOR 运行时未上报上下文窗口 token 占用。</string>
     <string name="telemetry_context_stale_hint">上下文刚刚完成压缩，下一次回复后将更新精确占用。</string>
     <string name="telemetry_context_compaction_marker">压缩阈值 %1$s</string>
     <string name="telemetry_context_seg_cache_read">缓存命中</string>
