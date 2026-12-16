@@ -35,6 +35,7 @@ export type ArtifactContentRendererLoaderProps = Omit<
   onRequestLintFix?: ReadOnlyBlockNoteDocumentProps["onRequestLintFix"];
   pageResource?: string;
   presentation?: ReadOnlyMarkdownPresentation;
+  resolveLink?: ReadOnlyBlockNoteDocumentProps["resolveLink"];
   sourceSizeBytes?: number;
 };
 
@@ -53,6 +54,7 @@ export function ArtifactContentRendererLoader({
         onRequestLintFix={props.onRequestLintFix}
         pageResource={props.pageResource}
         presentation={props.presentation}
+        resolveLink={props.resolveLink}
       />
     );
   }

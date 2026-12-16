@@ -7,11 +7,12 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Icon } from "@/components/ui/icon";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { documentFileName } from "@/features/library/document-display-name";
 import { wikiPagePath } from "@/features/wiki/wiki-display-state";
+import { resolveWikiPageReference } from "@/features/wiki/wiki-document-links";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubDocument,
@@ -78,6 +79,19 @@ export function DocumentVersionPreview({
   const versionId = document.current_version?.id;
   const previewFilename =
     preview?.version.filename ?? documentFileName(document);
+  const wikiPage = Array.isArray(document.from)
+    ? document.from.find((source) => source.binding_kind === "wiki_page")
+    : undefined;
+  const pageKey = wikiPage?.page_key;
+  // Keep page references intact for useWikiDocumentLinks before the file
+  // preview can rewrite them as assets or drop links to sibling directories.
+  const resolveLink = useCallback(
+    (reference: string) =>
+      pageKey && resolveWikiPageReference(reference, pageKey)
+        ? reference
+        : undefined,
+    [pageKey],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -269,24 +283,17 @@ export function DocumentVersionPreview({
           onError={setError}
           onRequestLintFix={onRequestLintFix}
           pageResource={
-            pageResource ??
-            (isKnowledgeDocument(document) ? wikiPagePath(document) : undefined)
+            pageResource ?? (wikiPage ? wikiPagePath(document) : undefined)
           }
           previewUrl={preview.previewUrl}
-          presentation={isKnowledgeDocument(document) ? "knowledge" : "default"}
+          presentation={wikiPage ? "knowledge" : "default"}
+          resolveLink={wikiPage ? resolveLink : undefined}
           sourceSizeBytes={preview.sourceSizeBytes ?? preview.blob?.size}
           readingPosition={preview.readingPosition}
           textContent={preview.textContent}
         />
       </ArtifactReadingViewport>
     </div>
-  );
-}
-
-function isKnowledgeDocument(document: TeamHubDocument) {
-  return (
-    Array.isArray(document.from) &&
-    document.from.some((source) => source.binding_kind === "wiki_page")
   );
 }
 

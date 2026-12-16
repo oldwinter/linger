@@ -397,8 +397,7 @@ describe("Room drafts", () => {
 
 describe("roomsWithDrafts", () => {
   beforeEach(() => {
-    Object.defineProperty(window, "localStorage", {
-      configurable: true,
+    defineGlobalProperty(window, "localStorage", {
       value: createTestStorage(),
     });
   });

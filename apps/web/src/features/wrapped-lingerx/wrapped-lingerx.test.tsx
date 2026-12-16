@@ -22,6 +22,7 @@ import { anotherMeQueryKey } from "@/features/rooms/bootstrap-queries";
 import { RoomShell } from "@/features/rooms/room-shell";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { AboutWrappedButton } from "./about-wrapped-button";
 import { WrappedBanner } from "./wrapped-banner-slot";
@@ -496,8 +497,7 @@ function createMemoryStorage(): Storage {
 
 describe("WrappedLingerxPage & entry components", () => {
   beforeEach(() => {
-    Object.defineProperty(window, "localStorage", {
-      configurable: true,
+    defineGlobalProperty(window, "localStorage", {
       value: createMemoryStorage(),
     });
   });

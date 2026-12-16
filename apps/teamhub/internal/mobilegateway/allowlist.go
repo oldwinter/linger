@@ -170,6 +170,9 @@ var mobileRoutes = []struct {
 	{"DELETE", "/v0/web-search/backends/:/key"},
 	{"PUT", "/v0/web-search/default"},
 	{"DELETE", "/v0/web-search/default"},
+	{"PUT", "/v0/web-search/local-search"},
+	{"GET", "/v0/web-search/site-authorizations"},
+	{"DELETE", "/v0/web-search/site-authorizations/:"},
 	{"GET", "/v0/tenants/:/local-computers"},
 	// Tasks and Work Items: in-chat background tasks, task execution and
 	// conversation, and the personal Tasks list, detail and comments.

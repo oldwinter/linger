@@ -4034,12 +4034,36 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human connector setup status or UI picker resource listing.
   - method: PUT
+    path: /v0/web-search/local-search
+    operation_id: updateWebLocalSearchConfig
+    domain: web
+    status: mapped
+    tier: B
+    mapped_cli:
+      - web
+      - config
+    server_action: web_search
+  - method: PUT
     path: /v0/web-search/settings
     operation_id: updateWebSearchSettings
     domain: apps
     status: exempt
     exemption_reason: human_decider_only
     notes: Human-only deployment-wide web search reading setting controlling whether unread public pages may be sent to a connected provider.
+  - method: GET
+    path: /v0/web-search/site-authorizations
+    operation_id: listWebSiteAuthorizations
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human signed-in website authorization grant administration.
+  - method: DELETE
+    path: /v0/web-search/site-authorizations/{grantId}
+    operation_id: revokeWebSiteAuthorization
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human signed-in website authorization grant revocation.
   - method: GET
     path: /v0/work-items/{workItemId}
     operation_id: getWorkItem
