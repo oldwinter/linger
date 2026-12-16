@@ -1,5 +1,6 @@
 import {
   ArrowUpRight01Icon,
+  Cancel01Icon,
   Copy01Icon,
   File01Icon,
   Folder01Icon,
@@ -7,11 +8,12 @@ import {
   Search01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
+import { searchMessages } from "@/features/search/global-search.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -48,6 +50,8 @@ export function LocalVaultSearchBox({
   const [result, setResult] = useState<LocalVaultSearchResult | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const searchId = useRef(0);
 
   const desktop = desktopLocalVaults();
   const safeVaults: readonly LocalVaultStatus[] = Array.isArray(vaults)
@@ -58,10 +62,25 @@ export function LocalVaultSearchBox({
   );
   const resultHits = Array.isArray(result?.hits) ? result.hits : [];
 
+  const resetResults = () => {
+    // Desktop IPC searches cannot be aborted. Ignore any outstanding response.
+    searchId.current++;
+    setSearching(false);
+    setResult(null);
+    setErrorText(null);
+  };
+
+  const clearSearch = () => {
+    setQuery("");
+    resetResults();
+    inputRef.current?.focus();
+  };
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = query.trim();
-    if (!trimmed) return;
+    if (!trimmed || searching) return;
+    const id = ++searchId.current;
     setSearching(true);
     setErrorText(null);
     try {
@@ -73,11 +92,13 @@ export function LocalVaultSearchBox({
         ...(selectedVaultId ? { vaultId: selectedVaultId } : {}),
         limit: compact ? 5 : 10,
       });
-      setResult(res);
+      if (id === searchId.current) setResult(res);
     } catch (error) {
-      setErrorText(error instanceof Error ? error.message : String(error));
+      if (id === searchId.current) {
+        setErrorText(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setSearching(false);
+      if (id === searchId.current) setSearching(false);
     }
   };
 
@@ -108,22 +129,42 @@ export function LocalVaultSearchBox({
         className="flex flex-col gap-2 sm:flex-row sm:items-center"
         onSubmit={(event) => void handleSubmit(event)}
       >
-        <input
-          aria-label={t(m.searchSectionTitle)}
-          className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring"
-          data-local-vault-search-input="true"
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder={t(m.searchPlaceholder)}
-          type="search"
-          value={query}
-        />
+        <div className="relative min-w-0 flex-1">
+          <input
+            aria-label={t(m.searchSectionTitle)}
+            className="h-9 w-full rounded-lg border border-input bg-background pr-9 pl-3 text-sm text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring [&::-webkit-search-cancel-button]:hidden"
+            data-local-vault-search-input="true"
+            onChange={(event) => {
+              setQuery(event.target.value);
+              resetResults();
+            }}
+            placeholder={t(m.searchPlaceholder)}
+            ref={inputRef}
+            type="search"
+            value={query}
+          />
+          {query ? (
+            <div className="absolute inset-y-0 right-1 flex items-center">
+              <Button
+                aria-label={t(searchMessages.clearSearch)}
+                onClick={clearSearch}
+                size="compactIcon"
+                tone="ghost"
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={14} />
+              </Button>
+            </div>
+          ) : null}
+        </div>
         {safeVaults.length > 1 && !defaultVaultId ? (
           <Select
             aria-label={t(m.allVaultsFilter)}
             className="h-9 max-w-full text-xs sm:w-48"
-            onValueChange={(next) =>
-              setSelectedVaultId(next === "__all__" ? "" : next)
-            }
+            onValueChange={(next) => {
+              setSelectedVaultId(next === "__all__" ? "" : next);
+              resetResults();
+            }}
             value={selectedVaultId || "__all__"}
             variant="field"
           >
@@ -156,9 +197,12 @@ export function LocalVaultSearchBox({
       {result ? (
         <div className="mt-3 space-y-2" data-local-vault-search-results="true">
           {resultHits.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
-              {t(m.searchEmpty)}
-            </p>
+            <div className="space-y-2 rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
+              <p>{t(m.searchEmpty)}</p>
+              <Button onClick={clearSearch} size="compact" type="button">
+                {t(searchMessages.clearSearch)}
+              </Button>
+            </div>
           ) : (
             resultHits.map((hit, idx) => {
               const key = `${hit.vault_id}:${hit.rel_path}:${String(hit.start_line)}:${String(idx)}`;

@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { computeMeshMessages } from "@/features/local-computer/compute-mesh.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -228,6 +229,16 @@ export function LocalVaultsPanel({
             {t(m.mountDesktopHint)}
           </p>
         )}
+        <Button
+          loading={vaultsQuery.isFetching}
+          onClick={() => void vaultsQuery.refetch({ cancelRefetch: false })}
+          size="compact"
+          tone="secondary"
+          type="button"
+        >
+          <Icon icon={RefreshIcon} size={14} />
+          <span>{t(computeMeshMessages.refresh)}</span>
+        </Button>
       </div>
 
       {actionError ? (

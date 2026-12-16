@@ -1,8 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { OnboardingLxContext } from "@/features/onboarding-lx/bridge";
 import { MessageMarkdown } from "@/features/rooms/chat/message-markdown";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -198,6 +205,77 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
       vaultId: "lvlt_obsidian_demo_01",
       relativePath: "Architecture/Privacy.md",
     });
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(searchInput).toHaveValue("");
+    expect(searchInput).toHaveFocus();
+    expect(screen.queryByText("Privacy Architecture")).toBeNull();
+    expect(screen.queryByText("1 hit in 3 ms")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Clear search" })).toBeNull();
+  });
+
+  it("resets zero hits and ignores late IPC results after clearing a search", async () => {
+    const empty = { query: "absent", total_hits: 0, duration_ms: 1, hits: [] };
+    let resolveSearch!: (result: typeof empty) => void;
+    const pending = new Promise<typeof empty>((resolve) => {
+      resolveSearch = resolve;
+    });
+    const search = vi
+      .fn()
+      .mockResolvedValueOnce(empty)
+      .mockReturnValueOnce(pending);
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      localVaults: { list: async () => [SAMPLE_VAULT], search },
+    };
+    renderWithProviders(<LocalVaultsPanel tenantId="ten_1" />);
+    const input = await screen.findByRole("searchbox");
+    const submit = screen.getByRole("button", { name: "Search" });
+    fireEvent.change(input, { target: { value: empty.query } });
+    fireEvent.click(submit);
+    expect(await screen.findByText("No matching notes found.")).toBeVisible();
+    expect(screen.getByText("0 hits in 1 ms")).toBeVisible();
+    fireEvent.click(screen.getByText("Clear search"));
+    expect(input).toHaveValue("");
+    expect(input).toHaveFocus();
+    expect(submit).toBeDisabled();
+    expect(screen.queryByText("No matching notes found.")).toBeNull();
+    expect(screen.queryByText("0 hits in 1 ms")).toBeNull();
+
+    fireEvent.change(input, { target: { value: "slow" } });
+    fireEvent.click(submit);
+    expect(search).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await act(async () => {
+      resolveSearch(empty);
+      await pending;
+    });
+    expect(input).toHaveValue("");
+    expect(screen.queryByText("No matching notes found.")).toBeNull();
+    expect(screen.queryByText("0 hits in 1 ms")).toBeNull();
+  });
+
+  it("refreshes mounts and unmounts made by the CLI without leaving settings", async () => {
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([SAMPLE_VAULT])
+      .mockResolvedValueOnce([]);
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      localVaults: { list },
+    };
+    renderWithProviders(<LocalVaultsPanel tenantId="ten_1" />);
+    expect(
+      await screen.findByText("No local vaults mounted yet"),
+    ).toBeVisible();
+    const refresh = screen.getByRole("button", { name: "Refresh" });
+    fireEvent.click(refresh);
+    expect(await screen.findByText(SAMPLE_VAULT.label)).toBeVisible();
+    fireEvent.click(refresh);
+    expect(
+      await screen.findByText("No local vaults mounted yet"),
+    ).toBeVisible();
+    expect(screen.queryByText(SAMPLE_VAULT.label)).toBeNull();
+    expect(list).toHaveBeenCalledTimes(3);
   });
 
   it("renders traceable citation card with Obsidian and Finder jump-back actions", () => {
@@ -258,6 +336,102 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     expect(screen.getByText(/Blocked unverified file reference/)).toBeTruthy();
     // Prove zero automatic POST /messages calls occurred!
     expect(fakeClient.POST).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { eventLabel: "Shared notes", expectedLabel: "Shared notes" },
+    { eventLabel: undefined, expectedLabel: SAMPLE_VAULT.label },
+  ])(
+    "prefills a verified note once and shows $expectedLabel without a duplicate action",
+    async ({ eventLabel, expectedLabel }) => {
+      const list = vi.fn(async () => [SAMPLE_VAULT]);
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        localVaults: { list },
+      };
+      const fillComposerAndClose = vi.fn();
+      const { fakeClient } = renderWithProviders(
+        <MemoryRouter initialEntries={["/t/ten_1/rooms/room_1/chat"]}>
+          <Routes>
+            <Route
+              element={
+                <OnboardingLxContext.Provider
+                  value={{ fillComposerAndClose } as never}
+                >
+                  <div>
+                    <div className="message-composer-box">
+                      <textarea data-chat-composer="" />
+                    </div>
+                    <DeepLinkShellBridge tenantId="ten_1" />
+                  </div>
+                </OnboardingLxContext.Provider>
+              }
+              path="/t/:tenantId/rooms/:roomId/chat"
+            />
+          </Routes>
+        </MemoryRouter>,
+      );
+      fakeClient.GET.mockResolvedValue({
+        data: {
+          items: [{ actor: { id: "agent_1" }, direct_room_id: "room_1" }],
+        },
+        response: new Response(null, { status: 200 }),
+      });
+      fireEvent(
+        window,
+        new CustomEvent("linger:deep-link", {
+          detail: {
+            id: "dl_verified",
+            kind: "ask",
+            agentRef: "agent_1",
+            vaultId: SAMPLE_VAULT.vault_id,
+            vaultName: "physical-directory",
+            vaultLabel: eventLabel,
+            relativePath: "Notes/Plan.md",
+            prompt: "Review",
+            prefillOnly: true,
+          },
+        }),
+      );
+      expect(
+        await screen.findByText(
+          `Verified vault note: ${expectedLabel} / Notes/Plan.md`,
+        ),
+      ).toBeVisible();
+      expect(list).toHaveBeenCalledTimes(eventLabel ? 0 : 1);
+      expect(fillComposerAndClose).toHaveBeenCalledExactlyOnceWith(
+        `[Local Vault Reference: vault_id=${SAMPLE_VAULT.vault_id} path=Notes/Plan.md]\n\nReview`,
+      );
+      expect(
+        screen.queryByRole("button", { name: "Apply to draft" }),
+      ).toBeNull();
+      expect(screen.getByText(/Not sent automatically/)).toBeVisible();
+      expect(fakeClient.POST).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss preview" }));
+      expect(screen.queryByText(/Verified vault note/)).toBeNull();
+    },
+  );
+
+  it("keeps the physical name and manual apply action when the room is unresolved", () => {
+    const onApplyToDraft = vi.fn();
+    setPendingDeepLinkAsk({
+      id: "dl_unresolved",
+      prompt: "Review",
+      vaultName: "Physical",
+      relativePath: "Notes/Plan.md",
+      prefillOnly: true,
+      receivedAt: "2026-12-13T10:00:00Z",
+    });
+    renderWithProviders(
+      <DeepLinkAskBanner
+        autoFillSkippedReason="unresolved_room"
+        onApplyToDraft={onApplyToDraft}
+      />,
+    );
+    expect(
+      screen.getByText("Verified vault note: Physical / Notes/Plan.md"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Apply to draft" }));
+    expect(onApplyToDraft).toHaveBeenCalledTimes(1);
   });
 
   it("P0-5: mounts deep-link banner outside .message-composer-box, preserves existing drafts, and dismisses on send", async () => {
