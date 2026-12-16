@@ -695,6 +695,59 @@ func TestExternalNonOwnerAnotherMeConfinementMatrix(t *testing.T) {
 		t.Fatalf("exchange tainted AnotherMe Run Token: status=%d ext=%v body=%s", code, extToken.ExternalNonOwner, rawExt)
 	}
 
+	// Exercise the same owner operations with both signed Room Run Tokens.
+	active := proactiveRuleRecord(proactiveActiveRuleID, "Follow up on issues", "active", false, "learned")
+	active["mandate"] = "create_and_delegate"
+	seedProactiveRules(t, env.pool, "actor_acme_alice", 2, active,
+		proactiveRuleRecord(proactiveShadowRuleID, "Track invoices", "shadow", false, "learned"))
+	act := func(event string, delegate bool) map[string]any {
+		return map[string]any{
+			"rule_id": proactiveActiveRuleID, "event_source": "github", "event_external_id": event,
+			"title": "Review issue", "brief": "Review the issue and summarize", "delegate": delegate,
+		}
+	}
+	proactiveCalls := []struct {
+		path string
+		body map[string]any
+	}{
+		{"acts", act("acme/repo#41", false)},
+		{"acts", act("acme/repo#42", true)},
+		{"subscriptions/list", map[string]any{"include_dropped": true}},
+		{"shadow-divergences", map[string]any{"rule_id": proactiveShadowRuleID, "matter": "Invoice", "shadow_action": "track", "taken_action": "notify"}},
+		{"subscriptions/drop", map[string]any{"subscription_id": "tsub_00000000000000000000000000000001"}},
+	}
+	checkProactive := func(token string, want int) {
+		t.Helper()
+		var subscriptionID string
+		for _, tc := range proactiveCalls {
+			if tc.path == "subscriptions/drop" && want == http.StatusOK {
+				if subscriptionID == "" {
+					t.Fatal("owner delegation did not create a subscription")
+				}
+				tc.body["subscription_id"] = subscriptionID
+			}
+			st, body := doAgentHTTP(t, env, http.MethodPost, "/api/agent/v1/proactive/"+tc.path, token, nil, tc.body)
+			if st != want {
+				t.Fatalf("proactive/%s: status=%d want %d body=%s", tc.path, st, want, body)
+			}
+			if st == http.StatusOK && tc.path == "acts" {
+				var result struct {
+					SubscriptionID string `json:"subscription_id"`
+					Replay         bool   `json:"replay"`
+				}
+				decode(t, body, &result)
+				if result.Replay {
+					t.Fatal("unexpected prior act for this event")
+				}
+				subscriptionID = result.SubscriptionID
+			}
+			if st == http.StatusOK && tc.path == "subscriptions/list" && !strings.Contains(string(body), subscriptionID) {
+				t.Fatalf("owner list missing delegated subscription: %s", body)
+			}
+		}
+	}
+	checkProactive(extToken.AccessToken, http.StatusForbidden)
+
 	// 1. #1369 + #1371 + #1400: Every Sponsor-only / persistent-write / private-read JSON endpoint
 	// MUST reject the tainted Run Token with 403 and leak zero Sponsor secrets.
 	blockedCalls := []struct {
@@ -793,6 +846,7 @@ func TestExternalNonOwnerAnotherMeConfinementMatrix(t *testing.T) {
 	if code != http.StatusCreated || cleanToken.ExternalNonOwner {
 		t.Fatalf("exchange clean AnotherMe Run Token: status=%d ext=%v body=%s", code, cleanToken.ExternalNonOwner, rawClean)
 	}
+	checkProactive(cleanToken.AccessToken, http.StatusOK)
 
 	if st, body := doAgentHTTP(t, env, http.MethodPost, "/api/agent/v1/messages/read", cleanToken.AccessToken, nil, map[string]any{"inbox_id": "room:" + dm.roomID}); st != http.StatusOK || !strings.Contains(string(body), dmSecret) {
 		t.Fatalf("clean Run Token POST /messages/read: status=%d body=%s", st, body)

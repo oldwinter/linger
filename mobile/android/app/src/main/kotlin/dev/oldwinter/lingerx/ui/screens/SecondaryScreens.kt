@@ -100,10 +100,13 @@ fun WorkScreen(
         core?.tenantId ?: core?.activeHost?.tenantId,
         core?.identity?.account?.id ?: core?.activeHost?.accountId,
     )
+    // Routine work belongs to one identity. Keep the screen scope for Pocket draft flushing.
+    val routineScope = key(nativeCoreActive, scopeKey) { rememberCoroutineScope() }
     val controller = remember(nativeCoreActive, scopeKey) {
         WorkController(
             beginRoutine = { modes?.begin?.invoke(AdvancedAction.ROUTINE) },
             scope = scope,
+            routineScope = routineScope,
             gateway = workCoreGateway(nativeCoreActive),
             onToast = onShowToast,
             strings = { resId -> latestContext.getString(resId) },

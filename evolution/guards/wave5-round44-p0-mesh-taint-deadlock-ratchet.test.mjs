@@ -5,35 +5,77 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { loadGuardBaseline } from "./wave4-static-analysis-helpers.mjs";
 import { checkRound44P0MeshTaintDeadlockRatchet as runGuard60 } from "./wave5-round44-p0-mesh-taint-deadlock-ratchet.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(GUARD_DIR, "../..");
 
-const LIVE_PATHS_G60 = [
-  "apps/web/static-host.mjs",
-  "apps/desktop/src/main/mesh/gateway.ts",
-  "apps/teamhub/internal/agentauth/action_policy.go",
-  "apps/voice-runtime/src/capture-recorder.ts",
-  "apps/desktop/src/main/point-chat/controller-helpers.ts",
-  "apps/node-services/src/memory/graph/visualize.ts",
+const BASELINE_KEY = "round44_p0_mesh_taint_deadlock_legacy_gaps";
+const ZERO_BASELINE = { [BASELINE_KEY]: [] };
+const ORIGINAL_GAPS = [
+  "agentauth:proactive-external-non-owner-denied",
+  "mesh-gateway:block-local-and-strip-x-linger",
+  "point-chat:external-url-sanitize",
+  "static-host:strip-x-linger-headers",
+  "static-host:xff-append-not-overwrite",
+  "voice-runtime:capture-recorder-drain-ffmpeg-stderr",
+  "wiki-graph:no-unpinned-external-cdn",
 ];
 
-const ZERO_BASELINE = {
-  round44_p0_mesh_taint_deadlock_legacy_gaps: [],
+// Keep the original seven cases reproducible as each live component is fixed.
+// Only the temporary tree receives these source fragments.
+const UNFIXED = {
+  "apps/web/static-host.mjs": `function createServiceProxy(request, target) {
+    const headers = {
+      ...request.headers,
+      host: target.host,
+      "x-forwarded-for": request.socket.remoteAddress ?? "",
+    };
+    return headers;
+  }`,
+  "apps/desktop/src/main/mesh/gateway.ts": `class Gateway {
+  #handleRequest(req, res) {
+    const pathname = (req.url ?? "/").split("?", 1)[0] ?? "/";
+    return this.proxy(pathname);
+  }
+  #buildUpstreamHeaders(req) {
+    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    return headers;
+  }
+}`,
+  "apps/teamhub/internal/agentauth/action_policy.go": `var policy = map[string]ActionPolicy{
+    "record_shadow_divergence": {ExternalNonOwnerAllowed: true},
+    "act_under_mandate": {ExternalNonOwnerAllowed: true},
+    "list_proactive_subscriptions": {ExternalNonOwnerAllowed: true},
+}`,
+  "apps/voice-runtime/src/capture-recorder.ts": `class EpochRecording {
+  start() {
+    this.ffmpeg = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+    this.ffmpeg.stdin.on("error", () => undefined);
+  }
+}`,
+  "apps/desktop/src/main/point-chat/controller-helpers.ts": `export async function openExternalPointChatUrl(
+  rawUrl: string,
+  airgapEnabled: boolean,
+): Promise<boolean> {
+  let parsed: URL;
+  parsed = new URL(rawUrl);
+  const href = parsed.toString();
+  await shell.openExternal(href);
+  return true;
+}`,
+  "apps/node-services/src/memory/graph/visualize.ts": `function renderGraphVisualization() {
+  return '<script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>';
+}`,
 };
 
-function withMutatedLiveRepoG60(mutations, fn) {
+function withFixture(mutations, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "evo-g60-test-"));
   try {
-    for (const rel of LIVE_PATHS_G60) {
-      if (mutations[rel] === null) continue;
-      let content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
-      if (typeof mutations[rel] === "function") {
-        content = mutations[rel](content);
-      } else if (typeof mutations[rel] === "string") {
-        content = mutations[rel];
-      }
+    for (const [rel, original] of Object.entries(UNFIXED)) {
+      const content = mutations[rel] ? mutations[rel](original) : original;
+      if (mutations[rel]) assert.notEqual(content, original, rel);
       const dst = path.join(dir, rel);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.writeFileSync(dst, content, "utf8");
@@ -90,19 +132,10 @@ const FIX_MESH_GATEWAY = (src) =>
     );
 
 const FIX_ACTION_POLICY = (src) =>
-  src
-    .replace(
-      '"record_shadow_divergence": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: true,',
-      '"record_shadow_divergence": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: false,',
-    )
-    .replace(
-      '"act_under_mandate": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: true,',
-      '"act_under_mandate": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: false,',
-    )
-    .replace(
-      '"list_proactive_subscriptions": {\n\t\tTier:                    ActionTierLegacy,\n\t\tReadOnlySweepAllowed:    true,\n\t\tTaskContextAllowed:      false,\n\t\tExternalNonOwnerAllowed: true,',
-      '"list_proactive_subscriptions": {\n\t\tTier:                    ActionTierLegacy,\n\t\tReadOnlySweepAllowed:    true,\n\t\tTaskContextAllowed:      false,\n\t\tExternalNonOwnerAllowed: false,',
-    );
+  src.replaceAll(
+    "ExternalNonOwnerAllowed: true",
+    "ExternalNonOwnerAllowed: false",
+  );
 
 const FIX_CAPTURE_RECORDER = (src) =>
   src.replace(
@@ -134,22 +167,28 @@ const FIX_WIKI_GRAPH_LOCAL = (src) =>
   );
 
 describe("Guard 60: Round 44 P0/P1/P2 Mesh, Taint & Deadlock monotonic ratchet", () => {
-  test("passes monotonically on live repo and detects all 7 active gaps", () => {
+  test("matches the remaining live gaps to the checked-in baseline", () => {
     const res = runGuard60(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.equal(res.measured.observedGaps.length, 7);
+    assert.deepEqual(
+      res.measured.observedGaps,
+      loadGuardBaseline()[BASELINE_KEY],
+    );
     assert.deepEqual(res.violations, []);
     assert.deepEqual(res.ratchetDownCandidates, []);
   });
 
-  test("fails with all 7 violations under a zero-debt baseline on unfixed live repo", () => {
-    const res = runGuard60(REPO_ROOT, ZERO_BASELINE);
-    assert.equal(res.ok, false);
-    assert.equal(res.violations.length, 7);
+  test("rejects all seven original gaps under a zero-debt baseline", () => {
+    withFixture({}, (dir) => {
+      const res = runGuard60(dir, ZERO_BASELINE);
+      assert.equal(res.ok, false);
+      assert.deepEqual(res.measured.observedGaps, ORIGINAL_GAPS);
+      assert.equal(res.violations.length, 7);
+    });
   });
 
   test("clears all 7 gaps and emits 7 ratchetDownCandidates when all Round 44 fixes land", () => {
-    withMutatedLiveRepoG60(
+    withFixture(
       {
         "apps/web/static-host.mjs": FIX_STATIC_HOST,
         "apps/desktop/src/main/mesh/gateway.ts": FIX_MESH_GATEWAY,
@@ -165,15 +204,15 @@ describe("Guard 60: Round 44 P0/P1/P2 Mesh, Taint & Deadlock monotonic ratchet",
         assert.equal(zeroRes.ok, true, zeroRes.violations.join("\n"));
         assert.deepEqual(zeroRes.measured.observedGaps, []);
 
-        const liveBaseRes = runGuard60(dir);
-        assert.equal(liveBaseRes.ok, true);
-        assert.equal(liveBaseRes.ratchetDownCandidates.length, 7);
+        const original = runGuard60(dir, { [BASELINE_KEY]: ORIGINAL_GAPS });
+        assert.equal(original.ok, true);
+        assert.equal(original.ratchetDownCandidates.length, 7);
       },
     );
   });
 
   test("rejects static-host decoy XFF read and unused x-linger string bypasses (#1727)", () => {
-    withMutatedLiveRepoG60(
+    withFixture(
       {
         "apps/web/static-host.mjs": (src) =>
           `const decoy = "x-linger-";\n${src.replace(
@@ -198,7 +237,7 @@ describe("Guard 60: Round 44 P0/P1/P2 Mesh, Taint & Deadlock monotonic ratchet",
   });
 
   test("rejects partial mesh-gateway and partial action_policy fixes (#1727, #1728)", () => {
-    withMutatedLiveRepoG60(
+    withFixture(
       {
         "apps/desktop/src/main/mesh/gateway.ts": (src) =>
           src.replace(
@@ -207,8 +246,8 @@ describe("Guard 60: Round 44 P0/P1/P2 Mesh, Taint & Deadlock monotonic ratchet",
           ),
         "apps/teamhub/internal/agentauth/action_policy.go": (src) =>
           src.replace(
-            '"record_shadow_divergence": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: true,',
-            '"record_shadow_divergence": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: false,',
+            "ExternalNonOwnerAllowed: true",
+            "ExternalNonOwnerAllowed: false",
           ),
       },
       (dir) => {
@@ -228,7 +267,7 @@ describe("Guard 60: Round 44 P0/P1/P2 Mesh, Taint & Deadlock monotonic ratchet",
   });
 
   test("accepts ignored stderr or SRI-pinned CDN, and rejects dead-branch or discarded-sanitizer bypasses (#1730, #1734)", () => {
-    withMutatedLiveRepoG60(
+    withFixture(
       {
         "apps/voice-runtime/src/capture-recorder.ts": (src) =>
           src.replace(
@@ -256,7 +295,7 @@ describe("Guard 60: Round 44 P0/P1/P2 Mesh, Taint & Deadlock monotonic ratchet",
       },
     );
 
-    withMutatedLiveRepoG60(
+    withFixture(
       {
         "apps/voice-runtime/src/capture-recorder.ts": (src) =>
           src.replace(

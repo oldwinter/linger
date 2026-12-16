@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -157,6 +158,7 @@ class WorkController(
     private val onActionToast: ((message: String, actionLabel: String, onAction: () -> Unit) -> Unit)? = null,
     internal val beginRoutine: () -> ActionReceipt? = { null },
     internal val strings: (Int) -> String = { "" },
+    internal val routineScope: CoroutineScope = scope,
 ) {
     internal val _state = MutableStateFlow(WorkUiState())
     val state: StateFlow<WorkUiState> = _state.asStateFlow()
@@ -188,10 +190,29 @@ class WorkController(
     }
 
     internal fun resetRoutineScope() {
+        // Callers without a dedicated scope still own the shared parent.
+        if (routineScope !== scope) routineScope.cancel()
         nextRoutineWebhooksLoadGen()
+        routineRunsGenerationById.clear()
         _state.update {
             it.copy(
                 routineScopeToken = it.routineScopeToken + 1,
+                routines = emptyList(),
+                routinesLoading = false,
+                routinesLoaded = false,
+                routinesOffline = false,
+                routinesError = null,
+                routineRoomFilter = "",
+                routineBusyId = null,
+                routineRunBusyId = null,
+                routineEditLoading = false,
+                routineRunCancelBusyId = null,
+                routineRunsById = emptyMap(),
+                routineRunsNextCursorById = emptyMap(),
+                routineRunsHasMoreById = emptyMap(),
+                routineRunsLoadingId = null,
+                routineRunsLoadingMoreId = null,
+                routineRunsErrorById = emptyMap(),
                 routineSaveBusy = false,
                 routineSaveError = null,
                 routineProvisioningAlerts = emptyList(),
@@ -204,7 +225,6 @@ class WorkController(
 
     fun onDirty(dirty: List<String>) {
         if (dirty.any { it == "work" }) {
-            resetRoutineScope()
             if (!gateway.isActive) return
             refreshIssues()
             refreshRoutines()

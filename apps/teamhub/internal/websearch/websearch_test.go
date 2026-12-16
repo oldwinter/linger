@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -598,6 +599,38 @@ func TestSaveReplayedRunsTheRequestWithTheCandidateKey(t *testing.T) {
 		len(fake.seen()) != calls {
 		t.Fatalf("SaveReplayed(unsupported) = %+v, %v", replay, err)
 	}
+}
+
+func TestOpenRateLimitUsesSearchPolicyPerHost(t *testing.T) {
+	now := time.Now()
+	fake := newFakeProviders(t, func(w http.ResponseWriter, r seen) {
+		if r.path != "/tavily/extract" {
+			t.Errorf("unexpected path %s", r.path)
+		}
+		w.Header().Set("Retry-After", "12")
+		writeJSON(w, http.StatusTooManyRequests, `{}`)
+	})
+	s, keys := newTestService(t, fake)
+	saveRaw(t, s, keys, Tavily, "test", "verified")
+	s.SetOutboundGuard(outboundguard.New(func() time.Time { return now }))
+	open := func(link string, calls int) {
+		t.Helper()
+		_, err := s.Run(t.Context(), Request{Command: CommandOpen, Backend: Tavily, URL: link, TenantID: "tenant"})
+		var failure *Failure
+		if !errors.As(err, &failure) || failure.Code != CodeRateLimited || failure.RetryAfter != 12*time.Second {
+			t.Fatalf("expected provider retry delay, got %+v", failure)
+		}
+		if got := len(fake.seen()); got != calls {
+			t.Fatalf("upstream calls = %d, want %d", got, calls)
+		}
+	}
+	open("https://site.example/a", 1)
+	open("https://site.example/b", 2)
+	open("https://site.example/c", 3)
+	open("https://site.example/d", 3)
+	open("https://other.example/a", 4)
+	now = now.Add(12 * time.Second)
+	open("https://site.example/a", 5)
 }
 
 func TestOpenReadsThePageThroughEachBackend(t *testing.T) {

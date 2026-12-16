@@ -184,13 +184,21 @@ func TestWebSearchAsksForAKeyAndReplaysTheSearchWithIt(t *testing.T) {
 func TestWebSearchDefaultTipsDeprecatedAndSettings(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	var tavilyMode atomic.Int32 // 0=ok, 1=quota(402), 2=rate(429)
-	var providerCalls atomic.Int32
+	var providerCalls, extractCalls atomic.Int32
 	providers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		providerCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/tavily/usage":
 			_, _ = w.Write([]byte(`{"key":{"usage":0},"account":{"current_plan":"Free","plan_usage":0,"plan_limit":1000}}`))
+		case "/tavily/extract":
+			if extractCalls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "12")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"results":[{"url":"https://site.example/page","raw_content":"ok"}],"failed_results":[]}`))
 		case "/tavily/search":
 			switch tavilyMode.Load() {
 			case 1:
@@ -374,6 +382,22 @@ WHERE kind = 'search_key' AND view->>'reason' = 'quota_tip' AND status = 'pendin
 	if status != http.StatusOK || !strings.Contains(string(agentListBody), `"allow_provider_open":true`) {
 		t.Fatalf("agent backends query allow_provider_open true: %d %s", status, agentListBody)
 	}
+
+	// An individual extract's Retry-After must not open a tenant-wide circuit.
+	open := func() (int, []byte) {
+		return postAgentInRoom(t, env, issued.AccessToken, roomID, "/api/agent/v1/web/open",
+			map[string]any{"backend": "tavily", "url": "https://site.example/page"})
+	}
+	status, body = open()
+	fail = agentSearchFailure{}
+	decode(t, body, &fail)
+	if status != http.StatusTooManyRequests || fail.Error.Details.RetryAfterSeconds != 12 {
+		t.Fatalf("first open: %d %s", status, body)
+	}
+	if status, body = open(); status != http.StatusOK || extractCalls.Load() != 2 {
+		t.Fatalf("second open: %d %s, extract calls=%d", status, body, extractCalls.Load())
+	}
+
 	code, _, settingsBody = env.request(alice, http.MethodPut, "/v0/web-search/settings", map[string]any{"allow_provider_open": false}, "")
 	if code != http.StatusOK || !strings.Contains(string(settingsBody), `"allow_provider_open":false`) {
 		t.Fatalf("disable allow_provider_open: %d %s", code, settingsBody)

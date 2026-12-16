@@ -3,6 +3,7 @@ package app
 import (
 	"net/http"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -94,10 +95,10 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/tracking-items/done", nil, a.completeAgentTrackingItem),
 		route(http.MethodPost, "/api/agent/v1/tracking-items/list", nil, a.listAgentTrackingItems),
 		route(http.MethodPost, "/api/agent/v1/tracking-items/update", nil, a.updateAgentTrackingItem),
-		route(http.MethodPost, "/api/agent/v1/proactive/shadow-divergences", nil, a.recordProactiveShadowDivergence),
+		route(http.MethodPost, "/api/agent/v1/proactive/shadow-divergences", nil, a.rejectJSONNUL(16<<10), a.recordProactiveShadowDivergence),
 		route(http.MethodPost, "/api/agent/v1/proactive/acts", nil, a.actUnderProactiveMandate),
-		route(http.MethodPost, "/api/agent/v1/proactive/subscriptions/list", nil, a.listAgentProactiveSubscriptions),
-		route(http.MethodPost, "/api/agent/v1/proactive/subscriptions/drop", nil, a.dropAgentProactiveSubscription),
+		route(http.MethodPost, "/api/agent/v1/proactive/subscriptions/list", nil, a.rejectJSONNUL(8<<10), a.listAgentProactiveSubscriptions),
+		route(http.MethodPost, "/api/agent/v1/proactive/subscriptions/drop", nil, a.rejectJSONNUL(8<<10), a.dropAgentProactiveSubscription),
 		route(http.MethodPost, "/api/agent/v1/user-questions", nil, a.askAgentUser),
 		route(http.MethodPost, "/api/agent/v1/web/backends/query", nil, a.listAgentWebBackends),
 		route(http.MethodPost, "/api/agent/v1/web/connect", nil, a.connectAgentWebBackend),
@@ -168,7 +169,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/local-arena/debates", nil, a.runAgentLocalArenaDebate),
 		route(http.MethodPost, "/api/agent/v1/rooms/jury-verdicts", nil, a.postAgentRoomJuryVerdict),
 		route(http.MethodPost, "/api/agent/v1/work-items", nil, a.createAgentCliWorkItem),
-		route(http.MethodPost, "/api/agent/v1/work-items/query", nil, a.listAgentCliWorkItems),
+		route(http.MethodPost, "/api/agent/v1/work-items/query", nil, a.rejectJSONNUL(agentregistry.AgentRequestMaxBytes), a.listAgentCliWorkItems),
 		route(http.MethodPost, "/api/agent/v1/work-items/get", nil, a.getAgentCliWorkItem),
 		route(http.MethodPost, "/api/agent/v1/work-items/updates", nil, a.updateAgentCliWorkItem),
 		route(http.MethodPost, "/api/agent/v1/work-items/transitions", nil, a.transitionAgentCliWorkItem),

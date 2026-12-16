@@ -86,7 +86,6 @@
   "daemon_desktop_stability_legacy_gaps": [],
   "round42_rrule_oauth_wrapped_legacy_gaps": [],
   "round44_p0_mesh_taint_deadlock_legacy_gaps": [
-    "agentauth:proactive-external-non-owner-denied",
     "mesh-gateway:block-local-and-strip-x-linger",
     "point-chat:external-url-sanitize",
     "static-host:strip-x-linger-headers",
