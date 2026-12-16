@@ -124,6 +124,9 @@ object RoutineCadenceCodec {
             roomId = rt.roomId,
             name = rt.name,
             instruction = rt.instruction,
+            nameRedactedLocked = RoutineEventListenerCodec.containsRedactedMarker(rt.name),
+            instructionRedactedLocked = RoutineEventListenerCodec.containsRedactedMarker(rt.instruction),
+            precheckCommandRedactedLocked = RoutineEventListenerCodec.containsRedactedMarker(rt.precheckCommand),
             kind = kind,
             mentionActorId = mention,
             modelOverride = model,
@@ -267,8 +270,18 @@ object RoutineCadenceCodec {
             return RoutineFormError.READ_ONLY_AUTOMATION
         }
         if (!draft.isEditing && draft.roomId.isBlank()) return RoutineFormError.ROOM_REQUIRED
-        if (draft.name.trim().isEmpty()) return RoutineFormError.NAME_REQUIRED
-        if (draft.instruction.trim().isEmpty()) return RoutineFormError.INSTRUCTION_REQUIRED
+        val cleanName = draft.name.trim()
+        val cleanInstr = draft.instruction.trim()
+        if (cleanName.isEmpty()) return RoutineFormError.NAME_REQUIRED
+        if (cleanInstr.isEmpty()) return RoutineFormError.INSTRUCTION_REQUIRED
+        val nameChanged = !draft.hasInitialBaseline || cleanName != draft.initialName?.trim()
+        if (!draft.nameRedactedLocked && nameChanged && RoutineEventListenerCodec.containsRedactedMarker(cleanName)) {
+            return RoutineFormError.NAME_REQUIRED
+        }
+        val instrChanged = !draft.hasInitialBaseline || cleanInstr != draft.initialInstruction?.trim()
+        if (!draft.instructionRedactedLocked && instrChanged && RoutineEventListenerCodec.containsRedactedMarker(cleanInstr)) {
+            return RoutineFormError.INSTRUCTION_REQUIRED
+        }
         val validateCadence = !draft.isEditing || draft.shouldSendCadenceOnUpdate
         if (validateCadence) {
             when (draft.kind) {
@@ -335,10 +348,12 @@ object RoutineCadenceCodec {
             return RoutineFormError.MODEL_OVERRIDE_INVALID
         }
         val precheck = draft.precheckCommand.trim()
-        val precheckChanged = !draft.hasInitialBaseline || precheck.ifEmpty { null } != draft.initialPrecheckCommand
+        val precheckChanged = !draft.precheckCommandRedactedLocked &&
+            (!draft.hasInitialBaseline || precheck.ifEmpty { null } != draft.initialPrecheckCommand)
         if (!isEventListener && precheckChanged && precheck.isNotEmpty() &&
             (precheck.codePointCount(0, precheck.length) > MAX_PRECHECK_COMMAND_CHARS ||
-                precheck.any { it == '\r' || it == '\n' || it == '\u0000' })
+                precheck.any { it == '\r' || it == '\n' || it == '\u0000' } ||
+                RoutineEventListenerCodec.containsRedactedMarker(precheck))
         ) {
             return RoutineFormError.PRECHECK_COMMAND_INVALID
         }
@@ -527,11 +542,13 @@ object RoutineCadenceCodec {
         val payload = buildJsonObject {
             put("routine_id", draft.editingId)
             put("expected_revision", draft.editingRevision.coerceAtLeast(1L))
-            if (!hasBaseline || name != draft.initialName?.trim()) {
+            if (!draft.nameRedactedLocked && (!hasBaseline || name != draft.initialName?.trim())) {
+                if (RoutineEventListenerCodec.containsRedactedMarker(name)) return null
                 put("name", name)
                 anyField = true
             }
-            if (!hasBaseline || instruction != draft.initialInstruction?.trim()) {
+            if (!draft.instructionRedactedLocked && (!hasBaseline || instruction != draft.initialInstruction?.trim())) {
+                if (RoutineEventListenerCodec.containsRedactedMarker(instruction)) return null
                 put("instruction", instruction)
                 anyField = true
             }
@@ -619,9 +636,10 @@ object RoutineCadenceCodec {
                     anyField = true
                 }
             }
-            if (!isEventListener && (!hasBaseline || precheck != draft.initialPrecheckCommand)) {
+            if (!isEventListener && !draft.precheckCommandRedactedLocked && (!hasBaseline || precheck != draft.initialPrecheckCommand)) {
                 when {
                     precheck != null -> {
+                        if (RoutineEventListenerCodec.containsRedactedMarker(precheck)) return null
                         put("precheck_command", precheck)
                         anyField = true
                     }

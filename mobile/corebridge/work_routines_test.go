@@ -607,6 +607,26 @@ func TestWorkRoutineRound2RedactionMarkersWebhookGuardAndPairedRejection(t *test
 		t.Fatalf("F01: expected rename-only update to succeed, got %+v", renamed.Routine)
 	}
 
+	// R3-03: Reject redacted cache placeholders in changed name, instruction, and precheck_command fields.
+	for _, tc := range []struct {
+		field string
+		value string
+	}{
+		{"name", "Daily [REDACTED] check"},
+		{"instruction", "Handle [REDACTED] and post summary"},
+		{"instruction", "Read [redacted-path]/secret.txt"},
+		{"precheck_command", "curl -H [REDACTED] https://example.com && echo ok"},
+	} {
+		code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.update", map[string]any{
+			"routine_id":        renamed.Routine.ID,
+			"expected_revision": renamed.Routine.Revision,
+			tc.field:            tc.value,
+		})
+		if code != "INVALID_PAYLOAD" {
+			t.Fatalf("R3-03: expected INVALID_PAYLOAD for redacted %s=%q, got %q", tc.field, tc.value, code)
+		}
+	}
+
 	// F04: Reject redacted wait_event_key placeholders ([redacted] / [redacted-path]) at bridge.
 	for _, marker := range []string{"[redacted]", "[REDACTED]", "[redacted-path]", "prefix-[Redacted-Path]"} {
 		code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.update", map[string]any{
@@ -642,6 +662,11 @@ func TestWorkRoutineRound2RedactionMarkersWebhookGuardAndPairedRejection(t *test
 					{ID: "wh_sec_7", Name: "/webhooks/prod-secret-path", Adapter: "generic", Enabled: true},
 					{ID: "wh_sec_8", Name: "/hooks/v1/wh_abc12345678", Adapter: "generic", Enabled: true},
 					{ID: "wh_sec_9", Name: "Basic dXNlcjpwYXNz", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_10", Name: "deploy_ghp_1234567890abcdef", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_11", Name: "ci_gho_abcdef1234", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_12", Name: "prod_AKIAIOSFODNN7EXAMPLE", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_13", Name: "prod_ASIAIOSFODNN7EXAMPLE", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_14", Name: "deploy_ASIAIOSFODNN7EXAMPLE_hook", Adapter: "generic", Enabled: true},
 				},
 			})
 			return true
@@ -651,8 +676,8 @@ func TestWorkRoutineRound2RedactionMarkersWebhookGuardAndPairedRejection(t *test
 	whRes := dispatchWorkTestAction[struct {
 		Items []api.WebhookEndpointSummary `json:"items"`
 	}](t, rt, "work.routine.webhooks", nil)
-	if len(whRes.Items) != 11 {
-		t.Fatalf("F03: expected 11 webhook options, got %d", len(whRes.Items))
+	if len(whRes.Items) != 16 {
+		t.Fatalf("F03: expected 16 webhook options, got %d", len(whRes.Items))
 	}
 	if whRes.Items[0].Name != "Deploy Alerts" || whRes.Items[1].Name != "Basic Alerts" {
 		t.Fatalf("F03: expected benign webhook names preserved, got %q and %q", whRes.Items[0].Name, whRes.Items[1].Name)

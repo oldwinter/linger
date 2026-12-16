@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -137,6 +138,8 @@ function renderDialog(
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  queryClient.setQueryData(teamHubIdentityQueryKey, runtime.seed.identity);
+  const accountId = runtime.seed.identity.account.id;
   const onSaved = vi.fn().mockResolvedValue(undefined);
   const onClose = vi.fn();
 
@@ -147,6 +150,7 @@ function renderDialog(
       >
         <TeamHubRuntimeProvider runtime={runtime}>
           <RoutineDialogContent
+            accountId={accountId}
             client={runtime.client}
             mentionActorId={AGENT.id}
             mentionOptions={[AGENT]}
@@ -156,12 +160,15 @@ function renderDialog(
             routine={options.routine}
             tenantId={TENANT_ID}
           />
-          <RoutineProvisioningNoticeHost />
+          <RoutineProvisioningNoticeHost
+            accountId={accountId}
+            tenantId={TENANT_ID}
+          />
         </TeamHubRuntimeProvider>
       </AirgapProvider>
     </QueryClientProvider>,
   );
-  return { onClose, onSaved, queryClient, renderResult, runtime };
+  return { accountId, onClose, onSaved, queryClient, renderResult, runtime };
 }
 
 describe("RoutineDialog P2 visual editors", () => {
@@ -943,7 +950,7 @@ describe("RoutineDialog P2 visual editors", () => {
     expect(patchedBody).not.toHaveProperty("cadence");
   });
 
-  it("[F03] masks Bearer-hyphen, Slack app-token, TeamHub token, raw ID, and ingest path webhook names in both cache and picker UI", async () => {
+  it("[F03/R3-02] masks Bearer-hyphen, Slack app-token, TeamHub token, underscore-delimited GitHub/AWS tokens, raw ID, and ingest path webhook names in both cache and picker UI", async () => {
     const { queryClient } = renderDialog({
       webhooks: [
         { id: "wh_1", name: "Bearer-prod-secret-999" },
@@ -951,7 +958,11 @@ describe("RoutineDialog P2 visual editors", () => {
         { id: "wh_3", name: "th_pat_abcdef1234567890" },
         { id: "wh_4", name: "wh_0123456789abcdef" },
         { id: "wh_5", name: "/webhooks/secret-ingest" },
-        { id: "wh_6", name: "Release Alerts" },
+        { id: "wh_6", name: "deploy_ghp_1234567890abcdef" },
+        { id: "wh_7", name: "prod_AKIAIOSFODNN7EXAMPLE" },
+        { id: "wh_8", name: "prod_ASIAIOSFODNN7EXAMPLE" },
+        { id: "wh_9", name: "Basic Alerts" },
+        { id: "wh_10", name: "Release Alerts" },
       ],
     });
 
@@ -968,13 +979,14 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.click(await screen.findByRole("option", { name: /Webhook/ }));
 
     fireEvent.click(await within(rule0).findByLabelText("Webhook source 1"));
-    for (let i = 1; i <= 5; i += 1) {
+    for (let i = 1; i <= 8; i += 1) {
       expect(
         await screen.findByRole("option", {
           name: `Hidden-name webhook #${i}`,
         }),
       ).toBeVisible();
     }
+    expect(screen.getByRole("option", { name: "Basic Alerts" })).toBeVisible();
     expect(
       screen.getByRole("option", { name: "Release Alerts" }),
     ).toBeVisible();
@@ -994,6 +1006,9 @@ describe("RoutineDialog P2 visual editors", () => {
       "th_pat_abcdef1234567890",
       "wh_0123456789abcdef",
       "/webhooks/secret-ingest",
+      "deploy_ghp_1234567890abcdef",
+      "prod_AKIAIOSFODNN7EXAMPLE",
+      "prod_ASIAIOSFODNN7EXAMPLE",
     ]) {
       expect(fullHtml).not.toContain(secret);
       expect(cached).not.toContain(secret);
@@ -1050,7 +1065,9 @@ describe("RoutineDialog P2 visual editors", () => {
       ],
     }));
 
-    const { queryClient, renderResult } = renderDialog({ onCreate });
+    const { accountId, queryClient, renderResult, runtime } = renderDialog({
+      onCreate,
+    });
 
     const dialog = screen.getByRole("dialog", { name: "New automation" });
     fireEvent.click(within(dialog).getByRole("tab", { name: "Event wait" }));
@@ -1078,7 +1095,15 @@ describe("RoutineDialog P2 visual editors", () => {
     );
     renderResult.rerender(
       <QueryClientProvider client={queryClient}>
-        <RoutineProvisioningNoticeHost />
+        <AirgapProvider initialState={{ available: true, enabled: false }}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            {null}
+            <RoutineProvisioningNoticeHost
+              accountId={accountId}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </AirgapProvider>
       </QueryClientProvider>,
     );
 
@@ -1148,8 +1173,54 @@ describe("RoutineDialog P2 visual editors", () => {
     expect(airgapHint).toHaveTextContent(
       /will not activate automatically after reconnecting/i,
     );
-    expect(airgapHint).toHaveTextContent(/save again once online to retry/i);
+    expect(airgapHint).toHaveTextContent(
+      /save a change to applicable event listener rules to retry automatic setup, or configure a webhook manually/i,
+    );
+    expect(airgapHint).not.toHaveTextContent(/save again once online/i);
     airgapRender.renderResult.unmount();
+
+    // 2b. Verify PATCH semantics match R3-06 guidance: rename-only omits cadence,
+    //     while an event-rule change submits cadence so TeamHub re-attempts provisioning.
+    const patchBodies: Record<string, unknown>[] = [];
+    const onPatch = vi.fn<TestRouteHandler>(({ body }) => {
+      patchBodies.push(body as Record<string, unknown>);
+      return {
+        ...scopedExisting,
+        ...(body as Partial<TeamHubRoutine>),
+        revision: scopedExisting.revision + patchBodies.length,
+      };
+    });
+    const renameRender = renderDialog({
+      routine: scopedExisting,
+      onUpdate: onPatch,
+    });
+    const renameDialog = screen.getByRole("dialog", {
+      name: "Edit automation",
+    });
+    fireEvent.change(within(renameDialog).getByLabelText("Name (optional)"), {
+      target: { value: "Scoped watcher renamed" },
+    });
+    fireEvent.click(within(renameDialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
+    expect(patchBodies[0]).not.toHaveProperty("cadence");
+    renameRender.renderResult.unmount();
+
+    const ruleChangeRender = renderDialog({
+      routine: scopedExisting,
+      onUpdate: onPatch,
+    });
+    const ruleDialog = screen.getByRole("dialog", { name: "Edit automation" });
+    const editRule0 = within(ruleDialog).getByTestId(
+      "event-listener-rule-card-0",
+    );
+    fireEvent.click(within(editRule0).getByTestId("event-rule-more-filters-0"));
+    fireEvent.change(within(editRule0).getByLabelText("Repositories"), {
+      target: { value: "oldwinter/linger, oldwinter/docs" },
+    });
+    fireEvent.click(within(ruleDialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(2));
+    expect(patchBodies[1]).toHaveProperty("cadence.kind", "event_listener");
+    ruleChangeRender.renderResult.unmount();
 
     // 3. Denied hook grant outcome surfaces manual/forbidden details after saving applicable rules.
     const onDeniedCreate = vi.fn<TestRouteHandler>(({ body }) => ({

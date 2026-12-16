@@ -1,5 +1,5 @@
 import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useId, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type {
   TeamHubActorRef,
+  TeamHubCurrentIdentity,
   TeamHubRoutine,
   TeamHubRoutineReasoningEffort,
   TeamHubRoutineResultsToMode,
@@ -44,7 +45,6 @@ import {
   KNOWN_RESULTS_TO_MODES,
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
-  resolveWatchPrDeadlineIso,
   type RoutineDraft,
   type RunsInModeValue,
   validateCronExpressionClient,
@@ -62,10 +62,12 @@ import {
   RoutineWorkItemSelector,
   WatchPrEditor,
 } from "./routine-dialog-editors";
+import { teamHubIdentityQueryKey } from "../room-queries";
 import {
   applyMentionGuardrails,
   buildInitialRoutineDraft,
   buildWatchPrCreateRequest,
+  buildWatchPrEditPatch,
   buildWebhookProvisioningToast,
   COMMON_TIMEZONES,
   countConfiguredAdvanced,
@@ -76,6 +78,7 @@ import {
   parseOptionalGraceMinutes,
   type PrimaryModeTab,
   type RoutineDialogPrefill,
+  sanitizeProvisioningHint,
 } from "./routine-dialog-helpers";
 import { RoutineEventListenerEditor } from "./routine-event-listener-editor";
 import {
@@ -86,7 +89,10 @@ import {
 import { RoutineExternalDeliveryField } from "./routine-external-delivery-field";
 import { deleteRoomRoutine } from "./routine-mutations";
 import { routineP2Messages as pm } from "./routine-p2.messages";
-import { recordRoutineProvisioningNotice } from "./routine-provisioning-store";
+import {
+  isActiveRoutineProvisioningScope,
+  recordRoutineProvisioningNotice,
+} from "./routine-provisioning-store";
 import { RoutineQuietAndUpgradeSection } from "./routine-quiet-contract-fields";
 import { RRULE_PRESET_EXPRESSIONS, stripRRulePrefix } from "./routine-rrule";
 import { RoutineRRuleEditor } from "./routine-rrule-editor";
@@ -95,6 +101,7 @@ import { routinesMessages as m } from "./routines.messages";
 export type { RoutineDialogPrefill } from "./routine-dialog-helpers";
 
 export interface RoutineDialogProps {
+  accountId?: string;
   meetingRoom?: string;
   agentScoped?: boolean;
   client: TeamHubClient;
@@ -125,6 +132,7 @@ export default function RoutineDialogContent(props: RoutineDialogProps) {
 }
 
 function RoutineDialogForm({
+  accountId,
   agentScoped = false,
   meetingRoom,
   client,
@@ -139,6 +147,7 @@ function RoutineDialogForm({
   tenantId,
 }: RoutineDialogProps) {
   const t = useT();
+  const queryClient = useQueryClient();
   const completed = useInterfaceMode()?.completed;
   // Freeze the full baseline routine snapshot captured when this dialog session
   // opens so background `routine.changed` refreshes never silently change the
@@ -295,6 +304,18 @@ function RoutineDialogForm({
   const mutatingRef = useRef(false);
 
   const save = useMutation({
+    onMutate: () => {
+      const resolvedAccountId =
+        accountId?.trim() ||
+        queryClient
+          .getQueryData<TeamHubCurrentIdentity>(teamHubIdentityQueryKey)
+          ?.account?.id?.trim() ||
+        "";
+      const resolvedTenantId = tenantId?.trim() || "";
+      return resolvedAccountId && resolvedTenantId
+        ? { accountId: resolvedAccountId, tenantId: resolvedTenantId }
+        : null;
+    },
     mutationFn: async () => {
       const trimmedModel = draft.modelOverride.trim();
       const trimmedPrecheck = draft.precheckCommand.trim();
@@ -443,46 +464,18 @@ function RoutineDialogForm({
       // original ID + baseline expected_revision (PR target, max_attempts, and
       // target Agent are locked so state-machine fields are never reset).
       if (baselineRoutine && isEditingWatchPr) {
-        const trimmedInstruction = draft.instruction.trim();
-        const nextName = name.trim() || baselineRoutine.name;
-        const patchBody: TeamHubRoutineUpdateRequest = {
-          expected_revision: baselineRoutine.revision,
-          ...(nextName !== baselineRoutine.name ? { name: nextName } : {}),
-          ...(trimmedInstruction !== baselineRoutine.instruction.trim()
-            ? trimmedInstruction
-              ? { instruction: trimmedInstruction }
-              : (() => {
-                  throw new Error(translate(m.instructionRequired));
-                })()
-            : {}),
-          ...(cadenceChanged
-            ? {
-                cadence: {
-                  ...baselineRoutine.cadence,
-                  kind: "once_wait",
-                  timezone: trimmedTimezone,
-                  run_at: resolveWatchPrDeadlineIso(
-                    draft.watchPrDurationPreset,
-                    draft.runAt,
-                    Date.now(),
-                    {
-                      sourceRunAtIso: draft.sourceRunAtIso,
-                      sourceRunAtLocal: draft.sourceRunAtLocal,
-                    },
-                  ),
-                  wait_event_source: "github",
-                  wait_event_key:
-                    baselineRoutine.cadence.wait_event_key ??
-                    baselineRoutine.watch_pr!.pr_subject,
-                },
-              }
-            : {}),
-          ...advancedPatch,
-        };
         return teamHubData(
           client.api.PATCH("/v0/routines/{routineId}", {
             params: { path: { routineId: baselineRoutine.id } },
-            body: patchBody,
+            body: buildWatchPrEditPatch(
+              baselineRoutine,
+              draft,
+              name,
+              trimmedTimezone,
+              cadenceChanged,
+              advancedPatch,
+              Date.now(),
+            ),
           }),
         );
       }
@@ -590,12 +583,19 @@ function RoutineDialogForm({
         }),
       );
     },
-    onSuccess: (saved) => {
+    onSuccess: (saved, _variables, saveScope) => {
       if (!baselineRoutine || isDirty) {
         completed?.("routines", saved.id + ":" + saved.revision);
       }
-      const provisioningNotice = recordRoutineProvisioningNotice(saved);
-      if (!provisioningNotice) {
+      const provisioningNotice = recordRoutineProvisioningNotice(
+        saved,
+        saveScope ?? null,
+        sanitizeProvisioningHint,
+      );
+      if (
+        !provisioningNotice &&
+        isActiveRoutineProvisioningScope(saveScope ?? null)
+      ) {
         const provisionToast = buildWebhookProvisioningToast(saved, t);
         if (provisionToast) {
           showToast(provisionToast);

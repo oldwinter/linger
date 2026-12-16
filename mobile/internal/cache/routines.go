@@ -136,6 +136,17 @@ func sanitizeWaitEventKeyForCache(source, raw string) string {
 	return "[redacted]"
 }
 
+func sanitizeSuggestionMirroredValue(raw, hiddenKey string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	if hiddenKey != "" && strings.EqualFold(trimmed, hiddenKey) {
+		return "[redacted]"
+	}
+	return sanitizeCacheText(raw)
+}
+
 func sanitizeCacheStringPtr(src *string) *string {
 	if src == nil {
 		return nil
@@ -221,29 +232,41 @@ func SanitizeRoutineForCache(rt api.Routine) api.Routine {
 		cp.EventUpgradePreviousCadence = sanitizeCadenceRawForCache(rt.EventUpgradePreviousCadence)
 	}
 	if rt.EventUpgradeSuggestion != nil {
-		sugg := *rt.EventUpgradeSuggestion
-		sugg.SourceLabel = sanitizeCacheText(sugg.SourceLabel)
+		orig := rt.EventUpgradeSuggestion
+		sugg := *orig
+		origWaitKey := strings.TrimSpace(orig.WaitEventKey)
 		sugg.WaitEventKey = sanitizeWaitEventKeyForCache(sugg.WaitEventSource, sugg.WaitEventKey)
-		if sugg.WaitEventKey == "[redacted]" &&
-			strings.TrimSpace(rt.EventUpgradeSuggestion.WaitEventKey) != "" &&
-			strings.EqualFold(strings.TrimSpace(sugg.MatchedTarget), strings.TrimSpace(rt.EventUpgradeSuggestion.WaitEventKey)) {
-			sugg.MatchedTarget = "[redacted]"
-		} else {
-			sugg.MatchedTarget = sanitizeCacheText(sugg.MatchedTarget)
+		hiddenKey := ""
+		if origWaitKey != "" && sugg.WaitEventKey == "[redacted]" {
+			hiddenKey = origWaitKey
 		}
-		if sugg.RecommendedEventRule.WebhookID != nil && strings.TrimSpace(*sugg.RecommendedEventRule.WebhookID) != "" {
+		sugg.SourceLabel = sanitizeSuggestionMirroredValue(sugg.SourceLabel, hiddenKey)
+		sugg.MatchedTarget = sanitizeSuggestionMirroredValue(sugg.MatchedTarget, hiddenKey)
+		if len(orig.WaitEventKinds) > 0 {
+			kindsCopy := make([]string, len(orig.WaitEventKinds))
+			for i, kind := range orig.WaitEventKinds {
+				kindsCopy[i] = sanitizeSuggestionMirroredValue(kind, hiddenKey)
+			}
+			sugg.WaitEventKinds = kindsCopy
+		}
+		if orig.RecommendedEventRule.WebhookID != nil && strings.TrimSpace(*orig.RecommendedEventRule.WebhookID) != "" {
 			redacted := "[redacted]"
 			sugg.RecommendedEventRule.WebhookID = &redacted
 		}
-		if len(sugg.RecommendedEventRule.In) > 0 {
-			inCopy := make([]string, len(sugg.RecommendedEventRule.In))
-			for i, entry := range sugg.RecommendedEventRule.In {
-				inCopy[i] = sanitizeCacheText(entry)
+		if len(orig.RecommendedEventRule.In) > 0 {
+			inCopy := make([]string, len(orig.RecommendedEventRule.In))
+			for i, entry := range orig.RecommendedEventRule.In {
+				inCopy[i] = sanitizeSuggestionMirroredValue(entry, hiddenKey)
 			}
 			sugg.RecommendedEventRule.In = inCopy
 		}
-		if sugg.RecommendedEventRule.Subject != nil {
-			sugg.RecommendedEventRule.Subject = sanitizeCacheStringPtr(sugg.RecommendedEventRule.Subject)
+		if orig.RecommendedEventRule.Subject != nil {
+			cleaned := sanitizeSuggestionMirroredValue(*orig.RecommendedEventRule.Subject, hiddenKey)
+			ruleSource := strings.ToLower(strings.TrimSpace(orig.RecommendedEventRule.Source))
+			if cleaned != "[redacted]" && (ruleSource == "webhook" || ruleSource == "channel") {
+				cleaned = sanitizeWaitEventKeyForCache(ruleSource, cleaned)
+			}
+			sugg.RecommendedEventRule.Subject = &cleaned
 		}
 		cp.EventUpgradeSuggestion = &sugg
 	}

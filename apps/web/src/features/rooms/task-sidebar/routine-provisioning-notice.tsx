@@ -1,5 +1,5 @@
 import { Cancel01Icon } from "@hugeicons/core-free-icons";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -15,6 +15,7 @@ import {
   dismissRoutineProvisioningNotice,
   getRoutineProvisioningNoticesSnapshot,
   type RoutineProvisioningNotice,
+  setRoutineProvisioningScope,
   subscribeRoutineProvisioningNotices,
 } from "./routine-provisioning-store";
 
@@ -102,24 +103,57 @@ function RoutineProvisioningNoticeCard({
 
 /**
  * Persistent scrollable host for multi-target webhook provisioning outcomes
- * that require manual action, permission grants, or offline retry. Lives
- * independently from routine list queries until explicitly dismissed.
+ * that require manual action, permission grants, or offline retry. Strictly
+ * scoped to the authenticated `(accountId, tenantId)` identity and renders
+ * nothing when unauthenticated or mismatched.
  */
-export function RoutineProvisioningNoticeHost() {
+export function RoutineProvisioningNoticeHost({
+  accountId,
+  syncScope = true,
+  tenantId,
+}: {
+  readonly accountId?: string | null;
+  readonly syncScope?: boolean;
+  readonly tenantId?: string | null;
+} = {}) {
+  const cleanAccountId = accountId?.trim() ?? "";
+  const cleanTenantId = tenantId?.trim() ?? "";
+
+  useEffect(() => {
+    if (!syncScope) return;
+    if (cleanAccountId && cleanTenantId) {
+      setRoutineProvisioningScope({
+        accountId: cleanAccountId,
+        tenantId: cleanTenantId,
+      });
+    } else {
+      setRoutineProvisioningScope(null);
+    }
+    return () => {
+      setRoutineProvisioningScope(null);
+    };
+  }, [cleanAccountId, cleanTenantId, syncScope]);
+
   const notices = useSyncExternalStore(
     subscribeRoutineProvisioningNotices,
     getRoutineProvisioningNoticesSnapshot,
     getRoutineProvisioningNoticesSnapshot,
   );
 
-  if (notices.length === 0) return null;
+  if (!cleanAccountId || !cleanTenantId) return null;
+
+  const visibleNotices = notices.filter(
+    (notice) =>
+      notice.accountId === cleanAccountId && notice.tenantId === cleanTenantId,
+  );
+  if (visibleNotices.length === 0) return null;
 
   return (
     <div
       className="pointer-events-none fixed right-4 bottom-4 z-[205] flex w-full max-w-md flex-col items-end gap-2 max-sm:right-3 max-sm:left-3 max-sm:w-auto max-sm:max-w-none"
       data-testid="routine-provisioning-notice-host"
     >
-      {notices.map((notice) => (
+      {visibleNotices.map((notice) => (
         <RoutineProvisioningNoticeCard key={notice.id} notice={notice} />
       ))}
     </div>

@@ -26,9 +26,39 @@ object RoutineExternalTargetCodec {
     private val webhookNameSecretPrefixRegex = Regex(
         """(?i)^(?:xox[abprsec]-|xapp-|th_(?:agent|run|sess|usr|api|pat)_|(?:sk|rk)_[a-z0-9]+_|gh[pousr]_|github_pat_|lin_api_|whsec_|hooks\.slack\.com|bearer[ \t]|bearer-|bearer_)""",
     )
+    // Run-text / external-delivery secret pattern mirroring TeamHub
+    // apps/teamhub/internal/reminder/runs_sanitize.go:22-35 and
+    // apps/teamhub/internal/agentruntimestate/redact.go:77-97. Note that
+    // Bearer requires whitespace (never hyphenated channel/Linear IDs).
     private val secretShapeRegex = Regex(
-        """(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'`<>)}\]]+|hooks\.slack\.com/[^\s"'`<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|\bbearer-[A-Za-z0-9._~+/=-]+|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key)""",
+        """(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'`<>)}\]]+|hooks\.slack\.com/[^\s"'`<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key)""",
     )
+    // Dedicated webhook display-name guard mirroring TeamHub
+    // apps/teamhub/internal/webhook/filter.go:32-42, 658-679 family-specific
+    // delimiters (including `_` as a non-alphanumeric separator for GitHub
+    // and AWS token families) plus client-side token families.
+    private val webhookNameSensitivePatterns: List<Regex> = listOf(
+        """(?i)/(?:hooks/v1|webhooks|ingest)/[^\s"'`<>)}\]]+""",
+        """(?i)hooks\.slack\.com/[^\s"'`<>)}\]]+""",
+        """(?i)whsec_""",
+        """(?i)github_pat_""",
+        """(?i)\bwh_[A-Za-z0-9_-]{8,}\b""",
+        """(?i)(?:^|[^a-z0-9])wh_[0-9a-f]{16,32}(?:$|[^a-z0-9])""",
+        """(?i)(?:^|[^a-z0-9_])bearer[ \t]+[a-z0-9._~+/=-]{8,}""",
+        """(?i)(?:^|[^a-z0-9_])bearer-[a-z0-9._~+/=-]+""",
+        """(?i)(?:^|[^a-z0-9])akia[a-z0-9_-]{8,}""",
+        """(?:^|[^A-Za-z0-9])(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}(?:$|[^A-Za-z0-9])""",
+        """(?i)(?:^|[^a-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,}""",
+        """(?i)(?:^|[^a-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}""",
+        """(?i)(?:^|[^a-z0-9_])(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}""",
+        """(?i)\bxox[abprsec]-[a-z0-9-]{8,}\b""",
+        """(?i)\bxapp-[0-9]+-[a-z0-9-]{10,}\b""",
+        """(?i)\bth_(?:agent|run|sess|usr|api|pat)_[a-z0-9._-]{12,}\b""",
+        """\bAIza[0-9A-Za-z_-]{20,}\b""",
+        """\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b""",
+        """(?i)\blin_api_[A-Za-z0-9_-]{8,}""",
+        """(?i)-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key""",
+    ).map { Regex(it) }
     private val basicAuthInlineRegex = Regex(
         """(?i)(?:^|[^a-z0-9_])basic[ \t]+([A-Za-z0-9+/]{4,}={0,2})(?:$|[^A-Za-z0-9+/=])""",
     )
@@ -87,8 +117,7 @@ object RoutineExternalTargetCodec {
         val trimmed = raw.trim()
         if (trimmed.isEmpty() ||
             trimmed.codePointCount(0, trimmed.length) > MAX_EXTERNAL_TARGET_RUNES ||
-            trimmed.any { it.isWhitespace() || it.isISOControl() } ||
-            containsSensitiveValue(trimmed)
+            trimmed.any { it.isWhitespace() || it.isISOControl() }
         ) {
             return null
         }
@@ -156,7 +185,8 @@ object RoutineExternalTargetCodec {
                 if (!linearKeyRegex.matches(issueKey)) return null
                 val canonical = if (scope.isNotEmpty()) "linear:$scope:$issueKey" else "linear:$issueKey"
                 if (canonical.codePointCount(0, canonical.length) > MAX_EXTERNAL_TARGET_RUNES) return null
-                NormalizedExternalTarget(canonical = canonical, display = issueKey)
+                val display = if (scope.isNotEmpty()) "$scope:$issueKey" else issueKey
+                NormalizedExternalTarget(canonical = canonical, display = display)
             }
             else -> null
         }
@@ -167,10 +197,11 @@ object RoutineExternalTargetCodec {
 
     fun sanitizeDisplay(raw: String?, mode: RoutineResultsToMode? = null): String? {
         val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty() || containsSensitiveValue(trimmed)) return null
-        if (mode != null) {
-            normalize(mode, trimmed)?.let { return it.display }
+        if (trimmed.isEmpty()) return null
+        if (mode != null && mode.isExternal) {
+            return normalize(mode, trimmed)?.display
         }
+        if (containsSensitiveValue(trimmed)) return null
         return trimmed
             .removePrefix("channel:")
             .removePrefix("linear:")
@@ -183,13 +214,20 @@ object RoutineExternalTargetCodec {
         if (trimmed.isEmpty() ||
             trimmed.any { it == '\r' || it == '\n' || it == '\u0000' || it.isISOControl() } ||
             RoutineEventListenerCodec.containsRedactedMarker(trimmed) ||
-            containsSensitiveValue(trimmed) ||
-            webhookNameSecretPrefixRegex.containsMatchIn(trimmed)
+            webhookNameSensitivePatterns.any { it.containsMatchIn(trimmed) } ||
+            webhookNameSecretPrefixRegex.containsMatchIn(trimmed) ||
+            containsBasicAuthSecret(trimmed)
         ) {
             return null
         }
         return trimmed
     }
+
+    fun renderWebhookOptionDisplayLabel(
+        rawName: String?,
+        oneBasedIndex: Int,
+        formatHiddenLabel: (Int) -> String,
+    ): String = sanitizeWebhookDisplayName(rawName) ?: formatHiddenLabel(oneBasedIndex)
 
     fun sanitizeDeliveryDetail(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
@@ -229,6 +267,21 @@ data class RoutineProvisioningAlertState(
 )
 
 object RoutineWebhookProvisioningFormatter {
+    private fun targetKey(provider: String, target: String): String =
+        "${provider.trim().lowercase()}::${target.trim().lowercase()}"
+
+    private fun formatSummaryText(
+        items: List<RoutineProvisioningAlertItem>,
+        formatEntry: (provider: String, target: String, status: String) -> String,
+        formatEntryWithHint: (provider: String, target: String, status: String, hint: String) -> String,
+    ): String = items.joinToString("\n") { item ->
+        if (item.hint.isNotEmpty()) {
+            formatEntryWithHint(item.provider, item.target, item.statusLabel, item.hint)
+        } else {
+            formatEntry(item.provider, item.target, item.statusLabel)
+        }
+    }
+
     fun buildAlertState(
         routineId: String,
         routineName: String,
@@ -257,18 +310,96 @@ object RoutineWebhookProvisioningFormatter {
                 hint = hint,
             )
         }
-        val lines = items.map { item ->
-            if (item.hint.isNotEmpty()) {
-                formatEntryWithHint(item.provider, item.target, item.statusLabel, item.hint)
-            } else {
-                formatEntry(item.provider, item.target, item.statusLabel)
-            }
-        }
         return RoutineProvisioningAlertState(
             routineId = routineId,
             routineName = routineName.trim(),
             items = items,
-            summaryText = lines.joinToString("\n"),
+            summaryText = formatSummaryText(items, formatEntry, formatEntryWithHint),
+        )
+    }
+
+    /**
+     * Reconciles unresolved provisioning alerts across multiple routines by
+     * `(routineId, provider, target)`:
+     * - Absent/empty `entries` (e.g. metadata/rename PATCH without cadence) is a
+     *   no-op on unresolved targets (only refreshing the stored routine name).
+     * - Explicit success (`active` / `reused`) resolves only matching targets.
+     * - Non-success outcomes upsert into that routine's alert without overwriting
+     *   other routines' unresolved alerts or silently evicting older entries.
+     */
+    fun reconcileAlerts(
+        existing: List<RoutineProvisioningAlertState>,
+        routineId: String,
+        routineName: String,
+        entries: List<RoutineWebhookProvisioningSummaryDto>,
+        statusLabel: (status: String) -> String,
+        formatEntry: (provider: String, target: String, status: String) -> String,
+        formatEntryWithHint: (provider: String, target: String, status: String, hint: String) -> String,
+    ): List<RoutineProvisioningAlertState> {
+        val cleanName = routineName.trim()
+        if (entries.isEmpty()) {
+            if (cleanName.isEmpty()) return existing
+            return existing.map { alert ->
+                if (alert.routineId == routineId && alert.routineName != cleanName) {
+                    alert.copy(routineName = cleanName)
+                } else {
+                    alert
+                }
+            }
+        }
+        val prevForRoutine = existing.firstOrNull { it.routineId == routineId }
+        val mergedByKey = LinkedHashMap<String, RoutineProvisioningAlertItem>()
+        prevForRoutine?.items?.forEach { item ->
+            mergedByKey[targetKey(item.provider, item.target)] = item
+        }
+        for (entry in entries) {
+            val provider = entry.provider.trim().ifEmpty { "webhook" }
+            val target = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.target).ifEmpty { "*" }
+            val key = targetKey(provider, target)
+            val normStatus = entry.status.trim().lowercase()
+            if (normStatus == "active" || normStatus == "reused") {
+                mergedByKey.remove(key)
+            } else {
+                val resolvedStatus = normStatus.ifEmpty { "manual_required" }
+                mergedByKey[key] = RoutineProvisioningAlertItem(
+                    provider = provider,
+                    target = target,
+                    status = resolvedStatus,
+                    statusLabel = statusLabel(resolvedStatus),
+                    hint = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.hint),
+                )
+            }
+        }
+        val mergedItems = mergedByKey.values.toList()
+        if (mergedItems.isEmpty()) {
+            return existing.filterNot { it.routineId == routineId }
+        }
+        val nextAlert = RoutineProvisioningAlertState(
+            routineId = routineId,
+            routineName = cleanName.ifEmpty { prevForRoutine?.routineName.orEmpty() },
+            items = mergedItems,
+            summaryText = formatSummaryText(mergedItems, formatEntry, formatEntryWithHint),
+        )
+        return if (prevForRoutine != null) {
+            existing.map { if (it.routineId == routineId) nextAlert else it }
+        } else {
+            existing + nextAlert
+        }
+    }
+
+    fun removeRoutineAlerts(
+        existing: List<RoutineProvisioningAlertState>,
+        routineId: String,
+    ): List<RoutineProvisioningAlertState> = existing.filterNot { it.routineId == routineId }
+
+    fun aggregateAlerts(alerts: List<RoutineProvisioningAlertState>): RoutineProvisioningAlertState? {
+        if (alerts.isEmpty()) return null
+        if (alerts.size == 1) return alerts.first()
+        return RoutineProvisioningAlertState(
+            routineId = alerts.last().routineId,
+            routineName = alerts.mapNotNull { it.routineName.takeIf(String::isNotBlank) }.joinToString(" · "),
+            items = alerts.flatMap { it.items },
+            summaryText = alerts.joinToString("\n") { it.summaryText },
         )
     }
 

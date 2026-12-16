@@ -286,8 +286,12 @@ internal fun RoutineEventListenerEditorSection(
                                 )
                             }
                             enabledWebhooks.forEachIndexed { whIdx, wh ->
-                                val safeLabel = RoutineExternalTargetCodec.sanitizeWebhookDisplayName(wh.name)
-                                    ?: stringResource(R.string.work_routines_filter_webhook_hidden_name, whIdx + 1)
+                                val hiddenTemplate = stringResource(R.string.work_routines_filter_webhook_hidden_name, whIdx + 1)
+                                val safeLabel = RoutineExternalTargetCodec.renderWebhookOptionDisplayLabel(
+                                    rawName = wh.name,
+                                    oneBasedIndex = whIdx + 1,
+                                    formatHiddenLabel = { hiddenTemplate },
+                                )
                                 TownFilterChip(
                                     label = safeLabel,
                                     selected = rule.webhookId == wh.id,
@@ -1048,8 +1052,9 @@ internal fun RoutineProvisioningSummaryList(
 
 @Composable
 internal fun WorkRoutineProvisioningDetailsSheet(
-    alertState: RoutineProvisioningAlertState,
+    alerts: List<RoutineProvisioningAlertState>,
     onClose: () -> Unit,
+    onDismissRoutine: (String) -> Unit,
     onDismissAlert: () -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -1064,56 +1069,81 @@ internal fun WorkRoutineProvisioningDetailsSheet(
                 .weight(1f, fill = false),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (alertState.routineName.isNotBlank()) {
-                Text(
-                    text = alertState.routineName,
-                    style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.ink,
-                )
-            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f, fill = false)
                     .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                alertState.items.forEach { item ->
+                alerts.forEach { alertState ->
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(shape)
-                            .background(colors.muted)
-                            .border(0.75.dp, colors.borderHairline, shape)
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "${eventSourceDisplayLabel(item.provider)} · ${item.target}",
-                                style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.ink,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TownBadge(
-                                label = item.statusLabel,
-                                dotColor = webhookProvisioningDotColor(
-                                    RoutineWebhookProvisioningSummaryDto(status = item.status),
-                                ),
-                                backgroundColor = colors.surface,
-                            )
+                        if (alertState.routineName.isNotBlank() || alerts.size > 1) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = alertState.routineName.ifBlank { alertState.routineId },
+                                    style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.ink,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (alerts.size > 1 && alertState.routineId.isNotBlank()) {
+                                    Text(
+                                        text = stringResource(R.string.work_routines_webhook_alert_dismiss_btn),
+                                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                                        color = colors.inkSecondary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable(role = Role.Button) { onDismissRoutine(alertState.routineId) }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
                         }
-                        if (item.hint.isNotEmpty()) {
-                            Text(
-                                text = item.hint,
-                                style = TownTheme.typography.meta,
-                                color = colors.inkSecondary,
-                            )
+                        alertState.items.forEach { item ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(colors.muted)
+                                    .border(0.75.dp, colors.borderHairline, shape)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "${eventSourceDisplayLabel(item.provider)} · ${item.target}",
+                                        style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.ink,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TownBadge(
+                                        label = item.statusLabel,
+                                        dotColor = webhookProvisioningDotColor(
+                                            RoutineWebhookProvisioningSummaryDto(status = item.status),
+                                        ),
+                                        backgroundColor = colors.surface,
+                                    )
+                                }
+                                if (item.hint.isNotEmpty()) {
+                                    Text(
+                                        text = item.hint,
+                                        style = TownTheme.typography.meta,
+                                        color = colors.inkSecondary,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

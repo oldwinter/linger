@@ -109,6 +109,7 @@ import { tenantSideChatsQueryKey } from "./side-chat/side-chat-queries";
 import { teamHubQueryRoot } from "./room-queries";
 import { requestPocketNoteClose } from "./pocket-notes/pocket-note-hold";
 import { shouldAutoCollapseRoomList } from "./task-sidebar/panel-width";
+import { RoomShellBridges } from "./room-shell-bridges";
 import { VoiceControlProvider } from "./voice-control/voice-backend-provider";
 import { useOptionalVoiceControl } from "./voice-control/voice-control-context";
 import { useRecordingWindow } from "./voice-control/recording-window-store";
@@ -121,11 +122,6 @@ import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
 import { UnifiedSidebarToggleContext } from "./primary-navigation/shell-navigation-bridge";
 import { roomSurfaceMessages } from "./room-surface.messages";
-
-const DeepLinkShellBridge = lazy(async () => ({
-  default: (await import("@/features/local-vaults/deep-link-bridge"))
-    .DeepLinkShellBridge,
-}));
 import { WrappedBanner } from "../wrapped-lingerx/wrapped-banner-slot";
 import {
   AuthenticatedRouteLoading,
@@ -1476,9 +1472,10 @@ function RoomShellContent({
           tenantId={tenantId}
         >
           <TeachTaskProvider>{shell}</TeachTaskProvider>
-          <Suspense fallback={null}>
-            <DeepLinkShellBridge tenantId={tenantId} />
-          </Suspense>
+          <RoomShellBridges
+            accountId={safeIdentity.account.id}
+            tenantId={tenantId}
+          />
         </OnboardingLxProvider>
       </ExperimentalFeaturesProvider>
     </InterfaceContext>

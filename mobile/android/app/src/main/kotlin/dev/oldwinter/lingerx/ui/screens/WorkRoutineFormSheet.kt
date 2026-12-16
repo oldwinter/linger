@@ -203,7 +203,7 @@ internal fun WorkRoutineFormSheet(
                 },
                 label = stringResource(R.string.work_routines_name_label),
                 placeholder = stringResource(R.string.work_routines_name_placeholder),
-                enabled = !saving && !draft.isReadOnly,
+                enabled = !saving && !draft.isReadOnly && !draft.nameRedactedLocked,
             )
 
             TownTextField(
@@ -217,7 +217,7 @@ internal fun WorkRoutineFormSheet(
                 singleLine = false,
                 maxLines = 4,
                 showClearButton = false,
-                enabled = !saving && !draft.isReadOnly,
+                enabled = !saving && !draft.isReadOnly && !draft.instructionRedactedLocked,
             )
 
             if (!draft.isReadOnly && !draft.isCadenceKindLocked) {
@@ -797,7 +797,7 @@ internal fun WorkRoutineFormSheet(
                             },
                             label = stringResource(R.string.work_routines_precheck_label),
                             placeholder = stringResource(R.string.work_routines_precheck_placeholder),
-                            enabled = !saving,
+                            enabled = !saving && !draft.isReadOnly && !draft.precheckCommandRedactedLocked,
                         )
                     }
 

@@ -728,11 +728,43 @@ class WorkRoutineP2Tests {
             "/hooks/v1/wh_abc12345678",
             "whsec_abcdef123456",
             "Basic dXNlcjpwYXNz",
+            "deploy_ghp_1234567890abcdef",
+            "ci_gho_abcdef1234",
+            "prod_AKIAIOSFODNN7EXAMPLE",
+            "prod_ASIAIOSFODNN7EXAMPLE",
+            "deploy_ASIAIOSFODNN7EXAMPLE_hook",
             "AIzaSyDummySyntheticKey1234567890abc",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig123456",
         )
         for (bad in sensitiveNames) {
             assertNull("Expected sensitive webhook name '$bad' to be masked", RoutineExternalTargetCodec.sanitizeWebhookDisplayName(bad))
+        }
+
+        // R3-02: Verify rendered localized fallback labels (EN + zh-CN XML) for underscore-separated
+        // GitHub/AWS webhook names while benign labels such as "Basic Alerts" stay visible.
+        val enXml = parseStringsXml(File("src/main/res/values/strings_work.xml"))
+        val zhXml = parseStringsXml(File("src/main/res/values-zh-rCN/strings_work.xml"))
+        val enHiddenTmpl = enXml["work_routines_filter_webhook_hidden_name"] ?: error("Missing EN hidden webhook name")
+        val zhHiddenTmpl = zhXml["work_routines_filter_webhook_hidden_name"] ?: error("Missing zh-CN hidden webhook name")
+        assertEquals(
+            "Basic Alerts",
+            RoutineExternalTargetCodec.renderWebhookOptionDisplayLabel("Basic Alerts", 1) { String.format(enHiddenTmpl, it) },
+        )
+        for ((idx, underscoreSecret) in listOf(
+            "deploy_ghp_1234567890abcdef",
+            "prod_AKIAIOSFODNN7EXAMPLE",
+            "prod_ASIAIOSFODNN7EXAMPLE",
+        ).withIndex()) {
+            val enLabel = RoutineExternalTargetCodec.renderWebhookOptionDisplayLabel(underscoreSecret, idx + 1) {
+                String.format(enHiddenTmpl, it)
+            }
+            val zhLabel = RoutineExternalTargetCodec.renderWebhookOptionDisplayLabel(underscoreSecret, idx + 1) {
+                String.format(zhHiddenTmpl, it)
+            }
+            assertEquals("Hidden-name webhook #${idx + 1}", enLabel)
+            assertFalse(enLabel.contains(underscoreSecret))
+            assertTrue(zhLabel.contains("#${idx + 1}"))
+            assertFalse(zhLabel.contains(underscoreSecret))
         }
 
         // F06: (a) Available endpoint list loads sanitized named options; (b) paired route rejection clears stale options.
@@ -745,7 +777,7 @@ class WorkRoutineP2Tests {
                         "available" -> ActionResponseDto(
                             ok = true,
                             data = CoreBridgeJson.parseToJsonElement(
-                                """{"items":[{"id":"wh_live_1","name":"Deploy Alerts","adapter":"generic","enabled":true},{"id":"wh_live_2","name":"Bearer-prod-secret","adapter":"generic","enabled":true},{"id":"wh_live_3","name":"xapp-1-a0123456789-0123456789abcdef","adapter":"generic","enabled":true}]}""",
+                                """{"items":[{"id":"wh_live_1","name":"Deploy Alerts","adapter":"generic","enabled":true},{"id":"wh_live_2","name":"Bearer-prod-secret","adapter":"generic","enabled":true},{"id":"wh_live_3","name":"xapp-1-a0123456789-0123456789abcdef","adapter":"generic","enabled":true},{"id":"wh_live_4","name":"deploy_ghp_1234567890abcdef","adapter":"generic","enabled":true},{"id":"wh_live_5","name":"prod_AKIAIOSFODNN7EXAMPLE","adapter":"generic","enabled":true},{"id":"wh_live_6","name":"Basic Alerts","adapter":"generic","enabled":true}]}""",
                             ),
                         )
                         "paired_rejected" -> ActionResponseDto(
@@ -769,10 +801,13 @@ class WorkRoutineP2Tests {
         // (a) Named webhooks available -> sanitized before caching into WorkUiState.
         controller.loadRoutineWebhooks()
         assertEquals(RoutineWebhooksLoadState.LOADED, controller.state.value.routineWebhooksState)
-        assertEquals(3, controller.state.value.routineWebhooks.size)
+        assertEquals(6, controller.state.value.routineWebhooks.size)
         assertEquals("Deploy Alerts", controller.state.value.routineWebhooks[0].name)
         assertEquals("", controller.state.value.routineWebhooks[1].name)
         assertEquals("", controller.state.value.routineWebhooks[2].name)
+        assertEquals("", controller.state.value.routineWebhooks[3].name)
+        assertEquals("", controller.state.value.routineWebhooks[4].name)
+        assertEquals("Basic Alerts", controller.state.value.routineWebhooks[5].name)
 
         // Existing rule with an opaque configured webhookId preserves it cleanly.
         val existingRule = RoutineEventRuleDraft(source = "webhook", event = "call", webhookId = "wh_existing_opaque")
@@ -792,7 +827,7 @@ class WorkRoutineP2Tests {
         mode = "available"
         controller.loadRoutineWebhooks()
         assertEquals(RoutineWebhooksLoadState.LOADED, controller.state.value.routineWebhooksState)
-        assertEquals(3, controller.state.value.routineWebhooks.size)
+        assertEquals(6, controller.state.value.routineWebhooks.size)
         assertNull(controller.state.value.routineWebhooksError)
     }
 
@@ -878,6 +913,119 @@ class WorkRoutineP2Tests {
         assertNotNull(livePayload)
         val sentKey = livePayload!!["cadence"]?.jsonObject?.get("wait_event_key")?.jsonPrimitive?.content
         assertEquals("wh_live_owner_key_999", sentKey)
+    }
+
+    @Test
+    fun `R3-03 daily routine with masked instruction and precheck requires live owner read and blocks partial placeholder writeback`() = runBlocking {
+        val toasts = mutableListOf<Pair<String, Boolean>>()
+        var getMode = "error_response"
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "work.routine.get" -> when (getMode) {
+                    "error_response" -> ActionResponseDto(ok = false, code = "NOT_CONNECTED", message = "offline")
+                    "exception" -> throw RuntimeException("connection reset")
+                    else -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"routine":{"id":"rt_daily_masked","room_id":"room_1","name":"Daily secret sync","instruction":"Sync with token live-owner-value-42","precheck_command":"curl -H \"Authorization: Bearer live-owner-value-42\" https://api.example.com","revision":7,"cadence":{"kind":"daily","timezone":"UTC","hour":9,"minute":0}}}""",
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = true)
+            }
+        }
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            onToast = { msg, err -> toasts.add(msg to err) },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val cachedDailyMasked = RoutineRecordDto(
+            id = "rt_daily_masked",
+            roomId = "room_1",
+            name = "Daily secret sync",
+            instruction = "Sync with token [REDACTED]",
+            precheckCommand = "curl -H \"Authorization: [REDACTED]\" https://api.example.com",
+            revision = 7L,
+            cadence = CoreBridgeJson.parseToJsonElement("""{"kind":"daily","timezone":"UTC","hour":9,"minute":0}"""),
+        )
+        assertTrue(cachedDailyMasked.requiresLiveOwnerFetchForEdit)
+
+        // Also verify a masked name alone requires live owner fetch.
+        val cachedMaskedNameOnly = RoutineRecordDto(
+            id = "rt_daily_name_masked",
+            roomId = "room_1",
+            name = "Sync [REDACTED]",
+            instruction = "Plain instruction",
+            revision = 2L,
+            cadence = CoreBridgeJson.parseToJsonElement("""{"kind":"daily","timezone":"UTC","hour":9,"minute":0}"""),
+        )
+        assertTrue(cachedMaskedNameOnly.requiresLiveOwnerFetchForEdit)
+
+        // 1. Live read error response -> MUST NOT open cached masked Daily routine.
+        var loadedCount = 0
+        controller.fetchRoutineForEdit(cachedDailyMasked) { loadedCount += 1 }
+        assertEquals(0, loadedCount)
+        assertTrue(toasts.last().second)
+
+        // 2. Live read exception -> MUST NOT open cached masked Daily routine.
+        getMode = "exception"
+        controller.fetchRoutineForEdit(cachedDailyMasked) { loadedCount += 1 }
+        assertEquals(0, loadedCount)
+        assertTrue(toasts.last().second)
+
+        // 3. Defense in depth: even if a draft is built from the cached masked Daily routine,
+        //    projected fields are locked and partial text appends NEVER write placeholders back.
+        val cachedDraft = RoutineCadenceCodec.fromRoutine(cachedDailyMasked)
+        assertFalse(cachedDraft.nameRedactedLocked)
+        assertTrue(cachedDraft.instructionRedactedLocked)
+        assertTrue(cachedDraft.precheckCommandRedactedLocked)
+
+        val appendedInstruction = cachedDraft.copy(instruction = "${cachedDraft.instruction}\nExtra note")
+        assertFalse(appendedInstruction.hasAnyUpdateChange)
+        assertNull(RoutineCadenceCodec.buildUpdatePayload(appendedInstruction))
+
+        val appendedPrecheck = cachedDraft.copy(precheckCommand = "${cachedDraft.precheckCommand} && echo ok")
+        assertFalse(appendedPrecheck.hasAnyUpdateChange)
+        assertNull(RoutineCadenceCodec.buildUpdatePayload(appendedPrecheck))
+
+        // Renaming an unmasked field omits locked masked instruction & precheck_command.
+        val safeRename = cachedDraft.copy(
+            name = "Daily secret sync v2",
+            instruction = "${cachedDraft.instruction}\nAppended while locked",
+            precheckCommand = "${cachedDraft.precheckCommand} && echo bad",
+        )
+        val renamePayload = RoutineCadenceCodec.buildUpdatePayload(safeRename)
+        assertNotNull(renamePayload)
+        assertEquals("Daily secret sync v2", renamePayload!!["name"]?.jsonPrimitive?.content)
+        assertFalse(renamePayload.containsKey("instruction"))
+        assertFalse(renamePayload.containsKey("precheck_command"))
+
+        // 4. After reconnect, live owner read succeeds -> partial text edits submit real unmasked content.
+        getMode = "live_ok"
+        var fresh: RoutineRecordDto? = null
+        controller.fetchRoutineForEdit(cachedDailyMasked) { fresh = it }
+        assertNotNull(fresh)
+        val liveDraft = RoutineCadenceCodec.fromRoutine(fresh!!)
+        assertFalse(liveDraft.instructionRedactedLocked)
+        assertFalse(liveDraft.precheckCommandRedactedLocked)
+        val liveEdited = liveDraft.copy(
+            instruction = "${liveDraft.instruction} and post summary",
+            precheckCommand = "${liveDraft.precheckCommand} --fail",
+        )
+        val livePayload = RoutineCadenceCodec.buildUpdatePayload(liveEdited)
+        assertNotNull(livePayload)
+        assertEquals(
+            "Sync with token live-owner-value-42 and post summary",
+            livePayload!!["instruction"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "curl -H \"Authorization: Bearer live-owner-value-42\" https://api.example.com --fail",
+            livePayload["precheck_command"]?.jsonPrimitive?.content,
+        )
     }
 
     @Test
@@ -967,11 +1115,162 @@ class WorkRoutineP2Tests {
     }
 
     @Test
+    fun `R3-04 rename without provisioning keeps unresolved alerts and second routine failure coexists without overwriting`() = runBlocking {
+        var updateCount = 0
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "work.routine.create" -> {
+                    val name = payload?.jsonObject?.get("name")?.jsonPrimitive?.content.orEmpty()
+                    if (name == "Routine One") {
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                """{"routine":{"id":"rt_1","room_id":"room_1","name":"Routine One","instruction":"Monitor 1","revision":1,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["oldwinter/alpha"]}]},"webhook_provisioning":[{"provider":"github","target":"oldwinter/alpha","status":"manual_required","hint":"Need scope"},{"provider":"linear","target":"OPS","status":"air_gapped_blocked","hint":"Flight mode"}]}}""",
+                            ),
+                        )
+                    } else {
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                """{"routine":{"id":"rt_2","room_id":"room_1","name":"Routine Two","instruction":"Monitor 2","revision":1,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["oldwinter/beta"]}]},"webhook_provisioning":[{"provider":"github","target":"oldwinter/beta","status":"forbidden","hint":"403 Forbidden"}]}}""",
+                            ),
+                        )
+                    }
+                }
+                "work.routine.list" -> ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement(
+                        """{"items":[{"id":"rt_1","room_id":"room_1","name":"Routine One","instruction":"Monitor 1","revision":1,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["oldwinter/alpha"]}]}}],"offline":false}""",
+                    ),
+                )
+                "work.routine.update" -> {
+                    updateCount += 1
+                    if (updateCount == 1) {
+                        // Rename-only PATCH omits webhook_provisioning completely.
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                """{"routine":{"id":"rt_1","room_id":"room_1","name":"Routine One Renamed","instruction":"Monitor 1","revision":2,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["oldwinter/alpha"]}]}}}""",
+                            ),
+                        )
+                    } else {
+                        // Explicit per-target resolution for oldwinter/alpha ONLY.
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                """{"routine":{"id":"rt_1","room_id":"room_1","name":"Routine One Renamed","instruction":"Monitor 1","revision":3,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["oldwinter/alpha"]}]},"webhook_provisioning":[{"provider":"github","target":"oldwinter/alpha","status":"active","hint":"Auto-connected"}]}}""",
+                            ),
+                        )
+                    }
+                }
+                "work.routine.delete" -> ActionResponseDto(ok = true, data = CoreBridgeJson.parseToJsonElement("""{"deleted":true}"""))
+                else -> ActionResponseDto(ok = true)
+            }
+        }
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        // 1. Create Routine One with 2 unresolved targets.
+        val draft1 = RoutineCadenceCodec.defaultDraft("room_1").copy(
+            name = "Routine One",
+            instruction = "Monitor 1",
+            kind = RoutineCadenceKind.EVENT_LISTENER,
+            eventRules = listOf(RoutineEventRuleDraft(source = "github", event = "pr_opened", inItems = listOf("oldwinter/alpha"))),
+        )
+        val done1 = CompletableDeferred<Unit>()
+        controller.saveRoutine(draft1, successToast = "Saved") { done1.complete(Unit) }
+        withTimeout(2000) { done1.await() }
+        assertEquals(1, controller.state.value.routineProvisioningAlerts.size)
+        assertEquals(2, controller.state.value.routineProvisioningAlerts.first().items.size)
+
+        // 2. Refresh list, then rename Routine One (PATCH without cadence -> empty provisioning) -> MUST retain both unresolved targets!
+        controller.refreshRoutines(refresh = true)
+        val rt1 = controller.state.value.routines.first { it.id == "rt_1" }
+        val renameDraft = RoutineCadenceCodec.fromRoutine(rt1).copy(name = "Routine One Renamed")
+        val doneRename = CompletableDeferred<Unit>()
+        controller.saveRoutine(renameDraft, successToast = "Saved") { doneRename.complete(Unit) }
+        withTimeout(2000) { doneRename.await() }
+        assertEquals(1, controller.state.value.routineProvisioningAlerts.size)
+        assertEquals("Routine One Renamed", controller.state.value.routineProvisioningAlerts.first().routineName)
+        assertEquals(2, controller.state.value.routineProvisioningAlerts.first().items.size)
+
+        // 3. Create Routine Two with a failing target BEFORE dismissing Routine One -> BOTH coexist!
+        val draft2 = RoutineCadenceCodec.defaultDraft("room_1").copy(
+            name = "Routine Two",
+            instruction = "Monitor 2",
+            kind = RoutineCadenceKind.EVENT_LISTENER,
+            eventRules = listOf(RoutineEventRuleDraft(source = "github", event = "pr_opened", inItems = listOf("oldwinter/beta"))),
+        )
+        val done2 = CompletableDeferred<Unit>()
+        controller.saveRoutine(draft2, successToast = "Saved") { done2.complete(Unit) }
+        withTimeout(2000) { done2.await() }
+        assertEquals(2, controller.state.value.routineProvisioningAlerts.size)
+        assertEquals(3, controller.state.value.routineProvisioningAlertState?.items?.size)
+
+        // 4. Resolve ONLY oldwinter/alpha on Routine One -> OPS on Routine One AND beta on Routine Two stay!
+        val rt1v2 = controller.state.value.routines.first { it.id == "rt_1" }
+        val resolveAlphaDraft = RoutineCadenceCodec.fromRoutine(rt1v2).copy(
+            eventRules = listOf(RoutineEventRuleDraft(source = "github", event = "pr_merged", inItems = listOf("oldwinter/alpha"))),
+        )
+        val doneResolve = CompletableDeferred<Unit>()
+        controller.saveRoutine(resolveAlphaDraft, successToast = "Saved") { doneResolve.complete(Unit) }
+        withTimeout(2000) { doneResolve.await() }
+        val rt1Alert = controller.state.value.routineProvisioningAlerts.first { it.routineId == "rt_1" }
+        assertEquals(listOf("OPS"), rt1Alert.items.map { it.target })
+        assertEquals(2, controller.state.value.routineProvisioningAlerts.size)
+
+        // 5. Delete Routine Two -> ONLY Routine Two's alert is removed; Routine One's OPS remains!
+        val rt2 = controller.state.value.routines.first { it.id == "rt_2" }
+        controller.deleteRoutine(rt2, deletedToast = "Deleted")
+        assertEquals(listOf("rt_1"), controller.state.value.routineProvisioningAlerts.map { it.routineId })
+
+        // 6. Explicit per-routine dismiss clears Routine One.
+        controller.dismissRoutineProvisioningAlert("rt_1")
+        assertTrue(controller.state.value.routineProvisioningAlerts.isEmpty())
+        assertNull(controller.state.value.routineProvisioningAlertState)
+    }
+
+    @Test
     fun `F13 external target parity normalizes scoped hash enforces per-segment secret prefixes and canonical 256 limit`() {
         // Long Linear key & ordinary scoped channel stay valid.
         assertEquals(
             NormalizedExternalTarget("linear:ENG-123456789", "ENG-123456789"),
             RoutineExternalTargetCodec.normalize(RoutineResultsToMode.LINEAR_ISSUE, "linear:ENG-123456789"),
+        )
+        // R3-07: Linear scope named `linear` and prefixed Linear URLs normalize identically to TeamHub.
+        assertEquals(
+            NormalizedExternalTarget("linear:linear:ENG-123", "linear:ENG-123"),
+            RoutineExternalTargetCodec.normalize(RoutineResultsToMode.LINEAR_ISSUE, "linear:linear:ENG-123"),
+        )
+        assertEquals(
+            NormalizedExternalTarget("linear:ENG-42", "ENG-42"),
+            RoutineExternalTargetCodec.normalize(
+                RoutineResultsToMode.LINEAR_ISSUE,
+                "linear:https://linear.app/acme/issue/eng-42/fix-bug",
+            ),
+        )
+        // R3-08: Webhook-name rules are decoupled from delivery identifiers so valid
+        // `channel:team:bearer-updates` and `linear:BEARER-123456789` targets are accepted.
+        assertEquals(
+            NormalizedExternalTarget("channel:team:bearer-updates", "team:bearer-updates"),
+            RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, "channel:team:bearer-updates"),
+        )
+        assertEquals(
+            "team:bearer-updates",
+            RoutineExternalTargetCodec.sanitizeDisplay("channel:team:bearer-updates", RoutineResultsToMode.EXTERNAL_CHANNEL),
+        )
+        assertEquals(
+            NormalizedExternalTarget("linear:BEARER-123456789", "BEARER-123456789"),
+            RoutineExternalTargetCodec.normalize(RoutineResultsToMode.LINEAR_ISSUE, "linear:BEARER-123456789"),
+        )
+        assertEquals(
+            "BEARER-123456789",
+            RoutineExternalTargetCodec.sanitizeDisplay("linear:BEARER-123456789", RoutineResultsToMode.LINEAR_ISSUE),
         )
         assertEquals(
             NormalizedExternalTarget("channel:T1:C9", "T1:C9"),

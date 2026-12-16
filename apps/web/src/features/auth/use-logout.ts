@@ -10,6 +10,7 @@ import {
   clearTeamHubQueries,
   teamHubIdentityQueryOptions,
 } from "@/features/rooms/room-queries";
+import { clearRoutineProvisioningNotices as resetRoutineProvisioningNotices } from "@/features/rooms/task-sidebar/routine-provisioning-store";
 import { teamHubDone } from "@/features/teamhub/teamhub-api";
 import {
   announceTeamHubAuthenticationRequired,
@@ -84,6 +85,7 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
           throw error;
         }
         clearInterruptedPage();
+        resetRoutineProvisioningNotices();
         const safeReturnTo = safeAuthenticationReturnTo(returnTo ?? null);
         await navigate(
           safeReturnTo

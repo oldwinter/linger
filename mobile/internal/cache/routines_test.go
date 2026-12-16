@@ -405,3 +405,144 @@ func TestF02FailClosedOpaqueWaitKeysAndAllTeamHubTokenFamilies(t *testing.T) {
 		}
 	}
 }
+
+func TestR301SanitizesMirroredWaitKeyInAdvisorSuggestions(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "cache-r301.db")
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	webhookWaitKey := "hook:deploy-alerts"
+	webhookSubject := webhookWaitKey
+	channelWaitKey := "ops-private-chan"
+	channelSubject := channelWaitKey
+	githubPRKey := "oldwinter/linger#42"
+	githubSubject := githubPRKey
+
+	routines := []api.Routine{
+		{
+			// Exact TeamHub advisor shape (advisor.go:610-638, advisor_test.go:96-114).
+			ID:          "rt_r301_webhook",
+			RoomID:      "room_1",
+			Name:        "Poll Deploy Alerts",
+			Instruction: "Check Deploy Alerts webhook deliveries",
+			Enabled:     true,
+			Revision:    1,
+			EventUpgradeSuggestion: &api.RoutineEventUpgradeSuggestion{
+				ReasonCode:              "webhook_source_polling",
+				SourceKind:              "webhook",
+				SourceLabel:             "Webhook: Deploy Alerts",
+				MatchedTarget:           "Deploy Alerts",
+				WaitEventSource:         "webhook",
+				WaitEventKey:            webhookWaitKey,
+				WaitEventKinds:          []string{"webhook.received"},
+				EstimatedDailyRunsSaved: 48,
+				RecommendedEventRule: api.RoutineEventUpgradeRuleDescriptor{
+					Source:  "webhook",
+					Event:   "call",
+					Subject: &webhookSubject,
+					In:      []string{webhookWaitKey, "Deploy Alerts"},
+				},
+			},
+		},
+		{
+			// Exact TeamHub channel advisor shape (advisor.go:738-753, 790-805) with ordinary opaque key.
+			ID:          "rt_r301_channel",
+			RoomID:      "room_1",
+			Name:        "Poll Private Channel",
+			Instruction: "Check channel messages",
+			Enabled:     true,
+			Revision:    2,
+			EventUpgradeSuggestion: &api.RoutineEventUpgradeSuggestion{
+				ReasonCode:              "connected_channel_poller",
+				SourceKind:              "channel",
+				SourceLabel:             "Ops-private-chan",
+				MatchedTarget:           channelWaitKey,
+				WaitEventSource:         "channel",
+				WaitEventKey:            channelWaitKey,
+				WaitEventKinds:          []string{"message"},
+				EstimatedDailyRunsSaved: 72,
+				RecommendedEventRule: api.RoutineEventUpgradeRuleDescriptor{
+					Source:  "channel",
+					Event:   "message",
+					Subject: &channelSubject,
+					In:      []string{channelWaitKey, "public-updates"},
+				},
+			},
+		},
+		{
+			// Canonical public GitHub PR suggestion must remain readable.
+			ID:          "rt_r301_github_pr",
+			RoomID:      "room_1",
+			Name:        "Watch PR 42",
+			Instruction: "Watch PR",
+			Enabled:     true,
+			Revision:    3,
+			EventUpgradeSuggestion: &api.RoutineEventUpgradeSuggestion{
+				ReasonCode:      "github_pr_polling",
+				SourceKind:      "github",
+				SourceLabel:     "GitHub",
+				MatchedTarget:   githubPRKey,
+				WaitEventSource: "github",
+				WaitEventKey:    githubPRKey,
+				RecommendedEventRule: api.RoutineEventUpgradeRuleDescriptor{
+					Source:  "github",
+					Event:   "review_requested",
+					Subject: &githubSubject,
+				},
+			},
+		},
+	}
+
+	pages := RoutinePages{"room_1": routines}
+	if err := store.SyncRoutines(ctx, "ten_1", pages, pages.Visible()); err != nil {
+		t.Fatalf("SyncRoutines: %v", err)
+	}
+
+	// Caller-owned suggestion subjects and slices MUST remain completely unmutated in memory.
+	if *routines[0].EventUpgradeSuggestion.RecommendedEventRule.Subject != webhookWaitKey {
+		t.Fatalf("caller webhook suggestion subject mutated: %q", *routines[0].EventUpgradeSuggestion.RecommendedEventRule.Subject)
+	}
+	if routines[0].EventUpgradeSuggestion.RecommendedEventRule.In[0] != webhookWaitKey {
+		t.Fatalf("caller webhook suggestion In mutated: %v", routines[0].EventUpgradeSuggestion.RecommendedEventRule.In)
+	}
+	if *routines[1].EventUpgradeSuggestion.RecommendedEventRule.Subject != channelWaitKey {
+		t.Fatalf("caller channel suggestion subject mutated: %q", *routines[1].EventUpgradeSuggestion.RecommendedEventRule.Subject)
+	}
+	if routines[1].EventUpgradeSuggestion.MatchedTarget != channelWaitKey {
+		t.Fatalf("caller channel suggestion MatchedTarget mutated: %q", routines[1].EventUpgradeSuggestion.MatchedTarget)
+	}
+
+	for _, tableQuery := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "routine_pages", sql: `SELECT payload_json FROM routine_pages`},
+		{name: "routines", sql: `SELECT payload_json FROM routines`},
+	} {
+		rows, err := store.db.Query(ctx, tableQuery.sql)
+		if err != nil {
+			t.Fatalf("query %s: %v", tableQuery.name, err)
+		}
+		if len(rows.Values) == 0 {
+			t.Fatalf("expected persisted rows in %s", tableQuery.name)
+		}
+		var all strings.Builder
+		for _, row := range rows.Values {
+			payload := row[0].(string)
+			all.WriteString(payload)
+			all.WriteByte('\n')
+			for _, forbidden := range []string{webhookWaitKey, channelWaitKey, "Ops-private-chan"} {
+				if strings.Contains(strings.ToLower(payload), strings.ToLower(forbidden)) {
+					t.Fatalf("table %s leaked mirrored opaque suggestion key %q in %s", tableQuery.name, forbidden, payload)
+				}
+			}
+		}
+		if !strings.Contains(all.String(), githubPRKey) {
+			t.Fatalf("table %s unexpectedly redacted canonical GitHub PR suggestion subject", tableQuery.name)
+		}
+	}
+}

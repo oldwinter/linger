@@ -9,6 +9,7 @@ import { clearAllChatNoticeDismissals } from "@/features/rooms/chat/chat-notice-
 import { clearAllVoiceCallSummaries } from "@/features/rooms/chat/voice-mode/voice-call-summary-store";
 import { clearRoomDrafts } from "@/features/rooms/room-drafts";
 import { clearTeamHubQueries } from "@/features/rooms/room-queries";
+import { clearRoutineProvisioningNotices } from "@/features/rooms/task-sidebar/routine-provisioning-store";
 import { clearGlobalSearchHistory } from "@/features/search/global-search-recent-storage";
 import { clearAllTeachTaskStorage } from "@/features/teach-task/teach-task-storage";
 import { clearAllMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
@@ -33,6 +34,7 @@ export function clearLocalAuthenticatedStorage() {
   clearAllWikiRefreshDismissals();
   clearAllTeachTaskStorage();
   clearAllActionHomeLocalState();
+  clearRoutineProvisioningNotices();
 }
 
 export function clearLocalAuthenticatedState(queryClient: QueryClient) {

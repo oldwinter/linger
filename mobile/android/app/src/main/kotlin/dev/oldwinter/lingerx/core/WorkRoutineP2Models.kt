@@ -270,6 +270,9 @@ object RoutineEventListenerCodec {
     fun hasRedactedJson(rules: List<JsonObject>): Boolean =
         rules.any { containsRedactedElement(it) }
 
+    fun hasRedactedJsonElement(el: JsonElement?): Boolean =
+        el != null && containsRedactedElement(el)
+
     fun hasRedactedDrafts(rules: List<RoutineEventRuleDraft>): Boolean = rules.any { r ->
         listOf(
             r.source,

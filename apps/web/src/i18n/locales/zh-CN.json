@@ -12794,7 +12794,7 @@
     "webhookProvisionRenameNoOpHint": "仅在事件归属人保存规则变更时尝试自动配置 Webhook；单独修改名称不会重新配置 Webhook。",
     "webhookProvisionGithubScopeRequired": "请在“更多筛选条件”中填写 GitHub 仓库范围（owner/repo）以尝试自动配置 Webhook，或手动配置 Webhook。",
     "webhookProvisionManualHint": "{providers} 尚未连接，请前往“应用”完成授权或手动配置 Webhook。",
-    "webhookProvisionAirgapHint": "当前处于纯本地飞行模式，{providers} 的自动配置 Webhook 已被拦截且恢复联机后不会自动激活；请在恢复联机后重新保存重试，或手动配置 Webhook。",
+    "webhookProvisionAirgapHint": "当前处于纯本地飞行模式，{providers} 的自动配置 Webhook 已被拦截且恢复联机后不会自动激活；恢复联机后需对适用的事件监听规则保存变更才会重新尝试自动配置，或直接前往设置手动配置 Webhook。",
     "webhookProvisionStatusActive": "已自动接入",
     "webhookProvisionStatusReused": "已自动接入",
     "webhookProvisionStatusManualRequired": "需手动配置",

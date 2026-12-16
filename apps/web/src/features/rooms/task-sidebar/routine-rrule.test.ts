@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
 
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import { routineP2Messages } from "./routine-p2.messages";
 
 import {
   buildRRuleFromVisual,
@@ -17,6 +18,7 @@ import {
   hasRedactedEventRules,
   normalizeExternalResultsTarget,
   sanitizeEventRulesForSubmit,
+  sanitizeExternalTargetDisplay,
   sanitizeWebhookDisplayName,
   transitionEventRule,
   validateEventRulesClient,
@@ -291,6 +293,11 @@ describe("Event listener rule codec & cross-channel target normalizer", () => {
       "/hooks/v1/wh_abc12345678",
       "whsec_abcdef123456",
       "ghp_1234567890abcdef",
+      "deploy_ghp_1234567890abcdef",
+      "ci_gho_abcdef1234",
+      "prod_AKIAIOSFODNN7EXAMPLE",
+      "prod_ASIAIOSFODNN7EXAMPLE",
+      "deploy_ASIAIOSFODNN7EXAMPLE_hook",
       "Basic dXNlcjpwYXNz",
       "AIzaSyDummySyntheticKey1234567890abc",
       "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig123456",
@@ -419,6 +426,52 @@ describe("Event listener rule codec & cross-channel target normalizer", () => {
       canonical: "linear:ENG-42",
       display: "ENG-42",
     });
+    // R3-07: Strip optional `linear:` provider prefix strictly once so a scope named
+    // `linear` round-trips losslessly while prefixed Linear URLs continue normalizing.
+    expect(
+      normalizeExternalResultsTarget("linear_issue", "linear:linear:ENG-123"),
+    ).toEqual({
+      canonical: "linear:linear:ENG-123",
+      display: "linear:ENG-123",
+    });
+    expect(
+      sanitizeExternalTargetDisplay("linear:linear:ENG-123", "linear_issue"),
+    ).toBe("linear:ENG-123");
+    expect(
+      normalizeExternalResultsTarget(
+        "linear_issue",
+        "linear:https://linear.app/acme/issue/eng-42/fix-bug",
+      ),
+    ).toEqual({
+      canonical: "linear:ENG-42",
+      display: "ENG-42",
+    });
+    // R3-08: Webhook-name rules are decoupled from delivery identifiers, so
+    // hyphenated `bearer-updates` channel names and `BEARER-123456789` Linear keys pass.
+    expect(
+      normalizeExternalResultsTarget(
+        "external_channel",
+        "channel:team:bearer-updates",
+      ),
+    ).toEqual({
+      canonical: "channel:team:bearer-updates",
+      display: "team:bearer-updates",
+    });
+    expect(
+      sanitizeExternalTargetDisplay(
+        "channel:team:bearer-updates",
+        "external_channel",
+      ),
+    ).toBe("team:bearer-updates");
+    expect(
+      normalizeExternalResultsTarget("linear_issue", "linear:BEARER-123456789"),
+    ).toEqual({
+      canonical: "linear:BEARER-123456789",
+      display: "BEARER-123456789",
+    });
+    expect(
+      sanitizeExternalTargetDisplay("linear:BEARER-123456789", "linear_issue"),
+    ).toBe("BEARER-123456789");
     // Per-segment secret prefix restrictions reject `bearer_` in scope or channel.
     expect(
       normalizeExternalResultsTarget(
@@ -468,5 +521,24 @@ describe("Event listener rule codec & cross-channel target normalizer", () => {
     expect(
       normalizeExternalResultsTarget("linear_issue", "not-an-issue"),
     ).toBeNull();
+  });
+
+  it("[R3-06] airgap webhook retry guidance in EN and zh-CN requires saving rule changes online or manual setup", async () => {
+    const enHint = translate(routineP2Messages.webhookProvisionAirgapHint, {
+      providers: "GitHub",
+    });
+    expect(enHint).toMatch(/save a change to applicable event listener rules/i);
+    expect(enHint).toMatch(/configure a webhook manually/i);
+    expect(enHint).not.toMatch(/save again once online/i);
+
+    await setLanguage("zh-CN");
+    const zhHint = translate(routineP2Messages.webhookProvisionAirgapHint, {
+      providers: "GitHub",
+    });
+    expect(zhHint).toContain(
+      "\u5bf9\u9002\u7528\u7684\u4e8b\u4ef6\u76d1\u542c\u89c4\u5219\u4fdd\u5b58\u53d8\u66f4",
+    );
+    expect(zhHint).toContain("\u624b\u52a8\u914d\u7f6e Webhook");
+    expect(zhHint).not.toContain("\u91cd\u65b0\u4fdd\u5b58\u91cd\u8bd5");
   });
 });

@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import type {
   TeamHubRoutine,
+  TeamHubRoutineUpdateRequest,
   TeamHubRoutineWatchPrRequest,
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
@@ -178,12 +179,8 @@ export function applyMentionGuardrails(
   return next;
 }
 
-export interface RoutineProvisioningOutcomeItem {
-  readonly provider: string;
-  readonly target: string;
-  readonly status: string;
-  readonly hint: string;
-}
+import type { RoutineProvisioningOutcomeItem } from "./routine-provisioning-store";
+export type { RoutineProvisioningOutcomeItem };
 
 export function formatProvisioningProvider(
   provider: string,
@@ -301,6 +298,55 @@ export function buildWebhookProvisioningToast(
   return {
     message: formatted.join("; "),
     tone: "neutral",
+  };
+}
+
+export function buildWatchPrEditPatch(
+  baselineRoutine: TeamHubScheduledRoutine,
+  draft: RoutineDraft,
+  name: string,
+  trimmedTimezone: string,
+  cadenceChanged: boolean,
+  advancedPatch: Partial<TeamHubRoutineUpdateRequest>,
+  nowMs: number,
+): TeamHubRoutineUpdateRequest {
+  const trimmedInstruction = draft.instruction.trim();
+  const nextName = name.trim() || baselineRoutine.name;
+  if (
+    trimmedInstruction !== baselineRoutine.instruction.trim() &&
+    !trimmedInstruction
+  ) {
+    throw new Error(translate(m.instructionRequired));
+  }
+  return {
+    expected_revision: baselineRoutine.revision,
+    ...(nextName !== baselineRoutine.name ? { name: nextName } : {}),
+    ...(trimmedInstruction !== baselineRoutine.instruction.trim()
+      ? { instruction: trimmedInstruction }
+      : {}),
+    ...(cadenceChanged
+      ? {
+          cadence: {
+            ...baselineRoutine.cadence,
+            kind: "once_wait",
+            timezone: trimmedTimezone,
+            run_at: resolveWatchPrDeadlineIso(
+              draft.watchPrDurationPreset,
+              draft.runAt,
+              nowMs,
+              {
+                sourceRunAtIso: draft.sourceRunAtIso,
+                sourceRunAtLocal: draft.sourceRunAtLocal,
+              },
+            ),
+            wait_event_source: "github",
+            wait_event_key:
+              baselineRoutine.cadence.wait_event_key ??
+              baselineRoutine.watch_pr!.pr_subject,
+          },
+        }
+      : {}),
+    ...advancedPatch,
   };
 }
 
