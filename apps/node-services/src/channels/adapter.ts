@@ -82,6 +82,10 @@ export type OutboundBeforePhysicalSendHook = (
   signal?: AbortSignal,
 ) => Promise<boolean>;
 
+export type OutboundDisarmPhysicalSendHook = (
+  signal?: AbortSignal,
+) => Promise<boolean>;
+
 export interface OutboundChannelMessage {
   readonly text: string;
   readonly roomSeq: number;
@@ -98,6 +102,12 @@ export interface OutboundChannelMessage {
    * immediately before issuing the non-idempotent network POST.
    */
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
+  /**
+   * Optional disarm hook invoked after a confirmed-not-sent short HTTP 429
+   * (before sleeping for an inline retry) to clear in-flight WAL state back to
+   * a clean resumable checkpoint until the next physical POST attempt.
+   */
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
 }
 
 export interface OutboundChannelMedia {
@@ -123,6 +133,12 @@ export interface OutboundChannelCard {
    * immediately before issuing the non-idempotent network POST.
    */
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
+  /**
+   * Optional disarm hook invoked after a confirmed-not-sent short HTTP 429
+   * (before sleeping for an inline retry) to clear in-flight WAL state back to
+   * a clean resumable checkpoint until the next physical POST attempt.
+   */
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
   /**
    * When true, the adapter records the sent message reference without replacing
    * its active interactive card until the supervisor commits persistence and
@@ -264,6 +280,11 @@ export interface AdapterStatusUpdate {
   readonly expectedRuntimeErrorCode?: string;
   readonly expectedCooldownUntil?: string;
   readonly expectedCooldownAbsent?: boolean;
+  /**
+   * Optional connection generation captured by the adapter when issuing a
+   * guarded status write so disconnect/reconnect invalidates in-flight retries.
+   */
+  readonly expectedConnectionGeneration?: number;
   readonly adapterStatePatch?: Record<string, unknown>;
 }
 
@@ -282,6 +303,7 @@ export interface AdapterRunContext {
    */
   onStatusDetailed?(
     update: AdapterStatusUpdate,
+    signal?: AbortSignal,
   ): Promise<AdapterStatusWriteOutcome>;
   /**
    * Optional authoritative read-back of this binding's persisted `adapter_state`
@@ -317,6 +339,8 @@ export interface ChannelAdapter {
   canSend?(): SendPreflight;
   /** Monotonic generation incremented whenever the adapter enters a new rate-limit cooldown. */
   getRateLimitGeneration?(): number;
+  /** Monotonic generation incremented on every disconnect, reconnect, or connection-state change. */
+  getConnectionGeneration?(): number;
   formatText?(markdown: string): string;
   splitText?(markdown: string): readonly string[];
   splitPlainText?(text: string): readonly string[];
@@ -325,6 +349,10 @@ export interface ChannelAdapter {
   sendCard?(card: OutboundChannelCard): Promise<SendOutcome>;
   sendMedia?(media: OutboundChannelMedia): Promise<SendOutcome>;
   setTyping?(active: boolean, signal?: AbortSignal): Promise<void>;
+  /** Synchronizes authoritative persisted card references (e.g. `active_card_ref`) before activating a reconciled card. */
+  syncAdapterCardState?(
+    adapterState: Record<string, unknown> | undefined,
+  ): void;
   /** Synchronizes the adapter's local interactive card cache when TeamHub/supervisor updates or clears pendingCard. */
   syncPendingCard?(card: PendingCardState | undefined): void;
   /**

@@ -154,3 +154,36 @@ export function matchesPendingReplayCardHint(
 ): boolean {
   return matchesChannelPendingReplayCardHint(hint, probe);
 }
+
+export function extractAdapterCardStateRefs(
+  adapterState: Record<string, unknown> | undefined,
+): {
+  readonly activeRef: PersistedCardRef | undefined;
+  readonly cachedEntries: readonly {
+    readonly stepKey: string;
+    readonly ref: PersistedCardRef;
+  }[];
+} {
+  const activeRef = parsePersistedCardRef(adapterState?.active_card_ref);
+  const cachedEntries: {
+    readonly stepKey: string;
+    readonly ref: PersistedCardRef;
+  }[] = [];
+  const activeStepKey = persistedCardRefStepKey(activeRef);
+  if (activeStepKey && activeRef?.messageId !== undefined) {
+    cachedEntries.push({ stepKey: activeStepKey, ref: activeRef });
+  }
+  const progressCard = parseOutboundProgressCardRef(
+    adapterState?.outbound_progress,
+  );
+  if (progressCard) {
+    cachedEntries.push(progressCard);
+  }
+  const receipt = parseQuestionDeliveryReceiptRef(
+    adapterState?.pending_question_delivery,
+  );
+  if (receipt) {
+    cachedEntries.push(receipt);
+  }
+  return { activeRef, cachedEntries };
+}

@@ -162,21 +162,26 @@ function resolveFenceTailAfterCut(
   return { closed: true, remaining: "" };
 }
 
-/** Computes active fenced code block state right at `cutIndex` inside `text`. */
+/**
+ * Computes active fenced code block state right at `cutIndex` inside `text`.
+ * Always evaluates CommonMark opening/closing fence syntax against each
+ * COMPLETE original line (never a truncated line prefix) and only closes a
+ * fence once the full closing-fence line ends at or before `cutIndex`.
+ */
 function activeFenceAt(text: string, cutIndex: number): FenceState | undefined {
   let open: FenceState | undefined;
   let pos = 0;
   const limit = Math.min(cutIndex, text.length);
   while (pos < limit) {
     const nl = text.indexOf("\n", pos);
-    const lineEnd = nl === -1 || nl > limit ? limit : nl;
-    const line = text.slice(pos, lineEnd);
+    const fullLineEnd = nl === -1 ? text.length : nl;
+    const fullLine = text.slice(pos, fullLineEnd);
     if (open) {
-      if (matchesClosingFence(line, open.ticks)) {
+      if (fullLineEnd <= limit && matchesClosingFence(fullLine, open.ticks)) {
         open = undefined;
       }
     } else {
-      const opened = FENCE_OPEN_RE.exec(line);
+      const opened = FENCE_OPEN_RE.exec(fullLine);
       const ticks = opened?.[1] ?? opened?.[3];
       if (ticks) {
         const rawInfo = opened?.[1] ? (opened[2] ?? "") : (opened?.[4] ?? "");
@@ -391,17 +396,61 @@ export function splitDiscordText(
           cut = adjusted > openContentStart ? adjusted : maxSafeCut;
         }
         if (cut > openContentStart) {
-          const headRaw = rest.slice(0, cut).replace(/\n+$/, "");
-          const afterCut = rest.slice(cut);
+          let effectiveCut = cut;
+          let headRaw = rest.slice(0, effectiveCut).replace(/\n+$/, "");
+          const lastNlInHead = headRaw.lastIndexOf("\n");
+          const lastLineStart = lastNlInHead === -1 ? 0 : lastNlInHead + 1;
+          const lastLineText = headRaw.slice(lastLineStart);
+          // An intra-line split of a non-closing body line (such as
+          // `"~~~" + spaces + "x"`) must NEVER emit a prefix that becomes a
+          // valid CommonMark closing fence (`0-3 spaces + >=3 fence chars + ws`).
+          if (
+            lastLineStart >= openBodyStart &&
+            matchesClosingFence(lastLineText, openAtCut.ticks)
+          ) {
+            if (lastLineStart > openContentStart) {
+              effectiveCut = lastLineStart - 1;
+              headRaw = rest.slice(0, effectiveCut).replace(/\n+$/, "");
+            } else if (
+              openAtCut.openLineStart === 0 &&
+              maxBodyLen - SAFE_FENCE_BODY_INDENT.length > openContentStart
+            ) {
+              const safeMaxCut = graphemeSafeCut(
+                rest,
+                maxBodyLen - SAFE_FENCE_BODY_INDENT.length,
+              );
+              const indentedCut = Math.min(effectiveCut, safeMaxCut);
+              if (indentedCut > openContentStart) {
+                effectiveCut = indentedCut;
+                headRaw =
+                  `${rest.slice(0, lastLineStart)}${SAFE_FENCE_BODY_INDENT}${rest.slice(lastLineStart, effectiveCut)}`.replace(
+                    /\n+$/,
+                    "",
+                  );
+              }
+            }
+          }
+          const finalLastNl = headRaw.lastIndexOf("\n");
+          const finalLastLineStart = finalLastNl === -1 ? 0 : finalLastNl + 1;
+          const headEndsWithPseudoClose =
+            finalLastLineStart >= openBodyStart &&
+            matchesClosingFence(
+              headRaw.slice(finalLastLineStart),
+              openAtCut.ticks,
+            );
+          const afterCut = rest.slice(effectiveCut);
           const strippedLeadingNewlines = afterCut.startsWith("\n");
           const tailRaw = afterCut.replace(/^\n+/, "");
           const bodyContent = headRaw.slice(openBodyStart);
           if (
+            !headEndsWithPseudoClose &&
             bodyContent.trim().length > 0 &&
             headRaw.length + closeSuffix.length <= limit
           ) {
             const startsAtLineStart =
-              strippedLeadingNewlines || cut === 0 || rest[cut - 1] === "\n";
+              strippedLeadingNewlines ||
+              effectiveCut === 0 ||
+              rest[effectiveCut - 1] === "\n";
             const tailResolution = tailRaw
               ? resolveFenceTailAfterCut(
                   tailRaw,

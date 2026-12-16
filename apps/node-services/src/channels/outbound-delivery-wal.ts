@@ -616,15 +616,43 @@ export async function runConditionalAdapterStatusClear(
   update: AdapterStatusUpdate,
   deps: {
     readonly teamHub: Pick<ChannelsTeamHubClient, "reportStatus">;
+    readonly signal?: AbortSignal;
     readonly buildReport: (
       next: AdapterStatusUpdate,
     ) => InternalIMChannelStatusReport;
     readonly reportDetailed: (
       bindingId: string,
       report: InternalIMChannelStatusReport,
+      signal?: AbortSignal,
     ) => Promise<AdapterStatusWriteOutcome>;
   },
 ): Promise<AdapterStatusWriteOutcome> {
+  const expectedConnGen =
+    update.expectedConnectionGeneration ??
+    runner.adapter.getConnectionGeneration?.();
+  const isConnectionEpochCurrent = (): boolean => {
+    if (runner.signal?.aborted || deps.signal?.aborted) {
+      return false;
+    }
+    if (runner.isActive && !runner.isActive()) {
+      return false;
+    }
+    if (expectedConnGen !== undefined) {
+      const liveConnGen = runner.adapter.getConnectionGeneration?.();
+      if (liveConnGen !== undefined && liveConnGen !== expectedConnGen) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!isConnectionEpochCurrent()) {
+    return {
+      ok: false,
+      reason: "conflict",
+      status: 409,
+      runtimeCleared: false,
+    };
+  }
   const cooldownMs = runner.activeOutboundRateLimitCooldownUntil
     ? Date.parse(runner.activeOutboundRateLimitCooldownUntil)
     : Number.NaN;
@@ -638,10 +666,14 @@ export async function runConditionalAdapterStatusClear(
     runner.outboundProgress?.ambiguousDelivery !== undefined ||
     runner.pendingQuestionDelivery?.ambiguousDelivery === true;
   if (cooldownActive || ambiguousPaused) {
-    if (update.adapterStatePatch) {
-      await deps.reportDetailed(runner.bindingId, {
-        adapter_state_patch: update.adapterStatePatch,
-      });
+    if (update.adapterStatePatch && isConnectionEpochCurrent()) {
+      await deps.reportDetailed(
+        runner.bindingId,
+        {
+          adapter_state_patch: update.adapterStatePatch,
+        },
+        deps.signal,
+      );
     }
     return {
       ok: false,
@@ -655,6 +687,7 @@ export async function runConditionalAdapterStatusClear(
     expectedRuntimeErrorCode: callerExpectedErrorCode,
     expectedCooldownUntil: callerExpectedCooldownUntil,
     expectedCooldownAbsent: _callerExpectedCooldownAbsent,
+    expectedConnectionGeneration: _callerExpectedConnGen,
     ...baseUpdate
   } = update;
   const capturedRunnerGen = runner.outboundRateLimitGeneration ?? 0;
@@ -684,10 +717,24 @@ export async function runConditionalAdapterStatusClear(
             : { expectedCooldownAbsent: true }),
         }),
   });
-  let outcome = await deps.reportDetailed(runner.bindingId, report);
+  let outcome = await deps.reportDetailed(
+    runner.bindingId,
+    report,
+    deps.signal,
+  );
   if (!outcome.ok) return outcome;
+  if (!isConnectionEpochCurrent()) {
+    return {
+      ok: false,
+      reason: "conflict",
+      status: 409,
+      runtimeCleared: false,
+      ...(outcome.runtimeState ? { runtimeState: outcome.runtimeState } : {}),
+    };
+  }
 
   const hasConcurrentLocalTransition = (): boolean =>
+    !isConnectionEpochCurrent() ||
     (runner.outboundRateLimitGeneration ?? 0) !== capturedRunnerGen ||
     (capturedAdapterGen !== undefined &&
       runner.adapter.getRateLimitGeneration?.() !== capturedAdapterGen) ||
@@ -726,8 +773,34 @@ export async function runConditionalAdapterStatusClear(
           ? { expectedCooldownUntil: snapshot.cooldownUntil }
           : { expectedCooldownAbsent: true }),
       });
-      outcome = await deps.reportDetailed(runner.bindingId, retryReport);
+      if (!isConnectionEpochCurrent()) {
+        return {
+          ok: false,
+          reason: "conflict",
+          status: 409,
+          runtimeCleared: false,
+          ...(outcome.runtimeState
+            ? { runtimeState: outcome.runtimeState }
+            : {}),
+        };
+      }
+      outcome = await deps.reportDetailed(
+        runner.bindingId,
+        retryReport,
+        deps.signal,
+      );
       if (!outcome.ok) return outcome;
+      if (!isConnectionEpochCurrent()) {
+        return {
+          ok: false,
+          reason: "conflict",
+          status: 409,
+          runtimeCleared: false,
+          ...(outcome.runtimeState
+            ? { runtimeState: outcome.runtimeState }
+            : {}),
+        };
+      }
     }
   }
 

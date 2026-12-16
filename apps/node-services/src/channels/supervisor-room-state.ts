@@ -157,13 +157,13 @@ export function hydrateInitialRunnerRoomState(
           (rawQuestionDelivery.phase === "sent_question" &&
             rawQuestionDelivery.roomId === initialRoomState.roomId)))),
   );
-  const isResumablePartialQuestionWal = Boolean(
+  const isResumableQuestionWal = Boolean(
     rawQuestionDelivery &&
     rawQuestionDelivery.phase === "dispatching_question" &&
     !rawQuestionDelivery.cardSent &&
     !rawQuestionDelivery.ambiguousDelivery &&
     rawQuestionDelivery.inFlightChunk === undefined &&
-    rawQuestionDelivery.sentChunks > 0 &&
+    rawQuestionDelivery.sentChunks >= 0 &&
     rawQuestionDelivery.resumePending === true &&
     rawQuestionDelivery.nextState !== undefined &&
     rawQuestionDelivery.nextPrompt !== undefined,
@@ -173,7 +173,7 @@ export function hydrateInitialRunnerRoomState(
       ? rawQuestionDelivery.phase === "dispatching_question" &&
         !rawQuestionDelivery.cardSent &&
         !rawQuestionDelivery.ambiguousDelivery &&
-        !isResumablePartialQuestionWal
+        !isResumableQuestionWal
         ? { ...rawQuestionDelivery, uncertainRestart: true }
         : rawQuestionDelivery
       : undefined;
@@ -843,11 +843,13 @@ export function applyReconciledBindingRoomUpdate(
     runner.pendingCard = hasMatchingPersistedWatermark
       ? parsePendingCardState(next.pending_card)
       : undefined;
-    runner.adapter.syncPendingCard?.(
-      isPendingCardSuperseded(runner, runner.pendingCard)
-        ? undefined
-        : runner.pendingCard,
-    );
+    const syncedCard = isPendingCardSuperseded(runner, runner.pendingCard)
+      ? undefined
+      : runner.pendingCard;
+    if (syncedCard) {
+      runner.adapter.syncAdapterCardState?.(next.adapter_state);
+    }
+    runner.adapter.syncPendingCard?.(syncedCard);
     runner.anotherMeActorId = next.another_me_actor_id;
     runner.humanActorId = next.human_actor_id;
     return { roomSwitched: true, observedServerEpoch };
@@ -1142,8 +1144,9 @@ export function hasResumableDispatchingQuestionWal(
     !wal.cardSent &&
     !wal.ambiguousDelivery &&
     !wal.uncertainRestart &&
+    !wal.confirmedNotSent &&
     wal.inFlightChunk === undefined &&
-    wal.sentChunks > 0 &&
+    wal.sentChunks >= 0 &&
     wal.resumePending === true &&
     wal.nextState !== undefined &&
     wal.nextPrompt !== undefined &&

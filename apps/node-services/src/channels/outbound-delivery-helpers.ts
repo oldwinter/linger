@@ -11,6 +11,7 @@ import type {
   OutboundBeforePhysicalSendHook,
   OutboundChannelCard,
   OutboundChannelMedia,
+  OutboundDisarmPhysicalSendHook,
   SendOutcome,
 } from "./adapter.js";
 import {
@@ -1119,6 +1120,7 @@ export async function sendTextWithRetry(
   teamHubMessageId?: string,
   auth?: OutboundSendAuth,
   beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+  disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
 ): Promise<SendOutcome> {
   const beforeAttempt = makeBeforeAttemptCheck(runner, auth);
   const payload = {
@@ -1128,6 +1130,7 @@ export async function sendTextWithRetry(
     ...(runner.signal ? { signal: runner.signal } : {}),
     beforeAttempt,
     ...(beforePhysicalSend ? { beforePhysicalSend } : {}),
+    ...(disarmPhysicalSend ? { disarmPhysicalSend } : {}),
   };
   const forbidUncertainRetry = Boolean(
     runner.adapter.capabilities.persistInFlightIntentBeforeSend,
@@ -1160,6 +1163,19 @@ export async function sendTextWithRetry(
     ) {
       return last;
     }
+    if (
+      attempt + 1 < MAX_SEND_ATTEMPTS &&
+      last.confirmedNotSent === true &&
+      disarmPhysicalSend &&
+      !runner.adapter.capabilities.invokesBeforePhysicalSend
+    ) {
+      const disarmed = await disarmPhysicalSend(runner.signal).catch(
+        () => false,
+      );
+      if (!disarmed) {
+        return last;
+      }
+    }
   }
   return last ?? abortedSendOutcome();
 }
@@ -1169,9 +1185,12 @@ export async function sendCardWithRetry(
   card: OutboundChannelCard,
   auth?: OutboundSendAuth,
   beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+  disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
 ): Promise<SendOutcome> {
   const effectiveBeforePhysicalSend =
     beforePhysicalSend ?? card.beforePhysicalSend;
+  const effectiveDisarmPhysicalSend =
+    disarmPhysicalSend ?? card.disarmPhysicalSend;
   if (!runner.adapter.sendCard) {
     return sendTextWithRetry(
       runner,
@@ -1180,6 +1199,7 @@ export async function sendCardWithRetry(
       card.teamHubMessageId,
       auth,
       effectiveBeforePhysicalSend,
+      effectiveDisarmPhysicalSend,
     );
   }
   const beforeAttempt =
@@ -1194,6 +1214,9 @@ export async function sendCardWithRetry(
     beforeAttempt,
     ...(effectiveBeforePhysicalSend
       ? { beforePhysicalSend: effectiveBeforePhysicalSend }
+      : {}),
+    ...(effectiveDisarmPhysicalSend
+      ? { disarmPhysicalSend: effectiveDisarmPhysicalSend }
       : {}),
   };
   const forbidUncertainRetry = Boolean(
@@ -1226,6 +1249,19 @@ export async function sendCardWithRetry(
       (forbidUncertainRetry && last.confirmedNotSent !== true)
     ) {
       return last;
+    }
+    if (
+      attempt + 1 < MAX_SEND_ATTEMPTS &&
+      last.confirmedNotSent === true &&
+      effectiveDisarmPhysicalSend &&
+      !runner.adapter.capabilities.invokesBeforePhysicalSend
+    ) {
+      const disarmed = await effectiveDisarmPhysicalSend(payload.signal).catch(
+        () => false,
+      );
+      if (!disarmed) {
+        return last;
+      }
     }
   }
   return last ?? abortedSendOutcome();

@@ -613,4 +613,35 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	if lateCond.RuntimeCleared || lateCond.RuntimeStatus != "cooldown" || lateCond.RuntimeErrorCode != "DISCORD_RATE_LIMITED" || lateCond.CooldownUntil == nil || !lateCond.CooldownUntil.Equal(t3Future) {
 		t.Fatalf("late conditional network error clobbered active T3: got %+v, want cooldown/%v", lateCond, t3Future)
 	}
+
+	// 5. R6-P1-3: A decision-scoped card clear (clear_pending_card_decision_id set) MUST NEVER
+	//    switch outbound_room_id back to R1 or wipe R2's active Card B even if it carries R2's CAS.
+	b = fs.bindings[bindingID]
+	b.OutboundRoomID = pgtype.Text{String: "room_R2", Valid: true}
+	b.OutboundRoomSeq = 5
+	b.OutboundRoomEpoch = 2
+	b.PendingCardJson = []byte(`{"kind":"approval","decisionId":"dec_r2_B","version":1,"title":"Approve R2"}`)
+	b.AdapterStateJson = []byte(`{"active_card_ref":{"tag":"bbbbbbbbbbbbbbbb","decisionId":"dec_r2_B","kind":"approval","version":1,"messageId":"msg_r2_B"}}`)
+	fs.bindings[bindingID] = b
+
+	r2Epoch := int64(2)
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:             strPtr("room_R1"),
+		ExpectedOutboundRoomID:     strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch:  &r2Epoch,
+		ClearPendingCard:           true,
+		ClearPendingCardDecisionID: strPtr("dec_r1_q1"),
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("expected ErrStaleCardState when decision-scoped clear attempts cross-room switch, got %v", err)
+	}
+	afterBlocked := fs.bindings[bindingID]
+	if !afterBlocked.OutboundRoomID.Valid || afterBlocked.OutboundRoomID.String != "room_R2" || afterBlocked.OutboundRoomEpoch != 2 {
+		t.Fatalf("cross-room decision-scoped clear mutated room/epoch: room=%+v epoch=%d", afterBlocked.OutboundRoomID, afterBlocked.OutboundRoomEpoch)
+	}
+	if !strings.Contains(string(afterBlocked.PendingCardJson), "dec_r2_B") {
+		t.Fatalf("cross-room decision-scoped clear wiped R2 Card B: %s", string(afterBlocked.PendingCardJson))
+	}
+	if !strings.Contains(string(afterBlocked.AdapterStateJson), "msg_r2_B") {
+		t.Fatalf("cross-room decision-scoped clear wiped R2 active_card_ref: %s", string(afterBlocked.AdapterStateJson))
+	}
 }

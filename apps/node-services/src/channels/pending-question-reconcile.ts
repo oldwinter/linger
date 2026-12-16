@@ -1,6 +1,7 @@
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import { parseAnyMessageId, parseChannelPersistedCardRef } from "./card-ref.js";
 import {
   applyCommittedRoomTransition,
   cardRefMatchesPendingCard,
@@ -143,6 +144,53 @@ export function buildRoomCasFields(
     },
     switchingRoom,
     committedEpoch,
+  };
+}
+
+/**
+ * Builds strict same-room CAS fields pinned to the originating room and epoch
+ * captured before an async decision check or submit. Never synthesizes a
+ * cross-room switch; returns `undefined` when the captured origin room already
+ * differs from the captured persisted room.
+ */
+export function buildPinnedSameRoomCardClearCasFields(
+  originRoomId: string | undefined,
+  originPersistedRoomId: string | undefined,
+  originRoomEpoch: number | undefined,
+):
+  | {
+      readonly outbound_room_id?: string;
+      readonly expected_outbound_room_id?: string;
+      readonly expected_outbound_room_epoch?: number;
+    }
+  | undefined {
+  const cleanOriginRoom = originRoomId?.trim() || undefined;
+  const cleanPersistedRoom =
+    originPersistedRoomId !== undefined
+      ? originPersistedRoomId.trim()
+      : undefined;
+  if (
+    cleanOriginRoom &&
+    cleanPersistedRoom &&
+    cleanOriginRoom !== cleanPersistedRoom
+  ) {
+    return undefined;
+  }
+  const pinnedRoom = cleanOriginRoom ?? (cleanPersistedRoom || undefined);
+  return {
+    ...(pinnedRoom
+      ? cleanPersistedRoom === ""
+        ? { expected_outbound_room_id: "" }
+        : {
+            outbound_room_id: pinnedRoom,
+            expected_outbound_room_id: pinnedRoom,
+          }
+      : cleanPersistedRoom === ""
+        ? { expected_outbound_room_id: "" }
+        : {}),
+    ...(originRoomEpoch !== undefined
+      ? { expected_outbound_room_epoch: originRoomEpoch }
+      : {}),
   };
 }
 
@@ -412,14 +460,17 @@ export async function reconcileQuestionCommitDiscrepancy(
     return "noop";
   }
 
-  const dbRoomId = binding.another_me_room_id || binding.outbound_room_id;
+  const dbRoomId =
+    binding.another_me_room_id?.trim() ||
+    binding.outbound_room_id?.trim() ||
+    undefined;
   const dbPersistedRoomId = binding.outbound_room_id?.trim() || undefined;
+  const prevEpoch = runner.outboundRoomEpoch;
   if (dbPersistedRoomId && dbEpoch !== undefined) {
-    applyCommittedRoomTransition(runner, dbPersistedRoomId, dbEpoch);
-  }
-  if (dbRoomId && walRoomId && dbRoomId !== walRoomId) {
-    runner.pendingQuestionDelivery = undefined;
-    return "noop";
+    if (!applyCommittedRoomTransition(runner, dbPersistedRoomId, dbEpoch)) {
+      ctx.scheduleRetry?.(250);
+      return "error";
+    }
   }
 
   const dbPendingCard = parsePendingCardState(binding.pending_card);
@@ -432,6 +483,65 @@ export async function reconcileQuestionCommitDiscrepancy(
   const dbProgress = parseOutboundEventProgress(
     binding.adapter_state?.outbound_progress,
   );
+  const dbActiveCardRef =
+    parseChannelPersistedCardRef(
+      binding.adapter_state?.active_card_ref,
+      parseAnyMessageId,
+    ) !== undefined
+      ? (binding.adapter_state?.active_card_ref as Record<string, unknown>)
+      : undefined;
+
+  const effectiveWalRoomId = walRoomId ?? runner.roomId;
+  const switchedToOtherRoom = Boolean(
+    (dbRoomId && effectiveWalRoomId && dbRoomId !== effectiveWalRoomId) ||
+    (dbEpoch !== undefined &&
+      prevEpoch !== undefined &&
+      dbEpoch > prevEpoch &&
+      dbPersistedRoomId &&
+      effectiveWalRoomId &&
+      dbPersistedRoomId !== effectiveWalRoomId),
+  );
+  if (switchedToOtherRoom) {
+    const nextRoomId = dbRoomId ?? dbPersistedRoomId;
+    const hasMatchingPersistedWatermark =
+      Boolean(nextRoomId) && dbPersistedRoomId === nextRoomId;
+    runner.roomId = nextRoomId;
+    runner.outboundSeq = hasMatchingPersistedWatermark
+      ? binding.outbound_room_seq
+      : 0;
+    runner.outboundProgress =
+      dbProgress && nextRoomId && dbProgress.roomId === nextRoomId
+        ? dbProgress
+        : undefined;
+    runner.armedCardProgressKey = undefined;
+    runner.pendingCardTransition =
+      dbTransition && nextRoomId && dbTransition.roomId === nextRoomId
+        ? dbTransition
+        : undefined;
+    runner.pendingQuestionDelivery =
+      dbWal && nextRoomId && dbWal.roomId === nextRoomId ? dbWal : undefined;
+    runner.initialActiveCardRef = hasMatchingPersistedWatermark
+      ? dbActiveCardRef
+      : undefined;
+    runner.initialOutboundSynced = false;
+    runner.pendingCard = hasMatchingPersistedWatermark
+      ? dbPendingCard
+      : undefined;
+    runner.anotherMeActorId = binding.another_me_actor_id;
+    runner.humanActorId = binding.human_actor_id;
+    const activeNewCard =
+      runner.pendingCard && !isPendingCardSuperseded(runner, runner.pendingCard)
+        ? runner.pendingCard
+        : undefined;
+    if (activeNewCard) {
+      runner.adapter.syncAdapterCardState?.(binding.adapter_state);
+      runner.adapter.syncPendingCard?.(activeNewCard);
+    } else {
+      runner.adapter.syncPendingCard?.(undefined);
+    }
+    return "noop";
+  }
+
   if (
     typeof binding.outbound_room_seq === "number" &&
     binding.outbound_room_seq > runner.outboundSeq &&
@@ -454,6 +564,8 @@ export async function reconcileQuestionCommitDiscrepancy(
       runner.pendingCard && runner.pendingCard.decisionId !== wal.decisionId,
     );
     if (!localMovedToOtherCard) {
+      runner.initialActiveCardRef = dbActiveCardRef;
+      runner.adapter.syncAdapterCardState?.(binding.adapter_state);
       runner.pendingCard = dbCommittedQuestionCard;
       runner.adapter.syncPendingCard?.(dbCommittedQuestionCard);
     }
@@ -499,12 +611,15 @@ export async function reconcileQuestionCommitDiscrepancy(
       runner.outboundProgress = dbProgress;
     }
     if (dbPendingCard && !isPendingCardSuperseded(runner, dbPendingCard)) {
+      runner.initialActiveCardRef = dbActiveCardRef;
+      runner.adapter.syncAdapterCardState?.(binding.adapter_state);
       runner.pendingCard = dbPendingCard;
       runner.adapter.syncPendingCard?.(dbPendingCard);
     } else if (
       !dbPendingCard &&
       runner.pendingCard?.decisionId === wal.decisionId
     ) {
+      runner.initialActiveCardRef = undefined;
       runner.pendingCard = undefined;
       runner.adapter.syncPendingCard?.(undefined);
     }
@@ -528,6 +643,7 @@ export async function reconcileQuestionCommitDiscrepancy(
   if (!dbPendingCard) {
     runner.pendingQuestionDelivery = undefined;
     if (runner.pendingCard?.decisionId === wal.decisionId) {
+      runner.initialActiveCardRef = undefined;
       runner.pendingCard = undefined;
       runner.adapter.syncPendingCard?.(undefined);
     }

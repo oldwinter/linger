@@ -1,6 +1,8 @@
 import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
 import type {
   AdapterRunContext,
+  AdapterStatusUpdate,
+  AdapterStatusWriteOutcome,
   AuthoritativeChannelRuntimeState,
   ChannelRuntimeStatus,
   SendPreflight,
@@ -9,6 +11,9 @@ import { writeAdapterStatusDetailed } from "./checkbox-sync.js";
 
 const COOLDOWN_RECOVERY_MARGIN_MS = 50;
 const MAX_RECOVERY_TIMER_DELAY_MS = 2_147_483_647;
+const DEFAULT_RECOVERY_RETRY_BASE_DELAY_MS = 1_000;
+const DEFAULT_RECOVERY_RETRY_MAX_DELAY_MS = 30_000;
+const DEFAULT_MAX_RECOVERY_TRANSIENT_RETRIES = 6;
 
 const NON_CLEARABLE_DISCORD_ERROR_CODES = new Set<string>([
   "DISCORD_AMBIGUOUS_DELIVERY",
@@ -71,10 +76,14 @@ function parseFutureCooldownMs(
  */
 export class DiscordRuntimeStatusController {
   readonly #nowMs: () => number;
+  readonly #recoveryRetryBaseDelayMs: number;
+  readonly #recoveryRetryMaxDelayMs: number;
+  readonly #maxRecoveryTransientRetries: number;
 
   #cooldownUntilMs: number;
   #rateLimitGeneration: number;
   #connectionGeneration = 0;
+  #connectionAbortController = new AbortController();
   #cooldownRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
   #cooldownRecoveryAbortCleanup: (() => void) | undefined;
   #cooldownRecoveryPromise: Promise<void> | undefined;
@@ -84,8 +93,31 @@ export class DiscordRuntimeStatusController {
   constructor(options: {
     readonly initialCooldownUntilMs?: number;
     readonly nowMs: () => number;
+    readonly recoveryRetryBaseDelayMs?: number;
+    readonly recoveryRetryMaxDelayMs?: number;
+    readonly maxRecoveryTransientRetries?: number;
   }) {
     this.#nowMs = options.nowMs;
+    this.#recoveryRetryBaseDelayMs = Math.max(
+      1,
+      Math.floor(
+        options.recoveryRetryBaseDelayMs ??
+          DEFAULT_RECOVERY_RETRY_BASE_DELAY_MS,
+      ),
+    );
+    this.#recoveryRetryMaxDelayMs = Math.max(
+      this.#recoveryRetryBaseDelayMs,
+      Math.floor(
+        options.recoveryRetryMaxDelayMs ?? DEFAULT_RECOVERY_RETRY_MAX_DELAY_MS,
+      ),
+    );
+    this.#maxRecoveryTransientRetries = Math.max(
+      0,
+      Math.floor(
+        options.maxRecoveryTransientRetries ??
+          DEFAULT_MAX_RECOVERY_TRANSIENT_RETRIES,
+      ),
+    );
     this.#cooldownUntilMs = options.initialCooldownUntilMs ?? 0;
     this.#rateLimitGeneration = this.#cooldownUntilMs > 0 ? 1 : 0;
   }
@@ -96,6 +128,10 @@ export class DiscordRuntimeStatusController {
 
   get rateLimitGeneration(): number {
     return this.#rateLimitGeneration;
+  }
+
+  get connectionGeneration(): number {
+    return this.#connectionGeneration;
   }
 
   get cooldownUntilMs(): number {
@@ -146,9 +182,36 @@ export class DiscordRuntimeStatusController {
     }
   }
 
-  invalidateConnection(): void {
-    this.#connectionGeneration += 1;
+  #advanceConnectionEpoch(createFresh: boolean): {
+    readonly connGen: number;
+    readonly epochSignal: AbortSignal;
+  } {
+    const connGen = ++this.#connectionGeneration;
+    if (!this.#connectionAbortController.signal.aborted) {
+      this.#connectionAbortController.abort();
+    }
+    if (createFresh) {
+      this.#connectionAbortController = new AbortController();
+    }
     this.#cancelRecoveryTimer();
+    return { connGen, epochSignal: this.#connectionAbortController.signal };
+  }
+
+  #combineEpochSignal(
+    runSignal: AbortSignal,
+    ctxSignal: AbortSignal,
+    epochSignal: AbortSignal,
+  ): AbortSignal {
+    const signals: AbortSignal[] = [runSignal];
+    if (ctxSignal !== runSignal) signals.push(ctxSignal);
+    if (epochSignal !== runSignal && epochSignal !== ctxSignal) {
+      signals.push(epochSignal);
+    }
+    return signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
+  }
+
+  invalidateConnection(): void {
+    this.#advanceConnectionEpoch(false);
   }
 
   async waitForPendingRecovery(): Promise<void> {
@@ -161,9 +224,14 @@ export class DiscordRuntimeStatusController {
   ): Promise<void> {
     this.#fatalErrorCode = undefined;
     this.#fatalRuntimeStatus = undefined;
-    this.#cancelRecoveryTimer();
-    const connGen = ++this.#connectionGeneration;
-    await this.#reconcileConnectedAfterReady(ctx, runSignal, connGen);
+    const { connGen, epochSignal } = this.#advanceConnectionEpoch(true);
+    await this.#reconcileConnectedAfterReady(
+      ctx,
+      runSignal,
+      connGen,
+      epochSignal,
+      0,
+    );
   }
 
   async handleFatalError(
@@ -192,8 +260,7 @@ export class DiscordRuntimeStatusController {
       readonly cooldownUntil?: string;
     },
   ): Promise<void> {
-    const connGen = ++this.#connectionGeneration;
-    this.#cancelRecoveryTimer();
+    const { connGen, epochSignal } = this.#advanceConnectionEpoch(true);
     if (params.cooldownUntil) {
       const parsed = Date.parse(params.cooldownUntil);
       if (Number.isFinite(parsed)) {
@@ -213,31 +280,43 @@ export class DiscordRuntimeStatusController {
       // 429 cooldown already tracked locally.
       return;
     }
+    const combinedSignal = this.#combineEpochSignal(
+      runSignal,
+      ctx.signal,
+      epochSignal,
+    );
     const isStillCurrent = (): boolean =>
-      !runSignal.aborted &&
-      !ctx.signal.aborted &&
+      !combinedSignal.aborted &&
       !isNodeAirgapBlockingOutbound() &&
       this.#connectionGeneration === connGen &&
       this.#rateLimitGeneration === capturedRateLimitGen &&
       this.#fatalErrorCode === undefined;
 
-    let res = await writeAdapterStatusDetailed(ctx, {
-      runtimeStatus: params.runtimeStatus,
-      errorCode: params.errorCode,
-      cooldownUntil: null,
-      conditionalRuntimeClear: true,
-      ...(capturedCooldownUntilMs > 0
-        ? {
-            expectedCooldownUntil: new Date(
-              capturedCooldownUntilMs,
-            ).toISOString(),
-          }
-        : {
-            expectedRuntimeStatus: "connected" as const,
-            expectedRuntimeErrorCode: "",
-            expectedCooldownAbsent: true,
-          }),
-    });
+    if (!isStillCurrent()) {
+      return;
+    }
+    let res = await writeAdapterStatusDetailed(
+      ctx,
+      {
+        runtimeStatus: params.runtimeStatus,
+        errorCode: params.errorCode,
+        cooldownUntil: null,
+        conditionalRuntimeClear: true,
+        expectedConnectionGeneration: connGen,
+        ...(capturedCooldownUntilMs > 0
+          ? {
+              expectedCooldownUntil: new Date(
+                capturedCooldownUntilMs,
+              ).toISOString(),
+            }
+          : {
+              expectedRuntimeStatus: "connected" as const,
+              expectedRuntimeErrorCode: "",
+              expectedCooldownAbsent: true,
+            }),
+      },
+      combinedSignal,
+    );
     if (!isStillCurrent()) {
       return;
     }
@@ -258,17 +337,25 @@ export class DiscordRuntimeStatusController {
           params.runtimeStatus,
         )
       ) {
-        res = await writeAdapterStatusDetailed(ctx, {
-          runtimeStatus: params.runtimeStatus,
-          errorCode: params.errorCode,
-          cooldownUntil: null,
-          conditionalRuntimeClear: true,
-          expectedRuntimeStatus: snapshot.runtimeStatus,
-          expectedRuntimeErrorCode: snapshot.errorCode ?? "",
-          ...(snapshot.cooldownUntil
-            ? { expectedCooldownUntil: snapshot.cooldownUntil }
-            : { expectedCooldownAbsent: true }),
-        });
+        if (!isStillCurrent()) {
+          return;
+        }
+        res = await writeAdapterStatusDetailed(
+          ctx,
+          {
+            runtimeStatus: params.runtimeStatus,
+            errorCode: params.errorCode,
+            cooldownUntil: null,
+            conditionalRuntimeClear: true,
+            expectedConnectionGeneration: connGen,
+            expectedRuntimeStatus: snapshot.runtimeStatus,
+            expectedRuntimeErrorCode: snapshot.errorCode ?? "",
+            ...(snapshot.cooldownUntil
+              ? { expectedCooldownUntil: snapshot.cooldownUntil }
+              : { expectedCooldownAbsent: true }),
+          },
+          combinedSignal,
+        );
         if (!isStillCurrent()) {
           return;
         }
@@ -303,13 +390,37 @@ export class DiscordRuntimeStatusController {
     ctx: AdapterRunContext,
     runSignal: AbortSignal,
     connGen: number,
+    epochSignal: AbortSignal,
     rateLimitGen: number,
     targetCooldownUntilMs: number,
+  ): void {
+    const rawDelay =
+      targetCooldownUntilMs - this.#nowMs() + COOLDOWN_RECOVERY_MARGIN_MS;
+    this.#scheduleRecoveryTimerWithDelay(
+      ctx,
+      runSignal,
+      connGen,
+      epochSignal,
+      rateLimitGen,
+      rawDelay,
+      0,
+    );
+  }
+
+  #scheduleRecoveryTimerWithDelay(
+    ctx: AdapterRunContext,
+    runSignal: AbortSignal,
+    connGen: number,
+    epochSignal: AbortSignal,
+    rateLimitGen: number,
+    rawDelayMs: number,
+    transientAttempt: number,
   ): void {
     this.#cancelRecoveryTimer();
     if (
       runSignal.aborted ||
       ctx.signal.aborted ||
+      epochSignal.aborted ||
       isNodeAirgapBlockingOutbound() ||
       this.#connectionGeneration !== connGen ||
       this.#rateLimitGeneration !== rateLimitGen ||
@@ -317,23 +428,24 @@ export class DiscordRuntimeStatusController {
     ) {
       return;
     }
-    const rawDelay =
-      targetCooldownUntilMs - this.#nowMs() + COOLDOWN_RECOVERY_MARGIN_MS;
     const delayMs = Math.min(
-      Math.max(1, Math.ceil(rawDelay)),
+      Math.max(1, Math.ceil(rawDelayMs)),
       MAX_RECOVERY_TIMER_DELAY_MS,
     );
     const onAbort = (): void => {
       this.#cancelRecoveryTimer();
     };
-    runSignal.addEventListener("abort", onAbort, { once: true });
-    if (ctx.signal !== runSignal) {
-      ctx.signal.addEventListener("abort", onAbort, { once: true });
+    const abortSignals: AbortSignal[] = [runSignal];
+    if (ctx.signal !== runSignal) abortSignals.push(ctx.signal);
+    if (epochSignal !== runSignal && epochSignal !== ctx.signal) {
+      abortSignals.push(epochSignal);
+    }
+    for (const sig of abortSignals) {
+      sig.addEventListener("abort", onAbort, { once: true });
     }
     this.#cooldownRecoveryAbortCleanup = () => {
-      runSignal.removeEventListener("abort", onAbort);
-      if (ctx.signal !== runSignal) {
-        ctx.signal.removeEventListener("abort", onAbort);
+      for (const sig of abortSignals) {
+        sig.removeEventListener("abort", onAbort);
       }
     };
     const timer = setTimeout(() => {
@@ -348,6 +460,7 @@ export class DiscordRuntimeStatusController {
       if (
         runSignal.aborted ||
         ctx.signal.aborted ||
+        epochSignal.aborted ||
         isNodeAirgapBlockingOutbound() ||
         this.#connectionGeneration !== connGen ||
         this.#rateLimitGeneration !== rateLimitGen ||
@@ -360,6 +473,7 @@ export class DiscordRuntimeStatusController {
           ctx,
           runSignal,
           connGen,
+          epochSignal,
           rateLimitGen,
           this.#cooldownUntilMs,
         );
@@ -369,6 +483,8 @@ export class DiscordRuntimeStatusController {
         ctx,
         runSignal,
         connGen,
+        epochSignal,
+        transientAttempt,
       )
         .catch(() => undefined)
         .finally(() => {
@@ -386,10 +502,16 @@ export class DiscordRuntimeStatusController {
     ctx: AdapterRunContext,
     runSignal: AbortSignal,
     connGen: number,
+    epochSignal: AbortSignal,
+    transientAttempt = 0,
   ): Promise<void> {
+    const combinedSignal = this.#combineEpochSignal(
+      runSignal,
+      ctx.signal,
+      epochSignal,
+    );
     if (
-      runSignal.aborted ||
-      ctx.signal.aborted ||
+      combinedSignal.aborted ||
       isNodeAirgapBlockingOutbound() ||
       this.#connectionGeneration !== connGen ||
       this.#fatalErrorCode !== undefined
@@ -403,20 +525,37 @@ export class DiscordRuntimeStatusController {
         ctx,
         runSignal,
         connGen,
+        epochSignal,
         capturedRateLimitGen,
         capturedCooldownUntilMs,
       );
       return;
     }
     const isStillCurrent = (): boolean =>
-      !runSignal.aborted &&
-      !ctx.signal.aborted &&
+      !combinedSignal.aborted &&
       !isNodeAirgapBlockingOutbound() &&
       this.#connectionGeneration === connGen &&
       this.#rateLimitGeneration === capturedRateLimitGen &&
       this.#fatalErrorCode === undefined;
 
-    let res = await writeAdapterStatusDetailed(ctx, {
+    const writeGuardedStatus = async (
+      update: AdapterStatusUpdate,
+    ): Promise<AdapterStatusWriteOutcome | undefined> => {
+      if (!isStillCurrent()) {
+        return undefined;
+      }
+      try {
+        return await writeAdapterStatusDetailed(
+          ctx,
+          { ...update, expectedConnectionGeneration: connGen },
+          combinedSignal,
+        );
+      } catch {
+        return { ok: false, reason: "uncertain", status: 0 };
+      }
+    };
+
+    let res = await writeGuardedStatus({
       runtimeStatus: "connected",
       errorCode: null,
       cooldownUntil: null,
@@ -431,7 +570,7 @@ export class DiscordRuntimeStatusController {
           }
         : { expectedCooldownAbsent: true }),
     });
-    if (!isStillCurrent()) {
+    if (!res || !isStillCurrent()) {
       return;
     }
     if (res.ok && res.runtimeCleared === false && res.runtimeState) {
@@ -446,6 +585,7 @@ export class DiscordRuntimeStatusController {
           ctx,
           runSignal,
           connGen,
+          epochSignal,
           this.#rateLimitGeneration,
           this.#cooldownUntilMs,
         );
@@ -462,7 +602,7 @@ export class DiscordRuntimeStatusController {
       if (
         isClearableDiscordRuntimeSnapshot(snapshot, this.#nowMs(), "connected")
       ) {
-        res = await writeAdapterStatusDetailed(ctx, {
+        res = await writeGuardedStatus({
           runtimeStatus: "connected",
           errorCode: null,
           cooldownUntil: null,
@@ -473,7 +613,7 @@ export class DiscordRuntimeStatusController {
             ? { expectedCooldownUntil: snapshot.cooldownUntil }
             : { expectedCooldownAbsent: true }),
         });
-        if (!isStillCurrent()) {
+        if (!res || !isStillCurrent()) {
           return;
         }
       }
@@ -492,8 +632,30 @@ export class DiscordRuntimeStatusController {
         ctx,
         runSignal,
         connGen,
+        epochSignal,
         this.#rateLimitGeneration,
         this.#cooldownUntilMs,
+      );
+      return;
+    }
+    if (
+      !res.ok &&
+      res.reason === "uncertain" &&
+      isStillCurrent() &&
+      transientAttempt < this.#maxRecoveryTransientRetries
+    ) {
+      const retryDelayMs = Math.min(
+        this.#recoveryRetryBaseDelayMs * 2 ** transientAttempt,
+        this.#recoveryRetryMaxDelayMs,
+      );
+      this.#scheduleRecoveryTimerWithDelay(
+        ctx,
+        runSignal,
+        connGen,
+        epochSignal,
+        capturedRateLimitGen,
+        retryDelayMs,
+        transientAttempt + 1,
       );
     }
   }

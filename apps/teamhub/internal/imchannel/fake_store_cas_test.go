@@ -151,6 +151,9 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	incomingRef, incomingRefIsObj := rawIncomingRef.(map[string]any)
 
 	if roomSwitched {
+		if arg.ClearPendingCardDecisionID.Valid {
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+		}
 		if !arg.ClearPendingCard && incomingCard != nil && f.decisionClosed(stringField(incomingCard, "decisionId")) {
 			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 		}

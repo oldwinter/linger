@@ -1072,7 +1072,13 @@ SET runtime_status = CASE
          AND $13::text IS NOT NULL
          AND outbound_room_id <> $13::text
         THEN CASE
-            WHEN $15::boolean THEN NULL
+            WHEN $15::boolean THEN
+                CASE
+                    WHEN $16::text IS NULL
+                      OR pending_card_json->>'decisionId' = $16::text
+                    THEN NULL
+                    ELSE pending_card_json
+                END
             ELSE $18::jsonb
         END
         WHEN $15::boolean THEN
@@ -1165,6 +1171,9 @@ WHERE im_channel_bindings.id = target.binding_id
           AND btrim(outbound_room_id) = btrim($24::text)
           AND $25::bigint IS NOT NULL
           AND outbound_room_epoch = $25::bigint
+          -- Decision-scoped card clears (clear_pending_card_decision_id) MUST NEVER
+          -- initiate a cross-room switch or wipe another room's active card.
+          AND $16::text IS NULL
           AND (
               $15::boolean
               OR $18::jsonb IS NULL

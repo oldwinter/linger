@@ -236,9 +236,10 @@ export function clampIndexList(
 export async function writeAdapterStatusDetailed(
   ctx: AdapterRunContext,
   update: AdapterStatusUpdate,
+  signal?: AbortSignal,
 ): Promise<AdapterStatusWriteOutcome> {
   if (ctx.onStatusDetailed) {
-    return ctx.onStatusDetailed(update);
+    return ctx.onStatusDetailed(update, signal);
   }
   const saved = await ctx.onStatus(update);
   return saved === false

@@ -596,7 +596,10 @@ describe("Telegram + Channels Round-5 atomic durability & CAS regressions (P0-A,
           }
           const patch = report.adapter_state_patch as
             | {
-                pending_question_delivery?: { phase?: string } | null;
+                pending_question_delivery?: {
+                  phase?: string;
+                  inFlightChunk?: number;
+                } | null;
                 outbound_progress?: { cardSent?: boolean } | null;
                 active_card_ref?: { messageId?: number; stepIndex?: number };
               }
@@ -604,25 +607,34 @@ describe("Telegram + Channels Round-5 atomic durability & CAS regressions (P0-A,
           if (
             patch?.pending_question_delivery?.phase === "dispatching_question"
           ) {
-            // Verify pre-Q2 write atomically includes Q1 pending_card, Q1 active_card_ref,
-            // outbound_progress.cardSent=true, AND dispatching_question WAL!
-            expect(report.pending_card).toMatchObject({
-              decisionId,
-              kind: "question",
-              currentIndex: 0,
-            });
-            expect(patch.active_card_ref).toMatchObject({
-              decisionId,
-              stepIndex: 0,
-              messageId: 700,
-            });
-            expect(patch.outbound_progress?.cardSent).toBe(true);
-            if (failPreQ2WalOnce) {
-              failPreQ2WalOnce = false;
-              preQ2WalFailedOnce();
-              return false;
+            if (!sawAtomicPreQ2Wal) {
+              // Verify initial pre-Q2 checkpoint atomically includes Q1 pending_card,
+              // Q1 active_card_ref, outbound_progress.cardSent=true, AND a clean
+              // dispatching_question WAL before the per-chunk in-flight barrier arms.
+              expect(report.pending_card).toMatchObject({
+                decisionId,
+                kind: "question",
+                currentIndex: 0,
+              });
+              expect(patch.active_card_ref).toMatchObject({
+                decisionId,
+                stepIndex: 0,
+                messageId: 700,
+              });
+              expect(patch.outbound_progress?.cardSent).toBe(true);
+              expect(
+                patch.pending_question_delivery.inFlightChunk,
+              ).toBeUndefined();
+              if (failPreQ2WalOnce) {
+                failPreQ2WalOnce = false;
+                preQ2WalFailedOnce();
+                return false;
+              }
+              sawAtomicPreQ2Wal = true;
+            } else {
+              // Follow-up write is the beforePhysicalSend barrier arming chunk 0.
+              expect(patch.pending_question_delivery.inFlightChunk).toBe(0);
             }
-            sawAtomicPreQ2Wal = true;
             return db.applyStatus(report);
           }
           // Fail BOTH sent_question receipt write AND final Q2 commit!

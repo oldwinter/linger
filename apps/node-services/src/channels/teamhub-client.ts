@@ -118,6 +118,7 @@ export interface ChannelsTeamHubClient {
   reportStatusDetailed?(
     bindingId: string,
     report: InternalIMChannelStatusReport,
+    signal?: AbortSignal,
   ): Promise<StatusReportOutcome>;
   ingestInbound(
     bindingId: string,
@@ -539,6 +540,7 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
   async reportStatusDetailed(
     bindingId: string,
     report: InternalIMChannelStatusReport,
+    signal?: AbortSignal,
   ): Promise<StatusReportOutcome> {
     const res = await this.#request(
       `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/status`,
@@ -547,6 +549,8 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(report),
       },
+      REQUEST_TIMEOUT_MS,
+      signal,
     );
     if (!res) {
       return { ok: false, reason: "uncertain", status: 0 };

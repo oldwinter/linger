@@ -17,6 +17,7 @@ import {
 } from "./pending-card-codec.js";
 import { handleNextQuestionStep } from "./pending-question-step.js";
 import {
+  buildPinnedSameRoomCardClearCasFields,
   buildRoomCasFields,
   canMutateOwnQuestionWal,
   reconcilePendingQuestionDeliveryCommit,
@@ -120,8 +121,9 @@ export async function handlePendingCardReply(
     !runner.pendingQuestionDelivery.cardSent &&
     !runner.pendingQuestionDelivery.ambiguousDelivery &&
     !runner.pendingQuestionDelivery.uncertainRestart &&
+    !runner.pendingQuestionDelivery.confirmedNotSent &&
     runner.pendingQuestionDelivery.inFlightChunk === undefined &&
-    runner.pendingQuestionDelivery.sentChunks > 0 &&
+    runner.pendingQuestionDelivery.sentChunks >= 0 &&
     runner.pendingQuestionDelivery.resumePending === true &&
     runner.pendingQuestionDelivery.nextState !== undefined &&
     runner.pendingQuestionDelivery.nextPrompt !== undefined &&
@@ -267,6 +269,8 @@ export async function handlePendingCardReply(
     return { handled: false, patchPersisted: false, outcomeKind: "stale" };
   }
   const approvalMeta = readPendingApprovalReactionMeta(card);
+  const preSubmitPersistedRoomId = runner.persistedOutboundRoomId;
+  const preSubmitRoomEpoch = runner.outboundRoomEpoch;
   const outcome =
     step.action === "submit_question"
       ? await ctx.teamHub.decideCard(
@@ -383,14 +387,28 @@ export async function handlePendingCardReply(
   }
 
   if (outcome === "conflict" || outcome === "not_found") {
-    const conflictCas = buildRoomCasFields(runner, cardRoomId);
-    const conflictSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...conflictCas.fields,
-      clear_pending_card: true,
-      clear_pending_card_decision_id: step.decisionId,
-    });
-    if (conflictSaved) {
-      recordRoomCasSuccess(runner, cardRoomId, conflictCas);
+    const roomChanged = Boolean(
+      (cardRoomId && runner.roomId && runner.roomId !== cardRoomId) ||
+      (cardRoomId &&
+        runner.persistedOutboundRoomId &&
+        runner.persistedOutboundRoomId !== cardRoomId) ||
+      (preSubmitRoomEpoch !== undefined &&
+        runner.outboundRoomEpoch !== undefined &&
+        runner.outboundRoomEpoch !== preSubmitRoomEpoch),
+    );
+    if (!roomChanged) {
+      const conflictCasFields = buildPinnedSameRoomCardClearCasFields(
+        cardRoomId,
+        preSubmitPersistedRoomId,
+        preSubmitRoomEpoch,
+      );
+      if (conflictCasFields) {
+        await ctx.teamHub.reportStatus(runner.bindingId, {
+          ...conflictCasFields,
+          clear_pending_card: true,
+          clear_pending_card_decision_id: step.decisionId,
+        });
+      }
     }
     // If a user typed free-form text (or an out-of-range number like "2026")
     // while an old question card was already closed in Linger, deliver it as
@@ -417,14 +435,28 @@ export async function handlePendingCardReply(
 
   // forbidden or invalid
   ctx.rememberHandledCard(externalId);
-  const invalidCas = buildRoomCasFields(runner, cardRoomId);
-  const invalidSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
-    ...invalidCas.fields,
-    clear_pending_card: true,
-    clear_pending_card_decision_id: step.decisionId,
-  });
-  if (invalidSaved) {
-    recordRoomCasSuccess(runner, cardRoomId, invalidCas);
+  const invalidRoomChanged = Boolean(
+    (cardRoomId && runner.roomId && runner.roomId !== cardRoomId) ||
+    (cardRoomId &&
+      runner.persistedOutboundRoomId &&
+      runner.persistedOutboundRoomId !== cardRoomId) ||
+    (preSubmitRoomEpoch !== undefined &&
+      runner.outboundRoomEpoch !== undefined &&
+      runner.outboundRoomEpoch !== preSubmitRoomEpoch),
+  );
+  if (!invalidRoomChanged) {
+    const invalidCasFields = buildPinnedSameRoomCardClearCasFields(
+      cardRoomId,
+      preSubmitPersistedRoomId,
+      preSubmitRoomEpoch,
+    );
+    if (invalidCasFields) {
+      await ctx.teamHub.reportStatus(runner.bindingId, {
+        ...invalidCasFields,
+        clear_pending_card: true,
+        clear_pending_card_decision_id: step.decisionId,
+      });
+    }
   }
   await ctx.sendNotice("Please open Linger to complete this prompt.");
   return { handled: true, patchPersisted: false, outcomeKind: "invalid" };

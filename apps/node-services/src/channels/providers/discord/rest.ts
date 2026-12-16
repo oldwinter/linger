@@ -63,6 +63,12 @@ export interface DiscordRestCallOptions {
    */
   readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
   /**
+   * Optional disarm hook invoked after a confirmed-not-sent short HTTP 429
+   * strictly BEFORE sleeping for an inline retry, clearing in-flight WAL state
+   * back to a clean resumable checkpoint until the next physical POST attempt.
+   */
+  readonly disarmPhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
+  /**
    * True for non-idempotent message/card creation POSTs: once an HTTP 2xx
    * status line arrives, ANY body read, abort, size-limit, or JSON failure
    * MUST classify as `DiscordAmbiguousDeliveryError` so callers never re-POST.
@@ -431,6 +437,30 @@ export async function discordRestCall<T>(
       if (!Number.isFinite(waitMs) || waitMs <= 0 || waitMs > maxWaitMs) {
         throw err;
       }
+      if (options.disarmPhysicalSend) {
+        const disarmed = await options
+          .disarmPhysicalSend(options.abortSignal)
+          .catch(() => false);
+        if (isNodeAirgapBlockingOutbound()) {
+          recordNodeAirgapBlocked(
+            "channel",
+            options.activityKind,
+            DISCORD_API_HOST,
+          );
+          throw new AirgapBlockedError(
+            "Air-Gapped Mode is active: Discord API retry aborted.",
+          );
+        }
+        if (!disarmed) {
+          if (options.abortSignal?.aborted) {
+            throw new DiscordRequestAbortedError(
+              "Discord request aborted before rate-limit wait",
+              true,
+            );
+          }
+          throw err;
+        }
+      }
       const guardedWait = buildDiscordGuardedSignal(
         waitMs + 1_000,
         options.abortSignal,
@@ -438,10 +468,18 @@ export async function discordRestCall<T>(
       );
       try {
         await sleepFn(waitMs, guardedWait.signal);
+      } catch (sleepErr) {
+        if (
+          !isNodeAirgapBlockingOutbound() &&
+          !guardedWait.isAirgapAborted() &&
+          !options.abortSignal?.aborted
+        ) {
+          throw sleepErr;
+        }
       } finally {
         guardedWait.cleanup();
       }
-      if (isNodeAirgapBlockingOutbound()) {
+      if (isNodeAirgapBlockingOutbound() || guardedWait.isAirgapAborted()) {
         throw new AirgapBlockedError(
           "Air-Gapped Mode is active: Discord API retry aborted.",
         );
@@ -707,6 +745,7 @@ export async function postDiscordChannelMessage(params: {
   readonly maxInlineRateLimitWaitMs?: number;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
   readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
+  readonly disarmPhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
 }): Promise<DiscordMessage> {
   const res = await discordRestCall<DiscordMessage>({
     baseOrigin: params.baseOrigin,
@@ -729,6 +768,9 @@ export async function postDiscordChannelMessage(params: {
     ...(params.beforeAttempt ? { beforeAttempt: params.beforeAttempt } : {}),
     ...(params.beforePhysicalSend
       ? { beforePhysicalSend: params.beforePhysicalSend }
+      : {}),
+    ...(params.disarmPhysicalSend
+      ? { disarmPhysicalSend: params.disarmPhysicalSend }
       : {}),
   });
   const id = isRecord(res) && typeof res.id === "string" ? res.id.trim() : "";

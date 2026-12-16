@@ -29,6 +29,7 @@ import {
 } from "./pending-card-codec.js";
 import { reconcileQuestionCommitDiscrepancy } from "./pending-question-reconcile.js";
 import {
+  buildPinnedSameRoomCardClearCasFields,
   buildQuestionWalCasFields,
   buildRoomCasFields,
   canMutateOwnQuestionWal,
@@ -88,6 +89,9 @@ export async function handleNextQuestionStep(options: {
     effectiveSignal,
   } = options;
   const cardOrigin = readPendingCardOriginMeta(card);
+  const initialRoomId = cardRoomId ?? cardOrigin.roomId ?? runner.roomId;
+  const initialPersistedRoomId = runner.persistedOutboundRoomId;
+  const initialRoomEpoch = runner.outboundRoomEpoch;
   if (ctx.teamHub.checkDecisionOpen) {
     const openState = await ctx.teamHub.checkDecisionOpen(
       runner.bindingId,
@@ -98,17 +102,70 @@ export async function handleNextQuestionStep(options: {
       throw new Error("Could not check pending decision state");
     }
     if (openState === "closed") {
+      const roomChanged = Boolean(
+        (initialRoomId && runner.roomId && runner.roomId !== initialRoomId) ||
+        (initialRoomId &&
+          runner.persistedOutboundRoomId &&
+          runner.persistedOutboundRoomId !== initialRoomId) ||
+        (initialRoomEpoch !== undefined &&
+          runner.outboundRoomEpoch !== undefined &&
+          runner.outboundRoomEpoch !== initialRoomEpoch),
+      );
+      const cardReplaced = Boolean(
+        (runner.pendingCard &&
+          runner.pendingCard.decisionId !== card.decisionId) ||
+        isPendingCardSuperseded(runner, card),
+      );
+      if (roomChanged || cardReplaced) {
+        return expectedTarget
+          ? { handled: false, patchPersisted: false, outcomeKind: "stale" }
+          : { handled: false, patchPersisted: false };
+      }
       if (runner.pendingCard?.decisionId === card.decisionId) {
         runner.pendingCard = undefined;
+        runner.adapter.syncPendingCard?.(undefined);
       }
-      const closeCas = buildRoomCasFields(runner, cardRoomId);
-      const closedSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
-        ...closeCas.fields,
-        clear_pending_card: true,
-        clear_pending_card_decision_id: card.decisionId,
-      });
-      if (closedSaved) {
-        recordRoomCasSuccess(runner, cardRoomId, closeCas);
+      const closeCasFields = buildPinnedSameRoomCardClearCasFields(
+        initialRoomId,
+        initialPersistedRoomId,
+        initialRoomEpoch,
+      );
+      if (closeCasFields) {
+        const ownWalForClosedCard =
+          runner.pendingQuestionDelivery &&
+          runner.pendingQuestionDelivery.decisionId === card.decisionId &&
+          !runner.pendingQuestionDelivery.confirmedNotSent
+            ? runner.pendingQuestionDelivery
+            : undefined;
+        if (ownWalForClosedCard) {
+          const closedWalRes = await reportQuestionWalStatus(
+            ctx.teamHub,
+            runner.bindingId,
+            {
+              ...closeCasFields,
+              ...buildQuestionWalCasFields(ownWalForClosedCard),
+              clear_pending_card: true,
+              clear_pending_card_decision_id: card.decisionId,
+              adapter_state_patch: {
+                active_card_ref: null,
+                pending_question_delivery: null,
+              },
+            },
+          );
+          if (
+            closedWalRes.ok &&
+            isOwnQuestionWalActive(runner, ownWalForClosedCard)
+          ) {
+            runner.pendingQuestionDelivery = undefined;
+          }
+        } else {
+          await ctx.teamHub.reportStatus(runner.bindingId, {
+            ...closeCasFields,
+            clear_pending_card: true,
+            clear_pending_card_decision_id: card.decisionId,
+            adapter_state_patch: { active_card_ref: null },
+          });
+        }
       }
       // Fall through so stale multi-question cards never swallow real chat.
       return { handled: false, patchPersisted: false };
@@ -498,8 +555,8 @@ export async function handleNextQuestionStep(options: {
       questionIndex: step.nextState.currentIndex,
       sourceExternalId: externalId,
       sentChunks: preservedSentChunks,
-      inFlightChunk: preservedSentChunks,
       cardSent: false,
+      resumePending: true,
       nextState: walNextState,
       nextPrompt: step.nextPrompt,
       ...(walRoomId ? { roomId: walRoomId } : {}),
@@ -946,27 +1003,25 @@ export async function handleNextQuestionStep(options: {
         allPromptChunks[allPromptChunks.length - 1] ?? step.nextPrompt;
 
       for (let i = qProgress.sentChunks; i < leadingChunks.length; i += 1) {
-        const armer =
-          qProgress.inFlightChunk !== i
-            ? createQuestionChunkArmer(
-                runner,
-                ctx,
-                qProgress,
-                i,
-                questionWalTarget,
-                questionRoomId,
-                effectiveSignal,
-              )
-            : undefined;
+        const armer = createQuestionChunkArmer(
+          runner,
+          ctx,
+          qProgress,
+          i,
+          questionWalTarget,
+          questionRoomId,
+          effectiveSignal,
+        );
         const outcome = await sendTextWithRetry(
           runner,
           leadingChunks[i]!,
           runner.outboundSeq,
           undefined,
           sendAuth,
-          armer?.beforePhysicalSend,
+          armer.beforePhysicalSend,
+          armer.disarmBeforeRetryWait,
         );
-        const armResult = armer?.getResult();
+        const armResult = armer.getResult();
         if (armResult?.status === "conflict") {
           return {
             handled: false,
@@ -1018,18 +1073,15 @@ export async function handleNextQuestionStep(options: {
         qProgress = checkpoint.wal;
       }
 
-      const cardArmer =
-        qProgress.inFlightChunk !== leadingChunks.length
-          ? createQuestionChunkArmer(
-              runner,
-              ctx,
-              qProgress,
-              leadingChunks.length,
-              questionWalTarget,
-              questionRoomId,
-              effectiveSignal,
-            )
-          : undefined;
+      const cardArmer = createQuestionChunkArmer(
+        runner,
+        ctx,
+        qProgress,
+        leadingChunks.length,
+        questionWalTarget,
+        questionRoomId,
+        effectiveSignal,
+      );
       const outcome = await sendCardWithRetry(
         runner,
         {
@@ -1040,9 +1092,10 @@ export async function handleNextQuestionStep(options: {
           ...(effectiveSignal ? { signal: effectiveSignal } : {}),
         },
         sendAuth,
-        cardArmer?.beforePhysicalSend,
+        cardArmer.beforePhysicalSend,
+        cardArmer.disarmBeforeRetryWait,
       );
-      const cardArmResult = cardArmer?.getResult();
+      const cardArmResult = cardArmer.getResult();
       if (cardArmResult?.status === "conflict") {
         return {
           handled: false,
@@ -1138,27 +1191,25 @@ export async function handleNextQuestionStep(options: {
       let lastSentMessageId: string | number | undefined;
       let lastSentAtMs: number | undefined;
       for (let i = qProgress.sentChunks; i < promptChunks.length; i += 1) {
-        const armer =
-          qProgress.inFlightChunk !== i
-            ? createQuestionChunkArmer(
-                runner,
-                ctx,
-                qProgress,
-                i,
-                questionWalTarget,
-                questionRoomId,
-                effectiveSignal,
-              )
-            : undefined;
+        const armer = createQuestionChunkArmer(
+          runner,
+          ctx,
+          qProgress,
+          i,
+          questionWalTarget,
+          questionRoomId,
+          effectiveSignal,
+        );
         const outcome = await sendTextWithRetry(
           runner,
           promptChunks[i]!,
           runner.outboundSeq,
           undefined,
           sendAuth,
-          armer?.beforePhysicalSend,
+          armer.beforePhysicalSend,
+          armer.disarmBeforeRetryWait,
         );
-        const armResult = armer?.getResult();
+        const armResult = armer.getResult();
         if (armResult?.status === "conflict") {
           return {
             handled: false,
@@ -1385,11 +1436,18 @@ export async function handleNextQuestionStep(options: {
     runner.pendingCard = nextState;
     runner.adapter.syncPendingCard?.(nextState);
   } else if (runner.pendingCard === undefined) {
-    await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...buildRoomCasFields(runner, questionRoomId).fields,
-      clear_pending_card: true,
-      clear_pending_card_decision_id: card.decisionId,
-    });
+    const clearCasFields = buildPinnedSameRoomCardClearCasFields(
+      questionRoomId,
+      runner.persistedOutboundRoomId,
+      runner.outboundRoomEpoch,
+    );
+    if (clearCasFields) {
+      await ctx.teamHub.reportStatus(runner.bindingId, {
+        ...clearCasFields,
+        clear_pending_card: true,
+        clear_pending_card_decision_id: card.decisionId,
+      });
+    }
   }
   ctx.rememberHandledCard(externalId);
   return {

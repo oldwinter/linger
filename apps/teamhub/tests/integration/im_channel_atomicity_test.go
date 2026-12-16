@@ -595,6 +595,36 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 		if latePgCond.RuntimeCleared || latePgCond.RuntimeStatus != "cooldown" || latePgCond.RuntimeErrorCode != rateErr || latePgCond.CooldownUntil == nil || !latePgCond.CooldownUntil.Equal(t3Active) {
 			t.Fatalf("PG late conditional network error clobbered active T3: %+v", latePgCond)
 		}
+		// R6-P1-3 (Real PG): decision-scoped card clear (clear_pending_card_decision_id set)
+		// MUST NEVER switch outbound_room_id back to an older room or wipe Card B even with matching room/epoch CAS.
+		curPgRow, err := queries.GetIMChannelBindingByID(ctx, pgCrossID)
+		if err != nil {
+			t.Fatalf("GetIMChannelBindingByID before R6-P1-3: %v", err)
+		}
+		oldRoom := "room_pg_r6_stale_old"
+		curRoom := curPgRow.OutboundRoomID.String
+		curEpoch := curPgRow.OutboundRoomEpoch
+		staleDecID := "dec_pg_r6_stale_q1"
+		if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:             &oldRoom,
+			ExpectedOutboundRoomID:     &curRoom,
+			ExpectedOutboundRoomEpoch:  &curEpoch,
+			ClearPendingCard:           true,
+			ClearPendingCardDecisionID: &staleDecID,
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG R6-P1-3 expected ErrStaleCardState on cross-room decision-scoped clear, got %v", err)
+		}
+		afterR6Row, err := queries.GetIMChannelBindingByID(ctx, pgCrossID)
+		if err != nil {
+			t.Fatalf("GetIMChannelBindingByID after R6-P1-3: %v", err)
+		}
+		if afterR6Row.OutboundRoomID.String != curRoom || afterR6Row.OutboundRoomEpoch != curEpoch {
+			t.Fatalf("PG R6-P1-3 mutated room/epoch: got (%q, %d), want (%q, %d)", afterR6Row.OutboundRoomID.String, afterR6Row.OutboundRoomEpoch, curRoom, curEpoch)
+		}
+		var cardAfterR6 map[string]any
+		if err := json.Unmarshal(afterR6Row.PendingCardJson, &cardAfterR6); err != nil || cardAfterR6["decisionId"] != "dec_pg_r4_card_B" {
+			t.Fatalf("PG R6-P1-3 wiped Card B: %s", string(afterR6Row.PendingCardJson))
+		}
 	}
 
 	// 4. Round-6 P1-1 (Real PG): node == nil on SetEnabled(false) and Disconnect preserves im_channel_pending_revokes and returns 503.

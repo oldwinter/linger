@@ -678,7 +678,13 @@ SET runtime_status = CASE
          AND sqlc.narg(outbound_room_id)::text IS NOT NULL
          AND outbound_room_id <> sqlc.narg(outbound_room_id)::text
         THEN CASE
-            WHEN sqlc.arg(clear_pending_card)::boolean THEN NULL
+            WHEN sqlc.arg(clear_pending_card)::boolean THEN
+                CASE
+                    WHEN sqlc.narg(clear_pending_card_decision_id)::text IS NULL
+                      OR pending_card_json->>'decisionId' = sqlc.narg(clear_pending_card_decision_id)::text
+                    THEN NULL
+                    ELSE pending_card_json
+                END
             ELSE sqlc.narg(pending_card_json)::jsonb
         END
         WHEN sqlc.arg(clear_pending_card)::boolean THEN
@@ -771,6 +777,9 @@ WHERE im_channel_bindings.id = target.binding_id
           AND btrim(outbound_room_id) = btrim(sqlc.narg(expected_outbound_room_id)::text)
           AND sqlc.narg(expected_outbound_room_epoch)::bigint IS NOT NULL
           AND outbound_room_epoch = sqlc.narg(expected_outbound_room_epoch)::bigint
+          -- Decision-scoped card clears (clear_pending_card_decision_id) MUST NEVER
+          -- initiate a cross-room switch or wipe another room's active card.
+          AND sqlc.narg(clear_pending_card_decision_id)::text IS NULL
           AND (
               sqlc.arg(clear_pending_card)::boolean
               OR sqlc.narg(pending_card_json)::jsonb IS NULL

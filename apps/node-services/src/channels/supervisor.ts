@@ -798,7 +798,8 @@ export class ChannelSupervisor {
           ),
         onStatus: (update) =>
           this.#handleAdapterStatus(runner, update).then((res) => res.ok),
-        onStatusDetailed: (update) => this.#handleAdapterStatus(runner, update),
+        onStatusDetailed: (update, signal) =>
+          this.#handleAdapterStatus(runner, update, signal),
         readAdapterState: (signal) =>
           this.#readRunnerAdapterState(runner, signal),
       })
@@ -831,9 +832,13 @@ export class ChannelSupervisor {
   async #reportAdapterStatusDetailed(
     bindingId: string,
     report: InternalIMChannelStatusReport,
+    signal?: AbortSignal,
   ): Promise<AdapterStatusWriteOutcome> {
+    if (signal?.aborted) {
+      return { ok: false, reason: "conflict", status: 409 };
+    }
     if (this.#teamHub.reportStatusDetailed) {
-      return this.#teamHub.reportStatusDetailed(bindingId, report);
+      return this.#teamHub.reportStatusDetailed(bindingId, report, signal);
     }
     const ok = await this.#teamHub.reportStatus(bindingId, report);
     return ok ? { ok: true } : { ok: false, reason: "uncertain", status: 0 };
@@ -842,27 +847,39 @@ export class ChannelSupervisor {
   async #handleAdapterStatus(
     runner: ActiveRunner,
     update: AdapterStatusUpdate,
+    callSignal?: AbortSignal,
   ): Promise<AdapterStatusWriteOutcome> {
     if (
       this.#stopped ||
       runner.controller.signal.aborted ||
+      callSignal?.aborted ||
       this.#revokedBindings.has(runner.bindingId) ||
       this.#runners.get(runner.bindingId) !== runner
     ) {
       return { ok: false, reason: "not_found", status: 0 };
     }
+    const effectiveSignal =
+      callSignal && callSignal !== runner.controller.signal
+        ? AbortSignal.any([runner.controller.signal, callSignal])
+        : runner.controller.signal;
     if (update.conditionalRuntimeClear) {
       return runConditionalAdapterStatusClear(runner, update, {
         teamHub: this.#teamHub,
+        signal: effectiveSignal,
         buildReport: buildAdapterStatusReport,
-        reportDetailed: (bindingId, report) =>
-          this.#reportAdapterStatusDetailed(bindingId, report),
+        reportDetailed: (bindingId, report, sig) =>
+          this.#reportAdapterStatusDetailed(
+            bindingId,
+            report,
+            sig ?? effectiveSignal,
+          ),
       });
     }
     syncRunnerRateLimitFromAdapterStatus(runner, update);
     return this.#reportAdapterStatusDetailed(
       runner.bindingId,
       buildAdapterStatusReport(update),
+      effectiveSignal,
     );
   }
 

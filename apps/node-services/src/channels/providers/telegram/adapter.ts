@@ -18,16 +18,13 @@ import type {
 } from "../../adapter.js";
 import {
   buildCallbackDeferralProbe,
+  extractAdapterCardStateRefs,
   isSamePendingCardTarget,
   matchesHandledCardRef,
   matchesHandledTrackedCard,
   matchesPendingReplayCardHint,
   matchesPersistedCardState,
   parseColdStartReplayCardHints,
-  parseOutboundProgressCardRef,
-  parsePersistedCardRef,
-  parseQuestionDeliveryReceiptRef,
-  persistedCardRefStepKey,
   resolveActiveCallbackCardMatch,
   resolveCallbackSubmissionPayload,
   type PendingReplayCardHint,
@@ -203,36 +200,25 @@ export class TelegramBotAdapter implements ChannelAdapter {
       }
     }
 
-    this.#persistedCardRef = parsePersistedCardRef(
-      options.initialState?.active_card_ref,
-    );
-    const persistedStepKey = persistedCardRefStepKey(this.#persistedCardRef);
-    if (persistedStepKey && this.#persistedCardRef?.messageId !== undefined) {
-      this.#rememberSentCardRef(persistedStepKey, this.#persistedCardRef);
-    }
     this.#initialReplayHints = parseColdStartReplayCardHints(
       options.initialState,
     );
-
-    const hydratedProgressCard = parseOutboundProgressCardRef(
-      options.initialState?.outbound_progress,
-    );
-    if (hydratedProgressCard) {
-      this.#rememberSentCardRef(
-        hydratedProgressCard.stepKey,
-        hydratedProgressCard.ref,
-      );
-    }
-
-    const hydratedReceipt = parseQuestionDeliveryReceiptRef(
-      options.initialState?.pending_question_delivery,
-    );
-    if (hydratedReceipt) {
-      this.#rememberSentCardRef(hydratedReceipt.stepKey, hydratedReceipt.ref);
-    }
+    this.syncAdapterCardState(options.initialState);
 
     if (options.initialPendingCard) {
       this.syncPendingCard(options.initialPendingCard);
+    }
+  }
+
+  syncAdapterCardState(
+    adapterState: Record<string, unknown> | undefined,
+  ): void {
+    if (!adapterState) return;
+    const { activeRef, cachedEntries } =
+      extractAdapterCardStateRefs(adapterState);
+    this.#persistedCardRef = activeRef;
+    for (const entry of cachedEntries) {
+      this.#rememberSentCardRef(entry.stepKey, entry.ref);
     }
   }
 
@@ -245,7 +231,28 @@ export class TelegramBotAdapter implements ChannelAdapter {
     const tag = telegramCardDecisionTag(card.decisionId);
     const existing = this.#activeCards.get(tag);
     const stepIndex = card.kind === "question" ? card.currentIndex : undefined;
-    if (existing && isSamePendingCardTarget(existing.state, card)) {
+    const stepKey = this.#cardStepKey(card);
+    const cachedSentRef = this.#sentCardRefsByKey.get(stepKey);
+    const exactRefMatches = matchesPersistedCardState(
+      this.#persistedCardRef,
+      card,
+      true,
+    );
+    const refMatches =
+      exactRefMatches ||
+      matchesPersistedCardState(this.#persistedCardRef, card, false);
+    const messageId =
+      (exactRefMatches ? this.#persistedCardRef?.messageId : undefined) ??
+      cachedSentRef?.messageId ??
+      (refMatches ? this.#persistedCardRef?.messageId : undefined);
+    if (
+      existing &&
+      isSamePendingCardTarget(existing.state, card) &&
+      (existing.messageId !== undefined || messageId === undefined) &&
+      (!exactRefMatches ||
+        this.#persistedCardRef?.messageId === undefined ||
+        existing.messageId === this.#persistedCardRef.messageId)
+    ) {
       this.#activeCards.set(tag, {
         state: card,
         messageId: existing.messageId,
@@ -253,14 +260,6 @@ export class TelegramBotAdapter implements ChannelAdapter {
       });
       return;
     }
-
-    const stepKey = this.#cardStepKey(card);
-    const cachedSentRef = this.#sentCardRefsByKey.get(stepKey);
-    const refMatches = matchesPersistedCardState(
-      this.#persistedCardRef,
-      card,
-      false,
-    );
 
     const maxOptions =
       card.kind === "question"
@@ -275,16 +274,13 @@ export class TelegramBotAdapter implements ChannelAdapter {
       }
     }
 
-    const messageId =
-      cachedSentRef?.messageId ??
-      (refMatches ? this.#persistedCardRef?.messageId : undefined);
     this.#activeCards.clear();
     this.#activeCards.set(tag, {
       state: card,
       messageId,
       selectedCheckboxes: restoredSelections,
     });
-    this.#persistedCardRef = {
+    const nextRef: PersistedCardRef = {
       tag,
       decisionId: card.decisionId,
       kind: card.kind,
@@ -297,6 +293,10 @@ export class TelegramBotAdapter implements ChannelAdapter {
           }
         : {}),
     };
+    this.#persistedCardRef = nextRef;
+    if (messageId !== undefined) {
+      this.#rememberSentCardRef(stepKey, nextRef);
+    }
   }
 
   getPendingCardStatePatch(

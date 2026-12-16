@@ -19,6 +19,7 @@ import type {
   OutboundChannelCard,
   OutboundChannelMedia,
   OutboundChannelMessage,
+  OutboundDisarmPhysicalSendHook,
   SendOutcome,
   SendPreflight,
 } from "../../adapter.js";
@@ -93,6 +94,9 @@ export interface DiscordAdapterOptions {
   readonly inboundMaxRetries?: number;
   readonly inboundRetryBaseDelayMs?: number;
   readonly inboundRetryMaxDelayMs?: number;
+  readonly recoveryRetryBaseDelayMs?: number;
+  readonly recoveryRetryMaxDelayMs?: number;
+  readonly maxRecoveryTransientRetries?: number;
 }
 
 const DEFAULT_INBOUND_MAX_RETRIES = 6;
@@ -223,6 +227,15 @@ export class DiscordBotAdapter implements ChannelAdapter {
       ...(options.initialCooldownUntilMs !== undefined
         ? { initialCooldownUntilMs: options.initialCooldownUntilMs }
         : {}),
+      ...(options.recoveryRetryBaseDelayMs !== undefined
+        ? { recoveryRetryBaseDelayMs: options.recoveryRetryBaseDelayMs }
+        : {}),
+      ...(options.recoveryRetryMaxDelayMs !== undefined
+        ? { recoveryRetryMaxDelayMs: options.recoveryRetryMaxDelayMs }
+        : {}),
+      ...(options.maxRecoveryTransientRetries !== undefined
+        ? { maxRecoveryTransientRetries: options.maxRecoveryTransientRetries }
+        : {}),
       nowMs: this.#nowMs,
     });
 
@@ -267,6 +280,12 @@ export class DiscordBotAdapter implements ChannelAdapter {
     }
   }
 
+  syncAdapterCardState(
+    adapterState: Record<string, unknown> | undefined,
+  ): void {
+    this.#cards.syncAdapterCardState(adapterState);
+  }
+
   syncPendingCard(card: PendingCardState | undefined): void {
     this.#cards.syncPendingCard(card);
   }
@@ -301,6 +320,10 @@ export class DiscordBotAdapter implements ChannelAdapter {
 
   getRateLimitGeneration(): number {
     return this.#runtime.rateLimitGeneration;
+  }
+
+  getConnectionGeneration(): number {
+    return this.#runtime.connectionGeneration;
   }
 
   recordInboundMessageId(
@@ -657,6 +680,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         signal,
         beforeAttempt,
         message.beforePhysicalSend,
+        message.disarmPhysicalSend,
       );
       if (!outcome.ok) {
         return i > 0 ? { ...outcome, confirmedNotSent: false } : outcome;
@@ -712,6 +736,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         signal,
         beforeAttempt,
         card.beforePhysicalSend,
+        card.disarmPhysicalSend,
       );
       if (!outcome.ok) {
         if (i > 0) this.#cards.recordSentChunkProgress(card.state, i);
@@ -837,6 +862,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
     signal?: AbortSignal,
     beforeAttempt?: OutboundBeforeAttemptCheck,
     beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+    disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
   ): Promise<SendOutcome> {
     const capturedRateLimitGen = this.#runtime.rateLimitGeneration;
     let enteredNonIdempotentPost = false;
@@ -860,6 +886,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           : {}),
         ...(beforeAttempt ? { beforeAttempt } : {}),
         ...(beforePhysicalSend ? { beforePhysicalSend } : {}),
+        ...(disarmPhysicalSend ? { disarmPhysicalSend } : {}),
       });
       const sentMessageId = typeof sent?.id === "string" ? sent.id.trim() : "";
       if (!sentMessageId) {

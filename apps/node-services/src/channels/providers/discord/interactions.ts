@@ -138,37 +138,45 @@ export class DiscordCardInteractionController {
     this.#getRemoteUserId = options.getRemoteUserId;
     this.#onDmChannelObserved = options.onDmChannelObserved;
 
-    this.#persistedCardRef = parseChannelPersistedCardRef(
-      options.initialState?.active_card_ref,
-      parseStringMessageId,
-    );
-    this.#pendingCheckboxSync = parsePersistedCheckboxUiSync(
-      options.initialState?.checkbox_ui_sync,
-    );
-    const persistedKey = channelCardRefStepKey(this.#persistedCardRef);
-    if (persistedKey && this.#persistedCardRef?.messageId !== undefined) {
-      this.#rememberSentCardRef(persistedKey, this.#persistedCardRef);
-    }
     this.#initialReplayHints = parseChannelColdStartReplayCardHints(
       options.initialState,
       parseStringMessageId,
     );
+    this.syncAdapterCardState(options.initialState);
+    if (options.initialPendingCard) {
+      this.syncPendingCard(options.initialPendingCard);
+    }
+  }
+
+  syncAdapterCardState(
+    adapterState: Record<string, unknown> | undefined,
+  ): void {
+    if (!adapterState) return;
+    const parsedRef = parseChannelPersistedCardRef(
+      adapterState.active_card_ref,
+      parseStringMessageId,
+    );
+    this.#persistedCardRef = parsedRef;
+    this.#pendingCheckboxSync = parsePersistedCheckboxUiSync(
+      adapterState.checkbox_ui_sync,
+    );
+    const persistedKey = channelCardRefStepKey(parsedRef);
+    if (persistedKey && parsedRef?.messageId !== undefined) {
+      this.#rememberSentCardRef(persistedKey, parsedRef);
+    }
     const progressRef = parseChannelOutboundProgressCardRef(
-      options.initialState?.outbound_progress,
+      adapterState.outbound_progress,
       parseStringMessageId,
     );
     if (progressRef) {
       this.#rememberSentCardRef(progressRef.stepKey, progressRef.ref);
     }
     const receiptRef = parseChannelQuestionDeliveryReceiptRef(
-      options.initialState?.pending_question_delivery,
+      adapterState.pending_question_delivery,
       parseStringMessageId,
     );
     if (receiptRef) {
       this.#rememberSentCardRef(receiptRef.stepKey, receiptRef.ref);
-    }
-    if (options.initialPendingCard) {
-      this.syncPendingCard(options.initialPendingCard);
     }
   }
 
@@ -182,7 +190,28 @@ export class DiscordCardInteractionController {
     const tag = discordCardDecisionTag(card.decisionId);
     const existing = this.#activeCards.get(tag);
     const stepIndex = card.kind === "question" ? card.currentIndex : undefined;
-    if (existing && isSameChannelPendingCardTarget(existing.state, card)) {
+    const stepKey = this.#cardStepKey(card);
+    const cachedSent = this.#sentCardRefsByKey.get(stepKey);
+    const exactRefMatches = matchesChannelPersistedCardState(
+      this.#persistedCardRef,
+      card,
+      true,
+    );
+    const refMatches =
+      exactRefMatches ||
+      matchesChannelPersistedCardState(this.#persistedCardRef, card, false);
+    const messageId =
+      (exactRefMatches ? this.#persistedCardRef?.messageId : undefined) ??
+      cachedSent?.messageId ??
+      (refMatches ? this.#persistedCardRef?.messageId : undefined);
+    if (
+      existing &&
+      isSameChannelPendingCardTarget(existing.state, card) &&
+      (existing.messageId !== undefined || messageId === undefined) &&
+      (!exactRefMatches ||
+        this.#persistedCardRef?.messageId === undefined ||
+        existing.messageId === this.#persistedCardRef.messageId)
+    ) {
       this.#activeCards.set(tag, {
         state: card,
         messageId: existing.messageId,
@@ -194,13 +223,6 @@ export class DiscordCardInteractionController {
       return;
     }
 
-    const stepKey = this.#cardStepKey(card);
-    const cachedSent = this.#sentCardRefsByKey.get(stepKey);
-    const refMatches = matchesChannelPersistedCardState(
-      this.#persistedCardRef,
-      card,
-      false,
-    );
     const maxOptions =
       card.kind === "question"
         ? (card.questions[card.currentIndex]?.options.length ?? 0)
@@ -215,9 +237,6 @@ export class DiscordCardInteractionController {
       (refMatches ? this.#persistedCardRef?.selectionRevision : undefined) ??
       cachedSent?.selectionRevision ??
       0;
-    const messageId =
-      cachedSent?.messageId ??
-      (refMatches ? this.#persistedCardRef?.messageId : undefined);
     const syncMatches =
       card.kind === "question" &&
       messageId !== undefined &&
@@ -242,7 +261,7 @@ export class DiscordCardInteractionController {
       interactionEpoch: 0,
       uiSyncPending,
     });
-    this.#persistedCardRef = {
+    const nextRef: DiscordPersistedCardRef = {
       tag,
       decisionId: card.decisionId,
       kind: card.kind,
@@ -257,6 +276,10 @@ export class DiscordCardInteractionController {
         : {}),
       ...(uiSyncPending ? { uiSyncPending: true } : {}),
     };
+    this.#persistedCardRef = nextRef;
+    if (messageId !== undefined) {
+      this.#rememberSentCardRef(stepKey, nextRef);
+    }
   }
 
   getPendingCardStatePatch(

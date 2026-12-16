@@ -212,6 +212,9 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
           return false;
         }
         const roomChanged = currentRoom !== "" && roomTransitioned;
+        if (roomChanged && report.clear_pending_card_decision_id) {
+          return false;
+        }
         if (roomChanged) {
           delete app.persistedAdapterState.active_card_ref;
           for (const key of [
