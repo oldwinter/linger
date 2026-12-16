@@ -68,9 +68,13 @@ func BuildDeepLink(baseURL, tenantID, roomID, threadRootMessageID, taskID string
 }
 
 const (
-	attributionAttrKey  = "data-linger-attribution"
-	attributionAttrVal  = "true"
-	attributionStyle    = "display:block!important;visibility:visible!important;opacity:1!important;font-size:12px!important;line-height:1.4!important;color:#555555!important;margin-top:16px!important;"
+	attributionAttrKey = "data-linger-attribution"
+	attributionAttrVal = "true"
+	attributionStyle   = "display:block!important;visibility:visible!important;opacity:1!important;" +
+		"font-size:12px!important;line-height:1.4!important;color:#555555!important;background:#fff!important;" +
+		"height:auto!important;max-height:none!important;width:auto!important;max-width:none!important;" +
+		"overflow:visible!important;clip:auto!important;clip-path:none!important;position:static!important;" +
+		"transform:none!important;filter:none!important;text-indent:0!important;margin:16px 0 0!important;"
 	maxHTMLRepairPasses = 4
 )
 
@@ -96,7 +100,8 @@ func AppendHTMLAttributionWatermark(body, askerName, agentName string) string {
 	insertAt := findSafeHTMLBodyInsertOffset(trimmed)
 	prefix := strings.TrimRight(trimmed[:insertAt], " \t\r\n")
 	suffix := trimmed[insertAt:]
-	if hasVisibleTopLevelTailWatermark(prefix, watermarkBlock, footer) {
+	if hasVisibleTopLevelTailWatermark(prefix, watermarkBlock, footer) &&
+		(suffix == "" || verifyTopLevelHTMLWatermark(trimmed, watermarkBlock, footer)) {
 		return trimmed
 	}
 	closedPrefix := closeOpenHTMLContexts(prefix)
@@ -1100,7 +1105,7 @@ func hasVisibleTopLevelTailWatermark(prefix, watermarkBlock, footer string) bool
 			return false
 		}
 		bodyNode := findFirstElement(doc, "body")
-		if bodyNode == nil {
+		if bodyNode == nil || !hasSafeWatermarkContext(doc, bodyNode) {
 			return false
 		}
 		last := lastNonWhitespaceChild(bodyNode)
@@ -1176,7 +1181,7 @@ func lastNonWhitespaceChild(parent *xnethtml.Node) *xnethtml.Node {
 }
 
 func isMatchingAttributionParagraph(node *xnethtml.Node, expectedFooter string) bool {
-	if node == nil || node.Type != xnethtml.ElementNode || node.Data != "p" {
+	if node == nil || node.Type != xnethtml.ElementNode || node.Namespace != "" || node.Data != "p" || len(node.Attr) != 2 {
 		return false
 	}
 	hasAttr := false
