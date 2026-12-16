@@ -1154,22 +1154,24 @@ func TestRunBoundedOrcaCommandStripsSensitiveProviderAndControlPlaneEnv(t *testi
 	}
 
 	env := map[string]string{
-		"PATH":                 os.Getenv("PATH"),
-		"HOME":                 dir,
-		"TMPDIR":               dir,
-		"XDG_CONFIG_HOME":      filepath.Join(dir, "xdg"),
-		"LANG":                 "en_US.UTF-8",
-		"LC_ALL":               "C",
-		"ORCA_CLI_COMMAND":     dumpScript,
-		"ORCA_SOCKET_PATH":     filepath.Join(dir, "orca.sock"),
-		"GEMINI_API_KEY":       "AIza-secret-gemini",
-		"GOOGLE_API_KEY":       "AIza-secret-google",
-		"ANTHROPIC_API_KEY":    "sk-ant-secret",
-		"OPENAI_API_KEY":       "sk-openai-secret",
-		"CURSOR_API_KEY":       "cur-secret",
-		"MY_CUSTOM_TOKEN":      "tok-secret",
-		"MY_APP_SECRET":        "app-secret",
-		"ORCA_SOCKET_TOKEN":    "orca-sock-secret",
+		"PATH":              os.Getenv("PATH"),
+		"HOME":              dir,
+		"TMPDIR":            dir,
+		"XDG_CONFIG_HOME":   filepath.Join(dir, "xdg"),
+		"LANG":              "en_US.UTF-8",
+		"LC_ALL":            "C",
+		"ORCA_CLI_COMMAND":  dumpScript,
+		"ORCA_SOCKET_PATH":  filepath.Join(dir, "orca.sock"),
+		"GEMINI_API_KEY":    "AIza-secret-gemini",
+		"GOOGLE_API_KEY":    "AIza-secret-google",
+		"ANTHROPIC_API_KEY": "sk-ant-secret",
+		"OPENAI_API_KEY":    "sk-openai-secret",
+		"CURSOR_API_KEY":    "cur-secret",
+		"MY_CUSTOM_TOKEN":   "tok-secret",
+		"MY_APP_SECRET":     "app-secret",
+		"ORCA_SOCKET_TOKEN": "orca-sock-secret",
+		"ORCA_ENVIRONMENT":  "local",
+		"ORCA_SECRET_TOKEN": "x", "LC_SECRET": "x", "LC_FUTURE": "x", "ORCA_SOCKET_EXTRA": "x",
 		"LINGER_SERVICE_TOKEN": "linger-secret",
 		"ANTIGRAVITY_API_KEY":  "agy-secret",
 	}
@@ -1188,6 +1190,7 @@ func TestRunBoundedOrcaCommandStripsSensitiveProviderAndControlPlaneEnv(t *testi
 		"MY_CUSTOM_TOKEN", "tok-secret",
 		"MY_APP_SECRET", "app-secret",
 		"ORCA_SOCKET_TOKEN", "orca-sock-secret",
+		"ORCA_SECRET_TOKEN", "LC_SECRET", "LC_FUTURE", "ORCA_SOCKET_EXTRA",
 		"LINGER_SERVICE_TOKEN", "linger-secret",
 		"ANTIGRAVITY_API_KEY", "agy-secret",
 	} {
@@ -1198,7 +1201,7 @@ func TestRunBoundedOrcaCommandStripsSensitiveProviderAndControlPlaneEnv(t *testi
 	for _, required := range []string{
 		"HOME=" + dir,
 		"XDG_CONFIG_HOME=" + filepath.Join(dir, "xdg"),
-		"ORCA_SOCKET_PATH=" + filepath.Join(dir, "orca.sock"),
+		"ORCA_SOCKET_PATH=" + filepath.Join(dir, "orca.sock"), "ORCA_ENVIRONMENT=local",
 	} {
 		if !strings.Contains(rendered, required) {
 			t.Fatalf("orca subprocess env missing allowlisted entry %q:\n%s", required, rendered)
@@ -1318,6 +1321,16 @@ func TestIsCustomAntigravityWrapperPathDistinguishesOfficialBinaryFromWrapper(t 
 		t.Fatal(err)
 	}
 
+	alias := filepath.Join(dir, "alias-for-official")
+	if err := os.Symlink(officialAgy, alias); err != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		alias = officialAgy
+	}
+	if IsCustomAntigravityWrapperPath(alias, alias) || IsCustomAntigravityWrapperPath(officialAgy, alias) || IsCustomAntigravityWrapperPath("", alias) {
+		t.Fatal("official binary alias misclassified as wrapper")
+	}
 	if IsCustomAntigravityWrapperPath(officialAgy, "") {
 		t.Fatal("standard non-override agy must not be classified as custom wrapper")
 	}
@@ -1377,9 +1390,94 @@ func TestIsCustomAntigravityWrapperPathDistinguishesOfficialBinaryFromWrapper(t 
 	)
 
 	gotOfficial, state := ResolveAntigravityProbePublicIdentityState(context.Background(), probeAppData, AntigravityProbeIdentitySignal{
-		CustomWrapper: IsCustomAntigravityWrapperPath(officialAgy, officialAgy),
+		CustomWrapper: IsCustomAntigravityWrapperPath(alias, alias),
 	}, env)
 	if state != AntigravityIdentityKnown || gotOfficial.Email != "bob@example.com" {
 		t.Fatalf("explicitly configured official agy identity = (%+v, state=%v), want bob@example.com", gotOfficial, state)
+	}
+}
+
+func TestAntigravitySameFingerprintDoesNotConfirmInconclusiveOrStaleFailure(t *testing.T) {
+	env := map[string]string{"HOME": t.TempDir()}
+	meta := AntigravityKeychainMetadata{CreatedAt: "unchanged"}
+	withAntigravityKeychainHooks(t, "darwin", func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+		return meta, AntigravityKeychainFound, nil
+	}, func() bool { return false })
+	a := testOrcaAntigravityJSON(t, "acct-a", "alice@example.com", "sub-alice", false)
+	b := testOrcaAntigravityJSON(t, "acct-b", "bob@example.com", "sub-bob", false)
+	var calls atomic.Int32
+	var clock atomic.Int64
+	entered, release := make(chan struct{}), make(chan struct{})
+	withAntigravityOrcaHooks(t, func(string, map[string]string) string { return "/bin/orca" }, func(context.Context, string, map[string]string) ([]byte, error) {
+		switch calls.Add(1) {
+		case 1:
+			return a, nil
+		case 2:
+			return []byte(`{"ok":true,"result":{"antigravity":{"accounts":null}}}`), nil
+		case 3:
+			close(entered)
+			<-release
+			return nil, context.DeadlineExceeded
+		case 4:
+			return b, nil
+		default:
+			return nil, context.DeadlineExceeded
+		}
+	}, func() time.Time { return time.Unix(clock.Load(), 0) })
+	fpA := AntigravityAccountIdentityFingerprint(env)
+	if calls.Load() != 1 {
+		t.Fatalf("expected baseline probe, got %d", calls.Load())
+	}
+	clock.Store(20)
+	if fp, inc := AntigravityAccountIdentityFingerprintChecked(env); !inc || fp != "" {
+		t.Fatal("unchanged Keychain metadata promoted an inconclusive Orca response")
+	}
+	done := make(chan string, 1)
+	clock.Store(40)
+	go func() { done <- AntigravityAccountIdentityFingerprint(env) }()
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatalf("expected delayed probe, calls=%d", calls.Load())
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe timed out")
+	}
+	InvalidateAntigravityOrcaIdentityCache()
+	fpB := AntigravityAccountIdentityFingerprint(env)
+	close(release)
+	if got := <-done; got != fpB || fpA == fpB {
+		t.Fatal("late failure borrowed the replacement generation")
+	}
+	InvalidateAntigravityOrcaIdentityCache()
+	if got := AntigravityAccountIdentityFingerprint(env); got != fpB {
+		t.Fatal("late failure overwrote the fallback fingerprint")
+	}
+}
+
+func TestAntigravityCredentialProbeUsesOneParentBoundObservation(t *testing.T) {
+	env := map[string]string{"HOME": t.TempDir()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	withAntigravityKeychainHooks(t, "darwin", func(child context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+		calls++
+		if calls == 2 {
+			cancel()
+			if child.Err() != context.Canceled {
+				t.Fatal("metadata probe lost parent cancellation")
+			}
+		}
+		return AntigravityKeychainMetadata{CreatedAt: "one"}, AntigravityKeychainFound, nil
+	}, func() bool { return false })
+	mode, rev, found := AntigravityCredentialProbeContext(ctx, env)
+	if calls != 1 || mode != AntigravityStorageKeychain || rev == "" || !found {
+		t.Fatalf("got %d probes, mode %q, found %v", calls, mode, found)
+	}
+	if _, rev, found = AntigravityCredentialProbeContext(ctx, env); found || rev != "" {
+		t.Fatal("canceled probe returned a credential")
+	}
+	AntigravityCredentialProbeContext(ctx, env)
+	if calls != 2 {
+		t.Fatal("already canceled context launched another probe")
 	}
 }

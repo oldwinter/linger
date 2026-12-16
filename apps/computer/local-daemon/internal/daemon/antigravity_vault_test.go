@@ -594,6 +594,8 @@ func TestAntigravityVaultMatchedFileSourceDoesNotFallbackToOrcaSnapshotAndSettle
 	if seq2 != 2 {
 		t.Fatalf("seq2 = %d, want 2", seq2)
 	}
+	// A probe which captured seq1 publishes after seq2 was requested.
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{{Type: "antigravity", Status: "ready", AccountKeyHash: "b"}})
 	d.SettleAntigravityUrgentRefresh(seq1, true)
 	if got := d.AntigravityUrgentRefreshSeq(); got != seq2 {
 		t.Fatalf("stale seq1 settled newer seq2: got %d, want %d", got, seq2)
@@ -636,5 +638,49 @@ func TestAntigravityVaultPropagatesContextToHostIdentityCheck(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
 		t.Fatalf("maybeRequestAntigravityRefreshBeforeInspect ignored canceled ctx (took %v)", elapsed)
+	}
+}
+
+type credentialScopedInvoker struct {
+	*fakeModelInvoker
+	closed string
+}
+
+func (i *credentialScopedInvoker) CloseAntigravitySessionsForCredential(previous string) {
+	i.closed = previous
+}
+func (i *credentialScopedInvoker) CloseAntigravitySessions() { i.closed = "all" }
+
+func TestAntigravityCredentialSwitchRetiresOnlyPreviousFingerprint(t *testing.T) {
+	invoker := &credentialScopedInvoker{fakeModelInvoker: newFakeModelInvoker()}
+	d := &Daemon{modelInvoker: invoker, providerPrepares: map[string]*providerPrepare{}, sessionCompacts: map[string]*sessionCompact{}}
+	for _, fp := range []string{"a", "b"} {
+		d.providerPrepares[fp] = &providerPrepare{runtimeType: "antigravity", credential: fp, cancel: func() {}}
+		done := make(chan struct{})
+		d.sessionCompacts[fp] = &sessionCompact{runtimeType: "antigravity", credential: fp, cancel: func() { close(done) }, done: done}
+	}
+	d.InvalidateAntigravityResidentsForCredentialSwitch("credentials_changed", "a", "b")
+	if invoker.closed != "a" || !d.providerPrepares["a"].canceled || d.providerPrepares["b"].canceled {
+		t.Fatal("unscoped session or prepare cancellation")
+	}
+	select {
+	case <-d.sessionCompacts["a"].done:
+	default:
+		t.Fatal("A compaction not canceled")
+	}
+	select {
+	case <-d.sessionCompacts["b"].done:
+		t.Fatal("B compaction canceled")
+	default:
+	}
+}
+
+func TestAntigravityVaultWireDoesNotConfirmInconclusiveNativeEmail(t *testing.T) {
+	snapshot := wireAntigravityStatusSnapshot(provider.AntigravityStatusSnapshot{
+		Source: provider.AntigravityAccountSourceNativeSingle, OrcaInstalled: true, IdentityInconclusive: true, StorageMode: localworkspace.AntigravityStorageFileStore,
+		CurrentAccount: provider.AntigravityCurrentAccountInfo{Present: true, Email: "a@example.com"},
+	})
+	if snapshot.CurrentAccount.Present || snapshot.CurrentAccount.Email != "" || !snapshot.OrcaInstalled {
+		t.Fatal("unverified native identity escaped onto the wire")
 	}
 }

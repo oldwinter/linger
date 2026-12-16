@@ -238,7 +238,7 @@ func (d *Daemon) maybeRequestAntigravityRefreshBeforeInspect(ctx context.Context
 }
 
 func (d *Daemon) maybeRequestAntigravityRefreshFromSnapshot(snapshot provider.AntigravityStatusSnapshot) bool {
-	if d == nil || d.antigravityRefresh == nil || !snapshot.CurrentAccount.Present {
+	if d == nil || d.antigravityRefresh == nil || snapshot.IdentityInconclusive || !snapshot.CurrentAccount.Present {
 		return false
 	}
 	d.inventoryMu.RLock()
@@ -305,6 +305,11 @@ func wireAntigravityStatusSnapshot(snap provider.AntigravityStatusSnapshot) wire
 			item.UpdatedAt = acct.UpdatedAt.UTC().Format(time.RFC3339Nano)
 		}
 		accounts = append(accounts, item)
+	}
+	// The v2 wire schema is closed. Suppress the unverified current identity
+	// so older Gateways cannot treat a stale native email as confirmation.
+	if snap.IdentityInconclusive {
+		snap.CurrentAccount = provider.AntigravityCurrentAccountInfo{StorageMode: snap.StorageMode}
 	}
 	return wire.AntigravityVaultSnapshot{
 		Source:        snap.Source,

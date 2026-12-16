@@ -331,3 +331,39 @@ func TestDefaultRunOrcaAccountListEnforcesOutputLimitPipeCleanupAndEnvAllowlist(
 		}
 	}
 }
+
+func TestAntigravityInspectorNullAccountsDoesNotReadStaleNativeIdentity(t *testing.T) {
+	inspector := NewAntigravityAccountInspector(AntigravityAccountInspectorOptions{
+		ResolveOrca: func(string, map[string]string) string { return "/bin/orca" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) {
+			return []byte(`{"ok":true,"result":{"antigravity":{"accounts":null,"currentAccount":{"email":"a@example.com"}}}}`), nil
+		},
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			t.Fatal("inconclusive Orca reply fell back to the native seed")
+			return "", "", false
+		},
+	})
+	snap, err := inspector.Inspect(context.Background(), nil)
+	if err != nil || !snap.IdentityInconclusive || snap.CurrentAccount.Present || snap.CurrentAccount.Email != "" || snap.Accounts == nil {
+		t.Fatal("expected inconclusive snapshot without native identity")
+	}
+}
+
+func TestAntigravityInspectorCancelDuringNativeProbeSkipsIdentityRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inspector := NewAntigravityAccountInspector(AntigravityAccountInspectorOptions{
+		ResolveOrca: func(string, map[string]string) string { return "" },
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			cancel()
+			return localworkspace.AntigravityStorageFileStore, "", true
+		},
+		ReadIdentity: func(map[string]string) (localworkspace.AntigravityPublicIdentity, bool) {
+			t.Fatal("canceled fallback continued to identity read")
+			return localworkspace.AntigravityPublicIdentity{}, false
+		},
+	})
+	if _, err := inspector.Inspect(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Inspect error = %v", err)
+	}
+}

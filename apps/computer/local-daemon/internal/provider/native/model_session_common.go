@@ -211,11 +211,12 @@ func (t *outputLimitTracker) partial(limit int) string {
 }
 
 type modelSessionPoolConfig[S any] struct {
-	idle     time.Duration
-	maxProcs int
-	busyErr  error
-	alive    func(S) bool
-	stop     func(S)
+	credential string
+	idle       time.Duration
+	maxProcs   int
+	busyErr    error
+	alive      func(S) bool
+	stop       func(S)
 }
 
 func (c modelSessionPoolConfig[S]) idleDuration() time.Duration {
@@ -233,6 +234,7 @@ func (c modelSessionPoolConfig[S]) procCap() int {
 }
 
 type modelSessionEntry[S any] struct {
+	credential string
 	key        string
 	instanceID string
 	signature  string
@@ -320,7 +322,7 @@ func (p *modelSessionPool[S]) acquire(
 			needPrune = true
 		}
 	}
-	placeholder := &modelSessionEntry[S]{key: key, signature: signature, busy: true}
+	placeholder := &modelSessionEntry[S]{key: key, signature: signature, credential: cfg.credential, busy: true}
 	p.sessions[key] = placeholder
 	p.armIdleLocked(cfg)
 	p.mu.Unlock()
@@ -413,10 +415,21 @@ func (p *modelSessionPool[S]) release(
 }
 
 func (p *modelSessionPool[S]) close(stop func(S)) {
+	p.closeCredential("", stop)
+}
+
+// Empty credential is reserved for shutdown. Match placeholders as well as
+// live sessions, so late spawns with retired credentials cannot enter the pool.
+func (p *modelSessionPool[S]) closeCredential(credential string, stop func(S)) {
 	p.mu.Lock()
-	p.stopIdleLocked()
+	if credential == "" {
+		p.stopIdleLocked()
+	}
 	all := make([]S, 0, len(p.sessions))
 	for key, entry := range p.sessions {
+		if credential != "" && entry.credential != credential {
+			continue
+		}
 		if entry.hasSession {
 			all = append(all, entry.session)
 		}

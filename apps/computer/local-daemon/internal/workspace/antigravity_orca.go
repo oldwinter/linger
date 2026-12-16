@@ -174,41 +174,16 @@ func resolveAntigravityOrcaActiveIdentityContextWithGen(
 	antigravityOrcaCacheMu.Lock()
 	gen := antigravityOrcaCacheGen
 	cached := antigravityOrcaCache
-	if cached.gen == gen &&
-		cached.executable == executable &&
-		cached.keychainFingerprint == keychainFingerprint &&
-		!cached.expiresAt.IsZero() &&
-		now.Before(cached.expiresAt) {
+	if ctx.Err() != nil || (antigravityOrcaBackoff.executable == executable && now.Before(antigravityOrcaBackoff.until)) {
+		antigravityOrcaCacheMu.Unlock()
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, gen
+	}
+	if cached.gen == gen && cached.executable == executable &&
+		cached.keychainFingerprint == keychainFingerprint && now.Before(cached.expiresAt) {
 		antigravityOrcaCacheMu.Unlock()
 		return cached.identity, cached.status, cached.gen
 	}
 	hadPriorOrca := cached.executable == executable && cached.everSucceeded
-	sameKeychainFP := cached.executable == executable &&
-		keychainFingerprint != "" &&
-		cached.keychainFingerprint == keychainFingerprint &&
-		(cached.status == antigravityOrcaIdentityFound || cached.status == antigravityOrcaIdentitySignedOut)
-	if antigravityOrcaBackoff.executable == executable &&
-		!antigravityOrcaBackoff.until.IsZero() &&
-		now.Before(antigravityOrcaBackoff.until) {
-		antigravityOrcaCacheMu.Unlock()
-		if sameKeychainFP {
-			return cached.identity, cached.status, cached.gen
-		}
-		if hadPriorOrca {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, gen
-		}
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, gen
-	}
-	if ctx.Err() != nil {
-		antigravityOrcaCacheMu.Unlock()
-		if sameKeychainFP {
-			return cached.identity, cached.status, cached.gen
-		}
-		if hadPriorOrca {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, gen
-		}
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, gen
-	}
 
 	flightKey := orcaFlightKey{
 		gen:                 gen,
@@ -239,16 +214,24 @@ func resolveAntigravityOrcaActiveIdentityContextWithGen(
 			cmdCtxErr := flightCtx.Err()
 			flightCancel()
 
-			var (
-				resID     AntigravityPublicIdentity
-				resStatus antigravityOrcaIdentityStatus
-			)
+			var resID AntigravityPublicIdentity
+			resStatus := antigravityOrcaIdentityUnavailable
+			if err == nil {
+				resID, resStatus = parseOrcaAntigravityActiveIdentity(raw)
+			}
 
 			antigravityOrcaCacheMu.Lock()
 			if antigravityOrcaInFlight[flightKey] == flight {
 				delete(antigravityOrcaInFlight, flightKey)
 			}
-			sameGen := antigravityOrcaCacheGen == gen
+			// Discard the entire stale observation, including failures and
+			// backoff, before it can acquire a newer generation.
+			if gen != antigravityOrcaCacheGen {
+				flight.identity, flight.status, flight.resGen = latestOrcaObservationLocked(executable, nowFn())
+				close(flight.done)
+				antigravityOrcaCacheMu.Unlock()
+				return
+			}
 			latestHadPrior := hadPriorOrca || (antigravityOrcaCache.executable == executable && antigravityOrcaCache.everSucceeded)
 			finishTime := nowFn()
 
@@ -263,142 +246,38 @@ func resolveAntigravityOrcaActiveIdentityContextWithGen(
 				}
 			}
 
-			if err != nil {
-				timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(cmdCtxErr, context.DeadlineExceeded)
-				canceled := !timedOut && (errors.Is(err, context.Canceled) || errors.Is(cmdCtxErr, context.Canceled))
-				switch {
-				case canceled:
-					// All callers canceled their parent contexts; do not pollute
-					// cache or advance failure backoff.
-					if sameKeychainFP {
-						resID, resStatus = cached.identity, cached.status
-					} else if latestHadPrior {
-						resStatus = antigravityOrcaIdentityInconclusive
-					} else {
-						resStatus = antigravityOrcaIdentityUnavailable
-					}
-				case timedOut:
-					if latestHadPrior {
-						// Allow one immediate retry after a single transient timeout,
-						// then apply bounded exponential backoff on consecutive failures.
-						recordFailureBackoff(2)
-						if sameKeychainFP {
-							resID, resStatus = cached.identity, cached.status
-						} else {
-							resStatus = antigravityOrcaIdentityInconclusive
-						}
-					} else {
-						if sameGen {
-							antigravityOrcaCache = antigravityOrcaIdentityCacheEntry{
-								gen:                 gen,
-								executable:          executable,
-								keychainFingerprint: keychainFingerprint,
-								status:              antigravityOrcaIdentityUnavailable,
-								expiresAt:           finishTime.Add(antigravityOrcaNegativeCacheTTL),
-								everSucceeded:       false,
-							}
-						}
-						resStatus = antigravityOrcaIdentityUnavailable
-					}
-				default:
-					// Ordinary non-timeout failure (e.g. non-zero exit, IPC error,
-					// or output limit exceeded): back off immediately if Orca had
-					// previously succeeded, or negative-cache if never reachable.
-					if latestHadPrior {
-						recordFailureBackoff(1)
-						if sameKeychainFP {
-							resID, resStatus = cached.identity, cached.status
-						} else {
-							resStatus = antigravityOrcaIdentityInconclusive
-						}
-					} else {
-						if sameGen {
-							antigravityOrcaCache = antigravityOrcaIdentityCacheEntry{
-								gen:                 gen,
-								executable:          executable,
-								keychainFingerprint: keychainFingerprint,
-								status:              antigravityOrcaIdentityUnavailable,
-								expiresAt:           finishTime.Add(antigravityOrcaNegativeCacheTTL),
-								everSucceeded:       false,
-							}
-						}
-						resStatus = antigravityOrcaIdentityUnavailable
-					}
+			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(cmdCtxErr, context.DeadlineExceeded)
+			canceled := errors.Is(err, context.Canceled) || errors.Is(cmdCtxErr, context.Canceled)
+			switch {
+			case canceled:
+				resID, resStatus = AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+			case resStatus == antigravityOrcaIdentityFound || resStatus == antigravityOrcaIdentitySignedOut:
+				antigravityOrcaBackoff = antigravityOrcaBackoffState{}
+				antigravityOrcaCache = antigravityOrcaIdentityCacheEntry{
+					gen: gen, executable: executable, keychainFingerprint: keychainFingerprint,
+					identity: resID, status: resStatus, everSucceeded: true,
+					expiresAt: finishTime.Add(antigravityOrcaPositiveCacheTTL),
 				}
-			} else {
-				identity, status := parseOrcaAntigravityActiveIdentity(raw)
-				switch status {
-				case antigravityOrcaIdentityFound, antigravityOrcaIdentitySignedOut:
-					if sameGen {
-						if antigravityOrcaBackoff.executable == executable {
-							antigravityOrcaBackoff = antigravityOrcaBackoffState{}
-						}
-						antigravityOrcaCache = antigravityOrcaIdentityCacheEntry{
-							gen:                 gen,
-							executable:          executable,
-							keychainFingerprint: keychainFingerprint,
-							identity:            identity,
-							status:              status,
-							expiresAt:           finishTime.Add(antigravityOrcaPositiveCacheTTL),
-							everSucceeded:       true,
-						}
-						resID, resStatus = identity, status
-					} else {
-						if antigravityOrcaCache.executable == "" || antigravityOrcaCache.executable == executable {
-							antigravityOrcaCache.everSucceeded = true
-						}
-						// A newer generation invalidated this flight while it was
-						// running: never return stale gen-A identity; prefer a
-						// confirmed newer generation entry if already cached,
-						// otherwise report inconclusive.
-						if antigravityOrcaCache.gen > gen &&
-							antigravityOrcaCache.executable == executable &&
-							(antigravityOrcaCache.status == antigravityOrcaIdentityFound || antigravityOrcaCache.status == antigravityOrcaIdentitySignedOut) {
-							resID, resStatus = antigravityOrcaCache.identity, antigravityOrcaCache.status
-						} else {
-							resStatus = antigravityOrcaIdentityInconclusive
-						}
-					}
-				case antigravityOrcaIdentityInconclusive:
+			case timedOut || resStatus == antigravityOrcaIdentityInconclusive || latestHadPrior:
+				// A stable Keychain fingerprint cannot confirm the latest Orca
+				// observation. Keep the last identity only for plain fingerprints.
+				if antigravityOrcaCache.executable == executable {
+					antigravityOrcaCache.expiresAt = time.Time{}
+				}
+				if timedOut || resStatus == antigravityOrcaIdentityInconclusive {
 					recordFailureBackoff(2)
-					if sameKeychainFP {
-						resID, resStatus = cached.identity, cached.status
-					} else {
-						resStatus = antigravityOrcaIdentityInconclusive
-					}
-				default:
-					if sameKeychainFP {
-						resID, resStatus = cached.identity, cached.status
-					} else if latestHadPrior {
-						recordFailureBackoff(1)
-						resStatus = antigravityOrcaIdentityInconclusive
-					} else {
-						if sameGen {
-							antigravityOrcaCache = antigravityOrcaIdentityCacheEntry{
-								gen:                 gen,
-								executable:          executable,
-								keychainFingerprint: keychainFingerprint,
-								status:              antigravityOrcaIdentityUnavailable,
-								expiresAt:           finishTime.Add(antigravityOrcaNegativeCacheTTL),
-								everSucceeded:       false,
-							}
-						}
-						resStatus = antigravityOrcaIdentityUnavailable
-					}
+				} else {
+					recordFailureBackoff(1)
+				}
+				resID, resStatus = AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+			default:
+				antigravityOrcaCache = antigravityOrcaIdentityCacheEntry{
+					gen: gen, executable: executable, keychainFingerprint: keychainFingerprint,
+					status:    antigravityOrcaIdentityUnavailable,
+					expiresAt: finishTime.Add(antigravityOrcaNegativeCacheTTL),
 				}
 			}
-
-			flight.identity = resID
-			flight.status = resStatus
-			if sameGen {
-				flight.resGen = gen
-			} else if antigravityOrcaCache.gen > gen &&
-				antigravityOrcaCache.executable == executable &&
-				(antigravityOrcaCache.status == antigravityOrcaIdentityFound || antigravityOrcaCache.status == antigravityOrcaIdentitySignedOut) {
-				flight.resGen = antigravityOrcaCache.gen
-			} else {
-				flight.resGen = antigravityOrcaCacheGen
-			}
+			flight.identity, flight.status, flight.resGen = resID, resStatus, gen
 			close(flight.done)
 			antigravityOrcaCacheMu.Unlock()
 		}()
@@ -407,46 +286,30 @@ func resolveAntigravityOrcaActiveIdentityContextWithGen(
 	select {
 	case <-flight.done:
 		antigravityOrcaCacheMu.Lock()
-		latestGen := antigravityOrcaCacheGen
-		latestCache := antigravityOrcaCache
-		resID, resStatus, resGen := flight.identity, flight.status, flight.resGen
-		antigravityOrcaCacheMu.Unlock()
-		if latestGen > resGen {
-			if latestCache.gen > resGen &&
-				latestCache.executable == executable &&
-				(latestCache.status == antigravityOrcaIdentityFound || latestCache.status == antigravityOrcaIdentitySignedOut) {
-				return latestCache.identity, latestCache.status, latestCache.gen
-			}
-			if resStatus == antigravityOrcaIdentityFound || resStatus == antigravityOrcaIdentitySignedOut {
-				return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, latestGen
-			}
-			resGen = latestGen
+		defer antigravityOrcaCacheMu.Unlock()
+		if flight.resGen != antigravityOrcaCacheGen {
+			return latestOrcaObservationLocked(executable, nowFn())
 		}
-		return resID, resStatus, resGen
+		return flight.identity, flight.status, flight.resGen
 	case <-ctx.Done():
 		antigravityOrcaCacheMu.Lock()
 		flight.waiters--
-		shouldCancel := flight.waiters <= 0
-		cancelFn := flight.cancel
-		latestGen := antigravityOrcaCacheGen
-		latestCache := antigravityOrcaCache
+		if flight.waiters == 0 {
+			flight.cancel()
+		}
 		antigravityOrcaCacheMu.Unlock()
-		if shouldCancel && cancelFn != nil {
-			cancelFn()
-		}
-		if sameKeychainFP && latestGen == gen {
-			return cached.identity, cached.status, cached.gen
-		}
-		if latestCache.gen > gen &&
-			latestCache.executable == executable &&
-			(latestCache.status == antigravityOrcaIdentityFound || latestCache.status == antigravityOrcaIdentitySignedOut) {
-			return latestCache.identity, latestCache.status, latestCache.gen
-		}
-		if hadPriorOrca {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, latestGen
-		}
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, latestGen
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, gen
 	}
+}
+
+// latestOrcaObservationLocked selects identity, confidence and generation as a unit.
+func latestOrcaObservationLocked(executable string, now time.Time) (AntigravityPublicIdentity, antigravityOrcaIdentityStatus, uint64) {
+	cached := antigravityOrcaCache
+	if cached.gen == antigravityOrcaCacheGen && cached.executable == executable && now.Before(cached.expiresAt) &&
+		(cached.status == antigravityOrcaIdentityFound || cached.status == antigravityOrcaIdentitySignedOut) {
+		return cached.identity, cached.status, cached.gen
+	}
+	return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, antigravityOrcaCacheGen
 }
 
 func isAntigravityHostUserHome(environment map[string]string) bool {
@@ -662,75 +525,58 @@ func (w *boundedOutputWriter) Bytes() []byte {
 // the external `orca` CLI subprocess. Provider API keys, runtime tokens, and
 // Linger control-plane variables are strictly excluded.
 var orcaSubprocessEnvAllowlist = map[string]struct{}{
-	"PATH":             {},
-	"PATHEXT":          {},
-	"LANG":             {},
-	"TZ":               {},
-	"NO_COLOR":         {},
-	"TERM":             {},
-	"HOME":             {},
-	"USER":             {},
-	"LOGNAME":          {},
-	"USERNAME":         {},
-	"USERPROFILE":      {},
-	"HOMEDRIVE":        {},
-	"HOMEPATH":         {},
-	"TMPDIR":           {},
-	"TMP":              {},
-	"TEMP":             {},
-	"XDG_CONFIG_HOME":  {},
-	"XDG_DATA_HOME":    {},
-	"XDG_STATE_HOME":   {},
-	"XDG_CACHE_HOME":   {},
-	"XDG_RUNTIME_DIR":  {},
-	"APPDATA":          {},
-	"LOCALAPPDATA":     {},
-	"SYSTEMROOT":       {},
-	"WINDIR":           {},
-	"SYSTEMDRIVE":      {},
-	"COMSPEC":          {},
-	"OS":               {},
-	"ORCA_CLI_COMMAND": {},
-}
-
-func isSensitiveOrcaEnvKey(upperKey string) bool {
-	if strings.HasPrefix(upperKey, "LINGER_") ||
-		strings.HasPrefix(upperKey, "RUNNER_GATEWAY_") ||
-		strings.HasPrefix(upperKey, "MIRROR_") ||
-		strings.HasPrefix(upperKey, "TEAMHUB_") {
-		return true
-	}
-	for _, marker := range []string{
-		"KEY",
-		"TOKEN",
-		"SECRET",
-		"PASSWORD",
-		"PASSWD",
-		"CREDENTIAL",
-		"AUTH",
-		"COOKIE",
-		"BEARER",
-		"PRIVATE",
-	} {
-		if strings.Contains(upperKey, marker) {
-			return true
-		}
-	}
-	return false
+	"PATH":              {},
+	"PATHEXT":           {},
+	"LANG":              {},
+	"TZ":                {},
+	"NO_COLOR":          {},
+	"TERM":              {},
+	"HOME":              {},
+	"USER":              {},
+	"LOGNAME":           {},
+	"USERNAME":          {},
+	"USERPROFILE":       {},
+	"HOMEDRIVE":         {},
+	"HOMEPATH":          {},
+	"TMPDIR":            {},
+	"TMP":               {},
+	"TEMP":              {},
+	"XDG_CONFIG_HOME":   {},
+	"XDG_DATA_HOME":     {},
+	"XDG_STATE_HOME":    {},
+	"XDG_CACHE_HOME":    {},
+	"XDG_RUNTIME_DIR":   {},
+	"APPDATA":           {},
+	"LOCALAPPDATA":      {},
+	"SYSTEMROOT":        {},
+	"WINDIR":            {},
+	"SYSTEMDRIVE":       {},
+	"COMSPEC":           {},
+	"OS":                {},
+	"LC_ALL":            {},
+	"LC_CTYPE":          {},
+	"LC_MESSAGES":       {},
+	"LC_TIME":           {},
+	"LC_NUMERIC":        {},
+	"LC_COLLATE":        {},
+	"LC_MONETARY":       {},
+	"LC_PAPER":          {},
+	"LC_NAME":           {},
+	"LC_ADDRESS":        {},
+	"LC_TELEPHONE":      {},
+	"LC_MEASUREMENT":    {},
+	"LC_IDENTIFICATION": {},
+	"ORCA_CLI_COMMAND":  {},
+	"ORCA_ENVIRONMENT":  {},
+	"ORCA_SOCKET_PATH":  {},
 }
 
 func isAllowedOrcaEnvKey(key string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(key))
-	if upper == "" || isSensitiveOrcaEnvKey(upper) {
-		return false
+	if runtime.GOOS == "windows" {
+		key = strings.ToUpper(key)
 	}
-	if _, ok := orcaSubprocessEnvAllowlist[upper]; ok {
-		return true
-	}
-	if strings.HasPrefix(upper, "LC_") || strings.HasPrefix(upper, "ORCA_SOCKET") {
-		return true
-	}
-	return false
+	_, ok := orcaSubprocessEnvAllowlist[key]
+	return ok
 }
 
 func buildOrcaSubprocessEnv(env map[string]string) []string {
@@ -793,14 +639,15 @@ func RunBoundedOrcaCommand(ctx context.Context, executable string, args []string
 	}
 	defer process.Release(cmd)
 
-	waitCh := make(chan error, 1)
+	waitCh := make(chan struct{})
+	var waitErr error
 	go func() {
-		waitCh <- cmd.Wait()
+		waitErr = cmd.Wait()
+		close(waitCh)
 	}()
 
-	var waitErr error
 	select {
-	case waitErr = <-waitCh:
+	case <-waitCh:
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = process.WaitEmpty(cmd, antigravityOrcaPipeCleanupDelay)
 		if stdout.exceeded.Load() {

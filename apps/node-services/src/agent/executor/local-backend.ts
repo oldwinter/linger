@@ -37,6 +37,7 @@ import {
   type RemoteRuntimeDispatcher,
 } from "../runner-gateway/remote-codex-provider.js";
 import type {
+  AntigravityModelRecoveryBudget,
   LocalContextRunIdentity,
   LocalContextViewIdentity,
   RunnerAgentCliCredentialController,
@@ -45,13 +46,13 @@ import type {
   RunnerOperationDispatcher,
   RunnerOperationTarget,
 } from "../runner-gateway/runner-gateway.js";
-import type { AntigravityModelRecoveryBudget } from "../runner-gateway/runner-operation.js";
 import type { LocalRuntimeSettings } from "../runtime-settings.js";
 import type {
   ContextRuntimeBackend,
   ContextRuntimeBackendRequest,
   ContextRuntimeSkillDescriptor,
 } from "./activation.js";
+import type { RunPreparationOptions } from "./run-preparation.js";
 import type { RuntimeViewPlan } from "./workspace.js";
 import {
   instructionTierForContextWindow,
@@ -868,11 +869,20 @@ async function activateLocalContextRuntime(
         developerInstructions: request.agent.developerInstructions,
         resources: Object.freeze({ mcpServers: Object.freeze([]) }),
       }),
-      setActiveRunContext(context: ToolRunContext | null): void {
+      setActiveRunContext(
+        context: ToolRunContext | null,
+        recoveryBudget?: AntigravityModelRecoveryBudget,
+      ): void {
         const previousRunId = activeRunContext?.runId;
         cliRuntimeConfiguration?.setActiveRunContext(context);
         if (!context || (previousRunId && previousRunId !== context.runId)) {
           pendingTurnRecoveryBudget = undefined;
+        }
+        if (context && recoveryBudget) {
+          // Bind pre-claim recovery (including cold start) to the actual Run.
+          recoveryBudget.consumed ||=
+            pendingTurnRecoveryBudget?.consumed === true;
+          pendingTurnRecoveryBudget = recoveryBudget;
         }
         if (!context && activeRelayRun) {
           options.mcpRelay.revoke(activeRelayRun);
@@ -916,11 +926,12 @@ async function activateLocalContextRuntime(
       },
       async resolveInstructionTier(
         nextSignal: AbortSignal,
-        tierOptions?: { readonly onLoadingLocalModel?: () => void },
+        tierOptions?: RunPreparationOptions,
       ): Promise<InstructionTier | undefined> {
         nextSignal.throwIfAborted();
         const turnBudget: AntigravityModelRecoveryBudget =
-          pendingTurnRecoveryBudget ?? { consumed: false };
+          tierOptions?.recoveryBudget ??
+            pendingTurnRecoveryBudget ?? { consumed: false };
         pendingTurnRecoveryBudget = turnBudget;
         try {
           return await resolveLocalBackendInstructionTier({

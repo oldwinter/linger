@@ -240,26 +240,61 @@ describe("RunnerGateway Antigravity catalog recovery", () => {
     }
   });
 
-  it("does not abort Antigravity recovery early when vault snapshot splices active B with stale current A", async () => {
-    const gateway = createTestRunnerGateway({
-      heartbeatIntervalMs: 1_000,
-      antigravityModelRecoveryWaitMs: 2_000,
-      createId: sequenceIds(),
-    });
-    const peer = new RecordingPeer();
-    let diagRevision = 1;
-    const connection = await acceptReadyConnection(
-      gateway,
-      peer,
-      {
-        ...contextHello(),
-        runtimes: ["antigravity"],
+  it.each(["orca", "native_single"] as const)(
+    "waits for B when %s reports a stale current A during an Orca switch",
+    async (source) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        antigravityModelRecoveryWaitMs: 2_000,
+        createId: sequenceIds(),
+      });
+      const peer = new RecordingPeer();
+      let diagRevision = 1;
+      const connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        {
+          ...contextHello(),
+          runtimes: ["antigravity"],
+          runtime_diagnostics: [
+            {
+              type: "antigravity",
+              status: "ready",
+              protocol: "acp",
+              checked_at: "2026-12-16T00:00:00Z",
+              account_email: "before-a@example.com",
+              models: [
+                {
+                  id: "gemini-4-hydrogen",
+                  label: "Gemini 4 Hydrogen",
+                  allowed_reasoning_effort: [],
+                },
+                {
+                  id: "gemini-4-neon",
+                  label: "Gemini 4 Neon",
+                  allowed_reasoning_effort: [],
+                },
+              ],
+            },
+          ],
+        },
+        defaultAgentPlacement({
+          workspaceGrantId: "grant-owner",
+          runtime: { type: "antigravity", model: "gemini-4-neon" },
+        }),
+      );
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        revision: ++diagRevision,
+        sent_at: "2026-12-16T00:00:01Z",
         runtime_diagnostics: [
           {
             type: "antigravity",
             status: "ready",
             protocol: "acp",
-            checked_at: "2026-12-16T00:00:00Z",
+            checked_at: "2026-12-16T00:00:01Z",
             account_email: "before-a@example.com",
             models: [
               {
@@ -267,134 +302,105 @@ describe("RunnerGateway Antigravity catalog recovery", () => {
                 label: "Gemini 4 Hydrogen",
                 allowed_reasoning_effort: [],
               },
-              {
-                id: "gemini-4-neon",
-                label: "Gemini 4 Neon",
-                allowed_reasoning_effort: [],
-              },
             ],
           },
         ],
-      },
-      defaultAgentPlacement({
-        workspaceGrantId: "grant-owner",
-        runtime: { type: "antigravity", model: "gemini-4-neon" },
-      }),
-    );
-    await connection.receive({
-      type: "runner.runtime_diagnostics",
-      protocol_version: "2",
-      runner_id: "runner-local",
-      revision: ++diagRevision,
-      sent_at: "2026-12-16T00:00:01Z",
-      runtime_diagnostics: [
-        {
-          type: "antigravity",
-          status: "ready",
-          protocol: "acp",
-          checked_at: "2026-12-16T00:00:01Z",
-          account_email: "before-a@example.com",
-          models: [
-            {
-              id: "gemini-4-hydrogen",
-              label: "Gemini 4 Hydrogen",
-              allowed_reasoning_effort: [],
-            },
-          ],
-        },
-      ],
-    });
+      });
 
-    const origSend = peer.send.bind(peer);
-    peer.send = async (frame) => {
-      await origSend(frame);
-      if (frame.type === "execute" && frame.kind === "antigravity_vault") {
-        // Simulate an inconsistent mid-switch snapshot where accounts marks
-        // Account B active while current_account still echoes Account A.
-        queueMicrotask(() => {
-          void connection.receive({
-            type: "executed",
-            kind: "antigravity_vault",
-            action: "list",
-            outcome: "succeeded",
-            protocol_version: "2",
-            command_id: frame.command_id,
-            runner_id: frame.runner_id,
-            tenant_id: frame.tenant_id,
-            owner_actor_id: frame.owner_actor_id,
-            connection_epoch: frame.connection_epoch,
-            expires_at: frame.expires_at,
-            snapshot: {
-              source: "orca",
-              orca_installed: true,
-              storage_mode: "orca",
-              current_account: {
-                present: true,
-                account_id: "acct-b",
-                email: "before-a@example.com",
-                display_name: "after-b@example.com",
+      const origSend = peer.send.bind(peer);
+      peer.send = async (frame) => {
+        await origSend(frame);
+        if (frame.type === "execute" && frame.kind === "antigravity_vault") {
+          // Simulate an inconsistent mid-switch snapshot where accounts marks
+          // Account B active while current_account still echoes Account A.
+          queueMicrotask(() => {
+            void connection.receive({
+              type: "executed",
+              kind: "antigravity_vault",
+              action: "list",
+              outcome: "succeeded",
+              protocol_version: "2",
+              command_id: frame.command_id,
+              runner_id: frame.runner_id,
+              tenant_id: frame.tenant_id,
+              owner_actor_id: frame.owner_actor_id,
+              connection_epoch: frame.connection_epoch,
+              expires_at: frame.expires_at,
+              snapshot: {
+                source,
+                orca_installed: true,
                 storage_mode: "orca",
-              },
-              accounts: [
-                {
-                  id: "acct-a",
+                current_account: {
+                  present: true,
+                  account_id: "acct-b",
                   email: "before-a@example.com",
-                  display_name: "before-a@example.com",
-                  is_active: false,
-                  is_selected: false,
-                },
-                {
-                  id: "acct-b",
-                  email: "after-b@example.com",
                   display_name: "after-b@example.com",
-                  is_active: true,
-                  is_selected: true,
+                  storage_mode: "orca",
+                },
+                accounts:
+                  source === "native_single"
+                    ? []
+                    : [
+                        {
+                          id: "acct-a",
+                          email: "before-a@example.com",
+                          display_name: "before-a@example.com",
+                          is_active: false,
+                          is_selected: false,
+                        },
+                        {
+                          id: "acct-b",
+                          email: "after-b@example.com",
+                          display_name: "after-b@example.com",
+                          is_active: true,
+                          is_selected: true,
+                        },
+                      ],
+              },
+            });
+          });
+          // Refreshed diagnostics arrive shortly after the inconsistent vault
+          // snapshot; recovery must wait for them instead of aborting early.
+          setTimeout(() => {
+            void connection.receive({
+              type: "runner.runtime_diagnostics",
+              protocol_version: "2",
+              runner_id: frame.runner_id,
+              revision: ++diagRevision,
+              sent_at: "2026-12-16T00:00:02Z",
+              runtime_diagnostics: [
+                {
+                  type: "antigravity",
+                  status: "ready",
+                  protocol: "acp",
+                  checked_at: "2026-12-16T00:00:02Z",
+                  account_email: "after-b@example.com",
+                  models: [
+                    {
+                      id: "gemini-4-neon",
+                      label: "Gemini 4 Neon",
+                      allowed_reasoning_effort: [],
+                    },
+                  ],
                 },
               ],
-            },
-          });
-        });
-        // Refreshed diagnostics arrive shortly after the inconsistent vault
-        // snapshot; recovery must wait for them instead of aborting early.
-        setTimeout(() => {
-          void connection.receive({
-            type: "runner.runtime_diagnostics",
-            protocol_version: "2",
-            runner_id: frame.runner_id,
-            revision: ++diagRevision,
-            sent_at: "2026-12-16T00:00:02Z",
-            runtime_diagnostics: [
-              {
-                type: "antigravity",
-                status: "ready",
-                protocol: "acp",
-                checked_at: "2026-12-16T00:00:02Z",
-                account_email: "after-b@example.com",
-                models: [
-                  {
-                    id: "gemini-4-neon",
-                    label: "Gemini 4 Neon",
-                    allowed_reasoning_effort: [],
-                  },
-                ],
-              },
-            ],
-          });
-        }, 30);
-      }
-    };
+            });
+          }, 30);
+        }
+      };
 
-    const context = localContextViewIdentity();
-    try {
-      const recovered = await gateway.recoverAntigravityModelCatalog({
-        tenantId: context.tenantId,
-        ownerActorId: "actor-alice",
-        computerId: context.computerId,
-        modelId: "gemini-4-neon",
-      });
-      expect(recovered).toBe(true);
-    } finally {
-      gateway.close();
-    }
-  });
+      const context = localContextViewIdentity();
+      try {
+        const recovered = await gateway.recoverAntigravityModelCatalog({
+          tenantId: context.tenantId,
+          ownerActorId: "actor-alice",
+          computerId: context.computerId,
+          modelId: "gemini-4-neon",
+        });
+        expect(recovered).toBe(true);
+      } finally {
+        gateway.close();
+      }
+    },
+  );
 });

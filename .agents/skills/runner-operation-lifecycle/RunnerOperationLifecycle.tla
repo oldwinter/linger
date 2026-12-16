@@ -625,7 +625,7 @@ GatewayStartOpRecoverSucceed ==
   /\ connPhase = "ready"
   /\ connEpoch = opRecoveryEpoch
   /\ opRecoveryPhase' = "retry_ready"
-  /\ opRecoveryEpoch' = 0
+  /\ opRecoveryEpoch' = opRecoveryEpoch
   /\ UNCHANGED <<
        connectCount, gwLastEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -677,6 +677,7 @@ GatewayStartOp ==
   /\ connPhase = "ready"
   /\ gwOpState = "none"
   /\ opRecoveryPhase \in {"idle", "retry_ready"}
+  /\ (opRecoveryPhase = "retry_ready" => connEpoch = opRecoveryEpoch)
   /\ qActive < 1
   /\ (gateState = "none" \/ (gateState = "half_open" /\ gateHalfOpen = "none"))
   /\ gwOpState' = "running"
@@ -685,7 +686,7 @@ GatewayStartOp ==
   /\ gwOpPhase' = "running"
   /\ opLeaseState' = "active"
   /\ opRecoveryPhase' = "idle"
-  /\ opRecoveryEpoch' = 0
+  /\ opRecoveryEpoch' = opRecoveryEpoch
   /\ qActive' = qActive + 1
   /\ qActiveNonBg' = qActiveNonBg + 1
   /\ qProbing' = FALSE
@@ -1686,6 +1687,7 @@ ProbeWaveConsistent ==
 BoundedAntigravityRecovery ==
   /\ opRecoveryCount <= 1
   /\ (opRecoveryPhase /= "idle" => (gwOpState = "none" /\ opLeaseState = "none" /\ wireStartEpoch = 0))
-  /\ (opRecoveryPhase \in {"waiting_preflight", "waiting_start"} => opRecoveryEpoch > 0)
+  /\ (opRecoveryPhase \in {"waiting_preflight", "waiting_start", "retry_ready"} => opRecoveryEpoch > 0)
+  /\ (opRecoveryPhase = "idle" /\ opRecoveryEpoch > 0 => gwOpEpoch = opRecoveryEpoch)
 
 =============================================================================

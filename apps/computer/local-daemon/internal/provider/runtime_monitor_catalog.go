@@ -24,7 +24,7 @@ func observeReadyCatalogs(
 		if len(onlyTypes) > 0 && !slices.Contains(onlyTypes, diagnostic.Type) {
 			continue
 		}
-		if diagnostic.Status != "ready" || diagnostic.authProbeDegraded || diagnostic.AccountIdentityInconclusive || diagnostic.ModelCatalogError != "" || len(diagnostic.Models) == 0 {
+		if diagnostic.Status != "ready" || diagnostic.authProbeDegraded || diagnostic.AccountObservationCached || diagnostic.AccountIdentityInconclusive || diagnostic.ModelCatalogError != "" || len(diagnostic.Models) == 0 {
 			continue
 		}
 		if callback(diagnostic.Type, startedAt, slices.Clone(diagnostic.Models)) {

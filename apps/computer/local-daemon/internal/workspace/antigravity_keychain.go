@@ -285,8 +285,8 @@ func detectContainerMarkerFiles() bool {
 	return false
 }
 
-func probeAntigravityKeychainWithTimeout() (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
+func probeAntigravityKeychainWithTimeout(parent context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+	ctx, cancel := context.WithTimeout(parent, antigravityKeychainTimeout)
 	defer cancel()
 	return probeAntigravityKeychainMetadata(ctx)
 }
@@ -386,17 +386,36 @@ func AntigravityStorageMode(environment map[string]string) AntigravityCredential
 // active Antigravity credential store for environment, returning the storage
 // mode, revision fingerprint, and whether a credential item currently exists.
 func AntigravityCredentialProbe(environment map[string]string) (AntigravityCredentialStorageMode, string, bool) {
+	return AntigravityCredentialProbeContext(context.Background(), environment)
+}
+
+// AntigravityCredentialProbeContext derives mode, revision and presence from
+// one bounded metadata observation. Cancellation never starts a fallback probe.
+func AntigravityCredentialProbeContext(ctx context.Context, environment map[string]string) (AntigravityCredentialStorageMode, string, bool) {
+	if ctx.Err() != nil {
+		return "", "", false
+	}
 	appDataDir := AntigravityUserAppDataDir(environment)
-	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, appDataDir)
-	revision := AntigravityCredentialRevision(environment)
+	eligible, mode := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, appDataDir)
+	if appDataDir == "" {
+		return mode, "", false
+	}
+	var meta AntigravityKeychainMetadata
+	var status AntigravityKeychainProbeStatus
 	if eligible {
-		_, status, _ := probeAntigravityKeychainWithTimeout()
-		if status == AntigravityKeychainFound {
-			return AntigravityStorageKeychain, revision, true
+		meta, status, _ = probeAntigravityKeychainWithTimeout(ctx)
+		if ctx.Err() != nil {
+			return "", "", false
 		}
-		fileData, fileErr := readAntigravityOAuthTokenSeed(environment, appDataDir)
-		return AntigravityStorageFileStore, revision, fileErr == nil && len(bytes.TrimSpace(fileData)) > 0
+		mode = AntigravityStorageFileStore
+	}
+	revision := antigravityCredentialRevision(environment, appDataDir, eligible, mode, meta, status)
+	if eligible && status == AntigravityKeychainFound {
+		return AntigravityStorageKeychain, revision, true
+	}
+	if ctx.Err() != nil {
+		return "", "", false
 	}
 	fileData, fileErr := readAntigravityOAuthTokenSeed(environment, appDataDir)
-	return baseline, revision, fileErr == nil && len(bytes.TrimSpace(fileData)) > 0
+	return mode, revision, fileErr == nil && len(bytes.TrimSpace(fileData)) > 0
 }

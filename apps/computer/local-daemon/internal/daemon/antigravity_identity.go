@@ -97,15 +97,8 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	tr := antigravityIdentityTransition(prev, next)
 	d.antigravityState = next
 	d.antigravityAccountKeyHash = next.accountKeyHash
-	if d.antigravityRefreshInFlight {
-		if next.present && next.status == "ready" && d.antigravityRefreshTarget != "" {
-			d.antigravityLastProbedHostTarget = d.antigravityRefreshTarget
-		}
-		d.antigravityRefreshInFlight = false
-		d.antigravityRefreshInFlightSeq = 0
-		d.antigravityRefreshTarget = ""
-		d.antigravityRefreshRequestedAt = time.Time{}
-	}
+	// Only the monitor knows which urgent request preceded this probe.
+	// SettleAntigravityUrgentRefresh applies its captured sequence after publish.
 	if !next.present || next.status != "ready" {
 		d.antigravityLastProbedHostTarget = ""
 	}

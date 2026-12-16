@@ -89,17 +89,16 @@ func IsCustomAntigravityWrapperPath(canonicalPath, overridePath string) bool {
 	if trimmedOverride == "" {
 		return false
 	}
-	if !isOfficialAntigravityExecutableName(trimmedOverride) {
-		return true
+	// Discovery normally provides a canonical path. Resolve it here too for
+	// consumers that only have the configured alias (including parked runs).
+	executable := strings.TrimSpace(canonicalPath)
+	if executable == "" {
+		executable = trimmedOverride
 	}
-	trimmedCanonical := strings.TrimSpace(canonicalPath)
-	if trimmedCanonical == "" {
-		return false
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = resolved
 	}
-	if !isOfficialAntigravityExecutableName(trimmedCanonical) {
-		return true
-	}
-	return isAntigravityScriptWrapperFile(trimmedCanonical)
+	return !isOfficialAntigravityExecutableName(executable) || isAntigravityScriptWrapperFile(executable)
 }
 
 func isOfficialAntigravityExecutableName(path string) bool {

@@ -1,3 +1,4 @@
+import type * as preparation from "./run-preparation.js";
 import type {
   RuntimeViewPlan,
   AgentContextHost,
@@ -35,7 +36,7 @@ import {
   type ProviderSteerOptions,
   runtimeSessionStartsFresh,
 } from "./provider.js";
-import type { ToolRunContext, AgentDefinition, AgentType } from "./types.js";
+import type { AgentDefinition, AgentType } from "./types.js";
 import type { BuiltinAgentFeatures } from "../agent-features/builtin.js";
 import type { ComposedActivationFeatures } from "../agent-features/compose.js";
 import type {
@@ -135,13 +136,13 @@ export interface ContextRuntimeBackendActivation {
   /** Re-resolves prompt sizing before starting a new Run when model posture may have changed. */
   resolveInstructionTier?(
     signal: AbortSignal,
-    options?: { readonly onLoadingLocalModel?: () => void },
+    options?: preparation.RunPreparationOptions,
   ): Promise<InstructionTier | undefined>;
   /** Re-resolves the shell dialect before starting a new Run when host shell capabilities may have changed; returns undefined when the host platform is currently unavailable. */
   resolveShellDialect?(): ShellDialect | undefined;
   /** Reports whether the placed Agent Runner still matches this activation before claiming the next Run. */
   isPlacementCurrent?(): boolean;
-  setActiveRunContext(context: ToolRunContext | null): void;
+  readonly setActiveRunContext: preparation.ActiveRunObserver;
   /** Installs the Agent CLI credential and attaches the per-Run CLI context. */
   prepareRunInput?(input: AgentInput, signal: AbortSignal): Promise<AgentInput>;
   synchronize(
@@ -286,11 +287,8 @@ export interface ActivatedContextRuntime {
   readonly sessionSpec: ProviderSessionOptions;
   readonly executionResources?: ExecutionResources;
   /** Called only before claiming a new ordinary Run, never during steer. */
-  prepareNextRun?(
-    signal: AbortSignal,
-    options?: { readonly onLoadingLocalModel?: () => void },
-  ): Promise<boolean>;
-  setActiveRunContext(context: ToolRunContext | null): void;
+  readonly prepareNextRun?: preparation.PrepareNextRun;
+  readonly setActiveRunContext: preparation.ActiveRunObserver;
   deactivate(): Promise<void>;
 }
 
@@ -975,8 +973,8 @@ function createActivatedContextRuntime<TRuntimeSettings>(
       ? {
           async prepareNextRun(
             nextSignal: AbortSignal,
-            nextOptions?: { readonly onLoadingLocalModel?: () => void },
-          ): Promise<boolean> {
+            nextOptions?: preparation.RunPreparationOptions,
+          ) {
             if (backend.resolveShellDialect) {
               const nextDialect = backend.resolveShellDialect();
               if (
@@ -1023,7 +1021,7 @@ function createActivatedContextRuntime<TRuntimeSettings>(
           },
         }
       : {}),
-    setActiveRunContext: (context) => backend.setActiveRunContext(context),
+    setActiveRunContext: backend.setActiveRunContext.bind(backend),
     deactivate: () => deactivateContextRuntime(scope, state),
   }) satisfies ActivatedContextRuntime;
 }

@@ -26,7 +26,13 @@ func resolveAntigravityAdoptedAccountHash(tracker *QuotaCooldownTracker, spec Op
 		return pinned.accountKeyHash
 	}
 	if tracker != nil {
-		return tracker.AdoptedAccountKeyHashForExecutable(spec.Provider, spec.ExecutablePath)
+		if adopted := tracker.AdoptedAccountKeyHashForExecutable(spec.Provider, spec.ExecutablePath); adopted != "" {
+			return adopted
+		}
+	}
+	// Discovery may already have verified the wrapper before its first Run.
+	if spec.AccountIdentityKnown && ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+		return spec.AccountKeyHash
 	}
 	return ""
 }
@@ -376,9 +382,13 @@ func applyCompletedOperationIdentityAndCooldown(
 			}
 		}
 	}
-	isWrapperObserved := shouldAdoptObserved &&
-		(!pinned.hasHostIdentity || !ws.AntigravitySameAccount(observed, pinned.hostIdentity)) &&
-		(!pinned.hasHostActiveIdentity || !ws.AntigravitySameAccount(observed, pinned.hostActiveIdentity))
+	isWrapperObserved := isAntigravity && hasObserved &&
+		(ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) ||
+			(shouldAdoptObserved && (!pinned.hasHostIdentity || !ws.AntigravitySameAccount(observed, pinned.hostIdentity)) &&
+				(!pinned.hasHostActiveIdentity || !ws.AntigravitySameAccount(observed, pinned.hostActiveIdentity))))
+	if useSingleAccountCooldown && isWrapperObserved && !shouldAdoptObserved && !credChanged {
+		e.QuotaCooldown.confirmWrapperIdentity(spec.ExecutablePath, pinned, observed.AccountKeyHash, resolvedEmail)
+	}
 	if result.Status == "completed" {
 		if useSingleAccountCooldown && !credChanged {
 			if shouldAdoptObserved {
@@ -555,9 +565,10 @@ func withAntigravityObservationCached(result DiscoveryResult, cached bool) Disco
 // ticks so neither a cached/timeout tick nor a failed Gateway publish can drop
 // a pending credential reconciliation or miss a subsequent fresh account switch.
 type antigravityMonitorTracker struct {
-	lastFresh            *RuntimeDiagnostic
-	pendingCredReconcile bool
-	lastApplyFailed      bool
+	lastFresh               *RuntimeDiagnostic
+	pendingCredReconcile    bool
+	awaitingHostObservation bool
+	lastApplyFailed         bool
 }
 
 func newAntigravityMonitorTracker(initial []RuntimeDiagnostic) antigravityMonitorTracker {
@@ -583,15 +594,15 @@ func (m *antigravityMonitorTracker) notifyHostCredentialsChanged(
 	onCredentialSwitch func(previousFingerprint, currentFingerprint string),
 	previousFingerprint, currentFingerprint string,
 ) {
-	if onCredentialSwitch != nil {
+	switch {
+	case onCredentialSwitch != nil:
 		onCredentialSwitch(previousFingerprint, currentFingerprint)
-		m.noteCredentialsNotified()
+	case onCredentialsChanged != nil:
+		onCredentialsChanged("antigravity")
+	default:
 		return
 	}
-	if onCredentialsChanged == nil {
-		return
-	}
-	onCredentialsChanged("antigravity")
+	m.awaitingHostObservation = true
 	m.noteCredentialsNotified()
 }
 
@@ -637,7 +648,7 @@ func (m *antigravityMonitorTracker) reconcilePostProbe(
 	if notifyAntigravityAccountSwitch(
 		m.previousFreshDiagnostics(),
 		next,
-		alreadyNotified,
+		alreadyNotified || m.awaitingHostObservation,
 		freshObservation,
 		observedConflict,
 		tracker,
@@ -646,6 +657,9 @@ func (m *antigravityMonitorTracker) reconcilePostProbe(
 		m.noteCredentialsNotified()
 	}
 	if freshObservation {
+		// A failed publish still consumes this observation. A later switch
+		// needs its own invalidation even while publication is pending.
+		m.awaitingHostObservation = false
 		m.noteFreshObservation(next)
 	}
 	return observedConflict, m.needsFreshReconciliation(freshObservation, hasExternalPending)

@@ -435,14 +435,13 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 // `security find-generic-password` without `-w`, falling back to the file store
 // (`antigravity-oauth-token`) when Keychain is unavailable or absent (exit 44).
 func AntigravityCredentialRevision(environment map[string]string) string {
-	sourceDir := AntigravityUserAppDataDir(environment)
-	if sourceDir == "" {
-		return ""
-	}
+	_, revision, _ := AntigravityCredentialProbeContext(context.Background(), environment)
+	return revision
+}
+
+func antigravityCredentialRevision(environment map[string]string, sourceDir string, eligible bool, baseline AntigravityCredentialStorageMode, meta AntigravityKeychainMetadata, status AntigravityKeychainProbeStatus) string {
 	sum := sha256.New()
-	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
 	if eligible {
-		meta, status, _ := probeAntigravityKeychainWithTimeout()
 		switch status {
 		case AntigravityKeychainFound:
 			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
@@ -485,7 +484,9 @@ func storeAntigravityConfirmedKeychainSegment(sourceDir string, observedGen uint
 	}
 	// Reject stale generation writes so an older in-flight observation can
 	// never overwrite a newer confirmed identity fallback segment.
-	if observedGen < currentAntigravityOrcaCacheGen() {
+	antigravityOrcaCacheMu.Lock()
+	defer antigravityOrcaCacheMu.Unlock()
+	if observedGen != antigravityOrcaCacheGen {
 		return
 	}
 	antigravityConfirmedKeychainMu.Lock()
@@ -605,6 +606,10 @@ func AntigravityAccountIdentityFingerprint(environment map[string]string) string
 
 func writeAntigravityStableTokenIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
 	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
+	writeStableTokenHash(sum, data, err)
+}
+
+func writeStableTokenHash(sum io.Writer, data []byte, err error) {
 	switch {
 	case err != nil:
 		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravityOAuthTokenFile)
@@ -621,8 +626,7 @@ func writeAntigravityStableTokenIdentityHash(sum io.Writer, environment map[stri
 	}
 }
 
-func writeAntigravityResidentTokenIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
-	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
+func writeAntigravityResidentTokenIdentityHash(sum io.Writer, data []byte, err error) {
 	switch {
 	case err != nil:
 		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravityOAuthTokenFile)
@@ -665,17 +669,27 @@ func writeAntigravitySanitizedSettingsHash(sum io.Writer, environment map[string
 // transitions, storage-mode changes, and settings edits still produce a
 // distinct fingerprint.
 func AntigravityAuthFingerprint(environment map[string]string) string {
+	auth, _ := AntigravitySessionFingerprints(environment)
+	return auth
+}
+
+// AntigravitySessionFingerprints derives the launch signature and the
+// monitor's account fingerprint from the very same host observation.
+func AntigravitySessionFingerprints(environment map[string]string) (string, string) {
 	sourceDir := AntigravityUserAppDataDir(environment)
 	if sourceDir == "" {
-		return ""
+		return "", ""
 	}
-	sum := sha256.New()
+	sum, account := sha256.New(), sha256.New()
 	_, _ = fmt.Fprintf(sum, "source\x00%s\n", sourceDir)
-	writeAntigravityStableKeychainIdentityHash(sum, environment, sourceDir)
-	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
-	writeAntigravityResidentTokenIdentityHash(sum, environment, sourceDir)
+	both := io.MultiWriter(sum, account)
+	writeAntigravityStableKeychainIdentityHash(both, environment, sourceDir)
+	writeAntigravityKeyringMarkerHash(both, environment, sourceDir)
+	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
+	writeStableTokenHash(account, data, err)
+	writeAntigravityResidentTokenIdentityHash(sum, data, err)
 	writeAntigravitySanitizedSettingsHash(sum, environment, sourceDir)
-	return hex.EncodeToString(sum.Sum(nil))
+	return hex.EncodeToString(sum.Sum(nil)), hex.EncodeToString(account.Sum(nil))
 }
 
 func writeAntigravityKeyringMarkerHash(sum io.Writer, environment map[string]string, sourceDir string) {

@@ -351,9 +351,9 @@ func (t *QuotaCooldownTracker) ClearRuntimeForCredentialSwitch(runtime, previous
 	if target == "" {
 		return 0
 	}
-	nextTag := antigravityAuthTag(currentCredFingerprint)
-	if nextTag == "" || strings.TrimSpace(previousCredFingerprint) == strings.TrimSpace(currentCredFingerprint) {
-		return t.ClearRuntime(runtime)
+	prevTag, nextTag := antigravityAuthTag(previousCredFingerprint), antigravityAuthTag(currentCredFingerprint)
+	if prevTag == "" || nextTag == "" || prevTag == nextTag {
+		return 0
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -369,6 +369,8 @@ func (t *QuotaCooldownTracker) ClearRuntimeForCredentialSwitch(runtime, previous
 		case scopeKeyHasSegment(obs.baseScope, nextTag):
 			obs.adoptedToGen = nextGen
 			t.observedIdentities[target] = obs
+		case !scopeKeyHasSegment(obs.baseScope, prevTag):
+			// A later credential may already be active.
 		case obs.wrapper && obs.executablePath != "":
 			// Keep an explicit wrapper's adopted identity intact across host
 			// credential rotations so isolated home protection still recognizes
@@ -395,7 +397,7 @@ func (t *QuotaCooldownTracker) ClearRuntimeForCredentialSwitch(runtime, previous
 	removed := 0
 	for key, entry := range t.entries {
 		if entry.runtime == target || key == target || strings.HasPrefix(key, prefix) {
-			if scopeKeyHasSegment(key, nextTag) {
+			if !scopeKeyHasSegment(key, prevTag) {
 				continue
 			}
 			delete(t.entries, key)
@@ -464,6 +466,30 @@ func (t *QuotaCooldownTracker) ClearRuntimeExceptAccount(runtime, currentAccount
 		}
 	}
 	return removed
+}
+
+// A wrapper can start out on the discovered account. Record ownership without
+// advancing the cooldown generation or losing an existing adoption lineage.
+func (t *QuotaCooldownTracker) confirmWrapperIdentity(executable string, pinned pinnedOperationIdentity, hash, email string) {
+	executable = strings.TrimSpace(executable)
+	if executable == "" || hash == "" || hash != pinned.accountKeyHash {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	const runtime = "antigravity"
+	if t.generations[runtime] != pinned.quotaGeneration {
+		return
+	}
+	obs := t.observedIdentities[runtime]
+	if obs.executablePath != executable || obs.accountKeyHash != hash {
+		obs = observedAccountIdentity{executablePath: executable, accountKeyHash: hash, baseScope: pinned.baseScope, accountEmail: email, accountIdentityKnown: true}
+	}
+	obs.wrapper, obs.confirmed = true, true
+	if t.observedIdentities == nil {
+		t.observedIdentities = make(map[string]observedAccountIdentity)
+	}
+	t.observedIdentities[runtime] = obs
 }
 
 // AdoptedAccountKeyHashForExecutable returns the currently adopted observed

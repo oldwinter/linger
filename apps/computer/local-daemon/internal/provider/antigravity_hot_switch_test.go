@@ -879,6 +879,11 @@ func TestObserveReadyCatalogsSkipsInconclusiveIdentity(t *testing.T) {
 }
 
 func TestExecutorProtectsAdoptedWrapperTokenAcrossHostAuthChangeAndKeychainFilelessMode(t *testing.T) {
+	t.Run("switch", func(t *testing.T) { testWrapperOwnership(t, false) })
+	t.Run("already_discovered", func(t *testing.T) { testWrapperOwnership(t, true) })
+}
+
+func testWrapperOwnership(t *testing.T, alreadyDiscovered bool) {
 	root := t.TempDir()
 	hostHome := t.TempDir()
 	env := map[string]string{"HOME": hostHome}
@@ -958,6 +963,10 @@ func TestExecutorProtectsAdoptedWrapperTokenAcrossHostAuthChangeAndKeychainFilel
 		Prompt:                   "turn-1-adopt-wrapper-b",
 	}
 
+	idB, _ := ws.ParseAntigravityPublicIdentity(wrapperB)
+	if alreadyDiscovered {
+		wrapperSpec.AccountKeyHash, wrapperSpec.AccountEmail = idB.AccountKeyHash, idB.Email
+	}
 	// Turn 1: wrapper writes wrapperB and adopts it for /usr/local/bin/agy-locked.
 	exec1, err := executor.Start(context.Background(), wrapperSpec, func(context.Context, protocol.Event) error { return nil })
 	if err != nil {
@@ -965,6 +974,12 @@ func TestExecutorProtectsAdoptedWrapperTokenAcrossHostAuthChangeAndKeychainFilel
 	}
 	<-exec1.Result
 
+	if tracker.AdoptedAccountKeyHashForExecutable("antigravity", wrapperSpec.ExecutablePath) != idB.AccountKeyHash {
+		t.Fatal("wrapper ownership not recorded")
+	}
+	if alreadyDiscovered && tracker.Generation("antigravity") != 0 {
+		t.Fatal("same-account registration rotated quota generation")
+	}
 	// Host A rotates/switches to A2 AND lagged credential switch fires.
 	if err := os.WriteFile(hostTokenPath, hostA2, 0o600); err != nil {
 		t.Fatal(err)
@@ -1142,5 +1157,29 @@ func TestRejectedModelsSlowAntigravityFingerprintDoesNotBlockCodex(t *testing.T)
 	gotAgy := <-agyDone
 	if !gotAgy.Inconclusive && gotAgy.Generation != 1 {
 		t.Fatalf("Antigravity snapshot after concurrent invalidation = %+v, want generation 1 or inconclusive", gotAgy)
+	}
+}
+
+func TestAntigravityMonitorSwitchFollowedByInconclusiveThenConfirmedDoesNotInvalidateTwice(t *testing.T) {
+	diag := func(hash string) []RuntimeDiagnostic {
+		return []RuntimeDiagnostic{{Type: "antigravity", Status: "ready", AccountKeyHash: hash, AccountIdentityKnown: true}}
+	}
+	m := newAntigravityMonitorTracker(diag("a"))
+	q := NewQuotaCooldownTracker(nil)
+	fullClears := 0
+	clear := func(string) { fullClears++; q.ClearRuntime("antigravity") }
+	m.notifyHostCredentialsChanged(clear, func(a, b string) { q.ClearRuntimeForCredentialSwitch("antigravity", a, b) }, "fp-a", "fp-b")
+	key := quotaCooldownScopeKeyWithIdentity(OperationSpec{Provider: "antigravity"}, "fp-b", "b", AntigravityQuotaBucketAll)
+	q.Record(key, QuotaLimitEvent{Runtime: "antigravity", ResetsAt: time.Now().Add(time.Hour)})
+	m.reconcilePostProbe(diag("a"), true, false, q, clear, nil)
+	m.recordPublishOutcome(false, nil)
+	_, force := m.reconcilePostProbe(diag("b"), false, true, q, clear, nil)
+	if _, active := q.Active(key); !force || !active || fullClears != 0 || q.Generation("antigravity") != 1 {
+		t.Fatal("confirmed B cleared twice or lost its cooldown")
+	}
+	m.recordPublishOutcome(true, errors.New("gateway disconnected"))
+	m.reconcilePostProbe(diag("c"), false, true, q, clear, nil)
+	if fullClears != 1 {
+		t.Fatal("independent subsequent discovery was suppressed")
 	}
 }

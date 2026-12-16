@@ -195,6 +195,7 @@ export class RunnerOperations {
 
   async startOperation(
     target: RunnerOperationTarget,
+    recoveryEpoch?: number,
   ): Promise<RunnerOperation> {
     // Readiness is checked once, after any capacity wait.
     const priority =
@@ -252,6 +253,9 @@ export class RunnerOperations {
         const reservation = this.#capacityReservations.get(permit.id);
         if (
           !reservation ||
+          // The retry may have waited for fresh capacity on a replacement.
+          (recoveryEpoch !== undefined &&
+            reservation.connection.connectionEpoch !== recoveryEpoch) ||
           reservation.operationId ||
           reservation.target.runnerId !== target.runnerId ||
           reservation.target.agentId !== target.agentId ||

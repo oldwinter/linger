@@ -774,9 +774,22 @@ func (d *Daemon) InvalidateAntigravityResidents(reason string) {
 // residents and evicts retired cooldown entries while preserving cooldowns and
 // in-flight completions already belonging to currentCredFingerprint.
 func (d *Daemon) InvalidateAntigravityResidentsForCredentialSwitch(reason, previousCredFingerprint, currentCredFingerprint string) {
-	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
-		tracker.ClearRuntimeForCredentialSwitch("antigravity", previousCredFingerprint, currentCredFingerprint)
-	})
+	if previousCredFingerprint == "" || currentCredFingerprint == "" || previousCredFingerprint == currentCredFingerprint {
+		return
+	}
+	d.cancelProviderPrepares(func(entry *providerPrepare) bool {
+		return entry.runtimeType == "antigravity" && entry.credential == previousCredFingerprint
+	}, reason)
+	d.cancelSessionCompacts(func(entry *sessionCompact) bool {
+		return entry.runtimeType == "antigravity" && entry.credential == previousCredFingerprint
+	}, reason)
+	d.executor.QuotaCooldown.ClearRuntimeForCredentialSwitch("antigravity", previousCredFingerprint, currentCredFingerprint)
+	if closer, ok := d.modelInvoker.(interface{ CloseAntigravitySessionsForCredential(string) }); ok {
+		closer.CloseAntigravitySessionsForCredential(previousCredFingerprint)
+	}
+	if err := native.StopAntigravityResidentsForCredential(previousCredFingerprint); err != nil {
+		slog.Warn("runner.resident.stop_failed", "provider", "antigravity", "reason", reason, "error", err)
+	}
 }
 
 // InvalidateAntigravityResidentsForAccountSwitch stops parked Antigravity

@@ -555,6 +555,10 @@ export class RunnerGateway
       ) {
         throw error;
       }
+      const recoveryEpoch = this.#connections.getConnection(
+        target.runnerId,
+      )?.connectionEpoch;
+      if (recoveryEpoch === undefined) throw error;
       const recovered = await this.recoverAntigravityModelCatalog({
         tenantId: target.tenantId,
         ownerActorId: target.ownerActorId,
@@ -567,15 +571,21 @@ export class RunnerGateway
           ? { budget: target.antigravityModelRecoveryBudget }
           : {}),
       });
-      if (!recovered) {
+      if (
+        !recovered ||
+        !this.#connections.isCurrentConnection(target.runnerId, recoveryEpoch)
+      ) {
         throw error;
       }
       // The failed attempt released any caller-supplied capacityPermit in its
       // finally block; omit capacityPermit so the retry reserves fresh capacity.
-      return await this.#operations.startOperation({
-        ...target,
-        capacityPermit: undefined,
-      });
+      return await this.#operations.startOperation(
+        {
+          ...target,
+          capacityPermit: undefined,
+        },
+        recoveryEpoch,
+      );
     }
   }
 
@@ -703,10 +713,16 @@ export class RunnerGateway
       signal: combinedSignal,
     }).then(
       (result) => {
+        // An Orca fallback can only describe the native seed, which may still
+        // belong to the previous account. This also covers older Daemons.
         const currentAccount = result.snapshot.current_account;
-        const snapshotEmail = currentAccount.present
-          ? (currentAccount.email?.trim().toLowerCase() ?? "")
-          : "";
+        if (
+          !currentAccount.present ||
+          (result.snapshot.orca_installed &&
+            result.snapshot.source === "native_single")
+        )
+          return;
+        const snapshotEmail = currentAccount.email?.trim().toLowerCase() ?? "";
         const snapshotSubject = currentAccount.subject?.trim() ?? "";
         const snapshotAccountId = currentAccount.account_id?.trim() ?? "";
         const activeAccount =

@@ -2064,10 +2064,7 @@ export class ContextExecutor<TRuntimeSettings> {
           : {}),
         ...(activeRuntime.prepareNextRun
           ? {
-              prepareNextRun: async (
-                nextSignal: AbortSignal,
-                nextOptions?: { readonly onLoadingLocalModel?: () => void },
-              ) => {
+              prepareNextRun: async (nextSignal, nextOptions) => {
                 // The terminal callback clears the common case locally; only
                 // a retry needs to recheck that its Run is still unsettled.
                 const run = retainedExecutionRunId
@@ -2115,8 +2112,8 @@ export class ContextExecutor<TRuntimeSettings> {
             }
           : {}),
         state,
-        onActiveRunContextChanged: (context) =>
-          activeRuntime.setActiveRunContext(context),
+        onActiveRunContextChanged: (context, budget) =>
+          activeRuntime.setActiveRunContext(context, budget),
         onActivityChanged: () => this.#notifyActivityChanged(),
         onRunTerminal: (runId, terminal) => {
           if (retainedExecutionRunId === runId)

@@ -217,8 +217,9 @@ func (r *RejectedModels) InvalidateRuntimeForCredentialSwitch(runtimeType, previ
 		return false
 	}
 	currFP := strings.TrimSpace(currentFingerprint)
-	if currFP == "" || strings.TrimSpace(previousFingerprint) == currFP {
-		return r.InvalidateRuntime(runtimeType)
+	prevFP := strings.TrimSpace(previousFingerprint)
+	if currFP == "" || prevFP == "" || prevFP == currFP {
+		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -246,7 +247,7 @@ func (r *RejectedModels) InvalidateRuntimeForCredentialSwitch(runtimeType, previ
 	}
 	removed := false
 	for modelID, rejection := range entries {
-		if rejection.fingerprint != currFP {
+		if rejection.fingerprint == prevFP {
 			delete(entries, modelID)
 			removed = true
 		}
@@ -257,6 +258,7 @@ func (r *RejectedModels) InvalidateRuntimeForCredentialSwitch(runtimeType, previ
 	return removed
 }
 
+// Reject records a model rejection for the currently verified runtime fingerprint.
 func (r *RejectedModels) Reject(runtimeType, modelID string) {
 	if r == nil || runtimeType == "" || modelID == "" {
 		return

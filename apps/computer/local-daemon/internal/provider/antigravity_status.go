@@ -62,11 +62,12 @@ type AntigravityAccountInfo struct {
 // AntigravityStatusSnapshot is the complete read-only, secret-free Antigravity
 // status view returned by AntigravityAccountInspector.
 type AntigravityStatusSnapshot struct {
-	Source         string                                          `json:"source"`
-	OrcaInstalled  bool                                            `json:"orca_installed"`
-	StorageMode    localworkspace.AntigravityCredentialStorageMode `json:"storage_mode"`
-	CurrentAccount AntigravityCurrentAccountInfo                   `json:"current_account"`
-	Accounts       []AntigravityAccountInfo                        `json:"accounts"`
+	IdentityInconclusive bool                                            `json:"-"`
+	Source               string                                          `json:"source"`
+	OrcaInstalled        bool                                            `json:"orca_installed"`
+	StorageMode          localworkspace.AntigravityCredentialStorageMode `json:"storage_mode"`
+	CurrentAccount       AntigravityCurrentAccountInfo                   `json:"current_account"`
+	Accounts             []AntigravityAccountInfo                        `json:"accounts"`
 }
 
 // AntigravityAccountInspectorOptions configures read-only Antigravity status
@@ -112,17 +113,13 @@ func NewAntigravityAccountInspector(opts AntigravityAccountInspectorOptions) *An
 	if runOrcaList == nil {
 		runOrcaList = defaultRunOrcaAccountList
 	}
-	probeNative := opts.ProbeNative
-	if probeNative == nil {
-		probeNative = localworkspace.AntigravityCredentialProbe
-	}
 	readIdentity := opts.ReadIdentity
 	return &AntigravityAccountInspector{
 		envFn:        opts.Environment,
 		goosFn:       goosFn,
 		resolveOrca:  resolveOrca,
 		runOrcaList:  runOrcaList,
-		probeNative:  probeNative,
+		probeNative:  opts.ProbeNative,
 		readIdentity: readIdentity,
 		logger:       opts.Logger,
 	}
@@ -168,20 +165,30 @@ func (i *AntigravityAccountInspector) Inspect(
 		callCtx, cancel := context.WithTimeout(ctx, orcaAccountListTimeout)
 		raw, err := i.runOrcaList(callCtx, orcaExecutable, resolvedEnv)
 		cancel()
+		if ctx.Err() != nil {
+			return AntigravityStatusSnapshot{}, ctx.Err()
+		}
 		if err == nil {
 			if snap, ok := parseOrcaAccountListSnapshot(raw); ok {
 				return snap, nil
 			}
 			i.log().Debug("antigravity.orca_inspect.unparseable_output")
-		} else {
-			if ctx.Err() != nil {
-				return AntigravityStatusSnapshot{}, ctx.Err()
-			}
-			i.log().Debug("antigravity.orca_inspect.unavailable", "error", err)
+			// A malformed account list is not evidence for the native seed.
+			return AntigravityStatusSnapshot{
+				IdentityInconclusive: true, Source: AntigravityAccountSourceOrca, OrcaInstalled: true,
+				StorageMode:    localworkspace.AntigravityStorageOrca,
+				CurrentAccount: AntigravityCurrentAccountInfo{StorageMode: localworkspace.AntigravityStorageOrca},
+				Accounts:       []AntigravityAccountInfo{},
+			}, nil
 		}
+		i.log().Debug("antigravity.orca_inspect.unavailable", "error", err)
 	}
 
-	return i.inspectNativeSingle(ctx, resolvedEnv, orcaInstalled), nil
+	snap := i.inspectNativeSingle(ctx, resolvedEnv, orcaInstalled)
+	if err := ctx.Err(); err != nil {
+		return AntigravityStatusSnapshot{}, err
+	}
+	return snap, nil
 }
 
 func (i *AntigravityAccountInspector) inspectNativeSingle(
@@ -189,7 +196,16 @@ func (i *AntigravityAccountInspector) inspectNativeSingle(
 	env map[string]string,
 	orcaInstalled bool,
 ) AntigravityStatusSnapshot {
-	mode, _, present := i.probeNative(env)
+	var mode localworkspace.AntigravityCredentialStorageMode
+	var present bool
+	if i.probeNative != nil {
+		mode, _, present = i.probeNative(env)
+	} else {
+		mode, _, present = localworkspace.AntigravityCredentialProbeContext(ctx, env)
+	}
+	if ctx.Err() != nil {
+		return AntigravityStatusSnapshot{}
+	}
 	mode = normalizeAntigravityInspectStorageMode(mode)
 
 	current := AntigravityCurrentAccountInfo{
@@ -202,10 +218,9 @@ func (i *AntigravityAccountInspector) inspectNativeSingle(
 	)
 	if i.readIdentity != nil {
 		identity, ok = i.readIdentity(env)
-	} else {
-		var state localworkspace.AntigravityIdentityLookupState
-		identity, state, _ = localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
-		ok = state == localworkspace.AntigravityIdentityKnown
+	} else if mode != localworkspace.AntigravityStorageKeychain && present {
+		// Reuse the observed storage mode. Never probe Keychain or Orca again.
+		identity, ok = localworkspace.ReadAntigravityLocalPublicIdentity(env)
 	}
 	if ok {
 		current.Present = true
@@ -216,11 +231,12 @@ func (i *AntigravityAccountInspector) inspectNativeSingle(
 	}
 
 	return AntigravityStatusSnapshot{
-		Source:         AntigravityAccountSourceNativeSingle,
-		OrcaInstalled:  orcaInstalled,
-		StorageMode:    mode,
-		CurrentAccount: current,
-		Accounts:       []AntigravityAccountInfo{},
+		IdentityInconclusive: orcaInstalled,
+		Source:               AntigravityAccountSourceNativeSingle,
+		OrcaInstalled:        orcaInstalled,
+		StorageMode:          mode,
+		CurrentAccount:       current,
+		Accounts:             []AntigravityAccountInfo{},
 	}
 }
 
@@ -382,11 +398,12 @@ func parseOrcaAccountListSnapshot(raw []byte) (AntigravityStatusSnapshot, bool) 
 	}
 
 	return AntigravityStatusSnapshot{
-		Source:         AntigravityAccountSourceOrca,
-		OrcaInstalled:  true,
-		StorageMode:    localworkspace.AntigravityStorageOrca,
-		CurrentAccount: current,
-		Accounts:       accounts,
+		IdentityInconclusive: parsed.State == localworkspace.AntigravityIdentityInconclusive,
+		Source:               AntigravityAccountSourceOrca,
+		OrcaInstalled:        true,
+		StorageMode:          localworkspace.AntigravityStorageOrca,
+		CurrentAccount:       current,
+		Accounts:             accounts,
 	}, true
 }
 
