@@ -140,36 +140,94 @@ func privateKeyEnd(s string) int {
 	return len(s)
 }
 
-func escapedQuote(s string, at int) bool {
-	return at+1 < len(s) && s[at] == '\\' && (s[at+1] == '"' || s[at+1] == '\'')
+func quotePrefix(s string, at int) (slashes int, quote byte, ok bool) {
+	i := at
+	for i < len(s) && s[i] == '\\' {
+		i++
+	}
+	if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+		return i - at, s[i], true
+	}
+	return 0, 0, false
 }
 
-// In JSON embedded in a string, a closing quote has one backslash and
-// an embedded quote has three. A literal backslash adds four more.
-func quotedValue(s string, at int) (int, int) {
-	escaped := s[at] == '\\'
-	if escaped {
-		at++
+func closingQuoteSlashes(openSlashes, seen int) bool {
+	if seen < openSlashes {
+		return false
 	}
-	quote := s[at]
-	at++
+	if openSlashes == 0 {
+		return seen%2 == 0
+	}
+	if openSlashes <= 31 {
+		if openSlashes&(openSlashes+1) == 0 {
+			return seen%(2*(openSlashes+1)) == openSlashes
+		}
+		return seen%(2*openSlashes) == openSlashes
+	}
+	return seen == openSlashes
+}
+
+// Handles unquoted and single- or multi-escaped JSON quotes (\", \\", \\\", etc.).
+func quotedValue(s string, at int) (int, int, bool) {
+	openSlashes, quote, ok := quotePrefix(s, at)
+	if !ok {
+		return at, at, false
+	}
+	at += openSlashes + 1
 	slashes := 0
 	for end := at; end < len(s); end++ {
 		if s[end] == '\\' {
 			slashes++
 			continue
 		}
-		if s[end] == quote {
-			if escaped && slashes%4 == 1 {
-				return at, end - 1
-			}
-			if !escaped && slashes%2 == 0 {
-				return at, end
-			}
+		if s[end] == quote && closingQuoteSlashes(openSlashes, slashes) {
+			return at, end - openSlashes, true
 		}
 		slashes = 0
 	}
-	return at, len(s)
+	return at, len(s), false
+}
+
+func matchOpenBracket(s string, at int) int {
+	if at < len(s) && s[at] == '[' {
+		return 1
+	}
+	if at+2 < len(s) && s[at] == '%' && s[at+1] == '5' && (s[at+2] == 'B' || s[at+2] == 'b') {
+		return 3
+	}
+	return 0
+}
+
+func matchCloseBracket(s string, at int) int {
+	if at < len(s) && s[at] == ']' {
+		return 1
+	}
+	if at+2 < len(s) && s[at] == '%' && s[at+1] == '5' && (s[at+2] == 'D' || s[at+2] == 'd') {
+		return 3
+	}
+	return 0
+}
+
+func skipBracketSuffixes(s string, at int) int {
+	if n := matchCloseBracket(s, at); n > 0 {
+		at = skipSpace(s, at+n)
+	}
+	for {
+		openLen := matchOpenBracket(s, at)
+		if openLen == 0 {
+			break
+		}
+		next := at + openLen
+		for next < len(s) && s[next] >= '0' && s[next] <= '9' {
+			next++
+		}
+		closeLen := matchCloseBracket(s, next)
+		if closeLen == 0 {
+			break
+		}
+		at = skipSpace(s, next+closeLen)
+	}
+	return at
 }
 
 // Text finds spans in the original input before replacing any of them, so
@@ -184,12 +242,17 @@ func Text(input string) string {
 				continue
 			}
 		}
-		// Keep the unified diff marker outside the next word or key block.
-		if (i == 0 || input[i-1] == '\n') && (input[i] == '-' || input[i] == '+') {
+		// Keep leading diff or option markers outside the next word or key block.
+		if input[i] == '-' || input[i] == '+' {
 			i++
 			continue
 		}
 		if !word(input[i]) {
+			// Skip URL percent-encoded delimiters (e.g. %5B before bracketed parameter names).
+			if input[i] == '%' && i+2 < len(input) && isHexByte(input[i+1]) && isHexByte(input[i+2]) {
+				i += 3
+				continue
+			}
 			// Redact loopback proxy capability prefix paths ("/p/<hex>/" or trailing "/p/<hex>").
 			if strings.HasPrefix(input[i:], "/p/") {
 				if hexStart, hexEnd, ok := matchCapabilityPrefixHex(input, i+3); ok {
@@ -211,28 +274,39 @@ func Text(input string) string {
 		}
 		if strings.EqualFold(atom, "Bearer") || strings.EqualFold(atom, "Basic") {
 			at := skipSpace(input, i)
-			end := valueEnd(input, at)
-			if at > i && end > at && !strings.HasPrefix(input[at:], hidden) {
-				spans = append(spans, removal{at, end, hidden})
+			if at > i && at < len(input) {
+				end := valueEnd(input, at)
+				if slashes, _, ok := quotePrefix(input, at); ok {
+					openEnd := at + slashes + 1
+					if openEnd < len(input) && !strings.ContainsRune(" \t\r\n,;<>)}]", rune(input[openEnd])) {
+						valStart, valEnd, closed := quotedValue(input, at)
+						if !closed || strings.ContainsAny(input[valStart:valEnd], "\r\n") {
+							valEnd = valueEnd(input, valStart)
+						}
+						at, end = valStart, valEnd
+					}
+				}
+				if end > at && !strings.HasPrefix(input[at:], "[REDACTED") {
+					spans = append(spans, removal{at, end, hidden})
+				}
 			}
 		}
 		// Parse named assignments in JSON, shell output and HTTP headers.
 		if credentialName(atom) {
 			at := skipSpace(input, i)
-			if escapedQuote(input, at) {
-				at += 2
-			} else if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
-				at++
+			if slashes, q, ok := quotePrefix(input, at); ok {
+				if slashes > 0 {
+					at += slashes + 1
+				} else if start > 0 && input[start-1] == q {
+					at++
+				}
 			}
-			at = skipSpace(input, at)
-			if at < len(input) && input[at] == ']' {
-				at = skipSpace(input, at+1)
-			}
+			at = skipBracketSuffixes(input, skipSpace(input, at))
 			if at < len(input) && (input[at] == ':' || input[at] == '=') {
 				at = skipSpace(input, at+1)
 				end := valueEnd(input, at)
-				if at < len(input) && (input[at] == '"' || input[at] == '\'' || escapedQuote(input, at)) {
-					at, end = quotedValue(input, at)
+				if _, _, ok := quotePrefix(input, at); ok {
+					at, end, _ = quotedValue(input, at)
 				} else if strings.EqualFold(atom, "authorization") || strings.EqualFold(atom, "proxy-authorization") || strings.EqualFold(atom, "proxy_authorization") || strings.EqualFold(atom, "cookie") || strings.EqualFold(atom, "set-cookie") {
 					var enclosing byte
 					if start > 0 && (input[start-1] == '\'' || input[start-1] == '"') {
@@ -368,10 +442,10 @@ func tokenLabel(token string) string {
 			return "[REDACTED SLACK TOKEN]"
 		}
 	}
-	if (strings.HasPrefix(token, "sk_live_") || strings.HasPrefix(token, "rk_live_") || strings.HasPrefix(token, "whsec_")) && len(token) >= 24 {
+	if (strings.HasPrefix(token, "sk_live_") || strings.HasPrefix(token, "sk_test_") || strings.HasPrefix(token, "rk_live_") || strings.HasPrefix(token, "rk_test_") || strings.HasPrefix(token, "whsec_")) && len(token) >= 24 {
 		return "[REDACTED STRIPE KEY]"
 	}
-	if (strings.HasPrefix(token, "hf_") || strings.HasPrefix(token, "npm_")) && len(token) >= 20 {
+	if (strings.HasPrefix(token, "hf_") || strings.HasPrefix(token, "npm_") || strings.HasPrefix(token, "pat_")) && len(token) >= 20 {
 		return "[REDACTED API KEY]"
 	}
 	if parts := strings.Split(token, "."); len(parts) == 3 && strings.HasPrefix(parts[0], "ey") && len(parts[0]) >= 12 && len(parts[1]) >= 10 && len(parts[2]) >= 10 {
