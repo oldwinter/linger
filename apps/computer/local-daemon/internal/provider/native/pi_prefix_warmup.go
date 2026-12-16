@@ -178,22 +178,40 @@ func warmupPiPrefixCore(
 		return fmt.Errorf("Pi prefix warm-up state could not be read: %w", err)
 	}
 	var catalog piCatalogState
-	unmarshalErr := json.Unmarshal(state.Data, &catalog)
-	if thinking != "" {
-		if unmarshalErr != nil {
-			cancelProbe()
-			return fmt.Errorf("Pi prefix warm-up state could not be parsed for effort %q: %w", effort, unmarshalErr)
+	if err := json.Unmarshal(state.Data, &catalog); err != nil {
+		cancelProbe()
+		if thinking != "" {
+			return fmt.Errorf("Pi prefix warm-up state could not be parsed for effort %q: %w", effort, err)
 		}
+		return fmt.Errorf("Pi prefix warm-up state could not be parsed: %w", err)
+	}
+	if err := validateWarmupStateModel(catalog.Model, model); err != nil {
+		cancelProbe()
+		return err
+	}
+	if thinking != "" {
 		if err := reconcileExplicitWarmupThinking(probeCtx, proc, catalog, model, effort, thinking); err != nil {
 			cancelProbe()
 			return err
 		}
-	} else if unmarshalErr == nil {
-		if clamped, ok := piStateThinkingLevel(catalog, ""); ok {
-			if _, err := proc.call(probeCtx, "set_thinking_level", map[string]any{"level": clamped}, nil); err != nil {
-				cancelProbe()
-				return fmt.Errorf("Pi prefix warm-up thinking level could not be applied: %w", err)
-			}
+	} else if clamped, ok := piStateThinkingLevel(catalog, ""); ok {
+		if _, err := proc.call(probeCtx, "set_thinking_level", map[string]any{"level": clamped}, nil); err != nil {
+			cancelProbe()
+			return fmt.Errorf("Pi prefix warm-up thinking level could not be applied: %w", err)
+		}
+		verifyState, err := proc.call(probeCtx, "get_state", nil, nil)
+		if err != nil {
+			cancelProbe()
+			return fmt.Errorf("Pi prefix warm-up state verification failed: %w", err)
+		}
+		var updated piCatalogState
+		if err := json.Unmarshal(verifyState.Data, &updated); err != nil {
+			cancelProbe()
+			return fmt.Errorf("Pi prefix warm-up state verification returned invalid JSON: %w", err)
+		}
+		if err := validateWarmupStateModel(updated.Model, model); err != nil {
+			cancelProbe()
+			return err
 		}
 	}
 	cancelProbe()
@@ -227,6 +245,17 @@ func warmupPiPrefixCore(
 	return nil
 }
 
+func validateWarmupStateModel(reported piCatalogModel, requestedModel string) error {
+	if !IsManagedPiProvider(reported.Provider) {
+		return fmt.Errorf("%w: Pi prefix warm-up resolved unmanaged provider %q", ErrPiModelAuthenticationRequired, piQualifiedModel(reported.Provider, reported.ID))
+	}
+	qualified := piQualifiedModel(reported.Provider, reported.ID)
+	if strings.TrimSpace(reported.ID) == "" || !piModelMatchesRequested(requestedModel, qualified) {
+		return fmt.Errorf("%w: Pi prefix warm-up resolved model %q does not match requested model %q", errPiModelMismatch, qualified, strings.TrimSpace(requestedModel))
+	}
+	return nil
+}
+
 // reconcileExplicitWarmupThinking fails closed when an explicit warm-up effort
 // is unsupported or clamped by Pi's active model profile so a disk pin is never
 // stored under a mismatched effort slot name.
@@ -236,8 +265,8 @@ func reconcileExplicitWarmupThinking(
 	catalog piCatalogState,
 	model, effort, requestedThinking string,
 ) error {
-	if strings.TrimSpace(catalog.Model.ID) == "" {
-		return fmt.Errorf("Pi prefix warm-up get_state omitted active model for effort %q", effort)
+	if err := validateWarmupStateModel(catalog.Model, model); err != nil {
+		return err
 	}
 	wantCanonical := canonicalEffortName(requestedThinking)
 	if catalog.Model.Reasoning {
@@ -265,6 +294,9 @@ func reconcileExplicitWarmupThinking(
 	var updated piCatalogState
 	if err := json.Unmarshal(verifyState.Data, &updated); err != nil {
 		return fmt.Errorf("Pi prefix warm-up state verification returned invalid JSON for effort %q: %w", effort, err)
+	}
+	if err := validateWarmupStateModel(updated.Model, model); err != nil {
+		return err
 	}
 	if canonicalEffortName(updated.ThinkingLevel) != wantCanonical {
 		return fmt.Errorf("Pi prefix warm-up thinking level mismatch: requested %q, effective %q", requestedThinking, updated.ThinkingLevel)

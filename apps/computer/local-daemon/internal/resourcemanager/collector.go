@@ -107,8 +107,8 @@ func NewService(deps Dependencies) *Service {
 	if deps.SignalProcess == nil {
 		deps.SignalProcess = signalProcessPlatform
 	}
-	if deps.SignalVerifiedProcess == nil && usingPlatformScanner {
-		deps.SignalVerifiedProcess = signalVerifiedProcessPlatform
+	if deps.SignalVerifiedProcessAtomic == nil && deps.SignalVerifiedProcess == nil && usingPlatformScanner {
+		deps.SignalVerifiedProcessAtomic = signalVerifiedProcessAtomicPlatform
 	}
 	if deps.Now == nil {
 		deps.Now = time.Now

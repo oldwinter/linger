@@ -102,40 +102,41 @@ type HostMemoryPolicyHook func(staggerEnabled bool, swapWarnBytes, swapCritBytes
 
 // Dependencies wires Resource Manager to the enclosing Daemon and OS hooks.
 type Dependencies struct {
-	StateDirectory             string
-	DaemonPID                  int
-	DaemonInstanceID           string
-	SampleHostMemory           func() rmtel.HostMemorySnapshot
-	SampleHostExtras           func() hostExtras
-	ActiveOperations           func() []ActiveOperation
-	IsRecentlyFinishedOp       func(opID string, now time.Time, grace time.Duration) bool
-	CancelOperation            func(opID, reason string) (bool, rmproc.ReapReport, error)
-	LoadedModels               func() []LoadedModel
-	UnloadIdleModels           func(ctx context.Context, modelID string) (int, int64, error)
-	UnloadIdleModelsDetailed   func(ctx context.Context, modelID string) ModelUnloadReport
-	EvictIdleResidents         func(reason string) (int, error)
-	EvictIdleResidentsDetailed func(reason string) (requested int, confirmed int, err error)
-	ParkedResidentCount        func() int
-	ParkedResidentOpIDs        func() map[string]bool
-	ParkedResidentHomes        func() []string
-	LiveResidents              func() []LiveResident
-	TrackedLineageEntries      func() []rmproc.TrackedLineageEntry
-	SnapshotTrackedLineageWith func(fn func(entries []rmproc.TrackedLineageEntry))
-	ResolveDefaultChildGuard   func() string
-	ApplyChildGuardPolicy      func(mode string)
-	ApplyResidentTTL           func(ttl time.Duration)
-	ApplyResidentCap           func(limit int)
-	ApplyPressurePolicy        HostMemoryPolicyHook
-	ScanHostProcesses          func() ([]rawOSProcess, error)
-	InspectLiveProcess         func(pid int) (rawOSProcess, bool)
-	IsPIDAlive                 func(pid int) bool
-	LookupSingleProcess        func(pid int) (startNS int64, startToken string, memBytes int64, ok bool)
-	VerifyProcessIdentity      func(pid int, startTimeNS int64) bool
-	ProbeProcessIdentity       func(pid int, startTimeNS int64) rmproc.ProcessProbeStatus
-	SignalProcess              func(pid int, force bool) error
-	SignalVerifiedProcess      func(pid int, startTimeNS int64, force bool, revalidate func() bool) error
-	PruneDeadLineage           func(entries []rmproc.TrackedLineageEntry)
-	Now                        func() time.Time
+	StateDirectory              string
+	DaemonPID                   int
+	DaemonInstanceID            string
+	SampleHostMemory            func() rmtel.HostMemorySnapshot
+	SampleHostExtras            func() hostExtras
+	ActiveOperations            func() []ActiveOperation
+	IsRecentlyFinishedOp        func(opID string, now time.Time, grace time.Duration) bool
+	CancelOperation             func(opID, reason string) (bool, rmproc.ReapReport, error)
+	LoadedModels                func() []LoadedModel
+	UnloadIdleModels            func(ctx context.Context, modelID string) (int, int64, error)
+	UnloadIdleModelsDetailed    func(ctx context.Context, modelID string) ModelUnloadReport
+	EvictIdleResidents          func(reason string) (int, error)
+	EvictIdleResidentsDetailed  func(reason string) (requested int, confirmed int, err error)
+	ParkedResidentCount         func() int
+	ParkedResidentOpIDs         func() map[string]bool
+	ParkedResidentHomes         func() []string
+	LiveResidents               func() []LiveResident
+	TrackedLineageEntries       func() []rmproc.TrackedLineageEntry
+	SnapshotTrackedLineageWith  func(fn func(entries []rmproc.TrackedLineageEntry))
+	ResolveDefaultChildGuard    func() string
+	ApplyChildGuardPolicy       func(mode string)
+	ApplyResidentTTL            func(ttl time.Duration)
+	ApplyResidentCap            func(limit int)
+	ApplyPressurePolicy         HostMemoryPolicyHook
+	ScanHostProcesses           func() ([]rawOSProcess, error)
+	InspectLiveProcess          func(pid int) (rawOSProcess, bool)
+	IsPIDAlive                  func(pid int) bool
+	LookupSingleProcess         func(pid int) (startNS int64, startToken string, memBytes int64, ok bool)
+	VerifyProcessIdentity       func(pid int, startTimeNS int64) bool
+	ProbeProcessIdentity        func(pid int, startTimeNS int64) rmproc.ProcessProbeStatus
+	SignalProcess               func(pid int, force bool) error
+	SignalVerifiedProcess       func(pid int, startTimeNS int64, force bool, revalidate func() bool) error
+	SignalVerifiedProcessAtomic func(pid int, startTimeNS int64, force bool, runCritical func(send func() error) error) error
+	PruneDeadLineage            func(entries []rmproc.TrackedLineageEntry)
+	Now                         func() time.Time
 }
 
 type hostExtras struct {

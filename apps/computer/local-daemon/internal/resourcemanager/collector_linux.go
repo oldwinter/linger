@@ -413,11 +413,11 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	return linuxStartTicksToNS(parsed.startTicks) == expectedStartNS
 }
 
-func signalVerifiedProcessPlatform(
+func signalVerifiedProcessAtomicPlatform(
 	pid int,
 	startNS int64,
 	force bool,
-	revalidate func() bool,
+	runCritical func(send func() error) error,
 ) error {
 	if pid <= 1 || startNS <= 0 {
 		return errors.New("refusing to signal invalid pid or start time")
@@ -428,41 +428,50 @@ func signalVerifiedProcessPlatform(
 	}
 	// Open pidfd FIRST so the kernel pins the process while we verify UID,
 	// non-zombie state, birth time, and live ownership/resident protection.
+	// runCritical completes slow inspection outside lineageRegistry.mu and then
+	// executes final registry+activeOps+resident checks AND send() inside the
+	// exact same lineageRegistry.mu critical section.
 	pidfd, openErr := unix.PidfdOpen(pid, 0)
 	if openErr == nil {
 		defer func() { _ = unix.Close(pidfd) }()
 		if !verifyProcessIdentityPlatform(pid, startNS) {
 			return ErrIdentityMismatch
 		}
-		if revalidate != nil && !revalidate() {
-			return ErrForbiddenTarget
-		}
-		// Confirm the pidfd still pins a live task after inspecting /proc/<pid>.
-		if checkErr := unix.PidfdSendSignal(pidfd, 0, nil, 0); checkErr != nil {
-			if errors.Is(checkErr, unix.ESRCH) {
-				return ErrIdentityMismatch
+		send := func() error {
+			// Confirm the pidfd still pins a live task after inspecting /proc/<pid>.
+			if checkErr := unix.PidfdSendSignal(pidfd, 0, nil, 0); checkErr != nil {
+				if errors.Is(checkErr, unix.ESRCH) {
+					return ErrIdentityMismatch
+				}
+				return checkErr
 			}
-			return checkErr
+			err := unix.PidfdSendSignal(pidfd, sig, nil, 0)
+			if errors.Is(err, unix.ESRCH) {
+				return nil
+			}
+			return err
 		}
-		err := unix.PidfdSendSignal(pidfd, sig, nil, 0)
-		if errors.Is(err, unix.ESRCH) {
-			return nil
+		if runCritical != nil {
+			return runCritical(send)
 		}
-		return err
+		return send()
 	}
 	if errors.Is(openErr, unix.ESRCH) {
 		return ErrIdentityMismatch
 	}
 	// Fallback when kernel lacks pidfd_open (ENOSYS/EOPNOTSUPP): re-verify
-	// identity and ownership protection immediately before signaling.
+	// identity before entering the atomic lock-held ownership check + signal.
 	if errors.Is(openErr, unix.ENOSYS) || errors.Is(openErr, unix.EOPNOTSUPP) {
 		if !verifyProcessIdentityPlatform(pid, startNS) {
 			return ErrIdentityMismatch
 		}
-		if revalidate != nil && !revalidate() {
-			return ErrForbiddenTarget
+		send := func() error {
+			return signalProcessPlatform(pid, force)
 		}
-		return signalProcessPlatform(pid, force)
+		if runCritical != nil {
+			return runCritical(send)
+		}
+		return send()
 	}
 	return openErr
 }

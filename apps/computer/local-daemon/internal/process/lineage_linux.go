@@ -138,7 +138,13 @@ func parseLinuxEnviron(raw []byte) (map[string]string, bool) {
 			continue
 		}
 		k, v, ok := strings.Cut(string(entry), "=")
-		if !ok || !isWantedLineageEnvKey(k) {
+		if !ok {
+			// A non-empty environ entry missing '=' indicates a truncated or
+			// corrupted environment block (e.g. "LINGERX_OP_ID\x00"); fail
+			// closed as unknown instead of silently treating it as untagged.
+			return nil, false
+		}
+		if !isWantedLineageEnvKey(k) {
 			continue
 		}
 		if env == nil {

@@ -425,24 +425,28 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	return darwinStartTimeNS(kp.Proc.P_starttime) == expectedStartNS
 }
 
-func signalVerifiedProcessPlatform(
+func signalVerifiedProcessAtomicPlatform(
 	pid int,
 	startNS int64,
 	force bool,
-	revalidate func() bool,
+	runCritical func(send func() error) error,
 ) error {
 	if pid <= 1 || startNS <= 0 {
 		return errors.New("refusing to signal invalid pid or start time")
 	}
-	// Re-verify PID + UID + non-zombie + exact birth time + live ownership
-	// invariants immediately before delivering the signal.
+	// Re-verify PID + UID + non-zombie + exact birth time before entering
+	// runCritical, which runs final registry+activeOps+resident checks AND
+	// non-blocking syscall.Kill inside the exact same lineageRegistry.mu hold.
 	if !verifyProcessIdentityPlatform(pid, startNS) {
 		return ErrIdentityMismatch
 	}
-	if revalidate != nil && !revalidate() {
-		return ErrForbiddenTarget
+	send := func() error {
+		return signalProcessPlatform(pid, force)
 	}
-	return signalProcessPlatform(pid, force)
+	if runCritical != nil {
+		return runCritical(send)
+	}
+	return send()
 }
 
 func signalProcessPlatform(pid int, force bool) error {

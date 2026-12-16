@@ -30,6 +30,8 @@ type lineageSelector func(snapshot []lineageProcessInfo, byPID map[int]lineagePr
 
 type verifiedProcessSignaler func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool
 
+type atomicProcessSignaler func(pid int, expectedStartToken string, sig syscall.Signal, runCritical func(send func() bool) bool) bool
+
 type lineageReapOps struct {
 	selfPID              int
 	termGrace            time.Duration
@@ -40,36 +42,52 @@ type lineageReapOps struct {
 	inspectPID           func(pid int) (lineageProcessInfo, bool)
 	revalidate           func(pid int, startToken string) bool
 	recheckLive          func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool
+	recheckLiveLocked    func(live lineageProcessInfo, liveAncestors []lineageProcessInfo, entries []TrackedLineageEntry, activeOps map[string]bool) bool
 	activeOps            func() map[string]bool
 	registry             func() []TrackedLineageEntry
 	snapshotRegistryWith func(fn func(entries []TrackedLineageEntry))
 	isAlive              func(pid int, byPID map[int]lineageProcessInfo) bool
+	isProtectedResident  func(pid int, opID string, ancestorPIDs []int) bool
 	signalProc           verifiedProcessSignaler
+	signalAtomic         atomicProcessSignaler
+	killPID              func(pid int, sig syscall.Signal) error
+}
+
+func (ops lineageReapOps) registryLockProvider() func(func([]TrackedLineageEntry)) {
+	if ops.snapshotRegistryWith != nil {
+		return ops.snapshotRegistryWith
+	}
+	if ops.registry != nil {
+		regFn := ops.registry
+		return func(fn func([]TrackedLineageEntry)) {
+			fn(regFn())
+		}
+	}
+	return snapshotTrackedLineageWithPlatform
+}
+
+func (ops lineageReapOps) activeOpsProvider() func() map[string]bool {
+	if ops.activeOps != nil {
+		return ops.activeOps
+	}
+	return currentActiveOperationIDs
+}
+
+func (ops lineageReapOps) protectedResidentChecker() func(pid int, opID string, ancestorPIDs []int) bool {
+	if ops.isProtectedResident != nil {
+		return ops.isProtectedResident
+	}
+	return isProtectedByLiveResident
 }
 
 // snapshotRegistryAndActiveOps reads lineage registry entries and live active
 // operations inside the same lineageRegistry.mu critical section whenever a
 // synchronized snapshot provider is configured (always true in production).
 func (ops lineageReapOps) snapshotRegistryAndActiveOps() ([]TrackedLineageEntry, map[string]bool) {
-	activeFn := ops.activeOps
-	if activeFn == nil {
-		activeFn = currentActiveOperationIDs
-	}
-	if ops.snapshotRegistryWith != nil {
-		var entries []TrackedLineageEntry
-		var active map[string]bool
-		ops.snapshotRegistryWith(func(snap []TrackedLineageEntry) {
-			entries = snap
-			active = activeFn()
-		})
-		return entries, active
-	}
-	if ops.registry != nil {
-		return ops.registry(), activeFn()
-	}
 	var entries []TrackedLineageEntry
 	var active map[string]bool
-	snapshotTrackedLineageWithPlatform(func(snap []TrackedLineageEntry) {
+	activeFn := ops.activeOpsProvider()
+	ops.registryLockProvider()(func(snap []TrackedLineageEntry) {
 		entries = snap
 		active = activeFn()
 	})
@@ -78,20 +96,6 @@ func (ops lineageReapOps) snapshotRegistryAndActiveOps() ([]TrackedLineageEntry,
 
 func liveProcessMatchesKillableIdentity(live lineageProcessInfo, ok bool, pid int, startToken string) bool {
 	return ok && live.PID == pid && live.StartToken == startToken && !live.isDaemonBinary()
-}
-
-func signalVerifiedLineageProcess(
-	pid int,
-	expectedStartToken string,
-	sig syscall.Signal,
-	revalidate func() bool,
-) bool {
-	return signalVerifiedLineageProcessAtomic(pid, expectedStartToken, sig, func(send func() bool) bool {
-		if revalidate != nil && !revalidate() {
-			return false
-		}
-		return send()
-	})
 }
 
 // IsProcessGoneErr reports whether err indicates a target PID no longer exists
@@ -119,7 +123,8 @@ func defaultLineageReapOps() lineageReapOps {
 		activeOps:            currentActiveOperationIDs,
 		snapshotRegistryWith: snapshotTrackedLineageWithPlatform,
 		isAlive:              isProcessAliveInHost,
-		signalProc:           signalVerifiedLineageProcess,
+		isProtectedResident:  isProtectedByLiveResident,
+		signalAtomic:         signalVerifiedLineageProcessAtomic,
 	}
 }
 
@@ -475,12 +480,13 @@ func runOperationLineageReap(opID, currentInstance string, ops lineageReapOps) R
 		ops.snapshotRegistryWith = snapshotTrackedLineageWithPlatform
 	}
 	selfPID := ops.selfPID
-	if ops.recheckLive == nil {
-		ops.recheckLive = func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool {
-			// Read registry ownership and live activeOps atomically inside the
-			// same lineageRegistry.mu critical section so no concurrent
-			// recordBatch can interleave between the two reads.
-			registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
+	if ops.recheckLiveLocked == nil && ops.recheckLive == nil {
+		ops.recheckLiveLocked = func(
+			live lineageProcessInfo,
+			liveAncestors []lineageProcessInfo,
+			registryEntries []TrackedLineageEntry,
+			activeOps map[string]bool,
+		) bool {
 			return recheckOperationLiveProcess(
 				live,
 				liveAncestors,
@@ -506,7 +512,12 @@ func reapOperationLineagePlatform(opID, _ string) ReapReport {
 	return report
 }
 
-func matchesDaemonLiveProcess(p lineageProcessInfo, daemonInstance string, daemonPID, selfPID int) bool {
+func matchesDaemonLiveProcessWith(
+	p lineageProcessInfo,
+	daemonInstance string,
+	daemonPID, selfPID int,
+	registryEntries []TrackedLineageEntry,
+) bool {
 	if p.PID <= 1 || p.PID == selfPID || p.isDaemonBinary() {
 		return false
 	}
@@ -524,7 +535,7 @@ func matchesDaemonLiveProcess(p lineageProcessInfo, daemonInstance string, daemo
 		}
 		return true
 	}
-	for _, entry := range lineageRegistry.snapshotEntries() {
+	for _, entry := range registryEntries {
 		if entry.PID != p.PID || entry.StartToken != p.StartToken {
 			continue
 		}
@@ -543,7 +554,12 @@ func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport 
 	selfPID := os.Getpid()
 	wantPID := strconv.Itoa(daemonPID)
 	ops := defaultLineageReapOps()
-	ops.recheckLive = func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool {
+	ops.recheckLiveLocked = func(
+		live lineageProcessInfo,
+		liveAncestors []lineageProcessInfo,
+		registryEntries []TrackedLineageEntry,
+		_ map[string]bool,
+	) bool {
 		if live.isManaged() {
 			if live.envValue(EnvDaemonInstance) != daemonInstance {
 				return false
@@ -554,11 +570,11 @@ func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport 
 			}
 			return true
 		}
-		if matchesDaemonLiveProcess(live, daemonInstance, daemonPID, selfPID) {
+		if matchesDaemonLiveProcessWith(live, daemonInstance, daemonPID, selfPID, registryEntries) {
 			return true
 		}
 		for _, anc := range liveAncestors {
-			if matchesDaemonLiveProcess(anc, daemonInstance, daemonPID, selfPID) {
+			if matchesDaemonLiveProcessWith(anc, daemonInstance, daemonPID, selfPID, registryEntries) {
 				return true
 			}
 		}
@@ -582,7 +598,8 @@ func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport 
 			}
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipManagedEnv}
 		}
-		for _, entry := range lineageRegistry.snapshotEntries() {
+		registryEntries, _ := ops.snapshotRegistryAndActiveOps()
+		for _, entry := range registryEntries {
 			if entry.DaemonInstance != daemonInstance || entry.DaemonPID <= 1 {
 				continue
 			}
@@ -698,9 +715,19 @@ func selectStaleOrphans(
 	}
 }
 
-func matchesStaleOrphanLiveProcess(p lineageProcessInfo, currentInstance string, currentPID, selfPID int) bool {
+func matchesStaleOrphanLiveProcessWith(
+	p lineageProcessInfo,
+	currentInstance string,
+	currentPID, selfPID int,
+	registryEntries []TrackedLineageEntry,
+	activeOps map[string]bool,
+	isAlive func(pid int, byPID map[int]lineageProcessInfo) bool,
+) bool {
 	if p.PID <= 1 || p.PID == selfPID || p.PID == currentPID || p.isDaemonBinary() {
 		return false
+	}
+	if isAlive == nil {
+		isAlive = isProcessAliveInHost
 	}
 	if p.isManaged() {
 		ownerInst := p.envValue(EnvDaemonInstance)
@@ -711,9 +738,12 @@ func matchesStaleOrphanLiveProcess(p lineageProcessInfo, currentInstance string,
 		if ownerInst != "" && currentInstance != "" && ownerInst == currentInstance && ownerPID == currentPID {
 			return false
 		}
-		return !isProcessAliveInHost(ownerPID, nil)
+		if opID := p.envValue(EnvOperationID); opID != "" && activeOps[opID] {
+			return false
+		}
+		return !isAlive(ownerPID, nil)
 	}
-	for _, entry := range lineageRegistry.snapshotEntries() {
+	for _, entry := range registryEntries {
 		if entry.PID != p.PID || entry.StartToken != p.StartToken {
 			continue
 		}
@@ -723,7 +753,10 @@ func matchesStaleOrphanLiveProcess(p lineageProcessInfo, currentInstance string,
 		if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance == currentInstance && entry.DaemonPID == currentPID {
 			continue
 		}
-		if isProcessAliveInHost(entry.DaemonPID, nil) {
+		if entry.OperationID != "" && activeOps[entry.OperationID] {
+			return false
+		}
+		if isAlive(entry.DaemonPID, nil) {
 			continue
 		}
 		return true
@@ -734,18 +767,23 @@ func matchesStaleOrphanLiveProcess(p lineageProcessInfo, currentInstance string,
 func reapStaleOrphansPlatform(currentInstance string, currentPID int, _ string) ReapReport {
 	selfPID := os.Getpid()
 	ops := defaultLineageReapOps()
-	ops.recheckLive = func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool {
+	ops.recheckLiveLocked = func(
+		live lineageProcessInfo,
+		liveAncestors []lineageProcessInfo,
+		registryEntries []TrackedLineageEntry,
+		activeOps map[string]bool,
+	) bool {
 		if live.isManaged() {
-			return matchesStaleOrphanLiveProcess(live, currentInstance, currentPID, selfPID)
+			return matchesStaleOrphanLiveProcessWith(live, currentInstance, currentPID, selfPID, registryEntries, activeOps, ops.isAlive)
 		}
-		if matchesStaleOrphanLiveProcess(live, currentInstance, currentPID, selfPID) {
+		if matchesStaleOrphanLiveProcessWith(live, currentInstance, currentPID, selfPID, registryEntries, activeOps, ops.isAlive) {
 			return true
 		}
 		for _, anc := range liveAncestors {
 			if anc.isManaged() {
-				return matchesStaleOrphanLiveProcess(anc, currentInstance, currentPID, selfPID)
+				return matchesStaleOrphanLiveProcessWith(anc, currentInstance, currentPID, selfPID, registryEntries, activeOps, ops.isAlive)
 			}
-			if matchesStaleOrphanLiveProcess(anc, currentInstance, currentPID, selfPID) {
+			if matchesStaleOrphanLiveProcessWith(anc, currentInstance, currentPID, selfPID, registryEntries, activeOps, ops.isAlive) {
 				return true
 			}
 		}
@@ -766,7 +804,8 @@ func reapStaleOrphansPlatform(currentInstance string, currentPID int, _ string) 
 		isOwnerAlive := func(pid int, index map[int]lineageProcessInfo) bool {
 			return otherLiveDaemons[pid] || isProcessAliveInHost(pid, index)
 		}
-		selector := selectStaleOrphans(currentInstance, currentPID, selfPID, snapshotTrackedLineageEntriesPlatform(), isOwnerAlive)
+		registryEntries, _ := ops.snapshotRegistryAndActiveOps()
+		selector := selectStaleOrphans(currentInstance, currentPID, selfPID, registryEntries, isOwnerAlive)
 		matched, skipped := selector(snapshot, byPID, ancestors)
 		for pid, target := range matched {
 			p := target.info
@@ -933,9 +972,10 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 	if ops.selfPID <= 0 {
 		ops.selfPID = os.Getpid()
 	}
-	if ops.signalProc == nil {
-		ops.signalProc = signalVerifiedLineageProcess
+	if ops.signalProc == nil && ops.killPID == nil && ops.signalAtomic == nil {
+		ops.signalAtomic = signalVerifiedLineageProcessAtomic
 	}
+	protectedResident := ops.protectedResidentChecker()
 	probeFn := ops.probe
 	if probeFn == nil {
 		if ops.verify != nil {
@@ -989,74 +1029,150 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 		return ReapReport{Skipped: skipped}
 	}
 
-	makeRevalidator := func(target matchedLineageTarget) func() bool {
-		return func() bool {
-			pid := target.info.PID
-			startToken := target.info.StartToken
-			if ops.revalidate != nil {
-				return ops.revalidate(pid, startToken)
+	// prepareTargetCheck performs all slow OS inspection (procfs/sysctl/ancestor
+	// walk) OUTSIDE lineageRegistry.mu and returns the fast allow closure to run
+	// atomically inside the SAME lineageRegistry.mu hold as non-blocking signal
+	// delivery.
+	prepareTargetCheck := func(target matchedLineageTarget) (func(entries []TrackedLineageEntry, activeOps map[string]bool) bool, bool) {
+		pid := target.info.PID
+		startToken := target.info.StartToken
+		if ops.revalidate != nil {
+			if !ops.revalidate(pid, startToken) {
+				return nil, false
 			}
-			if ops.inspectPID != nil {
-				live, ok := ops.inspectPID(pid)
-				if !liveProcessMatchesKillableIdentity(live, ok, pid, startToken) {
+			return func(_ []TrackedLineageEntry, _ map[string]bool) bool { return true }, true
+		}
+		if ops.inspectPID != nil {
+			live, ok := ops.inspectPID(pid)
+			if !liveProcessMatchesKillableIdentity(live, ok, pid, startToken) {
+				return nil, false
+			}
+			if live.PID <= 1 || live.PID == ops.selfPID || live.PID == ownPGID {
+				return nil, false
+			}
+			if walkLiveSelfAncestors(ops.selfPID, ops.inspectPID)[pid] {
+				return nil, false
+			}
+			liveAncInfos, liveAncPIDs := walkLiveLineageAncestors(live, ops.inspectPID)
+			liveOpID := live.envValue(EnvOperationID)
+			if liveOpID == "" {
+				liveOpID = target.info.envValue(EnvOperationID)
+			}
+			if ops.recheckLive != nil && !ops.recheckLive(live, liveAncInfos) {
+				return nil, false
+			}
+			return func(freshReg []TrackedLineageEntry, freshActive map[string]bool) bool {
+				if protectedResident(pid, liveOpID, liveAncPIDs) {
 					return false
 				}
-				if live.PID <= 1 || live.PID == ops.selfPID || live.PID == ownPGID {
-					return false
-				}
-				if walkLiveSelfAncestors(ops.selfPID, ops.inspectPID)[pid] {
-					return false
-				}
-				liveAncInfos, liveAncPIDs := walkLiveLineageAncestors(live, ops.inspectPID)
-				liveOpID := live.envValue(EnvOperationID)
-				if liveOpID == "" {
-					liveOpID = target.info.envValue(EnvOperationID)
-				}
-				if isProtectedByLiveResident(pid, liveOpID, liveAncPIDs) {
-					return false
+				if ops.recheckLiveLocked != nil {
+					return ops.recheckLiveLocked(live, liveAncInfos, freshReg, freshActive)
 				}
 				if ops.recheckLive != nil {
-					return ops.recheckLive(live, liveAncInfos)
+					return true
 				}
-				// Even when no custom recheckLive is provided, veto any target whose
-				// live opID, registry record, or live ancestor chain now belongs to
-				// another active op. Read registry and activeOps atomically under
-				// lineageRegistry.mu.
-				registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
-				regIndex := indexRegistryEntriesByIdentity(registryEntries)
+				regIndex := indexRegistryEntriesByIdentity(freshReg)
 				targetOp := target.info.envValue(EnvOperationID)
-				if targetOp != "" && isVetoedByOtherOperation(live, targetOp, liveAncInfos, activeOps, regIndex) {
+				if targetOp != "" && isVetoedByOtherOperation(live, targetOp, liveAncInfos, freshActive, regIndex) {
 					return false
 				}
 				return true
-			}
-			// Fallback when inspectPID is not configured (e.g. unit tests using
-			// synthetic snapshot providers): re-run snapshot + selector in real
-			// time so revalidate is NEVER nil and catches ownership changes.
-			freshSnap, snapErr := ops.snapshot()
-			if snapErr != nil || len(freshSnap) == 0 {
-				return false
-			}
-			freshByPID := make(map[int]lineageProcessInfo, len(freshSnap))
-			for _, fp := range freshSnap {
-				freshByPID[fp.PID] = fp
-			}
-			freshAncs := buildAncestors(ops.selfPID, freshByPID)
-			freshMatched, _ := selector(freshSnap, freshByPID, freshAncs)
-			freshTarget, exists := freshMatched[pid]
-			if !exists || freshTarget.info.StartToken != startToken || !IsKillableOwnership(freshTarget.ownership) {
-				return false
-			}
-			liveOpID := freshTarget.info.envValue(EnvOperationID)
-			return !isProtectedByLiveResident(pid, liveOpID, collectAncestorsSlice(pid, freshByPID))
+			}, true
 		}
+		// Fallback when inspectPID is not configured (e.g. unit tests using
+		// synthetic snapshot providers): re-run snapshot + selector outside the
+		// lock, then run final locked ownership + resident verification inside
+		// the same lineageRegistry.mu hold as signal delivery.
+		freshSnap, snapErr := ops.snapshot()
+		if snapErr != nil || len(freshSnap) == 0 {
+			return nil, false
+		}
+		freshByPID := make(map[int]lineageProcessInfo, len(freshSnap))
+		for _, fp := range freshSnap {
+			freshByPID[fp.PID] = fp
+		}
+		freshAncs := buildAncestors(ops.selfPID, freshByPID)
+		freshMatched, _ := selector(freshSnap, freshByPID, freshAncs)
+		freshTarget, exists := freshMatched[pid]
+		if !exists || freshTarget.info.StartToken != startToken || !IsKillableOwnership(freshTarget.ownership) {
+			return nil, false
+		}
+		freshAncInfos := collectAncestorInfos(pid, freshByPID)
+		freshAncPIDs := collectAncestorsSlice(pid, freshByPID)
+		liveOpID := freshTarget.info.envValue(EnvOperationID)
+		if liveOpID == "" {
+			liveOpID = target.info.envValue(EnvOperationID)
+		}
+		if ops.recheckLive != nil && !ops.recheckLive(freshTarget.info, freshAncInfos) {
+			return nil, false
+		}
+		return func(freshReg []TrackedLineageEntry, freshActive map[string]bool) bool {
+			if protectedResident(pid, liveOpID, freshAncPIDs) {
+				return false
+			}
+			if ops.recheckLiveLocked != nil {
+				return ops.recheckLiveLocked(freshTarget.info, freshAncInfos, freshReg, freshActive)
+			}
+			regIndex := indexRegistryEntriesByIdentity(freshReg)
+			targetOp := target.info.envValue(EnvOperationID)
+			if targetOp != "" && isVetoedByOtherOperation(freshTarget.info, targetOp, freshAncInfos, freshActive, regIndex) {
+				return false
+			}
+			return true
+		}, true
+	}
+
+	signalOne := func(target matchedLineageTarget, sig syscall.Signal) bool {
+		p := target.info
+		if ops.signalProc != nil {
+			revalidate := func() bool {
+				allow, ok := prepareTargetCheck(target)
+				if !ok {
+					return false
+				}
+				allowed := false
+				activeFn := ops.activeOpsProvider()
+				ops.registryLockProvider()(func(freshReg []TrackedLineageEntry) {
+					allowed = allow(freshReg, activeFn())
+				})
+				return allowed
+			}
+			return ops.signalProc(p.PID, p.StartToken, sig, revalidate)
+		}
+		runCritical := func(send func() bool) bool {
+			allow, ok := prepareTargetCheck(target)
+			if !ok {
+				return false
+			}
+			delivered := false
+			_, _ = ExecuteAtomicVerifiedSignalWith(
+				ops.registryLockProvider(),
+				ops.activeOpsProvider(),
+				allow,
+				func() error {
+					delivered = send()
+					return nil
+				},
+			)
+			return delivered
+		}
+		if ops.killPID != nil {
+			return runCritical(func() bool {
+				return ops.killPID(p.PID, sig) == nil
+			})
+		}
+		signalAtomic := ops.signalAtomic
+		if signalAtomic == nil {
+			signalAtomic = signalVerifiedLineageProcessAtomic
+		}
+		return signalAtomic(p.PID, p.StartToken, sig, runCritical)
 	}
 
 	report := ReapReport{
 		Matched: len(initialTargets),
 		Skipped: skipped,
 	}
-	sigtermSent := signalVerifiedTargets(initialTargets, syscall.SIGTERM, ops.selfPID, ownPGID, ops.signalProc, probeFn, makeRevalidator)
+	sigtermSent := signalVerifiedTargets(initialTargets, syscall.SIGTERM, ops.selfPID, ownPGID, probeFn, signalOne)
 	report.Signaled = len(sigtermSent)
 
 	waitForTargetsGone(initialTargets, ops.termGrace, probeFn)
@@ -1088,7 +1204,7 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 			escalate[key] = fresh
 		}
 		if len(escalate) > 0 {
-			killed := signalVerifiedTargets(escalate, syscall.SIGKILL, ops.selfPID, ownPGID, ops.signalProc, probeFn, makeRevalidator)
+			killed := signalVerifiedTargets(escalate, syscall.SIGKILL, ops.selfPID, ownPGID, probeFn, signalOne)
 			report.Killed = len(killed)
 			waitForTargetsGone(escalate, ops.killGrace, probeFn)
 		}
@@ -1139,9 +1255,8 @@ func signalVerifiedTargets(
 	sig syscall.Signal,
 	selfPID int,
 	ownPGID int,
-	signalProc func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool,
 	probeFn func(pid int, startToken string) ProcessProbeStatus,
-	makeRevalidator func(target matchedLineageTarget) func() bool,
+	signalOne func(target matchedLineageTarget, sig syscall.Signal) bool,
 ) map[lineageTargetKey]bool {
 	checkIdentity := func(pid int, startToken string) bool {
 		if probeFn != nil {
@@ -1161,8 +1276,7 @@ func signalVerifiedTargets(
 		if !checkIdentity(p.PID, p.StartToken) {
 			continue
 		}
-		revalidate := makeRevalidator(target)
-		if signalProc(p.PID, p.StartToken, sig, revalidate) {
+		if signalOne(target, sig) {
 			sent[key] = true
 		}
 	}

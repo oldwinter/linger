@@ -17,4 +17,13 @@ func TestParseLinuxEnvironRejectsEmptyOrTruncatedBuffer(t *testing.T) {
 	if _, ok := parseLinuxEnviron([]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1")); ok {
 		t.Fatal("unterminated/truncated buffer must return ok=false")
 	}
+	for _, raw := range [][]byte{
+		[]byte("LINGERX_OP_ID\x00"),
+		[]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID\x00"),
+		[]byte("CORRUPT_NO_EQ\x00LINGERX_MANAGED=1\x00"),
+	} {
+		if env, ok := parseLinuxEnviron(raw); ok || env != nil {
+			t.Fatalf("parseLinuxEnviron(%q) = (%v, %v), want (nil, false)", string(raw), env, ok)
+		}
+	}
 }

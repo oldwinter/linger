@@ -419,6 +419,11 @@ func (f *piFakeProcess) act() int {
 		f.send(map[string]any{"type": "agent_settled", "aborted": false})
 	case "invalid-tool-call-recover":
 		if f.promptCount == 1 {
+			if drift := os.Getenv("PI_FAKE_DRIFT_STATE_MODEL_AFTER_FIRST_PROMPT"); drift != "" {
+				if modelFile := os.Getenv("PI_FAKE_STATE_MODEL_FILE"); modelFile != "" {
+					_ = os.WriteFile(modelFile, []byte(drift), 0o600)
+				}
+			}
 			f.assistantEnd("", "error", `{"error":{"code":"invalid_tool_call","message":"invalid JSON arguments"}}`)
 		} else {
 			cwd, _ := os.Getwd()
@@ -916,6 +921,41 @@ func piFakePrefixWarmup(mode string, args []string) int {
 		encoded, _ := json.Marshal(value)
 		_, _ = os.Stdout.Write(append(encoded, '\n'))
 	}
+	defaultProvider := "localmodels"
+	defaultModelID := "test-qwen"
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--model" {
+			if p, id, ok := strings.Cut(strings.TrimSpace(args[i+1]), "/"); ok && p != "" && id != "" {
+				defaultProvider = p
+				defaultModelID = id
+			}
+		}
+	}
+	resolveWarmupModel := func() (string, string) {
+		providerName, modelID := defaultProvider, defaultModelID
+		if modelFile := os.Getenv("PI_FAKE_STATE_MODEL_FILE"); modelFile != "" {
+			if rawOverride, err := os.ReadFile(modelFile); err == nil {
+				trimmed := strings.TrimSpace(string(rawOverride))
+				if p, id, ok := strings.Cut(trimmed, "/"); ok {
+					providerName = p
+					modelID = id
+				} else {
+					providerName = "localmodels"
+					modelID = trimmed
+				}
+			}
+		} else if override, hasOverride := os.LookupEnv("PI_FAKE_STATE_MODEL"); hasOverride {
+			trimmed := strings.TrimSpace(override)
+			if p, id, ok := strings.Cut(trimmed, "/"); ok {
+				providerName = p
+				modelID = id
+			} else {
+				providerName = "localmodels"
+				modelID = trimmed
+			}
+		}
+		return providerName, modelID
+	}
 	currentThinking := "off"
 	if mode == "prefix-warmup-reasoning" || mode == "prefix-warmup-reasoning-with-off" || mode == "prefix-warmup-clamped" {
 		currentThinking = "low"
@@ -947,7 +987,8 @@ func piFakePrefixWarmup(mode string, args []string) int {
 				})
 				continue
 			}
-			modelData := map[string]any{"provider": "localmodels", "id": "test-qwen"}
+			providerName, modelID := resolveWarmupModel()
+			modelData := map[string]any{"provider": providerName, "id": modelID}
 			switch mode {
 			case "prefix-warmup-reasoning":
 				modelData["reasoning"] = true
@@ -995,6 +1036,11 @@ func piFakePrefixWarmup(mode string, args []string) int {
 		case "set_thinking_level":
 			setThinkingLevel = command.Level
 			currentThinking = command.Level
+			if drift := os.Getenv("PI_FAKE_DRIFT_STATE_MODEL_AFTER_SET_THINKING"); drift != "" {
+				if modelFile := os.Getenv("PI_FAKE_STATE_MODEL_FILE"); modelFile != "" {
+					_ = os.WriteFile(modelFile, []byte(drift), 0o600)
+				}
+			}
 			send(map[string]any{"type": "response", "id": command.ID, "command": "set_thinking_level", "success": true})
 		case "prompt":
 			writeRecord(command.Message)
@@ -1017,10 +1063,11 @@ func piFakePrefixWarmup(mode string, args []string) int {
 				stopReason = "error"
 				errorMessage = `400: {"type":"exceed_context_size_error","code":400,"message":"prefix exceeds context"}`
 			}
+			providerName, modelID := resolveWarmupModel()
 			send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 			send(map[string]any{"type": "message_end", "message": map[string]any{
 				"role":         "assistant",
-				"model":        "localmodels/test-qwen",
+				"model":        piQualifiedModel(providerName, modelID),
 				"stopReason":   stopReason,
 				"errorMessage": errorMessage,
 				"content":      []any{},

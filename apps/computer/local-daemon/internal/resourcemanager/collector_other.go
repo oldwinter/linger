@@ -41,11 +41,11 @@ func verifyProcessIdentityPlatform(_ int, _ int64) bool {
 	return false
 }
 
-func signalVerifiedProcessPlatform(
+func signalVerifiedProcessAtomicPlatform(
 	_ int,
 	_ int64,
 	_ bool,
-	_ func() bool,
+	_ func(send func() error) error,
 ) error {
 	return errors.New("process signaling is unsupported on this platform")
 }

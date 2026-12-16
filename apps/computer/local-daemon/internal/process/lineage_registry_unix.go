@@ -582,7 +582,7 @@ func snapshotLineageDescendantsFromSnapshot(
 			if p.PGID <= 1 || p.PGID == selfPGID || p.PGID == targetDaemonPGID {
 				continue
 			}
-			if p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID &&
+			if p.envKnown() && p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID &&
 				!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) &&
 				!hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
 				targetOpPGIDs[p.PGID] = true
@@ -664,7 +664,7 @@ func snapshotLineageDescendantsFromSnapshot(
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
 				continue
 			}
-			if !p.isManaged() || p.envValue(EnvOperationID) != tags.OperationID {
+			if !p.envKnown() || !p.isManaged() || p.envValue(EnvOperationID) != tags.OperationID {
 				continue
 			}
 			// Never match or relabel a process belonging to a foreign daemon,
@@ -693,10 +693,14 @@ func snapshotLineageDescendantsFromSnapshot(
 		return
 	}
 	// Expand descendants strictly within the target daemon and operation boundary:
-	// never absorb a child tagged with a foreign daemon, missing ownerPID,
-	// another operation (via live env, lineage registry, ancestors, or PGID),
-	// or any descendant of an exited/reused rootPID.
+	// never absorb a child whose environment could not be read (EnvReadFailed=true),
+	// a child tagged with a foreign daemon, missing ownerPID, another operation
+	// (via live env, lineage registry, ancestors, or PGID), or any descendant of
+	// an exited/reused rootPID.
 	allowChild := func(p lineageProcessInfo) bool {
+		if !p.envKnown() {
+			return false
+		}
 		if isUnverifiedRoot(p) || isForeignOrOtherOp(p) {
 			return false
 		}
@@ -713,6 +717,12 @@ func snapshotLineageDescendantsFromSnapshot(
 	for _, target := range matched {
 		p := target.info
 		if isUnverifiedRoot(p) || isForeignOrOtherOp(p) {
+			continue
+		}
+		// Never pre-register an unreadable-env non-root process from PPID/PGID
+		// proximity; only the birth-verified root itself or descendants with
+		// verified readable environment (EnvReadFailed=false) may be recorded.
+		if !p.envKnown() && !isVerifiedRootProcess(p, rootPID, rootStartToken) {
 			continue
 		}
 		batch = append(batch, lineageRegistryEntry{

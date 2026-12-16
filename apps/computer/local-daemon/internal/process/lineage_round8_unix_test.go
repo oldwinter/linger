@@ -286,10 +286,12 @@ func TestOwnershipGuardKillGroupAndKillPIDHoldRegistryLockAtomically(t *testing.
 }
 
 // TestOwnershipGuardEnvReadFailureUnknownIdentityForbidsGroupAndPIDSignal
-// reproduces Codex Round-8 P1 #2 (Part 1): an unregistered same-PGID process
-// (610) whose environment could not be read (EnvReadFailed=true) and whose
-// inspectPID(610) fails MUST be treated as unknown identity, forbidding both
-// -601 whole-group signaling and per-PID signaling of 610.
+// reproduces Codex Round-8/Round-9 P1 #2: an unregistered same-PGID child (610,
+// PPID=PGID=601) whose environment could not be read (EnvReadFailed=true) MUST
+// NOT be pre-registered into op-A by Signal's descendant snapshot, and MUST be
+// treated as unknown identity by ownership_guard_unix.go—forbidding BOTH
+// whole-group -601 signaling (complete scan) and per-PID signaling of 610
+// (incomplete scan).
 func TestOwnershipGuardEnvReadFailureUnknownIdentityForbidsGroupAndPIDSignal(t *testing.T) {
 	const (
 		selfPID  = 500
@@ -310,7 +312,7 @@ func TestOwnershipGuardEnvReadFailureUnknownIdentityForbidsGroupAndPIDSignal(t *
 			EnvOperationID:    opA,
 		},
 	}
-	// Unregistered active op-B process in PGID 601 whose environ/procargs2 read failed.
+	// Unregistered process in PGID 601 with PPID=601 whose environ/procargs2 read failed.
 	procBEnvFailed := lineageProcessInfo{
 		PID:           610,
 		PPID:          601,
@@ -319,54 +321,99 @@ func TestOwnershipGuardEnvReadFailureUnknownIdentityForbidsGroupAndPIDSignal(t *
 		Name:          "worker-b",
 		EnvReadFailed: true,
 	}
-
-	groupKills := 0
-	signaled := map[int]int{}
-	ops := groupSignalOps{
-		selfPID: selfPID,
-		snapshotStatus: func() (lineageSnapshotResult, error) {
-			return lineageSnapshotResult{
-				processes:  []lineageProcessInfo{procDaemon, procA, procBEnvFailed},
-				incomplete: false,
-			}, nil
-		},
-		inspectPID: func(pid int) (lineageProcessInfo, bool) {
-			if pid == selfPID {
-				return procDaemon, true
-			}
-			if pid == 601 {
-				return procA, true
-			}
-			// inspectPID(610) fails as in Codex R8 repro.
-			return lineageProcessInfo{}, false
-		},
-		probe:               func(int, string) ProcessProbeStatus { return ProbeAlive },
-		registry:            func() []TrackedLineageEntry { return nil },
-		activeOps:           func() map[string]bool { return nil },
-		isProtectedResident: func(int, string, []int) bool { return false },
-		liveResidentPIDs:    func() []int { return nil },
-		killGroup: func(int, syscall.Signal) error {
-			groupKills++
-			return nil
-		},
-		killPID: func(pid int, _ syscall.Signal) error {
-			signaled[pid]++
-			return nil
-		},
-	}
-
 	tagsA := LineageTags{DaemonInstance: instID, DaemonPID: selfPID, OperationID: opA}
-	if err := signalOwnedGroupWith(sharedPG, syscall.SIGTERM, 601, tokenA, true, tagsA, ops); err != nil {
-		t.Fatalf("signalOwnedGroupWith: %v", err)
-	}
-	if groupKills != 0 {
-		t.Fatalf("unreadable-env process 610 MUST forbid killGroup(-%d), got %d", sharedPG, groupKills)
-	}
-	if signaled[610] != 0 {
-		t.Fatalf("unreadable-env unregistered process 610 MUST receive 0 signals, got %+v", signaled)
-	}
-	if signaled[601] != 1 {
-		t.Fatalf("expected verified op-A root 601 to be signaled once per-PID, got %+v", signaled)
+
+	for _, tc := range []struct {
+		name       string
+		tracked    bool
+		incomplete bool
+		inspect610 bool
+	}{
+		{name: "tracked_complete_scan_inspect_fails", tracked: true, incomplete: false, inspect610: false},
+		{name: "tracked_incomplete_scan_inspect_returns_env_failed", tracked: true, incomplete: true, inspect610: true},
+		{name: "untracked_complete_scan_inspect_returns_env_failed", tracked: false, incomplete: false, inspect610: true},
+		{name: "untracked_incomplete_scan_inspect_returns_env_failed", tracked: false, incomplete: true, inspect610: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &lineageRegistryStore{
+				dir:     t.TempDir(),
+				entries: make(map[string]lineageRegistryEntry),
+				probeFn: func(int, string) ProcessProbeStatus { return ProbeAlive },
+			}
+			// Run the real Signal() pre-snapshot registration chain first.
+			if tc.tracked {
+				snapshotLineageDescendantsFromSnapshot(
+					601,
+					tokenA,
+					tagsA,
+					selfPID,
+					[]lineageProcessInfo{procDaemon, procA, procBEnvFailed},
+					store,
+				)
+				for _, entry := range store.snapshotEntries() {
+					if entry.PID == 610 {
+						t.Fatalf("EnvReadFailed child 610 MUST NEVER be pre-registered under %s via PPID/PGID, got %+v", opA, entry)
+					}
+				}
+			}
+
+			groupKills := 0
+			signaled := map[int]int{}
+			ops := groupSignalOps{
+				selfPID: selfPID,
+				snapshotStatus: func() (lineageSnapshotResult, error) {
+					return lineageSnapshotResult{
+						processes:  []lineageProcessInfo{procDaemon, procA, procBEnvFailed},
+						incomplete: tc.incomplete,
+					}, nil
+				},
+				inspectPID: func(pid int) (lineageProcessInfo, bool) {
+					switch pid {
+					case selfPID:
+						return procDaemon, true
+					case 601:
+						return procA, true
+					case 610:
+						if tc.inspect610 {
+							return procBEnvFailed, true
+						}
+						return lineageProcessInfo{}, false
+					default:
+						return lineageProcessInfo{}, false
+					}
+				},
+				probe:                func(int, string) ProcessProbeStatus { return ProbeAlive },
+				snapshotRegistryWith: store.snapshotWith,
+				activeOps:            func() map[string]bool { return nil },
+				isProtectedResident:  func(int, string, []int) bool { return false },
+				liveResidentPIDs:     func() []int { return nil },
+				killGroup: func(int, syscall.Signal) error {
+					groupKills++
+					return nil
+				},
+				killPID: func(pid int, _ syscall.Signal) error {
+					signaled[pid]++
+					return nil
+				},
+			}
+
+			tags := LineageTags{}
+			if tc.tracked {
+				tags = tagsA
+			}
+			if err := signalOwnedGroupWith(sharedPG, syscall.SIGTERM, 601, tokenA, tc.tracked, tags, ops); err != nil {
+				t.Fatalf("signalOwnedGroupWith: %v", err)
+			}
+			if groupKills != 0 {
+				t.Fatalf("unreadable-env process 610 MUST forbid killGroup(-%d), got %d", sharedPG, groupKills)
+			}
+			if signaled[610] != 0 {
+				t.Fatalf("unreadable-env unregistered process 610 MUST receive 0 signals, got %+v", signaled)
+			}
+			if signaled[601] != 1 {
+				t.Fatalf("expected verified op-A root 601 to be signaled once per-PID, got %+v", signaled)
+			}
+		})
 	}
 }
 

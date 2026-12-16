@@ -163,7 +163,7 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 	for pos < len(raw) {
 		idx := bytes.IndexByte(raw[pos:], 0)
 		if idx < 0 {
-			return execPath, args, env, false
+			return execPath, args, nil, false
 		}
 		token := string(raw[pos : pos+idx])
 		pos += idx + 1
@@ -171,7 +171,13 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 			continue
 		}
 		k, v, ok := strings.Cut(token, "=")
-		if !ok || !isWantedLineageEnvKey(k) {
+		if !ok {
+			// A non-empty envp token missing '=' indicates a malformed or
+			// truncated kern.procargs2 entry (e.g. "LINGERX_OP_ID\x00"); fail
+			// closed as EnvReadFailed=true instead of treating it as untagged.
+			return execPath, args, nil, false
+		}
+		if !isWantedLineageEnvKey(k) {
 			continue
 		}
 		if env == nil {

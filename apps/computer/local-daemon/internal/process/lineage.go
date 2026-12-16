@@ -175,6 +175,50 @@ func SnapshotTrackedLineageWith(fn func(entries []TrackedLineageEntry)) {
 	snapshotTrackedLineageWithPlatform(fn)
 }
 
+// ExecuteAtomicVerifiedSignal runs allow (final lineage registry + live
+// active-operation + live-resident checks) and send (microsecond non-blocking
+// signal delivery) inside the exact same lineageRegistry.mu critical section.
+//
+// Callers MUST finish all slow OS inspection (procfs/sysctl/pidfd_open) before
+// calling ExecuteAtomicVerifiedSignal and MUST NOT sleep or block inside allow
+// or send. Lock ordering invariant: lineageRegistry.mu -> activeOperations /
+// liveResidents (never reversed).
+func ExecuteAtomicVerifiedSignal(
+	allow func(entries []TrackedLineageEntry, activeOps map[string]bool) bool,
+	send func() error,
+) (sent bool, err error) {
+	return ExecuteAtomicVerifiedSignalWith(nil, nil, allow, send)
+}
+
+// ExecuteAtomicVerifiedSignalWith is the injectable form of
+// ExecuteAtomicVerifiedSignal for callers (such as Resource Manager and unit
+// tests) that supply custom synchronized registry-lock or active-op providers.
+func ExecuteAtomicVerifiedSignalWith(
+	snapshotWith func(fn func(entries []TrackedLineageEntry)),
+	activeOpsFn func() map[string]bool,
+	allow func(entries []TrackedLineageEntry, activeOps map[string]bool) bool,
+	send func() error,
+) (sent bool, err error) {
+	if send == nil {
+		return false, nil
+	}
+	if snapshotWith == nil {
+		snapshotWith = SnapshotTrackedLineageWith
+	}
+	if activeOpsFn == nil {
+		activeOpsFn = currentActiveOperationIDs
+	}
+	snapshotWith(func(entries []TrackedLineageEntry) {
+		liveActive := activeOpsFn()
+		if allow != nil && !allow(entries, liveActive) {
+			return
+		}
+		sent = true
+		err = send()
+	})
+	return sent, err
+}
+
 // PruneDeadLineageEntries removes confirmed-dead entries from the persisted
 // lineage registry after Resource Manager or hygiene reaping confirms exit.
 func PruneDeadLineageEntries(entries []TrackedLineageEntry) {

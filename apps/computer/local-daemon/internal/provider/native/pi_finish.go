@@ -62,9 +62,12 @@ func (t *piTurn) drive(prompt string) {
 					invalidToolCallRetries++
 					t.timing("pi.invalid_tool_call_retry", "attempt", invalidToolCallRetries)
 					t.resetForContinuation()
-					if err := t.sendPrompt(piInvalidToolCallRetryText); err != nil {
+					if err := t.sendContinuationPrompt(piInvalidToolCallRetryText); err != nil {
 						settled = false
 						status, failure = statusFailed, err.Error()
+						if errors.Is(err, ErrPiModelAuthenticationRequired) {
+							startupFailureCode = "authentication_required"
+						}
 						break
 					}
 					continue
@@ -108,9 +111,12 @@ func (t *piTurn) drive(prompt string) {
 			}
 			t.resetForContinuation()
 			stopHookActive = true
-			if err := t.sendPrompt(reason); err != nil {
+			if err := t.sendContinuationPrompt(reason); err != nil {
 				settled = false
 				status, failure = statusFailed, err.Error()
+				if errors.Is(err, ErrPiModelAuthenticationRequired) {
+					startupFailureCode = "authentication_required"
+				}
 				break
 			}
 		}
@@ -187,6 +193,40 @@ func (t *piTurn) promptCompaction(active bool, observed time.Time) {
 	case w.changed <- struct{}{}:
 	default:
 	}
+}
+
+func (t *piTurn) pinnedModel() string {
+	model := normalizePiModelSelector(t.requestedModel)
+	if model == "" || model == piDefaultModel || model == "default" {
+		if t.proc != nil {
+			model = normalizePiModelSelector(t.proc.requestedModel())
+		}
+	}
+	if model == "" || model == piDefaultModel || model == "default" {
+		return ""
+	}
+	return model
+}
+
+// verifyContinuationModel re-queries get_state immediately before every
+// continuation or retry prompt whenever this turn is pinned to a concrete
+// model, failing closed if Pi drifted to another model or empty ID.
+func (t *piTurn) verifyContinuationModel() error {
+	pinned := t.pinnedModel()
+	if pinned == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(t.runCtx, piProbeBudget)
+	defer cancel()
+	_, err := t.proc.sessionStateForModel(ctx, pinned)
+	return err
+}
+
+func (t *piTurn) sendContinuationPrompt(prompt string) error {
+	if err := t.verifyContinuationModel(); err != nil {
+		return err
+	}
+	return t.sendPrompt(prompt)
 }
 
 func (t *piTurn) sendPrompt(prompt string) error {

@@ -95,19 +95,22 @@ func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
 	return err == nil && proc != nil
 }
 
-func signalVerifiedProcessPlatform(
+func signalVerifiedProcessAtomicPlatform(
 	pid int,
 	startNS int64,
 	force bool,
-	revalidate func() bool,
+	runCritical func(send func() error) error,
 ) error {
 	if !verifyProcessIdentityPlatform(pid, startNS) {
 		return ErrIdentityMismatch
 	}
-	if revalidate != nil && !revalidate() {
-		return ErrForbiddenTarget
+	send := func() error {
+		return signalProcessPlatform(pid, force)
 	}
-	return signalProcessPlatform(pid, force)
+	if runCritical != nil {
+		return runCritical(send)
+	}
+	return send()
 }
 
 func signalProcessPlatform(pid int, _ bool) error {
