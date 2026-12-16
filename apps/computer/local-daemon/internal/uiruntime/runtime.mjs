@@ -3506,11 +3506,11 @@ const bridgeBytecode =
       humanPageBusy = true;
       return Promise.resolve();
     }
-    return new Promise(resolve => { arrayPush.call(humanPageWaiters, resolve); });
+    return new Promise(resolve => { arrayPush(humanPageWaiters, resolve); });
   };
   const releaseHumanPage = () => {
     if (humanPageWaiters.length > 0) {
-      const nextWaiter = arrayShift.call(humanPageWaiters);
+      const nextWaiter = arrayShift(humanPageWaiters);
       nextWaiter();
     } else {
       humanPageBusy = false;

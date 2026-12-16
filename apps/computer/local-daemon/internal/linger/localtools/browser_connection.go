@@ -105,7 +105,9 @@ type BrowserCommandError struct {
 	Retryable     bool
 }
 
-func (e *BrowserCommandError) Error() string     { return e.Code + ": " + e.Message }
+func (e *BrowserCommandError) Error() string { return e.Code + ": " + e.Message }
+
+// ErrorCode returns the structured browser command error code.
 func (e *BrowserCommandError) ErrorCode() string { return e.Code }
 
 // ConnectsEverydayBrowser reports whether this Computer can attach the
