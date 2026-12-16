@@ -7,6 +7,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -55,19 +56,19 @@ func macAppBundlePath(executable string) string {
 
 const darwinProcZombie = 5
 
-func findBrowserPIDByProfile(ctx context.Context, profileDir string) int {
-	if ctx.Err() != nil || profileDir == "" {
-		return 0
+func findBrowserPID(ctx context.Context, executable, profileDir string) (int, error) {
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
 	}
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("inspect running macOS browser processes: %w", err)
 	}
 	ownUID := uint32(os.Getuid())
-	flag := "--user-data-dir=" + profileDir
+	bundle := macAppBundlePath(executable)
 	for i := range procs {
 		if ctx.Err() != nil {
-			return 0
+			return 0, ctx.Err()
 		}
 		kp := &procs[i]
 		pid := int(kp.Proc.P_pid)
@@ -78,11 +79,11 @@ func findBrowserPIDByProfile(ctx context.Context, profileDir string) int {
 		if err != nil || len(raw) < 4 {
 			continue
 		}
-		if matchesAnonymousBrowserProfile(parseDarwinProcArgs(raw), flag) {
-			return pid
+		if matchesBrowserProcessArgs(parseDarwinProcArgs(raw), executable, bundle, profileDir) {
+			return pid, nil
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 // parseDarwinProcArgs extracts argv from a sysctl(kern.procargs2, pid) buffer:
@@ -130,6 +131,25 @@ func matchesAnonymousBrowserProfile(args []string, profileFlag string) bool {
 	return matchedProfile
 }
 
+func matchesBrowserProcessArgs(args []string, executable, bundle, profileDir string) bool {
+	if profileDir != "" {
+		return matchesAnonymousBrowserProfile(args, "--user-data-dir="+profileDir)
+	}
+	if len(args) == 0 {
+		return false
+	}
+	for _, arg := range args {
+		if strings.Contains(arg, "--type=") || strings.Contains(arg, "--user-data-dir=") {
+			return false
+		}
+	}
+	joined := strings.Join(args, " ")
+	if executable != "" && strings.HasPrefix(joined, executable) {
+		return true
+	}
+	return bundle != "" && strings.Contains(joined, bundle+"/Contents/MacOS/")
+}
+
 func terminateDarwinPID(pid int) {
 	if pid <= 0 {
 		return
@@ -156,60 +176,128 @@ func terminateDarwinPID(pid int) {
 	}
 }
 
+func snapshotDarwinWindowIDs(ctx context.Context, pid int, env []string) (string, error) {
+	if pid <= 0 {
+		return "", nil
+	}
+	snapCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(snapCtx, "/usr/bin/osascript", "-l", "JavaScript", "-", strconv.Itoa(pid), "list")
+	process.Prepare(cmd)
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(readWindowDarwinScript)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("snapshot existing macOS browser windows: %w", err)
+	}
+	var decoded struct {
+		OK        bool     `json:"ok"`
+		Code      string   `json:"code"`
+		Error     string   `json:"error"`
+		WindowIDs []string `json:"window_ids"`
+	}
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		return "", fmt.Errorf("decode macOS browser window snapshot: %w", err)
+	}
+	if !decoded.OK {
+		if decoded.Code == "desktop_unavailable" {
+			return "", fmt.Errorf("%w: %s", ErrDesktopUnavailable, decoded.Error)
+		}
+		return "", fmt.Errorf("snapshot existing macOS browser windows failed: %s", decoded.Error)
+	}
+	return strings.Join(decoded.WindowIDs, ","), nil
+}
+
 func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {
-	browserArgs := anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL)
+	return openAndReadZeroCDPWindow(ctx, executable, profileDir, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)
+}
+
+func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
+	return openAndReadZeroCDPWindow(ctx, executable, "", loggedInWindowBrowserArgs(targetURL), env, false, true)
+}
+
+func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string, browserArgs, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {
 	cleanEnv := stripProxyEnv(env)
 	bundle := macAppBundlePath(executable)
 
-	var pid int
+	existingPID := 0
+	excludeWindowIDs := ""
+	if keepExisting {
+		var findErr error
+		existingPID, findErr = findBrowserPID(ctx, executable, profileDir)
+		if findErr != nil {
+			return windowSnapshot{}, findErr
+		}
+		if existingPID > 0 {
+			var snapErr error
+			excludeWindowIDs, snapErr = snapshotDarwinWindowIDs(ctx, existingPID, cleanEnv)
+			if snapErr != nil {
+				return windowSnapshot{}, snapErr
+			}
+		}
+	}
+
+	pid := existingPID
 	if bundle != "" {
-		// Register cleanup BEFORE launching `open` so cancelling during cold
-		// start still discovers and terminates the spawned Chrome process
-		// before profileDir removal.
-		defer func() {
-			if pid == 0 {
-				deadline := time.Now().Add(2 * time.Second)
-				for pid == 0 && time.Now().Before(deadline) {
-					pid = findBrowserPIDByProfile(context.Background(), profileDir)
-					if pid == 0 {
-						time.Sleep(100 * time.Millisecond)
+		if !keepExisting {
+			// Register cleanup BEFORE launching `open` so cancelling during cold
+			// start still discovers and terminates the throwaway Chrome process.
+			defer func() {
+				if pid == 0 {
+					deadline := time.Now().Add(2 * time.Second)
+					for pid == 0 && time.Now().Before(deadline) {
+						pid, _ = findBrowserPID(context.Background(), executable, profileDir)
+						if pid == 0 {
+							time.Sleep(100 * time.Millisecond)
+						}
 					}
 				}
-			}
-			terminateDarwinPID(pid)
-		}()
+				terminateDarwinPID(pid)
+			}()
+		}
 
+		// Always pass -n so LaunchServices spawns a new Chromium launcher
+		// with --args even when the app bundle is already running; when
+		// existingPID > 0, Chromium forwards --new-window <targetURL> over
+		// the profile singleton socket and the launcher exits cleanly.
 		openArgs := append([]string{"-g", "-n", "-a", bundle, "--args"}, browserArgs...)
 		openCmd := exec.CommandContext(ctx, "/usr/bin/open", openArgs...)
 		process.Prepare(openCmd)
 		openCmd.Env = cleanEnv
 		if out, err := openCmd.CombinedOutput(); err != nil {
-			return windowSnapshot{}, fmt.Errorf("launch anonymous macOS browser: %s: %w", strings.TrimSpace(string(out)), err)
+			return windowSnapshot{}, fmt.Errorf("launch macOS zero-CDP browser: %s: %w", strings.TrimSpace(string(out)), err)
 		}
 	} else {
 		directCmd := exec.Command(executable, browserArgs...)
 		directCmd.Env = cleanEnv
-		procCtx, stopBrowser := context.WithCancel(context.Background())
-		var browserErr error
-		browserDone := make(chan struct{})
-		go func() {
-			browserErr = process.RunWindowed(procCtx, directCmd, time.Second)
-			close(browserDone)
-		}()
-		defer func() {
-			stopBrowser()
+		if keepExisting {
+			if err := directCmd.Start(); err != nil {
+				return windowSnapshot{}, fmt.Errorf("launch macOS zero-CDP browser: %w", err)
+			}
+			go func() { _ = directCmd.Wait() }()
+		} else {
+			procCtx, stopBrowser := context.WithCancel(context.Background())
+			var browserErr error
+			browserDone := make(chan struct{})
+			go func() {
+				browserErr = process.RunWindowed(procCtx, directCmd, time.Second)
+				close(browserDone)
+			}()
+			defer func() {
+				stopBrowser()
+				select {
+				case <-browserDone:
+				case <-time.After(5 * time.Second):
+				}
+			}()
+
 			select {
 			case <-browserDone:
-			case <-time.After(5 * time.Second):
+				return windowSnapshot{}, formatEarlyBrowserExitError("macOS", browserErr)
+			case <-time.After(250 * time.Millisecond):
+			case <-ctx.Done():
+				return windowSnapshot{}, ctx.Err()
 			}
-		}()
-
-		select {
-		case <-browserDone:
-			return windowSnapshot{}, formatEarlyBrowserExitError("macOS", browserErr)
-		case <-time.After(250 * time.Millisecond):
-		case <-ctx.Done():
-			return windowSnapshot{}, ctx.Err()
 		}
 	}
 
@@ -218,18 +306,22 @@ func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, tar
 		if ctx.Err() != nil {
 			return windowSnapshot{}, ctx.Err()
 		}
-		pid = findBrowserPIDByProfile(ctx, profileDir)
+		pid, _ = findBrowserPID(ctx, executable, profileDir)
 		if pid == 0 {
 			time.Sleep(150 * time.Millisecond)
 		}
 	}
 	if pid == 0 {
-		return windowSnapshot{}, errors.New("anonymous macOS browser process did not appear")
+		return windowSnapshot{}, errors.New("macOS zero-CDP browser process did not appear")
 	}
 
 	budgetStr, serpFlag := windowReaderBudget(ctx, isSERP)
+	closeFlag := "0"
+	if keepExisting {
+		closeFlag = "1"
+	}
 	readerCmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-",
-		strconv.Itoa(pid), budgetStr, serpFlag)
+		strconv.Itoa(pid), budgetStr, serpFlag, excludeWindowIDs, closeFlag)
 	process.Prepare(readerCmd)
 	readerCmd.Env = cleanEnv
 	readerCmd.Stdin = strings.NewReader(readWindowDarwinScript)

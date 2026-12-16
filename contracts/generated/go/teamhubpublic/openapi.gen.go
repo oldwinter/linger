@@ -3221,6 +3221,7 @@ const (
 	DecisionKindRuntimePermission     DecisionKind = "runtime_permission"
 	DecisionKindSearchKey             DecisionKind = "search_key"
 	DecisionKindSecureForm            DecisionKind = "secure_form"
+	DecisionKindWebSiteAuth           DecisionKind = "web_site_auth"
 )
 
 // Valid indicates whether the value is a known member of the DecisionKind enum.
@@ -3257,6 +3258,8 @@ func (e DecisionKind) Valid() bool {
 	case DecisionKindSearchKey:
 		return true
 	case DecisionKindSecureForm:
+		return true
+	case DecisionKindWebSiteAuth:
 		return true
 	default:
 		return false
@@ -11309,6 +11312,7 @@ const (
 	RoomEventTypeDocumentCreated             RoomEventType = "document.created"
 	RoomEventTypeMessageCreated              RoomEventType = "message.created"
 	RoomEventTypeMessageHidden               RoomEventType = "message.hidden"
+	RoomEventTypeMessageNoticeUpdated        RoomEventType = "message.notice.updated"
 	RoomEventTypeMessageReactionsChanged     RoomEventType = "message.reactions.changed"
 	RoomEventTypeMessageThreadSummaryUpdated RoomEventType = "message.thread_summary.updated"
 	RoomEventTypeRoomCreated                 RoomEventType = "room.created"
@@ -11340,6 +11344,8 @@ func (e RoomEventType) Valid() bool {
 	case RoomEventTypeMessageCreated:
 		return true
 	case RoomEventTypeMessageHidden:
+		return true
+	case RoomEventTypeMessageNoticeUpdated:
 		return true
 	case RoomEventTypeMessageReactionsChanged:
 		return true
@@ -14651,6 +14657,57 @@ func (e VoiceTtsEngine) Valid() bool {
 	}
 }
 
+// Defines values for WebFreeSearchSource.
+const (
+	WebFreeSearchSourceDuckDuckGo WebFreeSearchSource = "duckduckgo"
+	WebFreeSearchSourceYou        WebFreeSearchSource = "you"
+)
+
+// Valid indicates whether the value is a known member of the WebFreeSearchSource enum.
+func (e WebFreeSearchSource) Valid() bool {
+	switch e {
+	case WebFreeSearchSourceDuckDuckGo:
+		return true
+	case WebFreeSearchSourceYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebLocalSearchEngine.
+const (
+	WebLocalSearchEngineBaidu    WebLocalSearchEngine = "baidu"
+	WebLocalSearchEngineBing     WebLocalSearchEngine = "bing"
+	WebLocalSearchEngineBraveWeb WebLocalSearchEngine = "brave_web"
+	WebLocalSearchEngineGoogle   WebLocalSearchEngine = "google"
+	WebLocalSearchEngineSogou    WebLocalSearchEngine = "sogou"
+	WebLocalSearchEngineYahoo    WebLocalSearchEngine = "yahoo"
+	WebLocalSearchEngineYandex   WebLocalSearchEngine = "yandex"
+)
+
+// Valid indicates whether the value is a known member of the WebLocalSearchEngine enum.
+func (e WebLocalSearchEngine) Valid() bool {
+	switch e {
+	case WebLocalSearchEngineBaidu:
+		return true
+	case WebLocalSearchEngineBing:
+		return true
+	case WebLocalSearchEngineBraveWeb:
+		return true
+	case WebLocalSearchEngineGoogle:
+		return true
+	case WebLocalSearchEngineSogou:
+		return true
+	case WebLocalSearchEngineYahoo:
+		return true
+	case WebLocalSearchEngineYandex:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebSearchBackendKeyState.
 const (
 	WebSearchBackendKeyStateNone       WebSearchBackendKeyState = "none"
@@ -14906,6 +14963,42 @@ func (e WebSearchSearchBackend) Valid() bool {
 	case WebSearchSearchBackendTavily:
 		return true
 	case WebSearchSearchBackendYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebSearchTipNoticeReason.
+const (
+	WebSearchTipNoticeReasonQuotaTip WebSearchTipNoticeReason = "quota_tip"
+	WebSearchTipNoticeReasonSetupTip WebSearchTipNoticeReason = "setup_tip"
+)
+
+// Valid indicates whether the value is a known member of the WebSearchTipNoticeReason enum.
+func (e WebSearchTipNoticeReason) Valid() bool {
+	switch e {
+	case WebSearchTipNoticeReasonQuotaTip:
+		return true
+	case WebSearchTipNoticeReasonSetupTip:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebSiteAuthScope.
+const (
+	WebSiteAuthScopeAlways WebSiteAuthScope = "always"
+	WebSiteAuthScopeOnce   WebSiteAuthScope = "once"
+)
+
+// Valid indicates whether the value is a known member of the WebSiteAuthScope enum.
+func (e WebSiteAuthScope) Valid() bool {
+	switch e {
+	case WebSiteAuthScopeAlways:
+		return true
+	case WebSiteAuthScopeOnce:
 		return true
 	default:
 		return false
@@ -20113,6 +20206,9 @@ type DecisionRequestedMessageCard struct {
 	// TriggerSource Whether this approval card was requested from an interactive foreground chat (waits indefinitely) or a background/automation run (auto-expires after the configured background approval TTL).
 	TriggerSource *DecisionTriggerSource `json:"trigger_source,omitempty"`
 	Version       int64                  `json:"version"`
+
+	// WebSiteAuth The view of a web_site_auth decision: the registrable domain (eTLD+1) and URL the Agent wants to read using the Human's signed-in local browser. Approving saves a 1-hour (once) or revocable persistent (always) grant for Human + Agent + site_domain.
+	WebSiteAuth *WebSiteAuthDecisionView `json:"web_site_auth,omitempty"`
 }
 
 // DecisionStatus For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
@@ -26977,6 +27073,19 @@ type MessageNotice struct {
 	union json.RawMessage
 }
 
+// MessageNoticeUpdatedPayload Updates an aggregated room_notice Message (for example a web_site_access receipt whose page_count increased during the same Run) in place.
+type MessageNoticeUpdatedPayload struct {
+	Kind interface{} `json:"kind"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// Notice Structured Room notice. Actor display names are snapshots taken when the notice was written; raw_message carries the same line as plain text.
+	Notice     MessageNotice    `json:"notice"`
+	RawMessage string           `json:"raw_message"`
+	Segments   []MessageSegment `json:"segments"`
+}
+
 // MessagePage defines model for MessagePage.
 type MessagePage struct {
 	Items []Message `json:"items"`
@@ -33103,6 +33212,14 @@ type UpdateVoiceSettingsRequest struct {
 	UseGpu            *bool            `json:"use_gpu,omitempty"`
 }
 
+// UpdateWebLocalSearchConfigRequest defines model for UpdateWebLocalSearchConfigRequest.
+type UpdateWebLocalSearchConfigRequest struct {
+	Enabled     *bool                   `json:"enabled,omitempty"`
+	FreeSources *[]WebFreeSearchSource  `json:"free_sources,omitempty"`
+	Limit       *int                    `json:"limit,omitempty"`
+	Sources     *[]WebLocalSearchEngine `json:"sources,omitempty"`
+}
+
 // UpdateWebSearchSettingsRequest defines model for UpdateWebSearchSettingsRequest.
 type UpdateWebSearchSettingsRequest struct {
 	// AllowProviderOpen Whether automatic fallback during default web open may hand public web pages that cannot be read locally to a connected search provider (Firecrawl, Tavily, or Exa). Explicit provider web/open calls name a backend directly.
@@ -33887,6 +34004,45 @@ type VoiceTtsCoexistPolicy string
 // VoiceTtsEngine defines model for VoiceTtsEngine.
 type VoiceTtsEngine string
 
+// WebFreeSearchSource Built-in keyless free search source run locally in parallel.
+type WebFreeSearchSource string
+
+// WebLocalSearchConfig defines model for WebLocalSearchConfig.
+type WebLocalSearchConfig struct {
+	// AvailableEngines All local browser search engines supported by the product.
+	AvailableEngines []WebLocalSearchEngine `json:"available_engines"`
+
+	// AvailableFreeSources All built-in keyless parallel free search sources supported by the product.
+	AvailableFreeSources []WebFreeSearchSource `json:"available_free_sources"`
+
+	// Enabled Whether local and built-in free search fallback is enabled for this Human.
+	Enabled bool `json:"enabled"`
+
+	// FreeSources Built-in keyless free sources run concurrently with local browser engines.
+	FreeSources []WebFreeSearchSource `json:"free_sources"`
+
+	// Limit Default total merged results returned per search (1-20).
+	Limit int `json:"limit"`
+
+	// MaxEngines Maximum number of local browser engines allowed at once.
+	MaxEngines int `json:"max_engines"`
+
+	// Sources Selected local browser engines (at least 1).
+	Sources []WebLocalSearchEngine `json:"sources"`
+}
+
+// WebLocalSearchEngine Local anonymous headless browser search engine identifier.
+type WebLocalSearchEngine string
+
+// WebLocalSearchUpdatedNotice Lightweight non-waking Room notice confirming that the Agent updated the Human's local search configuration on their behalf.
+type WebLocalSearchUpdatedNotice struct {
+	Enabled     bool     `json:"enabled"`
+	FreeSources []string `json:"free_sources"`
+	Limit       int      `json:"limit"`
+	Sources     []string `json:"sources"`
+	Type        string   `json:"type"`
+}
+
 // WebSearchBackend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: direct always, and the keyed search backends (tavily, brave, firecrawl, exa) with a saved key that is not rejected.
 type WebSearchBackend struct {
 	Commands []WebSearchCommand `json:"commands"`
@@ -33958,6 +34114,7 @@ type WebSearchBackendList struct {
 
 	// DefaultSearch A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	DefaultSearch *WebSearchSearchBackend `json:"default_search,omitempty"`
+	LocalSearch   *WebLocalSearchConfig   `json:"local_search,omitempty"`
 }
 
 // WebSearchCommand defines model for WebSearchCommand.
@@ -34013,6 +34170,58 @@ type WebSearchSearchBackend string
 // WebSearchSettings defines model for WebSearchSettings.
 type WebSearchSettings struct {
 	AllowProviderOpen bool `json:"allow_provider_open"`
+}
+
+// WebSearchTipNotice Lightweight non-waking Room notice posted after local/free search fallback succeeds (throttled to at most once per 24 hours per Human).
+type WebSearchTipNotice struct {
+	Backend     *string                  `json:"backend,omitempty"`
+	EnginesUsed *[]string                `json:"engines_used,omitempty"`
+	Reason      WebSearchTipNoticeReason `json:"reason"`
+	Type        string                   `json:"type"`
+}
+
+// WebSearchTipNoticeReason defines model for WebSearchTipNotice.Reason.
+type WebSearchTipNoticeReason string
+
+// WebSiteAccessNotice Receipt summarizing that the Message author (an Agent) read one or more pages on a site using the Human's authorized signed-in local browser.
+type WebSiteAccessNotice struct {
+	PageCount  int    `json:"page_count"`
+	SiteDomain string `json:"site_domain"`
+	Type       string `json:"type"`
+}
+
+// WebSiteAuthDecisionView The view of a web_site_auth decision: the registrable domain (eTLD+1) and URL the Agent wants to read using the Human's signed-in local browser. Approving saves a 1-hour (once) or revocable persistent (always) grant for Human + Agent + site_domain.
+type WebSiteAuthDecisionView struct {
+	SiteDomain string `json:"site_domain"`
+	Url        string `json:"url"`
+}
+
+// WebSiteAuthScope once grants signed-in local browser reads for 1 hour; always grants persistent access until revoked by the Human.
+type WebSiteAuthScope string
+
+// WebSiteAuthorization defines model for WebSiteAuthorization.
+type WebSiteAuthorization struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId     Id     `json:"agent_actor_id"`
+	AgentDisplayName string `json:"agent_display_name"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt *Timestamp `json:"expires_at,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Scope once grants signed-in local browser reads for 1 hour; always grants persistent access until revoked by the Human.
+	Scope      WebSiteAuthScope `json:"scope"`
+	SiteDomain string           `json:"site_domain"`
+}
+
+// WebSiteAuthorizationList defines model for WebSiteAuthorizationList.
+type WebSiteAuthorizationList struct {
+	Items []WebSiteAuthorization `json:"items"`
 }
 
 // WebhookAdapter Signature verification and payload adapter for an inbound webhook endpoint.
@@ -36171,6 +36380,15 @@ type ListVoiceTranscriptEventsParams struct {
 type ListWebSearchBackendsParams struct {
 	// IncludeQuota Read each backend's live quota from its provider.
 	IncludeQuota *bool `form:"include_quota,omitempty" json:"include_quota,omitempty"`
+
+	// TenantId Optional tenant ID used to resolve the Human's per-tenant local search preferences.
+	TenantId *Id `form:"tenant_id,omitempty" json:"tenant_id,omitempty"`
+}
+
+// UpdateWebLocalSearchConfigParams defines parameters for UpdateWebLocalSearchConfig.
+type UpdateWebLocalSearchConfigParams struct {
+	// TenantId Optional tenant ID scoping the Human's preference row.
+	TenantId *Id `form:"tenant_id,omitempty" json:"tenant_id,omitempty"`
 }
 
 // UpdateWorkItemParams defines parameters for UpdateWorkItem.
@@ -37128,6 +37346,9 @@ type SaveWebSearchKeyJSONRequestBody = SaveWebSearchKeyRequest
 
 // SetWebSearchDefaultJSONRequestBody defines body for SetWebSearchDefault for application/json ContentType.
 type SetWebSearchDefaultJSONRequestBody = SetWebSearchDefaultRequest
+
+// UpdateWebLocalSearchConfigJSONRequestBody defines body for UpdateWebLocalSearchConfig for application/json ContentType.
+type UpdateWebLocalSearchConfigJSONRequestBody = UpdateWebLocalSearchConfigRequest
 
 // UpdateWebSearchSettingsJSONRequestBody defines body for UpdateWebSearchSettings for application/json ContentType.
 type UpdateWebSearchSettingsJSONRequestBody = UpdateWebSearchSettingsRequest
@@ -40298,6 +40519,90 @@ func (t *MessageNotice) MergeAgentProfileChangedNotice(v AgentProfileChangedNoti
 	return err
 }
 
+// AsWebSiteAccessNotice returns the union data inside the MessageNotice as a WebSiteAccessNotice
+func (t MessageNotice) AsWebSiteAccessNotice() (WebSiteAccessNotice, error) {
+	var body WebSiteAccessNotice
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromWebSiteAccessNotice overwrites any union data inside the MessageNotice as the provided WebSiteAccessNotice
+func (t *MessageNotice) FromWebSiteAccessNotice(v WebSiteAccessNotice) error {
+	v.Type = "web_site_access"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeWebSiteAccessNotice performs a merge with any union data inside the MessageNotice, using the provided WebSiteAccessNotice
+func (t *MessageNotice) MergeWebSiteAccessNotice(v WebSiteAccessNotice) error {
+	v.Type = "web_site_access"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsWebSearchTipNotice returns the union data inside the MessageNotice as a WebSearchTipNotice
+func (t MessageNotice) AsWebSearchTipNotice() (WebSearchTipNotice, error) {
+	var body WebSearchTipNotice
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromWebSearchTipNotice overwrites any union data inside the MessageNotice as the provided WebSearchTipNotice
+func (t *MessageNotice) FromWebSearchTipNotice(v WebSearchTipNotice) error {
+	v.Type = "web_search_tip"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeWebSearchTipNotice performs a merge with any union data inside the MessageNotice, using the provided WebSearchTipNotice
+func (t *MessageNotice) MergeWebSearchTipNotice(v WebSearchTipNotice) error {
+	v.Type = "web_search_tip"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsWebLocalSearchUpdatedNotice returns the union data inside the MessageNotice as a WebLocalSearchUpdatedNotice
+func (t MessageNotice) AsWebLocalSearchUpdatedNotice() (WebLocalSearchUpdatedNotice, error) {
+	var body WebLocalSearchUpdatedNotice
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromWebLocalSearchUpdatedNotice overwrites any union data inside the MessageNotice as the provided WebLocalSearchUpdatedNotice
+func (t *MessageNotice) FromWebLocalSearchUpdatedNotice(v WebLocalSearchUpdatedNotice) error {
+	v.Type = "web_local_search_updated"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeWebLocalSearchUpdatedNotice performs a merge with any union data inside the MessageNotice, using the provided WebLocalSearchUpdatedNotice
+func (t *MessageNotice) MergeWebLocalSearchUpdatedNotice(v WebLocalSearchUpdatedNotice) error {
+	v.Type = "web_local_search_updated"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 func (t MessageNotice) Discriminator() (string, error) {
 	var discriminator struct {
 		Discriminator string `json:"type"`
@@ -40318,6 +40623,12 @@ func (t MessageNotice) ValueByDiscriminator() (interface{}, error) {
 		return t.AsAgentProfileChangedNotice()
 	case "member_added":
 		return t.AsMemberAddedNotice()
+	case "web_local_search_updated":
+		return t.AsWebLocalSearchUpdatedNotice()
+	case "web_search_tip":
+		return t.AsWebSearchTipNotice()
+	case "web_site_access":
+		return t.AsWebSiteAccessNotice()
 	default:
 		return nil, errors.New("unknown discriminator value: " + discriminator)
 	}
@@ -40826,6 +41137,34 @@ func (t *RoomEventPayload) MergeMessageReactionsChangedPayload(v MessageReaction
 	return err
 }
 
+// AsMessageNoticeUpdatedPayload returns the union data inside the RoomEventPayload as a MessageNoticeUpdatedPayload
+func (t RoomEventPayload) AsMessageNoticeUpdatedPayload() (MessageNoticeUpdatedPayload, error) {
+	var body MessageNoticeUpdatedPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromMessageNoticeUpdatedPayload overwrites any union data inside the RoomEventPayload as the provided MessageNoticeUpdatedPayload
+func (t *RoomEventPayload) FromMessageNoticeUpdatedPayload(v MessageNoticeUpdatedPayload) error {
+	v.Kind = "MessageNoticeUpdatedPayload"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeMessageNoticeUpdatedPayload performs a merge with any union data inside the RoomEventPayload, using the provided MessageNoticeUpdatedPayload
+func (t *RoomEventPayload) MergeMessageNoticeUpdatedPayload(v MessageNoticeUpdatedPayload) error {
+	v.Kind = "MessageNoticeUpdatedPayload"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsCardChangedPayload returns the union data inside the RoomEventPayload as a CardChangedPayload
 func (t RoomEventPayload) AsCardChangedPayload() (CardChangedPayload, error) {
 	var body CardChangedPayload
@@ -41102,6 +41441,8 @@ func (t RoomEventPayload) ValueByDiscriminator() (interface{}, error) {
 		return t.AsDocumentCommentChangedPayload()
 	case "MessageHiddenPayload":
 		return t.AsMessageHiddenPayload()
+	case "MessageNoticeUpdatedPayload":
+		return t.AsMessageNoticeUpdatedPayload()
 	case "MessageReactionsChangedPayload":
 		return t.AsMessageReactionsChangedPayload()
 	case "MessageSnapshotPayload":

@@ -120,6 +120,10 @@ const SecureFormDecision = lazy(async () => {
   const module = await import("./decision-secure-form-view");
   return { default: module.SecureFormDecision };
 });
+const WebSiteAuthDecision = lazy(async () => {
+  const module = await import("./decision-web-site-auth-view");
+  return { default: module.WebSiteAuthDecision };
+});
 
 type DecisionState =
   | "pending"
@@ -204,6 +208,12 @@ export function DecisionCard(props: DecisionCardProps) {
       return (
         <Suspense fallback={null}>
           <SecureFormDecision {...props} />
+        </Suspense>
+      );
+    case "web_site_auth":
+      return (
+        <Suspense fallback={null}>
+          <WebSiteAuthDecision {...props} />
         </Suspense>
       );
     default:

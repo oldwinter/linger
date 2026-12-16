@@ -51,6 +51,7 @@ const (
 	DecisionKindExternalAccessRequest = "external_access_request"
 	DecisionKindCliActionConfirmation = "cli_action_confirmation"
 	DecisionKindSecureForm            = "secure_form"
+	DecisionKindWebSiteAuth           = "web_site_auth"
 )
 
 // decisionTTL bounds how long a Connector write or Agent change waits for its
@@ -94,6 +95,7 @@ type DecisionCommand struct {
 	SearchKey             *SearchKeyDecision
 	CliActionConfirmation *CliActionConfirmationDecision
 	SecureForm            *SecureFormDecision
+	WebSiteAuth           *WebSiteAuthDecision
 }
 
 // decisionDraft is a command's card before it is stored.
@@ -115,7 +117,7 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 	for _, present := range []bool{command.ConnectorWrite != nil, command.AgentChange != nil, command.Question != nil,
 		command.RuntimePermission != nil, command.ConnectionAuth != nil, command.ProviderKey != nil,
 		command.BrowserConnection != nil, command.ComputerPermission != nil, command.SearchKey != nil,
-		command.CliActionConfirmation != nil, command.SecureForm != nil} {
+		command.CliActionConfirmation != nil, command.SecureForm != nil, command.WebSiteAuth != nil} {
 		if present {
 			set++
 		}
@@ -171,6 +173,8 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 		return command.CliActionConfirmation.draft()
 	case command.SecureForm != nil:
 		return command.SecureForm.draft()
+	case command.WebSiteAuth != nil:
+		return command.WebSiteAuth.draft()
 	default:
 		permission := command.RuntimePermission
 		if permission.ContextKey == "" || permission.ActionDigest == "" || len(permission.Runtime) == 0 || strings.TrimSpace(permission.Card.Title) == "" {
@@ -374,6 +378,8 @@ func (s *Service) CreateDecision(
 	case command.CliActionConfirmation != nil:
 		cliReq := draft.request.(CliActionConfirmationRequest)
 		pending, found, err = reusePendingCliActionConfirmation(ctx, tx, queries, authority.TenantID, authority.RoomID, author.ID, decider.ID, cliReq.ActionDigest, command.AlterEgoTaskID)
+	case command.WebSiteAuth != nil:
+		pending, found, err = reusePendingWebSiteAuth(ctx, tx, authority.TenantID, authority.RoomID, author.ID, decider.ID, command.WebSiteAuth.SiteDomain, command.AlterEgoTaskID)
 	}
 	if err != nil {
 		return CreateResult{}, err
@@ -502,7 +508,7 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 		kind != DecisionKindQuestion && len(command.Answers) > 0 ||
 		kind != DecisionKindConnectionAuth && command.ConnectionID != "" ||
 		kind != DecisionKindConnectorWrite && kind != DecisionKindRuntimePermission && command.Remember ||
-		kind != DecisionKindRuntimePermission && command.ApprovalScope != "" ||
+		kind != DecisionKindRuntimePermission && kind != DecisionKindWebSiteAuth && command.ApprovalScope != "" ||
 		kind != DecisionKindSecureForm && strings.TrimSpace(command.SavedVaultRef) != "" ||
 		kind != DecisionKindProfileSetupSources && (len(command.Links) > 0 || len(command.AttachmentUploadIDs) > 0) {
 		return decisionAnswer{}, "", ErrInvalid
@@ -567,6 +573,24 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 			return decisionAnswer{}, "", ErrInvalid
 		}
 		return decisionAnswer{Decision: "deny"}, "denied", nil
+	case DecisionKindWebSiteAuth:
+		if command.Decision == "approve" {
+			if command.Comment != "" {
+				return decisionAnswer{}, "", ErrInvalid
+			}
+			scope := command.ApprovalScope
+			if scope == "" {
+				scope = "once"
+			}
+			if scope != "once" && scope != "always" {
+				return decisionAnswer{}, "", ErrInvalid
+			}
+			return decisionAnswer{Decision: "approve", ApprovalScope: scope}, "answered", nil
+		}
+		if command.Decision != "deny" || command.ApprovalScope != "" {
+			return decisionAnswer{}, "", ErrInvalid
+		}
+		return decisionAnswer{Decision: "deny", Comment: command.Comment}, "denied", nil
 	case DecisionKindRoomCreation:
 		if command.Decision == "approve" && command.Comment == "" {
 			return decisionAnswer{Decision: "approve"}, "succeeded", nil
@@ -862,6 +886,18 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 			return decisionOutcome{}, ErrConflict
 		}
 		return decisionOutcome{}, nil
+	case authority.Kind == DecisionKindWebSiteAuth && answer.Decision == "approve":
+		clearExpiry = true
+		var stored webSiteAuthView
+		if err := json.Unmarshal(authority.View, &stored); err != nil || stored.SiteDomain == "" {
+			return decisionOutcome{}, ErrInvalid
+		}
+		if err := upsertWebSiteAuthorizationInTx(
+			ctx, tx, authority.TenantID, authority.DeciderActorID, authority.RequestedByActorID,
+			stored.SiteDomain, answer.ApprovalScope,
+		); err != nil {
+			return decisionOutcome{}, err
+		}
 	}
 	expiresAt, err := updateDecisionAnswerRow(
 		ctx, tx, d.id, status, encoded, lifetime, authority.CallerActorID, clearExpiry, updatedRequest, updatedView,
@@ -1286,6 +1322,12 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 		return cliActionConfirmationNoticeText(decisionID, view, decision.Status, answer.Comment, result), nil
 	case DecisionKindSecureForm:
 		return secureFormNoticeText(decisionID, decision.View, decision.Status, answer, decision.AlterEgoTaskID.Valid), nil
+	case DecisionKindWebSiteAuth:
+		var view webSiteAuthView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return "", err
+		}
+		return webSiteAuthNoticeText(decisionID, view, decision.Status, answer, decision.AlterEgoTaskID.Valid), nil
 	case DecisionKindProfileSetupApps, DecisionKindProfileSetupWebSearch, DecisionKindProfileSetupSources, DecisionKindRoomCreation, DecisionKindExternalAccessRequest:
 		return "", nil
 	default:
@@ -1335,6 +1377,7 @@ type decisionCard struct {
 	ExternalAccessRequest json.RawMessage `json:"external_access_request,omitempty"`
 	CliActionConfirmation json.RawMessage `json:"cli_action_confirmation,omitempty"`
 	SecureForm            json.RawMessage `json:"secure_form,omitempty"`
+	WebSiteAuth           json.RawMessage `json:"web_site_auth,omitempty"`
 }
 
 // encodeDecisionCard projects one decision card. decidedBy is the Human who
@@ -1447,6 +1490,15 @@ func encodeDecisionCard(
 		card.CliActionConfirmation = decision.View
 	case DecisionKindSecureForm:
 		if card.Title, card.SecureForm, err = secureFormCardView(decision.View); err != nil {
+			return nil, err
+		}
+	case DecisionKindWebSiteAuth:
+		var view webSiteAuthView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return nil, err
+		}
+		card.Title = view.Prompt
+		if card.WebSiteAuth, err = webSiteAuthCardView(view); err != nil {
 			return nil, err
 		}
 	default:

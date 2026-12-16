@@ -149,6 +149,19 @@ export function assertAllowedCdpMethod(
       `${method} with an explicit targetId is not allowed outside the owned tab`,
     );
   }
+  if (method === "Target.setAutoAttach") {
+    const autoAttach = params?.["autoAttach"];
+    if (typeof autoAttach !== "boolean") {
+      throw new Error(
+        "Target.setAutoAttach requires a boolean autoAttach parameter",
+      );
+    }
+    if (autoAttach && params?.["flatten"] !== true) {
+      throw new Error(
+        "Target.setAutoAttach requires flatten: true so child targets remain subject to CDP policy",
+      );
+    }
+  }
   if (normalizedMethod === "page.createisolatedworld") {
     const grantLegacy = params?.["grantUniveralAccess"];
     const grantModern = params?.["grantUniversalAccess"];

@@ -85,6 +85,10 @@ export function decisionCardHeading(
       break;
     case "computer_permission":
       return t(m.computerPermission);
+    case "web_site_auth":
+      if (card.web_site_auth?.site_domain)
+        return t(m.webSiteAuth, { site: card.web_site_auth.site_domain });
+      break;
     case "room_creation":
       if (card.room_creation?.name)
         return t(m.roomCreation, { name: card.room_creation.name });

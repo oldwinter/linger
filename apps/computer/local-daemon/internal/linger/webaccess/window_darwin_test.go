@@ -73,3 +73,21 @@ func TestParseDarwinProcArgsAndMatchesAnonymousBrowserProfile(t *testing.T) {
 		t.Fatal("expected envp-only mention of profile flag to be ignored")
 	}
 }
+
+func TestMatchesBrowserProcessArgsDefaultProfile(t *testing.T) {
+	executable := "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+	bundle := macAppBundlePath(executable)
+
+	if !matchesBrowserProcessArgs([]string{executable, "--restore-last-session"}, executable, bundle, "") {
+		t.Fatal("expected everyday main browser process without --user-data-dir to match")
+	}
+	if matchesBrowserProcessArgs([]string{executable, "--user-data-dir=/tmp/isolated"}, executable, bundle, "") {
+		t.Fatal("expected process with custom --user-data-dir to be ignored for default profile")
+	}
+	if matchesBrowserProcessArgs([]string{executable, "--type=gpu-process"}, executable, bundle, "") {
+		t.Fatal("expected helper process with --type= to be ignored for default profile")
+	}
+	if matchesBrowserProcessArgs([]string{"/Applications/Firefox.app/Contents/MacOS/firefox"}, executable, bundle, "") {
+		t.Fatal("expected different browser executable to be ignored")
+	}
+}
