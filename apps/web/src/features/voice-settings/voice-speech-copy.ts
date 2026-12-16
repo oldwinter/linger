@@ -15,6 +15,7 @@ export {
   type SteadyModelDownload,
 } from "@/features/local-models/steady-download";
 
+import { voiceInventoryItems } from "./voice-inventory";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 
 const fallbackMessages: Record<
@@ -67,7 +68,9 @@ export function fallbackReasonCopy(
   reason: TeamHubLocalSpeechFallbackReason,
   t: Translate,
 ): string {
-  return t(fallbackMessages[reason]);
+  return typeof reason === "string" && Object.hasOwn(fallbackMessages, reason)
+    ? t(fallbackMessages[reason])
+    : t(m.fallbackUnknown);
 }
 
 export function speechActionErrorCopy(
@@ -109,11 +112,11 @@ export function formatSpeechSize(bytes: number, t: Translate): string {
 
 /** Match TeamHub dispatch, including a configured model that has unloaded while idle. */
 export function resolveSelectedSpeechModel(
-  models: readonly TeamHubLocalSpeechModel[],
+  entries: readonly TeamHubLocalSpeechModel[],
   preferredModelId?: string | null,
   configuredModelId?: string | null,
 ): TeamHubLocalSpeechModel | undefined {
-  const downloaded = models.filter(
+  const downloaded = voiceInventoryItems(entries).filter(
     (model) =>
       model.state === "idle" ||
       model.state === "loading" ||

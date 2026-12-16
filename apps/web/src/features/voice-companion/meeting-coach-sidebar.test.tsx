@@ -125,6 +125,17 @@ describe("MeetingCoachSidebar", () => {
     expect(onToggleQuietMode).toHaveBeenCalledWith(true);
   });
 
+  it("ignores malformed cards in the list and pinned count", () => {
+    render(
+      <MeetingCoachSidebar
+        onTogglePinCard={vi.fn()}
+        onToggleQuietMode={vi.fn()}
+        state={{ ...sampleCoachState, cards: [null as never, true as never] }}
+      />,
+    );
+    expect(screen.getByText("Listening quietly on device")).toBeVisible();
+  });
+
   it("renders the quiet-mode status banner when quietMode is enabled", () => {
     render(
       <MeetingCoachSidebar
@@ -230,44 +241,49 @@ describe("MeetingCoachSidebar", () => {
     }
   });
 
-  it("handles null cached cards safely in usePinCoachCardMutation (#723)", async () => {
-    const pinnedCard = { ...sampleCoachState.cards[0]!, pinned: true };
-    const client = {
-      setMeetingCoachCardPinned: vi
-        .fn()
-        .mockResolvedValue({ card: pinnedCard }),
-    } as unknown as VoiceCompanionClient;
+  it.each([{ cards: null }, { cards: [null, 42] }])(
+    "handles invalid cached cards in usePinCoachCardMutation %#",
+    async ({ cards }) => {
+      const pinnedCard = { ...sampleCoachState.cards[0]!, pinned: true };
+      const client = {
+        setMeetingCoachCardPinned: vi
+          .fn()
+          .mockResolvedValue({ card: pinnedCard }),
+      } as unknown as VoiceCompanionClient;
 
-    const queryClient = new QueryClient({
-      defaultOptions: { mutations: { retry: false } },
-    });
-    queryClient.setQueryData<MeetingCoachStateSnapshot>(
-      voiceCompanionCoachKey("local"),
-      {
-        ...sampleCoachState,
-        cards: null as never,
-      },
-    );
+      const queryClient = new QueryClient({
+        defaultOptions: { mutations: { retry: false } },
+      });
+      queryClient.setQueryData<MeetingCoachStateSnapshot>(
+        voiceCompanionCoachKey("local"),
+        {
+          ...sampleCoachState,
+          cards: cards as never,
+        },
+      );
 
-    const wrapper = ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    );
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>
+          {children}
+        </QueryClientProvider>
+      );
 
-    const { result } = renderHook(
-      () => usePinCoachCardMutation(client, "local"),
-      { wrapper },
-    );
+      const { result } = renderHook(
+        () => usePinCoachCardMutation(client, "local"),
+        { wrapper },
+      );
 
-    result.current.mutate({ cardId: pinnedCard.id, pinned: true });
+      result.current.mutate({ cardId: pinnedCard.id, pinned: true });
 
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
+      await waitFor(() => {
+        expect(result.current.isSuccess).toBe(true);
+      });
 
-    const updated = queryClient.getQueryData<MeetingCoachStateSnapshot>(
-      voiceCompanionCoachKey("local"),
-    );
-    expect(updated?.cards).toEqual([]);
-    expect(updated?.pinnedCardIds).toEqual([]);
-  });
+      const updated = queryClient.getQueryData<MeetingCoachStateSnapshot>(
+        voiceCompanionCoachKey("local"),
+      );
+      expect(updated?.cards).toEqual([]);
+      expect(updated?.pinnedCardIds).toEqual([]);
+    },
+  );
 });

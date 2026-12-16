@@ -30,6 +30,7 @@ import {
   createIdempotencyKey,
   createLocalJuryClient,
   guardHostMemoryGiB,
+  isJuryProgressEvent,
   LocalJuryApiError,
   MAGI_READING_PRESET_IDS,
   MAX_JURY_TOPIC_RUNES,
@@ -226,7 +227,9 @@ export function JuryComposerDialog({
       if (code === "sensitive_verdict_blocked" || error.status === 422) {
         return t(m.juryErrorSensitiveBlocked);
       }
-      return error.message;
+      if (code === "stream_empty") return t(m.juryErrorStreamEmpty);
+      if (code === "stream_incomplete") return t(m.juryErrorStreamIncomplete);
+      return error.message || t(m.juryErrorStreamFailed);
     }
     if (error instanceof Error && error.message.trim()) {
       return error.message;
@@ -279,7 +282,7 @@ export function JuryComposerDialog({
       return;
     }
 
-    runAbortRef.current?.abort();
+    if (runAbortRef.current) return;
     const controller = new AbortController();
     runAbortRef.current = controller;
     setErrorText(null);
@@ -327,7 +330,7 @@ export function JuryComposerDialog({
     };
 
     const handleProgress = (event: JuryDebateProgressEvent) => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !isJuryProgressEvent(event)) return;
       if (event.kind === "round_started") {
         setProgressRound({
           round: event.roundNumber,
@@ -348,7 +351,7 @@ export function JuryComposerDialog({
           })
         : await client.runDebate(debateInput, controller.signal);
       if (controller.signal.aborted) return;
-      if (!response.verdict_card) {
+      if (!response?.verdict_card) {
         setErrorText(t(m.juryErrorMissingCard));
         return;
       }

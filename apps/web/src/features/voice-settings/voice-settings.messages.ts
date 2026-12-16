@@ -28,6 +28,7 @@ export const voiceSettingsMessages = defineMessages("voiceSettings", {
   openVoiceSettings: "More voice settings",
   runtimeError: "Runtime error",
 
+  fallbackUnknown: "Running on CPU.",
   fallbackInsufficientVram:
     "Running on CPU because available GPU memory (VRAM) is not enough for this speech model.",
   fallbackInsufficientUnifiedMemory:

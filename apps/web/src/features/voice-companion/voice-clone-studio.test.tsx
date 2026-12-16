@@ -97,7 +97,11 @@ describe("VoiceCloneStudio", () => {
       name: "Save voice profile",
     });
     expect(saveButton).toBeEnabled();
-    fireEvent.click(saveButton);
+    act(() => {
+      saveButton.click();
+      saveButton.click();
+    });
+    expect(onRegisterVoice).toHaveBeenCalledTimes(1);
 
     await waitFor(() => {
       expect(onRegisterVoice).toHaveBeenCalledWith(
@@ -184,7 +188,11 @@ describe("VoiceCloneStudio", () => {
     expect(screen.getByText("Delete voice profile?")).toBeInTheDocument();
     const confirmButton = screen.getByRole("button", { name: "Delete voice" });
     expect(confirmButton.getAttribute("data-voice-risk")).toBe("never");
-    fireEvent.click(confirmButton);
+    act(() => {
+      confirmButton.click();
+      confirmButton.click();
+    });
+    expect(onDeleteVoice).toHaveBeenCalledTimes(1);
 
     await waitFor(() => {
       expect(onDeleteVoice).toHaveBeenCalledWith("vp_alex_01");
@@ -269,6 +277,50 @@ describe("VoiceCloneStudio", () => {
       expect(trackStop).toHaveBeenCalledTimes(1);
     });
     expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("skips invalid profiles and reports invalid WAV uploads in Chinese", async () => {
+    await setLanguage("zh-CN");
+    render(
+      <VoiceCloneStudio
+        assignments={existingAssignments}
+        onAssignRole={vi.fn()}
+        onDeleteVoice={vi.fn()}
+        onRegisterVoice={vi.fn()}
+        profiles={[null as never, false as never, ...existingProfiles]}
+      />,
+    );
+    expect(screen.getByRole("listitem")).toHaveTextContent("Alex Studio");
+    const input = screen.getByTestId("voice-clone-wav-input");
+    fireEvent.change(input, {
+      target: {
+        files: [
+          { name: "bad.wav", arrayBuffer: async () => new ArrayBuffer(0) },
+        ],
+      },
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      zhCN.voiceCompanion.wavInvalid,
+    );
+    const unreadable = {
+      name: "lost.wav",
+      arrayBuffer: vi.fn().mockRejectedValue(new Error()),
+    };
+    fireEvent.change(input, { target: { files: [unreadable] } });
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        zhCN.voiceCompanion.wavValidationFailed,
+      ),
+    );
+    fireEvent.change(input, { target: { files: [createTestWavFile(2)] } });
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        zhCN.voiceCompanion.wavDuration
+          .replace("{min}", "5")
+          .replace("{max}", "30")
+          .replace("{duration}", "2.0"),
+      ),
+    );
   });
 
   it("localizes studio strings cleanly in zh-CN without hardcoded English", async () => {

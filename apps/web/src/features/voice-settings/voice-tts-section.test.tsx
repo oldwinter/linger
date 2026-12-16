@@ -331,6 +331,21 @@ async function findTtsRow(
 }
 
 describe("VoiceTtsSection inside VoiceSettingsPage", () => {
+  it.each(
+    [
+      [null as never, false as never, kokoroModel()],
+      [kokoroModel({ voices: [null as never, false as never] })],
+    ].map((models) => ({ models })),
+  )("ignores invalid model or voice rows %#", async ({ models }) => {
+    renderPage(setupTtsFixture({ view: { models } }));
+    const section = await screen.findByRole("region", {
+      name: "Text to speech",
+    });
+    const row = await findTtsRow(section, "kokoro-v1.0-int8");
+    expect(within(row).getByText("In use")).toBeVisible();
+    expect(section.querySelectorAll("[data-tts-model]")).toHaveLength(1);
+  });
+
   it("lists local TTS models with MOSS first and omits System speech", async () => {
     const fixture = setupTtsFixture({
       view: {
@@ -562,11 +577,13 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     ).toBeInTheDocument();
 
     // Download MOSS starts directly without a pre-download license modal
-    fireEvent.click(
-      within(modal).getByRole("button", {
-        name: "Download Standard",
-      }),
-    );
+    const download = within(modal).getByRole("button", {
+      name: "Download Standard",
+    });
+    act(() => {
+      download.click();
+      download.click();
+    });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await waitFor(() =>
       expect(fixture.actions).toContainEqual({
@@ -575,6 +592,8 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
         model_id: "moss-tts-nano-100m",
       }),
     );
+
+    expect(fixture.actions).toHaveLength(1);
 
     // After 202 Accepted (before the Computer reports state: "downloading"),
     // the row must hold its Downloading state without flashing back to Download.

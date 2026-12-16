@@ -137,7 +137,9 @@ export function useDeleteVoiceMutation(
           profiles: (Array.isArray(previous?.profiles)
             ? previous.profiles
             : []
-          ).filter((item) => item.id !== result.id),
+          ).filter(
+            (item) => typeof item?.id === "string" && item.id !== result.id,
+          ),
           assignments: result.assignments,
         }),
       );
@@ -242,7 +244,7 @@ export function usePinCoachCardMutation(
         (previous) => {
           if (!previous) return previous;
           const previousCards = Array.isArray(previous.cards)
-            ? previous.cards
+            ? previous.cards.filter((card) => typeof card?.id === "string")
             : [];
           const cards = previousCards.map((card) =>
             card.id === result.card.id ? result.card : card,

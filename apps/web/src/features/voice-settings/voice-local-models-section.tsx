@@ -32,6 +32,7 @@ import {
   useVoiceModelActionState,
   voiceModelRowKey,
 } from "./use-voice-model-action-state";
+import { voiceInventoryItems } from "./voice-inventory";
 import {
   ModelChoiceRow,
   ModelDownloadingDetail,
@@ -190,7 +191,7 @@ export function VoiceLocalModelsSection({
   });
 
   const view = speechQuery.data;
-  const viewModels = Array.isArray(view?.models) ? view.models : [];
+  const viewModels = voiceInventoryItems(view?.models);
   const selectedModel = resolveSelectedSpeechModel(
     view?.available ? viewModels : [],
     settings.local_model_id,
@@ -322,6 +323,7 @@ export function VoiceLocalModelsSection({
           targetComputerId,
           request.model_id,
           context?.seq,
+          request.action,
         );
       }
       if (targetComputerId) {
@@ -425,6 +427,7 @@ export function VoiceLocalModelsSection({
     targetComputerId: string,
     model: TeamHubLocalSpeechModel,
   ) {
+    if (!actionState.tryStartDownload(targetComputerId, model.id)) return;
     actionMutation.mutate({
       computerId: targetComputerId,
       request: {

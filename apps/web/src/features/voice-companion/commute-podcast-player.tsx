@@ -94,16 +94,14 @@ function findChapterForPositionMs(
   chapters: readonly BriefingChapterManifest[],
   positionMs: number,
 ): BriefingChapterManifest | null {
-  if (chapters.length === 0) return null;
   const clamped = Math.max(0, positionMs);
-  for (let index = 0; index < chapters.length; index += 1) {
-    const chapter = chapters[index]!;
-    const isLast = index === chapters.length - 1;
-    if (clamped >= chapter.startMs && (clamped < chapter.endMs || isLast)) {
-      return chapter;
-    }
-  }
-  return chapters[chapters.length - 1] ?? null;
+  return (
+    chapters.find(
+      (chapter) => clamped >= chapter.startMs && clamped < chapter.endMs,
+    ) ??
+    chapters.at(-1) ??
+    null
+  );
 }
 
 function isAutoplayBlockedError(error: unknown): boolean {
@@ -240,12 +238,16 @@ export function CommutePodcastPlayer({
   const playback = session?.playback ?? null;
   const isPlaying = playback?.kind === "playing";
   const isHandedOff = playback?.kind === "handed_off";
-  const activeChapter =
-    manifest && playback
-      ? (manifest.chapters[playback.chapterIndex] ??
-        manifest.chapters[0] ??
-        null)
-      : null;
+  const chapters: readonly BriefingChapterManifest[] = Array.isArray(
+    manifest?.chapters,
+  )
+    ? manifest.chapters.filter((chapter) => Number.isInteger(chapter?.index))
+    : [];
+  const activeChapter = playback
+    ? (chapters.find((chapter) => chapter.index === playback.chapterIndex) ??
+      chapters[0] ??
+      null)
+    : null;
 
   const activeReceipt = controlledReceipt ?? localReceipt;
   const chapterKey =
@@ -930,11 +932,7 @@ export function CommutePodcastPlayer({
         }}
         onEnded={() => {
           pendingChapterSeekRef.current = null;
-          if (
-            manifest &&
-            activeChapter &&
-            activeChapter.index + 1 < manifest.chapters.length
-          ) {
+          if (activeChapter && activeChapter !== chapters.at(-1)) {
             void sendCommand({ action: "next_chapter" });
           }
         }}
@@ -1178,7 +1176,7 @@ export function CommutePodcastPlayer({
                 onChange={(event) => {
                   const nextMs = Number(event.target.value);
                   const targetChapter = findChapterForPositionMs(
-                    manifest.chapters,
+                    chapters,
                     nextMs,
                   );
                   if (targetChapter) {
@@ -1252,7 +1250,7 @@ export function CommutePodcastPlayer({
 
               {/* Chapter jump chips */}
               <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {manifest.chapters.map((chapter) => {
+                {chapters.map((chapter) => {
                   const active = chapter.index === playback.chapterIndex;
                   return (
                     <button
@@ -1641,12 +1639,12 @@ export function CommutePodcastPlayer({
                 {t(m.scriptHeading)}
               </h3>
               <span className="text-xs tabular-nums text-app-muted">
-                {t(m.chapterCount, { count: String(manifest.chapters.length) })}
+                {t(m.chapterCount, { count: String(chapters.length) })}
               </span>
             </div>
 
             <ol className="mt-3 flex flex-col gap-2">
-              {manifest.chapters.map((chapter) => {
+              {chapters.map((chapter) => {
                 const active = chapter.index === playback.chapterIndex;
                 return (
                   <li key={chapter.chapterId}>

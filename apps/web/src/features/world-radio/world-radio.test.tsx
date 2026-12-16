@@ -713,9 +713,13 @@ describe("World Radio Phases 1-3", () => {
       </MemoryRouter>,
     );
     expect(screen.getByTestId("world-radio-popover")).toBeVisible();
-    act(() => {
-      setWorldRadioPopoverOpen(false);
-    });
+    const tuner = screen.getByRole("textbox", { name: "Tune" });
+    tuner.focus();
+    fireEvent.keyDown(tuner, { key: "Escape", isComposing: true });
+    expect(tuner).toHaveFocus();
+    fireEvent.keyDown(tuner, { key: "Escape", keyCode: 229 });
+    expect(tuner).toHaveFocus();
+    fireEvent.keyDown(tuner, { key: "Escape" });
     expect(screen.queryByTestId("world-radio-popover")).toBeNull();
 
     // Roam works cleanly

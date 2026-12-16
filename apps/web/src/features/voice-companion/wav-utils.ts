@@ -1,4 +1,7 @@
+import type { Translate } from "@/i18n/language";
+
 import type { VoiceClipQualityMetrics, VoiceQualityWarning } from "./types";
+import { voiceCompanionStrings as m } from "./voice-companion.messages";
 
 export const MIN_CLIP_DURATION_SEC = 5;
 export const MAX_CLIP_DURATION_SEC = 30;
@@ -38,18 +41,19 @@ function percentile(sorted: readonly number[], ratio: number): number {
  */
 export function inspectLocalWavBytes(
   bytes: Uint8Array,
+  t: Translate,
 ): LocalWavInspectionResult {
   if (bytes.byteLength < 44) {
     return {
       valid: false,
-      errorMessage: "Select a valid PCM WAV audio file.",
+      errorMessage: t(m.wavInvalid),
     };
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (readAscii(view, 0, 4) !== "RIFF" || readAscii(view, 8, 4) !== "WAVE") {
     return {
       valid: false,
-      errorMessage: "Unsupported audio file: expected a RIFF/WAVE WAV clip.",
+      errorMessage: t(m.wavUnsupported),
     };
   }
 
@@ -69,7 +73,7 @@ export function inspectLocalWavBytes(
     if (payloadEnd > bytes.byteLength) {
       return {
         valid: false,
-        errorMessage: "WAV file appears truncated or corrupted.",
+        errorMessage: t(m.wavTruncated),
       };
     }
     if (chunkId === "fmt " && chunkSize >= 16) {
@@ -95,7 +99,7 @@ export function inspectLocalWavBytes(
   ) {
     return {
       valid: false,
-      errorMessage: "WAV file is missing required format or audio data chunks.",
+      errorMessage: t(m.wavMissingData),
     };
   }
 
@@ -105,8 +109,7 @@ export function inspectLocalWavBytes(
   if (!supportedPcm || channels < 1 || channels > 2 || sampleRateHz < 8_000) {
     return {
       valid: false,
-      errorMessage:
-        "Use mono or stereo 16-bit PCM (or 32-bit float) WAV at 8 kHz or higher.",
+      errorMessage: t(m.wavFormat),
     };
   }
 
@@ -116,7 +119,7 @@ export function inspectLocalWavBytes(
   if (totalFrames <= 0) {
     return {
       valid: false,
-      errorMessage: "WAV audio clip contains no samples.",
+      errorMessage: t(m.wavNoSamples),
     };
   }
 
@@ -127,7 +130,11 @@ export function inspectLocalWavBytes(
   ) {
     return {
       valid: false,
-      errorMessage: `Clip must be between ${MIN_CLIP_DURATION_SEC}s and ${MAX_CLIP_DURATION_SEC}s (detected ${durationSec.toFixed(1)}s).`,
+      errorMessage: t(m.wavDuration, {
+        min: MIN_CLIP_DURATION_SEC,
+        max: MAX_CLIP_DURATION_SEC,
+        duration: durationSec.toFixed(1),
+      }),
     };
   }
 
@@ -161,13 +168,13 @@ export function inspectLocalWavBytes(
   if (rmsDbfs < -50) {
     return {
       valid: false,
-      errorMessage: "Clip is too quiet; record closer to your microphone.",
+      errorMessage: t(m.wavQuiet),
     };
   }
   if (clippingRatio > 0.05) {
     return {
       valid: false,
-      errorMessage: "Clip is heavily distorted; lower microphone gain.",
+      errorMessage: t(m.wavDistorted),
     };
   }
 
