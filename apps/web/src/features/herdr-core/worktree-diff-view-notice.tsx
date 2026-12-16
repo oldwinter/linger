@@ -20,7 +20,7 @@ export function WorktreeDiffNotice({
   const [title, body] = notices[reason];
   return (
     <div
-      className="@container flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-border bg-muted/25 px-4 py-8 text-center"
+      className="flex flex-1 flex-col items-center justify-center gap-1.5 rounded-lg border border-border bg-muted/20 px-4 py-8 text-center"
       data-testid={
         reason === "remote" ? "worktree-diff-remote-unsupported" : undefined
       }
