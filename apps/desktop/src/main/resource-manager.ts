@@ -1213,9 +1213,9 @@ export class ResourceManagerBridge {
         // Pre-restart baseline remained unknown after bounded retries: never
         // equate unknown to stopped; require credible new-process proof tied to
         // this restart execution alongside valid positive PID and instance ID.
+        const launchedPid = restartProof?.launchedPid ?? restartProof?.pid;
         const proofByPid =
-          isValidPositivePid(restartProof?.pid) &&
-          probe.pid === restartProof.pid;
+          isValidPositivePid(launchedPid) && probe.pid === launchedPid;
         const proofBootToken =
           typeof restartProof?.bootToken === "string"
             ? restartProof.bootToken.trim()

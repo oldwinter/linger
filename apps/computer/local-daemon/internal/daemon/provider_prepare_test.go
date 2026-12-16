@@ -637,7 +637,7 @@ func TestProviderPrepareColdStartHostMemoryPressureBlocksPrewarm(t *testing.T) {
 	backend := &providerPrepareBackend{}
 	d, stream := providerPrepareFixture(t, backend)
 	d.sampleHostMemory = func() hosttelemetry.HostMemorySnapshot {
-		return hosttelemetry.HostMemorySnapshot{HasPressure: true, Pressure: "critical"}
+		return hosttelemetry.HostMemorySnapshot{HasPressure: true, NativePressure: true, Pressure: "critical"}
 	}
 
 	if got := d.CurrentHostMemoryPressure(); got != "critical" {
@@ -662,7 +662,7 @@ func TestHeartbeatHostMemoryPressureSpikeCancelsInFlightProviderPrepare(t *testi
 	var currentPressure atomic.Value
 	currentPressure.Store("normal")
 	d.sampleHostMemory = func() hosttelemetry.HostMemorySnapshot {
-		return hosttelemetry.HostMemorySnapshot{HasPressure: true, Pressure: currentPressure.Load().(string)}
+		return hosttelemetry.HostMemorySnapshot{HasPressure: true, NativePressure: true, Pressure: currentPressure.Load().(string)}
 	}
 
 	hbCtx, cancelHB := context.WithCancel(t.Context())

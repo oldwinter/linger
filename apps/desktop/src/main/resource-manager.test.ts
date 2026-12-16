@@ -1432,7 +1432,7 @@ describe("ResourceManagerBridge", () => {
       });
       expect(retryBaselineCalls).toBe(3);
 
-      // Case E: Pre-restart persistently unknown, but post-restart carries startedAtMs strictly after restartStartedAtMs -> succeeds!
+      // Case E: Pre-restart persistently unknown, but post-restart carries real OS processStartedAtMs strictly after restartStartedAtMs -> succeeds!
       let startedProofCalls = 0;
       const futureServiceStartedAtMs = Date.now() + 60_000;
       await executeRestartCoreService("teamhub", localServer, {
@@ -1449,7 +1449,7 @@ describe("ResourceManagerBridge", () => {
           return {
             running: true,
             pid: 9004,
-            startedAtMs: futureServiceStartedAtMs,
+            processStartedAtMs: futureServiceStartedAtMs,
           };
         },
       });
@@ -1461,7 +1461,7 @@ describe("ResourceManagerBridge", () => {
         hasLocalInstance: () => localServer.hasLocalInstance(),
         suspendRecovery: (reason: string) =>
           localServer.suspendRecovery(reason),
-        switchRelease: vi.fn(async () => ({ pid: 9005 })),
+        switchRelease: vi.fn(async () => ({ launchedPid: 9005 })),
       };
       await executeRestartCoreService("node-services", hostWithPidProof, {
         healthTimeoutMs: 1_000,

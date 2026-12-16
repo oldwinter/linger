@@ -38,7 +38,7 @@ func newTestDaemon(t testing.TB, options Options) (*Daemon, error) {
 	// Keep unit tests deterministic regardless of host RAM/swap load unless a test injects a sampler.
 	if daemon.sampleHostMemory == nil {
 		daemon.sampleHostMemory = func() hosttelemetry.HostMemorySnapshot {
-			return hosttelemetry.HostMemorySnapshot{HasPressure: true, Pressure: "normal"}
+			return hosttelemetry.HostMemorySnapshot{HasPressure: true, NativePressure: true, Pressure: "normal"}
 		}
 	}
 	// Starts carry an execution Context, so they run on dispatch workers; hold

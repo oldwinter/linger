@@ -397,23 +397,29 @@ func (s *Service) verifyTrackedOrphanAlive(entry trackedOrphan) bool {
 	return true
 }
 
+type processTokenIdentity struct {
+	pid        int
+	startToken string
+}
+
 type attributedProcess struct {
-	raw             rawOSProcess
-	category        string
-	role            string
-	tier            int
-	ownershipSource colproc.OwnershipSource
-	operationID     string
-	agentID         string
-	workitemID      string
-	runtimeType     string
-	isOrphan        bool
-	isForeignDaemon bool
-	isResident      bool
-	settlingGrace   bool
-	canKill         bool
-	killScope       string
-	ancestorPIDs    []int
+	raw                rawOSProcess
+	category           string
+	role               string
+	tier               int
+	ownershipSource    colproc.OwnershipSource
+	operationID        string
+	agentID            string
+	workitemID         string
+	runtimeType        string
+	isOrphan           bool
+	isForeignDaemon    bool
+	isResident         bool
+	settlingGrace      bool
+	canKill            bool
+	killScope          string
+	ancestorPIDs       []int
+	ancestorIdentities []processTokenIdentity
 }
 
 // Snapshot performs an on-demand 4-tier LingerX process attribution pass.
@@ -669,13 +675,48 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 	}
 	resIdx := buildLiveResidentIndex(s.collectLiveResidents())
 
-	trackedByPID := make(map[int]colproc.TrackedLineageEntry)
+	trackedByIdentity := make(map[processTokenIdentity][]colproc.TrackedLineageEntry)
 	if s.deps.TrackedLineageEntries != nil {
 		for _, entry := range s.deps.TrackedLineageEntries() {
 			if entry.PID > 1 && entry.StartToken != "" {
-				trackedByPID[entry.PID] = entry
+				key := processTokenIdentity{pid: entry.PID, startToken: entry.StartToken}
+				trackedByIdentity[key] = append(trackedByIdentity[key], entry)
 			}
 		}
+	}
+	selectPreferredTrackedEntry := func(pid int, startToken string) (colproc.TrackedLineageEntry, bool) {
+		if startToken == "" {
+			return colproc.TrackedLineageEntry{}, false
+		}
+		entries := trackedByIdentity[processTokenIdentity{pid: pid, startToken: startToken}]
+		if len(entries) == 0 {
+			return colproc.TrackedLineageEntry{}, false
+		}
+		best := entries[0]
+		bestRank := -1
+		for _, entry := range entries {
+			var rank int
+			isForeign := entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance != currentInstance
+			switch {
+			case entry.DaemonPID <= 1:
+				rank = 4
+			case isForeign && entry.DaemonPID != selfPID && s.isForeignDaemonAlive(entry.DaemonPID, byPID):
+				rank = 4
+			case !isForeign && entry.DaemonPID != selfPID && s.isForeignDaemonAlive(entry.DaemonPID, byPID):
+				rank = 4
+			case entry.OperationID != "" && activeOps[entry.OperationID].OperationID != "":
+				rank = 3
+			case entry.OperationID != "" && s.deps.IsRecentlyFinishedOp != nil && s.deps.IsRecentlyFinishedOp(entry.OperationID, now, orphanSettlementGrace):
+				rank = 2
+			default:
+				rank = 1
+			}
+			if rank > bestRank {
+				best = entry
+				bestRank = rank
+			}
+		}
+		return best, true
 	}
 
 	taskWorkspacesRoot := ""
@@ -886,6 +927,45 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			continue
 		}
 
+		// Protect a process whose verified (PID, StartToken) is actively tracked
+		// under another live or settling operation in the lineage registry, even
+		// if its launch-time LINGERX_OP_ID still names an ended operation.
+		if trackedEntry, okTracked := selectPreferredTrackedEntry(p.PID, p.StartToken); okTracked && trackedEntry.OperationID != "" && trackedEntry.OperationID != opID {
+			if activeOp, isActive := activeOps[trackedEntry.OperationID]; isActive {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryActiveTasks,
+					role:            classifyProcessRole(p, CategoryActiveTasks),
+					tier:            1,
+					ownershipSource: colproc.OwnershipNativeLease,
+					operationID:     trackedEntry.OperationID,
+					agentID:         activeOp.AgentID,
+					workitemID:      workitemID,
+					runtimeType:     activeOp.RuntimeType,
+					isOrphan:        false,
+					canKill:         false,
+					killScope:       KillScopeOperation,
+				}
+				continue
+			}
+			if s.deps.IsRecentlyFinishedOp != nil && s.deps.IsRecentlyFinishedOp(trackedEntry.OperationID, now, orphanSettlementGrace) {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryActiveTasks,
+					role:            classifyProcessRole(p, CategoryActiveTasks),
+					tier:            1,
+					ownershipSource: colproc.OwnershipNativeLease,
+					operationID:     trackedEntry.OperationID,
+					workitemID:      workitemID,
+					isOrphan:        false,
+					settlingGrace:   true,
+					canKill:         false,
+					killScope:       KillScopeNone,
+				}
+				continue
+			}
+		}
+
 		ap := &attributedProcess{
 			raw:             p,
 			tier:            1,
@@ -946,8 +1026,8 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 		if _, already := attributed[p.PID]; already {
 			continue
 		}
-		entry, ok := trackedByPID[p.PID]
-		if !ok || p.StartToken == "" || entry.StartToken != p.StartToken {
+		entry, ok := selectPreferredTrackedEntry(p.PID, p.StartToken)
+		if !ok {
 			continue
 		}
 		workitemID := colproc.ExtractWorkitemID(p.CWD, envVal(p, "PWD"))
@@ -1136,8 +1216,21 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 	// 1. Display-only hints can NEVER be killable or orphans.
 	// 2. Live resident subtrees (parked or active) can NEVER be tree-killed or
 	//    reaped as orphans (eviction goes strictly through residentTable locking).
+	// 3. Descendants of active or settling operations can NEVER be tree-killed
+	//    or reaped as orphans even when their own env is stripped or stale.
 	for pid, ap := range attributed {
 		ap.ancestorPIDs = collectAncestorSlice(pid, byPID)
+		if len(ap.ancestorPIDs) > 0 {
+			ids := make([]processTokenIdentity, 0, len(ap.ancestorPIDs))
+			for _, ancPID := range ap.ancestorPIDs {
+				if ancRaw, okAnc := byPID[ancPID]; okAnc {
+					ids = append(ids, processTokenIdentity{pid: ancPID, startToken: ancRaw.StartToken})
+				} else {
+					ids = append(ids, processTokenIdentity{pid: ancPID})
+				}
+			}
+			ap.ancestorIdentities = ids
+		}
 		if !colproc.IsKillableOwnership(ap.ownershipSource) {
 			ap.canKill = false
 			ap.killScope = KillScopeNone
@@ -1149,6 +1242,31 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			ap.isOrphan = false
 			if ap.killScope != KillScopeOperation {
 				ap.killScope = KillScopeNone
+			}
+		}
+		for _, ancPID := range ap.ancestorPIDs {
+			ancAP, okAnc := attributed[ancPID]
+			if !okAnc {
+				continue
+			}
+			if ancAP.operationID != "" {
+				if _, isActive := activeOps[ancAP.operationID]; isActive {
+					ap.canKill = false
+					ap.isOrphan = false
+					if ap.killScope != KillScopeOperation {
+						ap.killScope = KillScopeNone
+					}
+					break
+				}
+			}
+			if ancAP.settlingGrace {
+				ap.canKill = false
+				ap.isOrphan = false
+				ap.settlingGrace = true
+				if ap.killScope != KillScopeOperation {
+					ap.killScope = KillScopeNone
+				}
+				break
 			}
 		}
 	}

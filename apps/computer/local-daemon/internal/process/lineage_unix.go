@@ -171,10 +171,10 @@ func hasOtherActiveRegistryOp(
 	activeOps map[string]bool,
 	regIndex map[lineageTargetKey][]TrackedLineageEntry,
 ) bool {
-	if len(activeOps) == 0 || startToken == "" || len(regIndex) == 0 {
+	if len(activeOps) == 0 {
 		return false
 	}
-	for _, entry := range regIndex[lineageTargetKey{pid: pid, startToken: startToken}] {
+	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
 		if entry.OperationID != "" && entry.OperationID != targetOpID && activeOps[entry.OperationID] {
 			return true
 		}

@@ -1,4 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -8,6 +9,7 @@ import { inspectNativeProcess } from "@linger/local-installation/native-process"
 import { LOCAL_INSTANCE } from "./modules.js";
 
 export interface RestartCoreServiceProof {
+  readonly launchedPid?: number;
   readonly pid?: number;
   readonly instanceId?: string;
   readonly startedAtMs?: number;
@@ -16,9 +18,10 @@ export interface RestartCoreServiceProof {
 
 export interface CoreServiceInspectionResult {
   readonly running: boolean;
+  readonly state?: "running" | "stopped" | "unknown";
+  readonly reason?: string;
   readonly pid?: number;
-  readonly startedAtMs?: number;
-  readonly bootToken?: string;
+  readonly processStartedAtMs?: number;
 }
 
 export interface RestartCoreServiceOptions {
@@ -30,6 +33,12 @@ export interface RestartCoreServiceOptions {
   readonly targetRelease?: string;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
+  readonly readRecordFile?: (filePath: string) => Promise<string>;
+  readonly inspectNative?: typeof inspectNativeProcess;
+  readonly readProcessStartTimeMs?: (
+    pid: number,
+  ) => Promise<number | undefined>;
+  readonly isPidConfirmedGone?: (pid: number) => boolean;
   readonly inspectService?: (
     root: string,
     service: "teamhub" | "node-services",
@@ -54,6 +63,7 @@ export interface RestartCoreServiceHost {
 
 const VALID_RELEASE_VERSION = /^[A-Za-z0-9._+-]{1,64}$/;
 const DEFAULT_PRE_PROBE_ATTEMPTS = 3;
+const LINUX_USER_HZ = 100;
 
 export function isValidPositivePid(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -111,39 +121,284 @@ type CoreServiceInspectState =
   | {
       readonly state: "running";
       readonly pid: number;
-      readonly startedAtMs?: number;
-      readonly bootToken?: string;
+      readonly processStartedAtMs?: number;
     }
   | { readonly state: "stopped" }
   | { readonly state: "unknown"; readonly reason: string };
 
+function defaultIsPidConfirmedGone(pid: number): boolean {
+  if (!isValidPositivePid(pid)) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
+  }
+}
+
+async function readLinuxProcessStartTimeMs(
+  pid: number,
+): Promise<number | undefined> {
+  try {
+    const [statRaw, procStatRaw] = await Promise.all([
+      readFile(`/proc/${String(pid)}/stat`, "utf8"),
+      readFile("/proc/stat", "utf8"),
+    ]);
+    const closeParen = statRaw.lastIndexOf(")");
+    if (closeParen < 0) return undefined;
+    const fields = statRaw.slice(closeParen + 2).split(" ");
+    const startTicksRaw = fields[19];
+    if (!startTicksRaw || !/^\d+$/.test(startTicksRaw)) return undefined;
+    const btimeMatch = /^btime\s+(\d+)$/m.exec(procStatRaw);
+    if (!btimeMatch?.[1]) return undefined;
+    const btimeSec = Number(btimeMatch[1]);
+    const startTicks = Number(startTicksRaw);
+    if (!Number.isFinite(btimeSec) || !Number.isFinite(startTicks)) {
+      return undefined;
+    }
+    const ms =
+      btimeSec * 1_000 + Math.floor((startTicks / LINUX_USER_HZ) * 1_000);
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readPosixPsProcessStartTimeMs(
+  pid: number,
+): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    execFile(
+      "/bin/ps",
+      ["-o", "lstart=", "-p", String(pid)],
+      {
+        env: { ...process.env, LC_ALL: "C", LANG: "C" },
+        timeout: 2_000,
+        windowsHide: true,
+      },
+      (err, stdout) => {
+        if (err) {
+          resolve(undefined);
+          return;
+        }
+        const trimmed = stdout.trim();
+        if (!trimmed) {
+          resolve(undefined);
+          return;
+        }
+        const parsedMs = Date.parse(trimmed);
+        resolve(
+          Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : undefined,
+        );
+      },
+    );
+  });
+}
+
+/**
+ * Queries the real OS-level start timestamp (epoch ms) for `pid`.
+ * Never uses any record file's `stat().mtimeMs`.
+ */
+export async function defaultReadOsProcessStartTimeMs(
+  pid: number,
+): Promise<number | undefined> {
+  if (!isValidPositivePid(pid) || process.platform === "win32") {
+    return undefined;
+  }
+  if (process.platform === "linux") {
+    const fromProc = await readLinuxProcessStartTimeMs(pid);
+    if (fromProc !== undefined) {
+      return fromProc;
+    }
+  }
+  return readPosixPsProcessStartTimeMs(pid);
+}
+
+async function hasLivePortConflict(
+  readyPort: number | undefined,
+  fetchImpl: typeof fetch,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (
+    typeof readyPort !== "number" ||
+    !Number.isSafeInteger(readyPort) ||
+    readyPort <= 0
+  ) {
+    return false;
+  }
+  const probeController = new AbortController();
+  const onAbort = () => probeController.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const probeTimer = setTimeout(() => probeController.abort(), 500);
+  try {
+    await fetchImpl(`http://127.0.0.1:${String(readyPort)}/readyz`, {
+      signal: probeController.signal,
+    });
+    // Any HTTP response proves a live listener is still serving on readyPort.
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(probeTimer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+interface DefaultInspectDeps {
+  readonly readRecordFile: (filePath: string) => Promise<string>;
+  readonly inspectNative: typeof inspectNativeProcess;
+  readonly readProcessStartTimeMs: (pid: number) => Promise<number | undefined>;
+  readonly isPidConfirmedGone: (pid: number) => boolean;
+  readonly fetchImpl: typeof fetch;
+  readonly signal?: AbortSignal;
+}
+
 async function defaultInspectCoreService(
   instanceRoot: string,
   serviceId: "teamhub" | "node-services",
+  readyPort: number | undefined,
+  deps: DefaultInspectDeps,
 ): Promise<CoreServiceInspectionResult> {
-  const inspected = await inspectNativeProcess(instanceRoot, serviceId);
-  if (!inspected.running || !isValidPositivePid(inspected.pid)) {
-    return inspected;
-  }
-  let startedAtMs: number | undefined;
+  const recordPath = path.join(
+    instanceRoot,
+    "native",
+    "processes",
+    `${serviceId}.json`,
+  );
+
+  let rawRecord: string;
   try {
-    const recordPath = path.join(
-      instanceRoot,
-      "native",
-      "processes",
-      `${serviceId}.json`,
-    );
-    const info = await stat(recordPath);
-    if (Number.isFinite(info.mtimeMs) && info.mtimeMs > 0) {
-      startedAtMs = info.mtimeMs;
+    rawRecord = await deps.readRecordFile(recordPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      // Only classify as stopped when the record file is explicitly ENOENT AND
+      // no live listener is occupying the service port.
+      if (await hasLivePortConflict(readyPort, deps.fetchImpl, deps.signal)) {
+        return {
+          running: false,
+          state: "unknown",
+          reason:
+            "service record missing (ENOENT) while service port is still responding",
+        };
+      }
+      return { running: false, state: "stopped" };
     }
+    return {
+      running: false,
+      state: "unknown",
+      reason:
+        err instanceof Error
+          ? `service record read failed: ${err.message}`
+          : "service record read failed",
+    };
+  }
+
+  if (rawRecord.trim().length === 0) {
+    return {
+      running: false,
+      state: "unknown",
+      reason: "service record file is empty",
+    };
+  }
+
+  let parsedRecord: Record<string, unknown>;
+  try {
+    const value: unknown = JSON.parse(rawRecord);
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return {
+        running: false,
+        state: "unknown",
+        reason: "service record JSON is not an object",
+      };
+    }
+    parsedRecord = value as Record<string, unknown>;
   } catch {
-    // Lease record mtime unavailable; proceed without startedAtMs proof.
+    return {
+      running: false,
+      state: "unknown",
+      reason: "service record JSON is corrupted",
+    };
+  }
+
+  const recordPid = parsedRecord.pid;
+  if (
+    parsedRecord.schemaVersion !== 1 ||
+    parsedRecord.name !== serviceId ||
+    !isValidPositivePid(recordPid) ||
+    recordPid < 2 ||
+    typeof parsedRecord.birth !== "string" ||
+    parsedRecord.birth.trim().length === 0
+  ) {
+    return {
+      running: false,
+      state: "unknown",
+      reason: "service record contains invalid fields",
+    };
+  }
+
+  let inspected: { readonly running: boolean; readonly pid?: number };
+  try {
+    inspected = await deps.inspectNative(instanceRoot, serviceId);
+  } catch (err) {
+    return {
+      running: false,
+      state: "unknown",
+      reason:
+        err instanceof Error
+          ? `native process inspection failed: ${err.message}`
+          : "native process inspection failed",
+    };
+  }
+
+  if (!inspected || typeof inspected.running !== "boolean") {
+    return {
+      running: false,
+      state: "unknown",
+      reason: "native process inspection returned invalid status",
+    };
+  }
+
+  if (inspected.running) {
+    if (!isValidPositivePid(inspected.pid)) {
+      return {
+        running: false,
+        state: "unknown",
+        reason: "service reported running without a valid positive PID",
+      };
+    }
+    const processStartedAtMs = await deps
+      .readProcessStartTimeMs(inspected.pid)
+      .catch(() => undefined);
+    return {
+      running: true,
+      state: "running",
+      pid: inspected.pid,
+      ...(typeof processStartedAtMs === "number" &&
+      Number.isFinite(processStartedAtMs) &&
+      processStartedAtMs > 0
+        ? { processStartedAtMs }
+        : {}),
+    };
+  }
+
+  // Record file exists on disk with a valid PID, yet inspectNative reported
+  // running=false (e.g. a transient ps/proc read failure inside
+  // inspectNativeProcess). Never treat as stopped unless the recorded PID is
+  // positively confirmed gone (ESRCH) AND no live listener occupies readyPort.
+  if (
+    deps.isPidConfirmedGone(recordPid) &&
+    !(await hasLivePortConflict(readyPort, deps.fetchImpl, deps.signal))
+  ) {
+    return { running: false, state: "stopped" };
   }
   return {
-    running: inspected.running,
-    pid: inspected.pid,
-    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+    running: false,
+    state: "unknown",
+    reason:
+      "existing service record could not be confirmed stopped while process or port remained active",
   };
 }
 
@@ -151,6 +406,7 @@ async function inspectCoreServiceState(
   inspectService: NonNullable<RestartCoreServiceOptions["inspectService"]>,
   instanceRoot: string,
   serviceId: "teamhub" | "node-services",
+  readProcessStartTimeMs?: (pid: number) => Promise<number | undefined>,
 ): Promise<CoreServiceInspectState> {
   try {
     const inspected = await inspectService(instanceRoot, serviceId);
@@ -160,26 +416,51 @@ async function inspectCoreServiceState(
         reason: "service inspection returned invalid status",
       };
     }
+    if (inspected.state === "unknown") {
+      return {
+        state: "unknown",
+        reason: inspected.reason ?? "service inspection returned unknown",
+      };
+    }
     if (!inspected.running) {
+      if (inspected.state === "stopped") {
+        return { state: "stopped" };
+      }
+      // If a custom inspector returned running=false alongside an existing PID
+      // without explicitly proving stopped, treat as unknown rather than cold start.
+      if (inspected.pid !== undefined) {
+        return {
+          state: "unknown",
+          reason:
+            inspected.reason ??
+            "service record exists with PID but stopped state was not confirmed",
+        };
+      }
       return { state: "stopped" };
     }
     if (isValidPositivePid(inspected.pid)) {
-      const startedAtMs =
-        typeof inspected.startedAtMs === "number" &&
-        Number.isFinite(inspected.startedAtMs) &&
-        inspected.startedAtMs > 0
-          ? inspected.startedAtMs
+      let processStartedAtMs =
+        typeof inspected.processStartedAtMs === "number" &&
+        Number.isFinite(inspected.processStartedAtMs) &&
+        inspected.processStartedAtMs > 0
+          ? inspected.processStartedAtMs
           : undefined;
-      const bootToken =
-        typeof inspected.bootToken === "string" &&
-        inspected.bootToken.trim().length > 0
-          ? inspected.bootToken.trim()
-          : undefined;
+      if (processStartedAtMs === undefined && readProcessStartTimeMs) {
+        const measured = await readProcessStartTimeMs(inspected.pid).catch(
+          () => undefined,
+        );
+        if (
+          typeof measured === "number" &&
+          Number.isFinite(measured) &&
+          measured > 0
+        ) {
+          processStartedAtMs = measured;
+        }
+      }
       return {
         state: "running",
         pid: inspected.pid,
-        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
-        ...(bootToken ? { bootToken } : {}),
+        ...(processStartedAtMs !== undefined ? { processStartedAtMs } : {}),
       };
     }
     return {
@@ -201,6 +482,7 @@ async function capturePreRestartCoreServiceBaseline(
   maxAttempts: number,
   retryDelayMs: number,
   signal?: AbortSignal,
+  readProcessStartTimeMs?: (pid: number) => Promise<number | undefined>,
 ): Promise<CoreServiceInspectState> {
   let lastUnknown: CoreServiceInspectState = {
     state: "unknown",
@@ -212,6 +494,7 @@ async function capturePreRestartCoreServiceBaseline(
       inspectService,
       instanceRoot,
       serviceId,
+      readProcessStartTimeMs,
     );
     if (state.state !== "unknown") {
       return state;
@@ -229,22 +512,15 @@ function hasCredibleCoreServiceNewProcessProof(
   restartStartedAtMs: number,
   restartProof: RestartCoreServiceProof | undefined,
 ): boolean {
-  if (
-    isValidPositivePid(restartProof?.pid) &&
-    postState.pid === restartProof.pid
-  ) {
+  // Proof A: strict PID match against the spawned child PID reported by restart.
+  const launchedPid = restartProof?.launchedPid ?? restartProof?.pid;
+  if (isValidPositivePid(launchedPid) && postState.pid === launchedPid) {
     return true;
   }
-  const proofBootToken =
-    typeof restartProof?.bootToken === "string"
-      ? restartProof.bootToken.trim()
-      : "";
-  if (proofBootToken.length > 0 && postState.bootToken === proofBootToken) {
-    return true;
-  }
+  // Proof B: real OS-level process start time strictly later than restart start.
   if (
-    postState.startedAtMs !== undefined &&
-    postState.startedAtMs > restartStartedAtMs
+    postState.processStartedAtMs !== undefined &&
+    postState.processStartedAtMs > restartStartedAtMs
   ) {
     return true;
   }
@@ -282,7 +558,26 @@ export async function executeRestartCoreService(
     options?.preProbeDelayMs ?? Math.min(pollIntervalMs, 100),
   );
   const fetchImpl = options?.fetchImpl ?? fetch;
-  const inspectService = options?.inspectService ?? defaultInspectCoreService;
+  const defaultDeps: DefaultInspectDeps = {
+    readRecordFile:
+      options?.readRecordFile ?? ((filePath) => readFile(filePath, "utf8")),
+    inspectNative: options?.inspectNative ?? inspectNativeProcess,
+    readProcessStartTimeMs:
+      options?.readProcessStartTimeMs ?? defaultReadOsProcessStartTimeMs,
+    isPidConfirmedGone:
+      options?.isPidConfirmedGone ?? defaultIsPidConfirmedGone,
+    fetchImpl,
+    ...(signal ? { signal } : {}),
+  };
+  const makeInspector = (
+    readyPort: number | undefined,
+  ): NonNullable<RestartCoreServiceOptions["inspectService"]> =>
+    options?.inspectService ??
+    ((root, svc) =>
+      defaultInspectCoreService(root, svc, readyPort, defaultDeps));
+  const customProcessStartReader = options?.inspectService
+    ? options.readProcessStartTimeMs
+    : undefined;
   const installHome = await resolveInstalledHome(host.home);
 
   const releaseRecovery = await host.suspendRecovery(
@@ -298,13 +593,18 @@ export async function executeRestartCoreService(
     }).catch(() => undefined);
     const preInstanceRoot =
       preInstance?.root ?? path.join(installHome, "instances", LOCAL_INSTANCE);
+    const preReadyPort =
+      serviceId === "teamhub"
+        ? preInstance?.source?.ports?.teamhub
+        : preInstance?.source?.ports?.nodeServices;
     const preState = await capturePreRestartCoreServiceBaseline(
-      inspectService,
+      makeInspector(preReadyPort),
       preInstanceRoot,
       serviceId,
       preProbeAttempts,
       preProbeDelayMs,
       signal,
+      customProcessStartReader,
     );
 
     const targetRelease = await resolveRestartTargetRelease(
@@ -337,9 +637,10 @@ export async function executeRestartCoreService(
         serviceId === "teamhub" ? ports?.teamhub : ports?.nodeServices;
 
       const postState = await inspectCoreServiceState(
-        inspectService,
+        makeInspector(readyPort),
         instanceRoot,
         serviceId,
+        customProcessStartReader,
       );
       const procRunningWithValidPid = postState.state === "running";
       let instanceRefreshed = false;

@@ -13,6 +13,21 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
+// ManagedPiDefaultModel returns the configured default provider/model pair from
+// the managed Pi profile's settings.json, or "" when unset.
+func ManagedPiDefaultModel(stateDir string) string {
+	if strings.TrimSpace(stateDir) == "" {
+		return ""
+	}
+	settings := readManagedPiSettings(ManagedPiDir(stateDir))
+	providerID := strings.TrimSpace(settings.DefaultProvider)
+	modelID := strings.TrimSpace(settings.DefaultModel)
+	if providerID == "" || modelID == "" {
+		return ""
+	}
+	return providerID + "/" + modelID
+}
+
 // IdleModelUnloadFailure records why one target model could not be unloaded.
 type IdleModelUnloadFailure struct {
 	ModelID string
@@ -109,36 +124,126 @@ func (l *Library) WaitPendingUnloads(ctx context.Context) error {
 	}
 }
 
+func isDefaultPiSelector(piModel string) bool {
+	trimmed := strings.TrimSpace(piModel)
+	return trimmed == "" || trimmed == "pi-default" || trimmed == "default"
+}
+
+// ResolveDefaultLocalPiModel resolves the concrete local library Pi model
+// selector for an empty or "pi-default" Pi request using the managed Pi
+// default, configured local model-source overlay, active loaded model, or
+// catalog-eligible idle local model (e.g. right after the last model unloaded).
+// Returns "" when explicitly configured for a non-local mode (BYOK/subscription)
+// or when no local model is available.
+func (l *Library) ResolveDefaultLocalPiModel() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return ""
+	}
+	stateDir := l.effectiveStateDir()
+	var loadedModel, fallbackLoaded, catalogModel string
+	if l.current != nil {
+		for _, m := range l.current.Models {
+			if m.PiModel == "" {
+				continue
+			}
+			if m.State == "loaded" {
+				if !l.isUnloadingLocked(m.ID) && !l.isEngineRestartingLocked(m.ID) && loadedModel == "" {
+					loadedModel = NormalizeLocalPiModel(m.PiModel)
+				} else if fallbackLoaded == "" {
+					fallbackLoaded = NormalizeLocalPiModel(m.PiModel)
+				}
+			} else if catalogModel == "" && InPiCatalog(m) {
+				catalogModel = NormalizeLocalPiModel(m.PiModel)
+			}
+		}
+	}
+	l.mu.Unlock()
+
+	if stateDir != "" {
+		piDefault := ManagedPiDefaultModel(stateDir)
+		if IsLocalRuntimeModel(piDefault) {
+			return NormalizeLocalPiModel(piDefault)
+		}
+		overlay := ReadOverlay(stateDir)
+		if overlay != nil {
+			if overlay.Mode == "local" {
+				if IsLocalRuntimeModel(overlay.RuntimeModel) {
+					return NormalizeLocalPiModel(overlay.RuntimeModel)
+				}
+			} else if overlay.Mode != "" {
+				return ""
+			}
+		}
+		if piDefault != "" {
+			return ""
+		}
+	}
+	if loadedModel != "" {
+		return loadedModel
+	}
+	if fallbackLoaded != "" {
+		return fallbackLoaded
+	}
+	return catalogModel
+}
+
 // RequiresUseLease reports whether piModel targets a known local library model
-// (or, when piModel is empty, whether any local model is currently loaded or
-// undergoing an unload/restart transition) so callers must hold an active use
-// lease before invoking the model.
+// (or, when piModel is empty / "pi-default" / "default", whether any local
+// model is configured, loaded, catalog-eligible after unload, or undergoing an
+// unload/restart transition) so callers must hold an active use lease before
+// invoking the model.
 func (l *Library) RequiresUseLease(piModel string) bool {
 	if l == nil {
 		return false
 	}
+	trimmed := strings.TrimSpace(piModel)
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
 		return false
 	}
-	if piModel == "" {
-		if l.hasPendingLifecycleTransitionLocked() {
-			l.mu.Unlock()
-			return true
-		}
+	if isDefaultPiSelector(trimmed) {
+		pending := l.hasPendingLifecycleTransitionLocked()
+		hasLoaded := false
+		hasCatalogLocal := false
 		if l.current != nil {
 			for _, model := range l.current.Models {
 				if model.State == "loaded" {
-					l.mu.Unlock()
-					return true
+					hasLoaded = true
+					break
+				}
+				if InPiCatalog(model) {
+					hasCatalogLocal = true
 				}
 			}
 		}
+		stateDir := l.effectiveStateDir()
 		l.mu.Unlock()
-		return false
+		if stateDir != "" {
+			piDefault := ManagedPiDefaultModel(stateDir)
+			if IsLocalRuntimeModel(piDefault) {
+				return true
+			}
+			if overlay := ReadOverlay(stateDir); overlay != nil {
+				if overlay.Mode == "local" {
+					return true
+				}
+				if overlay.Mode != "" {
+					return false
+				}
+			}
+			if piDefault != "" {
+				return false
+			}
+		}
+		return pending || hasLoaded || hasCatalogLocal
 	}
-	if l.rowByPiModelLocked(piModel) != nil {
+	if l.rowByPiModelLocked(trimmed) != nil {
 		l.mu.Unlock()
 		return true
 	}
@@ -149,11 +254,11 @@ func (l *Library) RequiresUseLease(piModel string) bool {
 		return false
 	}
 	if tool != nil && tool.StateDirectory != "" {
-		if _, _, found := findDiskModelByPiModel(tool.StateDirectory, piModel); found {
+		if _, _, found := findDiskModelByPiModel(tool.StateDirectory, trimmed); found {
 			return true
 		}
 	}
-	return IsLocalRuntimeModel(piModel)
+	return IsLocalRuntimeModel(trimmed)
 }
 
 // AcquireUse holds an active use lease for the local library model whose
@@ -171,10 +276,11 @@ func (l *Library) AcquireUse(piModel string) func() {
 // AcquireUseChecked acquires an active use lease like AcquireUse and reports
 // whether at least one non-unloading, non-restarting model was actually leased.
 func (l *Library) AcquireUseChecked(piModel string) (func(), bool) {
+	trimmed := strings.TrimSpace(piModel)
 	l.mu.Lock()
 	var ids []string
-	if piModel == "" {
-		// Never grant a partial empty-model lease while any local model is
+	if isDefaultPiSelector(trimmed) {
+		// Never grant a partial default-model lease while any local model is
 		// reserved for unloading or engine restart; callers wait for the
 		// transition to settle and reselect under l.mu.
 		if l.hasPendingLifecycleTransitionLocked() {
@@ -188,7 +294,7 @@ func (l *Library) AcquireUseChecked(piModel string) (func(), bool) {
 				}
 			}
 		}
-	} else if row := l.rowByPiModelLocked(piModel); row != nil {
+	} else if row := l.rowByPiModelLocked(trimmed); row != nil {
 		ids = []string{row.ID}
 	} else if l.current == nil {
 		if tool := l.currentTool(); tool != nil && tool.StateDirectory != "" {
@@ -196,7 +302,7 @@ func (l *Library) AcquireUseChecked(piModel string) (func(), bool) {
 			// below.
 			stateDir := tool.StateDirectory
 			l.mu.Unlock()
-			if _, rec, found := findDiskModelByPiModel(stateDir, piModel); found {
+			if _, rec, found := findDiskModelByPiModel(stateDir, trimmed); found {
 				ids = []string{rec.ID}
 			}
 			l.mu.Lock()

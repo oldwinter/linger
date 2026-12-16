@@ -28,14 +28,30 @@ type lineageRegistryEntry struct {
 }
 
 type lineageRegistryStore struct {
-	mu        sync.Mutex
-	dir       string
-	loadedDir string
-	entries   map[string]lineageRegistryEntry
+	mu         sync.Mutex
+	dir        string
+	loadedDir  string
+	entries    map[string]lineageRegistryEntry
+	probeFn    func(pid int, startToken string) ProcessProbeStatus
+	maxEntries int
 }
 
 var lineageRegistry = &lineageRegistryStore{
 	entries: make(map[string]lineageRegistryEntry),
+}
+
+func (s *lineageRegistryStore) probe(pid int, startToken string) ProcessProbeStatus {
+	if s != nil && s.probeFn != nil {
+		return s.probeFn(pid, startToken)
+	}
+	return probeProcessIdentity(pid, startToken)
+}
+
+func (s *lineageRegistryStore) capLimit() int {
+	if s != nil && s.maxEntries > 0 {
+		return s.maxEntries
+	}
+	return lineageRegistryMaxEntries
 }
 
 func lineageEntryKey(pid int, startToken string) string {
@@ -77,8 +93,12 @@ func (s *lineageRegistryStore) loadLocked() {
 		if entry.PID <= 1 || entry.StartToken == "" {
 			continue
 		}
+		// Age expiry may drop an entry ONLY when probing positively confirms
+		// ProbeExited. ProbeAlive and ProbeUnknown entries MUST be retained.
 		if !entry.RecordedAt.IsZero() && entry.RecordedAt.Before(cutoff) {
-			continue
+			if s.probe(entry.PID, entry.StartToken) == ProbeExited {
+				continue
+			}
 		}
 		key := lineageEntryKey(entry.PID, entry.StartToken)
 		if _, exists := s.entries[key]; !exists {
@@ -94,9 +114,15 @@ func (s *lineageRegistryStore) persistLocked() {
 	entries := make([]lineageRegistryEntry, 0, len(s.entries))
 	cutoff := time.Now().UTC().Add(-lineageRegistryMaxAge)
 	for key, entry := range s.entries {
-		if entry.PID <= 1 || entry.StartToken == "" || (!entry.RecordedAt.IsZero() && entry.RecordedAt.Before(cutoff)) {
+		if entry.PID <= 1 || entry.StartToken == "" {
 			delete(s.entries, key)
 			continue
+		}
+		if !entry.RecordedAt.IsZero() && entry.RecordedAt.Before(cutoff) {
+			if s.probe(entry.PID, entry.StartToken) == ProbeExited {
+				delete(s.entries, key)
+				continue
+			}
 		}
 		entries = append(entries, entry)
 	}
@@ -132,7 +158,7 @@ func (s *lineageRegistryStore) persistLocked() {
 	}
 }
 
-func registryOwnershipConflicts(existing, incoming lineageRegistryEntry) bool {
+func registryOwnershipConflicts(existing, incoming lineageRegistryEntry, activeOps map[string]bool) bool {
 	if existing.DaemonInstance != "" && incoming.DaemonInstance != "" && existing.DaemonInstance != incoming.DaemonInstance {
 		return true
 	}
@@ -140,6 +166,11 @@ func registryOwnershipConflicts(existing, incoming lineageRegistryEntry) bool {
 		return true
 	}
 	if existing.DaemonPID > 1 && incoming.DaemonPID <= 1 {
+		return true
+	}
+	// Never overwrite an entry owned by another currently active operation
+	// (even within the same daemon) with another operation's snapshot or tag.
+	if existing.OperationID != "" && existing.OperationID != incoming.OperationID && activeOps[existing.OperationID] {
 		return true
 	}
 	return false
@@ -164,6 +195,10 @@ func processOwnedByDifferentOrMissingDaemon(p lineageProcessInfo, targetInstance
 }
 
 func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
+	s.recordBatchWithActiveOps(entries, currentActiveOperationIDs())
+}
+
+func (s *lineageRegistryStore) recordBatchWithActiveOps(entries []lineageRegistryEntry, activeOps map[string]bool) {
 	if len(entries) == 0 {
 		return
 	}
@@ -171,6 +206,8 @@ func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
 	changed := false
+	sweptDeadOnCap := false
+	capLimit := s.capLimit()
 	now := time.Now().UTC()
 	for _, entry := range entries {
 		if entry.PID <= 1 || entry.StartToken == "" || entry.DaemonPID <= 1 {
@@ -182,8 +219,8 @@ func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 		key := lineageEntryKey(entry.PID, entry.StartToken)
 		existing, exists := s.entries[key]
 		if exists {
-			if registryOwnershipConflicts(existing, entry) {
-				// Never overwrite a foreign daemon's ownership record with local ownership.
+			if registryOwnershipConflicts(existing, entry, activeOps) {
+				// Never overwrite a foreign daemon's or another active operation's ownership record.
 				continue
 			}
 			if existing.OperationID == entry.OperationID &&
@@ -192,18 +229,14 @@ func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 				continue
 			}
 		}
-		if !exists && len(s.entries) >= lineageRegistryMaxEntries {
-			// Evict oldest entry when bounded capacity is reached.
-			var oldestKey string
-			var oldestTime time.Time
+		if !exists && len(s.entries) >= capLimit && !sweptDeadOnCap {
+			// Capacity pruning may remove ONLY positively confirmed ProbeExited
+			// entries; ProbeAlive and ProbeUnknown entries are never evicted.
+			sweptDeadOnCap = true
 			for k, v := range s.entries {
-				if oldestKey == "" || v.RecordedAt.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = v.RecordedAt
+				if s.probe(v.PID, v.StartToken) == ProbeExited {
+					delete(s.entries, k)
 				}
-			}
-			if oldestKey != "" {
-				delete(s.entries, oldestKey)
 			}
 		}
 		s.entries[key] = entry
@@ -304,14 +337,31 @@ func trackLineageProcessPlatform(pid int, tags LineageTags) {
 	if tags.OperationID != "" && hasOtherOpEnv(liveProc, tags.OperationID) {
 		return
 	}
-	lineageRegistry.recordBatch([]lineageRegistryEntry{{
+	activeOps := currentActiveOperationIDs()
+	if len(activeOps) > 0 {
+		if tags.OperationID == "" && hasOtherActiveOpEnv(liveProc, "", activeOps) {
+			return
+		}
+		regIndex := indexRegistryEntriesByIdentity(snapshotTrackedLineageEntriesPlatform())
+		liveAncInfos, _ := walkLiveLineageAncestors(liveProc, inspectLiveLineageProcess)
+		if hasOtherActiveRegistryOp(liveProc.PID, liveProc.StartToken, tags.OperationID, activeOps, regIndex) {
+			return
+		}
+		for _, anc := range liveAncInfos {
+			if hasOtherActiveOpEnv(anc, tags.OperationID, activeOps) ||
+				hasOtherActiveRegistryOp(anc.PID, anc.StartToken, tags.OperationID, activeOps, regIndex) {
+				return
+			}
+		}
+	}
+	lineageRegistry.recordBatchWithActiveOps([]lineageRegistryEntry{{
 		PID:            pid,
 		StartToken:     liveProc.StartToken,
 		OperationID:    tags.OperationID,
 		DaemonInstance: tags.DaemonInstance,
 		DaemonPID:      tags.DaemonPID,
 		RecordedAt:     time.Now().UTC(),
-	}})
+	}}, activeOps)
 }
 
 func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
@@ -325,12 +375,76 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 	snapshotLineageDescendantsFromSnapshot(rootPID, tags, os.Getpid(), snapshot, lineageRegistry)
 }
 
+func registryEntriesAsTracked(entries []lineageRegistryEntry) []TrackedLineageEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]TrackedLineageEntry, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, TrackedLineageEntry{
+			PID:            entry.PID,
+			StartToken:     entry.StartToken,
+			OperationID:    entry.OperationID,
+			DaemonInstance: entry.DaemonInstance,
+			DaemonPID:      entry.DaemonPID,
+		})
+	}
+	return out
+}
+
+func trackedEntriesForTarget(
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+	pid int,
+	startToken string,
+) []TrackedLineageEntry {
+	if startToken == "" || len(regIndex) == 0 {
+		return nil
+	}
+	return regIndex[lineageTargetKey{pid: pid, startToken: startToken}]
+}
+
+func hasForeignRegistryDaemon(
+	pid int,
+	startToken string,
+	targetInstance string,
+	targetPID int,
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+) bool {
+	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
+		if entry.DaemonInstance != "" && targetInstance != "" && entry.DaemonInstance != targetInstance {
+			return true
+		}
+		if entry.DaemonPID > 1 && targetPID > 1 && entry.DaemonPID != targetPID {
+			return true
+		}
+	}
+	return false
+}
+
 func snapshotLineageDescendantsFromSnapshot(
 	rootPID int,
 	tags LineageTags,
 	selfPID int,
 	snapshot []lineageProcessInfo,
 	store *lineageRegistryStore,
+) {
+	snapshotLineageDescendantsFromSnapshotWithActiveOps(
+		rootPID,
+		tags,
+		selfPID,
+		snapshot,
+		store,
+		currentActiveOperationIDs(),
+	)
+}
+
+func snapshotLineageDescendantsFromSnapshotWithActiveOps(
+	rootPID int,
+	tags LineageTags,
+	selfPID int,
+	snapshot []lineageProcessInfo,
+	store *lineageRegistryStore,
+	activeOps map[string]bool,
 ) {
 	if (rootPID <= 1 && tags.OperationID == "") || len(snapshot) == 0 || store == nil {
 		return
@@ -348,20 +462,76 @@ func snapshotLineageDescendantsFromSnapshot(
 		targetPID = selfPID
 	}
 	ancestors := buildAncestors(selfPID, byPID)
+	existingEntries := store.snapshotEntries()
+	regIndex := indexRegistryEntriesByIdentity(registryEntriesAsTracked(existingEntries))
+
+	selfPGID := byPID[selfPID].PGID
+	targetDaemonPGID := byPID[targetPID].PGID
+	targetOpPGIDs := make(map[int]bool)
+	if tags.OperationID != "" {
+		for _, p := range snapshot {
+			if p.PGID <= 1 || p.PGID == selfPGID || p.PGID == targetDaemonPGID {
+				continue
+			}
+			if p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID &&
+				!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) &&
+				!hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
+				targetOpPGIDs[p.PGID] = true
+			}
+		}
+	}
+	otherActiveOpPGIDs := make(map[int]bool)
+	if len(activeOps) > 0 {
+		for _, p := range snapshot {
+			if p.PGID <= 1 || p.PGID == selfPGID || p.PGID == targetDaemonPGID {
+				continue
+			}
+			belongsToOtherActiveOp := hasOtherActiveOpEnv(p, tags.OperationID, activeOps) ||
+				hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex)
+			if !belongsToOtherActiveOp {
+				continue
+			}
+			if p.PID == p.PGID || !targetOpPGIDs[p.PGID] {
+				otherActiveOpPGIDs[p.PGID] = true
+			}
+		}
+	}
+
 	matched := make(map[int]matchedLineageTarget)
-	activeOps := currentActiveOperationIDs()
 	isForeignOrOtherOp := func(p lineageProcessInfo) bool {
 		if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
 			return true
 		}
-		if tags.OperationID == "" {
-			return false
+		if hasForeignRegistryDaemon(p.PID, p.StartToken, targetInstance, targetPID, regIndex) {
+			return true
 		}
-		if hasOtherOpEnv(p, tags.OperationID) {
+		if tags.OperationID != "" {
+			if hasOtherOpEnv(p, tags.OperationID) {
+				return true
+			}
+		} else if hasOtherActiveOpEnv(p, "", activeOps) {
+			return true
+		}
+		if hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
+			return true
+		}
+		if p.PGID > 1 && otherActiveOpPGIDs[p.PGID] {
 			return true
 		}
 		for _, anc := range collectAncestorInfos(p.PID, byPID) {
+			if processOwnedByDifferentOrMissingDaemon(anc, targetInstance, targetPID) {
+				return true
+			}
+			if hasForeignRegistryDaemon(anc.PID, anc.StartToken, targetInstance, targetPID, regIndex) {
+				return true
+			}
 			if hasOtherActiveOpEnv(anc, tags.OperationID, activeOps) {
+				return true
+			}
+			if hasOtherActiveRegistryOp(anc.PID, anc.StartToken, tags.OperationID, activeOps, regIndex) {
+				return true
+			}
+			if anc.PGID > 1 && otherActiveOpPGIDs[anc.PGID] {
 				return true
 			}
 		}
@@ -387,7 +557,7 @@ func snapshotLineageDescendantsFromSnapshot(
 			}
 			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipManagedEnv}
 		}
-		for _, entry := range store.snapshotEntries() {
+		for _, entry := range existingEntries {
 			if entry.OperationID != tags.OperationID {
 				continue
 			}
@@ -407,7 +577,7 @@ func snapshotLineageDescendantsFromSnapshot(
 	}
 	// Expand descendants strictly within the target daemon and operation boundary:
 	// never absorb a child tagged with a foreign daemon, missing ownerPID, or
-	// another operation.
+	// another operation (via live env, lineage registry, ancestors, or PGID).
 	allowChild := func(p lineageProcessInfo) bool {
 		return !isForeignOrOtherOp(p)
 	}
@@ -428,7 +598,7 @@ func snapshotLineageDescendantsFromSnapshot(
 			RecordedAt:     now,
 		})
 	}
-	store.recordBatch(batch)
+	store.recordBatchWithActiveOps(batch, activeOps)
 }
 
 func snapshotOperationLineagePlatform(opID string) {
