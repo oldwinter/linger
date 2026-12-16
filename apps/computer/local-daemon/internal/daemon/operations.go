@@ -199,11 +199,19 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	d.activeMu.Unlock()
 	d.deliverRecordedOperationEvent(context.WithoutCancel(ctx), terminal)
 	d.activeMu.Lock()
+	var (
+		telemetryResponses int
+		telemetryTokens    int64
+		telemetryStartedAt time.Time
+	)
+	if active := d.activeOperations[command.OperationID]; active != nil {
+		telemetryResponses = active.telemetryModelResponses
+		telemetryTokens = active.telemetryRecordedTokens
+		telemetryStartedAt = active.telemetryStartedAt
+	}
 	delete(d.activeOperations, command.OperationID)
 	d.activeMu.Unlock()
-	if d.telemetryTracker != nil {
-		d.telemetryTracker.FinishRequest(command.OperationID)
-	}
+	d.recordOperationTerminalTelemetry(command, spec, result, telemetryResponses, telemetryTokens, telemetryStartedAt)
 	opModel := nonEmptyString(spec.Model, spec.Provider)
 	opEngine := d.resolveLocalPiEngine(spec.Provider, spec.Model)
 	switch terminalType {

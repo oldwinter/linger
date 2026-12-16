@@ -315,4 +315,84 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			t.Fatalf("expected nil LastUsage after usage_update used=0 cleared stale 180000, got %+v", outcome.LastUsage)
 		}
 	})
+
+	t.Run("model_switch_isolates_context_window_from_initial_session_model", func(t *testing.T) {
+		// Switching from default model-pro (1M) to model-small-no-size (no post-switch size)
+		// must NOT poison model-small-no-size with model-pro's 1M window.
+		invNoSize := byorHelperInvocation(t, map[string]string{
+			"BYOR_ACP_MODE":       "model_switch_no_size",
+			"BYOR_ACP_EXPECT_ARG": "--acp",
+		})
+		byor, _ := LookupBYORSpec("gemini")
+		workDir := t.TempDir()
+		runCtx, runCancel := context.WithCancel(ctx)
+		turn := &byorACPTurn{
+			spec:     byor,
+			profile:  Profile{Env: invocationEnvMap(invNoSize.Env)},
+			runSpec:  RunSpec{Dir: workDir, Model: "model-small-no-size"},
+			runCtx:   runCtx,
+			cancel:   runCancel,
+			events:   make(chan Event, 32),
+			outcome:  make(chan Outcome, 1),
+			tools:    map[string]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+		proc, err := startBYORACPProcess(invNoSize, byor, workDir, turn.handleFrame, nil)
+		if err != nil {
+			runCancel()
+			t.Fatalf("startBYORACPProcess: %v", err)
+		}
+		turn.proc = proc
+		go turn.drive("switch without post-switch size", []any{})
+		for range turn.events {
+		}
+		<-turn.outcome
+		if got := LookupBYORContextWindow("gemini", "model-small-no-size"); got != 0 {
+			t.Fatalf("LookupBYORContextWindow(model-small-no-size) = %d, want 0 (must not inherit model-pro 1048576)", got)
+		}
+
+		// Switching from default model-pro (1M) to model-small-200k (post-switch size 200K)
+		// must cache 200K for model-small-200k, keep 1M for model-pro, and reject 300K prompt as over-window.
+		inv200k := byorHelperInvocation(t, map[string]string{
+			"BYOR_ACP_MODE":       "model_switch_200k",
+			"BYOR_ACP_EXPECT_ARG": "--acp",
+		})
+		runCtx2, runCancel2 := context.WithCancel(ctx)
+		turn2 := &byorACPTurn{
+			spec:     byor,
+			profile:  Profile{Env: invocationEnvMap(inv200k.Env)},
+			runSpec:  RunSpec{Dir: workDir, Model: "model-small-200k"},
+			runCtx:   runCtx2,
+			cancel:   runCancel2,
+			events:   make(chan Event, 32),
+			outcome:  make(chan Outcome, 1),
+			tools:    map[string]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+		proc2, err := startBYORACPProcess(inv200k, byor, workDir, turn2.handleFrame, nil)
+		if err != nil {
+			runCancel2()
+			t.Fatalf("startBYORACPProcess: %v", err)
+		}
+		turn2.proc = proc2
+		go turn2.drive("switch with 200k window", []any{})
+		for ev := range turn2.events {
+			if ev.Kind == EventModelResponse {
+				t.Fatalf("unexpected EventModelResponse for 300K prompt exceeding switched 200K window: %+v", ev)
+			}
+		}
+		outcome2 := <-turn2.outcome
+		if got := LookupBYORContextWindow("gemini", "model-small-200k"); got != 200_000 {
+			t.Fatalf("LookupBYORContextWindow(model-small-200k) = %d, want 200000", got)
+		}
+		if got := LookupBYORContextWindow("gemini", "model-pro"); got != 1_048_576 {
+			t.Fatalf("LookupBYORContextWindow(model-pro) = %d, want 1048576 preserved", got)
+		}
+		if outcome2.LastUsage != nil {
+			t.Fatalf("expected nil LastUsage for 300K prompt on switched 200K window, got %+v", outcome2.LastUsage)
+		}
+		if outcome2.Usage["model-small-200k"] != (TokenCount{Input: 100_000, CacheRead: 200_000, Output: 5_000}) {
+			t.Fatalf("expected cumulative Usage preserved on switched model, got %+v", outcome2.Usage)
+		}
+	})
 }

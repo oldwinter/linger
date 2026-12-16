@@ -516,7 +516,7 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				"id":      req.ID,
 				"result":  result,
 			})
-			if mode == "usage_and_size" || mode == "usage_update_only" {
+			if mode == "usage_and_size" || mode == "usage_update_only" || mode == "model_switch_no_size" || mode == "model_switch_200k" {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "session/update",
@@ -676,6 +676,48 @@ func TestBYORACPHelperProcess(t *testing.T) {
 							"inputTokens":      200000,
 							"outputTokens":     15000,
 							"cachedReadTokens": 4500000,
+						},
+					},
+				})
+				continue
+			}
+			if mode == "model_switch_no_size" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      12000,
+							"outputTokens":     600,
+							"cachedReadTokens": 30000,
+						},
+					},
+				})
+				continue
+			}
+			if mode == "model_switch_200k" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          200000,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      100000,
+							"outputTokens":     5000,
+							"cachedReadTokens": 200000,
 						},
 					},
 				})

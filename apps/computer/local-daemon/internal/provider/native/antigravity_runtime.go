@@ -1533,7 +1533,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				continue
 			case <-t.wakeCh:
 				nextLogOffset := antigravityFileOffset(acpLogPath)
-				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue)
+				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue, appDataDir, &stepTranscriptOffset)
 				if wakeRelease != nil {
 					releases = append(releases, wakeRelease)
 				}
@@ -1603,7 +1603,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			if hasSteers {
 				t.mu.Unlock()
 				nextLogOffset := antigravityFileOffset(acpLogPath)
-				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue)
+				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue, appDataDir, &stepTranscriptOffset)
 				if wakeRelease != nil {
 					releases = append(releases, wakeRelease)
 				}
@@ -1629,7 +1629,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			bgErr := t.awaitBackgroundOrWake()
 			if errors.Is(bgErr, errAntigravityWake) {
 				nextLogOffset := antigravityFileOffset(acpLogPath)
-				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue)
+				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue, appDataDir, &stepTranscriptOffset)
 				if wakeRelease != nil {
 					releases = append(releases, wakeRelease)
 				}
@@ -1756,7 +1756,13 @@ func (t *antigravityTurn) launchPrompt(sessionID, text string, gen uint64, queue
 	return release, nil
 }
 
-func (t *antigravityTurn) sendWakePrompt(sessionID string, activeGen *uint64, queue *acpPromptQueue) (bool, func(), error) {
+func (t *antigravityTurn) sendWakePrompt(
+	sessionID string,
+	activeGen *uint64,
+	queue *acpPromptQueue,
+	appDataDir string,
+	stepTranscriptOffset *int64,
+) (bool, func(), error) {
 	if fn := antigravityBeforeWakePrompt; fn != nil {
 		fn()
 	}
@@ -1783,6 +1789,10 @@ func (t *antigravityTurn) sendWakePrompt(sessionID string, activeGen *uint64, qu
 	for _, s := range steers {
 		parts = append(parts, s.text)
 	}
+	var nextStepOffset int64
+	if stepTranscriptOffset != nil {
+		nextStepOffset = antigravityTranscriptOffset(appDataDir, sessionID)
+	}
 	*activeGen++
 	release, err := t.launchPrompt(sessionID, strings.Join(parts, "\n\n"), *activeGen, queue)
 	if err != nil {
@@ -1796,6 +1806,9 @@ func (t *antigravityTurn) sendWakePrompt(sessionID string, activeGen *uint64, qu
 			})
 		}
 		return false, nil, err
+	}
+	if stepTranscriptOffset != nil {
+		*stepTranscriptOffset = nextStepOffset
 	}
 	for _, s := range steers {
 		s.resolve(nil)

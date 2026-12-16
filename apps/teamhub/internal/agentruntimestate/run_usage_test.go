@@ -181,3 +181,19 @@ func TestRunHasRecordedOperation(t *testing.T) {
 		t.Fatalf("expected empty/malformed usage not to match")
 	}
 }
+
+func TestFilterLocalRunUsageRejectsForgedRecordedAtMsAndStampsMonotonic(t *testing.T) {
+	t.Parallel()
+
+	forged := json.RawMessage(`[{"provider":"anthropic","model":"claude-sonnet-4-6","input":10,"cache_read":0,"cache_write":0,"output":5,"recorded_at_ms":999999}]`)
+	usages, rejected := filterLocalRunUsage(forged, "claude")
+	if len(usages) != 0 || len(rejected) != 1 || rejected[0].reason != runUsageRejectedMalformed {
+		t.Fatalf("expected forged recorded_at_ms to be rejected on wire, got usages=%+v rejected=%+v", usages, rejected)
+	}
+
+	existing := []byte(`{"ffffffff-ffff-4fff-8fff-ffffffffffff":[{"provider":"anthropic","model":"claude-sonnet-4-6","input":10,"cache_read":0,"cache_write":0,"output":5,"recorded_at_ms":5000}]}`)
+	next := stampRunUsageRecordedAtMs(existing, []RunUsage{{Provider: "anthropic", Model: "claude-sonnet-4-6", RunTokenCounts: RunTokenCounts{Input: 2, Output: 1}}}, 4000)
+	if len(next) != 1 || next[0].RecordedAtMs != 5001 {
+		t.Fatalf("expected monotonic recorded_at_ms=5001 when clock lags existing 5000, got %+v", next)
+	}
+}

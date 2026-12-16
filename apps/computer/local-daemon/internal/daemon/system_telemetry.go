@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -127,6 +129,11 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 	case "run.started":
 		clientLabel := telemetryClientLabel(command.RuntimeType)
 		d.telemetryTracker.BeginRequest(command.OperationID, clientLabel, command.RuntimeType, command.RuntimeType, 0)
+		d.activeMu.Lock()
+		if active := d.activeOperations[command.OperationID]; active != nil && active.telemetryStartedAt.IsZero() {
+			active.telemetryStartedAt = time.Now()
+		}
+		d.activeMu.Unlock()
 	case "message.delta":
 		var frame struct {
 			ObservedAtUnixMs int64 `json:"observed_at_unix_ms"`
@@ -185,6 +192,12 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 			0,
 			contextWindow,
 		)
+		d.activeMu.Lock()
+		if active := d.activeOperations[command.OperationID]; active != nil {
+			active.telemetryModelResponses++
+			active.telemetryRecordedTokens += promptTokens + outTokens
+		}
+		d.activeMu.Unlock()
 		var ttftMs, decodeTokS *float64
 		if !startedAt.IsZero() && !firstAt.IsZero() && !firstAt.Before(startedAt) {
 			v := float64(firstAt.Sub(startedAt).Milliseconds())
@@ -213,6 +226,83 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 			KVDegradedReason: frame.KVDegradedReason,
 		})
 	}
+}
+
+// recordOperationTerminalTelemetry ensures the system telemetry token ledger
+// records cumulative Usage totals even when a multi-step Operation omitted
+// EventModelResponse / LastUsage (or emitted only a single-step usage_update
+// reading smaller than total turn tokens), while omitting ContextUsedPct when
+// single-step occupancy is unavailable.
+func (d *Daemon) recordOperationTerminalTelemetry(
+	command protocol.Command,
+	spec provider.OperationSpec,
+	result provider.Result,
+	observedResponses int,
+	observedTokens int64,
+	startedAt time.Time,
+) {
+	if d.telemetryTracker == nil {
+		return
+	}
+	models := make([]string, 0, len(result.Usage))
+	var totalResultTokens int64
+	for model, counts := range result.Usage {
+		inputTokens := max(counts.Input, 0) + max(counts.CacheRead, 0) + max(counts.CacheWrite, 0)
+		out := max(counts.Output, 0)
+		if inputTokens+out <= 0 {
+			continue
+		}
+		models = append(models, model)
+		totalResultTokens += inputTokens + out
+	}
+	sort.Strings(models)
+	if observedResponses == 0 && len(models) > 0 {
+		completedAt := time.Now()
+		clientLabel := telemetryClientLabel(command.RuntimeType)
+		for i, model := range models {
+			counts := result.Usage[model]
+			inputTokens := max(counts.Input, 0) + max(counts.CacheRead, 0) + max(counts.CacheWrite, 0)
+			cached := max(counts.CacheRead, 0)
+			out := max(counts.Output, 0)
+			var ctxPrompt, ctxOut int64
+			if last, ok := result.LastUsage[model]; ok {
+				lastPrompt := max(last.Input, 0) + max(last.CacheRead, 0) + max(last.CacheWrite, 0)
+				lastOut := max(last.Output, 0)
+				if lastPrompt+lastOut > 0 {
+					ctxPrompt = lastPrompt
+					ctxOut = lastOut
+				}
+			}
+			reqID := command.OperationID
+			if i > 0 {
+				reqID = command.OperationID + ":" + model
+			}
+			modelID := strings.TrimSpace(model)
+			if modelID == "" {
+				modelID = nonEmptyString(spec.Model, command.RuntimeType)
+			}
+			contextWindow := d.resolveTelemetryContextWindow(command.RuntimeType, modelID)
+			d.telemetryTracker.RecordModelResponseWithContextUsage(
+				reqID,
+				clientLabel,
+				modelID,
+				modelID,
+				startedAt,
+				time.Time{},
+				completedAt,
+				inputTokens,
+				cached,
+				out,
+				ctxPrompt,
+				ctxOut,
+				0,
+				contextWindow,
+			)
+		}
+	} else if observedResponses > 0 && totalResultTokens > observedTokens {
+		d.telemetryTracker.AddSessionTokens(uint64(totalResultTokens - observedTokens))
+	}
+	d.telemetryTracker.FinishRequest(command.OperationID)
 }
 
 func (d *Daemon) resolveTelemetryContextWindow(runtimeType, modelID string) uint64 {

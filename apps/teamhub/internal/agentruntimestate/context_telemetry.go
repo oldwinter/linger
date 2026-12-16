@@ -3,7 +3,6 @@ package agentruntimestate
 import (
 	"encoding/json"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -404,17 +403,19 @@ type RoomAgentContextTelemetryInput struct {
 	Runs                      []RoomContextRunUsageRow
 	LatestUsageUpdatedPayload []byte
 	UsageUpdatedByRunID       map[string][]byte
+	UsageUpdatedLookupFailed  bool
 }
 
 // SelectedRunContextUsage captures the latest operation's single-step context
 // candidate and cumulative reference totals from one Run's persisted usage map.
 type SelectedRunContextUsage struct {
-	Last       *RunTokenCounts
-	Total      RunTokenCounts
-	Explicit   bool
-	Model      string
-	AnyModel   string
-	HasEntries bool
+	Last             *RunTokenCounts
+	Total            RunTokenCounts
+	Explicit         bool
+	Model            string
+	AnyModel         string
+	HasEntries       bool
+	AmbiguousOpOrder bool
 }
 
 // IsACPRuntimeType reports whether runtimeType uses ACP (Antigravity or BYOR),
@@ -442,69 +443,7 @@ func HasRunUsageEntries(raw []byte) bool {
 // context telemetry rules (no ACP cumulative fallback, latest operation wins
 // across compactions, explicit Last and configured model win within an op).
 func SelectRunContextUsage(raw []byte, runtimeType, configuredModel string) SelectedRunContextUsage {
-	runtimeType = strings.TrimSpace(runtimeType)
-	configuredModel = strings.TrimSpace(configuredModel)
-	allowCumulativeFallback := !IsACPRuntimeType(runtimeType)
-	byOp := decodeRunUsageMap(raw)
-	if len(byOp) == 0 {
-		return SelectedRunContextUsage{}
-	}
-	var selected SelectedRunContextUsage
-	for _, opID := range sortedUsageKeys(byOp) {
-		entries := byOp[opID]
-		if len(entries) == 0 {
-			continue
-		}
-		var (
-			opLast          *RunTokenCounts
-			opTotal         RunTokenCounts
-			opExplicit      bool
-			opModel         string
-			opAnyModel      string
-			opFallbackTotal RunTokenCounts
-		)
-		for _, entry := range entries {
-			entryModel := strings.TrimSpace(entry.Model)
-			if entryModel != "" && (opAnyModel == "" || sameTelemetryModel(runtimeType, entryModel, configuredModel)) {
-				opAnyModel = entryModel
-				opFallbackTotal = entry.RunTokenCounts
-			} else if opAnyModel == "" && opFallbackTotal == (RunTokenCounts{}) {
-				opFallbackTotal = entry.RunTokenCounts
-			}
-			candidate := entry.Last
-			explicit := candidate != nil
-			if candidate == nil && allowCumulativeFallback && (entry.Input > 0 || entry.CacheRead > 0 || entry.CacheWrite > 0 || entry.Output > 0) {
-				fallback := entry.RunTokenCounts
-				candidate = &fallback
-			}
-			if candidate != nil && shouldReplaceOpLastCandidate(
-				runtimeType,
-				opLast, opExplicit, opModel,
-				*candidate, explicit, entryModel,
-				configuredModel,
-			) {
-				copied := *candidate
-				opLast = &copied
-				opTotal = entry.RunTokenCounts
-				opExplicit = explicit
-				opModel = entryModel
-			}
-		}
-		selected.HasEntries = true
-		selected.Last = opLast
-		selected.Explicit = opExplicit
-		if opLast != nil {
-			selected.Total = opTotal
-			selected.Model = opModel
-		} else {
-			selected.Total = opFallbackTotal
-			selected.Model = opAnyModel
-		}
-		if opAnyModel != "" {
-			selected.AnyModel = opAnyModel
-		}
-	}
-	return selected
+	return SelectRunContextUsageWithHint(raw, runtimeType, configuredModel, nil)
 }
 
 // BuildRoomAgentContextTelemetry projects an Agent's persisted runs, session
@@ -514,28 +453,27 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 	configuredModel := strings.TrimSpace(input.RuntimeModel)
 
 	var (
-		sessionInput            int64
-		sessionCacheRead        int64
-		sessionCacheWrite       int64
-		sessionOutput           int64
-		sessionReasoning        int64
-		sessionRunCount         int32
-		compactionTotal         int64
-		latestRunID             string
-		latestUsageRunID        string
-		latestUsage             *RunTokenCounts
-		latestUsageTotal        RunTokenCounts
-		latestUsageFromExplicit bool
-		latestUsageStatus       string
-		latestUsageModel        string
-		latestUsageRunTime      time.Time
-		hasLatestUsageTime      bool
-		hasAnyUsageRun          bool
-		latestEstimated         *EstimatedContextBreakdown
+		sessionInput       int64
+		sessionCacheRead   int64
+		sessionCacheWrite  int64
+		sessionOutput      int64
+		sessionReasoning   int64
+		sessionRunCount    int32
+		compactionTotal    int64
+		latestRunID        string
+		latestUsageRunID   string
+		latestUsageRaw     []byte
+		latestUsage        *RunTokenCounts
+		latestUsageModel   string
+		latestUsageRunTime time.Time
+		hasLatestUsageTime bool
+		hasAnyUsageRun     bool
+		latestEstimated    *EstimatedContextBreakdown
 	)
 
 	for _, run := range input.Runs {
-		if runID := strings.TrimSpace(run.RunID); runID != "" {
+		runID := strings.TrimSpace(run.RunID)
+		if runID != "" {
 			latestRunID = runID
 		}
 		if parsedEst, ok := parseEstimatedContextBreakdown(run.EstimatedContextBreakdown); ok {
@@ -559,17 +497,19 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 				}
 			}
 		}
-		selected := SelectRunContextUsage(run.Usage, runtimeType, configuredModel)
+		var runUsageUpdatedRaw []byte
+		if input.UsageUpdatedByRunID != nil && runID != "" {
+			runUsageUpdatedRaw = input.UsageUpdatedByRunID[runID]
+		}
+		selected := SelectRunContextUsageWithHint(run.Usage, runtimeType, configuredModel, runUsageUpdatedRaw)
 		if !selected.HasEntries {
 			continue
 		}
 		sessionRunCount++
 		hasAnyUsageRun = true
-		latestUsageRunID = strings.TrimSpace(run.RunID)
+		latestUsageRunID = runID
+		latestUsageRaw = run.Usage
 		latestUsage = selected.Last
-		latestUsageTotal = selected.Total
-		latestUsageFromExplicit = selected.Explicit
-		latestUsageStatus = strings.TrimSpace(run.Status)
 		if selected.Model != "" {
 			latestUsageModel = selected.Model
 		} else if selected.AnyModel != "" {
@@ -635,25 +575,19 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		selectedUsageUpdatedPayload = input.LatestUsageUpdatedPayload
 	}
 
-	latestUsageUpdated := parsePersistedUsageUpdatedSnapshot(selectedUsageUpdatedPayload)
-	overWindow := latestUsage != nil && IsOverWindowContextUsage(*latestUsage, contextWindow)
-	legacyACPCumulative := latestUsage != nil && isLegacyACPCumulativeAsLast(
-		runtimeType,
-		latestUsageStatus,
-		latestUsageModel,
-		*latestUsage,
-		latestUsageTotal,
-		latestUsageUpdated,
-	)
-	if hasAnyUsageRun && (overWindow || legacyACPCumulative || !latestUsageFromExplicit) &&
-		latestUsageUpdated.hasReliableSingleStepLast(runtimeType, latestUsageModel, contextWindow) {
-		recovered := latestUsageUpdated.LastUsage
-		latestUsage = &recovered
-		overWindow = false
-		legacyACPCumulative = false
-	}
-	if overWindow || legacyACPCumulative {
-		latestUsage = nil
+	if hasAnyUsageRun {
+		resolvedSingleStep := ResolveRunSingleStepContextUsage(SingleStepContextResolutionInput{
+			RuntimeType:              runtimeType,
+			ConfiguredModel:          configuredModel,
+			RunUsageRaw:              latestUsageRaw,
+			ContextWindow:            contextWindow,
+			UsageUpdatedRaw:          selectedUsageUpdatedPayload,
+			UsageUpdatedLookupFailed: input.UsageUpdatedLookupFailed,
+		})
+		latestUsage = resolvedSingleStep.Last
+		if isConcreteTelemetryModel(runtimeType, resolvedSingleStep.Model) && !isConcreteTelemetryModel(runtimeType, latestUsageModel) {
+			latestUsageModel = resolvedSingleStep.Model
+		}
 	}
 
 	availability := httpapi.RoomContextTelemetryAvailabilityUnavailable
@@ -742,7 +676,11 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 			hitPct := roundOneDecimal(clampFloat64((float64(cacheRead)/float64(promptTokens))*100, 0, 100))
 			last.CacheHitPct = &hitPct
 		}
-		applyPersistedUsageUpdatedKV(last, selectedUsageUpdatedPayload)
+		kvExpectedModel := latestUsageModel
+		if !isConcreteTelemetryModel(runtimeType, kvExpectedModel) {
+			kvExpectedModel = displayModel
+		}
+		applyPersistedUsageUpdatedKV(last, selectedUsageUpdatedPayload, runtimeType, kvExpectedModel)
 		entry.LastUsage = last
 	}
 
@@ -845,15 +783,6 @@ func decodeRunUsageMap(raw []byte) map[string][]RunUsage {
 	return byOp
 }
 
-func sortedUsageKeys(byOp map[string][]RunUsage) []string {
-	keys := make([]string, 0, len(byOp))
-	for key := range byOp {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 func tokenCountSum(c RunTokenCounts) int64 {
 	return max(c.Input, 0) + max(c.CacheRead, 0) + max(c.CacheWrite, 0) + max(c.Output, 0)
 }
@@ -863,19 +792,6 @@ func sameCoreTokenCounts(a, b RunTokenCounts) bool {
 		max(a.CacheRead, 0) == max(b.CacheRead, 0) &&
 		max(a.CacheWrite, 0) == max(b.CacheWrite, 0) &&
 		max(a.Output, 0) == max(b.Output, 0)
-}
-
-func sameTelemetryModel(runtimeType, a, b string) bool {
-	left := strings.TrimSpace(a)
-	right := strings.TrimSpace(b)
-	if left == "" || right == "" {
-		return false
-	}
-	if runtimeType == "pi" {
-		left = NormalizeLocalPiModel(left)
-		right = NormalizeLocalPiModel(right)
-	}
-	return strings.EqualFold(left, right)
 }
 
 func isUsedOnlyTokenCounts(c RunTokenCounts) bool {
@@ -940,22 +856,6 @@ type persistedUsageUpdatedSnapshot struct {
 	ToolCount          int32
 }
 
-func (s persistedUsageUpdatedSnapshot) hasReliableSingleStepLast(
-	runtimeType, expectedModel string,
-	contextWindow int64,
-) bool {
-	if !s.HasLastUsage || s.RequestCount <= 1 || tokenCountSum(s.LastUsage) <= 0 {
-		return false
-	}
-	if s.Model != "" && expectedModel != "" && !sameTelemetryModel(runtimeType, s.Model, expectedModel) {
-		return false
-	}
-	if IsACPRuntimeType(runtimeType) && s.ToolCount > 0 && s.RequestCount <= s.ToolCount {
-		return false
-	}
-	return !IsOverWindowContextUsage(s.LastUsage, contextWindow)
-}
-
 func parsePersistedUsageUpdatedSnapshot(raw []byte) persistedUsageUpdatedSnapshot {
 	if len(raw) == 0 {
 		return persistedUsageUpdatedSnapshot{}
@@ -984,38 +884,6 @@ func parsePersistedUsageUpdatedSnapshot(raw []byte) persistedUsageUpdatedSnapsho
 		out.HasCumulativeUsage = true
 	}
 	return out
-}
-
-// isLegacyACPCumulativeAsLast detects persisted historical Antigravity/BYOR
-// multi-step runs where an older daemon copied turn-cumulative PromptResponse
-// usage into both RunUsage.Last and a single usage.updated event even when the
-// sum happened to remain below context_window.
-func isLegacyACPCumulativeAsLast(
-	runtimeType, runStatus, expectedModel string,
-	lastCounts, runTotalCounts RunTokenCounts,
-	updated persistedUsageUpdatedSnapshot,
-) bool {
-	if !IsACPRuntimeType(runtimeType) {
-		return false
-	}
-	if runStatus != "succeeded" && runStatus != "completed" {
-		return false
-	}
-	if isUsedOnlyTokenCounts(lastCounts) {
-		return false
-	}
-	if !sameCoreTokenCounts(lastCounts, runTotalCounts) {
-		return false
-	}
-	if updated.Model != "" && expectedModel != "" && !sameTelemetryModel(runtimeType, updated.Model, expectedModel) {
-		return false
-	}
-	return updated.ToolCount >= 2 &&
-		updated.RequestCount == 1 &&
-		updated.HasLastUsage &&
-		updated.HasCumulativeUsage &&
-		sameCoreTokenCounts(updated.LastUsage, lastCounts) &&
-		sameCoreTokenCounts(updated.LastUsage, updated.CumulativeUsage)
 }
 
 func runEffectiveTime(run RoomContextRunUsageRow) (time.Time, bool) {
@@ -1052,33 +920,6 @@ func clampFloat64(value, minVal, maxVal float64) float64 {
 
 func roundOneDecimal(value float64) float64 {
 	return math.Round(value*10) / 10
-}
-
-func applyPersistedUsageUpdatedKV(last *httpapi.RoomContextLastUsage, raw []byte) {
-	if last == nil || len(raw) == 0 {
-		return
-	}
-	var payload struct {
-		KVHitRatio           *float64 `json:"kv_hit_ratio"`
-		CumulativeKVHitRatio *float64 `json:"cumulative_kv_hit_ratio"`
-		KVDegradedReason     *string  `json:"kv_degraded_reason"`
-	}
-	if json.Unmarshal(raw, &payload) != nil {
-		return
-	}
-	if payload.KVHitRatio != nil && !math.IsNaN(*payload.KVHitRatio) && !math.IsInf(*payload.KVHitRatio, 0) {
-		v := clampFloat64(*payload.KVHitRatio, 0, 1)
-		last.KvHitRatio = &v
-	}
-	if payload.CumulativeKVHitRatio != nil && !math.IsNaN(*payload.CumulativeKVHitRatio) && !math.IsInf(*payload.CumulativeKVHitRatio, 0) {
-		v := clampFloat64(*payload.CumulativeKVHitRatio, 0, 1)
-		last.CumulativeKvHitRatio = &v
-	}
-	if payload.KVDegradedReason != nil {
-		if reason := strings.TrimSpace(*payload.KVDegradedReason); reason != "" && len(reason) <= 64 {
-			last.KvDegradedReason = &reason
-		}
-	}
 }
 
 func extractEstimatedBreakdownFromUsageUpdated(raw []byte) *EstimatedContextBreakdown {

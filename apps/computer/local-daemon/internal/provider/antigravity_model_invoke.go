@@ -196,7 +196,9 @@ func invokeAntigravityModel(
 	default:
 		result = ModelInvokeResult{Outcome: ModelInvokeCompleted, Text: answer.Output}
 	}
-	return attachNativeModelInvokeOutcome(result, reportedModel, answer.Usage, answer.LastUsage)
+	result = attachNativeModelInvokeOutcome(result, reportedModel, answer.Usage, answer.LastUsage)
+	result.LastUsageUnavailable = answer.LastUsageUnavailable
+	return result
 }
 
 func (m ModelInvoker) antigravitySessionInvoke(
@@ -273,12 +275,13 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		return ModelInvokeResult{}, false
 	case errors.Is(err, native.ErrAntigravityModelOutputLimit):
 		return ModelInvokeResult{
-			Outcome:   ModelInvokeOutputLimited,
-			Reason:    "Model reply exceeded its output limit",
-			Text:      answer.Text,
-			Model:     model,
-			Usage:     nonZeroModelInvokeUsage(answerUsage),
-			LastUsage: answerLastUsage,
+			Outcome:              ModelInvokeOutputLimited,
+			Reason:               "Model reply exceeded its output limit",
+			Text:                 answer.Text,
+			Model:                model,
+			Usage:                nonZeroModelInvokeUsage(answerUsage),
+			LastUsage:            answerLastUsage,
+			LastUsageUnavailable: answer.LastUsageUnavailable,
 		}, true
 	case err != nil:
 		result := classifyAntigravityModelSessionFailure(ctx, invokeCtx, err)
@@ -288,32 +291,36 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		result.Model = model
 		result.Usage = nonZeroModelInvokeUsage(answerUsage)
 		result.LastUsage = answerLastUsage
+		result.LastUsageUnavailable = answer.LastUsageUnavailable
 		return result, true
 	case len(answer.Text) > ModelInvokeMaxTextBytes:
 		return ModelInvokeResult{
-			Outcome:   ModelInvokeOutputLimited,
-			Reason:    "Antigravity background reply exceeds 1 MiB",
-			Model:     model,
-			Usage:     nonZeroModelInvokeUsage(answerUsage),
-			LastUsage: answerLastUsage,
+			Outcome:              ModelInvokeOutputLimited,
+			Reason:               "Antigravity background reply exceeds 1 MiB",
+			Model:                model,
+			Usage:                nonZeroModelInvokeUsage(answerUsage),
+			LastUsage:            answerLastUsage,
+			LastUsageUnavailable: answer.LastUsageUnavailable,
 		}, true
 	case strings.TrimSpace(answer.Text) == "":
 		return ModelInvokeResult{
-			Outcome:   ModelInvokeFailed,
-			Reason:    "Runtime exited without a reply",
-			Model:     model,
-			Usage:     nonZeroModelInvokeUsage(answerUsage),
-			LastUsage: answerLastUsage,
+			Outcome:              ModelInvokeFailed,
+			Reason:               "Runtime exited without a reply",
+			Model:                model,
+			Usage:                nonZeroModelInvokeUsage(answerUsage),
+			LastUsage:            answerLastUsage,
+			LastUsageUnavailable: answer.LastUsageUnavailable,
 		}, true
 	}
 	return ModelInvokeResult{
-		Outcome:           ModelInvokeCompleted,
-		Text:              answer.Text,
-		Model:             model,
-		Usage:             nonZeroModelInvokeUsage(answerUsage),
-		LastUsage:         answerLastUsage,
-		StatefulSession:   answer.SessionRetained,
-		SessionInstanceID: answer.SessionInstanceID,
+		Outcome:              ModelInvokeCompleted,
+		Text:                 answer.Text,
+		Model:                model,
+		Usage:                nonZeroModelInvokeUsage(answerUsage),
+		LastUsage:            answerLastUsage,
+		LastUsageUnavailable: answer.LastUsageUnavailable,
+		StatefulSession:      answer.SessionRetained,
+		SessionInstanceID:    answer.SessionInstanceID,
 	}, true
 }
 

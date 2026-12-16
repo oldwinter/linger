@@ -207,17 +207,19 @@ func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, s
 			seenRunIDs[runID] = struct{}{}
 			runIDsToFetch = append(runIDsToFetch, runID)
 		}
-		for _, runID := range latestUsageRunIDByContext {
-			addRunID(runID)
+		for _, row := range baseRows {
+			addRunID(latestUsageRunIDByContext[row.ContextKey])
 		}
-		for _, runID := range latestRunIDByContext {
-			addRunID(runID)
+		for _, row := range baseRows {
+			addRunID(latestRunIDByContext[row.ContextKey])
 		}
 		if len(runIDsToFetch) > 0 {
-			if eventRows, eventErr := s.queries.ListLatestAgentRuntimeUsageUpdatedByRunIDs(ctx, runIDsToFetch); eventErr == nil {
-				for _, ev := range eventRows {
-					latestUsageUpdatedByRunID[ev.LocalRunID] = ev.Payload
-				}
+			eventRows, eventErr := s.queries.ListLatestAgentRuntimeUsageUpdatedByRunIDs(ctx, runIDsToFetch)
+			if eventErr != nil {
+				return httpapi.RoomContextTelemetryList{}, internal("list Room context telemetry usage events", eventErr)
+			}
+			for _, ev := range eventRows {
+				latestUsageUpdatedByRunID[ev.LocalRunID] = ev.Payload
 			}
 		}
 	}

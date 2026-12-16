@@ -172,4 +172,250 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       output: 1_000,
     });
   });
+
+  it("scrubs lastUsage for 2-request 6-tool Antigravity cumulative sample while preserving 1204K cumulativeUsage", () => {
+    const { logger } = createTestLogger();
+    const timeline = new RunTimeline(logger, "run-agy-2req-6tool", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "antigravity",
+    });
+
+    // Prompt 1: 3 tools run, then one legacy cumulative model.responded (400K).
+    for (let i = 1; i <= 3; i++) {
+      timeline.observe({
+        type: "tool.called",
+        callId: `p1-tool-${i}`,
+        toolName: "read_file",
+        input: {},
+        observedAtUnixMs: 1_000 + i * 10,
+      });
+      timeline.observe({
+        type: "tool.returned",
+        callId: `p1-tool-${i}`,
+        toolName: "read_file",
+        output: "ok",
+        isError: false,
+        observedAtUnixMs: 1_005 + i * 10,
+      });
+    }
+    timeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 2_000,
+      granularity: "delta",
+      model: "gemini-4-neon",
+      usage: { input: 20_000, cacheRead: 380_000, cacheWrite: 0, output: 0 },
+    });
+
+    const mid1 = timeline.takeMidTurnUsageUpdate(2_000);
+    expect(mid1).toMatchObject({
+      requestCount: 1,
+      toolCount: 3,
+      lastUsage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+      cumulativeUsage: {
+        input: 20_000,
+        cacheRead: 380_000,
+        cacheWrite: 0,
+        output: 0,
+      },
+    });
+
+    // Prompt 2: 3 more tools run, then one legacy cumulative model.responded (804K).
+    for (let i = 1; i <= 3; i++) {
+      timeline.observe({
+        type: "tool.called",
+        callId: `p2-tool-${i}`,
+        toolName: "read_file",
+        input: {},
+        observedAtUnixMs: 3_000 + i * 10,
+      });
+    }
+    for (let i = 1; i <= 3; i++) {
+      timeline.observe({
+        type: "tool.returned",
+        callId: `p2-tool-${i}`,
+        toolName: "read_file",
+        output: "ok",
+        isError: false,
+        observedAtUnixMs: 3_100 + i * 10,
+      });
+    }
+    timeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 3_000,
+      respondedAtUnixMs: 5_000,
+      granularity: "delta",
+      model: "gemini-4-neon",
+      usage: {
+        input: 40_000,
+        cacheRead: 760_000,
+        cacheWrite: 0,
+        output: 4_000,
+      },
+    });
+
+    const mid2 = timeline.takeMidTurnUsageUpdate(5_000);
+    const finalEmit = timeline.takeFinalUsageUpdate();
+    for (const snapshot of [mid2, finalEmit]) {
+      expect(snapshot).toMatchObject({
+        type: "usage.updated",
+        model: "gemini-4-neon",
+        requestCount: 2,
+        toolCount: 6,
+        lastUsage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+        cumulativeUsage: {
+          input: 60_000,
+          cacheRead: 1_140_000,
+          cacheWrite: 0,
+          output: 4_000,
+        },
+      });
+    }
+  });
+
+  it("preserves legitimate single-step parallel multi-tool calls for non-ACP, transcript-verified ACP, and BYOR used-only", () => {
+    const { logger } = createTestLogger();
+
+    // 1. Non-ACP (Claude): 1 LLM response triggers 3 parallel tools, then 2nd response triggers 3 more.
+    const claudeTimeline = new RunTimeline(logger, "run-claude-parallel", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "claude",
+    });
+    for (let i = 1; i <= 3; i++) {
+      claudeTimeline.observe({
+        type: "tool.called",
+        callId: `c1-${i}`,
+        toolName: "grep",
+        input: {},
+        observedAtUnixMs: 1_000,
+      });
+    }
+    for (let i = 1; i <= 3; i++) {
+      claudeTimeline.observe({
+        type: "tool.returned",
+        callId: `c1-${i}`,
+        toolName: "grep",
+        output: "ok",
+        isError: false,
+        observedAtUnixMs: 1_100,
+      });
+    }
+    claudeTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 900,
+      respondedAtUnixMs: 1_200,
+      granularity: "block",
+      model: "claude-sonnet-4-6",
+      usage: {
+        input: 10_000,
+        cacheRead: 108_000,
+        cacheWrite: 0,
+        output: 2_000,
+      },
+    });
+    expect(claudeTimeline.takeFinalUsageUpdate()).toMatchObject({
+      requestCount: 1,
+      toolCount: 3,
+      lastUsage: {
+        input: 10_000,
+        cacheRead: 108_000,
+        cacheWrite: 0,
+        output: 2_000,
+      },
+    });
+
+    // 2. Transcript-verified Antigravity single-step parallel multi-tool turn.
+    const agyVerified = new RunTimeline(logger, "run-agy-verified", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "antigravity",
+    });
+    for (let i = 1; i <= 3; i++) {
+      agyVerified.observe({
+        type: "tool.called",
+        callId: `a1-${i}`,
+        toolName: "grep",
+        input: {},
+        observedAtUnixMs: 2_000,
+      });
+    }
+    for (let i = 1; i <= 3; i++) {
+      agyVerified.observe({
+        type: "tool.returned",
+        callId: `a1-${i}`,
+        toolName: "grep",
+        output: "ok",
+        isError: false,
+        observedAtUnixMs: 2_100,
+      });
+    }
+    agyVerified.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_900,
+      respondedAtUnixMs: 2_000,
+      granularity: "delta",
+      model: "gemini-4-neon",
+      messageId: "transcript-step-1",
+      usage: { input: 10_000, cacheRead: 88_000, cacheWrite: 0, output: 2_000 },
+    });
+    agyVerified.observe({
+      type: "model.responded",
+      startedAtUnixMs: 2_100,
+      respondedAtUnixMs: 2_300,
+      granularity: "delta",
+      model: "gemini-4-neon",
+      messageId: "transcript-step-2",
+      usage: {
+        input: 12_000,
+        cacheRead: 106_000,
+        cacheWrite: 0,
+        output: 2_000,
+      },
+    });
+    expect(agyVerified.takeFinalUsageUpdate()).toMatchObject({
+      requestCount: 2,
+      toolCount: 3,
+      lastUsage: {
+        input: 12_000,
+        cacheRead: 106_000,
+        cacheWrite: 0,
+        output: 2_000,
+      },
+    });
+
+    // 3. BYOR usage_update.used single-step reading with 4 tools.
+    const byorUsed = new RunTimeline(logger, "run-byor-used", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "gemini",
+    });
+    for (let i = 1; i <= 4; i++) {
+      byorUsed.observe({
+        type: "tool.called",
+        callId: `b-${i}`,
+        toolName: "search",
+        input: {},
+        observedAtUnixMs: 3_000 + i * 10,
+      });
+      byorUsed.observe({
+        type: "tool.returned",
+        callId: `b-${i}`,
+        toolName: "search",
+        output: "ok",
+        isError: false,
+        observedAtUnixMs: 3_005 + i * 10,
+      });
+    }
+    byorUsed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 3_000,
+      respondedAtUnixMs: 3_200,
+      granularity: "delta",
+      model: "gemini-2.5-pro",
+      usage: { input: 180_000, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    expect(byorUsed.takeFinalUsageUpdate()).toMatchObject({
+      requestCount: 1,
+      toolCount: 4,
+      lastUsage: { input: 180_000, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+  });
 });

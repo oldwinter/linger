@@ -200,7 +200,11 @@ type ModelInvokeResult struct {
 	// LastUsage carries the final single-step token usage when a multi-step
 	// invocation's Usage is cumulative across steps.
 	LastUsage *ModelInvokeUsage
-	Reason    string
+	// LastUsageUnavailable reports that Usage is a multi-step cumulative total
+	// whose final single-step occupancy could not be determined, so callers
+	// must record total tokens without falling back to Usage for occupancy%.
+	LastUsageUnavailable bool
+	Reason               string
 	// StatefulSession reports that the Runtime executed this call inside a
 	// resident stateful session for the requested SessionKey and retained it
 	// for follow-up turns.

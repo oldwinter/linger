@@ -2,9 +2,12 @@ package studio
 
 import (
 	"encoding/json"
+	"errors"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 )
 
@@ -236,4 +239,164 @@ func TestStudioContextTelemetryDegradesOverWindowAndMissingACPLast(t *testing.T)
 	if byID["agent_claude_legacy"] == nil || *byID["agent_claude_legacy"] != 50.0 {
 		t.Fatalf("Claude legacy fallback ContextOccupancyPct = %v, want 50.0", byID["agent_claude_legacy"])
 	}
+}
+
+func TestStudioContextTelemetryMatchesRoomDegradationRules(t *testing.T) {
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	agyDiag := []byte(`[{"type":"antigravity","status":"ready","models":[{"id":"gemini-4-neon","context_window":1000000}]}]`)
+	claudeDiag := []byte(`[{"type":"claude","status":"ready","models":[{"id":"claude-sonnet-4-6","context_window":200000}]}]`)
+	byorDiag := []byte(`[{"type":"gemini","status":"ready","models":[{"id":"gemini-2.5-pro","context_window":1000000}]}]`)
+
+	cases := []struct {
+		name            string
+		runtimeType     string
+		model           string
+		contextWindow   int64
+		diag            []byte
+		usageRaw        []byte
+		usageUpdatedRaw []byte
+		lookupFailed    bool
+		wantPct         *float64
+	}{
+		{
+			name:            "under_window_1req_6tool_dirty_last_degrades_like_room",
+			runtimeType:     "antigravity",
+			model:           "gemini-4-neon",
+			contextWindow:   1_000_000,
+			diag:            agyDiag,
+			usageRaw:        []byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":40000,"cache_read":760000,"cache_write":0,"output":4000,"last":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}]}`),
+			usageUpdatedRaw: []byte(`{"type":"usage.updated","model":"gemini-4-neon","request_count":1,"tool_count":6,"last_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000},"cumulative_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}`),
+			wantPct:         nil,
+		},
+		{
+			name:            "under_window_2req_6tool_legacy_explicit_804k_total_1204k_degrades_like_room",
+			runtimeType:     "antigravity",
+			model:           "gemini-4-neon",
+			contextWindow:   1_000_000,
+			diag:            agyDiag,
+			usageRaw:        []byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":60000,"cache_read":1140000,"cache_write":0,"output":4000,"last":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}]}`),
+			usageUpdatedRaw: []byte(`{"type":"usage.updated","model":"gemini-4-neon","request_count":2,"tool_count":6,"last_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000},"cumulative_usage":{"input":60000,"cache_read":1140000,"cache_write":0,"output":4000}}`),
+			wantPct:         nil,
+		},
+		{
+			name:            "mixed_version_scrubbed_usage_updated_still_degrades_dirty_explicit_last",
+			runtimeType:     "antigravity",
+			model:           "gemini-4-neon",
+			contextWindow:   1_000_000,
+			diag:            agyDiag,
+			usageRaw:        []byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":60000,"cache_read":1140000,"cache_write":0,"output":4000,"last":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}]}`),
+			usageUpdatedRaw: []byte(`{"type":"usage.updated","model":"gemini-4-neon","request_count":2,"tool_count":6,"last_usage":{"input":0,"cache_read":0,"cache_write":0,"output":0},"cumulative_usage":{"input":60000,"cache_read":1140000,"cache_write":0,"output":4000}}`),
+			wantPct:         nil,
+		},
+		{
+			name:          "lookup_failed_degrades_acp_fail_closed",
+			runtimeType:   "antigravity",
+			model:         "gemini-4-neon",
+			contextWindow: 1_000_000,
+			diag:          agyDiag,
+			usageRaw:      []byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":40000,"cache_read":760000,"cache_write":0,"output":4000,"last":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}]}`),
+			lookupFailed:  true,
+			wantPct:       nil,
+		},
+		{
+			name:            "legitimate_claude_single_step_parallel_multi_tool_matches_room",
+			runtimeType:     "claude",
+			model:           "claude-sonnet-4-6",
+			contextWindow:   200_000,
+			diag:            claudeDiag,
+			usageRaw:        []byte(`{"op_1":[{"model":"claude-sonnet-4-6","provider":"anthropic","input":10000,"cache_read":108000,"cache_write":0,"output":2000,"last":{"input":10000,"cache_read":108000,"cache_write":0,"output":2000}}]}`),
+			usageUpdatedRaw: []byte(`{"type":"usage.updated","model":"claude-sonnet-4-6","request_count":1,"tool_count":3,"last_usage":{"input":10000,"cache_read":108000,"cache_write":0,"output":2000},"cumulative_usage":{"input":10000,"cache_read":108000,"cache_write":0,"output":2000}}`),
+			wantPct:         float64Ptr(60.0),
+		},
+		{
+			name:            "byor_used_only_with_tools_matches_room",
+			runtimeType:     "gemini",
+			model:           "gemini-2.5-pro",
+			contextWindow:   1_000_000,
+			diag:            byorDiag,
+			usageRaw:        []byte(`{"op_1":[{"model":"gemini-2.5-pro","provider":"gemini","input":180000,"cache_read":0,"cache_write":0,"output":0,"last":{"input":180000,"cache_read":0,"cache_write":0,"output":0}}]}`),
+			usageUpdatedRaw: []byte(`{"type":"usage.updated","model":"gemini-2.5-pro","request_count":1,"tool_count":4,"last_usage":{"input":180000,"cache_read":0,"cache_write":0,"output":0},"cumulative_usage":{"input":180000,"cache_read":0,"cache_write":0,"output":0}}`),
+			wantPct:         float64Ptr(18.0),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			room := agentruntimestate.BuildRoomAgentContextTelemetry(agentruntimestate.RoomAgentContextTelemetryInput{
+				AgentActorID:             "actor_test",
+				RuntimeType:              tc.runtimeType,
+				RuntimeModel:             tc.model,
+				RuntimeDiagnostics:       tc.diag,
+				HasContext:               true,
+				HasSession:               true,
+				UsageUpdatedLookupFailed: tc.lookupFailed,
+				Runs: []agentruntimestate.RoomContextRunUsageRow{{
+					RunID:      "run_1",
+					Status:     "succeeded",
+					FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+					Usage:      tc.usageRaw,
+				}},
+				UsageUpdatedByRunID: map[string][]byte{"run_1": tc.usageUpdatedRaw},
+			})
+			snap := BuildSnapshot(SnapshotInput{
+				Now: now,
+				Agents: []AgentProfile{{
+					ActorID:          "actor_test",
+					DisplayName:      "Test Agent",
+					LocalRuntimeType: tc.runtimeType,
+					RuntimeModel:     tc.model,
+					ContextWindow:    tc.contextWindow,
+					UpdatedAt:        now,
+				}},
+				Runs: []RunSignal{{
+					RunID:                    "run_1",
+					AgentActorID:             "actor_test",
+					Status:                   "succeeded",
+					UsageRaw:                 tc.usageRaw,
+					UsageUpdatedRaw:          tc.usageUpdatedRaw,
+					UsageUpdatedLookupFailed: tc.lookupFailed,
+					CreatedAt:                now.Add(-time.Minute),
+					UpdatedAt:                now,
+				}},
+			})
+			var roomPct *float64
+			if room.LastUsage != nil {
+				roomPct = room.LastUsage.OccupancyPct
+			}
+			studioPct := snap.Agents[0].ContextOccupancyPct
+			if !reflect.DeepEqual(studioPct, roomPct) {
+				t.Fatalf("studio/room mismatch: studio=%v room=%v", studioPct, roomPct)
+			}
+			if !reflect.DeepEqual(studioPct, tc.wantPct) {
+				t.Fatalf("ContextOccupancyPct = %v, want %v", studioPct, tc.wantPct)
+			}
+		})
+	}
+
+	t.Run("attachRunUsageUpdatedPayloadsWith_queries_latest_usage_run_and_marks_failure", func(t *testing.T) {
+		runs := []RunSignal{
+			{RunID: "run_empty_new", AgentActorID: "a1", UsageRaw: []byte(`{"op_2":[]}`)},
+			{RunID: "run_usage_a1", AgentActorID: "a1", UsageRaw: []byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":40000,"cache_read":760000,"output":4000,"last":{"input":40000,"cache_read":760000,"output":4000}}]}`)},
+			{RunID: "run_older_a1", AgentActorID: "a1", UsageRaw: []byte(`{"op_0":[{"model":"gemini-4-neon","provider":"antigravity","input":1000,"output":100,"last":{"input":1000,"output":100}}]}`)},
+		}
+		var queried []string
+		err := attachRunUsageUpdatedPayloadsWith(runs, func(runIDs []string) (map[string][]byte, error) {
+			queried = append([]string(nil), runIDs...)
+			return nil, errors.New("db timeout")
+		})
+		if err == nil {
+			t.Fatalf("expected error from failing fetcher")
+		}
+		if !reflect.DeepEqual(queried, []string{"run_usage_a1"}) {
+			t.Fatalf("queried runIDs = %#v, want [run_usage_a1]", queried)
+		}
+		if runs[0].UsageUpdatedLookupFailed || !runs[1].UsageUpdatedLookupFailed || runs[2].UsageUpdatedLookupFailed {
+			t.Fatalf("expected only target run_usage_a1 flagged LookupFailed, got [%v, %v, %v]",
+				runs[0].UsageUpdatedLookupFailed, runs[1].UsageUpdatedLookupFailed, runs[2].UsageUpdatedLookupFailed)
+		}
+	})
+}
+
+func float64Ptr(v float64) *float64 {
+	return &v
 }

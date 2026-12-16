@@ -34,6 +34,17 @@ type RunUsage struct {
 	Provider        string          `json:"provider"`
 	Last            *RunTokenCounts `json:"last,omitempty"`
 	CompactionCount *int64          `json:"compaction_count,omitempty"`
+	RecordedAtMs    int64           `json:"recorded_at_ms,omitempty"`
+}
+
+// wireRunUsage decodes external wire RunUsage payloads strictly so internal
+// server-stamped fields (such as recorded_at_ms) are never accepted from callers.
+type wireRunUsage struct {
+	RunTokenCounts
+	Model           string          `json:"model"`
+	Provider        string          `json:"provider"`
+	Last            *RunTokenCounts `json:"last,omitempty"`
+	CompactionCount *int64          `json:"compaction_count,omitempty"`
 }
 
 // EstimatedContextBreakdown captures a pre-send byte/token estimate across
@@ -416,10 +427,10 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 	var decoded []RunUsage
 	var rejected []runUsageRejection
 	for _, rawItem := range rawItems {
-		var usage RunUsage
+		var wire wireRunUsage
 		elemDecoder := json.NewDecoder(bytes.NewReader(rawItem))
 		elemDecoder.DisallowUnknownFields()
-		if elemDecoder.Decode(&usage) != nil {
+		if elemDecoder.Decode(&wire) != nil {
 			rejected = append(rejected, runUsageRejection{reason: runUsageRejectedMalformed})
 			continue
 		}
@@ -428,7 +439,13 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 			rejected = append(rejected, runUsageRejection{reason: runUsageRejectedMalformed})
 			continue
 		}
-		decoded = append(decoded, usage)
+		decoded = append(decoded, RunUsage{
+			RunTokenCounts:  wire.RunTokenCounts,
+			Model:           wire.Model,
+			Provider:        wire.Provider,
+			Last:            wire.Last,
+			CompactionCount: wire.CompactionCount,
+		})
 	}
 	sort.Slice(decoded, func(i, j int) bool { return decoded[i].Model < decoded[j].Model })
 	for index := 1; index < len(decoded); index++ {
@@ -551,6 +568,7 @@ func (s *Service) RecordRunOperation(ctx context.Context, input RecordRunOperati
 		if len(usages) == 0 {
 			return true, nil
 		}
+		usages = stampRunUsageRecordedAtMs(run.Usage, usages, time.Now().UTC().UnixMilli())
 		return true, recordRunUsage(ctx, queries, input.RunID, input.OperationID, usages)
 	})
 	return err

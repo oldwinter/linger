@@ -85,6 +85,7 @@ import type {
 } from "./runtime-status.js";
 import {
   DEFAULT_MID_TURN_USAGE_THROTTLE_MS,
+  normalizeLocalRuntimeType,
   RunTimeline,
   shouldCheckMidTurnUsage,
 } from "./run-timeline.js";
@@ -463,17 +464,7 @@ export class RunLoop {
     this.#activationFinishedAtMs = options.activationFinishedAtMs;
     this.#onRunTerminal = options.onRunTerminal;
     this.#provider = options.provider;
-    this.#runtimeType =
-      options.runtimeName === "codex" ||
-      options.runtimeName === "claude" ||
-      options.runtimeName === "pi" ||
-      options.runtimeName === "antigravity" ||
-      options.runtimeName === "gemini" ||
-      options.runtimeName === "cursor" ||
-      options.runtimeName === "opencode" ||
-      options.runtimeName === "hermes"
-        ? options.runtimeName
-        : undefined;
+    this.#runtimeType = normalizeLocalRuntimeType(options.runtimeName);
     this.#runtimeSession = options.runtimeSession;
     this.#firstSessionRun = Boolean(
       options.newSession || runtimeSessionStartsFresh(options.runtimeSession),
@@ -1497,7 +1488,9 @@ export class RunLoop {
       run.events,
       readyStatus,
       (error) => this.#reconcileRevocation(execution, error),
-      new RunTimeline(this.#logger, runId, attemptCount),
+      new RunTimeline(this.#logger, runId, attemptCount, {
+        runtimeType: this.#runtimeType,
+      }),
       replyDelivery,
       startupCompactionId,
       () => {
@@ -1565,7 +1558,9 @@ export class RunLoop {
               recoveryRun.events,
               this.#readyRuntimeStatus(execution, openStatusPromise),
               (error) => this.#reconcileRevocation(execution, error),
-              new RunTimeline(this.#logger, runId, attemptCount),
+              new RunTimeline(this.#logger, runId, attemptCount, {
+                runtimeType: this.#runtimeType,
+              }),
               replyDelivery,
               undefined,
             );

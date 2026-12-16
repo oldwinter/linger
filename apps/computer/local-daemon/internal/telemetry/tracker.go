@@ -229,6 +229,7 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 	if completedAt.IsZero() {
 		completedAt = now
 	}
+	callerStartedZero := startedAt.IsZero()
 	if startedAt.IsZero() || startedAt.After(completedAt) {
 		startedAt = completedAt
 	}
@@ -282,6 +283,17 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 		delete(t.inFlight, id)
 		if gatewayMs == 0 {
 			gatewayMs = existing.gatewayMs
+		}
+		if callerStartedZero && !existing.startedAt.IsZero() && !existing.startedAt.After(completedAt) {
+			startedAt = existing.startedAt
+			totalMs = float64(max(completedAt.Sub(startedAt).Milliseconds(), 0))
+			if ttftMs == nil && existing.ttftMs == nil {
+				decodeMs = round1(max(totalMs-gatewayMs, 0))
+				if outTok > 0 && decodeMs > 0 {
+					rate := round1(float64(outTok) / (decodeMs / 1000.0))
+					decodeTokS = &rate
+				}
+			}
 		}
 		if ttftMs == nil && existing.ttftMs != nil {
 			ttftMs = existing.ttftMs

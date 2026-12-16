@@ -780,7 +780,9 @@ type byorACPTurn struct {
 	tools                   map[string]BackgroundTool
 	transcript              acpTranscriptBuffer
 	requests                *modelRequestClock
+	sessionID               string
 	activeModel             string
+	switchingModel          bool
 	prompting               bool
 	discoveredContextWindow int
 	latestUsedTokens        *int64
@@ -867,7 +869,8 @@ func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage,
 
 func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	var envelope struct {
-		Update acpUpdate `json:"update"`
+		SessionID string    `json:"sessionId"`
+		Update    acpUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
 		return
@@ -878,7 +881,11 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	if update.SessionUpdate == "usage_update" {
 		size, hasSize := parseAntigravityContextWindow(rawSize)
 		t.mu.Lock()
-		if hasSize && size > 0 {
+		if t.sessionID != "" && envelope.SessionID != "" && envelope.SessionID != t.sessionID {
+			t.mu.Unlock()
+			return
+		}
+		if hasSize && size > 0 && !t.switchingModel {
 			t.discoveredContextWindow = size
 			if t.activeModel != "" {
 				RecordBYORContextWindow(t.spec.Kind, t.activeModel, size)
@@ -1064,14 +1071,30 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		}
 	}
 
+	initialModel := byorSessionCurrentModel(session)
 	model := strings.TrimSpace(t.runSpec.Model)
+	needsSwitch := model != "" && model != t.spec.DefaultModelID &&
+		(initialModel == "" || !strings.EqualFold(model, initialModel))
+	t.mu.Lock()
+	t.sessionID = session.SessionID
+	if t.discoveredContextWindow > 0 && initialModel != "" {
+		RecordBYORContextWindow(t.spec.Kind, initialModel, t.discoveredContextWindow)
+	}
+	if needsSwitch {
+		t.switchingModel = true
+		t.discoveredContextWindow = 0
+		t.activeModel = ""
+	}
+	t.mu.Unlock()
+
+	var switchErr error
 	if model != "" && model != t.spec.DefaultModelID {
 		if _, err := t.proc.conn.call(t.runCtx, "session/set_config_option", map[string]any{
 			"sessionId": session.SessionID,
 			"configId":  "model",
 			"value":     model,
 		}); err != nil {
-			_, _ = t.proc.conn.call(t.runCtx, "session/set_model", map[string]any{
+			_, switchErr = t.proc.conn.call(t.runCtx, "session/set_model", map[string]any{
 				"sessionId": session.SessionID,
 				"modelId":   model,
 			})
@@ -1080,17 +1103,31 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 
 	usageModel := model
 	if usageModel == "" || usageModel == t.spec.DefaultModelID {
-		if session.Models != nil && strings.TrimSpace(session.Models.CurrentModelID) != "" {
-			usageModel = strings.TrimSpace(session.Models.CurrentModelID)
+		if initialModel != "" {
+			usageModel = initialModel
 		}
+	}
+	if needsSwitch && switchErr != nil && initialModel != "" {
+		usageModel = initialModel
 	}
 	if usageModel == "" {
 		usageModel = t.spec.DefaultModelID
 	}
+	windowModelKnown := !needsSwitch || switchErr == nil || initialModel != ""
 	t.mu.Lock()
-	t.activeModel = usageModel
-	if t.discoveredContextWindow > 0 {
-		RecordBYORContextWindow(t.spec.Kind, usageModel, t.discoveredContextWindow)
+	t.switchingModel = false
+	if needsSwitch {
+		// Discard any pre-switch usage_update.size sent for initialModel
+		// before the model switch completed; only post-switch updates apply.
+		t.discoveredContextWindow = 0
+	}
+	if windowModelKnown {
+		t.activeModel = usageModel
+		if !needsSwitch && t.discoveredContextWindow > 0 {
+			RecordBYORContextWindow(t.spec.Kind, usageModel, t.discoveredContextWindow)
+		}
+	} else {
+		t.activeModel = ""
 	}
 	t.mu.Unlock()
 
@@ -1139,10 +1176,11 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	output := t.output.String()
 	latestUsed := t.latestUsedTokens
 	discoveredSize := t.discoveredContextWindow
+	activeModel := t.activeModel
 	toolCalls := t.toolCallCount
 	t.mu.Unlock()
-	if discoveredSize > 0 {
-		RecordBYORContextWindow(t.spec.Kind, usageModel, discoveredSize)
+	if discoveredSize > 0 && activeModel != "" {
+		RecordBYORContextWindow(t.spec.Kind, activeModel, discoveredSize)
 	}
 
 	var observedUsed int64
@@ -1150,6 +1188,9 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		observedUsed = *latestUsed
 	}
 	contextWindow := int64(discoveredSize)
+	if contextWindow == 0 && activeModel != "" {
+		contextWindow = int64(LookupBYORContextWindow(t.spec.Kind, activeModel))
+	}
 
 	var usageMap, lastUsageMap map[string]TokenCount
 	if promptRes.Usage != nil && promptRes.Usage.nonzero() {

@@ -2,12 +2,36 @@ package native
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
 
+func antigravityTranscriptStepMessageID(stepNum int) string {
+	if stepNum <= 0 {
+		stepNum = 1
+	}
+	return "transcript-step-" + strconv.Itoa(stepNum)
+}
+
 func tokenCountPrompt(c TokenCount) int64 {
 	return max(c.Input, 0) + max(c.CacheRead, 0) + max(c.CacheWrite, 0)
+}
+
+func byorSessionCurrentModel(session acpSession) string {
+	if session.Models != nil {
+		if id := strings.TrimSpace(session.Models.CurrentModelID); id != "" {
+			return id
+		}
+	}
+	for _, option := range session.ConfigOptions {
+		if option.ID == "model" || option.Category == "model" {
+			if id := strings.TrimSpace(option.CurrentValue); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 // tokenCountExceedsContextWindow reports whether counts exceed contextWindow
@@ -129,7 +153,7 @@ func recordSupersededPromptBillingUsage(model string, raw json.RawMessage, total
 		Usage *antigravityTokens `json:"usage"`
 	}
 	_ = json.Unmarshal(raw, &result)
-	if result.Usage == nil {
+	if result.Usage == nil || !result.Usage.nonzero() {
 		return false, false
 	}
 	count := result.Usage.count()
@@ -141,7 +165,7 @@ func recordSupersededPromptBillingUsage(model string, raw json.RawMessage, total
 		CacheWrite: prev.CacheWrite + count.CacheWrite,
 		Reasoning:  prev.Reasoning + count.Reasoning,
 	}
-	return true, result.Usage.nonzero()
+	return true, true
 }
 
 func (t *antigravityTurn) recordPromptUsage(
@@ -156,7 +180,12 @@ func (t *antigravityTurn) recordPromptUsage(
 		Usage      *antigravityTokens `json:"usage"`
 	}
 	_ = json.Unmarshal(raw, &result)
-	if result.Usage == nil {
+	if result.Usage == nil || !result.Usage.nonzero() {
+		if stepTranscriptOffset != nil && *stepTranscriptOffset >= 0 && appDataDir != "" && sessionID != "" {
+			_, nextOffset := scanAntigravityTurnTranscript(appDataDir, sessionID, *stepTranscriptOffset)
+			*stepTranscriptOffset = nextOffset
+		}
+		delete(last, model)
 		return result.StopReason, false, false
 	}
 	count := result.Usage.count()
@@ -229,7 +258,11 @@ func (t *antigravityTurn) recordPromptUsage(
 				observedAt = prevObserved
 			}
 			prevObserved = observedAt
-			response := t.requests.respond(ModelResponse{Model: model, Usage: step.Usage}, observedAt)
+			response := t.requests.respond(ModelResponse{
+				Model:     model,
+				MessageID: antigravityTranscriptStepMessageID(i + 1),
+				Usage:     step.Usage,
+			}, observedAt)
 			t.emit(Event{Kind: EventModelResponse, ObservedAt: observedAt, Response: &response})
 		}
 	case len(emitSteps) == 1:
@@ -237,15 +270,24 @@ func (t *antigravityTurn) recordPromptUsage(
 		stepPrompt := tokenCountPrompt(stepCount)
 		rpcPrompt := tokenCountPrompt(count)
 		chosen := stepCount
-		if scan.Checkpoints == 0 && rpcPrompt <= stepPrompt+max(stepPrompt/5, 2048) && !tokenCountExceedsContextWindow(count, contextSize) {
-			// Single-step turn without subagent inflation or compaction: prefer
-			// ACP's count so thoughtTokens and cachedWriteTokens are preserved.
+		// Only prefer PromptResponse.usage (to preserve thoughtTokens and
+		// cachedWriteTokens) when no foreign/auxiliary or pre-compaction steps
+		// were filtered out, no tools ran, and rpcPrompt stays within tolerance.
+		if scan.Checkpoints == 0 &&
+			len(scan.Steps) == 1 &&
+			toolCalls == 0 &&
+			rpcPrompt <= stepPrompt+max(stepPrompt/5, 2048) &&
+			!tokenCountExceedsContextWindow(count, contextSize) {
 			chosen = count
 		}
 		last[model] = chosen
-		response := t.requests.respond(ModelResponse{Model: model, Usage: chosen}, now)
+		response := t.requests.respond(ModelResponse{
+			Model:     model,
+			MessageID: antigravityTranscriptStepMessageID(1),
+			Usage:     chosen,
+		}, now)
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
-	case scan.Checkpoints == 0 && acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
+	case len(scan.Steps) == 0 && scan.Checkpoints == 0 && acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
 		last[model] = count
 		response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})

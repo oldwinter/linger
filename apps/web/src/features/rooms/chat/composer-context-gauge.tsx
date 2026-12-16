@@ -362,26 +362,69 @@ function isUsedOnlyLiveUsage(
   );
 }
 
-function isLegacyAggregateLiveUsage(
+function isConcreteModelId(
+  model: string | undefined,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  const trimmed = model?.trim() ?? "";
+  if (!trimmed || trimmed.toLowerCase() === "default") return false;
+  if (runtimeType && trimmed.toLowerCase() === `${runtimeType}-default`) {
+    return false;
+  }
+  return true;
+}
+
+function normalizeTelemetryModelId(
+  model: string,
+  runtimeType?: TeamHubLocalRuntimeType,
+): string {
+  let normalized = model.trim().toLowerCase();
+  if (runtimeType === "antigravity") {
+    const slash = normalized.lastIndexOf("/");
+    if (slash >= 0 && slash + 1 < normalized.length) {
+      normalized = normalized.slice(slash + 1);
+    }
+    normalized = normalized.replaceAll("_", "-");
+    if (normalized.startsWith("model-")) {
+      normalized = normalized.slice("model-".length);
+    }
+  }
+  return normalized.trim();
+}
+
+function isLiveUsageModelMismatch(
+  liveModel: string | undefined,
+  entryModel: string | undefined,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  if (
+    !isConcreteModelId(liveModel, runtimeType) ||
+    !isConcreteModelId(entryModel, runtimeType)
+  ) {
+    return false;
+  }
+  return (
+    normalizeTelemetryModelId(liveModel ?? "", runtimeType) !==
+    normalizeTelemetryModelId(entryModel ?? "", runtimeType)
+  );
+}
+
+function isUntrustedACPLiveUsage(
   liveUsage: TeamHubUsageUpdatedEvent,
   runtimeType?: TeamHubLocalRuntimeType,
 ): boolean {
   if (runtimeType && !ACP_RUNTIMES.has(runtimeType)) {
     return false;
   }
-  if (liveUsage.tool_count < 2 || liveUsage.request_count !== 1) {
+  if (liveUsage.tool_count < 2) {
     return false;
   }
-  const last = liveUsage.last_usage;
-  if (isUsedOnlyLiveUsage(last)) {
+  if (isUsedOnlyLiveUsage(liveUsage.last_usage)) {
     return false;
   }
-  const cumulative = liveUsage.cumulative_usage;
   return (
-    Math.max(0, last.input) === Math.max(0, cumulative.input) &&
-    Math.max(0, last.cache_read) === Math.max(0, cumulative.cache_read) &&
-    Math.max(0, last.cache_write) === Math.max(0, cumulative.cache_write) &&
-    Math.max(0, last.output) === Math.max(0, cumulative.output)
+    liveUsage.request_count > 0 &&
+    liveUsage.request_count <= liveUsage.tool_count
   );
 }
 
@@ -394,6 +437,11 @@ function applyLiveUsageToEntry(
   readonly liveOverlayApplied: boolean;
 } {
   if (!liveUsage) return { entry, liveOverlayApplied: false };
+  if (
+    isLiveUsageModelMismatch(liveUsage.model, entry.model, entry.runtime_type)
+  ) {
+    return { entry, liveOverlayApplied: false };
+  }
   const liveCounts = liveUsage.last_usage;
   const input = Math.max(0, liveCounts.input);
   const cacheRead = Math.max(0, liveCounts.cache_read);
@@ -452,9 +500,20 @@ function applyLiveUsageToEntry(
     return { entry, liveOverlayApplied: false };
   }
 
+  // When idle, never override TeamHub's authoritative unavailable verdict once
+  // persisted run totals exist for this room/context.
+  if (
+    !agentWorking &&
+    entry.availability === "unavailable" &&
+    ((entry.session_usage?.run_count ?? 0) > 0 ||
+      (entry.session_usage?.total_tokens ?? 0) > 0)
+  ) {
+    return { entry, liveOverlayApplied: false };
+  }
+
   if (
     contextUsedTokens === 0 ||
-    isLegacyAggregateLiveUsage(liveUsage, entry.runtime_type)
+    isUntrustedACPLiveUsage(liveUsage, entry.runtime_type)
   ) {
     return { entry, liveOverlayApplied: false };
   }

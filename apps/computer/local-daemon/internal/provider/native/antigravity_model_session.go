@@ -78,16 +78,17 @@ type AntigravityModelCall struct {
 // AntigravityModelAnswer is the final message of a session turn and the
 // per-turn delta token usage.
 type AntigravityModelAnswer struct {
-	Text              string
-	Model             string
-	Input             int64
-	CachedInput       int64
-	CacheWrite        int64
-	Output            int64
-	Reasoning         int64
-	LastUsage         *TokenCount
-	SessionRetained   bool
-	SessionInstanceID string
+	Text                 string
+	Model                string
+	Input                int64
+	CachedInput          int64
+	CacheWrite           int64
+	Output               int64
+	Reasoning            int64
+	LastUsage            *TokenCount
+	LastUsageUnavailable bool
+	SessionRetained      bool
+	SessionInstanceID    string
 }
 
 // AntigravityModelSessions manages resident headless `agy` processes
@@ -401,9 +402,12 @@ func (s *antigravityModelSession) runTurn(ctx context.Context, call AntigravityM
 
 	deltaUsage := antigravitySessionTurnUsage(finalResult, s.prevUsage, stepUsage)
 	answer = antigravityAnswerFromUsage(s.model, deltaUsage)
-	if turnStream.stepUsageCount > 1 && turnStream.lastStepUsage.nonzero() {
-		lastCount := turnStream.lastStepUsage.count()
-		answer.LastUsage = &lastCount
+	if deltaUsage.nonzero() {
+		if lastCount, ok := turnStream.resolveSingleStepLastUsage(deltaUsage); ok {
+			answer.LastUsage = &lastCount
+		} else {
+			answer.LastUsageUnavailable = true
+		}
 	}
 	totalInput = deltaUsage.totalInputTokens()
 

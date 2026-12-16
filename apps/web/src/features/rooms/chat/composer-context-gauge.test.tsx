@@ -601,4 +601,252 @@ describe("ComposerContextGauge", () => {
       screen.getByTestId("composer-context-gauge-trigger"),
     ).toHaveAttribute("data-live-mid-turn", "true");
   });
+
+  it("never turns the 2-request 6-tool Antigravity 804K/1204K sample into exact 80.4% in active or idle states", async () => {
+    const twoReqSixToolLiveUsage = {
+      type: "usage.updated" as const,
+      model: "gemini-4-neon",
+      request_count: 2,
+      tool_count: 6,
+      tool_error_count: 0,
+      tool_total_ms: 8_400,
+      last_usage: {
+        input: 40_000,
+        cache_read: 760_000,
+        cache_write: 0,
+        output: 4_000,
+      },
+      cumulative_usage: {
+        input: 60_000,
+        cache_read: 1_140_000,
+        cache_write: 0,
+        output: 4_000,
+      },
+    };
+    const scenarios = [
+      { agentWorking: true, withSessionUsage: true },
+      { agentWorking: true, withSessionUsage: false },
+      { agentWorking: false, withSessionUsage: true },
+      { agentWorking: false, withSessionUsage: false },
+    ] as const;
+
+    for (const scenario of scenarios) {
+      const { unmount } = renderGauge(
+        {
+          room_id: "room-1",
+          items: [
+            {
+              agent_actor_id: "actor-agent-1",
+              runtime_type: "antigravity",
+              model: "gemini-4-neon",
+              link: "subscription",
+              availability: "unavailable",
+              context_window: 1_000_000,
+              compaction_count: 0,
+              instruction_tier: "full",
+              is_local: false,
+              ...(scenario.withSessionUsage
+                ? {
+                    session_usage: {
+                      input: 60_000,
+                      cache_read: 1_140_000,
+                      cache_write: 0,
+                      output: 4_000,
+                      reasoning: 0,
+                      total_tokens: 1_204_000,
+                      run_count: 1,
+                    },
+                  }
+                : {}),
+            },
+          ],
+        },
+        {
+          agentWorking: scenario.agentWorking,
+          liveUsage: twoReqSixToolLiveUsage,
+        },
+      );
+
+      const trigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      expect(trigger).toHaveAttribute("data-availability", "unavailable");
+      expect(trigger).not.toHaveAttribute("data-live-mid-turn", "true");
+      expect(
+        screen.queryByTestId("composer-context-gauge-pct"),
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(trigger);
+      const popover = screen.getByTestId("composer-context-popover");
+      expect(popover).toHaveTextContent(
+        scenario.withSessionUsage
+          ? "Context occupancy unavailable"
+          : "No turn usage yet",
+      );
+      expect(popover).not.toHaveTextContent("80%");
+      expect(popover).not.toHaveTextContent("80.4%");
+      unmount();
+    }
+  });
+
+  it("preserves legitimate non-ACP single-step parallel multi-tool calls and ignores foreign-model or stale idle liveUsage", async () => {
+    const { unmount } = renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "claude-sonnet-4-6",
+            link: "subscription",
+            availability: "unavailable",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+          },
+        ],
+      },
+      {
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          model: "claude-sonnet-4-6",
+          request_count: 2,
+          tool_count: 6,
+          tool_error_count: 0,
+          tool_total_ms: 1_800,
+          last_usage: {
+            input: 20_000,
+            cache_read: 126_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+          cumulative_usage: {
+            input: 35_000,
+            cache_read: 226_000,
+            cache_write: 0,
+            output: 8_000,
+          },
+        },
+      },
+    );
+
+    expect(
+      await screen.findByTestId("composer-context-gauge-pct"),
+    ).toHaveTextContent("75%");
+    expect(
+      screen.getByTestId("composer-context-gauge-trigger"),
+    ).toHaveAttribute("data-availability", "exact");
+    unmount();
+
+    // Foreign-model liveUsage must not overlay primary model occupancy or KV diagnostics.
+    const foreign = renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "claude-sonnet-4-6",
+            link: "subscription",
+            availability: "unavailable",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+          },
+        ],
+      },
+      {
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          model: "claude-haiku-4-5",
+          request_count: 1,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          kv_hit_ratio: 0.1,
+          last_usage: {
+            input: 20_000,
+            cache_read: 120_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+          cumulative_usage: {
+            input: 20_000,
+            cache_read: 120_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+        },
+      },
+    );
+    expect(
+      await screen.findByTestId("composer-context-gauge-trigger"),
+    ).toHaveAttribute("data-availability", "unavailable");
+    expect(
+      screen.queryByTestId("composer-context-gauge-pct"),
+    ).not.toBeInTheDocument();
+    foreign.unmount();
+
+    // Idle server unavailable with persisted session_usage must not be overridden by cached liveUsage.
+    renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "antigravity",
+            model: "gemini-4-neon",
+            link: "subscription",
+            availability: "unavailable",
+            context_window: 1_000_000,
+            compaction_count: 1,
+            instruction_tier: "full",
+            is_local: false,
+            session_usage: {
+              input: 60_000,
+              cache_read: 1_140_000,
+              cache_write: 0,
+              output: 4_000,
+              reasoning: 0,
+              total_tokens: 1_204_000,
+              run_count: 1,
+            },
+          },
+        ],
+      },
+      {
+        agentWorking: false,
+        liveUsage: {
+          type: "usage.updated",
+          model: "gemini-4-neon",
+          request_count: 3,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          last_usage: {
+            input: 40_000,
+            cache_read: 760_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+          cumulative_usage: {
+            input: 60_000,
+            cache_read: 1_140_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+        },
+      },
+    );
+    expect(
+      await screen.findByTestId("composer-context-gauge-trigger"),
+    ).toHaveAttribute("data-availability", "unavailable");
+    expect(
+      screen.queryByTestId("composer-context-gauge-pct"),
+    ).not.toBeInTheDocument();
+  });
 });

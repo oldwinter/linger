@@ -1082,7 +1082,7 @@ ORDER BY agent_actor_id ASC, rn ASC`
 	}
 	defer rows.Close()
 
-	return scanRunSignals(rows)
+	return s.scanAndAttachSnapshotRuns(ctx, rows)
 }
 
 func (s *Service) loadTimelapseRuns(

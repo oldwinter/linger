@@ -247,12 +247,14 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 		outTokens := max(result.Usage.OutputTokens, 0)
 		if d.telemetryTracker != nil {
 			contextWindow := d.resolveTelemetryContextWindow(command.RuntimeType, reportedModel)
-			ctxUsage := result.LastUsage
-			if ctxUsage == nil {
-				ctxUsage = result.Usage
+			var ctxPromptTokens, ctxOutTokens int64
+			if result.LastUsage != nil {
+				ctxPromptTokens = max(result.LastUsage.InputTokens, max(result.LastUsage.CachedInputTokens, 0)+max(result.LastUsage.CacheWriteInputTokens, 0))
+				ctxOutTokens = max(result.LastUsage.OutputTokens, 0)
+			} else if !result.LastUsageUnavailable {
+				ctxPromptTokens = promptTokens
+				ctxOutTokens = outTokens
 			}
-			ctxPromptTokens := max(ctxUsage.InputTokens, max(ctxUsage.CachedInputTokens, 0)+max(ctxUsage.CacheWriteInputTokens, 0))
-			ctxOutTokens := max(ctxUsage.OutputTokens, 0)
 			d.telemetryTracker.RecordModelResponseWithContextUsage(
 				entry.id,
 				telemetryClientLabel(command.RuntimeType),

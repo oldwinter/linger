@@ -1,5 +1,5 @@
 import type { AgentLogger } from "../observability/agent-log.js";
-import type { RunEvent } from "./provider.js";
+import type { RunEvent, RuntimeExecutionFailure } from "./provider.js";
 import type {
   RuntimeTurnMetricsGranularity,
   RuntimeTurnMetricsStep,
@@ -11,6 +11,47 @@ import type {
 const MAIN_AGENT = "main";
 const MAX_TURN_METRICS_STEPS = 32;
 export const DEFAULT_MID_TURN_USAGE_THROTTLE_MS = 2_000;
+const ACP_RUNTIME_TYPES = new Set([
+  "antigravity",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+]);
+const TRANSCRIPT_STEP_MESSAGE_ID_PREFIX = "transcript-step-";
+
+export function normalizeLocalRuntimeType(
+  runtimeName: string | undefined,
+): RuntimeExecutionFailure["runtime_type"] | undefined {
+  switch (runtimeName) {
+    case "codex":
+    case "claude":
+    case "pi":
+    case "antigravity":
+    case "gemini":
+    case "cursor":
+    case "opencode":
+    case "hermes":
+      return runtimeName;
+    default:
+      return undefined;
+  }
+}
+
+function isACPRuntimeType(runtimeType: string | undefined): boolean {
+  return (
+    typeof runtimeType === "string" && ACP_RUNTIME_TYPES.has(runtimeType.trim())
+  );
+}
+
+function isUsedOnlyUsage(usage: RuntimeUsageTokenCounts): boolean {
+  return (
+    usage.input > 0 &&
+    usage.cacheRead <= 0 &&
+    usage.cacheWrite <= 0 &&
+    usage.output <= 0
+  );
+}
 
 function nonNegativeInt(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
@@ -74,8 +115,18 @@ export class RunTimeline {
   readonly #runId: string;
   readonly #attempt: number;
   readonly #midTurnThrottleMs: number;
+  readonly #runtimeType: string | undefined;
   readonly #sequences = new Map<string, number>();
   readonly #calledAt = new Map<string, number | undefined>();
+  readonly #openTools = new Set<string>();
+  #toolWaves = 0;
+  #waveOpen = false;
+  #mainRequestCount = 0;
+  #returnedToolsSinceLastMainResponse = 0;
+  #returnedToolsSincePrevMainResponse = 0;
+  #returnedToolsAtLastMainResponse = 0;
+  #wavesAtLastMainResponse = 0;
+  #lastMainResponseTranscriptVerified = false;
   #firstStartedAtUnixMs: number | undefined;
   #firstItemAtUnixMs: number | undefined;
   #lastRespondedAtUnixMs: number | undefined;
@@ -106,13 +157,17 @@ export class RunTimeline {
     logger: AgentLogger,
     runId: string,
     attempt: number,
-    options?: { readonly midTurnThrottleMs?: number },
+    options?: {
+      readonly midTurnThrottleMs?: number;
+      readonly runtimeType?: string;
+    },
   ) {
     this.#logger = logger;
     this.#runId = runId;
     this.#attempt = attempt;
     this.#midTurnThrottleMs =
       options?.midTurnThrottleMs ?? DEFAULT_MID_TURN_USAGE_THROTTLE_MS;
+    this.#runtimeType = options?.runtimeType?.trim() || undefined;
   }
 
   observe(event: RunEvent): void {
@@ -182,6 +237,17 @@ export class RunTimeline {
         const trimmedModel = event.model?.trim().slice(0, 200) || undefined;
 
         if (agent === MAIN_AGENT || this.#lastUsage === undefined) {
+          if (agent === MAIN_AGENT) {
+            this.#mainRequestCount += 1;
+            this.#returnedToolsSincePrevMainResponse =
+              this.#returnedToolsSinceLastMainResponse;
+            this.#returnedToolsSinceLastMainResponse = 0;
+            this.#returnedToolsAtLastMainResponse = this.#toolCount;
+            this.#wavesAtLastMainResponse = this.#toolWaves;
+            this.#lastMainResponseTranscriptVerified =
+              typeof event.messageId === "string" &&
+              event.messageId.startsWith(TRANSCRIPT_STEP_MESSAGE_ID_PREFIX);
+          }
           this.#lastUsage = usageRecord;
           this.#lastGranularity = event.granularity;
           if (trimmedModel) this.#lastModel = trimmedModel;
@@ -316,15 +382,25 @@ export class RunTimeline {
       }
       case "tool.called":
         this.#calledAt.set(event.callId, event.observedAtUnixMs);
+        if (!this.#waveOpen) {
+          this.#toolWaves += 1;
+          this.#waveOpen = true;
+        }
+        this.#openTools.add(event.callId);
         return;
       case "tool.returned": {
         const calledAt = this.#calledAt.get(event.callId);
         this.#calledAt.delete(event.callId);
+        this.#openTools.delete(event.callId);
+        if (this.#openTools.size === 0) {
+          this.#waveOpen = false;
+        }
         const durationMs =
           calledAt !== undefined && event.observedAtUnixMs !== undefined
             ? Math.max(0, Math.trunc(event.observedAtUnixMs - calledAt))
             : undefined;
         this.#toolCount += 1;
+        this.#returnedToolsSinceLastMainResponse += 1;
         if (event.isError) this.#toolErrorCount += 1;
         if (durationMs !== undefined) this.#toolTotalMs += durationMs;
         this.#logger.log("info", "agent.tool_call", {
@@ -397,6 +473,28 @@ export class RunTimeline {
     return this.#snapshotUsageEvent(true);
   }
 
+  #hasTrustedSingleStepLastUsage(): boolean {
+    if (!this.#lastUsage) return false;
+    if (!isACPRuntimeType(this.#runtimeType)) return true;
+    if (isUsedOnlyUsage(this.#lastUsage)) return true;
+    if (this.#lastMainResponseTranscriptVerified) return true;
+    const returnedAtLast = this.#returnedToolsAtLastMainResponse;
+    if (returnedAtLast < 2 && this.#returnedToolsSincePrevMainResponse < 2) {
+      return true;
+    }
+    if (this.#returnedToolsSincePrevMainResponse >= 2) {
+      return false;
+    }
+    const effectiveWaves =
+      this.#wavesAtLastMainResponse > 0
+        ? this.#wavesAtLastMainResponse
+        : returnedAtLast;
+    return (
+      this.#mainRequestCount > effectiveWaves &&
+      this.#mainRequestCount > returnedAtLast
+    );
+  }
+
   #snapshotUsageEvent(final: boolean): RuntimeUsageUpdatedEvent {
     const zeroUsage: RuntimeUsageTokenCounts = {
       input: 0,
@@ -404,6 +502,7 @@ export class RunTimeline {
       cacheWrite: 0,
       output: 0,
     };
+    const exposeLastUsage = this.#hasTrustedSingleStepLastUsage();
     const cumulativeUsage: RuntimeUsageTokenCounts = {
       input: this.#cumulativeInput,
       cacheRead: this.#cumulativeCacheRead,
@@ -426,15 +525,16 @@ export class RunTimeline {
       ...(this.#lastRespondedAtUnixMs === undefined
         ? {}
         : { respondedAtUnixMs: this.#lastRespondedAtUnixMs }),
-      lastUsage: this.#lastUsage ? { ...this.#lastUsage } : zeroUsage,
+      lastUsage:
+        exposeLastUsage && this.#lastUsage ? { ...this.#lastUsage } : zeroUsage,
       cumulativeUsage,
       requestCount: this.#requestCount,
       toolCount: this.#toolCount,
       toolErrorCount: this.#toolErrorCount,
       toolTotalMs: this.#toolTotalMs,
-      ...(this.#kvHitRatio === undefined
-        ? {}
-        : { kvHitRatio: this.#kvHitRatio }),
+      ...(exposeLastUsage && this.#kvHitRatio !== undefined
+        ? { kvHitRatio: this.#kvHitRatio }
+        : {}),
       ...(this.#cumulativeKvHitRatio === undefined
         ? {}
         : { cumulativeKvHitRatio: this.#cumulativeKvHitRatio }),

@@ -252,6 +252,7 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 	var out codexRollout
 	var previous *codexUsage
 	belongingSeen := false
+	lastCompactionKind := ""
 	scanner := newFrameScanner(file)
 	for scanner.Scan() {
 		if ctx != nil && ctx.Err() != nil {
@@ -295,7 +296,17 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 			}
 		case record.Type == "compacted" || payload.Type == "context_compacted":
 			if belongs {
-				out.compactions++
+				kind := "compacted"
+				if record.Type != "compacted" {
+					kind = "context_compacted"
+				}
+				// Codex can emit both a top-level "compacted" record and a paired
+				// event_msg/context_compacted record for one compaction event; count
+				// the pair once while still counting distinct compactions.
+				if lastCompactionKind == "" || lastCompactionKind == kind {
+					out.compactions++
+				}
+				lastCompactionKind = kind
 				out.last = nil
 			}
 		case record.Type == "event_msg" && payload.Type == "token_count" && payload.Info != nil:
@@ -310,21 +321,34 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 				}
 				continue
 			}
+			advanced := false
 			switch {
 			case hasTotal:
+				if previous != nil && total == *previous {
+					continue
+				}
 				delta := total
 				if previous != nil && !total.decreasedFrom(*previous) {
 					delta = total.minus(*previous)
 				}
-				out.usage = out.usage.plus(delta)
-				out.hasUsage = true
+				if !delta.zero() {
+					out.usage = out.usage.plus(delta)
+					out.hasUsage = true
+					advanced = true
+				}
 				previous = &total
 			case hasLast:
-				out.usage, out.hasUsage = last, true
+				if !last.zero() {
+					out.usage, out.hasUsage = last, true
+					advanced = true
+				}
 			}
-			if hasLast && !last.zero() {
-				lastCopy := last
-				out.last = &lastCopy
+			if advanced {
+				lastCompactionKind = ""
+				if hasLast && !last.zero() {
+					lastCopy := last
+					out.last = &lastCopy
+				}
 			}
 		}
 	}
@@ -345,16 +369,6 @@ func codexUsageTotal(raw json.RawMessage) (int64, bool) {
 	}
 	total, ok := codexCamelUsage(usage.Total)
 	return total.Input + total.Output, ok
-}
-
-// resetTotal clears a thread's tracked usage total (for example after context
-// compaction) so post-compaction usage snapshots are never dropped as repeats.
-func (p *codexProcess) resetTotal(thread string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.responseTotals != nil {
-		delete(p.responseTotals, thread)
-	}
 }
 
 // advanceTotal records a thread's reported total and reports whether it changed
@@ -435,9 +449,17 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 	if usage == nil {
 		if rollout, ok := codexScanRolloutContext(ctx, op.proc.home, thread, op.startedAt, op.resumed); ok {
 			if rollout.hasUsage && !rollout.usage.zero() {
-				usage, compactions = &rollout.usage, rollout.compactions
+				usage = &rollout.usage
+				if rollout.compactions > compactions {
+					compactions = rollout.compactions
+				}
 			}
-			if rollout.last != nil && !rollout.last.zero() {
+			// Never let a lagging rollout clobber live streamedLastUsage or
+			// resurrect pre-compaction last_token_usage after a live compaction
+			// that has not yet landed in the rollout.
+			if last == nil && rollout.hasUsage && !rollout.usage.zero() &&
+				rollout.last != nil && !rollout.last.zero() &&
+				rollout.compactions >= compactions {
 				last = rollout.last
 			}
 			if model == "" && rollout.model != "" {

@@ -1,9 +1,12 @@
 package studio
 
 import (
+	"context"
 	"encoding/json"
 	"math"
+	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -51,6 +54,97 @@ func parseRunUsageMetrics(raw []byte) (compactions int64, totalTokens int64, las
 	return compactions, totalTokens, lastContextUsedTokens
 }
 
+func (s *Service) scanAndAttachSnapshotRuns(ctx context.Context, rows pgx.Rows) ([]RunSignal, error) {
+	signals, err := scanRunSignals(rows)
+	if err != nil {
+		return nil, err
+	}
+	s.attachRunUsageUpdatedPayloads(ctx, signals)
+	return signals, nil
+}
+
+func (s *Service) attachRunUsageUpdatedPayloads(ctx context.Context, runs []RunSignal) {
+	if s == nil || s.pool == nil || len(runs) == 0 {
+		return
+	}
+	err := attachRunUsageUpdatedPayloadsWith(runs, func(runIDs []string) (map[string][]byte, error) {
+		const query = `
+SELECT DISTINCT ON (event.local_run_id)
+       event.local_run_id,
+       event.payload
+FROM agent_runtime_status_events event
+WHERE event.local_run_id = ANY($1::text[])
+  AND event.event_type = 'usage.updated'
+ORDER BY event.local_run_id, event.event_ordinal DESC`
+		rows, queryErr := s.pool.Query(ctx, query, runIDs)
+		if queryErr != nil {
+			return nil, queryErr
+		}
+		defer rows.Close()
+		out := make(map[string][]byte, len(runIDs))
+		for rows.Next() {
+			var runID string
+			var payload []byte
+			if scanErr := rows.Scan(&runID, &payload); scanErr != nil {
+				return nil, scanErr
+			}
+			out[runID] = payload
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return nil, rowsErr
+		}
+		return out, nil
+	})
+	if err != nil {
+		s.warn("live_studio_load_usage_updated_failed", "error", err)
+	}
+}
+
+func attachRunUsageUpdatedPayloadsWith(
+	runs []RunSignal,
+	fetch func(runIDs []string) (map[string][]byte, error),
+) error {
+	seenAgents := make(map[string]struct{})
+	seenRunIDs := make(map[string]struct{})
+	runIDsToFetch := make([]string, 0)
+	for _, run := range runs {
+		if _, done := seenAgents[run.AgentActorID]; done {
+			continue
+		}
+		if !agentruntimestate.HasRunUsageEntries(run.UsageRaw) {
+			continue
+		}
+		seenAgents[run.AgentActorID] = struct{}{}
+		runID := strings.TrimSpace(run.RunID)
+		if runID == "" {
+			continue
+		}
+		if _, dup := seenRunIDs[runID]; dup {
+			continue
+		}
+		seenRunIDs[runID] = struct{}{}
+		runIDsToFetch = append(runIDsToFetch, runID)
+	}
+	if len(runIDsToFetch) == 0 {
+		return nil
+	}
+	payloads, err := fetch(runIDsToFetch)
+	if err != nil {
+		for i := range runs {
+			if _, target := seenRunIDs[strings.TrimSpace(runs[i].RunID)]; target {
+				runs[i].UsageUpdatedLookupFailed = true
+			}
+		}
+		return err
+	}
+	for i := range runs {
+		if payload, ok := payloads[strings.TrimSpace(runs[i].RunID)]; ok {
+			runs[i].UsageUpdatedRaw = payload
+		}
+	}
+	return nil
+}
+
 func applyAgentContextTelemetry(
 	entry *httpapi.LiveStudioAgentEntry,
 	profile AgentProfile,
@@ -64,22 +158,27 @@ func applyAgentContextTelemetry(
 	var latestCounts *agentruntimestate.RunTokenCounts
 	for _, run := range agentRuns {
 		if len(run.UsageRaw) > 0 {
-			selected := agentruntimestate.SelectRunContextUsage(run.UsageRaw, profile.LocalRuntimeType, profile.RuntimeModel)
-			if !selected.HasEntries {
+			resolved := agentruntimestate.ResolveRunSingleStepContextUsage(agentruntimestate.SingleStepContextResolutionInput{
+				RuntimeType:              profile.LocalRuntimeType,
+				ConfiguredModel:          profile.RuntimeModel,
+				RunUsageRaw:              run.UsageRaw,
+				ContextWindow:            cw,
+				UsageUpdatedRaw:          run.UsageUpdatedRaw,
+				UsageUpdatedLookupFailed: run.UsageUpdatedLookupFailed,
+			})
+			if !resolved.Selected.HasEntries {
 				continue
 			}
-			// Stop at the latest run that recorded usage: if its single-step
-			// Last is missing (e.g. ACP cumulative-only run) or over-window,
-			// degrade to nil rather than resurrecting an older run's occupancy.
-			if selected.Last != nil && !agentruntimestate.IsOverWindowContextUsage(*selected.Last, cw) {
-				latestCounts = selected.Last
-			}
+			// Stop at the latest run that recorded usage: reuse Room's exact
+			// single-step resolution and legacy cumulative degradation rules
+			// rather than resurrecting an older run's occupancy.
+			latestCounts = resolved.Last
 			break
 		}
 		if run.LastContextUsedTokens <= 0 && run.TotalTokens <= 0 {
 			continue
 		}
-		if run.LastContextUsedTokens > 0 {
+		if run.LastContextUsedTokens > 0 && !(run.UsageUpdatedLookupFailed && agentruntimestate.IsACPRuntimeType(profile.LocalRuntimeType)) {
 			candidate := agentruntimestate.RunTokenCounts{Input: run.LastContextUsedTokens}
 			if !agentruntimestate.IsOverWindowContextUsage(candidate, cw) {
 				latestCounts = &candidate

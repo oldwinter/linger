@@ -327,7 +327,7 @@ func (op *codexOperation) turnFinished(n *codexNotification) {
 		op.liveUsage = &usage
 		if op.streamedLastUsage != nil && !op.streamedLastUsage.zero() {
 			op.lastUsage = op.streamedLastUsage
-		} else {
+		} else if op.compactions == 0 {
 			op.lastUsage = &usage
 		}
 	}
@@ -441,9 +441,6 @@ func (op *codexOperation) item(method string, item *codexItem) {
 				op.streamedLastUsage = nil
 			}
 			op.mu.Unlock()
-			if event.Status == "succeeded" && op.proc != nil {
-				op.proc.resetTotal(op.proc.boundThread())
-			}
 		}
 		op.emit(event)
 	case "reasoning":

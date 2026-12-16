@@ -217,6 +217,42 @@ func TestTrackerRollingTTFTAndOdometer(t *testing.T) {
 	}
 }
 
+func TestTrackerCountsTotalTokensWhenSingleStepContextUsageOmitted(t *testing.T) {
+	base := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	now := base
+	tracker := NewTracker(func() time.Time { return now })
+
+	tracker.BeginRequest("op-acp-multistep", "Antigravity", "gemini-4-neon", "gemini-4-neon", 0)
+	now = base.Add(2 * time.Second)
+	// Multi-step ACP turn without single-step occupancy: total tokens = 13,536,400,
+	// contextPromptTokens = 0, contextOutputTokens = 0 -> omit ContextUsedPct, credit full total.
+	tracker.RecordModelResponseWithContextUsage(
+		"op-acp-multistep", "Antigravity", "gemini-4-neon", "gemini-4-neon",
+		time.Time{}, time.Time{}, now,
+		13_489_000, 13_000_000, 47_400,
+		0, 0,
+		0, 1_000_000,
+	)
+
+	summary := tracker.Summary()
+	if summary.ActiveCount != 0 {
+		t.Fatalf("ActiveCount = %d, want 0", summary.ActiveCount)
+	}
+	if summary.TotalTokensSession != 13_536_400 {
+		t.Fatalf("TotalTokensSession = %d, want 13536400", summary.TotalTokensSession)
+	}
+	if len(summary.Requests) != 1 {
+		t.Fatalf("Requests len = %d, want 1", len(summary.Requests))
+	}
+	req := summary.Requests[0]
+	if req.ContextUsedPct != nil {
+		t.Fatalf("ContextUsedPct = %v, want nil when single-step occupancy omitted", *req.ContextUsedPct)
+	}
+	if req.PromptTokens != 13_489_000 || req.DecodedTokens != 47_400 {
+		t.Fatalf("req prompt/decoded = (%d, %d), want (13489000, 47400)", req.PromptTokens, req.DecodedTokens)
+	}
+}
+
 func TestDiagnoseBottleneck(t *testing.T) {
 	f := func(v float64) *float64 { return &v }
 	u := func(v uint64) *uint64 { return &v }
