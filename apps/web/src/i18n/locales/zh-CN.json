@@ -4067,6 +4067,8 @@
     "categoryConnectivity": "连接与多端",
     "categoryDesktop": "桌面体验",
     "categoryWorkspace": "工作区",
+    "clearFilters": "清除筛选",
+    "clearSearch": "清除搜索",
     "dataSafetyBanner": "关闭任意模块都会立即释放其后台窗口、全局快捷键或本地监听端口，但绝不会删除你已有的笔记、任务、录音或设备配对；随时重新开启即可原地恢复。",
     "emptySearch": "没有匹配的核心模块。",
     "gateDescription": "该核心模块当前已在「设置 › 核心模块」中关闭。你的已有数据完好保留，重新开启后立即恢复。",
@@ -15580,6 +15582,7 @@
     },
     "snapshotDiffLoadFailed": "无法加载快照差异。",
     "snapshotDiffLoading": "正在计算行级 Diff…",
+    "snapshotId": "ID：{id}",
     "snapshotIdenticalToCurrent": "此快照与当前状态完全一致。",
     "snapshotNoteLabel": "备份备注（可选）",
     "snapshotNotePlaceholder": "例如：调整发布助手指令之前",
@@ -15592,6 +15595,7 @@
       "other": "已回滚 {count} 项资产并同步刷新本地镜像。"
     },
     "snapshotRestoreTitle": "确认回滚到此快照？",
+    "snapshotSha256": "SHA-256：{digest}",
     "snapshotSkippedNote": {
       "other": "已跳过 {count} 项只读资产。"
     },
@@ -15620,7 +15624,9 @@
     "syncing": "正在同步…",
     "tabMirror": "本地镜像",
     "tabSnapshots": "时光机",
+    "timelineClearFilters": "清除筛选",
     "timelineEmpty": "暂无快照。每次修改助手指令、记忆、画像或规则前都会自动保存。",
+    "timelineFilterEmpty": "没有符合此触发类型的快照。",
     "timelineSelectPrompt": "选择一个历史快照，查看文本差异并一键回滚。",
     "triggerAll": "全部触发类型",
     "triggerManual": "手动备份",

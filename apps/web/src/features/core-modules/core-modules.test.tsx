@@ -7,7 +7,8 @@ import { EXPERIMENTAL_FEATURE_IDS } from "@/features/labs/experimental-features"
 import { airgapCapsuleMessages } from "@/features/airgap/airgap-capsule.messages";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { buildSearchCommands } from "@/features/search/global-search-model";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   CORE_MODULE_IDS,
@@ -19,6 +20,23 @@ import { CoreModuleRouteGate } from "./core-module-route-gate";
 import { CoreModulesProvider } from "./core-modules-context";
 import { CoreModulesSettingsPage } from "./core-modules-settings-page";
 import { coreModulesStorageKey } from "./core-modules-store";
+
+function renderSettingsPage() {
+  return render(
+    <MemoryRouter initialEntries={["/t/tenant_1/settings/modules"]}>
+      <AirgapProvider initialState={{ available: true, enabled: true }}>
+        <CoreModulesProvider accountId="acc_1">
+          <Routes>
+            <Route
+              element={<CoreModulesSettingsPage />}
+              path="/t/:tenantId/settings/modules"
+            />
+          </Routes>
+        </CoreModulesProvider>
+      </AirgapProvider>
+    </MemoryRouter>,
+  );
+}
 
 describe("Core Modules Web feature", () => {
   afterEach(() => {
@@ -34,20 +52,7 @@ describe("Core Modules Web feature", () => {
   });
 
   it("filters modules, toggles state without deleting data, shows Airgap pause, resets defaults, and cross-links Labs", () => {
-    render(
-      <MemoryRouter initialEntries={["/t/tenant_1/settings/modules"]}>
-        <AirgapProvider initialState={{ available: true, enabled: true }}>
-          <CoreModulesProvider accountId="acc_1">
-            <Routes>
-              <Route
-                element={<CoreModulesSettingsPage />}
-                path="/t/:tenantId/settings/modules"
-              />
-            </Routes>
-          </CoreModulesProvider>
-        </AirgapProvider>
-      </MemoryRouter>,
-    );
+    renderSettingsPage();
 
     expect(
       screen.getByTestId("core-modules-settings-page"),
@@ -90,6 +95,51 @@ describe("Core Modules Web feature", () => {
     expect(screen.getByTestId("core-modules-summary").textContent).toContain(
       "12 active · 0 off",
     );
+  });
+
+  it("clears only the search inline and resets both filters from an empty result", () => {
+    renderSettingsPage();
+    const search = screen.getByRole("searchbox");
+    const workspace = screen.getByRole("button", { name: "Workspace" });
+    const all = screen.getByRole("button", { name: "All" });
+    const clearSearch = { name: "Clear search" };
+
+    expect(screen.queryByRole("button", clearSearch)).toBeNull();
+    fireEvent.click(workspace);
+    fireEvent.change(search, { target: { value: "terminal" } });
+    fireEvent.click(screen.getByRole("button", clearSearch));
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+    expect(screen.queryByRole("button", clearSearch)).toBeNull();
+    expect(workspace).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("core-module-row-room-deck")).toBeVisible();
+    expect(screen.queryByTestId("core-module-row-hud-island")).toBeNull();
+
+    fireEvent.change(search, { target: { value: "zzz-no-match" } });
+    expect(screen.getByText("No modules match your search.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+    expect(all).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("core-module-row-hud-island")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+  });
+
+  it("exposes separate localized search and filter controls in Chinese", async () => {
+    await setLanguage("zh-CN");
+    const view = renderSettingsPage();
+    try {
+      const search = screen.getByRole("searchbox");
+      fireEvent.change(search, { target: { value: "zzz-no-match" } });
+      const m = zhCN.coreModules;
+      expect(screen.getByRole("button", { name: m.clearSearch })).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: m.clearFilters }),
+      ).toBeVisible();
+    } finally {
+      view.unmount();
+      resetLanguageForTest();
+    }
   });
 
   it("gates disabled Core Module routes with a clean 1-click re-enable prompt", () => {
