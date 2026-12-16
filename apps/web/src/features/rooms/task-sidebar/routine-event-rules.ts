@@ -466,8 +466,72 @@ export function validateEventRulesClient(
   return null;
 }
 
-export const SENSITIVE_RULE_VALUE_RE =
-  /\/(?:hooks\/v1|webhooks|ingest)\/[^\s"'`<>)}\]]+|hooks\.slack\.com\/[^\s"'`<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|\bbearer-[A-Za-z0-9._~+/=-]+|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key/iu;
+const SHARED_SENSITIVE_VALUE_PATTERNS = [
+  /\/(?:hooks\/v1|webhooks|ingest)\/[^\s"'`<>)}\]]+/.source,
+  /hooks\.slack\.com\/[^\s"'`<>)}\]]+/.source,
+  /\bwh_[A-Za-z0-9_-]{8,}\b/.source,
+  /whsec_/.source,
+  /github_pat_/.source,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}/.source,
+  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}/.source,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/.source,
+  /\bxox[abprsec]-[A-Za-z0-9-]{8,}\b/.source,
+  /\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b/.source,
+  /\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b/.source,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/.source,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b/.source,
+  /\blin_api_[A-Za-z0-9_-]{8,}/.source,
+  /\bAKIA[A-Z0-9_-]{8,}/.source,
+  /\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/.source,
+  /\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}/.source,
+  /-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key/.source,
+] as const;
+
+// Shared secret guard for OAuth provisioning eligibility, rule-chip display,
+// and provisioning hints. Includes hyphenated `Bearer-` forms rejected by
+// TeamHub's `apps/teamhub/internal/webhook/filter.go:containsSecretMaterial`.
+export const SENSITIVE_RULE_VALUE_RE = new RegExp(
+  [
+    ...SHARED_SENSITIVE_VALUE_PATTERNS,
+    /\bbearer-[A-Za-z0-9._~+/=-]+/.source,
+  ].join("|"),
+  "iu",
+);
+
+// External-delivery-only secret guard where Bearer requires whitespace so
+// valid hyphenated identifiers (`channel:team:bearer-updates`,
+// `linear:BEARER-123456789`) pass validation without relaxing rule/OAuth guards.
+const EXTERNAL_DELIVERY_SENSITIVE_VALUE_RE = new RegExp(
+  SHARED_SENSITIVE_VALUE_PATTERNS.join("|"),
+  "iu",
+);
+
+// Dedicated webhook display-name guard mirroring TeamHub
+// apps/teamhub/internal/webhook/filter.go:32-42, 658-679 family-specific
+// delimiters (including non-alphanumeric separators such as `_` for GitHub
+// and AWS token families) plus client-side token families.
+const WEBHOOK_NAME_SENSITIVE_PATTERNS: readonly RegExp[] = [
+  /\/(?:hooks\/v1|webhooks|ingest)\/[^\s"'`<>)}\]]+/iu,
+  /hooks\.slack\.com\/[^\s"'`<>)}\]]+/iu,
+  /whsec_/iu,
+  /github_pat_/iu,
+  /\bwh_[A-Za-z0-9_-]{8,}\b/iu,
+  /(?:^|[^a-z0-9])wh_[0-9a-f]{16,32}(?:$|[^a-z0-9])/iu,
+  /(?:^|[^a-z0-9_])bearer[ \t]+[a-z0-9._~+/=-]{8,}/iu,
+  /(?:^|[^a-z0-9_])bearer-[a-z0-9._~+/=-]+/iu,
+  /(?:^|[^a-z0-9])akia[a-z0-9_-]{8,}/iu,
+  /(?:^|[^A-Za-z0-9])(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}(?:$|[^A-Za-z0-9])/u,
+  /(?:^|[^a-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,}/iu,
+  /(?:^|[^a-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}/iu,
+  /(?:^|[^a-z0-9_])(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}/iu,
+  /\bxox[abprsec]-[a-z0-9-]{8,}\b/iu,
+  /\bxapp-[0-9]+-[a-z0-9-]{10,}\b/iu,
+  /\bth_(?:agent|run|sess|usr|api|pat)_[a-z0-9._-]{12,}\b/iu,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/u,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b/u,
+  /\blin_api_[A-Za-z0-9_-]{8,}/iu,
+  /-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key/iu,
+];
 
 const BASIC_AUTH_INLINE_RE =
   /(?:^|[^a-z0-9_])basic[ \t]+([A-Za-z0-9+/]{4,}={0,2})(?=$|[^A-Za-z0-9+/=])/giu;
@@ -566,19 +630,29 @@ export function sanitizeWebhookDisplayName(
   if (!trimmed || /[\r\n\0\p{Cc}]/u.test(trimmed)) return null;
   if (
     REDACTED_SENTINEL_RE.test(trimmed) ||
-    containsSensitiveRuleValue(trimmed) ||
-    WEBHOOK_NAME_SECRET_PREFIX_RE.test(trimmed)
+    WEBHOOK_NAME_SENSITIVE_PATTERNS.some((pattern) => pattern.test(trimmed)) ||
+    WEBHOOK_NAME_SECRET_PREFIX_RE.test(trimmed) ||
+    containsBasicAuthSecret(trimmed)
   ) {
     return null;
   }
   return trimmed;
 }
 
+function containsExternalDeliverySecret(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return (
+    EXTERNAL_DELIVERY_SENSITIVE_VALUE_RE.test(trimmed) ||
+    containsBasicAuthSecret(trimmed)
+  );
+}
+
 function isSafeExternalToken(token: string): boolean {
   return (
     EXTERNAL_TARGET_TOKEN_RE.test(token) &&
     !EXTERNAL_SECRET_PREFIX_RE.test(token) &&
-    !containsSensitiveRuleValue(token)
+    !containsExternalDeliverySecret(token)
   );
 }
 
@@ -597,11 +671,8 @@ export function sanitizeExternalTargetDisplay(
   if (
     !cleaned ||
     runeLength(cleaned) > MAX_EXTERNAL_TARGET_RUNES ||
-    /[\s\r\n\0/\\]/u.test(cleaned)
+    /[\s\r\n\0\p{Cc}/\\]/u.test(cleaned)
   ) {
-    return "";
-  }
-  if (containsSensitiveRuleValue(cleaned)) {
     return "";
   }
   if (mode === "linear_issue") {
@@ -674,7 +745,11 @@ export function normalizeExternalResultsTarget(
   if (mode === "linear_issue") {
     const withoutPrefix = trimmed.replace(/^linear:/iu, "");
     const urlMatch = LINEAR_URL_RE.exec(withoutPrefix);
-    const candidate = urlMatch ? urlMatch[1]! : withoutPrefix;
+    // Strip the optional `linear:` provider prefix strictly once: URLs pass
+    // the extracted issue key, while non-URL inputs pass the original trimmed
+    // string so a scope literally named `linear` (`linear:linear:ENG-123`) is
+    // preserved verbatim.
+    const candidate = urlMatch ? urlMatch[1]! : trimmed;
     const safe = sanitizeExternalTargetDisplay(candidate, "linear_issue");
     if (!safe) return null;
     const canonical = `linear:${safe}`;

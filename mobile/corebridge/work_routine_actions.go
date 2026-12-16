@@ -18,11 +18,41 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
+func compileBridgeRegexes(exprs ...string) []*regexp.Regexp {
+	out := make([]*regexp.Regexp, 0, len(exprs))
+	for _, expr := range exprs {
+		out = append(out, regexp.MustCompile(expr))
+	}
+	return out
+}
+
 var (
 	routineModelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
 	redactedMarkerPattern       = regexp.MustCompile(`(?i)\[redacted(?:-path)?\]`)
-	webhookSensitiveNamePattern = regexp.MustCompile(
-		`(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'` + "`" + `<>)}\]]+|hooks\.slack\.com/[^\s"'` + "`" + `<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|\bbearer-[A-Za-z0-9._~+/=-]+|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key)`,
+	// Mirrors TeamHub apps/teamhub/internal/webhook/filter.go:32-42, 658-679
+	// family-specific delimiters (including non-alphanumeric separators such as `_`
+	// for GitHub and AWS token families) plus client-side token families.
+	webhookSensitiveNamePatterns = compileBridgeRegexes(
+		`(?i)/(?:hooks/v1|webhooks|ingest)/[^\s"'`+"`"+`<>)}\]]+`,
+		`(?i)hooks\.slack\.com/[^\s"'`+"`"+`<>)}\]]+`,
+		`(?i)whsec_`,
+		`(?i)github_pat_`,
+		`(?i)\bwh_[A-Za-z0-9_-]{8,}\b`,
+		`(?i)(?:^|[^a-z0-9])wh_[0-9a-f]{16,32}(?:$|[^a-z0-9])`,
+		`(?i)(?:^|[^a-z0-9_])bearer[ \t]+[a-z0-9._~+/=-]{8,}`,
+		`(?i)(?:^|[^a-z0-9_])bearer-[a-z0-9._~+/=-]+`,
+		`(?i)(?:^|[^a-z0-9])akia[a-z0-9_-]{8,}`,
+		`(?:^|[^A-Za-z0-9])(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}(?:$|[^A-Za-z0-9])`,
+		`(?i)(?:^|[^a-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,}`,
+		`(?i)(?:^|[^a-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`,
+		`(?i)(?:^|[^a-z0-9_])(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`,
+		`(?i)\bxox[abprsec]-[A-Za-z0-9-]{8,}\b`,
+		`(?i)\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b`,
+		`(?i)\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b`,
+		`\bAIza[0-9A-Za-z_-]{20,}\b`,
+		`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b`,
+		`(?i)\blin_api_[A-Za-z0-9_-]{8,}`,
+		`(?i)-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key`,
 	)
 	webhookSensitivePrefixRegexp = regexp.MustCompile(
 		`(?i)^(?:xox[abprsec]-|xapp-|th_(?:agent|run|sess|usr|api|pat)_|(?:sk|rk)_[a-z0-9]+_|gh[pousr]_|github_pat_|lin_api_|whsec_|hooks\.slack\.com|bearer[ \t]|bearer-|bearer_)`,
@@ -78,13 +108,22 @@ func containsWebhookBasicAuth(trimmed string) bool {
 	return false
 }
 
+func matchesWebhookSensitiveName(trimmed string) bool {
+	for _, pat := range webhookSensitiveNamePatterns {
+		if pat.MatchString(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeWebhookDisplayName(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
 		return ""
 	}
 	if redactedMarkerPattern.MatchString(trimmed) ||
-		webhookSensitiveNamePattern.MatchString(trimmed) ||
+		matchesWebhookSensitiveName(trimmed) ||
 		webhookSensitivePrefixRegexp.MatchString(trimmed) ||
 		containsWebhookBasicAuth(trimmed) {
 		return ""
@@ -419,6 +458,9 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		if trimmed == "" {
 			return nil, "INVALID_PAYLOAD", errors.New("corebridge: routine name cannot be empty")
 		}
+		if containsRedactedMarker(trimmed) {
+			return nil, "INVALID_PAYLOAD", errors.New("corebridge: redacted routine name placeholder cannot be submitted")
+		}
 		namePtr = &trimmed
 	}
 	var instrPtr *string
@@ -426,6 +468,9 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		trimmed := strings.TrimSpace(*p.Instruction)
 		if trimmed == "" {
 			return nil, "INVALID_PAYLOAD", errors.New("corebridge: routine instruction cannot be empty")
+		}
+		if containsRedactedMarker(trimmed) {
+			return nil, "INVALID_PAYLOAD", errors.New("corebridge: redacted routine instruction placeholder cannot be submitted")
 		}
 		instrPtr = &trimmed
 	}
@@ -453,6 +498,12 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	}
 	if err := validateRoutineExternalTarget(resultsToPtr, resultsToTargetOpt.Value, resultsToPtr != nil && resultsToTargetOpt.Set); err != nil {
 		return nil, "INVALID_PAYLOAD", err
+	}
+	if precheckOpt.Set && precheckOpt.Value != nil && containsRedactedMarker(*precheckOpt.Value) {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: redacted precheck_command placeholder cannot be submitted")
+	}
+	if resultsToTargetOpt.Set && resultsToTargetOpt.Value != nil && containsRedactedMarker(*resultsToTargetOpt.Value) {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: redacted results_to_target placeholder cannot be submitted")
 	}
 	if err := validateRoutineOptionalFields(modelOpt.Value, precheckOpt.Value); err != nil {
 		return nil, "INVALID_PAYLOAD", err

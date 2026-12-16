@@ -90,8 +90,7 @@ data class WorkUiState(
     val routineWebhooks: List<RoutineWebhookOptionDto> = emptyList(),
     val routineWebhooksState: RoutineWebhooksLoadState = RoutineWebhooksLoadState.IDLE,
     val routineWebhooksError: String? = null,
-    val routineProvisioningAlert: String? = null,
-    val routineProvisioningAlertState: RoutineProvisioningAlertState? = null,
+    val routineProvisioningAlerts: List<RoutineProvisioningAlertState> = emptyList(),
     val routineRunsById: Map<String, List<RoutineRunDto>> = emptyMap(),
     val routineRunsNextCursorById: Map<String, String> = emptyMap(),
     val routineRunsHasMoreById: Map<String, Boolean> = emptyMap(),
@@ -118,6 +117,12 @@ data class WorkUiState(
 ) {
     val isRefreshing: Boolean
         get() = issuesLoading || routinesLoading || pocketLoading
+
+    val routineProvisioningAlertState: RoutineProvisioningAlertState?
+        get() = RoutineWebhookProvisioningFormatter.aggregateAlerts(routineProvisioningAlerts)
+
+    val routineProvisioningAlert: String?
+        get() = routineProvisioningAlertState?.summaryText
 
     val isPocketProtected: Boolean
         get() = pocketDirty ||
@@ -836,12 +841,14 @@ class WorkController(
         _state.update { it.copy(routinesError = null, routineSaveError = null) }
     }
 
-    fun dismissRoutineProvisioningAlert() {
-        _state.update {
-            it.copy(
-                routineProvisioningAlert = null,
-                routineProvisioningAlertState = null,
-            )
+    fun dismissRoutineProvisioningAlert(routineId: String? = null) {
+        _state.update { prev ->
+            val next = if (routineId.isNullOrBlank()) {
+                emptyList()
+            } else {
+                RoutineWebhookProvisioningFormatter.removeRoutineAlerts(prev.routineProvisioningAlerts, routineId)
+            }
+            prev.copy(routineProvisioningAlerts = next)
         }
     }
 

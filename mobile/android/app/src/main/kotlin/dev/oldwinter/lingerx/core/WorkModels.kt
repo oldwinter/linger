@@ -453,6 +453,9 @@ data class RoutineRecordDto(
     @SerialName("room_id") val roomId: String = "",
     val name: String = "",
     val instruction: String = "",
+    val nameRedactedLocked: Boolean = false,
+    val instructionRedactedLocked: Boolean = false,
+    val precheckCommandRedactedLocked: Boolean = false,
     val enabled: Boolean = true,
     val revision: Long = 1L,
     @SerialName("mention_actor_id") val mentionActorId: String? = null,
@@ -566,10 +569,11 @@ data class RoutineRecordDto(
             !hasUnsupportedScheduleParameters
 
     /**
-     * Schedules whose cached SQLite representation may mask sensitive owner fields
-     * (`event_listener` rules or `once_wait` opaque wait keys) require a live owner
-     * read before opening for cadence edits so masked placeholders can never be
-     * written back as real trigger keys.
+     * Schedules or metadata fields whose cached SQLite projection masks sensitive
+     * owner values (`event_listener`, `once_wait`, or any projected editable field
+     * such as `name`, `instruction`, `precheck_command`, `results_to_target`, or
+     * `cadence`) require a live owner read before opening for edits so masked
+     * placeholders can never be written back as real content.
      */
     val requiresLiveOwnerFetchForEdit: Boolean
         get() {
@@ -577,9 +581,15 @@ data class RoutineRecordDto(
             if (kind == RoutineCadenceKind.EVENT_LISTENER || kind == RoutineCadenceKind.ONCE_WAIT) {
                 return true
             }
-            val cad = parsedCadence() ?: return false
-            return RoutineEventListenerCodec.hasRedactedJson(cad.eventRules) ||
-                RoutineEventListenerCodec.containsRedactedMarker(cad.waitEventKey)
+            if (RoutineEventListenerCodec.containsRedactedMarker(name) ||
+                RoutineEventListenerCodec.containsRedactedMarker(instruction) ||
+                RoutineEventListenerCodec.containsRedactedMarker(precheckCommand) ||
+                RoutineEventListenerCodec.containsRedactedMarker(resultsToTarget) ||
+                RoutineEventListenerCodec.containsRedactedMarker(modelOverride)
+            ) {
+                return true
+            }
+            return RoutineEventListenerCodec.hasRedactedJsonElement(cadence)
         }
 
     fun parsedListener(): RoutineListenerDto? {
@@ -765,6 +775,9 @@ data class RoutineFormDraft(
     val roomId: String = "",
     val name: String = "",
     val instruction: String = "",
+    val nameRedactedLocked: Boolean = false,
+    val instructionRedactedLocked: Boolean = false,
+    val precheckCommandRedactedLocked: Boolean = false,
     val kind: RoutineCadenceKind = RoutineCadenceKind.DAILY,
     val hour: Int = 9,
     val minute: Int = 0,
@@ -951,8 +964,8 @@ data class RoutineFormDraft(
             val workItem = workItemId.trim().ifEmpty { null }
             val grace = if (isEventListener) null else missedRunGraceMinutesText.trim().toIntOrNull()
             val precheck = if (isEventListener) null else precheckCommand.trim().ifEmpty { null }
-            return name.trim() != initialName?.trim() ||
-                instruction.trim() != initialInstruction?.trim() ||
+            return (!nameRedactedLocked && name.trim() != initialName?.trim()) ||
+                (!instructionRedactedLocked && instruction.trim() != initialInstruction?.trim()) ||
                 shouldSendCadenceOnUpdate ||
                 mention != initialMentionActorId ||
                 model != initialModelOverride ||
@@ -962,7 +975,7 @@ data class RoutineFormDraft(
                 effectiveRunsInModeApiValue != initialRunsInModeApiValue ||
                 effectiveResultsToModeApiValue != initialResultsToModeApiValue ||
                 (preservedUnknownResultsToMode == null && hasExternalTargetChanged) ||
-                (!isEventListener && precheck != initialPrecheckCommand) ||
+                (!isEventListener && !precheckCommandRedactedLocked && precheck != initialPrecheckCommand) ||
                 quietWhenUnchanged != initialQuietWhenUnchanged ||
                 failLoudOnMissingSource != initialFailLoudOnMissingSource
         }

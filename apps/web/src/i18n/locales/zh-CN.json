@@ -12871,7 +12871,7 @@
     "rruleUntilDateLabel": "截止日期",
     "waitModeContinuousListener": "持续事件监听",
     "waitModeContinuousListenerHint": "保持开启，每当已连接应用或 Webhook 收到匹配事件时自动触发。",
-    "webhookProvisionAirgapHint": "当前处于纯本地飞行模式，{providers} 的自动配置 Webhook 已被拦截且恢复联机后不会自动激活；请在恢复联机后重新保存重试，或手动配置 Webhook。",
+    "webhookProvisionAirgapHint": "当前处于纯本地飞行模式，{providers} 的自动配置 Webhook 已被拦截且恢复联机后不会自动激活；恢复联机后需对适用的事件监听规则保存变更才会重新尝试自动配置，或直接前往“连接器 → 入站 Webhook”手动配置 Webhook。",
     "webhookProvisionAutoReady": "由事件归属人保存适用的 {providers} 规则时，LingerX 将尝试自动配置 Webhook（受连接权限或飞行模式影响，可能转为手动配置）。",
     "webhookProvisionGithubScopeRequired": "请在“更多筛选条件”中填写 GitHub 仓库范围（owner/repo）以尝试自动配置 Webhook，或手动配置 Webhook。",
     "webhookProvisionManualHint": "{providers} 尚未连接，请前往“应用”完成授权或手动配置 Webhook。",

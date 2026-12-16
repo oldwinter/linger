@@ -1,5 +1,5 @@
 import { Cancel01Icon } from "@hugeicons/core-free-icons";
-import { useSyncExternalStore } from "react";
+import { useLayoutEffect, useSyncExternalStore } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -15,6 +15,7 @@ import {
   dismissRoutineProvisioningNotice,
   getRoutineProvisioningNoticesSnapshot,
   type RoutineProvisioningNotice,
+  setRoutineProvisioningScope,
   subscribeRoutineProvisioningNotices,
 } from "./routine-provisioning-store";
 
@@ -35,11 +36,11 @@ function RoutineProvisioningNoticeCard({
   return (
     <section
       aria-live="assertive"
-      className="pointer-events-auto flex w-full max-w-md flex-col overflow-hidden rounded-xl border border-(--app-status-danger-border) bg-popover text-sm text-foreground shadow-lg"
+      className="pointer-events-auto flex w-full max-w-md shrink-0 flex-col overflow-hidden rounded-xl border border-(--app-status-danger-border) bg-popover text-sm text-foreground shadow-lg"
       data-testid="routine-provisioning-notice"
       role="alert"
     >
-      <header className="flex items-start gap-2.5 border-b border-border/70 px-4 py-3">
+      <header className="flex shrink-0 items-start gap-2.5 border-b border-border/70 px-4 py-3">
         <span
           aria-hidden="true"
           className="mt-1.5 size-2 shrink-0 rounded-full bg-destructive"
@@ -77,7 +78,7 @@ function RoutineProvisioningNoticeCard({
           <li
             className="flex flex-col gap-1 py-2.5"
             data-testid={`routine-provisioning-notice-item-${idx}`}
-            key={`${item.provider}-${item.target}-${item.status}-${idx}`}
+            key={item.targetKey}
           >
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="min-w-0 break-all text-xs font-medium text-foreground">
@@ -102,24 +103,60 @@ function RoutineProvisioningNoticeCard({
 
 /**
  * Persistent scrollable host for multi-target webhook provisioning outcomes
- * that require manual action, permission grants, or offline retry. Lives
- * independently from routine list queries until explicitly dismissed.
+ * that require manual action, permission grants, or offline retry. Strictly
+ * scoped to the authenticated `(accountId, tenantId)` identity and renders
+ * nothing when unauthenticated or mismatched.
  */
-export function RoutineProvisioningNoticeHost() {
+export function RoutineProvisioningNoticeHost({
+  accountId,
+  syncScope = true,
+  tenantId,
+}: {
+  readonly accountId?: string | null;
+  readonly syncScope?: boolean;
+  readonly tenantId?: string | null;
+} = {}) {
+  const t = useT();
+  const cleanAccountId = accountId?.trim() ?? "";
+  const cleanTenantId = tenantId?.trim() ?? "";
+
+  useLayoutEffect(() => {
+    if (!syncScope) return;
+    if (cleanAccountId && cleanTenantId) {
+      setRoutineProvisioningScope({
+        accountId: cleanAccountId,
+        tenantId: cleanTenantId,
+      });
+    } else {
+      setRoutineProvisioningScope(null);
+    }
+    return () => {
+      setRoutineProvisioningScope(null);
+    };
+  }, [cleanAccountId, cleanTenantId, syncScope]);
+
   const notices = useSyncExternalStore(
     subscribeRoutineProvisioningNotices,
     getRoutineProvisioningNoticesSnapshot,
     getRoutineProvisioningNoticesSnapshot,
   );
 
-  if (notices.length === 0) return null;
+  if (!cleanAccountId || !cleanTenantId) return null;
+
+  const visibleNotices = notices.filter(
+    (notice) =>
+      notice.accountId === cleanAccountId && notice.tenantId === cleanTenantId,
+  );
+  if (visibleNotices.length === 0) return null;
 
   return (
     <div
-      className="pointer-events-none fixed right-4 bottom-4 z-[205] flex w-full max-w-md flex-col items-end gap-2 max-sm:right-3 max-sm:left-3 max-sm:w-auto max-sm:max-w-none"
+      aria-label={t(pm.webhookProvisionTitle)}
+      className="workspace-scrollbar pointer-events-auto fixed right-4 bottom-4 z-[205] flex max-h-[calc(100vh-2rem)] w-full max-w-md flex-col items-end gap-2 overflow-y-auto overscroll-contain max-sm:right-3 max-sm:left-3 max-sm:max-h-[calc(100vh-1.5rem)] max-sm:w-auto max-sm:max-w-none"
       data-testid="routine-provisioning-notice-host"
+      role="region"
     >
-      {notices.map((notice) => (
+      {visibleNotices.map((notice) => (
         <RoutineProvisioningNoticeCard key={notice.id} notice={notice} />
       ))}
     </div>

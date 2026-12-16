@@ -331,8 +331,8 @@ internal fun WorkController.saveRoutineImpl(
         val saved = if (draft.isEditing) {
             val existing = _state.value.routines.firstOrNull { it.id == draft.editingId }
             (existing ?: RoutineRecordDto(id = draft.editingId, roomId = draft.roomId)).copy(
-                name = cleanName,
-                instruction = cleanInstr,
+                name = if (draft.nameRedactedLocked) existing?.name ?: cleanName else cleanName,
+                instruction = if (draft.instructionRedactedLocked) existing?.instruction ?: cleanInstr else cleanInstr,
                 cadence = cadenceEl ?: existing?.cadence,
                 mentionActorId = cleanMention,
                 modelOverride = cleanModel,
@@ -342,7 +342,7 @@ internal fun WorkController.saveRoutineImpl(
                 runsInMode = draft.effectiveRunsInModeApiValue,
                 resultsToMode = draft.effectiveResultsToModeApiValue,
                 resultsToTarget = cleanResultsToTarget,
-                precheckCommand = cleanPrecheck,
+                precheckCommand = if (draft.precheckCommandRedactedLocked) existing?.precheckCommand else cleanPrecheck,
                 revision = draft.editingRevision + 1,
                 updatedAt = Instant.now().toString(),
             )
@@ -398,52 +398,58 @@ internal fun WorkController.saveRoutineImpl(
             }
             if (resp.ok && saved != null) {
                 receipt?.success()
+                val statusLabelFn: (String) -> String = { st ->
+                    when (st) {
+                        "manual_required" -> strings(R.string.work_routines_webhook_status_manual)
+                            .ifBlank { "Manual setup needed" }
+                        "air_gapped_blocked" -> strings(R.string.work_routines_webhook_status_airgap)
+                            .ifBlank { "Paused in flight mode" }
+                        "forbidden" -> strings(R.string.work_routines_webhook_status_forbidden)
+                            .ifBlank { "Permission denied" }
+                        "failed" -> strings(R.string.work_routines_webhook_status_failed)
+                            .ifBlank { "Setup failed" }
+                        else -> st.ifBlank { "Failed" }
+                    }
+                }
+                val formatEntryFn: (String, String, String) -> String = { provider, target, status ->
+                    val tmpl = strings(R.string.work_routines_webhook_toast_entry)
+                    if (tmpl.isNotBlank()) {
+                        String.format(tmpl, provider, target, status)
+                    } else {
+                        "$provider ($target): $status"
+                    }
+                }
+                val formatEntryWithHintFn: (String, String, String, String) -> String = { provider, target, status, hint ->
+                    val tmpl = strings(R.string.work_routines_webhook_toast_entry_hint)
+                    if (tmpl.isNotBlank()) {
+                        String.format(tmpl, provider, target, status, hint)
+                    } else {
+                        "$provider ($target): $status — $hint"
+                    }
+                }
                 val provisioningAlertState = RoutineWebhookProvisioningFormatter.buildAlertState(
                     routineId = saved.id,
                     routineName = saved.name,
                     entries = saved.webhookProvisioning,
-                    statusLabel = { st ->
-                        when (st) {
-                            "manual_required" -> strings(R.string.work_routines_webhook_status_manual)
-                                .ifBlank { "Manual setup needed" }
-                            "air_gapped_blocked" -> strings(R.string.work_routines_webhook_status_airgap)
-                                .ifBlank { "Paused in flight mode" }
-                            "forbidden" -> strings(R.string.work_routines_webhook_status_forbidden)
-                                .ifBlank { "Permission denied" }
-                            "failed" -> strings(R.string.work_routines_webhook_status_failed)
-                                .ifBlank { "Setup failed" }
-                            else -> st.ifBlank { "Failed" }
-                        }
-                    },
-                    formatEntry = { provider, target, status ->
-                        val tmpl = strings(R.string.work_routines_webhook_toast_entry)
-                        if (tmpl.isNotBlank()) {
-                            String.format(tmpl, provider, target, status)
-                        } else {
-                            "$provider ($target): $status"
-                        }
-                    },
-                    formatEntryWithHint = { provider, target, status, hint ->
-                        val tmpl = strings(R.string.work_routines_webhook_toast_entry_hint)
-                        if (tmpl.isNotBlank()) {
-                            String.format(tmpl, provider, target, status, hint)
-                        } else {
-                            "$provider ($target): $status — $hint"
-                        }
-                    },
+                    statusLabel = statusLabelFn,
+                    formatEntry = formatEntryFn,
+                    formatEntryWithHint = formatEntryWithHintFn,
                 )
                 _state.update { prev ->
-                    val nextAlertState = when {
-                        provisioningAlertState != null -> provisioningAlertState
-                        prev.routineProvisioningAlertState?.routineId == saved.id -> null
-                        else -> prev.routineProvisioningAlertState
-                    }
+                    val nextAlerts = RoutineWebhookProvisioningFormatter.reconcileAlerts(
+                        existing = prev.routineProvisioningAlerts,
+                        routineId = saved.id,
+                        routineName = saved.name,
+                        entries = saved.webhookProvisioning,
+                        statusLabel = statusLabelFn,
+                        formatEntry = formatEntryFn,
+                        formatEntryWithHint = formatEntryWithHintFn,
+                    )
                     prev.copy(
                         routines = upsertRoutine(prev.routines, saved, prepend = !draft.isEditing),
                         routineSaveBusy = false,
                         routineSaveError = null,
-                        routineProvisioningAlert = nextAlertState?.summaryText,
-                        routineProvisioningAlertState = nextAlertState,
+                        routineProvisioningAlerts = nextAlerts,
                     )
                 }
                 withContext(mainDispatcher) {
@@ -618,7 +624,13 @@ internal fun WorkController.deleteRoutineImpl(rt: RoutineRecordDto, deletedToast
     if (_state.value.routineBusyId != null) return
     if (!gateway.isActive) {
         _state.update { prev ->
-            prev.copy(routines = prev.routines.filterNot { it.id == rt.id })
+            prev.copy(
+                routines = prev.routines.filterNot { it.id == rt.id },
+                routineProvisioningAlerts = RoutineWebhookProvisioningFormatter.removeRoutineAlerts(
+                    prev.routineProvisioningAlerts,
+                    rt.id,
+                ),
+            )
         }
         onToast(deletedToast, false)
         return
@@ -641,6 +653,10 @@ internal fun WorkController.deleteRoutineImpl(rt: RoutineRecordDto, deletedToast
                 _state.update { prev ->
                     prev.copy(
                         routines = prev.routines.filterNot { it.id == rt.id },
+                        routineProvisioningAlerts = RoutineWebhookProvisioningFormatter.removeRoutineAlerts(
+                            prev.routineProvisioningAlerts,
+                            rt.id,
+                        ),
                         routineRunsById = prev.routineRunsById - rt.id,
                         routineRunsNextCursorById = prev.routineRunsNextCursorById - rt.id,
                         routineRunsHasMoreById = prev.routineRunsHasMoreById - rt.id,

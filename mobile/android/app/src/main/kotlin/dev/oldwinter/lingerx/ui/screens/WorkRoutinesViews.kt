@@ -211,14 +211,15 @@ internal fun WorkRoutinesSegment(
             )
         }
 
-        val provisioningAlertState = ui.routineProvisioningAlertState
-        if (provisioningAlertState != null && provisioningAlertState.items.isNotEmpty()) {
-            val summaryBanner = if (provisioningAlertState.items.size == 1) {
+        val provisioningAlerts = ui.routineProvisioningAlerts
+        val totalProvisioningItems = provisioningAlerts.sumOf { it.items.size }
+        if (totalProvisioningItems > 0) {
+            val summaryBanner = if (totalProvisioningItems == 1) {
                 stringResource(R.string.work_routines_webhook_alert_summary_one)
             } else {
                 stringResource(
                     R.string.work_routines_webhook_alert_summary,
-                    provisioningAlertState.items.size,
+                    totalProvisioningItems,
                 )
             }
             TownNoticeBanner(
@@ -230,13 +231,6 @@ internal fun WorkRoutinesSegment(
                     showProvisioningDetailsSheet = false
                     controller.dismissRoutineProvisioningAlert()
                 },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-            )
-        } else if (!ui.routineProvisioningAlert.isNullOrBlank()) {
-            TownNoticeBanner(
-                message = ui.routineProvisioningAlert,
-                isError = true,
-                onDismiss = { controller.dismissRoutineProvisioningAlert() },
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
@@ -442,17 +436,21 @@ internal fun WorkRoutinesSegment(
         )
     }
 
-    if (showProvisioningDetailsSheet) {
-        ui.routineProvisioningAlertState?.let { alertState ->
-            WorkRoutineProvisioningDetailsSheet(
-                alertState = alertState,
-                onClose = { showProvisioningDetailsSheet = false },
-                onDismissAlert = {
+    if (showProvisioningDetailsSheet && ui.routineProvisioningAlerts.isNotEmpty()) {
+        WorkRoutineProvisioningDetailsSheet(
+            alerts = ui.routineProvisioningAlerts,
+            onClose = { showProvisioningDetailsSheet = false },
+            onDismissRoutine = { routineId ->
+                controller.dismissRoutineProvisioningAlert(routineId)
+                if (ui.routineProvisioningAlerts.size <= 1) {
                     showProvisioningDetailsSheet = false
-                    controller.dismissRoutineProvisioningAlert()
-                },
-            )
-        }
+                }
+            },
+            onDismissAlert = {
+                showProvisioningDetailsSheet = false
+                controller.dismissRoutineProvisioningAlert()
+            },
+        )
     }
 }
 
