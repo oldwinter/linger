@@ -589,6 +589,8 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.setLocalModelsKitStream(stream, localModelsKit)
 	d.setLocalSpeechStream(stream, localVoiceAsr)
 	d.setLocalTtsStream(stream, localVoiceTts)
+	_, _, _, _, initialPressure := d.sampleHostMemorySnapshot()
+	d.applyHostMemoryPressure(initialPressure)
 	d.heartbeat.start(connectionCtx, func(hbCtx context.Context) {
 		d.heartbeatLoop(hbCtx, stream, command.HeartbeatIntervalMs)
 	})
@@ -1164,6 +1166,20 @@ const serviceFeatureRunnerDraining = "runner_draining"
 // the Agent Service accepts optional host memory pressure fields on runner.heartbeat.
 const serviceFeatureHostMemoryPressure = "host_memory_pressure"
 
+func (d *Daemon) applyHostMemoryPressure(effectivePressure string) {
+	d.lastHostMemoryPressure.Store(effectivePressure)
+	if effectivePressure == "" || effectivePressure == "normal" {
+		return
+	}
+	d.cancelProviderPrepares(providerPrepareAll, "host_memory_pressure")
+	if d.idleEvictInFlight.CompareAndSwap(false, true) {
+		go func() {
+			defer d.idleEvictInFlight.Store(false)
+			_, _ = native.EvictIdleResidents("host_memory_pressure")
+		}()
+	}
+}
+
 func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, intervalMs int64) {
 	if intervalMs < 1000 {
 		return
@@ -1183,13 +1199,7 @@ func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, int
 			payload.Draining = &draining
 		}
 		pressure, swapUsed, ramTotal, ramAvail, effectivePressure := d.sampleHostMemorySnapshot()
-		d.lastHostMemoryPressure.Store(effectivePressure)
-		if effectivePressure != "normal" && d.idleEvictInFlight.CompareAndSwap(false, true) {
-			go func() {
-				defer d.idleEvictInFlight.Store(false)
-				_, _ = native.EvictIdleResidents("host_memory_pressure")
-			}()
-		}
+		d.applyHostMemoryPressure(effectivePressure)
 		if d.hostMemoryPressureFeature.Load() {
 			payload.HostMemoryPressure = pressure
 			payload.HostSwapUsedBytes = swapUsed
@@ -1200,6 +1210,10 @@ func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, int
 			Type: protocol.EventRunnerHeartbeat, ProtocolVersion: d.protocolVersion,
 			RunnerID: d.computerID, SentAt: now.UTC(), Payload: mustJSON(payload),
 		})
+	}
+	if v, ok := d.lastHostMemoryPressure.Load().(string); !ok || v == "" {
+		_, _, _, _, initialPressure := d.sampleHostMemorySnapshot()
+		d.applyHostMemoryPressure(initialPressure)
 	}
 	if d.runnerDraining.Load() && d.IsDraining() {
 		send(time.Now())

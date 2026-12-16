@@ -213,4 +213,70 @@ describe("deferred upgrade main window navigation", () => {
     expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(other);
     expect(contents.reloadIgnoringCache).not.toHaveBeenCalled();
   });
+
+  it("navigates off the dead port when a later step fails after a port move, and reloads on no-op retry", async () => {
+    const target = "http://localhost:3001";
+    const { coordinator, contents, apply, rotate, commit } =
+      await setup(target);
+    coordinator.registerPending({ component: "backend" });
+    coordinator.registerPending({ component: "daemon" });
+    coordinator.registerPending({ component: "seed" });
+    rotate.mockRejectedValueOnce(new Error("daemon rotation failed"));
+
+    expect(await coordinator.forceSwitchNow()).toBe(false);
+    await flush();
+    expect(coordinator.state().phase).toBe("failed");
+    expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(target);
+    expect(contents.getURL()).toBe(target);
+    expect(contents.reloadIgnoringCache).not.toHaveBeenCalled();
+
+    // Retry when backend is already running on the moved port (apply is a no-op).
+    apply.mockImplementationOnce(async () => {});
+    expect(await coordinator.forceSwitchNow()).toBe(true);
+    await flush();
+    expect(coordinator.state().phase).toBe("idle");
+    expect(commit).toHaveBeenCalledOnce();
+    expect(contents.reloadIgnoringCache).toHaveBeenCalledOnce();
+  });
+
+  it("navigates off the dead port when apply throws after moving ports and keeps origin for retry", async () => {
+    const target = "http://localhost:3001";
+    const { coordinator, contents, windows, apply } = await setup(target);
+    coordinator.registerPending({ component: "backend" });
+    apply.mockImplementationOnce(async () => {
+      windows.setServer(target, origin, { reason: "port_moved" });
+      await flush();
+      throw new Error("post-move backend step failed");
+    });
+
+    expect(await coordinator.forceSwitchNow()).toBe(false);
+    await flush();
+    expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(target);
+    expect(contents.getURL()).toBe(target);
+
+    // Retry succeeds with no-op apply: still reloads the moved backend origin.
+    apply.mockImplementationOnce(async () => {});
+    expect(await coordinator.forceSwitchNow()).toBe(true);
+    await flush();
+    expect(contents.reloadIgnoringCache).toHaveBeenCalledOnce();
+  });
+
+  it("suppresses showUpdatingProgress while backend navigation is deferred", async () => {
+    const { coordinator, contents, windows, apply } = await setup();
+    coordinator.registerPending({ component: "backend" });
+    apply.mockImplementationOnce(async () => {
+      windows.showUpdatingProgress({
+        title: "Updating",
+        detail: "Restarting services",
+        percent: 50,
+      });
+      windows.setServer(origin, origin, { reason: "resume_revived" });
+      await flush();
+    });
+
+    expect(await coordinator.forceSwitchNow()).toBe(true);
+    await flush();
+    expect(contents.loadURL).not.toHaveBeenCalled();
+    expect(contents.reloadIgnoringCache).toHaveBeenCalledOnce();
+  });
 });

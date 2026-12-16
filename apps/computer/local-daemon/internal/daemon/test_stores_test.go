@@ -6,6 +6,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
+	hosttelemetry "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 )
 
 // shortenForTest lowers a package duration for one test and restores it in
@@ -33,6 +34,12 @@ func newTestDaemon(t testing.TB, options Options) (*Daemon, error) {
 	daemon, err := New(options)
 	if err != nil {
 		return nil, err
+	}
+	// Keep unit tests deterministic regardless of host RAM/swap load unless a test injects a sampler.
+	if daemon.sampleHostMemory == nil {
+		daemon.sampleHostMemory = func() hosttelemetry.HostMemorySnapshot {
+			return hosttelemetry.HostMemorySnapshot{HasPressure: true, Pressure: "normal"}
+		}
 	}
 	// Starts carry an execution Context, so they run on dispatch workers; hold
 	// a fake stream's EOF until that queued work has finished.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	hosttelemetry "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 )
 
 // providerPrepareBackend records provider executions. A SessionOnly execution
@@ -545,5 +547,73 @@ func TestProviderPrepareAppliesLocalModelPiProfile(t *testing.T) {
 	}
 	if seenProfile.Env["PI_CODING_AGENT_DIR"] != managedDir {
 		t.Fatalf("prepare PI_CODING_AGENT_DIR = %q, want %q", seenProfile.Env["PI_CODING_AGENT_DIR"], managedDir)
+	}
+}
+
+func TestProviderPrepareColdStartHostMemoryPressureBlocksPrewarm(t *testing.T) {
+	backend := &providerPrepareBackend{}
+	d, stream := providerPrepareFixture(t, backend)
+	d.sampleHostMemory = func() hosttelemetry.HostMemorySnapshot {
+		return hosttelemetry.HostMemorySnapshot{HasPressure: true, Pressure: "critical"}
+	}
+
+	if got := d.CurrentHostMemoryPressure(); got != "critical" {
+		t.Fatalf("cold-start CurrentHostMemoryPressure() = %q, want critical", got)
+	}
+	if err := d.handleProviderPrepare(t.Context(), stream, providerPrepareCommand("cold-start-critical")); err != nil {
+		t.Fatal(err)
+	}
+	receipt := waitForProviderPrepared(t, stream, "cold-start-critical")
+	if receipt["outcome"] != "not_eligible" {
+		t.Fatalf("cold-start pressure receipt = %v, want not_eligible", receipt)
+	}
+	d.WaitForOperations()
+	if got := len(backend.executions()); got != 0 {
+		t.Fatalf("provider executions = %d, want 0 under cold-start critical pressure", got)
+	}
+}
+
+func TestHeartbeatHostMemoryPressureSpikeCancelsInFlightProviderPrepare(t *testing.T) {
+	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
+	d, stream := providerPrepareFixture(t, backend)
+	var currentPressure atomic.Value
+	currentPressure.Store("normal")
+	d.sampleHostMemory = func() hosttelemetry.HostMemorySnapshot {
+		return hosttelemetry.HostMemorySnapshot{HasPressure: true, Pressure: currentPressure.Load().(string)}
+	}
+
+	hbCtx, cancelHB := context.WithCancel(t.Context())
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		d.heartbeatLoop(hbCtx, stream, 60_000)
+	}()
+	t.Cleanup(func() {
+		cancelHB()
+		<-hbDone
+	})
+
+	if err := d.handleProviderPrepare(t.Context(), stream, providerPrepareCommand("inflight-spike")); err != nil {
+		t.Fatal(err)
+	}
+	<-backend.started
+
+	currentPressure.Store("critical")
+	select {
+	case d.heartbeatNotify <- struct{}{}:
+	case <-time.After(time.Second):
+		t.Fatal("failed to notify heartbeatLoop")
+	}
+
+	receipt := waitForProviderPrepared(t, stream, "inflight-spike")
+	if receipt["outcome"] != "canceled" {
+		t.Fatalf("in-flight prepare receipt after pressure spike = %v, want canceled", receipt)
+	}
+	d.WaitForOperations()
+	d.providerPrepareMu.Lock()
+	remaining := len(d.providerPrepares)
+	d.providerPrepareMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("remaining in-flight prepares = %d, want 0", remaining)
 	}
 }

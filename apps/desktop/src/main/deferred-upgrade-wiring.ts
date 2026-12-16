@@ -463,12 +463,32 @@ export function createDesktopDeferredUpgradeCoordinator(options: {
 }): DeferredBackgroundUpgradeCoordinator {
   const { windows } = options;
   let backendOrigin: string | undefined;
+  const reconcileMovedBackendOrigin = async (): Promise<void> => {
+    const origin = backendOrigin;
+    if (!origin) return;
+    const contents = windows.webContents();
+    if (
+      !contents ||
+      contents.isDestroyed() ||
+      windows.backendUpgrade.currentOrigin() !== origin ||
+      sameOrigin(contents.getURL(), origin)
+    ) {
+      return;
+    }
+    await reloadForBackendUpgrade(windows, origin).catch(() => undefined);
+  };
   return new DeferredBackgroundUpgradeCoordinator({
     isVoiceIdle: () => !windows.hasVoiceWindow(),
     applyDeferredBackendUpgrade: async () => {
       // Keep the current view attached while LocalServer publishes readiness
-      // and port moves. Only the completed switch should navigate the window.
-      backendOrigin = undefined;
+      // and port moves. Only the completed switch should navigate the window,
+      // unless a later step fails after the backend has already moved ports.
+      if (
+        backendOrigin &&
+        backendOrigin !== windows.backendUpgrade.currentOrigin()
+      ) {
+        backendOrigin = undefined;
+      }
       windows.deferBackendNavigation = (origin, reason) => {
         if (
           reason !== "resume_ready" &&
@@ -481,13 +501,29 @@ export function createDesktopDeferredUpgradeCoordinator(options: {
       };
       try {
         await options.localServer.applyDeferredSourceUpgrade();
+      } catch (error) {
+        windows.deferBackendNavigation = undefined;
+        await reconcileMovedBackendOrigin();
+        throw error;
       } finally {
         windows.deferBackendNavigation = undefined;
       }
     },
-    rotateDaemonBinary: () => options.daemon.rotateToExpectedBinaryNow(),
+    rotateDaemonBinary: async () => {
+      try {
+        await options.daemon.rotateToExpectedBinaryNow();
+      } catch (error) {
+        await reconcileMovedBackendOrigin();
+        throw error;
+      }
+    },
     commitDeferredSeed: async (targetVersion) => {
-      await options.bundleStore.commitDeferredSeed(targetVersion);
+      try {
+        await options.bundleStore.commitDeferredSeed(targetVersion);
+      } catch (error) {
+        await reconcileMovedBackendOrigin();
+        throw error;
+      }
     },
     onSwitchCompleted: async ({ components }) => {
       options.updater.requestDeferredCleanup();
@@ -498,8 +534,10 @@ export function createDesktopDeferredUpgradeCoordinator(options: {
       await pruneStagedRuntimes(options.localServer.home, { keepPaths }).catch(
         () => undefined,
       );
-      if (components.includes("backend") && backendOrigin) {
-        await reloadForBackendUpgrade(windows, backendOrigin);
+      const pendingOrigin = backendOrigin;
+      backendOrigin = undefined;
+      if (components.includes("backend") && pendingOrigin) {
+        await reloadForBackendUpgrade(windows, pendingOrigin);
       }
     },
   });
