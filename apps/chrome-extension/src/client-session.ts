@@ -200,6 +200,7 @@ export class ClientSession implements OwnedTabSession {
         this.#registry.claim(tab, this, {
           announce: false,
           createdByExtension: true,
+          grantId: this.options.grantId,
         });
         return tab;
       }

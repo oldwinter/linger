@@ -5,16 +5,17 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   close: "Close",
   titleCheckFailed: "Unable to Check for Updates",
   titleVersion: "LingerX {version}",
-  currentVersion: "Current {version}",
+  currentVersion: "Current v{version}",
 
   // Bottom-left porcelain orb tooltip & accessible labels
-  tooltipAvailable: "LingerX {version} available",
-  tooltipDownloading: "Downloading {version}",
-  tooltipDownloadingPercent: "Downloading {version} · {percent}%",
-  tooltipWaiting: "Waiting to install {version}",
-  tooltipInstalling: "Installing {version}",
-  tooltipRollback: "Previous update rolled back",
-  tooltipFailed: "Update failed",
+  tooltipAvailable: "New update v{version} · Click to download",
+  tooltipReady: "Update v{version} ready · Click to update",
+  tooltipDownloading: "Downloading update v{version}…",
+  tooltipDownloadingPercent: "Downloading update v{version} · {percent}%",
+  tooltipWaiting: "Update v{version} ready · Waiting for tasks",
+  tooltipInstalling: "Updating to v{version}…",
+  tooltipRollback: "Last update didn't finish · Click for details",
+  tooltipFailed: "Update failed · Click to retry",
   tooltipFailedVersion: "Failed to update to {version}",
 
   // Sheet header single-line status subtitle
@@ -30,12 +31,19 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   subWaitingCleanRestart:
     "Will restart automatically once active tasks finish on this installation",
   subInstalling: "Applying update…",
-  subRollback: "Previous update rolled back safely to {version}",
+  subRollback: "Last update didn't finish; still on v{version}",
   subCheckFailed:
     "Currently running {version}. Could not reach the update server.",
-  subFailed: "Could not complete update; staying on {version}",
+  subFailed: "Could not complete update; staying on v{version}",
   subChecking: "Checking for updates…",
   subUpToDate: "LingerX is up to date",
+  subUpdated: "Just updated — up to date",
+
+  // Lightweight top porcelain capsules (post-hot-update & manual up-to-date check)
+  completedToast: "Updated to LingerX {version}",
+  upToDateToast: "You're up to date (v{version})",
+  viewReleaseNotes: "Release notes",
+  dismissNotice: "Dismiss update notice",
 
   // Inline progress band (downloading)
   downloadingLabel: "Downloading LingerX {version}",
@@ -44,13 +52,15 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
 
   // Understated rollback / error footnote below the release notes plate
   rollbackBanner:
-    "Package verification did not complete. Retry whenever you're ready.",
+    "Update verification did not finish. You can retry whenever you're ready.",
   checkFailedBanner: "Update check failed: {error}",
   failedBanner: "Update failed: {error}",
 
   // Single-version dynamic release notes
+  notesInstalledEyebrow: "Installed version {version} · Release notes",
   notesLeadDefault:
     "This update includes the following improvements and fixes:",
+  notesLeadInstalled: "This installed version includes:",
   notesLoading: "Loading release notes…",
   notesCheckFailed:
     "LingerX couldn't check whether a newer version is available. Verify your network or proxy settings and check again.",
@@ -73,9 +83,7 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   updatingCta: "Updating…",
   tryAgain: "Try Again",
   checkAgain: "Check Again",
-  checkForUpdates: "Check for Updates",
   checkingCta: "Checking…",
-  viewReleaseNotes: "View Release Notes",
 
   // 5-second What's New Highlight gift rail & guard report
   giftTitle: "What's New Highlight",

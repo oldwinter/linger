@@ -10,6 +10,7 @@ import {
   connectableAppsRule,
   connectedAppsAtRunStart,
   mailCanvasRule,
+  webSearchProvidersLine,
 } from "./connected-apps.js";
 import {
   isWindowsShellDialect,
@@ -267,7 +268,8 @@ This is Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). 
     input.connectedApps,
     input.connectedAppKeys,
   );
-  return [where, register, channelNote, apps, sources]
+  const webSearch = webSearchProvidersLine(input.webSearchKeyBackends);
+  return [where, register, channelNote, apps, sources, webSearch]
     .filter(Boolean)
     .join("\n\n");
 };

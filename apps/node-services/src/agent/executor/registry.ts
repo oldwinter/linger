@@ -2462,7 +2462,7 @@ export class ExecutorRegistry<
           if (!previousFailure) throw error;
         }
       } else {
-        context.notifyWorkAvailable();
+        await context.notifyStoredWork();
       }
       return;
     }

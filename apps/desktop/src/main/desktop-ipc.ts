@@ -130,6 +130,7 @@ import {
 import {
   cancelDownloadingDesktopUpdate,
   cancelWaitingDesktopUpdate,
+  checkDesktopUpdates,
   installDesktopUpdate,
   mergeDesktopUpdateState,
   openDesktopUpdateDownloadPage,
@@ -845,6 +846,11 @@ export class DesktopIpcModule implements Module {
       const cfg = ctx.config.get();
       const current = await bundleStore?.readCurrent();
       const notice = orchestrator?.rollbackNotice();
+      const completed = orchestrator?.completedUpdate?.();
+      const showCompleted =
+        completed && cfg.lastSeenChangelogVersion !== completed.version
+          ? completed
+          : undefined;
       const shellVersion = this.#shellVersion ?? app.getVersion();
       return {
         shellVersion,
@@ -853,6 +859,7 @@ export class DesktopIpcModule implements Module {
         ...(cfg.lastSeenChangelogVersion
           ? { lastSeenChangelogVersion: cfg.lastSeenChangelogVersion }
           : {}),
+        ...(showCompleted ? { completedUpdate: showCompleted } : {}),
         ...(notice ? { rollbackNotice: notice } : {}),
       };
     };
@@ -999,7 +1006,8 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateCheck, async () => {
-      await Promise.all([updater.check(), bundleUpdater?.check()]);
+      await checkDesktopUpdates({ updater, bundleUpdater });
+      await orchestrator?.waitForStaging?.();
     });
     handle(IPC.updateInfo, () => versionInfo());
     handle(IPC.updateSetChannel, async (channel) => {
@@ -1071,6 +1079,7 @@ export class DesktopIpcModule implements Module {
     handle(IPC.updateMarkChangelogSeen, async (version) => {
       const parsed = changelogVersionInput.parse(version);
       ctx.config.update({ lastSeenChangelogVersion: parsed });
+      orchestrator?.dismissCompletedUpdate?.(parsed);
       return versionInfo();
     });
     handle(IPC.updateGetGuardReport, async () => {

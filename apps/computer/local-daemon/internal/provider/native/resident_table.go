@@ -29,9 +29,25 @@ func HasLiveResidentWithLineageOpID(opID string) bool {
 	return count > 0
 }
 
+const (
+	// Allow for firmware, kernel, and integrated GPU reservations on 48 GiB
+	// Linux and Windows hosts while keeping 32 and 36 GiB hosts in the low tier.
+	highRAMHostThresholdBytes = uint64(44) << 30
+	lowRAMResidentCap         = 8
+	highRAMResidentCap        = 24
+)
+
+func defaultResidentCapForRAM(totalRAMBytes uint64) int {
+	if totalRAMBytes >= highRAMHostThresholdBytes {
+		return highRAMResidentCap
+	}
+	return lowRAMResidentCap
+}
+
 // DefaultResidentCap is how many parked processes each provider keeps in
-// one Computer process. A cap of 0 turns residency off for a provider.
-const DefaultResidentCap = 6
+// one Computer process. It scales by reported RAM (8 below 44 GiB, 24 at 44 GiB
+// and above). A cap of 0 turns residency off for a provider.
+var DefaultResidentCap = defaultResidentCapForRAM(hostTotalMemoryBytes())
 
 // DefaultSharedResidentIdleCap bounds the total number of idle parked resident
 // processes retained across all providers in one Daemon process without ever

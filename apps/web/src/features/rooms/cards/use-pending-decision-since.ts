@@ -43,6 +43,13 @@ export function pendingDecisionsByRequester(
       continue;
     const requesterId = card.requester?.id;
     if (!requesterId) continue;
+    // Non-blocking search_key tip cards never pause or wake the Agent.
+    if (
+      card.kind === "search_key" &&
+      (card.search_key?.reason === "setup_tip" ||
+        card.search_key?.reason === "quota_tip")
+    )
+      continue;
     const expiry = card.expires_at ? Date.parse(card.expires_at) : undefined;
     if (expiry !== undefined && expiry <= now) continue;
     if (

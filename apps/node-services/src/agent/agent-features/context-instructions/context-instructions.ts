@@ -43,6 +43,7 @@ import {
   PERSONAL_CONTEXT_METHOD_STATIC,
   renderConnectedAppContextSources,
 } from "../../prompt/personal-context-method.js";
+import { webSearchProvidersLine } from "../../prompt/connected-apps.js";
 import {
   PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL,
   PERSONAL_KNOWLEDGE_POLICY,
@@ -66,6 +67,8 @@ interface ExecutionContextDeveloperInstructionsCommonInput {
   readonly connectedAppKeys: readonly string[];
   /** Keys of every catalog app the Human can connect. */
   readonly connectableAppKeys: readonly string[];
+  /** IDs of web search backends with a usable saved API key. */
+  readonly webSearchKeyBackends?: readonly string[];
   /** Selected 3-tier prompt sizing for the placed Runtime model. */
   readonly instructionTier: InstructionTier;
   /** Shell syntax dialect matching the connected Local Computer OS. */
@@ -157,6 +160,9 @@ export function assembleExecutionContextDeveloperInstructions(
       connectedApps: input.connectedApps,
       connectedAppKeys: input.connectedAppKeys,
       connectableAppKeys: input.connectableAppKeys,
+      ...(input.webSearchKeyBackends?.length
+        ? { webSearchKeyBackends: input.webSearchKeyBackends }
+        : {}),
       shellDialect,
     });
     const crewBlock = renderCrewContext({
@@ -236,6 +242,8 @@ export function assembleExecutionContextDeveloperInstructions(
       crewContext: input.crewContext,
     });
     if (crewBlock) dynamicParts.push(crewBlock);
+    const webSearchLine = webSearchProvidersLine(input.webSearchKeyBackends);
+    if (webSearchLine) dynamicParts.push(webSearchLine);
   }
   return {
     static: staticParts.join("\n\n"),

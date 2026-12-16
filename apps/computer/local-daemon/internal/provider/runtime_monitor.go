@@ -51,6 +51,9 @@ type RuntimeMonitorOptions struct {
 	// refreshes should run. Nil means allowed.
 	RefreshAllowed     func() bool
 	FullRefreshAllowed func() bool
+	// BeforePeriodicRefresh refreshes managed profiles on idle full ticks.
+	// Explicit refresh requests already follow a profile write.
+	BeforePeriodicRefresh func(context.Context)
 	// RuntimeBusy reports an active operation. A running operation proves its
 	// Runtime works, so an inconclusive auth probe then keeps the ready state.
 	RuntimeBusy func() bool
@@ -352,6 +355,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			continue
 		}
 		if (forceFull || scheduledFull) && fullAllowed {
+			if scheduledFull && !requested && options.BeforePeriodicRefresh != nil {
+				options.BeforePeriodicRefresh(ctx)
+			}
 			if forceFull {
 				backoff.resetAll()
 				clear(lastReadyVerifiedAt)

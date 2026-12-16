@@ -219,6 +219,7 @@ type ExecutionResolver struct {
 	TeamHubCLIBin        string
 	TeamHubCLINodePath   string
 	ToolsNodePath        string
+	WebAccessConfigPath  string
 	ToolGuide            string // describes the Computer's local tools to every Operation
 	CodexDirectGuide     string // injected from localtools.CodexUIExecDirectGuide when guide_v2 is enabled
 	HostEnvironmentGuide string // describes host OS environment caveats to every Operation
@@ -449,10 +450,10 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 			}
 		}
 	}
-	// Strip any untrusted LINGER_CLI_NODE_PATH / LINGER_TOOLS_NODE_PATH before
-	// binding the locally validated Node executables for installed CLI wrappers.
+	// Strip any untrusted LINGER_CLI_NODE_PATH, LINGER_TOOLS_NODE_PATH, or
+	// LINGER_WEB_ACCESS_CONFIG before binding locally configured Daemon paths.
 	for name := range spec.Environment {
-		if strings.EqualFold(name, "LINGER_CLI_NODE_PATH") || strings.EqualFold(name, "LINGER_TOOLS_NODE_PATH") {
+		if strings.EqualFold(name, "LINGER_CLI_NODE_PATH") || strings.EqualFold(name, "LINGER_TOOLS_NODE_PATH") || strings.EqualFold(name, "LINGER_WEB_ACCESS_CONFIG") {
 			delete(spec.Environment, name)
 		}
 	}
@@ -496,12 +497,20 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		}
 		spec.Environment["TEAMHUB_CONFIG"] = configuration
 		spec.Environment["TEAMHUB_PROFILE"] = "runtime"
+		webAccessConfig := strings.TrimSpace(r.WebAccessConfigPath)
+		if webAccessConfig != "" && filepath.IsAbs(webAccessConfig) {
+			spec.Environment["LINGER_WEB_ACCESS_CONFIG"] = webAccessConfig
+		}
 		if r.targetOS() == "windows" {
 			existing, ok := lookupEnvFold(spec.Environment, "WSLENV")
 			if !ok {
 				existing = os.Getenv("WSLENV")
 			}
-			setEnvFold(spec.Environment, "WSLENV", setWSLENV(existing, "TEAMHUB_CONFIG/p", "TEAMHUB_PROFILE"))
+			wslEntries := []string{"TEAMHUB_CONFIG/p", "TEAMHUB_PROFILE"}
+			if webAccessConfig != "" && filepath.IsAbs(webAccessConfig) {
+				wslEntries = append(wslEntries, "LINGER_WEB_ACCESS_CONFIG/p")
+			}
+			setEnvFold(spec.Environment, "WSLENV", setWSLENV(existing, wslEntries...))
 		}
 		searchPath := spec.Environment["PATH"]
 		if searchPath == "" {

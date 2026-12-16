@@ -100,6 +100,10 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
     one: "{count} task running in the background",
     other: "{count} tasks running in the background",
   },
+  backgroundTasksCount: {
+    one: "{count} task",
+    other: "{count} tasks",
+  },
   waitingApprovalCount: "{count} waiting for approval",
   waitingApprovalWithTotal: "{waiting} waiting for approval · {total} tasks",
   taskStatusWaitingApproval: "Waiting for approval",
@@ -187,6 +191,7 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   taskSentTo: "Sent to",
   taskStopped: "Stopped",
   tasksChecked: "Checked on tasks",
+  taskStatusQueued: "Queued",
   taskStatusRunning: "Running",
   taskStatusNeedsApproval: "Needs approval",
   taskStatusFinished: "Finished",

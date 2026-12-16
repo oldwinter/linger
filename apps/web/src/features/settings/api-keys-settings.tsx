@@ -1,6 +1,6 @@
 import { Tick02Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -93,11 +93,14 @@ export function ProviderKeySettingRow({
   dataProvider,
   detail,
   errorMessage,
+  footer,
+  label,
   logoUrl,
   name,
   onOpen,
   onRetry,
   retrying = false,
+  selector,
   source,
 }: {
   actionTone?: "secondary" | "subtle";
@@ -105,16 +108,20 @@ export function ProviderKeySettingRow({
   dataProvider?: string;
   detail: string;
   errorMessage?: string;
+  footer?: ReactNode;
+  label?: ReactNode;
   logoUrl?: string;
   name: string;
   onOpen: () => void;
   onRetry?: () => void;
   retrying?: boolean;
+  selector?: ReactNode;
   source?: "environment" | "stored" | "none";
 }) {
   const t = useT();
   return (
     <SettingRow
+      className={selector ? "relative" : undefined}
       data-voice-provider-key={dataProvider}
       description={detail}
       footer={
@@ -125,13 +132,17 @@ export function ProviderKeySettingRow({
           >
             {errorMessage}
           </p>
-        ) : undefined
+        ) : (
+          footer
+        )
       }
-      label={name}
+      label={label ?? name}
       leading={<AppLogo name={name} url={logoUrl} />}
+      selector={selector}
     >
       {errorMessage && onRetry ? (
         <Button
+          className={selector ? "z-10" : undefined}
           loading={retrying}
           onClick={onRetry}
           size="compact"
@@ -140,7 +151,12 @@ export function ProviderKeySettingRow({
           {t(commonMessages.retry)}
         </Button>
       ) : canSave ? (
-        <Button onClick={onOpen} size="compact" tone={actionTone}>
+        <Button
+          className={selector ? "z-10" : undefined}
+          onClick={onOpen}
+          size="compact"
+          tone={actionTone}
+        >
           {source === "stored"
             ? t(accountSettingsMessages.replaceKey)
             : t(accountSettingsMessages.addKey)}
