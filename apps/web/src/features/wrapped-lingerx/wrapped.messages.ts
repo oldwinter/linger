@@ -3,6 +3,7 @@ import { defineMessages } from "@/i18n/messages";
 export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
   // Entry points & banner
   brandName: "LingerX",
+  heroStamp: "WRAPPED",
   entryTitle: "LingerX Wrapped",
   entrySubtitle: "Your year in rhythm, agents, and local autonomy",
   bannerTitle: "Your {year} LingerX Wrapped is ready",

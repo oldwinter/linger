@@ -5,6 +5,7 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { radioControls as worldRadio } from "@/features/world-radio/world-radio-controls.messages";
 import type { Translate } from "@/i18n/language";
 
+import { agentInfoMessages } from "./members/agent-info.messages";
 import { navigationMessages } from "./room-navigation.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
 
@@ -58,6 +59,10 @@ export function resolveShellPageTitle({
       if (roomName) return roomName;
     }
     return t(navigationMessages.messages);
+  }
+
+  if (section === "agents" && segments[1] && segments[2] === "can-do") {
+    return t(agentInfoMessages.skillsAndCapabilities);
   }
 
   if (section === "wiki-preview") {

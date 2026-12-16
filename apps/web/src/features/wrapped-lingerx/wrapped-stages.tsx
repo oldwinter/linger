@@ -518,7 +518,7 @@ export function Act1RhythmStage({
               <span>{t(m.brandName)}</span>
             </div>
             <div className="lxw-hero-stamp">
-              WRAPPED
+              {t(m.heroStamp)}
               <br />
               {stampLabel}
             </div>
@@ -747,7 +747,7 @@ export function Act2CrewStage({
                 <span>{t(m.brandName)}</span>
               </div>
               <div className="lxw-hero-stamp">
-                WRAPPED
+                {t(m.heroStamp)}
                 <br />
                 {stampLabel}
               </div>

@@ -12,6 +12,10 @@ import { createPortal } from "react-dom";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import {
+  normalizeWorkItem,
+  tenantWorkItemTargetQueryOptions,
+} from "@/features/work-items/work-item-queries";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
@@ -168,7 +172,7 @@ export function DirectRoomWorkItemInspector({
 
 function DirectRoomWorkItemDrawerBridge({
   currentActorId,
-  item,
+  item: snapshot,
   onClose,
   tenantId,
 }: {
@@ -179,6 +183,12 @@ function DirectRoomWorkItemDrawerBridge({
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
+  const itemQuery = useQuery({
+    ...tenantWorkItemTargetQueryOptions(client, tenantId, snapshot.id),
+    initialData: () => normalizeWorkItem(snapshot),
+    initialDataUpdatedAt: 0,
+  });
+  const item = itemQuery.data ?? snapshot;
   const roomsQuery = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const dialogRef = useRef<HTMLDivElement>(null);
   const handleClose = useEffectEvent(() => onClose());
@@ -206,6 +216,12 @@ function DirectRoomWorkItemDrawerBridge({
 
     const initialTarget = getFocusableElements(dialog)[0] ?? dialog;
     initialTarget.focus();
+
+    // Leave existing inert regions and any later drawer-owned portals alone.
+    const background = [...document.body.children].filter(
+      (child) => !child.contains(dialog) && !child.hasAttribute("inert"),
+    );
+    for (const child of background) child.setAttribute("inert", "");
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (isImeComposition(event)) return;
@@ -251,6 +267,7 @@ function DirectRoomWorkItemDrawerBridge({
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      for (const child of background) child.removeAttribute("inert");
       const focusWasInside =
         document.activeElement === null ||
         document.activeElement === document.body ||
@@ -286,12 +303,12 @@ function DirectRoomWorkItemDrawerBridge({
 
   const drawer = (
     <div
-      className="work-item-inspector-backdrop fixed inset-0 z-40 flex justify-end"
+      className="work-item-inspector-backdrop fixed inset-0 z-40 flex justify-end bg-black/15"
       data-testid="direct-room-work-item-drawer-overlay"
     >
       <button
         aria-label={t(commonMessages.close)}
-        className="absolute inset-0 bg-(--app-overlay)"
+        className="absolute inset-0 bg-(--app-overlay) backdrop-blur-sm"
         data-voice-close
         onClick={onClose}
         tabIndex={-1}
@@ -309,6 +326,7 @@ function DirectRoomWorkItemDrawerBridge({
           <WorkItemDetailDrawer
             currentActorId={currentActorId}
             item={item}
+            key={item.id}
             onClose={onClose}
             originRoomLabel={item.origin_room_name ?? ""}
             rooms={roomsQuery.data?.items ?? []}

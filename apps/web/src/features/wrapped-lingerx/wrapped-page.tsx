@@ -136,6 +136,9 @@ export function WrappedLingerxPage() {
     null,
   );
   const [settingWallpaper, setSettingWallpaper] = useState<boolean>(false);
+  const [copyingImage, setCopyingImage] = useState(false);
+  const wallpaperInFlight = useRef(false);
+  const copyInFlight = useRef(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const audioRef = useRef<WrappedAudioEngine | null>(null);
@@ -538,10 +541,11 @@ export function WrappedLingerxPage() {
   ]);
 
   const handleSetDesktopWallpaper = useCallback(async () => {
-    if (!isReady || !desktopBridge || settingWallpaper) return;
+    if (!isReady || !desktopBridge || wallpaperInFlight.current) return;
+    wallpaperInFlight.current = true;
     setSettingWallpaper(true);
-    audioRef.current?.playShutter();
     try {
+      audioRef.current?.playShutter();
       const dataUrl = renderWallpaperPngDataUrl(
         wallpaperShaderConfig,
         2560,
@@ -577,6 +581,7 @@ export function WrappedLingerxPage() {
         4200,
       );
     } finally {
+      wallpaperInFlight.current = false;
       setSettingWallpaper(false);
     }
   }, [
@@ -584,7 +589,6 @@ export function WrappedLingerxPage() {
     formatExportError,
     isReady,
     paletteId,
-    settingWallpaper,
     showToast,
     summary.meta.year,
     t,
@@ -630,19 +634,21 @@ export function WrappedLingerxPage() {
   );
 
   const handleCopySummaryImage = useCallback(async () => {
-    if (!isReady) return;
-    audioRef.current?.playShutter();
-    const arch = archetypeCopy(summary.crew.archetype.id);
-    const weekdayNames = [
-      t(m.weekdaySun),
-      t(m.weekdayMon),
-      t(m.weekdayTue),
-      t(m.weekdayWed),
-      t(m.weekdayThu),
-      t(m.weekdayFri),
-      t(m.weekdaySat),
-    ];
+    if (!isReady || copyInFlight.current) return;
+    copyInFlight.current = true;
+    setCopyingImage(true);
     try {
+      audioRef.current?.playShutter();
+      const arch = archetypeCopy(summary.crew.archetype.id);
+      const weekdayNames = [
+        t(m.weekdaySun),
+        t(m.weekdayMon),
+        t(m.weekdayTue),
+        t(m.weekdayWed),
+        t(m.weekdayThu),
+        t(m.weekdayFri),
+        t(m.weekdaySat),
+      ];
       const outcome = await exportSummarySnapshot({
         summary,
         privacy: privacyBlur,
@@ -690,6 +696,9 @@ export function WrappedLingerxPage() {
         }),
         4200,
       );
+    } finally {
+      copyInFlight.current = false;
+      setCopyingImage(false);
     }
   }, [
     archetypeCopy,
@@ -866,6 +875,94 @@ export function WrappedLingerxPage() {
             />
           </>
         )}
+
+        {/* Privacy & Display Popover */}
+        {popoverOpen ? (
+          <div
+            aria-label={t(m.popoverTitle)}
+            className={`lxw-privacy-popover is-open absolute! overflow-y-auto ${hasBottomBar ? "bottom-2! max-h-[calc(100%-1rem)]" : "max-h-[calc(100%-5rem)]"}`}
+            data-testid="wrapped-privacy-popover"
+            role="dialog"
+          >
+            <div className="lxw-popover-head">
+              <Icon icon={Shield01Icon} size={15} />
+              <span>{t(m.popoverTitle)}</span>
+            </div>
+            <p className="lxw-popover-desc">{t(m.popoverDesc)}</p>
+
+            <div className="lxw-popover-row">
+              <div>
+                <div className="lxw-popover-row-title">
+                  {t(m.popoverPrivacyLabel)}
+                </div>
+                <div className="lxw-popover-row-sub">
+                  {t(m.popoverPrivacySub)}
+                </div>
+              </div>
+              <button
+                aria-checked={privacyBlur}
+                aria-label={t(m.popoverPrivacyLabel)}
+                className="lxw-switch-pill"
+                data-testid="wrapped-toggle-privacy"
+                onClick={() => setPrivacyBlur((prev) => !prev)}
+                role="switch"
+                type="button"
+              />
+            </div>
+
+            <div className="lxw-popover-row">
+              <div>
+                <div className="lxw-popover-row-title">
+                  {t(m.popoverSampleLabel)}
+                </div>
+                <div className="lxw-popover-row-sub">
+                  {t(m.popoverSampleSub)}
+                </div>
+              </div>
+              <button
+                aria-checked={sampleMode}
+                aria-label={t(m.popoverSampleLabel)}
+                className="lxw-switch-pill"
+                data-testid="wrapped-toggle-sample"
+                onClick={() => setSampleMode((prev) => !prev)}
+                role="switch"
+                type="button"
+              />
+            </div>
+
+            <div className="lxw-popover-row">
+              <div className="lxw-popover-row-title">
+                {t(m.popoverPeriodLabel)}
+              </div>
+              <div className="lxw-lang-segmented">
+                <button
+                  className={`lxw-lang-opt ${period === "year" ? "is-active" : ""}`}
+                  data-testid="wrapped-popover-period-year"
+                  onClick={() => {
+                    setPeriod("year");
+                    setWallpaperRevealed(false);
+                  }}
+                  type="button"
+                >
+                  {t(m.periodFullYear, { year: String(selectedYear) })}
+                </button>
+                <button
+                  className={`lxw-lang-opt ${period === "30d" ? "is-active" : ""}`}
+                  data-testid="wrapped-popover-period-30d"
+                  onClick={() => {
+                    setPeriod("30d");
+                    setWallpaperRevealed(false);
+                  }}
+                  type="button"
+                >
+                  {t(m.periodLast30Days)}
+                </button>
+              </div>
+            </div>
+
+            <div className="lxw-popover-shortcuts">{t(m.popoverShortcuts)}</div>
+          </div>
+        ) : null}
       </div>
 
       {/* Bottom 5-Act Theatrical Control Bar */}
@@ -874,7 +971,7 @@ export function WrappedLingerxPage() {
           <div className="lxw-bar-left">
             <button
               aria-label={t(m.navBack)}
-              className="lxw-bar-back-btn"
+              className="lxw-bar-back-btn size-10! shrink-0"
               data-testid="wrapped-nav-back"
               onClick={() => goToStage(stageIndex - 1)}
               type="button"
@@ -887,7 +984,7 @@ export function WrappedLingerxPage() {
           {/* 5-segment morphing progress pills */}
           <nav
             aria-label={t(m.navActsAria)}
-            className="lxw-page-pills"
+            className="lxw-page-pills gap-0!"
             data-testid="wrapped-progress-pills"
           >
             {WRAPPED_STAGES.slice(1).map((stage, idx) => {
@@ -900,13 +997,18 @@ export function WrappedLingerxPage() {
                   aria-label={t(m.navActItemAria, {
                     number: String(targetIdx),
                   })}
-                  className={`lxw-page-pill is-${stage} ${isCurrent ? "is-active" : ""} ${isVisited ? "is-visited" : ""}`}
+                  className="grid h-11 w-9 place-items-center disabled:opacity-40"
                   data-testid={`wrapped-pill-${targetIdx}`}
                   disabled={!isReady}
                   key={stage}
                   onClick={() => goToStage(targetIdx)}
                   type="button"
-                />
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`lxw-page-pill is-${stage} ${isCurrent ? "is-active" : ""} ${isVisited ? "is-visited" : ""}`}
+                  />
+                </button>
               );
             })}
           </nav>
@@ -970,7 +1072,7 @@ export function WrappedLingerxPage() {
                 <button
                   className="lxw-ctrl-btn is-primary"
                   data-testid="wrapped-copy-image"
-                  disabled={!isReady}
+                  disabled={!isReady || copyingImage}
                   onClick={() => void handleCopySummaryImage()}
                   type="button"
                 >
@@ -1040,89 +1142,6 @@ export function WrappedLingerxPage() {
           <Icon icon={Cancel01Icon} size={15} />
         </button>
       </div>
-
-      {/* Privacy & Display Popover */}
-      {popoverOpen ? (
-        <div
-          className="lxw-privacy-popover is-open"
-          data-testid="wrapped-privacy-popover"
-          role="dialog"
-        >
-          <div className="lxw-popover-head">
-            <Icon icon={Shield01Icon} size={15} />
-            <span>{t(m.popoverTitle)}</span>
-          </div>
-          <p className="lxw-popover-desc">{t(m.popoverDesc)}</p>
-
-          <div className="lxw-popover-row">
-            <div>
-              <div className="lxw-popover-row-title">
-                {t(m.popoverPrivacyLabel)}
-              </div>
-              <div className="lxw-popover-row-sub">
-                {t(m.popoverPrivacySub)}
-              </div>
-            </div>
-            <button
-              aria-checked={privacyBlur}
-              className="lxw-switch-pill"
-              data-testid="wrapped-toggle-privacy"
-              onClick={() => setPrivacyBlur((prev) => !prev)}
-              role="switch"
-              type="button"
-            />
-          </div>
-
-          <div className="lxw-popover-row">
-            <div>
-              <div className="lxw-popover-row-title">
-                {t(m.popoverSampleLabel)}
-              </div>
-              <div className="lxw-popover-row-sub">{t(m.popoverSampleSub)}</div>
-            </div>
-            <button
-              aria-checked={sampleMode}
-              className="lxw-switch-pill"
-              data-testid="wrapped-toggle-sample"
-              onClick={() => setSampleMode((prev) => !prev)}
-              role="switch"
-              type="button"
-            />
-          </div>
-
-          <div className="lxw-popover-row">
-            <div className="lxw-popover-row-title">
-              {t(m.popoverPeriodLabel)}
-            </div>
-            <div className="lxw-lang-segmented">
-              <button
-                className={`lxw-lang-opt ${period === "year" ? "is-active" : ""}`}
-                data-testid="wrapped-popover-period-year"
-                onClick={() => {
-                  setPeriod("year");
-                  setWallpaperRevealed(false);
-                }}
-                type="button"
-              >
-                {t(m.periodFullYear, { year: String(selectedYear) })}
-              </button>
-              <button
-                className={`lxw-lang-opt ${period === "30d" ? "is-active" : ""}`}
-                data-testid="wrapped-popover-period-30d"
-                onClick={() => {
-                  setPeriod("30d");
-                  setWallpaperRevealed(false);
-                }}
-                type="button"
-              >
-                {t(m.periodLast30Days)}
-              </button>
-            </div>
-          </div>
-
-          <div className="lxw-popover-shortcuts">{t(m.popoverShortcuts)}</div>
-        </div>
-      ) : null}
 
       {/* Web Desktop Wallpaper Preview Modal */}
       <DesktopPreviewModal

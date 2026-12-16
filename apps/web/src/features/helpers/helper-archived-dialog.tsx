@@ -2,17 +2,20 @@ import {
   Archive02Icon,
   ArchiveRestoreIcon,
   ArrowRight01Icon,
+  Cancel01Icon,
   Search01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { roomListMessages } from "@/features/rooms/room-list.messages";
 import { roomChatPath } from "@/features/rooms/room-routes";
+import { roomSurfaceMessages } from "@/features/rooms/room-surface.messages";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
@@ -88,6 +91,12 @@ export function HelperArchivedDialog({
   const navigate = useNavigate();
   const runtime = useOptionalTeamHubRuntime();
   const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+  function clearSearch() {
+    setQuery("");
+    searchRef.current?.focus();
+  }
+
   const [serverArchivedAgents, setServerArchivedAgents] = useState<
     readonly TeamHubTenantAgent[]
   >(EMPTY_ARCHIVED_AGENTS);
@@ -149,20 +158,31 @@ export function HelperArchivedDialog({
         </p>
 
         {mergedItems.length > 0 ? (
-          <label className="relative flex items-center">
+          <div className="relative flex items-center">
             <span className="pointer-events-none absolute left-3 text-app-muted">
               <Icon icon={Search01Icon} size={14} />
             </span>
             <input
               aria-label={t(m.searchHelpers)}
-              className="w-full rounded-xl border border-input bg-card py-2 pr-3 pl-9 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="w-full rounded-xl border border-input bg-card py-2 pr-9 pl-9 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
               maxLength={80}
               onChange={(event) => setQuery(event.target.value)}
               placeholder={t(m.searchHelpersPlaceholder)}
+              ref={searchRef}
               type="search"
               value={query}
             />
-          </label>
+            {query.length > 0 ? (
+              <button
+                aria-label={t(roomSurfaceMessages.clearSearch)}
+                className="absolute right-1 grid size-8 place-items-center rounded-lg text-app-muted hover:bg-app-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                onClick={clearSearch}
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={14} />
+              </button>
+            ) : null}
+          </div>
         ) : null}
 
         {filtered.length === 0 ? (
@@ -173,6 +193,16 @@ export function HelperArchivedDialog({
                 ? t(m.archivedHelpersEmpty)
                 : t(m.searchHelpersEmpty)}
             </p>
+            {query.trim().length > 0 ? (
+              <Button
+                onClick={clearSearch}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(roomListMessages.clearFilter)}
+              </Button>
+            ) : null}
           </div>
         ) : (
           <ul className="workspace-scrollbar max-h-[55vh] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-card">
