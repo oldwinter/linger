@@ -116,6 +116,8 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   // Time Machine timeline
   timelineEmpty:
     "No snapshots yet. LingerX automatically captures one before you edit a Helper, memory, profile, or rule.",
+  timelineFilterEmpty: "No snapshots match this trigger.",
+  timelineClearFilters: "Clear filters",
   timelineSelectPrompt:
     "Select a snapshot to compare changes and restore with one click.",
   snapshotCreateTitle: "Save Manual Backup",
@@ -168,6 +170,8 @@ export const vaultRecoveryMessages = defineMessages("vaultRecovery", {
   triggerPreMirrorApply: "Before Apply Local Edit",
   triggerPreRollback: "Safety Pre-Rollback",
   triggerNightlyDreaming: "Nightly Dreaming",
+  snapshotId: "ID: {id}",
+  snapshotSha256: "SHA-256: {digest}",
   snapshotAssetsCount: {
     one: "{count} asset",
     other: "{count} assets",

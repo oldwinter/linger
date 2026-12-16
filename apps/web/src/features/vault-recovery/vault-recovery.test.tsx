@@ -312,6 +312,97 @@ describe("VaultRecoveryPage", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("keeps the expert detail ID in sync with the selected card and labels its full digest separately", async () => {
+    const client = makeFakeClient();
+    const page = await client.listSnapshots("ten_demo");
+    const snapshots = [
+      {
+        id: "snap_a255ca50b19f9876543210",
+        composite_sha256: "ef99775d481a".padEnd(64, "0"),
+      },
+      {
+        id: "snap_f9b7828119ca0123456789",
+        composite_sha256: "c28fcb8daa9f".padEnd(64, "1"),
+      },
+    ];
+    client.listSnapshots = vi.fn(async () => ({
+      ...page,
+      items: snapshots.map((entry) => ({ ...page.items[0]!, ...entry })),
+      total_count: snapshots.length,
+    }));
+    renderPage({
+      client,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+
+    for (const [index, snapshot] of snapshots.entries()) {
+      const idLabel = "ID: " + snapshot.id.slice(5, 17);
+      const card = await screen.findByRole("button", {
+        name: new RegExp(idLabel),
+      });
+      expect(within(card).getByText(idLabel)).toHaveAttribute(
+        "title",
+        snapshot.id,
+      );
+      if (index > 0) fireEvent.click(card);
+      const digest = await screen.findByText(
+        "SHA-256: " + snapshot.composite_sha256.slice(0, 12),
+      );
+      expect(digest).toHaveAttribute("title", snapshot.composite_sha256);
+      expect(within(digest.parentElement!).getByText(idLabel)).toHaveAttribute(
+        "title",
+        snapshot.id,
+      );
+      expect(screen.getAllByText(/^SHA-256:/)).toHaveLength(1);
+    }
+  });
+
+  it("keeps technical snapshot identifiers out of Simple Mode", async () => {
+    renderPage({
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: false,
+    });
+    await screen.findByText("1 file differs from current state");
+    expect(screen.queryByTitle("snap_v1")).toBeNull();
+    expect(screen.queryByText(/^(ID|SHA-256):/)).toBeNull();
+  });
+
+  it("distinguishes an empty trigger filter and returns to all snapshots in one click", async () => {
+    const client = makeFakeClient();
+    const list = client.listSnapshots;
+    client.listSnapshots = vi.fn<VaultMirrorClient["listSnapshots"]>(
+      async (tenantId, options) =>
+        options?.trigger
+          ? { items: [], has_more: false, total_count: 0, total_bytes: 0 }
+          : list(tenantId, options),
+    );
+    renderPage({
+      client,
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+    const trigger = await screen.findByRole("combobox", {
+      name: "All triggers",
+    });
+    const card = { name: /Before editing Release Writer/ };
+    expect(await screen.findByRole("button", card)).toBeVisible();
+    fireEvent.click(trigger);
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Manual Backup" }),
+    );
+    expect(
+      await screen.findByText("No snapshots match this trigger."),
+    ).toBeVisible();
+    expect(screen.queryByText(/No snapshots yet/)).toBeNull();
+    expect(screen.queryByRole("button", card)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(trigger).toHaveTextContent("All triggers");
+    expect(await screen.findByRole("button", card)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+  });
+
   it("restores a Time Machine snapshot and surfaces one-click Undo Rollback", async () => {
     const { client } = renderPage({
       initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
@@ -594,6 +685,7 @@ describe("VaultRecoveryPage", () => {
     });
 
     await screen.findByText(/No snapshots yet/i);
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
     const headerActions = screen.getByTestId("vault-recovery-header-actions");
     expect(headerActions).not.toHaveClass("shrink-0");
     expect(headerActions).toHaveClass("flex-wrap", "min-w-0", "max-w-full");
@@ -650,6 +742,8 @@ describe("VaultRecoveryPage", () => {
 
     const triggerLabels = await screen.findAllByText("pre automation edit");
     expect(triggerLabels.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByTitle("snap_unknown_trigger")).toHaveLength(2);
+    expect(screen.queryByText(/^SHA-256:/)).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -855,6 +949,6 @@ describe("VaultRecoveryPage", () => {
     expect(within(card).getByText("LingerX CLI Agent")).toBeVisible();
     const shortIdEl = card.querySelector("[data-snapshot-short-id]")!;
     expect(shortIdEl).toHaveAttribute("title", longSnapId);
-    expect(shortIdEl.textContent).toBe("36c89ffa8761");
+    expect(shortIdEl.textContent).toBe("ID: 36c89ffa8761");
   });
 });

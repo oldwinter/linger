@@ -7,6 +7,8 @@ export const coreModulesMessages = defineMessages("coreModules", {
   dataSafetyBanner:
     "Disabling a module stops its background windows, hotkeys, and local listeners immediately, without deleting any notes, tasks, recordings, or pairings. Turn it back on anytime to restore right where you left off.",
   searchPlaceholder: "Filter modules by name or behavior…",
+  clearSearch: "Clear search",
+  clearFilters: "Clear filters",
   summaryCounts: "{enabled} active · {disabled} off",
   categoryAll: "All",
   categoryDesktop: "Desktop",
