@@ -119,7 +119,10 @@ export function ConciseReplyCard({
 
   if (expandedFull) {
     return (
-      <div className="space-y-2" data-testid="concise-reply-expanded">
+      <div
+        className="min-w-0 max-w-full space-y-2"
+        data-testid="concise-reply-expanded"
+      >
         <MessageMarkdown
           authorKind="agent"
           body={body}
@@ -235,7 +238,7 @@ export function ConciseReplyCard({
                   />
                 </button>
                 {isOpen ? (
-                  <div className="border-t border-app-border px-3 py-2.5">
+                  <div className="min-w-0 border-t border-app-border px-3 py-2.5">
                     <MessageMarkdown
                       authorKind="agent"
                       body={card.markdown}

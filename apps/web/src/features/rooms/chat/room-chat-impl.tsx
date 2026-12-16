@@ -149,7 +149,7 @@ export function RoomChatImpl() {
   }, [roomId]);
   return (
     <div
-      className={`room-chat-layout flex min-h-0 min-w-0 flex-1 ${initialChat ? "first-chat flex-col overflow-y-auto" : ""}`}
+      className={`room-chat-layout flex min-h-0 min-w-0 flex-1 ${initialChat ? "first-chat flex-col overflow-x-hidden overflow-y-auto" : ""}`}
     >
       {onboarding.introPlaying && onboarding.agent ? (
         <Suspense fallback={null}>

@@ -175,6 +175,7 @@ export function TerminalRunNoticeRows({
           ) : undefined;
         return (
           <div
+            className="min-w-0 max-w-full"
             data-run-status-id={row.runStatus.id}
             data-terminal-run-anchored={isHistorical ? "history" : "latest"}
             key={row.runStatus.id}
