@@ -36,6 +36,7 @@ import dev.oldwinter.lingerx.core.RRuleMonthlyMode
 import dev.oldwinter.lingerx.core.RRulePreset
 import dev.oldwinter.lingerx.core.RRuleVisualFreq
 import dev.oldwinter.lingerx.core.RRuleVisualState
+import dev.oldwinter.lingerx.core.RoutineEventCatalogResources
 import dev.oldwinter.lingerx.core.RoutineEventListenerCodec
 import dev.oldwinter.lingerx.core.RoutineEventRuleDraft
 import dev.oldwinter.lingerx.core.RoutineExternalDeliveryStatus
@@ -44,6 +45,7 @@ import dev.oldwinter.lingerx.core.RoutineRRuleCodec
 import dev.oldwinter.lingerx.core.RoutineRRuleError
 import dev.oldwinter.lingerx.core.RoutineRRuleSummaryLabels
 import dev.oldwinter.lingerx.core.RoutineResultsToMode
+import dev.oldwinter.lingerx.core.RoutineWebhookOptionDto
 import dev.oldwinter.lingerx.core.RoutineWebhookProvisioningSummaryDto
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -59,6 +61,7 @@ internal fun RoutineEventListenerEditorSection(
     rules: List<RoutineEventRuleDraft>,
     redactedLocked: Boolean,
     provisioning: List<RoutineWebhookProvisioningSummaryDto>,
+    availableWebhooks: List<RoutineWebhookOptionDto> = emptyList(),
     enabled: Boolean,
     onRulesChange: (List<RoutineEventRuleDraft>) -> Unit,
 ) {
@@ -215,9 +218,10 @@ internal fun RoutineEventListenerEditorSection(
                     }
                 }
 
-                // Quick GitHub PR opened include-own switch
+                // Quick GitHub PR opened allowlist switch (from=["me"] restricts to own PRs only)
                 if (rule.source.equals("github", ignoreCase = true) && rule.event.equals("pr_opened", ignoreCase = true)) {
-                    val hasMe = RoutineEventListenerCodec.parseList(rule.fromText).any { it.equals("me", ignoreCase = true) }
+                    val currentFrom = rule.effectiveFromItems()
+                    val hasMe = currentFrom.any { it.equals("me", ignoreCase = true) }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -233,10 +237,9 @@ internal fun RoutineEventListenerEditorSection(
                             checked = hasMe,
                             enabled = enabled,
                             onCheckedChange = { checked ->
-                                val cur = RoutineEventListenerCodec.parseList(rule.fromText)
-                                    .filterNot { it.equals("me", ignoreCase = true) }
+                                val cur = currentFrom.filterNot { it.equals("me", ignoreCase = true) }
                                 val nextList = if (checked) cur + "me" else cur
-                                val next = rule.copy(fromText = nextList.joinToString(", "))
+                                val next = rule.copy(fromItems = nextList, fromTextOverride = null)
                                 onRulesChange(rules.mapIndexed { i, r -> if (i == idx) next else r })
                             },
                             colors = SwitchDefaults.colors(
@@ -246,6 +249,66 @@ internal fun RoutineEventListenerEditorSection(
                                 uncheckedTrackColor = colors.borderHairline,
                                 uncheckedBorderColor = colors.borderHairline,
                             ),
+                        )
+                    }
+                }
+
+                // Opaque named webhook endpoint picker (never displays raw wh_ IDs, secrets, or ingest paths)
+                if (rule.source.equals("webhook", ignoreCase = true)) {
+                    val enabledWebhooks = availableWebhooks.filter { it.enabled && it.id.isNotBlank() }
+                    val matchesKnownWebhook = rule.webhookId.isNotBlank() &&
+                        enabledWebhooks.any { it.id == rule.webhookId }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.work_routines_filter_webhook_label),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TownFilterChip(
+                                label = stringResource(R.string.work_routines_filter_webhook_any),
+                                selected = rule.webhookId.isBlank(),
+                                enabled = enabled,
+                                onClick = {
+                                    onRulesChange(
+                                        rules.mapIndexed { i, r -> if (i == idx) r.copy(webhookId = "") else r },
+                                    )
+                                },
+                            )
+                            if (rule.webhookId.isNotBlank() && !matchesKnownWebhook) {
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_filter_webhook_configured_chip),
+                                    selected = true,
+                                    enabled = enabled,
+                                    onClick = {},
+                                )
+                            }
+                            enabledWebhooks.forEachIndexed { whIdx, wh ->
+                                val safeLabel = RoutineExternalTargetCodec.sanitizeWebhookDisplayName(wh.name)
+                                    ?: stringResource(R.string.work_routines_filter_webhook_hidden_name, whIdx + 1)
+                                TownFilterChip(
+                                    label = safeLabel,
+                                    selected = rule.webhookId == wh.id,
+                                    enabled = enabled,
+                                    onClick = {
+                                        onRulesChange(
+                                            rules.mapIndexed { i, r -> if (i == idx) r.copy(webhookId = wh.id) else r },
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (rule.webhookId.isNotBlank()) {
+                                stringResource(R.string.work_routines_filter_webhook_kept)
+                            } else {
+                                stringResource(R.string.work_routines_filter_webhook_any_hint)
+                            },
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
                         )
                     }
                 }
@@ -283,9 +346,9 @@ internal fun RoutineEventListenerEditorSection(
                             else -> stringResource(R.string.work_routines_filter_scope_github)
                         }
                         TownTextField(
-                            value = rule.inText,
+                            value = rule.displayInText,
                             onValueChange = { v ->
-                                onRulesChange(rules.mapIndexed { i, r -> if (i == idx) r.copy(inText = v) else r })
+                                onRulesChange(rules.mapIndexed { i, r -> if (i == idx) r.copy(inTextOverride = v) else r })
                             },
                             label = scopeLabel,
                             placeholder = stringResource(R.string.work_routines_filter_scope_placeholder),
@@ -311,18 +374,18 @@ internal fun RoutineEventListenerEditorSection(
                     )
                     if (spec?.supportsFromExcept == true) {
                         TownTextField(
-                            value = rule.fromText,
+                            value = rule.displayFromText,
                             onValueChange = { v ->
-                                onRulesChange(rules.mapIndexed { i, r -> if (i == idx) r.copy(fromText = v) else r })
+                                onRulesChange(rules.mapIndexed { i, r -> if (i == idx) r.copy(fromTextOverride = v) else r })
                             },
                             label = stringResource(R.string.work_routines_filter_from_label),
                             placeholder = stringResource(R.string.work_routines_filter_people_placeholder),
                             enabled = enabled,
                         )
                         TownTextField(
-                            value = rule.exceptText,
+                            value = rule.displayExceptText,
                             onValueChange = { v ->
-                                onRulesChange(rules.mapIndexed { i, r -> if (i == idx) r.copy(exceptText = v) else r })
+                                onRulesChange(rules.mapIndexed { i, r -> if (i == idx) r.copy(exceptTextOverride = v) else r })
                             },
                             label = stringResource(R.string.work_routines_filter_except_label),
                             placeholder = stringResource(R.string.work_routines_filter_except_placeholder),
@@ -360,17 +423,6 @@ internal fun RoutineEventListenerEditorSection(
                             enabled = enabled,
                         )
                     }
-                    if (rule.source == "webhook") {
-                        Text(
-                            text = if (rule.webhookId.isNotBlank()) {
-                                stringResource(R.string.work_routines_filter_webhook_kept)
-                            } else {
-                                stringResource(R.string.work_routines_filter_webhook_any_hint)
-                            },
-                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                            color = colors.inkMuted,
-                        )
-                    }
                 }
             }
         }
@@ -392,10 +444,13 @@ internal fun RoutineEventListenerEditorSection(
 @Composable
 internal fun RoutineRRuleEditorSection(
     expression: String,
+    untilDraftText: String? = null,
     enabled: Boolean,
     onExpressionChange: (String) -> Unit,
+    onUntilDraftTextChange: (String?) -> Unit = {},
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
     val parsed = remember(expression) { RoutineRRuleCodec.parseToVisual(expression) }
     val activePreset = remember(expression) { RoutineRRuleCodec.detectPreset(expression) }
     val rruleError = remember(expression) { RoutineRRuleCodec.validate(expression) }
@@ -429,9 +484,12 @@ internal fun RoutineRRuleEditorSection(
                 ).forEach { (preset, labelRes) ->
                     TownFilterChip(
                         label = stringResource(labelRes),
-                        selected = activePreset == preset,
+                        selected = activePreset == preset && untilDraftText == null,
                         enabled = enabled,
-                        onClick = { onExpressionChange(preset.expression) },
+                        onClick = {
+                            onUntilDraftTextChange(null)
+                            onExpressionChange(preset.expression)
+                        },
                     )
                 }
             }
@@ -583,7 +641,72 @@ internal fun RoutineRRuleEditorSection(
                 }
             }
 
-            // Ends condition
+            // Execution time controls (preserves omitted BYHOUR/BYMINUTE unless explicitly set)
+            if (!v.hasExplicitTime) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.work_routines_rrule_time_default),
+                        style = TownTheme.typography.meta,
+                        color = colors.inkMuted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TownCompactButton(
+                        label = stringResource(R.string.work_routines_rrule_time_set_action),
+                        enabled = enabled,
+                        onClick = { updateVisual { it.copy(hasExplicitTime = true) } },
+                    )
+                }
+            } else if (v.freq == RRuleVisualFreq.HOURLY) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = stringResource(R.string.work_routines_rrule_minute_of_hour),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                    )
+                    RoutineStepperBox(
+                        label = stringResource(R.string.work_routines_minute_label),
+                        display = ":%02d".format(v.minute),
+                        enabled = enabled,
+                        onDecrement = {
+                            haptics?.tick()
+                            updateVisual { it.copy(hasExplicitTime = true, minute = (v.minute + 55) % 60) }
+                        },
+                        onIncrement = {
+                            haptics?.tick()
+                            updateVisual { it.copy(hasExplicitTime = true, minute = (v.minute + 5) % 60) }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(0, 15, 30, 45).forEach { minPreset ->
+                            TownFilterChip(
+                                label = ":%02d".format(minPreset),
+                                selected = v.minute == minPreset,
+                                enabled = enabled,
+                                onClick = { updateVisual { it.copy(hasExplicitTime = true, minute = minPreset) } },
+                            )
+                        }
+                    }
+                }
+            } else {
+                RoutineTimePickerRow(
+                    hour = v.hour,
+                    minute = v.minute,
+                    enabled = enabled,
+                    onHourChange = { nextH -> updateVisual { it.copy(hasExplicitTime = true, hour = nextH) } },
+                    onMinuteChange = { nextM -> updateVisual { it.copy(hasExplicitTime = true, minute = nextM) } },
+                )
+            }
+
+            // Ends condition (buffers incomplete/empty UNTIL text without dropping back to Never)
+            val inUntilMode = v.endMode == RRuleEndMode.UNTIL || untilDraftText != null
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = stringResource(R.string.work_routines_rrule_ends_label),
@@ -596,27 +719,36 @@ internal fun RoutineRRuleEditorSection(
                 ) {
                     TownFilterChip(
                         label = stringResource(R.string.work_routines_rrule_ends_never),
-                        selected = v.endMode == RRuleEndMode.NEVER,
+                        selected = !inUntilMode && v.endMode == RRuleEndMode.NEVER,
                         enabled = enabled,
-                        onClick = { updateVisual { it.copy(endMode = RRuleEndMode.NEVER) } },
+                        onClick = {
+                            onUntilDraftTextChange(null)
+                            updateVisual { it.copy(endMode = RRuleEndMode.NEVER) }
+                        },
                     )
                     TownFilterChip(
                         label = stringResource(R.string.work_routines_rrule_ends_count),
-                        selected = v.endMode == RRuleEndMode.COUNT,
+                        selected = !inUntilMode && v.endMode == RRuleEndMode.COUNT,
                         enabled = enabled,
-                        onClick = { updateVisual { it.copy(endMode = RRuleEndMode.COUNT) } },
+                        onClick = {
+                            onUntilDraftTextChange(null)
+                            updateVisual { it.copy(endMode = RRuleEndMode.COUNT) }
+                        },
                     )
                     TownFilterChip(
                         label = stringResource(R.string.work_routines_rrule_ends_until),
-                        selected = v.endMode == RRuleEndMode.UNTIL,
+                        selected = inUntilMode,
                         enabled = enabled,
                         onClick = {
-                            val defaultDate = v.untilDate.ifBlank { java.time.LocalDate.now().plusDays(30).toString() }
-                            updateVisual { it.copy(endMode = RRuleEndMode.UNTIL, untilDate = defaultDate) }
+                            if (!inUntilMode) {
+                                val defaultDate = v.untilDate.ifBlank { java.time.LocalDate.now().plusDays(30).toString() }
+                                onUntilDraftTextChange(null)
+                                updateVisual { it.copy(endMode = RRuleEndMode.UNTIL, untilDate = defaultDate) }
+                            }
                         },
                     )
                 }
-                if (v.endMode == RRuleEndMode.COUNT) {
+                if (!inUntilMode && v.endMode == RRuleEndMode.COUNT) {
                     TownTextField(
                         value = v.count.toString(),
                         onValueChange = { raw ->
@@ -626,10 +758,18 @@ internal fun RoutineRRuleEditorSection(
                         label = stringResource(R.string.work_routines_rrule_count_label),
                         enabled = enabled,
                     )
-                } else if (v.endMode == RRuleEndMode.UNTIL) {
+                } else if (inUntilMode) {
                     TownTextField(
-                        value = v.untilDate,
-                        onValueChange = { raw -> updateVisual { it.copy(untilDate = raw) } },
+                        value = untilDraftText ?: v.untilDate,
+                        onValueChange = { raw ->
+                            val trimmed = raw.trim()
+                            if (RoutineRRuleCodec.isValidIsoDate(trimmed)) {
+                                onUntilDraftTextChange(null)
+                                updateVisual { it.copy(endMode = RRuleEndMode.UNTIL, untilDate = trimmed) }
+                            } else {
+                                onUntilDraftTextChange(raw)
+                            }
+                        },
                         label = stringResource(R.string.work_routines_rrule_until_label),
                         placeholder = stringResource(R.string.work_routines_once_date_placeholder),
                         enabled = enabled,
@@ -639,7 +779,13 @@ internal fun RoutineRRuleEditorSection(
         }
 
         // Live preview / validation / min-10m hint
-        if (rruleError != null) {
+        if (untilDraftText != null) {
+            Text(
+                text = stringResource(R.string.work_routines_err_rrule_until_invalid),
+                style = TownTheme.typography.meta,
+                color = colors.danger,
+            )
+        } else if (rruleError != null) {
             Text(
                 text = stringResource(
                     if (rruleError == RoutineRRuleError.TOO_FREQUENT) {
@@ -689,7 +835,10 @@ internal fun RoutineRRuleEditorSection(
         if (showRaw) {
             TownTextField(
                 value = expression,
-                onValueChange = onExpressionChange,
+                onValueChange = { raw ->
+                    onUntilDraftTextChange(null)
+                    onExpressionChange(raw)
+                },
                 label = stringResource(R.string.work_routines_rrule_raw_label),
                 placeholder = stringResource(R.string.work_routines_rrule_raw_placeholder),
                 enabled = enabled,
@@ -757,6 +906,7 @@ internal fun rememberRRuleSummaryLabels(): RoutineRRuleSummaryLabels {
     val yearlyNthFmt = stringResource(R.string.work_routines_rrule_summary_yearly_nth)
     val withCountFmt = stringResource(R.string.work_routines_rrule_summary_count)
     val withUntilFmt = stringResource(R.string.work_routines_rrule_summary_until)
+    val withUntilUtcFmt = stringResource(R.string.work_routines_rrule_summary_until_utc)
     val mon = stringResource(R.string.work_weekday_mon)
     val tue = stringResource(R.string.work_weekday_tue)
     val wed = stringResource(R.string.work_weekday_wed)
@@ -772,7 +922,7 @@ internal fun rememberRRuleSummaryLabels(): RoutineRRuleSummaryLabels {
 
     return remember(
         hourlyFmt, dailyFmt, weeklyFmt, monthlyDayFmt, monthlyLastFmt, monthlyNthFmt,
-        yearlyDayFmt, yearlyLastFmt, yearlyNthFmt, withCountFmt, withUntilFmt,
+        yearlyDayFmt, yearlyLastFmt, yearlyNthFmt, withCountFmt, withUntilFmt, withUntilUtcFmt,
         mon, tue, wed, thu, fri, sat, sun, ord1, ord2, ord3, ord4, ordLast,
     ) {
         RoutineRRuleSummaryLabels(
@@ -787,6 +937,7 @@ internal fun rememberRRuleSummaryLabels(): RoutineRRuleSummaryLabels {
             formatYearlyNth = { interval, ord, wd, time -> yearlyNthFmt.format(interval, ord, wd, time) },
             formatWithCount = { base, count -> withCountFmt.format(base, count) },
             formatWithUntil = { base, date -> withUntilFmt.format(base, date) },
+            formatWithUntilUtc = { base, date -> withUntilUtcFmt.format(base, date) },
             weekdayShort = { code ->
                 when (code.uppercase()) {
                     "MO" -> mon
@@ -870,25 +1021,9 @@ internal fun eventSourceDisplayLabel(source: String): String = when (source.trim
 }
 
 @Composable
-private fun eventTypeDisplayLabel(source: String, event: String): String = when ("$source.$event") {
-    "slack.message" -> stringResource(R.string.work_routines_evt_slack_message)
-    "slack.mention" -> stringResource(R.string.work_routines_evt_slack_mention)
-    "slack.reaction" -> stringResource(R.string.work_routines_evt_slack_reaction)
-    "linear.assigned" -> stringResource(R.string.work_routines_evt_linear_assigned)
-    "linear.mentioned" -> stringResource(R.string.work_routines_evt_linear_mentioned)
-    "linear.issue_created" -> stringResource(R.string.work_routines_evt_linear_created)
-    "linear.issue_moved" -> stringResource(R.string.work_routines_evt_linear_moved)
-    "github.workflow_finished" -> stringResource(R.string.work_routines_evt_github_workflow)
-    "github.ci_failed" -> stringResource(R.string.work_routines_evt_github_ci_failed)
-    "github.ci_passed" -> stringResource(R.string.work_routines_evt_github_ci_passed)
-    "github.pr_opened" -> stringResource(R.string.work_routines_evt_github_pr_opened)
-    "github.pr_merged" -> stringResource(R.string.work_routines_evt_github_pr_merged)
-    "github.review" -> stringResource(R.string.work_routines_evt_github_review)
-    "github.review_requested" -> stringResource(R.string.work_routines_evt_github_review_requested)
-    "github.mentioned" -> stringResource(R.string.work_routines_evt_github_mentioned)
-    "github.labeled" -> stringResource(R.string.work_routines_evt_github_labeled)
-    "webhook.call" -> stringResource(R.string.work_routines_evt_webhook_call)
-    else -> event.replace('_', ' ')
+private fun eventTypeDisplayLabel(source: String, event: String): String {
+    val resId = RoutineEventCatalogResources.eventLabelResId(source, event)
+    return if (resId != null) stringResource(resId) else event.replace('_', ' ')
 }
 
 @Composable

@@ -47,6 +47,7 @@ import dev.oldwinter.lingerx.core.RoutineReasoningEffort
 import dev.oldwinter.lingerx.core.RoutineResultsToMode
 import dev.oldwinter.lingerx.core.RoutineRunsInMode
 import dev.oldwinter.lingerx.core.RoutineWaitEventSource
+import dev.oldwinter.lingerx.core.RoutineWebhookOptionDto
 import dev.oldwinter.lingerx.core.WorkItemRecordDto
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownFilterChip
@@ -67,6 +68,7 @@ internal fun WorkRoutineFormSheet(
     availableRooms: List<RoomListItemDto>,
     availableAgents: List<ActorDto>,
     availableWorkItems: List<WorkItemRecordDto>,
+    availableWebhooks: List<RoutineWebhookOptionDto> = emptyList(),
     saving: Boolean,
     serverError: String?,
     onDismiss: () -> Unit,
@@ -75,8 +77,12 @@ internal fun WorkRoutineFormSheet(
 ) {
     val colors = TownTheme.colors
 
-    var draft by remember(initialDraft.editingId, initialDraft.roomId) { mutableStateOf(initialDraft) }
-    var localError by remember(initialDraft.editingId) { mutableStateOf<RoutineFormError?>(null) }
+    var draft by remember(initialDraft.editingId, initialDraft.editingRevision, initialDraft.roomId) {
+        mutableStateOf(initialDraft)
+    }
+    var localError by remember(initialDraft.editingId, initialDraft.editingRevision) {
+        mutableStateOf<RoutineFormError?>(null)
+    }
     val hasInitialAdvanced = remember(initialDraft.editingId) {
         initialDraft.mentionActorId.isNotBlank() ||
             initialDraft.modelOverride.isNotBlank() ||
@@ -103,6 +109,7 @@ internal fun WorkRoutineFormSheet(
         RoutineFormError.INSTRUCTION_REQUIRED -> stringResource(R.string.work_routines_err_prompt)
         RoutineFormError.CRON_INVALID -> stringResource(R.string.work_routines_err_cron)
         RoutineFormError.RRULE_INVALID -> stringResource(R.string.work_routines_err_rrule_invalid)
+        RoutineFormError.RRULE_UNTIL_INVALID -> stringResource(R.string.work_routines_err_rrule_until_invalid)
         RoutineFormError.RRULE_TOO_FREQUENT -> stringResource(R.string.work_routines_err_rrule_too_frequent)
         RoutineFormError.EVENT_RULES_INVALID -> stringResource(R.string.work_routines_err_event_rules_invalid)
         RoutineFormError.EVENT_RULES_REDACTED -> stringResource(R.string.work_routines_err_event_rules_redacted)
@@ -340,10 +347,15 @@ internal fun WorkRoutineFormSheet(
                 RoutineCadenceKind.RRULE -> {
                     RoutineRRuleEditorSection(
                         expression = draft.rruleExpression,
+                        untilDraftText = draft.rruleUntilDraftText,
                         enabled = !saving && !draft.isReadOnly,
                         onExpressionChange = {
                             localError = null
                             draft = draft.copy(rruleExpression = it)
+                        },
+                        onUntilDraftTextChange = { text ->
+                            localError = null
+                            draft = draft.copy(rruleUntilDraftText = text)
                         },
                     )
                 }
@@ -353,6 +365,7 @@ internal fun WorkRoutineFormSheet(
                         rules = draft.eventRules,
                         redactedLocked = draft.eventRulesRedactedLocked,
                         provisioning = draft.webhookProvisioning,
+                        availableWebhooks = availableWebhooks,
                         enabled = !saving && !draft.isReadOnly,
                         onRulesChange = { nextRules ->
                             localError = null
@@ -946,7 +959,7 @@ internal fun WorkRoutineFormSheet(
 }
 
 @Composable
-private fun RoutineTimePickerRow(
+internal fun RoutineTimePickerRow(
     hour: Int,
     minute: Int,
     enabled: Boolean,
@@ -1000,7 +1013,7 @@ private fun RoutineTimePickerRow(
 }
 
 @Composable
-private fun RoutineStepperBox(
+internal fun RoutineStepperBox(
     label: String,
     display: String,
     enabled: Boolean,

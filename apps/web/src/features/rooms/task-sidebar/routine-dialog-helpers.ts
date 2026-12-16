@@ -17,7 +17,10 @@ import {
   normalizeGitHubPrReference,
   type RoutineDraft,
 } from "./routine-cadence";
-import { defaultEventRuleForSource } from "./routine-event-rules";
+import {
+  defaultEventRuleForSource,
+  SENSITIVE_RULE_VALUE_RE,
+} from "./routine-event-rules";
 import { routineP2Messages as pm } from "./routine-p2.messages";
 import { RRULE_PRESET_EXPRESSIONS } from "./routine-rrule";
 import { routinesMessages as m } from "./routines.messages";
@@ -173,29 +176,93 @@ export function applyMentionGuardrails(
   return next;
 }
 
+function formatProvisioningProvider(provider: string, t: Translate): string {
+  return provider === "github"
+    ? t(pm.eventListenerSourceGithub)
+    : provider === "linear"
+      ? t(pm.eventListenerSourceLinear)
+      : provider;
+}
+
+function formatProvisioningStatus(status: string, t: Translate): string {
+  return status === "active"
+    ? t(pm.webhookProvisionStatusActive)
+    : status === "reused"
+      ? t(pm.webhookProvisionStatusReused)
+      : status === "air_gapped_blocked"
+        ? t(pm.webhookProvisionStatusAirgapBlocked)
+        : t(pm.webhookProvisionStatusManualRequired);
+}
+
+function sanitizeProvisioningHint(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "";
+  return trimmed.replace(
+    new RegExp(SENSITIVE_RULE_VALUE_RE.source, "giu"),
+    "[redacted]",
+  );
+}
+
 export function buildWebhookProvisioningToast(
   saved: TeamHubRoutine,
   t: Translate,
-): { message: string; tone: "neutral" | "danger" } | null {
-  const firstProvision = saved.webhook_provisioning?.[0];
-  if (!firstProvision) return null;
-  const provider =
-    firstProvision.provider === "github"
-      ? t(pm.eventListenerSourceGithub)
-      : t(pm.eventListenerSourceLinear);
-  const status =
-    firstProvision.status === "active"
-      ? t(pm.webhookProvisionStatusActive)
-      : firstProvision.status === "reused"
-        ? t(pm.webhookProvisionStatusReused)
-        : firstProvision.status === "air_gapped_blocked"
-          ? t(pm.webhookProvisionStatusAirgapBlocked)
-          : t(pm.webhookProvisionStatusManualRequired);
+): { message: string; tone: "neutral" | "danger"; durationMs?: number } | null {
+  const entries = saved.webhook_provisioning ?? [];
+  if (entries.length === 0) return null;
+
+  const isSuccessStatus = (status: string) =>
+    status === "active" || status === "reused";
+  const failedOrManual = entries.filter(
+    (entry) => !isSuccessStatus(entry.status),
+  );
+
+  if (failedOrManual.length > 0) {
+    const formatted = failedOrManual.map((entry) => {
+      const provider = formatProvisioningProvider(entry.provider, t);
+      const status = formatProvisioningStatus(entry.status, t);
+      const target = entry.target?.trim();
+      const hint = sanitizeProvisioningHint(entry.hint);
+      if (target && hint) {
+        return t(pm.webhookProvisionTargetEntryWithHint, {
+          provider,
+          target,
+          status,
+          hint,
+        });
+      }
+      if (target) {
+        return t(pm.webhookProvisionTargetEntry, { provider, target, status });
+      }
+      return t(pm.webhookProvisionToastSummary, { provider, status });
+    });
+    return {
+      message: formatted.join("; "),
+      tone: "danger",
+      durationMs: 8_000,
+    };
+  }
+
+  if (entries.length === 1) {
+    const first = entries[0]!;
+    return {
+      message: t(pm.webhookProvisionToastSummary, {
+        provider: formatProvisioningProvider(first.provider, t),
+        status: formatProvisioningStatus(first.status, t),
+      }),
+      tone: "neutral",
+    };
+  }
+
+  const formatted = entries.map((entry) => {
+    const provider = formatProvisioningProvider(entry.provider, t);
+    const status = formatProvisioningStatus(entry.status, t);
+    const target = entry.target?.trim();
+    return target
+      ? t(pm.webhookProvisionTargetEntry, { provider, target, status })
+      : t(pm.webhookProvisionToastSummary, { provider, status });
+  });
   return {
-    message: t(pm.webhookProvisionToastSummary, { provider, status }),
-    tone:
-      firstProvision.status === "active" || firstProvision.status === "reused"
-        ? "neutral"
-        : "danger",
+    message: formatted.join("; "),
+    tone: "neutral",
   };
 }

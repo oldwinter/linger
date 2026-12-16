@@ -143,13 +143,19 @@ object RoutineCadenceCodec {
             watchPr = rt.watchPr,
             listenerApp = listenerApp,
             webhookProvisioning = rt.webhookProvisioning,
+            initialName = rt.name.trim(),
+            initialInstruction = rt.instruction.trim(),
             initialMentionActorId = mention.ifEmpty { null },
             initialModelOverride = model.ifEmpty { null },
             initialReasoningEffortOverride = effort.ifEmpty { null },
             initialWorkItemId = rt.workItemId?.trim()?.takeIf { it.isNotEmpty() },
             initialMissedRunGraceMinutes = grace,
             initialPrecheckCommand = precheck.ifEmpty { null },
+            initialRunsInModeApiValue = unknownRunsIn ?: runsIn.apiValue,
+            initialResultsToModeApiValue = unknownResultsTo ?: resultsTo.apiValue,
             initialResultsToTarget = resultsToTarget.ifEmpty { null },
+            initialQuietWhenUnchanged = rt.effectiveQuietWhenUnchanged,
+            initialFailLoudOnMissingSource = rt.effectiveFailLoudOnMissingSource,
             preservedUnknownRunsInMode = unknownRunsIn,
             preservedUnknownResultsToMode = unknownResultsTo,
         )
@@ -189,7 +195,6 @@ object RoutineCadenceCodec {
             else -> rawDays.toSet()
         }
         val rawRRule = cad.rrule?.trim().orEmpty()
-        val rawRRuleDtstart = cad.rruleDtstart?.trim()?.takeIf { it.isNotEmpty() }
         val rawEventRules = cad.eventRules
         val parsedEventRules = if (rawEventRules.isNotEmpty()) {
             RoutineEventListenerCodec.fromJsonList(rawEventRules)
@@ -200,24 +205,44 @@ object RoutineCadenceCodec {
         }
         val redactedLocked = kind == RoutineCadenceKind.EVENT_LISTENER &&
             RoutineEventListenerCodec.hasRedactedJson(rawEventRules)
+        val resolvedIntervalHours = cad.intervalHours ?: base.intervalHours
+        val resolvedIntervalMinutes = cad.intervalMinutes ?: base.intervalMinutes
+        val resolvedCron = cad.cronExpression?.trim().orEmpty().ifEmpty { base.cronExpression }
+        val resolvedWaitSource = cad.waitEventSource?.trim()?.lowercase().orEmpty()
+            .ifEmpty { if (kind == RoutineCadenceKind.ONCE_WAIT) "" else RoutineWaitEventSource.GITHUB.apiValue }
+        val resolvedWaitKey = cad.waitEventKey?.trim().orEmpty()
+        val resolvedWaitKinds = cad.waitEventKinds
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
 
         return baseWithMeta.copy(
             hour = hour,
             minute = minute,
             weekdays = days,
-            intervalHours = cad.intervalHours ?: base.intervalHours,
-            intervalMinutes = cad.intervalMinutes ?: base.intervalMinutes,
-            cronExpression = cad.cronExpression?.trim().orEmpty().ifEmpty { base.cronExpression },
+            intervalHours = resolvedIntervalHours,
+            intervalMinutes = resolvedIntervalMinutes,
+            cronExpression = resolvedCron,
             rruleExpression = rawRRule.ifEmpty { base.rruleExpression },
-            rruleDtstart = rawRRuleDtstart,
             eventRules = parsedEventRules,
             eventRulesRedactedLocked = redactedLocked,
             onceDate = onceDate,
             timezone = tz,
-            waitEventSource = cad.waitEventSource?.trim()?.lowercase().orEmpty()
-                .ifEmpty { if (kind == RoutineCadenceKind.ONCE_WAIT) "" else RoutineWaitEventSource.GITHUB.apiValue },
-            waitEventKey = cad.waitEventKey?.trim().orEmpty(),
+            waitEventSource = resolvedWaitSource,
+            waitEventKey = resolvedWaitKey,
             waitEventKindsText = cad.waitEventKinds.joinToString(", "),
+            initialKind = kind,
+            initialTimezone = tz,
+            initialHour = hour,
+            initialMinute = minute,
+            initialWeekdays = days,
+            initialIntervalHours = resolvedIntervalHours,
+            initialIntervalMinutes = resolvedIntervalMinutes,
+            initialCronExpression = resolvedCron,
+            initialOnceDate = onceDate,
+            initialWaitEventSource = resolvedWaitSource,
+            initialWaitEventKey = resolvedWaitKey,
+            initialWaitEventKinds = resolvedWaitKinds,
             initialRunAt = initialRunAt,
             initialRunAtDate = initialRunAtDate,
             initialRunAtHour = initialRunAtHour,
@@ -241,78 +266,89 @@ object RoutineCadenceCodec {
         if (!draft.isEditing && draft.roomId.isBlank()) return RoutineFormError.ROOM_REQUIRED
         if (draft.name.trim().isEmpty()) return RoutineFormError.NAME_REQUIRED
         if (draft.instruction.trim().isEmpty()) return RoutineFormError.INSTRUCTION_REQUIRED
-        when (draft.kind) {
-            RoutineCadenceKind.CRON -> {
-                val fields = draft.cronExpression.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-                if (fields.size != 5) return RoutineFormError.CRON_INVALID
-            }
-            RoutineCadenceKind.RRULE -> {
-                val untouchedExistingRRule = draft.isEditing && !draft.hasRRuleCadenceChanged
-                if (!untouchedExistingRRule) {
+        val validateCadence = !draft.isEditing || draft.shouldSendCadenceOnUpdate
+        if (validateCadence) {
+            when (draft.kind) {
+                RoutineCadenceKind.CRON -> {
+                    val fields = draft.cronExpression.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                    if (fields.size != 5) return RoutineFormError.CRON_INVALID
+                }
+                RoutineCadenceKind.RRULE -> {
+                    if (draft.rruleUntilDraftText != null) {
+                        return RoutineFormError.RRULE_UNTIL_INVALID
+                    }
                     when (RoutineRRuleCodec.validate(draft.rruleExpression)) {
                         RoutineRRuleError.TOO_FREQUENT -> return RoutineFormError.RRULE_TOO_FREQUENT
                         RoutineRRuleError.INVALID -> return RoutineFormError.RRULE_INVALID
                         null -> Unit
                     }
                 }
-            }
-            RoutineCadenceKind.EVENT_LISTENER -> {
-                if (!draft.eventRulesRedactedLocked) {
-                    val ruleErr = RoutineEventListenerCodec.validateDrafts(draft.eventRules)
-                    if (ruleErr != null) return ruleErr
+                RoutineCadenceKind.EVENT_LISTENER -> {
+                    if (!draft.eventRulesRedactedLocked) {
+                        val ruleErr = RoutineEventListenerCodec.validateDrafts(draft.eventRules)
+                        if (ruleErr != null) return ruleErr
+                    }
                 }
-            }
-            RoutineCadenceKind.ONCE -> {
-                val dateValid = runCatching { LocalDate.parse(draft.onceDate.trim()) }.isSuccess
-                if (!dateValid) return RoutineFormError.ONCE_DATE_INVALID
-            }
-            RoutineCadenceKind.ONCE_WAIT -> {
-                val src = RoutineWaitEventSource.fromApi(draft.waitEventSource)
-                if (src == null || src == RoutineWaitEventSource.QUOTA_RESET) {
-                    return RoutineFormError.WAIT_SOURCE_INVALID
+                RoutineCadenceKind.ONCE -> {
+                    val dateValid = runCatching { LocalDate.parse(draft.onceDate.trim()) }.isSuccess
+                    if (!dateValid) return RoutineFormError.ONCE_DATE_INVALID
                 }
-                val key = draft.waitEventKey.trim()
-                if (key.isEmpty() || key.length > 512 || key.any { it.isWhitespace() || it.isISOControl() }) {
-                    return RoutineFormError.WAIT_KEY_REQUIRED
+                RoutineCadenceKind.ONCE_WAIT -> {
+                    val src = RoutineWaitEventSource.fromApi(draft.waitEventSource)
+                    if (src == null || src == RoutineWaitEventSource.QUOTA_RESET) {
+                        return RoutineFormError.WAIT_SOURCE_INVALID
+                    }
+                    val key = draft.waitEventKey.trim()
+                    if (key.isEmpty() || key.length > 512 || key.any { it.isWhitespace() || it.isISOControl() }) {
+                        return RoutineFormError.WAIT_KEY_REQUIRED
+                    }
+                    val kinds = parseWaitEventKinds(draft.waitEventKindsText)
+                    if (kinds.size > 32 || kinds.any { !waitEventKindPattern.matches(it) }) {
+                        return RoutineFormError.WAIT_KINDS_INVALID
+                    }
+                    val dateValid = runCatching { LocalDate.parse(draft.onceDate.trim()) }.isSuccess
+                    if (!dateValid) return RoutineFormError.ONCE_DATE_INVALID
                 }
-                val kinds = parseWaitEventKinds(draft.waitEventKindsText)
-                if (kinds.size > 32 || kinds.any { !waitEventKindPattern.matches(it) }) {
-                    return RoutineFormError.WAIT_KINDS_INVALID
-                }
-                val dateValid = runCatching { LocalDate.parse(draft.onceDate.trim()) }.isSuccess
-                if (!dateValid) return RoutineFormError.ONCE_DATE_INVALID
+                else -> Unit
             }
-            else -> Unit
         }
         val isEventListener = draft.kind == RoutineCadenceKind.EVENT_LISTENER
         val graceText = draft.missedRunGraceMinutesText.trim()
-        if (!isEventListener && graceText.isNotEmpty()) {
+        val graceChanged = !draft.hasInitialBaseline ||
+            graceText != (draft.initialMissedRunGraceMinutes?.toString().orEmpty())
+        if (!isEventListener && graceChanged && graceText.isNotEmpty()) {
             val parsed = graceText.toIntOrNull()
             if (parsed == null || parsed !in 1..10080) return RoutineFormError.MISSED_GRACE_INVALID
         }
         val model = draft.modelOverride.trim()
-        if (model.isNotEmpty() && !modelOverridePattern.matches(model)) {
+        val modelChanged = !draft.hasInitialBaseline || model.ifEmpty { null } != draft.initialModelOverride
+        if (modelChanged && model.isNotEmpty() && !modelOverridePattern.matches(model)) {
             return RoutineFormError.MODEL_OVERRIDE_INVALID
         }
         val precheck = draft.precheckCommand.trim()
-        if (!isEventListener && precheck.isNotEmpty() &&
+        val precheckChanged = !draft.hasInitialBaseline || precheck.ifEmpty { null } != draft.initialPrecheckCommand
+        if (!isEventListener && precheckChanged && precheck.isNotEmpty() &&
             (precheck.codePointCount(0, precheck.length) > MAX_PRECHECK_COMMAND_CHARS ||
                 precheck.any { it == '\r' || it == '\n' || it == '\u0000' })
         ) {
             return RoutineFormError.PRECHECK_COMMAND_INVALID
         }
-        if (!draft.hasPreservedUnknownOrchestration && !draft.isResultsToAllowed(draft.resultsToMode)) {
-            return RoutineFormError.ORCHESTRATION_INVALID
+        val validateOrchestration = !draft.isEditing || draft.hasOrchestrationChanged
+        if (validateOrchestration) {
+            if (!draft.hasPreservedUnknownOrchestration && !draft.isResultsToAllowed(draft.resultsToMode)) {
+                return RoutineFormError.ORCHESTRATION_INVALID
+            }
+            val hasMention = draft.mentionActorId.trim().isNotEmpty()
+            val requiresMentionForRunsIn = draft.preservedUnknownRunsInMode == null &&
+                draft.runsInMode == RoutineRunsInMode.FRESH_SESSION
+            val requiresMentionForResultsTo = draft.preservedUnknownResultsToMode == null &&
+                (draft.resultsToMode == RoutineResultsToMode.NONE || draft.resultsToMode.isExternal)
+            if ((requiresMentionForRunsIn || requiresMentionForResultsTo) && !hasMention) {
+                return RoutineFormError.MENTION_REQUIRED_FOR_MODE
+            }
         }
-        val hasMention = draft.mentionActorId.trim().isNotEmpty()
-        val requiresMentionForRunsIn = draft.preservedUnknownRunsInMode == null &&
-            draft.runsInMode == RoutineRunsInMode.FRESH_SESSION
-        val requiresMentionForResultsTo = draft.preservedUnknownResultsToMode == null &&
-            (draft.resultsToMode == RoutineResultsToMode.NONE || draft.resultsToMode.isExternal)
-        if ((requiresMentionForRunsIn || requiresMentionForResultsTo) && !hasMention) {
-            return RoutineFormError.MENTION_REQUIRED_FOR_MODE
-        }
-        if (draft.preservedUnknownResultsToMode == null && draft.resultsToMode.isExternal) {
+        val validateExternalTarget = !draft.isEditing || draft.hasExternalTargetChanged
+        if (validateExternalTarget && draft.preservedUnknownResultsToMode == null && draft.resultsToMode.isExternal) {
             if (RoutineExternalTargetCodec.normalize(draft.resultsToMode, draft.resultsToTarget) == null) {
                 return RoutineFormError.EXTERNAL_TARGET_INVALID
             }
@@ -360,7 +396,6 @@ object RoutineCadenceCodec {
                 kind = "rrule",
                 timezone = tz,
                 rrule = RoutineRRuleCodec.stripPrefix(draft.rruleExpression),
-                rruleDtstart = draft.rruleDtstart?.trim()?.takeIf { it.isNotEmpty() },
             )
             RoutineCadenceKind.EVENT_LISTENER -> {
                 if (draft.eventRulesRedactedLocked) return null
@@ -452,67 +487,144 @@ object RoutineCadenceCodec {
 
     fun buildUpdatePayload(draft: RoutineFormDraft): JsonObject? {
         if (validateForm(draft) != null) return null
+        val hasBaseline = draft.hasInitialBaseline
         val includeCadence = draft.shouldSendCadenceOnUpdate
         val cadence = if (includeCadence) buildCadence(draft) ?: return null else null
         val isEventListener = draft.kind == RoutineCadenceKind.EVENT_LISTENER
+        val name = draft.name.trim()
+        val instruction = draft.instruction.trim()
         val mention = draft.mentionActorId.trim().takeIf { it.isNotEmpty() }
         val model = draft.modelOverride.trim().takeIf { it.isNotEmpty() }
         val effort = draft.reasoningEffortOverride.trim().lowercase().takeIf { it.isNotEmpty() }
         val workItem = draft.workItemId.trim().takeIf { it.isNotEmpty() }
         val grace = if (isEventListener) null else draft.missedRunGraceMinutesText.trim().toIntOrNull()
         val precheck = if (isEventListener) null else draft.precheckCommand.trim().takeIf { it.isNotEmpty() }
-        val normalizedTarget = if (draft.preservedUnknownResultsToMode == null && draft.resultsToMode.isExternal) {
+        val sendExternalTarget = draft.preservedUnknownResultsToMode == null &&
+            draft.resultsToMode.isExternal &&
+            (!hasBaseline || draft.hasExternalTargetChanged)
+        val normalizedTarget = if (sendExternalTarget) {
             draft.canonicalExternalTarget ?: return null
         } else {
             null
         }
-        return buildJsonObject {
+        var anyField = false
+        val payload = buildJsonObject {
             put("routine_id", draft.editingId)
             put("expected_revision", draft.editingRevision.coerceAtLeast(1L))
-            put("name", draft.name.trim())
-            put("instruction", draft.instruction.trim())
+            if (!hasBaseline || name != draft.initialName?.trim()) {
+                put("name", name)
+                anyField = true
+            }
+            if (!hasBaseline || instruction != draft.initialInstruction?.trim()) {
+                put("instruction", instruction)
+                anyField = true
+            }
             if (cadence != null) {
                 put("cadence", CoreBridgeJson.encodeToJsonElement(cadence))
+                anyField = true
             }
-            when {
-                mention != null -> put("mention_actor_id", mention)
-                draft.initialMentionActorId != null -> put("mention_actor_id", JsonNull)
-            }
-            when {
-                model != null -> put("model_override", model)
-                draft.initialModelOverride != null -> put("model_override", JsonNull)
-            }
-            when {
-                effort != null -> put("reasoning_effort_override", effort)
-                draft.initialReasoningEffortOverride != null -> put("reasoning_effort_override", JsonNull)
-            }
-            when {
-                workItem != null -> put("work_item_id", workItem)
-                draft.initialWorkItemId != null -> put("work_item_id", JsonNull)
-            }
-            if (!isEventListener) {
+            if (!hasBaseline || mention != draft.initialMentionActorId) {
                 when {
-                    grace != null -> put("missed_run_grace_minutes", grace)
-                    draft.initialMissedRunGraceMinutes != null -> put("missed_run_grace_minutes", JsonNull)
+                    mention != null -> {
+                        put("mention_actor_id", mention)
+                        anyField = true
+                    }
+                    draft.initialMentionActorId != null -> {
+                        put("mention_actor_id", JsonNull)
+                        anyField = true
+                    }
                 }
             }
-            put("runs_in_mode", draft.effectiveRunsInModeApiValue)
-            put("results_to_mode", draft.effectiveResultsToModeApiValue)
+            if (!hasBaseline || model != draft.initialModelOverride) {
+                when {
+                    model != null -> {
+                        put("model_override", model)
+                        anyField = true
+                    }
+                    draft.initialModelOverride != null -> {
+                        put("model_override", JsonNull)
+                        anyField = true
+                    }
+                }
+            }
+            if (!hasBaseline || effort != draft.initialReasoningEffortOverride) {
+                when {
+                    effort != null -> {
+                        put("reasoning_effort_override", effort)
+                        anyField = true
+                    }
+                    draft.initialReasoningEffortOverride != null -> {
+                        put("reasoning_effort_override", JsonNull)
+                        anyField = true
+                    }
+                }
+            }
+            if (!hasBaseline || workItem != draft.initialWorkItemId) {
+                when {
+                    workItem != null -> {
+                        put("work_item_id", workItem)
+                        anyField = true
+                    }
+                    draft.initialWorkItemId != null -> {
+                        put("work_item_id", JsonNull)
+                        anyField = true
+                    }
+                }
+            }
+            if (!isEventListener && (!hasBaseline || grace != draft.initialMissedRunGraceMinutes)) {
+                when {
+                    grace != null -> {
+                        put("missed_run_grace_minutes", grace)
+                        anyField = true
+                    }
+                    draft.initialMissedRunGraceMinutes != null -> {
+                        put("missed_run_grace_minutes", JsonNull)
+                        anyField = true
+                    }
+                }
+            }
+            if (!hasBaseline || draft.effectiveRunsInModeApiValue != draft.initialRunsInModeApiValue) {
+                put("runs_in_mode", draft.effectiveRunsInModeApiValue)
+                anyField = true
+            }
+            if (!hasBaseline || draft.effectiveResultsToModeApiValue != draft.initialResultsToModeApiValue) {
+                put("results_to_mode", draft.effectiveResultsToModeApiValue)
+                anyField = true
+            }
             when {
-                normalizedTarget != null -> put("results_to_target", normalizedTarget)
+                normalizedTarget != null -> {
+                    put("results_to_target", normalizedTarget)
+                    anyField = true
+                }
                 draft.preservedUnknownResultsToMode == null &&
                     !draft.resultsToMode.isExternal &&
-                    draft.initialResultsToTarget != null -> put("results_to_target", JsonNull)
-            }
-            if (!isEventListener) {
-                when {
-                    precheck != null -> put("precheck_command", precheck)
-                    draft.initialPrecheckCommand != null -> put("precheck_command", JsonNull)
+                    draft.initialResultsToTarget != null -> {
+                    put("results_to_target", JsonNull)
+                    anyField = true
                 }
             }
-            put("quiet_when_unchanged", draft.quietWhenUnchanged)
-            put("fail_loud_on_missing_source", draft.failLoudOnMissingSource)
+            if (!isEventListener && (!hasBaseline || precheck != draft.initialPrecheckCommand)) {
+                when {
+                    precheck != null -> {
+                        put("precheck_command", precheck)
+                        anyField = true
+                    }
+                    draft.initialPrecheckCommand != null -> {
+                        put("precheck_command", JsonNull)
+                        anyField = true
+                    }
+                }
+            }
+            if (!hasBaseline || draft.quietWhenUnchanged != draft.initialQuietWhenUnchanged) {
+                put("quiet_when_unchanged", draft.quietWhenUnchanged)
+                anyField = true
+            }
+            if (!hasBaseline || draft.failLoudOnMissingSource != draft.initialFailLoudOnMissingSource) {
+                put("fail_loud_on_missing_source", draft.failLoudOnMissingSource)
+                anyField = true
+            }
         }
+        return if (anyField) payload else null
     }
 
     fun formatSummary(rt: RoutineRecordDto, labels: RoutineSummaryLabels): String {

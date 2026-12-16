@@ -13,6 +13,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { showToast } from "@/components/ui/toast-store";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type {
   TeamHubActorRef,
   TeamHubRoutine,
@@ -96,6 +97,8 @@ export interface RoutineDialogProps {
   meetingRoom?: string;
   agentScoped?: boolean;
   client: TeamHubClient;
+  /** Distinct key incremented per create session so new-form state is always fresh. */
+  createSessionKey?: string | number;
   /** Optional prefill for creating a new Automation from a guided Skill. */
   initialPrefill?: RoutineDialogPrefill;
   /** The Agent a new Automation wakes; an existing one keeps its own. */
@@ -110,7 +113,17 @@ export interface RoutineDialogProps {
   tenantId?: string;
 }
 
-export default function RoutineDialogContent({
+export default function RoutineDialogContent(props: RoutineDialogProps) {
+  const sessionKey = `${props.roomId}:${
+    props.routine?.id ??
+    (props.createSessionKey !== undefined
+      ? `new:${props.createSessionKey}`
+      : "new")
+  }`;
+  return <RoutineDialogForm key={sessionKey} {...props} />;
+}
+
+function RoutineDialogForm({
   agentScoped = false,
   meetingRoom,
   client,
@@ -126,20 +139,30 @@ export default function RoutineDialogContent({
 }: RoutineDialogProps) {
   const t = useT();
   const completed = useInterfaceMode()?.completed;
+  // Freeze the full baseline routine snapshot captured when this dialog session
+  // opens so background `routine.changed` refreshes never silently change the
+  // diff base or overwrite a newer server revision.
+  const [baselineRoutine] = useState<TeamHubScheduledRoutine | undefined>(
+    () => routine,
+  );
   const [initial] = useState<RoutineDraft>(() =>
-    buildInitialRoutineDraft(routine, meetingRoom, initialPrefill, t),
+    buildInitialRoutineDraft(baselineRoutine, meetingRoom, initialPrefill, t),
   );
   const [draft, setDraft] = useState<RoutineDraft>(() => initial);
   const [name, setName] = useState(
-    routine?.name ??
+    baselineRoutine?.name ??
       initialPrefill?.name ??
       (meetingRoom ? t(modeMessages.routineName) : ""),
   );
   const [mention, setMention] = useState(
-    routine ? (routine.mention_actor_id ?? "") : (mentionActorId ?? ""),
+    baselineRoutine
+      ? (baselineRoutine.mention_actor_id ?? "")
+      : (mentionActorId ?? ""),
   );
   const [onceMode, setOnceMode] = useState<OnceMode>(() => {
-    if (!routine || routine.cadence.kind !== "once") return "tomorrow";
+    if (!baselineRoutine || baselineRoutine.cadence.kind !== "once") {
+      return "tomorrow";
+    }
     const day = initial.runAt.slice(0, 10);
     if (day === localDay(0)) return "today";
     if (day === localDay(1)) return "tomorrow";
@@ -150,26 +173,50 @@ export default function RoutineDialogContent({
   const [timezoneEdited, setTimezoneEdited] = useState(false);
   const [workItemSearch, setWorkItemSearch] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [rruleDraftError, setRruleDraftError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const formId = useId();
   const runNowHintId = useId();
   const advancedSectionId = useId();
 
-  const fail = (fallback: Message<string>) => (cause: unknown) =>
+  const fail = (fallback: Message<string>) => (cause: unknown) => {
+    if (
+      cause instanceof TeamHubError &&
+      (cause.status === 409 || cause.code === "CONFLICT")
+    ) {
+      setError(cause.message.trim() || t(pm.routineRevisionConflictError));
+      return;
+    }
     setError(cause instanceof Error ? cause.message : translate(fallback));
+  };
+
+  const hasExternalUpdate = Boolean(
+    baselineRoutine &&
+    routine &&
+    routine.id === baselineRoutine.id &&
+    routine.revision > baselineRoutine.revision,
+  );
 
   const effectiveHasMention = Boolean(mention.trim());
   const isEditingEventListener = Boolean(
-    routine && routine.cadence.kind === "event_listener",
+    baselineRoutine && baselineRoutine.cadence.kind === "event_listener",
   );
-  const isEditingRrule = Boolean(routine && routine.cadence.kind === "rrule");
+  const initialEventRulesRedacted = Boolean(
+    isEditingEventListener &&
+    hasRedactedEventRules(baselineRoutine?.cadence.event_rules),
+  );
+  const isEditingRrule = Boolean(
+    baselineRoutine && baselineRoutine.cadence.kind === "rrule",
+  );
   const isEditingWatchPr = Boolean(
-    routine && routine.cadence.kind === "once_wait" && routine.watch_pr,
+    baselineRoutine &&
+    baselineRoutine.cadence.kind === "once_wait" &&
+    baselineRoutine.watch_pr,
   );
   const isEventListenerMode =
     isEditingEventListener || draft.mode === "event_listener";
-  const isCreatingWatchPr = !routine && draft.mode === "watch_pr";
+  const isCreatingWatchPr = !baselineRoutine && draft.mode === "watch_pr";
   const advancedCount = countConfiguredAdvanced(draft, {
     isCreatingWatchPr,
     isEventListener: isEventListenerMode,
@@ -255,7 +302,7 @@ export default function RoutineDialogContent({
 
       // Creating a new GitHub PR watch uses POST /watch-pr directly in a single
       // atomic request with only the fields natively supported by that endpoint.
-      if (!routine && draft.mode === "watch_pr") {
+      if (!baselineRoutine && draft.mode === "watch_pr") {
         const normalizedPr = normalizeGitHubPrReference(draft.watchPr);
         if (!normalizedPr) {
           throw new Error(t(m.watchPrInvalid));
@@ -299,9 +346,13 @@ export default function RoutineDialogContent({
         );
       }
 
+      if (draft.kind === "rrule" && rruleDraftError) {
+        throw new Error(rruleDraftError);
+      }
+
       if (
         !isEventListenerMode &&
-        trimmedPrecheck !== (routine?.precheck_command ?? "") &&
+        trimmedPrecheck !== (baselineRoutine?.precheck_command ?? "") &&
         !validRoutinePrecheck(draft.precheckCommand)
       ) {
         throw new Error(t(precheckMessages.invalid));
@@ -319,9 +370,9 @@ export default function RoutineDialogContent({
         throw new Error(orchestrationError);
       }
 
-      const initialRunsIn = routine?.runs_in_mode?.trim() || "room";
+      const initialRunsIn = baselineRoutine?.runs_in_mode?.trim() || "room";
       const initialResultsTo =
-        routine?.results_to_mode?.trim() ||
+        baselineRoutine?.results_to_mode?.trim() ||
         (initialRunsIn === "new_thread" ? "thread" : "room");
       const isExternalResultsTo =
         draft.resultsToMode === "external_channel" ||
@@ -329,10 +380,10 @@ export default function RoutineDialogContent({
       const resultsToModeChanged = draft.resultsToMode !== initialResultsTo;
       const resultsToTargetChanged =
         draft.resultsToTarget.trim() !==
-        (routine?.results_to_target ?? "").trim();
+        (baselineRoutine?.results_to_target ?? "").trim();
       const shouldValidateExternalTarget =
         isExternalResultsTo &&
-        (!routine || resultsToModeChanged || resultsToTargetChanged);
+        (!baselineRoutine || resultsToModeChanged || resultsToTargetChanged);
       const normalizedExternalTarget = shouldValidateExternalTarget
         ? normalizeExternalResultsTarget(
             draft.resultsToMode,
@@ -349,75 +400,79 @@ export default function RoutineDialogContent({
         );
       }
 
-      const advancedPatch: Partial<TeamHubRoutineUpdateRequest> = routine
-        ? {
-            ...(trimmedModel !== (routine.model_override ?? "")
-              ? { model_override: trimmedModel || null }
-              : {}),
-            ...((draft.reasoningEffortOverride || null) !==
-            (routine.reasoning_effort_override ?? null)
-              ? {
-                  reasoning_effort_override:
-                    draft.reasoningEffortOverride || null,
-                }
-              : {}),
-            ...(!isEventListenerMode &&
-            trimmedPrecheck !== (routine.precheck_command ?? "")
-              ? { precheck_command: trimmedPrecheck || null }
-              : {}),
-            ...(!isEventListenerMode &&
-            graceMinutes !== (routine.missed_run_grace_minutes ?? null)
-              ? { missed_run_grace_minutes: graceMinutes }
-              : {}),
-            ...(draft.runsInMode !== initialRunsIn
-              ? {
-                  runs_in_mode: draft.runsInMode as TeamHubRoutineRunsInMode,
-                }
-              : {}),
-            ...(resultsToModeChanged
-              ? {
-                  results_to_mode:
-                    draft.resultsToMode as TeamHubRoutineResultsToMode,
-                  ...(KNOWN_RESULTS_TO_MODES.has(draft.resultsToMode) &&
-                  routine.results_to_target
-                    ? { results_to_target: null }
-                    : {}),
-                }
-              : {}),
-            ...(normalizedExternalTarget
-              ? { results_to_target: normalizedExternalTarget.canonical }
-              : {}),
-            ...(trimmedWorkItem !==
-            (routine.work_item_id ??
-              (isEditingWatchPr ? routine.watch_pr?.work_item_id : "") ??
-              "")
-              ? { work_item_id: trimmedWorkItem || null }
-              : {}),
-            ...(draft.quietWhenUnchanged !==
-            (routine.quiet_when_unchanged ?? true)
-              ? { quiet_when_unchanged: draft.quietWhenUnchanged }
-              : {}),
-            ...(draft.failLoudOnMissingSource !==
-            (routine.fail_loud_on_missing_source ?? true)
-              ? { fail_loud_on_missing_source: draft.failLoudOnMissingSource }
-              : {}),
-          }
-        : {};
+      const advancedPatch: Partial<TeamHubRoutineUpdateRequest> =
+        baselineRoutine
+          ? {
+              ...(trimmedModel !== (baselineRoutine.model_override ?? "")
+                ? { model_override: trimmedModel || null }
+                : {}),
+              ...((draft.reasoningEffortOverride || null) !==
+              (baselineRoutine.reasoning_effort_override ?? null)
+                ? {
+                    reasoning_effort_override:
+                      draft.reasoningEffortOverride || null,
+                  }
+                : {}),
+              ...(!isEventListenerMode &&
+              trimmedPrecheck !== (baselineRoutine.precheck_command ?? "")
+                ? { precheck_command: trimmedPrecheck || null }
+                : {}),
+              ...(!isEventListenerMode &&
+              graceMinutes !==
+                (baselineRoutine.missed_run_grace_minutes ?? null)
+                ? { missed_run_grace_minutes: graceMinutes }
+                : {}),
+              ...(draft.runsInMode !== initialRunsIn
+                ? {
+                    runs_in_mode: draft.runsInMode as TeamHubRoutineRunsInMode,
+                  }
+                : {}),
+              ...(resultsToModeChanged
+                ? {
+                    results_to_mode:
+                      draft.resultsToMode as TeamHubRoutineResultsToMode,
+                    ...(KNOWN_RESULTS_TO_MODES.has(draft.resultsToMode) &&
+                    baselineRoutine.results_to_target
+                      ? { results_to_target: null }
+                      : {}),
+                  }
+                : {}),
+              ...(normalizedExternalTarget
+                ? { results_to_target: normalizedExternalTarget.canonical }
+                : {}),
+              ...(trimmedWorkItem !==
+              (baselineRoutine.work_item_id ??
+                (isEditingWatchPr
+                  ? baselineRoutine.watch_pr?.work_item_id
+                  : "") ??
+                "")
+                ? { work_item_id: trimmedWorkItem || null }
+                : {}),
+              ...(draft.quietWhenUnchanged !==
+              (baselineRoutine.quiet_when_unchanged ?? true)
+                ? { quiet_when_unchanged: draft.quietWhenUnchanged }
+                : {}),
+              ...(draft.failLoudOnMissingSource !==
+              (baselineRoutine.fail_loud_on_missing_source ?? true)
+                ? { fail_loud_on_missing_source: draft.failLoudOnMissingSource }
+                : {}),
+            }
+          : {};
 
-      const cadenceChanged = routine
+      const cadenceChanged = baselineRoutine
         ? hasCadenceDraftChanged(initial, draft)
         : true;
 
       // Editing an existing watch-pr ALWAYS goes through atomic PATCH with
-      // original ID + expected_revision (PR target, max_attempts, and target
-      // Agent are locked so state-machine fields are never reset or overwritten).
-      if (routine && isEditingWatchPr) {
+      // original ID + baseline expected_revision (PR target, max_attempts, and
+      // target Agent are locked so state-machine fields are never reset).
+      if (baselineRoutine && isEditingWatchPr) {
         const trimmedInstruction = draft.instruction.trim();
-        const nextName = name.trim() || routine.name;
+        const nextName = name.trim() || baselineRoutine.name;
         const patchBody: TeamHubRoutineUpdateRequest = {
-          expected_revision: routine.revision,
-          ...(nextName !== routine.name ? { name: nextName } : {}),
-          ...(trimmedInstruction !== routine.instruction.trim()
+          expected_revision: baselineRoutine.revision,
+          ...(nextName !== baselineRoutine.name ? { name: nextName } : {}),
+          ...(trimmedInstruction !== baselineRoutine.instruction.trim()
             ? trimmedInstruction
               ? { instruction: trimmedInstruction }
               : (() => {
@@ -427,7 +482,7 @@ export default function RoutineDialogContent({
           ...(cadenceChanged
             ? {
                 cadence: {
-                  ...routine.cadence,
+                  ...baselineRoutine.cadence,
                   kind: "once_wait",
                   timezone: trimmedTimezone,
                   run_at: resolveWatchPrDeadlineIso(
@@ -441,8 +496,8 @@ export default function RoutineDialogContent({
                   ),
                   wait_event_source: "github",
                   wait_event_key:
-                    routine.cadence.wait_event_key ??
-                    routine.watch_pr!.pr_subject,
+                    baselineRoutine.cadence.wait_event_key ??
+                    baselineRoutine.watch_pr!.pr_subject,
                 },
               }
             : {}),
@@ -450,13 +505,13 @@ export default function RoutineDialogContent({
         };
         return teamHubData(
           client.api.PATCH("/v0/routines/{routineId}", {
-            params: { path: { routineId: routine.id } },
+            params: { path: { routineId: baselineRoutine.id } },
             body: patchBody,
           }),
         );
       }
 
-      if (routine) {
+      if (baselineRoutine) {
         const trimmedInstruction = draft.instruction.trim();
         if (!trimmedInstruction) {
           throw new Error(translate(m.instructionRequired));
@@ -464,7 +519,7 @@ export default function RoutineDialogContent({
         const nextName = name.trim() || deriveRoutineName(draft);
         const canEditEventRules =
           isEditingEventListener &&
-          !hasRedactedEventRules(routine.cadence.event_rules) &&
+          !initialEventRulesRedacted &&
           !hasRedactedEventRules(draft.eventRules);
         const nextCadence =
           !isEditingEventListener && cadenceChanged
@@ -480,20 +535,20 @@ export default function RoutineDialogContent({
           throw new Error(pastTimeHint ?? translate(m.chooseFutureTime));
         }
         const patchBody: TeamHubRoutineUpdateRequest = {
-          expected_revision: routine.revision,
-          ...(nextName !== routine.name ? { name: nextName } : {}),
-          ...(trimmedInstruction !== routine.instruction.trim()
+          expected_revision: baselineRoutine.revision,
+          ...(nextName !== baselineRoutine.name ? { name: nextName } : {}),
+          ...(trimmedInstruction !== baselineRoutine.instruction.trim()
             ? { instruction: trimmedInstruction }
             : {}),
           ...(nextCadence ? { cadence: nextCadence } : {}),
-          ...(mention !== (routine.mention_actor_id ?? "")
+          ...(mention !== (baselineRoutine.mention_actor_id ?? "")
             ? { mention_actor_id: mention || null }
             : {}),
           ...advancedPatch,
         };
         return teamHubData(
           client.api.PATCH("/v0/routines/{routineId}", {
-            params: { path: { routineId: routine.id } },
+            params: { path: { routineId: baselineRoutine.id } },
             body: patchBody,
           }),
         );
@@ -549,7 +604,7 @@ export default function RoutineDialogContent({
       );
     },
     onSuccess: (saved) => {
-      if (!routine || isDirty) {
+      if (!baselineRoutine || isDirty) {
         completed?.("routines", saved.id + ":" + saved.revision);
       }
       const provisionToast = buildWebhookProvisioningToast(saved, t);
@@ -566,11 +621,13 @@ export default function RoutineDialogContent({
 
   const remove = useMutation({
     mutationFn: async () => {
-      if (!routine) return;
-      await deleteRoomRoutine(client, routine);
+      if (!baselineRoutine) return;
+      await deleteRoomRoutine(client, baselineRoutine);
     },
     onSuccess: () => {
-      if (routine) completed?.("routines", "delete:" + routine.id);
+      if (baselineRoutine) {
+        completed?.("routines", "delete:" + baselineRoutine.id);
+      }
       return onSaved();
     },
     onError: (cause) => {
@@ -584,10 +641,10 @@ export default function RoutineDialogContent({
 
   const runNow = useMutation({
     mutationFn: async () => {
-      if (!routine) return;
+      if (!baselineRoutine) return;
       await teamHubData(
         client.api.POST("/v0/routines/{routineId}/run", {
-          params: { path: { routineId: routine.id } },
+          params: { path: { routineId: baselineRoutine.id } },
         }),
       );
     },
@@ -613,7 +670,7 @@ export default function RoutineDialogContent({
     // Existing routines cannot convert between regular automations, watch-pr, event listeners, or RRULE.
     if (isEditingWatchPr || isEditingEventListener || isEditingRrule) return;
     if (
-      routine &&
+      baselineRoutine &&
       (nextMode === "watch_pr" ||
         nextMode === "event_listener" ||
         nextMode === "rrule")
@@ -621,6 +678,7 @@ export default function RoutineDialogContent({
       return;
     }
     setConfirmingDelete(false);
+    setRruleDraftError(null);
     setError(null);
     if (nextMode === "recurring") {
       update({
@@ -726,15 +784,15 @@ export default function RoutineDialogContent({
   })();
 
   const isDirty = Boolean(
-    routine &&
+    baselineRoutine &&
     (JSON.stringify(initial) !== JSON.stringify(draft) ||
-      name !== routine.name ||
-      mention !== (routine.mention_actor_id ?? "")),
+      name !== baselineRoutine.name ||
+      mention !== (baselineRoutine.mention_actor_id ?? "")),
   );
-  const unchanged = Boolean(routine && !isDirty);
+  const unchanged = Boolean(baselineRoutine && !isDirty);
   const nextRun =
-    unchanged && routine?.enabled && routine.next_run_at
-      ? formatWhen(routine.next_run_at)
+    unchanged && baselineRoutine?.enabled && baselineRoutine.next_run_at
+      ? formatWhen(baselineRoutine.next_run_at)
       : "";
   const schedule =
     draft.mode === "watch_pr"
@@ -769,7 +827,7 @@ export default function RoutineDialogContent({
       closeOnBackdrop
       footer={
         <>
-          {routine ? (
+          {baselineRoutine ? (
             confirmingDelete ? (
               <div
                 aria-label={t(m.confirmRoutineDeletion)}
@@ -823,7 +881,7 @@ export default function RoutineDialogContent({
               </Button>
             )
           ) : null}
-          {routine ? (
+          {baselineRoutine ? (
             <Button
               aria-describedby={isDirty ? runNowHintId : undefined}
               disabled={busy || isDirty}
@@ -848,10 +906,10 @@ export default function RoutineDialogContent({
             type="submit"
           >
             {save.isPending
-              ? routine
+              ? baselineRoutine
                 ? t(m.saving)
                 : t(m.creating)
-              : routine
+              : baselineRoutine
                 ? t(commonMessages.save)
                 : t(m.create)}
           </Button>
@@ -859,7 +917,7 @@ export default function RoutineDialogContent({
       }
       onClose={requestClose}
       size="md"
-      title={routine ? t(m.editRoutine) : t(m.newRoutine)}
+      title={baselineRoutine ? t(m.editRoutine) : t(m.newRoutine)}
     >
       <form
         aria-busy={busy || undefined}
@@ -879,13 +937,22 @@ export default function RoutineDialogContent({
               {roomContext}
             </div>
           ) : null}
-          {!routine && initialPrefill?.banner ? (
+          {!baselineRoutine && initialPrefill?.banner ? (
             <div
               className="rounded-lg border border-(--app-status-success-text)/30 bg-(--app-status-success-surface) px-3 py-2 text-xs text-foreground"
               data-testid="routine-teach-task-prefill-banner"
             >
               {initialPrefill.banner}
             </div>
+          ) : null}
+          {hasExternalUpdate ? (
+            <p
+              className="rounded-lg border border-(--app-status-warning-text)/30 bg-(--app-status-warning-surface) px-3 py-2 text-xs leading-4 text-foreground"
+              data-testid="routine-external-update-banner"
+              role="status"
+            >
+              {t(pm.routineUpdatedElsewhereBanner)}
+            </p>
           ) : null}
           {meetingRoom && (
             <p className="rounded-lg bg-muted p-3 text-xs text-muted-foreground">
@@ -904,7 +971,7 @@ export default function RoutineDialogContent({
                   {t(m.modeWatchPr)}
                 </span>
                 <span className="font-mono text-[11px] text-muted-foreground">
-                  {routine?.watch_pr?.pr_subject}
+                  {baselineRoutine?.watch_pr?.pr_subject}
                 </span>
               </div>
             ) : isEditingEventListener ? (
@@ -948,7 +1015,7 @@ export default function RoutineDialogContent({
 
           {/* Mode-specific trigger / schedule section */}
           <div>
-            {!routine &&
+            {!baselineRoutine &&
             (draft.mode === "once_wait" ||
               draft.mode === "event_listener" ||
               draft.mode === "watch_pr") ? (
@@ -999,9 +1066,9 @@ export default function RoutineDialogContent({
             ) : null}
 
             {draft.mode === "recurring" ||
-            (!routine && draft.mode === "rrule") ? (
+            (!baselineRoutine && draft.mode === "rrule") ? (
               <RecurringEditor
-                allowRruleSelection={!routine}
+                allowRruleSelection={!baselineRoutine}
                 cronPreview={cronPreview}
                 cronValidationError={cronValidationError}
                 disabled={busy}
@@ -1012,6 +1079,7 @@ export default function RoutineDialogContent({
                     expression={draft.rruleExpression}
                     isUntouchedExisting={false}
                     onChange={(rruleExpression) => update({ rruleExpression })}
+                    onDraftErrorChange={setRruleDraftError}
                   />
                 }
                 timezoneEdited={timezoneEdited}
@@ -1037,9 +1105,10 @@ export default function RoutineDialogContent({
               <RoutineEventListenerEditor
                 client={client}
                 disabled={busy}
+                initialRedactedLocked={initialEventRulesRedacted}
                 isEditing={isEditingEventListener}
                 onChange={(eventRules) => update({ eventRules })}
-                provisioning={routine?.webhook_provisioning}
+                provisioning={baselineRoutine?.webhook_provisioning}
                 rules={draft.eventRules}
                 tenantId={tenantId}
               />
@@ -1053,6 +1122,7 @@ export default function RoutineDialogContent({
                     stripRRulePrefix(draft.rruleExpression).toUpperCase()
                 }
                 onChange={(rruleExpression) => update({ rruleExpression })}
+                onDraftErrorChange={setRruleDraftError}
               />
             ) : (
               <WatchPrEditor
@@ -1114,7 +1184,7 @@ export default function RoutineDialogContent({
                 disabled={
                   busy ||
                   isEditingWatchPr ||
-                  (!routine && Boolean(mentionActorId))
+                  (!baselineRoutine && Boolean(mentionActorId))
                 }
                 onValueChange={handleMentionChange}
                 value={mention}
@@ -1143,7 +1213,7 @@ export default function RoutineDialogContent({
             onChangeQuiet={(next) => update({ quietWhenUnchanged: next })}
             onSaved={(saved) => void onSaved(saved)}
             quietWhenUnchanged={draft.quietWhenUnchanged}
-            routine={routine}
+            routine={baselineRoutine}
             tenantId={tenantId}
           />
 
@@ -1389,7 +1459,11 @@ export default function RoutineDialogContent({
             </p>
           ) : null}
           {error ? (
-            <p className="text-xs text-destructive" role="alert">
+            <p
+              className="text-xs text-destructive"
+              data-testid="routine-save-error"
+              role="alert"
+            >
               {error}
             </p>
           ) : null}

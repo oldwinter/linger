@@ -46,7 +46,9 @@ export interface TeamHubExternalSourceClient {
   getExternalConnection(
     connectionId: string,
   ): Promise<TeamHubExternalConnection>;
-  listExternalConnections(): Promise<TeamHubExternalConnectionList>;
+  listExternalConnections(options?: {
+    signal?: AbortSignal;
+  }): Promise<TeamHubExternalConnectionList>;
   listExternalConnectionAgentAccess(
     connectionId: string,
   ): Promise<TeamHubExternalConnectionAgentAccessList>;
@@ -71,6 +73,7 @@ export interface TeamHubExternalSourceClient {
   listSlackConversations(
     connectionId: string,
     page?: TeamHubPageInput,
+    options?: { signal?: AbortSignal },
   ): Promise<TeamHubSlackConversationPage>;
   setExternalConnectionAgentAccess(
     connectionId: string,
@@ -160,7 +163,12 @@ export function createHttpTeamHubExternalSourceClient(
           params: connection(externalConnectionId),
         }),
       ),
-    listExternalConnections: () => data(api.GET("/v0/external-connections")),
+    listExternalConnections: (options) =>
+      data(
+        api.GET("/v0/external-connections", {
+          ...(options?.signal ? { signal: options.signal } : {}),
+        }),
+      ),
     listExternalConnectionAgentAccess: (externalConnectionId) =>
       data(
         api.GET(
@@ -210,11 +218,14 @@ export function createHttpTeamHubExternalSourceClient(
           { params: { ...connection(externalConnectionId), query } },
         ),
       ),
-    listSlackConversations: (externalConnectionId, query) =>
+    listSlackConversations: (externalConnectionId, query, options) =>
       data(
         api.GET(
           "/v0/external-connections/{externalConnectionId}/slack/conversations",
-          { params: { ...connection(externalConnectionId), query } },
+          {
+            params: { ...connection(externalConnectionId), query },
+            ...(options?.signal ? { signal: options.signal } : {}),
+          },
         ),
       ),
     setExternalConnectionAgentAccess: (

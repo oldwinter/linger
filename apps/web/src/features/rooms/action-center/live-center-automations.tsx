@@ -592,6 +592,7 @@ function LiveCenterAutomationsSectionConnected({
         <RoutineDialog
           agentScoped={editingEntry.room?.kind === "direct"}
           client={runtime.client}
+          key={`${editingEntry.roomId}:${editingEntry.routine.id}`}
           mentionActorId={
             editingEntry.room?.direct_peer?.kind === "agent"
               ? editingEntry.room.direct_peer.id

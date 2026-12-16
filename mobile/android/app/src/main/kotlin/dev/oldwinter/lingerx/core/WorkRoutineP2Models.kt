@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import dev.oldwinter.lingerx.R
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -11,7 +12,10 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.YearMonth
 
 @Serializable
 data class RoutineWebhookProvisioningSummaryDto(
@@ -19,6 +23,19 @@ data class RoutineWebhookProvisioningSummaryDto(
     val target: String = "",
     val status: String = "",
     val hint: String = "",
+)
+
+@Serializable
+data class RoutineWebhookOptionDto(
+    val id: String = "",
+    val name: String = "",
+    val adapter: String = "",
+    val enabled: Boolean = true,
+)
+
+@Serializable
+data class WorkRoutineWebhooksResultDto(
+    val items: List<RoutineWebhookOptionDto> = emptyList(),
 )
 
 enum class RoutineExternalDeliveryStatus(val apiValue: String) {
@@ -55,9 +72,12 @@ data class RoutineEventSourceSpec(
 data class RoutineEventRuleDraft(
     val source: String = "slack",
     val event: String = "message",
-    val inText: String = "",
-    val fromText: String = "",
-    val exceptText: String = "",
+    val inItems: List<String> = emptyList(),
+    val fromItems: List<String> = emptyList(),
+    val exceptItems: List<String> = emptyList(),
+    val inTextOverride: String? = null,
+    val fromTextOverride: String? = null,
+    val exceptTextOverride: String? = null,
     val subject: String = "",
     val contains: String = "",
     val savedContainsRaw: String? = null,
@@ -66,7 +86,20 @@ data class RoutineEventRuleDraft(
     val on: String = "",
     val webhookId: String = "",
     val extraFields: Map<String, JsonElement> = emptyMap(),
-)
+) {
+    val displayInText: String get() = inTextOverride ?: inItems.joinToString(", ")
+    val displayFromText: String get() = fromTextOverride ?: fromItems.joinToString(", ")
+    val displayExceptText: String get() = exceptTextOverride ?: exceptItems.joinToString(", ")
+
+    fun effectiveInItems(stripHash: Boolean = source.equals("slack", ignoreCase = true)): List<String> =
+        if (inTextOverride != null) RoutineEventListenerCodec.parseList(inTextOverride, stripHash = stripHash) else inItems
+
+    fun effectiveFromItems(): List<String> =
+        if (fromTextOverride != null) RoutineEventListenerCodec.parseList(fromTextOverride) else fromItems
+
+    fun effectiveExceptItems(): List<String> =
+        if (exceptTextOverride != null) RoutineEventListenerCodec.parseList(exceptTextOverride) else exceptItems
+}
 
 object RoutineEventListenerCodec {
     const val MAX_RULES = 8
@@ -187,12 +220,38 @@ object RoutineEventListenerCodec {
         .filter { it.isNotEmpty() }
         .distinct()
 
+    private val githubRepoSegmentRegex = Regex("^[a-z0-9](?:[a-z0-9._-]{0,99})$", RegexOption.IGNORE_CASE)
+
+    fun isValidGitHubRepoScope(raw: String): Boolean {
+        val cleaned = raw.trim().lowercase()
+        val slashIdx = cleaned.indexOf('/')
+        if (slashIdx <= 0 || slashIdx == cleaned.lastIndex) return false
+        val owner = cleaned.substring(0, slashIdx)
+        val repo = cleaned.substring(slashIdx + 1)
+        if (repo.contains('/')) return false
+        return githubRepoSegmentRegex.matches(owner) && githubRepoSegmentRegex.matches(repo)
+    }
+
     fun hasRedactedJson(rules: List<JsonObject>): Boolean =
         rules.any { containsRedactedElement(it) }
 
     fun hasRedactedDrafts(rules: List<RoutineEventRuleDraft>): Boolean = rules.any { r ->
-        listOf(r.source, r.event, r.inText, r.fromText, r.exceptText, r.subject, r.contains, r.label, r.project, r.on, r.webhookId)
-            .any { it.contains("[redacted]", ignoreCase = true) } ||
+        listOf(
+            r.source,
+            r.event,
+            r.inTextOverride.orEmpty(),
+            r.fromTextOverride.orEmpty(),
+            r.exceptTextOverride.orEmpty(),
+            r.subject,
+            r.contains,
+            r.label,
+            r.project,
+            r.on,
+            r.webhookId,
+        ).any { it.contains("[redacted]", ignoreCase = true) } ||
+            r.inItems.any { it.contains("[redacted]", ignoreCase = true) } ||
+            r.fromItems.any { it.contains("[redacted]", ignoreCase = true) } ||
+            r.exceptItems.any { it.contains("[redacted]", ignoreCase = true) } ||
             r.savedContainsRaw?.contains("[redacted]", ignoreCase = true) == true ||
             r.extraFields.values.any { containsRedactedElement(it) }
     }
@@ -216,9 +275,9 @@ object RoutineEventListenerCodec {
         RoutineEventRuleDraft(
             source = src,
             event = evt,
-            inText = inList.joinToString(", "),
-            fromText = fromList.joinToString(", "),
-            exceptText = exceptList.joinToString(", "),
+            inItems = inList,
+            fromItems = fromList,
+            exceptItems = exceptList,
             subject = obj["subject"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
             contains = "",
             savedContainsRaw = rawContains.takeIf { it.isNotEmpty() },
@@ -233,9 +292,9 @@ object RoutineEventListenerCodec {
     fun toJsonList(rules: List<RoutineEventRuleDraft>): List<JsonObject> = rules.map { r ->
         val src = r.source.trim().lowercase()
         val evt = r.event.trim().lowercase()
-        val inList = parseList(r.inText, stripHash = src == "slack")
-        val fromList = parseList(r.fromText)
-        val exceptList = parseList(r.exceptText)
+        val inList = r.effectiveInItems(stripHash = src == "slack")
+        val fromList = r.effectiveFromItems()
+        val exceptList = r.effectiveExceptItems()
         val effectiveContains = r.contains.trim().ifEmpty { r.savedContainsRaw?.trim().orEmpty() }
         buildJsonObject {
             r.extraFields.forEach { (k, v) ->
@@ -261,31 +320,47 @@ object RoutineEventListenerCodec {
         nextEvent: String? = null,
     ): RoutineEventRuleDraft {
         val normSrc = nextSource.trim().lowercase()
+        val sourceChanged = !current.source.equals(normSrc, ignoreCase = true)
         val spec = sourceSpec(normSrc)
         val resolvedEvent = nextEvent?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-            ?: if (current.source.equals(normSrc, ignoreCase = true) && current.event.isNotBlank()) {
+            ?: if (!sourceChanged && current.event.isNotBlank()) {
                 current.event.trim().lowercase()
             } else {
                 spec?.events?.firstOrNull() ?: "message"
             }
-        val nextIn = if (spec?.supportsIn == true) current.inText else ""
-        val nextFrom = when {
-            spec?.supportsFromExcept != true -> ""
-            normSrc == "github" && resolvedEvent == "pr_opened" -> current.fromText
-            else -> parseList(current.fromText).filterNot { it.equals("me", ignoreCase = true) }.joinToString(", ")
+        val nextInItems = if (!sourceChanged && spec?.supportsIn == true) current.inItems else emptyList()
+        val nextInOverride = if (!sourceChanged && spec?.supportsIn == true) current.inTextOverride else null
+        val nextSubject = if (sourceChanged) "" else current.subject
+        val currentFrom = current.effectiveFromItems()
+        val (nextFromItems, nextFromOverride) = when {
+            spec?.supportsFromExcept != true -> emptyList<String>() to null
+            normSrc == "github" && resolvedEvent == "pr_opened" -> current.fromItems to current.fromTextOverride
+            else -> {
+                val filtered = currentFrom.filterNot { it.equals("me", ignoreCase = true) }
+                if (filtered != currentFrom) {
+                    filtered to null
+                } else {
+                    current.fromItems to current.fromTextOverride
+                }
+            }
         }
-        val nextExcept = if (spec?.supportsFromExcept == true) current.exceptText else ""
-        val keepLabel = (normSrc == "github" && resolvedEvent == "labeled") || normSrc == "linear"
+        val nextExceptItems = if (spec?.supportsFromExcept == true) current.exceptItems else emptyList()
+        val nextExceptOverride = if (spec?.supportsFromExcept == true) current.exceptTextOverride else null
+        val keepLabel = !sourceChanged && ((normSrc == "github" && resolvedEvent == "labeled") || normSrc == "linear")
         val nextLabel = if (keepLabel) current.label else ""
-        val nextProject = if (normSrc == "linear") current.project else ""
-        val nextWebhook = if (normSrc == "webhook") current.webhookId else ""
-        val nextOn = if (normSrc == "slack" && resolvedEvent == "reaction") current.on else ""
+        val nextProject = if (!sourceChanged && normSrc == "linear") current.project else ""
+        val nextWebhook = if (!sourceChanged && normSrc == "webhook") current.webhookId else ""
+        val nextOn = if (!sourceChanged && normSrc == "slack" && resolvedEvent == "reaction") current.on else ""
         return current.copy(
             source = normSrc,
             event = resolvedEvent,
-            inText = nextIn,
-            fromText = nextFrom,
-            exceptText = nextExcept,
+            inItems = nextInItems,
+            inTextOverride = nextInOverride,
+            fromItems = nextFromItems,
+            fromTextOverride = nextFromOverride,
+            exceptItems = nextExceptItems,
+            exceptTextOverride = nextExceptOverride,
+            subject = nextSubject,
             label = nextLabel,
             project = nextProject,
             webhookId = nextWebhook,
@@ -301,14 +376,17 @@ object RoutineEventListenerCodec {
             val evt = r.event.trim().lowercase()
             if (src.isEmpty() || evt.isEmpty()) return RoutineFormError.EVENT_RULES_INVALID
             val spec = sourceSpec(src)
-            val inItems = parseList(r.inText, stripHash = src == "slack")
-            val fromItems = parseList(r.fromText)
-            val exceptItems = parseList(r.exceptText)
+            val inItems = r.effectiveInItems(stripHash = src == "slack")
+            val fromItems = r.effectiveFromItems()
+            val exceptItems = r.effectiveExceptItems()
             if (inItems.size > MAX_LIST_ITEMS || fromItems.size > MAX_LIST_ITEMS || exceptItems.size > MAX_LIST_ITEMS) {
                 return RoutineFormError.EVENT_RULES_INVALID
             }
             if (spec != null) {
                 if (!spec.supportsIn && inItems.isNotEmpty()) return RoutineFormError.EVENT_RULES_INVALID
+                if (src == "github" && inItems.any { !isValidGitHubRepoScope(it) }) {
+                    return RoutineFormError.EVENT_RULES_INVALID
+                }
                 if (!spec.supportsFromExcept && (fromItems.isNotEmpty() || exceptItems.isNotEmpty())) {
                     return RoutineFormError.EVENT_RULES_INVALID
                 }
@@ -383,6 +461,8 @@ enum class RRuleMonthlyMode { DAY_OF_MONTH, NTH_WEEKDAY }
 
 enum class RRuleEndMode { NEVER, COUNT, UNTIL }
 
+enum class RRuleUntilFormat { DATE_ONLY, UTC_END_OF_DAY }
+
 enum class RoutineRRuleError { INVALID, TOO_FREQUENT }
 
 data class RRuleVisualState(
@@ -393,11 +473,13 @@ data class RRuleVisualState(
     val monthDay: Int = 1, // 1..31 or -1 for last day
     val nthOrdinal: Int = 1, // 1,2,3,4,-1
     val nthWeekday: String = "MO",
+    val hasExplicitTime: Boolean = true,
     val hour: Int = 9,
     val minute: Int = 0,
     val endMode: RRuleEndMode = RRuleEndMode.NEVER,
     val count: Int = 10,
     val untilDate: String = "", // YYYY-MM-DD
+    val untilFormat: RRuleUntilFormat = RRuleUntilFormat.DATE_ONLY,
 )
 
 data class ParsedRRuleResult(
@@ -418,6 +500,7 @@ data class RoutineRRuleSummaryLabels(
     val formatYearlyNth: (interval: Int, ordinal: String, weekday: String, time: String) -> String,
     val formatWithCount: (base: String, count: Int) -> String,
     val formatWithUntil: (base: String, date: String) -> String,
+    val formatWithUntilUtc: (base: String, date: String) -> String = formatWithUntil,
     val weekdayShort: (code: String) -> String,
     val ordinalLabel: (ordinal: Int) -> String,
 )
@@ -440,8 +523,27 @@ object RoutineRRuleCodec {
     )
     private val posIntRegex = Regex("^[1-9][0-9]*$")
     private val byDayAtomRegex = Regex("^([+-]?[1-5])?(MO|TU|WE|TH|FR|SA|SU)$")
+    private val isoDateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private val untilDateRegex = Regex("^(\\d{4})(\\d{2})(\\d{2})$")
-    private val untilDateTimeRegex = Regex("^(\\d{4})(\\d{2})(\\d{2})T(\\d{2})(\\d{2})(\\d{2})Z?$")
+    private val untilDateTimeRegex = Regex("^(\\d{4})(\\d{2})(\\d{2})T(\\d{2})(\\d{2})(\\d{2})(Z)?$")
+    private val rfc3339Regex = Regex(
+        "^(\\d{4})-(\\d{2})-(\\d{2})[Tt](\\d{2}):(\\d{2}):(\\d{2})(?:\\.\\d{1,9})?(?:([Zz])|([+-])(\\d{2}):(\\d{2}))$",
+    )
+    private val weekdayCodeToDow: Map<String, DayOfWeek> = mapOf(
+        "MO" to DayOfWeek.MONDAY,
+        "TU" to DayOfWeek.TUESDAY,
+        "WE" to DayOfWeek.WEDNESDAY,
+        "TH" to DayOfWeek.THURSDAY,
+        "FR" to DayOfWeek.FRIDAY,
+        "SA" to DayOfWeek.SATURDAY,
+        "SU" to DayOfWeek.SUNDAY,
+    )
+
+    fun isValidIsoDate(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (!isoDateRegex.matches(trimmed)) return false
+        return runCatching { LocalDate.parse(trimmed) }.isSuccess
+    }
 
     fun stripPrefix(raw: String): String {
         val trimmed = raw.trim()
@@ -460,7 +562,11 @@ object RoutineRRuleCodec {
 
     fun buildExpression(state: RRuleVisualState): String {
         val parts = mutableListOf<String>()
-        val interval = state.interval.coerceIn(1, 1000)
+        val interval = if (state.freq == RRuleVisualFreq.YEARLY) {
+            state.interval.coerceIn(1, 83)
+        } else {
+            state.interval.coerceIn(1, 1000)
+        }
         val hh = state.hour.coerceIn(0, 23)
         val mm = state.minute.coerceIn(0, 59)
 
@@ -468,21 +574,25 @@ object RoutineRRuleCodec {
             RRuleVisualFreq.HOURLY -> {
                 parts.add("FREQ=HOURLY")
                 if (interval > 1) parts.add("INTERVAL=$interval")
-                parts.add("BYMINUTE=$mm")
+                if (state.hasExplicitTime) parts.add("BYMINUTE=$mm")
             }
             RRuleVisualFreq.DAILY -> {
                 parts.add("FREQ=DAILY")
                 if (interval > 1) parts.add("INTERVAL=$interval")
-                parts.add("BYHOUR=$hh")
-                parts.add("BYMINUTE=$mm")
+                if (state.hasExplicitTime) {
+                    parts.add("BYHOUR=$hh")
+                    parts.add("BYMINUTE=$mm")
+                }
             }
             RRuleVisualFreq.WEEKLY -> {
                 parts.add("FREQ=WEEKLY")
                 if (interval > 1) parts.add("INTERVAL=$interval")
                 val ordered = WEEKDAY_CODES.filter { it in state.weekdays }.ifEmpty { listOf("MO") }
                 parts.add("BYDAY=${ordered.joinToString(",")}")
-                parts.add("BYHOUR=$hh")
-                parts.add("BYMINUTE=$mm")
+                if (state.hasExplicitTime) {
+                    parts.add("BYHOUR=$hh")
+                    parts.add("BYMINUTE=$mm")
+                }
             }
             RRuleVisualFreq.MONTHLY, RRuleVisualFreq.YEARLY -> {
                 val monthInterval = if (state.freq == RRuleVisualFreq.YEARLY) {
@@ -500,8 +610,10 @@ object RoutineRRuleCodec {
                     val day = if (state.monthDay == -1) -1 else state.monthDay.coerceIn(1, 31)
                     parts.add("BYMONTHDAY=$day")
                 }
-                parts.add("BYHOUR=$hh")
-                parts.add("BYMINUTE=$mm")
+                if (state.hasExplicitTime) {
+                    parts.add("BYHOUR=$hh")
+                    parts.add("BYMINUTE=$mm")
+                }
             }
         }
 
@@ -509,14 +621,27 @@ object RoutineRRuleCodec {
             RRuleEndMode.COUNT -> parts.add("COUNT=${state.count.coerceIn(1, 100000)}")
             RRuleEndMode.UNTIL -> {
                 val cleanDate = state.untilDate.trim()
-                if (runCatching { LocalDate.parse(cleanDate) }.isSuccess) {
-                    parts.add("UNTIL=${cleanDate.replace("-", "")}T235959Z")
+                if (isValidIsoDate(cleanDate)) {
+                    val compact = cleanDate.replace("-", "")
+                    val clause = if (state.untilFormat == RRuleUntilFormat.UTC_END_OF_DAY) {
+                        "UNTIL=${compact}T235959Z"
+                    } else {
+                        "UNTIL=$compact"
+                    }
+                    parts.add(clause)
                 }
             }
             RRuleEndMode.NEVER -> Unit
         }
         return parts.joinToString(";")
     }
+
+    private enum class ParsedUntilKind { DATE_ONLY, UTC_END_OF_DAY, UTC_DATETIME, FLOATING, RFC3339 }
+
+    private data class ParsedUntil(
+        val isoDate: String,
+        val kind: ParsedUntilKind,
+    )
 
     private data class RawRRule(
         val freq: String,
@@ -528,12 +653,13 @@ object RoutineRRuleCodec {
         val count: Int?,
         val untilRaw: String?,
         val untilDate: String?,
+        val untilKind: ParsedUntilKind?,
         val wkst: String,
     )
 
     private fun parseRaw(raw: String): Pair<RawRRule?, RoutineRRuleError?> {
         val cleaned = stripPrefix(raw)
-        if (cleaned.isEmpty() || cleaned.length > 512 || cleaned.any { it == '\r' || it == '\n' || it == '\u0000' }) {
+        if (cleaned.isEmpty() || cleaned.length > 512 || cleaned.any { it.isWhitespace() || it.isISOControl() }) {
             return null to RoutineRRuleError.INVALID
         }
         var freq = ""
@@ -545,6 +671,7 @@ object RoutineRRuleCodec {
         var count: Int? = null
         var untilRaw: String? = null
         var untilDate: String? = null
+        var untilKind: ParsedUntilKind? = null
         var wkst = "MO"
         val seen = mutableSetOf<String>()
 
@@ -599,9 +726,10 @@ object RoutineRRuleCodec {
                     count = n
                 }
                 "UNTIL" -> {
-                    val parsedDate = parseUntilDate(value) ?: return null to RoutineRRuleError.INVALID
+                    val parsedUntil = parseUntilClause(value) ?: return null to RoutineRRuleError.INVALID
                     untilRaw = value
-                    untilDate = parsedDate
+                    untilDate = parsedUntil.isoDate
+                    untilKind = parsedUntil.kind
                 }
                 "WKST" -> {
                     val up = value.uppercase()
@@ -614,23 +742,7 @@ object RoutineRRuleCodec {
         if (count != null && untilRaw != null) return null to RoutineRRuleError.INVALID
         if (freq != "MONTHLY" && byDay.any { it.first != 0 }) return null to RoutineRRuleError.INVALID
 
-        // Enforce >= 10-minute spacing when multiple BYMINUTE values exist.
-        if ((count == null || count > 1) && byMinute.size >= 2) {
-            for (i in 1 until byMinute.size) {
-                if (byMinute[i] - byMinute[i - 1] < 10) return null to RoutineRRuleError.TOO_FREQUENT
-            }
-            val wrapGap = 60 - byMinute.last() + byMinute.first()
-            if (wrapGap < 10) {
-                if (freq == "HOURLY" && interval == 1) return null to RoutineRRuleError.TOO_FREQUENT
-                if (byHour.size >= 2) {
-                    val hourSet = byHour.toSet()
-                    if ((0..22).any { it in hourSet && (it + 1) in hourSet } || (23 in hourSet && 0 in hourSet)) {
-                        return null to RoutineRRuleError.TOO_FREQUENT
-                    }
-                }
-            }
-        }
-        return RawRRule(
+        val candidate = RawRRule(
             freq = freq,
             interval = interval,
             byDay = byDay,
@@ -640,8 +752,146 @@ object RoutineRRuleCodec {
             count = count,
             untilRaw = untilRaw,
             untilDate = untilDate,
+            untilKind = untilKind,
             wkst = wkst,
-        ) to null
+        )
+        if (violatesMinIntervalUtc(candidate)) {
+            return null to RoutineRRuleError.TOO_FREQUENT
+        }
+        return candidate to null
+    }
+
+    private fun dayMatchesByMonthDay(date: LocalDate, byMonthDay: List<Int>): Boolean {
+        if (byMonthDay.isEmpty()) return true
+        val dim = YearMonth.of(date.year, date.monthValue).lengthOfMonth()
+        val day = date.dayOfMonth
+        return byMonthDay.any { md -> if (md > 0) md == day else dim + 1 + md == day }
+    }
+
+    private fun dayMatchesByDay(date: LocalDate, byDay: List<Pair<Int, String>>): Boolean {
+        if (byDay.isEmpty()) return true
+        val dim = YearMonth.of(date.year, date.monthValue).lengthOfMonth()
+        val day = date.dayOfMonth
+        val dow = date.dayOfWeek
+        val posOrd = (day - 1) / 7 + 1
+        val negOrd = -((dim - day) / 7 + 1)
+        return byDay.any { (ord, code) ->
+            weekdayCodeToDow[code] == dow && (ord == 0 || ord == posOrd || ord == negOrd)
+        }
+    }
+
+    /**
+     * Evaluates consecutive UTC candidate firing timestamps (including midnight
+     * wrap-around such as 23:55 -> 00:00 and month-end wrap-around) to catch
+     * guaranteed < 10-minute spacing violations without falsely rejecting valid
+     * sparse rules like `FREQ=HOURLY;BYHOUR=9;BYMINUTE=0,55`.
+     */
+    private fun violatesMinIntervalUtc(parsed: RawRRule): Boolean {
+        if (parsed.count != null && parsed.count <= 1) return false
+        if (parsed.byMinute.size < 2) return false
+
+        for (i in 1 until parsed.byMinute.size) {
+            if (parsed.byMinute[i] - parsed.byMinute[i - 1] < 10) return true
+        }
+        val wrapGap = 60 - parsed.byMinute.last() + parsed.byMinute.first()
+        if (wrapGap >= 10) return false
+
+        val maxOccurrences = minOf(parsed.count ?: 160, 160)
+        // 2024-01-01 is a Monday in a leap year (mirrors TeamHub rrule.go).
+        val refDate = LocalDate.of(2024, 1, 1)
+        var prevMinute: Long? = null
+        var countEmitted = 0
+
+        fun emitMinute(absMinute: Long): Boolean {
+            val prev = prevMinute
+            if (prev != null && absMinute - prev < 10L) return true
+            prevMinute = absMinute
+            countEmitted += 1
+            return false
+        }
+
+        if (parsed.freq == "HOURLY") {
+            val byHourSet = parsed.byHour.takeIf { it.isNotEmpty() }?.toSet()
+            val maxHours = 400 * 24
+            var anchorHour = -1
+            for (h in 0 until maxHours) {
+                val date = refDate.plusDays((h / 24).toLong())
+                val hour = h % 24
+                if (byHourSet != null && hour !in byHourSet) continue
+                if (!dayMatchesByMonthDay(date, parsed.byMonthDay)) continue
+                if (!dayMatchesByDay(date, parsed.byDay)) continue
+                anchorHour = h
+                break
+            }
+            if (anchorHour < 0) return false
+            var h = anchorHour
+            while (h < anchorHour + maxHours && countEmitted < maxOccurrences) {
+                val date = refDate.plusDays((h / 24).toLong())
+                val hour = h % 24
+                if ((byHourSet == null || hour in byHourSet) &&
+                    dayMatchesByMonthDay(date, parsed.byMonthDay) &&
+                    dayMatchesByDay(date, parsed.byDay)
+                ) {
+                    for (m in parsed.byMinute) {
+                        if (emitMinute(h.toLong() * 60L + m.toLong())) return true
+                        if (countEmitted >= maxOccurrences) break
+                    }
+                }
+                h += parsed.interval
+            }
+            return false
+        }
+
+        val effectiveHours = parsed.byHour.ifEmpty { listOf(0) }
+        val wkstDow = weekdayCodeToDow[parsed.wkst]?.value ?: DayOfWeek.MONDAY.value // 1=Mon..7=Sun
+        val refDow = refDate.dayOfWeek.value // 1=Mon
+        val refWeekOffset = (refDow - wkstDow + 7) % 7
+        val maxDays = if (parsed.freq == "MONTHLY") 1461 else 400
+
+        for (dayIdx in 0 until maxDays) {
+            if (countEmitted >= maxOccurrences) break
+            val date = refDate.plusDays(dayIdx.toLong())
+            val dow = date.dayOfWeek.value
+            val matchesDay = when (parsed.freq) {
+                "DAILY" -> dayIdx % parsed.interval == 0 &&
+                    dayMatchesByMonthDay(date, parsed.byMonthDay) &&
+                    dayMatchesByDay(date, parsed.byDay)
+                "WEEKLY" -> {
+                    val dayWeekStart = dayIdx - ((dow - wkstDow + 7) % 7)
+                    val refWeekStart = -refWeekOffset
+                    val weekDiff = Math.floorDiv(dayWeekStart - refWeekStart, 7)
+                    weekDiff >= 0 &&
+                        weekDiff % parsed.interval == 0 &&
+                        dayMatchesByMonthDay(date, parsed.byMonthDay) &&
+                        if (parsed.byDay.isNotEmpty()) {
+                            dayMatchesByDay(date, parsed.byDay)
+                        } else {
+                            dow == refDow
+                        }
+                }
+                "MONTHLY" -> {
+                    val monthDiff = (date.year - 2024) * 12 + (date.monthValue - 1)
+                    monthDiff % parsed.interval == 0 &&
+                        if (parsed.byMonthDay.isEmpty() && parsed.byDay.isEmpty()) {
+                            date.dayOfMonth == 1
+                        } else {
+                            dayMatchesByMonthDay(date, parsed.byMonthDay) &&
+                                dayMatchesByDay(date, parsed.byDay)
+                        }
+                }
+                else -> false
+            }
+            if (!matchesDay) continue
+
+            for (h in effectiveHours) {
+                for (m in parsed.byMinute) {
+                    if (emitMinute(dayIdx.toLong() * 1440L + h.toLong() * 60L + m.toLong())) return true
+                    if (countEmitted >= maxOccurrences) break
+                }
+                if (countEmitted >= maxOccurrences) break
+            }
+        }
+        return false
     }
 
     private fun parseStrictIntList(raw: String, min: Int, max: Int, allowNegative: Boolean): List<Int>? {
@@ -657,23 +907,49 @@ object RoutineRRuleCodec {
         return out.toList().takeIf { it.isNotEmpty() }
     }
 
-    private fun parseUntilDate(raw: String): String? {
+    private fun parseUntilClause(raw: String): ParsedUntil? {
         val up = raw.trim().uppercase()
         untilDateRegex.matchEntire(up)?.let { m ->
             val candidate = "${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}"
-            return if (runCatching { LocalDate.parse(candidate) }.isSuccess) candidate else null
+            return if (isValidIsoDate(candidate)) {
+                ParsedUntil(isoDate = candidate, kind = ParsedUntilKind.DATE_ONLY)
+            } else {
+                null
+            }
         }
         untilDateTimeRegex.matchEntire(up)?.let { m ->
             val candidate = "${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}"
             val hh = m.groupValues[4].toIntOrNull() ?: return null
             val mm = m.groupValues[5].toIntOrNull() ?: return null
             val ss = m.groupValues[6].toIntOrNull() ?: return null
+            val zFlag = m.groupValues[7].isNotEmpty()
             if (hh !in 0..23 || mm !in 0..59 || ss !in 0..59) return null
-            return if (runCatching { LocalDate.parse(candidate) }.isSuccess) candidate else null
+            if (!isValidIsoDate(candidate)) return null
+            val kind = when {
+                !zFlag -> ParsedUntilKind.FLOATING
+                hh == 23 && mm == 59 && ss == 59 -> ParsedUntilKind.UTC_END_OF_DAY
+                else -> ParsedUntilKind.UTC_DATETIME
+            }
+            return ParsedUntil(isoDate = candidate, kind = kind)
         }
-        if (raw.length >= 10 && Regex("^\\d{4}-\\d{2}-\\d{2}T").containsMatchIn(raw)) {
-            val candidate = raw.substring(0, 10)
-            return if (runCatching { LocalDate.parse(candidate) }.isSuccess) candidate else null
+        rfc3339Regex.matchEntire(raw.trim())?.let { m ->
+            val candidate = "${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}"
+            val hh = m.groupValues[4].toIntOrNull() ?: return null
+            val mm = m.groupValues[5].toIntOrNull() ?: return null
+            val ss = m.groupValues[6].toIntOrNull() ?: return null
+            if (hh !in 0..23 || mm !in 0..59 || ss !in 0..59) return null
+            if (!isValidIsoDate(candidate)) return null
+            val zFlag = m.groupValues[7].isNotEmpty()
+            if (!zFlag) {
+                val offH = m.groupValues[9].toIntOrNull() ?: return null
+                val offM = m.groupValues[10].toIntOrNull() ?: return null
+                if (offH !in 0..23 || offM !in 0..59) return null
+            }
+            val parsed = runCatching { OffsetDateTime.parse(raw.trim()) }.getOrNull() ?: return null
+            return ParsedUntil(
+                isoDate = parsed.toInstant().atZone(java.time.ZoneOffset.UTC).toLocalDate().toString(),
+                kind = ParsedUntilKind.RFC3339,
+            )
         }
         return null
     }
@@ -686,13 +962,25 @@ object RoutineRRuleCodec {
         val parsed = parseRaw(normalized).first
             ?: return ParsedRRuleResult(fallback, losslesslyVisualizable = false, normalized = normalized)
 
-        val simpleUntil = parsed.untilRaw == null ||
-            untilDateRegex.matches(parsed.untilRaw.uppercase()) ||
-            Regex("^\\d{8}T235959Z$").matches(parsed.untilRaw.uppercase())
+        val simpleUntil = parsed.untilKind == null ||
+            parsed.untilKind == ParsedUntilKind.DATE_ONLY ||
+            parsed.untilKind == ParsedUntilKind.UTC_END_OF_DAY
+        val untilFormat = if (parsed.untilKind == ParsedUntilKind.UTC_END_OF_DAY) {
+            RRuleUntilFormat.UTC_END_OF_DAY
+        } else {
+            RRuleUntilFormat.DATE_ONLY
+        }
+        val hasExplicitTime = if (parsed.freq == "HOURLY") {
+            parsed.byMinute.size == 1
+        } else {
+            parsed.byHour.size == 1 && parsed.byMinute.size == 1
+        }
+        val partialTimeOnly = parsed.freq != "HOURLY" && parsed.byHour.size != parsed.byMinute.size
         var losslessly = parsed.byHour.size <= 1 &&
             parsed.byMinute.size <= 1 &&
             parsed.wkst == "MO" &&
-            simpleUntil
+            simpleUntil &&
+            !partialTimeOnly
 
         val hh = parsed.byHour.firstOrNull() ?: 9
         val mm = parsed.byMinute.firstOrNull() ?: 0
@@ -766,11 +1054,13 @@ object RoutineRRuleCodec {
                 monthDay = monthDay,
                 nthOrdinal = nthOrdinal,
                 nthWeekday = nthWeekday,
+                hasExplicitTime = hasExplicitTime,
                 hour = hh,
                 minute = mm,
                 endMode = endMode,
                 count = parsed.count ?: 10,
                 untilDate = parsed.untilDate.orEmpty(),
+                untilFormat = untilFormat,
             ),
             losslesslyVisualizable = losslessly,
             normalized = normalized,
@@ -779,7 +1069,7 @@ object RoutineRRuleCodec {
 
     fun formatSummary(raw: String, labels: RoutineRRuleSummaryLabels): String? {
         val parsed = parseToVisual(raw)
-        if (!parsed.losslesslyVisualizable) return null
+        if (!parsed.losslesslyVisualizable || !parsed.visual.hasExplicitTime) return null
         val v = parsed.visual
         val timeText = "%02d:%02d".format(v.hour, v.minute)
         val base = when (v.freq) {
@@ -812,7 +1102,15 @@ object RoutineRRuleCodec {
         }
         return when (v.endMode) {
             RRuleEndMode.COUNT -> labels.formatWithCount(base, v.count)
-            RRuleEndMode.UNTIL -> if (v.untilDate.isNotBlank()) labels.formatWithUntil(base, v.untilDate) else base
+            RRuleEndMode.UNTIL -> if (v.untilDate.isNotBlank()) {
+                if (v.untilFormat == RRuleUntilFormat.UTC_END_OF_DAY) {
+                    labels.formatWithUntilUtc(base, v.untilDate)
+                } else {
+                    labels.formatWithUntil(base, v.untilDate)
+                }
+            } else {
+                base
+            }
             RRuleEndMode.NEVER -> base
         }
     }
@@ -826,19 +1124,25 @@ data class NormalizedExternalTarget(
 )
 
 object RoutineExternalTargetCodec {
-    private val channelIdRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._:@#-]{0,127}$")
-    private val linearKeyRegex = Regex("^[A-Za-z][A-Za-z0-9]{0,15}-[1-9][0-9]{0,7}$")
+    // Mirrors TeamHub apps/teamhub/internal/reminder/external_delivery.go:38-41, 263-318.
+    private val externalTargetTokenRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    private val linearKeyRegex = Regex("^[A-Za-z][A-Za-z0-9]{0,15}-[1-9][0-9]*$")
     private val linearUrlRegex = Regex(
-        """^https?://(?:www\.)?linear\.app/[^/\s]+/issue/([A-Za-z][A-Za-z0-9]{0,15}-[1-9][0-9]{0,7})(?:[/?#].*)?$""",
+        """^https?://(?:www\.)?linear\.app/[^/\s]+/issue/([A-Za-z][A-Za-z0-9]{0,15}-[1-9][0-9]*)(?:[/?#].*)?$""",
         RegexOption.IGNORE_CASE,
     )
     private val secretShapeRegex = Regex(
-        """(?i)\b(?:wh_[a-z0-9_-]{4,}|xox[abprs]-[a-z0-9-]+|gh[pousr]_[a-z0-9_]+|lin_api_[a-z0-9_-]+|bearer\s+\S+)\b|/ingest/[^\s,;)]+""",
+        """(?i)(?:\b(?:wh_[a-z0-9_-]{4,}|whsec_[a-z0-9_-]{4,}|xox[abprs]-[a-z0-9-]+|gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+|lin_api_[a-z0-9_-]+|sk-[a-z0-9_-]{8,}|sk_(?:live|test)_[a-z0-9_-]{4,}|akia[0-9a-z]{16}|asia[0-9a-z]{16}|(?:bearer|basic)\s+\S+)\b|/(?:hooks/v1|webhooks|ingest)/[^\s,;)]+|hooks\.slack\.com/[^\s,;)]+|-----begin\s+[a-z0-9\s]+private\s+key-----)""",
     )
+
+    private const val MAX_EXTERNAL_TARGET_RUNES = 256
 
     fun normalize(mode: RoutineResultsToMode, raw: String): NormalizedExternalTarget? {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed.length > 256 || secretShapeRegex.containsMatchIn(trimmed)) {
+        if (trimmed.isEmpty() ||
+            trimmed.codePointCount(0, trimmed.length) > MAX_EXTERNAL_TARGET_RUNES ||
+            secretShapeRegex.containsMatchIn(trimmed)
+        ) {
             return null
         }
         return when (mode) {
@@ -847,29 +1151,67 @@ object RoutineExternalTargetCodec {
                     trimmed.substring(8).trim()
                 } else {
                     trimmed
-                }
-                if (stripped.isEmpty() || stripped.contains("://") || stripped.contains('/') || stripped.any { it.isWhitespace() || it.isISOControl() }) {
+                }.removePrefix("#")
+                if (stripped.isEmpty() ||
+                    stripped.contains("://") ||
+                    stripped.contains('/') ||
+                    stripped.contains('\\') ||
+                    stripped.any { it.isWhitespace() || it.isISOControl() }
+                ) {
                     return null
                 }
-                if (!channelIdRegex.matches(stripped)) return null
-                NormalizedExternalTarget(canonical = "channel:$stripped", display = stripped)
+                val canonicalBody = if (stripped.contains(':')) {
+                    val colonIdx = stripped.indexOf(':')
+                    val scope = stripped.substring(0, colonIdx).trim()
+                    val channelPart = stripped.substring(colonIdx + 1).trim().removePrefix("#")
+                    if (scope.isEmpty() ||
+                        channelPart.isEmpty() ||
+                        channelPart.contains(':') ||
+                        !externalTargetTokenRegex.matches(scope) ||
+                        !externalTargetTokenRegex.matches(channelPart)
+                    ) {
+                        return null
+                    }
+                    "$scope:$channelPart"
+                } else {
+                    if (!externalTargetTokenRegex.matches(stripped)) return null
+                    stripped
+                }
+                val canonical = "channel:$canonicalBody"
+                if (canonical.codePointCount(0, canonical.length) > MAX_EXTERNAL_TARGET_RUNES) return null
+                NormalizedExternalTarget(canonical = canonical, display = canonicalBody)
             }
             RoutineResultsToMode.LINEAR_ISSUE -> {
                 linearUrlRegex.matchEntire(trimmed)?.let { m ->
                     val key = m.groupValues[1].uppercase()
-                    return NormalizedExternalTarget(canonical = "linear:$key", display = key)
+                    val canonical = "linear:$key"
+                    if (canonical.codePointCount(0, canonical.length) > MAX_EXTERNAL_TARGET_RUNES) return null
+                    return NormalizedExternalTarget(canonical = canonical, display = key)
                 }
                 val stripped = if (trimmed.startsWith("linear:", ignoreCase = true)) {
                     trimmed.substring(7).trim()
                 } else {
                     trimmed
                 }
-                val colonIdx = stripped.lastIndexOf(':')
-                val scope = if (colonIdx > 0) stripped.substring(0, colonIdx).trim() else ""
-                val issueKey = (if (colonIdx > 0) stripped.substring(colonIdx + 1) else stripped).trim().uppercase()
+                if (stripped.isEmpty() || stripped.any { it.isWhitespace() || it.isISOControl() }) {
+                    return null
+                }
+                val colonIdx = stripped.indexOf(':')
+                val scope: String
+                val issueKey: String
+                if (colonIdx >= 0) {
+                    scope = stripped.substring(0, colonIdx).trim()
+                    val rest = stripped.substring(colonIdx + 1).trim()
+                    if (scope.isEmpty() || rest.isEmpty() || rest.contains(':')) return null
+                    if (!externalTargetTokenRegex.matches(scope)) return null
+                    issueKey = rest.uppercase()
+                } else {
+                    scope = ""
+                    issueKey = stripped.uppercase()
+                }
                 if (!linearKeyRegex.matches(issueKey)) return null
-                if (scope.isNotEmpty() && !channelIdRegex.matches(scope)) return null
                 val canonical = if (scope.isNotEmpty()) "linear:$scope:$issueKey" else "linear:$issueKey"
+                if (canonical.codePointCount(0, canonical.length) > MAX_EXTERNAL_TARGET_RUNES) return null
                 NormalizedExternalTarget(canonical = canonical, display = issueKey)
             }
             else -> null
@@ -892,9 +1234,120 @@ object RoutineExternalTargetCodec {
             .takeIf { it.isNotEmpty() }
     }
 
+    fun sanitizeWebhookDisplayName(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() ||
+            trimmed.contains("[redacted]", ignoreCase = true) ||
+            secretShapeRegex.containsMatchIn(trimmed)
+        ) {
+            return null
+        }
+        return trimmed
+    }
+
     fun sanitizeDeliveryDetail(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return ""
         return secretShapeRegex.replace(trimmed, "[redacted]").trim()
     }
+}
+
+// --- Webhook Provisioning Multi-Target Outcome Formatter (P1-6) ---
+
+data class RoutineWebhookProvisioningMessage(
+    val text: String,
+    val isError: Boolean,
+)
+
+object RoutineWebhookProvisioningFormatter {
+    fun summarize(
+        entries: List<RoutineWebhookProvisioningSummaryDto>,
+        statusLabel: (status: String) -> String,
+        formatEntry: (provider: String, target: String, status: String) -> String,
+        formatEntryWithHint: (provider: String, target: String, status: String, hint: String) -> String,
+    ): RoutineWebhookProvisioningMessage? {
+        if (entries.isEmpty()) return null
+        val nonSuccess = entries.filter { entry ->
+            val st = entry.status.trim().lowercase()
+            st != "active" && st != "reused"
+        }
+        if (nonSuccess.isEmpty()) return null
+        val lines = nonSuccess.map { entry ->
+            val provider = entry.provider.trim().ifEmpty { "webhook" }
+            val target = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.target).ifEmpty { "*" }
+            val stLabel = statusLabel(entry.status.trim().lowercase())
+            val hint = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.hint)
+            if (hint.isNotEmpty()) {
+                formatEntryWithHint(provider, target, stLabel, hint)
+            } else {
+                formatEntry(provider, target, stLabel)
+            }
+        }
+        return RoutineWebhookProvisioningMessage(
+            text = lines.joinToString("\n"),
+            isError = true,
+        )
+    }
+}
+
+// --- Full Event Catalog Localization Mapping (P2-3) ---
+
+object RoutineEventCatalogResources {
+    private val map: Map<Pair<String, String>, Int> = mapOf(
+        ("slack" to "message") to R.string.work_routines_evt_slack_message,
+        ("slack" to "mention") to R.string.work_routines_evt_slack_mention,
+        ("slack" to "reaction") to R.string.work_routines_evt_slack_reaction,
+        ("linear" to "assigned") to R.string.work_routines_evt_linear_assigned,
+        ("linear" to "mentioned") to R.string.work_routines_evt_linear_mentioned,
+        ("linear" to "issue_created") to R.string.work_routines_evt_linear_created,
+        ("linear" to "issue_moved") to R.string.work_routines_evt_linear_moved,
+        ("linear" to "issue_updated") to R.string.work_routines_evt_linear_updated,
+        ("linear" to "issue_removed") to R.string.work_routines_evt_linear_removed,
+        ("linear" to "comment_created") to R.string.work_routines_evt_linear_comment_created,
+        ("linear" to "comment_updated") to R.string.work_routines_evt_linear_comment_updated,
+        ("linear" to "comment_removed") to R.string.work_routines_evt_linear_comment_removed,
+        ("github" to "workflow_finished") to R.string.work_routines_evt_github_workflow,
+        ("github" to "ci_failed") to R.string.work_routines_evt_github_ci_failed,
+        ("github" to "ci_passed") to R.string.work_routines_evt_github_ci_passed,
+        ("github" to "ci_finished") to R.string.work_routines_evt_github_ci_finished,
+        ("github" to "pr_opened") to R.string.work_routines_evt_github_pr_opened,
+        ("github" to "pr_merged") to R.string.work_routines_evt_github_pr_merged,
+        ("github" to "pr_closed") to R.string.work_routines_evt_github_pr_closed,
+        ("github" to "pr_ready") to R.string.work_routines_evt_github_pr_ready,
+        ("github" to "pr_pushed") to R.string.work_routines_evt_github_pr_pushed,
+        ("github" to "pr_conflicted") to R.string.work_routines_evt_github_pr_conflicted,
+        ("github" to "review") to R.string.work_routines_evt_github_review,
+        ("github" to "review_comment") to R.string.work_routines_evt_github_review_comment,
+        ("github" to "review_requested") to R.string.work_routines_evt_github_review_requested,
+        ("github" to "comment") to R.string.work_routines_evt_github_comment,
+        ("github" to "issue_opened") to R.string.work_routines_evt_github_issue_opened,
+        ("github" to "issue_closed") to R.string.work_routines_evt_github_issue_closed,
+        ("github" to "labeled") to R.string.work_routines_evt_github_labeled,
+        ("github" to "mentioned") to R.string.work_routines_evt_github_mentioned,
+        ("github" to "assigned") to R.string.work_routines_evt_github_assigned,
+        ("github" to "deploy_finished") to R.string.work_routines_evt_github_deploy_finished,
+        ("github" to "security_alert") to R.string.work_routines_evt_github_security_alert,
+        ("webhook" to "call") to R.string.work_routines_evt_webhook_call,
+        ("gmail" to "new_mail") to R.string.work_routines_evt_mail_new,
+        ("outlook" to "new_mail") to R.string.work_routines_evt_mail_new,
+        ("feishu_mail" to "new_mail") to R.string.work_routines_evt_mail_new,
+        ("calendar" to "created") to R.string.work_routines_evt_calendar_created,
+        ("calendar" to "updated") to R.string.work_routines_evt_calendar_updated,
+        ("calendar" to "cancelled") to R.string.work_routines_evt_calendar_cancelled,
+    )
+
+    fun eventLabelResId(source: String, event: String): Int? =
+        map[source.trim().lowercase() to event.trim().lowercase()]
+}
+
+// --- Folded Event Count Badge Formatting (P2-6) ---
+
+fun formatFoldedEventCountBadge(
+    count: Int,
+    oneLabel: String,
+    manyFormat: (Int) -> String,
+): String? = when {
+    count <= 0 -> null
+    count == 1 -> oneLabel
+    else -> manyFormat(count)
 }

@@ -90,6 +90,7 @@ export function AgentTaskAutomationsSection({
   const [dialogTarget, setDialogTarget] = useState<
     null | "new" | TeamHubScheduledRoutine
   >(null);
+  const [createSessionKey, setCreateSessionKey] = useState(0);
 
   const memoryQuery = useQuery({
     ...agentMemoryQueryOptions(client, tenantId, agentActorId ?? ""),
@@ -194,7 +195,10 @@ export function AgentTaskAutomationsSection({
           <button
             aria-label={t(m.newRoutine)}
             className="flex size-5 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring group-hover/section:opacity-100"
-            onClick={() => setDialogTarget("new")}
+            onClick={() => {
+              setCreateSessionKey((n) => n + 1);
+              setDialogTarget("new");
+            }}
             title={t(m.newRoutine)}
             type="button"
           >
@@ -363,6 +367,10 @@ export function AgentTaskAutomationsSection({
         <RoutineDialog
           agentScoped={Boolean(agentActorId)}
           client={client}
+          createSessionKey={
+            dialogTarget === "new" ? createSessionKey : undefined
+          }
+          key={`${roomId}:${dialogTarget === "new" ? `new:${createSessionKey}` : dialogTarget.id}`}
           mentionActorId={agentActorId}
           mentionOptions={mentionOptions.filter(
             (actor) => actor.kind === "agent",

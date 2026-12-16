@@ -144,6 +144,87 @@ internal fun WorkController.refreshRoutinesImpl(refresh: Boolean = false) {
     }
 }
 
+internal fun WorkController.loadRoutineWebhooksImpl() {
+    if (!gateway.isActive) return
+    scope.launch(ioDispatcher) {
+        try {
+            val resp = gateway.dispatch("work.routine.webhooks", null)
+            if (resp.ok && resp.data != null) {
+                val decoded = runCatching {
+                    CoreBridgeJson.decodeFromJsonElement<WorkRoutineWebhooksResultDto>(resp.data)
+                }.getOrNull()
+                if (decoded != null) {
+                    val sanitized = decoded.items.map { opt ->
+                        opt.copy(name = RoutineExternalTargetCodec.sanitizeWebhookDisplayName(opt.name).orEmpty())
+                    }
+                    _state.update { it.copy(routineWebhooks = sanitized) }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Keep existing options; form falls back cleanly to "Any owned webhook".
+        }
+    }
+}
+
+internal fun WorkController.fetchRoutineForEditImpl(
+    rt: RoutineRecordDto,
+    onLoaded: (RoutineRecordDto) -> Unit,
+) {
+    if (!gateway.isActive) {
+        onLoaded(rt)
+        return
+    }
+    if (_state.value.routineEditLoading) return
+    _state.update { it.copy(routineEditLoading = true, routinesError = null) }
+    scope.launch(ioDispatcher) {
+        try {
+            val resp = gateway.dispatch(
+                "work.routine.get",
+                buildJsonObject {
+                    put("routine_id", rt.id)
+                    if (rt.roomId.isNotBlank()) put("room_id", rt.roomId)
+                },
+            )
+            val fresh = resp.data?.let {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
+            }
+            if (resp.ok && fresh != null) {
+                _state.update { it.copy(routineEditLoading = false) }
+                withContext(mainDispatcher) { onLoaded(fresh) }
+            } else {
+                val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LIST)
+                _state.update { it.copy(routineEditLoading = false, routinesError = msg) }
+                withContext(mainDispatcher) {
+                    if (rt.cadenceKind() == RoutineCadenceKind.EVENT_LISTENER) {
+                        // Never open sanitized SQLite cache as editable raw event_rules when live owner fetch fails.
+                        onToast(msg, true)
+                    } else {
+                        onLoaded(rt)
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.LIST)
+            _state.update { it.copy(routineEditLoading = false, routinesError = msg) }
+            runCatching {
+                withContext(mainDispatcher) {
+                    if (rt.cadenceKind() == RoutineCadenceKind.EVENT_LISTENER) {
+                        onToast(msg, true)
+                    } else {
+                        onLoaded(rt)
+                    }
+                }
+            }
+        } finally {
+            _state.update { if (it.routineEditLoading) it.copy(routineEditLoading = false) else it }
+        }
+    }
+}
+
 internal fun WorkController.saveRoutineImpl(
     draft: RoutineFormDraft,
     successToast: String,
@@ -151,6 +232,10 @@ internal fun WorkController.saveRoutineImpl(
 ) {
     if (_state.value.routineSaveBusy) return
     if (RoutineCadenceCodec.validateForm(draft) != null) return
+    if (draft.isEditing && !draft.hasAnyUpdateChange) {
+        onSuccess()
+        return
+    }
     val cadence = if (!draft.isEditing || draft.shouldSendCadenceOnUpdate) {
         RoutineCadenceCodec.buildCadence(draft) ?: return
     } else {
@@ -243,15 +328,48 @@ internal fun WorkController.saveRoutineImpl(
             }
             if (resp.ok && saved != null) {
                 receipt?.success()
+                val provisioningAlert = RoutineWebhookProvisioningFormatter.summarize(
+                    entries = saved.webhookProvisioning,
+                    statusLabel = { st ->
+                        when (st) {
+                            "manual_required" -> strings(R.string.work_routines_webhook_status_manual)
+                                .ifBlank { "Manual setup needed" }
+                            "air_gapped_blocked" -> strings(R.string.work_routines_webhook_status_airgap)
+                                .ifBlank { "Paused in flight mode" }
+                            else -> st.ifBlank { "Failed" }
+                        }
+                    },
+                    formatEntry = { provider, target, status ->
+                        val tmpl = strings(R.string.work_routines_webhook_toast_entry)
+                        if (tmpl.isNotBlank()) {
+                            String.format(tmpl, provider, target, status)
+                        } else {
+                            "$provider ($target): $status"
+                        }
+                    },
+                    formatEntryWithHint = { provider, target, status, hint ->
+                        val tmpl = strings(R.string.work_routines_webhook_toast_entry_hint)
+                        if (tmpl.isNotBlank()) {
+                            String.format(tmpl, provider, target, status, hint)
+                        } else {
+                            "$provider ($target): $status — $hint"
+                        }
+                    },
+                )
                 _state.update { prev ->
                     prev.copy(
                         routines = upsertRoutine(prev.routines, saved, prepend = !draft.isEditing),
                         routineSaveBusy = false,
                         routineSaveError = null,
+                        routineProvisioningAlert = provisioningAlert?.text,
                     )
                 }
                 withContext(mainDispatcher) {
-                    onToast(successToast, false)
+                    if (provisioningAlert != null) {
+                        onToast(provisioningAlert.text, true)
+                    } else {
+                        onToast(successToast, false)
+                    }
                     onSuccess()
                 }
             } else {

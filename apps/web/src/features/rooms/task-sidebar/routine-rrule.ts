@@ -48,6 +48,7 @@ export type RRuleVisualFreq =
   | "YEARLY";
 export type RRuleMonthlyMode = "day_of_month" | "nth_weekday";
 export type RRuleEndMode = "never" | "count" | "until";
+export type RRuleUntilFormat = "date_only" | "utc_end_of_day";
 export type RRuleNthOrdinal = 1 | 2 | 3 | 4 | -1;
 
 export const RRULE_WEEKDAY_CODES: readonly RRuleWeekdayCode[] = [
@@ -98,11 +99,13 @@ export interface RRuleVisualState {
   readonly monthDay: number; // 1..31 or -1 for last day
   readonly nthOrdinal: RRuleNthOrdinal;
   readonly nthWeekday: RRuleWeekdayCode;
+  readonly hasExplicitTime: boolean;
   readonly time: string; // HH:mm
   readonly minuteOfHour: number; // 0..59 for HOURLY
   readonly endMode: RRuleEndMode;
   readonly count: number;
   readonly untilDate: string; // YYYY-MM-DD
+  readonly untilFormat: RRuleUntilFormat;
 }
 
 export interface ParsedRRuleResult {
@@ -135,7 +138,10 @@ const BYDAY_ATOM_RE = /^([+-]?[1-5])?(MO|TU|WE|TH|FR|SA|SU)$/u;
 const STRICT_POS_INT_RE = /^\d+$/u;
 const SIGNED_INT_RE = /^[+-]?\d+$/u;
 const UNTIL_DATE_RE = /^(\d{4})(\d{2})(\d{2})$/u;
-const UNTIL_DATETIME_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/u;
+const UNTIL_DATETIME_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/u;
+const RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/u;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/u;
 
 export function defaultRRuleVisualState(): RRuleVisualState {
   return {
@@ -146,12 +152,24 @@ export function defaultRRuleVisualState(): RRuleVisualState {
     monthDay: 1,
     nthOrdinal: 1,
     nthWeekday: "MO",
+    hasExplicitTime: true,
     time: "09:00",
     minuteOfHour: 0,
     endMode: "never",
     count: 10,
     untilDate: "",
+    untilFormat: "date_only",
   };
+}
+
+export function isValidIsoCalendarDate(raw: string): boolean {
+  const match = ISO_DATE_RE.exec(raw.trim());
+  if (!match) return false;
+  return isValidCalendarDate(
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+  );
 }
 
 export function stripRRulePrefix(raw: string): string {
@@ -181,18 +199,30 @@ function parseStrictIntList(
   return values.length > 0 ? values.sort((a, b) => a - b) : null;
 }
 
-function parseUntilIsoDate(raw: string): string | null {
+type ParsedUntilKind =
+  | "date_only"
+  | "utc_end_of_day"
+  | "utc_datetime"
+  | "floating"
+  | "rfc3339";
+
+interface ParsedUntil {
+  readonly isoDate: string;
+  readonly kind: ParsedUntilKind;
+}
+
+function parseUntilClause(raw: string): ParsedUntil | null {
   const upper = raw.toUpperCase();
   const dateOnly = UNTIL_DATE_RE.exec(upper);
   if (dateOnly) {
     const [, y, mo, d] = dateOnly;
     return isValidCalendarDate(Number(y), Number(mo), Number(d))
-      ? `${y}-${mo}-${d}`
+      ? { isoDate: `${y}-${mo}-${d}`, kind: "date_only" }
       : null;
   }
   const dtMatch = UNTIL_DATETIME_RE.exec(upper);
   if (dtMatch) {
-    const [, y, mo, d, hh, mm, ss] = dtMatch;
+    const [, y, mo, d, hh, mm, ss, zFlag] = dtMatch;
     if (
       !isValidCalendarDate(Number(y), Number(mo), Number(d)) ||
       Number(hh) > 23 ||
@@ -201,11 +231,36 @@ function parseUntilIsoDate(raw: string): string | null {
     ) {
       return null;
     }
-    return `${y}-${mo}-${d}`;
+    const isoDate = `${y}-${mo}-${d}`;
+    if (!zFlag) {
+      return { isoDate, kind: "floating" };
+    }
+    const isEndOfDayUtc = hh === "23" && mm === "59" && ss === "59";
+    return {
+      isoDate,
+      kind: isEndOfDayUtc ? "utc_end_of_day" : "utc_datetime",
+    };
   }
-  const parsed = Date.parse(raw);
-  if (!Number.isNaN(parsed) && /^\d{4}-\d{2}-\d{2}T/u.test(raw)) {
-    return new Date(parsed).toISOString().slice(0, 10);
+  const rfcMatch = RFC3339_RE.exec(raw);
+  if (rfcMatch) {
+    const [, y, mo, d, hh, mm, ss, zFlag, _sign, offH, offM] = rfcMatch;
+    if (
+      !isValidCalendarDate(Number(y), Number(mo), Number(d)) ||
+      Number(hh) > 23 ||
+      Number(mm) > 59 ||
+      Number(ss) > 59
+    ) {
+      return null;
+    }
+    if (!zFlag && (Number(offH) > 23 || Number(offM) > 59)) {
+      return null;
+    }
+    const ms = Date.parse(raw);
+    if (Number.isNaN(ms)) return null;
+    return {
+      isoDate: new Date(ms).toISOString().slice(0, 10),
+      kind: "rfc3339",
+    };
   }
   return null;
 }
@@ -234,7 +289,187 @@ interface RawParsedRRule {
   readonly count: number | null;
   readonly untilRaw: string | null;
   readonly untilDate: string | null;
+  readonly untilKind: ParsedUntilKind | null;
   readonly wkst: RRuleWeekdayCode;
+}
+
+const WEEKDAY_CODE_TO_JS_DOW: Record<RRuleWeekdayCode, number> = {
+  SU: 0,
+  MO: 1,
+  TU: 2,
+  WE: 3,
+  TH: 4,
+  FR: 5,
+  SA: 6,
+};
+
+function utcDaysInMonth(year: number, month0: number): number {
+  return new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
+}
+
+function dayMatchesByMonthDay(
+  year: number,
+  month0: number,
+  day: number,
+  byMonthDay: readonly number[],
+): boolean {
+  if (byMonthDay.length === 0) return true;
+  const dim = utcDaysInMonth(year, month0);
+  return byMonthDay.some((md) => (md > 0 ? md === day : dim + 1 + md === day));
+}
+
+function dayMatchesByDay(
+  year: number,
+  month0: number,
+  day: number,
+  dow: number,
+  byDay: readonly { ordinal: number; code: RRuleWeekdayCode }[],
+): boolean {
+  if (byDay.length === 0) return true;
+  const dim = utcDaysInMonth(year, month0);
+  const posOrd = Math.floor((day - 1) / 7) + 1;
+  const negOrd = -(Math.floor((dim - day) / 7) + 1);
+  return byDay.some(
+    (spec) =>
+      WEEKDAY_CODE_TO_JS_DOW[spec.code] === dow &&
+      (spec.ordinal === 0 ||
+        spec.ordinal === posOrd ||
+        spec.ordinal === negOrd),
+  );
+}
+
+/**
+ * Evaluates consecutive UTC candidate firing timestamps (including midnight
+ * wrap-around such as 23:55 -> 00:00 and month-end wrap-around) to detect
+ * guaranteed < 10-minute spacing violations without falsely rejecting valid
+ * sparse rules like `FREQ=HOURLY;BYHOUR=9;BYMINUTE=0,55`.
+ */
+function violatesMinIntervalUtc(parsed: RawParsedRRule): boolean {
+  if (parsed.count !== null && parsed.count <= 1) return false;
+  if (parsed.byMinute.length < 2) return false;
+
+  // Within a single firing hour, adjacent BYMINUTE values < 10m apart always
+  // violate the 10-minute policy whenever >= 2 occurrences can fire.
+  for (let i = 1; i < parsed.byMinute.length; i += 1) {
+    if (parsed.byMinute[i]! - parsed.byMinute[i - 1]! < 10) {
+      return true;
+    }
+  }
+
+  // If wrap-around across consecutive hours is already >= 10 minutes, no
+  // inter-hour pair can ever be closer than 10 minutes in UTC.
+  const wrapGap =
+    60 - parsed.byMinute[parsed.byMinute.length - 1]! + parsed.byMinute[0]!;
+  if (wrapGap >= 10) return false;
+
+  const maxOccurrences = Math.min(parsed.count ?? 160, 160);
+  // 2024-01-01T00:00:00Z is a Monday in a leap year (mirrors TeamHub rrule.go).
+  const refMs = Date.UTC(2024, 0, 1, 0, 0, 0);
+  const dayMs = 24 * 60 * 60 * 1000;
+  let prevMinute: number | null = null;
+  let countEmitted = 0;
+
+  const emitMinute = (absMinute: number): boolean => {
+    if (prevMinute !== null && absMinute - prevMinute < 10) {
+      return true;
+    }
+    prevMinute = absMinute;
+    countEmitted += 1;
+    return false;
+  };
+
+  if (parsed.freq === "HOURLY") {
+    const byHourSet = parsed.byHour.length > 0 ? new Set(parsed.byHour) : null;
+    const maxHours = 400 * 24;
+    let anchorHour = -1;
+    for (let h = 0; h < maxHours; h += 1) {
+      const dt = new Date(refMs + h * 60 * 60 * 1000);
+      const y = dt.getUTCFullYear();
+      const mo = dt.getUTCMonth();
+      const d = dt.getUTCDate();
+      const dow = dt.getUTCDay();
+      const hour = dt.getUTCHours();
+      if (byHourSet && !byHourSet.has(hour)) continue;
+      if (!dayMatchesByMonthDay(y, mo, d, parsed.byMonthDay)) continue;
+      if (!dayMatchesByDay(y, mo, d, dow, parsed.byDay)) continue;
+      anchorHour = h;
+      break;
+    }
+    if (anchorHour < 0) return false;
+    for (
+      let h = anchorHour;
+      h < anchorHour + maxHours && countEmitted < maxOccurrences;
+      h += parsed.interval
+    ) {
+      const dt = new Date(refMs + h * 60 * 60 * 1000);
+      const y = dt.getUTCFullYear();
+      const mo = dt.getUTCMonth();
+      const d = dt.getUTCDate();
+      const dow = dt.getUTCDay();
+      const hour = dt.getUTCHours();
+      if (byHourSet && !byHourSet.has(hour)) continue;
+      if (!dayMatchesByMonthDay(y, mo, d, parsed.byMonthDay)) continue;
+      if (!dayMatchesByDay(y, mo, d, dow, parsed.byDay)) continue;
+      for (const m of parsed.byMinute) {
+        if (emitMinute(h * 60 + m)) return true;
+        if (countEmitted >= maxOccurrences) break;
+      }
+    }
+    return false;
+  }
+
+  const effectiveHours = parsed.byHour.length > 0 ? parsed.byHour : [0];
+  const wkstDow = WEEKDAY_CODE_TO_JS_DOW[parsed.wkst];
+  const refDow = 1; // Monday
+  const refWeekOffset = (refDow - wkstDow + 7) % 7;
+  const maxDays = parsed.freq === "MONTHLY" ? 1461 : 400;
+
+  for (
+    let dayIdx = 0;
+    dayIdx < maxDays && countEmitted < maxOccurrences;
+    dayIdx += 1
+  ) {
+    const dt = new Date(refMs + dayIdx * dayMs);
+    const y = dt.getUTCFullYear();
+    const mo = dt.getUTCMonth();
+    const d = dt.getUTCDate();
+    const dow = dt.getUTCDay();
+
+    if (parsed.freq === "DAILY") {
+      if (dayIdx % parsed.interval !== 0) continue;
+      if (!dayMatchesByMonthDay(y, mo, d, parsed.byMonthDay)) continue;
+      if (!dayMatchesByDay(y, mo, d, dow, parsed.byDay)) continue;
+    } else if (parsed.freq === "WEEKLY") {
+      const dayWeekStart = dayIdx - ((dow - wkstDow + 7) % 7);
+      const refWeekStart = -refWeekOffset;
+      const weekDiff = Math.floor((dayWeekStart - refWeekStart) / 7);
+      if (weekDiff < 0 || weekDiff % parsed.interval !== 0) continue;
+      if (!dayMatchesByMonthDay(y, mo, d, parsed.byMonthDay)) continue;
+      if (parsed.byDay.length > 0) {
+        if (!dayMatchesByDay(y, mo, d, dow, parsed.byDay)) continue;
+      } else if (dow !== refDow) {
+        continue;
+      }
+    } else if (parsed.freq === "MONTHLY") {
+      const monthDiff = (y - 2024) * 12 + mo;
+      if (monthDiff % parsed.interval !== 0) continue;
+      if (parsed.byMonthDay.length === 0 && parsed.byDay.length === 0) {
+        if (d !== 1) continue;
+      } else {
+        if (!dayMatchesByMonthDay(y, mo, d, parsed.byMonthDay)) continue;
+        if (!dayMatchesByDay(y, mo, d, dow, parsed.byDay)) continue;
+      }
+    }
+
+    for (const h of effectiveHours) {
+      for (const m of parsed.byMinute) {
+        if (emitMinute(dayIdx * 1440 + h * 60 + m)) return true;
+        if (countEmitted >= maxOccurrences) break;
+      }
+      if (countEmitted >= maxOccurrences) break;
+    }
+  }
+  return false;
 }
 
 function parseRawRRule(raw: string): {
@@ -260,6 +495,7 @@ function parseRawRRule(raw: string): {
   let count: number | null = null;
   let untilRaw: string | null = null;
   let untilDate: string | null = null;
+  let untilKind: ParsedUntilKind | null = null;
   let wkst: RRuleWeekdayCode = "MO";
 
   for (const part of parts) {
@@ -325,10 +561,11 @@ function parseRawRRule(raw: string): {
       }
       count = n;
     } else if (key === "UNTIL") {
-      const isoDate = parseUntilIsoDate(val);
-      if (!isoDate) return { error: "invalid" };
+      const parsedUntil = parseUntilClause(val);
+      if (!parsedUntil) return { error: "invalid" };
       untilRaw = val;
-      untilDate = isoDate;
+      untilDate = parsedUntil.isoDate;
+      untilKind = parsedUntil.kind;
     } else if (key === "WKST") {
       const upper = val.toUpperCase();
       if (!(RRULE_WEEKDAY_CODES as readonly string[]).includes(upper)) {
@@ -344,43 +581,25 @@ function parseRawRRule(raw: string): {
     return { error: "invalid" };
   }
 
-  // Enforce >= 10-minute spacing on BYMINUTE (when count is unset or > 1).
-  if ((count === null || count > 1) && byMinute.length >= 2) {
-    for (let i = 1; i < byMinute.length; i += 1) {
-      if (byMinute[i]! - byMinute[i - 1]! < 10) {
-        return { error: "too_frequent" };
-      }
-    }
-    const wrapGap = 60 - byMinute[byMinute.length - 1]! + byMinute[0]!;
-    if (wrapGap < 10) {
-      const consecutiveHourly =
-        freq === "HOURLY" &&
-        interval === 1 &&
-        (byHour.length === 0 ||
-          byHour.some((h, idx) => idx > 0 && h === byHour[idx - 1]! + 1));
-      const consecutiveByHour =
-        byHour.length >= 2 &&
-        byHour.some((h, idx) => idx > 0 && h === byHour[idx - 1]! + 1);
-      if (consecutiveHourly || consecutiveByHour) {
-        return { error: "too_frequent" };
-      }
-    }
+  const candidate: RawParsedRRule = {
+    freq,
+    interval,
+    byDay,
+    byHour,
+    byMinute,
+    byMonthDay,
+    count,
+    untilRaw,
+    untilDate,
+    untilKind,
+    wkst,
+  };
+
+  if (violatesMinIntervalUtc(candidate)) {
+    return { error: "too_frequent" };
   }
 
-  return {
-    parsed: {
-      freq,
-      interval,
-      byDay,
-      byHour,
-      byMinute,
-      byMonthDay,
-      count,
-      untilRaw,
-      untilDate,
-      wkst,
-    },
-  };
+  return { parsed: candidate };
 }
 
 /**
@@ -437,24 +656,26 @@ export function buildRRuleFromVisual(state: RRuleVisualState): string {
     }
   }
 
-  if (state.freq === "HOURLY") {
-    const minute = Math.max(
-      0,
-      Math.min(59, Math.trunc(state.minuteOfHour) || 0),
-    );
-    parts.push(`BYMINUTE=${minute}`);
-  } else {
-    const [rawH, rawM] = state.time.split(":");
-    const hour = Math.max(
-      0,
-      Math.min(23, Number.parseInt(rawH ?? "9", 10) || 0),
-    );
-    const minute = Math.max(
-      0,
-      Math.min(59, Number.parseInt(rawM ?? "0", 10) || 0),
-    );
-    parts.push(`BYHOUR=${hour}`);
-    parts.push(`BYMINUTE=${minute}`);
+  if (state.hasExplicitTime) {
+    if (state.freq === "HOURLY") {
+      const minute = Math.max(
+        0,
+        Math.min(59, Math.trunc(state.minuteOfHour) || 0),
+      );
+      parts.push(`BYMINUTE=${minute}`);
+    } else {
+      const [rawH, rawM] = state.time.split(":");
+      const hour = Math.max(
+        0,
+        Math.min(23, Number.parseInt(rawH ?? "9", 10) || 0),
+      );
+      const minute = Math.max(
+        0,
+        Math.min(59, Number.parseInt(rawM ?? "0", 10) || 0),
+      );
+      parts.push(`BYHOUR=${hour}`);
+      parts.push(`BYMINUTE=${minute}`);
+    }
   }
 
   if (state.endMode === "count") {
@@ -465,8 +686,13 @@ export function buildRRuleFromVisual(state: RRuleVisualState): string {
     parts.push(`COUNT=${count}`);
   } else if (state.endMode === "until") {
     const cleanDate = state.untilDate.trim();
-    if (/^\d{4}-\d{2}-\d{2}$/u.test(cleanDate)) {
-      parts.push(`UNTIL=${cleanDate.replaceAll("-", "")}`);
+    if (isValidIsoCalendarDate(cleanDate)) {
+      const compact = cleanDate.replaceAll("-", "");
+      parts.push(
+        state.untilFormat === "utc_end_of_day"
+          ? `UNTIL=${compact}T235959Z`
+          : `UNTIL=${compact}`,
+      );
     }
   }
 
@@ -490,9 +716,18 @@ export function parseRRuleToVisual(raw: string): ParsedRRuleResult {
   const singleMinute = parsed.byMinute.length <= 1;
   const standardWkst = parsed.wkst === "MO";
   const simpleUntil =
-    !parsed.untilRaw ||
-    UNTIL_DATE_RE.test(parsed.untilRaw.toUpperCase()) ||
-    /^\d{8}T235959Z$/u.test(parsed.untilRaw.toUpperCase());
+    parsed.untilKind === null ||
+    parsed.untilKind === "date_only" ||
+    parsed.untilKind === "utc_end_of_day";
+  const untilFormat: RRuleUntilFormat =
+    parsed.untilKind === "utc_end_of_day" ? "utc_end_of_day" : "date_only";
+
+  const hasExplicitTime =
+    parsed.freq === "HOURLY"
+      ? parsed.byMinute.length === 1
+      : parsed.byHour.length === 1 && parsed.byMinute.length === 1;
+  const partialTimeOnly =
+    parsed.freq !== "HOURLY" && parsed.byHour.length !== parsed.byMinute.length;
 
   const hour = parsed.byHour[0] ?? 9;
   const minute = parsed.byMinute[0] ?? 0;
@@ -510,7 +745,11 @@ export function parseRRuleToVisual(raw: string): ParsedRRuleResult {
   }
 
   let losslesslyVisualizable =
-    singleHour && singleMinute && standardWkst && simpleUntil;
+    singleHour &&
+    singleMinute &&
+    standardWkst &&
+    simpleUntil &&
+    !partialTimeOnly;
   let weekdays: RRuleWeekdayCode[] = ["MO", "TU", "WE", "TH", "FR"];
   let monthlyMode: RRuleMonthlyMode = "day_of_month";
   let monthDay = 1;
@@ -584,11 +823,13 @@ export function parseRRuleToVisual(raw: string): ParsedRRuleResult {
       monthDay,
       nthOrdinal,
       nthWeekday,
+      hasExplicitTime,
       time,
       minuteOfHour: minute,
       endMode,
       count: parsed.count ?? 10,
       untilDate: parsed.untilDate ?? "",
+      untilFormat,
     },
     losslesslyVisualizable,
     normalized,
@@ -626,7 +867,7 @@ export function describeRRuleExpression(
 ): string | null {
   if (typeof expression !== "string" || !expression.trim()) return null;
   const { visual, losslesslyVisualizable } = parseRRuleToVisual(expression);
-  if (!losslesslyVisualizable) return null;
+  if (!losslesslyVisualizable || !visual.hasExplicitTime) return null;
 
   const [rawH, rawM] = visual.time.split(":");
   const timeText = formatClock(Number(rawH ?? 9), Number(rawM ?? 0));
@@ -713,10 +954,15 @@ export function describeRRuleExpression(
     });
   }
   if (visual.endMode === "until" && visual.untilDate) {
-    return t(pm.rruleSummaryWithUntil, {
-      base,
-      date: visual.untilDate,
-    });
+    return t(
+      visual.untilFormat === "utc_end_of_day"
+        ? pm.rruleSummaryWithUntilUtc
+        : pm.rruleSummaryWithUntil,
+      {
+        base,
+        date: visual.untilDate,
+      },
+    );
   }
   return base;
 }

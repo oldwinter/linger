@@ -1,7 +1,9 @@
 package cache
 
 import (
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -158,6 +160,88 @@ func TestRoutineMigrationRejectsConflictingSources(t *testing.T) {
 		rows := saved.Visible()
 		if err != nil || len(rows) != 1 || rows[0].ID != want {
 			t.Errorf("tenant=%s rows=%v err=%v", tenant, rows, err)
+		}
+	}
+}
+
+func TestSyncRoutinesSanitizesSensitiveCadenceBeforeSQLiteWrite(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "host.sqlite")
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	rawWebhookID := "wh_0123456789abcdef0123456789abcdef"
+	rawIngestPath := "/hooks/v1/wh_9999888877776666"
+	rawSecretToken := "whsec_supersecretvalue12345"
+	suggWebhook := rawWebhookID
+	origCadence := json.RawMessage(`{
+		"kind":"event_listener",
+		"timezone":"UTC",
+		"event_rules":[
+			{"source":"webhook","event":"call","webhook_id":"` + rawWebhookID + `","contains":"alert ` + rawSecretToken + ` ` + rawIngestPath + `","big_id":9007199254740993}
+		]
+	}`)
+	origPrevCadence := json.RawMessage(`{"kind":"once_wait","timezone":"UTC","wait_event_source":"webhook","wait_event_key":"` + rawWebhookID + `"}`)
+
+	rt := api.Routine{
+		ID:                          "rt_secret_cache",
+		RoomID:                      "room_1",
+		Name:                        "Deploy webhook listener",
+		Instruction:                 "Handle webhook",
+		Enabled:                     true,
+		Revision:                    2,
+		Cadence:                     origCadence,
+		EventUpgradePreviousCadence: origPrevCadence,
+		EventUpgradeSuggestion: &api.RoutineEventUpgradeSuggestion{
+			WaitEventSource: "webhook",
+			WaitEventKey:    rawWebhookID,
+			MatchedTarget:   rawIngestPath,
+			RecommendedEventRule: api.RoutineEventUpgradeRuleDescriptor{
+				Source:    "webhook",
+				Event:     "call",
+				WebhookID: &suggWebhook,
+			},
+		},
+	}
+
+	pages := RoutinePages{"room_1": {rt}}
+	if err := store.SyncRoutines(ctx, "ten_1", pages, pages.Visible()); err != nil {
+		t.Fatalf("SyncRoutines: %v", err)
+	}
+
+	// Caller's in-memory routine must NOT be mutated by deep-copy sanitization.
+	if !strings.Contains(string(rt.Cadence), rawWebhookID) {
+		t.Fatalf("expected caller Cadence preserved untouched, got %s", string(rt.Cadence))
+	}
+
+	// Verify BOTH SQLite tables (`routine_pages` and `routines`) contain ZERO raw wh_ IDs or secrets.
+	for _, tableQuery := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "routine_pages", sql: `SELECT payload_json FROM routine_pages`},
+		{name: "routines", sql: `SELECT payload_json FROM routines`},
+	} {
+		rows, err := store.db.Query(ctx, tableQuery.sql)
+		if err != nil {
+			t.Fatalf("query %s: %v", tableQuery.name, err)
+		}
+		if len(rows.Values) == 0 {
+			t.Fatalf("expected persisted rows in %s", tableQuery.name)
+		}
+		for _, row := range rows.Values {
+			payload := row[0].(string)
+			for _, forbidden := range []string{rawWebhookID, "wh_0123456789", rawIngestPath, rawSecretToken} {
+				if strings.Contains(payload, forbidden) {
+					t.Fatalf("table %s persisted forbidden secret %q in %s", tableQuery.name, forbidden, payload)
+				}
+			}
+			if !strings.Contains(payload, `"big_id":9007199254740993`) {
+				t.Fatalf("table %s lost 64-bit int precision in %s", tableQuery.name, payload)
+			}
 		}
 	}
 }

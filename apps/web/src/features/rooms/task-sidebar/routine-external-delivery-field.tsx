@@ -1,5 +1,6 @@
 import { Alert02Icon, Shield01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -63,9 +64,35 @@ export function RoutineExternalDeliveryField({
   const isExternalMode = isExternalChannel || isLinearIssue;
   const externalDisabled = runsInMode === "new_thread" || !effectiveHasMention;
 
+  const requestEpochRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestEpochRef.current += 1;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, [airgap.enabled, isExternalChannel, mentionActorId, tenantId]);
+
   const boundChannelsQuery = useQuery({
     enabled: isExternalChannel && typeof client.api?.GET === "function",
-    queryFn: async (): Promise<BoundChannelOption[]> => {
+    queryFn: async ({ signal }): Promise<BoundChannelOption[]> => {
+      const epoch = ++requestEpochRef.current;
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const forwardAbort = () => controller.abort();
+      if (signal.aborted) {
+        controller.abort();
+      } else {
+        signal.addEventListener("abort", forwardAbort, { once: true });
+      }
+      const isStale = () =>
+        controller.signal.aborted ||
+        signal.aborted ||
+        epoch !== requestEpochRef.current;
+
       const options: BoundChannelOption[] = [];
       const seen = new Set<string>();
       const pushOption = (target: string, label: string) => {
@@ -75,89 +102,119 @@ export function RoutineExternalDeliveryField({
       };
 
       try {
-        const imResp = await teamHubData(client.api.GET("/v0/channels"));
-        for (const binding of imResp?.bindings ?? []) {
-          if (!binding?.id || !binding.enabled) continue;
-          const providerLabel =
-            binding.provider === "telegram" ? "Telegram" : "WeChat";
-          const friendly =
-            binding.display_label ||
-            binding.remote_display_name ||
-            binding.bot_username ||
-            binding.id;
-          pushOption(`channel:${binding.id}`, `${providerLabel} · ${friendly}`);
-        }
-      } catch {
-        // Optional channel list unavailable in current environment.
-      }
-
-      if (tenantId && mentionActorId.trim()) {
         try {
-          const threads = await teamHubData(
-            client.api.GET(
-              "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
-              {
-                params: {
-                  path: {
-                    tenantId,
-                    agentId: mentionActorId.trim(),
+          const imResp = await teamHubData(
+            client.api.GET("/v0/channels", { signal: controller.signal }),
+          );
+          if (isStale()) return [];
+          for (const binding of imResp?.bindings ?? []) {
+            if (!binding?.id || !binding.enabled) continue;
+            const providerLabel =
+              binding.provider === "telegram" ? "Telegram" : "WeChat";
+            const friendly =
+              binding.display_label ||
+              binding.remote_display_name ||
+              binding.bot_username ||
+              binding.id;
+            pushOption(
+              `channel:${binding.id}`,
+              `${providerLabel} · ${friendly}`,
+            );
+          }
+        } catch {
+          if (isStale()) return [];
+          // Optional channel list unavailable in current environment.
+        }
+
+        if (tenantId && mentionActorId.trim() && !isStale()) {
+          try {
+            const threads = await teamHubData(
+              client.api.GET(
+                "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
+                {
+                  params: {
+                    path: {
+                      tenantId,
+                      agentId: mentionActorId.trim(),
+                    },
+                    query: { limit: 50 },
                   },
-                  query: { limit: 50 },
+                  signal: controller.signal,
                 },
-              },
-            ),
-          );
-          for (const link of threads?.items ?? []) {
-            if (
-              !link ||
-              link.provider !== "slack" ||
-              !link.binding_id ||
-              !link.channel_id
-            ) {
-              continue;
+              ),
+            );
+            if (isStale()) return [];
+            for (const link of threads?.items ?? []) {
+              if (
+                !link ||
+                link.provider !== "slack" ||
+                !link.binding_id ||
+                !link.channel_id
+              ) {
+                continue;
+              }
+              const target = `channel:${link.binding_id}:${link.channel_id}`;
+              const label = `Slack · ${link.channel_id}`;
+              pushOption(target, label);
             }
-            const target = `channel:${link.binding_id}:${link.channel_id}`;
-            const label = `Slack · ${link.channel_id}`;
-            pushOption(target, label);
+          } catch {
+            if (isStale()) return [];
+            // Agent external threads optional.
           }
-        } catch {
-          // Agent external threads optional.
         }
-      }
 
-      if (typeof client.listExternalConnections === "function") {
-        try {
-          const connList = await client.listExternalConnections();
-          const activeSlack = (connList?.connections ?? []).filter(
-            (conn) => conn.provider === "slack" && conn.status === "active",
-          );
-          if (
-            activeSlack.length === 1 &&
-            typeof client.listSlackConversations === "function"
-          ) {
-            const conn = activeSlack[0]!;
-            const convs = await client.listSlackConversations(conn.id, {
-              limit: 30,
+        // Pure-local flight mode MUST skip live Slack conversations requests.
+        if (
+          !airgap.enabled &&
+          !isStale() &&
+          typeof client.listExternalConnections === "function"
+        ) {
+          try {
+            const connList = await client.listExternalConnections({
+              signal: controller.signal,
             });
-            for (const conv of convs?.conversations ?? []) {
-              if (!conv?.id) continue;
-              const name = conv.name
-                ? `#${conv.name.replace(/^#/u, "")}`
-                : conv.id;
-              pushOption(`channel:${conn.id}:${conv.id}`, `Slack · ${name}`);
+            if (isStale()) return [];
+            const activeSlack = (connList?.connections ?? []).filter(
+              (conn) => conn.provider === "slack" && conn.status === "active",
+            );
+            if (
+              activeSlack.length === 1 &&
+              typeof client.listSlackConversations === "function"
+            ) {
+              const conn = activeSlack[0]!;
+              const convs = await client.listSlackConversations(
+                conn.id,
+                { limit: 30 },
+                { signal: controller.signal },
+              );
+              if (isStale()) return [];
+              for (const conv of convs?.conversations ?? []) {
+                if (!conv?.id) continue;
+                const name = conv.name
+                  ? `#${conv.name.replace(/^#/u, "")}`
+                  : conv.id;
+                pushOption(`channel:${conn.id}:${conv.id}`, `Slack · ${name}`);
+              }
             }
+          } catch {
+            if (isStale()) return [];
+            // Slack conversations optional.
           }
-        } catch {
-          // Slack conversations optional.
+        }
+
+        return isStale() ? [] : options;
+      } finally {
+        signal.removeEventListener("abort", forwardAbort);
+        if (activeAbortRef.current === controller) {
+          activeAbortRef.current = null;
         }
       }
-
-      return options;
     },
     queryKey: [
       "teamhub",
       tenantId ?? "",
       mentionActorId,
+      airgap.enabled ? "airgap" : "online",
       "routine-bound-external-channels",
     ],
     retry: false,

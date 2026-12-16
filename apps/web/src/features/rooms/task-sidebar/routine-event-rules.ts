@@ -194,33 +194,78 @@ export function isSourceConnected(
   );
 }
 
+const REDACTED_SENTINEL_RE = /\[redacted\]/iu;
+
+function containsRedactedSentinel(value: unknown): boolean {
+  if (typeof value === "string") {
+    return REDACTED_SENTINEL_RE.test(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsRedactedSentinel);
+  }
+  if (value && typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).some(
+      containsRedactedSentinel,
+    );
+  }
+  return false;
+}
+
 /**
- * Returns true if any rule contains the TeamHub `[redacted]` sentinel,
- * indicating the viewer does not have permission to re-submit those rules.
+ * Returns true if any rule contains the TeamHub `[redacted]` / `[REDACTED]`
+ * sentinel (case-insensitive) in any known or extra field, indicating the
+ * viewer does not have permission to re-submit those rules.
  */
 export function hasRedactedEventRules(
   rules: readonly TeamHubRoutineEventRule[] | null | undefined,
 ): boolean {
   if (!Array.isArray(rules)) return false;
-  const containsSentinel = (value: unknown): boolean =>
-    typeof value === "string" && value.includes("[redacted]");
   for (const rule of rules) {
     if (!rule || typeof rule !== "object") continue;
-    if (
-      containsSentinel(rule.webhook_id) ||
-      containsSentinel(rule.subject) ||
-      containsSentinel(rule.contains) ||
-      containsSentinel(rule.label) ||
-      containsSentinel(rule.project) ||
-      containsSentinel(rule.on)
-    ) {
+    if (containsRedactedSentinel(rule)) {
       return true;
     }
-    for (const list of [rule.in, rule.from, rule.except]) {
-      if (Array.isArray(list) && list.some(containsSentinel)) {
-        return true;
-      }
-    }
+  }
+  return false;
+}
+
+const GITHUB_REPO_SEGMENT_RE = /^[a-z0-9](?:[a-z0-9._-]{0,99})$/iu;
+
+/**
+ * Reports whether `raw` matches TeamHub's strict GitHub `owner/repo` scope
+ * accepted by `normalizeRuleScopeList` and `splitGitHubRepoScope`.
+ */
+export function isValidGitHubRepoScope(raw: string): boolean {
+  const cleaned = raw.trim().toLowerCase();
+  const slashIdx = cleaned.indexOf("/");
+  if (slashIdx <= 0 || slashIdx === cleaned.length - 1) return false;
+  const owner = cleaned.slice(0, slashIdx);
+  const repo = cleaned.slice(slashIdx + 1);
+  if (repo.includes("/")) return false;
+  if (
+    !GITHUB_REPO_SEGMENT_RE.test(owner) ||
+    !GITHUB_REPO_SEGMENT_RE.test(repo)
+  ) {
+    return false;
+  }
+  return !SENSITIVE_RULE_VALUE_RE.test(cleaned);
+}
+
+/**
+ * Reports whether a GitHub event_listener rule carries a concrete `owner/repo`
+ * scope (`in` or `subject=owner/repo#...`) eligible for automatic OAuth webhook
+ * provisioning in TeamHub (`oauth_provision.go:extractProvisionTargetsFromCadence`).
+ */
+export function hasGitHubAutoProvisionScope(
+  rule: TeamHubRoutineEventRule,
+): boolean {
+  if (rule.source !== "github") return false;
+  if (Array.isArray(rule.in) && rule.in.some(isValidGitHubRepoScope)) {
+    return true;
+  }
+  if (typeof rule.subject === "string" && rule.subject.includes("#")) {
+    const repoPart = rule.subject.slice(0, rule.subject.indexOf("#"));
+    return isValidGitHubRepoScope(repoPart);
   }
   return false;
 }
@@ -252,6 +297,9 @@ export function parseEventRuleFilterList(
 /**
  * Switches a rule's source or event while pruning filters that TeamHub rejects
  * for the new source/event and preserving all compatible & unknown fields.
+ * Cross-source transitions clear source-specific scopes (`in`, `subject`,
+ * `label`, `project`, `webhook_id`, `on`) so Slack channels never leak into
+ * GitHub `owner/repo` scopes or vice versa.
  */
 export function transitionEventRule(
   current: TeamHubRoutineEventRule,
@@ -259,9 +307,10 @@ export function transitionEventRule(
   nextEvent?: string,
 ): TeamHubRoutineEventRule {
   const spec = getEventSourceSpec(nextSource);
+  const sourceChanged = current.source !== nextSource;
   const resolvedEvent =
     nextEvent ??
-    (current.source === nextSource && current.event
+    (!sourceChanged && current.event
       ? current.event
       : (spec?.events[0]?.event ?? "message"));
 
@@ -271,7 +320,16 @@ export function transitionEventRule(
     event: resolvedEvent,
   };
 
-  if (!spec?.supportsIn) delete next.in;
+  if (sourceChanged || !spec?.supportsIn) {
+    delete next.in;
+  }
+  if (sourceChanged) {
+    delete next.subject;
+    delete next.label;
+    delete next.project;
+    delete next.webhook_id;
+    delete next.on;
+  }
   if (!spec?.supportsFromExcept) {
     delete next.from;
     delete next.except;
@@ -372,12 +430,22 @@ export function validateEventRulesClient(
         return t(pm.eventListenerValidationInvalid);
       }
     }
+    if (
+      rule.source === "github" &&
+      Array.isArray(rule.in) &&
+      rule.in.some(
+        (entry: unknown) =>
+          typeof entry !== "string" || !isValidGitHubRepoScope(entry),
+      )
+    ) {
+      return t(pm.eventListenerValidationInvalid);
+    }
   }
   return null;
 }
 
 export const SENSITIVE_RULE_VALUE_RE =
-  /\/hooks\/v1\/[^\s"'`]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}/iu;
+  /\/(?:hooks\/v1|webhooks|ingest)\/[^\s"'`]+|hooks\.slack\.com\/[^\s"'`]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}|-----begin [a-z0-9 -]*private key/iu;
 
 const EXTERNAL_TARGET_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const LINEAR_ISSUE_KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,15}-[1-9]\d*$/u;
@@ -394,6 +462,27 @@ const EXTERNAL_SECRET_PREFIX_RE = new RegExp(
   `^(?:${EXTERNAL_SECRET_PREFIXES.join("|")})`,
   "iu",
 );
+
+/**
+ * Guards user-supplied webhook endpoint display names before caching or
+ * rendering them in pickers. Secret-shaped or ingest-path-shaped names return
+ * `null` so callers render a safe localized fallback instead of echoing raw
+ * credentials or webhook paths.
+ */
+export function sanitizeWebhookDisplayName(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0\p{Cc}]/u.test(trimmed)) return null;
+  if (
+    SENSITIVE_RULE_VALUE_RE.test(trimmed) ||
+    EXTERNAL_SECRET_PREFIX_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
 
 function isSafeExternalToken(token: string): boolean {
   return (

@@ -21,9 +21,11 @@ import {
   buildRRuleFromVisual,
   describeRRuleExpression,
   detectRRulePreset,
+  isValidIsoCalendarDate,
   parseRRuleToVisual,
   RRULE_PRESET_EXPRESSIONS,
   RRULE_WEEKDAY_CODES,
+  type RRuleEndMode,
   type RRuleNthOrdinal,
   type RRulePresetId,
   type RRuleVisualFreq,
@@ -84,6 +86,7 @@ export interface RoutineRRuleEditorProps {
   readonly expression: string;
   readonly isUntouchedExisting: boolean;
   readonly onChange: (nextExpression: string) => void;
+  readonly onDraftErrorChange?: (error: string | null) => void;
 }
 
 export function RoutineRRuleEditor({
@@ -91,18 +94,38 @@ export function RoutineRRuleEditor({
   expression,
   isUntouchedExisting,
   onChange,
+  onDraftErrorChange,
 }: RoutineRRuleEditorProps) {
   const t = useT();
   const parsed = parseRRuleToVisual(expression);
   const { losslesslyVisualizable, visual } = parsed;
   const activePreset = detectRRulePreset(expression);
   const [rawOpen, setRawOpen] = useState(() => !losslesslyVisualizable);
+  // Buffers an empty or incomplete UNTIL date input so editing/clearing the
+  // date field never drops UNTIL or flips the selector back to "Never".
+  const [bufferedUntil, setBufferedUntil] = useState<string | null>(null);
 
-  const validationError = isUntouchedExisting
+  const effectiveEndMode: RRuleEndMode =
+    bufferedUntil !== null ? "until" : visual.endMode;
+  const effectiveUntilValue =
+    bufferedUntil !== null ? bufferedUntil : visual.untilDate;
+  const untilDraftError =
+    bufferedUntil !== null ? t(pm.rruleUntilDateInvalid) : null;
+
+  const validationError =
+    untilDraftError ??
+    (isUntouchedExisting ? null : validateRRuleClient(expression, t));
+  const preview = untilDraftError
     ? null
-    : validateRRuleClient(expression, t);
-  const preview = describeRRuleExpression(expression, t);
+    : describeRRuleExpression(expression, t);
   const effectiveRawOpen = rawOpen || !losslesslyVisualizable;
+
+  function clearBufferedUntil() {
+    if (bufferedUntil !== null) {
+      setBufferedUntil(null);
+      onDraftErrorChange?.(null);
+    }
+  }
 
   function applyVisualPatch(patch: Partial<RRuleVisualState>) {
     if (disabled) return;
@@ -112,6 +135,7 @@ export function RoutineRRuleEditor({
 
   function applyPreset(preset: RRulePresetId) {
     if (disabled) return;
+    clearBufferedUntil();
     if (preset === "custom") {
       if (!losslesslyVisualizable) {
         setRawOpen(true);
@@ -357,8 +381,26 @@ export function RoutineRRuleEditor({
             </div>
           ) : null}
 
-          {/* Time or minute of hour */}
-          {visual.freq === "HOURLY" ? (
+          {/* Time or minute of hour (never fabricates BYHOUR/BYMINUTE when omitted) */}
+          {!visual.hasExplicitTime ? (
+            <div
+              className="flex flex-wrap items-center gap-2 text-xs"
+              data-testid="rrule-default-time-row"
+            >
+              <span className="text-muted-foreground">
+                {t(pm.rruleTimeDefaultLabel)}
+              </span>
+              <button
+                className="select-pill"
+                data-testid="rrule-set-explicit-time"
+                disabled={disabled}
+                onClick={() => applyVisualPatch({ hasExplicitTime: true })}
+                type="button"
+              >
+                {t(pm.rruleTimeSetAction)}
+              </button>
+            </div>
+          ) : visual.freq === "HOURLY" ? (
             <label className="flex items-center gap-2 text-xs">
               <span className="font-medium text-foreground">
                 {t(pm.rruleMinuteOfHourLabel)}
@@ -372,7 +414,10 @@ export function RoutineRRuleEditor({
                 onChange={(event) => {
                   const min = Number.parseInt(event.target.value, 10);
                   if (Number.isFinite(min) && min >= 0 && min <= 59) {
-                    applyVisualPatch({ minuteOfHour: min });
+                    applyVisualPatch({
+                      hasExplicitTime: true,
+                      minuteOfHour: min,
+                    });
                   }
                 }}
                 type="number"
@@ -382,7 +427,9 @@ export function RoutineRRuleEditor({
           ) : (
             <div className="w-32 [&>div]:mt-0">
               <RoutineTimeField
-                onChange={(time) => applyVisualPatch({ time })}
+                onChange={(time) =>
+                  applyVisualPatch({ hasExplicitTime: true, time })
+                }
                 value={visual.time}
               />
             </div>
@@ -402,22 +449,30 @@ export function RoutineRRuleEditor({
                 ] as const
               ).map(([endMode, label]) => (
                 <button
-                  aria-pressed={visual.endMode === endMode}
+                  aria-pressed={effectiveEndMode === endMode}
                   className="select-pill"
+                  data-testid={`rrule-end-${endMode}`}
                   disabled={disabled}
                   key={endMode}
                   onClick={() => {
-                    const defaultUntil =
-                      visual.untilDate ||
-                      new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-                        .toISOString()
-                        .slice(0, 10);
-                    applyVisualPatch({
-                      endMode,
-                      ...(endMode === "until"
-                        ? { untilDate: defaultUntil }
-                        : {}),
-                    });
+                    clearBufferedUntil();
+                    if (endMode === "until") {
+                      const defaultUntil =
+                        visual.untilDate ||
+                        new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+                          .toISOString()
+                          .slice(0, 10);
+                      applyVisualPatch({
+                        endMode: "until",
+                        untilDate: defaultUntil,
+                        untilFormat:
+                          visual.endMode === "until"
+                            ? visual.untilFormat
+                            : "date_only",
+                      });
+                      return;
+                    }
+                    applyVisualPatch({ endMode });
                   }}
                   type="button"
                 >
@@ -426,7 +481,7 @@ export function RoutineRRuleEditor({
               ))}
             </div>
 
-            {visual.endMode === "count" ? (
+            {effectiveEndMode === "count" ? (
               <label className="flex items-center gap-2 text-xs">
                 <span className="text-muted-foreground">
                   {t(pm.rruleCountLabel)}
@@ -447,20 +502,33 @@ export function RoutineRRuleEditor({
                   value={visual.count}
                 />
               </label>
-            ) : visual.endMode === "until" ? (
+            ) : effectiveEndMode === "until" ? (
               <label className="flex items-center gap-2 text-xs">
                 <span className="text-muted-foreground">
                   {t(pm.rruleUntilDateLabel)}
                 </span>
                 <input
+                  aria-invalid={untilDraftError ? true : undefined}
                   aria-label={t(pm.rruleUntilDateLabel)}
-                  className="ui-field-control h-8 w-44 text-xs text-foreground"
+                  className={cn(
+                    "ui-field-control h-8 w-44 text-xs text-foreground",
+                    untilDraftError && "border-destructive",
+                  )}
+                  data-testid="rrule-until-input"
                   disabled={disabled}
-                  onChange={(event) =>
-                    applyVisualPatch({ untilDate: event.target.value })
-                  }
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    if (isValidIsoCalendarDate(raw)) {
+                      setBufferedUntil(null);
+                      onDraftErrorChange?.(null);
+                      applyVisualPatch({ endMode: "until", untilDate: raw });
+                    } else {
+                      setBufferedUntil(raw);
+                      onDraftErrorChange?.(t(pm.rruleUntilDateInvalid));
+                    }
+                  }}
                   type="date"
-                  value={visual.untilDate}
+                  value={effectiveUntilValue}
                 />
               </label>
             ) : null}
@@ -519,7 +587,10 @@ export function RoutineRRuleEditor({
               data-testid="rrule-raw-input"
               disabled={disabled}
               maxLength={512}
-              onChange={(event) => onChange(event.target.value)}
+              onChange={(event) => {
+                clearBufferedUntil();
+                onChange(event.target.value);
+              }}
               placeholder={t(pm.rruleRawPlaceholder)}
               type="text"
               value={expression}

@@ -144,7 +144,7 @@ describe("RoomNoticeRow", () => {
     expect(row).toHaveTextContent(zhCN.starterAgent.newAgentName);
   });
 
-  it("keeps the changes of an identity update folded until asked", async () => {
+  it("keeps the changes of an identity update folded until asked", () => {
     const onOpenProfile = vi.fn();
     const row = renderNotice(
       notice(nova, {
@@ -173,9 +173,7 @@ describe("RoomNoticeRow", () => {
     expect(
       screen.getByRole("button", { name: "Hide changes" }),
     ).toHaveAttribute("aria-expanded", "true");
-    expect((await screen.findByText("Release & QA Reviewer")).tagName).toBe(
-      "INS",
-    );
+    expect(screen.getByText("Release & QA Reviewer").tagName).toBe("INS");
     expect(screen.getByText("Instructions updated")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "View in Agent Info" }));
     expect(onOpenProfile).toHaveBeenCalledWith(reviewer.id);

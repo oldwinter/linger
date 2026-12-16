@@ -1,6 +1,7 @@
 package corebridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,7 +17,22 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
-var routineModelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
+var (
+	routineModelOverridePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
+	webhookSensitiveNamePattern  = regexp.MustCompile(`(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'` + "`" + `]+|hooks\.slack\.com/[^\s"'` + "`" + `]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}|-----begin [a-z0-9 -]*private key)`)
+	webhookSensitivePrefixRegexp = regexp.MustCompile(`(?i)^(?:xox[baprs]-|sk_[a-z0-9]+_|gh[pousr]_|lin_api_|whsec_|hooks\.slack\.com|bearer_)`)
+)
+
+func sanitizeWebhookDisplayName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return ""
+	}
+	if webhookSensitiveNamePattern.MatchString(trimmed) || webhookSensitivePrefixRegexp.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
 
 // --- Routines ---
 
@@ -66,6 +82,107 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 		snap = r.store.Snapshot()
 	}
 	return WorkRoutineListResultDTO{Items: nonNilSlice(filterGlobalRoutinesForActiveHelpers(snap, snap.Routines))}, "", nil
+}
+
+// handleWorkRoutineGet performs a fresh live owner fetch for one routine before
+// editing, bypassing sanitized SQLite caches so raw owner webhook IDs are never
+// persisted to disk yet remain editable while online.
+func (r *Runtime) handleWorkRoutineGet(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoutineID string `json:"routine_id"`
+		RoomID    string `json:"room_id,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	routineID, err := validateSafePathID("routine_id", p.RoutineID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	roomID := strings.TrimSpace(p.RoomID)
+	if roomID != "" {
+		roomID, err = validateSafePathID("room_id", roomID)
+		if err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+	}
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		for _, rt := range demo.routines {
+			if rt.ID == routineID {
+				return map[string]any{"routine": rt, "demo": true}, "", nil
+			}
+		}
+		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
+	}
+
+	snap := r.store.Snapshot()
+	client := r.store.Client()
+	if client == nil || !snap.Online {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: online connection required to edit automation rules")
+	}
+	if roomID == "" {
+		for _, rt := range snap.Routines {
+			if rt.ID == routineID && strings.TrimSpace(rt.RoomID) != "" {
+				roomID = strings.TrimSpace(rt.RoomID)
+				break
+			}
+		}
+	}
+	if roomID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: room_id is required to fetch routine for edit")
+	}
+	fresh, found, err := r.store.FetchRoutineForEdit(ctx, client, roomID, routineID)
+	if err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	if !found {
+		return nil, "NOT_FOUND", fmt.Errorf("corebridge: routine %q not found", routineID)
+	}
+	return map[string]any{"routine": fresh}, "", nil
+}
+
+// handleWorkRoutineWebhooks fetches owned inbound webhooks live (never cached in
+// SQLite) and applies the sensitive display-name guard before returning items to
+// mobile UI pickers.
+func (r *Runtime) handleWorkRoutineWebhooks(ctx context.Context, _ json.RawMessage) (any, string, error) {
+	if r.hasDemo() {
+		return map[string]any{
+			"items": []api.WebhookEndpointSummary{
+				{ID: "wh_demo_deploy_0001", Name: "Deploy Hook", Adapter: "generic", Enabled: true},
+			},
+			"demo": true,
+		}, "", nil
+	}
+	snap := r.store.Snapshot()
+	client := r.store.Client()
+	if client == nil || !snap.Online {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+	tenantID := strings.TrimSpace(snap.TenantID)
+	if tenantID == "" {
+		return map[string]any{"items": []api.WebhookEndpointSummary{}}, "", nil
+	}
+	items, err := client.ListTenantWebhooks(ctx, tenantID, 100)
+	if err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	sanitized := make([]api.WebhookEndpointSummary, 0, len(items))
+	for _, item := range items {
+		sanitized = append(sanitized, api.WebhookEndpointSummary{
+			ID:      item.ID,
+			Name:    sanitizeWebhookDisplayName(item.Name),
+			Adapter: item.Adapter,
+			Enabled: item.Enabled,
+		})
+	}
+	return map[string]any{"items": sanitized}, "", nil
 }
 
 func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {
@@ -621,7 +738,6 @@ func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error)
 		cad.Timezone = "UTC"
 	}
 	cad.RRule = trimOptionalStringPtr(cad.RRule)
-	cad.RRuleDtstart = trimOptionalStringPtr(cad.RRuleDtstart)
 	if cad.Kind == "rrule" && cad.RRule == nil {
 		return api.RoutineCadence{}, errors.New("corebridge: cadence.rrule is required when kind=rrule")
 	}
@@ -655,8 +771,10 @@ func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error)
 }
 
 func normalizeRoutineEventRuleRaw(raw json.RawMessage) (json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var fields map[string]any
-	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
+	if err := dec.Decode(&fields); err != nil || len(fields) == 0 {
 		return nil, errors.New("must be a JSON object")
 	}
 	src, _ := fields["source"].(string)

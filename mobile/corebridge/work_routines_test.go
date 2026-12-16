@@ -407,3 +407,144 @@ func TestWorkRoutineP2EventListenerRRuleExternalDeliveryAndFoldedRuns(t *testing
 		t.Fatalf("expected P2 folded run fields through bridge, got %+v", runsOut.Items)
 	}
 }
+
+func TestWorkRoutineP03CacheSanitizationFreshEditFetchP21Int64AndWebhooks(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	roomID := srv.Rooms[0].ID
+	rawWebhookID := "wh_0123456789abcdef0123456789abcdef"
+
+	// 1. P2-1: 64-bit integer precision preserved verbatim through normalizeRoutineEventRuleRaw & work.routine.create.
+	//    P0-3: raw wh_ ID is returned in-memory on create/fresh-get, NEVER persisted in SQLite routine_pages or routines.
+	createdWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":     roomID,
+		"name":        "Webhook listener with int64",
+		"instruction": "Handle deploy webhook",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{
+					"source":     "webhook",
+					"event":      "call",
+					"webhook_id": rawWebhookID,
+					"cursor_id":  json.Number("9007199254740993"),
+				},
+			},
+		},
+	})
+	if !strings.Contains(string(createdWrap.Routine.Cadence), `"cursor_id":9007199254740993`) {
+		t.Fatalf("expected exact 64-bit integer 9007199254740993 preserved, got %s", string(createdWrap.Routine.Cadence))
+	}
+
+	// Verify SQLite cache (both routine_pages and routines) contains ZERO raw wh_ IDs.
+	cs := rt.store.Cache()
+	if cs == nil {
+		t.Fatal("expected SQLite cache store")
+	}
+	cachedPages, err := cs.RoutinePages(t.Context(), srv.TenantID)
+	if err != nil {
+		t.Fatalf("RoutinePages: %v", err)
+	}
+	pagesBytes, _ := json.Marshal(cachedPages)
+	if strings.Contains(string(pagesBytes), rawWebhookID) {
+		t.Fatalf("routine_pages persisted raw webhook ID: %s", string(pagesBytes))
+	}
+	cachedList, err := cs.ListRoutines(t.Context())
+	if err != nil {
+		t.Fatalf("ListRoutines: %v", err)
+	}
+	listBytes, _ := json.Marshal(cachedList)
+	if strings.Contains(string(listBytes), rawWebhookID) {
+		t.Fatalf("routines table persisted raw webhook ID: %s", string(listBytes))
+	}
+
+	// Cached work.routine.list also does not expose raw wh_ ID.
+	listed := dispatchWorkTestAction[WorkRoutineListResultDTO](t, rt, "work.routine.list", nil)
+	listedBytes, _ := json.Marshal(listed)
+	if strings.Contains(string(listedBytes), rawWebhookID) {
+		t.Fatalf("cached work.routine.list exposed raw webhook ID: %s", string(listedBytes))
+	}
+
+	// P0-3: Opening edit performs a live fresh owner fetch via work.routine.get (NOT from SQLite).
+	var liveRoomFetches atomic.Int32
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/"+roomID+"/routines" {
+			liveRoomFetches.Add(1)
+			return false
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+srv.TenantID+"/webhooks" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.WebhookEndpointList{
+				Items: []api.WebhookEndpointSummary{
+					{ID: rawWebhookID, Name: "Deploy Hook", Adapter: "generic", Enabled: true},
+					{ID: "wh_secret_name_2", Name: "wh_9876543210fedcba", Adapter: "generic", Enabled: true},
+					{ID: "wh_path_name_3", Name: "/webhooks/prod-secret", Adapter: "generic", Enabled: true},
+				},
+			})
+			return true
+		}
+		return false
+	})
+	defer srv.SetBeforeServe(nil)
+
+	freshWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.get", map[string]any{
+		"routine_id": createdWrap.Routine.ID,
+		"room_id":    roomID,
+	})
+	if liveRoomFetches.Load() != 1 {
+		t.Fatalf("expected work.routine.get to execute 1 live owner fetch, got %d", liveRoomFetches.Load())
+	}
+	if !strings.Contains(string(freshWrap.Routine.Cadence), rawWebhookID) {
+		t.Fatalf("expected fresh owner fetch to return editable webhook_id, got %s", string(freshWrap.Routine.Cadence))
+	}
+
+	// Re-verify SQLite STILL has zero raw wh_ IDs even after fresh edit fetch.
+	cachedListAfter, _ := cs.ListRoutines(t.Context())
+	listAfterBytes, _ := json.Marshal(cachedListAfter)
+	if strings.Contains(string(listAfterBytes), rawWebhookID) {
+		t.Fatalf("routines table leaked raw webhook ID after work.routine.get: %s", string(listAfterBytes))
+	}
+
+	// P0-4 & P1-10: work.routine.webhooks sanitizes secret-shaped and ingest-path-shaped names.
+	whRes := dispatchWorkTestAction[struct {
+		Items []api.WebhookEndpointSummary `json:"items"`
+	}](t, rt, "work.routine.webhooks", nil)
+	if len(whRes.Items) != 3 {
+		t.Fatalf("expected 3 webhook options, got %+v", whRes.Items)
+	}
+	if whRes.Items[0].Name != "Deploy Hook" {
+		t.Fatalf("expected safe webhook name preserved, got %q", whRes.Items[0].Name)
+	}
+	if whRes.Items[1].Name != "" || whRes.Items[2].Name != "" {
+		t.Fatalf("expected secret/path webhook names masked to empty string, got %+v", whRes.Items)
+	}
+
+	// P2-2: Public RRULE write path never emits non-OpenAPI rrule_dtstart.
+	cadBytes, err := json.Marshal(api.RoutineCadence{
+		Kind:     "rrule",
+		Timezone: "UTC",
+		RRule:    strPtrTest("FREQ=DAILY;BYHOUR=9;BYMINUTE=0"),
+	})
+	if err != nil {
+		t.Fatalf("marshal cadence: %v", err)
+	}
+	if strings.Contains(string(cadBytes), "rrule_dtstart") {
+		t.Fatalf("public RoutineCadence emitted non-OpenAPI rrule_dtstart: %s", string(cadBytes))
+	}
+
+	// P0-3: Offline work.routine.get MUST fail closed instead of returning sanitized cache as editable rules.
+	rt.store.SetOnline(false)
+	offlineCode, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.get", map[string]any{
+		"routine_id": createdWrap.Routine.ID,
+		"room_id":    roomID,
+	})
+	if offlineCode != "NOT_CONNECTED" {
+		t.Fatalf("expected offline work.routine.get to fail with NOT_CONNECTED, got %q", offlineCode)
+	}
+}
+
+func strPtrTest(s string) *string { return &s }

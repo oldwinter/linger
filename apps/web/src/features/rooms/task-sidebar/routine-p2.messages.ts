@@ -77,7 +77,8 @@ export const routineP2Messages = defineMessages("routineP2", {
   eventCalendarCancelled: "Event cancelled",
   // Event rule filter labels (novice-friendly, no dev/DB jargon)
   filterSlackReactionMine: "Only reactions on my messages",
-  filterGithubOwnPrs: "Include my own PRs",
+  filterGithubOwnPrs:
+    "Only my own PRs (allowlist; excludes others unless also listed in From)",
   filterScopeGithub: "Repositories",
   filterScopeGithubPlaceholder: "e.g. org/repo (comma-separated)",
   filterScopeSlack: "Channels",
@@ -102,6 +103,7 @@ export const routineP2Messages = defineMessages("routineP2", {
   filterWebhookLabel: "Webhook source",
   filterWebhookAny: "Any owned webhook",
   filterWebhookConfigured: "Configured webhook (kept)",
+  filterWebhookHiddenName: "Hidden-name webhook #{index}",
   filterWebhookManageHint:
     "Manage webhook endpoints in Apps without exposing signing secrets.",
   eventListenerRedactedLockedHint:
@@ -115,6 +117,8 @@ export const routineP2Messages = defineMessages("routineP2", {
   // OAuth automatic webhook provisioning status
   webhookProvisionAutoReady:
     "Automatic webhook setup is ready for {providers}. LingerX will configure it when you save.",
+  webhookProvisionGithubScopeRequired:
+    "Add a GitHub repository (owner/repo) in More filters for automatic webhook setup, or configure a webhook manually.",
   webhookProvisionManualHint:
     "{providers} is not connected yet. Connect it in Apps or configure a manual webhook.",
   webhookProvisionAirgapHint:
@@ -124,8 +128,10 @@ export const routineP2Messages = defineMessages("routineP2", {
   webhookProvisionStatusManualRequired: "Manual setup needed",
   webhookProvisionStatusAirgapBlocked: "Paused in flight mode",
   webhookProvisionTitle: "Webhook connection",
-  webhookProvisionConnectLink: "Open Apps",
   webhookProvisionToastSummary: "{provider} webhook: {status}",
+  webhookProvisionTargetEntry: "{provider} ({target}): {status}",
+  webhookProvisionTargetEntryWithHint:
+    "{provider} ({target}): {status} — {hint}",
   // Visual RFC 5545 RRULE editor
   rrulePresetsLabel: "Quick presets",
   rrulePresetWeekdays: "Every weekday",
@@ -161,6 +167,10 @@ export const routineP2Messages = defineMessages("routineP2", {
   rruleEndsUntilDate: "On date",
   rruleCountLabel: "Run count",
   rruleUntilDateLabel: "End date",
+  rruleUntilDateInvalid:
+    "Enter a valid end date (YYYY-MM-DD), or switch Ends to Never.",
+  rruleTimeDefaultLabel: "Default time (uses schedule start)",
+  rruleTimeSetAction: "Set specific time",
   rruleRawToggle: "View / edit raw RRULE",
   rruleRawLabel: "Raw RRULE expression",
   rruleRawPlaceholder: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
@@ -171,7 +181,6 @@ export const routineP2Messages = defineMessages("routineP2", {
   rruleInvalid: "Enter a valid RFC 5545 RRULE expression.",
   rruleTooFrequent: "Repeat rule must fire at least 10 minutes apart.",
   rrulePreviewLabel: "Schedule: {summary}",
-  rruleCopyExpression: "Copy RRULE",
   // Human-readable RRULE summary patterns
   rruleSummaryHourly: {
     one: "Every hour at :{minute}",
@@ -214,6 +223,7 @@ export const routineP2Messages = defineMessages("routineP2", {
     other: "{base} ({count} runs)",
   },
   rruleSummaryWithUntil: "{base} (until {date})",
+  rruleSummaryWithUntilUtc: "{base} (until {date} UTC)",
   // Cross-channel results_to delivery
   externalTargetChannelLabel: "Target external channel",
   externalTargetChannelPlaceholder: "Channel ID, e.g. C0123456 or team:channel",
@@ -228,13 +238,10 @@ export const routineP2Messages = defineMessages("routineP2", {
   externalDeliveryPrivacyNotice:
     "Results will be sent to an external channel outside this local chat and require online authorization.",
   externalDeliveryAirgapNotice:
-    "Pure-local flight mode is active. External delivery will be paused until you reconnect.",
-  externalDeliveryRequiresAgentHint:
-    "Select a target Agent to send results to an external channel or Linear Issue.",
-  externalDeliveryNewThreadBlockedHint:
-    "Switch “Run in” to Current chat or Fresh session to send results to an external channel.",
-  // List / detail badges
-  badgeWebhookAutoConnected: "Webhook auto-connected",
-  badgeWebhookManualSetup: "Webhook setup needed",
-  badgeWebhookAirgapPaused: "Webhook paused (flight mode)",
+    "Pure-local flight mode is active. External deliveries are blocked while offline and will not be replayed automatically after reconnecting.",
+  // Optimistic revision concurrency notices
+  routineUpdatedElsewhereBanner:
+    "This automation was updated elsewhere while open. Saving may conflict with the newer version; close and reopen to load the latest changes.",
+  routineRevisionConflictError:
+    "This automation was updated elsewhere before your changes were saved. Close and reopen it to load the latest version.",
 });

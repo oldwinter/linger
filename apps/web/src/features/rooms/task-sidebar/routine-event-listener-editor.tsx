@@ -30,10 +30,12 @@ import {
   EVENT_LISTENER_SOURCE_CATALOG,
   type EventRuleSourceKey,
   getEventSourceSpec,
+  hasGitHubAutoProvisionScope,
   hasRedactedEventRules,
   isSourceConnected,
   MAX_EVENT_LISTENER_RULES,
   parseEventRuleFilterList,
+  sanitizeWebhookDisplayName,
   transitionEventRule,
 } from "./routine-event-rules";
 import { routineP2Messages as pm } from "./routine-p2.messages";
@@ -45,13 +47,14 @@ const WEBHOOK_INDEX_PREFIX = "wh_idx:";
 
 interface WebhookOption {
   readonly id: string;
-  readonly name: string;
+  readonly safeName: string | null;
   readonly adapter: string;
 }
 
 export interface RoutineEventListenerEditorProps {
   readonly client: TeamHubClient;
   readonly disabled: boolean;
+  readonly initialRedactedLocked?: boolean;
   readonly isEditing: boolean;
   readonly onChange: (rules: TeamHubRoutineEventRule[]) => void;
   readonly provisioning?: readonly TeamHubRoutineWebhookProvisioningSummary[];
@@ -98,6 +101,7 @@ function provisioningStatusLabel(
 export function RoutineEventListenerEditor({
   client,
   disabled,
+  initialRedactedLocked = false,
   isEditing,
   onChange,
   provisioning,
@@ -106,7 +110,8 @@ export function RoutineEventListenerEditor({
 }: RoutineEventListenerEditorProps) {
   const t = useT();
   const airgap = useAirgap();
-  const redactedLocked = isEditing && hasRedactedEventRules(rules);
+  const redactedLocked =
+    initialRedactedLocked || (isEditing && hasRedactedEventRules(rules));
   const [expandedRules, setExpandedRules] = useState<ReadonlySet<number>>(
     () => new Set(),
   );
@@ -156,7 +161,7 @@ export function RoutineEventListenerEditor({
         return (Array.isArray(res?.items) ? res.items : []).map(
           (item): WebhookOption => ({
             id: item.id,
-            name: item.name,
+            safeName: sanitizeWebhookDisplayName(item.name),
             adapter: item.adapter,
           }),
         );
@@ -230,13 +235,71 @@ export function RoutineEventListenerEditor({
     });
   }
 
-  // Compute OAuth auto-webhook status for GitHub / Linear rules.
+  function applyRuleTransition(
+    index: number,
+    prevRule: TeamHubRoutineEventRule,
+    nextRule: TeamHubRoutineEventRule,
+  ) {
+    const scopeKey = `${index}:in`;
+    const fromKey = `${index}:from`;
+    const exceptKey = `${index}:except`;
+    const listChanged = (
+      prev: readonly string[] | undefined,
+      next: readonly string[] | undefined,
+    ) => JSON.stringify(prev ?? []) !== JSON.stringify(next ?? []);
+    if (
+      prevRule.source !== nextRule.source ||
+      listChanged(prevRule.in, nextRule.in) ||
+      listChanged(prevRule.from, nextRule.from) ||
+      listChanged(prevRule.except, nextRule.except)
+    ) {
+      setListTextOverrides((prev) => {
+        const copy = { ...prev };
+        if (
+          prevRule.source !== nextRule.source ||
+          listChanged(prevRule.in, nextRule.in)
+        ) {
+          delete copy[scopeKey];
+        }
+        if (
+          prevRule.source !== nextRule.source ||
+          listChanged(prevRule.from, nextRule.from)
+        ) {
+          delete copy[fromKey];
+        }
+        if (
+          prevRule.source !== nextRule.source ||
+          listChanged(prevRule.except, nextRule.except)
+        ) {
+          delete copy[exceptKey];
+        }
+        return copy;
+      });
+    }
+    updateRule(index, nextRule);
+  }
+
+  // Compute OAuth auto-webhook eligibility for GitHub / Linear rules.
+  // GitHub auto-provisioning in TeamHub requires a concrete `owner/repo` scope
+  // (`in` or `subject=owner/repo#...`); unscoped GitHub rules skip auto-setup.
   const oauthProvidersUsed = (["github", "linear"] as const).filter((src) =>
     rules.some((rule) => rule.source === src),
   );
-  const connectedOauthProviders = oauthProvidersUsed.filter((src) =>
-    isSourceConnected(src, connections, webhooks.length),
+  const githubRules = rules.filter((rule) => rule.source === "github");
+  const githubConnected = isSourceConnected(
+    "github",
+    connections,
+    webhooks.length,
   );
+  const githubHasScopedRule = githubRules.some(hasGitHubAutoProvisionScope);
+  const githubHasUnscopedRule =
+    githubConnected &&
+    githubRules.some((rule) => !hasGitHubAutoProvisionScope(rule));
+  const connectedOauthProviders = oauthProvidersUsed.filter((src) => {
+    if (!isSourceConnected(src, connections, webhooks.length)) return false;
+    if (src === "github") return githubHasScopedRule;
+    return true;
+  });
   const missingOauthProviders = oauthProvidersUsed.filter(
     (src) => !isSourceConnected(src, connections, webhooks.length),
   );
@@ -401,14 +464,11 @@ export function RoutineEventListenerEditor({
                     disabled={disabled}
                     onValueChange={(value) => {
                       const nextSource = value as EventRuleSourceKey;
-                      setListTextOverrides((prev) => {
-                        const copy = { ...prev };
-                        delete copy[scopeKey];
-                        delete copy[fromKey];
-                        delete copy[exceptKey];
-                        return copy;
-                      });
-                      updateRule(index, transitionEventRule(rule, nextSource));
+                      applyRuleTransition(
+                        index,
+                        rule,
+                        transitionEventRule(rule, nextSource),
+                      );
                     }}
                     value={rule.source}
                   >
@@ -429,8 +489,9 @@ export function RoutineEventListenerEditor({
                     className="h-8 w-full text-xs font-normal"
                     disabled={disabled}
                     onValueChange={(value) =>
-                      updateRule(
+                      applyRuleTransition(
                         index,
+                        rule,
                         transitionEventRule(rule, rule.source, value),
                       )
                     }
@@ -542,7 +603,8 @@ export function RoutineEventListenerEditor({
                         key={`${WEBHOOK_INDEX_PREFIX}${whIdx}`}
                         value={`${WEBHOOK_INDEX_PREFIX}${whIdx}`}
                       >
-                        {wh.name}
+                        {wh.safeName ??
+                          t(pm.filterWebhookHiddenName, { index: whIdx + 1 })}
                       </SelectItem>
                     ))}
                     {rule.webhook_id && !matchedWebhook ? (
@@ -849,6 +911,11 @@ export function RoutineEventListenerEditor({
                         .map(providerDisplay)
                         .join(", "),
                     })}
+                  </span>
+                ) : null}
+                {githubHasUnscopedRule ? (
+                  <span data-testid="event-listener-github-scope-required">
+                    {t(pm.webhookProvisionGithubScopeRequired)}
                   </span>
                 ) : null}
                 {missingOauthProviders.length > 0 ? (

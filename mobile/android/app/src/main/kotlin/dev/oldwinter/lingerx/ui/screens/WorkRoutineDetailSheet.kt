@@ -45,6 +45,7 @@ import dev.oldwinter.lingerx.core.RoutineRunStatus
 import dev.oldwinter.lingerx.core.RoutineRunTriggerKind
 import dev.oldwinter.lingerx.core.RoutineRunsInMode
 import dev.oldwinter.lingerx.core.RoutineSummaryLabels
+import dev.oldwinter.lingerx.core.formatFoldedEventCountBadge
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -674,13 +675,15 @@ private fun RoutineRunHistoryRow(
                     label = routineRunTriggerLabel(run.parsedTriggerKind),
                     backgroundColor = colors.surface,
                 )
-                if (run.foldedEventCount > 0) {
+                val foldedOne = stringResource(R.string.work_routines_run_folded_event_one)
+                val foldedManyFmt = stringResource(R.string.work_routines_run_folded_events)
+                formatFoldedEventCountBadge(
+                    count = run.foldedEventCount,
+                    oneLabel = foldedOne,
+                    manyFormat = { n -> String.format(foldedManyFmt, n) },
+                )?.let { foldedLabel ->
                     TownBadge(
-                        label = if (run.foldedEventCount == 1) {
-                            stringResource(R.string.work_routines_run_folded_event_one)
-                        } else {
-                            stringResource(R.string.work_routines_run_folded_events, run.foldedEventCount)
-                        },
+                        label = foldedLabel,
                         dotColor = colors.infoDot,
                         backgroundColor = colors.surface,
                     )

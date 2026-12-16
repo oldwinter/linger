@@ -488,16 +488,23 @@ describe("RoutineRunsDrawer", () => {
     );
   });
 
-  it("renders event_listener trigger label and folded follow-up event badge when folded_event_count > 0", async () => {
+  it("renders event_listener trigger label and folded follow-up event badge across 0, 1 (singular), and 20 (cap) boundaries", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/routines/{routineId}/runs", () => ({
       items: [
-        makeRun("run-folded", {
+        makeRun("run-folded-one", {
           status: "running",
           trigger_kind: "event_listener",
-          folded_event_count: 3,
+          folded_event_count: 1,
           finished_at: undefined,
-          summary: "folded #3 github.comment oldwinter/linger#42",
+          summary: "folded #1 github.comment oldwinter/linger#42",
+        }),
+        makeRun("run-folded-cap", {
+          status: "running",
+          trigger_kind: "event_listener",
+          folded_event_count: 20,
+          finished_at: undefined,
+          summary: "folded #20 github.comment oldwinter/linger#42",
         }),
         makeRun("run-plain", {
           status: "succeeded",
@@ -525,13 +532,18 @@ describe("RoutineRunsDrawer", () => {
     );
 
     const drawer = await screen.findByTestId("routine-runs-drawer-rt-1");
-    const foldedRow = await within(drawer).findByTestId(
-      "routine-run-row-run-folded",
+    const oneRow = await within(drawer).findByTestId(
+      "routine-run-row-run-folded-one",
     );
-    expect(within(foldedRow).getByText("Event listener")).toBeVisible();
+    expect(within(oneRow).getByText("Event listener")).toBeVisible();
     expect(
-      within(foldedRow).getByText("Folded 3 follow-up events"),
-    ).toBeVisible();
+      within(oneRow).getByTestId("routine-run-folded-run-folded-one"),
+    ).toHaveTextContent("Folded 1 follow-up event");
+
+    const capRow = within(drawer).getByTestId("routine-run-row-run-folded-cap");
+    expect(
+      within(capRow).getByTestId("routine-run-folded-run-folded-cap"),
+    ).toHaveTextContent("Folded 20 follow-up events");
 
     const plainRow = within(drawer).getByTestId("routine-run-row-run-plain");
     expect(within(plainRow).getByText("Event listener")).toBeVisible();

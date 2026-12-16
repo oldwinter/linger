@@ -363,7 +363,6 @@ type RoutineCadence struct {
 	IntervalMinutes *int              `json:"interval_minutes,omitempty"`
 	CronExpression  *string           `json:"cron_expression,omitempty"`
 	RRule           *string           `json:"rrule,omitempty"`
-	RRuleDtstart    *string           `json:"rrule_dtstart,omitempty"`
 	WaitEventSource *string           `json:"wait_event_source,omitempty"`
 	WaitEventKey    *string           `json:"wait_event_key,omitempty"`
 	WaitEventKinds  []string          `json:"wait_event_kinds,omitempty"`
@@ -617,6 +616,26 @@ func (c *Client) DeleteRoutineWithRevision(ctx context.Context, routineID string
 	q := url.Values{}
 	q.Set("expected_revision", strconv.FormatInt(expectedRevision, 10))
 	return c.DoJSON(ctx, http.MethodDelete, fmt.Sprintf("/v0/routines/%s%s", url.PathEscape(safeRoutineID), BuildQuery(q)), nil, nil)
+}
+
+// ListTenantWebhooks fetches owned inbound webhook summaries via GET /v0/tenants/:tenantId/webhooks.
+func (c *Client) ListTenantWebhooks(ctx context.Context, tenantID string, limit int) ([]WebhookEndpointSummary, error) {
+	safeTenantID, err := validatePathSegmentID("tenant_id", tenantID)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out WebhookEndpointList
+	if err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/tenants/%s/webhooks%s", url.PathEscape(safeTenantID), BuildQuery(q)), nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Items == nil {
+		return []WebhookEndpointSummary{}, nil
+	}
+	return out.Items, nil
 }
 
 // --- Pocket Notes ---

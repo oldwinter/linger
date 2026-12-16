@@ -512,6 +512,19 @@ type RoutineWebhookProvisioningSummary struct {
 	Hint     string `json:"hint"`
 }
 
+// WebhookEndpointSummary is the minimal, secret-free metadata returned by
+// GET /v0/tenants/:tenantId/webhooks for opaque webhook endpoint selection.
+type WebhookEndpointSummary struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Adapter string `json:"adapter"`
+	Enabled bool   `json:"enabled"`
+}
+
+type WebhookEndpointList struct {
+	Items []WebhookEndpointSummary `json:"items"`
+}
+
 type Routine struct {
 	ID                            string                              `json:"id"`
 	RoomID                        string                              `json:"room_id"`

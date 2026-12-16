@@ -138,6 +138,7 @@ internal fun WorkRoutinesSegment(
 
     fun openNewForm() {
         controller.clearRoutineError()
+        controller.loadRoutineWebhooks()
         editingRoutine = null
         val defaultRoom = ui.routineRoomFilter.takeIf { it.isNotBlank() }
             ?: nonThreadRooms.firstOrNull()?.id.orEmpty()
@@ -153,11 +154,14 @@ internal fun WorkRoutinesSegment(
             return
         }
         controller.clearRoutineError()
-        editingRoutine = rt
-        formDraft = RoutineCadenceCodec.fromRoutine(
-            rt = rt,
-            deviceTz = ZoneId.systemDefault().id,
-        )
+        controller.loadRoutineWebhooks()
+        controller.fetchRoutineForEdit(rt) { fresh ->
+            editingRoutine = fresh
+            formDraft = RoutineCadenceCodec.fromRoutine(
+                rt = fresh,
+                deviceTz = ZoneId.systemDefault().id,
+            )
+        }
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -202,6 +206,15 @@ internal fun WorkRoutinesSegment(
                 message = ui.routinesError,
                 isError = true,
                 onDismiss = { controller.clearRoutineError() },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+
+        if (!ui.routineProvisioningAlert.isNullOrBlank()) {
+            TownNoticeBanner(
+                message = ui.routineProvisioningAlert,
+                isError = true,
+                onDismiss = { controller.dismissRoutineProvisioningAlert() },
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
@@ -346,6 +359,7 @@ internal fun WorkRoutinesSegment(
             availableRooms = nonThreadRooms,
             availableAgents = agentActors,
             availableWorkItems = activeIssues,
+            availableWebhooks = ui.routineWebhooks,
             saving = ui.routineSaveBusy,
             serverError = ui.routineSaveError,
             onDismiss = {

@@ -86,6 +86,9 @@ data class WorkUiState(
     val routineRunBusyId: String? = null,
     val routineSaveBusy: Boolean = false,
     val routineSaveError: String? = null,
+    val routineEditLoading: Boolean = false,
+    val routineWebhooks: List<RoutineWebhookOptionDto> = emptyList(),
+    val routineProvisioningAlert: String? = null,
     val routineRunsById: Map<String, List<RoutineRunDto>> = emptyMap(),
     val routineRunsNextCursorById: Map<String, String> = emptyMap(),
     val routineRunsHasMoreById: Map<String, Boolean> = emptyMap(),
@@ -825,7 +828,18 @@ class WorkController(
         _state.update { it.copy(routinesError = null, routineSaveError = null) }
     }
 
+    fun dismissRoutineProvisioningAlert() {
+        _state.update { it.copy(routineProvisioningAlert = null) }
+    }
+
     fun refreshRoutines(refresh: Boolean = false) = refreshRoutinesImpl(refresh)
+
+    fun loadRoutineWebhooks() = loadRoutineWebhooksImpl()
+
+    fun fetchRoutineForEdit(
+        rt: RoutineRecordDto,
+        onLoaded: (RoutineRecordDto) -> Unit,
+    ) = fetchRoutineForEditImpl(rt, onLoaded)
 
     fun saveRoutine(
         draft: RoutineFormDraft,

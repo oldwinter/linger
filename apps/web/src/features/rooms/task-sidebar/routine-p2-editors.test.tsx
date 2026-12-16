@@ -18,8 +18,12 @@ import type {
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
-import type { TestRouteHandler } from "@/test/teamhub-test-server";
+import {
+  teamHubErrorResponse,
+  type TestRouteHandler,
+} from "@/test/teamhub-test-server";
 
+import { RemindersPanel } from "./reminders-panel";
 import RoutineDialogContent from "./routine-dialog-content";
 
 const ROOM_ID = "room_p2";
@@ -131,7 +135,7 @@ function renderDialog(
   const onSaved = vi.fn().mockResolvedValue(undefined);
   const onClose = vi.fn();
 
-  render(
+  const renderResult = render(
     <QueryClientProvider client={queryClient}>
       <AirgapProvider
         initialState={{ available: true, enabled: Boolean(options.airgap) }}
@@ -151,7 +155,7 @@ function renderDialog(
       </AirgapProvider>
     </QueryClientProvider>,
   );
-  return { onClose, onSaved, runtime };
+  return { onClose, onSaved, queryClient, renderResult, runtime };
 }
 
 describe("RoutineDialog P2 visual editors", () => {
@@ -204,7 +208,7 @@ describe("RoutineDialog P2 visual editors", () => {
     );
     fireEvent.click(onMineCheckbox);
 
-    // Add Rule 2 -> GitHub workflow_finished (OAuth auto-webhook banner should show GitHub auto-ready).
+    // Add Rule 2 -> GitHub workflow_finished: unscoped rule prompts for owner/repo before promising auto-webhook.
     fireEvent.click(within(editor).getByTestId("event-listener-add-rule"));
     const rule1 = await within(editor).findByTestId(
       "event-listener-rule-card-1",
@@ -213,7 +217,19 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.click(await screen.findByRole("option", { name: /GitHub/ }));
 
     expect(
-      await within(editor).findByTestId("event-listener-oauth-status"),
+      await within(editor).findByTestId("event-listener-github-scope-required"),
+    ).toBeVisible();
+    expect(
+      within(editor).getByTestId("event-listener-oauth-status"),
+    ).not.toHaveTextContent(/Automatic webhook setup is ready/i);
+
+    // Providing a valid owner/repo scope activates the GitHub auto-ready banner.
+    fireEvent.click(within(rule1).getByTestId("event-rule-more-filters-1"));
+    fireEvent.change(within(rule1).getByLabelText("Repositories"), {
+      target: { value: "oldwinter/linger" },
+    });
+    expect(
+      within(editor).getByTestId("event-listener-oauth-status"),
     ).toHaveTextContent(/Automatic webhook setup is ready/i);
 
     // Add Rule 3 -> Webhook and pick "Deploy Hook" without rendering raw wh_ or ingest_path.
@@ -240,7 +256,11 @@ describe("RoutineDialog P2 visual editors", () => {
       kind: "event_listener",
       event_rules: [
         { source: "slack", event: "reaction", on: "mine" },
-        { source: "github", event: "workflow_finished" },
+        {
+          source: "github",
+          event: "workflow_finished",
+          in: ["oldwinter/linger"],
+        },
         {
           source: "webhook",
           event: "call",
@@ -411,5 +431,445 @@ describe("RoutineDialog P2 visual editors", () => {
       results_to_mode: "room",
       results_to_target: null,
     });
+  });
+
+  it("[P0-1] locks uppercase [REDACTED] event_listener rules so sibling rules cannot overwrite masked filters", async () => {
+    let patchedBody: Record<string, unknown> | undefined;
+    const redactedListener = makeScheduledRoutine({
+      id: "rt_redacted_upper",
+      name: "Redacted watcher",
+      revision: 4,
+      cadence: {
+        kind: "event_listener",
+        timezone: "UTC",
+        event_rules: [
+          { source: "slack", event: "message", contains: "[REDACTED]" },
+          { source: "github", event: "pr_opened", in: ["oldwinter/linger"] },
+        ],
+      },
+    });
+    const onUpdate = vi.fn<TestRouteHandler>(({ body }) => {
+      patchedBody = body as Record<string, unknown>;
+      return { ...redactedListener, name: "Renamed watcher", revision: 5 };
+    });
+
+    renderDialog({ routine: redactedListener, onUpdate });
+
+    const dialog = screen.getByRole("dialog", { name: "Edit automation" });
+    expect(
+      within(dialog).getByTestId("routine-event-listener-rules-readonly"),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByTestId("routine-event-listener-editor"),
+    ).toBeNull();
+
+    fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
+      target: { value: "Renamed watcher" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(patchedBody).toEqual({
+      expected_revision: 4,
+      name: "Renamed watcher",
+    });
+    expect(JSON.stringify(patchedBody)).not.toContain("REDACTED");
+  });
+
+  it("[P0-2] isolates state across routine A -> B switches and preserves baseline revision against background refreshes", async () => {
+    const routineA = makeScheduledRoutine({
+      id: "rt_alpha",
+      name: "Alpha automation",
+      instruction: "Alpha instructions",
+      results_to_mode: "external_channel",
+      results_to_target: "channel:C_OLD",
+      revision: 3,
+    });
+    const routineB = makeScheduledRoutine({
+      id: "rt_beta",
+      name: "Beta automation",
+      instruction: "Beta instructions",
+      revision: 9,
+    });
+
+    let lastPatch: { id: string; body: Record<string, unknown> } | undefined;
+    const onUpdate = vi.fn<TestRouteHandler>(({ params, body }) => {
+      lastPatch = {
+        id: String(params.routineId),
+        body: body as Record<string, unknown>,
+      };
+      return teamHubErrorResponse(
+        409,
+        "CONFLICT",
+        "Routine was updated elsewhere; reload and retry.",
+      );
+    });
+
+    const { queryClient, renderResult, runtime, onClose, onSaved } =
+      renderDialog({ routine: routineA, onUpdate });
+
+    const rerenderWith = (nextRoutine: TeamHubScheduledRoutine | undefined) => {
+      renderResult.rerender(
+        <QueryClientProvider client={queryClient}>
+          <AirgapProvider initialState={{ available: true, enabled: false }}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <RoutineDialogContent
+                client={runtime.client}
+                mentionActorId={AGENT.id}
+                mentionOptions={[AGENT]}
+                onClose={onClose}
+                onSaved={onSaved}
+                roomId={ROOM_ID}
+                routine={nextRoutine}
+                tenantId={TENANT_ID}
+              />
+            </TeamHubRuntimeProvider>
+          </AirgapProvider>
+        </QueryClientProvider>,
+      );
+    };
+
+    // Simulate background routine.changed refresh updating routineA rev 3 -> 4 with new external target.
+    rerenderWith({
+      ...routineA,
+      results_to_target: "channel:C_NEW_EXTERNAL",
+      revision: 4,
+    });
+    expect(screen.getByTestId("routine-external-update-banner")).toBeVisible();
+
+    // User renames routineA and clicks Save -> sends baseline expected_revision=3, does NOT revert results_to_target, and shows conflict error.
+    fireEvent.change(screen.getByLabelText("Name (optional)"), {
+      target: { value: "Alpha renamed" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(lastPatch).toEqual({
+      id: "rt_alpha",
+      body: {
+        expected_revision: 3,
+        name: "Alpha renamed",
+      },
+    });
+    expect(await screen.findByTestId("routine-save-error")).toHaveTextContent(
+      /updated elsewhere/i,
+    );
+
+    // Switching directly from routineA to routineB resets every form field cleanly.
+    rerenderWith(routineB);
+    expect(screen.getByLabelText("Name (optional)")).toHaveValue(
+      "Beta automation",
+    );
+    expect(screen.getByLabelText("Instruction")).toHaveValue(
+      "Beta instructions",
+    );
+    expect(screen.queryByTestId("routine-save-error")).toBeNull();
+  });
+
+  it("[P0-4] masks secret-shaped and ingest-path-shaped webhook display names in both cache and picker", async () => {
+    const { queryClient } = renderDialog({
+      webhooks: [
+        { id: "wh_1111111111111111", name: "wh_0123456789abcdef" },
+        { id: "wh_2222222222222222", name: "/webhooks/prod-secret-path" },
+        { id: "wh_3333333333333333", name: "Deploy Alerts" },
+      ],
+    });
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Event wait" }));
+    fireEvent.click(
+      within(dialog).getByTestId("routine-wait-type-event-listener"),
+    );
+    const editor = await within(dialog).findByTestId(
+      "routine-event-listener-editor",
+    );
+    const rule0 = within(editor).getByTestId("event-listener-rule-card-0");
+    fireEvent.click(within(rule0).getByLabelText("Event source 1"));
+    fireEvent.click(await screen.findByRole("option", { name: /Webhook/ }));
+
+    fireEvent.click(await within(rule0).findByLabelText("Webhook source 1"));
+    expect(
+      await screen.findByRole("option", { name: "Hidden-name webhook #1" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("option", { name: "Hidden-name webhook #2" }),
+    ).toBeVisible();
+    expect(screen.getByRole("option", { name: "Deploy Alerts" })).toBeVisible();
+
+    const fullHtml = document.body.innerHTML;
+    expect(fullHtml).not.toContain("wh_0123456789abcdef");
+    expect(fullHtml).not.toContain("/webhooks/prod-secret-path");
+
+    // TanStack Query cache must also store sanitized names (null), never raw secret names.
+    const cachedWebhooks = queryClient.getQueryData([
+      "teamhub",
+      TENANT_ID,
+      "webhooks",
+      "routine-trigger-options",
+    ]);
+    expect(JSON.stringify(cachedWebhooks)).not.toContain("wh_0123456789abcdef");
+    expect(JSON.stringify(cachedWebhooks)).not.toContain(
+      "/webhooks/prod-secret-path",
+    );
+  });
+
+  it("[P1-1] buffers cleared RRULE UNTIL input without flipping to Never and blocks Save until valid or explicit Never", async () => {
+    const onCreate = vi.fn<TestRouteHandler>(() => makeScheduledRoutine());
+    renderDialog({ onCreate });
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(within(dialog).getByLabelText("When"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Custom repeat (RRULE)" }),
+    );
+    const rruleEditor = await within(dialog).findByTestId(
+      "routine-rrule-editor",
+    );
+    fireEvent.click(within(rruleEditor).getByTestId("rrule-end-until"));
+    const untilInput = within(rruleEditor).getByTestId("rrule-until-input");
+    fireEvent.change(untilInput, { target: { value: "" } });
+
+    // Input remains visible, UNTIL stays pressed, and inline validation blocks Save.
+    expect(within(rruleEditor).getByTestId("rrule-until-input")).toBeVisible();
+    expect(within(rruleEditor).getByTestId("rrule-end-until")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(
+      within(rruleEditor).getByTestId("rrule-validation-error"),
+    ).toHaveTextContent(/valid end date/i);
+
+    fireEvent.change(within(dialog).getByLabelText("Instruction"), {
+      target: { value: "Weekly sync" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    expect(
+      await within(dialog).findByTestId("routine-save-error"),
+    ).toHaveTextContent(/valid end date/i);
+    expect(onCreate).not.toHaveBeenCalled();
+
+    // Switching explicitly to Never clears the error and removes UNTIL.
+    fireEvent.click(within(rruleEditor).getByTestId("rrule-end-never"));
+    expect(within(rruleEditor).queryByTestId("rrule-until-input")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+  });
+
+  it("[P1-6, P1-8, P1-9] reports all failed/manual provisioning targets, clarifies from=me allowlist, and clears stale text overrides", async () => {
+    const onCreate = vi.fn<TestRouteHandler>(({ body }) => ({
+      ...makeScheduledRoutine(),
+      cadence: (body as TeamHubRoutine).cadence,
+      webhook_provisioning: [
+        {
+          provider: "github",
+          target: "oldwinter/ok-repo",
+          status: "active",
+          hint: "Active",
+        },
+        {
+          provider: "github",
+          target: "oldwinter/manual-repo",
+          status: "manual_required",
+          hint: "Missing repo admin permission",
+        },
+        {
+          provider: "linear",
+          target: "eng",
+          status: "air_gapped_blocked",
+          hint: "Flight mode active",
+        },
+      ],
+    }));
+
+    renderDialog({ onCreate });
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Event wait" }));
+    fireEvent.click(
+      within(dialog).getByTestId("routine-wait-type-event-listener"),
+    );
+    const editor = await within(dialog).findByTestId(
+      "routine-event-listener-editor",
+    );
+    const rule0 = within(editor).getByTestId("event-listener-rule-card-0");
+
+    // Enter Slack channel scope, then switch to GitHub -> stale Slack scope & override must clear.
+    fireEvent.click(within(rule0).getByTestId("event-rule-more-filters-0"));
+    fireEvent.change(within(rule0).getByLabelText("Channels"), {
+      target: { value: "#ops" },
+    });
+    fireEvent.click(within(rule0).getByLabelText("Event source 1"));
+    fireEvent.click(await screen.findByRole("option", { name: /GitHub/ }));
+    expect(within(rule0).getByLabelText("Repositories")).toHaveValue("");
+
+    // Switch event to pr_opened -> verify accurate allowlist label (P1-8), check from=me, then switch event -> from text override clears.
+    fireEvent.click(within(rule0).getByLabelText("Event 1"));
+    fireEvent.click(await screen.findByRole("option", { name: "PR opened" }));
+    const fromMeCheckbox = await within(rule0).findByTestId(
+      "event-rule-github-from-me-0",
+    );
+    expect(fromMeCheckbox.parentElement).toHaveTextContent(
+      /Only my own PRs \(allowlist; excludes others unless also listed in From\)/i,
+    );
+    fireEvent.change(within(rule0).getByLabelText("From people"), {
+      target: { value: "me, alice" },
+    });
+    fireEvent.click(within(rule0).getByLabelText("Event 1"));
+    fireEvent.click(await screen.findByRole("option", { name: "PR merged" }));
+    expect(within(rule0).getByLabelText("From people")).toHaveValue("alice");
+
+    // Submit and verify multi-target toast surfaces BOTH non-success targets (manual_required + air_gapped_blocked).
+    fireEvent.change(within(dialog).getByLabelText("Instruction"), {
+      target: { value: "Monitor repos" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    const dangerToast = getToastsSnapshot().find(
+      (toast) => toast.tone === "danger",
+    );
+    expect(dangerToast).toBeDefined();
+    expect(dangerToast?.message).toContain("oldwinter/manual-repo");
+    expect(dangerToast?.message).toContain("Missing repo admin permission");
+    expect(dangerToast?.message).toContain("eng");
+    expect(dangerToast?.message).toContain("Paused in flight mode");
+  });
+
+  it("[P1-7] skips live Slack conversation fetches in flight mode and shows non-replay airgap notice", async () => {
+    const slackConvsSpy = vi.fn();
+    const { runtime } = renderDialog({ airgap: true });
+    runtime.server.on(
+      "GET",
+      "/v0/external-connections/{externalConnectionId}/slack/conversations",
+      () => {
+        slackConvsSpy();
+        return { conversations: [] };
+      },
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(within(dialog).getByTestId("routine-advanced-toggle"));
+    fireEvent.click(within(dialog).getByLabelText("Send results to"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "External channel" }),
+    );
+
+    const notice = await within(dialog).findByTestId(
+      "routine-external-delivery-airgap-notice",
+    );
+    expect(notice).toHaveTextContent(/will not be replayed automatically/i);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(slackConvsSpy).not.toHaveBeenCalled();
+  });
+
+  it("[P1-7] aborts in-flight Slack conversations request when leaving external_channel mode", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const { runtime } = renderDialog({ airgap: false });
+    runtime.client.listSlackConversations = vi.fn(
+      (_id, _page, opts) =>
+        new Promise<{ conversations: [] }>((_resolve, reject) => {
+          capturedSignal = opts?.signal;
+          opts?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(within(dialog).getByTestId("routine-advanced-toggle"));
+    fireEvent.click(within(dialog).getByLabelText("Send results to"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "External channel" }),
+    );
+
+    await waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Switch back to local Chat -> in-flight Slack request MUST be aborted.
+    fireEvent.click(within(dialog).getByLabelText("Send results to"));
+    fireEvent.click(await screen.findByRole("option", { name: "Chat" }));
+    await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+  });
+
+  it("[P1-2] visually edits FREQ=DAILY;COUNT=3 without fabricating BYHOUR=9;BYMINUTE=0", async () => {
+    let patchedBody: Record<string, unknown> | undefined;
+    const existing = makeScheduledRoutine({
+      id: "rt_rrule_notime",
+      name: "Omitted time rule",
+      revision: 2,
+      cadence: {
+        kind: "rrule",
+        timezone: "UTC",
+        rrule: "FREQ=DAILY;COUNT=3",
+      },
+    });
+    const onUpdate = vi.fn<TestRouteHandler>(({ body }) => {
+      patchedBody = body as Record<string, unknown>;
+      return { ...existing, revision: 3 };
+    });
+
+    renderDialog({ routine: existing, onUpdate });
+
+    const dialog = screen.getByRole("dialog", { name: "Edit automation" });
+    const rruleEditor = within(dialog).getByTestId("routine-rrule-editor");
+    expect(
+      within(rruleEditor).getByTestId("rrule-default-time-row"),
+    ).toBeVisible();
+
+    fireEvent.change(within(rruleEditor).getByLabelText("Run count"), {
+      target: { value: "5" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(patchedBody).toEqual({
+      expected_revision: 2,
+      cadence: {
+        kind: "rrule",
+        timezone: "UTC",
+        rrule: "FREQ=DAILY;COUNT=5",
+      },
+    });
+  });
+
+  it("[P2-4] falls back to localized badge text in RemindersPanel when sanitized external target is empty", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      items: [
+        makeScheduledRoutine({
+          id: "rt_blank_target",
+          name: "External secret target",
+          cadence: {
+            kind: "rrule",
+            timezone: "UTC",
+            rrule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
+          },
+          results_to_mode: "external_channel",
+          results_to_target: "wh_0123456789abcdef",
+        }),
+      ],
+      page: { has_more: false },
+    }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AirgapProvider initialState={{ available: true, enabled: false }}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RemindersPanel
+              mentionOptions={[AGENT]}
+              roomId={ROOM_ID}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </AirgapProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("External secret target")).toBeVisible();
+    expect(screen.getByText("External channel")).toBeVisible();
+    expect(document.body.innerHTML).not.toContain("wh_0123456789abcdef");
   });
 });
