@@ -41,7 +41,7 @@ func antigravityCredentialsChangedHandler(localDaemon *daemon.Daemon, inventory 
 		if localDaemon != nil {
 			localDaemon.NotifyAntigravityCredentialsChanged()
 		}
-		if inventory != nil && inventory.rejected != nil && inventory.rejected.Expire() {
+		if inventory != nil && inventory.rejected != nil && inventory.rejected.InvalidateRuntime("antigravity") {
 			go inventory.republish()
 		}
 	}

@@ -444,3 +444,417 @@ func TestExecutorImmediatePostSwitchBypassesCooldownBeforeCatalogRefreshes(t *te
 		t.Fatalf("run 3 after switch = %+v (backendCalls=%d), want completed via Account B", res3, backendCalls.Load())
 	}
 }
+
+func TestExecutorFileModeSwitchStaleDiscoveryAttributesFirstB429ToAccountB(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	runtimeHomeRoot := filepath.Join(root, "runtime-homes")
+	env := map[string]string{
+		"HOME":                             home,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+	}
+	hostDir := ws.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(hostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(hostDir, "antigravity-oauth-token")
+	payloadA := testAntigravityOAuthPayload(t, "a@example.com", "ya29.a", "1//a")
+	payloadB := testAntigravityOAuthPayload(t, "b@example.com", "ya29.b", "1//b")
+	idA, ok := ws.ParseAntigravityPublicIdentity([]byte(payloadA))
+	if !ok {
+		t.Fatal("ParseAntigravityPublicIdentity(A) failed")
+	}
+	idB, ok := ws.ParseAntigravityPublicIdentity([]byte(payloadB))
+	if !ok {
+		t.Fatal("ParseAntigravityPublicIdentity(B) failed")
+	}
+	// Host file has already switched to Account B, while OperationSpec still carries stale discovery A.
+	if err := os.WriteFile(tokenPath, []byte(payloadB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tracker := NewQuotaCooldownTracker(clock)
+	var backendCalls atomic.Int32
+	executor := Executor{
+		RuntimeHomeRoot: runtimeHomeRoot,
+		QuotaCooldown:   tracker,
+		Now:             clock,
+		NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+			return fakeFailoverRuntime{
+				onStart: func(_ context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+					backendCalls.Add(1)
+					events := make(chan native.Event)
+					outcome := make(chan native.Outcome, 1)
+					close(events)
+					outcome <- native.Outcome{Status: "failed", Error: "Individual quota reached. Resets in 2h."}
+					close(outcome)
+					return &native.Run{Events: events, Outcome: outcome}, nil
+				},
+			}, nil
+		},
+	}
+
+	staleSpec := OperationSpec{
+		OperationKind:        "run.start",
+		Provider:             "antigravity",
+		ExecutablePath:       "/usr/local/bin/agy",
+		WorkingDirectory:     root,
+		Environment:          env,
+		Model:                "gemini-4-neon",
+		AccountEmail:         "a@example.com",
+		AccountKeyHash:       idA.AccountKeyHash,
+		AccountIdentityKnown: true,
+		TenantID:             "ten-1",
+		OwnerActorID:         "act-1",
+		AgentID:              "agt-1",
+		ScopeID:              "scope-file-ab",
+		TaskID:               "op-b-first-429",
+		Prompt:               "hello",
+	}
+
+	exec1, err := executor.Start(context.Background(), staleSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Start(1): %v", err)
+	}
+	res1 := <-exec1.Result
+	if res1.FailureCode != "rate_limited" || res1.CooldownBlocked {
+		t.Fatalf("run 1 = %+v, want initial 429", res1)
+	}
+	if res1.AccountEmail != "b@example.com" {
+		t.Fatalf("run 1 AccountEmail = %q, want b@example.com (must not attribute untouched B seed to stale A)", res1.AccountEmail)
+	}
+	if res1.QuotaLimit == nil || res1.QuotaLimit.AccountEmail != "b@example.com" {
+		t.Fatalf("run 1 QuotaLimit = %+v, want b@example.com", res1.QuotaLimit)
+	}
+
+	fpB := ws.AntigravityAccountIdentityFingerprint(env)
+	keyB := quotaCooldownScopeKeyWithIdentity(staleSpec, fpB, idB.AccountKeyHash, AntigravityQuotaBucketGemini)
+	if cd, active := tracker.Active(keyB); !active || cd.AccountEmail != "b@example.com" {
+		t.Fatalf("cooldown for (B fp, B acct) = (%+v, active=%v), want active for b@example.com", cd, active)
+	}
+	keyWrong := quotaCooldownScopeKeyWithIdentity(staleSpec, fpB, idA.AccountKeyHash, AntigravityQuotaBucketGemini)
+	if _, active := tracker.Active(keyWrong); active {
+		t.Fatal("cooldown erroneously recorded under (B fingerprint + A account)")
+	}
+}
+
+func TestExecutorPreservesAdoptedWrapperBTokenAcrossTurnsAndSelfHealsOnExecutableChange(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	runtimeHomeRoot := filepath.Join(root, "runtime-homes")
+	env := map[string]string{
+		"HOME":                             home,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+	}
+	hostDir := ws.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(hostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostA := testAntigravityOAuthPayload(t, "host-a@example.com", "ya29.host-a", "1//host-a")
+	wrapperB := testAntigravityOAuthPayload(t, "wrapper-b@example.com", "ya29.wrap-b", "1//wrap-b")
+	idA, _ := ws.ParseAntigravityPublicIdentity([]byte(hostA))
+	if err := os.WriteFile(filepath.Join(hostDir, "antigravity-oauth-token"), []byte(hostA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tracker := NewQuotaCooldownTracker(clock)
+	var preRunIdentityTurn2 string
+	var preRunIdentityAfterUnlock string
+	executor := Executor{
+		RuntimeHomeRoot: runtimeHomeRoot,
+		QuotaCooldown:   tracker,
+		Now:             clock,
+		NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+			return fakeFailoverRuntime{
+				onStart: func(_ context.Context, prompt string, runSpec native.RunSpec) (*native.Run, error) {
+					appData := ws.AntigravityAppDataDir(runSpec.RuntimeHome)
+					switch prompt {
+					case "turn-1-wrapper":
+						if err := os.WriteFile(filepath.Join(appData, "antigravity-oauth-token"), []byte(wrapperB), 0o600); err != nil {
+							return nil, err
+						}
+					case "turn-2-wrapper":
+						if id, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runSpec.RuntimeHome); ok {
+							preRunIdentityTurn2 = id.Email
+						}
+					case "turn-3-unlocked":
+						if id, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runSpec.RuntimeHome); ok {
+							preRunIdentityAfterUnlock = id.Email
+						}
+					}
+					events := make(chan native.Event)
+					outcome := make(chan native.Outcome, 1)
+					close(events)
+					outcome <- native.Outcome{Status: "completed", Output: "ok"}
+					close(outcome)
+					return &native.Run{Events: events, Outcome: outcome}, nil
+				},
+			}, nil
+		},
+	}
+
+	wrapperSpec := OperationSpec{
+		OperationKind:            "run.start",
+		Provider:                 "antigravity",
+		ExecutablePath:           "/usr/local/bin/agy-locked",
+		ExecutableOverride:       "~/.lingerx/tools/agy-locked",
+		ExecutableOverrideSource: "env",
+		WorkingDirectory:         root,
+		Environment:              env,
+		Model:                    "gemini-4-neon",
+		AccountEmail:             "host-a@example.com",
+		AccountKeyHash:           idA.AccountKeyHash,
+		AccountIdentityKnown:     true,
+		TenantID:                 "ten-1",
+		OwnerActorID:             "act-1",
+		AgentID:                  "agt-1",
+		ScopeID:                  "scope-wrap-b",
+		TaskID:                   "op-1",
+		Prompt:                   "turn-1-wrapper",
+	}
+
+	// Turn 1: wrapper writes wrapperB into runtimeHome and adopts it for /usr/local/bin/agy-locked.
+	exec1, err := executor.Start(context.Background(), wrapperSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-exec1.Result
+
+	// Turn 2: same wrapper executable with STILL stale spec.AccountKeyHash == idA must NOT overwrite wrapperB with hostA.
+	wrapperSpec.TaskID = "op-2"
+	wrapperSpec.Prompt = "turn-2-wrapper"
+	exec2, err := executor.Start(context.Background(), wrapperSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-exec2.Result
+	if preRunIdentityTurn2 != "wrapper-b@example.com" {
+		t.Fatalf("turn 2 pre-run isolated identity = %q, want wrapper-b@example.com preserved", preRunIdentityTurn2)
+	}
+
+	// Turn 3: wrapper removed (executable changed to standard /usr/local/bin/agy) -> self-heals back to hostA.
+	unlockedSpec := wrapperSpec
+	unlockedSpec.ExecutablePath = "/usr/local/bin/agy"
+	unlockedSpec.ExecutableOverride = ""
+	unlockedSpec.ExecutableOverrideSource = ""
+	unlockedSpec.TaskID = "op-3"
+	unlockedSpec.Prompt = "turn-3-unlocked"
+	exec3, err := executor.Start(context.Background(), unlockedSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-exec3.Result
+	if preRunIdentityAfterUnlock != "host-a@example.com" {
+		t.Fatalf("turn 3 unlocked pre-run isolated identity = %q, want host-a@example.com self-healed", preRunIdentityAfterUnlock)
+	}
+}
+
+func TestMonitorBusyUrgentRecoveryIsolatesAntigravityPreservesFreshWindowAndInconclusiveIdentity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	origAgy := runtimeDetectionPolicies["antigravity"]
+	origCodex := runtimeDetectionPolicies["codex"]
+	var agyPhase atomic.Int32
+	var codexAuthCalls atomic.Int32
+	runtimeDetectionPolicies["antigravity"] = runtimeDetectionPolicy{
+		authenticationRefresh: true,
+		authenticationProbe: func(_ context.Context, _ string, _ map[string]string, _ time.Duration, _ probeOptions) runtimeProbeOutcome {
+			if agyPhase.Load() == 0 {
+				// Phase 0: ready probe with inconclusive identity must preserve previous identity.
+				return runtimeProbeOutcome{
+					Status:                      "ready",
+					accountIdentityInconclusive: true,
+					catalog: &native.ModelList{
+						Models: []native.ModelOption{
+							{ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen", ContextWindow: 1_000_000},
+						},
+					},
+				}
+			}
+			// Phase 1: urgent switch to Account B reports a newly measured 2M context window for the same model ID.
+			return runtimeProbeOutcome{
+				Status:               "ready",
+				accountEmail:         "account-b@example.com",
+				accountKeyHash:       "hash-account-b",
+				accountIdentityKnown: true,
+				catalog: &native.ModelList{
+					Models: []native.ModelOption{
+						{ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen", ContextWindow: 2_000_000},
+					},
+				},
+			}
+		},
+	}
+	runtimeDetectionPolicies["codex"] = runtimeDetectionPolicy{
+		authenticationRefresh: true,
+		authenticationProbe: func(_ context.Context, _ string, _ map[string]string, _ time.Duration, _ probeOptions) runtimeProbeOutcome {
+			codexAuthCalls.Add(1)
+			return runtimeProbeOutcome{Status: "ready"}
+		},
+	}
+	t.Cleanup(func() {
+		runtimeDetectionPolicies["antigravity"] = origAgy
+		runtimeDetectionPolicies["codex"] = origCodex
+	})
+
+	initialAgy := RuntimeDiagnostic{
+		Type:                 "antigravity",
+		Status:               "ready",
+		Protocol:             "acp",
+		Version:              "1.5.26",
+		ExecutablePath:       "/usr/local/bin/agy",
+		AccountEmail:         "account-a@example.com",
+		AccountKeyHash:       "hash-account-a",
+		AccountIdentityKnown: true,
+		Models: []RuntimeModel{
+			{ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen", AllowedReasoningEffort: []string{}, Link: "subscription", ContextWindow: 1_000_000},
+		},
+	}
+	failedCodex := RuntimeDiagnostic{
+		Type:              "codex",
+		Status:            "error",
+		Protocol:          "app-server",
+		Version:           "0.50.0",
+		ExecutablePath:    "/usr/local/bin/codex",
+		ModelCatalogError: "codex model catalog failed",
+		Error:             &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "codex model catalog failed"},
+	}
+	initial := DiscoveryResult{
+		Diagnostics:   []RuntimeDiagnostic{failedCodex, initialAgy},
+		Installations: InstallationsFromDiagnostics([]RuntimeDiagnostic{failedCodex, initialAgy}),
+	}
+
+	// Verify shouldSkipAuthDiagnosticRefresh directly keeps Codex skipped even when urgent.
+	if !shouldSkipAuthDiagnosticRefresh(failedCodex, false, true) {
+		t.Fatal("urgent auth refresh must skip Codex when ModelCatalogError is set")
+	}
+	failedAgy := initialAgy
+	failedAgy.Status = "error"
+	failedAgy.ModelCatalogError = "antigravity model catalog failed"
+	if shouldSkipAuthDiagnosticRefresh(failedAgy, false, true) {
+		t.Fatal("urgent auth refresh must allow Antigravity ModelCatalogError recovery")
+	}
+
+	refreshRuntimeCh := make(chan string, 4)
+	publishedCh := make(chan DiscoveryResult, 4)
+	credChangedCh := make(chan string, 4)
+	done := make(chan error, 1)
+
+	go func() {
+		done <- MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			Discovery:             DiscoveryOptions{Runtimes: []string{"codex", "antigravity"}},
+			RefreshInterval:       10 * time.Minute,
+			FullRefreshEveryTicks: 4,
+			ReadyRefreshInterval:  15 * time.Minute,
+			FullRefreshAllowed:    func() bool { return false },
+			RuntimeBusy:           func() bool { return true },
+			RefreshRuntime:        refreshRuntimeCh,
+			AntigravityCredentialFingerprintChecked: func(map[string]string) (string, bool) {
+				return "stable-fp", false
+			},
+			OnCredentialsChanged: func(rt string) {
+				credChangedCh <- rt
+			},
+			OnChanged: func(result DiscoveryResult) error {
+				publishedCh <- result
+				return nil
+			},
+		})
+	}()
+
+	// 1. Trigger urgent refresh for BOTH codex and antigravity while phase 0 returns inconclusive identity.
+	// Codex must NOT be probed or marked ready; Antigravity must preserve account-a@example.com and NOT fire OnCredentialsChanged.
+	refreshRuntimeCh <- "codex"
+	refreshRuntimeCh <- "antigravity"
+	select {
+	case rt := <-credChangedCh:
+		t.Fatalf("unexpected OnCredentialsChanged(%q) during inconclusive ready probe", rt)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if calls := codexAuthCalls.Load(); calls != 0 {
+		t.Fatalf("codexAuthCalls = %d while busy with ModelCatalogError, want 0", calls)
+	}
+
+	// 2. Phase 1 switches Antigravity to Account B with freshly measured 2M context window for gemini-4-hydrogen.
+	agyPhase.Store(1)
+	refreshRuntimeCh <- "antigravity"
+	select {
+	case published := <-publishedCh:
+		agy := findRuntimeDiagnostic(published.Diagnostics, "antigravity")
+		if agy == nil || agy.AccountEmail != "account-b@example.com" {
+			t.Fatalf("published antigravity = %+v, want account-b@example.com", agy)
+		}
+		if len(agy.Models) != 1 || agy.Models[0].ContextWindow != 2_000_000 {
+			t.Fatalf("published antigravity models = %+v, want freshly measured ContextWindow=2000000", agy.Models)
+		}
+		codex := findRuntimeDiagnostic(published.Diagnostics, "codex")
+		if codex == nil || codex.Status != "error" {
+			t.Fatalf("codex diagnostic = %+v, want Status=error preserved while busy", codex)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for phase 1 Antigravity publication")
+	}
+
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics returned %v, want nil or context.Canceled", err)
+	}
+}
+
+func TestRejectedModelsInconclusivePreservationAndStaleSnapshotFiltering(t *testing.T) {
+	rejected := NewRejectedModels(nil)
+	fp := "fp-account-a"
+	inconclusive := false
+	rejected.SetCheckedFingerprint("antigravity", func() (string, bool) {
+		return fp, inconclusive
+	})
+
+	// Capture start snapshot on Account A and record refusal.
+	snapA := rejected.Snapshot("antigravity")
+	if !rejected.RejectIfCurrent("antigravity", "gemini-4-neon", snapA) {
+		t.Fatal("RejectIfCurrent on matching Account A snapshot returned false")
+	}
+
+	// Transient inconclusive probe must NOT expire Account A's refusal.
+	inconclusive = true
+	if rejected.Expire() {
+		t.Fatal("Expire() cleared rejections during inconclusive probe")
+	}
+	diags := []RuntimeDiagnostic{{
+		Type:   "antigravity",
+		Status: "ready",
+		Models: []RuntimeModel{{ID: "gemini-4-hydrogen"}, {ID: "gemini-4-neon"}},
+	}}
+	if filtered := rejected.Filter(diags); len(filtered[0].Models) != 1 {
+		t.Fatalf("Filter during inconclusive probe dropped refusal: %+v", filtered[0].Models)
+	}
+
+	// Switch to Account B while an in-flight Account A op finishes late.
+	inconclusive = false
+	fp = "fp-account-b"
+	if rejected.RejectIfCurrent("antigravity", "claude-opus-4-6", snapA) {
+		t.Fatal("late Account A refusal was erroneously recorded under Account B fingerprint")
+	}
+	if filtered := rejected.Filter([]RuntimeDiagnostic{{
+		Type:   "antigravity",
+		Status: "ready",
+		Models: []RuntimeModel{{ID: "claude-opus-4-6"}, {ID: "gemini-4-neon"}},
+	}}); len(filtered[0].Models) != 2 {
+		t.Fatalf("Account B models filtered by stale Account A refusal: %+v", filtered[0].Models)
+	}
+
+	// Same-fingerprint wrapper switch via InvalidateRuntime also rejects stale generation snapshots.
+	snapB := rejected.Snapshot("antigravity")
+	rejected.InvalidateRuntime("antigravity")
+	if rejected.RejectIfCurrent("antigravity", "gemini-4-neon", snapB) {
+		t.Fatal("stale generation refusal after InvalidateRuntime was erroneously recorded")
+	}
+}

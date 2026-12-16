@@ -569,17 +569,19 @@ func TestExecutorWrapperSwitchToEmailLessAccountIsolatesCooldownsAndPreservesEmp
 		}
 
 		specA := OperationSpec{
-			OperationKind:        "run.start",
-			Provider:             "antigravity",
-			ExecutablePath:       "/usr/bin/agy-locked",
-			WorkingDirectory:     root,
-			Environment:          env,
-			AccountEmail:         "account-a@example.com",
-			AccountKeyHash:       "hash-wrapper-a",
-			AccountIdentityKnown: true,
-			Model:                "claude-opus-4-6",
-			Prompt:               "op-a-late-success",
-			TaskID:               "op_a_late_success",
+			OperationKind:            "run.start",
+			Provider:                 "antigravity",
+			ExecutablePath:           "/usr/bin/agy-locked",
+			ExecutableOverride:       filepath.Join(env["HOME"], ".lingerx", "tools", "agy-locked"),
+			ExecutableOverrideSource: "env",
+			WorkingDirectory:         root,
+			Environment:              env,
+			AccountEmail:             "account-a@example.com",
+			AccountKeyHash:           "hash-wrapper-a",
+			AccountIdentityKnown:     true,
+			Model:                    "claude-opus-4-6",
+			Prompt:                   "op-a-late-success",
+			TaskID:                   "op_a_late_success",
 		}
 		execA, err := executor.Start(context.Background(), specA, func(context.Context, protocol.Event) error { return nil })
 		if err != nil {
@@ -589,17 +591,19 @@ func TestExecutorWrapperSwitchToEmailLessAccountIsolatesCooldownsAndPreservesEmp
 
 		// Email-less B hits 429 on primary 3p bucket AND catch-all bucket.
 		specB3P := OperationSpec{
-			OperationKind:        "run.start",
-			Provider:             "antigravity",
-			ExecutablePath:       "/usr/bin/agy-locked",
-			WorkingDirectory:     root,
-			Environment:          env,
-			AccountEmail:         "",
-			AccountKeyHash:       "hash-wrapper-b",
-			AccountIdentityKnown: true,
-			Model:                "claude-opus-4-6",
-			Prompt:               "op-b-3p-429",
-			TaskID:               "op_b_3p_429",
+			OperationKind:            "run.start",
+			Provider:                 "antigravity",
+			ExecutablePath:           "/usr/bin/agy-locked",
+			ExecutableOverride:       filepath.Join(env["HOME"], ".lingerx", "tools", "agy-locked"),
+			ExecutableOverrideSource: "env",
+			WorkingDirectory:         root,
+			Environment:              env,
+			AccountEmail:             "",
+			AccountKeyHash:           "hash-wrapper-b",
+			AccountIdentityKnown:     true,
+			Model:                    "claude-opus-4-6",
+			Prompt:                   "op-b-3p-429",
+			TaskID:                   "op_b_3p_429",
 		}
 		execB3P, err := executor.Start(context.Background(), specB3P, func(context.Context, protocol.Event) error { return nil })
 		if err != nil {

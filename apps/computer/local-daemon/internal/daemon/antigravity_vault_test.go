@@ -292,3 +292,128 @@ func TestHandleAntigravityVaultCommandNudgesRefreshWhenAccountChanged(t *testing
 		t.Fatalf("refreshCalls = %d after matching account, want 1", refreshCalls)
 	}
 }
+
+func TestHandleAntigravityVaultListSameSourceAndInFlightCoalescing(t *testing.T) {
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	orcaBob := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{"id": "acct-b", "email": "bob@example.test", "subject": "sub-bob", "authMethod": "consumer"}
+				],
+				"activeAccountId": "acct-b",
+				"selectedAccountId": "acct-b",
+				"currentAccount": {"email": "bob@example.test", "subject": "sub-bob", "authMethod": "consumer"}
+			}
+		}
+	}`)
+	orcaCharlie := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{"id": "acct-c", "email": "charlie@example.test", "subject": "sub-charlie", "authMethod": "consumer"}
+				],
+				"activeAccountId": "acct-c",
+				"selectedAccountId": "acct-c",
+				"currentAccount": {"email": "charlie@example.test", "subject": "sub-charlie", "authMethod": "consumer"}
+			}
+		}
+	}`)
+
+	var currentPayload = orcaBob
+	inspector := provider.NewAntigravityAccountInspector(provider.AntigravityAccountInspectorOptions{
+		GOOS:        func() string { return "darwin" },
+		ResolveOrca: func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) { return currentPayload, nil },
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			return localworkspace.AntigravityStorageKeychain, "", true
+		},
+	})
+
+	refreshCalls := 0
+	d := &Daemon{
+		computerID:           "comp-1",
+		protocolVersion:      protocol.Version,
+		owners:               []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		antigravityInspector: inspector,
+		antigravityEnv: func() map[string]string {
+			return map[string]string{"HOME": t.TempDir(), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+		},
+		antigravityState: antigravityIdentityState{
+			present:            true,
+			status:             "ready",
+			accountEmail:       "wrapper@example.test",
+			executableOverride: "~/.lingerx/tools/agy-locked",
+		},
+		antigravityRefresh: func() { refreshCalls++ },
+		now:                func() time.Time { return now },
+	}
+
+	sendList := func(cmdID string) {
+		t.Helper()
+		frame := wire.CapabilityAntigravityVault{
+			ProtocolVersion: protocol.Version,
+			CommandID:       cmdID,
+			RunnerID:        "comp-1",
+			TenantID:        "tenant-1",
+			OwnerActorID:    "owner-1",
+			ConnectionEpoch: 1,
+			ExpiresAt:       now.Add(30 * time.Second).Format(time.RFC3339Nano),
+			Type:            wire.TypeExecute,
+			Kind:            wire.KindAntigravityVault,
+			Action:          "list",
+		}
+		payload, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := &lockedTestStream{}
+		if err := d.handleAntigravityVaultCommand(context.Background(), stream, protocol.Command{
+			Type:            protocol.CommandCapabilityAntigravityVault,
+			ProtocolVersion: protocol.Version,
+			CommandID:       frame.CommandID,
+			RunnerID:        frame.RunnerID,
+			TenantID:        frame.TenantID,
+			OwnerActorID:    frame.OwnerActorID,
+			ConnectionEpoch: frame.ConnectionEpoch,
+			Payload:         payload,
+		}); err != nil {
+			t.Fatalf("handleAntigravityVaultCommand: %v", err)
+		}
+	}
+
+	// 1. Explicit executableOverride (locked wrapper) vs different host Orca account: 0 urgent refreshes.
+	sendList("cmd-wrapper-1")
+	sendList("cmd-wrapper-2")
+	if refreshCalls != 0 {
+		t.Fatalf("refreshCalls = %d with explicit wrapper override, want 0", refreshCalls)
+	}
+
+	// 2. Unlocked state mismatch triggers at most 1 refresh per list and coalesces concurrent/rapid list while in flight.
+	d.antigravityState.executableOverride = ""
+	sendList("cmd-unlocked-1")
+	sendList("cmd-unlocked-2-coalesced")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d for back-to-back mismatched list calls, want 1 (coalesced)", refreshCalls)
+	}
+
+	// 3. Reconciling a PATH-wrapper (runtime stays wrapper@example.test) settles the host target so repeated list calls stop probing.
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{{
+		Type:         "antigravity",
+		Status:       "ready",
+		AccountEmail: "wrapper@example.test",
+	}})
+	sendList("cmd-path-wrapper-steady")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d after settling same host target, want 1", refreshCalls)
+	}
+
+	// 4. When host Orca genuinely switches to charlie@example.test, a fresh single refresh fires.
+	currentPayload = orcaCharlie
+	sendList("cmd-host-switched")
+	if refreshCalls != 2 {
+		t.Fatalf("refreshCalls = %d after host switched to charlie, want 2", refreshCalls)
+	}
+}

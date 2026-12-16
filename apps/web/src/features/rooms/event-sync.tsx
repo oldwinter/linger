@@ -1,4 +1,7 @@
-import { refreshQueriesInBackground } from "@/features/teamhub/background-query-refresh";
+import {
+  isPermanentBackgroundRefreshError,
+  refreshQueriesInBackground,
+} from "@/features/teamhub/background-query-refresh";
 import { artifactPreviewCache } from "./files/artifact-preview-cache";
 import {
   type QueryClient,
@@ -274,7 +277,6 @@ async function applyInvalidation(
       if (hint.resource === "computers") {
         queries.push(
           tenantModelSourceQueryKey(tenantId),
-          tenantAntigravityAccountsQueryKey(tenantId),
           tenantLocalSpeechQueryKey(tenantId),
           tenantLocalTtsQueryKey(tenantId),
         );
@@ -286,6 +288,13 @@ async function applyInvalidation(
         refreshActiveQueries(queryClient, queries),
         hint.resource === "computers"
           ? refreshQueriesInBackground(queryClient, {
+              queryKey: tenantAntigravityAccountsQueryKey(tenantId),
+              predicate: (query) =>
+                !isPermanentBackgroundRefreshError(query.state.error),
+            })
+          : undefined,
+        hint.resource === "computers"
+          ? refreshQueriesInBackground(queryClient, {
               queryKey: privacyRouterTenantQueryKey(tenantId),
             })
           : undefined,
@@ -293,9 +302,15 @@ async function applyInvalidation(
       return;
     }
     case "local-models":
-      await refreshActiveQueries(queryClient, [
-        localModelsQueryKey(tenantId, hint.id),
-        antigravityAccountsQueryKey(tenantId, hint.id),
+      await Promise.all([
+        refreshActiveQueries(queryClient, [
+          localModelsQueryKey(tenantId, hint.id),
+        ]),
+        refreshQueriesInBackground(queryClient, {
+          queryKey: antigravityAccountsQueryKey(tenantId, hint.id),
+          predicate: (query) =>
+            !isPermanentBackgroundRefreshError(query.state.error),
+        }),
       ]);
       return;
     case "local-speech":

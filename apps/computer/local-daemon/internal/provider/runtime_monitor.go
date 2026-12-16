@@ -659,6 +659,15 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 				diagnostics[index].authProbeDegraded = false
 			}
 		}
+		// Preserve the previously confirmed ready account identity when a fresh
+		// probe succeeded but host identity resolution was transiently
+		// inconclusive (e.g. Keychain or Orca IPC timeout).
+		if !envChanged && sameExecutable && previous.Status == "ready" &&
+			diagnostics[index].Status == "ready" && diagnostics[index].accountIdentityInconclusive {
+			diagnostics[index].AccountEmail = previous.AccountEmail
+			diagnostics[index].AccountKeyHash = previous.AccountKeyHash
+			diagnostics[index].AccountIdentityKnown = previous.AccountIdentityKnown
+		}
 		// Keep the last known model list when a non-catalog error (such as an
 		// auth probe timeout during full discovery) fails for the same
 		// executable, so cached models are not wiped to zero and auth-only
@@ -1176,9 +1185,28 @@ func refreshRuntimeAuthenticationScheduled(
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
 			diagnostic.authProbeDegraded = false
-			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = resolveRuntimeAccountIdentity(diagnostic.Type, outcome.accountEmail, outcome.accountKeyHash, outcome.accountIdentityKnown, environment)
+			if outcome.accountIdentityInconclusive {
+				// Transient Keychain or Orca IPC timeout: preserve the
+				// previously confirmed identity on this ready diagnostic.
+				diagnostic.accountIdentityInconclusive = true
+			} else {
+				email, keyHash, known, inconclusive := resolveRuntimeAccountIdentityState(
+					diagnostic.Type,
+					outcome.accountEmail,
+					outcome.accountKeyHash,
+					outcome.accountIdentityKnown,
+					environment,
+				)
+				if inconclusive {
+					diagnostic.accountIdentityInconclusive = true
+				} else {
+					diagnostic.accountIdentityInconclusive = false
+					diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = email, keyHash, known
+				}
+			}
 		} else {
 			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = "", "", false
+			diagnostic.accountIdentityInconclusive = false
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 		}
 		if (diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "ready" {
@@ -1216,6 +1244,9 @@ func carryOrResolveModelLinks(ctx context.Context, kind string, environment map[
 	for i := range models {
 		if prev, ok := known[models[i].ID]; ok {
 			models[i].Link = prev.Link
+			if kind == "antigravity" && models[i].ContextWindow > 0 && models[i].ContextWindow <= maxModelContextWindow {
+				continue
+			}
 			if prev.ContextWindow > 0 {
 				models[i].ContextWindow = prev.ContextWindow
 			}
@@ -1248,6 +1279,7 @@ func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnosti
 		tempBase:                      options.TempBase,
 		attempt:                       attempt,
 		skipAntigravityContextWindows: shouldSkipAntigravityContextWindowSweep(diagnostic, urgent),
+		hasExecutableOverride:         diagnostic.ExecutableOverride != "",
 	}
 	if diagnostic.Type != "codex" {
 		return probeRuntimeAuthentication(ctx, diagnostic.Type, diagnostic.ExecutablePath, environment, budget, probeOpts)

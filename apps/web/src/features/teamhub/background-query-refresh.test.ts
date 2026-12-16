@@ -1,6 +1,7 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { refreshQueriesInBackground } from "./background-query-refresh";
+import { TeamHubError } from "./teamhub-error";
 
 afterEach(() => vi.useRealTimers());
 
@@ -77,3 +78,82 @@ it("coalesces dirty hints during an older request and does not resurrect cleared
   expect(client.getQueryCache().findAll()).toHaveLength(0);
   stop();
 });
+
+it.each([
+  [
+    "403 FORBIDDEN",
+    new TeamHubError({
+      code: "FORBIDDEN",
+      message: "forbidden",
+      status: 403,
+      retryable: false,
+    }),
+  ],
+  [
+    "409 ANTIGRAVITY_VAULT_UNSUPPORTED",
+    new TeamHubError({
+      code: "ANTIGRAVITY_VAULT_UNSUPPORTED",
+      message: "unsupported",
+      status: 409,
+      retryable: false,
+    }),
+  ],
+])(
+  "stops background retry loops on permanent %s errors while continuing to retry transient failures",
+  async (_label, permanentError) => {
+    vi.useFakeTimers();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const queryKey = ["antigravity-accounts", _label];
+    const queryFn = vi.fn().mockRejectedValue(permanentError);
+    const observer = new QueryObserver(client, {
+      queryKey,
+      queryFn,
+      staleTime: Infinity,
+      retry: false,
+    });
+    const stop = observer.subscribe(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queryFn).toHaveBeenCalledTimes(1);
+
+    await refreshQueriesInBackground(client, { queryKey });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queryFn).toHaveBeenCalledTimes(2);
+
+    // No backoff retries should fire after a permanent error.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(queryFn).toHaveBeenCalledTimes(2);
+    stop();
+
+    // Transient TeamHubError (503 retryable) must still retry on backoff.
+    const transientKey = ["antigravity-accounts-transient", _label];
+    const transientFn = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new TeamHubError({
+          code: "ANTIGRAVITY_VAULT_UNAVAILABLE",
+          message: "unavailable",
+          status: 503,
+          retryable: true,
+        }),
+      )
+      .mockResolvedValue({ ok: true });
+    client.setQueryData(transientKey, { ok: false });
+    const transientObserver = new QueryObserver(client, {
+      queryKey: transientKey,
+      queryFn: transientFn,
+      staleTime: Infinity,
+      retry: false,
+    });
+    const stopTransient = transientObserver.subscribe(() => undefined);
+    await refreshQueriesInBackground(client, { queryKey: transientKey });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transientFn).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(transientFn).toHaveBeenCalledTimes(2);
+    expect(client.getQueryData(transientKey)).toEqual({ ok: true });
+    stopTransient();
+    client.clear();
+  },
+);

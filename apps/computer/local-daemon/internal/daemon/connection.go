@@ -781,10 +781,11 @@ func (d *Daemon) InvalidateAntigravityResidents(reason string) {
 }
 
 type runtimeDiagnosticSummary struct {
-	Type         string `json:"type"`
-	Status       string `json:"status"`
-	Version      string `json:"version"`
-	AccountEmail string `json:"account_email"`
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Version            string `json:"version"`
+	AccountEmail       string `json:"account_email"`
+	ExecutableOverride string `json:"executable_override"`
 }
 
 func runtimeDiagnosticFor(raw json.RawMessage, runtimeType string) (runtimeDiagnosticSummary, bool) {

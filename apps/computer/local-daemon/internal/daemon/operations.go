@@ -116,9 +116,13 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 				"reason", classifyModelNotOfferedReason(spec.Provider, spec.Model, spec.ThinkingLevel, offered),
 			)
 		}
-		if d.onModelUnavailable != nil && spec.Model != "" && !result.ModelLoadFailed &&
+		if spec.Model != "" && !result.ModelLoadFailed &&
 			(classified.Code == "model_unavailable" || (classified.Code == "model_not_offered" && result.ModelRejected)) {
-			d.onModelUnavailable(spec.Provider, spec.Model)
+			if d.onModelUnavailableWithSnapshot != nil && active != nil && active.hasRejectionSnapshot {
+				d.onModelUnavailableWithSnapshot(spec.Provider, spec.Model, active.rejectionSnapshot)
+			} else if d.onModelUnavailable != nil {
+				d.onModelUnavailable(spec.Provider, spec.Model)
+			}
 		}
 		if classified.Code == "authentication_required" {
 			if d.isByokRun(spec) {

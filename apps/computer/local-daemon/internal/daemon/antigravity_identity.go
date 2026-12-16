@@ -3,29 +3,32 @@ package daemon
 import (
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
 
 type antigravityIdentityState struct {
-	present        bool
-	status         string
-	version        string
-	accountEmail   string
-	accountKeyHash string
-	cached         bool
+	present            bool
+	status             string
+	version            string
+	accountEmail       string
+	accountKeyHash     string
+	executableOverride string
+	cached             bool
 }
 
-func normalizeAntigravityIdentityState(present bool, status, version, accountEmail, accountKeyHash string) antigravityIdentityState {
+func normalizeAntigravityIdentityState(present bool, status, version, accountEmail, accountKeyHash, executableOverride string) antigravityIdentityState {
 	trimmedStatus := strings.TrimSpace(status)
 	if !present || trimmedStatus == "" || trimmedStatus == "not_installed" {
 		return antigravityIdentityState{}
 	}
 	state := antigravityIdentityState{
-		present:      true,
-		status:       trimmedStatus,
-		version:      strings.TrimSpace(version),
-		accountEmail: strings.TrimSpace(accountEmail),
+		present:            true,
+		status:             trimmedStatus,
+		version:            strings.TrimSpace(version),
+		accountEmail:       strings.TrimSpace(accountEmail),
+		executableOverride: strings.TrimSpace(executableOverride),
 	}
 	if trimmedStatus == "ready" {
 		state.accountKeyHash = strings.TrimSpace(accountKeyHash)
@@ -35,13 +38,13 @@ func normalizeAntigravityIdentityState(present bool, status, version, accountEma
 
 func antigravityIdentityStateFromJSON(raw json.RawMessage, accountKeyHash string) antigravityIdentityState {
 	diag, ok := runtimeDiagnosticFor(raw, "antigravity")
-	return normalizeAntigravityIdentityState(ok, diag.Status, diag.Version, diag.AccountEmail, accountKeyHash)
+	return normalizeAntigravityIdentityState(ok, diag.Status, diag.Version, diag.AccountEmail, accountKeyHash, diag.ExecutableOverride)
 }
 
 func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagnostic) antigravityIdentityState {
 	for _, diag := range diagnostics {
 		if diag.Type == "antigravity" {
-			state := normalizeAntigravityIdentityState(true, diag.Status, diag.Version, diag.AccountEmail, diag.AccountKeyHash)
+			state := normalizeAntigravityIdentityState(true, diag.Status, diag.Version, diag.AccountEmail, diag.AccountKeyHash, diag.ExecutableOverride)
 			state.cached = diag.AccountObservationCached
 			return state
 		}
@@ -87,6 +90,17 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	tr := antigravityIdentityTransition(prev, next)
 	d.antigravityState = next
 	d.antigravityAccountKeyHash = next.accountKeyHash
+	if d.antigravityRefreshInFlight {
+		if next.present && next.status == "ready" && d.antigravityRefreshTarget != "" {
+			d.antigravityLastProbedHostTarget = d.antigravityRefreshTarget
+		}
+		d.antigravityRefreshInFlight = false
+		d.antigravityRefreshTarget = ""
+		d.antigravityRefreshRequestedAt = time.Time{}
+	}
+	if !next.present || next.status != "ready" {
+		d.antigravityLastProbedHostTarget = ""
+	}
 
 	tracker := d.executor.QuotaCooldown
 	pendingCred := d.hasAntigravityPendingCredGen
@@ -157,6 +171,7 @@ func (d *Daemon) NotifyAntigravityCredentialsChanged() {
 	d.inventoryMu.Lock()
 	d.hasAntigravityPendingCredGen = true
 	d.antigravityPendingCredGen = gen
+	d.antigravityLastProbedHostTarget = ""
 	d.inventoryMu.Unlock()
 }
 

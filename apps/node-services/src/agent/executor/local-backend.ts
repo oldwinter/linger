@@ -19,11 +19,13 @@ import type {
 } from "../runner-gateway/context-view-content.js";
 import { isAgentRunnerDesiredStateError } from "../runner-gateway/remote-run-failure.js";
 import {
+  LocalComputerModelError,
   LocalComputerOfflineError,
   LocalRuntimeAdmissionUnavailableError,
   reasoningEffortRank,
   resolveSupportedReasoningEffort,
   type LocalAgentRunnerManagement,
+  type LocalRuntimeModelDefinition,
 } from "../runner-gateway/local-computer-management.js";
 import type {
   LocalMcpRelayRegistrar,
@@ -41,6 +43,7 @@ import type {
   RunnerGateway,
   RunnerOperationDispatcher,
 } from "../runner-gateway/runner-gateway.js";
+import type { AntigravityModelRecoveryBudget } from "../runner-gateway/runner-operation.js";
 import type { LocalRuntimeSettings } from "../runtime-settings.js";
 import type {
   ContextRuntimeBackend,
@@ -209,6 +212,7 @@ export interface LocalContextRuntimeGateway
   readonly ensureAgentCliCredential?: RunnerAgentCliCredentialController["ensureAgentCliCredential"];
   readonly revokeAgentRunTokens?: RunnerAgentCliCredentialController["revokeAgentRunTokens"];
   readonly ensureLocalModelLoaded?: RunnerGateway["ensureLocalModelLoaded"];
+  readonly recoverAntigravityModelCatalog?: RunnerGateway["recoverAntigravityModelCatalog"];
 }
 
 interface CleanupStep {
@@ -228,6 +232,22 @@ interface LocalContextRuntimeBackendOptions {
 export function createLocalContextRuntimeBackend(
   options: LocalContextRuntimeBackendOptions,
 ): ContextRuntimeBackend<LocalRuntimeSettings> {
+  // Share one Antigravity catalog recovery budget across cold-start preflight,
+  // activation preflight, and the first startOperation that share a signal.
+  const coldStartRecoveryBudgets = new WeakMap<
+    AbortSignal,
+    AntigravityModelRecoveryBudget
+  >();
+  const getColdStartRecoveryBudget = (
+    signal: AbortSignal,
+  ): AntigravityModelRecoveryBudget => {
+    let budget = coldStartRecoveryBudgets.get(signal);
+    if (!budget) {
+      budget = { consumed: false };
+      coldStartRecoveryBudgets.set(signal, budget);
+    }
+    return budget;
+  };
   return {
     async preflight(request) {
       const modelId = requireLocalRuntimeModel(request.runtime);
@@ -237,12 +257,15 @@ export function createLocalContextRuntimeBackend(
         request.signal,
       );
       request.signal.throwIfAborted();
+      const recoveryBudget = getColdStartRecoveryBudget(request.signal);
       const instructionTier = await resolveLocalBackendInstructionTier({
         gateway: options.gateway,
         runtime: request.runtime,
         modelId,
+        agentId: request.ref.agentId,
         signal: request.signal,
         wakeLocalModel: Boolean(request.wakeLocalModel),
+        recoveryBudget,
         ...(request.onLoadingLocalModel
           ? { onLoadingLocalModel: request.onLoadingLocalModel }
           : {}),
@@ -264,7 +287,12 @@ export function createLocalContextRuntimeBackend(
         ...(isWindowsShellDialect(shellDialect) ? { shellDialect } : {}),
       };
     },
-    activate: (request) => activateLocalContextRuntime(options, request),
+    activate: (request) =>
+      activateLocalContextRuntime(
+        options,
+        request,
+        coldStartRecoveryBudgets.get(request.signal),
+      ),
   };
 }
 
@@ -272,15 +300,46 @@ async function resolveLocalBackendInstructionTier(options: {
   readonly gateway: LocalContextRuntimeGateway;
   readonly runtime: LocalRuntimeSettings;
   readonly modelId: string;
+  readonly agentId?: string;
   readonly signal: AbortSignal;
   readonly wakeLocalModel: boolean;
+  readonly recoveryBudget?: AntigravityModelRecoveryBudget;
   readonly onLoadingLocalModel?: () => void;
 }): Promise<InstructionTier> {
-  let model = options.gateway.requireLocalPlacement(
-    options.runtime.placement,
-    options.modelId,
-    options.runtime.reasoningEffort,
-  );
+  let model: LocalRuntimeModelDefinition;
+  try {
+    model = options.gateway.requireLocalPlacement(
+      options.runtime.placement,
+      options.modelId,
+      options.runtime.reasoningEffort,
+    );
+  } catch (error) {
+    if (
+      !(error instanceof LocalComputerModelError) ||
+      options.runtime.placement.runtimeType !== "antigravity" ||
+      !options.gateway.recoverAntigravityModelCatalog
+    ) {
+      throw error;
+    }
+    const recovered = await options.gateway.recoverAntigravityModelCatalog({
+      tenantId: options.runtime.placement.tenantId,
+      ownerActorId: options.runtime.placement.ownerActorId,
+      computerId: options.runtime.placement.computerId,
+      modelId: options.modelId,
+      ...(options.agentId ? { agentId: options.agentId } : {}),
+      signal: options.signal,
+      ...(options.recoveryBudget ? { budget: options.recoveryBudget } : {}),
+    });
+    if (!recovered) {
+      throw error;
+    }
+    options.signal.throwIfAborted();
+    model = options.gateway.requireLocalPlacement(
+      options.runtime.placement,
+      options.modelId,
+      options.runtime.reasoningEffort,
+    );
+  }
   if (
     options.wakeLocalModel &&
     options.runtime.placement.runtimeType === "pi" &&
@@ -309,6 +368,7 @@ async function resolveLocalBackendInstructionTier(options: {
 async function activateLocalContextRuntime(
   options: LocalContextRuntimeBackendOptions,
   request: ContextRuntimeBackendRequest<LocalRuntimeSettings>,
+  initialRecoveryBudget?: AntigravityModelRecoveryBudget,
 ) {
   const cleanup: CleanupStep[] = [];
   let activeRunContext: ToolRunContext | null = null;
@@ -665,6 +725,48 @@ async function activateLocalContextRuntime(
         ? {}
         : { reasoning_effort: reasoningEffort }),
     };
+    let pendingTurnRecoveryBudget: AntigravityModelRecoveryBudget | undefined =
+      initialRecoveryBudget;
+    const dispatcher: RunnerOperationDispatcher = {
+      ...(options.gateway.prepareProvider
+        ? {
+            prepareProvider: (target, prepareOptions) =>
+              options.gateway.prepareProvider!(target, prepareOptions),
+          }
+        : {}),
+      ...(options.gateway.compactParkedSession
+        ? {
+            compactParkedSession: (target, compactOptions) =>
+              options.gateway.compactParkedSession!(target, compactOptions),
+          }
+        : {}),
+      ...(options.gateway.acquireOperationCapacity
+        ? {
+            acquireOperationCapacity: (target, capSignal, onQueueWait) =>
+              options.gateway.acquireOperationCapacity!(
+                target,
+                capSignal,
+                onQueueWait,
+              ),
+          }
+        : {}),
+      ...(options.gateway.supportsDurableCodexSession
+        ? {
+            supportsDurableCodexSession: (runnerId) =>
+              options.gateway.supportsDurableCodexSession!(runnerId),
+          }
+        : {}),
+      startOperation: (target) => {
+        const budget = pendingTurnRecoveryBudget;
+        pendingTurnRecoveryBudget = undefined;
+        return options.gateway.startOperation({
+          ...target,
+          ...(budget && !target.antigravityModelRecoveryBudget
+            ? { antigravityModelRecoveryBudget: budget }
+            : {}),
+        });
+      },
+    };
     const provider = new RemoteCodexProvider({
       ...(request.instructionTier
         ? { instructionTier: request.instructionTier }
@@ -741,7 +843,7 @@ async function activateLocalContextRuntime(
               ),
           }
         : {}),
-      dispatcher: options.gateway,
+      dispatcher,
       logger: request.logger,
       ...(debugGateway
         ? {
@@ -826,13 +928,17 @@ async function activateLocalContextRuntime(
         tierOptions?: { readonly onLoadingLocalModel?: () => void },
       ): Promise<InstructionTier | undefined> {
         nextSignal.throwIfAborted();
+        const turnBudget: AntigravityModelRecoveryBudget = { consumed: false };
+        pendingTurnRecoveryBudget = turnBudget;
         try {
           return await resolveLocalBackendInstructionTier({
             gateway: options.gateway,
             runtime: request.runtime,
             modelId,
+            agentId: request.ref.agentId,
             signal: nextSignal,
             wakeLocalModel: true,
+            recoveryBudget: turnBudget,
             ...(tierOptions?.onLoadingLocalModel
               ? { onLoadingLocalModel: tierOptions.onLoadingLocalModel }
               : {}),
@@ -845,6 +951,7 @@ async function activateLocalContextRuntime(
           ) {
             return undefined;
           }
+          pendingTurnRecoveryBudget = undefined;
           throw error;
         }
       },

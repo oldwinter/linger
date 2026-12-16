@@ -58,6 +58,7 @@ import { computerTargetRelease } from "./computer-release.js";
 import { runtimeRegistrationId } from "./local-computer-registry.js";
 import { isAgentCliCredentialOutcome } from "./runner-cli-credentials.js";
 import { isDebugInspectionOutcome } from "./runner-debug-inspection.js";
+import { mergeRuntimeRegistrationDiagnostics } from "./runtime-diagnostics-waiters.js";
 import type {
   ConnectedRunner,
   RunnerGatewayConnection,
@@ -769,115 +770,87 @@ export class RunnerConnections {
         ...connection.hello,
         runtime_diagnostics: envelope.runtime_diagnostics,
       });
-      connection.runtimeDiagnosticsRevision = envelope.revision;
-      if (envelope.windows_git_bash !== undefined) {
-        connection.windowsGitBash = envelope.windows_git_bash;
-        this.#recordWindowsGitBash(
-          connection.runnerId,
-          {
-            platform: connection.hello.platform,
-            daemonVersion: connection.hello.daemon_version,
-            enabled: envelope.windows_git_bash,
-          },
-          this.context.now(),
-        );
-      }
-      connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
-      const previousRuntimes = connection.hello.runtimes;
-      connection.hello.runtimes = compatibleRuntimeTypes(
-        envelope.runtime_diagnostics,
-      );
-      if (!sameRuntimeTypes(previousRuntimes, connection.hello.runtimes)) {
-        this.notifyLocalComputerReady(connection.runnerId);
-      }
-      await this.context.computerRegistry?.touch(connection.runnerId, {
-        status: "online",
-        // The Gateway's clock, as for heartbeats: TeamHub ignores a write
-        // that is not newer than the last one, so a Computer clock behind
-        // the Gateway's would drop this change for good, and one ahead would
-        // put the Computer's last-seen time in the future.
-        seenAt: new Date().toISOString(),
-        runtimes: connection.hello.runtimes,
-        runtimeDiagnostics: envelope.runtime_diagnostics,
-      });
-      for (const diagnostic of envelope.runtime_diagnostics) {
-        this.owners.queue().refreshEndpoint({
-          computerId: connection.runnerId,
-          runtimeType: diagnostic.type,
-        });
-      }
-      type Observation = RunnerHello["runtime_registrations"][number];
-      const observe = (
-        base: Pick<Observation, "tenant_id" | "owner_actor_id">,
-        diagnostic: RunnerHello["runtime_diagnostics"][number],
-        previousRevision = 0,
-      ): Observation => {
-        const available = connection.hello.runtimes.includes(diagnostic.type);
-        return {
-          ...base,
-          provider_type: diagnostic.type,
-          status: available ? ("online" as const) : ("unavailable" as const),
-          // Keep each registration observation's revision strictly ahead of
-          // its previous value even when the Daemon's diagnostics counter is
-          // lower than the clock-seeded revision sent in runner.hello.
-          revision: Math.max(envelope.revision, previousRevision + 1),
-          capabilities: available ? ["turn"] : [],
-          runtime_diagnostics: structuredClone(
-            diagnostic,
-          ) as unknown as Observation["runtime_diagnostics"],
-        };
-      };
-      const registrations = connection.hello.runtime_registrations;
-      const updated = registrations.map((observation) => {
-        const diagnostic = envelope.runtime_diagnostics.find(
-          ({ type }) => type === observation.provider_type,
-        );
-        return diagnostic
-          ? {
-              ...observation,
-              ...observe(observation, diagnostic, observation.revision),
-            }
-          : observation;
-      });
-      // A Computer leaves a Runtime that is not installed out of its hello,
-      // so a Runtime that becomes available later gets the registration the
-      // hello would have given it.
-      const { tenantId, ownerActorId } = owner(connection);
-      for (const diagnostic of envelope.runtime_diagnostics) {
-        if (
-          connection.hello.runtimes.includes(diagnostic.type) &&
-          !registrations.some(
-            ({ provider_type }) => provider_type === diagnostic.type,
-          )
-        )
-          updated.push(
-            observe(
-              { tenant_id: tenantId, owner_actor_id: ownerActorId },
-              diagnostic,
-            ),
+      connection.pendingDiagnosticsRefreshes =
+        (connection.pendingDiagnosticsRefreshes ?? 0) + 1;
+      try {
+        connection.runtimeDiagnosticsRevision = envelope.revision;
+        if (envelope.windows_git_bash !== undefined) {
+          connection.windowsGitBash = envelope.windows_git_bash;
+          this.#recordWindowsGitBash(
+            connection.runnerId,
+            {
+              platform: connection.hello.platform,
+              daemonVersion: connection.hello.daemon_version,
+              enabled: envelope.windows_git_bash,
+            },
+            this.context.now(),
           );
+        }
+        connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
+        const previousRuntimes = connection.hello.runtimes;
+        connection.hello.runtimes = compatibleRuntimeTypes(
+          envelope.runtime_diagnostics,
+        );
+        if (!sameRuntimeTypes(previousRuntimes, connection.hello.runtimes)) {
+          this.notifyLocalComputerReady(connection.runnerId);
+        }
+        await this.context.computerRegistry?.touch(connection.runnerId, {
+          status: "online",
+          // The Gateway's clock, as for heartbeats: TeamHub ignores a write
+          // that is not newer than the last one, so a Computer clock behind
+          // the Gateway's would drop this change for good, and one ahead would
+          // put the Computer's last-seen time in the future.
+          seenAt: new Date().toISOString(),
+          runtimes: connection.hello.runtimes,
+          runtimeDiagnostics: envelope.runtime_diagnostics,
+        });
+        for (const diagnostic of envelope.runtime_diagnostics) {
+          this.owners.queue().refreshEndpoint({
+            computerId: connection.runnerId,
+            runtimeType: diagnostic.type,
+          });
+        }
+        connection.hello.runtime_registrations =
+          mergeRuntimeRegistrationDiagnostics(
+            connection.hello,
+            envelope.runtime_diagnostics,
+            envelope.revision,
+            owner(connection),
+          );
+        const commandId = `registration-snapshot-${this.context.createId()}`;
+        (connection.pendingRegistrationSnapshots ??= new Set()).add(commandId);
+        await this.send(connection, {
+          type: "runtime.registration.snapshot",
+          protocol_version: connection.hello.protocol_version,
+          command_id: commandId,
+          runner_id: connection.runnerId,
+          connection_epoch: connection.connectionEpoch,
+          registrations: runtimeRegistrationSnapshot(
+            {
+              tenantId: owner(connection).tenantId,
+              ownerActorId: owner(connection).ownerActorId,
+            },
+            connection.hello,
+          ),
+        });
+        await this.owners
+          .lifecycle()
+          .refreshComputerPlacements(connection.runnerId);
+      } finally {
+        connection.pendingDiagnosticsRefreshes = Math.max(
+          0,
+          (connection.pendingDiagnosticsRefreshes ?? 1) - 1,
+        );
       }
-      connection.hello.runtime_registrations = updated;
-      const commandId = `registration-snapshot-${this.context.createId()}`;
-      (connection.pendingRegistrationSnapshots ??= new Set()).add(commandId);
-      await this.send(connection, {
-        type: "runtime.registration.snapshot",
-        protocol_version: connection.hello.protocol_version,
-        command_id: commandId,
-        runner_id: connection.runnerId,
-        connection_epoch: connection.connectionEpoch,
-        registrations: runtimeRegistrationSnapshot(
-          {
-            tenantId: owner(connection).tenantId,
-            ownerActorId: owner(connection).ownerActorId,
-          },
-          connection.hello,
-        ),
-      });
-      await this.owners
-        .lifecycle()
-        .refreshComputerPlacements(connection.runnerId);
-      this.context.runtimeDiagnosticsWaiters.notify(connection.runnerId);
+      if (
+        connection.connected &&
+        this.#connections.get(connection.runnerId) === connection
+      ) {
+        this.context.runtimeDiagnosticsWaiters.notify(
+          connection.runnerId,
+          connection.connectionEpoch,
+        );
+      }
       return;
     }
     if (envelope.type === "runner.herdr_event") {
@@ -1479,6 +1452,10 @@ export class RunnerConnections {
     this.owners.compaction().rejectWaitersForConnection(connection);
     this.owners.cli().rejectCredentialWaitersForConnection(connection);
     this.owners.modelInvocation().rejectInFlightForConnection(connection);
+    this.context.runtimeDiagnosticsWaiters.disconnect(
+      connection.runnerId,
+      connection.connectionEpoch,
+    );
   }
 
   disconnect(connection: ConnectedRunner): void {
@@ -1490,7 +1467,6 @@ export class RunnerConnections {
       this.owners.operations().wakeCapacityWaiters();
       this.owners.operations().expireInputReceipts(connection.runnerId);
       this.#connections.delete(connection.runnerId);
-      this.context.runtimeDiagnosticsWaiters.notify(connection.runnerId);
       this.#touchOnDisconnect(connection.runnerId, this.context.now());
       this.owners
         .lifecycle()

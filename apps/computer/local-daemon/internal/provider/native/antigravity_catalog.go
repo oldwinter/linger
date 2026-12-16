@@ -39,12 +39,13 @@ func wrapAntigravityProbePrepareError(err error) error {
 // remains authoritative even when process cleanup fails.
 type AntigravityProbe struct {
 	// Stage identifies the last probe step for local failure diagnostics.
-	Stage                  string
-	AuthenticationRequired bool
-	Models                 ModelList
-	AccountEmail           string
-	AccountIdentityKnown   bool   `json:"-"`
-	AccountKeyHash         string `json:"-"`
+	Stage                       string
+	AuthenticationRequired      bool
+	Models                      ModelList
+	AccountEmail                string
+	AccountIdentityKnown        bool   `json:"-"`
+	AccountIdentityInconclusive bool   `json:"-"`
+	AccountKeyHash              string `json:"-"`
 }
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
@@ -110,6 +111,10 @@ type AntigravityProbeOptions struct {
 	// SkipContextWindows lets steady-state authentication refreshes carry
 	// previously resolved windows forward.
 	SkipContextWindows bool
+	// ExecutableOverride signals that the probe invoked an explicit user/env
+	// executable override (for example an account-locking wrapper) rather than
+	// the default host `agy` binary.
+	ExecutableOverride bool
 }
 
 // ProbeAntigravity opens an empty ACP session inside a temporary isolated
@@ -140,7 +145,7 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		return result, err
 	}
 	defer release()
-	preRunTokenDigest, preRunTokenExists := localworkspace.AntigravityAppDataTokenDigest(appDataDir)
+	preRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
 	result.Stage = "start"
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -230,12 +235,20 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		err = errors.New("Antigravity probe process did not exit")
 	}
 	if err == nil && !result.AuthenticationRequired {
-		postRunTokenDigest, postRunTokenExists := localworkspace.AntigravityAppDataTokenDigest(appDataDir)
-		appDataTokenModified := postRunTokenExists && (!preRunTokenExists || postRunTokenDigest != preRunTokenDigest)
-		if identity, ok := localworkspace.ResolveAntigravityProbePublicIdentity(appDataDir, appDataTokenModified, env); ok {
+		postRunTokenState := localworkspace.ReadAntigravityAppDataTokenState(appDataDir)
+		signal := localworkspace.AntigravityProbeIdentitySignal{
+			TokenModified:             preRunTokenState.ModifiedComparedTo(postRunTokenState),
+			KeyringUnavailableCreated: preRunTokenState.KeyringMarkerCreatedComparedTo(postRunTokenState),
+			ExecutableOverride:        opts.ExecutableOverride,
+		}
+		identity, lookupState := localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)
+		switch lookupState {
+		case localworkspace.AntigravityIdentityKnown:
 			result.AccountIdentityKnown = true
 			result.AccountEmail = strings.TrimSpace(identity.Email)
 			result.AccountKeyHash = strings.TrimSpace(identity.AccountKeyHash)
+		case localworkspace.AntigravityIdentityInconclusive:
+			result.AccountIdentityInconclusive = true
 		}
 	}
 	return result, err

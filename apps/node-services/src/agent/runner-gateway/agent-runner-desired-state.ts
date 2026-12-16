@@ -385,6 +385,19 @@ export class AgentRunnerDesiredState {
     }
     return { state: "pending" };
   }
+
+  /** Current observation status for a ready placement, or "none" when unplaced. */
+  placementObservationState(
+    identity: AgentRunnerIdentity,
+  ): "none" | "pending" | "ready" | "failed" {
+    const record = this.#records.get(agentRunnerKey(identity));
+    if (!record || record.desiredMode !== "ready") {
+      return "none";
+    }
+    if (record.observedMode === "ready") return "ready";
+    if (record.observedMode === "failed") return "failed";
+    return "pending";
+  }
 }
 
 const placementFields = (placement: AgentRunnerPlacement) => ({

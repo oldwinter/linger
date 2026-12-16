@@ -1,18 +1,18 @@
 import { runPriorities, RunPriority, type RunKind } from "../../model-tasks.js";
 import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
-
 import { logAgentEvent } from "../observability/agent-log.js";
 import type { EstimatedContextBreakdown } from "./estimated-context-breakdown.js";
-export type { EstimatedContextBreakdown };
+import type { AntigravityModelRecoveryBudget } from "./runtime-diagnostics-waiters.js";
+export type { AntigravityModelRecoveryBudget, EstimatedContextBreakdown };
 import {
   formatRuntimeFailureDiagnostics,
   RuntimeExecutionError,
   ProviderRunYieldedError,
   runtimeSessionAwaitsFirstRun,
   sanitizeRuntimeFailureDetail,
+  type ProviderSteerAck,
 } from "../executor/provider.js";
-import type { ProviderSteerAck } from "../executor/provider.js";
 import type {
   ActiveOperation,
   AgentToDaemonEnvelope,
@@ -40,7 +40,6 @@ import {
   RUNNER_GATEWAY_PROTOCOL_VERSION,
   parseAgentToDaemonEnvelope,
 } from "@linger/wire-contracts/runner-gateway/validator";
-
 interface RunnerOperationTargetBase {
   /** The Agent Service epoch whose Run this Operation executes. */
   readonly executionEpoch?: string;
@@ -70,6 +69,7 @@ interface RunnerOperationTargetBase {
   readonly modelOverride?: string;
   readonly capacityPermit?: RunnerCapacityPermit;
   readonly estimatedContextBreakdown?: EstimatedContextBreakdown;
+  readonly antigravityModelRecoveryBudget?: AntigravityModelRecoveryBudget;
 }
 
 export interface RunnerOperationScope {

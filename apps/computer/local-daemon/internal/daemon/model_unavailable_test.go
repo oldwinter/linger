@@ -194,3 +194,111 @@ func TestDaemonOperationFinishedLogsModelNotOfferedDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonPinsRejectionSnapshotAtStartAndIgnoresLateRefusalAfterAccountSwitch(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected := provider.NewRejectedModels(nil)
+	var fpMu sync.Mutex
+	currentFP := "fp-account-a"
+	rejected.SetCheckedFingerprint("antigravity", func() (string, bool) {
+		fpMu.Lock()
+		defer fpMu.Unlock()
+		return currentFP, false
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	messages := make(chan native.Event)
+	results := make(chan native.Outcome, 1)
+	close(messages)
+	offeredOne := 1
+	go func() {
+		<-release
+		results <- native.Outcome{
+			Status:             "failed",
+			Error:              "model not offered",
+			FailureCode:        "model_not_offered",
+			ModelRejected:      true,
+			OfferedModelsCount: &offeredOne,
+		}
+		close(results)
+	}()
+
+	payload := mustJSON(map[string]any{
+		"kind": "run.start", "runtime": map[string]any{"type": "antigravity"},
+		"input": map[string]any{"type": "text", "text": "hello"},
+	})
+	stream := &fakeStream{commands: []protocol.Command{
+		{Type: "runner.welcome", ConnectionEpoch: 7},
+		{Type: protocol.CommandRegistrationSnapshot, CommandID: "registration-snapshot-1", ConnectionEpoch: 7,
+			Payload: mustJSON([]transport.RuntimeRegistration{{
+				RegistrationID: "reg-1",
+				Observation: transport.RegistrationObservation{
+					TenantID: "tenant-1", OwnerActorID: "owner-1", ProviderType: "antigravity",
+					Status: "online", Revision: 1, Capabilities: []string{"turn"},
+				},
+			}})},
+		{Type: protocol.CommandOperationStart, CommandID: "cmd-agy-1",
+			ProtocolVersion: "1.2", TenantID: "tenant-1", RunnerID: "computer-1", RegistrationID: "reg-1", AssignmentRevision: 1,
+			AgentID: "agent-1", OperationID: "op-agy-1", ConnectionEpoch: 7, Payload: payload,
+			RunnerRevision: 1, Generation: 1, ExecutionLeaseID: "lease-1", WorkspaceGrantID: "grant-1", RuntimeType: "antigravity",
+			ExecutionContextKey: "context-1", RuntimeInstanceID: "runtime-1", ContextViewRef: testContextViewRef,
+		},
+	}}
+
+	recorded := false
+	daemon, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		Runtimes:          []string{"antigravity"},
+		OperationResolver: modelOperationResolver{},
+		ControlPlane:      fakeControlPlane{stream: stream},
+		IdentityStore:     fakeStore{value: device},
+		Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
+			close(started)
+			return fakeBackend{session: &native.Run{Events: messages, Outcome: results}}, nil
+		}},
+		CaptureModelRejectionSnapshot: rejected.Snapshot,
+		OnModelUnavailableWithSnapshot: func(runtimeType, modelID string, snap provider.RejectionSnapshot) {
+			if rejected.RejectIfCurrent(runtimeType, modelID, snap) {
+				recorded = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon.daemonID = device.DaemonID
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- daemon.runConnection(context.Background(), device)
+	}()
+
+	// Wait until Account A's operation has started (and pinned start-time fp-account-a).
+	<-started
+	// Switch credentials to Account B before Account A's late refusal finishes.
+	fpMu.Lock()
+	currentFP = "fp-account-b"
+	fpMu.Unlock()
+	rejected.InvalidateRuntime("antigravity")
+	close(release)
+
+	if err := <-runErrCh; !errors.Is(err, io.EOF) {
+		t.Fatalf("Run() error = %v, want EOF", err)
+	}
+	waitForEvents(t, stream, 4)
+	if recorded {
+		t.Fatal("late Account A model refusal was recorded after switching to Account B")
+	}
+	filtered := rejected.Filter([]provider.RuntimeDiagnostic{{
+		Type:   "antigravity",
+		Status: "ready",
+		Models: []provider.RuntimeModel{{ID: "gpt-pro-only"}},
+	}})
+	if len(filtered[0].Models) != 1 {
+		t.Fatalf("Account B lost model due to stale Account A refusal: %+v", filtered[0].Models)
+	}
+}

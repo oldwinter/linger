@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -433,5 +435,581 @@ func TestAntigravityRuntimeHomeRepairsDriftedAccountAfterWrapperRemoval(t *testi
 	}
 	if err := home.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAntigravityInconclusivePreservesPlainFingerprintsAndThreeStateLookup(t *testing.T) {
+	userHome := t.TempDir()
+	env := map[string]string{"HOME": userHome}
+	sourceDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleFile := testJWTOAuthTokenPayload(t, "sub-stale", "stale@example.com", "ya29.stale", "1//stale")
+	if err := os.WriteFile(filepath.Join(sourceDir, antigravityOAuthTokenFile), staleFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	currentMeta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/test/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityKeychainAccount,
+		CreatedAt:    "20261215174214Z",
+		ModifiedAt:   "20261216130000Z",
+	}
+	currentKeychainStatus := AntigravityKeychainFound
+	currentOrcaPayload := testOrcaAntigravityJSON(t, "acct-a", "alice@example.com", "sub-alice", false)
+	var currentOrcaErr error
+	now := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+
+	withAntigravityKeychainHooks(
+		t,
+		"darwin",
+		func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return currentMeta, currentKeychainStatus, nil
+		},
+		func() bool { return false },
+	)
+	withAntigravityOrcaHooks(
+		t,
+		func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		func(context.Context, string, map[string]string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return currentOrcaPayload, currentOrcaErr
+		},
+		func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	)
+
+	idA, incA := AntigravityAccountIdentityFingerprintChecked(env)
+	if incA || idA == "" {
+		t.Fatalf("baseline checked = (%q, inc=%v)", idA, incA)
+	}
+	plainA := AntigravityAccountIdentityFingerprint(env)
+	authA := AntigravityAuthFingerprint(env)
+	if plainA != idA {
+		t.Fatalf("plainA %q != idA %q", plainA, idA)
+	}
+
+	// Simulate Keychain mdat update followed by Orca IPC timeout.
+	mu.Lock()
+	currentMeta.ModifiedAt = "20261216130100Z"
+	currentOrcaErr = context.DeadlineExceeded
+	mu.Unlock()
+
+	if fp, inc := AntigravityAccountIdentityFingerprintChecked(env); !inc || fp != "" {
+		t.Fatalf("checked on Orca timeout = (%q, inc=%v), want (\"\", true)", fp, inc)
+	}
+	if plainInc := AntigravityAccountIdentityFingerprint(env); plainInc != plainA {
+		t.Fatalf("plain identity fingerprint changed on inconclusive Orca timeout: %q -> %q", plainA, plainInc)
+	}
+	if authInc := AntigravityAuthFingerprint(env); authInc != authA {
+		t.Fatalf("auth fingerprint changed on inconclusive Orca timeout: %q -> %q", authA, authInc)
+	}
+	if _, state, kc := ReadAntigravityHostActivePublicIdentityState(env); state != AntigravityIdentityInconclusive || !kc {
+		t.Fatalf("host identity state on Orca timeout = (state=%v, kc=%v), want (Inconclusive, true)", state, kc)
+	}
+
+	// Keychain itself unavailable also returns Inconclusive and preserves confirmed plain fingerprints.
+	mu.Lock()
+	currentKeychainStatus = AntigravityKeychainUnavailable
+	mu.Unlock()
+	if _, state, _ := ReadAntigravityHostActivePublicIdentityState(env); state != AntigravityIdentityInconclusive {
+		t.Fatalf("host identity state on Keychain unavailable = %v, want Inconclusive", state)
+	}
+	if plainKCInc := AntigravityAccountIdentityFingerprint(env); plainKCInc != plainA {
+		t.Fatalf("plain identity fingerprint changed on Keychain unavailable: %q -> %q", plainA, plainKCInc)
+	}
+	if authKCInc := AntigravityAuthFingerprint(env); authKCInc != authA {
+		t.Fatalf("auth fingerprint changed on Keychain unavailable: %q -> %q", authA, authKCInc)
+	}
+}
+
+func TestAntigravityRuntimeHomePreservesRefreshTokenRotationWithoutSubOrEmail(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	userHome := t.TempDir()
+	env := map[string]string{
+		"HOME":                             userHome,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+	}
+	sourceDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tokens lacking both sub and email (only access_token + refresh_token).
+	hostSeed := []byte(`{"access_token":"ya29.host-1","refresh_token":"1//refresh-1","token_type":"Bearer"}`)
+	rotatedIsolated := []byte(`{"access_token":"ya29.isolated-2","refresh_token":"1//refresh-2","token_type":"Bearer"}`)
+	if err := os.WriteFile(filepath.Join(sourceDir, antigravityOAuthTokenFile), hostSeed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	identity := antigravityTestIdentity()
+	retires := 0
+	retire := func(string) error {
+		retires++
+		return nil
+	}
+
+	home, err := PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, retire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destTokenPath := filepath.Join(AntigravityAppDataDir(home.Path), antigravityOAuthTokenFile)
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate agy rotating its refresh_token inside the isolated runtime home.
+	if err := os.WriteFile(destTokenPath, rotatedIsolated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(context.Background(), root, env, identity, retire, AntigravityRuntimeHomeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retires != 0 {
+		t.Fatalf("refresh-token rotation without sub/email retired resident %d times, want 0", retires)
+	}
+	gotBytes, err := os.ReadFile(destTokenPath)
+	if err != nil || string(gotBytes) != string(rotatedIsolated) {
+		t.Fatalf("rotated token without sub/email was overwritten: got=%q err=%v", gotBytes, err)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also verify refresh that drops id_token/sub while retaining the same email is preserved.
+	hostWithSub := testJWTOAuthTokenPayload(t, "sub-alice", "alice@example.com", "ya29.a1", "1//a1")
+	refreshedEmailOnly := []byte(`{"access_token":"ya29.a2","refresh_token":"1//a2","email":"alice@example.com"}`)
+	if err := os.WriteFile(filepath.Join(sourceDir, antigravityOAuthTokenFile), hostWithSub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home, err = PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, retire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(destTokenPath, refreshedEmailOnly, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(context.Background(), root, env, identity, retire, AntigravityRuntimeHomeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retires != 0 {
+		t.Fatalf("same-email refresh without sub retired resident %d times, want 0", retires)
+	}
+	gotBytes, err = os.ReadFile(destTokenPath)
+	if err != nil || string(gotBytes) != string(refreshedEmailOnly) {
+		t.Fatalf("same-email refresh without sub was overwritten: got=%q err=%v", gotBytes, err)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseOrcaAntigravityActiveIdentityStrictValidation(t *testing.T) {
+	// 1. Active B (missing subject) + stale current A (email a + subject sub-a) must NOT splice "B email + A hash".
+	mismatchRaw := []byte(`{
+		"ok": true,
+		"result": {
+			"accounts": [
+				{"id": "acct-b", "email": "bob@example.com", "subject": "", "authMethod": "consumer"}
+			],
+			"activeAccountId": "acct-b",
+			"currentAccount": {"email": "alice@example.com", "subject": "sub-alice", "authMethod": "consumer", "identityKnown": true}
+		}
+	}`)
+	if id, status := parseOrcaAntigravityActiveIdentity(mismatchRaw); status != antigravityOrcaIdentityInconclusive || id.Email != "" || id.AccountKeyHash != "" {
+		t.Fatalf("mismatched active/current = (%+v, status=%v), want (empty, inconclusive)", id, status)
+	}
+
+	// 2. Active B (email only) + current (subject only, no email to verify match) must stay inconclusive.
+	disjointRaw := []byte(`{
+		"ok": true,
+		"result": {
+			"accounts": [
+				{"id": "acct-b", "email": "bob@example.com", "subject": "", "authMethod": "consumer"}
+			],
+			"activeAccountId": "acct-b",
+			"currentAccount": {"email": "", "subject": "sub-alice", "authMethod": "consumer", "identityKnown": true}
+		}
+	}`)
+	if id, status := parseOrcaAntigravityActiveIdentity(disjointRaw); status != antigravityOrcaIdentityInconclusive || id.Email != "" {
+		t.Fatalf("disjoint active/current = (%+v, status=%v), want (empty, inconclusive)", id, status)
+	}
+
+	// 3. Active B (missing subject) + matching current B (same email + sub-bob) safely enriches subject.
+	matchingRaw := []byte(`{
+		"ok": true,
+		"result": {
+			"accounts": [
+				{"id": "acct-b", "email": "bob@example.com", "subject": "", "authMethod": "consumer"}
+			],
+			"activeAccountId": "acct-b",
+			"currentAccount": {"email": "bob@example.com", "subject": "sub-bob", "authMethod": "consumer", "identityKnown": true}
+		}
+	}`)
+	if id, status := parseOrcaAntigravityActiveIdentity(matchingRaw); status != antigravityOrcaIdentityFound || id.Email != "bob@example.com" || id.Subject != "sub-bob" {
+		t.Fatalf("matching active/current = (%+v, status=%v), want bob/sub-bob found", id, status)
+	}
+
+	// 4. Empty or incomplete JSON results must be treated as inconclusive, NEVER SignedOut.
+	for name, raw := range map[string]string{
+		"empty_result":       `{"ok": true, "result": {}}`,
+		"null_result":        `{"ok": true, "result": null}`,
+		"null_antigravity":   `{"ok": true, "result": {"antigravity": null}}`,
+		"empty_antigravity":  `{"ok": true, "result": {"antigravity": {}}}`,
+		"other_agent_only":   `{"ok": true, "result": {"codex": {"activeAccountId": "c1"}}}`,
+		"dangling_active_id": `{"ok": true, "result": {"accounts": [], "activeAccountId": "missing"}}`,
+		"nonempty_no_active": `{"ok": true, "result": {"accounts": [{"id":"a1","email":"a@example.com"}], "activeAccountId": "", "selectedAccountId": "", "chatAgySignedOut": false, "currentAccount": {"identityKnown": false}}}`,
+	} {
+		if _, status := parseOrcaAntigravityActiveIdentity([]byte(raw)); status != antigravityOrcaIdentityInconclusive {
+			t.Fatalf("%s: status = %v, want inconclusive (never signed out)", name, status)
+		}
+	}
+
+	// 5. Explicit empty vault with accounts: [] and no active/current is SignedOut.
+	emptyVaultRaw := []byte(`{"ok": true, "result": {"accounts": [], "activeAccountId": "", "selectedAccountId": "", "chatAgySignedOut": false}}`)
+	if _, status := parseOrcaAntigravityActiveIdentity(emptyVaultRaw); status != antigravityOrcaIdentitySignedOut {
+		t.Fatalf("explicit empty vault status = %v, want signed out", status)
+	}
+}
+
+func TestAntigravityOrcaGenerationPreventsStaleOverwriteAndCoalescesInFlight(t *testing.T) {
+	env := map[string]string{"HOME": t.TempDir()}
+	payloadA := testOrcaAntigravityJSON(t, "acct-a", "alice@example.com", "sub-alice", false)
+	payloadB := testOrcaAntigravityJSON(t, "acct-b", "bob@example.com", "sub-bob", false)
+
+	gen0Started := make(chan struct{})
+	releaseGen0 := make(chan struct{})
+	var calls atomic.Int32
+
+	withAntigravityOrcaHooks(
+		t,
+		func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		func(ctx context.Context, _ string, _ map[string]string) ([]byte, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(gen0Started)
+				<-releaseGen0
+				return payloadA, nil
+			}
+			return payloadB, nil
+		},
+		time.Now,
+	)
+
+	// Launch two concurrent Gen-0 calls: they must coalesce onto a single runOrca call.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			_, _ = resolveAntigravityOrcaActiveIdentity(env, "fp-same-second")
+		}()
+	}
+	<-gen0Started
+	time.Sleep(15 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("concurrent same-gen calls spawned %d probes, want 1 (coalesced)", got)
+	}
+
+	// Same-second switch invalidates cache (bumping generation 0 -> 1) and probes B.
+	InvalidateAntigravityOrcaIdentityCache()
+	idB, statusB := resolveAntigravityOrcaActiveIdentity(env, "fp-same-second")
+	if statusB != antigravityOrcaIdentityFound || idB.Email != "bob@example.com" {
+		t.Fatalf("Gen-1 probe = (%+v, status=%v), want bob@example.com", idB, statusB)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("calls after Gen-1 = %d, want 2", got)
+	}
+
+	// Now release stale Gen-0 probe returning A: it must NOT overwrite cached B.
+	close(releaseGen0)
+	wg.Wait()
+
+	cachedID, cachedStatus := resolveAntigravityOrcaActiveIdentity(env, "fp-same-second")
+	if cachedStatus != antigravityOrcaIdentityFound || cachedID.Email != "bob@example.com" {
+		t.Fatalf("post-stale cache = (%+v, status=%v), want bob@example.com preserved", cachedID, cachedStatus)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("cache hit after stale Gen-0 spawned extra probe: calls=%d, want 2", got)
+	}
+}
+
+func TestAntigravityOrcaFailureClassificationAndConsecutiveBackoff(t *testing.T) {
+	env := map[string]string{"HOME": t.TempDir()}
+	payloadA := testOrcaAntigravityJSON(t, "acct-a", "alice@example.com", "sub-alice", false)
+
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	var currentErr error
+	var calls atomic.Int32
+
+	withAntigravityOrcaHooks(
+		t,
+		func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		func(ctx context.Context, _ string, _ map[string]string) ([]byte, error) {
+			calls.Add(1)
+			mu.Lock()
+			err := currentErr
+			mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			return payloadA, nil
+		},
+		func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	)
+
+	// 1. Seed prior success so hadPriorOrca == true.
+	if id, status := resolveAntigravityOrcaActiveIdentity(env, "fp-1"); status != antigravityOrcaIdentityFound || id.Email != "alice@example.com" {
+		t.Fatalf("initial = (%+v, %v)", id, status)
+	}
+
+	// 2. Ordinary non-timeout error (exit 1) after mdat change returns inconclusive AND enters short backoff immediately.
+	mu.Lock()
+	currentErr = errors.New("exit status 1")
+	mu.Unlock()
+	if _, status := resolveAntigravityOrcaActiveIdentity(env, "fp-2"); status != antigravityOrcaIdentityInconclusive {
+		t.Fatalf("ordinary failure status = %v, want inconclusive", status)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+
+	// Immediate follow-up (even after invalidation) stays backed off and does not spawn a subprocess.
+	InvalidateAntigravityOrcaIdentityCache()
+	if _, status := resolveAntigravityOrcaActiveIdentity(env, "fp-2"); status != antigravityOrcaIdentityInconclusive {
+		t.Fatalf("backed-off failure status = %v, want inconclusive", status)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls during backoff = %d, want 2 (no hot-loop spawn)", calls.Load())
+	}
+
+	// Advance clock past 2s backoff -> recovers cleanly and clears backoff.
+	mu.Lock()
+	now = now.Add(3 * time.Second)
+	currentErr = nil
+	mu.Unlock()
+	if id, status := resolveAntigravityOrcaActiveIdentity(env, "fp-2"); status != antigravityOrcaIdentityFound || id.Email != "alice@example.com" {
+		t.Fatalf("post-backoff recovery = (%+v, %v), want alice found", id, status)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("calls after recovery = %d, want 3", calls.Load())
+	}
+}
+
+func TestResolveAntigravityOrcaExecutableRejectsRelativePathsAndRelativePATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX executable permission test")
+	}
+	tmp := t.TempDir()
+	relDir := filepath.Join(tmp, "relbin")
+	absDir := filepath.Join(tmp, "absbin")
+	for _, d := range []string{relDir, absDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{filepath.Join(relDir, "orca"), filepath.Join(absDir, "orca")} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Relative ORCA_CLI_COMMAND must be rejected even when it exists relative to CWD.
+	if got := ResolveAntigravityOrcaExecutable("darwin", map[string]string{
+		"HOME":             tmp,
+		"ORCA_CLI_COMMAND": "./relbin/orca",
+	}, false); got != "" {
+		t.Fatalf("relative ORCA_CLI_COMMAND resolved to %q, want empty", got)
+	}
+
+	// Relative PATH entry must be skipped even when it contains ./relbin/orca.
+	if got := ResolveAntigravityOrcaExecutable("darwin", map[string]string{
+		"HOME": tmp,
+		"PATH": ".:./relbin",
+	}, true); got != "" && !filepath.IsAbs(got) {
+		t.Fatalf("relative PATH resolved to non-absolute %q", got)
+	}
+	if got := ResolveAntigravityOrcaExecutable("darwin", map[string]string{
+		"HOME":             tmp,
+		"ORCA_CLI_COMMAND": "orca",
+		"PATH":             ".:./relbin",
+	}, false); got != "" {
+		t.Fatalf("bare ORCA_CLI_COMMAND with relative-only PATH resolved to %q, want empty", got)
+	}
+
+	// Absolute PATH entry succeeds.
+	if got := ResolveAntigravityOrcaExecutable("darwin", map[string]string{
+		"HOME":             tmp,
+		"ORCA_CLI_COMMAND": "orca",
+		"PATH":             "./relbin:" + absDir,
+	}, false); got != filepath.Join(absDir, "orca") {
+		t.Fatalf("absolute PATH entry resolved to %q, want %q", got, filepath.Join(absDir, "orca"))
+	}
+
+	// Cross-platform Windows absolute path helper rejects relative & drive-relative forms.
+	if isAbsoluteOrcaPath("windows", `C:relative\orca.exe`) || isAbsoluteOrcaPath("windows", `\drive-relative\orca.exe`) || isAbsoluteOrcaPath("windows", `.\orca.exe`) {
+		t.Fatal("Windows relative path erroneously classified as absolute")
+	}
+	if !isAbsoluteOrcaPath("windows", `C:\Program Files\Orca\orca.exe`) || !isAbsoluteOrcaPath("windows", `\\server\share\orca.exe`) {
+		t.Fatal("Valid Windows absolute path rejected")
+	}
+}
+
+func TestDefaultRunAntigravityOrcaAccountListStreamingLimitCancelAndInheritedPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell subprocess test")
+	}
+	tmp := t.TempDir()
+
+	// 1. Oversized streaming output terminates early with errAntigravityOrcaOutputLimit.
+	bigScript := filepath.Join(tmp, "orca-big")
+	if err := os.WriteFile(bigScript, []byte("#!/bin/sh\ndd if=/dev/zero bs=65536 count=40 2>/dev/null | tr '\\0' 'a'\nsleep 10\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel1()
+	start1 := time.Now()
+	_, err := defaultRunAntigravityOrcaAccountList(ctx1, bigScript, nil)
+	if !errors.Is(err, errAntigravityOrcaOutputLimit) {
+		t.Fatalf("oversized output error = %v, want errAntigravityOrcaOutputLimit", err)
+	}
+	if elapsed := time.Since(start1); elapsed > 2*time.Second {
+		t.Fatalf("oversized output took %v, expected early streaming abort", elapsed)
+	}
+
+	// 2. Parent ctx cancellation terminates promptly.
+	slowScript := filepath.Join(tmp, "orca-slow")
+	if err := os.WriteFile(slowScript, []byte("#!/bin/sh\nsleep 30\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel2()
+	start2 := time.Now()
+	_, err = defaultRunAntigravityOrcaAccountList(ctx2, slowScript, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("slow command error = %v, want DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start2); elapsed > 2*time.Second {
+		t.Fatalf("slow command took %v, expected prompt termination", elapsed)
+	}
+
+	// 3. Inherited pipe FD held by a grandchild still finishes within bounded pipe cleanup.
+	pipeScript := filepath.Join(tmp, "orca-pipe")
+	if err := os.WriteFile(pipeScript, []byte("#!/bin/sh\n(sleep 30) &\necho '{\"ok\":true}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel3()
+	start3 := time.Now()
+	out, err := defaultRunAntigravityOrcaAccountList(ctx3, pipeScript, nil)
+	if elapsed := time.Since(start3); elapsed > 2*time.Second {
+		t.Fatalf("inherited-pipe command hung for %v (err=%v, out=%q)", elapsed, err, string(out))
+	}
+}
+
+func TestResolveAntigravityProbeIdentitySignalPreventsKeychainHijackOnIdenticalSeedBytes(t *testing.T) {
+	userHome := t.TempDir()
+	env := map[string]string{"HOME": userHome}
+	sourceDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fileAccountA := testJWTOAuthTokenPayload(t, "sub-file-a", "file-a@example.com", "ya29.a", "1//a")
+	if err := os.WriteFile(filepath.Join(sourceDir, antigravityOAuthTokenFile), fileAccountA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	probeAppData := filepath.Join(t.TempDir(), "probe", "gemini", "antigravity-cli")
+	if err := os.MkdirAll(probeAppData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SeedAntigravityAppDataDir(probeAppData, env); err != nil {
+		t.Fatal(err)
+	}
+
+	meta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/test/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityKeychainAccount,
+		CreatedAt:    "20261215174214Z",
+		ModifiedAt:   "20261216130000Z",
+	}
+	withAntigravityKeychainHooks(
+		t,
+		"darwin",
+		func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+			return meta, AntigravityKeychainFound, nil
+		},
+		func() bool { return false },
+	)
+	withAntigravityOrcaHooks(
+		t,
+		func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		func(context.Context, string, map[string]string) ([]byte, error) {
+			return testOrcaAntigravityJSON(t, "acct-b", "bob@example.com", "sub-bob", false), nil
+		},
+		time.Now,
+	)
+
+	// 1. Explicit ExecutableOverride signal prevents Keychain Account B from hijacking identical-byte file Account A.
+	gotOverride, state := ResolveAntigravityProbePublicIdentityState(context.Background(), probeAppData, AntigravityProbeIdentitySignal{
+		ExecutableOverride: true,
+	}, env)
+	if state != AntigravityIdentityKnown || gotOverride.Email != "file-a@example.com" {
+		t.Fatalf("override probe identity = (%+v, state=%v), want file-a@example.com", gotOverride, state)
+	}
+
+	// 2. Rewriting/replacing the isolated token file with identical bytes still flips ModifiedComparedTo via inode/mtime.
+	before := ReadAntigravityAppDataTokenState(probeAppData)
+	tokenPath := filepath.Join(probeAppData, antigravityOAuthTokenFile)
+	tmpToken := tokenPath + ".tmp"
+	if err := os.WriteFile(tmpToken, fileAccountA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpToken, tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	after := ReadAntigravityAppDataTokenState(probeAppData)
+	if !before.ModifiedComparedTo(after) {
+		t.Fatal("atomic rename with identical bytes was not detected by ModifiedComparedTo")
+	}
+	gotRewritten, state := ResolveAntigravityProbePublicIdentityState(context.Background(), probeAppData, AntigravityProbeIdentitySignal{
+		TokenModified: before.ModifiedComparedTo(after),
+	}, env)
+	if state != AntigravityIdentityKnown || gotRewritten.Email != "file-a@example.com" {
+		t.Fatalf("rewritten identical-byte probe identity = (%+v, state=%v), want file-a@example.com", gotRewritten, state)
 	}
 }

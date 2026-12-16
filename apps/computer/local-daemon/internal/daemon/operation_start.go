@@ -201,6 +201,10 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		cancel:      cancel,
 		queueWaitMs: d.extractQueueWaitMs(command.Payload),
 	}
+	if d.captureModelRejectionSnapshot != nil {
+		active.rejectionSnapshot = d.captureModelRejectionSnapshot(spec.Provider)
+		active.hasRejectionSnapshot = true
+	}
 	emitEvent := d.operationEventEmitter(command, identity, active)
 	var preparedCLI lingercontext.PreparedRunCLI
 	if spec.OperationKind == "run.start" {

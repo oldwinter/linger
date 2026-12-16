@@ -151,7 +151,8 @@ func shouldSkipCredentialsOnlyMonitorWake(
 }
 
 func shouldSkipAuthDiagnosticRefresh(diagnostic RuntimeDiagnostic, retryFailed, isUrgent bool) bool {
-	if !isUrgent && (diagnostic.Type == "codex" || diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "error" && diagnostic.ModelCatalogError != "" {
+	urgentAntigravityCatalogRecovery := isUrgent && diagnostic.Type == "antigravity"
+	if !urgentAntigravityCatalogRecovery && (diagnostic.Type == "codex" || diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "error" && diagnostic.ModelCatalogError != "" {
 		return true
 	}
 	if diagnostic.ExecutablePath == "" {
@@ -167,7 +168,7 @@ func shouldSkipAuthDiagnosticRefresh(diagnostic RuntimeDiagnostic, retryFailed, 
 		if retryFailed && diagnostic.authProbeFailed && diagnostic.Error != nil && diagnostic.Error.Code == "RUNTIME_DIAGNOSTIC_FAILED" {
 			return false
 		}
-		return !(isUrgent && diagnostic.ModelCatalogError != "")
+		return !(urgentAntigravityCatalogRecovery && diagnostic.ModelCatalogError != "")
 	default:
 		return true
 	}

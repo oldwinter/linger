@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
@@ -456,6 +457,39 @@ func AntigravityCredentialRevision(environment map[string]string) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
+var (
+	antigravityConfirmedKeychainMu       sync.Mutex
+	antigravityConfirmedKeychainSegments map[string]string
+)
+
+func resetAntigravityConfirmedKeychainSegments() {
+	antigravityConfirmedKeychainMu.Lock()
+	antigravityConfirmedKeychainSegments = nil
+	antigravityConfirmedKeychainMu.Unlock()
+}
+
+func storeAntigravityConfirmedKeychainSegment(sourceDir, segment string) {
+	if sourceDir == "" || segment == "" {
+		return
+	}
+	antigravityConfirmedKeychainMu.Lock()
+	if antigravityConfirmedKeychainSegments == nil || len(antigravityConfirmedKeychainSegments) >= 64 {
+		antigravityConfirmedKeychainSegments = make(map[string]string)
+	}
+	antigravityConfirmedKeychainSegments[sourceDir] = segment
+	antigravityConfirmedKeychainMu.Unlock()
+}
+
+func loadAntigravityConfirmedKeychainSegment(sourceDir string) (string, bool) {
+	if sourceDir == "" {
+		return "", false
+	}
+	antigravityConfirmedKeychainMu.Lock()
+	seg, ok := antigravityConfirmedKeychainSegments[sourceDir]
+	antigravityConfirmedKeychainMu.Unlock()
+	return seg, ok
+}
+
 func writeAntigravityStableKeychainIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
 	_ = writeAntigravityStableKeychainIdentityHashChecked(sum, environment, sourceDir, false)
 }
@@ -473,34 +507,52 @@ func writeAntigravityStableKeychainIdentityHashChecked(
 		case AntigravityKeychainFound:
 			switch orcaStatus {
 			case antigravityOrcaIdentityFound:
-				_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00account\x00%s\n",
+				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00account\x00%s\n",
 					AntigravityStorageKeychain, meta.StableIdentityFingerprint(), orcaID.AccountKeyHash)
+				storeAntigravityConfirmedKeychainSegment(sourceDir, seg)
+				_, _ = io.WriteString(sum, seg)
 			case antigravityOrcaIdentitySignedOut:
-				_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00signed_out\n",
+				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00signed_out\n",
 					AntigravityStorageKeychain, meta.StableIdentityFingerprint())
+				storeAntigravityConfirmedKeychainSegment(sourceDir, seg)
+				_, _ = io.WriteString(sum, seg)
 			case antigravityOrcaIdentityInconclusive:
 				if failOnInconclusive {
 					return true
 				}
-				_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
-					AntigravityStorageKeychain, meta.StableIdentityFingerprint())
+				if prev, ok := loadAntigravityConfirmedKeychainSegment(sourceDir); ok {
+					_, _ = io.WriteString(sum, prev)
+				} else {
+					_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
+						AntigravityStorageKeychain, meta.StableIdentityFingerprint())
+				}
 			default:
-				_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
+				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\n",
 					AntigravityStorageKeychain, meta.StableIdentityFingerprint())
+				storeAntigravityConfirmedKeychainSegment(sourceDir, seg)
+				_, _ = io.WriteString(sum, seg)
 			}
 		case AntigravityKeychainNotFound:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00not_found\n",
+			seg := fmt.Sprintf("storage\x00%s\x00keychain\x00not_found\n",
 				AntigravityStorageFileStore)
+			storeAntigravityConfirmedKeychainSegment(sourceDir, seg)
+			_, _ = io.WriteString(sum, seg)
 		default:
 			if failOnInconclusive {
 				return true
 			}
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
-				AntigravityStorageFileStore)
+			if prev, ok := loadAntigravityConfirmedKeychainSegment(sourceDir); ok {
+				_, _ = io.WriteString(sum, prev)
+			} else {
+				_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
+					AntigravityStorageFileStore)
+			}
 		}
 		return false
 	}
-	_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
+	seg := fmt.Sprintf("storage\x00%s\x00keychain\x00skipped\n", baseline)
+	storeAntigravityConfirmedKeychainSegment(sourceDir, seg)
+	_, _ = io.WriteString(sum, seg)
 	return false
 }
 
@@ -1181,7 +1233,7 @@ func antigravityTokenDriftedToDifferentAccount(homeRoot *os.Root, tokenRel strin
 	if !destOK {
 		return false
 	}
-	if AntigravitySameAccount(destIdentity, sourceIdentity) {
+	if !AntigravityConfirmedDifferentAccount(destIdentity, sourceIdentity) {
 		return false
 	}
 	expected := strings.TrimSpace(expectedAccountKeyHash)

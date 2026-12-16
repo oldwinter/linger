@@ -21,12 +21,14 @@ import {
 } from "../../../src/agent/runner-gateway/context-view-content.js";
 import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import {
+  LocalComputerModelError,
   LocalComputerOfflineError,
   LocalModelUnavailableError,
   LocalRuntimeAdmissionUnavailableError,
   type LocalRuntimeModelDefinition,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import type {
+  AntigravityModelRecoveryBudget,
   RunnerOperation,
   RunnerOperationTarget,
 } from "../../../src/agent/runner-gateway/runner-gateway.js";
@@ -1289,6 +1291,178 @@ describe("Local Context Runtime backend", () => {
         throw new LocalRuntimeAdmissionUnavailableError();
       };
       expect(activation.isPlacementCurrent?.()).toBe(true);
+    } finally {
+      await activation.deactivate();
+    }
+  });
+
+  it("recovers Antigravity cold-start preflight once and shares the recovery budget with startOperation", async () => {
+    let modelOffered = false;
+    const seenBudgets: Array<AntigravityModelRecoveryBudget | undefined> = [];
+    const recoverAntigravityModelCatalog = vi.fn(
+      async (options: { readonly budget?: AntigravityModelRecoveryBudget }) => {
+        if (options.budget?.consumed) {
+          return false;
+        }
+        if (options.budget) {
+          options.budget.consumed = true;
+        }
+        modelOffered = true;
+        return true;
+      },
+    );
+    const targets: RunnerOperationTarget[] = [];
+    const backend = createLocalContextRuntimeBackend({
+      gateway: {
+        requireLocalPlacement: () => {
+          if (!modelOffered) {
+            throw new LocalComputerModelError("antigravity", "gemini-4-neon");
+          }
+          return {
+            id: "gemini-4-neon",
+            label: "Gemini 4 Neon",
+            contextWindow: 1_000_000,
+          };
+        },
+        recoverAntigravityModelCatalog,
+        ensureReadyLocalAgentRunner: async () => 7,
+        readReadyLocalAgentRunnerRevision: () => 7,
+        async startOperation(target) {
+          targets.push(target);
+          seenBudgets.push(target.antigravityModelRecoveryBudget);
+          return completedOperation(
+            {
+              type: "run",
+              final_response: "done",
+              session: { threadId: "thread-1" },
+            },
+            [
+              {
+                type: "run.started",
+                turn_id: "turn-1",
+                session: { threadId: "thread-1" },
+              },
+              {
+                type: "message.delta",
+                message_id: "message-1",
+                delta: "done",
+              },
+              { type: "run.completed" },
+            ],
+          );
+        },
+      },
+      contextViewContent: viewContent(FIRST).content,
+      mcpRelay: { register: vi.fn(() => []), rebind: vi.fn(), revoke: vi.fn() },
+    });
+
+    const sharedSignal = new AbortController().signal;
+    const baseReq = requestFixture();
+    const agyRuntime: LocalRuntimeSettings = {
+      type: "local",
+      model: "gemini-4-neon",
+      placement: {
+        ...baseReq.runtime.placement,
+        runtimeType: "antigravity",
+      },
+    };
+
+    const preflight = await backend.preflight?.({
+      ref: baseReq.ref,
+      runtime: agyRuntime,
+      signal: sharedSignal,
+    });
+    expect(preflight).toEqual({ instructionTier: "compact" });
+    expect(recoverAntigravityModelCatalog).toHaveBeenCalledTimes(1);
+
+    const activation = await backend.activate({
+      ...baseReq,
+      runtime: agyRuntime,
+      signal: sharedSignal,
+    });
+    try {
+      await runOnce(activation, "run-cold-1");
+      // The first startOperation receives the already-consumed cold-start budget
+      // so a subsequent missing-model error in the same turn cannot retry twice.
+      expect(seenBudgets[0]?.consumed).toBe(true);
+      expect(targets).toHaveLength(1);
+
+      // Next turn: resolveInstructionTier creates a fresh per-turn budget,
+      // recovers once when the catalog degrades again, and forwards that same
+      // consumed budget into the next startOperation.
+      modelOffered = false;
+      const nextTier = await activation.resolveInstructionTier?.(
+        new AbortController().signal,
+      );
+      expect(nextTier).toBe("compact");
+      expect(recoverAntigravityModelCatalog).toHaveBeenCalledTimes(2);
+
+      await runOnce(activation, "run-warm-2");
+      expect(seenBudgets[1]?.consumed).toBe(true);
+      expect(seenBudgets[1]).not.toBe(seenBudgets[0]);
+
+      // A turn where resolveInstructionTier did not need recovery passes an
+      // unconsumed budget into startOperation so startOperation keeps its 1 retry.
+      const cleanTier = await activation.resolveInstructionTier?.(
+        new AbortController().signal,
+      );
+      expect(cleanTier).toBe("compact");
+      expect(recoverAntigravityModelCatalog).toHaveBeenCalledTimes(2);
+      await runOnce(activation, "run-warm-3");
+      expect(seenBudgets[2]?.consumed).toBe(false);
+    } finally {
+      await activation.deactivate();
+    }
+  });
+
+  it("never invokes Antigravity model recovery for non-Antigravity runtimes", async () => {
+    const recoverAntigravityModelCatalog = vi.fn(async () => true);
+    let throwMissing = true;
+    const backend = createLocalContextRuntimeBackend({
+      gateway: {
+        requireLocalPlacement: (_placement, modelId) => {
+          if (throwMissing) {
+            throw new LocalComputerModelError("codex", modelId);
+          }
+          return {
+            id: modelId,
+            label: "Codex default",
+            contextWindow: 128_000,
+          };
+        },
+        recoverAntigravityModelCatalog,
+        ensureReadyLocalAgentRunner: async () => 7,
+        readReadyLocalAgentRunnerRevision: () => 7,
+        async startOperation() {
+          return completedOperation({
+            type: "run",
+            final_response: "done",
+            session: { threadId: "thread-1" },
+          });
+        },
+      },
+      contextViewContent: viewContent(FIRST).content,
+      mcpRelay: { register: vi.fn(() => []), rebind: vi.fn(), revoke: vi.fn() },
+    });
+
+    const req = requestFixture();
+    await expect(
+      backend.preflight?.({
+        ref: req.ref,
+        runtime: req.runtime,
+        signal: req.signal,
+      }),
+    ).rejects.toBeInstanceOf(LocalComputerModelError);
+    expect(recoverAntigravityModelCatalog).not.toHaveBeenCalled();
+
+    throwMissing = false;
+    const activation = await backend.activate(req);
+    try {
+      throwMissing = true;
+      await expect(
+        activation.resolveInstructionTier?.(new AbortController().signal),
+      ).rejects.toBeInstanceOf(LocalComputerModelError);
+      expect(recoverAntigravityModelCatalog).not.toHaveBeenCalled();
     } finally {
       await activation.deactivate();
     }

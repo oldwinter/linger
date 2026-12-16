@@ -662,8 +662,8 @@ func run(args []string) (resultErr error) {
 		permissionOptions.Cua = toolManager
 	}
 	rejectedModels := provider.NewRejectedModels(runtimeCredentialFiles(providerEnvironment))
-	rejectedModels.SetFingerprint("antigravity", func() string {
-		return localworkspace.AntigravityAccountIdentityFingerprint(currentProviderEnvironment())
+	rejectedModels.SetCheckedFingerprint("antigravity", func() (string, bool) {
+		return localworkspace.AntigravityAccountIdentityFingerprintChecked(currentProviderEnvironment())
 	})
 	inventory, err := newRuntimeInventory(
 		computer,
@@ -916,13 +916,15 @@ func run(args []string) (resultErr error) {
 		Runtimes:           runtimes,
 		EnabledRuntimes:    computer.EnabledRuntimes,
 		RuntimeDiagnostics: diagnostics, WorkspaceGrants: encodedGrants,
-		WorkspaceGrantRoots:       workspaceGrants,
-		StateDirectory:            computer.StateDirectory,
-		RuntimeHomeRoot:           filepath.Join(computer.StateDirectory, "runtime-homes"),
-		AntigravityHome:           antigravityHome,
-		AntigravityAccountKeyHash: antigravityAccountKeyHashFromDiagnostics(discovered.Diagnostics),
-		RuntimeObservations:       runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
-		OnModelUnavailable:        inventory.reject,
+		WorkspaceGrantRoots:            workspaceGrants,
+		StateDirectory:                 computer.StateDirectory,
+		RuntimeHomeRoot:                filepath.Join(computer.StateDirectory, "runtime-homes"),
+		AntigravityHome:                antigravityHome,
+		AntigravityAccountKeyHash:      antigravityAccountKeyHashFromDiagnostics(discovered.Diagnostics),
+		RuntimeObservations:            runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
+		OnModelUnavailable:             inventory.reject,
+		CaptureModelRejectionSnapshot:  inventory.captureRejectionSnapshot,
+		OnModelUnavailableWithSnapshot: inventory.rejectWithSnapshot,
 		OnRuntimeAuthFailure: func(runtimeType string) {
 			if runtimeType == "" {
 				return

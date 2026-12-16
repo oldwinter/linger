@@ -128,6 +128,7 @@ import {
 } from "./runner-local-tts.js";
 import { RunnerOperationPreparation } from "./runner-operation-preparation.js";
 import type {
+  AntigravityModelRecoveryBudget,
   RunnerCapacityPermit,
   RunnerCapacityTarget,
 } from "./runner-operation.js";
@@ -208,6 +209,7 @@ export {
   RunnerWorkspaceGrantUnavailableError,
 } from "./runner-operation-preparation.js";
 export type {
+  AntigravityModelRecoveryBudget,
   RunnerOperation,
   RunnerOperationDispatcher,
   RunnerOperationInput,
@@ -553,8 +555,18 @@ export class RunnerGateway
       ) {
         throw error;
       }
-      const recovered =
-        await this.#awaitAntigravityModelCatalogRecovery(target);
+      const recovered = await this.recoverAntigravityModelCatalog({
+        tenantId: target.tenantId,
+        ownerActorId: target.ownerActorId,
+        computerId: target.runnerId,
+        modelId: target.request.runtime.model,
+        agentId: target.agentId,
+        signal: target.signal,
+        preemptSignal: target.preemptSignal,
+        ...(target.antigravityModelRecoveryBudget
+          ? { budget: target.antigravityModelRecoveryBudget }
+          : {}),
+      });
       if (!recovered) {
         throw error;
       }
@@ -567,27 +579,43 @@ export class RunnerGateway
     }
   }
 
-  async #awaitAntigravityModelCatalogRecovery(
-    target: RunnerOperationTarget,
-  ): Promise<boolean> {
-    const selectedModel = target.request.runtime.model;
+  /**
+   * Performs one bounded recovery wait for a stale Antigravity model catalog
+   * (e.g. degraded `models=1` right after a local Orca account switch), nudging
+   * the Daemon via `antigravity_vault` `list` and waiting for the refreshed
+   * diagnostics plus any same-generation placement refresh to become ready on
+   * the same connection epoch. Callers may pass a shared `budget` so cold-start
+   * preflight, next-turn async preflight, and `startOperation` share one
+   * recovery attempt per turn.
+   */
+  async recoverAntigravityModelCatalog(options: {
+    readonly tenantId: string;
+    readonly ownerActorId?: string;
+    readonly computerId: string;
+    readonly modelId: string;
+    readonly agentId?: string;
+    readonly signal?: AbortSignal;
+    readonly preemptSignal?: AbortSignal;
+    readonly budget?: AntigravityModelRecoveryBudget;
+  }): Promise<boolean> {
+    if (options.budget?.consumed) {
+      return false;
+    }
     if (
-      target.request.runtime.type !== "antigravity" ||
-      selectedModel === undefined ||
-      !target.ownerActorId ||
+      !options.ownerActorId ||
       this.#context.antigravityModelRecoveryWaitMs <= 0
     ) {
       return false;
     }
-    const waitSignal = target.preemptSignal
-      ? target.signal
-        ? AbortSignal.any([target.signal, target.preemptSignal])
-        : target.preemptSignal
-      : target.signal;
+    const waitSignal = options.preemptSignal
+      ? options.signal
+        ? AbortSignal.any([options.signal, options.preemptSignal])
+        : options.preemptSignal
+      : options.signal;
     if (waitSignal?.aborted) {
       return false;
     }
-    const connection = this.#connections.getConnection(target.runnerId);
+    const connection = this.#connections.getConnection(options.computerId);
     if (
       !isServingConnection(connection) ||
       !isComputerVersionAtLeast(
@@ -603,17 +631,47 @@ export class RunnerGateway
     if (beforeDiagnostic?.status !== "ready") {
       return false;
     }
+    const connectionEpoch = connection.connectionEpoch;
     const beforeRevision = connection.runtimeDiagnosticsRevision;
     const beforeEmail =
       beforeDiagnostic.account_email?.trim().toLowerCase() ?? "";
+    const placementState = (): "none" | "pending" | "ready" | "failed" =>
+      options.agentId
+        ? this.#lifecycle.placementObservationState(
+            options.computerId,
+            options.tenantId,
+            options.agentId,
+          )
+        : "none";
     const modelOffered = (): boolean =>
       findRuntimeModel(
-        this.#preparation.runtimeModelsForComputer(target.runnerId),
+        this.#preparation.runtimeModelsForComputer(options.computerId),
         "antigravity",
-        selectedModel,
+        options.modelId,
       ) !== undefined;
-    if (modelOffered()) {
+    const readyToProceed = (): boolean => {
+      const current = this.#connections.getConnection(options.computerId);
+      return (
+        current?.connectionEpoch === connectionEpoch &&
+        (current.pendingDiagnosticsRefreshes ?? 0) === 0 &&
+        modelOffered() &&
+        placementState() !== "pending" &&
+        placementState() !== "failed"
+      );
+    };
+    const connectionStillValid = (): boolean => {
+      const current = this.#connections.getConnection(options.computerId);
+      return (
+        current?.connectionEpoch === connectionEpoch &&
+        isServingConnection(current) &&
+        placementState() !== "failed"
+      );
+    };
+    if (readyToProceed()) {
       return true;
+    }
+    if (options.budget) {
+      options.budget.consumed = true;
     }
 
     const recoveryAbort = new AbortController();
@@ -621,14 +679,14 @@ export class RunnerGateway
       ? AbortSignal.any([waitSignal, recoveryAbort.signal])
       : recoveryAbort.signal;
 
-    // Subscribe to runtime_diagnostics before nudging the Daemon so a probe
-    // that was already in flight cannot settle between the check and the wait.
+    // Subscribe to runtime_diagnostics and same-epoch placement readiness
+    // before nudging the Daemon so an in-flight probe cannot settle in between.
     const diagnosticsWait = this.#context.runtimeDiagnosticsWaiters
       .waitForUpdate(
-        target.runnerId,
-        () =>
-          isServingConnection(this.#connections.getConnection(target.runnerId)),
-        modelOffered,
+        options.computerId,
+        connectionEpoch,
+        connectionStillValid,
+        readyToProceed,
         this.#context.antigravityModelRecoveryWaitMs,
         combinedSignal,
       )
@@ -638,9 +696,9 @@ export class RunnerGateway
     // Antigravity if the account switched; short-circuit early when the Daemon
     // confirms the exact same known account and diagnostics revision.
     const vaultCheck = this.executeAntigravityVault({
-      tenantId: target.tenantId,
-      ownerActorId: target.ownerActorId,
-      computerId: target.runnerId,
+      tenantId: options.tenantId,
+      ownerActorId: options.ownerActorId,
+      computerId: options.computerId,
       action: "list",
       signal: combinedSignal,
     }).then(
@@ -648,13 +706,14 @@ export class RunnerGateway
         const snapshotEmail =
           result.snapshot.current_account.email?.trim().toLowerCase() ?? "";
         const currentConnection = this.#connections.getConnection(
-          target.runnerId,
+          options.computerId,
         );
         if (
           beforeEmail !== "" &&
           snapshotEmail !== "" &&
           snapshotEmail === beforeEmail &&
-          currentConnection?.runtimeDiagnosticsRevision === beforeRevision &&
+          currentConnection?.connectionEpoch === connectionEpoch &&
+          currentConnection.runtimeDiagnosticsRevision === beforeRevision &&
           !modelOffered()
         ) {
           recoveryAbort.abort();
@@ -675,7 +734,7 @@ export class RunnerGateway
       if (waitSignal?.aborted) {
         throw waitSignal.reason;
       }
-      return recovered && modelOffered();
+      return recovered && connectionStillValid() && readyToProceed();
     } finally {
       recoveryAbort.abort();
       await vaultCheck.catch(() => undefined);

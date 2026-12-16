@@ -17,7 +17,10 @@ import (
 // serviceFeatureAntigravityVault in runner.welcome's service_features
 // advertises that the Agent Service supports read-only execute:antigravity_vault
 // inspection RPCs.
-const serviceFeatureAntigravityVault = "antigravity_vault"
+const (
+	serviceFeatureAntigravityVault = "antigravity_vault"
+	antigravityRefreshCoalesceTTL  = 15 * time.Second
+)
 
 func (d *Daemon) antigravityVaultEnvironment() map[string]string {
 	if d != nil && d.antigravityEnv != nil {
@@ -97,7 +100,7 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 	defer cancel()
 
 	vaultEnv := d.antigravityVaultEnvironment()
-	d.maybeRequestAntigravityRefreshBeforeInspect(vaultEnv)
+	refreshRequested := d.maybeRequestAntigravityRefreshBeforeInspect(vaultEnv)
 
 	snapshot, execErr := d.antigravityInspector.Inspect(callCtx, vaultEnv)
 	if execErr != nil {
@@ -109,7 +112,9 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 		)
 		return sendFailed(code, message, retryable)
 	}
-	d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
+	if !refreshRequested {
+		d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
+	}
 
 	frame := wire.CapabilityAntigravityVaultSucceeded{
 		ProtocolVersion: request.ProtocolVersion,
@@ -149,30 +154,99 @@ func classifyAntigravityInspectError(err error) (code, message string, retryable
 	return "ANTIGRAVITY_VAULT_FAILED", "Antigravity status inspection failed on this Computer.", true
 }
 
-func (d *Daemon) maybeRequestAntigravityRefreshBeforeInspect(env map[string]string) {
-	if d == nil || d.antigravityRefresh == nil {
-		return
+func antigravityHostTargetKey(subject, email, accountKeyHash string) string {
+	if sub := strings.TrimSpace(subject); sub != "" {
+		return "sub:" + sub
 	}
-	d.inventoryMu.RLock()
-	state := d.antigravityState
-	d.inventoryMu.RUnlock()
-	if provider.AntigravityHostActiveAccountChanged(env, state.present, state.status, state.accountEmail, state.accountKeyHash) {
-		d.antigravityRefresh()
+	if em := strings.ToLower(strings.TrimSpace(email)); em != "" {
+		return "email:" + em
 	}
+	if hash := strings.TrimSpace(accountKeyHash); hash != "" {
+		return "hash:" + hash
+	}
+	return ""
 }
 
-func (d *Daemon) maybeRequestAntigravityRefreshFromSnapshot(snapshot provider.AntigravityStatusSnapshot) {
-	if d == nil || d.antigravityRefresh == nil || !snapshot.CurrentAccount.Present {
-		return
+func (d *Daemon) requestAntigravityRefreshCoalesced(targetKey string) bool {
+	if d == nil || d.antigravityRefresh == nil {
+		return false
+	}
+	now := time.Now()
+	if d.now != nil {
+		now = d.now()
+	}
+	d.inventoryMu.Lock()
+	if d.antigravityRefreshInFlight &&
+		d.antigravityRefreshTarget == targetKey &&
+		!d.antigravityRefreshRequestedAt.IsZero() &&
+		now.Sub(d.antigravityRefreshRequestedAt) < antigravityRefreshCoalesceTTL {
+		d.inventoryMu.Unlock()
+		return true
+	}
+	d.antigravityRefreshInFlight = true
+	d.antigravityRefreshTarget = targetKey
+	d.antigravityRefreshRequestedAt = now
+	refreshFn := d.antigravityRefresh
+	d.inventoryMu.Unlock()
+
+	refreshFn()
+	return true
+}
+
+func (d *Daemon) maybeRequestAntigravityRefreshBeforeInspect(env map[string]string) bool {
+	if d == nil || d.antigravityRefresh == nil {
+		return false
 	}
 	d.inventoryMu.RLock()
 	state := d.antigravityState
+	lastProbedHost := d.antigravityLastProbedHostTarget
 	d.inventoryMu.RUnlock()
-	snapEmail := strings.TrimSpace(snapshot.CurrentAccount.Email)
-	if !state.present || state.status != "ready" ||
-		(snapEmail != "" && !strings.EqualFold(strings.TrimSpace(state.accountEmail), snapEmail)) {
-		d.antigravityRefresh()
+
+	email, subject, accountKeyHash, known := provider.RefreshAndReadAntigravityHostActiveIdentity(env)
+	if !known {
+		return false
 	}
+	targetKey := antigravityHostTargetKey(subject, email, accountKeyHash)
+	if state.present && state.status == "ready" {
+		// An explicit executable override (such as an account-locking wrapper)
+		// has its own identity source distinct from the host Orca/Keychain
+		// account; never fire urgent host-vs-wrapper probes in steady state.
+		if state.executableOverride != "" {
+			return false
+		}
+		if !provider.AntigravityAccountIdentityChanged(state.accountEmail, state.accountKeyHash, email, accountKeyHash) {
+			return false
+		}
+		if targetKey != "" && lastProbedHost == targetKey {
+			return false
+		}
+	}
+	return d.requestAntigravityRefreshCoalesced(targetKey)
+}
+
+func (d *Daemon) maybeRequestAntigravityRefreshFromSnapshot(snapshot provider.AntigravityStatusSnapshot) bool {
+	if d == nil || d.antigravityRefresh == nil || !snapshot.CurrentAccount.Present {
+		return false
+	}
+	d.inventoryMu.RLock()
+	state := d.antigravityState
+	lastProbedHost := d.antigravityLastProbedHostTarget
+	d.inventoryMu.RUnlock()
+
+	targetKey := antigravityHostTargetKey(snapshot.CurrentAccount.Subject, snapshot.CurrentAccount.Email, "")
+	if state.present && state.status == "ready" {
+		if state.executableOverride != "" {
+			return false
+		}
+		snapEmail := strings.TrimSpace(snapshot.CurrentAccount.Email)
+		if snapEmail == "" || strings.EqualFold(strings.TrimSpace(state.accountEmail), snapEmail) {
+			return false
+		}
+		if targetKey != "" && lastProbedHost == targetKey {
+			return false
+		}
+	}
+	return d.requestAntigravityRefreshCoalesced(targetKey)
 }
 
 func wireAntigravityStatusSnapshot(snap provider.AntigravityStatusSnapshot) wire.AntigravityVaultSnapshot {

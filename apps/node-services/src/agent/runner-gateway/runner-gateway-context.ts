@@ -332,6 +332,8 @@ export interface ConnectedRunner {
   phase: "reconciling" | "ready";
   operationReconciled: boolean;
   runtimeDiagnosticsRevision: number;
+  /** Number of runner.runtime_diagnostics envelopes currently refreshing placements. */
+  pendingDiagnosticsRefreshes?: number;
   /** Whether the Windows Computer reported a usable non-WSL Git Bash runtime post-welcome. */
   windowsGitBash: boolean;
   /**

@@ -39,6 +39,10 @@ type runtimeProbeOutcome struct {
 	// isolated account token (even if that token had no email claim), so callers
 	// must not borrow an unrelated host account email.
 	accountIdentityKnown bool
+	// accountIdentityInconclusive reports that the probe could not determine
+	// the active host identity due to a transient Keychain or Orca IPC failure;
+	// callers must preserve the previously confirmed identity.
+	accountIdentityInconclusive bool
 	// accountKeyHash holds a strictly local-only one-way hash identifying the
 	// effective account observed during the probe (never serialized on the wire
 	// or logged).
@@ -53,6 +57,7 @@ type probeOptions struct {
 	tempBase                      string
 	skipModelCatalog              bool
 	skipAntigravityContextWindows bool
+	hasExecutableOverride         bool
 	attempt                       int
 }
 

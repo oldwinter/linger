@@ -1,4 +1,30 @@
 import type { Query, QueryClient, QueryFilters } from "@tanstack/react-query";
+import { TeamHubError } from "./teamhub-error";
+
+const PERMANENT_REFRESH_ERROR_CODES = new Set([
+  "FORBIDDEN",
+  "ANTIGRAVITY_VAULT_FORBIDDEN",
+  "ANTIGRAVITY_VAULT_UNSUPPORTED",
+  "ANTIGRAVITY_VAULT_INVALID",
+]);
+
+/**
+ * Reports whether a failed background refresh returned a permanent TeamHub
+ * error (such as 403 Forbidden or unsupported feature) that must stop automatic
+ * retry loops instead of retrying indefinitely.
+ */
+export function isPermanentBackgroundRefreshError(error: unknown): boolean {
+  if (!(error instanceof TeamHubError)) return false;
+  if (error.retryable) return false;
+  if (PERMANENT_REFRESH_ERROR_CODES.has(error.code)) return true;
+  return (
+    (error.status >= 400 &&
+      error.status < 500 &&
+      error.status !== 408 &&
+      error.status !== 429) ||
+    error.status === 501
+  );
+}
 
 interface Refresh {
   dirty: boolean;
@@ -61,7 +87,15 @@ export async function refreshQueriesInBackground(
         .then(() => {
           state.retryMs = 1000;
         })
-        .catch(() => {
+        .catch((error: unknown) => {
+          if (
+            isPermanentBackgroundRefreshError(error) ||
+            isPermanentBackgroundRefreshError(query.state.error)
+          ) {
+            state.dirty = false;
+            state.retryMs = 1000;
+            return;
+          }
           query.invalidate();
           state.dirty = true;
           if (owned.get(query) === state && query.isActive()) {
