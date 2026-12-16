@@ -32,22 +32,37 @@ type pendingSend struct {
 // Both the TCP peer and every forwarded hop must be loopback. This permits
 // the same-machine Web proxy, but excludes Companion and remote displays.
 func localDisplay(r *http.Request) bool {
-	host := func(h string) bool { return h == "localhost" || net.ParseIP(h).IsLoopback() }
-	if !isLoopbackRemoteAddr(r.RemoteAddr) || !host((&url.URL{Host: r.Host}).Hostname()) {
+	host := func(h string) bool {
+		// Parse bare addresses before host:port so a final numeric IPv6 group
+		// cannot be mistaken for a port on the loopback address.
+		if ip := net.ParseIP(h); ip != nil {
+			return ip.IsLoopback()
+		}
+		name := (&url.URL{Host: h}).Hostname()
+		return name == "localhost" || net.ParseIP(name).IsLoopback()
+	}
+	if !isLoopbackRemoteAddr(r.RemoteAddr) || !host(r.Host) {
 		return false
 	}
 	for _, name := range []string{"X-Forwarded-For", "X-Real-IP", "X-Forwarded-Host"} {
 		for _, value := range r.Header.Values(name) {
 			for _, part := range strings.Split(value, ",") {
 				h := strings.TrimSpace(part)
-				if !host(h) && !host((&url.URL{Host: h}).Hostname()) {
+				if !host(h) {
 					return false
 				}
 			}
 		}
 	}
-	for _, name := range []string{"Forwarded", "X-Linger-Companion-Device-Id", "X-Linger-Companion-Platform"} {
-		if r.Header.Get(name) != "" {
+	// The local Web proxy uses X-Forwarded-*, never RFC 7239 Forwarded.
+	// Reject even repeated or empty markers instead of trusting the first value.
+	for _, name := range []string{"Forwarded", "X-Linger-Mesh-Forwarded", "X-Linger-Remote-Forwarded"} {
+		if len(r.Header.Values(name)) != 0 {
+			return false
+		}
+	}
+	for name := range r.Header {
+		if strings.HasPrefix(strings.ToLower(name), "x-linger-companion-") {
 			return false
 		}
 	}

@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
@@ -10,6 +11,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { lingerHome } from "@linger/local-installation/home";
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { silentLog, tempDirectory } from "../test-support.js";
 import {
@@ -26,6 +28,11 @@ import {
 } from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
 import { computeSpkiFingerprint, ensureTlsMaterial } from "./tls.js";
+
+vi.mock("@linger/local-installation/home", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@linger/local-installation/home")>()),
+  lingerHome: vi.fn(() => tempDirectory()),
+}));
 
 interface HttpResponse {
   readonly status: number;
@@ -268,7 +275,15 @@ describe("CompanionGateway end-to-end", () => {
     const port = await gateway.start();
     cleanups.push(() => gateway.stop());
 
-    return { gateway, pairing, port, hostId, tlsMaterial, useTls };
+    return {
+      gateway,
+      pairing,
+      port,
+      hostId,
+      tlsMaterial,
+      useTls,
+      teamhubUrl: teamhub.url,
+    };
   }
 
   async function pairOne(h: Awaited<ReturnType<typeof createHarness>>) {
@@ -1503,6 +1518,75 @@ describe("CompanionGateway end-to-end", () => {
     expect(gitBody.diff).not.toContain("BASE_VAL");
   });
 
+  it("attests only the authenticated phone and its dedicated session", async () => {
+    let seen: http.IncomingHttpHeaders = {};
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        seen = req.headers;
+        res.end();
+      },
+    });
+    const paired = await pairOne(h);
+    const home = tempDirectory();
+    const location = tempDirectory();
+    const root = path.join(location, "instances", "desktop");
+    const key = Buffer.alloc(32, 42);
+    mkdirSync(path.join(home, "desktop"), { recursive: true });
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      path.join(home, "desktop", "local-server.json"),
+      JSON.stringify({ home: location }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      path.join(root, "local-identity.key"),
+      key.toString("base64"),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      path.join(root, "instance.json"),
+      JSON.stringify({
+        source: { ports: { teamhub: Number(new URL(h.teamhubUrl).port) } },
+      }),
+      { mode: 0o600 },
+    );
+    vi.mocked(lingerHome).mockReturnValueOnce(home);
+    const request = () =>
+      requestRaw({
+        tls: false,
+        port: h.port,
+        method: "PUT",
+        path: "/v0/me/phone/push-preferences",
+        headers: {
+          authorization: `Bearer ${paired.token}`,
+          "x-linger-companion-device-id": "untrusted",
+          "x-linger-companion-signature": "untrusted",
+        },
+      });
+    expect((await request()).status).toBe(200);
+    expect(seen["x-linger-companion-device-id"]).toBe(paired.device_id);
+    expect(seen["x-linger-companion-device-name"]).toBe("Test%20Phone");
+    const timestamp = String(seen["x-linger-companion-timestamp"]);
+    expect(timestamp).toMatch(/^\d+$/u);
+    expect(seen["x-linger-companion-signature"]).toBe(
+      createHmac("sha256", key)
+        .update(
+          `linger-companion-v1\n${timestamp}\nPUT\n/v0/me/phone/push-preferences\ninitial_session_cookie\n${paired.device_id}\nTest%20Phone\nios`,
+        )
+        .digest("hex"),
+    );
+
+    vi.spyOn(h.pairing, "getDeviceSession").mockReturnValue({
+      session_mode: "delegated",
+      session_cookie: "browser",
+      updated_at: new Date().toISOString(),
+    });
+    expect((await request()).status).toBe(200);
+    expect(seen["x-linger-companion-device-id"]).toBeUndefined();
+    expect(seen["x-linger-companion-signature"]).toBeUndefined();
+  });
+
   it("enforces strict /v0/* method+path allowlist and strips hop-by-hop and proxy-spoofing headers", async () => {
     const upstreamHits: string[] = [];
     let lastUpstreamHeaders: http.IncomingHttpHeaders = {};
@@ -1526,6 +1610,9 @@ describe("CompanionGateway end-to-end", () => {
 
     // High-risk control-plane endpoints must all be blocked with 403 and never reach TeamHub.
     const blockedRequests: readonly (readonly [string, string])[] = [
+      ["PUT", "/v0/local/airgap"],
+      ["PUT", "/v0/local/runtime-modules"],
+      ["GET", "/v0/local/network-activity"],
       ["PUT", "/v0/account/email"],
       ["POST", "/v0/account/email"],
       ["GET", "/v0/me/phone-pairings"],
@@ -1582,7 +1669,7 @@ describe("CompanionGateway end-to-end", () => {
     expect(lastUpstreamHeaders["x-hop-secret"]).toBeUndefined();
     expect(lastUpstreamHeaders["x-second-hop"]).toBeUndefined();
     expect(lastUpstreamHeaders["x-real-ip"]).toBeUndefined();
-    expect(lastUpstreamHeaders["x-forwarded-for"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-for"]).toBe("127.0.0.1");
     expect(lastUpstreamHeaders["x-forwarded-host"]).toBeUndefined();
     expect(lastUpstreamHeaders["x-forwarded-proto"]).toBeUndefined();
     expect(lastUpstreamHeaders["x-forwarded-port"]).toBeUndefined();

@@ -1,18 +1,23 @@
 package app
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
 )
@@ -151,18 +156,52 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// callingPhone returns the Paired Phone whose device Session made the
-// request; a browser Session gets 403 PHONE_ONLY. Requests proxied from the
-// local Desktop Companion Gateway over loopback carry trusted
-// X-Linger-Companion-* headers and are bound to a companion paired_phones row.
+// Only the local Companion Gateway can attest a dedicated session. Bind the
+// identity to this cookie and request without transmitting the internal key.
+func (a *App) companionIdentity(r *http.Request, now time.Time) (id, name, platform string, ok bool) {
+	key, err := localidentity.DecodeKey(a.cfg.LocalIdentityKey)
+	if err != nil || !isLoopbackRemoteAddr(r.RemoteAddr) || len(r.Header.Values("X-Linger-Mesh-Forwarded")) != 0 {
+		return "", "", "", false
+	}
+	cookie, err := r.Cookie(a.cfg.CookieName)
+	if err != nil || cookie.Value == "" {
+		return "", "", "", false
+	}
+	const prefix = "X-Linger-Companion-"
+	for _, field := range []string{"Device-Id", "Device-Name", "Platform", "Timestamp", "Signature"} {
+		if len(r.Header.Values(prefix+field)) != 1 {
+			return "", "", "", false
+		}
+	}
+	timestamp := r.Header.Get(prefix + "Timestamp")
+	seconds, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil || seconds < now.Unix()-60 || seconds > now.Unix()+60 {
+		return "", "", "", false
+	}
+	id = r.Header.Get(prefix + "Device-Id")
+	encodedName := r.Header.Get(prefix + "Device-Name")
+	platform = r.Header.Get(prefix + "Platform")
+	signature, err := hex.DecodeString(r.Header.Get(prefix + "Signature"))
+	if err != nil || id == "" || (platform != "ios" && platform != "android") {
+		return "", "", "", false
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(strings.Join([]string{
+		"linger-companion-v1", timestamp, r.Method, r.RequestURI, cookie.Value, id, encodedName, platform,
+	}, "\n")))
+	if !hmac.Equal(signature, mac.Sum(nil)) {
+		return "", "", "", false
+	}
+	name, err = url.PathUnescape(encodedName)
+	return id, name, platform, err == nil
+}
+
+// callingPhone accepts an existing phone session or a signed Companion binding.
 func (a *App) callingPhone(c *gin.Context) (string, bool) {
 	principal := currentPrincipal(c)
 	phoneID, err := a.pairedPhones.PhoneForSession(c.Request.Context(), principal.Session.ID)
-	if errors.Is(err, pairedphone.ErrNotFound) && isLoopbackRemoteAddr(c.Request.RemoteAddr) {
-		deviceID := strings.TrimSpace(c.GetHeader("X-Linger-Companion-Device-Id"))
-		platform := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Linger-Companion-Platform")))
-		deviceName := strings.TrimSpace(c.GetHeader("X-Linger-Companion-Device-Name"))
-		if deviceID != "" && (platform == "ios" || platform == "android") {
+	if errors.Is(err, pairedphone.ErrNotFound) {
+		if deviceID, deviceName, platform, ok := a.companionIdentity(c.Request, time.Now()); ok {
 			phoneID, err = a.pairedPhones.EnsureCompanionPhone(
 				c.Request.Context(),
 				principal.Session.AccountID,

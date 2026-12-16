@@ -2041,6 +2041,41 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
         req.end(body);
       });
 
+    for (const path of [
+      "/v0/local/airgap",
+      "/v0/local/runtime-modules",
+      "/v0/local/network-activity",
+      "/v0/%6cocal/airgap",
+    ]) {
+      const blocked = await requestRaw("PUT", path, {
+        host: `127.0.0.1:${port}`,
+        "x-forwarded-for": "100.64.0.2",
+      });
+      expect(blocked.status, path).toBe(403);
+    }
+    expect(observedHeaders).toHaveLength(0);
+    const phone = await requestRaw("PUT", "/v0/me/phone/push-preferences", {
+      host: `127.0.0.1:${port}`,
+      "x-forwarded-for": "100.64.0.2",
+      "x-linger-mesh-forwarded": "0",
+      "x-linger-operation-id": "op-1",
+      "x-linger-execution-lease-id": "lease-1",
+      "X-Linger-Companion-Device-Id": "untrusted",
+      "X-Linger-Companion-Signature": "untrusted",
+    });
+    expect(phone.status).toBe(200);
+    expect(observedHeaders[0]).toMatchObject({
+      "x-forwarded-for": "100.64.0.2, 127.0.0.1",
+      "x-linger-mesh-forwarded": "1",
+      "x-linger-operation-id": "op-1",
+      "x-linger-execution-lease-id": "lease-1",
+    });
+    expect(
+      Object.keys(observedHeaders[0]!).some((name) =>
+        name.startsWith("x-linger-companion-"),
+      ),
+    ).toBe(false);
+
     // 1. `tailscale serve` forwarding with Host=127.0.0.1:<port> + X-Forwarded-Host/Proto.
     const serveExchange = await requestRaw(
       "POST",

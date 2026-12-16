@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
@@ -24,6 +25,7 @@ func TestLocalDisplayExcludesRemoteAndCompanion(t *testing.T) {
 		{"127.0.0.1:80", "localhost:8080", "", "", "", true},
 		{"[::1]:8012", "127.0.0.1:5062", "127.0.0.1", "", "http://127.0.0.1:5312", true},
 		{"127.0.0.1:80", "localhost", "192.168.0.12, 127.0.0.1", "", "", false},
+		{"127.0.0.1:80", "localhost", "::1:1234, ::1", "", "", false},
 		{"127.0.0.1:80", "localhost", "", "ios", "", false},
 		{"192.168.0.1:80", "localhost", "127.0.0.1", "", "", false},
 		{"127.0.0.1:80", "example.org", "", "", "", false},
@@ -34,10 +36,46 @@ func TestLocalDisplayExcludesRemoteAndCompanion(t *testing.T) {
 		if tc.forward != "" {
 			r.Header.Set("X-Forwarded-For", tc.forward)
 		}
-		r.Header.Set("X-Linger-Companion-Platform", tc.companion)
+		if tc.companion != "" {
+			r.Header.Set("X-Linger-Companion-Platform", tc.companion)
+		}
 		r.Header.Set("Origin", tc.origin)
 		if got := localDisplay(r); got != tc.want {
 			t.Errorf("display access %+v: %v", tc, got)
+		}
+	}
+}
+
+func TestLocalDisplayRejectsForwardedControls(t *testing.T) {
+	a := &App{}
+	for _, route := range []struct {
+		method, path string
+		handle       func(*gin.Context)
+	}{
+		{http.MethodPut, "/v0/local/airgap", a.setLocalAirgapStatus},
+		{http.MethodPut, "/v0/local/runtime-modules", a.setLocalRuntimeModules},
+		{http.MethodGet, "/v0/local/network-activity", a.networkActivity},
+	} {
+		for header, value := range map[string]string{
+			"X-Forwarded-For":                "127.0.0.1, 100.64.0.2, 127.0.0.1",
+			"X-Forwarded-Host":               "localhost:3000, 192.168.1.5:48210",
+			"Forwarded":                      "for=127.0.0.1, for=192.168.1.5",
+			"X-Linger-Mesh-Forwarded":        "1",
+			"X-Linger-Remote-Forwarded":      "1",
+			"X-Linger-Companion-Device-Name": "Phone",
+		} {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Set("request_id", "test")
+			c.Request = httptest.NewRequest(route.method, "http://localhost"+route.path, strings.NewReader(`{"enabled":false}`))
+			c.Request.RemoteAddr = "127.0.0.1:4567"
+			c.Request.Header.Set("X-Forwarded-For", "127.0.0.1")
+			c.Request.Header.Set("X-Forwarded-Host", "localhost:3000")
+			c.Request.Header.Add(header, value)
+			route.handle(c)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("%s with %s: got %d, want 403", route.path, header, w.Code)
+			}
 		}
 	}
 }

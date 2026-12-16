@@ -14,6 +14,7 @@ import {
 } from "../../shared/tailscale-mesh.js";
 import {
   discoverAddresses,
+  isLoopbackHost,
   isMeshReachableHost,
   normalizeCustomHost,
   type DiscoveredAddresses,
@@ -122,11 +123,6 @@ function normalizeHostForCompare(raw: string | undefined): string | undefined {
     .replace(/^\[|\]$/gu, "")
     .replace(/\.$/u, "");
   return trimmed || undefined;
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  const host = normalizeHostForCompare(hostname);
-  return host === "localhost" || host === "127.0.0.1" || host === "::1";
 }
 
 function isLoopbackUrl(rawUrl: string): boolean {

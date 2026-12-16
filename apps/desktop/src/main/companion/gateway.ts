@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import http, {
   type IncomingMessage,
   type OutgoingHttpHeaders,
@@ -6,8 +7,15 @@ import http, {
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
+import path from "node:path";
 import type { Duplex } from "node:stream";
+import { toUSVString } from "node:util";
 
+import { readLocalIdentity } from "@linger/local-installation/account";
+import { lingerHome } from "@linger/local-installation/home";
+import { instanceRoot, readPrivate } from "@linger/local-installation/instance";
+
+import { LOCAL_INSTANCE } from "../modules.js";
 import type { Logger } from "../log.js";
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { ALLOWED_V0_ROUTE_SPECS } from "./allowed-routes.js";
@@ -22,6 +30,7 @@ import {
 import {
   discoverAddresses,
   isAllowedHostHeader,
+  isLoopbackHost,
   type DiscoveredAddresses,
 } from "./network.js";
 import { extractSessionFromSetCookie, type PairingManager } from "./pairing.js";
@@ -398,6 +407,7 @@ export function resolveUpstreamHeaderTimeoutMs(
 
 export function isAllowedV0Route(method: string, pathname: string): boolean {
   if (
+    /^\/v0\/local(?:\/|$)/u.test(pathname) ||
     (!pathname.startsWith("/v0/") && !pathname.startsWith("/v1/")) ||
     hasNoncanonicalPath(pathname) ||
     FORBIDDEN_RAW_PATH_ENCODINGS.test(pathname) ||
@@ -661,10 +671,38 @@ export function buildUpstreamHeaders(
     headers[lower] = value;
   }
   headers.host = targetHost;
+  if (req.socket?.remoteAddress) {
+    headers["x-forwarded-for"] = req.socket.remoteAddress;
+  }
   for (const [key, value] of Object.entries(extra)) {
     if (value !== undefined) headers[key] = value;
   }
   return headers;
+}
+
+// Desktop keeps the active install location in the default home even when
+// the user moved the local services. Only sign for that instance's TeamHub.
+async function companionSigningKey(
+  teamhubBase: string,
+): Promise<Buffer | undefined> {
+  try {
+    const home = lingerHome();
+    const record = await readPrivate(
+      path.join(home, "desktop", "local-server.json"),
+    );
+    const location = record && (JSON.parse(record) as { home?: unknown }).home;
+    const root = instanceRoot({
+      name: LOCAL_INSTANCE,
+      home:
+        typeof location === "string" && path.isAbsolute(location)
+          ? location
+          : home,
+    });
+    const identity = await readLocalIdentity({ root });
+    return identity.teamhub === teamhubBase ? identity.key : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function isSsePath(pathname: string): boolean {
@@ -1096,6 +1134,7 @@ export class CompanionGateway {
     const tailscaleDnsNames = this.#options.getTailscaleDnsNames?.();
     if (
       !isAllowedHostHeader(req.headers.host, {
+        peerAddress: req.socket.remoteAddress ?? "",
         localIps,
         hostname: this.#hostname,
         ...(this.#options.customHost
@@ -1567,11 +1606,25 @@ export class CompanionGateway {
         return;
       }
 
+      // A delegated browser session must never become a Paired Phone.
+      const signingKey =
+        pathname.startsWith("/v0/me/phone/") &&
+        session.session_mode === "dedicated" &&
+        isLoopbackHost(new URL(teamhubBase).hostname)
+          ? await companionSigningKey(teamhubBase)
+          : undefined;
+      if (
+        this.#options.pairing.getDeviceSession(device.device_id) !== session
+      ) {
+        writeError(res, 401, "SESSION_UNAVAILABLE", "Device session changed.");
+        return;
+      }
       this.#proxyTeamHubRequest(
         req,
         res,
         device,
         session.session_cookie,
+        signingKey,
         teamhubBase,
         pathname,
         encodedPath,
@@ -1607,6 +1660,7 @@ export class CompanionGateway {
       readonly platform: string;
     },
     sessionCookie: string,
+    signingKey: Buffer | undefined,
     teamhubBase: string,
     pathname: string,
     encodedPath: string,
@@ -1635,10 +1689,30 @@ export class CompanionGateway {
     const extraHeaders: Record<string, string | undefined> = {
       cookie: `teamhub_session=${sessionCookie}`,
     };
-    if (pathname.startsWith("/v0/me/phone/")) {
+    if (signingKey) {
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const name = encodeURIComponent(toUSVString(device.device_name));
       extraHeaders["x-linger-companion-device-id"] = device.device_id;
-      extraHeaders["x-linger-companion-device-name"] = device.device_name;
+      extraHeaders["x-linger-companion-device-name"] = name;
       extraHeaders["x-linger-companion-platform"] = device.platform;
+      extraHeaders["x-linger-companion-timestamp"] = timestamp;
+      extraHeaders["x-linger-companion-signature"] = createHmac(
+        "sha256",
+        signingKey,
+      )
+        .update(
+          [
+            "linger-companion-v1",
+            timestamp,
+            req.method,
+            encodedPath + search,
+            sessionCookie,
+            device.device_id,
+            name,
+            device.platform,
+          ].join("\n"),
+        )
+        .digest("hex");
     }
     const upstreamHeaders = buildUpstreamHeaders(
       req,
@@ -1868,6 +1942,10 @@ export class CompanionGateway {
       return;
     }
     const { pathname, encodedPath, search } = parsedPath;
+    if (/^\/v0\/local(?:\/|$)/u.test(pathname)) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
     if (pathname === "/companion/v1/herdr-core/attach") {
       const token = parseBearerToken(req);
       const device = token

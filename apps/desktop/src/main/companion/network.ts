@@ -8,6 +8,7 @@ export interface DiscoveredAddresses {
 }
 
 export interface HostValidationOptions {
+  readonly peerAddress?: string;
   readonly localIps: ReadonlySet<string>;
   readonly hostname: string;
   readonly customHost?: string;
@@ -313,6 +314,16 @@ export function normalizeCustomHost(
   return extracted ?? undefined;
 }
 
+export function isLoopbackHost(host: string): boolean {
+  const bare = host.toLowerCase().replace(/^\[|\]$|\.$/gu, "");
+  return (
+    bare === "localhost" ||
+    (net.isIPv4(bare) && isIpv4Loopback(bare)) ||
+    isIpv6Loopback(bare) ||
+    (bare.startsWith("::ffff:") && isIpv4Loopback(bare.slice(7)))
+  );
+}
+
 export function isAllowedHostHeader(
   hostHeader: string | undefined,
   options: HostValidationOptions,
@@ -323,12 +334,10 @@ export function isAllowedHostHeader(
   const bareHost = host.endsWith(".") ? host.slice(0, -1) : host;
   if (!bareHost) return false;
 
-  if (
-    bareHost === "localhost" ||
-    bareHost === "127.0.0.1" ||
-    bareHost === "::1"
-  ) {
-    return true;
+  // A loopback address in the interface list or custom host configuration
+  // must never make a loopback Host valid for a remote socket.
+  if (isLoopbackHost(bareHost)) {
+    return isLoopbackHost(options.peerAddress ?? "");
   }
 
   if (options.localIps.has(bareHost)) {
