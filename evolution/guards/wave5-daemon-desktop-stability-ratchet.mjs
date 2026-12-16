@@ -24,6 +24,7 @@ import {
   REPO_ROOT_DEFAULT,
   collectCalledGoHelperBodies,
   escapeRegex,
+  evalStringEqCond,
   findGoIfOpenBrace,
   isAlwaysFalseExpr,
   loadGuardBaseline,
@@ -42,6 +43,36 @@ function goHelperReadsLiveMemoryPressure(helperBody) {
   return /\breturn\b/.test(live);
 }
 
+function currentHostMemoryPressureReturnsLoaded(memoryPressureGo) {
+  const curFn = readGoFnBlock(memoryPressureGo, "CurrentHostMemoryPressure");
+  if (!curFn) return false;
+  const liveCur = stripDeadFalseBranches(curFn);
+  const loadMatch =
+    /(?:^|[\n;{]|\bif\s+)[ \t]*(?!_\b)([A-Za-z_]\w*)(?:\s*,\s*(?!_\b)([A-Za-z_]\w*))?\s*:?=\s*[^\n;{}]*\blastHostMemoryPressure\.Load\s*\(\s*\)/m.exec(
+      liveCur,
+    );
+  if (!loadMatch) return false;
+  const valVar = loadMatch[1];
+  const escVal = escapeRegex(valVar);
+  const afterLoad = liveCur.slice(loadMatch.index);
+  const ifRe = /\bif\b/g;
+  let m;
+  while ((m = ifRe.exec(afterLoad)) !== null) {
+    const bIdx = findGoIfOpenBrace(afterLoad, m.index + 2);
+    if (bIdx < 0) continue;
+    const cond = afterLoad.slice(m.index + 2, bIdx);
+    if (isAlwaysFalseExpr(cond)) continue;
+    const body = readBalancedBraces(afterLoad, bIdx);
+    if (
+      body &&
+      new RegExp(`\\breturn\\s+${escVal}\\b`).test(stripDeadFalseBranches(body))
+    ) {
+      return true;
+    }
+  }
+  return new RegExp(`\\breturn\\s+${escVal}\\b`).test(afterLoad);
+}
+
 function handleProviderPrepareChecksHostMemoryPressure(
   providerPrepareGo,
   memoryPressureGo,
@@ -53,16 +84,15 @@ function handleProviderPrepareChecksHostMemoryPressure(
   const preSpawn = spawnIdx >= 0 ? liveFn.slice(0, spawnIdx) : liveFn;
 
   // If handleProviderPrepare delegates to CurrentHostMemoryPressure(), verify memory_pressure.go
-  // actually reads d.lastHostMemoryPressure.Load() (not a constant "normal" stub).
+  // actually returns the value loaded from d.lastHostMemoryPressure.Load() (not a constant "normal" stub).
   const usesCurrentMethod = /\bCurrentHostMemoryPressure\s*\(\s*\)/.test(
     preSpawn,
   );
-  if (usesCurrentMethod) {
-    const curFn = readGoFnBlock(memoryPressureGo, "CurrentHostMemoryPressure");
-    const liveCur = curFn ? stripDeadFalseBranches(curFn) : "";
-    if (!/\blastHostMemoryPressure\.Load\s*\(\s*\)/.test(liveCur)) {
-      return false;
-    }
+  if (
+    usesCurrentMethod &&
+    !currentHostMemoryPressureReturnsLoaded(memoryPressureGo)
+  ) {
+    return false;
   }
 
   const pressureVars = new Set();
@@ -92,6 +122,22 @@ function handleProviderPrepareChecksHostMemoryPressure(
     }
   }
 
+  const isPressureExpr = (expr) => {
+    const trimmed = expr.trim();
+    if (PRESSURE_SOURCE_RE.test(trimmed)) return true;
+    for (const v of pressureVars) {
+      if (trimmed === v) return true;
+      if (
+        new RegExp(
+          `^(?:strings\\.(?:ToLower|TrimSpace)\\s*\\(\\s*)+${escapeRegex(v)}(?:\\s*\\))+$`,
+        ).test(trimmed)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const ifRe = /\bif\b/g;
   let m;
   while ((m = ifRe.exec(preSpawn)) !== null) {
@@ -102,24 +148,20 @@ function handleProviderPrepareChecksHostMemoryPressure(
     const body = readBalancedBraces(preSpawn, bIdx);
     if (!body || !/\breturn\b/.test(stripDeadFalseBranches(body))) continue;
 
-    const checksDirect =
-      PRESSURE_SOURCE_RE.test(cond) &&
-      /(?:!=\s*"normal"|==\s*"(?:warning|critical)"|\b(?:warning|critical)\b)/.test(
-        cond,
+    // Require the guard to reject BOTH "warning" and "critical" while permitting "normal" (#1621, #1652).
+    const blocksWarningAndCritical =
+      evalStringEqCond(cond, isPressureExpr, "warning") === true &&
+      evalStringEqCond(cond, isPressureExpr, "critical") === true &&
+      evalStringEqCond(cond, isPressureExpr, "normal") === false;
+    const checksHelperVar =
+      pressureHelpers.size > 0 &&
+      [...pressureVars].some((v) =>
+        new RegExp(`^\\s*${escapeRegex(v)}\\s*$`).test(cond),
       );
-    const checksBoundVar = [...pressureVars].some((v) => {
-      const ev = escapeRegex(v);
-      return (
-        new RegExp(
-          `\\b${ev}\\s*(?:!=\\s*"normal"|==\\s*"(?:warning|critical)")`,
-        ).test(cond) ||
-        (pressureHelpers.size > 0 && new RegExp(`^\\s*${ev}\\s*$`).test(cond))
-      );
-    });
     const checksHelperCall = [...pressureHelpers].some((h) =>
       new RegExp(`\\b${escapeRegex(h)}\\s*\\(`).test(cond),
     );
-    if (checksDirect || checksBoundVar || checksHelperCall) {
+    if (blocksWarningAndCritical || checksHelperVar || checksHelperCall) {
       return true;
     }
   }
@@ -200,6 +242,52 @@ function windowManagerHonorsDeferBackendNavigation(windowManagerTs) {
   return defersServerLoad && defersLocalShell;
 }
 
+function deferNavigationCallbackDefersRequiredReasons(
+  deferBody,
+  originParam,
+  reasonParam,
+) {
+  const live = stripDeadFalseBranches(deferBody);
+  if (
+    !new RegExp(`\\bbackendOrigin\\s*=\\s*${escapeRegex(originParam)}\\b`).test(
+      live,
+    )
+  ) {
+    return false;
+  }
+  const ifMatch = /\bif\s*\(/.exec(live);
+  if (!ifMatch) return false;
+  const openIdx = ifMatch.index + ifMatch[0].length - 1;
+  const condParens = readBalancedParens(live, openIdx);
+  if (!condParens) return false;
+  const cond = condParens.slice(1, -1);
+  const afterCond = live.slice(openIdx + condParens.length).trim();
+  const isReasonVar = (e) => e.trim() === reasonParam;
+  const required = ["resume_ready", "resume_revived", "port_moved"];
+
+  // Early-return-false form: `if (reason !== "resume_ready" && reason !== "resume_revived" && reason !== "port_moved") return false; ... return true;`
+  if (/^(?:\{\s*)?return\s+false\b/.test(afterCond)) {
+    const returnsTrueLater = /\breturn\s+true\b/.test(afterCond);
+    return (
+      returnsTrueLater &&
+      required.every((r) => evalStringEqCond(cond, isReasonVar, r) === false) &&
+      evalStringEqCond(cond, isReasonVar, "other_reason") === true
+    );
+  }
+  // Positive-branch form: `if (reason === "resume_ready" || ...) { backendOrigin = origin; return true; } return false;`
+  if (afterCond.startsWith("{")) {
+    const thenBody = readBalancedBraces(afterCond, 0) ?? "";
+    if (/\breturn\s+true\b/.test(stripDeadFalseBranches(thenBody))) {
+      return (
+        required.every(
+          (r) => evalStringEqCond(cond, isReasonVar, r) === true,
+        ) && evalStringEqCond(cond, isReasonVar, "other_reason") === false
+      );
+    }
+  }
+  return false;
+}
+
 function deferredBackendUpgradeAvoidsDoubleReload(
   localServerTs,
   wiringTs,
@@ -232,16 +320,60 @@ function deferredBackendUpgradeAvoidsDoubleReload(
   if (!onSwitchBody) return false;
   const liveOnSwitch = stripDeadFalseBranches(onSwitchBody);
 
-  // Path A (PR #1624 architecture): wiring installs windows.deferBackendNavigation around
-  // applyDeferredSourceUpgrade (cleaned up in finally), window-manager honors it, and
-  // reloadForBackendUpgrade executes at most one reload/loadServer (early return after reloadIgnoringCache).
-  const installsDeferHook =
-    /\bwindows\.deferBackendNavigation\s*=\s*\(/.test(liveCoord) &&
-    /["']resume_revived["']/.test(liveCoord) &&
-    /["']resume_ready["']/.test(liveCoord) &&
-    /\bfinally\s*\{[^}]*\bwindows\.deferBackendNavigation\s*=\s*undefined\b/.test(
+  // Extract applyDeferredBackendUpgrade body and verify defer hook is installed BEFORE
+  // applyDeferredSourceUpgrade(), cleaned up in finally AFTER, and defers all 3 reasons (#1622, #1652).
+  const applyCbMatch =
+    /\bapplyDeferredBackendUpgrade\s*:\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{/.exec(
       liveCoord,
     );
+  const applyCbBody = applyCbMatch
+    ? readBalancedBraces(
+        liveCoord,
+        applyCbMatch.index + applyCbMatch[0].length - 1,
+      )
+    : liveCoord;
+  let installsDeferHook = false;
+  if (applyCbBody) {
+    const liveApplyCb = stripDeadFalseBranches(applyCbBody);
+    const deferAssign =
+      /\bwindows\.deferBackendNavigation\s*=\s*\(\s*([A-Za-z_]\w*)(?:\s*:\s*[^,)]+)?\s*,\s*([A-Za-z_]\w*)(?:\s*:\s*[^)]+)?\s*\)\s*=>\s*\{/.exec(
+        liveApplyCb,
+      );
+    const applyCallIdx = liveApplyCb.search(
+      /\bapplyDeferredSourceUpgrade\s*\(/,
+    );
+    const finallyMatch = /\bfinally\s*\{/.exec(liveApplyCb);
+    const finallyBody = finallyMatch
+      ? readBalancedBraces(
+          liveApplyCb,
+          finallyMatch.index + finallyMatch[0].length - 1,
+        )
+      : null;
+    if (
+      deferAssign &&
+      applyCallIdx > deferAssign.index &&
+      finallyMatch &&
+      finallyMatch.index > applyCallIdx &&
+      finallyBody &&
+      /\bwindows\.deferBackendNavigation\s*=\s*undefined\b/.test(
+        stripDeadFalseBranches(finallyBody),
+      )
+    ) {
+      const deferBody = readBalancedBraces(
+        liveApplyCb,
+        deferAssign.index + deferAssign[0].length - 1,
+      );
+      installsDeferHook = Boolean(
+        deferBody &&
+        deferNavigationCallbackDefersRequiredReasons(
+          deferBody,
+          deferAssign[1],
+          deferAssign[2],
+        ),
+      );
+    }
+  }
+
   const reloadHelperFn = extractTsFnG55(wiringTs, "reloadForBackendUpgrade");
   const liveReloadHelper = reloadHelperFn
     ? stripDeadFalseBranches(reloadHelperFn)
@@ -249,21 +381,28 @@ function deferredBackendUpgradeAvoidsDoubleReload(
   const helperSingleReload =
     Boolean(liveReloadHelper) &&
     /\breloadIgnoringCache\s*\(\s*\)\s*;\s*return\s*;/.test(liveReloadHelper);
+  const onSwitchCallsHelper = /\breloadForBackendUpgrade\s*\(/.test(
+    liveOnSwitch,
+  );
+  const onSwitchCallsReload = /\.\s*(?:reloadIgnoringCache|reload)\s*\(/.test(
+    liveOnSwitch,
+  );
+  const onSwitchCallsLoad = /\b(?:loadServer|loadURL)\s*\(/.test(liveOnSwitch);
+  const onSwitchSingleReloadOk = onSwitchCallsHelper
+    ? helperSingleReload && !onSwitchCallsReload && !onSwitchCallsLoad
+    : !(onSwitchCallsReload && onSwitchCallsLoad);
+
   if (
     installsDeferHook &&
     windowManagerHonorsDeferBackendNavigation(windowManagerTs) &&
-    (/\breloadForBackendUpgrade\s*\(/.test(liveOnSwitch)
-      ? helperSingleReload
-      : true)
+    onSwitchSingleReloadOk
   ) {
     return true;
   }
 
-  // Path B: onSwitchCompleted no longer triggers a second reload (no reloadIgnoringCache / reloadForBackendUpgrade).
+  // Path B: onSwitchCompleted performs ZERO reloads/navigations of any kind.
   const onSwitchReloads =
-    /\.\s*reloadIgnoringCache\s*\(|\breloadForBackendUpgrade\s*\(/.test(
-      liveOnSwitch,
-    );
+    onSwitchCallsHelper || onSwitchCallsReload || onSwitchCallsLoad;
   if (!onSwitchReloads) {
     return true;
   }

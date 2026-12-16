@@ -37,6 +37,7 @@ import {
   collectCalledGoHelperBodies,
   collectGoDirectAliases,
   collectGoStringConstAliases,
+  collectTsDestructuredMemberAliases,
   collectTsDirectAliases,
   escapeRegex,
   findGoIfOpenBrace,
@@ -46,6 +47,7 @@ import {
   isTsConstantLiteralArg,
   loadGuardBaseline,
   loadSourceFiles,
+  parseTsObjectDestructuringBindings,
   propagateGoAssignedVars,
   readBalancedParens,
   splitTopLevelOp,
@@ -1103,14 +1105,20 @@ const fenceCalls =
 const destroysText =
   /\.(?:(?:slice|substring|substr)\s*\(\s*0\s*,\s*0\s*\)|replace\s*\(\s*\/(?:\.|\[\\s\\S\])[*+]\/)/;
 
+function makeRawIdentRe(names) {
+  const list = [...names].filter(Boolean);
+  return list.length
+    ? new RegExp(`(?<![.\\w])(?:${list.map(escapeRegex).join("|")})\\b`)
+    : /(?!)/;
+}
+
 // A call protects its own arguments only. Remove those spans before looking
 // for unprotected references in concatenations, arrays and interpolations.
-function fencedExpression(expr, raw, safe) {
-  if (destroysText.test(expr)) return false;
+function inspectFencedExpr(expr, raw, safe, callsRe = fenceCalls) {
   let protectedValue = false;
   let outside = "";
   let cursor = 0;
-  for (const call of expr.matchAll(fenceCalls)) {
+  for (const call of expr.matchAll(callsRe)) {
     if (
       call.index < cursor ||
       /\bvoid\s*\(?\s*$/.test(expr.slice(0, call.index))
@@ -1129,51 +1137,154 @@ function fencedExpression(expr, raw, safe) {
     /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`([^`]*)`/g,
     (_, template) => template?.match(/\$\{[^}]*\}/g)?.join(" ") ?? " ",
   );
-  if (raw.test(refs)) return false;
-  return (
-    protectedValue ||
-    [...safe].some((name) => new RegExp(`\\b${name}\\b`).test(refs))
-  );
+  const hasRawOutside = raw.test(refs);
+  const ok =
+    !destroysText.test(expr) &&
+    !hasRawOutside &&
+    (protectedValue ||
+      [...safe].some((name) =>
+        new RegExp(`(?<![.\\w])${escapeRegex(name)}\\b`).test(refs),
+      ));
+  return { ok, hasRawOutside };
 }
 
-function fencedBindings(code, raw) {
+function fencedExpression(expr, raw, safe, callsRe = fenceCalls) {
+  return inspectFencedExpr(expr, raw, safe, callsRe).ok;
+}
+
+function fencedBindings(code, rawSeed, callsRe = fenceCalls) {
   const safe = new Set();
+  const tainted = new Set(rawSeed);
   // Leave the separator for the next match, including same-line reassignment.
   const stmtRe =
     /(?:^|[\n;{}])[ \t]*(?:(const|let|var)\s+)?(\w+)\s*=(?!=)\s*([^;]+)(?=;)/gm;
   for (const [, keyword, name, rhs] of code.matchAll(stmtRe)) {
-    if (fencedExpression(rhs, raw, safe)) {
+    const { ok, hasRawOutside } = inspectFencedExpr(
+      rhs,
+      makeRawIdentRe(tainted),
+      safe,
+      callsRe,
+    );
+    if (hasRawOutside) {
+      tainted.add(name);
+      safe.delete(name);
+    } else if (ok) {
       safe.add(name);
+      tainted.delete(name);
     } else if (!keyword) {
       // Post-sanitization reassignment (`clean = raw`, #1556 R39-G47-4b-reassign) invalidates safety.
       safe.delete(name);
     }
   }
-  return safe;
+  return { safe, rawRe: makeRawIdentRe(tainted) };
+}
+
+function findCollectionMapOpenIdx(code, aliasPat) {
+  const refRe = new RegExp(`(?<![.\\w])(?:${aliasPat})\\b`, "g");
+  for (const m of code.matchAll(refRe)) {
+    // Scan forward in the same statement for `.map(` before a depth-0 semicolon.
+    let depth = 0;
+    let quote = null;
+    for (let i = m.index + m[0].length; i < code.length; i += 1) {
+      const ch = code[i];
+      if (quote) {
+        if (quote !== "`" && ch === "\\") i += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+      else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0)
+        depth -= 1;
+      else if (depth === 0 && ch === ";") break;
+      const mapHere = /^\.map\s*\(/.exec(code.slice(i));
+      if (mapHere) return i + mapHere[0].length - 1;
+    }
+  }
+  return -1;
+}
+
+function serializeSanitizesCollection(serialize, prop, itemFields) {
+  const colAliases = collectTsDestructuredMemberAliases(
+    serialize,
+    ["draft"],
+    prop,
+  );
+  const aliasPat = [...colAliases].map(escapeRegex).join("|");
+  // Strip destructuring declarations so unused bindings do not trigger false positives.
+  const withoutDestructDecl = serialize.replace(
+    /\b(?:const|let|var)\s*\{[^}]*\}\s*=\s*draft\b/g,
+    "",
+  );
+  if (!new RegExp(`(?<![.\\w])(?:${aliasPat})\\b`).test(withoutDestructDecl)) {
+    return true;
+  }
+  const openIdx = findCollectionMapOpenIdx(withoutDestructDecl, aliasPat);
+  if (openIdx < 0) return false;
+  const mapArgs = readBalancedParens(withoutDestructDecl, openIdx);
+  if (!mapArgs) return false;
+
+  const inner = mapArgs.slice(1, -1).trim();
+  const arrowMatch =
+    /^(?:\(\s*([\s\S]*?)\s*\)|(\w+))\s*(?::[^=>]+)?=>\s*([\s\S]+)$/.exec(inner);
+  if (!arrowMatch) return false;
+  const rawParam = (arrowMatch[1] ?? arrowMatch[2] ?? "").trim();
+  const cbBody = arrowMatch[3].trim();
+
+  const itemRaw = new Set();
+  if (itemFields) {
+    if (rawParam.startsWith("{")) {
+      const braceBlock = readBalancedBraces(rawParam, 0);
+      const bound = parseTsObjectDestructuringBindings(braceBlock, itemFields);
+      for (const names of bound.values()) {
+        for (const n of names) itemRaw.add(n);
+      }
+    } else {
+      const itemVar = /^(\w+)/.exec(rawParam)?.[1];
+      if (!itemVar) return false;
+      for (const f of itemFields) {
+        for (const alias of collectTsDestructuredMemberAliases(
+          cbBody,
+          [itemVar],
+          f,
+        )) {
+          itemRaw.add(alias);
+        }
+      }
+    }
+  } else {
+    const elemVar = /^(\w+)/.exec(rawParam)?.[1];
+    if (!elemVar) return false;
+    for (const alias of collectTsDirectAliases(cbBody, [elemVar])) {
+      itemRaw.add(alias);
+    }
+  }
+  if (itemRaw.size === 0) return false;
+  const initialRawRe = makeRawIdentRe(itemRaw);
+  if (!initialRawRe.test(cbBody)) return true;
+
+  if (cbBody.startsWith("{")) {
+    const { safe, rawRe } = fencedBindings(cbBody, itemRaw);
+    const retExpr = [...cbBody.matchAll(/\breturn\s+([^;]+);/g)].at(-1)?.[1];
+    return Boolean(retExpr && fencedExpression(retExpr, rawRe, safe));
+  }
+  return fencedExpression(cbBody, initialRawRe, new Set());
 }
 
 function serializeSanitizesStepFields(serialize) {
-  // Whenever serializeDraftToSkillMarkdown iterates draft.steps (referencing step.title / step.detail),
-  // every step.title and step.detail reference must flow through a fence/sanitize call (#1556 R39-G47-4-unsanitized-steps).
-  const stepMapMatch = /\bdraft\.steps\s*\.map\s*\(/.exec(serialize);
-  if (!stepMapMatch) return true;
-  const openIdx = stepMapMatch.index + stepMapMatch[0].length - 1;
-  const mapArgs = readBalancedParens(serialize, openIdx);
-  if (!mapArgs) return false;
-  const paramMatch = /^\(\s*\(\s*(\w+)/.exec(mapArgs);
-  const stepVar = paramMatch?.[1] ?? "step";
-  const stepRawFields = collectTsDirectAliases(mapArgs, [
-    `${stepVar}.title`,
-    `${stepVar}.detail`,
-  ]);
-  const stepRawRe = new RegExp(
-    `\\b(?:${[...stepRawFields].map(escapeRegex).join("|")})\\b`,
+  return (
+    serializeSanitizesCollection(serialize, "steps", ["title", "detail"]) &&
+    serializeSanitizesCollection(serialize, "requiredAccounts", [
+      "label",
+      "placeholder",
+      "note",
+    ]) &&
+    serializeSanitizesCollection(serialize, "successCriteria", null) &&
+    serializeSanitizesCollection(serialize, "fallbackHandling", null)
   );
-  if (!stepRawRe.test(mapArgs)) return true;
-  const stepSafe = fencedBindings(mapArgs, stepRawRe);
-  const stepRet = [...mapArgs.matchAll(/\breturn\s+([^;]+);/g)].at(-1)?.[1];
-  if (!stepRet) return false;
-  return fencedExpression(stepRet, stepRawRe, stepSafe);
 }
 
 function teachTaskSkillAndDryRunSanitizeFences(
@@ -1194,20 +1305,32 @@ function teachTaskSkillAndDryRunSanitizeFences(
   )
     return false;
 
+  const slugHelper = extractTsFn(skillGenTs, "deriveValidSkillSlug") ?? "";
+  const serializeCallsRe = /\bnormalizeSkillSlug\s*\(/.test(slugHelper)
+    ? new RegExp(`${fenceCalls.source}|\\bderiveValidSkillSlug\\s*\\(`, "g")
+    : fenceCalls;
+
   // Only the serializer's result counts, not returns inside map callbacks.
-  const title = collectTsDirectAliases(serialize, [
-    "draft.title",
-    "draft.summary",
-    "draft.scenarioAndTriggers",
+  const titleSeed = new Set([
+    ...collectTsDestructuredMemberAliases(serialize, ["draft"], "title"),
+    ...collectTsDestructuredMemberAliases(serialize, ["draft"], "summary"),
+    ...collectTsDestructuredMemberAliases(
+      serialize,
+      ["draft"],
+      "scenarioAndTriggers",
+    ),
   ]);
-  const rawField = new RegExp(
-    `\\b(?:${[...title].map(escapeRegex).join("|")})\\b`,
-  );
+  const serializeFlow = fencedBindings(serialize, titleSeed, serializeCallsRe);
   const output = [...serialize.matchAll(/\breturn\s+([^;]+);/g)].at(-1)?.[1];
   if (
     !output ||
     destroysText.test(serialize) ||
-    !fencedExpression(output, rawField, fencedBindings(serialize, rawField)) ||
+    !fencedExpression(
+      output,
+      serializeFlow.rawRe,
+      serializeFlow.safe,
+      serializeCallsRe,
+    ) ||
     !serializeSanitizesStepFields(serialize)
   )
     return false;
@@ -1222,10 +1345,7 @@ function teachTaskSkillAndDryRunSanitizeFences(
     markdown.map((m) => m[1]),
   );
   rawNames.add("serializeDraftToSkillMarkdown");
-  const raw = new RegExp(
-    `\\b(?:${[...rawNames].map(escapeRegex).join("|")})\\b`,
-  );
-  const safe = fencedBindings(dryRun, raw);
+  const dryRunFlow = fencedBindings(dryRun, rawNames);
   const sinks = [
     ...dryRun.matchAll(
       /\b(?:return\s*|runTeachTaskSideChatPrompt\s*\(\s*)\{[^}]*?\bprompt\b(?:\s*:\s*([^,}]+))?(?=\s*[,}])/g,
@@ -1233,7 +1353,9 @@ function teachTaskSkillAndDryRunSanitizeFences(
   ];
   return (
     sinks.length > 0 &&
-    sinks.every((m) => fencedExpression(m[1] ?? "prompt", raw, safe))
+    sinks.every((m) =>
+      fencedExpression(m[1] ?? "prompt", dryRunFlow.rawRe, dryRunFlow.safe),
+    )
   );
 }
 

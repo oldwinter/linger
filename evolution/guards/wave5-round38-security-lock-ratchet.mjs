@@ -145,6 +145,57 @@ function verifyDaemonAutoReviewAndSweepLocks(
         (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
       );
 
+    const browserAllowMatch =
+      /\bif\b[^{]*(?:mcp__browser__|browser_)[^{]*\{[^}]*\breturn\s+true\b/.exec(
+        liveExplicit,
+      );
+    const preBrowserAllow = browserAllowMatch
+      ? liveExplicit.slice(0, browserAllowMatch.index)
+      : liveExplicit;
+    const blocksPrivilegedBrowser =
+      hasLiveGoIf(
+        preBrowserAllow,
+        (c) => {
+          const liveDisj = splitOpG53(c, "||").filter((x) => !isFalseG53(x));
+          return [
+            "browser_evaluate",
+            "browser_run_code",
+            "browser_file_upload",
+            "browser_install",
+          ].every((tool) =>
+            liveDisj.some((x) => new RegExp(goStrLitG53(tool)).test(x)),
+          );
+        },
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      ) &&
+      hasLiveGoIf(
+        preBrowserAllow,
+        (c) => new RegExp(goStrLitG53("mcp__computer__")).test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      );
+
+    const applyPatchBranch = findLiveGoIfBody(liveExplicit, (c) =>
+      new RegExp(`\\bcanonical\\s*==\\s*${goStrLitG53("applypatch")}`).test(c),
+    );
+    const checksApplyPatch =
+      Boolean(applyPatchBranch) &&
+      hasLiveGoIf(
+        applyPatchBranch,
+        (c) => new RegExp(goStrLitG53("*** Delete File:")).test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      ) &&
+      hasLiveGoIf(
+        applyPatchBranch,
+        (c) => /!\s*CodexPatchAllowed\s*\(/.test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      ) &&
+      /\bextractFileWriteTargets\s*\(/.test(applyPatchBranch) &&
+      hasLiveGoIf(
+        applyPatchBranch,
+        (c) => /!\s*autoReviewFileTargetAllowed\s*\(/.test(c),
+        (b) => /\breturn\s+false\b/.test(stripDeadG53(b)),
+      );
+
     const fileWriteBranch = findLiveGoIfBody(
       liveExplicit,
       (c) =>
@@ -194,6 +245,8 @@ function verifyDaemonAutoReviewAndSweepLocks(
     autoReviewHardened =
       endsFailClosed &&
       checksHintRiskGate &&
+      blocksPrivilegedBrowser &&
+      checksApplyPatch &&
       checksWriteTargets &&
       delegatesShell &&
       parsesBothShells &&
@@ -789,9 +842,15 @@ function verifyTeamHubRound38Locks(loaded) {
     const lockedRe = new RegExp(`\\b${escReG53(lockedVar)}\\b`);
     const disableRe = new RegExp(`\\b${escReG53(disableVar)}\\b`);
     const overwritesHoldFalse = /\bhold\s*=\s*false\b/.test(gateSlice);
+    const enforcesUnconditionalHold = hasLiveGoIf(
+      afterBind,
+      (c) => /^\s*hold\s*$/.test(c.trim()),
+      (b) => /\breturn\b[^\n]*\bprepareConfirmation\s*\(/.test(stripDeadG53(b)),
+    );
     autonomyGateOk =
       prepareIdx > 0 &&
       !overwritesHoldFalse &&
+      enforcesUnconditionalHold &&
       hasLiveGoIf(
         gateSlice,
         (c) => irrevRe.test(c),

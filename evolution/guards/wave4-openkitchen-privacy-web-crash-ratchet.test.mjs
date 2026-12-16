@@ -772,6 +772,7 @@ describe("Rounds 38-39 #1590 — isolated zero-debt regressions", () => {
     "const cb = overview?.config?.circuit_breaker;",
     [
       "const { config, personal_rules } = overview; const cb = config.circuit_breaker;",
+      "const { config = { circuit_breaker: {} }, personal_rules = [] } = overview; const cb = config.circuit_breaker; personal_rules.map(render);",
       "const { personal_rules: rows }: Overview = overview; rows.map(render); $&",
       "const ov = overview; const cb = ov.config.circuit_breaker;",
       "const ov = overview; const rules2 = ov.personal_rules.map(render); $&",
@@ -793,6 +794,7 @@ describe("Rounds 38-39 #1590 — isolated zero-debt regressions", () => {
     [
       "const inc = incoming; const nextSessions = inc.sessions.map(copy);",
       "const { sessions } = incoming; const nextSessions = sessions.map(copy);",
+      "const { sessions = [] } = incoming; const nextSessions = sessions.map(copy);",
     ],
   );
   mutation(
@@ -821,6 +823,7 @@ describe("Rounds 38-39 #1590 — isolated zero-debt regressions", () => {
     [
       "const lbl = rule.label; const cleanLabel = lbl.trim();",
       "const { label } = rule; const cleanLabel = label.trim();",
+      'const { label = "" } = rule; const cleanLabel = label.trim();',
     ],
   );
   mutation(
