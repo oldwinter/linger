@@ -374,8 +374,8 @@ func (s *Service) DismissEventUpgrade(
 		if err := validateUpgradeTargetTx(ctx, queries, authority, current, expectedRevision); err != nil {
 			return Result{}, err
 		}
-		if err := authorizeCadenceKindChangeTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := authorizeCadenceKindChangeTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
 		record, err := queries.DismissRoomReminderEventUpgrade(ctx, store.DismissRoomReminderEventUpgradeParams{
 			ID:               current.ID,
