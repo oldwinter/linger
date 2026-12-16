@@ -28,6 +28,8 @@ type lineageTargetKey struct {
 
 type lineageSelector func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int)
 
+type verifiedProcessSignaler func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool
+
 type lineageReapOps struct {
 	selfPID     int
 	termGrace   time.Duration
@@ -41,7 +43,11 @@ type lineageReapOps struct {
 	activeOps   func() map[string]bool
 	registry    func() []TrackedLineageEntry
 	isAlive     func(pid int, byPID map[int]lineageProcessInfo) bool
-	signalProc  func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool
+	signalProc  verifiedProcessSignaler
+}
+
+func liveProcessMatchesKillableIdentity(live lineageProcessInfo, ok bool, pid int, startToken string) bool {
+	return ok && live.PID == pid && live.StartToken == startToken && !live.isDaemonBinary()
 }
 
 // IsProcessGoneErr reports whether err indicates a target PID no longer exists
@@ -427,20 +433,28 @@ func runOperationLineageReap(opID, currentInstance string, ops lineageReapOps) R
 	selfPID := ops.selfPID
 	if ops.recheckLive == nil {
 		ops.recheckLive = func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool {
+			// Read registry ownership BEFORE live activeOps: an operation
+			// registers in activeOperations before writing the lineage registry,
+			// so any entry observed in registryEntries for a newly-started op
+			// is guaranteed visible in activeOps.
+			registryEntries := ops.registry()
+			activeOps := ops.activeOps()
 			return recheckOperationLiveProcess(
 				live,
 				liveAncestors,
 				opID,
 				currentInstance,
 				selfPID,
-				ops.activeOps(),
-				ops.registry(),
+				activeOps,
+				registryEntries,
 				ops.isAlive,
 			)
 		}
 	}
 	return runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
-		sel := selectOperationLineageTargetsWith(opID, currentInstance, selfPID, ops.registry(), ops.isAlive, ops.activeOps())
+		registryEntries := ops.registry()
+		activeOps := ops.activeOps()
+		sel := selectOperationLineageTargetsWith(opID, currentInstance, selfPID, registryEntries, ops.isAlive, activeOps)
 		return sel(snapshot, byPID, ancestors)
 	}, ops)
 }
@@ -943,7 +957,7 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 			}
 			if ops.inspectPID != nil {
 				live, ok := ops.inspectPID(pid)
-				if !ok || live.PID != pid || live.StartToken != startToken || live.isDaemonBinary() {
+				if !liveProcessMatchesKillableIdentity(live, ok, pid, startToken) {
 					return false
 				}
 				if live.PID <= 1 || live.PID == ops.selfPID || live.PID == ownPGID {
@@ -964,13 +978,20 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 					return ops.recheckLive(live, liveAncInfos)
 				}
 				// Even when no custom recheckLive is provided, veto any target whose
-				// live opID or live ancestor chain now belongs to another active op.
+				// live opID, registry record, or live ancestor chain now belongs to
+				// another active op. Always read registry BEFORE activeOps.
+				registryFn := ops.registry
+				if registryFn == nil {
+					registryFn = snapshotTrackedLineageEntriesPlatform
+				}
 				activeOpsFn := ops.activeOps
 				if activeOpsFn == nil {
 					activeOpsFn = currentActiveOperationIDs
 				}
+				regIndex := indexRegistryEntriesByIdentity(registryFn())
+				activeOps := activeOpsFn()
 				targetOp := target.info.envValue(EnvOperationID)
-				if targetOp != "" && isVetoedByOtherOperation(live, targetOp, liveAncInfos, activeOpsFn(), nil) {
+				if targetOp != "" && isVetoedByOtherOperation(live, targetOp, liveAncInfos, activeOps, regIndex) {
 					return false
 				}
 				return true

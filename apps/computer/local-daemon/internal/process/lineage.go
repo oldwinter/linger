@@ -239,6 +239,14 @@ func currentActiveOperationIDs() map[string]bool {
 	return (*ptr)()
 }
 
+func isOperationActive(opID string) bool {
+	if opID == "" {
+		return false
+	}
+	active := currentActiveOperationIDs()
+	return active[opID]
+}
+
 // ReapSurvivor identifies a target process that remained alive or could not be
 // confirmed exited after reaping.
 type ReapSurvivor struct {

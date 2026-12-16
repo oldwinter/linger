@@ -261,6 +261,45 @@ func (l *Library) RequiresUseLease(piModel string) bool {
 	return IsLocalRuntimeModel(trimmed)
 }
 
+func (l *Library) hasActiveLeasesLocked(modelID string) bool {
+	if modelID == "" {
+		return false
+	}
+	act := l.activity[modelID]
+	return act != nil && act.activeLeases > 0
+}
+
+// CanWakeModel reports whether piModel refers to a local library model that is
+// already loaded or can be loaded on demand (via the localmodels tool or a
+// pluggable LoadableBackend).
+func (l *Library) CanWakeModel(piModel string) bool {
+	if l == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(piModel)
+	if trimmed == "" || isDefaultPiSelector(trimmed) {
+		return false
+	}
+	tool := l.currentTool()
+	hasLegacyTool := tool != nil && tool.installed()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return false
+	}
+	if row := l.rowByPiModelLocked(trimmed); row != nil {
+		if row.State == "loaded" {
+			return true
+		}
+		return InPiCatalog(*row) && (hasLegacyTool || l.loadBackendFor(*row) != nil)
+	}
+	if l.current == nil {
+		return hasLegacyTool || l.hasLoadableBackend()
+	}
+	return false
+}
+
 // AcquireUse holds an active use lease for the local library model whose
 // pi_model is piModel, preventing idle auto-unload while a Run or model_invoke
 // uses it. An empty piModel leases every loaded library model once no unload
@@ -269,52 +308,87 @@ func (l *Library) RequiresUseLease(piModel string) bool {
 // The returned release function is idempotent and updates lastUsedAt when the
 // final active lease for a model is released.
 func (l *Library) AcquireUse(piModel string) func() {
-	release, _ := l.AcquireUseChecked(piModel)
+	_, release, _ := l.AcquireUseChecked(piModel)
 	return release
 }
 
-// AcquireUseChecked acquires an active use lease like AcquireUse and reports
-// whether at least one non-unloading, non-restarting model was actually leased.
-func (l *Library) AcquireUseChecked(piModel string) (func(), bool) {
+// AcquireUseChecked acquires an active use lease for a currently loaded,
+// non-unloading, non-restarting local model and returns the concrete pinned
+// local Pi model ID together with its idempotent release function. It never
+// grants an active lease to an idle or otherwise non-loaded model row.
+func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	trimmed := strings.TrimSpace(piModel)
 	l.mu.Lock()
 	var ids []string
+	leasedPiModel := ""
 	if isDefaultPiSelector(trimmed) {
 		// Never grant a partial default-model lease while any local model is
 		// reserved for unloading or engine restart; callers wait for the
 		// transition to settle and reselect under l.mu.
 		if l.hasPendingLifecycleTransitionLocked() {
 			l.mu.Unlock()
-			return func() {}, false
+			return "", func() {}, false
 		}
 		if l.current != nil {
 			for _, model := range l.current.Models {
 				if model.State == "loaded" && !l.isUnloadingLocked(model.ID) && !l.isEngineRestartingLocked(model.ID) {
 					ids = append(ids, model.ID)
+					if leasedPiModel == "" && strings.TrimSpace(model.PiModel) != "" {
+						leasedPiModel = NormalizeLocalPiModel(model.PiModel)
+					}
 				}
 			}
 		}
 	} else if row := l.rowByPiModelLocked(trimmed); row != nil {
-		ids = []string{row.ID}
+		// Strictly require the model row to be currently loaded and ready;
+		// never grant an active use lease to an idle/unloaded row.
+		if row.State == "loaded" && !l.isUnloadingLocked(row.ID) && !l.isEngineRestartingLocked(row.ID) {
+			ids = []string{row.ID}
+			if strings.TrimSpace(row.PiModel) != "" {
+				leasedPiModel = NormalizeLocalPiModel(row.PiModel)
+			} else {
+				leasedPiModel = NormalizeLocalPiModel(trimmed)
+			}
+		}
 	} else if l.current == nil {
 		if tool := l.currentTool(); tool != nil && tool.StateDirectory != "" {
 			// Release mu around disk I/O; on-disk lookup is fast, and we re-lock
-			// below.
+			// below. Only loaded disk records are eligible for an active lease.
 			stateDir := tool.StateDirectory
 			l.mu.Unlock()
-			if _, rec, found := findDiskModelByPiModel(stateDir, trimmed); found {
-				ids = []string{rec.ID}
-			}
+			_, rec, found := findDiskModelByPiModel(stateDir, trimmed)
 			l.mu.Lock()
+			if found && rec.State == "loaded" {
+				// Re-check against l.current in case a Refresh completed while unlocked.
+				stillLoaded := true
+				if l.current != nil {
+					if row := l.rowByIDLocked(rec.ID); row == nil || row.State != "loaded" {
+						stillLoaded = false
+					}
+				}
+				if stillLoaded && !l.isUnloadingLocked(rec.ID) && !l.isEngineRestartingLocked(rec.ID) {
+					ids = []string{rec.ID}
+					if strings.TrimSpace(rec.PiModel) != "" {
+						leasedPiModel = NormalizeLocalPiModel(rec.PiModel)
+					} else {
+						leasedPiModel = NormalizeLocalPiModel(trimmed)
+					}
+				}
+			}
 		}
 	}
 	var preemptCancels []context.CancelFunc
 	leased := make([]string, 0, len(ids))
 	for _, id := range ids {
-		// Never grant a use lease to a model already reserved for unloading
-		// or restarting under the same l.mu mutex.
+		// Never grant a use lease to a model that is not loaded or is reserved
+		// for unloading/restarting under the same l.mu mutex.
 		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			continue
+		}
+		if l.current != nil {
+			if row := l.rowByIDLocked(id); row == nil || row.State != "loaded" {
+				continue
+			}
 		}
 		act := l.activity[id]
 		if act == nil {
@@ -336,11 +410,11 @@ func (l *Library) AcquireUseChecked(piModel string) (func(), bool) {
 		cancel()
 	}
 	if len(leased) == 0 {
-		return func() {}, false
+		return "", func() {}, false
 	}
 
 	var once sync.Once
-	return func() {
+	return leasedPiModel, func() {
 		once.Do(func() {
 			var deferred []deferredEngineUpgradeLaunch
 			l.mu.Lock()

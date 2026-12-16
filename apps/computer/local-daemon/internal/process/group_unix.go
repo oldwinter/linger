@@ -3,7 +3,6 @@
 package process
 
 import (
-	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -21,30 +20,17 @@ func preparePlatform(cmd *exec.Cmd) {
 }
 func (*platformResource) create(*exec.Cmd, runOptions) error { return nil }
 func (r *platformResource) attach(cmd *exec.Cmd) error       { r.group = cmd.Process.Pid; return nil }
-func (r *platformResource) signal(sig syscall.Signal) error {
+func (r *platformResource) signal(sig syscall.Signal, rootPID int, tracked bool, tags LineageTags) error {
 	if r.group <= 0 {
 		return os.ErrProcessDone
 	}
-	err := syscall.Kill(-r.group, sig)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
+	return signalOwnedGroupPlatform(r.group, sig, rootPID, tracked, tags)
 }
-func (r *platformResource) empty() (bool, error) {
+func (r *platformResource) empty(rootPID int, tracked bool, tags LineageTags) (bool, error) {
 	if r.group <= 0 {
 		return false, os.ErrProcessDone
 	}
-	err := syscall.Kill(-r.group, 0)
-	if errors.Is(err, syscall.ESRCH) {
-		return true, nil
-	}
-	// EPERM is evidence that a process still exists, including the brief
-	// Darwin exit/reap window. Keep observing within the cleanup budget.
-	if errors.Is(err, syscall.EPERM) {
-		return false, nil
-	}
-	return false, err
+	return isOwnedGroupEmptyPlatform(r.group, rootPID, tracked, tags)
 }
 func (*platformResource) close() {}
 

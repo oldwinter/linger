@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   composeProject,
   instanceRoot,
+  loadInstance,
 } from "@linger/local-installation/instance";
 import { describe, expect, it, vi } from "vitest";
 
@@ -52,6 +53,117 @@ const SAMPLE_ELECTRON_METRICS: readonly ElectronProcessMetricLike[] = [
     memory: { workingSetSize: 90 * 1024 },
   },
 ];
+
+async function setupLocalRestartTestEnv(withInstance: boolean) {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "linger-rm-restart-"));
+  const home = path.join(tmpRoot, "home");
+  await mkdir(path.join(home, "desktop"), { recursive: true });
+  await mkdir(path.join(home, "state"), { recursive: true });
+  await writeFile(
+    path.join(home, "desktop", "local-server.json"),
+    JSON.stringify({
+      home,
+      repo: tmpRoot,
+      origin: "http://127.0.0.1:4173",
+      version: "0.8.5",
+    }),
+    "utf8",
+  );
+  await writeFile(
+    path.join(home, "state", "current.json"),
+    JSON.stringify({ appVersion: "0.8.5" }),
+    "utf8",
+  );
+  const writeInstanceFile = async () => {
+    const instRoot = instanceRoot({ name: "desktop", home });
+    await mkdir(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:14173",
+        port: 14173,
+        releaseDir: tmpRoot,
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "/bin/true",
+        source: {
+          repo: tmpRoot,
+          ports: {
+            web: 14173,
+            teamhub: 14180,
+            nodeServices: 14181,
+            document: 14182,
+            postgres: 14532,
+          },
+        },
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+  };
+  if (withInstance) {
+    await writeInstanceFile();
+  }
+  const createLocalServer = (
+    switchRelease = vi.fn(async () => undefined),
+    signIn = vi.fn(async () => undefined),
+  ) => {
+    const localServer = new LocalServerModule({
+      home,
+      version: "0.8.5",
+      installerDirectory: tmpRoot,
+      signIn,
+      fetch: vi.fn(async () => new Response("ok", { status: 200 })),
+    });
+    localServer.switchRelease = switchRelease;
+    return { localServer, switchRelease, signIn };
+  };
+  return {
+    tmpRoot,
+    home,
+    writeInstanceFile,
+    createLocalServer,
+    cleanup: () => rm(tmpRoot, { recursive: true, force: true }),
+  };
+}
+
+async function runDaemonRestartCase(
+  onHealth: (step: number) => Promise<{ status: number; body: unknown }>,
+  opts?: {
+    restartCoreService?: () => Promise<void | {
+      readonly launchedPid?: number;
+    }>;
+    timeoutMs?: number;
+    preProbeAttempts?: number;
+  },
+) {
+  let step = 0;
+  const bridge = new ResourceManagerBridge({
+    requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+      if (reqPath !== "/v1/resources/health") return { status: 404, body: {} };
+      step += 1;
+      return onHealth(step);
+    }),
+    getAppMetrics: () => [],
+    restartCoreService: opts?.restartCoreService ?? (async () => undefined),
+    daemonRestartReadyTimeoutMs: opts?.timeoutMs ?? 120,
+    daemonRestartPollMs: 25,
+    ...(opts?.preProbeAttempts !== undefined
+      ? { daemonPreProbeAttempts: opts.preProbeAttempts }
+      : {}),
+    homeDir: "/Users/alice",
+  });
+  const result = await bridge.runAction({
+    action: "restart_core_service",
+    serviceId: "computer-daemon",
+  });
+  return { result, getStep: () => step };
+}
 
 describe("ResourceManagerBridge", () => {
   it("aggregates Electron, local-server services, and daemon snapshot directly over control socket", async () => {
@@ -570,37 +682,9 @@ describe("ResourceManagerBridge", () => {
   });
 
   it("restarts targeted local core service without switching a remote-connected user's server and enforces real /readyz and port checks", async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "linger-rm-restart-"));
+    const env = await setupLocalRestartTestEnv(false);
     try {
-      const home = path.join(tmpRoot, "home");
-      await mkdir(path.join(home, "desktop"), { recursive: true });
-      await mkdir(path.join(home, "state"), { recursive: true });
-      await writeFile(
-        path.join(home, "desktop", "local-server.json"),
-        JSON.stringify({
-          home,
-          repo: tmpRoot,
-          origin: "http://127.0.0.1:4173",
-          version: "0.8.5",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        path.join(home, "state", "current.json"),
-        JSON.stringify({ appVersion: "0.8.5" }),
-        "utf8",
-      );
-
-      const switchRelease = vi.fn(async () => undefined);
-      const signIn = vi.fn(async () => undefined);
-      const localServer = new LocalServerModule({
-        home,
-        version: "0.8.5",
-        installerDirectory: tmpRoot,
-        signIn,
-        fetch: vi.fn(async () => new Response("ok", { status: 200 })),
-      });
-      localServer.switchRelease = switchRelease;
+      const { localServer, switchRelease, signIn } = env.createLocalServer();
 
       // 1. Missing instance/ports MUST NOT be treated as ready (no fake success)
       // even when the service PID itself has rotated.
@@ -622,34 +706,7 @@ describe("ResourceManagerBridge", () => {
       ).rejects.toThrow(/port is missing/i);
 
       // Write a real instance.json with valid TeamHub & node-services ports.
-      const instRoot = instanceRoot({ name: "desktop", home });
-      await mkdir(instRoot, { recursive: true });
-      await writeFile(
-        path.join(instRoot, "instance.json"),
-        JSON.stringify({
-          schemaVersion: 1,
-          name: "desktop",
-          mode: "source-native",
-          root: instRoot,
-          project: composeProject(instRoot, "desktop"),
-          origin: "http://localhost:14173",
-          port: 14173,
-          releaseDir: tmpRoot,
-          computerConfig: path.join(instRoot, "computer", "config.json"),
-          computerExecutable: "/bin/true",
-          source: {
-            repo: tmpRoot,
-            ports: {
-              web: 14173,
-              teamhub: 14180,
-              nodeServices: 14181,
-              document: 14182,
-              postgres: 14532,
-            },
-          },
-        }),
-        { encoding: "utf8", mode: 0o600 },
-      );
+      await env.writeInstanceFile();
 
       // 2. TeamHub MUST probe /readyz (returning 200 on /healthz while /readyz=503 MUST fail!).
       const teamhubUrls: string[] = [];
@@ -727,7 +784,7 @@ describe("ResourceManagerBridge", () => {
         }),
       ).rejects.toThrow(/Timed out waiting for node-services/i);
     } finally {
-      await rm(tmpRoot, { recursive: true, force: true });
+      await env.cleanup();
     }
   });
 
@@ -776,77 +833,48 @@ describe("ResourceManagerBridge", () => {
     }
 
     // Part B: ResourceManagerBridge returns ok=false when daemon restart throws.
-    const failingBridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async () => ({
+    const { result: failed } = await runDaemonRestartCase(
+      async () => ({
         status: 200,
         body: { daemon_pid: 4001, daemon_instance_id: "daemon-old" },
-      })),
-      getAppMetrics: () => [],
-      restartCoreService: async () => {
-        throw new Error("spawn EACCES");
+      }),
+      {
+        timeoutMs: 200,
+        restartCoreService: async () => {
+          throw new Error("spawn EACCES");
+        },
       },
-      daemonRestartReadyTimeoutMs: 200,
-      daemonRestartPollMs: 25,
-      homeDir: "/Users/alice",
-    });
-    const failed = await failingBridge.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+    );
     expect(failed.ok).toBe(false);
     expect(failed.errorCode).toBe("RESTART_FAILED");
     expect(failed.message).toContain("spawn EACCES");
 
     // Part C: ResourceManagerBridge waits until /v1/resources/health answers with refreshed daemon_instance_id.
-    let probeStep = 0;
-    const okBridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
-        if (reqPath !== "/v1/resources/health")
-          return { status: 404, body: {} };
-        probeStep += 1;
-        if (probeStep === 1) {
+    const { result: succeeded, getStep: getOkSteps } =
+      await runDaemonRestartCase(
+        async (step) => {
+          if (step === 1) {
+            return {
+              status: 200,
+              body: { daemon_pid: 4001, daemon_instance_id: "daemon-old" },
+            };
+          }
+          if (step === 2) throw new Error("ECONNREFUSED");
           return {
             status: 200,
-            body: { daemon_pid: 4001, daemon_instance_id: "daemon-old" },
+            body: { daemon_pid: 4002, daemon_instance_id: "daemon-new" },
           };
-        }
-        if (probeStep === 2) {
-          throw new Error("ECONNREFUSED");
-        }
-        return {
-          status: 200,
-          body: { daemon_pid: 4002, daemon_instance_id: "daemon-new" },
-        };
-      }),
-      getAppMetrics: () => [],
-      restartCoreService: async () => undefined,
-      daemonRestartReadyTimeoutMs: 1_000,
-      daemonRestartPollMs: 25,
-      homeDir: "/Users/alice",
-    });
-    const succeeded = await okBridge.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+        },
+        { timeoutMs: 1_000 },
+      );
     expect(succeeded.ok).toBe(true);
-    expect(probeStep).toBeGreaterThanOrEqual(3);
+    expect(getOkSteps()).toBeGreaterThanOrEqual(3);
 
     // Part D: ResourceManagerBridge times out with ok=false when daemon never refreshes.
-    const staleBridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async () => ({
-        status: 200,
-        body: { daemon_pid: 4001, daemon_instance_id: "daemon-old" },
-      })),
-      getAppMetrics: () => [],
-      restartCoreService: async () => undefined,
-      daemonRestartReadyTimeoutMs: 120,
-      daemonRestartPollMs: 25,
-      homeDir: "/Users/alice",
-    });
-    const timedOut = await staleBridge.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+    const { result: timedOut } = await runDaemonRestartCase(async () => ({
+      status: 200,
+      body: { daemon_pid: 4001, daemon_instance_id: "daemon-old" },
+    }));
     expect(timedOut.ok).toBe(false);
     expect(timedOut.errorCode).toBe("RESTART_FAILED");
   });
@@ -1061,122 +1089,59 @@ describe("ResourceManagerBridge", () => {
   });
 
   it("rejects empty 200 {} daemon health, missing service PIDs, and pre-restart probe failures on restart_core_service", async () => {
-    // 1. Daemon /v1/resources/health returning HTTP 200 {} after restart MUST time out and fail
-    // (both when pre-restart identity was known and when pre-restart was unreachable).
-    let stepKnown = 0;
-    const emptyBodyAfterKnown = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
-        if (reqPath !== "/v1/resources/health")
-          return { status: 404, body: {} };
-        stepKnown += 1;
-        if (stepKnown === 1) {
-          return {
+    const runDaemonRestart = async (
+      onHealth: (step: number) => Promise<{ status: number; body: unknown }>,
+      opts?: Parameters<typeof runDaemonRestartCase>[1],
+    ) => (await runDaemonRestartCase(onHealth, opts)).result;
+
+    // 1. Daemon /v1/resources/health returning HTTP 200 {} after restart MUST time out and fail.
+    const resEmptyAfterKnown = await runDaemonRestart(async (step) =>
+      step === 1
+        ? {
             status: 200,
             body: { daemon_pid: 4100, daemon_instance_id: "daemon-4100" },
-          };
-        }
-        return { status: 200, body: {} };
-      }),
-      getAppMetrics: () => [],
-      restartCoreService: async () => undefined,
-      daemonRestartReadyTimeoutMs: 120,
-      daemonRestartPollMs: 25,
-      homeDir: "/Users/alice",
-    });
-    const resEmptyAfterKnown = await emptyBodyAfterKnown.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+          }
+        : { status: 200, body: {} },
+    );
     expect(resEmptyAfterKnown.ok).toBe(false);
     expect(resEmptyAfterKnown.errorCode).toBe("RESTART_FAILED");
     expect(resEmptyAfterKnown.message).toMatch(/missing daemon_instance_id/i);
 
-    const emptyBodyAlways = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async () => ({ status: 200, body: {} })),
-      getAppMetrics: () => [],
-      restartCoreService: async () => undefined,
-      daemonRestartReadyTimeoutMs: 120,
-      daemonRestartPollMs: 25,
-      homeDir: "/Users/alice",
-    });
-    const resEmptyAlways = await emptyBodyAlways.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+    const resEmptyAlways = await runDaemonRestart(async () => ({
+      status: 200,
+      body: {},
+    }));
     expect(resEmptyAlways.ok).toBe(false);
     expect(resEmptyAlways.errorCode).toBe("RESTART_FAILED");
 
     // Pre-restart unreachable daemon MUST still require complete daemon_instance_id + daemon_pid.
-    let stepUnknown = 0;
-    const unknownPreThenPartial = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
-        if (reqPath !== "/v1/resources/health")
-          return { status: 404, body: {} };
-        stepUnknown += 1;
-        if (stepUnknown === 1) {
-          throw new Error("ECONNREFUSED");
-        }
-        return {
-          status: 200,
-          body: { daemon_instance_id: "daemon-partial-only" },
-        };
-      }),
-      getAppMetrics: () => [],
-      restartCoreService: async () => undefined,
-      daemonRestartReadyTimeoutMs: 120,
-      daemonRestartPollMs: 25,
-      homeDir: "/Users/alice",
-    });
-    const resPartial = await unknownPreThenPartial.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
+    const resPartial = await runDaemonRestart(async (step) => {
+      if (step === 1) throw new Error("ECONNREFUSED");
+      return { status: 200, body: { daemon_instance_id: "daemon-partial" } };
     });
     expect(resPartial.ok).toBe(false);
     expect(resPartial.errorCode).toBe("RESTART_FAILED");
 
-    // Pre-restart persistently unknown (all baseline retries fail) with NO credible
-    // new-process proof MUST reject with restart_baseline_unverified even when post-restart
-    // health returns a complete daemon_pid + daemon_instance_id.
-    let stepUnknownNoProof = 0;
-    const unknownNoProofBridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
-        if (reqPath !== "/v1/resources/health")
-          return { status: 404, body: {} };
-        stepUnknownNoProof += 1;
-        if (stepUnknownNoProof <= 3) {
-          throw new Error("ECONNREFUSED");
-        }
+    // Pre-restart persistently unknown with NO credible new-process proof MUST reject.
+    const resUnknownNoProof = await runDaemonRestart(
+      async (step) => {
+        if (step <= 3) throw new Error("ECONNREFUSED");
         return {
           status: 200,
           body: { daemon_pid: 4202, daemon_instance_id: "daemon-4202" },
         };
-      }),
-      getAppMetrics: () => [],
-      restartCoreService: async () => undefined,
-      daemonRestartReadyTimeoutMs: 140,
-      daemonRestartPollMs: 25,
-      daemonPreProbeAttempts: 3,
-      homeDir: "/Users/alice",
-    });
-    const resUnknownNoProof = await unknownNoProofBridge.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+      },
+      { timeoutMs: 140, preProbeAttempts: 3 },
+    );
     expect(resUnknownNoProof.ok).toBe(false);
     expect(resUnknownNoProof.errorCode).toBe("RESTART_FAILED");
     expect(resUnknownNoProof.message).toMatch(/restart_baseline_unverified/i);
 
     // Pre-restart transient failure recovered on short baseline retry, then rotated -> succeeds!
-    let stepRetryBaseline = 0;
-    const retryBaselineBridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
-        if (reqPath !== "/v1/resources/health")
-          return { status: 404, body: {} };
-        stepRetryBaseline += 1;
-        if (stepRetryBaseline === 1) {
-          throw new Error("transient ECONNRESET");
-        }
-        if (stepRetryBaseline === 2) {
+    const resRetryBaseline = await runDaemonRestart(
+      async (step) => {
+        if (step === 1) throw new Error("transient ECONNRESET");
+        if (step === 2) {
           return {
             status: 200,
             body: { daemon_pid: 4201, daemon_instance_id: "daemon-4201" },
@@ -1186,59 +1151,33 @@ describe("ResourceManagerBridge", () => {
           status: 200,
           body: { daemon_pid: 4202, daemon_instance_id: "daemon-4202" },
         };
-      }),
-      getAppMetrics: () => [],
-      restartCoreService: async () => undefined,
-      daemonRestartReadyTimeoutMs: 500,
-      daemonRestartPollMs: 25,
-      daemonPreProbeAttempts: 3,
-      homeDir: "/Users/alice",
-    });
-    const resRetryBaseline = await retryBaselineBridge.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+      },
+      { timeoutMs: 500, preProbeAttempts: 3 },
+    );
     expect(resRetryBaseline.ok).toBe(true);
 
-    // Pre-restart persistently unknown + credible new-process proof (matching launched PID
-    // OR daemon_started_at_ms strictly after restartStartedAtMs) + valid positive PID -> succeeds!
-    let stepProofPid = 0;
-    const proofPidBridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
-        if (reqPath !== "/v1/resources/health")
-          return { status: 404, body: {} };
-        stepProofPid += 1;
-        if (stepProofPid <= 3) {
-          throw new Error("ECONNREFUSED");
-        }
+    // Pre-restart persistently unknown + explicit launchedPid proof -> succeeds!
+    const resProofPid = await runDaemonRestart(
+      async (step) => {
+        if (step <= 3) throw new Error("ECONNREFUSED");
         return {
           status: 200,
           body: { daemon_pid: 4203, daemon_instance_id: "daemon-4203" },
         };
-      }),
-      getAppMetrics: () => [],
-      restartCoreService: async () => ({ pid: 4203 }),
-      daemonRestartReadyTimeoutMs: 500,
-      daemonRestartPollMs: 25,
-      daemonPreProbeAttempts: 3,
-      homeDir: "/Users/alice",
-    });
-    const resProofPid = await proofPidBridge.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+      },
+      {
+        timeoutMs: 500,
+        preProbeAttempts: 3,
+        restartCoreService: async () => ({ launchedPid: 4203 }),
+      },
+    );
     expect(resProofPid.ok).toBe(true);
 
-    let stepProofStarted = 0;
+    // Pre-restart persistently unknown + daemon_started_at_ms > restartStartedAtMs -> succeeds!
     const futureStartedAtMs = Date.now() + 60_000;
-    const proofStartedAtBridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
-        if (reqPath !== "/v1/resources/health")
-          return { status: 404, body: {} };
-        stepProofStarted += 1;
-        if (stepProofStarted <= 3) {
-          throw new Error("ECONNREFUSED");
-        }
+    const resProofStartedAt = await runDaemonRestart(
+      async (step) => {
+        if (step <= 3) throw new Error("ECONNREFUSED");
         return {
           status: 200,
           body: {
@@ -1247,205 +1186,111 @@ describe("ResourceManagerBridge", () => {
             daemon_started_at_ms: futureStartedAtMs,
           },
         };
-      }),
-      getAppMetrics: () => [],
-      restartCoreService: async () => undefined,
-      daemonRestartReadyTimeoutMs: 500,
-      daemonRestartPollMs: 25,
-      daemonPreProbeAttempts: 3,
-      homeDir: "/Users/alice",
-    });
-    const resProofStartedAt = await proofStartedAtBridge.runAction({
-      action: "restart_core_service",
-      serviceId: "computer-daemon",
-    });
+      },
+      { timeoutMs: 500, preProbeAttempts: 3 },
+    );
     expect(resProofStartedAt.ok).toBe(true);
 
-    // Known pre-restart baseline followed by changed daemon_instance_id with missing or <= 0 daemon_pid MUST reject!
+    // Known pre-restart baseline followed by changed daemon_instance_id with invalid daemon_pid MUST reject!
     for (const badPid of [undefined, 0, -42]) {
-      let stepBadPid = 0;
-      const badPidBridge = new ResourceManagerBridge({
-        requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
-          if (reqPath !== "/v1/resources/health")
-            return { status: 404, body: {} };
-          stepBadPid += 1;
-          if (stepBadPid === 1) {
-            return {
+      const resBadPid = await runDaemonRestart(async (step) =>
+        step === 1
+          ? {
               status: 200,
               body: { daemon_pid: 4300, daemon_instance_id: "daemon-4300" },
-            };
-          }
-          return {
-            status: 200,
-            body: {
-              daemon_instance_id: "daemon-4301-changed",
-              ...(badPid !== undefined ? { daemon_pid: badPid } : {}),
+            }
+          : {
+              status: 200,
+              body: {
+                daemon_instance_id: "daemon-4301-changed",
+                ...(badPid !== undefined ? { daemon_pid: badPid } : {}),
+              },
             },
-          };
-        }),
-        getAppMetrics: () => [],
-        restartCoreService: async () => undefined,
-        daemonRestartReadyTimeoutMs: 120,
-        daemonRestartPollMs: 25,
-        homeDir: "/Users/alice",
-      });
-      const resBadPid = await badPidBridge.runAction({
-        action: "restart_core_service",
-        serviceId: "computer-daemon",
-      });
+      );
       expect(resBadPid.ok).toBe(false);
       expect(resBadPid.errorCode).toBe("RESTART_FAILED");
       expect(resBadPid.message).toMatch(/missing valid positive daemon_pid/i);
     }
 
     // 2. executeRestartCoreService: verify missing PID / probe failure NEVER passes as rotated.
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "linger-rm-pid-"));
+    const env = await setupLocalRestartTestEnv(true);
     try {
-      const home = path.join(tmpRoot, "home");
-      await mkdir(path.join(home, "desktop"), { recursive: true });
-      await mkdir(path.join(home, "state"), { recursive: true });
-      await writeFile(
-        path.join(home, "desktop", "local-server.json"),
-        JSON.stringify({
-          home,
-          repo: tmpRoot,
-          origin: "http://127.0.0.1:4173",
-          version: "0.8.5",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        path.join(home, "state", "current.json"),
-        JSON.stringify({ appVersion: "0.8.5" }),
-        "utf8",
-      );
-      const instRoot = instanceRoot({ name: "desktop", home });
-      await mkdir(instRoot, { recursive: true });
-      await writeFile(
-        path.join(instRoot, "instance.json"),
-        JSON.stringify({
-          schemaVersion: 1,
-          name: "desktop",
-          mode: "source-native",
-          root: instRoot,
-          project: composeProject(instRoot, "desktop"),
-          origin: "http://localhost:14173",
-          port: 14173,
-          releaseDir: tmpRoot,
-          computerConfig: path.join(instRoot, "computer", "config.json"),
-          computerExecutable: "/bin/true",
-          source: {
-            repo: tmpRoot,
-            ports: {
-              web: 14173,
-              teamhub: 14180,
-              nodeServices: 14181,
-              document: 14182,
-              postgres: 14532,
-            },
-          },
-        }),
-        { encoding: "utf8", mode: 0o600 },
-      );
+      const { home } = env;
+      const { localServer } = env.createLocalServer();
 
-      const localServer = new LocalServerModule({
-        home,
-        version: "0.8.5",
-        installerDirectory: tmpRoot,
-        signIn: vi.fn(async () => undefined),
-        fetch: vi.fn(async () => new Response("ok", { status: 200 })),
-      });
-      localServer.switchRelease = vi.fn(async () => undefined);
+      const okFetch = () =>
+        vi.fn(async () => new Response("ok", { status: 200 }));
+      const shortOpts = {
+        healthTimeoutMs: 140,
+        pollIntervalMs: 25,
+        preProbeAttempts: 2,
+        preProbeDelayMs: 10,
+      };
 
-      // Case A: Known pre-restart PID 8001, post-restart returns running:true with MISSING pid + /readyz 200 -> MUST reject!
+      // Case A: Known pre-restart PID 8001, post-restart missing pid + /readyz 200 -> MUST reject!
       let postMissingCalls = 0;
       await expect(
         executeRestartCoreService("teamhub", localServer, {
-          healthTimeoutMs: 140,
-          pollIntervalMs: 25,
-          fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
-          inspectService: async () => {
-            postMissingCalls += 1;
-            return postMissingCalls === 1
+          ...shortOpts,
+          fetchImpl: okFetch(),
+          inspectService: async () =>
+            ++postMissingCalls === 1
               ? { running: true, pid: 8001 }
-              : { running: true };
-          },
+              : { running: true },
         }),
       ).rejects.toThrow(/without a valid positive PID/i);
 
-      // Case B: Pre-restart probe throws across retries (unknown), post-restart still missing PID + /readyz 200 -> MUST reject!
+      // Case B: Pre-restart probe throws (unknown), post-restart still missing PID -> MUST reject!
       let preThrowCalls = 0;
       await expect(
         executeRestartCoreService("node-services", localServer, {
-          healthTimeoutMs: 140,
-          pollIntervalMs: 25,
-          preProbeAttempts: 2,
-          preProbeDelayMs: 10,
-          fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+          ...shortOpts,
+          fetchImpl: okFetch(),
           inspectService: async () => {
-            preThrowCalls += 1;
-            if (preThrowCalls <= 2) {
-              throw new Error("EACCES pre-restart inspect");
-            }
+            if (++preThrowCalls <= 2) throw new Error("EACCES pre-restart");
             return { running: true };
           },
         }),
       ).rejects.toThrow(/without a valid positive PID/i);
 
-      // Case C: Pre-restart probe persistently throws (unknown) with NO credible new-process proof -> MUST reject!
+      // Case C: Pre-restart probe persistently throws (unknown) with NO proof -> MUST reject!
       let unknownPersistCalls = 0;
       await expect(
         executeRestartCoreService("teamhub", localServer, {
-          healthTimeoutMs: 140,
-          pollIntervalMs: 25,
+          ...shortOpts,
           preProbeAttempts: 3,
-          preProbeDelayMs: 10,
-          fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+          fetchImpl: okFetch(),
           inspectService: async () => {
-            unknownPersistCalls += 1;
-            if (unknownPersistCalls <= 3) {
-              throw new Error("pre-restart inspect failed");
-            }
+            if (++unknownPersistCalls <= 3) throw new Error("pre-restart fail");
             return { running: true, pid: 9002 };
           },
         }),
       ).rejects.toThrow(/restart_baseline_unverified/i);
 
-      // Case D: Pre-restart probe fails transiently then recovers baseline on short retry, post-restart PID rotates -> succeeds!
+      // Case D: Pre-restart transient failure recovers on retry, post-restart PID rotates -> succeeds!
       let retryBaselineCalls = 0;
       await executeRestartCoreService("teamhub", localServer, {
+        ...shortOpts,
         healthTimeoutMs: 1_000,
-        pollIntervalMs: 25,
         preProbeAttempts: 3,
-        preProbeDelayMs: 10,
-        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+        fetchImpl: okFetch(),
         inspectService: async () => {
           retryBaselineCalls += 1;
-          if (retryBaselineCalls === 1) {
-            throw new Error("transient pre-restart inspect error");
-          }
-          if (retryBaselineCalls === 2) {
-            return { running: true, pid: 9001 };
-          }
-          return { running: true, pid: 9002 };
+          if (retryBaselineCalls === 1) throw new Error("transient error");
+          return { running: true, pid: retryBaselineCalls === 2 ? 9001 : 9002 };
         },
       });
       expect(retryBaselineCalls).toBe(3);
 
-      // Case E: Pre-restart persistently unknown, but post-restart carries real OS processStartedAtMs strictly after restartStartedAtMs -> succeeds!
+      // Case E: Unknown pre-restart + OS processStartedAtMs strictly after restart -> succeeds!
       let startedProofCalls = 0;
       const futureServiceStartedAtMs = Date.now() + 60_000;
       await executeRestartCoreService("teamhub", localServer, {
+        ...shortOpts,
         healthTimeoutMs: 1_000,
-        pollIntervalMs: 25,
-        preProbeAttempts: 2,
-        preProbeDelayMs: 10,
-        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+        fetchImpl: okFetch(),
         inspectService: async () => {
-          startedProofCalls += 1;
-          if (startedProofCalls <= 2) {
-            throw new Error("pre-restart inspect failed");
-          }
+          if (++startedProofCalls <= 2) throw new Error("pre-restart fail");
           return {
             running: true,
             pid: 9004,
@@ -1454,7 +1299,7 @@ describe("ResourceManagerBridge", () => {
         },
       });
 
-      // Case F: Pre-restart persistently unknown, switchRelease returns credible launched PID matching post-restart -> succeeds!
+      // Case F: Unknown pre-restart + explicit launchedPid matching post-restart -> succeeds!
       let pidProofCalls = 0;
       const hostWithPidProof = {
         home,
@@ -1464,21 +1309,175 @@ describe("ResourceManagerBridge", () => {
         switchRelease: vi.fn(async () => ({ launchedPid: 9005 })),
       };
       await executeRestartCoreService("node-services", hostWithPidProof, {
+        ...shortOpts,
         healthTimeoutMs: 1_000,
-        pollIntervalMs: 25,
-        preProbeAttempts: 2,
-        preProbeDelayMs: 10,
-        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+        fetchImpl: okFetch(),
         inspectService: async () => {
-          pidProofCalls += 1;
-          if (pidProofCalls <= 2) {
-            throw new Error("pre-restart inspect failed");
-          }
+          if (++pidProofCalls <= 2) throw new Error("pre-restart fail");
           return { running: true, pid: 9005 };
         },
       });
     } finally {
-      await rm(tmpRoot, { recursive: true, force: true });
+      await env.cleanup();
+    }
+  });
+
+  it("enforces tri-state port probes, blocks /readyz 3xx redirects, and rejects generic proof.pid aliases for teamhub, node-services, and computer-daemon", async () => {
+    const errnoErr = (message: string, code: string): NodeJS.ErrnoException =>
+      Object.assign(new Error(message), { code });
+    const makeRecord = (svc: "teamhub" | "node-services", pid: number) =>
+      JSON.stringify({
+        schemaVersion: 1,
+        name: svc,
+        pid,
+        birth: "darwin:Wed:Dec:16:08:00:00:2026:501:9001",
+        lease: "a".repeat(64),
+        configuration: "b".repeat(64),
+      });
+
+    // 1. Daemon restart MUST reject generic proof.pid (without explicit launchedPid).
+    const { result: daemonGenericPidRes } = await runDaemonRestartCase(
+      async (step) => {
+        if (step <= 2) throw errnoErr("ECONNREFUSED", "ECONNREFUSED");
+        return {
+          status: 200,
+          body: { daemon_pid: 4299, daemon_instance_id: "daemon-4299" },
+        };
+      },
+      {
+        preProbeAttempts: 2,
+        restartCoreService: async () =>
+          ({ pid: 4299 }) as unknown as { readonly launchedPid?: number },
+      },
+    );
+    expect(daemonGenericPidRes.ok).toBe(false);
+    expect(daemonGenericPidRes.errorCode).toBe("RESTART_FAILED");
+    expect(daemonGenericPidRes.message).toMatch(/restart_baseline_unverified/i);
+
+    const env = await setupLocalRestartTestEnv(true);
+    try {
+      const makeHost = (onSwitch?: () => Promise<unknown>) => {
+        const { localServer } = env.createLocalServer();
+        return {
+          home: localServer.home,
+          hasLocalInstance: () => localServer.hasLocalInstance(),
+          suspendRecovery: (r: string) => localServer.suspendRecovery(r),
+          switchRelease: vi.fn(async () =>
+            onSwitch
+              ? ((await onSwitch()) as void | { readonly launchedPid?: number })
+              : undefined,
+          ),
+        };
+      };
+      const base = {
+        healthTimeoutMs: 120,
+        pollIntervalMs: 25,
+        preProbeAttempts: 2,
+        preProbeDelayMs: 10,
+      };
+      const oldOsStart = Date.now() - 120_000;
+      const okFetch = () =>
+        vi.fn(async () => new Response("ok", { status: 200 }));
+
+      for (const serviceId of ["teamhub", "node-services"] as const) {
+        // Case 1: ENOENT + port probe timeout + old process recovers 200 without proof -> REJECT!
+        let timeoutSwitched = false;
+        await expect(
+          executeRestartCoreService(
+            serviceId,
+            makeHost(async () => {
+              timeoutSwitched = true;
+            }),
+            {
+              ...base,
+              fetchImpl: vi.fn(async () => {
+                if (!timeoutSwitched) throw errnoErr("timed out", "ETIMEDOUT");
+                return new Response("ok", { status: 200 });
+              }),
+              readRecordFile: async () => {
+                if (!timeoutSwitched) throw errnoErr("ENOENT", "ENOENT");
+                return makeRecord(serviceId, 9701);
+              },
+              inspectNative: async () => ({ running: true, pid: 9701 }),
+              readProcessStartTimeMs: async () => oldOsStart,
+              isPidConfirmedGone: () => false,
+            },
+          ),
+        ).rejects.toThrow(/restart_baseline_unverified/i);
+
+        // Case 2: ENOENT + loadInstance throws + old process recovers 200 without proof -> REJECT!
+        let instErrSwitched = false;
+        await expect(
+          executeRestartCoreService(
+            serviceId,
+            makeHost(async () => {
+              instErrSwitched = true;
+            }),
+            {
+              ...base,
+              loadInstanceImpl: async (opts) => {
+                if (!instErrSwitched) throw errnoErr("EACCES", "EACCES");
+                return loadInstance(opts);
+              },
+              fetchImpl: okFetch(),
+              readRecordFile: async () => {
+                if (!instErrSwitched) throw errnoErr("ENOENT", "ENOENT");
+                return makeRecord(serviceId, 9702);
+              },
+              inspectNative: async () => ({ running: true, pid: 9702 }),
+              readProcessStartTimeMs: async () => oldOsStart,
+              isPidConfirmedGone: () => false,
+            },
+          ),
+        ).rejects.toThrow(/restart_baseline_unverified/i);
+
+        // Case 3: Generic proof.pid (without explicit launchedPid) -> REJECT!
+        let pidAliasSwitched = false;
+        await expect(
+          executeRestartCoreService(
+            serviceId,
+            makeHost(async () => {
+              pidAliasSwitched = true;
+              return { pid: 9703 };
+            }),
+            {
+              ...base,
+              fetchImpl: okFetch(),
+              readRecordFile: async () => {
+                if (!pidAliasSwitched) throw errnoErr("EACCES", "EACCES");
+                return makeRecord(serviceId, 9703);
+              },
+              inspectNative: async () => ({ running: true, pid: 9703 }),
+              readProcessStartTimeMs: async () => oldOsStart,
+              isPidConfirmedGone: () => false,
+            },
+          ),
+        ).rejects.toThrow(/restart_baseline_unverified/i);
+
+        // Case 4: /readyz returns 302 -> /signin -> REJECT and enforce redirect: "manual"!
+        let redirectCalls = 0;
+        const redirects: Array<RequestRedirect | undefined> = [];
+        await expect(
+          executeRestartCoreService(serviceId, makeHost(), {
+            ...base,
+            fetchImpl: vi.fn(async (_input, init) => {
+              redirects.push(init?.redirect);
+              return new Response("", {
+                status: 302,
+                headers: { location: "/signin" },
+              });
+            }),
+            inspectService: async () => ({
+              running: true,
+              pid: ++redirectCalls === 1 ? 9801 : 9802,
+            }),
+          }),
+        ).rejects.toThrow(/\/readyz redirected with HTTP 302/i);
+        expect(redirects.length).toBeGreaterThan(0);
+        expect(redirects.every((r) => r === "manual")).toBe(true);
+      }
+    } finally {
+      await env.cleanup();
     }
   });
 });

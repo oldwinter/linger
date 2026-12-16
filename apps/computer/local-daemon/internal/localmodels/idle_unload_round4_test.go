@@ -83,7 +83,7 @@ func TestRestartingReservationBlocksWaitPendingUnloadsAndEmptyModelAcquire(t *te
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			rel, ok := lib.AcquireUseChecked("")
+			_, rel, ok := lib.AcquireUseChecked("")
 			if ok {
 				leasedWhileRestarting.Store(true)
 			}
@@ -91,7 +91,7 @@ func TestRestartingReservationBlocksWaitPendingUnloadsAndEmptyModelAcquire(t *te
 		}()
 		go func() {
 			defer wg.Done()
-			rel, ok := lib.AcquireUseChecked(piModel)
+			_, rel, ok := lib.AcquireUseChecked(piModel)
 			if ok {
 				leasedWhileRestarting.Store(true)
 			}
@@ -124,9 +124,9 @@ func TestRestartingReservationBlocksWaitPendingUnloadsAndEmptyModelAcquire(t *te
 	}
 
 	// After restarting finishes, empty-model AcquireUseChecked must lease the loaded model.
-	rel, ok := lib.AcquireUseChecked("")
-	if !ok {
-		t.Fatal("expected AcquireUseChecked(\"\") == true after restarting cleared")
+	leasedModel, rel, ok := lib.AcquireUseChecked("")
+	if !ok || leasedModel != piModel {
+		t.Fatalf("expected AcquireUseChecked(\"\") == (%q, _, true) after restarting cleared, got (%q, _, %v)", piModel, leasedModel, ok)
 	}
 	lib.mu.Lock()
 	leases := lib.activity[modelID].activeLeases

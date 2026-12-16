@@ -169,7 +169,7 @@ func (d *Daemon) executeSessionCompact(ctx context.Context, runtimeType, instruc
 					releaseLocalModel = nil
 				}
 				var release func()
-				release, _, err = d.ensureAndAcquireLocalModelUse(prepareCtx, "pi", modelID)
+				_, release, _, err = d.ensureAndAcquireLocalModelUse(prepareCtx, "pi", modelID)
 				if err == nil {
 					releaseLocalModel = release
 				}

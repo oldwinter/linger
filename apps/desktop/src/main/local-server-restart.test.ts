@@ -265,7 +265,7 @@ describe("executeRestartCoreService verification matrix", () => {
             preProbeDelayMs: 10,
             fetchImpl: vi.fn(async () => {
               if (!isColdPost) {
-                throw new Error("ECONNREFUSED");
+                throw errnoError("connect ECONNREFUSED", "ECONNREFUSED");
               }
               return new Response("ok", { status: 200 });
             }),

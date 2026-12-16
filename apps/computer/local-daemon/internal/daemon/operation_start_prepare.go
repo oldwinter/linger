@@ -91,6 +91,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		failureCode, err = d.ensureModelGateway(ctx, spec.Provider, spec.Model, modelGatewayUnavailable)
 		gatewayMs = time.Since(gatewayStartedAt).Milliseconds()
 	}
+	var pinnedLocalModel string
 	if err == nil {
 		if d.localModelLoadingStatus.Load() && d.willLoadLocalModel(spec.Provider, spec.Model) {
 			_ = emit(ctx, protocol.Event{
@@ -101,7 +102,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		}
 		localModelStartedAt := time.Now()
 		var releaseLocalModel func()
-		releaseLocalModel, failureCode, err = d.ensureAndAcquireLocalModelUse(ctx, spec.Provider, spec.Model)
+		pinnedLocalModel, releaseLocalModel, failureCode, err = d.ensureAndAcquireLocalModelUse(ctx, spec.Provider, spec.Model)
 		modelLoadFailed = err != nil && failureCode != ""
 		localModelMs = time.Since(localModelStartedAt).Milliseconds()
 		if err == nil {
@@ -130,6 +131,9 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		compactWaitMs = time.Since(waitStartedAt).Milliseconds()
 		joinProvider()
 		compactionSpec := spec
+		if pinnedLocalModel != "" && isDefaultPiModelSelector(compactionSpec.Model) {
+			compactionSpec.Model = pinnedLocalModel
+		}
 		d.applyLocalModelPiProfile(&compactionSpec)
 		compactionSpec.ContextWindow = d.resolveLocalModelContextWindow(compactionSpec.Provider, compactionSpec.Model, compactionSpec.ContextWindow)
 		d.executor.SyncPiCompactionSettings(compactionSpec)
@@ -181,6 +185,9 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 			err = errors.New(cleanupUnconfirmedMessage)
 		}
 		if err == nil {
+			if pinnedLocalModel != "" && isDefaultPiModelSelector(spec.Model) {
+				spec.Model = pinnedLocalModel
+			}
 			d.applyLocalModelPiProfile(&spec)
 			spec.OnSessionStarted = markWarm
 			if coldPromptTokens > coldCacheRotatePromptTokens {

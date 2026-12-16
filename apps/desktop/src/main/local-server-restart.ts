@@ -10,7 +10,6 @@ import { LOCAL_INSTANCE } from "./modules.js";
 
 export interface RestartCoreServiceProof {
   readonly launchedPid?: number;
-  readonly pid?: number;
   readonly instanceId?: string;
   readonly startedAtMs?: number;
   readonly bootToken?: string;
@@ -32,6 +31,7 @@ export interface RestartCoreServiceOptions {
   readonly preProbeDelayMs?: number;
   readonly targetRelease?: string;
   readonly fetchImpl?: typeof fetch;
+  readonly loadInstanceImpl?: typeof loadInstance;
   readonly now?: () => number;
   readonly readRecordFile?: (filePath: string) => Promise<string>;
   readonly inspectNative?: typeof inspectNativeProcess;
@@ -216,17 +216,51 @@ export async function defaultReadOsProcessStartTimeMs(
   return readPosixPsProcessStartTimeMs(pid);
 }
 
-async function hasLivePortConflict(
+type ServicePortProbeStatus = "listening" | "not_listening" | "unknown";
+
+function isConnectionRefusedError(
+  err: unknown,
+  seen = new Set<unknown>(),
+  depth = 0,
+): boolean {
+  if (!err || typeof err !== "object" || depth > 6 || seen.has(err)) {
+    return false;
+  }
+  seen.add(err);
+  const record = err as {
+    readonly code?: unknown;
+    readonly cause?: unknown;
+    readonly errors?: unknown;
+  };
+  if (record.code === "ECONNREFUSED") {
+    return true;
+  }
+  if (Array.isArray(record.errors)) {
+    return (
+      record.errors.length > 0 &&
+      record.errors.every((nested) =>
+        isConnectionRefusedError(nested, seen, depth + 1),
+      )
+    );
+  }
+  if (record.cause !== undefined) {
+    return isConnectionRefusedError(record.cause, seen, depth + 1);
+  }
+  return false;
+}
+
+async function probeServicePortStatus(
   readyPort: number | undefined,
   fetchImpl: typeof fetch,
   signal?: AbortSignal,
-): Promise<boolean> {
+): Promise<ServicePortProbeStatus> {
   if (
     typeof readyPort !== "number" ||
     !Number.isSafeInteger(readyPort) ||
     readyPort <= 0
   ) {
-    return false;
+    // Missing or unreadable port cannot prove no process is listening.
+    return "unknown";
   }
   const probeController = new AbortController();
   const onAbort = () => probeController.abort();
@@ -235,11 +269,17 @@ async function hasLivePortConflict(
   try {
     await fetchImpl(`http://127.0.0.1:${String(readyPort)}/readyz`, {
       signal: probeController.signal,
+      redirect: "manual",
     });
     // Any HTTP response proves a live listener is still serving on readyPort.
-    return true;
-  } catch {
-    return false;
+    return "listening";
+  } catch (err) {
+    if (probeController.signal.aborted) {
+      return "unknown";
+    }
+    // Only explicit connection refusal proves nothing is listening on readyPort;
+    // timeouts, resets, permission errors, and unknown failures stay "unknown".
+    return isConnectionRefusedError(err) ? "not_listening" : "unknown";
   } finally {
     clearTimeout(probeTimer);
     signal?.removeEventListener("abort", onAbort);
@@ -275,16 +315,24 @@ async function defaultInspectCoreService(
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === "ENOENT") {
       // Only classify as stopped when the record file is explicitly ENOENT AND
-      // no live listener is occupying the service port.
-      if (await hasLivePortConflict(readyPort, deps.fetchImpl, deps.signal)) {
-        return {
-          running: false,
-          state: "unknown",
-          reason:
-            "service record missing (ENOENT) while service port is still responding",
-        };
+      // probing the service port positively confirms not_listening (ECONNREFUSED).
+      // Listening or unknown (timeout/probe error/missing port) MUST stay unknown.
+      const portStatus = await probeServicePortStatus(
+        readyPort,
+        deps.fetchImpl,
+        deps.signal,
+      );
+      if (portStatus === "not_listening") {
+        return { running: false, state: "stopped" };
       }
-      return { running: false, state: "stopped" };
+      return {
+        running: false,
+        state: "unknown",
+        reason:
+          portStatus === "listening"
+            ? "service record missing (ENOENT) while service port is still responding"
+            : "service record missing (ENOENT) and service port could not be confirmed not listening",
+      };
     }
     return {
       running: false,
@@ -390,7 +438,8 @@ async function defaultInspectCoreService(
   // positively confirmed gone (ESRCH) AND no live listener occupies readyPort.
   if (
     deps.isPidConfirmedGone(recordPid) &&
-    !(await hasLivePortConflict(readyPort, deps.fetchImpl, deps.signal))
+    (await probeServicePortStatus(readyPort, deps.fetchImpl, deps.signal)) ===
+      "not_listening"
   ) {
     return { running: false, state: "stopped" };
   }
@@ -512,8 +561,9 @@ function hasCredibleCoreServiceNewProcessProof(
   restartStartedAtMs: number,
   restartProof: RestartCoreServiceProof | undefined,
 ): boolean {
-  // Proof A: strict PID match against the spawned child PID reported by restart.
-  const launchedPid = restartProof?.launchedPid ?? restartProof?.pid;
+  // Proof A: strict PID match against the explicitly named launchedPid reported
+  // by this restart execution (never accept generic proof.pid aliases).
+  const launchedPid = restartProof?.launchedPid;
   if (isValidPositivePid(launchedPid) && postState.pid === launchedPid) {
     return true;
   }
@@ -558,6 +608,7 @@ export async function executeRestartCoreService(
     options?.preProbeDelayMs ?? Math.min(pollIntervalMs, 100),
   );
   const fetchImpl = options?.fetchImpl ?? fetch;
+  const loadInstanceImpl = options?.loadInstanceImpl ?? loadInstance;
   const defaultDeps: DefaultInspectDeps = {
     readRecordFile:
       options?.readRecordFile ?? ((filePath) => readFile(filePath, "utf8")),
@@ -587,7 +638,7 @@ export async function executeRestartCoreService(
     // Capture the pre-restart tri-state with bounded short retries so transient
     // probe errors can resolve into an authoritative baseline. Never equate a
     // persistently unknown pre-restart baseline with stopped.
-    const preInstance = await loadInstance({
+    const preInstance = await loadInstanceImpl({
       name: LOCAL_INSTANCE,
       home: installHome,
     }).catch(() => undefined);
@@ -626,7 +677,7 @@ export async function executeRestartCoreService(
 
     while (now() < deadline) {
       signal?.throwIfAborted();
-      const instance = await loadInstance({
+      const instance = await loadInstanceImpl({
         name: LOCAL_INSTANCE,
         home: installHome,
       }).catch(() => undefined);
@@ -681,11 +732,17 @@ export async function executeRestartCoreService(
           try {
             const res = await fetchImpl(
               `http://127.0.0.1:${String(readyPort)}${readyPath}`,
-              { signal: probeController.signal },
+              { signal: probeController.signal, redirect: "manual" },
             );
-            endpointReady = res.ok;
+            endpointReady =
+              res.status >= 200 && res.status < 300 && !res.redirected;
             if (!endpointReady) {
-              lastReason = `${readyPath} returned HTTP ${String(res.status)}`;
+              lastReason =
+                res.status >= 300 && res.status < 400
+                  ? `${readyPath} redirected with HTTP ${String(res.status)}`
+                  : res.redirected
+                    ? `${readyPath} unexpectedly redirected`
+                    : `${readyPath} returned HTTP ${String(res.status)}`;
             }
           } finally {
             clearTimeout(probeTimer);

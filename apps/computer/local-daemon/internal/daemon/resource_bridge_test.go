@@ -101,7 +101,7 @@ func TestCancelOperationByIDPreservesFullLedgerIdentity(t *testing.T) {
 					RuntimeInstanceID:   "rt-inst-xyz",
 					ContextViewRef:      `{"context_view_id":"view-1","revision":4}`,
 				},
-				cancel: func() { cancelled.Store(true) },
+				cancel: func(error) { cancelled.Store(true) },
 			},
 		},
 	}

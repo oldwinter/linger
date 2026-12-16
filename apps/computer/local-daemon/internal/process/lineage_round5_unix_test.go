@@ -26,20 +26,21 @@ func TestLineageSnapshotAndRecordBatchProtectUntaggedActiveOpB(t *testing.T) {
 		opBPGID  = 620
 	)
 	daemonPIDStr := strconv.Itoa(selfPID)
-	store := &lineageRegistryStore{
-		dir:       t.TempDir(),
-		loadedDir: "",
-		entries:   make(map[string]lineageRegistryEntry),
-		probeFn:   func(int, string) ProcessProbeStatus { return ProbeAlive },
-	}
 	activeOps := map[string]bool{opB: true}
+	store := &lineageRegistryStore{
+		dir:         t.TempDir(),
+		loadedDir:   "",
+		entries:     make(map[string]lineageRegistryEntry),
+		probeFn:     func(int, string) ProcessProbeStatus { return ProbeAlive },
+		activeOpsFn: func() map[string]bool { return activeOps },
+	}
 
 	// Active op-B owns PID 610 (SIP-stripped / no LINGERX_OP_ID env) and PID 620
 	// (PGID leader for op-B).
-	store.recordBatchWithActiveOps([]lineageRegistryEntry{
+	store.recordBatch([]lineageRegistryEntry{
 		{PID: 610, StartToken: tokenB1, OperationID: opB, DaemonInstance: instID, DaemonPID: selfPID},
 		{PID: 620, StartToken: tokenBPG, OperationID: opB, DaemonInstance: instID, DaemonPID: selfPID},
-	}, activeOps)
+	})
 
 	// Process table where:
 	// - PID 601 belongs to op-A.
@@ -65,18 +66,18 @@ func TestLineageSnapshotAndRecordBatchProtectUntaggedActiveOpB(t *testing.T) {
 
 	// Operation A runs ancestor descendant snapshot: it MUST NOT overwrite op-B's
 	// ownership of PID 610 or absorb PID 611 / 612 / 620.
-	snapshotLineageDescendantsFromSnapshotWithActiveOps(601, LineageTags{
+	snapshotLineageDescendantsFromSnapshot(601, LineageTags{
 		DaemonInstance: instID,
 		DaemonPID:      selfPID,
 		OperationID:    opA,
-	}, selfPID, snapshot, store, activeOps)
+	}, selfPID, snapshot, store)
 
 	// Direct recordBatch attempts to overwrite active op-B's entry with op-A or
 	// empty OperationID MUST also be rejected.
-	store.recordBatchWithActiveOps([]lineageRegistryEntry{
+	store.recordBatch([]lineageRegistryEntry{
 		{PID: 610, StartToken: tokenB1, OperationID: opA, DaemonInstance: instID, DaemonPID: selfPID},
 		{PID: 610, StartToken: tokenB1, OperationID: "", DaemonInstance: instID, DaemonPID: selfPID},
-	}, activeOps)
+	})
 
 	byPID := make(map[int]lineageRegistryEntry)
 	for _, entry := range store.snapshotEntries() {

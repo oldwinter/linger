@@ -665,16 +665,6 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 		}
 	}
 
-	activeOps := make(map[string]ActiveOperation)
-	if s.deps.ActiveOperations != nil {
-		for _, op := range s.deps.ActiveOperations() {
-			if op.OperationID != "" {
-				activeOps[op.OperationID] = op
-			}
-		}
-	}
-	resIdx := buildLiveResidentIndex(s.collectLiveResidents())
-
 	trackedByIdentity := make(map[processTokenIdentity][]colproc.TrackedLineageEntry)
 	if s.deps.TrackedLineageEntries != nil {
 		for _, entry := range s.deps.TrackedLineageEntries() {
@@ -684,6 +674,16 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			}
 		}
 	}
+
+	activeOps := make(map[string]ActiveOperation)
+	if s.deps.ActiveOperations != nil {
+		for _, op := range s.deps.ActiveOperations() {
+			if op.OperationID != "" {
+				activeOps[op.OperationID] = op
+			}
+		}
+	}
+	resIdx := buildLiveResidentIndex(s.collectLiveResidents())
 	selectPreferredTrackedEntry := func(pid int, startToken string) (colproc.TrackedLineageEntry, bool) {
 		if startToken == "" {
 			return colproc.TrackedLineageEntry{}, false

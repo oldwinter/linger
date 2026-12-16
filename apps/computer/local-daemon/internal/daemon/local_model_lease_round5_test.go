@@ -107,7 +107,7 @@ func (m *round5UnloadableLocalModels) IsLoadedHealthy(_ context.Context, piModel
 }
 
 func (m *round5UnloadableLocalModels) AcquireUse(piModel string) func() {
-	rel, _ := m.AcquireUseChecked(piModel)
+	_, rel, _ := m.AcquireUseChecked(piModel)
 	return rel
 }
 
@@ -152,11 +152,11 @@ func (m *round5UnloadableLocalModels) RequiresUseLease(piModel string) bool {
 	return m.catalog[piModel]
 }
 
-func (m *round5UnloadableLocalModels) AcquireUseChecked(piModel string) (func(), bool) {
+func (m *round5UnloadableLocalModels) AcquireUseChecked(piModel string) (string, func(), bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.pendingTransition {
-		return func() {}, false
+		return "", func() {}, false
 	}
 	target := piModel
 	if isDefaultPiModelSelector(target) {
@@ -168,11 +168,11 @@ func (m *round5UnloadableLocalModels) AcquireUseChecked(piModel string) (func(),
 		}
 	}
 	if target == "" || !m.loaded[target] {
-		return func() {}, false
+		return "", func() {}, false
 	}
 	m.activeLeases[target]++
 	var once sync.Once
-	return func() {
+	return target, func() {
 		once.Do(func() {
 			m.mu.Lock()
 			if m.activeLeases[target] > 0 {

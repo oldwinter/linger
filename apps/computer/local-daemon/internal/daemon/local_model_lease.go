@@ -11,12 +11,16 @@ import (
 type localModelUnloadGuard interface {
 	HasPendingUnload() bool
 	WaitPendingUnloads(ctx context.Context) error
-	AcquireUseChecked(piModel string) (func(), bool)
+	AcquireUseChecked(piModel string) (string, func(), bool)
 	RequiresUseLease(piModel string) bool
 }
 
 type localModelDefaultResolver interface {
 	ResolveDefaultLocalPiModel() string
+}
+
+type localModelWakeChecker interface {
+	CanWakeModel(piModel string) bool
 }
 
 const maxLocalModelLeaseAttempts = 8
@@ -97,96 +101,135 @@ func (d *Daemon) localModelUnavailableFailureCode(ctx context.Context) string {
 	return "model_unavailable"
 }
 
+// canWakeDefaultLocalModel reports whether a Pi request with empty model and
+// wake_local_model=true has a resolvable wakeable local default model (or a
+// pending unload/restart transition) and should enter the unified lease/wake
+// flow even when Pi's catalog currently reports LibraryOnly=true.
+func (d *Daemon) canWakeDefaultLocalModel() bool {
+	if d.localModels == nil {
+		return false
+	}
+	guard, _ := d.localModels.(localModelUnloadGuard)
+	targetModel, needsLease := d.resolveLocalModelLeaseTarget("", guard)
+	if !needsLease {
+		return false
+	}
+	if guard != nil && guard.HasPendingUnload() {
+		return true
+	}
+	if targetModel == "" {
+		return false
+	}
+	if checker, ok := d.localModels.(localModelWakeChecker); ok {
+		return checker.CanWakeModel(targetModel)
+	}
+	return true
+}
+
 // acquireLocalModelUseForHealthyCheck obtains an active local model use lease
-// for a wake_local_model=false call and confirms the target is loaded and
-// healthy while holding that lease. It never returns ok=true for a known local
-// model or local-targeting default selector ("", "pi-default", "default")
-// without holding a real active lease.
-func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtimeType, model string) (func(), bool) {
+// for a wake_local_model=false call, pins the concrete leased model ID, and
+// confirms the target is loaded and healthy while holding that lease. It never
+// returns ok=true for a known local model or local-targeting default selector
+// ("", "pi-default", "default") without holding a real active lease.
+func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtimeType, model string) (string, func(), bool) {
 	if d.localModels == nil || runtimeType != "pi" {
-		return func() {}, true
+		return "", func() {}, true
 	}
 	guard, hasGuard := d.localModels.(localModelUnloadGuard)
 	if !hasGuard {
 		leaseTarget := model
+		pinned := ""
 		if isDefaultPiModelSelector(model) {
 			if resolved, _ := d.resolveLocalModelLeaseTarget(model, nil); resolved != "" {
 				leaseTarget = resolved
+				pinned = resolved
 			}
 		}
 		release := d.localModels.AcquireUse(leaseTarget)
-		return release, d.isLocalModelLoadedHealthy(ctx, runtimeType, leaseTarget)
+		return pinned, release, d.isLocalModelLoadedHealthy(ctx, runtimeType, leaseTarget)
 	}
 
 	isDefault := isDefaultPiModelSelector(model)
 	targetModel, needsLease := d.resolveLocalModelLeaseTarget(model, guard)
 	if !needsLease {
-		return func() {}, true
+		return "", func() {}, true
 	}
 	if guard.HasPendingUnload() {
-		return func() {}, false
+		return "", func() {}, false
 	}
 	leaseTarget := targetModel
 	if !isDefault {
 		leaseTarget = strings.TrimSpace(model)
 	}
 
-	release, acquired := guard.AcquireUseChecked(leaseTarget)
+	leasedModel, release, acquired := guard.AcquireUseChecked(leaseTarget)
 	if !acquired {
 		// Fail closed: never allow a local-targeting call to proceed unleased.
-		return func() {}, false
+		return "", func() {}, false
 	}
-	if !d.isLocalModelLoadedHealthy(ctx, runtimeType, leaseTarget) || (isDefault && guard.HasPendingUnload()) {
+	checkTarget := leasedModel
+	if checkTarget == "" {
+		checkTarget = leaseTarget
+	}
+	if !d.isLocalModelLoadedHealthy(ctx, runtimeType, checkTarget) || (isDefault && guard.HasPendingUnload()) {
 		release()
-		return func() {}, false
+		return "", func() {}, false
 	}
-	return release, true
+	if leasedModel == "" && !isDefaultPiModelSelector(leaseTarget) {
+		leasedModel = leaseTarget
+	}
+	return leasedModel, release, true
 }
 
 // ensureAndAcquireLocalModelUse enforces the hard lease invariant before a Pi
 // Run, model_invoke, or session_compact invokes a local model: wait for any
 // pending unload or engine restart transitions, resolve concrete target model
 // IDs (including "" and "pi-default"), ensure the model is loaded, and loop
-// (bounded) until AcquireUseChecked confirms acquired==true. Never returns a
-// nil error without holding a real active lease for any local-targeting call;
-// fails closed when no default local model can be resolved or leased.
-func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType, model string) (func(), string, error) {
+// (bounded) until AcquireUseChecked confirms acquired==true on a truly loaded
+// model. Returns the concrete pinned leased model ID so downstream Pi launches
+// pass --model <leasedModel> and cannot drift if the default model changes.
+// Never returns a nil error without holding a real active lease for any
+// local-targeting call; fails closed if Ensure leaves the model unloaded.
+func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType, model string) (string, func(), string, error) {
 	if d.localModels == nil || runtimeType != "pi" {
-		return func() {}, "", nil
+		return "", func() {}, "", nil
 	}
 	guard, hasGuard := d.localModels.(localModelUnloadGuard)
 	if !hasGuard {
 		ensureTarget := model
+		pinned := ""
 		if isDefaultPiModelSelector(model) {
 			if resolved, _ := d.resolveLocalModelLeaseTarget(model, nil); resolved != "" {
 				ensureTarget = resolved
+				pinned = resolved
 			}
 		}
 		release := d.localModels.AcquireUse(ensureTarget)
 		if failureCode, err := d.ensureLocalModel(ctx, runtimeType, ensureTarget); err != nil {
 			release()
-			return func() {}, failureCode, err
+			return "", func() {}, failureCode, err
 		}
-		return release, "", nil
+		return pinned, release, "", nil
 	}
 
 	isDefault := isDefaultPiModelSelector(model)
+	postEnsureNotLoadedMisses := 0
 	for attempt := 0; attempt < maxLocalModelLeaseAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return func() {}, "", err
+			return "", func() {}, "", err
 		}
 
 		targetModel, needsLease := d.resolveLocalModelLeaseTarget(model, guard)
 		if !needsLease {
-			return func() {}, "", nil
+			return "", func() {}, "", nil
 		}
 		if guard.HasPendingUnload() {
 			if err := guard.WaitPendingUnloads(ctx); err != nil {
-				return func() {}, "", err
+				return "", func() {}, "", err
 			}
 			targetModel, needsLease = d.resolveLocalModelLeaseTarget(model, guard)
 			if !needsLease {
-				return func() {}, "", nil
+				return "", func() {}, "", nil
 			}
 		}
 
@@ -195,55 +238,71 @@ func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType,
 			leaseTarget = strings.TrimSpace(model)
 		}
 
-		release, acquired := guard.AcquireUseChecked(leaseTarget)
+		leasedModel, release, acquired := guard.AcquireUseChecked(leaseTarget)
 		if !acquired {
 			if isDefault && leaseTarget == "" {
 				if guard.HasPendingUnload() {
 					if err := guard.WaitPendingUnloads(ctx); err != nil {
-						return func() {}, "", err
+						return "", func() {}, "", err
 					}
 					continue
 				}
-				return func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
+				return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
 			}
 			if failureCode, err := d.ensureLocalModel(ctx, runtimeType, leaseTarget); err != nil {
-				return func() {}, failureCode, err
+				return "", func() {}, failureCode, err
 			}
 			if guard.HasPendingUnload() {
 				if err := guard.WaitPendingUnloads(ctx); err != nil {
-					return func() {}, "", err
+					return "", func() {}, "", err
 				}
 				continue
 			}
-			release, acquired = guard.AcquireUseChecked(leaseTarget)
+			leasedModel, release, acquired = guard.AcquireUseChecked(leaseTarget)
 			if !acquired {
 				if guard.HasPendingUnload() {
 					if err := guard.WaitPendingUnloads(ctx); err != nil {
-						return func() {}, "", err
+						return "", func() {}, "", err
 					}
+					continue
+				}
+				// Ensure returned nil yet the model is STILL not loaded/ready
+				// (for example an unload-only backend leaving state="idle").
+				// Allow at most one retry for a concurrent completed unload
+				// before failing closed.
+				postEnsureNotLoadedMisses++
+				if postEnsureNotLoadedMisses >= 2 {
+					return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
 				}
 				continue
 			}
 		} else {
-			if failureCode, err := d.ensureLocalModel(ctx, runtimeType, leaseTarget); err != nil {
-				release()
-				return func() {}, failureCode, err
+			ensureCheckTarget := leasedModel
+			if ensureCheckTarget == "" {
+				ensureCheckTarget = leaseTarget
 			}
-			if (isDefault && guard.HasPendingUnload()) || (leaseTarget != "" && d.isLocalModelStandby(runtimeType, leaseTarget)) {
+			if failureCode, err := d.ensureLocalModel(ctx, runtimeType, ensureCheckTarget); err != nil {
+				release()
+				return "", func() {}, failureCode, err
+			}
+			if (isDefault && guard.HasPendingUnload()) || (ensureCheckTarget != "" && d.isLocalModelStandby(runtimeType, ensureCheckTarget)) {
 				release()
 				if guard.HasPendingUnload() {
 					if err := guard.WaitPendingUnloads(ctx); err != nil {
-						return func() {}, "", err
+						return "", func() {}, "", err
 					}
 				}
 				continue
 			}
 		}
 
-		return release, "", nil
+		if leasedModel == "" && !isDefaultPiModelSelector(leaseTarget) {
+			leasedModel = leaseTarget
+		}
+		return leasedModel, release, "", nil
 	}
 
-	return func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
+	return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
 }
 
 // isLocalModelLoadedHealthy reports whether a Pi Runtime model_invoke with

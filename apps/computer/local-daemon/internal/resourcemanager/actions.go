@@ -219,6 +219,14 @@ func (s *Service) isTargetStillEligible(ap *attributedProcess, requireOrphan boo
 		}
 	}
 
+	// Read tracked lineage entries BEFORE active operations so any newly
+	// registered operation observed in the registry is guaranteed visible in
+	// activeOps (operations register in activeOperations before writing lineage).
+	var tracked []actproc.TrackedLineageEntry
+	if s.deps.TrackedLineageEntries != nil {
+		tracked = s.deps.TrackedLineageEntries()
+	}
+
 	// Re-check active operations (including lineage-registry entries for
 	// untagged/SIP-stripped children of active operations and their ancestors)
 	// so an active operation target is never killed via raw tree signals.
@@ -243,8 +251,7 @@ func (s *Service) isTargetStillEligible(ap *attributedProcess, requireOrphan boo
 	if checkOpProtected(opID) {
 		return false
 	}
-	if s.deps.TrackedLineageEntries != nil {
-		tracked := s.deps.TrackedLineageEntries()
+	if len(tracked) > 0 {
 		if ap.raw.StartToken != "" {
 			if prot, _ := s.matchesLiveTrackedRegistry(ap.raw, nil, tracked, checkOpProtected); prot {
 				return false
@@ -417,6 +424,16 @@ func (s *Service) revalidateTargetLiveStatus(ap *attributedProcess, requireOrpha
 			}
 		}
 
+		// Read lineage registry ownership BEFORE live active operations: an
+		// operation registers in activeOperations before writing the lineage
+		// registry, so reading registry first eliminates the TOCTOU window where
+		// a newly started operation's registry entry is evaluated against a
+		// stale activeOps snapshot.
+		var trackedEntries []actproc.TrackedLineageEntry
+		if s.deps.TrackedLineageEntries != nil {
+			trackedEntries = s.deps.TrackedLineageEntries()
+		}
+
 		// Live active-operation & settlement-grace checks across target and
 		// ancestors, including untagged processes tracked in the lineage registry.
 		activeOps := make(map[string]bool)
@@ -444,11 +461,6 @@ func (s *Service) revalidateTargetLiveStatus(ap *attributedProcess, requireOrpha
 			if checkOpProtected(envVal(anc, actproc.EnvOperationID)) {
 				return revalidateProtected
 			}
-		}
-
-		var trackedEntries []actproc.TrackedLineageEntry
-		if s.deps.TrackedLineageEntries != nil {
-			trackedEntries = s.deps.TrackedLineageEntries()
 		}
 
 		// Re-verify live env, lineage registry, & ancestor ownership so post-exec

@@ -2259,7 +2259,7 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 	}
 	if action.Name == ActionUnload {
 		if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
-			return l.runBackendUnloadAction(ctx, action.Model, backend, engine, deadline)
+			return l.runBackendUnloadAction(ctx, action, backend, engine, deadline)
 		}
 	}
 	tool := l.currentTool()
@@ -2312,10 +2312,6 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		}
 		return l.runAction(ctx, action, deadline)
 	case ActionUnload, ActionRemove:
-		l.mu.Lock()
-		delete(l.pendingEngineUpgrades, action.Model)
-		delete(l.engineUpgradeNotices, action.Model)
-		l.mu.Unlock()
 		return l.runAction(ctx, action, deadline)
 	}
 	return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "unknown local model action"}, true
@@ -2374,13 +2370,23 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			l.mu.Unlock()
 		}
 		if marksUnloading {
-			cancelledProbe = l.cancelProbe(action.Model)
 			l.mu.Lock()
+			if action.Name == ActionUnload && !action.Force && !action.ForceTerminate && l.hasActiveLeasesLocked(action.Model) {
+				l.mu.Unlock()
+				answer.give(&wire.LocalModelActionRefusal{
+					Code:   CodeModelBusy,
+					Detail: "model has active inference requests in flight",
+				})
+				return
+			}
+			delete(l.pendingEngineUpgrades, action.Model)
+			delete(l.engineUpgradeNotices, action.Model)
 			l.cancelPrefixWarmupLocked(action.Model)
 			l.evictThinkingControlsForModelLocked(action.Model)
 			l.markUnloadingLocked(action.Model)
 			l.mu.Unlock()
 			defer clearUnloading()
+			cancelledProbe = l.cancelProbe(action.Model)
 		}
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		defer cancel()
@@ -2510,11 +2516,12 @@ func (l *Library) backendForModelUnload(modelID string) (IdleUnloadableBackend, 
 
 func (l *Library) runBackendUnloadAction(
 	ctx context.Context,
-	modelID string,
+	action Action,
 	backend IdleUnloadableBackend,
 	engine string,
 	deadline time.Time,
 ) (*wire.LocalModelActionRefusal, bool) {
+	modelID := action.Model
 	if !l.track(1) {
 		refusal := closedRefusal
 		return &refusal, true
@@ -2522,17 +2529,27 @@ func (l *Library) runBackendUnloadAction(
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
-		cancelledProbe := l.cancelProbe(modelID)
 		clearUnloading := func() {
 			l.mu.Lock()
 			l.clearUnloadingLocked(modelID)
 			l.mu.Unlock()
 		}
 		l.mu.Lock()
+		if !action.Force && !action.ForceTerminate && l.hasActiveLeasesLocked(modelID) {
+			l.mu.Unlock()
+			answer.give(&wire.LocalModelActionRefusal{
+				Code:   CodeModelBusy,
+				Detail: "model has active inference requests in flight",
+			})
+			return
+		}
+		delete(l.pendingEngineUpgrades, modelID)
+		delete(l.engineUpgradeNotices, modelID)
 		l.cancelPrefixWarmupLocked(modelID)
 		l.markUnloadingLocked(modelID)
 		l.mu.Unlock()
 		defer clearUnloading()
+		cancelledProbe := l.cancelProbe(modelID)
 
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		err := backend.UnloadModel(runCtx, modelID)
@@ -2706,6 +2723,24 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 		if fenced := l.checkLaunchAllowed(gen); fenced != nil {
 			answer.give(fenced)
 			return
+		}
+		if len(action.UnloadFirst) > 0 && !action.Force && !action.ForceTerminate {
+			l.mu.Lock()
+			busyUnload := false
+			for _, unloadID := range action.UnloadFirst {
+				if l.hasActiveLeasesLocked(unloadID) {
+					busyUnload = true
+					break
+				}
+			}
+			l.mu.Unlock()
+			if busyUnload {
+				answer.give(&wire.LocalModelActionRefusal{
+					Code:   CodeModelBusy,
+					Detail: "model has active inference requests in flight",
+				})
+				return
+			}
 		}
 		refreshOnRefusal := false
 		if l.needsUnloadBeforeLoad(launchCtx, action.Model) {

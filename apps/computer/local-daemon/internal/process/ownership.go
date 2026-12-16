@@ -61,9 +61,9 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		err = lease.resource.attach(cmd)
 		lease.started = err == nil
 		if err == nil && cmd.Process != nil {
+			lease.lineageRootPID = cmd.Process.Pid
 			if tags, ok := extractLineageTagsFromEnv(cmd.Env); ok {
 				lease.lineageTracked = true
-				lease.lineageRootPID = cmd.Process.Pid
 				lease.lineageTags = tags
 				trackedPID = cmd.Process.Pid
 				trackedTags = tags
@@ -109,7 +109,7 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 	if !lease.started {
 		return os.ErrProcessDone
 	}
-	return lease.resource.signal(signal)
+	return lease.resource.signal(signal, rootPID, tracked, tags)
 }
 
 // WaitEmpty verifies the owned OS container. It does not infer successful
@@ -126,7 +126,7 @@ func WaitEmpty(cmd *exec.Cmd, budget time.Duration) bool {
 		}
 		lease := v.(*ownership)
 		lease.mu.Lock()
-		empty, err := lease.resource.empty()
+		empty, err := lease.resource.empty(lease.lineageRootPID, lease.lineageTracked, lease.lineageTags)
 		started := lease.started
 		lease.mu.Unlock()
 		if !started || err != nil {

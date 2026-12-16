@@ -25,15 +25,19 @@ type lineageRegistryEntry struct {
 	DaemonInstance string    `json:"daemon_instance,omitempty"`
 	DaemonPID      int       `json:"daemon_pid,omitempty"`
 	RecordedAt     time.Time `json:"recorded_at"`
+	ancestorKeys   []string
 }
 
 type lineageRegistryStore struct {
-	mu         sync.Mutex
-	dir        string
-	loadedDir  string
-	entries    map[string]lineageRegistryEntry
-	probeFn    func(pid int, startToken string) ProcessProbeStatus
-	maxEntries int
+	mu             sync.Mutex
+	dir            string
+	loadedDir      string
+	entries        map[string]lineageRegistryEntry
+	probeFn        func(pid int, startToken string) ProcessProbeStatus
+	activeOpsFn    func() map[string]bool
+	isOpActiveFn   func(opID string) bool
+	beforeLockHook func()
+	maxEntries     int
 }
 
 var lineageRegistry = &lineageRegistryStore{
@@ -52,6 +56,29 @@ func (s *lineageRegistryStore) capLimit() int {
 		return s.maxEntries
 	}
 	return lineageRegistryMaxEntries
+}
+
+func (s *lineageRegistryStore) liveActiveOps() map[string]bool {
+	if s != nil && s.activeOpsFn != nil {
+		return s.activeOpsFn()
+	}
+	return currentActiveOperationIDs()
+}
+
+// isOpActive queries live active operation state. Lock ordering invariant:
+// callers may invoke isOpActive while holding s.mu; the daemon activeOperations
+// mutex is a leaf lock and never acquires s.mu.
+func (s *lineageRegistryStore) isOpActive(opID string) bool {
+	if opID == "" {
+		return false
+	}
+	if s != nil && s.isOpActiveFn != nil {
+		return s.isOpActiveFn(opID)
+	}
+	if s != nil && s.activeOpsFn != nil {
+		return s.activeOpsFn()[opID]
+	}
+	return isOperationActive(opID)
 }
 
 func lineageEntryKey(pid int, startToken string) string {
@@ -158,7 +185,7 @@ func (s *lineageRegistryStore) persistLocked() {
 	}
 }
 
-func registryOwnershipConflicts(existing, incoming lineageRegistryEntry, activeOps map[string]bool) bool {
+func registryOwnershipConflicts(existing, incoming lineageRegistryEntry, isOpActive func(string) bool) bool {
 	if existing.DaemonInstance != "" && incoming.DaemonInstance != "" && existing.DaemonInstance != incoming.DaemonInstance {
 		return true
 	}
@@ -170,7 +197,7 @@ func registryOwnershipConflicts(existing, incoming lineageRegistryEntry, activeO
 	}
 	// Never overwrite an entry owned by another currently active operation
 	// (even within the same daemon) with another operation's snapshot or tag.
-	if existing.OperationID != "" && existing.OperationID != incoming.OperationID && activeOps[existing.OperationID] {
+	if existing.OperationID != "" && existing.OperationID != incoming.OperationID && isOpActive != nil && isOpActive(existing.OperationID) {
 		return true
 	}
 	return false
@@ -194,13 +221,31 @@ func processOwnedByDifferentOrMissingDaemon(p lineageProcessInfo, targetInstance
 	return false
 }
 
-func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
-	s.recordBatchWithActiveOps(entries, currentActiveOperationIDs())
+func (s *lineageRegistryStore) hasConflictingAncestorLocked(incoming lineageRegistryEntry) bool {
+	for _, ancKey := range incoming.ancestorKeys {
+		if ancKey == "" {
+			continue
+		}
+		ancEntry, ok := s.entries[ancKey]
+		if !ok {
+			continue
+		}
+		if registryOwnershipConflicts(ancEntry, incoming, s.isOpActive) {
+			return true
+		}
+	}
+	return false
 }
 
-func (s *lineageRegistryStore) recordBatchWithActiveOps(entries []lineageRegistryEntry, activeOps map[string]bool) {
+// recordBatch persists lineage ownership records under s.mu while querying
+// live active operation status inside the critical section (never trusting a
+// pre-lock activeOps snapshot).
+func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 	if len(entries) == 0 {
 		return
+	}
+	if s.beforeLockHook != nil {
+		s.beforeLockHook()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -219,7 +264,7 @@ func (s *lineageRegistryStore) recordBatchWithActiveOps(entries []lineageRegistr
 		key := lineageEntryKey(entry.PID, entry.StartToken)
 		existing, exists := s.entries[key]
 		if exists {
-			if registryOwnershipConflicts(existing, entry, activeOps) {
+			if registryOwnershipConflicts(existing, entry, s.isOpActive) {
 				// Never overwrite a foreign daemon's or another active operation's ownership record.
 				continue
 			}
@@ -228,6 +273,9 @@ func (s *lineageRegistryStore) recordBatchWithActiveOps(entries []lineageRegistr
 				existing.DaemonPID == entry.DaemonPID {
 				continue
 			}
+		}
+		if s.hasConflictingAncestorLocked(entry) {
+			continue
 		}
 		if !exists && len(s.entries) >= capLimit && !sweptDeadOnCap {
 			// Capacity pruning may remove ONLY positively confirmed ProbeExited
@@ -239,6 +287,7 @@ func (s *lineageRegistryStore) recordBatchWithActiveOps(entries []lineageRegistr
 				}
 			}
 		}
+		entry.ancestorKeys = nil
 		s.entries[key] = entry
 		changed = true
 	}
@@ -317,8 +366,30 @@ func (s *lineageRegistryStore) pruneDead(
 	}
 }
 
+func ancestorRegistryKeys(ancestors []lineageProcessInfo) []string {
+	if len(ancestors) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(ancestors))
+	for _, anc := range ancestors {
+		if anc.PID > 1 && anc.StartToken != "" {
+			keys = append(keys, lineageEntryKey(anc.PID, anc.StartToken))
+		}
+	}
+	return keys
+}
+
 func trackLineageProcessPlatform(pid int, tags LineageTags) {
-	if pid <= 1 {
+	trackLineageProcessIntoStore(pid, tags, inspectLiveLineageProcess, lineageRegistry)
+}
+
+func trackLineageProcessIntoStore(
+	pid int,
+	tags LineageTags,
+	inspectFn func(int) (lineageProcessInfo, bool),
+	store *lineageRegistryStore,
+) {
+	if pid <= 1 || inspectFn == nil || store == nil {
 		return
 	}
 	if tags.DaemonInstance == "" {
@@ -327,7 +398,7 @@ func trackLineageProcessPlatform(pid int, tags LineageTags) {
 	if tags.DaemonPID <= 1 {
 		tags.DaemonPID = os.Getpid()
 	}
-	liveProc, ok := inspectLiveLineageProcess(pid)
+	liveProc, ok := inspectFn(pid)
 	if !ok || liveProc.StartToken == "" {
 		return
 	}
@@ -337,13 +408,16 @@ func trackLineageProcessPlatform(pid int, tags LineageTags) {
 	if tags.OperationID != "" && hasOtherOpEnv(liveProc, tags.OperationID) {
 		return
 	}
-	activeOps := currentActiveOperationIDs()
+	// Read live ancestors and registry snapshot BEFORE activeOps so any newly
+	// registered active operation observed in live env or registry is guaranteed
+	// visible in activeOps; recordBatch also re-checks live isOpActive under s.mu.
+	liveAncInfos, _ := walkLiveLineageAncestors(liveProc, inspectFn)
+	regIndex := indexRegistryEntriesByIdentity(registryEntriesAsTracked(store.snapshotEntries()))
+	activeOps := store.liveActiveOps()
 	if len(activeOps) > 0 {
 		if tags.OperationID == "" && hasOtherActiveOpEnv(liveProc, "", activeOps) {
 			return
 		}
-		regIndex := indexRegistryEntriesByIdentity(snapshotTrackedLineageEntriesPlatform())
-		liveAncInfos, _ := walkLiveLineageAncestors(liveProc, inspectLiveLineageProcess)
 		if hasOtherActiveRegistryOp(liveProc.PID, liveProc.StartToken, tags.OperationID, activeOps, regIndex) {
 			return
 		}
@@ -354,14 +428,15 @@ func trackLineageProcessPlatform(pid int, tags LineageTags) {
 			}
 		}
 	}
-	lineageRegistry.recordBatchWithActiveOps([]lineageRegistryEntry{{
+	store.recordBatch([]lineageRegistryEntry{{
 		PID:            pid,
 		StartToken:     liveProc.StartToken,
 		OperationID:    tags.OperationID,
 		DaemonInstance: tags.DaemonInstance,
 		DaemonPID:      tags.DaemonPID,
 		RecordedAt:     time.Now().UTC(),
-	}}, activeOps)
+		ancestorKeys:   ancestorRegistryKeys(liveAncInfos),
+	}})
 }
 
 func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
@@ -403,6 +478,10 @@ func trackedEntriesForTarget(
 	return regIndex[lineageTargetKey{pid: pid, startToken: startToken}]
 }
 
+func hasDifferentDaemonInstance(a, b string) bool {
+	return a != "" && b != "" && a != b
+}
+
 func hasForeignRegistryDaemon(
 	pid int,
 	startToken string,
@@ -411,7 +490,7 @@ func hasForeignRegistryDaemon(
 	regIndex map[lineageTargetKey][]TrackedLineageEntry,
 ) bool {
 	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
-		if entry.DaemonInstance != "" && targetInstance != "" && entry.DaemonInstance != targetInstance {
+		if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
 			return true
 		}
 		if entry.DaemonPID > 1 && targetPID > 1 && entry.DaemonPID != targetPID {
@@ -427,24 +506,6 @@ func snapshotLineageDescendantsFromSnapshot(
 	selfPID int,
 	snapshot []lineageProcessInfo,
 	store *lineageRegistryStore,
-) {
-	snapshotLineageDescendantsFromSnapshotWithActiveOps(
-		rootPID,
-		tags,
-		selfPID,
-		snapshot,
-		store,
-		currentActiveOperationIDs(),
-	)
-}
-
-func snapshotLineageDescendantsFromSnapshotWithActiveOps(
-	rootPID int,
-	tags LineageTags,
-	selfPID int,
-	snapshot []lineageProcessInfo,
-	store *lineageRegistryStore,
-	activeOps map[string]bool,
 ) {
 	if (rootPID <= 1 && tags.OperationID == "") || len(snapshot) == 0 || store == nil {
 		return
@@ -462,8 +523,12 @@ func snapshotLineageDescendantsFromSnapshotWithActiveOps(
 		targetPID = selfPID
 	}
 	ancestors := buildAncestors(selfPID, byPID)
+	// Read existing registry entries BEFORE reading live activeOps so any entry
+	// already recorded by a newly-started operation is guaranteed to be seen as
+	// active; store.recordBatch also re-checks live isOpActive under store.mu.
 	existingEntries := store.snapshotEntries()
 	regIndex := indexRegistryEntriesByIdentity(registryEntriesAsTracked(existingEntries))
+	activeOps := store.liveActiveOps()
 
 	selfPGID := byPID[selfPID].PGID
 	targetDaemonPGID := byPID[targetPID].PGID
@@ -596,9 +661,10 @@ func snapshotLineageDescendantsFromSnapshotWithActiveOps(
 			DaemonInstance: targetInstance,
 			DaemonPID:      targetPID,
 			RecordedAt:     now,
+			ancestorKeys:   ancestorRegistryKeys(collectAncestorInfos(p.PID, byPID)),
 		})
 	}
-	store.recordBatchWithActiveOps(batch, activeOps)
+	store.recordBatch(batch)
 }
 
 func snapshotOperationLineagePlatform(opID string) {

@@ -77,7 +77,7 @@ func (g *guardedRestartingLocalModels) IsLoadedHealthy(context.Context, string) 
 }
 
 func (g *guardedRestartingLocalModels) AcquireUse(piModel string) func() {
-	rel, _ := g.AcquireUseChecked(piModel)
+	_, rel, _ := g.AcquireUseChecked(piModel)
 	return rel
 }
 
@@ -117,25 +117,32 @@ func (g *guardedRestartingLocalModels) RequiresUseLease(piModel string) bool {
 	return g.knownModels[piModel]
 }
 
-func (g *guardedRestartingLocalModels) AcquireUseChecked(piModel string) (func(), bool) {
+func (g *guardedRestartingLocalModels) AcquireUseChecked(piModel string) (string, func(), bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.pendingTransition {
-		return func() {}, false
+		return "", func() {}, false
 	}
 	if g.failPreEnsureAcquires > 0 {
 		g.failPreEnsureAcquires--
-		return func() {}, false
+		return "", func() {}, false
 	}
 	if piModel != "" && !g.knownModels[piModel] {
-		return func() {}, false
+		return "", func() {}, false
+	}
+	leasedModel := piModel
+	if leasedModel == "" {
+		for m := range g.knownModels {
+			leasedModel = m
+			break
+		}
 	}
 	g.activeLeases++
 	if g.activeLeases > g.peakLeases {
 		g.peakLeases = g.activeLeases
 	}
 	var once sync.Once
-	return func() {
+	return leasedModel, func() {
 		once.Do(func() {
 			g.mu.Lock()
 			if g.activeLeases > 0 {
