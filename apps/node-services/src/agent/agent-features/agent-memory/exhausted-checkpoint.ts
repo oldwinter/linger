@@ -31,8 +31,7 @@ export function canSkipCheckpoint(
   stopped: ExhaustedCheckpoint,
   signature?: string,
 ): boolean {
-  // A direct wake has no scan signature. Bind it on the next scan.
-  stopped.signature ??= signature;
+  // A direct wake cannot attest to the inputs observed by a later scan.
   return (
     !stopped.recheck &&
     !stopped.historyRestored?.() &&
@@ -64,20 +63,21 @@ export async function checkpointResetReason({
       : "runtime_changed";
   }
   if (pending.stage !== "extract" || !pending.thread_id) return;
+  let ref: ExecutionContextRef;
   try {
     const parsed = JSON.parse(pending.prompt) as { source_context?: unknown };
     if (typeof parsed.source_context !== "string") return;
-    const page = await host.inspectDebugContextHistory(
-      decodeExecutionContextKey(parsed.source_context),
-      { limit: 1, signal },
-    );
-    if (
-      page.status === "available" &&
-      page.snapshot?.threadId !== pending.thread_id
-    ) {
-      return "thread_changed";
-    }
+    ref = decodeExecutionContextKey(parsed.source_context);
   } catch {
-    // Keep the checkpoint if its context key cannot be read.
+    // Only a malformed persisted context is non-retryable.
+    return;
+  }
+  signal.throwIfAborted();
+  const page = await host.inspectDebugContextHistory(ref, { limit: 1, signal });
+  if (
+    page.status === "available" &&
+    page.snapshot?.threadId !== pending.thread_id
+  ) {
+    return "thread_changed";
   }
 }

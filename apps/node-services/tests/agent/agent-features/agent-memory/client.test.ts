@@ -54,6 +54,7 @@ describe("createMemoryClient rolling-deploy pending.target retry", () => {
 
     const committed = await client.commit("agent-1", baseDocument);
     expect(committed.revision).toBe(4);
+    expect(committed.pending?.target).toBe(baseDocument.pending!.target);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     expect(sentBodies[0]?.pending?.target).toBe(
@@ -65,6 +66,14 @@ describe("createMemoryClient rolling-deploy pending.target retry", () => {
       attempt: 2,
     });
     expect("target" in (sentBodies[1]?.pending ?? {})).toBe(false);
+    const legacy = sentBodies[1]!;
+    fetchSpy
+      .mockResolvedValueOnce(Response.json({ ...legacy, revision: 4 }))
+      .mockResolvedValueOnce(Response.json({ ...legacy, revision: 5 }));
+    expect((await client.read("agent-1")).pending?.target).toBe(
+      baseDocument.pending!.target,
+    );
+    expect((await client.read("agent-1")).pending?.target).toBeUndefined();
   });
 
   it("does not retry HTTP 400 when pending.target is absent", async () => {

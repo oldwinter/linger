@@ -461,6 +461,7 @@ export class AgentMemoryCoordinator {
   // context-overflow failure. Reset when contextWindow changes and gradually
   // relaxed after clean passes without shrinks.
   readonly #adaptiveInputBytes = new Map<string, AdaptiveInputCap>();
+  readonly #activationEpoch = new Map<string, number>();
   readonly #exhausted = new Map<string, ExhaustedCheckpoint>();
   // Meta Context input positions an Agent was last fully caught up to. A
   // scan skips the Agent until one of them receives new input.
@@ -559,6 +560,10 @@ export class AgentMemoryCoordinator {
   // A new activation may see a different Runtime, thread or edited memory
   // without an input sequence change. Recheck only on the next maintenance pass.
   onActivation(agentId: string): void {
+    this.#activationEpoch.set(
+      agentId,
+      (this.#activationEpoch.get(agentId) ?? 0) + 1,
+    );
     const stopped = this.#exhausted.get(agentId);
     if (stopped) stopped.recheck = true;
   }
@@ -679,12 +684,14 @@ export class AgentMemoryCoordinator {
     signature?: string,
   ): Promise<boolean> {
     const stopped = this.#exhausted.get(agentId);
+    const activationEpoch = this.#activationEpoch.get(agentId);
     this.#exhausted.delete(agentId);
     const { host, runtimeState, memory } = this.options;
     const signal = this.#stop.signal;
     const ghost = await host.getGhost(agentId);
     if (!ghost) {
       // Ghost store maps only HTTP 404 to null (teamhub-ghost-store.ts get catch + isNotFound).
+      this.#activationEpoch.delete(agentId);
       this.#runs.delete(agentId);
       this.#lastRunAt.delete(agentId);
       this.#backoff.delete(agentId);
@@ -1142,6 +1149,7 @@ export class AgentMemoryCoordinator {
                 attempt,
               });
             this.#exhausted.set(agentId, {
+              recheck: activationEpoch !== this.#activationEpoch.get(agentId),
               signature,
               revision: document.revision,
               ...(!readable && stage === "extract"

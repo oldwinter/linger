@@ -8,6 +8,7 @@ import type {
   MemoryClient,
   MemoryDocument,
 } from "../../../../src/agent/agent-features/agent-memory/client.js";
+import { checkpointResetReason } from "../../../../src/agent/agent-features/agent-memory/exhausted-checkpoint.js";
 import { encodeExecutionContextRef } from "../../../../src/agent/executor/context-ref.js";
 import {
   ModelCallError,
@@ -2138,6 +2139,76 @@ describe("Agent memory sized to the model's context window", () => {
       await f.coordinator.close();
     }
   });
+
+  it.each([
+    new DOMException("aborted", "AbortError"),
+    new Error("history offline"),
+  ])("propagates a failed history probe for retry: %s", async (error) => {
+    const source = encodeExecutionContextRef({
+      kind: "meta",
+      agentId: "A",
+      roomId: "room-A",
+    });
+    await expect(
+      checkpointResetReason({
+        pending: {
+          stage: "extract",
+          thread_id: "thread",
+          target: "target",
+          prompt: JSON.stringify({ source_context: source }),
+        },
+        targetKey: "target",
+        manual: false,
+        readable: true,
+        signal: new AbortController().signal,
+        host: { inspectDebugContextHistory: vi.fn().mockRejectedValue(error) },
+      }),
+    ).rejects.toBe(error);
+  });
+
+  it.each(["activation", "direct wake"])(
+    "rechecks exhaustion after %s",
+    async (mode) => {
+      const f = fixture();
+      const doc: MemoryDocument = {
+        revision: 3,
+        summary: "",
+        memory: "",
+        sessions: {},
+        cursors: {},
+        pending: {
+          stage: "consolidate",
+          prompt: JSON.stringify({
+            previous: "",
+            memory_sections: [],
+            extractions: [],
+          }),
+          attempt: 3,
+          target: JSON.stringify(["computer-1", "codex", ""]),
+        },
+      };
+      f.documents.set("A", doc);
+      try {
+        if (mode === "activation") {
+          f.memory.read.mockImplementationOnce(async () => {
+            f.coordinator.onActivation("A");
+            return structuredClone(doc);
+          });
+          await f.coordinator.reconcile();
+        } else {
+          await f.coordinator.wake("A");
+          f.receiveInput();
+        }
+        expect(f.memory.read).toHaveBeenCalledTimes(1);
+        await f.coordinator.reconcile();
+        await f.coordinator.reconcile();
+        expect(f.memory.read).toHaveBeenCalledTimes(2);
+        expect(f.respond).not.toHaveBeenCalled();
+      } finally {
+        await f.coordinator.close();
+      }
+    },
+  );
 
   it("recovers an exhausted extract checkpoint on the same target when the native thread changed", async () => {
     const f = fixture();
