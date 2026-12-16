@@ -191,7 +191,7 @@ func AntigravitySharedHookEndpoint() (*AntigravityHookEndpoint, error) {
 		if err != nil {
 			antigravitySharedHookErr = fmt.Errorf("locate Daemon executable for Antigravity hooks: %w", err)
 		} else {
-			antigravitySharedHookEndpoint, antigravitySharedHookErr = newAntigravityHookEndpointWithMatcher(exe, antigravityHookTempBase, antigravityDefaultPreToolUseMatcher)
+			antigravitySharedHookEndpoint, antigravitySharedHookErr = newAntigravityHookEndpointWithMatcher(exe, antigravityHookTempBase, "")
 		}
 		antigravitySharedHookInit = true
 	}
@@ -241,7 +241,7 @@ func CloseAntigravitySharedHookEndpoint() error {
 }
 
 func newAntigravityHookEndpoint(daemonExecutable, baseDir string) (*AntigravityHookEndpoint, error) {
-	return newAntigravityHookEndpointWithMatcher(daemonExecutable, baseDir, antigravityDefaultPreToolUseMatcher)
+	return newAntigravityHookEndpointWithMatcher(daemonExecutable, baseDir, "")
 }
 
 func newAntigravityHookEndpointWithMatcher(daemonExecutable, baseDir, preToolUseMatcher string) (*AntigravityHookEndpoint, error) {
@@ -990,11 +990,11 @@ func antigravityHooksDocumentForMatcher(goos, daemonExecutable, endpointURL, pre
 		"PreInvocation": handler,
 		"Stop":          handler,
 	}
-	if strings.TrimSpace(preToolUseMatcher) == "*" {
+	if trimmedMatcher := strings.TrimSpace(preToolUseMatcher); trimmedMatcher != "" {
 		preToolUseCmd := antigravityHookCommandForOS(goos, daemonExecutable, endpointURL+"?event=PreToolUse")
 		group["PreToolUse"] = []any{
 			map[string]any{
-				"matcher": "*",
+				"matcher": trimmedMatcher,
 				"hooks": []any{map[string]any{
 					"type":    "command",
 					"command": preToolUseCmd,

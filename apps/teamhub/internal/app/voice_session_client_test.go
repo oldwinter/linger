@@ -43,7 +43,6 @@ func (g *blockedSpeechGateway) ActOnLocalSpeech(ctx context.Context, command roo
 }
 
 func TestMeetingSpeechPreload(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name                               string
 		purpose                            string

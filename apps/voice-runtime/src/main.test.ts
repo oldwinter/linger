@@ -38,6 +38,8 @@ describe("runWorkerMain", () => {
         argv: ["node", "main.js", "start", ...flags],
         env: {
           ...agentBaseEnv,
+          LIVEKIT_API_KEY: "test-livekit-api-key",
+          LIVEKIT_API_SECRET: "test-livekit-api-secret-0123456789",
           LIVEKIT_URL: url,
           VOICE_WARM_ONLY_WHEN_IDLE: local,
         },

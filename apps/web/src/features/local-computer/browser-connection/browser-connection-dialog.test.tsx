@@ -405,7 +405,7 @@ describe("BrowserConnectionDialog", () => {
     try {
       await vi.waitFor(() => {
         expect(
-          screen.getByText("Install Linger Extension first"),
+          screen.getByText("Install LingerX Extension first"),
         ).toBeVisible();
       });
       expect(statusGets).toBe(1);

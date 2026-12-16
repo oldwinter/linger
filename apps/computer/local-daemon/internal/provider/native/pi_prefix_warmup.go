@@ -106,7 +106,6 @@ func warmupPiPrefixCore(
 		return err
 	}
 	var mcp piMCPWiring
-	var err error
 	if len(bytes.TrimSpace(mcpConfig)) > 0 {
 		if mcp, err = piPrepareMCP(mcpConfig, profile.ManagedMCPExtension, dir); err != nil {
 			return err

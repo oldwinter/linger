@@ -68,6 +68,11 @@ func ResolveWorkspaceDir(workspace, dir string) string {
 	return resolved
 }
 
+func lexicallyWithin(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
 func inContextDir(root, target string) bool {
 	if lexicallyWithin(root, target) {
 		return true

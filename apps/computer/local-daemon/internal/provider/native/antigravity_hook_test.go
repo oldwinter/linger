@@ -252,10 +252,10 @@ func TestAntigravityRunHookPreToolUseFailsClosedAndSupportsDenyTools(t *testing.
 			_, _ = io.WriteString(w, `{"decision":"allow"}`)
 		}))
 		defer srv.Close()
-		var stdout, stderr bytes.Buffer
+		var stdout bytes.Buffer
 		code := AntigravityRunHook(
 			strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1","toolCall":{"name":"run_command"}}`),
-			&stdout, &stderr, srv.URL+"?event=PreToolUse",
+			&stdout, srv.URL+"?event=PreToolUse", nil,
 		)
 		assertDenied(t, "HTTP 500 PreToolUse", code, stdout.String())
 	})
@@ -278,10 +278,10 @@ func TestAntigravityRunHookPreToolUseFailsClosedAndSupportsDenyTools(t *testing.
 			srv.Close()
 		}()
 
-		var stdout, stderr bytes.Buffer
+		var stdout bytes.Buffer
 		code := AntigravityRunHook(
 			strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1","toolCall":{"name":"run_command"}}`),
-			&stdout, &stderr, srv.URL+"?event=PreToolUse",
+			&stdout, srv.URL+"?event=PreToolUse", nil,
 		)
 		assertDenied(t, "timeout PreToolUse", code, stdout.String())
 	})
@@ -1430,7 +1430,7 @@ func TestAntigravityFileMatcherFailures(t *testing.T) {
 		{"write_file", "{", "deny"},
 		{"edit_file", `{"toolCall":{"toolName":"edit_file"}}`, "deny"},
 		{"edit_file", `{"toolCall":{"name":"edit_file","args":{"unknown":"value"}}}`, "deny"},
-		{"run_command", "{", "allow"},
+		{"run_command", "{", "deny"},
 	} {
 		var out bytes.Buffer
 		AntigravityRunHook(strings.NewReader(tc.input), &out, url+tc.tool, nil)
@@ -1438,7 +1438,7 @@ func TestAntigravityFileMatcherFailures(t *testing.T) {
 			t.Errorf("%s %s => %q", tc.tool, tc.input, out.String())
 		}
 	}
-	for tool, want := range map[string]string{"write_file": "deny", "run_command": "allow", "": "allow"} {
+	for tool, want := range map[string]string{"write_file": "deny", "run_command": "deny", "": "deny"} {
 		var out bytes.Buffer
 		endpoint := url + tool
 		if tool == "" {

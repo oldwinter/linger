@@ -88,7 +88,7 @@ func TestPiDraftRoomReplyOnlyRetriesEmptyOnce(t *testing.T) {
 			}
 			got, silent := turn.draftRoomReply(t.Context(), "public question", func(scratch, extension string) (Outcome, error) {
 				var config struct{ Messages []map[string]string }
-				data, err := os.ReadFile(filepath.Join(scratch, "schema.json"))
+				data, err := os.ReadFile(filepath.Join(scratch, "structured.json"))
 				if err != nil || json.Unmarshal(data, &config) != nil || len(config.Messages) != 2 ||
 					config.Messages[0]["role"] != "system" || config.Messages[1]["role"] != "user" ||
 					config.Messages[1]["content"] != "public question" || filepath.Dir(extension) != scratch {

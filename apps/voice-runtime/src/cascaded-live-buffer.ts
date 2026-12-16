@@ -1,4 +1,4 @@
-import type { ConsumeTurnTtsParams } from "./cascaded-live-tts.js";
+import type { ConsumeTurnTtsParams } from "./cascaded-live-tts-types.js";
 import { MAX_STREAM_START_MS } from "./cascaded-live-pcm.js";
 import type { EmittedSpeechClause } from "./incremental-tts-chunker.js";
 import {

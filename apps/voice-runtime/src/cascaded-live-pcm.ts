@@ -1,7 +1,7 @@
 import type {
   ConsumeTurnTtsParams,
   TtsTurnPlaybackState,
-} from "./cascaded-live-tts.js";
+} from "./cascaded-live-tts-types.js";
 import {
   applyBoundaryCrossfade,
   type EmittedSpeechClause,

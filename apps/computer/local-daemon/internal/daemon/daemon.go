@@ -1225,7 +1225,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 		if active.reason == "" {
 			active.reason = reason
 		}
-		active.cancel()
+		active.cancel(nil)
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()

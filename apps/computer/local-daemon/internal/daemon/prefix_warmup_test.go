@@ -335,7 +335,7 @@ func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
 		},
 		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _, instructionsFile, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
 			raw, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				return err
