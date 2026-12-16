@@ -45,6 +45,7 @@ import {
 import {
   clearUnreconciledPendingStart,
   createUnreconciledPendingStartMarker,
+  markConsumerMountPendingTurn,
   recordUnreconciledStartError,
   triggerSyncReconcileIfNeeded,
   type RemountReconcileOps,
@@ -151,6 +152,8 @@ function getOrCreateRecord(scopeKey: string): InternalScopeRecord {
       cancelledStartAttemptIds: new Set<number>(),
       consecutivePollErrors: 0,
       consumedTerminalJobIds: new Set<string>(),
+      consumerMountSettledTurn: false,
+      consumerMountTurnSeq: 0,
       dialogConsumers: 0,
       hostConsumers: 0,
       inFlightOverview: null,
@@ -731,7 +734,8 @@ function cleanupWhenAllConsumersUnmounted(rec: InternalScopeRecord): void {
   if (hasActiveConsumers(rec)) return;
   invalidateActivePoll(rec);
   clearNoticeTimer(rec);
-  detachSyncOnConsumerUnmount(rec);
+  detachSyncOnConsumerUnmount(rec, hasActiveConsumers);
+  rec.consumerMountSettledTurn = false;
   rec.pollingStopped = true;
 
   // Invariant (F6 + P2-5): order-independent cleanup once all mounted
@@ -798,10 +802,12 @@ export function retainCrewDiagnosisScopeHost(
   runtime?: CrewScopeRuntimeBinding,
 ): void {
   const rec = getOrCreateRecord(scopeKey);
+  const wasUnmounted = !hasActiveConsumers(rec);
   bindScopeRuntime(rec, runtime);
   rec.hostConsumers += 1;
   rec.mountEpoch += 1;
   rec.pollingStopped = false;
+  if (wasUnmounted) markConsumerMountPendingTurn(rec, remountOps);
   ensureRunningPollScheduled(rec);
   triggerSyncReconcileIfNeeded(rec, remountOps);
 }
@@ -820,10 +826,12 @@ export function setCrewDialogOpen(
 ): void {
   const rec = getOrCreateRecord(scopeKey);
   if (open) {
+    const wasUnmounted = !hasActiveConsumers(rec);
     bindScopeRuntime(rec, runtime);
     rec.dialogConsumers += 1;
     rec.mountEpoch += 1;
     rec.pollingStopped = false;
+    if (wasUnmounted) markConsumerMountPendingTurn(rec, remountOps);
     clearNoticeTimer(rec);
     const nextPhase = rec.state.phase === "ready" ? "idle" : rec.state.phase;
     if (

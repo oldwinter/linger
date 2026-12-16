@@ -674,6 +674,26 @@ async function reconcilePendingCompletedSyncJob(
   }
 }
 
+export function markConsumerMountPendingTurn(
+  rec: RemountScopeRecord,
+  ops: RemountReconcileOps,
+): void {
+  rec.consumerMountTurnSeq += 1;
+  const mySeq = rec.consumerMountTurnSeq;
+  rec.consumerMountSettledTurn = false;
+  queueMicrotask(() => {
+    if (
+      ops.getRecord(rec.state.scopeKey) !== rec ||
+      rec.consumerMountTurnSeq !== mySeq ||
+      !ops.hasActiveConsumers(rec)
+    ) {
+      return;
+    }
+    rec.consumerMountSettledTurn = true;
+    triggerSyncReconcileIfNeeded(rec, ops);
+  });
+}
+
 export function triggerSyncReconcileIfNeeded(
   rec: RemountScopeRecord,
   ops: RemountReconcileOps,
@@ -769,6 +789,12 @@ export function triggerSyncReconcileIfNeeded(
       return;
     }
     if (!pendingCompleted.remountRecoveryEligible) {
+      return;
+    }
+    // Wait one microtask on a fresh 0->1 consumer mount so React StrictMode
+    // mount-effect replay (`retain -> release -> retain`) neither aborts a
+    // freshly launched recovery GET nor consumes eligibility early.
+    if (!rec.consumerMountSettledTurn) {
       return;
     }
     // Consume post-failure remount recovery eligibility once per genuine

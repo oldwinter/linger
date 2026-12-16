@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { useState } from "react";
+import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -33,7 +33,7 @@ import {
   type CrewOverview,
   type CrewSuggestion,
 } from "./crew-model";
-import { crewOverviewQueryKey } from "./crew-queries";
+import { crewOverviewQueryKey, crewOverviewQueryOptions } from "./crew-queries";
 import CrewShellHost from "./crew-shell-host";
 import type {
   CrewApiAdapter,
@@ -205,29 +205,38 @@ function renderWithRealQueryClient(
   ui: React.ReactNode,
   existingQueryClient?: QueryClient,
   accountId = "acct-1",
+  options?: { readonly strictMode?: boolean },
 ) {
   const queryClient =
     existingQueryClient ??
     new QueryClient({
       defaultOptions: { queries: { gcTime: Infinity, retry: false } },
     });
-  const utils = render(
+  const providers = (
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={makeRuntimeStub(accountId)}>
         {ui}
       </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const tree = options?.strictMode ? (
+    <StrictMode>{providers}</StrictMode>
+  ) : (
+    providers
+  );
+  const utils = render(tree);
   return { ...utils, queryClient };
 }
 
 function ToggleShellHarness({
   adapter,
   initialMounted = true,
+  mode = "background",
   testId,
 }: {
   readonly adapter: CrewApiAdapter;
   readonly initialMounted?: boolean;
+  readonly mode?: "background" | "workspace";
   readonly testId: string;
 }) {
   const [mounted, setMounted] = useState(initialMounted);
@@ -241,13 +250,26 @@ function ToggleShellHarness({
         Toggle
       </button>
       {mounted ? (
-        <CrewShellHost
-          accountId="acct-1"
-          adapter={adapter}
-          mode="background"
-          onOpenOrganizer={() => undefined}
-          tenantId="tenant-1"
-        />
+        mode === "workspace" ? (
+          <CrewShellHost
+            accountId="acct-1"
+            adapter={adapter}
+            intent={null}
+            mode="workspace"
+            onClose={() => undefined}
+            onOpenOrganizer={() => undefined}
+            rooms={[]}
+            tenantId="tenant-1"
+          />
+        ) : (
+          <CrewShellHost
+            accountId="acct-1"
+            adapter={adapter}
+            mode="background"
+            onOpenOrganizer={() => undefined}
+            tenantId="tenant-1"
+          />
+        )
       ) : null}
     </>
   );
@@ -911,5 +933,440 @@ describe("PR #1392 R9 mid-GET #3 remount budget & post-failure recovery invarian
     expect(getCrewDiagnosisActiveTimerCountForTests(scopeKey)).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
     viewC.unmount();
+  });
+
+  it("R10-1 [P2 StrictMode]: prefetched workspace CrewShellHost mid-GET #3 toggle off/on + GET #3 partial resolve stays strictly at 3 sync GETs (0/1/3s) with 0 timers", async () => {
+    vi.useFakeTimers();
+    const scopeKey = crewScopeKey("acct-1", "tenant-1");
+    const s1 = makeSuggestion("csug_r10_1_s1");
+    const j1Completed = makeJob("cjob_r10_1_j1", {
+      stage: "saving_suggestion",
+      started_at: "2026-12-16T14:00:00Z",
+      status: "completed",
+      suggestion_id: s1.id,
+      template_ids: ["expert_panel"],
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T14:00:03Z",
+    });
+    const partialOverview = makeOverview({
+      active_suggestion: undefined,
+      crew_state_version: 4,
+      diagnosis_job: j1Completed,
+    });
+
+    const t0 = Date.parse("2026-12-16T14:00:00.000Z");
+    vi.setSystemTime(t0);
+    const get3Deferred = createDeferred<CrewOverview>();
+    let initialPrefetched = false;
+    const syncOffsets: number[] = [];
+    const adapter = makeAdapter({
+      getOverview: vi.fn(() => {
+        if (!initialPrefetched) {
+          initialPrefetched = true;
+          return Promise.resolve(makeOverview());
+        }
+        syncOffsets.push(Date.now() - t0);
+        if (syncOffsets.length <= 2) {
+          return Promise.resolve(partialOverview);
+        }
+        if (syncOffsets.length === 3) {
+          return get3Deferred.promise;
+        }
+        return Promise.resolve(partialOverview);
+      }),
+      startDiagnosis: vi.fn(
+        async (): Promise<CrewStartDiagnosisResult> => ({
+          kind: "accepted",
+          response: { crew_state_version: 4, diagnosis_job: j1Completed },
+        }),
+      ),
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: Infinity, retry: false } },
+    });
+    await queryClient.prefetchQuery(
+      crewOverviewQueryOptions(adapter, "tenant-1", "acct-1"),
+    );
+    expect(initialPrefetched).toBe(true);
+
+    const view = renderWithRealQueryClient(
+      <ToggleShellHarness
+        adapter={adapter}
+        mode="workspace"
+        testId="toggle-r10-1"
+      />,
+      queryClient,
+      "acct-1",
+      { strictMode: true },
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    await act(async () => {
+      await startCrewDiagnosis({
+        accountId: "acct-1",
+        adapter,
+        queryClient,
+        templateLens: "expert_panel",
+        tenantId: "tenant-1",
+      });
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS);
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS * 2);
+    });
+
+    expect(syncOffsets).toEqual([0, 1000, 3000]);
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("running");
+
+    // Toggle workspace CrewShellHost off/on during GET #3 under <StrictMode>.
+    fireEvent.click(screen.getByTestId("toggle-r10-1"));
+    fireEvent.click(screen.getByTestId("toggle-r10-1"));
+
+    await act(async () => {
+      get3Deferred.resolve(partialOverview);
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+
+    expect(syncOffsets).toEqual([0, 1000, 3000]);
+    expect(syncOffsets).toHaveLength(MAX_SYNC_ATTEMPTS);
+    const snap = getCrewDiagnosisSnapshot(scopeKey);
+    expect(snap.phase).toBe("failed");
+    expect(snap.error?.code).toBe("CREW_OVERVIEW_SYNC_MISMATCH");
+    expect(getCrewDiagnosisActiveTimerCountForTests(scopeKey)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    view.unmount();
+  });
+
+  it("R10-2 [P2 StrictMode]: prefetched workspace CrewShellHost mid-GET #3 toggle off/on + GET #3 reject stays strictly at 3 sync GETs (0/1/3s) with 0 timers", async () => {
+    vi.useFakeTimers();
+    const scopeKey = crewScopeKey("acct-1", "tenant-1");
+    const s1 = makeSuggestion("csug_r10_2_s1");
+    const j1Completed = makeJob("cjob_r10_2_j1", {
+      stage: "saving_suggestion",
+      started_at: "2026-12-16T14:10:00Z",
+      status: "completed",
+      suggestion_id: s1.id,
+      template_ids: ["expert_panel"],
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T14:10:03Z",
+    });
+    const partialOverview = makeOverview({
+      active_suggestion: undefined,
+      crew_state_version: 4,
+      diagnosis_job: j1Completed,
+    });
+
+    const t0 = Date.parse("2026-12-16T14:10:00.000Z");
+    vi.setSystemTime(t0);
+    const get3Deferred = createDeferred<CrewOverview>();
+    let initialPrefetched = false;
+    const syncOffsets: number[] = [];
+    const adapter = makeAdapter({
+      getOverview: vi.fn(() => {
+        if (!initialPrefetched) {
+          initialPrefetched = true;
+          return Promise.resolve(makeOverview());
+        }
+        syncOffsets.push(Date.now() - t0);
+        if (syncOffsets.length <= 2) {
+          return Promise.resolve(partialOverview);
+        }
+        if (syncOffsets.length === 3) {
+          return get3Deferred.promise;
+        }
+        return Promise.resolve(partialOverview);
+      }),
+      startDiagnosis: vi.fn(
+        async (): Promise<CrewStartDiagnosisResult> => ({
+          kind: "accepted",
+          response: { crew_state_version: 4, diagnosis_job: j1Completed },
+        }),
+      ),
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: Infinity, retry: false } },
+    });
+    await queryClient.prefetchQuery(
+      crewOverviewQueryOptions(adapter, "tenant-1", "acct-1"),
+    );
+    expect(initialPrefetched).toBe(true);
+
+    const view = renderWithRealQueryClient(
+      <ToggleShellHarness
+        adapter={adapter}
+        mode="workspace"
+        testId="toggle-r10-2"
+      />,
+      queryClient,
+      "acct-1",
+      { strictMode: true },
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    await act(async () => {
+      await startCrewDiagnosis({
+        accountId: "acct-1",
+        adapter,
+        queryClient,
+        templateLens: "expert_panel",
+        tenantId: "tenant-1",
+      });
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS);
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS * 2);
+    });
+
+    expect(syncOffsets).toEqual([0, 1000, 3000]);
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("running");
+
+    fireEvent.click(screen.getByTestId("toggle-r10-2"));
+    fireEvent.click(screen.getByTestId("toggle-r10-2"));
+
+    await act(async () => {
+      get3Deferred.reject(new TeamHubTransportError("GET #3 rejected"));
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+
+    expect(syncOffsets).toEqual([0, 1000, 3000]);
+    expect(syncOffsets).toHaveLength(MAX_SYNC_ATTEMPTS);
+    const snap = getCrewDiagnosisSnapshot(scopeKey);
+    expect(snap.phase).toBe("failed");
+    expect(snap.error?.code).toBe("CREW_OVERVIEW_SYNC_MISMATCH");
+    expect(getCrewDiagnosisActiveTimerCountForTests(scopeKey)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    view.unmount();
+  });
+
+  it("R10-3 [StrictMode]: genuine post-failure unmount -> backoff -> remount recovers cleanly to ready with completedSeq === 1 and 0 store timers", async () => {
+    vi.useFakeTimers();
+    const scopeKey = crewScopeKey("acct-1", "tenant-1");
+    const overviewKey = crewOverviewQueryKey("tenant-1", "acct-1");
+    const s1 = makeSuggestion("csug_r10_3_s1", {
+      headline: "StrictMode Genuine Post-Failure Recovery",
+    });
+    const j1Completed = makeJob("cjob_r10_3_j1", {
+      stage: "saving_suggestion",
+      started_at: "2026-12-16T14:20:00Z",
+      status: "completed",
+      suggestion_id: s1.id,
+      template_ids: ["expert_panel"],
+      template_lens: "expert_panel",
+      updated_at: "2026-12-16T14:20:03Z",
+    });
+    const partialOverview = makeOverview({
+      active_suggestion: undefined,
+      crew_state_version: 4,
+      diagnosis_job: j1Completed,
+    });
+    const fullOverview = makeOverview({
+      active_suggestion: s1,
+      crew_state_version: 5,
+      diagnosis_job: j1Completed,
+    });
+
+    const t0 = Date.parse("2026-12-16T14:20:00.000Z");
+    vi.setSystemTime(t0);
+    const get3Deferred = createDeferred<CrewOverview>();
+    let initialPrefetched = false;
+    const syncOffsets: number[] = [];
+    const adapter = makeAdapter({
+      getOverview: vi.fn(() => {
+        if (!initialPrefetched) {
+          initialPrefetched = true;
+          return Promise.resolve(makeOverview());
+        }
+        syncOffsets.push(Date.now() - t0);
+        if (syncOffsets.length <= 2) {
+          return Promise.resolve(partialOverview);
+        }
+        if (syncOffsets.length === 3) {
+          return get3Deferred.promise;
+        }
+        return Promise.resolve(fullOverview);
+      }),
+      startDiagnosis: vi.fn(
+        async (): Promise<CrewStartDiagnosisResult> => ({
+          kind: "accepted",
+          response: { crew_state_version: 4, diagnosis_job: j1Completed },
+        }),
+      ),
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: Infinity, retry: false } },
+    });
+    await queryClient.prefetchQuery(
+      crewOverviewQueryOptions(adapter, "tenant-1", "acct-1"),
+    );
+
+    const renderShell = (mounted: boolean) => (
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={makeRuntimeStub("acct-1")}>
+            {mounted ? (
+              <CrewShellHost
+                accountId="acct-1"
+                adapter={adapter}
+                intent={null}
+                mode="workspace"
+                onClose={() => undefined}
+                onOpenOrganizer={() => undefined}
+                rooms={[]}
+                tenantId="tenant-1"
+              />
+            ) : null}
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>
+    );
+
+    const view = render(renderShell(true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    await act(async () => {
+      await startCrewDiagnosis({
+        accountId: "acct-1",
+        adapter,
+        queryClient,
+        templateLens: "expert_panel",
+        tenantId: "tenant-1",
+      });
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS);
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS * 2);
+    });
+    expect(syncOffsets).toEqual([0, 1000, 3000]);
+
+    // Mid-GET #3 off/on under StrictMode settles cleanly to failed at 3 sync GETs.
+    view.rerender(renderShell(false));
+    view.rerender(renderShell(true));
+    await act(async () => {
+      get3Deferred.resolve(partialOverview);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(syncOffsets).toEqual([0, 1000, 3000]);
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("failed");
+    expect(getCrewDiagnosisActiveTimerCountForTests(scopeKey)).toBe(0);
+
+    // Genuine post-failure unmount -> advance past wall-clock backoff -> remount.
+    view.rerender(renderShell(false));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS * 3 + 50);
+    });
+    view.rerender(renderShell(true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(syncOffsets).toEqual([0, 1000, 3000, 6050]);
+    const readySnap = getCrewDiagnosisSnapshot(scopeKey);
+    expect(readySnap.phase).toBe("ready");
+    expect(readySnap.completedSeq).toBe(1);
+    expect(readySnap.completedSuggestionId).toBe(s1.id);
+    expect(readySnap.error).toBeNull();
+    expect(
+      queryClient.getQueryData<CrewOverview>(overviewKey)?.active_suggestion
+        ?.id,
+    ).toBe(s1.id);
+    expect(getCrewDiagnosisActiveTimerCountForTests(scopeKey)).toBe(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25_000);
+    });
+    expect(syncOffsets).toHaveLength(MAX_SYNC_ATTEMPTS + 1);
+    expect(getCrewDiagnosisActiveTimerCountForTests(scopeKey)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    view.unmount();
+
+    // Subcase B: Mid-GET #6 toggle off/on during Round 2 post-failure recovery
+    // under <StrictMode> stays strictly capped at 6 sync GETs (never 9).
+    resetCrewDiagnosisStoreForTests();
+    setCrewDiagnosisPollIntervalForTests(20);
+    const t0B = Date.parse("2026-12-16T14:30:00.000Z");
+    vi.setSystemTime(t0B);
+    const get6DeferredB = createDeferred<CrewOverview>();
+    let initialPrefetchedB = false;
+    let syncGetsB = 0;
+    const adapterB = makeAdapter({
+      getOverview: vi.fn(() => {
+        if (!initialPrefetchedB) {
+          initialPrefetchedB = true;
+          return Promise.resolve(makeOverview());
+        }
+        syncGetsB += 1;
+        if (syncGetsB === 6) {
+          return get6DeferredB.promise;
+        }
+        return Promise.resolve(partialOverview);
+      }),
+      startDiagnosis: vi.fn(
+        async (): Promise<CrewStartDiagnosisResult> => ({
+          kind: "accepted",
+          response: { crew_state_version: 4, diagnosis_job: j1Completed },
+        }),
+      ),
+    });
+
+    const qcB = new QueryClient({
+      defaultOptions: { queries: { gcTime: Infinity, retry: false } },
+    });
+    await qcB.prefetchQuery(
+      crewOverviewQueryOptions(adapterB, "tenant-1", "acct-1"),
+    );
+
+    const viewB = renderWithRealQueryClient(
+      <ToggleShellHarness
+        adapter={adapterB}
+        mode="workspace"
+        testId="toggle-r10-3b"
+      />,
+      qcB,
+      "acct-1",
+      { strictMode: true },
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    await act(async () => {
+      await startCrewDiagnosis({
+        accountId: "acct-1",
+        adapter: adapterB,
+        queryClient: qcB,
+        templateLens: "expert_panel",
+        tenantId: "tenant-1",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(syncGetsB).toBe(3);
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("failed");
+
+    // Genuine post-failure unmount -> remount launches Round 2 (GET #4, #5, #6 pending).
+    fireEvent.click(screen.getByTestId("toggle-r10-3b"));
+    fireEvent.click(screen.getByTestId("toggle-r10-3b"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS);
+      await vi.advanceTimersByTimeAsync(SYNC_BACKOFF_BASE_MS * 2);
+    });
+    expect(syncGetsB).toBe(6);
+
+    // Mid-GET #6 toggle off/on under <StrictMode> MUST NOT launch Round 3!
+    fireEvent.click(screen.getByTestId("toggle-r10-3b"));
+    fireEvent.click(screen.getByTestId("toggle-r10-3b"));
+    await act(async () => {
+      get6DeferredB.resolve(partialOverview);
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+
+    expect(syncGetsB).toBe(6);
+    expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("failed");
+    expect(getCrewDiagnosisActiveTimerCountForTests(scopeKey)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    viewB.unmount();
   });
 });

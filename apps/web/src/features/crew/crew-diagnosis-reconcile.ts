@@ -78,6 +78,8 @@ export interface PendingStartState {
 }
 
 export interface PendingCompletedSyncJob {
+  failureSettledTurn: boolean;
+  failureTurnSeq: number;
   job: CrewDiagnosisJob;
   readonly jobId: string;
   mountedAttemptInCurrentRound: boolean;
@@ -107,6 +109,8 @@ export interface ReconcileScopeRecord extends DiagnosisFreshnessContext {
   runToken: number;
   latestStartAttemptId: number;
   mountEpoch: number;
+  consumerMountSettledTurn: boolean;
+  consumerMountTurnSeq: number;
   missingJobPolls: number;
   pollingStopped: boolean;
   pendingStart: PendingStartState | null;
@@ -360,6 +364,8 @@ export function recordPendingCompletedSyncJob(
     return;
   }
   rec.pendingCompletedSyncJob = {
+    failureSettledTurn: false,
+    failureTurnSeq: 0,
     job,
     jobId: job.job_id,
     mountedAttemptInCurrentRound: Boolean(options?.mountedAttempt),
@@ -370,10 +376,13 @@ export function recordPendingCompletedSyncJob(
 
 /**
  * Transitions an exhausted `pendingCompletedSyncJob` to `failed` while strictly
- * guarding `remountRecoveryEligible` (R9):
+ * guarding `remountRecoveryEligible` (R9 + R10):
  *  - Marks eligible ONLY when the completed sync cycle ran and exhausted
  *    completely while unmounted (no mounted attempt in this round, no active
  *    consumers at settlement, and not exhausted by a remount/hydrate check).
+ *  - Marks `failureSettledTurn = false` for the current synchronous turn so
+ *    development `<StrictMode>` mount-effect replay (`retain -> sync failed ->
+ *    release -> retain`) cannot treat synchronous cleanup as a genuine unmount.
  *  - Detaches sync request sequence & timer BEFORE `settleToFailed` emits.
  */
 export function settlePendingCompletedSyncFailure(
@@ -389,6 +398,18 @@ export function settlePendingCompletedSyncFailure(
       options?.allowUnmountedExhaustion !== false &&
       !pending.mountedAttemptInCurrentRound &&
       !ops.hasActiveConsumers(rec);
+    pending.failureTurnSeq += 1;
+    const failureSeq = pending.failureTurnSeq;
+    pending.failureSettledTurn = false;
+    queueMicrotask(() => {
+      if (
+        rec.pendingCompletedSyncJob === pending &&
+        pending.failureTurnSeq === failureSeq &&
+        rec.state.phase === "failed"
+      ) {
+        pending.failureSettledTurn = true;
+      }
+    });
   }
   clearSyncState(rec, { resetBackoff: false });
   ops.settleToFailed(rec, job, error);
@@ -397,21 +418,50 @@ export function settlePendingCompletedSyncFailure(
 /**
  * Detaches active sync flight/timer on full consumer unmount while preserving
  * `syncNextAllowedAt`, `syncAttemptsUsed`, `syncTargetKey`, and
- * `lastChargedSyncFlightId` across remounts (R7 I2 + R8 P2-1 + R9). Only marks
- * a `pendingCompletedSyncJob` eligible for a fresh post-failure recovery cycle
- * when the scope was ALREADY settled in sync-`failed` before unmount.
+ * `lastChargedSyncFlightId` across remounts (R7 I2 + R8 P2-1 + R9 + R10).
+ * Only marks a `pendingCompletedSyncJob` eligible for a fresh post-failure
+ * recovery cycle on a genuine release — deferring the grant across the current
+ * synchronous turn whenever the scope just mounted or just entered `failed` so
+ * React `<StrictMode>` effect replay (`retain -> release -> retain`) never
+ * regrants recovery.
  */
-export function detachSyncOnConsumerUnmount(rec: ReconcileScopeRecord): void {
+export function detachSyncOnConsumerUnmount(
+  rec: ReconcileScopeRecord,
+  hasActiveConsumers: (target: ReconcileScopeRecord) => boolean,
+): void {
+  const pending = rec.pendingCompletedSyncJob;
   const wasSettledFailedCompletedSync =
     rec.state.phase === "failed" &&
-    rec.pendingCompletedSyncJob !== null &&
+    pending !== null &&
     rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS &&
     rec.activeSyncRequestSeq === null &&
     rec.syncTimer === null;
   clearSyncState(rec, { resetBackoff: false });
-  if (wasSettledFailedCompletedSync && rec.pendingCompletedSyncJob) {
-    rec.pendingCompletedSyncJob.remountRecoveryEligible = true;
+  if (!wasSettledFailedCompletedSync || !pending) {
+    return;
   }
+  if (pending.failureSettledTurn && rec.consumerMountSettledTurn) {
+    pending.remountRecoveryEligible = true;
+    return;
+  }
+  const expectedRunToken = rec.runToken;
+  const expectedMountEpoch = rec.mountEpoch;
+  const expectedFailureTurnSeq = pending.failureTurnSeq;
+  queueMicrotask(() => {
+    if (
+      rec.runToken === expectedRunToken &&
+      rec.mountEpoch === expectedMountEpoch &&
+      rec.pendingCompletedSyncJob === pending &&
+      pending.failureTurnSeq === expectedFailureTurnSeq &&
+      rec.state.phase === "failed" &&
+      !hasActiveConsumers(rec) &&
+      rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS &&
+      rec.activeSyncRequestSeq === null &&
+      rec.syncTimer === null
+    ) {
+      pending.remountRecoveryEligible = true;
+    }
+  });
 }
 
 export function clearPendingCompletedSyncJob(
