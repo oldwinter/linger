@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -844,6 +845,56 @@ func filterRoutinesByRoom(items []api.Routine, roomID string) []api.Routine {
 	return out
 }
 
+// Match TeamHub RRuleSchedule.validSpan without interpreting calendar filters
+// or evaluating the server's start time and remaining fire count.
+func validRoutineRRuleSpan(raw string) bool {
+	if len(raw) >= 6 && strings.EqualFold(raw[:6], "RRULE:") {
+		raw = strings.TrimSpace(raw[6:])
+	}
+	if len(raw) > 512 {
+		return false
+	}
+	var periods, interval, count int
+	for field := range strings.SplitSeq(strings.ToUpper(raw), ";") {
+		key, value, _ := strings.Cut(field, "=")
+		switch key {
+		case "FREQ":
+			if periods != 0 {
+				return false
+			}
+			switch value {
+			case "HOURLY":
+				periods = 2_562_047
+			case "DAILY":
+				periods = 106_751
+			case "WEEKLY":
+				periods = 15_250
+			case "MONTHLY":
+				periods = 3_504
+			default:
+				return false
+			}
+		case "INTERVAL", "COUNT":
+			n, err := strconv.ParseUint(value, 10, 32)
+			if err != nil || n == 0 || n > 100_000 {
+				return false
+			}
+			if key == "INTERVAL" {
+				if interval != 0 || n > 1000 {
+					return false
+				}
+				interval = int(n)
+			} else {
+				if count != 0 {
+					return false
+				}
+				count = int(n)
+			}
+		}
+	}
+	return periods != 0 && count <= periods/max(1, interval)
+}
+
 func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error) {
 	cad.Kind = strings.ToLower(strings.TrimSpace(cad.Kind))
 	if cad.Kind == "" {
@@ -856,6 +907,9 @@ func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error)
 	cad.RRule = trimOptionalStringPtr(cad.RRule)
 	if cad.Kind == "rrule" && cad.RRule == nil {
 		return api.RoutineCadence{}, errors.New("corebridge: cadence.rrule is required when kind=rrule")
+	}
+	if cad.Kind == "rrule" && !validRoutineRRuleSpan(*cad.RRule) {
+		return api.RoutineCadence{}, errors.New("corebridge: invalid cadence.rrule frequency, interval or count span")
 	}
 	cad.WaitEventSource = trimLowerOptionalStringPtr(cad.WaitEventSource)
 	cad.WaitEventKey = trimOptionalStringPtr(cad.WaitEventKey)

@@ -16,6 +16,37 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
+func TestNormalizeRoutineCadenceRRuleSpan(t *testing.T) {
+	check := func(raw string, valid bool) {
+		t.Helper()
+		got, err := normalizeRoutineCadence(api.RoutineCadence{Kind: "rrule", RRule: &raw})
+		if (err == nil) != valid || (valid && (got.RRule == nil || *got.RRule != raw)) {
+			t.Errorf("normalizeRoutineCadence(%q) = %+v, %v, want valid=%v", raw, got, err, valid)
+		}
+	}
+	for _, tc := range []struct {
+		freq                string
+		interval, lastCount int
+	}{
+		{"HOURLY", 1000, 2562},
+		{"DAILY", 2, 53375},
+		{"WEEKLY", 2, 7625},
+		{"MONTHLY", 1, 3504},
+	} {
+		rule := fmt.Sprintf("FREQ=%s;INTERVAL=%d", tc.freq, tc.interval)
+		check(rule, true)
+		check(fmt.Sprintf("%s;COUNT=%d", rule, tc.lastCount), true)
+		check(fmt.Sprintf("COUNT=%d;%s", tc.lastCount+1, rule), false)
+		check("FREQ="+tc.freq+";INTERVAL=1000;COUNT=100000", false)
+	}
+	check("rrule:freq=monthly;count=3505", false)
+	check("RRULE: freq=monthly;count=3504;byday=MO", true)
+	check("FREQ=HOURLY;INTERVAL=0;COUNT=1", false)
+	check("FREQ=DAILY;COUNT=100001", false)
+	check("FREQ=DAILY;COUNT=9999999999999999999999", false)
+	check("FREQ=MONTHLY;COUNT=3505;COUNT=1", false)
+}
+
 func TestWorkRoutineSnapshot(t *testing.T) {
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {

@@ -1032,6 +1032,23 @@ class WorkRoutineP2Tests {
     }
 
     @Test
+    fun `RRULE count span matches TeamHub for every frequency`() {
+        for ((freq, interval, lastCount) in listOf(
+            Triple("HOURLY", 1000, 2562),
+            Triple("DAILY", 2, 53375),
+            Triple("WEEKLY", 2, 7625),
+            Triple("MONTHLY", 1, 3504),
+        )) {
+            val rule = "FREQ=$freq;INTERVAL=$interval"
+            assertNull(RoutineRRuleCodec.validate(rule))
+            assertNull(RoutineRRuleCodec.validate("$rule;COUNT=$lastCount"))
+            assertEquals(RoutineRRuleError.INVALID, RoutineRRuleCodec.validate("COUNT=${lastCount + 1};$rule"))
+            assertEquals(RoutineRRuleError.INVALID, RoutineRRuleCodec.validate("FREQ=$freq;INTERVAL=1000;COUNT=100000"))
+        }
+        assertEquals(RoutineRRuleError.INVALID, RoutineRRuleCodec.validate("rrule:freq=monthly;count=3505"))
+    }
+
+    @Test
     fun `F05 bounded COUNT and UNTIL RRULEs defer to TeamHub while unbounded violations are still caught`() {
         // Bounded valid schedules deferred to TeamHub (anchor/remaining count/UNTIL horizon are server-authoritative).
         assertNull(RoutineRRuleCodec.validate("FREQ=DAILY;BYHOUR=9;BYMINUTE=0,5;COUNT=2"))
