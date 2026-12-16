@@ -40,8 +40,8 @@ func (c *vaultCommand) Run(ctx context.Context, rt *Runtime, args []string) int 
 		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
 		return 0
 	}
-	sub := strings.ToLower(strings.TrimSpace(args[0]))
-	rest := args[1:]
+	name, rest := splitCommand(args)
+	sub := strings.ToLower(strings.TrimSpace(name))
 	switch sub {
 	case "list":
 		return c.runList(ctx, rt, rest)
@@ -56,7 +56,7 @@ func (c *vaultCommand) Run(ctx context.Context, rt *Runtime, args []string) int 
 	case "unmount":
 		return c.runUnmount(ctx, rt, rest)
 	default:
-		return failCLI(rt, false, "INVALID_ARGS", fmt.Sprintf("unknown vault subcommand %q", sub))
+		return failCLI(rt, hasJSONFlag(rest), "INVALID_ARGS", fmt.Sprintf("unknown vault subcommand %q", sub))
 	}
 }
 
@@ -106,11 +106,9 @@ func (c *vaultCommand) resolveVaultID(ctx context.Context, rt *Runtime, ref stri
 }
 
 func (c *vaultCommand) runList(ctx context.Context, rt *Runtime, args []string) int {
-	var asJSON bool
+	asJSON := hasJSONFlag(args)
 	for _, arg := range args {
-		if arg == "--json" {
-			asJSON = true
-		} else {
+		if arg != "--json" {
 			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
 		}
 	}
@@ -138,14 +136,13 @@ func (c *vaultCommand) runList(ctx context.Context, rt *Runtime, args []string) 
 }
 
 func (c *vaultCommand) runStatus(ctx context.Context, rt *Runtime, args []string) int {
-	var (
-		asJSON bool
-		ref    string
-	)
+	asJSON := hasJSONFlag(args)
+	var ref string
 	for _, arg := range args {
 		if arg == "--json" {
-			asJSON = true
-		} else if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
 			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
 		} else if ref == "" {
 			ref = arg
@@ -194,14 +191,13 @@ func (c *vaultCommand) runStatus(ctx context.Context, rt *Runtime, args []string
 }
 
 func (c *vaultCommand) runReindex(ctx context.Context, rt *Runtime, args []string) int {
-	var (
-		asJSON bool
-		ref    string
-	)
+	asJSON := hasJSONFlag(args)
+	var ref string
 	for _, arg := range args {
 		if arg == "--json" {
-			asJSON = true
-		} else if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
 			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
 		} else if ref == "" {
 			ref = arg
@@ -242,7 +238,7 @@ func (c *vaultCommand) runReindex(ctx context.Context, rt *Runtime, args []strin
 
 func (c *vaultCommand) runSearch(ctx context.Context, rt *Runtime, args []string) int {
 	var (
-		asJSON   bool
+		asJSON   = hasJSONFlag(args, "--vault", "--tag", "--limit")
 		vaultRef string
 		tags     []string
 		limit    = 10
@@ -252,7 +248,7 @@ func (c *vaultCommand) runSearch(ctx context.Context, rt *Runtime, args []string
 		arg := args[i]
 		switch arg {
 		case "--json":
-			asJSON = true
+			continue
 		case "--vault":
 			if i+1 >= len(args) {
 				return failCLI(rt, asJSON, "INVALID_ARGS", "--vault requires a value")
@@ -343,7 +339,7 @@ func (c *vaultCommand) runSearch(ctx context.Context, rt *Runtime, args []string
 
 func (c *vaultCommand) runMount(ctx context.Context, rt *Runtime, args []string) int {
 	var (
-		asJSON          bool
+		asJSON          = hasJSONFlag(args, "--name", "--label", "--mode", "--inbox")
 		rootPath        string
 		label           string
 		mode            = lv.AccessReadOnly
@@ -353,7 +349,7 @@ func (c *vaultCommand) runMount(ctx context.Context, rt *Runtime, args []string)
 		arg := args[i]
 		switch arg {
 		case "--json":
-			asJSON = true
+			continue
 		case "--name", "--label":
 			if i+1 >= len(args) {
 				return failCLI(rt, asJSON, "INVALID_ARGS", arg+" requires a value")
@@ -414,14 +410,13 @@ func (c *vaultCommand) runMount(ctx context.Context, rt *Runtime, args []string)
 }
 
 func (c *vaultCommand) runUnmount(ctx context.Context, rt *Runtime, args []string) int {
-	var (
-		asJSON bool
-		ref    string
-	)
+	asJSON := hasJSONFlag(args)
+	var ref string
 	for _, arg := range args {
 		if arg == "--json" {
-			asJSON = true
-		} else if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
 			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
 		} else if ref == "" {
 			ref = arg

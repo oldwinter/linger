@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocation, useNavigate, useParams } from "react-router";
 
+import { showToast } from "@/components/ui/toast-store";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/context";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
 
 import {
   DeepLinkAirgapConfirmBanner,
@@ -23,6 +25,7 @@ import {
   desktopLocalVaults,
   subscribeDesktopDeepLink,
 } from "./desktop-bridge";
+import { localVaultsMessages as m } from "./local-vaults.messages";
 import { resolveSettingsSectionPath, type DesktopDeepLinkEvent } from "./types";
 
 export interface DeepLinkShellBridgeProps {
@@ -56,7 +59,7 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
   const { client } = useTeamHubRuntime();
 
   const resolveAgentDirectRoom = useCallback(
-    async (agentRef: string): Promise<string | undefined> => {
+    async (agentRef: string): Promise<string | null | undefined> => {
       const trimmed = agentRef.trim();
       if (!trimmed) return undefined;
       const stripped = trimmed.replace(/^@/, "").toLowerCase();
@@ -92,7 +95,8 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
         );
         return opened.id;
       } catch {
-        return undefined;
+        // A failed lookup or room creation is distinct from a missing agent.
+        return null;
       }
     },
     [client, tenantId],
@@ -142,9 +146,7 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
             });
             return;
           }
-          void navigate(
-            `/t/${encodeURIComponent(tenantId)}/settings/privacy-router?airgap=${encodeURIComponent(event.action)}`,
-          );
+          void navigate(resolveSettingsSectionPath(tenantId, "airgap"));
           return;
 
         case "agent": {
@@ -153,6 +155,15 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
             void navigate(
               `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
             );
+          } else {
+            showToast({
+              tone: "danger",
+              message: translate(
+                roomId === null
+                  ? m.deepLinkAgentUnavailable
+                  : m.deepLinkAgentNotFound,
+              ),
+            });
           }
           return;
         }
@@ -227,9 +238,7 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
       <DeepLinkComposerPortal />
       <DeepLinkAirgapConfirmBanner
         onOpenSettings={() => {
-          void navigate(
-            `/t/${encodeURIComponent(tenantId)}/settings/privacy-router?section=airgap`,
-          );
+          void navigate(resolveSettingsSectionPath(tenantId, "airgap"));
         }}
       />
     </>

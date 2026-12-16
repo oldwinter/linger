@@ -45,14 +45,14 @@ func (c *askCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
 		openGUI  bool
 		noWait   bool
 		timeoutS = 60
-		asJSON   bool
+		asJSON   = hasJSONFlag(args, "--vault", "--file", "--timeout")
 	)
 	var positionals []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch arg {
 		case "--json":
-			asJSON = true
+			continue
 		case "--open":
 			openGUI = true
 		case "--no-wait":

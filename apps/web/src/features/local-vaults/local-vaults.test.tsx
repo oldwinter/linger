@@ -5,10 +5,13 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearToasts, ToastViewport } from "@/components/ui/toast";
+import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { OnboardingLxContext } from "@/features/onboarding-lx/bridge";
 import { MessageMarkdown } from "@/features/rooms/chat/message-markdown";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -18,6 +21,7 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import { DeepLinkAskBanner } from "./deep-link-ask-banner";
 import { DeepLinkShellBridge } from "./deep-link-bridge";
 import {
+  dismissPendingDeepLinkAirgapConfirmation,
   dismissPendingDeepLinkAsk,
   setPendingDeepLinkAsk,
 } from "./deep-link-store";
@@ -78,6 +82,8 @@ function renderWithProviders(ui: React.ReactElement) {
 }
 
 afterEach(() => {
+  clearToasts();
+  dismissPendingDeepLinkAirgapConfirmation();
   dismissPendingDeepLinkAsk();
   resetLanguageForTest();
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
@@ -113,7 +119,7 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
       "/t/ten_1/settings/modules",
     );
     expect(resolveSettingsSectionPath("ten_1", "airgap")).toBe(
-      "/t/ten_1/settings/privacy-router?section=airgap",
+      "/t/ten_1/settings/system?tab=network",
     );
     expect(resolveSettingsSectionPath("ten_1", "knowledge-vaults")).toBe(
       "/t/ten_1/settings/knowledge-vaults",
@@ -130,6 +136,199 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     ).toBe(
       "linger://ask?agent=notes&vault=lvlt_obsidian_demo_01&file=Architecture%2FPrivacy.md",
     );
+  });
+
+  function renderBridge(enabled: boolean) {
+    const setEnabled = vi.fn(async () => {});
+    function LocationProbe() {
+      const location = useLocation();
+      return (
+        <span data-testid="location">
+          {location.pathname + location.search}
+        </span>
+      );
+    }
+    const { fakeClient } = renderWithProviders(
+      <MemoryRouter>
+        <AirgapProvider initialState={{ available: true, enabled, setEnabled }}>
+          <DeepLinkShellBridge tenantId="ten_1" />
+          <LocationProbe />
+          <ToastViewport />
+        </AirgapProvider>
+      </MemoryRouter>,
+    );
+    function send(detail: object) {
+      fireEvent(
+        window,
+        new CustomEvent("linger:deep-link", {
+          detail: {
+            id: "dl_1",
+            scheme: "linger",
+            receivedAt: "2026-12-16T10:00:00Z",
+            ...detail,
+          },
+        }),
+      );
+    }
+    return { send, setEnabled, fakeClient };
+  }
+
+  it.each([
+    { kind: "settings", section: "airgap" },
+    { kind: "airgap", action: "on", requiresConfirmation: false },
+    { kind: "airgap", action: "status", requiresConfirmation: false },
+  ])("opens the manual network controls for %o", (detail) => {
+    const { send, setEnabled } = renderBridge(false);
+    send(detail);
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/t/ten_1/settings/system?tab=network",
+    );
+    expect(setEnabled).not.toHaveBeenCalled();
+  });
+
+  it.each(["off", "toggle"])(
+    "never applies an external %s request, even without a confirmation flag",
+    (action) => {
+      const { send, setEnabled } = renderBridge(true);
+      send({ kind: "airgap", action, requiresConfirmation: false });
+      expect(screen.getByTestId("location").textContent).toBe("/");
+      expect(
+        screen.getByRole("button", { name: "Keep Air-Gap locked" }),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Review Air-Gap settings" }),
+      );
+      expect(screen.getByTestId("location").textContent).toBe(
+        "/t/ten_1/settings/system?tab=network",
+      );
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(setEnabled).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reports an already disabled Air-Gap accurately and allows dismissal", async () => {
+    await setLanguage("zh-CN");
+    const { send, setEnabled } = renderBridge(false);
+    send({ kind: "airgap", action: "off", requiresConfirmation: true });
+    expect(screen.getByRole("alertdialog")).toHaveTextContent(
+      zhCN.localVaults.airgapAlreadyOff,
+    );
+    expect(screen.queryByText(zhCN.localVaults.airgapConfirmCancel)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: zhCN.common.close }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByTestId("location").textContent).toBe("/");
+    expect(setEnabled).not.toHaveBeenCalled();
+  });
+
+  it("shows a dismissible notice for an unknown Agent without opening a room", async () => {
+    await setLanguage("zh-CN");
+    const { send, fakeClient } = renderBridge(false);
+    fakeClient.GET.mockResolvedValue({
+      data: { items: [] },
+      response: new Response(),
+    });
+    send({ kind: "agent", agentRef: "<img src=unknown>" });
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent(zhCN.localVaults.deepLinkAgentNotFound);
+    expect(notice.querySelector("img")).toBeNull();
+    expect(fakeClient.POST).not.toHaveBeenCalled();
+    expect(screen.getByTestId("location").textContent).toBe("/");
+    fireEvent.click(screen.getByRole("button", { name: zhCN.common.close }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("distinguishes a failed lookup from a missing Agent", async () => {
+    const { send, fakeClient } = renderBridge(false);
+    fakeClient.GET.mockRejectedValue(new Error("Offline"));
+    send({ kind: "agent", agentRef: "@research" });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t open this Agent’s chat.",
+    );
+    expect(fakeClient.POST).not.toHaveBeenCalled();
+  });
+
+  it("translates the Desktop inbox validation error and search failure without exposing IPC or stack frames", async () => {
+    await setLanguage("zh-CN");
+    const m = zhCN.localVaults;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      localVaults: {
+        list: async () => [SAMPLE_VAULT],
+        updateAccess: vi
+          .fn()
+          .mockRejectedValue(
+            new Error(
+              "Error invoking remote method 'local-vaults.update-access': Error: Path traversal and empty segments are not allowed.\n    at ipc-handler:123",
+            ),
+          ),
+        search: vi
+          .fn()
+          .mockRejectedValue(
+            new Error(
+              "Error invoking remote method 'local-vaults.search': Error: Mounted vault not found: vault_id",
+            ),
+          ),
+      },
+    };
+    renderWithProviders(<LocalVaultsPanel tenantId="ten_1" />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: m.accessPolicyTitle }),
+    );
+    fireEvent.click(
+      screen.getByRole("radio", { name: m.accessAppendInboxOption }),
+    );
+    fireEvent.change(screen.getByLabelText(m.inboxSubpathLabel), {
+      target: { value: "../outside" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: m.saveAccessButton }));
+    expect(await screen.findByText(m.vaultInvalidSubpath)).toBeVisible();
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: "notes" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: m.searchButton }));
+    expect(await screen.findByText(m.vaultNotFound)).toBeVisible();
+    expect(document.body).not.toHaveTextContent(
+      /ipc-handler|Error invoking remote method|Path traversal/,
+    );
+  });
+
+  it("formats mount, reindex and structured unmount failures in English", async () => {
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      localVaults: {
+        list: async () => [SAMPLE_VAULT],
+        pickAndMount: vi
+          .fn()
+          .mockRejectedValue(
+            new Error(
+              "Error invoking remote method 'local-vaults.mount': Error: Disk is full.\n    at ipc-handler:456",
+            ),
+          ),
+        reindex: vi.fn().mockRejectedValue(
+          Object.assign(new Error("blocked"), {
+            code: "VAULT_SYMLINK_ESCAPE",
+          }),
+        ),
+        unmount: async () => ({
+          ok: false,
+          code: "VAULT_NOT_FOUND",
+          message: "missing",
+        }),
+      },
+    };
+    renderWithProviders(<LocalVaultsPanel tenantId="ten_1" />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Mount Obsidian Vault / Folder" }),
+    );
+    expect(await screen.findByText("Disk is full.")).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "Reindex" }));
+    expect(
+      await screen.findByText(/does not pass through a symbolic link/),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Unmount vault" }));
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Unmount vault" }),
+    );
+    await waitFor(() => expect(dialog).toHaveTextContent("Vault not found."));
   });
 
   it("renders Obsidian vault mount card and executes live CJK+EN instant search", async () => {

@@ -60,6 +60,73 @@ func TestShouldDispatchArgv0(t *testing.T) {
 	}
 }
 
+func TestJSONArgumentErrors(t *testing.T) {
+	for _, tc := range []struct {
+		args string
+		code string
+	}{
+		{"vault search notes --limit -5 --json", "INVALID_ARGS"},
+		{"--json vault search notes --limit -5", "INVALID_ARGS"},
+		{"vault --json search notes --limit -5", "INVALID_ARGS"},
+		{"vault search notes --json --limit -5", "INVALID_ARGS"},
+		{"vault list --unknown --json", "INVALID_FLAG"},
+		{"vault status first second --json", "INVALID_ARGS"},
+		{"vault reindex --unknown --json", "INVALID_FLAG"},
+		{"vault mount first second --json", "INVALID_ARGS"},
+		{"vault unmount --unknown --json", "INVALID_FLAG"},
+		{"vault bogus --json", "INVALID_ARGS"},
+		{"agents bogus --json", "INVALID_ARGS"},
+		{"agents list --unknown --json", "INVALID_FLAG"},
+		{"agents list --query --json --unknown --json", "INVALID_FLAG"},
+		{"ask helper hello --timeout 0 --json", "INVALID_ARGS"},
+		{"airgap status --unknown --json", "INVALID_FLAG"},
+		{"airgap bogus --json", "INVALID_ARGS"},
+		{"open first second --json", "INVALID_ARGS"},
+		{"open --limit --json", "INVALID_FLAG"},
+		{"bogus --json", "UNKNOWN_COMMAND"},
+		{"--json bogus", "UNKNOWN_COMMAND"},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			rt := &Runtime{Stdout: &out, Stderr: &stderr}
+			exit := Run(context.Background(), strings.Fields(tc.args), rt)
+			var response struct {
+				OK    *bool `json:"ok"`
+				Error struct {
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &response); err != nil || exit == 0 || stderr.Len() != 0 ||
+				response.OK == nil || *response.OK || response.Error.Code != tc.code || response.Error.Message == "" {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want JSON error %s", exit, out.String(), stderr.String(), tc.code)
+			}
+		})
+	}
+}
+
+func TestJSONAsValueOrAfterTerminatorKeepsTextErrors(t *testing.T) {
+	for _, args := range []string{
+		"agents list --query --json --unknown",
+		"agents list --unknown -q --json",
+		"vault search notes --limit --json",
+		"vault mount --label --json",
+		"ask helper hello --timeout --json",
+		"open --unknown -- --json",
+		"bogus -- --json",
+		"vault search notes --limit -5",
+	} {
+		t.Run(args, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			rt := &Runtime{Stdout: &out, Stderr: &stderr}
+			exit := Run(context.Background(), strings.Fields(args), rt)
+			if exit == 0 || out.Len() != 0 || stderr.Len() == 0 {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want plain error", exit, out.String(), stderr.String())
+			}
+		})
+	}
+}
+
 func TestOpenCommandBuildsSafeURIs(t *testing.T) {
 	var opened []string
 	var stdout, stderr bytes.Buffer

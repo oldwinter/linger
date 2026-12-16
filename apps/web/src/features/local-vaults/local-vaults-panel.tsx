@@ -31,6 +31,7 @@ import {
   useVaultInterfaceMode,
 } from "./api";
 import { desktopLocalVaults } from "./desktop-bridge";
+import { formatActionError } from "./local-vault-error";
 import { LocalVaultSearchBox } from "./local-vault-search-box";
 import { localVaultsMessages as m } from "./local-vaults.messages";
 import {
@@ -125,7 +126,7 @@ export function LocalVaultsPanel({
         await refreshVaults();
       }
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      setActionError(formatActionError(error, t));
     } finally {
       mountingRef.current = false;
       setMounting(false);
@@ -147,19 +148,12 @@ export function LocalVaultsPanel({
       });
       await refreshVaults();
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      setActionError(formatActionError(error, t));
     } finally {
       busyVaultIdsRef.current.delete(vaultId);
       setBusyVaultId((current) => (current === vaultId ? null : current));
     }
   };
-
-  const formatActionError = (error: unknown): string =>
-    error instanceof Error && error.message === "LOCAL_COMPUTER_UNAVAILABLE"
-      ? t(m.localComputerUnavailable)
-      : error instanceof Error
-        ? error.message
-        : String(error);
 
   const handleUnmount = async (vaultId: string) => {
     if (!desktop || busyVaultIdsRef.current.has(vaultId)) return;
@@ -169,7 +163,7 @@ export function LocalVaultsPanel({
     try {
       const res = await desktop.unmount(vaultId);
       if (!res.ok) {
-        setActionError(res.message ?? t(m.unmountFailed));
+        setActionError(formatActionError(res, t, t(m.unmountFailed)));
       } else {
         setConfirmUnmountVault((current) =>
           current?.vault_id === vaultId ? null : current,
@@ -177,7 +171,7 @@ export function LocalVaultsPanel({
         await refreshVaults();
       }
     } catch (error) {
-      setActionError(formatActionError(error));
+      setActionError(formatActionError(error, t));
     } finally {
       busyVaultIdsRef.current.delete(vaultId);
       setBusyVaultId((current) => (current === vaultId ? null : current));
@@ -202,7 +196,7 @@ export function LocalVaultsPanel({
       setEditingVaultId(null);
       await refreshVaults();
     } catch (error) {
-      setActionError(formatActionError(error));
+      setActionError(formatActionError(error, t));
     } finally {
       busyVaultIdsRef.current.delete(vaultId);
       setBusyVaultId((current) => (current === vaultId ? null : current));
@@ -272,9 +266,11 @@ export function LocalVaultsPanel({
             <div className="min-w-0 space-y-1">
               <p className="text-sm font-medium">{t(m.loadFailedTitle)}</p>
               <p className="break-words text-xs text-muted-foreground">
-                {vaultsQuery.error instanceof Error && vaultsQuery.error.message
-                  ? vaultsQuery.error.message
-                  : t(m.loadFailedDescription)}
+                {formatActionError(
+                  vaultsQuery.error,
+                  t,
+                  t(m.loadFailedDescription),
+                )}
               </p>
             </div>
           </div>
@@ -486,11 +482,7 @@ export function LocalVaultsPanel({
                           setBusyVaultId(vault.vault_id);
                           void onToggleAttach(vault, !isAttached)
                             .catch((error: unknown) =>
-                              setActionError(
-                                error instanceof Error
-                                  ? error.message
-                                  : String(error),
-                              ),
+                              setActionError(formatActionError(error, t)),
                             )
                             .finally(() => {
                               busyVaultIdsRef.current.delete(vault.vault_id);

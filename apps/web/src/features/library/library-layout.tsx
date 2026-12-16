@@ -14,6 +14,7 @@ import { isDesktopShell } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
 import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width";
+import { useCoreModules } from "@/features/core-modules/core-modules-context";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { documentQueryOptions } from "@/features/rooms/room-queries";
 import { RouteContentBoundary } from "@/features/rooms/route-content-boundary";
@@ -44,11 +45,12 @@ export function LibraryLayout() {
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const documentId = params.documentId;
   const section = workspaceSection(location.pathname);
-  const hasList = sectionHasSidebar(section);
+  const wikiEnabled = useCoreModules().isEnabled("personal-knowledge");
   // A tree opened over a phone-width page belongs to that page.
   const [treeOpenAt, setTreeOpenAt] = useState<string | null>(null);
   const treeOpen = treeOpenAt === location.pathname;
   const tree = useQuery({
+    enabled: section !== "wiki" || wikiEnabled,
     queryFn: async () => {
       const data = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/me/document-tree", {
@@ -71,7 +73,9 @@ export function LibraryLayout() {
       openDocument.data.from.some(
         (source) => source.binding_kind === "wiki_page",
       ));
-  const isWikiSidebar = section === "wiki" || holdsWikiPage;
+  const wikiRoute = section === "wiki" || holdsWikiPage;
+  const isWikiSidebar = wikiRoute && wikiEnabled;
+  const hasList = sectionHasSidebar(section) && (!wikiRoute || wikiEnabled);
   const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] =
     useSecondarySidebarCollapsed(tenantId, isWikiSidebar ? "wiki" : "library");
