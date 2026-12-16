@@ -12,6 +12,7 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
+  type Stats,
 } from "node:fs";
 import path from "node:path";
 
@@ -30,6 +31,13 @@ import {
 const LEDGER_FILE_VERSION = 1;
 const MAX_LEDGER_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SAFE_ID_LEN = 256;
+const LOCK_ACQUIRE_TIMEOUT_MS = 2_000;
+const LOCK_STALE_MS = 15_000;
+const LOCK_UNREADABLE_GRACE_MS = 2_000;
+const LOCK_RETRY_INITIAL_MS = 2;
+const LOCK_RETRY_MAX_MS = 25;
+const LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+const activeLocalLockTokens = new Set<string>();
 const VALID_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
   "starting",
   "connected",
@@ -471,29 +479,286 @@ export function loadOutboundIntentLedgerFile(
   }
 }
 
-/**
- * Atomically persists pending outbound intent settlement entries with strict
- * `0600` permissions, `fsync`, and atomic rename. Deletes the handoff file
- * immediately when `entries` is empty so settled state leaves zero residue.
- */
-export function saveOutboundIntentLedgerFile(
+interface LedgerFileLockHandle {
+  readonly lockPath: string;
+  readonly token: string;
+}
+
+interface ParsedLockMetadata {
+  readonly pid?: number | undefined;
+  readonly token?: string | undefined;
+  readonly createdAt?: number | undefined;
+}
+
+export type LedgerFileMutationPlan<T> =
+  | {
+      readonly write: false;
+      readonly result: T;
+    }
+  | {
+      readonly write: true;
+      readonly nextEntries: readonly PersistedOutboundIntentEntry[];
+      readonly result: T;
+    };
+
+export type LedgerFileMutationOutcome<T> =
+  | {
+      readonly locked: true;
+      readonly wrote: boolean;
+      readonly result: T;
+      readonly diskEntries: readonly PersistedOutboundIntentEntry[];
+    }
+  | {
+      readonly locked: false;
+      readonly wrote: false;
+    };
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(LOCK_SLEEP_BUFFER, 0, 0, Math.max(1, ms));
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function readLockMetadata(lockPath: string): ParsedLockMetadata | undefined {
+  try {
+    const stat = lstatSync(lockPath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 4096) {
+      return undefined;
+    }
+    const raw = readFileSync(lockPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return undefined;
+    const pid =
+      typeof parsed.pid === "number" &&
+      Number.isSafeInteger(parsed.pid) &&
+      parsed.pid > 0
+        ? parsed.pid
+        : undefined;
+    const token =
+      typeof parsed.token === "string" && parsed.token.trim()
+        ? parsed.token.trim()
+        : undefined;
+    const createdAt =
+      typeof parsed.createdAt === "number" &&
+      Number.isSafeInteger(parsed.createdAt) &&
+      parsed.createdAt > 0
+        ? parsed.createdAt
+        : undefined;
+    return { pid, token, createdAt };
+  } catch {
+    return undefined;
+  }
+}
+
+function isStaleLockFile(lockPath: string, stat: Stats): boolean {
+  const ageMs = Date.now() - stat.mtimeMs;
+  if (ageMs > LOCK_STALE_MS) {
+    return true;
+  }
+  const meta = readLockMetadata(lockPath);
+  if (!meta) {
+    return ageMs > LOCK_UNREADABLE_GRACE_MS;
+  }
+  if (meta.token && activeLocalLockTokens.has(meta.token)) {
+    return false;
+  }
+  if (
+    meta.createdAt !== undefined &&
+    Date.now() - meta.createdAt > LOCK_STALE_MS
+  ) {
+    return true;
+  }
+  if (
+    meta.pid !== undefined &&
+    meta.pid !== process.pid &&
+    !isProcessAlive(meta.pid)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function tryEvictStaleLockFile(lockPath: string): void {
+  const stalePath = `${lockPath}.stale.${String(process.pid)}.${randomUUID()}`;
+  try {
+    renameSync(lockPath, stalePath);
+  } catch {
+    return;
+  }
+  try {
+    rmSync(stalePath, { force: true });
+  } catch {
+    // Best-effort cleanup of evicted stale lock.
+  }
+}
+
+function acquireLedgerFileLock(
+  filePath: string,
+  logger?: JsonLogger,
+): LedgerFileLockHandle | undefined {
+  try {
+    const existingTarget = lstatSync(filePath);
+    if (existingTarget.isSymbolicLink()) {
+      logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
+        path: filePath,
+      });
+      return undefined;
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      logger?.log("warn", "channels.outbound_intent_ledger_lock_failed", {
+        error: String(err),
+      });
+      return undefined;
+    }
+  }
+
+  const dir = path.dirname(filePath);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort on platforms where POSIX mode bits are unsupported.
+    }
+  } catch (err) {
+    logger?.log("warn", "channels.outbound_intent_ledger_lock_failed", {
+      error: String(err),
+    });
+    return undefined;
+  }
+
+  const lockPath = `${filePath}.lock`;
+  const token = randomUUID();
+  const openFlags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  const deadlineMs = Date.now() + LOCK_ACQUIRE_TIMEOUT_MS;
+  let waitMs = LOCK_RETRY_INITIAL_MS;
+
+  while (true) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(lockPath, openFlags, 0o600);
+      try {
+        fchmodSync(fd, 0o600);
+      } catch {
+        // Best-effort on platforms without fchmod.
+      }
+      const payload = JSON.stringify({
+        pid: process.pid,
+        token,
+        createdAt: Date.now(),
+      });
+      writeFileSync(fd, payload, "utf8");
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = undefined;
+      activeLocalLockTokens.add(token);
+      return { lockPath, token };
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close failure on lock creation error.
+        }
+        try {
+          rmSync(lockPath, { force: true });
+        } catch {
+          // Ignore cleanup failure on lock creation error.
+        }
+      }
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") {
+        logger?.log("warn", "channels.outbound_intent_ledger_lock_failed", {
+          error: String(err),
+        });
+        return undefined;
+      }
+      let stat: Stats;
+      try {
+        stat = lstatSync(lockPath);
+      } catch (statErr) {
+        if ((statErr as NodeJS.ErrnoException).code === "ENOENT") {
+          continue;
+        }
+        logger?.log("warn", "channels.outbound_intent_ledger_lock_failed", {
+          error: String(statErr),
+        });
+        return undefined;
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
+          path: lockPath,
+        });
+        return undefined;
+      }
+      if (isStaleLockFile(lockPath, stat)) {
+        tryEvictStaleLockFile(lockPath);
+        continue;
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        logger?.log("warn", "channels.outbound_intent_ledger_lock_timeout", {
+          path: filePath,
+        });
+        return undefined;
+      }
+      sleepSyncMs(Math.min(waitMs, remainingMs));
+      waitMs = Math.min(waitMs * 2, LOCK_RETRY_MAX_MS);
+    }
+  }
+}
+
+function releaseLedgerFileLock(handle: LedgerFileLockHandle): void {
+  activeLocalLockTokens.delete(handle.token);
+  try {
+    const meta = readLockMetadata(handle.lockPath);
+    if (meta?.token === handle.token) {
+      rmSync(handle.lockPath, { force: true });
+    }
+  } catch {
+    // Ignore cleanup errors on lock release.
+  }
+}
+
+function writeOutboundIntentLedgerFileUnlocked(
   filePath: string,
   entries: readonly PersistedOutboundIntentEntry[],
   logger?: JsonLogger,
-): void {
+): boolean {
   try {
     if (entries.length === 0) {
       try {
         const stat = lstatSync(filePath);
-        if (!stat.isSymbolicLink()) {
-          rmSync(filePath, { force: true });
+        if (stat.isSymbolicLink()) {
+          logger?.log(
+            "warn",
+            "channels.outbound_intent_ledger_symlink_refused",
+            {
+              path: filePath,
+            },
+          );
+          return false;
         }
+        rmSync(filePath, { force: true });
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
           throw err;
         }
       }
-      return;
+      return true;
     }
 
     const dir = path.dirname(filePath);
@@ -510,7 +775,7 @@ export function saveOutboundIntentLedgerFile(
         logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
           path: filePath,
         });
-        return;
+        return false;
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -536,7 +801,7 @@ export function saveOutboundIntentLedgerFile(
           throw err;
         }
       }
-      return;
+      return true;
     }
 
     const payload = `${JSON.stringify(
@@ -567,6 +832,7 @@ export function saveOutboundIntentLedgerFile(
       closeSync(fd);
       fd = undefined;
       renameSync(tmpPath, filePath);
+      return true;
     } catch (err) {
       if (fd !== undefined) {
         try {
@@ -586,5 +852,83 @@ export function saveOutboundIntentLedgerFile(
     logger?.log("warn", "channels.outbound_intent_ledger_save_failed", {
       error: String(err),
     });
+    return false;
   }
+}
+
+/**
+ * Executes a cross-process serialized read-modify-write (RMW) transaction on
+ * the local handoff file guarded by an `O_CREAT|O_EXCL` same-directory lock
+ * with stale-lock eviction. Re-reads the latest on-disk entries under lock,
+ * invokes `updater`, and atomically writes (`0600` + `fsync` + rename) only
+ * when `updater` returns `write: true`. Fails closed without touching the file
+ * if the lock cannot be acquired or a symlink is encountered.
+ */
+export function mutateOutboundIntentLedgerFile<T>(
+  filePath: string,
+  updater: (
+    diskEntries: readonly PersistedOutboundIntentEntry[],
+  ) => LedgerFileMutationPlan<T>,
+  logger?: JsonLogger,
+): LedgerFileMutationOutcome<T> {
+  const lock = acquireLedgerFileLock(filePath, logger);
+  if (!lock) {
+    return { locked: false, wrote: false };
+  }
+  try {
+    const diskEntries = loadOutboundIntentLedgerFile(filePath, logger);
+    const plan = updater(diskEntries);
+    if (!plan.write) {
+      return {
+        locked: true,
+        wrote: false,
+        result: plan.result,
+        diskEntries,
+      };
+    }
+    const wrote = writeOutboundIntentLedgerFileUnlocked(
+      filePath,
+      plan.nextEntries,
+      logger,
+    );
+    return {
+      locked: true,
+      wrote,
+      result: plan.result,
+      diskEntries: wrote ? plan.nextEntries : diskEntries,
+    };
+  } finally {
+    releaseLedgerFileLock(lock);
+  }
+}
+
+/**
+ * Atomically persists pending outbound intent settlement entries with strict
+ * `0600` permissions, `fsync`, and atomic rename under the shared handoff file
+ * lock. Deletes the handoff file immediately when `entries` is empty so settled
+ * state leaves zero residue.
+ */
+export function saveOutboundIntentLedgerFile(
+  filePath: string,
+  entries: readonly PersistedOutboundIntentEntry[],
+  logger?: JsonLogger,
+): void {
+  if (entries.length === 0) {
+    try {
+      lstatSync(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return;
+      }
+    }
+  }
+  mutateOutboundIntentLedgerFile(
+    filePath,
+    () => ({
+      write: true,
+      nextEntries: entries,
+      result: undefined,
+    }),
+    logger,
+  );
 }

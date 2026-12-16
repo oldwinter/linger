@@ -163,6 +163,22 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	if len(arg.AdapterStatePatch) > 0 {
 		_ = json.Unmarshal(arg.AdapterStatePatch, &incomingPatch)
 	}
+	if !arg.ExpectedOutboundIntentID.Valid && !roomSwitched && incomingPatch != nil {
+		if rawIncomingProg, hasIncomingProg := incomingPatch["outbound_progress"]; hasIncomingProg {
+			if curProg, curProgIsObj := existingState["outbound_progress"].(map[string]any); curProgIsObj {
+				_, curHasIntent := curProg["inFlightIntent"].(map[string]any)
+				_, curHasAmbig := curProg["ambiguousDelivery"].(map[string]any)
+				if curHasIntent && !curHasAmbig {
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+				}
+				if incomingProg, incomingProgIsObj := rawIncomingProg.(map[string]any); incomingProgIsObj {
+					if _, incomingHasIntent := incomingProg["inFlightIntent"].(map[string]any); incomingHasIntent && curHasAmbig {
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+				}
+			}
+		}
+	}
 	rawIncomingRef, hasIncomingRefKey := incomingPatch["active_card_ref"]
 	incomingRef, incomingRefIsObj := rawIncomingRef.(map[string]any)
 
@@ -401,11 +417,18 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 		}
 	}
 	f.bindings[arg.ID] = b
+	finalState := decodeObjectJSON(b.AdapterStateJson)
+	var activeCardRefBytes []byte
+	if finalRef, ok := finalState["active_card_ref"].(map[string]any); ok {
+		activeCardRefBytes, _ = json.Marshal(finalRef)
+	}
 	return store.UpdateIMChannelRuntimeStateRow{
-		RuntimeStatus:    b.RuntimeStatus,
-		RuntimeErrorCode: b.RuntimeErrorCode,
-		CooldownUntil:    b.CooldownUntil,
-		RuntimeCleared:   arg.ConditionalRuntimeClear && runtimeClearMatched,
+		RuntimeStatus:     b.RuntimeStatus,
+		RuntimeErrorCode:  b.RuntimeErrorCode,
+		CooldownUntil:     b.CooldownUntil,
+		RuntimeCleared:    arg.ConditionalRuntimeClear && runtimeClearMatched,
+		PendingCardJson:   append([]byte(nil), b.PendingCardJson...),
+		ActiveCardRefJson: activeCardRefBytes,
 	}, nil
 }
 

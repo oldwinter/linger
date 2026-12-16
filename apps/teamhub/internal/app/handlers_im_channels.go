@@ -299,6 +299,18 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 		code := result.RuntimeErrorCode
 		resp.RuntimeErrorCode = &code
 	}
+	if result.CardStateAuthoritative {
+		cardAuth := true
+		resp.CardStateAuthoritative = &cardAuth
+		if len(result.PendingCard) > 0 {
+			pc := result.PendingCard
+			resp.PendingCard = &pc
+		}
+		if len(result.ActiveCardRef) > 0 {
+			ref := result.ActiveCardRef
+			resp.ActiveCardRef = &ref
+		}
+	}
 	c.JSON(http.StatusOK, resp)
 }
 

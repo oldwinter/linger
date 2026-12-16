@@ -706,6 +706,36 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("PG seed outbound inFlightIntent: %v", err)
 		}
+		// R13-P1-5 (Real PG): arming a new inFlightIntent (or modifying outbound_progress)
+		// without expected_outbound_intent_id while tok_1 is active MUST reject with
+		// ErrStaleCardState (409) and keep tok_1 intact.
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": "pg_intent_r13_delayed_tok3", "stage": "chunk", "index": 0,
+						"roomId": curRoom, "roomSeq": 1, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG arming new intent over active tok_1 err = %v, want ErrStaleCardState", err)
+		}
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": nil,
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG unguarded outbound_progress clear over active tok_1 err = %v, want ErrStaleCardState", err)
+		}
 		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
 			OutboundRoomID:            &curRoom,
 			ExpectedOutboundRoomID:    &curRoom,
@@ -720,7 +750,7 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 		}); !errors.Is(err, imchannel.ErrStaleCardState) {
 			t.Fatalf("PG mismatched expected_outbound_intent_id err = %v, want ErrStaleCardState", err)
 		}
-		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+		revokeRes, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
 			OutboundRoomID:            &curRoom,
 			ExpectedOutboundRoomID:    &curRoom,
 			ExpectedOutboundRoomEpoch: &curEpoch,
@@ -731,8 +761,12 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
 				},
 			},
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("PG matching expected_outbound_intent_id revoke failed: %v", err)
+		}
+		if !revokeRes.CardStateAuthoritative {
+			t.Fatalf("PG ReportStatusWithResult expected CardStateAuthoritative=true")
 		}
 		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
 			OutboundRoomID:            &curRoom,

@@ -1165,6 +1165,35 @@ WHERE im_channel_bindings.id = target.binding_id
               = btrim($24::text)
       )
   )
+  -- Atomic mutual exclusion for outbound_progress mutations without
+  -- expected_outbound_intent_id: on any same-room update that modifies
+  -- outbound_progress, reject with 409 whenever DB currently holds an active
+  -- unsettled inFlightIntent (and when arming a new inFlightIntent, also
+  -- reject whenever DB holds an ambiguousDelivery marker).
+  AND (
+      $24::text IS NOT NULL
+      OR $14::jsonb IS NULL
+      OR jsonb_typeof($14::jsonb->'outbound_progress') IS NULL
+      OR (
+          -- Cross-room switch (dual-field CAS guarded below) resets the old room's progress.
+          outbound_room_id IS NOT NULL
+          AND btrim(outbound_room_id) <> ''
+          AND $13::text IS NOT NULL
+          AND btrim(outbound_room_id) <> btrim($13::text)
+      )
+      OR jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') IS DISTINCT FROM 'object'
+      OR (
+          NOT (
+              jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent') = 'object'
+              AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS DISTINCT FROM 'object'
+          )
+          AND NOT (
+              jsonb_typeof($14::jsonb->'outbound_progress') = 'object'
+              AND jsonb_typeof($14::jsonb->'outbound_progress'->'inFlightIntent') = 'object'
+              AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') = 'object'
+          )
+      )
+  )
   -- Explicit expected_outbound_room_id CAS: whenever supplied, MUST match current persisted room.
   AND (
       $25::text IS NULL
@@ -1427,13 +1456,21 @@ RETURNING
     im_channel_bindings.runtime_status,
     im_channel_bindings.runtime_error_code,
     im_channel_bindings.cooldown_until,
-    ($6::boolean AND target.runtime_clear_matched)::boolean AS runtime_cleared
+    ($6::boolean AND target.runtime_clear_matched)::boolean AS runtime_cleared,
+    im_channel_bindings.pending_card_json,
+    (CASE
+        WHEN jsonb_typeof(im_channel_bindings.adapter_state_json->'active_card_ref') = 'object'
+        THEN im_channel_bindings.adapter_state_json->'active_card_ref'
+        ELSE NULL::jsonb
+    END)::jsonb AS active_card_ref_json
 )
 SELECT
     runtime_status,
     runtime_error_code,
     cooldown_until,
-    runtime_cleared
+    runtime_cleared,
+    pending_card_json,
+    active_card_ref_json
 FROM updated
 `
 
@@ -1467,10 +1504,12 @@ type UpdateIMChannelRuntimeStateParams struct {
 }
 
 type UpdateIMChannelRuntimeStateRow struct {
-	RuntimeStatus    string             `json:"runtime_status"`
-	RuntimeErrorCode pgtype.Text        `json:"runtime_error_code"`
-	CooldownUntil    pgtype.Timestamptz `json:"cooldown_until"`
-	RuntimeCleared   bool               `json:"runtime_cleared"`
+	RuntimeStatus     string             `json:"runtime_status"`
+	RuntimeErrorCode  pgtype.Text        `json:"runtime_error_code"`
+	CooldownUntil     pgtype.Timestamptz `json:"cooldown_until"`
+	RuntimeCleared    bool               `json:"runtime_cleared"`
+	PendingCardJson   []byte             `json:"pending_card_json"`
+	ActiveCardRefJson []byte             `json:"active_card_ref_json"`
 }
 
 func (q *Queries) UpdateIMChannelRuntimeState(ctx context.Context, arg UpdateIMChannelRuntimeStateParams) (UpdateIMChannelRuntimeStateRow, error) {
@@ -1508,6 +1547,8 @@ func (q *Queries) UpdateIMChannelRuntimeState(ctx context.Context, arg UpdateIMC
 		&i.RuntimeErrorCode,
 		&i.CooldownUntil,
 		&i.RuntimeCleared,
+		&i.PendingCardJson,
+		&i.ActiveCardRefJson,
 	)
 	return i, err
 }

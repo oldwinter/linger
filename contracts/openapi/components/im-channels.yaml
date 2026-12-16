@@ -366,6 +366,17 @@ components:
         cooldown_until:
           $ref: "./common.yaml#/components/schemas/Timestamp"
           description: Authoritative persisted cooldown_until timestamp after applying the update (omitted when absent).
+        pending_card:
+          type: object
+          additionalProperties: true
+          description: Authoritative persisted pending_card after applying the update (omitted when absent).
+        active_card_ref:
+          type: object
+          additionalProperties: true
+          description: Authoritative persisted adapter_state.active_card_ref object after applying the update (omitted when absent).
+        card_state_authoritative:
+          type: boolean
+          description: True when the response carries the authoritative post-update pending_card and active_card_ref snapshot.
     InternalIMChannelInboundRequest:
       type: object
       additionalProperties: false

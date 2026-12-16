@@ -42,6 +42,10 @@ export interface OutboundIntentConflictLedger {
     bindingId: string,
     expected: PendingOutboundIntentSettlement,
   ): boolean;
+  verifyEntryCurrentWithDisk?(
+    bindingId: string,
+    expected: PendingOutboundIntentSettlement,
+  ): boolean;
   clearEntryIfMatches?(
     bindingId: string,
     expected: PendingOutboundIntentSettlement,
@@ -87,6 +91,7 @@ export async function handleOutboundIntentConflict(
     readonly onOwnIntentDetected?: (
       binding: InternalIMChannelBinding,
       ownIntent: OutboundInFlightIntent,
+      expectedLedgerEntry?: PendingOutboundIntentSettlement,
     ) => Promise<"settled" | "deferred" | "conflict">;
   },
 ): Promise<OutboundIntentConflictOutcome> {
@@ -114,6 +119,12 @@ export async function handleOutboundIntentConflict(
 
   const isReadbackEntryStillCurrent = (): boolean => {
     if (!deps.intentLedger || !readbackEntry) return true;
+    if (deps.intentLedger.verifyEntryCurrentWithDisk) {
+      return deps.intentLedger.verifyEntryCurrentWithDisk(
+        runner.bindingId,
+        readbackEntry,
+      );
+    }
     return deps.intentLedger.isEntryCurrent
       ? deps.intentLedger.isEntryCurrent(runner.bindingId, readbackEntry)
       : true;
@@ -214,9 +225,12 @@ export async function handleOutboundIntentConflict(
           const ownOutcome = await conflict.onOwnIntentDetected(
             readRes.binding,
             applied.ownIntent,
+            readbackEntry,
           );
           if (ownOutcome === "settled") {
-            clearOwnReadbackEntry();
+            if (isReadbackEntryStillCurrent()) {
+              clearOwnReadbackEntry();
+            }
             return "settled_own_intent";
           }
           if (ownOutcome === "deferred") {

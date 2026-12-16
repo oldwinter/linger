@@ -180,15 +180,17 @@ export interface OwnConflictCardClearDecision {
  * Classifies the currently persisted `pending_card` and `active_card_ref` when
  * settling THIS process's own still-armed `inFlightIntent` (`tok1`) after its
  * card backfill hit HTTP 409 because the target decision (`targetDecisionId`,
- * Card B) closed concurrently. Ensures an older superseded Card A and its
- * `active_card_ref` are cleared by Card A's exact decision ID while strictly
- * protecting any newer third-party Card C and its `active_card_ref`.
+ * Card B) closed concurrently. Restricts the clear target set strictly to
+ * `targetDecisionId` (Card B) or an explicitly proven older superseded Card A
+ * (captured `supersededDecisionId` or explicit older/foreign origin metadata),
+ * strictly protecting any uncaptured or newer third-party Card C and its
+ * `active_card_ref` even when B's transition is due.
  */
 export function classifyDbCardForOwnConflictSettlement(params: {
   readonly dbCard: PendingCardState | undefined;
   readonly dbRef: Record<string, unknown> | undefined;
-  readonly dbTransition: PendingCardTransition | undefined;
-  readonly dbWatermark: number;
+  readonly dbTransition?: PendingCardTransition | undefined;
+  readonly dbWatermark?: number | undefined;
   readonly ownRoomId: string;
   readonly ownRoomSeq: number;
   readonly targetDecisionId: string;
@@ -197,8 +199,6 @@ export function classifyDbCardForOwnConflictSettlement(params: {
   const {
     dbCard,
     dbRef,
-    dbTransition,
-    dbWatermark,
     ownRoomId,
     ownRoomSeq,
     targetDecisionId,
@@ -208,13 +208,6 @@ export function classifyDbCardForOwnConflictSettlement(params: {
     typeof dbRef?.decisionId === "string" && dbRef.decisionId.trim()
       ? dbRef.decisionId.trim()
       : undefined;
-  const matchesDueTransitionForTarget = Boolean(
-    dbTransition &&
-    dbTransition.roomId === ownRoomId &&
-    dbTransition.roomSeq === ownRoomSeq &&
-    dbTransition.decisionId === targetDecisionId &&
-    dbWatermark < ownRoomSeq,
-  );
   if (dbCard) {
     if (dbCard.decisionId === targetDecisionId) {
       return {
@@ -238,18 +231,9 @@ export function classifyDbCardForOwnConflictSettlement(params: {
     const matchesCapturedSuperseded = Boolean(
       supersededDecisionId && dbCard.decisionId === supersededDecisionId,
     );
-    const changedFromCapturedSuperseded = Boolean(
-      supersededDecisionId &&
-      dbCard.decisionId !== supersededDecisionId &&
-      !isOlderOrEqualByOrigin &&
-      !isForeignRoom,
-    );
     const isSupersededOldCard =
       !isStrictlyNewerByOrigin &&
-      (isForeignRoom ||
-        isOlderOrEqualByOrigin ||
-        matchesCapturedSuperseded ||
-        (!changedFromCapturedSuperseded && matchesDueTransitionForTarget));
+      (isForeignRoom || isOlderOrEqualByOrigin || matchesCapturedSuperseded);
     if (isSupersededOldCard) {
       return {
         clearDecisionId: dbCard.decisionId,
@@ -257,7 +241,7 @@ export function classifyDbCardForOwnConflictSettlement(params: {
         preserveDbCard: false,
       };
     }
-    // Newer third-party Card C: protect both pending_card and active_card_ref.
+    // Newer or uncaptured third-party Card C: protect both pending_card and active_card_ref.
     return {
       clearDecisionId: targetDecisionId,
       clearActiveCardRef: false,
@@ -271,15 +255,20 @@ export function classifyDbCardForOwnConflictSettlement(params: {
       preserveDbCard: false,
     };
   }
-  if (
-    dbRefDecisionId &&
-    (dbRefDecisionId === supersededDecisionId ||
-      (!supersededDecisionId && matchesDueTransitionForTarget))
-  ) {
+  if (supersededDecisionId && dbRefDecisionId === supersededDecisionId) {
     return {
-      clearDecisionId: dbRefDecisionId,
+      clearDecisionId: supersededDecisionId,
       clearActiveCardRef: true,
       preserveDbCard: false,
+    };
+  }
+  if (dbRefDecisionId) {
+    // Uncaptured or newer third-party Card C active_card_ref with NULL pending_card:
+    // NEVER put Card C into clearDecisionId and NEVER clear its active_card_ref.
+    return {
+      clearDecisionId: targetDecisionId,
+      clearActiveCardRef: false,
+      preserveDbCard: true,
     };
   }
   return {
@@ -287,6 +276,225 @@ export function classifyDbCardForOwnConflictSettlement(params: {
     clearActiveCardRef: false,
     preserveDbCard: false,
   };
+}
+
+function applyAuthoritativeCardSnapshotToRunner(
+  runner: IntentLedgerRunnerTarget,
+  authCard: PendingCardState | undefined,
+  authRef: Record<string, unknown> | undefined,
+  fullAdapterState?: Record<string, unknown>,
+): void {
+  if (authCard) {
+    runner.pendingCard = authCard;
+    runner.initialActiveCardRef = authRef;
+    runner.adapter?.syncAdapterCardState?.(
+      fullAdapterState ?? { active_card_ref: authRef ?? null },
+    );
+    runner.adapter?.syncPendingCard?.(authCard);
+    return;
+  }
+  if (authRef) {
+    const refDecisionId =
+      typeof authRef.decisionId === "string" && authRef.decisionId.trim()
+        ? authRef.decisionId.trim()
+        : undefined;
+    if (
+      runner.pendingCard &&
+      (!refDecisionId || runner.pendingCard.decisionId !== refDecisionId)
+    ) {
+      runner.pendingCard = undefined;
+      runner.adapter?.syncPendingCard?.(undefined);
+    }
+    runner.initialActiveCardRef = authRef;
+    runner.adapter?.syncAdapterCardState?.(
+      fullAdapterState ?? { active_card_ref: authRef },
+    );
+    return;
+  }
+  runner.pendingCard = undefined;
+  runner.initialActiveCardRef = undefined;
+  runner.adapter?.syncAdapterCardState?.(
+    fullAdapterState ?? { active_card_ref: null },
+  );
+  runner.adapter?.syncPendingCard?.(undefined);
+}
+
+/**
+ * Synchronizes local runner and adapter card caches with TeamHub's authoritative
+ * post-settlement `pending_card` and `active_card_ref` state so a SQL CAS that
+ * protected a newer Card C NEVER leaves local/adapter state blindly cleared at
+ * the same watermark. Uses the authoritative status report response directly
+ * when available, falling back to an epoch-guarded binding read-back on legacy
+ * servers without `card_state_authoritative`.
+ */
+export async function syncAuthoritativePostSettlementCardState(
+  runner: IntentLedgerRunnerTarget,
+  outcome: Extract<StatusReportOutcome, { readonly ok: true }>,
+  options: {
+    readonly expectedRoomId: string | undefined;
+    readonly expectedRoomEpoch: number | undefined;
+    readonly isStillValid?: () => boolean;
+    readonly attemptedCardClear: boolean;
+    readonly clearedDecisionIds: ReadonlySet<string>;
+    readonly preserveFallbackCard?: boolean | undefined;
+    readonly fallbackBinding?: InternalIMChannelBinding | undefined;
+    readonly teamHub?: Pick<
+      ChannelsTeamHubClient,
+      "listEnabledBindings" | "listEnabledBindingsSnapshot"
+    >;
+  },
+): Promise<void> {
+  if (options.isStillValid?.() === false) {
+    return;
+  }
+  if (outcome.cardStateAuthoritative) {
+    const authCard = parsePendingCardState(outcome.pendingCard);
+    const authRef = outcome.activeCardRef
+      ? extractPersistedActiveCardRef({
+          active_card_ref: outcome.activeCardRef,
+        })
+      : undefined;
+    if (authCard || authRef) {
+      applyAuthoritativeCardSnapshotToRunner(runner, authCard, authRef);
+      return;
+    }
+    const localCardMatchesCleared =
+      !runner.pendingCard ||
+      options.clearedDecisionIds.has(runner.pendingCard.decisionId);
+    const localRefId =
+      typeof runner.initialActiveCardRef?.decisionId === "string" &&
+      runner.initialActiveCardRef.decisionId.trim()
+        ? runner.initialActiveCardRef.decisionId.trim()
+        : undefined;
+    const localRefMatchesCleared =
+      !localRefId || options.clearedDecisionIds.has(localRefId);
+    if (
+      options.attemptedCardClear ||
+      (localCardMatchesCleared && localRefMatchesCleared)
+    ) {
+      applyAuthoritativeCardSnapshotToRunner(runner, undefined, undefined);
+    }
+    return;
+  }
+
+  if (
+    options.attemptedCardClear &&
+    !options.preserveFallbackCard &&
+    options.teamHub
+  ) {
+    const preRoomId = runner.roomId;
+    const preEpoch = runner.outboundRoomEpoch;
+    const readRes = await readAuthoritativeBindingForIntentReconcile(
+      options.teamHub,
+      runner.bindingId,
+    );
+    if (
+      runner.roomId !== preRoomId ||
+      runner.outboundRoomEpoch !== preEpoch ||
+      (options.expectedRoomId !== undefined &&
+        runner.roomId !== options.expectedRoomId) ||
+      (options.expectedRoomEpoch !== undefined &&
+        runner.outboundRoomEpoch !== undefined &&
+        runner.outboundRoomEpoch !== options.expectedRoomEpoch) ||
+      options.isStillValid?.() === false
+    ) {
+      return;
+    }
+    if (readRes.status === "found") {
+      const rbSnapshot = extractActiveDbIntentFromBinding(readRes.binding);
+      const isStaleReadback = Boolean(
+        (options.expectedRoomId &&
+          rbSnapshot.dbRoomId &&
+          rbSnapshot.dbRoomId !== options.expectedRoomId) ||
+        (options.expectedRoomEpoch !== undefined &&
+          rbSnapshot.dbEpoch !== undefined &&
+          rbSnapshot.dbEpoch !== options.expectedRoomEpoch) ||
+        rbSnapshot.dbWatermark < runner.outboundSeq,
+      );
+      if (!isStaleReadback) {
+        const rbCard = parsePendingCardState(readRes.binding.pending_card);
+        const rbRef = extractPersistedActiveCardRef(
+          readRes.binding.adapter_state,
+        );
+        const rbCardId = rbCard?.decisionId;
+        const rbRefId =
+          typeof rbRef?.decisionId === "string" && rbRef.decisionId.trim()
+            ? rbRef.decisionId.trim()
+            : undefined;
+        const hasProtectedNewerCard = Boolean(
+          (rbCardId && !options.clearedDecisionIds.has(rbCardId)) ||
+          (rbRefId && !options.clearedDecisionIds.has(rbRefId)),
+        );
+        if (hasProtectedNewerCard) {
+          applyAuthoritativeCardSnapshotToRunner(
+            runner,
+            rbCard,
+            rbRef,
+            readRes.binding.adapter_state,
+          );
+          return;
+        }
+      }
+    }
+  }
+
+  if (options.preserveFallbackCard && options.fallbackBinding) {
+    const fbCard = parsePendingCardState(options.fallbackBinding.pending_card);
+    const fbRef = extractPersistedActiveCardRef(
+      options.fallbackBinding.adapter_state,
+    );
+    if (fbCard || fbRef) {
+      applyAuthoritativeCardSnapshotToRunner(
+        runner,
+        fbCard,
+        fbRef,
+        options.fallbackBinding.adapter_state,
+      );
+      return;
+    }
+  }
+
+  if (options.attemptedCardClear && !options.preserveFallbackCard) {
+    const localCardCleared =
+      !runner.pendingCard ||
+      options.clearedDecisionIds.has(runner.pendingCard.decisionId);
+    const localRefId =
+      typeof runner.initialActiveCardRef?.decisionId === "string" &&
+      runner.initialActiveCardRef.decisionId.trim()
+        ? runner.initialActiveCardRef.decisionId.trim()
+        : undefined;
+    const localRefCleared =
+      !localRefId || options.clearedDecisionIds.has(localRefId);
+    if (localCardCleared && localRefCleared) {
+      applyAuthoritativeCardSnapshotToRunner(runner, undefined, undefined);
+    } else if (
+      localCardCleared &&
+      !localRefCleared &&
+      runner.initialActiveCardRef
+    ) {
+      applyAuthoritativeCardSnapshotToRunner(
+        runner,
+        undefined,
+        runner.initialActiveCardRef,
+      );
+    }
+    return;
+  }
+
+  if (options.fallbackBinding) {
+    const fbCard = parsePendingCardState(options.fallbackBinding.pending_card);
+    const fbRef = extractPersistedActiveCardRef(
+      options.fallbackBinding.adapter_state,
+    );
+    if (fbCard || fbRef) {
+      applyAuthoritativeCardSnapshotToRunner(
+        runner,
+        fbCard,
+        fbRef,
+        options.fallbackBinding.adapter_state,
+      );
+    }
+  }
 }
 
 export interface ActiveDbIntentSnapshot {

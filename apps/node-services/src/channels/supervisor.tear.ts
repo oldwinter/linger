@@ -242,6 +242,49 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
         if (roomChanged && report.clear_pending_card_decision_id) {
           return false;
         }
+        if (
+          report.expected_outbound_intent_id === undefined &&
+          !roomChanged &&
+          report.adapter_state_patch &&
+          Object.prototype.hasOwnProperty.call(
+            report.adapter_state_patch,
+            "outbound_progress",
+          )
+        ) {
+          const curProg = app.persistedAdapterState.outbound_progress;
+          if (
+            curProg &&
+            typeof curProg === "object" &&
+            !Array.isArray(curProg)
+          ) {
+            const progRec = curProg as Record<string, unknown>;
+            const curHasIntent = Boolean(
+              progRec.inFlightIntent &&
+              typeof progRec.inFlightIntent === "object" &&
+              !Array.isArray(progRec.inFlightIntent),
+            );
+            const curHasAmbig = Boolean(
+              progRec.ambiguousDelivery &&
+              typeof progRec.ambiguousDelivery === "object" &&
+              !Array.isArray(progRec.ambiguousDelivery),
+            );
+            if (curHasIntent && !curHasAmbig) {
+              return false;
+            }
+            const incomingProg = report.adapter_state_patch.outbound_progress;
+            if (
+              curHasAmbig &&
+              incomingProg &&
+              typeof incomingProg === "object" &&
+              !Array.isArray(incomingProg) &&
+              (incomingProg as Record<string, unknown>).inFlightIntent &&
+              typeof (incomingProg as Record<string, unknown>)
+                .inFlightIntent === "object"
+            ) {
+              return false;
+            }
+          }
+        }
         if (roomChanged) {
           delete app.persistedAdapterState.active_card_ref;
           for (const key of [

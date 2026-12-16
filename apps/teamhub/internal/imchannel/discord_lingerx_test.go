@@ -828,6 +828,32 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	}); !errors.Is(err, ErrStaleCardState) {
 		t.Fatalf("revoking ambiguousDelivery progress err = %v, want ErrStaleCardState", err)
 	}
+	// Arming a brand-new inFlightIntent on top of an ambiguousDelivery MUST reject with 409.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": 2, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				"inFlightIntent": map[string]any{"intentId": "intent_r13_over_ambig", "stage": "chunk", "index": 0, "roomId": "room_R2", "roomSeq": 2},
+			},
+		},
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("arming new inFlightIntent over ambiguousDelivery err = %v, want ErrStaleCardState", err)
+	}
+	// Clear Section 7 synthetic ambiguousDelivery before Section 8's independent scenario.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": nil,
+		},
+	}); err != nil {
+		t.Fatalf("reset synthetic ambiguousDelivery before Section 8: %v", err)
+	}
 
 	// 8. R11-P1-3: when a card decision closes concurrently during 2xx backfill,
 	//    card metadata write with matching expected_outbound_intent_id still rejects
@@ -1127,7 +1153,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	}); err != nil {
 		t.Fatalf("seed R12-P0-1 newer Card C ref with NULL pending_card: %v", err)
 	}
-	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+	r12ProtectedRes, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
 		OutboundRoomID:             strPtr("room_R2"),
 		ExpectedOutboundRoomID:     strPtr("room_R2"),
 		ExpectedOutboundRoomEpoch:  &r2Epoch,
@@ -1140,12 +1166,106 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 			"active_card_ref":   nil,
 			"outbound_progress": nil,
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("R12-P0-1 decision-scoped clear against newer Card C ref failed: %v", err)
+	}
+	if !r12ProtectedRes.CardStateAuthoritative {
+		t.Fatalf("R13-P1-4 expected CardStateAuthoritative=true on status report response")
+	}
+	if stringField(r12ProtectedRes.ActiveCardRef, "decisionId") != "dec_r12_newer_c" || stringField(r12ProtectedRes.ActiveCardRef, "messageId") != "dc_r12_msg_c" {
+		t.Fatalf("R13-P1-4 status report response must return SQL-preserved active_card_ref C, got %#v", r12ProtectedRes.ActiveCardRef)
 	}
 	r12ProtectedState := decodeObjectJSON(fs.bindings[bindingID].AdapterStateJson)
 	r12ProtectedRef, _ := r12ProtectedState["active_card_ref"].(map[string]any)
 	if stringField(r12ProtectedRef, "decisionId") != "dec_r12_newer_c" || stringField(r12ProtectedRef, "messageId") != "dc_r12_msg_c" {
 		t.Fatalf("R12-P0-1 clobbered newer Card C active_card_ref when pending_card_json was NULL: %#v", r12ProtectedState["active_card_ref"])
+	}
+
+	// 13. R13-P1-5: Arming a new inFlightIntent (or modifying outbound_progress) without
+	//     expected_outbound_intent_id MUST atomically reject with ErrStaleCardState (409)
+	//     whenever another writer's active tok2 is still armed, keeping tok2 intact.
+	r13Seq := int64(9)
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": r13Seq, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				"inFlightIntent": map[string]any{
+					"intentId": "intent_r13_active_tok2", "stage": "chunk", "index": 0,
+					"roomId": "room_R2", "roomSeq": r13Seq, "roomEpoch": r2Epoch,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("R13-P1-5 arm active tok2: %v", err)
+	}
+	// Delayed retry attempting to arm tok3 without expected_outbound_intent_id MUST 409.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": r13Seq, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				"inFlightIntent": map[string]any{
+					"intentId": "intent_r13_delayed_tok3", "stage": "chunk", "index": 0,
+					"roomId": "room_R2", "roomSeq": r13Seq, "roomEpoch": r2Epoch,
+				},
+			},
+		},
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("R13-P1-5 arming tok3 over active tok2 err = %v, want ErrStaleCardState", err)
+	}
+	// Unguarded outbound_progress=nil while tok2 is active MUST also 409.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": nil,
+		},
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("R13-P1-5 clearing outbound_progress over active tok2 err = %v, want ErrStaleCardState", err)
+	}
+	// Verify tok2 remained completely untouched in DB.
+	r13State := decodeObjectJSON(fs.bindings[bindingID].AdapterStateJson)
+	r13Prog, _ := r13State["outbound_progress"].(map[string]any)
+	r13Intent, _ := r13Prog["inFlightIntent"].(map[string]any)
+	if stringField(r13Intent, "intentId") != "intent_r13_active_tok2" {
+		t.Fatalf("R13-P1-5 active tok2 was clobbered: %#v", r13State["outbound_progress"])
+	}
+	// Once tok2 settles under exact expected_outbound_intent_id CAS, arming tok3 succeeds.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		ExpectedOutboundIntentID:  strPtr("intent_r13_active_tok2"),
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": nil,
+		},
+	}); err != nil {
+		t.Fatalf("R13-P1-5 settle tok2 under exact CAS: %v", err)
+	}
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": r13Seq, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				"inFlightIntent": map[string]any{
+					"intentId": "intent_r13_delayed_tok3", "stage": "chunk", "index": 0,
+					"roomId": "room_R2", "roomSeq": r13Seq, "roomEpoch": r2Epoch,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("R13-P1-5 arming tok3 after tok2 settled failed: %v", err)
 	}
 }

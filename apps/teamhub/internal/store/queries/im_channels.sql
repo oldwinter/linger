@@ -771,6 +771,35 @@ WHERE im_channel_bindings.id = target.binding_id
               = btrim(sqlc.narg(expected_outbound_intent_id)::text)
       )
   )
+  -- Atomic mutual exclusion for outbound_progress mutations without
+  -- expected_outbound_intent_id: on any same-room update that modifies
+  -- outbound_progress, reject with 409 whenever DB currently holds an active
+  -- unsettled inFlightIntent (and when arming a new inFlightIntent, also
+  -- reject whenever DB holds an ambiguousDelivery marker).
+  AND (
+      sqlc.narg(expected_outbound_intent_id)::text IS NOT NULL
+      OR sqlc.narg(adapter_state_patch)::jsonb IS NULL
+      OR jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress') IS NULL
+      OR (
+          -- Cross-room switch (dual-field CAS guarded below) resets the old room's progress.
+          outbound_room_id IS NOT NULL
+          AND btrim(outbound_room_id) <> ''
+          AND sqlc.narg(outbound_room_id)::text IS NOT NULL
+          AND btrim(outbound_room_id) <> btrim(sqlc.narg(outbound_room_id)::text)
+      )
+      OR jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') IS DISTINCT FROM 'object'
+      OR (
+          NOT (
+              jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent') = 'object'
+              AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS DISTINCT FROM 'object'
+          )
+          AND NOT (
+              jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress') = 'object'
+              AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent') = 'object'
+              AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') = 'object'
+          )
+      )
+  )
   -- Explicit expected_outbound_room_id CAS: whenever supplied, MUST match current persisted room.
   AND (
       sqlc.narg(expected_outbound_room_id)::text IS NULL
@@ -1033,13 +1062,21 @@ RETURNING
     im_channel_bindings.runtime_status,
     im_channel_bindings.runtime_error_code,
     im_channel_bindings.cooldown_until,
-    (sqlc.arg(conditional_runtime_clear)::boolean AND target.runtime_clear_matched)::boolean AS runtime_cleared
+    (sqlc.arg(conditional_runtime_clear)::boolean AND target.runtime_clear_matched)::boolean AS runtime_cleared,
+    im_channel_bindings.pending_card_json,
+    (CASE
+        WHEN jsonb_typeof(im_channel_bindings.adapter_state_json->'active_card_ref') = 'object'
+        THEN im_channel_bindings.adapter_state_json->'active_card_ref'
+        ELSE NULL::jsonb
+    END)::jsonb AS active_card_ref_json
 )
 SELECT
     runtime_status,
     runtime_error_code,
     cooldown_until,
-    runtime_cleared
+    runtime_cleared,
+    pending_card_json,
+    active_card_ref_json
 FROM updated;
 
 -- name: ClearIMChannelPendingCardByDecision :exec

@@ -84,6 +84,7 @@ export async function handlePausedAmbiguousOutbound(
     return false;
   }
   if (current.ambiguousPersistPending && isRunnerActive(runner, eventRoomId)) {
+    const preEpoch = runner.outboundRoomEpoch;
     const failure = {
       errorCode: ambiguous.errorCode,
       runtimeStatus: "error" as const,
@@ -103,13 +104,21 @@ export async function handlePausedAmbiguousOutbound(
       expectedCas,
     );
     if (outcome.ok) {
-      recordRunnerSendFailureRateLimitState(runner, failure);
       if (current.ambiguousIntentId) {
-        ctx.intentLedger?.clearIntent(
+        ctx.intentLedger?.clearIntentForRoomEpoch(
           runner.bindingId,
           current.ambiguousIntentId,
+          eventRoomId,
+          roomCas.expected_outbound_room_epoch,
         );
       }
+      if (
+        !isRunnerActive(runner, eventRoomId) ||
+        runner.outboundRoomEpoch !== preEpoch
+      ) {
+        return false;
+      }
+      recordRunnerSendFailureRateLimitState(runner, failure);
       if (runner.outboundProgress === current) {
         const {
           ambiguousPersistPending: _pending,
@@ -252,6 +261,8 @@ async function revokeUnpostedOutboundIntent(
       outbound_progress: serializeOutboundEventProgress(cleaned),
     },
   };
+  const preRoomId = runner.roomId;
+  const preEpoch = runner.outboundRoomEpoch;
   const res = await reportStatusDetailedOrFallback(
     ctx.teamHub,
     runner.bindingId,
@@ -260,10 +271,17 @@ async function revokeUnpostedOutboundIntent(
   );
   if (res.ok) {
     if (intent.intentId) {
-      ctx.intentLedger?.clearIntent(runner.bindingId, intent.intentId);
+      ctx.intentLedger?.clearIntentForRoomEpoch(
+        runner.bindingId,
+        intent.intentId,
+        intent.roomId,
+        effectiveEpoch,
+      );
     }
     const currentLocal = runner.outboundProgress;
     if (
+      runner.roomId === preRoomId &&
+      runner.outboundRoomEpoch === preEpoch &&
       currentLocal &&
       currentLocal.roomId === progressWithIntent.roomId &&
       currentLocal.roomSeq === progressWithIntent.roomSeq &&
@@ -358,6 +376,8 @@ export async function persistOutboundInFlightIntent(
   if (callSignal?.aborted || !isRunnerActive(runner, eventRoomId)) {
     return undefined;
   }
+  const preRoomId = runner.roomId;
+  const preEpoch = runner.outboundRoomEpoch;
   const nextProgress = intent
     ? withInFlightOutboundProgress(progress, intent)
     : progress;
@@ -375,6 +395,7 @@ export async function persistOutboundInFlightIntent(
   const armSignal = combineOptionalAbortSignals(runner.signal, callSignal);
   let walSaved: boolean;
   let walUncertain: boolean;
+  let walConflict = false;
   if (ctx.teamHub.reportStatusDetailed) {
     const res = await ctx.teamHub.reportStatusDetailed(
       runner.bindingId,
@@ -383,12 +404,58 @@ export async function persistOutboundInFlightIntent(
     );
     walSaved = res.ok;
     walUncertain = !res.ok && res.reason === "uncertain";
+    walConflict = !res.ok && res.reason === "conflict";
   } else {
     walSaved = await ctx.teamHub.reportStatus(runner.bindingId, armReport);
     walUncertain = !walSaved;
   }
+  if (walConflict) {
+    const conflictOutcome = await handleOutboundIntentConflict(
+      runner,
+      buildConflictDeps(runner, ctx),
+      {
+        roomId: intent?.roomId ?? eventRoomId,
+        roomSeq: intent?.roomSeq ?? progress.roomSeq,
+        roomEpoch: roomCas.expected_outbound_room_epoch,
+        source: intent ? "arm_intent" : "arm_transition",
+      },
+    );
+    if (
+      conflictOutcome === "cleared" &&
+      runner.roomId === preRoomId &&
+      runner.outboundRoomEpoch === preEpoch &&
+      runner.outboundSeq < progress.roomSeq &&
+      !runner.outboundProgress?.ambiguousDelivery
+    ) {
+      const cooldownMs = runner.activeOutboundRateLimitCooldownUntil
+        ? Date.parse(runner.activeOutboundRateLimitCooldownUntil)
+        : Number.NaN;
+      if (!Number.isFinite(cooldownMs) || cooldownMs <= Date.now()) {
+        ctx.scheduleRetry?.(runner, 250);
+      }
+    }
+    ctx.logger.log(
+      "warn",
+      intent
+        ? "channels.outbound_in_flight_intent_wal_failed"
+        : "channels.pending_card_transition_wal_failed",
+      {
+        binding_id: runner.bindingId,
+        room_seq: intent?.roomSeq ?? pendingTransition?.roomSeq,
+        ...(intent ? { stage: intent.stage, index: intent.index } : {}),
+        ...(pendingTransition
+          ? { decision_id: pendingTransition.decisionId }
+          : {}),
+        conflict: true,
+      },
+    );
+    return undefined;
+  }
   const abortedOrInactive =
-    Boolean(callSignal?.aborted) || !isRunnerActive(runner, eventRoomId);
+    Boolean(callSignal?.aborted) ||
+    !isRunnerActive(runner, eventRoomId) ||
+    runner.roomId !== preRoomId ||
+    runner.outboundRoomEpoch !== preEpoch;
   if (!walSaved || abortedOrInactive) {
     if (intent && (walSaved || walUncertain)) {
       await revokeUnpostedOutboundIntent(
@@ -470,6 +537,7 @@ export async function persistCleanOutboundProgressCheckpointDetailed(
     progress.pendingCheckpointPatch || adapterStatePatch
       ? { ...progress.pendingCheckpointPatch, ...adapterStatePatch }
       : undefined;
+  const preEpoch = runner.outboundRoomEpoch;
   const res = await reportStatusDetailedOrFallback(
     ctx.teamHub,
     runner.bindingId,
@@ -495,9 +563,17 @@ export async function persistCleanOutboundProgressCheckpointDetailed(
   );
   if (res.ok) {
     if (expectedIntentId) {
-      ctx.intentLedger?.clearIntent(runner.bindingId, expectedIntentId);
+      ctx.intentLedger?.clearIntentForRoomEpoch(
+        runner.bindingId,
+        expectedIntentId,
+        eventRoomId,
+        roomCas.expected_outbound_room_epoch,
+      );
     }
-    if (!isRunnerActive(runner, eventRoomId)) {
+    if (
+      !isRunnerActive(runner, eventRoomId) ||
+      runner.outboundRoomEpoch !== preEpoch
+    ) {
       return { status: "uncertain" };
     }
     runner.outboundProgress = cleaned;
@@ -1059,6 +1135,7 @@ export async function reportOutboundFailureAndPause(
           expected_outbound_intent_id: originalIntent.intentId,
         }
       : baseCas;
+  const preEpoch = runner.outboundRoomEpoch;
   const outcome = await reportSendFailureDetailed(
     ctx,
     runner.bindingId,
@@ -1076,6 +1153,12 @@ export async function reportOutboundFailureAndPause(
         originalIntent.roomId,
         baseCas.expected_outbound_room_epoch,
       );
+    }
+    if (
+      !isRunnerActive(runner, eventRoomId) ||
+      runner.outboundRoomEpoch !== preEpoch
+    ) {
+      return false;
     }
     if (shouldWriteOutboundProgress && nextProgress) {
       let settled = nextProgress;

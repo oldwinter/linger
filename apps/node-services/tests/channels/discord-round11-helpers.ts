@@ -113,6 +113,32 @@ export function applyStrictCardIntentCas(
     ) {
       return { ok: false, reason: "conflict", status: 409 };
     }
+  } else if (
+    report.adapter_state_patch &&
+    Object.prototype.hasOwnProperty.call(
+      report.adapter_state_patch,
+      "outbound_progress",
+    ) &&
+    (!report.outbound_room_id || report.outbound_room_id === db.roomId)
+  ) {
+    const curProg = parseOutboundEventProgress(
+      db.adapterState.outbound_progress,
+    );
+    if (curProg?.inFlightIntent && !curProg.ambiguousDelivery) {
+      return { ok: false, reason: "conflict", status: 409 };
+    }
+    const incomingProg = report.adapter_state_patch.outbound_progress;
+    const armingNewIntent = Boolean(
+      incomingProg &&
+      typeof incomingProg === "object" &&
+      !Array.isArray(incomingProg) &&
+      (incomingProg as Record<string, unknown>).inFlightIntent &&
+      typeof (incomingProg as Record<string, unknown>).inFlightIntent ===
+        "object",
+    );
+    if (armingNewIntent && curProg?.ambiguousDelivery) {
+      return { ok: false, reason: "conflict", status: 409 };
+    }
   }
   if (!report.clear_pending_card && report.pending_card) {
     const decId =
@@ -198,7 +224,20 @@ export function applyStrictCardIntentCas(
     }
     db.adapterState = nextState;
   }
-  return { ok: true };
+  const finalRef =
+    db.adapterState.active_card_ref &&
+    typeof db.adapterState.active_card_ref === "object" &&
+    !Array.isArray(db.adapterState.active_card_ref)
+      ? structuredClone(
+          db.adapterState.active_card_ref as Record<string, unknown>,
+        )
+      : undefined;
+  return {
+    ok: true,
+    cardStateAuthoritative: true,
+    ...(db.pendingCard ? { pendingCard: structuredClone(db.pendingCard) } : {}),
+    ...(finalRef ? { activeCardRef: finalRef } : {}),
+  };
 }
 
 export function replaceDbIntentId(
