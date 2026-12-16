@@ -378,6 +378,7 @@ export function RoutineEventListenerEditor({
                     aria-label={t(pm.eventListenerRemoveRule)}
                     className="flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     data-testid={`event-listener-remove-rule-${index}`}
+                    data-voice-risk="never"
                     disabled={disabled}
                     onClick={() => removeRule(index)}
                     title={t(pm.eventListenerRemoveRule)}

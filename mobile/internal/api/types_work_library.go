@@ -538,9 +538,9 @@ type Routine struct {
 	EventUpgradePreviousCadence   json.RawMessage                     `json:"event_upgrade_previous_cadence,omitempty"`
 	EventUpgradeSuggestion        *RoutineEventUpgradeSuggestion      `json:"event_upgrade_suggestion,omitempty"`
 	WebhookProvisioning           []RoutineWebhookProvisioningSummary `json:"webhook_provisioning,omitempty"`
-	LastFireStatus                *string                        `json:"last_fire_status,omitempty"`
-	LastFireAt                    *time.Time                     `json:"last_fire_at,omitempty"`
-	LastFireDetail                *string                        `json:"last_fire_detail,omitempty"`
+	LastFireStatus                *string                             `json:"last_fire_status,omitempty"`
+	LastFireAt                    *time.Time                          `json:"last_fire_at,omitempty"`
+	LastFireDetail                *string                             `json:"last_fire_detail,omitempty"`
 	// LastFireError is a legacy alias kept only for backwards-compatible decoding;
 	// OpenAPI canonical field is LastFireDetail.
 	LastFireError    *string              `json:"last_fire_error,omitempty"`

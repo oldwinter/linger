@@ -5,7 +5,6 @@ import type {
 import { type Translate, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
-import { sanitizeExternalTargetDisplay } from "./routine-cadence";
 import { routineP2Messages as pm } from "./routine-p2.messages";
 
 export type EventRuleSourceKey = TeamHubRoutineEventRule["source"];
@@ -375,6 +374,88 @@ export function validateEventRulesClient(
     }
   }
   return null;
+}
+
+export const SENSITIVE_RULE_VALUE_RE =
+  /\/hooks\/v1\/[^\s"'`]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}/iu;
+
+const EXTERNAL_TARGET_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const LINEAR_ISSUE_KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,15}-[1-9]\d*$/u;
+const EXTERNAL_SECRET_PREFIXES = [
+  "xox[baprs]-",
+  "sk_[a-z0-9]+_",
+  "gh[pousr]_",
+  "lin_api_",
+  "whsec_",
+  "hooks\\.slack\\.com",
+  "bearer_",
+] as const;
+const EXTERNAL_SECRET_PREFIX_RE = new RegExp(
+  `^(?:${EXTERNAL_SECRET_PREFIXES.join("|")})`,
+  "iu",
+);
+
+function isSafeExternalToken(token: string): boolean {
+  return (
+    EXTERNAL_TARGET_TOKEN_RE.test(token) &&
+    !EXTERNAL_SECRET_PREFIX_RE.test(token) &&
+    !SENSITIVE_RULE_VALUE_RE.test(token)
+  );
+}
+
+/**
+ * Validates and sanitizes an external delivery target (`results_to_target`)
+ * before rendering it in chips, badges, selects, or search projections.
+ * Secret-shaped or malformed targets return `""` so callers fall back to a
+ * generic localized label without leaking raw strings.
+ */
+export function sanitizeExternalTargetDisplay(
+  raw: string | null | undefined,
+  mode?: string | null,
+): string {
+  if (typeof raw !== "string") return "";
+  let cleaned = raw.trim();
+  if (!cleaned || cleaned.length > 256 || /[\s\r\n\0/\\]/u.test(cleaned)) {
+    return "";
+  }
+  if (SENSITIVE_RULE_VALUE_RE.test(cleaned)) {
+    return "";
+  }
+  if (mode === "linear_issue") {
+    cleaned = cleaned.replace(/^linear:/iu, "").trim();
+    const colonIdx = cleaned.indexOf(":");
+    if (colonIdx === -1) {
+      return LINEAR_ISSUE_KEY_RE.test(cleaned) ? cleaned.toUpperCase() : "";
+    }
+    const scope = cleaned.slice(0, colonIdx).trim();
+    const issueKey = cleaned.slice(colonIdx + 1).trim();
+    if (
+      issueKey.includes(":") ||
+      !isSafeExternalToken(scope) ||
+      !LINEAR_ISSUE_KEY_RE.test(issueKey)
+    ) {
+      return "";
+    }
+    return `${scope}:${issueKey.toUpperCase()}`;
+  }
+  cleaned = cleaned
+    .replace(/^channel:/iu, "")
+    .replace(/^#/u, "")
+    .trim();
+  const colonIdx = cleaned.indexOf(":");
+  if (colonIdx === -1) {
+    return isSafeExternalToken(cleaned) ? cleaned : "";
+  }
+  const scope = cleaned.slice(0, colonIdx).trim();
+  const channel = cleaned.slice(colonIdx + 1).trim();
+  if (
+    channel.includes(":") ||
+    !isSafeExternalToken(scope) ||
+    !isSafeExternalToken(channel)
+  ) {
+    return "";
+  }
+  return `${scope}:${channel}`;
 }
 
 const LINEAR_URL_RE =

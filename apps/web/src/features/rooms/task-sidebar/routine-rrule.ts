@@ -1,8 +1,43 @@
-import { type Translate, translate } from "@/i18n/language";
+import { type Translate, formatLocale, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
-import { formatClock, WEEKDAYS, weekdayName } from "./routine-cadence";
 import { routineP2Messages as pm } from "./routine-p2.messages";
+
+export const WEEKDAYS = [
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+  "sunday",
+] as const;
+
+export function clockFormat() {
+  return new Intl.DateTimeFormat(formatLocale(), {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+/** The name of a weekday in the language on screen, such as "Monday" or "Mon". */
+export function weekdayName(
+  weekday: (typeof WEEKDAYS)[number],
+  width: "long" | "short",
+) {
+  // 1 January 2024 was a Monday.
+  return new Intl.DateTimeFormat(formatLocale(), {
+    weekday: width,
+    timeZone: "UTC",
+  }).format(new Date(Date.UTC(2024, 0, 1 + WEEKDAYS.indexOf(weekday))));
+}
+
+/** A time of day such as "9:00 AM", in the language on screen. */
+export function formatClock(hour: number, minute: number) {
+  const date = new Date();
+  date.setHours(hour, minute, 0, 0);
+  return clockFormat().format(date);
+}
 
 export type RRuleWeekdayCode = "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU";
 export type RRuleVisualFreq =
