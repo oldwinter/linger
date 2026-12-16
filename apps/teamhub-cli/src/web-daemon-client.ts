@@ -2,6 +2,10 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "@linger/service-kit";
+import {
+  generateFenceNonce,
+  wrapUntrustedData,
+} from "@linger/service-kit/prompt-fence";
 import { readJson } from "./http-client.js";
 import type { WebPageSignal } from "./web-signals.js";
 
@@ -76,6 +80,33 @@ export interface DaemonWebLoginOpenResponse {
   readonly daily_pages_used: number;
   readonly max_pages_per_task?: number;
   readonly max_pages_per_day?: number;
+}
+
+// Project the validated daemon responses into agent-visible, fenced content.
+export function browserPage(
+  data: DaemonWebOpenResponse | DaemonWebLoginOpenResponse,
+  fallback: string,
+) {
+  const fence = { nonce: generateFenceNonce(), source: "web_open" };
+  return {
+    url: data.final_url || fallback,
+    ...(data.title ? { title: wrapUntrustedData(data.title, fence) } : {}),
+    markdown: wrapUntrustedData(data.text, fence),
+    truncated: data.truncated,
+  };
+}
+
+export function normalizeFallbackSearchResults(
+  results: readonly DaemonWebSearchResult[],
+) {
+  const fence = { nonce: generateFenceNonce(), source: "web_search" };
+  return results
+    .filter((item) => item.url)
+    .map((item) => ({
+      title: wrapUntrustedData(item.title || item.url, fence),
+      url: item.url,
+      snippet: item.snippet ? wrapUntrustedData(item.snippet, fence) : "",
+    }));
 }
 
 export interface DaemonBridgeError {

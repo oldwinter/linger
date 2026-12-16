@@ -5,10 +5,6 @@ import {
   airgapStatePathForHome,
   readAirgapStateFileSync,
 } from "@linger/service-kit/airgap-state";
-import {
-  generateFenceNonce,
-  wrapUntrustedData,
-} from "@linger/service-kit/prompt-fence";
 import type {
   CommandDefinition,
   CommandExecutionContext,
@@ -19,7 +15,9 @@ import { displayText } from "./display-text.js";
 import { CliError } from "./errors.js";
 import { teamHubData } from "./http-client.js";
 import {
+  browserPage,
   loadDaemonWebBridge,
+  normalizeFallbackSearchResults,
   type DaemonWebBridge,
 } from "./web-daemon-client.js";
 import { isIntranetURL } from "./web-signals.js";
@@ -181,42 +179,6 @@ function requireWebAccess({ env }: CommandExecutionContext): void {
       { reason: "blocked_by_airgap" },
     );
   }
-}
-
-function browserPage(
-  data: { final_url: string; title?: string; text: string; truncated: boolean },
-  fallback: string,
-): Json {
-  const fence = { nonce: generateFenceNonce(), source: "web_open" };
-  return {
-    url: data.final_url || fallback,
-    ...(data.title ? { title: wrapUntrustedData(data.title, fence) } : {}),
-    markdown: wrapUntrustedData(data.text, fence),
-    truncated: data.truncated,
-  };
-}
-
-function normalizeFallbackSearchResults(raw: unknown): Json[] {
-  if (!Array.isArray(raw)) return [];
-  const results: Json[] = [];
-  const fence = { nonce: generateFenceNonce(), source: "web_search" };
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.url !== "string" || !rec.url) continue;
-    results.push({
-      title: wrapUntrustedData(
-        typeof rec.title === "string" ? rec.title : rec.url,
-        fence,
-      ),
-      url: rec.url,
-      snippet:
-        typeof rec.snippet === "string" && rec.snippet
-          ? wrapUntrustedData(rec.snippet, fence)
-          : "",
-    });
-  }
-  return results;
 }
 
 interface LocalSearchConfig {
