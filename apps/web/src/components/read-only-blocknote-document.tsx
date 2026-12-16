@@ -394,6 +394,9 @@ function isForbiddenLinkProtocol(reference: string): boolean {
   // eslint-disable-next-line no-control-regex -- reject control-char protocol obfuscation
   const stripped = trimmed.replace(/[\u0000-\u0020]+/gu, "").toLowerCase();
   return (
+    stripped.startsWith("//") ||
+    stripped.startsWith("\\") ||
+    stripped.startsWith("/\\") ||
     stripped.startsWith("javascript:") ||
     stripped.startsWith("data:") ||
     stripped.startsWith("vbscript:") ||

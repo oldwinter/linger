@@ -4,7 +4,7 @@ import {
   Globe02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -35,21 +35,38 @@ export function WebSiteAuthDecision({
   onDecision: (decision: RoomCardDecision) => Promise<void> | void;
 }) {
   const t = useT();
-  const [now] = useState(Date.now);
+  const [now, setNow] = useState(Date.now);
+  const inFlight = useRef(false);
+  const expiresAt = card.expires_at ? Date.parse(card.expires_at) : NaN;
+  useEffect(() => {
+    if (
+      card.status !== "pending" ||
+      !Number.isFinite(expiresAt) ||
+      now >= expiresAt
+    )
+      return;
+    const timer = window.setTimeout(
+      () => setNow(Date.now()),
+      Math.min(Math.max(0, expiresAt - Date.now()), 2_147_483_647),
+    );
+    return () => window.clearTimeout(timer);
+  }, [card.status, expiresAt, now]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const view = card.web_site_auth;
   if (!view) return null;
 
-  const owner = currentActorId === card.decision_owner.id;
-  const lapsed =
-    card.expires_at !== undefined && Date.parse(card.expires_at) <= now;
+  const owner = currentActorId && currentActorId === card.decision_owner?.id;
+  const lapsed = expiresAt <= now;
   const pending = card.status === "pending" && !lapsed;
 
   async function decide(
     decision: "approve" | "deny",
     approvalScope?: "once" | "always",
   ) {
+    if (inFlight.current || !owner || !pending || expiresAt <= Date.now())
+      return;
+    inFlight.current = true;
     setBusy(true);
     setError("");
     try {
@@ -65,6 +82,7 @@ export function WebSiteAuthDecision({
         cause instanceof Error ? cause.message : t(m.cardDecisionFailed),
       );
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   }
@@ -93,7 +111,7 @@ export function WebSiteAuthDecision({
           <CardActions>
             <div
               aria-label={t(m.approvalActions)}
-              className="flex flex-wrap gap-2"
+              className="flex min-w-0 max-w-full flex-wrap gap-2"
               role="group"
             >
               <Button
@@ -108,11 +126,14 @@ export function WebSiteAuthDecision({
               <Button
                 data-voice-risk="confirm"
                 disabled={busy}
+                className="min-w-0 max-w-full"
                 onClick={() => void decide("approve", "always")}
                 size="large"
                 tone="secondary"
               >
-                {t(m.alwaysAllowSite, { site: view.site_domain })}
+                <span className="truncate" title={view.site_domain}>
+                  {t(m.alwaysAllowSite, { site: view.site_domain })}
+                </span>
               </Button>
               <Button
                 data-voice-risk="confirm"

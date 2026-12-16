@@ -314,5 +314,10 @@ describe("agent-task-sidebar-model", () => {
     expect(extractFirstLineSummary("\n# Focus\nDo work")).toBe("Focus");
     expect(extractFirstLineSummary("- Handle triage")).toBe("Handle triage");
     expect(extractFirstLineSummary("   ")).toBeNull();
+    expect(
+      extractFirstLineSummary(
+        "\n- You are **LingerX** __reviewer__ *on duty* with `snake_case` and [docs](https://example.com).\nOther",
+      ),
+    ).toBe("You are LingerX reviewer on duty with snake_case and docs.");
   });
 });

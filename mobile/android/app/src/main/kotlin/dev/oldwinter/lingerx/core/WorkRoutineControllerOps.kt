@@ -300,6 +300,7 @@ internal fun WorkController.saveRoutineImpl(
     successToast: String,
     onSuccess: () -> Unit = {},
 ) {
+    val scopeToken = _state.value.routineScopeToken
     if (_state.value.routineSaveBusy) return
     if (RoutineCadenceCodec.validateForm(draft) != null) return
     if (draft.isEditing && !draft.hasAnyUpdateChange) {
@@ -387,17 +388,23 @@ internal fun WorkController.saveRoutineImpl(
         RoutineCadenceCodec.buildCreatePayload(draft)
     } ?: return
 
-    _state.update { it.copy(routineSaveBusy = true, routineSaveError = null) }
+    fun updateSaveState(transform: (WorkUiState) -> WorkUiState) {
+        _state.update { if (it.routineScopeToken == scopeToken) transform(it) else it }
+    }
+    fun isCurrentScope() = _state.value.routineScopeToken == scopeToken
+
+    updateSaveState { it.copy(routineSaveBusy = true, routineSaveError = null) }
     val receipt = beginRoutine()
     scope.launch(ioDispatcher) {
         try {
+            if (!isCurrentScope()) return@launch
             val action = if (draft.isEditing) "work.routine.update" else "work.routine.create"
             val resp = gateway.dispatch(action, payload)
+            if (!isCurrentScope()) return@launch
             val saved = resp.data?.let {
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
             }
             if (resp.ok && saved != null) {
-                receipt?.success()
                 val statusLabelFn: (String) -> String = { st ->
                     when (st) {
                         "manual_required" -> strings(R.string.work_routines_webhook_status_manual)
@@ -435,7 +442,7 @@ internal fun WorkController.saveRoutineImpl(
                     formatEntry = formatEntryFn,
                     formatEntryWithHint = formatEntryWithHintFn,
                 )
-                _state.update { prev ->
+                updateSaveState { prev ->
                     val nextAlerts = RoutineWebhookProvisioningFormatter.reconcileAlerts(
                         existing = prev.routineProvisioningAlerts,
                         routineId = saved.id,
@@ -453,6 +460,8 @@ internal fun WorkController.saveRoutineImpl(
                     )
                 }
                 withContext(mainDispatcher) {
+                    if (!isCurrentScope()) return@withContext
+                    receipt?.success()
                     if (provisioningAlertState != null) {
                         onToast(provisioningAlertState.summaryText, true)
                     } else {
@@ -462,17 +471,18 @@ internal fun WorkController.saveRoutineImpl(
                 }
             } else {
                 val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.SAVE)
-                _state.update { it.copy(routineSaveBusy = false, routineSaveError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                updateSaveState { it.copy(routineSaveBusy = false, routineSaveError = msg) }
+                withContext(mainDispatcher) { if (isCurrentScope()) onToast(msg, true) }
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            if (!isCurrentScope()) return@launch
             val msg = resolveRoutineActionError(null, t.message, RoutineErrorOp.SAVE)
-            _state.update { it.copy(routineSaveBusy = false, routineSaveError = msg) }
-            runCatching { withContext(mainDispatcher) { onToast(msg, true) } }
+            updateSaveState { it.copy(routineSaveBusy = false, routineSaveError = msg) }
+            runCatching { withContext(mainDispatcher) { if (isCurrentScope()) onToast(msg, true) } }
         } finally {
-            _state.update { if (it.routineSaveBusy) it.copy(routineSaveBusy = false) else it }
+            updateSaveState { if (it.routineSaveBusy) it.copy(routineSaveBusy = false) else it }
         }
     }
 }

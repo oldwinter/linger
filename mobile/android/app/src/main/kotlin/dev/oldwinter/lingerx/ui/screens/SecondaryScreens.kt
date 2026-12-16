@@ -25,6 +25,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -93,7 +94,13 @@ fun WorkScreen(
     val scope = rememberCoroutineScope()
     val modes = LocalModes.current
     val latestContext by rememberUpdatedState(LocalContext.current)
-    val controller = remember(nativeCoreActive) {
+    val core = modes?.core
+    val scopeKey = Triple(
+        currentActorId,
+        core?.tenantId ?: core?.activeHost?.tenantId,
+        core?.identity?.account?.id ?: core?.activeHost?.accountId,
+    )
+    val controller = remember(nativeCoreActive, scopeKey) {
         WorkController(
             beginRoutine = { modes?.begin?.invoke(AdvancedAction.ROUTINE) },
             scope = scope,
@@ -102,7 +109,7 @@ fun WorkScreen(
             strings = { resId -> latestContext.getString(resId) },
         )
     }
-    val ui by controller.state.collectAsState()
+    val ui by key(controller) { controller.state.collectAsState() }
     var activeSegment by rememberSaveable { mutableStateOf("issues") }
 
     LaunchedEffect(controller) {
@@ -114,7 +121,10 @@ fun WorkScreen(
         }
     }
     DisposableEffect(controller) {
-        onDispose { controller.flushPocketDraft() }
+        onDispose {
+            controller.resetRoutineScope()
+            controller.flushPocketDraft()
+        }
     }
 
     val pastNotesCount = remember(ui.pocketNotes, ui.pocketToday) {
@@ -233,13 +243,15 @@ fun WorkScreen(
                         .fillMaxWidth(),
                 ) {
                     when (activeSegment) {
-                        "routines" -> WorkRoutinesSegment(
-                            ui = ui,
-                            controller = controller,
-                            availableRooms = availableRooms,
-                            availableActors = availableActors,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        "routines" -> key(controller) {
+                            WorkRoutinesSegment(
+                                ui = ui,
+                                controller = controller,
+                                availableRooms = availableRooms,
+                                availableActors = availableActors,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
 
                         "pocket" -> WorkPocketSegment(
                             ui = ui,

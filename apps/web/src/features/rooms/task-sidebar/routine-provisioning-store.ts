@@ -297,6 +297,27 @@ export function showScopedRoutineProvisioningToast(
   return id;
 }
 
+/** Normalize once so the persistent notice and toast agree about each outcome. */
+export function provisioningEntries(saved: TeamHubRoutine) {
+  if (!Array.isArray(saved.webhook_provisioning)) return [];
+  return saved.webhook_provisioning.flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const status =
+      typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
+    return [
+      {
+        provider:
+          (typeof entry.provider === "string" && entry.provider.trim()) ||
+          "webhook",
+        target: typeof entry.target === "string" ? entry.target : "",
+        hint: typeof entry.hint === "string" ? entry.hint : "",
+        status: status || "manual_required",
+        success: status === "active" || status === "reused",
+      },
+    ];
+  });
+}
+
 /**
  * Reconciles webhook provisioning outcomes returned by a routine create/update
  * mutation against unresolved persistent notices for the active authenticated
@@ -319,10 +340,8 @@ export function recordRoutineProvisioningNotice(
   }
   const boundScope = activeScope;
 
-  const entries = Array.isArray(saved.webhook_provisioning)
-    ? saved.webhook_provisioning
-    : [];
-  const cleanName = saved.name.trim();
+  const entries = provisioningEntries(saved);
+  const cleanName = typeof saved.name === "string" ? saved.name.trim() : "";
   const existing = notices.find(
     (notice) =>
       notice.routineId === saved.id &&
@@ -352,11 +371,10 @@ export function recordRoutineProvisioningNotice(
 
   let sawIncomingNonSuccess = false;
   for (const entry of entries) {
-    const provider = entry.provider?.trim() || "webhook";
+    const { provider, status } = entry;
     const key = deriveProvisioningTargetKey(provider, entry.target);
     const target = sanitizeText(entry.target);
-    const status = entry.status?.trim().toLowerCase() ?? "";
-    if (status === "active" || status === "reused") {
+    if (entry.success) {
       merged.delete(key);
     } else {
       sawIncomingNonSuccess = true;
@@ -364,7 +382,7 @@ export function recordRoutineProvisioningNotice(
         targetKey: key,
         provider,
         target,
-        status: status || "manual_required",
+        status,
         hint: sanitizeText(entry.hint),
       });
     }

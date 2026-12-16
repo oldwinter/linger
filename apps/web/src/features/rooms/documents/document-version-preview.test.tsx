@@ -34,7 +34,10 @@ describe("Document Version media preview", () => {
     });
     const download = vi.spyOn(runtime.client, "downloadLatestDocument");
     render(
-      <DocumentVersionPreview client={runtime.client} document={document} />,
+      <DocumentVersionPreview
+        client={runtime.client}
+        document={{ ...document, from: [null as never] }}
+      />,
     );
     fireEvent.click(await screen.findByRole("button", { name: "Download" }));
     await waitFor(() =>

@@ -11,7 +11,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { documentFileName } from "@/features/library/document-display-name";
-import { wikiPagePath } from "@/features/wiki/wiki-display-state";
 import { resolveWikiPageReference } from "@/features/wiki/wiki-document-links";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -80,7 +79,7 @@ export function DocumentVersionPreview({
   const previewFilename =
     preview?.version.filename ?? documentFileName(document);
   const wikiPage = Array.isArray(document.from)
-    ? document.from.find((source) => source.binding_kind === "wiki_page")
+    ? document.from.find((source) => source?.binding_kind === "wiki_page")
     : undefined;
   const pageKey = wikiPage?.page_key;
   // Keep page references intact for useWikiDocumentLinks before the file
@@ -283,7 +282,7 @@ export function DocumentVersionPreview({
           onError={setError}
           onRequestLintFix={onRequestLintFix}
           pageResource={
-            pageResource ?? (wikiPage ? wikiPagePath(document) : undefined)
+            pageResource ?? (wikiPage ? (pageKey ?? document.title) : undefined)
           }
           previewUrl={preview.previewUrl}
           presentation={wikiPage ? "knowledge" : "default"}
