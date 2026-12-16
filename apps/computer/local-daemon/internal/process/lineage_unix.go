@@ -31,19 +31,49 @@ type lineageSelector func(snapshot []lineageProcessInfo, byPID map[int]lineagePr
 type verifiedProcessSignaler func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool
 
 type lineageReapOps struct {
-	selfPID     int
-	termGrace   time.Duration
-	killGrace   time.Duration
-	snapshot    func() ([]lineageProcessInfo, error)
-	verify      func(pid int, startToken string) bool
-	probe       func(pid int, startToken string) ProcessProbeStatus
-	inspectPID  func(pid int) (lineageProcessInfo, bool)
-	revalidate  func(pid int, startToken string) bool
-	recheckLive func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool
-	activeOps   func() map[string]bool
-	registry    func() []TrackedLineageEntry
-	isAlive     func(pid int, byPID map[int]lineageProcessInfo) bool
-	signalProc  verifiedProcessSignaler
+	selfPID              int
+	termGrace            time.Duration
+	killGrace            time.Duration
+	snapshot             func() ([]lineageProcessInfo, error)
+	verify               func(pid int, startToken string) bool
+	probe                func(pid int, startToken string) ProcessProbeStatus
+	inspectPID           func(pid int) (lineageProcessInfo, bool)
+	revalidate           func(pid int, startToken string) bool
+	recheckLive          func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool
+	activeOps            func() map[string]bool
+	registry             func() []TrackedLineageEntry
+	snapshotRegistryWith func(fn func(entries []TrackedLineageEntry))
+	isAlive              func(pid int, byPID map[int]lineageProcessInfo) bool
+	signalProc           verifiedProcessSignaler
+}
+
+// snapshotRegistryAndActiveOps reads lineage registry entries and live active
+// operations inside the same lineageRegistry.mu critical section whenever a
+// synchronized snapshot provider is configured (always true in production).
+func (ops lineageReapOps) snapshotRegistryAndActiveOps() ([]TrackedLineageEntry, map[string]bool) {
+	activeFn := ops.activeOps
+	if activeFn == nil {
+		activeFn = currentActiveOperationIDs
+	}
+	if ops.snapshotRegistryWith != nil {
+		var entries []TrackedLineageEntry
+		var active map[string]bool
+		ops.snapshotRegistryWith(func(snap []TrackedLineageEntry) {
+			entries = snap
+			active = activeFn()
+		})
+		return entries, active
+	}
+	if ops.registry != nil {
+		return ops.registry(), activeFn()
+	}
+	var entries []TrackedLineageEntry
+	var active map[string]bool
+	snapshotTrackedLineageWithPlatform(func(snap []TrackedLineageEntry) {
+		entries = snap
+		active = activeFn()
+	})
+	return entries, active
 }
 
 func liveProcessMatchesKillableIdentity(live lineageProcessInfo, ok bool, pid int, startToken string) bool {
@@ -65,17 +95,17 @@ func probeProcessIdentity(pid int, expectedStartToken string) ProcessProbeStatus
 
 func defaultLineageReapOps() lineageReapOps {
 	return lineageReapOps{
-		selfPID:    os.Getpid(),
-		termGrace:  lineageTermGrace,
-		killGrace:  lineageKillGrace,
-		snapshot:   snapshotLineageProcesses,
-		verify:     verifyProcessIdentity,
-		probe:      probeProcessIdentity,
-		inspectPID: inspectLiveLineageProcess,
-		activeOps:  currentActiveOperationIDs,
-		registry:   snapshotTrackedLineageEntriesPlatform,
-		isAlive:    isProcessAliveInHost,
-		signalProc: signalVerifiedLineageProcess,
+		selfPID:              os.Getpid(),
+		termGrace:            lineageTermGrace,
+		killGrace:            lineageKillGrace,
+		snapshot:             snapshotLineageProcesses,
+		verify:               verifyProcessIdentity,
+		probe:                probeProcessIdentity,
+		inspectPID:           inspectLiveLineageProcess,
+		activeOps:            currentActiveOperationIDs,
+		snapshotRegistryWith: snapshotTrackedLineageWithPlatform,
+		isAlive:              isProcessAliveInHost,
+		signalProc:           signalVerifiedLineageProcess,
 	}
 }
 
@@ -427,18 +457,16 @@ func runOperationLineageReap(opID, currentInstance string, ops lineageReapOps) R
 	if ops.activeOps == nil {
 		ops.activeOps = currentActiveOperationIDs
 	}
-	if ops.registry == nil {
-		ops.registry = snapshotTrackedLineageEntriesPlatform
+	if ops.snapshotRegistryWith == nil && ops.registry == nil {
+		ops.snapshotRegistryWith = snapshotTrackedLineageWithPlatform
 	}
 	selfPID := ops.selfPID
 	if ops.recheckLive == nil {
 		ops.recheckLive = func(live lineageProcessInfo, liveAncestors []lineageProcessInfo) bool {
-			// Read registry ownership BEFORE live activeOps: an operation
-			// registers in activeOperations before writing the lineage registry,
-			// so any entry observed in registryEntries for a newly-started op
-			// is guaranteed visible in activeOps.
-			registryEntries := ops.registry()
-			activeOps := ops.activeOps()
+			// Read registry ownership and live activeOps atomically inside the
+			// same lineageRegistry.mu critical section so no concurrent
+			// recordBatch can interleave between the two reads.
+			registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 			return recheckOperationLiveProcess(
 				live,
 				liveAncestors,
@@ -452,8 +480,7 @@ func runOperationLineageReap(opID, currentInstance string, ops lineageReapOps) R
 		}
 	}
 	return runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
-		registryEntries := ops.registry()
-		activeOps := ops.activeOps()
+		registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 		sel := selectOperationLineageTargetsWith(opID, currentInstance, selfPID, registryEntries, ops.isAlive, activeOps)
 		return sel(snapshot, byPID, ancestors)
 	}, ops)
@@ -979,17 +1006,10 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 				}
 				// Even when no custom recheckLive is provided, veto any target whose
 				// live opID, registry record, or live ancestor chain now belongs to
-				// another active op. Always read registry BEFORE activeOps.
-				registryFn := ops.registry
-				if registryFn == nil {
-					registryFn = snapshotTrackedLineageEntriesPlatform
-				}
-				activeOpsFn := ops.activeOps
-				if activeOpsFn == nil {
-					activeOpsFn = currentActiveOperationIDs
-				}
-				regIndex := indexRegistryEntriesByIdentity(registryFn())
-				activeOps := activeOpsFn()
+				// another active op. Read registry and activeOps atomically under
+				// lineageRegistry.mu.
+				registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
+				regIndex := indexRegistryEntriesByIdentity(registryEntries)
 				targetOp := target.info.envValue(EnvOperationID)
 				if targetOp != "" && isVetoedByOtherOperation(live, targetOp, liveAncInfos, activeOps, regIndex) {
 					return false

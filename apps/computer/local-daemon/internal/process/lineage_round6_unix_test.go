@@ -311,6 +311,15 @@ func TestOwnershipSignalSharedPGIDNeverSignalsGroupOrActiveOpB(t *testing.T) {
 				p, ok := alive[pid]
 				return p, ok
 			},
+			probe: func(pid int, startToken string) ProcessProbeStatus {
+				mu.Lock()
+				defer mu.Unlock()
+				if p, ok := alive[pid]; ok && p.StartToken == startToken {
+					return ProbeAlive
+				}
+				return ProbeExited
+			},
+			liveResidentPIDs: func() []int { return nil },
 			registry: func() []TrackedLineageEntry {
 				return []TrackedLineageEntry{
 					{PID: 601, StartToken: "tok-601", OperationID: opA, DaemonInstance: instID, DaemonPID: selfPID},
@@ -360,10 +369,11 @@ func TestOwnershipSignalSharedPGIDNeverSignalsGroupOrActiveOpB(t *testing.T) {
 
 	cmd := exec.Command("true")
 	lease := &ownership{
-		resource:       platformResource{group: sharedPG},
-		started:        true,
-		lineageTracked: true,
-		lineageRootPID: 601,
+		resource:         platformResource{group: sharedPG},
+		started:          true,
+		lineageTracked:   true,
+		lineageRootPID:   601,
+		lineageRootToken: "tok-601",
 		lineageTags: LineageTags{
 			DaemonInstance: instID,
 			DaemonPID:      selfPID,
@@ -609,7 +619,7 @@ func TestOwnershipSignalAllowsResidentSelfStopAndProtectsOtherResidentInSharedPG
 			return true
 		},
 	}
-	if err := signalOwnedGroupWith(residentPID, syscall.SIGTERM, residentPID, false, LineageTags{}, opsSelf); err != nil {
+	if err := signalOwnedGroupWith(residentPID, syscall.SIGTERM, residentPID, "tok-701", false, LineageTags{}, opsSelf); err != nil {
 		t.Fatalf("resident self-stop failed: %v", err)
 	}
 	if groupKills != 1 {
@@ -674,7 +684,7 @@ func TestOwnershipSignalAllowsResidentSelfStopAndProtectsOtherResidentInSharedPG
 		},
 	}
 	tagsA := LineageTags{DaemonInstance: daemonInstID, DaemonPID: daemonPID, OperationID: opA}
-	if err := signalOwnedGroupWith(toolRootPID, syscall.SIGTERM, toolRootPID, true, tagsA, opsShared); err != nil {
+	if err := signalOwnedGroupWith(toolRootPID, syscall.SIGTERM, toolRootPID, "tok-801", true, tagsA, opsShared); err != nil {
 		t.Fatalf("shared-PGID tool cancel failed: %v", err)
 	}
 	if groupKills != 0 {

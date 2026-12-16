@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	winproc "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -40,6 +42,22 @@ func isPIDAlivePlatform(pid int) bool {
 	}
 	proc, err := os.FindProcess(pid)
 	return err == nil && proc != nil
+}
+
+func lookupProcessStartTimeMsPlatform(pid int) (int64, bool) {
+	if pid != os.Getpid() {
+		return 0, false
+	}
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(windows.CurrentProcess(), &creation, &exit, &kernel, &user); err == nil {
+		if ns := creation.Nanoseconds(); ns > 0 {
+			return ns / 1_000_000, true
+		}
+	}
+	if windowsDaemonStartedNS > 0 {
+		return windowsDaemonStartedNS / 1_000_000, true
+	}
+	return 0, false
 }
 
 func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {

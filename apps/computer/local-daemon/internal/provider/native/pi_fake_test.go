@@ -742,9 +742,20 @@ func piFakeInvokeClamp(args []string) int {
 			if os.Getenv("PI_FAKE_DISABLE_OFF") == "1" {
 				thinkingMap["off"] = nil
 			}
+			stateProvider := "localmodels"
+			stateModelID := "Spark-X2.6-4B-Q8_0"
+			if override, hasOverride := os.LookupEnv("PI_FAKE_STATE_MODEL"); hasOverride {
+				if p, id, ok := strings.Cut(strings.TrimSpace(override), "/"); ok {
+					stateProvider = p
+					stateModelID = id
+				} else {
+					stateProvider = "localmodels"
+					stateModelID = strings.TrimSpace(override)
+				}
+			}
 			modelData := map[string]any{
-				"provider":         "localmodels",
-				"id":               "Spark-X2.6-4B-Q8_0",
+				"provider":         stateProvider,
+				"id":               stateModelID,
 				"reasoning":        true,
 				"thinkingLevelMap": thinkingMap,
 			}

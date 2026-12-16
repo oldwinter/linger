@@ -31,6 +31,7 @@ import {
   attachDesktopBridgeSocket,
   canonicalPath,
   canonicalPathForComparison,
+  childPidProp,
   computeFileSha256,
   defaultEffectiveUid,
   desktopBridgeSocketPath,
@@ -40,11 +41,13 @@ import {
   isSafeKillableChildPid,
   isWindowsNamedPipePath,
   parseStatusFrame,
+  positiveChildPid,
   readDesktopBridgeToken,
   validatePrivateSocketPath,
   type AttachDesktopSocket,
   type AttachDesktopSocketOptions,
   type DaemonChild,
+  type DaemonRestartResult,
   type DesktopBridgeSocketPathOptions,
   type ParsedDaemonStatus,
   type PrivateSocketValidation,
@@ -622,17 +625,16 @@ export class ComputerDaemonModule implements Module {
   // after active work drains to zero (or on explicit user force-switch / Resource
   // Manager restart). Surfaces launch failures directly to the caller instead of
   // hiding them behind background retries.
-  async rotateToExpectedBinaryNow(): Promise<void> {
-    if (this.#stopping || !this.#ctx) {
+  async rotateToExpectedBinaryNow(): Promise<DaemonRestartResult> {
+    if (this.#stopping || !this.#ctx)
       throw new Error("Local Computer Daemon is not running");
-    }
     if (this.#cancelIdleRestart) {
       this.#cancelIdleRestart();
       this.#cancelIdleRestart = undefined;
       this.#restartPending = false;
     }
     this.#pendingBinaryRotation = true;
-    await this.#restart({ propagateError: true });
+    return this.#restart(true);
   }
 
   // Where the Go daemon stores its control socket / named pipe discovery
@@ -1252,8 +1254,9 @@ export class ComputerDaemonModule implements Module {
   }
 
   // Restarts never overlap: the next daemon starts after the previous exited.
-  #restart(options?: { readonly propagateError?: boolean }): Promise<void> {
+  #restart(propagateError = false): Promise<DaemonRestartResult> {
     let cycleError: Error | undefined;
+    let launchedPid: number | undefined;
     const cycle = this.#restarting.then(async () => {
       // An earlier restart can arm a retry while this one is queued.
       clearTimeout(this.#retry);
@@ -1270,9 +1273,9 @@ export class ComputerDaemonModule implements Module {
       this.#pendingBinaryRotation = false;
       this.#pendingReloadShutdownReason = undefined;
       await this.#terminate(shutdownReason);
-      await this.#launch({
+      launchedPid = await this.#launch({
         allowAttach: false,
-        throwOnFailure: options?.propagateError === true,
+        throwOnFailure: propagateError,
       });
     });
     this.#restarting = cycle.catch((error: unknown) => {
@@ -1284,9 +1287,8 @@ export class ComputerDaemonModule implements Module {
       });
     });
     return this.#restarting.then(() => {
-      if (options?.propagateError && cycleError !== undefined) {
-        throw cycleError;
-      }
+      if (propagateError && cycleError !== undefined) throw cycleError;
+      return launchedPid !== undefined ? { launchedPid } : undefined;
     });
   }
 
@@ -1591,7 +1593,7 @@ export class ComputerDaemonModule implements Module {
   async #launch(options?: {
     readonly allowAttach?: boolean;
     readonly throwOnFailure?: boolean;
-  }): Promise<void> {
+  }): Promise<number | undefined> {
     const generation = ++this.#launchGeneration;
     if (this.#closingDriver) await this.#closingDriver;
     if (
@@ -1619,9 +1621,8 @@ export class ComputerDaemonModule implements Module {
       if (!config.computerId || !config.tenantId) {
         this.#setConnection("disconnected");
         this.#setState("stopped");
-        if (options?.throwOnFailure) {
+        if (options?.throwOnFailure)
           throw new Error("Local Computer Daemon is not enrolled");
-        }
         return;
       }
       const credential = this.#options.credentials.read();
@@ -1630,9 +1631,8 @@ export class ComputerDaemonModule implements Module {
         ctx.log.warn("computer_daemon.no_credential");
         this.#setConnection("auth_failed");
         this.#setState("stopped");
-        if (options?.throwOnFailure) {
+        if (options?.throwOnFailure)
           throw new Error("Local Computer Daemon credentials are unavailable");
-        }
         return;
       }
       const socketPath = this.desktopSocketPath();
@@ -1751,9 +1751,7 @@ export class ComputerDaemonModule implements Module {
           restart_in_ms: delay,
         }),
       );
-      if (options?.throwOnFailure) {
-        throw new Error(reason, { cause: error });
-      }
+      if (options?.throwOnFailure) throw new Error(reason, { cause: error });
       return;
     } finally {
       // Until spawn succeeds, even a superseded launch owns its listener.
@@ -1765,6 +1763,7 @@ export class ComputerDaemonModule implements Module {
     child.onLine((line) => this.#handleChildLine(child, line));
     this.#wireChildExit(child);
     ctx.bus.emit("computer.bridge_connected");
+    return positiveChildPid(child.pid);
   }
 
   #handleChildLine(child: DaemonChild, line: string): void {
@@ -2417,6 +2416,7 @@ function spawnDetachedSocketDaemon(
   attemptConnect();
 
   return {
+    ...childPidProp(child.pid),
     mode: "socket",
     onExit: (listener) => {
       if (exited) listener(exited.code, exited.reason);
@@ -2645,6 +2645,7 @@ export const spawnDaemon =
     // close follows exit once stdout and stderr are drained into the log.
     child.on("close", (code) => exit(code));
     return {
+      ...childPidProp(child.pid),
       onExit: (listener) => {
         if (exited) listener(exited.code, exited.reason);
         else exits.push(listener);

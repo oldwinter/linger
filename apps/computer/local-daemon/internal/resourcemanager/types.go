@@ -120,6 +120,7 @@ type Dependencies struct {
 	ParkedResidentHomes        func() []string
 	LiveResidents              func() []LiveResident
 	TrackedLineageEntries      func() []rmproc.TrackedLineageEntry
+	SnapshotTrackedLineageWith func(fn func(entries []rmproc.TrackedLineageEntry))
 	ResolveDefaultChildGuard   func() string
 	ApplyChildGuardPolicy      func(mode string)
 	ApplyResidentTTL           func(ttl time.Duration)

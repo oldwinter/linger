@@ -21,6 +21,10 @@ func isPIDAlivePlatform(int) bool {
 	return true
 }
 
+func lookupProcessStartTimeMsPlatform(int) (int64, bool) {
+	return 0, false
+}
+
 func lookupSingleProcessBasicPlatform(int) (int64, string, int64, bool) {
 	return 0, "", 0, false
 }

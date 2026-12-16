@@ -298,6 +298,21 @@ func isPIDAlivePlatform(pid int) bool {
 	return !errors.Is(err, syscall.ESRCH)
 }
 
+func lookupProcessStartTimeMsPlatform(pid int) (int64, bool) {
+	if pid <= 1 {
+		return 0, false
+	}
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp == nil || kp.Proc.P_stat == macProcZombie || int(kp.Proc.P_pid) != pid {
+		return 0, false
+	}
+	startNS := darwinStartTimeNS(kp.Proc.P_starttime)
+	if startNS <= 0 {
+		return 0, false
+	}
+	return startNS / 1_000_000, true
+}
+
 func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
 	if pid <= 1 {
 		return 0, "", 0, false

@@ -169,6 +169,28 @@ func (s *Service) probeProcessIdentity(pid int, startTimeNS int64) actproc.Proce
 	return probeProcessIdentityPlatform(pid, startTimeNS)
 }
 
+func (s *Service) snapshotTrackedLineageAndActiveOps() ([]actproc.TrackedLineageEntry, []ActiveOperation) {
+	var tracked []actproc.TrackedLineageEntry
+	var active []ActiveOperation
+	readActive := func() {
+		if s.deps.ActiveOperations != nil {
+			active = s.deps.ActiveOperations()
+		}
+	}
+	if s.deps.SnapshotTrackedLineageWith != nil {
+		s.deps.SnapshotTrackedLineageWith(func(entries []actproc.TrackedLineageEntry) {
+			tracked = entries
+			readActive()
+		})
+		return tracked, active
+	}
+	if s.deps.TrackedLineageEntries != nil {
+		tracked = s.deps.TrackedLineageEntries()
+	}
+	readActive()
+	return tracked, active
+}
+
 // isTargetStillEligible verifies ownership, resident leases (parked AND actively
 // reused), active operation membership, and foreign daemon protection for a
 // freshly attributed process record.
@@ -219,23 +241,14 @@ func (s *Service) isTargetStillEligible(ap *attributedProcess, requireOrphan boo
 		}
 	}
 
-	// Read tracked lineage entries BEFORE active operations so any newly
-	// registered operation observed in the registry is guaranteed visible in
-	// activeOps (operations register in activeOperations before writing lineage).
-	var tracked []actproc.TrackedLineageEntry
-	if s.deps.TrackedLineageEntries != nil {
-		tracked = s.deps.TrackedLineageEntries()
-	}
-
-	// Re-check active operations (including lineage-registry entries for
-	// untagged/SIP-stripped children of active operations and their ancestors)
-	// so an active operation target is never killed via raw tree signals.
-	activeOps := make(map[string]bool)
-	if s.deps.ActiveOperations != nil {
-		for _, active := range s.deps.ActiveOperations() {
-			if active.OperationID != "" {
-				activeOps[active.OperationID] = true
-			}
+	// Read tracked lineage entries and active operations atomically inside the
+	// same lineageRegistry.mu critical section so no concurrent lineage write
+	// can interleave between the two reads.
+	tracked, activeList := s.snapshotTrackedLineageAndActiveOps()
+	activeOps := make(map[string]bool, len(activeList))
+	for _, active := range activeList {
+		if active.OperationID != "" {
+			activeOps[active.OperationID] = true
 		}
 	}
 	now := s.now()
@@ -424,24 +437,15 @@ func (s *Service) revalidateTargetLiveStatus(ap *attributedProcess, requireOrpha
 			}
 		}
 
-		// Read lineage registry ownership BEFORE live active operations: an
-		// operation registers in activeOperations before writing the lineage
-		// registry, so reading registry first eliminates the TOCTOU window where
-		// a newly started operation's registry entry is evaluated against a
-		// stale activeOps snapshot.
-		var trackedEntries []actproc.TrackedLineageEntry
-		if s.deps.TrackedLineageEntries != nil {
-			trackedEntries = s.deps.TrackedLineageEntries()
-		}
-
-		// Live active-operation & settlement-grace checks across target and
-		// ancestors, including untagged processes tracked in the lineage registry.
-		activeOps := make(map[string]bool)
-		if s.deps.ActiveOperations != nil {
-			for _, active := range s.deps.ActiveOperations() {
-				if active.OperationID != "" {
-					activeOps[active.OperationID] = true
-				}
+		// Read tracked lineage entries and live active operations atomically
+		// inside the same lineageRegistry.mu critical section so a concurrent
+		// operation cannot activate and reclaim (pid, start_token) between the
+		// two reads.
+		trackedEntries, activeList := s.snapshotTrackedLineageAndActiveOps()
+		activeOps := make(map[string]bool, len(activeList))
+		for _, active := range activeList {
+			if active.OperationID != "" {
+				activeOps[active.OperationID] = true
 			}
 		}
 		now := s.now()

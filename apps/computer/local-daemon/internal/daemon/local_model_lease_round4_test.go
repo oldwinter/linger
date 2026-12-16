@@ -117,6 +117,15 @@ func (g *guardedRestartingLocalModels) RequiresUseLease(piModel string) bool {
 	return g.knownModels[piModel]
 }
 
+func (g *guardedRestartingLocalModels) IsModelLoadedReady(piModel string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.pendingTransition || piModel == "" {
+		return false
+	}
+	return g.knownModels[piModel]
+}
+
 func (g *guardedRestartingLocalModels) AcquireUseChecked(piModel string) (string, func(), bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

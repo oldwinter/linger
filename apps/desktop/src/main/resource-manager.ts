@@ -28,6 +28,7 @@ import {
 } from "../shared/resource-manager-api.js";
 import { redactDiagnosticValue } from "./diagnostics.js";
 import {
+  defaultReadOsProcessStartTimeMs,
   isValidPositivePid,
   type RestartCoreServiceProof,
 } from "./local-server-restart.js";
@@ -111,6 +112,9 @@ export interface ResourceManagerBridgeOptions {
   readonly daemonRestartReadyTimeoutMs?: number;
   readonly daemonRestartPollMs?: number;
   readonly daemonPreProbeAttempts?: number;
+  readonly readProcessStartTimeMs?: (
+    pid: number,
+  ) => Promise<number | undefined>;
   readonly saveExportFile?: (
     defaultFilename: string,
     content: string,
@@ -1058,8 +1062,6 @@ export class ResourceManagerBridge {
         readonly state: "running";
         readonly instanceId: string;
         readonly pid: number;
-        readonly startedAtMs?: number;
-        readonly bootToken?: string;
       }
     | {
         readonly state: "invalid_response";
@@ -1120,23 +1122,10 @@ export class ResourceManagerBridge {
           reason: "health endpoint response is missing daemon_instance_id",
         };
       }
-      const startedAtMs =
-        typeof body.daemon_started_at_ms === "number" &&
-        Number.isFinite(body.daemon_started_at_ms) &&
-        body.daemon_started_at_ms > 0
-          ? body.daemon_started_at_ms
-          : undefined;
-      const bootToken =
-        typeof body.daemon_boot_token === "string" &&
-        body.daemon_boot_token.trim().length > 0
-          ? body.daemon_boot_token.trim()
-          : undefined;
       return {
         state: "running",
         instanceId,
         pid,
-        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
-        ...(bootToken ? { bootToken } : {}),
       };
     } catch (error) {
       return {
@@ -1211,21 +1200,28 @@ export class ResourceManagerBridge {
         lastReason = "waiting for replacement daemon instance identity";
       } else {
         // Pre-restart baseline remained unknown after bounded retries: never
-        // equate unknown to stopped; require credible new-process proof tied to
-        // this restart execution alongside valid positive PID and instance ID.
+        // equate unknown to stopped, and NEVER trust HTTP-self-reported
+        // daemon_started_at_ms or bootToken alone. Require one of the two hard
+        // proofs aligned with local-server-restart.ts:
+        //   Proof A: strict match against the explicitly named launchedPid
+        //            returned when the restart callback spawned a new child.
+        //   Proof B: real OS-level process start time of probe.pid strictly
+        //            later than restartStartedAtMs.
         const launchedPid = restartProof?.launchedPid;
         const proofByPid =
           isValidPositivePid(launchedPid) && probe.pid === launchedPid;
-        const proofBootToken =
-          typeof restartProof?.bootToken === "string"
-            ? restartProof.bootToken.trim()
-            : "";
-        const proofByBootToken =
-          proofBootToken.length > 0 && probe.bootToken === proofBootToken;
-        const proofByStartedAt =
-          probe.startedAtMs !== undefined &&
-          probe.startedAtMs > restartStartedAtMs;
-        if (proofByPid || proofByBootToken || proofByStartedAt) {
+        const readProcessStartTimeMs =
+          this.#options.readProcessStartTimeMs ??
+          defaultReadOsProcessStartTimeMs;
+        const osProcessStartedAtMs = proofByPid
+          ? undefined
+          : await readProcessStartTimeMs(probe.pid).catch(() => undefined);
+        const proofByOsStartTime =
+          typeof osProcessStartedAtMs === "number" &&
+          Number.isFinite(osProcessStartedAtMs) &&
+          osProcessStartedAtMs > 0 &&
+          osProcessStartedAtMs > restartStartedAtMs;
+        if (proofByPid || proofByOsStartTime) {
           return;
         }
         lastReason =

@@ -153,7 +153,11 @@ export function registerPackagedDeepLinkSchemes(
 }
 
 export interface DesktopLocalVaultsDeps {
-  readonly daemon?: { rotateToExpectedBinaryNow: () => Promise<void> };
+  readonly daemon?: {
+    rotateToExpectedBinaryNow: () => Promise<{
+      readonly launchedPid?: number;
+    } | void>;
+  };
   readonly localServer?: RestartCoreServiceHost;
   readonly bundleStore?: {
     readCurrent: () => Promise<{ readonly appVersion?: string } | undefined>;
@@ -266,8 +270,16 @@ export function createDesktopLocalVaultsHost(options: {
         if (!daemon) {
           throw new Error("Local Computer Daemon controller is unavailable");
         }
-        await daemon.rotateToExpectedBinaryNow();
-        return;
+        const proof = await daemon.rotateToExpectedBinaryNow();
+        if (
+          proof &&
+          typeof proof.launchedPid === "number" &&
+          Number.isSafeInteger(proof.launchedPid) &&
+          proof.launchedPid > 0
+        ) {
+          return { launchedPid: proof.launchedPid };
+        }
+        return undefined;
       }
       const localServer = resourceDeps?.localServer;
       if (!localServer) {

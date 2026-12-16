@@ -20,17 +20,17 @@ func preparePlatform(cmd *exec.Cmd) {
 }
 func (*platformResource) create(*exec.Cmd, runOptions) error { return nil }
 func (r *platformResource) attach(cmd *exec.Cmd) error       { r.group = cmd.Process.Pid; return nil }
-func (r *platformResource) signal(sig syscall.Signal, rootPID int, tracked bool, tags LineageTags) error {
+func (r *platformResource) signal(sig syscall.Signal, rootPID int, rootStartToken string, tracked bool, tags LineageTags) error {
 	if r.group <= 0 {
 		return os.ErrProcessDone
 	}
-	return signalOwnedGroupPlatform(r.group, sig, rootPID, tracked, tags)
+	return signalOwnedGroupPlatform(r.group, sig, rootPID, rootStartToken, tracked, tags)
 }
-func (r *platformResource) empty(rootPID int, tracked bool, tags LineageTags) (bool, error) {
+func (r *platformResource) empty(rootPID int, rootStartToken string, tracked bool, tags LineageTags) (bool, error) {
 	if r.group <= 0 {
 		return false, os.ErrProcessDone
 	}
-	return isOwnedGroupEmptyPlatform(r.group, rootPID, tracked, tags)
+	return isOwnedGroupEmptyPlatform(r.group, rootPID, rootStartToken, tracked, tags)
 }
 func (*platformResource) close() {}
 

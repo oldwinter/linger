@@ -163,6 +163,18 @@ func SnapshotTrackedLineageEntries() []TrackedLineageEntry {
 	return snapshotTrackedLineageEntriesPlatform()
 }
 
+type trackedLineageVisitor = func([]TrackedLineageEntry)
+
+// SnapshotTrackedLineageWith invokes fn while holding the lineage registry
+// mutex, passing a point-in-time snapshot of tracked lineage entries. Callers
+// use this to read live active operations inside the exact same critical
+// section as the registry snapshot so no concurrent registration can interleave
+// between the two reads. Lock ordering invariant: lineageRegistry.mu ->
+// activeOperations (never acquire lineageRegistry.mu inside fn).
+func SnapshotTrackedLineageWith(fn func(entries []TrackedLineageEntry)) {
+	snapshotTrackedLineageWithPlatform(fn)
+}
+
 // PruneDeadLineageEntries removes confirmed-dead entries from the persisted
 // lineage registry after Resource Manager or hygiene reaping confirms exit.
 func PruneDeadLineageEntries(entries []TrackedLineageEntry) {
@@ -211,6 +223,31 @@ func isProtectedByLiveResident(pid int, opID string, ancestorPIDs []int) bool {
 		return false
 	}
 	return (*ptr)(pid, opID, ancestorPIDs)
+}
+
+// LiveResidentPIDsProvider returns the OS PIDs of currently live (parked or
+// actively leased) provider resident processes so PGID exclusivity checks never
+// miss an unenumerated live resident.
+type LiveResidentPIDsProvider func() []int
+
+var liveResidentPIDsProvider atomic.Pointer[LiveResidentPIDsProvider]
+
+// SetLiveResidentPIDsProvider installs a process-wide lookup of live provider
+// resident PIDs. Passing nil clears the provider.
+func SetLiveResidentPIDsProvider(fn LiveResidentPIDsProvider) {
+	if fn == nil {
+		liveResidentPIDsProvider.Store(nil)
+		return
+	}
+	liveResidentPIDsProvider.Store(&fn)
+}
+
+func currentLiveResidentPIDs() []int {
+	ptr := liveResidentPIDsProvider.Load()
+	if ptr == nil || *ptr == nil {
+		return nil
+	}
+	return (*ptr)()
 }
 
 // ActiveOperationsProvider returns the set of currently active operation IDs
@@ -278,6 +315,11 @@ type lineageProcessInfo struct {
 	Args       []string
 	Env        map[string]string
 	CWD        string
+}
+
+type lineageSnapshotResult struct {
+	processes  []lineageProcessInfo
+	incomplete bool
 }
 
 func (p lineageProcessInfo) isManaged() bool {

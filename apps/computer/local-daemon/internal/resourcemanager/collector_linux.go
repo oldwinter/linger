@@ -258,6 +258,25 @@ func isPIDAlivePlatform(pid int) bool {
 	return !errors.Is(err, syscall.ESRCH)
 }
 
+func lookupProcessStartTimeMsPlatform(pid int) (int64, bool) {
+	if pid <= 1 {
+		return 0, false
+	}
+	statRaw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, false
+	}
+	parsed, ok := parseLinuxStatFields(string(statRaw))
+	if !ok || parsed.state == "Z" || parsed.state == "X" {
+		return 0, false
+	}
+	startNS := linuxStartTicksToNS(parsed.startTicks)
+	if startNS <= 0 {
+		return 0, false
+	}
+	return startNS / 1_000_000, true
+}
+
 func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
 	if pid <= 1 {
 		return 0, "", 0, false

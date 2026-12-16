@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	piSessionFixtureRecordEnv = "PI_MODEL_SESSION_FAKE_RECORD"
-	piSessionFixtureModeEnv   = "PI_MODEL_SESSION_FAKE_MODE"
-	piSessionFixtureWindowEnv = "PI_MODEL_SESSION_FAKE_WINDOW"
+	piSessionFixtureRecordEnv     = "PI_MODEL_SESSION_FAKE_RECORD"
+	piSessionFixtureModeEnv       = "PI_MODEL_SESSION_FAKE_MODE"
+	piSessionFixtureWindowEnv     = "PI_MODEL_SESSION_FAKE_WINDOW"
+	piSessionFixtureStateModelEnv = "PI_MODEL_SESSION_FAKE_STATE_MODEL"
 )
 
 func piModelSessionFixture(args []string) int {
@@ -61,6 +62,15 @@ func piModelSessionFixture(args []string) int {
 	if !hasSlash {
 		providerName = "localmodels-byok"
 		modelID = model
+	}
+	if override, hasOverride := os.LookupEnv(piSessionFixtureStateModelEnv); hasOverride {
+		if p, id, ok := strings.Cut(strings.TrimSpace(override), "/"); ok {
+			providerName = p
+			modelID = id
+		} else {
+			providerName = "localmodels"
+			modelID = strings.TrimSpace(override)
+		}
 	}
 	contextWindow := 65536
 	if raw := strings.TrimSpace(os.Getenv(piSessionFixtureWindowEnv)); raw != "" {
@@ -345,7 +355,7 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 
 	for _, reason := range []string{"error", "length"} {
 		t.Run("sanitized_stop_"+reason, func(t *testing.T) {
-			logs := &strings.Builder{}
+			logs := &codexTestLog{}
 			sessions := &PiModelSessions{}
 			defer sessions.Close()
 			rt := PiModelRuntime{

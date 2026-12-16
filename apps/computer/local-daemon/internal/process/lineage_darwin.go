@@ -68,12 +68,18 @@ func darwinCommString[T ~int8 | ~uint8](comm [17]T) string {
 }
 
 func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
+	res, err := snapshotLineageProcessesWithStatus()
+	return res.processes, err
+}
+
+func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
-		return nil, err
+		return lineageSnapshotResult{incomplete: true}, err
 	}
 	ownUID := uint32(os.Getuid())
 	out := make([]lineageProcessInfo, 0, len(procs))
+	incomplete := false
 	for i := range procs {
 		kp := &procs[i]
 		pid := int(kp.Proc.P_pid)
@@ -86,6 +92,7 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 		}
 		startToken, ok := formatDarwinStartToken(kp.Proc.P_starttime)
 		if !ok {
+			incomplete = true
 			continue
 		}
 		info := lineageProcessInfo{
@@ -105,7 +112,7 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 		info.CWD = darwinProcessCWD(pid)
 		out = append(out, info)
 	}
-	return out, nil
+	return lineageSnapshotResult{processes: out, incomplete: incomplete}, nil
 }
 
 // parseDarwinProcArgs2 parses the raw buffer returned by sysctl(kern.procargs2, pid):
@@ -253,6 +260,11 @@ func lookupProcessStartToken(pid int) (string, bool) {
 		return "", false
 	}
 	return formatDarwinStartToken(kp.Proc.P_starttime)
+}
+
+func lookupProcessStartTokenPlatform(pid int) string {
+	tok, _ := lookupProcessStartToken(pid)
+	return tok
 }
 
 func verifyProcessIdentity(pid int, expectedStartToken string) bool {

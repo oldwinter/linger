@@ -79,6 +79,9 @@ func NewService(deps Dependencies) *Service {
 	if deps.InspectLiveProcess == nil && usingPlatformScanner {
 		deps.InspectLiveProcess = inspectLiveProcessPlatform
 	}
+	if deps.SnapshotTrackedLineageWith == nil && deps.TrackedLineageEntries == nil && usingPlatformScanner {
+		deps.SnapshotTrackedLineageWith = colproc.SnapshotTrackedLineageWith
+	}
 	if deps.TrackedLineageEntries == nil && usingPlatformScanner {
 		deps.TrackedLineageEntries = colproc.SnapshotTrackedLineageEntries
 	}
@@ -112,12 +115,13 @@ func NewService(deps Dependencies) *Service {
 	}
 
 	homeDir, _ := os.UserHomeDir()
+	daemonStartedAtMs := resolveDaemonProcessStartMs(deps.DaemonPID, deps.Now())
 	svc := &Service{
 		deps:              deps,
 		prevCPU:           make(map[cpuSampleKey]cpuSamplePoint),
 		knownOrphans:      make(map[int]trackedOrphan),
 		homeDir:           strings.TrimRight(homeDir, string(os.PathSeparator)),
-		daemonStartedAtMs: deps.Now().UnixMilli(),
+		daemonStartedAtMs: daemonStartedAtMs,
 	}
 	loaded, persisted := svc.loadPolicyFromDisk()
 	svc.policy = loaded
@@ -133,6 +137,15 @@ func (s *Service) now() time.Time {
 		return s.deps.Now()
 	}
 	return time.Now()
+}
+
+func resolveDaemonProcessStartMs(pid int, fallbackNow time.Time) int64 {
+	if pid == os.Getpid() {
+		if startedMs, ok := lookupProcessStartTimeMsPlatform(pid); ok && startedMs > 0 {
+			return startedMs
+		}
+	}
+	return fallbackNow.UnixMilli()
 }
 
 // RecordOperationHygieneReport updates lightweight tracked orphan state when an
@@ -665,22 +678,19 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 		}
 	}
 
+	trackedList, activeList := s.snapshotTrackedLineageAndActiveOps()
 	trackedByIdentity := make(map[processTokenIdentity][]colproc.TrackedLineageEntry)
-	if s.deps.TrackedLineageEntries != nil {
-		for _, entry := range s.deps.TrackedLineageEntries() {
-			if entry.PID > 1 && entry.StartToken != "" {
-				key := processTokenIdentity{pid: entry.PID, startToken: entry.StartToken}
-				trackedByIdentity[key] = append(trackedByIdentity[key], entry)
-			}
+	for _, entry := range trackedList {
+		if entry.PID > 1 && entry.StartToken != "" {
+			key := processTokenIdentity{pid: entry.PID, startToken: entry.StartToken}
+			trackedByIdentity[key] = append(trackedByIdentity[key], entry)
 		}
 	}
 
-	activeOps := make(map[string]ActiveOperation)
-	if s.deps.ActiveOperations != nil {
-		for _, op := range s.deps.ActiveOperations() {
-			if op.OperationID != "" {
-				activeOps[op.OperationID] = op
-			}
+	activeOps := make(map[string]ActiveOperation, len(activeList))
+	for _, op := range activeList {
+		if op.OperationID != "" {
+			activeOps[op.OperationID] = op
 		}
 	}
 	resIdx := buildLiveResidentIndex(s.collectLiveResidents())

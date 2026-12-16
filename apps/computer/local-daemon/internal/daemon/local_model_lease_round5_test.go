@@ -152,6 +152,15 @@ func (m *round5UnloadableLocalModels) RequiresUseLease(piModel string) bool {
 	return m.catalog[piModel]
 }
 
+func (m *round5UnloadableLocalModels) IsModelLoadedReady(piModel string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pendingTransition || piModel == "" {
+		return false
+	}
+	return m.loaded[piModel]
+}
+
 func (m *round5UnloadableLocalModels) AcquireUseChecked(piModel string) (string, func(), bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

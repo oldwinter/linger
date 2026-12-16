@@ -16,12 +16,14 @@ import (
 )
 
 type ownership struct {
-	mu             sync.Mutex
-	resource       platformResource
-	started        bool
-	lineageTracked bool
-	lineageRootPID int
-	lineageTags    LineageTags
+	mu               sync.Mutex
+	resource         platformResource
+	started          bool
+	rootExited       bool
+	lineageTracked   bool
+	lineageRootPID   int
+	lineageRootToken string
+	lineageTags      LineageTags
 }
 
 // Keys represent launches, not reusable operating-system process numbers.
@@ -62,6 +64,7 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		lease.started = err == nil
 		if err == nil && cmd.Process != nil {
 			lease.lineageRootPID = cmd.Process.Pid
+			lease.lineageRootToken = lookupProcessStartTokenPlatform(cmd.Process.Pid)
 			if tags, ok := extractLineageTagsFromEnv(cmd.Env); ok {
 				lease.lineageTracked = true
 				lease.lineageTags = tags
@@ -99,17 +102,29 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 	}
 	tracked := lease.lineageTracked
 	rootPID := lease.lineageRootPID
+	rootToken := lease.lineageRootToken
+	if lease.rootExited {
+		rootToken = ""
+	}
 	tags := lease.lineageTags
 	lease.mu.Unlock()
 	if tracked && (signal == syscall.SIGTERM || signal == syscall.SIGKILL) {
-		snapshotLineageDescendantsPlatform(rootPID, tags)
+		snapshotRootPID := rootPID
+		if rootToken == "" {
+			snapshotRootPID = 0
+		}
+		snapshotLineageDescendantsPlatform(snapshotRootPID, tags)
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
 	if !lease.started {
 		return os.ErrProcessDone
 	}
-	return lease.resource.signal(signal, rootPID, tracked, tags)
+	rootToken = lease.lineageRootToken
+	if lease.rootExited {
+		rootToken = ""
+	}
+	return lease.resource.signal(signal, rootPID, rootToken, tracked, tags)
 }
 
 // WaitEmpty verifies the owned OS container. It does not infer successful
@@ -126,7 +141,11 @@ func WaitEmpty(cmd *exec.Cmd, budget time.Duration) bool {
 		}
 		lease := v.(*ownership)
 		lease.mu.Lock()
-		empty, err := lease.resource.empty(lease.lineageRootPID, lease.lineageTracked, lease.lineageTags)
+		rootToken := lease.lineageRootToken
+		if lease.rootExited {
+			rootToken = ""
+		}
+		empty, err := lease.resource.empty(lease.lineageRootPID, rootToken, lease.lineageTracked, lease.lineageTags)
 		started := lease.started
 		lease.mu.Unlock()
 		if !started || err != nil {
@@ -181,7 +200,16 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	}
 	defer Release(cmd)
 	finished := make(chan error, 1)
-	go func() { finished <- cmd.Wait() }()
+	go func() {
+		waitErr := cmd.Wait()
+		if v, ok := launches.Load(cmd); ok {
+			lease := v.(*ownership)
+			lease.mu.Lock()
+			lease.rootExited = true
+			lease.mu.Unlock()
+		}
+		finished <- waitErr
+	}()
 	var result error
 	select {
 	case result = <-finished:

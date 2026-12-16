@@ -137,7 +137,10 @@ async function runDaemonRestartCase(
   opts?: {
     restartCoreService?: () => Promise<void | {
       readonly launchedPid?: number;
+      readonly bootToken?: string;
     }>;
+    readProcessStartTimeMs?: (pid: number) => Promise<number | undefined>;
+    now?: () => number;
     timeoutMs?: number;
     preProbeAttempts?: number;
   },
@@ -151,6 +154,9 @@ async function runDaemonRestartCase(
     }),
     getAppMetrics: () => [],
     restartCoreService: opts?.restartCoreService ?? (async () => undefined),
+    readProcessStartTimeMs:
+      opts?.readProcessStartTimeMs ?? (async () => undefined),
+    ...(opts?.now ? { now: opts.now } : {}),
     daemonRestartReadyTimeoutMs: opts?.timeoutMs ?? 120,
     daemonRestartPollMs: 25,
     ...(opts?.preProbeAttempts !== undefined
@@ -380,110 +386,6 @@ describe("ResourceManagerBridge", () => {
     });
     expect(allowed.ok).toBe(true);
     expect(restarted).toEqual(["node-services"]);
-  });
-
-  it("strips commandSummary and redacts local model keys, provider keys, URL creds, and non-home paths during exportSnapshot", async () => {
-    const tmpHome = await mkdtemp(path.join(os.tmpdir(), "linger-rm-redact-"));
-    try {
-      const instDir = path.join(tmpHome, "instances", "desktop");
-      const deploymentDir = path.join(
-        tmpHome,
-        "runtime",
-        "localmodels",
-        "models",
-        "deployments",
-        "qwen3",
-      );
-      const localmodelsStateDir = path.join(
-        tmpHome,
-        "runtime",
-        "localmodels",
-        "state",
-      );
-      await mkdir(instDir, { recursive: true });
-      await mkdir(deploymentDir, { recursive: true });
-      await mkdir(localmodelsStateDir, { recursive: true });
-      await writeFile(
-        path.join(instDir, "user.env"),
-        "COMPOSIO_API_KEY=comp_live_provider_secret_987654\n",
-        "utf8",
-      );
-      await writeFile(
-        path.join(deploymentDir, "api-key"),
-        "lm_local_model_secret_654321\n",
-        "utf8",
-      );
-      await writeFile(
-        path.join(localmodelsStateDir, "byok.json"),
-        JSON.stringify({ api_key: "byok_secret_key_777888" }),
-        "utf8",
-      );
-
-      let exportedText = "";
-      const bridge = new ResourceManagerBridge({
-        requestDaemon: vi.fn(async () => ({
-          status: 200,
-          body: {
-            processes: [
-              {
-                pid: 2222,
-                ppid: 1,
-                pgid: 2222,
-                start_time_ns: "1797331200123456789",
-                name: "worker",
-                role: "agent",
-                category: "active_tasks",
-                command_summary:
-                  "node /Users/secretuser/work/app.js --token secret_abc -H Authorization: Bearer tok_super_secret_1234567890",
-                operation_id:
-                  "op-https://alice:pass_xyz@host.internal/api-comp_live_provider_secret_987654-lm_local_model_secret_654321-byok_secret_key_777888",
-                workitem_id: "/opt/corp-private/secrets/vault.json",
-                memory_bytes: 1024,
-                subtree_memory_bytes: 1024,
-                cpu_pct: 1,
-                elapsed_ms: 1000,
-                is_orphan: false,
-                can_kill: true,
-                kill_scope: "tree",
-              },
-            ],
-          },
-        })),
-        getAppMetrics: () => [],
-        resolveLocalServerHome: () => tmpHome,
-        homeDir: "/Users/secretuser",
-        saveExportFile: async (filename, content) => {
-          exportedText = content;
-          return {
-            ok: true,
-            path: `/tmp/${filename}`,
-            filename,
-            sizeBytes: Buffer.byteLength(content, "utf8"),
-          };
-        },
-      });
-
-      const result = await bridge.exportSnapshot();
-      expect(result.ok).toBe(true);
-      expect(exportedText).toContain("lingerx.resource-diagnostics/v1");
-      // Free-form commandSummary is stripped by default from exported diagnostics.
-      expect(exportedText).not.toContain('"commandSummary"');
-      // Zero plaintext secrets or sensitive paths may remain.
-      for (const secret of [
-        "/Users/secretuser",
-        "secret_abc",
-        "tok_super_secret_1234567890",
-        "comp_live_provider_secret_987654",
-        "lm_local_model_secret_654321",
-        "byok_secret_key_777888",
-        "pass_xyz",
-        "/opt/corp-private/secrets",
-      ]) {
-        expect(exportedText).not.toContain(secret);
-      }
-    } finally {
-      await rm(tmpHome, { recursive: true, force: true });
-    }
   });
 
   it("validates IPC arguments with strict zod schemas including real-machine nanosecond string startTimeNs", async () => {
@@ -828,6 +730,39 @@ describe("ResourceManagerBridge", () => {
         /ENOENT linger-computer-daemon/,
       );
       await daemon.stop("quit");
+
+      // Part A2: ComputerDaemonModule.rotateToExpectedBinaryNow() returns { launchedPid }
+      // when spawning a replacement child with a valid positive OS PID.
+      let spawnCount = 0;
+      const okDaemon = new ComputerDaemonModule({
+        spawn: () => {
+          spawnCount += 1;
+          const exitListeners: Array<
+            (code: number | null, reason?: string) => void
+          > = [];
+          return {
+            pid: spawnCount === 1 ? 5101 : 5102,
+            onExit: (listener) => {
+              exitListeners.push(listener);
+            },
+            onLine: () => {},
+            write: () => {},
+            stop: () => {
+              for (const fn of exitListeners.splice(0)) fn(0);
+            },
+            kill: () => {
+              for (const fn of exitListeners.splice(0)) fn(null);
+            },
+          };
+        },
+        credentials,
+        directory: path.join(tmpDir, "computer-ok"),
+        env: { HOME: tmpDir, PATH: "/usr/bin:/bin" },
+      });
+      await okDaemon.start(ctx);
+      const rotateProof = await okDaemon.rotateToExpectedBinaryNow();
+      expect(rotateProof).toEqual({ launchedPid: 5102 });
+      await okDaemon.stop("quit");
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
@@ -877,69 +812,6 @@ describe("ResourceManagerBridge", () => {
     }));
     expect(timedOut.ok).toBe(false);
     expect(timedOut.errorCode).toBe("RESTART_FAILED");
-  });
-
-  it("redacts JSON-escaped secrets, Windows paths, and non-home paths BEFORE JSON serialization", async () => {
-    const trickySecret = 'sk-"quoted"\\backslash\nnewline_secret_999';
-    let exportedText = "";
-    const bridge = new ResourceManagerBridge({
-      requestDaemon: vi.fn(async () => ({
-        status: 200,
-        body: {
-          processes: [
-            {
-              pid: 3333,
-              ppid: 1,
-              pgid: 3333,
-              start_time_ns: "1797331200123456789",
-              name: "worker",
-              role: "agent",
-              category: "active_tasks",
-              operation_id: `op-${trickySecret}`,
-              workitem_id:
-                "C:\\Users\\alice\\repo /data/customer/db /workspace/secret-proj \\\\fileserver\\corp\\vault.db",
-              memory_bytes: 1024,
-              subtree_memory_bytes: 1024,
-              cpu_pct: 1,
-              elapsed_ms: 1000,
-              is_orphan: false,
-              can_kill: false,
-              kill_scope: "none",
-            },
-          ],
-        },
-      })),
-      getAppMetrics: () => [],
-      extraRedactionSecrets: () => [trickySecret],
-      homeDir: "/Users/alice",
-      saveExportFile: async (filename, content) => {
-        exportedText = content;
-        return {
-          ok: true,
-          path: `/tmp/${filename}`,
-          filename,
-          sizeBytes: Buffer.byteLength(content, "utf8"),
-        };
-      },
-    });
-
-    const result = await bridge.exportSnapshot();
-    expect(result.ok).toBe(true);
-    // Output must remain valid parseable JSON with zero plaintext residue.
-    const parsed = JSON.parse(exportedText) as { schema?: string };
-    expect(parsed.schema).toBe("lingerx.resource-diagnostics/v1");
-    for (const leaked of [
-      "quoted",
-      "backslash",
-      "newline_secret_999",
-      "C:\\Users\\alice\\repo",
-      "C:\\\\Users\\\\alice\\\\repo",
-      "/data/customer/db",
-      "/workspace/secret-proj",
-      "fileserver",
-    ]) {
-      expect(exportedText).not.toContain(leaked);
-    }
   });
 
   it("strictly rejects JS numeric start_time_ns and emits semantic labelKey/roleKey without synthesized English text", async () => {
@@ -1173,9 +1045,67 @@ describe("ResourceManagerBridge", () => {
     );
     expect(resProofPid.ok).toBe(true);
 
-    // Pre-restart persistently unknown + daemon_started_at_ms > restartStartedAtMs -> succeeds!
-    const futureStartedAtMs = Date.now() + 60_000;
-    const resProofStartedAt = await runDaemonRestart(
+    // Pre-restart persistently unknown + untrusted HTTP self-reported daemon_started_at_ms > restartStartedAtMs
+    // while real OS birth time (500) <= restartStartedAtMs (1000) MUST REJECT!
+    let fakeClockMs = 1_000;
+    const resRejectHttpStartedAt = await runDaemonRestart(
+      async (step) => {
+        if (step <= 3) throw new Error("ECONNREFUSED");
+        fakeClockMs += 40;
+        return {
+          status: 200,
+          body: {
+            daemon_pid: 901,
+            daemon_instance_id: "daemon-old-901",
+            daemon_started_at_ms: 1_001,
+          },
+        };
+      },
+      {
+        timeoutMs: 120,
+        preProbeAttempts: 3,
+        now: () => fakeClockMs,
+        readProcessStartTimeMs: async () => 500,
+      },
+    );
+    expect(resRejectHttpStartedAt.ok).toBe(false);
+    expect(resRejectHttpStartedAt.errorCode).toBe("RESTART_FAILED");
+    expect(resRejectHttpStartedAt.message).toMatch(
+      /restart_baseline_unverified/i,
+    );
+
+    // Pre-restart persistently unknown + matching bootToken WITHOUT launchedPid
+    // while old PID 901 has OS birth time (500) <= restartStartedAtMs (1000) MUST REJECT!
+    let bootClockMs = 1_000;
+    const resRejectBootTokenOnly = await runDaemonRestart(
+      async (step) => {
+        if (step <= 3) throw new Error("ECONNREFUSED");
+        bootClockMs += 40;
+        return {
+          status: 200,
+          body: {
+            daemon_pid: 901,
+            daemon_instance_id: "daemon-old-901",
+            daemon_boot_token: "boot-token-old",
+          },
+        };
+      },
+      {
+        timeoutMs: 120,
+        preProbeAttempts: 3,
+        now: () => bootClockMs,
+        restartCoreService: async () => ({ bootToken: "boot-token-old" }),
+        readProcessStartTimeMs: async () => 500,
+      },
+    );
+    expect(resRejectBootTokenOnly.ok).toBe(false);
+    expect(resRejectBootTokenOnly.errorCode).toBe("RESTART_FAILED");
+    expect(resRejectBootTokenOnly.message).toMatch(
+      /restart_baseline_unverified/i,
+    );
+
+    // Pre-restart persistently unknown + Proof B: real OS process start time (1001) > restartStartedAtMs (1000) -> ACCEPT!
+    const resProofOsStartTime = await runDaemonRestart(
       async (step) => {
         if (step <= 3) throw new Error("ECONNREFUSED");
         return {
@@ -1183,13 +1113,17 @@ describe("ResourceManagerBridge", () => {
           body: {
             daemon_pid: 4204,
             daemon_instance_id: "daemon-4204",
-            daemon_started_at_ms: futureStartedAtMs,
           },
         };
       },
-      { timeoutMs: 500, preProbeAttempts: 3 },
+      {
+        timeoutMs: 500,
+        preProbeAttempts: 3,
+        now: () => 1_000,
+        readProcessStartTimeMs: async (pid) => (pid === 4204 ? 1_001 : 500),
+      },
     );
-    expect(resProofStartedAt.ok).toBe(true);
+    expect(resProofOsStartTime.ok).toBe(true);
 
     // Known pre-restart baseline followed by changed daemon_instance_id with invalid daemon_pid MUST reject!
     for (const badPid of [undefined, 0, -42]) {

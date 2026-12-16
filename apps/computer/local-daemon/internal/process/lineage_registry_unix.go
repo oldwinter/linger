@@ -307,6 +307,44 @@ func (s *lineageRegistryStore) snapshotEntries() []lineageRegistryEntry {
 	return out
 }
 
+// snapshotWith copies current tracked lineage entries and invokes fn inside the
+// same s.mu critical section so callers can read live active operations at the
+// exact same linearization point without any interleaved recordBatch writes.
+// Lock ordering invariant: s.mu -> activeOperations (never reversed).
+func (s *lineageRegistryStore) snapshotWith(fn func(entries []TrackedLineageEntry)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	out := make([]TrackedLineageEntry, 0, len(s.entries))
+	for _, entry := range s.entries {
+		out = append(out, TrackedLineageEntry{
+			PID:            entry.PID,
+			StartToken:     entry.StartToken,
+			OperationID:    entry.OperationID,
+			DaemonInstance: entry.DaemonInstance,
+			DaemonPID:      entry.DaemonPID,
+		})
+	}
+	fn(out)
+}
+
+func (s *lineageRegistryStore) snapshotWithActiveOps(activeOpsFn func() map[string]bool) ([]TrackedLineageEntry, map[string]bool) {
+	var entries []TrackedLineageEntry
+	var activeOps map[string]bool
+	s.snapshotWith(func(snap []TrackedLineageEntry) {
+		entries = snap
+		if activeOpsFn != nil {
+			activeOps = activeOpsFn()
+		} else {
+			activeOps = s.liveActiveOps()
+		}
+	})
+	return entries, activeOps
+}
+
 func (s *lineageRegistryStore) pruneDead(
 	liveByPID map[int]lineageProcessInfo,
 	protectedKeys map[string]bool,
@@ -408,12 +446,12 @@ func trackLineageProcessIntoStore(
 	if tags.OperationID != "" && hasOtherOpEnv(liveProc, tags.OperationID) {
 		return
 	}
-	// Read live ancestors and registry snapshot BEFORE activeOps so any newly
-	// registered active operation observed in live env or registry is guaranteed
-	// visible in activeOps; recordBatch also re-checks live isOpActive under s.mu.
+	// Read registry entries and live activeOps atomically inside store.mu so no
+	// concurrent recordBatch can interleave between the two reads; recordBatch
+	// also re-checks live isOpActive under store.mu.
 	liveAncInfos, _ := walkLiveLineageAncestors(liveProc, inspectFn)
-	regIndex := indexRegistryEntriesByIdentity(registryEntriesAsTracked(store.snapshotEntries()))
-	activeOps := store.liveActiveOps()
+	existingTracked, activeOps := store.snapshotWithActiveOps(nil)
+	regIndex := indexRegistryEntriesByIdentity(existingTracked)
 	if len(activeOps) > 0 {
 		if tags.OperationID == "" && hasOtherActiveOpEnv(liveProc, "", activeOps) {
 			return
@@ -523,12 +561,10 @@ func snapshotLineageDescendantsFromSnapshot(
 		targetPID = selfPID
 	}
 	ancestors := buildAncestors(selfPID, byPID)
-	// Read existing registry entries BEFORE reading live activeOps so any entry
-	// already recorded by a newly-started operation is guaranteed to be seen as
-	// active; store.recordBatch also re-checks live isOpActive under store.mu.
-	existingEntries := store.snapshotEntries()
-	regIndex := indexRegistryEntriesByIdentity(registryEntriesAsTracked(existingEntries))
-	activeOps := store.liveActiveOps()
+	// Read existing registry entries and live activeOps atomically inside
+	// store.mu; store.recordBatch also re-checks live isOpActive under store.mu.
+	existingEntries, activeOps := store.snapshotWithActiveOps(nil)
+	regIndex := indexRegistryEntriesByIdentity(existingEntries)
 
 	selfPGID := byPID[selfPID].PGID
 	targetDaemonPGID := byPID[targetPID].PGID
@@ -691,4 +727,8 @@ func snapshotTrackedLineageEntriesPlatform() []TrackedLineageEntry {
 		})
 	}
 	return out
+}
+
+func snapshotTrackedLineageWithPlatform(fn trackedLineageVisitor) {
+	lineageRegistry.snapshotWith(fn)
 }

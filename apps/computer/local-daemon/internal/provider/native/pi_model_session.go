@@ -357,6 +357,13 @@ func startPiModelSession(
 		sess.stop()
 		return nil, ErrPiModelAuthenticationRequired
 	}
+	reported := piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
+	if !piModelMatchesRequested(runtime.Model, reported) {
+		cancelProbe()
+		watcher.disarm()
+		sess.stop()
+		return nil, fmt.Errorf("Pi session resolved model %q does not match requested model %q", reported, strings.TrimSpace(runtime.Model))
+	}
 	if clamped, ok := piStateThinkingLevel(catalog, thinking); ok {
 		if _, err := proc.call(probeCtx, "set_thinking_level", map[string]any{"level": clamped}, nil); err != nil {
 			cancelProbe()
@@ -376,7 +383,7 @@ func startPiModelSession(
 		}
 		return nil, context.Canceled
 	}
-	if reported := piQualifiedModel(catalog.Model.Provider, catalog.Model.ID); reported != "" {
+	if reported != "" {
 		sess.model = reported
 	}
 	sess.contextWindow = piModelPositiveInt(catalog.Model.ContextWindow)

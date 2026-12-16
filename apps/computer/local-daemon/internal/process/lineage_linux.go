@@ -15,12 +15,18 @@ import (
 )
 
 func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
+	res, err := snapshotLineageProcessesWithStatus()
+	return res.processes, err
+}
+
+func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil, err
+		return lineageSnapshotResult{incomplete: true}, err
 	}
 	ownUID := uint32(os.Getuid())
 	out := make([]lineageProcessInfo, 0, len(entries))
+	incomplete := false
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -32,18 +38,32 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 		procDir := filepath.Join("/proc", entry.Name())
 		fi, err := os.Stat(procDir)
 		if err != nil {
+			if !IsProcessGoneErr(err) {
+				incomplete = true
+			}
 			continue
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != ownUID {
+		if !ok {
+			incomplete = true
+			continue
+		}
+		if st.Uid != ownUID {
 			continue
 		}
 		statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
 		if err != nil {
+			if !IsProcessGoneErr(err) {
+				incomplete = true
+			}
 			continue
 		}
 		name, state, ppid, pgid, startToken, ok := parseLinuxProcStat(string(statBytes))
-		if !ok || state == "Z" || state == "X" {
+		if !ok {
+			incomplete = true
+			continue
+		}
+		if state == "Z" || state == "X" {
 			continue
 		}
 		info := lineageProcessInfo{
@@ -68,7 +88,7 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 		}
 		out = append(out, info)
 	}
-	return out, nil
+	return lineageSnapshotResult{processes: out, incomplete: incomplete}, nil
 }
 
 // parseLinuxProcStat extracts comm, state, ppid, pgid, and starttime from /proc/<pid>/stat.
@@ -219,6 +239,11 @@ func lookupProcessStartToken(pid int) (string, bool) {
 		return "", false
 	}
 	return startToken, true
+}
+
+func lookupProcessStartTokenPlatform(pid int) string {
+	tok, _ := lookupProcessStartToken(pid)
+	return tok
 }
 
 func verifyProcessIdentity(pid int, expectedStartToken string) bool {

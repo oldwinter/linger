@@ -75,6 +75,21 @@ func init() {
 	sharedResidentIdleCap.Store(DefaultSharedResidentIdleCap)
 	sharedResidentIdleTTL.Store(int64(DefaultResidentIdleTTL))
 	process.SetProtectedResidentChecker(isProtectedLiveResidentProcess)
+	process.SetLiveResidentPIDsProvider(liveResidentPIDs)
+}
+
+func liveResidentPIDs() []int {
+	snaps := LiveResidentSnapshots()
+	if len(snaps) == 0 {
+		return nil
+	}
+	pids := make([]int, 0, len(snaps))
+	for _, snap := range snaps {
+		if snap.PID > 1 {
+			pids = append(pids, snap.PID)
+		}
+	}
+	return pids
 }
 
 func isProtectedLiveResidentProcess(pid int, opID string, ancestorPIDs []int) bool {

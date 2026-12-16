@@ -18,6 +18,16 @@ func snapshotTrackedLineageEntriesPlatform() []TrackedLineageEntry {
 	return nil
 }
 
+func snapshotTrackedLineageWithPlatform(fn trackedLineageVisitor) {
+	if fn != nil {
+		fn(nil)
+	}
+}
+
+func lookupProcessStartTokenPlatform(int) string {
+	return ""
+}
+
 func pruneDeadLineageEntriesPlatform([]TrackedLineageEntry) {}
 
 func reapOperationLineagePlatform(string, string) ReapReport {
