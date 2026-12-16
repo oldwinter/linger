@@ -35,10 +35,13 @@ import {
   sanitizeExternalTargetDisplay,
   waitEventSourceLabel,
 } from "@/features/rooms/task-sidebar/routine-cadence";
+import { routineP2Messages as pm } from "@/features/rooms/task-sidebar/routine-p2.messages";
+import { describeRRuleExpression } from "@/features/rooms/task-sidebar/routine-rrule";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubRoomListItem,
   TeamHubRoutine,
+  TeamHubRoutineWebhookProvisioningSummary,
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -198,6 +201,34 @@ function prPausedReasonLabel(
     default:
       return t(m.prWatchPausedOther);
   }
+}
+
+function webhookProvisioningPresentation(
+  entry: TeamHubRoutineWebhookProvisioningSummary,
+  t: ReturnType<typeof useTranslation>["t"],
+): {
+  label: string;
+  tone: "neutral" | "success" | "warning";
+} {
+  const provider =
+    entry.provider === "github"
+      ? t(pm.eventListenerSourceGithub)
+      : t(pm.eventListenerSourceLinear);
+  const status =
+    entry.status === "active"
+      ? t(pm.webhookProvisionStatusActive)
+      : entry.status === "reused"
+        ? t(pm.webhookProvisionStatusReused)
+        : entry.status === "air_gapped_blocked"
+          ? t(pm.webhookProvisionStatusAirgapBlocked)
+          : t(pm.webhookProvisionStatusManualRequired);
+  const tone =
+    entry.status === "active" || entry.status === "reused"
+      ? "success"
+      : entry.status === "manual_required"
+        ? "warning"
+        : "neutral";
+  return { label: `${provider}: ${status}`, tone };
 }
 
 function CompactRoomAvatar({ room }: { room?: TeamHubRoomListItem }) {
@@ -361,9 +392,14 @@ export function RoutineListRow({
   const readableCron = isCron
     ? describeCronExpression(routine.cadence.cron_expression, t)
     : null;
+  const readableRrule = isRrule
+    ? describeRRuleExpression(routine.cadence.rrule, t)
+    : null;
+  const webhookProvisioning = Array.isArray(routine.webhook_provisioning)
+    ? routine.webhook_provisioning
+    : [];
 
-  const handleCopyCron = async () => {
-    const expr = routine.cadence?.cron_expression;
+  const handleCopyExpression = async (expr: string | undefined) => {
     if (!expr) return;
     try {
       await navigator.clipboard.writeText(expr);
@@ -449,6 +485,18 @@ export function RoutineListRow({
                   )}
                 </StatusPill>
               ) : null}
+
+              {webhookProvisioning.map((entry) => {
+                const presentation = webhookProvisioningPresentation(entry, t);
+                return (
+                  <StatusPill
+                    key={`${entry.provider}:${entry.target}:${entry.status}`}
+                    tone={presentation.tone}
+                  >
+                    {presentation.label}
+                  </StatusPill>
+                );
+              })}
 
               {routine.model_override ? (
                 <span
@@ -825,7 +873,9 @@ export function RoutineListRow({
                   </RoutineMonoChip>
                   <Button
                     aria-label={t(rm.copyCronExpression)}
-                    onClick={() => void handleCopyCron()}
+                    onClick={() =>
+                      void handleCopyExpression(routine.cadence.cron_expression)
+                    }
                     size="compact"
                     tone="secondary"
                     type="button"
@@ -859,8 +909,64 @@ export function RoutineListRow({
             {isRrule && routine.cadence.rrule ? (
               <>
                 <dt className="text-muted-foreground">{t(rm.detailRrule)}</dt>
-                <dd className="min-w-0 [overflow-wrap:anywhere]">
+                <dd className="flex min-w-0 flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
                   <RoutineMonoChip>{routine.cadence.rrule}</RoutineMonoChip>
+                  <Button
+                    aria-label={t(commonMessages.copy)}
+                    onClick={() =>
+                      void handleCopyExpression(routine.cadence.rrule)
+                    }
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon
+                      icon={copyState === "copied" ? Tick02Icon : Copy01Icon}
+                      size={12}
+                    />
+                    <span>
+                      {copyState === "copied"
+                        ? t(commonMessages.copied)
+                        : copyState === "failed"
+                          ? t(commonMessages.copyFailed)
+                          : t(commonMessages.copy)}
+                    </span>
+                  </Button>
+                </dd>
+                {readableRrule ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(rm.detailSchedule)}
+                    </dt>
+                    <dd className="font-medium text-foreground">
+                      {readableRrule}
+                    </dd>
+                  </>
+                ) : null}
+              </>
+            ) : null}
+
+            {webhookProvisioning.length > 0 ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(pm.webhookProvisionTitle)}
+                </dt>
+                <dd className="flex min-w-0 flex-wrap gap-1.5">
+                  {webhookProvisioning.map((entry) => {
+                    const presentation = webhookProvisioningPresentation(
+                      entry,
+                      t,
+                    );
+                    return (
+                      <StatusPill
+                        key={`${entry.provider}:${entry.target}:${entry.status}`}
+                        tone={presentation.tone}
+                      >
+                        {presentation.label}
+                        {entry.target ? ` (${entry.target})` : ""}
+                      </StatusPill>
+                    );
+                  })}
                 </dd>
               </>
             ) : null}

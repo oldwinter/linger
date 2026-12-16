@@ -51,6 +51,7 @@ import {
   isInspectableRoutine,
   isScheduled,
   routineEventRules,
+  sanitizeExternalTargetDisplay,
   waitEventSourceLabel,
 } from "./routine-cadence";
 import { laterTodayRunAt } from "./later-today";
@@ -96,6 +97,7 @@ export function RemindersPanel({
     roomRoutinesQueryOptions(client, tenantId, roomId),
   );
   const [openId, setOpenId] = useState<string | null>(null);
+  const [createSessionKey, setCreateSessionKey] = useState(0);
   const [historyRoutine, setHistoryRoutine] = useState<TeamHubRoutine | null>(
     null,
   );
@@ -140,7 +142,10 @@ export function RemindersPanel({
         routines={routines}
         tenantId={tenantId}
         onCreate={() => {
-          if (!roomArchived) setOpenId("new");
+          if (!roomArchived) {
+            setCreateSessionKey((n) => n + 1);
+            setOpenId("new");
+          }
         }}
         onOpen={setOpenId}
         onOpenHistory={setHistoryRoutine}
@@ -149,6 +154,8 @@ export function RemindersPanel({
         <RoutineDialog
           agentScoped={Boolean(agentActorId)}
           client={client}
+          createSessionKey={openId === "new" ? createSessionKey : undefined}
+          key={`${roomId}:${openId === "new" ? `new:${createSessionKey}` : (open?.id ?? "")}`}
           mentionActorId={agentActorId}
           mentionOptions={mentionOptions.filter(
             (actor) => actor.kind === "agent",
@@ -995,6 +1002,20 @@ function InspectableRoutineRow({
                         : m.badgeEventWait,
                 )}
               </StatusPill>
+              {routine.results_to_mode === "external_channel" ||
+              routine.results_to_mode === "linear_issue" ? (
+                <StatusPill tone="info">
+                  {sanitizeExternalTargetDisplay(
+                    routine.results_to_target,
+                    routine.results_to_mode,
+                  ) ||
+                    t(
+                      routine.results_to_mode === "linear_issue"
+                        ? m.resultsToLinearIssue
+                        : m.resultsToExternalChannel,
+                    )}
+                </StatusPill>
+              ) : null}
             </span>
             <span className="mt-0.5 block truncate text-xs leading-[17px] text-muted-foreground">
               {description}

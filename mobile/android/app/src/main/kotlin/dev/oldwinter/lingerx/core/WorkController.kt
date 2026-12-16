@@ -86,6 +86,12 @@ data class WorkUiState(
     val routineRunBusyId: String? = null,
     val routineSaveBusy: Boolean = false,
     val routineSaveError: String? = null,
+    val routineEditLoading: Boolean = false,
+    val routineWebhooks: List<RoutineWebhookOptionDto> = emptyList(),
+    val routineWebhooksState: RoutineWebhooksLoadState = RoutineWebhooksLoadState.IDLE,
+    val routineWebhooksError: String? = null,
+    val routineProvisioningAlert: String? = null,
+    val routineProvisioningAlertState: RoutineProvisioningAlertState? = null,
     val routineRunsById: Map<String, List<RoutineRunDto>> = emptyMap(),
     val routineRunsNextCursorById: Map<String, String> = emptyMap(),
     val routineRunsHasMoreById: Map<String, Boolean> = emptyMap(),
@@ -153,6 +159,11 @@ class WorkController(
     private var pocketSaveSeq: Long = 0L
     internal var previewSeq: Int = 100
     private val routineRunsGenerationById = ConcurrentHashMap<String, AtomicLong>()
+    private val routineWebhooksLoadGen = AtomicLong(0L)
+
+    internal fun nextRoutineWebhooksLoadGen(): Long = routineWebhooksLoadGen.incrementAndGet()
+
+    internal fun currentRoutineWebhooksLoadGen(): Long = routineWebhooksLoadGen.get()
 
     internal fun nextRoutineRunsGeneration(routineId: String): Long =
         routineRunsGenerationById.computeIfAbsent(routineId) { AtomicLong(0L) }.incrementAndGet()
@@ -825,7 +836,23 @@ class WorkController(
         _state.update { it.copy(routinesError = null, routineSaveError = null) }
     }
 
+    fun dismissRoutineProvisioningAlert() {
+        _state.update {
+            it.copy(
+                routineProvisioningAlert = null,
+                routineProvisioningAlertState = null,
+            )
+        }
+    }
+
     fun refreshRoutines(refresh: Boolean = false) = refreshRoutinesImpl(refresh)
+
+    fun loadRoutineWebhooks() = loadRoutineWebhooksImpl()
+
+    fun fetchRoutineForEdit(
+        rt: RoutineRecordDto,
+        onLoaded: (RoutineRecordDto) -> Unit,
+    ) = fetchRoutineForEditImpl(rt, onLoaded)
 
     fun saveRoutine(
         draft: RoutineFormDraft,

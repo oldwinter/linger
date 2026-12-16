@@ -1,7 +1,9 @@
 package corebridge
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +18,79 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
-var routineModelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
+var (
+	routineModelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
+	redactedMarkerPattern       = regexp.MustCompile(`(?i)\[redacted(?:-path)?\]`)
+	webhookSensitiveNamePattern = regexp.MustCompile(
+		`(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'` + "`" + `<>)}\]]+|hooks\.slack\.com/[^\s"'` + "`" + `<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|\bbearer-[A-Za-z0-9._~+/=-]+|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key)`,
+	)
+	webhookSensitivePrefixRegexp = regexp.MustCompile(
+		`(?i)^(?:xox[abprsec]-|xapp-|th_(?:agent|run|sess|usr|api|pat)_|(?:sk|rk)_[a-z0-9]+_|gh[pousr]_|github_pat_|lin_api_|whsec_|hooks\.slack\.com|bearer[ \t]|bearer-|bearer_)`,
+	)
+	webhookBasicAuthPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])basic[ \t]+([A-Za-z0-9+/]{4,}={0,2})(?:$|[^A-Za-z0-9+/=])`)
+)
+
+func containsWebhookBasicAuth(trimmed string) bool {
+	lowerTrimmed := strings.ToLower(trimmed)
+	for _, m := range webhookBasicAuthPattern.FindAllStringSubmatch(trimmed, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		tok := m[1]
+		var decoded []byte
+		var err error
+		if strings.Contains(tok, "=") || len(tok)%4 == 0 {
+			decoded, err = base64.StdEncoding.DecodeString(tok)
+		} else {
+			decoded, err = base64.RawStdEncoding.DecodeString(tok)
+		}
+		if err == nil && len(decoded) >= 3 && utf8.Valid(decoded) && bytes.Contains(decoded, []byte(":")) {
+			printable := true
+			for _, r := range string(decoded) {
+				if r < 0x20 || r == 0x7f {
+					printable = false
+					break
+				}
+			}
+			if printable {
+				return true
+			}
+		}
+		isOpaque := len(tok) >= 8 && (strings.ContainsAny(tok, "+/=") || func() bool {
+			var hasL, hasU, hasD bool
+			for _, r := range tok {
+				switch {
+				case r >= 'a' && r <= 'z':
+					hasL = true
+				case r >= 'A' && r <= 'Z':
+					hasU = true
+				case r >= '0' && r <= '9':
+					hasD = true
+				}
+			}
+			return (hasD && (hasL || hasU)) || (hasL && hasU)
+		}())
+		if (len(tok) >= 16 && isOpaque) ||
+			(strings.HasPrefix(lowerTrimmed, "basic ") && strings.TrimSpace(trimmed[len("basic "):]) == tok && isOpaque) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeWebhookDisplayName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return ""
+	}
+	if redactedMarkerPattern.MatchString(trimmed) ||
+		webhookSensitiveNamePattern.MatchString(trimmed) ||
+		webhookSensitivePrefixRegexp.MatchString(trimmed) ||
+		containsWebhookBasicAuth(trimmed) {
+		return ""
+	}
+	return trimmed
+}
 
 // --- Routines ---
 
@@ -68,6 +142,114 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 	return WorkRoutineListResultDTO{Items: nonNilSlice(filterGlobalRoutinesForActiveHelpers(snap, snap.Routines))}, "", nil
 }
 
+// handleWorkRoutineGet performs a fresh live owner fetch for one routine before
+// editing, bypassing sanitized SQLite caches so raw owner webhook IDs are never
+// persisted to disk yet remain editable while online.
+func (r *Runtime) handleWorkRoutineGet(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoutineID string `json:"routine_id"`
+		RoomID    string `json:"room_id,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	routineID, err := validateSafePathID("routine_id", p.RoutineID)
+	if err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	roomID := strings.TrimSpace(p.RoomID)
+	if roomID != "" {
+		roomID, err = validateSafePathID("room_id", roomID)
+		if err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+	}
+
+	if r.hasDemo() {
+		ws := r.workState()
+		demo := r.workDemo()
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		for _, rt := range demo.routines {
+			if rt.ID == routineID {
+				return map[string]any{"routine": rt, "demo": true}, "", nil
+			}
+		}
+		return nil, "NOT_FOUND", fmt.Errorf("corebridge: demo routine %q not found", routineID)
+	}
+
+	snap := r.store.Snapshot()
+	client := r.store.Client()
+	if client == nil || !snap.Online {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: online connection required to edit automation rules")
+	}
+	if roomID == "" {
+		for _, rt := range snap.Routines {
+			if rt.ID == routineID && strings.TrimSpace(rt.RoomID) != "" {
+				roomID = strings.TrimSpace(rt.RoomID)
+				break
+			}
+		}
+	}
+	if roomID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: room_id is required to fetch routine for edit")
+	}
+	fresh, found, err := r.store.FetchRoutineForEdit(ctx, client, roomID, routineID)
+	if err != nil {
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	if !found {
+		return nil, "NOT_FOUND", fmt.Errorf("corebridge: routine %q not found", routineID)
+	}
+	return map[string]any{"routine": fresh}, "", nil
+}
+
+// handleWorkRoutineWebhooks fetches owned inbound webhooks live (never cached in
+// SQLite) and applies the sensitive display-name guard before returning items to
+// mobile UI pickers.
+func (r *Runtime) handleWorkRoutineWebhooks(ctx context.Context, _ json.RawMessage) (any, string, error) {
+	if r.hasDemo() {
+		return map[string]any{
+			"items": []api.WebhookEndpointSummary{
+				{ID: "wh_demo_deploy_0001", Name: "Deploy Hook", Adapter: "generic", Enabled: true},
+			},
+			"demo": true,
+		}, "", nil
+	}
+	snap := r.store.Snapshot()
+	client := r.store.Client()
+	if client == nil || !snap.Online {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+	tenantID := strings.TrimSpace(snap.TenantID)
+	if tenantID == "" {
+		return map[string]any{"items": []api.WebhookEndpointSummary{}}, "", nil
+	}
+	items, err := client.ListTenantWebhooks(ctx, tenantID, 100)
+	if err != nil {
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) {
+			if (apiErr.StatusCode == http.StatusForbidden && apiErr.IsCode("FORBIDDEN_PATH")) ||
+				(client.Mode() != api.AuthModeDirect && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusNotFound)) {
+				return nil, "WEBHOOKS_UNSUPPORTED_VIA_GATEWAY", errors.New("corebridge: named webhook listing is unavailable on paired connection")
+			}
+		}
+		code, mappedErr := classifyRoutineAPIError(client, err, false)
+		return nil, code, mappedErr
+	}
+	sanitized := make([]api.WebhookEndpointSummary, 0, len(items))
+	for _, item := range items {
+		sanitized = append(sanitized, api.WebhookEndpointSummary{
+			ID:      item.ID,
+			Name:    sanitizeWebhookDisplayName(item.Name),
+			Adapter: item.Adapter,
+			Enabled: item.Enabled,
+		})
+	}
+	return map[string]any{"items": sanitized}, "", nil
+}
+
 func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	var p struct {
 		RoomID                  string             `json:"room_id"`
@@ -82,6 +264,7 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		MissedRunGraceMinutes   *int               `json:"missed_run_grace_minutes,omitempty"`
 		RunsInMode              *string            `json:"runs_in_mode,omitempty"`
 		ResultsToMode           *string            `json:"results_to_mode,omitempty"`
+		ResultsToTarget         *string            `json:"results_to_target,omitempty"`
 		PrecheckCommand         *string            `json:"precheck_command,omitempty"`
 		QuietWhenUnchanged      *bool              `json:"quiet_when_unchanged,omitempty"`
 		FailLoudOnMissingSource *bool              `json:"fail_loud_on_missing_source,omitempty"`
@@ -108,8 +291,15 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 	workItemPtr := trimOptionalStringPtr(p.WorkItemID)
 	runsInPtr := trimLowerOptionalStringPtr(p.RunsInMode)
 	resultsToPtr := trimLowerOptionalStringPtr(p.ResultsToMode)
+	resultsToTargetPtr := trimOptionalStringPtr(p.ResultsToTarget)
 	precheckPtr := trimOptionalStringPtr(p.PrecheckCommand)
+	if cadence.Kind == "event_listener" && precheckPtr != nil {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: precheck_command is not supported on event_listener cadences")
+	}
 	if err := validateRoutineOrchestrationModes(runsInPtr, resultsToPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	if err := validateRoutineExternalTarget(resultsToPtr, resultsToTargetPtr, true); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 	if err := validateRoutineOptionalFields(modelPtr, precheckPtr); err != nil {
@@ -151,6 +341,7 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 			MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
 			RunsInMode:              runsInPtr,
 			ResultsToMode:           resultsToPtr,
+			ResultsToTarget:         resultsToTargetPtr,
 			PrecheckCommand:         precheckPtr,
 			QuietWhenUnchanged:      &quietWhenUnchanged,
 			FailLoudOnMissingSource: &failLoud,
@@ -181,6 +372,7 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
 		RunsInMode:              runsInPtr,
 		ResultsToMode:           resultsToPtr,
+		ResultsToTarget:         resultsToTargetPtr,
 		PrecheckCommand:         precheckPtr,
 		QuietWhenUnchanged:      p.QuietWhenUnchanged,
 		FailLoudOnMissingSource: p.FailLoudOnMissingSource,
@@ -209,6 +401,7 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		MissedRunGraceMinutes   api.OptionalInt     `json:"missed_run_grace_minutes"`
 		RunsInMode              *string             `json:"runs_in_mode,omitempty"`
 		ResultsToMode           *string             `json:"results_to_mode,omitempty"`
+		ResultsToTarget         api.OptionalString  `json:"results_to_target"`
 		PrecheckCommand         api.OptionalString  `json:"precheck_command"`
 		QuietWhenUnchanged      *bool               `json:"quiet_when_unchanged,omitempty"`
 		FailLoudOnMissingSource *bool               `json:"fail_loud_on_missing_source,omitempty"`
@@ -251,7 +444,14 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	precheckOpt := normalizeOptionalString(p.PrecheckCommand, false)
 	runsInPtr := trimLowerOptionalStringPtr(p.RunsInMode)
 	resultsToPtr := trimLowerOptionalStringPtr(p.ResultsToMode)
+	resultsToTargetOpt := normalizeOptionalString(p.ResultsToTarget, false)
+	if cadPtr != nil && cadPtr.Kind == "event_listener" && precheckOpt.Value != nil {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: precheck_command is not supported on event_listener cadences")
+	}
 	if err := validateRoutineOrchestrationModes(runsInPtr, resultsToPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	if err := validateRoutineExternalTarget(resultsToPtr, resultsToTargetOpt.Value, resultsToPtr != nil && resultsToTargetOpt.Set); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 	if err := validateRoutineOptionalFields(modelOpt.Value, precheckOpt.Value); err != nil {
@@ -259,7 +459,8 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	}
 	hasField := namePtr != nil || instrPtr != nil || cadPtr != nil || p.Enabled != nil ||
 		mentionOpt.Set || modelOpt.Set || effortOpt.Set || workItemOpt.Set ||
-		p.MissedRunGraceMinutes.Set || runsInPtr != nil || resultsToPtr != nil || precheckOpt.Set ||
+		p.MissedRunGraceMinutes.Set || runsInPtr != nil || resultsToPtr != nil ||
+		resultsToTargetOpt.Set || precheckOpt.Set ||
 		p.QuietWhenUnchanged != nil || p.FailLoudOnMissingSource != nil
 	if !hasField {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.update requires at least one field")
@@ -306,6 +507,9 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 				if resultsToPtr != nil {
 					demo.routines[i].ResultsToMode = resultsToPtr
 				}
+				if resultsToTargetOpt.Set {
+					demo.routines[i].ResultsToTarget = resultsToTargetOpt.Value
+				}
 				if precheckOpt.Set {
 					demo.routines[i].PrecheckCommand = precheckOpt.Value
 				}
@@ -345,6 +549,7 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
 		RunsInMode:              runsInPtr,
 		ResultsToMode:           resultsToPtr,
+		ResultsToTarget:         resultsToTargetOpt,
 		PrecheckCommand:         precheckOpt,
 		QuietWhenUnchanged:      p.QuietWhenUnchanged,
 		FailLoudOnMissingSource: p.FailLoudOnMissingSource,
@@ -597,19 +802,89 @@ func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error)
 	if cad.Timezone == "" {
 		cad.Timezone = "UTC"
 	}
+	cad.RRule = trimOptionalStringPtr(cad.RRule)
+	if cad.Kind == "rrule" && cad.RRule == nil {
+		return api.RoutineCadence{}, errors.New("corebridge: cadence.rrule is required when kind=rrule")
+	}
 	cad.WaitEventSource = trimLowerOptionalStringPtr(cad.WaitEventSource)
 	cad.WaitEventKey = trimOptionalStringPtr(cad.WaitEventKey)
+	if cad.WaitEventKey != nil && containsRedactedMarker(*cad.WaitEventKey) {
+		return api.RoutineCadence{}, errors.New("corebridge: redacted wait_event_key placeholder cannot be submitted")
+	}
 	if len(cad.WaitEventKinds) > 0 {
 		cleaned := make([]string, 0, len(cad.WaitEventKinds))
 		for _, k := range cad.WaitEventKinds {
 			v := strings.ToLower(strings.TrimSpace(k))
 			if v != "" && !slices.Contains(cleaned, v) {
+				if containsRedactedMarker(v) {
+					return api.RoutineCadence{}, errors.New("corebridge: redacted wait_event_kinds placeholder cannot be submitted")
+				}
 				cleaned = append(cleaned, v)
 			}
 		}
 		cad.WaitEventKinds = cleaned
 	}
+	if cad.Kind == "event_listener" {
+		if len(cad.EventRules) == 0 || len(cad.EventRules) > 8 {
+			return api.RoutineCadence{}, errors.New("corebridge: event_listener cadence requires between 1 and 8 event_rules")
+		}
+		normalizedRules := make([]json.RawMessage, 0, len(cad.EventRules))
+		for idx, rawRule := range cad.EventRules {
+			cleanRule, err := normalizeRoutineEventRuleRaw(rawRule)
+			if err != nil {
+				return api.RoutineCadence{}, fmt.Errorf("corebridge: event_rules[%d]: %w", idx, err)
+			}
+			normalizedRules = append(normalizedRules, cleanRule)
+		}
+		cad.EventRules = normalizedRules
+	}
 	return cad, nil
+}
+
+func normalizeRoutineEventRuleRaw(raw json.RawMessage) (json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var fields map[string]any
+	if err := dec.Decode(&fields); err != nil || len(fields) == 0 {
+		return nil, errors.New("must be a JSON object")
+	}
+	src, _ := fields["source"].(string)
+	evt, _ := fields["event"].(string)
+	src = strings.ToLower(strings.TrimSpace(src))
+	evt = strings.ToLower(strings.TrimSpace(evt))
+	if src == "" || evt == "" {
+		return nil, errors.New("source and event are required")
+	}
+	fields["source"] = src
+	fields["event"] = evt
+	if containsRedactedMarker(fields) {
+		return nil, errors.New("redacted event_rules placeholder cannot be submitted")
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(encoded), nil
+}
+
+func containsRedactedMarker(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return redactedMarkerPattern.MatchString(v)
+	case []any:
+		for _, item := range v {
+			if containsRedactedMarker(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for key, item := range v {
+			if redactedMarkerPattern.MatchString(key) || containsRedactedMarker(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func trimOptionalStringPtr(v *string) *string {
@@ -648,11 +923,28 @@ func validateRoutineOrchestrationModes(runsIn, resultsTo *string) error {
 	if runsIn == nil || resultsTo == nil {
 		return nil
 	}
-	if *runsIn == "new_thread" && (*resultsTo == "room" || *resultsTo == "none") {
+	if *runsIn == "new_thread" && (*resultsTo == "room" || *resultsTo == "none" || *resultsTo == "external_channel" || *resultsTo == "linear_issue") {
 		return errors.New("corebridge: runs_in_mode=new_thread requires results_to_mode=thread")
 	}
 	if *runsIn == "fresh_session" && *resultsTo == "thread" {
 		return errors.New("corebridge: runs_in_mode=fresh_session cannot be combined with results_to_mode=thread")
+	}
+	return nil
+}
+
+func validateRoutineExternalTarget(resultsTo, target *string, requireTarget bool) error {
+	if resultsTo == nil {
+		return nil
+	}
+	if *resultsTo == "external_channel" || *resultsTo == "linear_issue" {
+		if requireTarget && target == nil {
+			return errors.New("corebridge: results_to_target is required for external delivery modes")
+		}
+		if target != nil {
+			if utf8.RuneCountInString(*target) > 256 || strings.ContainsAny(*target, "\r\n\x00 \t") {
+				return errors.New("corebridge: results_to_target cannot contain whitespace or control characters")
+			}
+		}
 	}
 	return nil
 }

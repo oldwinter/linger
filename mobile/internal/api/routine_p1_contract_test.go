@@ -285,3 +285,169 @@ func TestAutomationP1WireContractsStrict(t *testing.T) {
 		t.Fatalf("CancelRoutineRun 202: run=%+v code=%d err=%v", asyncRun, asyncCode, err)
 	}
 }
+
+func TestAutomationP2WireContractsStrict(t *testing.T) {
+	ctx := context.Background()
+	now := "2026-12-16T09:00:00Z"
+
+	var (
+		mu              sync.Mutex
+		sawCreateBody   map[string]any
+		sawPatchRawKeys map[string]json.RawMessage
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_1/routines":
+			var body map[string]any
+			decodeStrict(t, r, &body)
+			mu.Lock()
+			sawCreateBody = body
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{
+				"id":"rt_p2_evt",
+				"room_id":"room_1",
+				"name":"Slack & GitHub Listener",
+				"instruction":"Triage alerts",
+				"enabled":true,
+				"revision":1,
+				"mention_actor_id":"act_agent_1",
+				"cadence":{
+					"kind":"event_listener",
+					"timezone":"UTC",
+					"event_rules":[{"source":"slack","event":"reaction","on":"mine","custom_future_flag":true}]
+				},
+				"results_to_mode":"external_channel",
+				"results_to_target":"channel:T_ACME:C_OPS",
+				"webhook_provisioning":[
+					{"provider":"github","target":"oldwinter/linger","status":"active","hint":"Managed webhook active"}
+				],
+				"created_by_actor_id":"act_1",
+				"created_at":"` + now + `",
+				"updated_at":"` + now + `"
+			}`))
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/v0/routines/rt_p2_evt":
+			var raw map[string]json.RawMessage
+			decodeStrict(t, r, &raw)
+			mu.Lock()
+			sawPatchRawKeys = raw
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{
+				"id":"rt_p2_evt",
+				"room_id":"room_1",
+				"name":"Slack & GitHub Listener",
+				"instruction":"Triage alerts",
+				"enabled":true,
+				"revision":2,
+				"cadence":{"kind":"rrule","timezone":"UTC","rrule":"FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0"},
+				"results_to_mode":"room",
+				"created_by_actor_id":"act_1",
+				"created_at":"` + now + `",
+				"updated_at":"` + now + `"
+			}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/routines/rt_p2_evt/runs":
+			_, _ = w.Write([]byte(`{
+				"items":[
+					{
+						"id":"rr_folded",
+						"tenant_id":"ten_1",
+						"room_id":"room_1",
+						"routine_id":"rt_p2_evt",
+						"trigger_kind":"event_listener",
+						"status":"succeeded",
+						"started_at":"` + now + `",
+						"finished_at":"` + now + `",
+						"folded_event_count":4,
+						"external_delivery_status":"delivered",
+						"external_delivery_detail":"Delivered to #ops-alerts",
+						"created_at":"` + now + `",
+						"updated_at":"` + now + `"
+					}
+				],
+				"page":{"has_more":false}
+			}`))
+
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := api.NewClient(api.ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_auto_p2_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	mention := "act_agent_1"
+	mode := "external_channel"
+	target := "channel:T_ACME:C_OPS"
+	created, err := cl.CreateRoomRoutineTyped(ctx, "room_1", api.RoutineCreateInput{
+		Name:           "Slack & GitHub Listener",
+		Instruction:    "Triage alerts",
+		MentionActorID: &mention,
+		Cadence: api.RoutineCadence{
+			Kind:       "event_listener",
+			Timezone:   "UTC",
+			EventRules: []json.RawMessage{json.RawMessage(`{"source":"slack","event":"reaction","on":"mine","custom_future_flag":true}`)},
+		},
+		ResultsToMode:   &mode,
+		ResultsToTarget: &target,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoomRoutineTyped P2: %v", err)
+	}
+	if created.ResultsToTarget == nil || *created.ResultsToTarget != "channel:T_ACME:C_OPS" {
+		t.Fatalf("expected results_to_target decoded, got %+v", created.ResultsToTarget)
+	}
+	if len(created.WebhookProvisioning) != 1 || created.WebhookProvisioning[0].Status != "active" {
+		t.Fatalf("expected webhook_provisioning decoded, got %+v", created.WebhookProvisioning)
+	}
+	mu.Lock()
+	createBody := sawCreateBody
+	mu.Unlock()
+	if createBody["results_to_target"] != "channel:T_ACME:C_OPS" {
+		t.Fatalf("expected results_to_target on wire, got %#v", createBody["results_to_target"])
+	}
+
+	roomMode := "room"
+	rruleExpr := "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0"
+	_, err = cl.UpdateRoutineTyped(ctx, "rt_p2_evt", api.RoutineUpdateInput{
+		ExpectedRevision: 1,
+		Cadence: &api.RoutineCadence{
+			Kind:     "rrule",
+			Timezone: "UTC",
+			RRule:    &rruleExpr,
+		},
+		ResultsToMode:   &roomMode,
+		ResultsToTarget: api.OptionalStringNull(),
+	})
+	if err != nil {
+		t.Fatalf("UpdateRoutineTyped P2: %v", err)
+	}
+	mu.Lock()
+	patchKeys := sawPatchRawKeys
+	mu.Unlock()
+	if string(patchKeys["results_to_target"]) != "null" {
+		t.Fatalf("expected results_to_target=null when cleared, got %s", string(patchKeys["results_to_target"]))
+	}
+
+	runsPage, err := cl.ListRoutineRuns(ctx, "rt_p2_evt", 20, "")
+	if err != nil || len(runsPage.Items) != 1 {
+		t.Fatalf("ListRoutineRuns P2: page=%+v err=%v", runsPage, err)
+	}
+	run := runsPage.Items[0]
+	if run.FoldedEventCount == nil || *run.FoldedEventCount != 4 ||
+		run.ExternalDeliveryStatus == nil || *run.ExternalDeliveryStatus != "delivered" ||
+		run.ExternalDeliveryDetail == nil || *run.ExternalDeliveryDetail != "Delivered to #ops-alerts" {
+		t.Fatalf("expected P2 run fields decoded, got %+v", run)
+	}
+}

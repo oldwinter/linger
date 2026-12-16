@@ -196,6 +196,10 @@ func (s *AppStore) refreshRoutines(ctx context.Context, client *api.Client, tena
 }
 
 func (s *AppStore) publishRoutines(ctx context.Context, client *api.Client, session *routineSession, cs *cache.Store) error {
+	// Sanitize every routine before updating cached in-memory pages or SQLite
+	// so raw owner webhook IDs (`wh_...`) and secret-shaped cadence tokens are
+	// never persisted to disk or leaked through cached list snapshots.
+	session.pages = cache.SanitizeRoutinePagesForCache(session.pages)
 	visible := session.pages.Visible()
 	s.mu.Lock()
 	if s.client != client || s.routineSession != session || s.cacheStore != cs {
@@ -209,6 +213,26 @@ func (s *AppStore) publishRoutines(ctx context.Context, client *api.Client, sess
 		return cs.SyncRoutines(context.WithoutCancel(ctx), session.tenant, session.pages, visible)
 	}
 	return nil
+}
+
+// FetchRoutineForEdit performs a fresh live owner fetch for one routine before
+// opening the edit form, bypassing sanitized SQLite caches. The live response
+// is returned transiently in memory without mutating the cached list state, so
+// a slow read can never roll back a newer revision or revive a deleted routine.
+func (s *AppStore) FetchRoutineForEdit(ctx context.Context, client *api.Client, roomID, routineID string) (api.Routine, bool, error) {
+	if client == nil {
+		return api.Routine{}, false, errors.New(i18n.T("state.err.not_connected"))
+	}
+	items, err := client.ListRoomRoutines(ctx, roomID)
+	if err != nil {
+		return api.Routine{}, false, err
+	}
+	for _, rt := range items {
+		if rt.ID == routineID {
+			return rt, true, nil
+		}
+	}
+	return api.Routine{}, false, nil
 }
 
 // ApplyRoutineChange reconciles a successful write even on legacy hosts

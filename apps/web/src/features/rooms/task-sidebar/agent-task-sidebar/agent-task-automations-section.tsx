@@ -31,11 +31,13 @@ import {
   roomRoutinesQueryOptions,
 } from "../../room-queries";
 import {
+  cadenceLabel,
   formatEventRuleChip,
   isCompletedOneShotRoutine,
   isEditableRoutine,
   isScheduled,
   routineEventRules,
+  sanitizeExternalTargetDisplay,
   waitEventSourceLabel,
 } from "../routine-cadence";
 import { RoutineDialog } from "../routine-dialog";
@@ -88,6 +90,7 @@ export function AgentTaskAutomationsSection({
   const [dialogTarget, setDialogTarget] = useState<
     null | "new" | TeamHubScheduledRoutine
   >(null);
+  const [createSessionKey, setCreateSessionKey] = useState(0);
 
   const memoryQuery = useQuery({
     ...agentMemoryQueryOptions(client, tenantId, agentActorId ?? ""),
@@ -192,7 +195,10 @@ export function AgentTaskAutomationsSection({
           <button
             aria-label={t(m.newRoutine)}
             className="flex size-5 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring group-hover/section:opacity-100"
-            onClick={() => setDialogTarget("new")}
+            onClick={() => {
+              setCreateSessionKey((n) => n + 1);
+              setDialogTarget("new");
+            }}
             title={t(m.newRoutine)}
             type="button"
           >
@@ -255,12 +261,27 @@ export function AgentTaskAutomationsSection({
                     : "";
           const editable =
             !roomArchived && scheduled && isEditableRoutine(routine);
-          const tooltip =
+          const isRrule = scheduled && routine.cadence?.kind === "rrule";
+          const externalTarget =
+            routine.results_to_mode === "external_channel" ||
+            routine.results_to_mode === "linear_issue"
+              ? sanitizeExternalTargetDisplay(
+                  routine.results_to_target,
+                  routine.results_to_mode,
+                )
+              : null;
+          const tooltipParts = [
+            title,
             listener && listenerApp
-              ? `${title} · ${listenerApp}`
+              ? listenerApp
               : firstEventRule
-                ? `${title} · ${formatEventRuleChip(firstEventRule)}`
-                : title;
+                ? formatEventRuleChip(firstEventRule)
+                : isRrule && scheduled
+                  ? cadenceLabel(routine.cadence, t)
+                  : "",
+            externalTarget ?? "",
+          ].filter(Boolean);
+          const tooltip = tooltipParts.join(" · ");
 
           return (
             <div
@@ -346,6 +367,10 @@ export function AgentTaskAutomationsSection({
         <RoutineDialog
           agentScoped={Boolean(agentActorId)}
           client={client}
+          createSessionKey={
+            dialogTarget === "new" ? createSessionKey : undefined
+          }
+          key={`${roomId}:${dialogTarget === "new" ? `new:${createSessionKey}` : dialogTarget.id}`}
           mentionActorId={agentActorId}
           mentionOptions={mentionOptions.filter(
             (actor) => actor.kind === "agent",

@@ -49,8 +49,10 @@ import dev.oldwinter.lingerx.core.ActorDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoutineCadenceCodec
 import dev.oldwinter.lingerx.core.RoutineCadenceKind
+import dev.oldwinter.lingerx.core.RoutineExternalTargetCodec
 import dev.oldwinter.lingerx.core.RoutineFormDraft
 import dev.oldwinter.lingerx.core.RoutineFormError
+import dev.oldwinter.lingerx.core.RoutineRRuleCodec
 import dev.oldwinter.lingerx.core.RoutineReasoningEffort
 import dev.oldwinter.lingerx.core.RoutineRecordDto
 import dev.oldwinter.lingerx.core.RoutineResultsToMode
@@ -122,6 +124,7 @@ internal fun WorkRoutinesSegment(
     var editingRoutine by remember { mutableStateOf<RoutineRecordDto?>(null) }
     var runNowTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
     var deleteTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
+    var showProvisioningDetailsSheet by remember { mutableStateOf(false) }
 
     val detailRoutine = remember(detailRoutineId, ui.routines) {
         detailRoutineId?.let { id -> ui.routines.firstOrNull { it.id == id } }
@@ -136,6 +139,7 @@ internal fun WorkRoutinesSegment(
 
     fun openNewForm() {
         controller.clearRoutineError()
+        controller.loadRoutineWebhooks()
         editingRoutine = null
         val defaultRoom = ui.routineRoomFilter.takeIf { it.isNotBlank() }
             ?: nonThreadRooms.firstOrNull()?.id.orEmpty()
@@ -151,11 +155,14 @@ internal fun WorkRoutinesSegment(
             return
         }
         controller.clearRoutineError()
-        editingRoutine = rt
-        formDraft = RoutineCadenceCodec.fromRoutine(
-            rt = rt,
-            deviceTz = ZoneId.systemDefault().id,
-        )
+        controller.loadRoutineWebhooks()
+        controller.fetchRoutineForEdit(rt) { fresh ->
+            editingRoutine = fresh
+            formDraft = RoutineCadenceCodec.fromRoutine(
+                rt = fresh,
+                deviceTz = ZoneId.systemDefault().id,
+            )
+        }
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -200,6 +207,36 @@ internal fun WorkRoutinesSegment(
                 message = ui.routinesError,
                 isError = true,
                 onDismiss = { controller.clearRoutineError() },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+
+        val provisioningAlertState = ui.routineProvisioningAlertState
+        if (provisioningAlertState != null && provisioningAlertState.items.isNotEmpty()) {
+            val summaryBanner = if (provisioningAlertState.items.size == 1) {
+                stringResource(R.string.work_routines_webhook_alert_summary_one)
+            } else {
+                stringResource(
+                    R.string.work_routines_webhook_alert_summary,
+                    provisioningAlertState.items.size,
+                )
+            }
+            TownNoticeBanner(
+                message = summaryBanner,
+                isError = true,
+                actionLabel = stringResource(R.string.work_routines_webhook_alert_details_btn),
+                onAction = { showProvisioningDetailsSheet = true },
+                onDismiss = {
+                    showProvisioningDetailsSheet = false
+                    controller.dismissRoutineProvisioningAlert()
+                },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        } else if (!ui.routineProvisioningAlert.isNullOrBlank()) {
+            TownNoticeBanner(
+                message = ui.routineProvisioningAlert,
+                isError = true,
+                onDismiss = { controller.dismissRoutineProvisioningAlert() },
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
@@ -344,6 +381,10 @@ internal fun WorkRoutinesSegment(
             availableRooms = nonThreadRooms,
             availableAgents = agentActors,
             availableWorkItems = activeIssues,
+            availableWebhooks = ui.routineWebhooks,
+            webhooksLoadState = ui.routineWebhooksState,
+            webhooksError = ui.routineWebhooksError,
+            onRetryWebhooks = { controller.loadRoutineWebhooks() },
             saving = ui.routineSaveBusy,
             serverError = ui.routineSaveError,
             onDismiss = {
@@ -399,6 +440,19 @@ internal fun WorkRoutinesSegment(
                 controller.deleteRoutine(rt, deletedToast)
             },
         )
+    }
+
+    if (showProvisioningDetailsSheet) {
+        ui.routineProvisioningAlertState?.let { alertState ->
+            WorkRoutineProvisioningDetailsSheet(
+                alertState = alertState,
+                onClose = { showProvisioningDetailsSheet = false },
+                onDismissAlert = {
+                    showProvisioningDetailsSheet = false
+                    controller.dismissRoutineProvisioningAlert()
+                },
+            )
+        }
     }
 }
 
@@ -504,6 +558,21 @@ private fun WorkRoutineRow(
                         dotColor = colors.warn,
                     )
                 }
+                if (routine.parsedResultsToMode().isExternal) {
+                    val mode = routine.parsedResultsToMode()
+                    val display = RoutineExternalTargetCodec.sanitizeDisplay(routine.resultsToTarget, mode)
+                    val modeLabel = resultsToModeLabel(mode)
+                    TownBadge(
+                        label = if (!display.isNullOrBlank()) "$modeLabel · $display" else modeLabel,
+                        dotColor = colors.infoDot,
+                    )
+                }
+                routine.webhookProvisioning.forEach { entry ->
+                    TownBadge(
+                        label = webhookProvisioningBadgeLabel(entry),
+                        dotColor = webhookProvisioningDotColor(entry),
+                    )
+                }
                 if (!modelReasoningLabel.isNullOrBlank()) {
                     TownBadge(label = modelReasoningLabel)
                 }
@@ -596,6 +665,7 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
     val fri = stringResource(R.string.work_weekday_fri)
     val sat = stringResource(R.string.work_weekday_sat)
     val sun = stringResource(R.string.work_weekday_sun)
+    val rruleSummaryLabels = rememberRRuleSummaryLabels()
 
     return remember(
         appListener,
@@ -626,6 +696,7 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
         fri,
         sat,
         sun,
+        rruleSummaryLabels,
     ) {
         RoutineSummaryLabels(
             appListener = appListener,
@@ -668,6 +739,17 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
                     "webhook" -> srcWebhook
                     "quota_reset" -> srcQuota
                     else -> src.trim()
+                }
+            },
+            formatRRule = { expr, tz ->
+                RoutineRRuleCodec.formatSummary(expr, rruleSummaryLabels)
+                    ?: if (tz.isNotBlank()) "$expr ($tz)" else expr
+            },
+            formatEventListener = { chips, count ->
+                when {
+                    chips.isEmpty() -> custom
+                    count <= 1 -> chips.first()
+                    else -> "${chips.first()} (+${count - 1})"
                 }
             },
         )

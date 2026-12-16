@@ -1,7 +1,9 @@
 package cache
 
 import (
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -158,6 +160,248 @@ func TestRoutineMigrationRejectsConflictingSources(t *testing.T) {
 		rows := saved.Visible()
 		if err != nil || len(rows) != 1 || rows[0].ID != want {
 			t.Errorf("tenant=%s rows=%v err=%v", tenant, rows, err)
+		}
+	}
+}
+
+func TestSyncRoutinesSanitizesSensitiveCadenceBeforeSQLiteWrite(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "host.sqlite")
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	rawWebhookID := "wh_0123456789abcdef0123456789abcdef"
+	rawIngestPath := "/hooks/v1/wh_9999888877776666"
+	rawSecretToken := "whsec_supersecretvalue12345"
+	suggWebhook := rawWebhookID
+	origCadence := json.RawMessage(`{
+		"kind":"event_listener",
+		"timezone":"UTC",
+		"event_rules":[
+			{"source":"webhook","event":"call","webhook_id":"` + rawWebhookID + `","contains":"alert ` + rawSecretToken + ` ` + rawIngestPath + `","big_id":9007199254740993}
+		]
+	}`)
+	origPrevCadence := json.RawMessage(`{"kind":"once_wait","timezone":"UTC","wait_event_source":"webhook","wait_event_key":"` + rawWebhookID + `"}`)
+
+	rt := api.Routine{
+		ID:                          "rt_secret_cache",
+		RoomID:                      "room_1",
+		Name:                        "Deploy webhook listener",
+		Instruction:                 "Handle webhook",
+		Enabled:                     true,
+		Revision:                    2,
+		Cadence:                     origCadence,
+		EventUpgradePreviousCadence: origPrevCadence,
+		EventUpgradeSuggestion: &api.RoutineEventUpgradeSuggestion{
+			WaitEventSource: "webhook",
+			WaitEventKey:    rawWebhookID,
+			MatchedTarget:   rawIngestPath,
+			RecommendedEventRule: api.RoutineEventUpgradeRuleDescriptor{
+				Source:    "webhook",
+				Event:     "call",
+				WebhookID: &suggWebhook,
+			},
+		},
+	}
+
+	pages := RoutinePages{"room_1": {rt}}
+	if err := store.SyncRoutines(ctx, "ten_1", pages, pages.Visible()); err != nil {
+		t.Fatalf("SyncRoutines: %v", err)
+	}
+
+	// Caller's in-memory routine must NOT be mutated by deep-copy sanitization.
+	if !strings.Contains(string(rt.Cadence), rawWebhookID) {
+		t.Fatalf("expected caller Cadence preserved untouched, got %s", string(rt.Cadence))
+	}
+
+	// Verify BOTH SQLite tables (`routine_pages` and `routines`) contain ZERO raw wh_ IDs or secrets.
+	for _, tableQuery := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "routine_pages", sql: `SELECT payload_json FROM routine_pages`},
+		{name: "routines", sql: `SELECT payload_json FROM routines`},
+	} {
+		rows, err := store.db.Query(ctx, tableQuery.sql)
+		if err != nil {
+			t.Fatalf("query %s: %v", tableQuery.name, err)
+		}
+		if len(rows.Values) == 0 {
+			t.Fatalf("expected persisted rows in %s", tableQuery.name)
+		}
+		for _, row := range rows.Values {
+			payload := row[0].(string)
+			for _, forbidden := range []string{rawWebhookID, "wh_0123456789", rawIngestPath, rawSecretToken} {
+				if strings.Contains(payload, forbidden) {
+					t.Fatalf("table %s persisted forbidden secret %q in %s", tableQuery.name, forbidden, payload)
+				}
+			}
+			if !strings.Contains(payload, `"big_id":9007199254740993`) {
+				t.Fatalf("table %s lost 64-bit int precision in %s", tableQuery.name, payload)
+			}
+		}
+	}
+}
+
+func TestF02FailClosedOpaqueWaitKeysAndAllTeamHubTokenFamilies(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "cache-f02.db")
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Synthetic per-family tokens mirroring apps/teamhub/internal/agentruntimestate/redact.go
+	// and apps/teamhub/internal/webhook/filter.go.
+	tokenFamilies := []struct {
+		family string
+		token  string
+	}{
+		{"slack_app_lower", "xapp-1-a0123456789-0123456789abcdef"},
+		{"slack_app_mixed", "XApp-2-A0987654321-AbCdEf0123456789"},
+		{"slack_xoxe", "xoxe-1-abcd1234567890"},
+		{"slack_xoxc", "xoxc-9876543210-abcdef"},
+		{"teamhub_agent", "th_agent_abcdef1234567890"},
+		{"teamhub_pat_mixed", "Th_Pat_XyZ1234567890abc"},
+		{"teamhub_sess", "th_sess_0123456789abcdef"},
+		{"google_api_key", "AIzaSyDummySyntheticKey1234567890abc"},
+		{"jwt_token", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig123456"},
+		{"bearer_hyphen", "Bearer-opaque-synthetic-9988"},
+		{"bearer_space", "Bearer syntheticBearerToken123456"},
+		{"basic_cred", "Basic dXNlcjpwYXNz"},
+		{"github_pat", "github_pat_synthetic123456"},
+		{"openai_sk", "sk-proj-synthetic123456789"},
+		{"stripe_rk", "rk_live_synthetic123456"},
+		{"aws_temp", "ASIAIOSFODNN7EXAMPLE"},
+		{"webhook_id", "wh_0123456789abcdef0123456789abcdef"},
+		{"webhook_sec", "whsec_syntheticsecret12345"},
+		{"ingest_path", "/hooks/v1/wh_1122334455667788"},
+	}
+
+	opaqueChannelKey := "opaque-private-channel-key-42"
+	prevChannelKey := "xapp-1-a0123456789-0123456789abcdef"
+	suggChannelKey := "th_pat_9876543210abcdef"
+
+	var routines []api.Routine
+	// 1. Channel wait with opaque key in current, Slack app-token in previous, TeamHub token in suggestion.
+	channelWait := api.Routine{
+		ID:                          "rt_channel_wait_opaque",
+		RoomID:                      "room_1",
+		Name:                        "Wait channel",
+		Instruction:                 "Watch channel",
+		Enabled:                     true,
+		Revision:                    1,
+		Cadence:                     json.RawMessage(`{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T09:00:00Z","wait_event_source":"channel","wait_event_key":"` + opaqueChannelKey + `"}`),
+		EventUpgradePreviousCadence: json.RawMessage(`{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T09:00:00Z","wait_event_source":"channel","wait_event_key":"` + prevChannelKey + `"}`),
+		EventUpgradeSuggestion: &api.RoutineEventUpgradeSuggestion{
+			WaitEventSource: "channel",
+			WaitEventKey:    suggChannelKey,
+			MatchedTarget:   suggChannelKey,
+			RecommendedEventRule: api.RoutineEventUpgradeRuleDescriptor{
+				Source: "slack",
+				Event:  "message",
+				In:     []string{"ops", prevChannelKey},
+			},
+		},
+	}
+	routines = append(routines, channelWait)
+
+	// 2. Canonical public GitHub PR wait remains readable, while opaque GitHub wait fails closed.
+	githubPublic := api.Routine{
+		ID:          "rt_github_public",
+		RoomID:      "room_1",
+		Name:        "Wait PR",
+		Instruction: "Watch PR",
+		Enabled:     true,
+		Revision:    1,
+		Cadence:     json.RawMessage(`{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T09:00:00Z","wait_event_source":"github","wait_event_key":"oldwinter/linger#1245"}`),
+	}
+	routines = append(routines, githubPublic)
+
+	// 3. One routine per token family across retained text fields + channel wait_event_key.
+	for i, tc := range tokenFamilies {
+		detail := "detail " + tc.token
+		errText := "err " + tc.token
+		precheck := "echo " + tc.token
+		routines = append(routines, api.Routine{
+			ID:              "rt_fam_" + tc.family,
+			RoomID:          "room_1",
+			Name:            "Routine " + tc.family,
+			Instruction:     "Handle " + tc.token,
+			Enabled:         true,
+			Revision:        int64(i + 1),
+			PrecheckCommand: &precheck,
+			LastFireDetail:  &detail,
+			LastFireError:   &errText,
+			Cadence:         json.RawMessage(`{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T09:00:00Z","wait_event_source":"channel","wait_event_key":"` + tc.token + `"}`),
+			WebhookProvisioning: []api.RoutineWebhookProvisioningSummary{{
+				Provider: "github",
+				Target:   "org/repo",
+				Status:   "manual_required",
+				Hint:     "hint " + tc.token,
+			}},
+		})
+	}
+
+	pages := RoutinePages{"room_1": routines}
+	if err := store.SyncRoutines(ctx, "ten_1", pages, pages.Visible()); err != nil {
+		t.Fatalf("SyncRoutines: %v", err)
+	}
+
+	// Live owner objects in memory MUST stay completely untouched.
+	if !strings.Contains(string(routines[0].Cadence), opaqueChannelKey) {
+		t.Fatalf("caller channelWait Cadence mutated: %s", string(routines[0].Cadence))
+	}
+	if !strings.Contains(string(routines[0].EventUpgradePreviousCadence), prevChannelKey) {
+		t.Fatalf("caller channelWait previous cadence mutated: %s", string(routines[0].EventUpgradePreviousCadence))
+	}
+	if routines[0].EventUpgradeSuggestion.WaitEventKey != suggChannelKey {
+		t.Fatalf("caller suggestion WaitEventKey mutated: %q", routines[0].EventUpgradeSuggestion.WaitEventKey)
+	}
+	for i, tc := range tokenFamilies {
+		rt := routines[i+2]
+		if !strings.Contains(string(rt.Cadence), tc.token) || !strings.Contains(rt.Instruction, tc.token) {
+			t.Fatalf("caller live owner object for %s mutated: cadence=%s instr=%q", tc.family, string(rt.Cadence), rt.Instruction)
+		}
+	}
+
+	// Inspect BOTH SQLite tables (`routine_pages.payload_json` and `routines.payload_json`).
+	for _, tableQuery := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "routine_pages", sql: `SELECT payload_json FROM routine_pages`},
+		{name: "routines", sql: `SELECT payload_json FROM routines`},
+	} {
+		rows, err := store.db.Query(ctx, tableQuery.sql)
+		if err != nil {
+			t.Fatalf("query %s: %v", tableQuery.name, err)
+		}
+		if len(rows.Values) == 0 {
+			t.Fatalf("expected persisted rows in %s", tableQuery.name)
+		}
+		var allPayloads strings.Builder
+		for _, row := range rows.Values {
+			payload := row[0].(string)
+			allPayloads.WriteString(payload)
+			allPayloads.WriteByte('\n')
+			for _, forbidden := range []string{opaqueChannelKey, prevChannelKey, suggChannelKey} {
+				if strings.Contains(payload, forbidden) {
+					t.Fatalf("table %s leaked opaque wait key %q in %s", tableQuery.name, forbidden, payload)
+				}
+			}
+			for _, tc := range tokenFamilies {
+				if strings.Contains(payload, tc.token) {
+					t.Fatalf("table %s leaked token family %s (%q) in %s", tableQuery.name, tc.family, tc.token, payload)
+				}
+			}
+		}
+		if !strings.Contains(allPayloads.String(), "oldwinter/linger#1245") {
+			t.Fatalf("table %s unexpectedly redacted canonical public GitHub PR wait key", tableQuery.name)
 		}
 	}
 }

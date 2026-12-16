@@ -92,10 +92,17 @@ const LazyToastViewport = lazy(async () => ({
   default: (await import("@/components/ui/toast")).ToastViewport,
 }));
 
+const LazyRoutineProvisioningNoticeHost = lazy(async () => ({
+  default: (
+    await import("@/features/rooms/task-sidebar/routine-provisioning-notice")
+  ).RoutineProvisioningNoticeHost,
+}));
+
 function AppToastHost() {
   return (
     <Suspense fallback={null}>
       <LazyToastViewport />
+      <LazyRoutineProvisioningNoticeHost />
     </Suspense>
   );
 }

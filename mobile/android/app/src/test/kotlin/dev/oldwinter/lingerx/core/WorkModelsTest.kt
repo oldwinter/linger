@@ -854,15 +854,20 @@ class WorkModelsTest {
         assertEquals("rt_adv", payload["routine_id"]?.jsonPrimitive?.content)
         assertEquals("3", payload["expected_revision"]?.jsonPrimitive?.content)
         assertEquals("Nightly check v2", payload["name"]?.jsonPrimitive?.content)
-        assertEquals("claude-sonnet-4-6", payload["model_override"]?.jsonPrimitive?.content)
-        assertEquals("high", payload["reasoning_effort_override"]?.jsonPrimitive?.content)
-        assertEquals("act_scout", payload["mention_actor_id"]?.jsonPrimitive?.content)
-        assertEquals("new_thread", payload["runs_in_mode"]?.jsonPrimitive?.content)
-        assertEquals("thread", payload["results_to_mode"]?.jsonPrimitive?.content)
+        // Untouched fields are omitted by sparse diff (avoids server re-authorization & next_run recompute).
+        assertFalse(payload.containsKey("instruction"))
+        assertFalse(payload.containsKey("model_override"))
+        assertFalse(payload.containsKey("reasoning_effort_override"))
+        assertFalse(payload.containsKey("mention_actor_id"))
+        assertFalse(payload.containsKey("runs_in_mode"))
+        assertFalse(payload.containsKey("results_to_mode"))
+        assertFalse(payload.containsKey("cadence"))
+        // Explicitly cleared previously-set fields emit explicit null.
         assertEquals(JsonNull, payload["precheck_command"])
         assertEquals(JsonNull, payload["missed_run_grace_minutes"])
         assertFalse(payload.containsKey("work_item_id"))
-        assertEquals("daily", payload["cadence"]?.jsonObject?.get("kind")?.jsonPrimitive?.content)
+        assertFalse(payload.containsKey("quiet_when_unchanged"))
+        assertFalse(payload.containsKey("fail_loud_on_missing_source"))
     }
 
     @Test
@@ -1078,7 +1083,7 @@ class WorkModelsTest {
         val updatePayload = RoutineCadenceCodec.buildUpdatePayload(draft.copy(quietWhenUnchanged = true))
         assertNotNull(updatePayload)
         assertEquals("true", updatePayload!!["quiet_when_unchanged"]?.jsonPrimitive?.content)
-        assertEquals("true", updatePayload["fail_loud_on_missing_source"]?.jsonPrimitive?.content)
+        assertFalse(updatePayload.containsKey("fail_loud_on_missing_source"))
     }
 
     @Test

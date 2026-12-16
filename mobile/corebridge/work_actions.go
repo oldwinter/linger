@@ -231,6 +231,12 @@ func (r *Runtime) dispatchWorkAction(
 	case "work.routine.list":
 		data, code, err := r.handleWorkRoutineList(ctx, payload)
 		return data, code, true, err
+	case "work.routine.get":
+		data, code, err := r.handleWorkRoutineGet(ctx, payload)
+		return data, code, true, err
+	case "work.routine.webhooks":
+		data, code, err := r.handleWorkRoutineWebhooks(ctx, payload)
+		return data, code, true, err
 	case "work.routine.create":
 		data, code, err := r.handleWorkRoutineCreate(ctx, payload)
 		return data, code, true, err

@@ -43,6 +43,7 @@ func (s *C2FakeServer) handleCreateRoutine(w http.ResponseWriter, r *http.Reques
 		MissedRunGraceMinutes:   req.MissedRunGraceMinutes,
 		RunsInMode:              req.RunsInMode,
 		ResultsToMode:           req.ResultsToMode,
+		ResultsToTarget:         req.ResultsToTarget,
 		PrecheckCommand:         req.PrecheckCommand,
 		NextRunAt:               timePtr(now.Add(time.Hour)), CreatedByActorID: "act_human_1",
 		CreatedAt: now, UpdatedAt: now,
@@ -204,6 +205,9 @@ func (s *C2FakeServer) handleUpdateRoutine(w http.ResponseWriter, r *http.Reques
 				}
 				if req.ResultsToMode != nil {
 					list[i].ResultsToMode = req.ResultsToMode
+				}
+				if req.ResultsToTarget.Set {
+					list[i].ResultsToTarget = req.ResultsToTarget.Value
 				}
 				if req.PrecheckCommand.Set {
 					list[i].PrecheckCommand = req.PrecheckCommand.Value

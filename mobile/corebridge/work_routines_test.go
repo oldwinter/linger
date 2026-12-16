@@ -270,3 +270,415 @@ func TestWorkRoutineBridgeConflictPaginationValidationAndI18n(t *testing.T) {
 		t.Fatalf("expected zh-Hans localized gateway message without legacy Routine copy, got %q", gwMsg)
 	}
 }
+
+func TestWorkRoutineP2EventListenerRRuleExternalDeliveryAndFoldedRuns(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	roomID := srv.Rooms[0].ID
+	c2 := srv.C2State()
+
+	// 1. Reject redacted event_rules submission and precheck_command on event_listener.
+	code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.create", map[string]any{
+		"room_id":     roomID,
+		"name":        "Redacted rule",
+		"instruction": "Should fail",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{"source": "webhook", "event": "call", "webhook_id": "[redacted]"},
+			},
+		},
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for [redacted] event_rules, got %q", code)
+	}
+
+	code, _ = dispatchWorkTestActionExpectError(t, rt, "work.routine.create", map[string]any{
+		"room_id":          roomID,
+		"name":             "Event listener with precheck",
+		"instruction":      "Should fail",
+		"precheck_command": "gh pr list",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{"source": "slack", "event": "message"},
+			},
+		},
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for precheck_command on event_listener, got %q", code)
+	}
+
+	// 2. Reject external_channel with new_thread or missing target.
+	code, _ = dispatchWorkTestActionExpectError(t, rt, "work.routine.create", map[string]any{
+		"room_id":         roomID,
+		"name":            "Bad external combo",
+		"instruction":     "Should fail",
+		"cadence":         map[string]any{"kind": "daily", "timezone": "UTC", "hour": 9, "minute": 0},
+		"runs_in_mode":    "new_thread",
+		"results_to_mode": "external_channel",
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for new_thread + external_channel, got %q", code)
+	}
+
+	// 3. Create event_listener preserving unknown future keys + external_channel target.
+	createdWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":           roomID,
+		"name":              "Multi-source listener",
+		"instruction":       "Triage incoming signals",
+		"mention_actor_id":  "act_agent_1",
+		"results_to_mode":   "external_channel",
+		"results_to_target": "channel:T_ACME:C_OPS",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{"source": "Slack", "event": "Reaction", "on": "mine", "future_cli_key": "keep"},
+			},
+		},
+	})
+	if createdWrap.Routine.ResultsToTarget == nil || *createdWrap.Routine.ResultsToTarget != "channel:T_ACME:C_OPS" {
+		t.Fatalf("expected results_to_target saved, got %+v", createdWrap.Routine.ResultsToTarget)
+	}
+	if !strings.Contains(string(createdWrap.Routine.Cadence), `"future_cli_key":"keep"`) {
+		t.Fatalf("expected unknown event_rules field preserved losslessly, got %s", string(createdWrap.Routine.Cadence))
+	}
+
+	// 4. Create RRULE routine and clear results_to_target via PATCH null.
+	rruleWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":           roomID,
+		"name":              "Monthly close",
+		"instruction":       "Compile report",
+		"results_to_mode":   "linear_issue",
+		"results_to_target": "linear:ENG-123",
+		"cadence": map[string]any{
+			"kind":     "rrule",
+			"timezone": "Asia/Shanghai",
+			"rrule":    "FREQ=MONTHLY;BYMONTHDAY=-1;BYHOUR=18;BYMINUTE=0",
+		},
+	})
+	if rruleWrap.Routine.ResultsToTarget == nil || *rruleWrap.Routine.ResultsToTarget != "linear:ENG-123" {
+		t.Fatalf("expected linear_issue results_to_target saved, got %+v", rruleWrap.Routine.ResultsToTarget)
+	}
+
+	clearedWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.update", map[string]any{
+		"routine_id":        rruleWrap.Routine.ID,
+		"expected_revision": rruleWrap.Routine.Revision,
+		"results_to_mode":   "room",
+		"results_to_target": nil,
+	})
+	if clearedWrap.Routine.ResultsToTarget != nil {
+		t.Fatalf("expected results_to_target cleared to nil, got %+v", clearedWrap.Routine.ResultsToTarget)
+	}
+
+	// 5. Verify folded_event_count and external_delivery_status survive work.routine.runs.
+	folded := 5
+	extStatus := "delivered"
+	extDetail := "Posted to Linear ENG-123"
+	now := time.Now().UTC()
+	c2.RoutineRuns[createdWrap.Routine.ID] = []api.RoutineRun{{
+		ID:                     "rr_p2_folded",
+		TenantID:               srv.TenantID,
+		RoomID:                 roomID,
+		RoutineID:              createdWrap.Routine.ID,
+		TriggerKind:            "event_listener",
+		Status:                 "succeeded",
+		StartedAt:              now,
+		FoldedEventCount:       &folded,
+		ExternalDeliveryStatus: &extStatus,
+		ExternalDeliveryDetail: &extDetail,
+		CreatedAt:              now,
+		UpdatedAt:              now,
+	}}
+	runsOut := dispatchWorkTestAction[WorkRoutineRunListResultDTO](t, rt, "work.routine.runs", map[string]any{
+		"routine_id": createdWrap.Routine.ID,
+		"limit":      10,
+	})
+	if len(runsOut.Items) != 1 || runsOut.Items[0].FoldedEventCount == nil || *runsOut.Items[0].FoldedEventCount != 5 ||
+		runsOut.Items[0].ExternalDeliveryStatus == nil || *runsOut.Items[0].ExternalDeliveryStatus != "delivered" {
+		t.Fatalf("expected P2 folded run fields through bridge, got %+v", runsOut.Items)
+	}
+}
+
+func TestWorkRoutineP03CacheSanitizationFreshEditFetchP21Int64AndWebhooks(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	roomID := srv.Rooms[0].ID
+	rawWebhookID := "wh_0123456789abcdef0123456789abcdef"
+
+	// 1. P2-1: 64-bit integer precision preserved verbatim through normalizeRoutineEventRuleRaw & work.routine.create.
+	//    P0-3: raw wh_ ID is returned in-memory on create/fresh-get, NEVER persisted in SQLite routine_pages or routines.
+	createdWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":     roomID,
+		"name":        "Webhook listener with int64",
+		"instruction": "Handle deploy webhook",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{
+					"source":     "webhook",
+					"event":      "call",
+					"webhook_id": rawWebhookID,
+					"cursor_id":  json.Number("9007199254740993"),
+				},
+			},
+		},
+	})
+	if !strings.Contains(string(createdWrap.Routine.Cadence), `"cursor_id":9007199254740993`) {
+		t.Fatalf("expected exact 64-bit integer 9007199254740993 preserved, got %s", string(createdWrap.Routine.Cadence))
+	}
+
+	// Verify SQLite cache (both routine_pages and routines) contains ZERO raw wh_ IDs.
+	cs := rt.store.Cache()
+	if cs == nil {
+		t.Fatal("expected SQLite cache store")
+	}
+	cachedPages, err := cs.RoutinePages(t.Context(), srv.TenantID)
+	if err != nil {
+		t.Fatalf("RoutinePages: %v", err)
+	}
+	pagesBytes, _ := json.Marshal(cachedPages)
+	if strings.Contains(string(pagesBytes), rawWebhookID) {
+		t.Fatalf("routine_pages persisted raw webhook ID: %s", string(pagesBytes))
+	}
+	cachedList, err := cs.ListRoutines(t.Context())
+	if err != nil {
+		t.Fatalf("ListRoutines: %v", err)
+	}
+	listBytes, _ := json.Marshal(cachedList)
+	if strings.Contains(string(listBytes), rawWebhookID) {
+		t.Fatalf("routines table persisted raw webhook ID: %s", string(listBytes))
+	}
+
+	// Cached work.routine.list also does not expose raw wh_ ID.
+	listed := dispatchWorkTestAction[WorkRoutineListResultDTO](t, rt, "work.routine.list", nil)
+	listedBytes, _ := json.Marshal(listed)
+	if strings.Contains(string(listedBytes), rawWebhookID) {
+		t.Fatalf("cached work.routine.list exposed raw webhook ID: %s", string(listedBytes))
+	}
+
+	// P0-3: Opening edit performs a live fresh owner fetch via work.routine.get (NOT from SQLite).
+	var liveRoomFetches atomic.Int32
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/"+roomID+"/routines" {
+			liveRoomFetches.Add(1)
+			return false
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+srv.TenantID+"/webhooks" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.WebhookEndpointList{
+				Items: []api.WebhookEndpointSummary{
+					{ID: rawWebhookID, Name: "Deploy Hook", Adapter: "generic", Enabled: true},
+					{ID: "wh_secret_name_2", Name: "wh_9876543210fedcba", Adapter: "generic", Enabled: true},
+					{ID: "wh_path_name_3", Name: "/webhooks/prod-secret", Adapter: "generic", Enabled: true},
+				},
+			})
+			return true
+		}
+		return false
+	})
+	defer srv.SetBeforeServe(nil)
+
+	freshWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.get", map[string]any{
+		"routine_id": createdWrap.Routine.ID,
+		"room_id":    roomID,
+	})
+	if liveRoomFetches.Load() != 1 {
+		t.Fatalf("expected work.routine.get to execute 1 live owner fetch, got %d", liveRoomFetches.Load())
+	}
+	if !strings.Contains(string(freshWrap.Routine.Cadence), rawWebhookID) {
+		t.Fatalf("expected fresh owner fetch to return editable webhook_id, got %s", string(freshWrap.Routine.Cadence))
+	}
+
+	// Re-verify SQLite STILL has zero raw wh_ IDs even after fresh edit fetch.
+	cachedListAfter, _ := cs.ListRoutines(t.Context())
+	listAfterBytes, _ := json.Marshal(cachedListAfter)
+	if strings.Contains(string(listAfterBytes), rawWebhookID) {
+		t.Fatalf("routines table leaked raw webhook ID after work.routine.get: %s", string(listAfterBytes))
+	}
+
+	// P0-4 & P1-10: work.routine.webhooks sanitizes secret-shaped and ingest-path-shaped names.
+	whRes := dispatchWorkTestAction[struct {
+		Items []api.WebhookEndpointSummary `json:"items"`
+	}](t, rt, "work.routine.webhooks", nil)
+	if len(whRes.Items) != 3 {
+		t.Fatalf("expected 3 webhook options, got %+v", whRes.Items)
+	}
+	if whRes.Items[0].Name != "Deploy Hook" {
+		t.Fatalf("expected safe webhook name preserved, got %q", whRes.Items[0].Name)
+	}
+	if whRes.Items[1].Name != "" || whRes.Items[2].Name != "" {
+		t.Fatalf("expected secret/path webhook names masked to empty string, got %+v", whRes.Items)
+	}
+
+	// P2-2: Public RRULE write path never emits non-OpenAPI rrule_dtstart.
+	cadBytes, err := json.Marshal(api.RoutineCadence{
+		Kind:     "rrule",
+		Timezone: "UTC",
+		RRule:    strPtrTest("FREQ=DAILY;BYHOUR=9;BYMINUTE=0"),
+	})
+	if err != nil {
+		t.Fatalf("marshal cadence: %v", err)
+	}
+	if strings.Contains(string(cadBytes), "rrule_dtstart") {
+		t.Fatalf("public RoutineCadence emitted non-OpenAPI rrule_dtstart: %s", string(cadBytes))
+	}
+
+	// P0-3: Offline work.routine.get MUST fail closed instead of returning sanitized cache as editable rules.
+	rt.store.SetOnline(false)
+	offlineCode, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.get", map[string]any{
+		"routine_id": createdWrap.Routine.ID,
+		"room_id":    roomID,
+	})
+	if offlineCode != "NOT_CONNECTED" {
+		t.Fatalf("expected offline work.routine.get to fail with NOT_CONNECTED, got %q", offlineCode)
+	}
+}
+
+func TestWorkRoutineRound2RedactionMarkersWebhookGuardAndPairedRejection(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	roomID := srv.Rooms[0].ID
+
+	// Create baseline valid two-rule event_listener routine.
+	createdWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":     roomID,
+		"name":        "Two-rule listener",
+		"instruction": "Handle alerts",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{"source": "slack", "event": "message", "contains": "build failed"},
+				{"source": "github", "event": "pr_opened", "in": []string{"org/repo"}},
+			},
+		},
+	})
+
+	// F01: Reject BOTH [REDACTED] and [redacted-path] (mixed case & embedded) across two-rule sibling edits.
+	redactedCases := []string{
+		"[REDACTED]",
+		"[redacted]",
+		"[redacted-path]",
+		"[Redacted-Path]",
+		"error in [redacted-path]/build.log",
+		"prefix [ReDaCtEd] suffix",
+	}
+	for _, marker := range redactedCases {
+		code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.update", map[string]any{
+			"routine_id":        createdWrap.Routine.ID,
+			"expected_revision": createdWrap.Routine.Revision,
+			"cadence": map[string]any{
+				"kind":     "event_listener",
+				"timezone": "UTC",
+				"event_rules": []map[string]any{
+					{"source": "slack", "event": "message", "contains": marker},
+					{"source": "github", "event": "pr_merged", "in": []string{"org/repo"}},
+				},
+			},
+		})
+		if code != "INVALID_PAYLOAD" {
+			t.Fatalf("F01: expected INVALID_PAYLOAD for redacted event_rules marker %q, got %q", marker, code)
+		}
+	}
+
+	// F01: Name-only PATCH omits cadence and succeeds.
+	renamed := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.update", map[string]any{
+		"routine_id":        createdWrap.Routine.ID,
+		"expected_revision": createdWrap.Routine.Revision,
+		"name":              "Renamed safely",
+	})
+	if renamed.Routine.Name != "Renamed safely" {
+		t.Fatalf("F01: expected rename-only update to succeed, got %+v", renamed.Routine)
+	}
+
+	// F04: Reject redacted wait_event_key placeholders ([redacted] / [redacted-path]) at bridge.
+	for _, marker := range []string{"[redacted]", "[REDACTED]", "[redacted-path]", "prefix-[Redacted-Path]"} {
+		code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.update", map[string]any{
+			"routine_id":        renamed.Routine.ID,
+			"expected_revision": renamed.Routine.Revision,
+			"cadence": map[string]any{
+				"kind":              "once_wait",
+				"timezone":          "UTC",
+				"run_at":            "2026-12-25T10:00:00Z",
+				"wait_event_source": "webhook",
+				"wait_event_key":    marker,
+			},
+		})
+		if code != "INVALID_PAYLOAD" {
+			t.Fatalf("F04: expected INVALID_PAYLOAD for redacted wait_event_key %q, got %q", marker, code)
+		}
+	}
+
+	// F03: Aligned synthetic webhook display name guard (Bearer-, xapp-, th_pat_, wh_, /webhooks/, /hooks/v1/, Basic cred).
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+srv.TenantID+"/webhooks" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.WebhookEndpointList{
+				Items: []api.WebhookEndpointSummary{
+					{ID: "wh_safe_1", Name: "Deploy Alerts", Adapter: "generic", Enabled: true},
+					{ID: "wh_safe_2", Name: "Basic Alerts", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_1", Name: "Bearer-prod-token-12345", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_2", Name: "bearer-short", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_3", Name: "Bearer supersecrettoken123", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_4", Name: "xapp-1-a0123456789-0123456789abcdef", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_5", Name: "th_pat_abcdef1234567890", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_6", Name: "wh_0123456789abcdef", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_7", Name: "/webhooks/prod-secret-path", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_8", Name: "/hooks/v1/wh_abc12345678", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_9", Name: "Basic dXNlcjpwYXNz", Adapter: "generic", Enabled: true},
+				},
+			})
+			return true
+		}
+		return false
+	})
+	whRes := dispatchWorkTestAction[struct {
+		Items []api.WebhookEndpointSummary `json:"items"`
+	}](t, rt, "work.routine.webhooks", nil)
+	if len(whRes.Items) != 11 {
+		t.Fatalf("F03: expected 11 webhook options, got %d", len(whRes.Items))
+	}
+	if whRes.Items[0].Name != "Deploy Alerts" || whRes.Items[1].Name != "Basic Alerts" {
+		t.Fatalf("F03: expected benign webhook names preserved, got %q and %q", whRes.Items[0].Name, whRes.Items[1].Name)
+	}
+	for i := 2; i < len(whRes.Items); i++ {
+		if whRes.Items[i].Name != "" {
+			t.Fatalf("F03: expected sensitive webhook[%d] (%s) masked to empty, got %q", i, whRes.Items[i].ID, whRes.Items[i].Name)
+		}
+	}
+
+	// F06: Paired gateway 403 FORBIDDEN_PATH on /v0/tenants/{tenantId}/webhooks returns WEBHOOKS_UNSUPPORTED_VIA_GATEWAY.
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+srv.TenantID+"/webhooks" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"FORBIDDEN_PATH","message":"path not allowed on paired gateway"}}`))
+			return true
+		}
+		return false
+	})
+	defer srv.SetBeforeServe(nil)
+
+	pairedCode, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.webhooks", nil)
+	if pairedCode != "WEBHOOKS_UNSUPPORTED_VIA_GATEWAY" {
+		t.Fatalf("F06: expected WEBHOOKS_UNSUPPORTED_VIA_GATEWAY on 403 FORBIDDEN_PATH, got %q", pairedCode)
+	}
+}
+
+func strPtrTest(s string) *string { return &s }

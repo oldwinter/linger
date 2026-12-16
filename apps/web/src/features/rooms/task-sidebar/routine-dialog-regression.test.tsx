@@ -518,15 +518,17 @@ describe("RemindersPanel dialog and classification regressions", () => {
     expect(
       within(dialog).getByTestId("routine-event-listener-mode-locked"),
     ).toBeVisible();
-    const readonlyRules = within(dialog).getByTestId(
-      "routine-event-listener-rules-readonly",
+    const summaryChips = within(dialog).getByTestId(
+      "routine-event-listener-summary-chips",
     );
-    expect(readonlyRules).toHaveTextContent(
+    expect(summaryChips).toHaveTextContent(
       "github.ci_failed in=oldwinter/linger contains=•••",
     );
-    expect(readonlyRules).toHaveTextContent("webhook.call webhook_id=•••");
-    expect(readonlyRules).not.toHaveTextContent("secret-keyword-never-render");
-    expect(readonlyRules).not.toHaveTextContent(
+    expect(summaryChips).toHaveTextContent("webhook.call webhook_id=•••");
+    expect(dialog).not.toHaveTextContent("secret-keyword-never-render");
+    expect(dialog).not.toHaveTextContent("wh_0123456789abcdef0123456789abcdef");
+    expect(dialog.innerHTML).not.toContain("secret-keyword-never-render");
+    expect(dialog.innerHTML).not.toContain(
       "wh_0123456789abcdef0123456789abcdef",
     );
 
@@ -665,9 +667,11 @@ describe("RemindersPanel dialog and classification regressions", () => {
     expect(
       within(dialog).getByTestId("routine-rrule-mode-locked"),
     ).toBeVisible();
-    expect(
-      within(dialog).getByTestId("routine-rrule-readonly"),
-    ).toHaveTextContent("FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0");
+    expect(within(dialog).getByTestId("routine-rrule-editor")).toBeVisible();
+    fireEvent.click(within(dialog).getByTestId("rrule-raw-toggle"));
+    expect(within(dialog).getByTestId("rrule-raw-input")).toHaveValue(
+      "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+    );
 
     fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
       target: { value: "Renamed Monthly Digest" },

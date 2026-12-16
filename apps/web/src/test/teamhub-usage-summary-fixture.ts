@@ -58,6 +58,14 @@ export function installUsageTelemetrySeedRoutes(
     .on("GET", "/v0/local/runtime-modules", () => ({
       disabled_ids: [],
     }))
+    .on("GET", "/v0/channels", () => ({
+      available: false,
+      bindings: [],
+      supported_providers: [],
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [],
+    }))
     .on("GET", "/v1/tenants/{tenantId}/restart-resume-settings", () => ({
       enabled: true,
       max_auto_attempts: 2,

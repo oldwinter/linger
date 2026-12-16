@@ -11,9 +11,15 @@ const LazyRoutineDialogContent = lazy(() => import("./routine-dialog-content"));
  * outside the Room Chat static JavaScript closure.
  */
 export function RoutineDialog(props: RoutineDialogProps) {
+  const sessionKey = `${props.roomId}:${
+    props.routine?.id ??
+    (props.createSessionKey !== undefined
+      ? `new:${props.createSessionKey}`
+      : "new")
+  }`;
   return (
     <Suspense fallback={null}>
-      <LazyRoutineDialogContent {...props} />
+      <LazyRoutineDialogContent key={sessionKey} {...props} />
     </Suspense>
   );
 }

@@ -1038,6 +1038,7 @@ export function RoutinesPage() {
       {dialogState?.kind === "create" ? (
         <RoutineDialog
           client={client}
+          key={`${dialogState.room.id}:create:${dialogState.teachPrefill?.skillTitle ?? "new"}`}
           initialPrefill={
             dialogState.teachPrefill
               ? {
@@ -1112,6 +1113,7 @@ export function RoutinesPage() {
       {dialogState?.kind === "edit" ? (
         <RoutineDialog
           client={client}
+          key={`${dialogState.routine.room_id}:${dialogState.routine.id}`}
           mentionOptions={dialogMentionOptions}
           onClose={() => setDialogState(null)}
           onSaved={async () => {

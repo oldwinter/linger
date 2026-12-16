@@ -80,6 +80,7 @@ export function MeetingRoutine({
       {editing && (
         <RoutineDialog
           client={client}
+          key={`${roomId}:${editing.routine?.id ?? "new"}`}
           meetingRoom={roomName}
           mentionActorId={agent.id}
           mentionOptions={[agent]}

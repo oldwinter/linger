@@ -397,6 +397,10 @@ export type TeamHubRoutineRunsInMode =
   components["schemas"]["RoutineRunsInMode"];
 export type TeamHubRoutineResultsToMode =
   components["schemas"]["RoutineResultsToMode"];
+export type TeamHubRoutineExternalDeliveryStatus =
+  components["schemas"]["RoutineExternalDeliveryStatus"];
+export type TeamHubRoutineWebhookProvisioningSummary =
+  components["schemas"]["RoutineWebhookProvisioningSummary"];
 export type TeamHubRoutineWatchPrRequest =
   components["schemas"]["RoutineWatchPrRequest"];
 export type TeamHubRoutineUpdateRequest =

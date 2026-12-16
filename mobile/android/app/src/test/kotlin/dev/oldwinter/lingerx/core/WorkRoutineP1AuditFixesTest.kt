@@ -54,7 +54,7 @@ class WorkRoutineP1AuditFixesTest {
         val getEditableKinds = companion.javaClass.getMethod("getEditableKinds")
         val editable = getEditableKinds.invoke(companion) as List<*>
 
-        assertEquals(7, editable.size)
+        assertEquals(9, editable.size)
         assertTrue("editableKinds must contain zero nulls on cold start", editable.none { it == null })
         assertEquals(dailyInstance, editable.first())
 
@@ -66,8 +66,10 @@ class WorkRoutineP1AuditFixesTest {
                 RoutineCadenceKind.EVERY_N_HOURS,
                 RoutineCadenceKind.EVERY_N_MINUTES,
                 RoutineCadenceKind.CRON,
+                RoutineCadenceKind.RRULE,
                 RoutineCadenceKind.ONCE,
                 RoutineCadenceKind.ONCE_WAIT,
+                RoutineCadenceKind.EVENT_LISTENER,
             ),
             RoutineCadenceKind.editableKinds,
         )
@@ -123,12 +125,10 @@ class WorkRoutineP1AuditFixesTest {
             .copy(name = "Wait PR review renamed")
         val renamedPayload = RoutineCadenceCodec.buildUpdatePayload(renamedOnly)
         assertNotNull(renamedPayload)
-        assertEquals(
-            "2026-12-20T12:34:56Z",
-            renamedPayload!!["cadence"]?.jsonObject?.get("run_at")?.jsonPrimitive?.content,
-        )
+        assertFalse("Renaming without editing cadence omits cadence", renamedPayload!!.containsKey("cadence"))
+        assertEquals("2026-12-20T12:34:56Z", RoutineCadenceCodec.buildCadence(renamedOnly)?.runAt)
 
-        // Updating wait_event_kinds without touching date/time still preserves original seconds.
+        // Updating wait_event_kinds without touching date/time still sends cadence and preserves original seconds.
         val updatedKinds = renamedOnly.copy(waitEventKindsText = "pull_request_review, issue_comment")
         val updatedKindsPayload = RoutineCadenceCodec.buildUpdatePayload(updatedKinds)
         assertEquals(
@@ -136,7 +136,7 @@ class WorkRoutineP1AuditFixesTest {
             updatedKindsPayload!!["cadence"]?.jsonObject?.get("run_at")?.jsonPrimitive?.content,
         )
 
-        // RFC 3339 with explicit offset is also parsed and preserved verbatim on rename.
+        // RFC 3339 with explicit offset is also preserved by omitting untouched cadence on rename and keeping exact run_at in buildCadence.
         val onceWithOffset = RoutineRecordDto(
             id = "rt_once_offset",
             roomId = "room_1",
@@ -150,10 +150,9 @@ class WorkRoutineP1AuditFixesTest {
         val offsetRenamed = RoutineCadenceCodec.fromRoutine(onceWithOffset, deviceTz = "UTC")
             .copy(name = "Release ping v2")
         val offsetPayload = RoutineCadenceCodec.buildUpdatePayload(offsetRenamed)
-        assertEquals(
-            "2026-12-20T20:34:56+08:00",
-            offsetPayload!!["cadence"]?.jsonObject?.get("run_at")?.jsonPrimitive?.content,
-        )
+        assertNotNull(offsetPayload)
+        assertFalse("Renaming without editing once cadence omits cadence", offsetPayload!!.containsKey("cadence"))
+        assertEquals("2026-12-20T20:34:56+08:00", RoutineCadenceCodec.buildCadence(offsetRenamed)?.runAt)
 
         // Explicitly changing minute or applying a quick preset recomputes run_at.
         val editedMinute = renamedOnly.copy(minute = 40)
@@ -388,10 +387,13 @@ class WorkRoutineP1AuditFixesTest {
         assertNull(RoutineCadenceCodec.validateForm(futureDraft))
         val futurePayload = RoutineCadenceCodec.buildUpdatePayload(futureDraft)
         assertNotNull(futurePayload)
-        assertEquals("isolated_sandbox", futurePayload!!["runs_in_mode"]?.jsonPrimitive?.content)
-        assertEquals("webhook_digest", futurePayload["results_to_mode"]?.jsonPrimitive?.content)
+        // Untouched future orchestration modes are omitted from sparse PATCH so server preserves them verbatim.
+        assertFalse(futurePayload!!.containsKey("runs_in_mode"))
+        assertFalse(futurePayload.containsKey("results_to_mode"))
+        assertEquals("isolated_sandbox", futureDraft.effectiveRunsInModeApiValue)
+        assertEquals("webhook_digest", futureDraft.effectiveResultsToModeApiValue)
 
-        // Known new_thread + unknown future results_to_mode also passes and preserves both values.
+        // Known new_thread + unknown future results_to_mode also passes and omits untouched orchestration on rename.
         val mixedRec = futureRec.copy(
             id = "rt_mixed_modes",
             runsInMode = "new_thread",
@@ -401,8 +403,11 @@ class WorkRoutineP1AuditFixesTest {
             .copy(name = "Mixed modes renamed")
         assertNull(RoutineCadenceCodec.validateForm(mixedDraft))
         val mixedPayload = RoutineCadenceCodec.buildUpdatePayload(mixedDraft)
-        assertEquals("new_thread", mixedPayload!!["runs_in_mode"]?.jsonPrimitive?.content)
-        assertEquals("future_channel", mixedPayload["results_to_mode"]?.jsonPrimitive?.content)
+        assertNotNull(mixedPayload)
+        assertFalse(mixedPayload!!.containsKey("runs_in_mode"))
+        assertFalse(mixedPayload.containsKey("results_to_mode"))
+        assertEquals("new_thread", mixedDraft.effectiveRunsInModeApiValue)
+        assertEquals("future_channel", mixedDraft.effectiveResultsToModeApiValue)
     }
 
     @Test
