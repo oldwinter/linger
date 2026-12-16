@@ -190,8 +190,8 @@ func isTeamHubOutputPathFlag(flag string) bool {
 
 // isTeamHubPrecheckGuardedPath reports whether a TeamHub CLI command belongs to
 // the automation/routine/memory/look-around families that must never receive
-// blanket runtime prefix allow rules and must always pass through --precheck
-// inspection in the Daemon permission reviewer.
+// blanket runtime prefix allow rules and must always pass through `--precheck`
+// and external `--results-to` inspection in the Daemon permission reviewer.
 func isTeamHubPrecheckGuardedPath(path []string) bool {
 	if len(path) == 0 {
 		return false

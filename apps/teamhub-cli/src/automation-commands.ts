@@ -70,7 +70,7 @@ export interface AutomationCommandHelpers {
   readonly singleLineText: (value: unknown) => string;
 }
 
-const scheduleFlags = [
+const primaryScheduleFlags = [
   "--daily",
   "--weekly",
   "--every-minutes",
@@ -78,9 +78,14 @@ const scheduleFlags = [
   "--at",
   "--in",
   "--cron",
+  "--rrule",
   "--wait-source",
   "--wait-run",
   "--on",
+] as const;
+
+const scheduleFlags = [
+  ...primaryScheduleFlags,
   "--timezone",
   "--weekday",
   "--wait-key",
@@ -92,13 +97,117 @@ const scheduleFlags = [
 
 const REASONING_EFFORT_VALUES = ["low", "medium", "high", "xhigh"] as const;
 const RUNS_IN_MODE_VALUES = ["room", "new_thread", "fresh_session"] as const;
-const RESULTS_TO_MODE_VALUES = ["room", "thread", "none"] as const;
 const WORKFLOW_CONCLUSION_VALUES = [
   "failure",
   "success",
   "cancelled",
   "timed_out",
 ] as const;
+
+interface ParsedResultsTo {
+  readonly mode:
+    | "room"
+    | "thread"
+    | "none"
+    | "external_channel"
+    | "linear_issue";
+  readonly target?: string;
+}
+
+const EXTERNAL_TARGET_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const LINEAR_ISSUE_KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,15}-[1-9]\d*$/u;
+const LINEAR_ISSUE_URL_RE =
+  /^https?:\/\/linear\.app\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/issue\/([A-Za-z][A-Za-z0-9]{0,15}-[1-9]\d*)(?:\/[^?\s#]*)?(?:[?#].*)?$/iu;
+const EXTERNAL_SECRET_PREFIX_RE =
+  /^(?:xox[baprs]-|sk_[a-z0-9]+_|gh[pousr]_|lin_api_|whsec_|hooks\.slack\.com|bearer_)/iu;
+
+function isValidExternalTargetToken(token: string): boolean {
+  return (
+    EXTERNAL_TARGET_TOKEN_RE.test(token) &&
+    !EXTERNAL_SECRET_PREFIX_RE.test(token)
+  );
+}
+
+function parseResultsToFlag(
+  raw: string | undefined,
+): ParsedResultsTo | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "room" || lower === "thread" || lower === "none") {
+    return { mode: lower };
+  }
+  if (lower.startsWith("channel:")) {
+    let target = trimmed.slice("channel:".length).trim();
+    if (target.startsWith("#")) {
+      target = target.slice(1).trim();
+    }
+    const colonIdx = target.indexOf(":");
+    let valid = false;
+    if (colonIdx === -1) {
+      valid = isValidExternalTargetToken(target);
+    } else {
+      const scope = target.slice(0, colonIdx).trim();
+      const channel = target.slice(colonIdx + 1).trim();
+      if (
+        !channel.includes(":") &&
+        isValidExternalTargetToken(scope) &&
+        isValidExternalTargetToken(channel)
+      ) {
+        target = `${scope}:${channel}`;
+        valid = true;
+      }
+    }
+    if (!valid || target.length > 256) {
+      throw invalidFlag(
+        "--results-to",
+        "invalid_value",
+        "expected channel:<external-channel-id> or channel:<workspace>:<channel-id>; got [redacted].",
+      );
+    }
+    return { mode: "external_channel", target };
+  }
+  if (lower.startsWith("linear:")) {
+    const rest = trimmed.slice("linear:".length).trim();
+    const urlMatch = LINEAR_ISSUE_URL_RE.exec(rest);
+    if (urlMatch) {
+      return { mode: "linear_issue", target: urlMatch[1]!.toUpperCase() };
+    }
+    const colonIdx = rest.indexOf(":");
+    if (colonIdx === -1) {
+      if (!LINEAR_ISSUE_KEY_RE.test(rest)) {
+        throw invalidFlag(
+          "--results-to",
+          "invalid_value",
+          "expected linear:<TEAM-123>; got [redacted].",
+        );
+      }
+      return { mode: "linear_issue", target: rest.toUpperCase() };
+    }
+    const scope = rest.slice(0, colonIdx).trim();
+    const issueKey = rest.slice(colonIdx + 1).trim();
+    if (
+      !issueKey.includes(":") &&
+      isValidExternalTargetToken(scope) &&
+      LINEAR_ISSUE_KEY_RE.test(issueKey)
+    ) {
+      return {
+        mode: "linear_issue",
+        target: `${scope}:${issueKey.toUpperCase()}`,
+      };
+    }
+    throw invalidFlag(
+      "--results-to",
+      "invalid_value",
+      "expected linear:<TEAM-123> or linear:<workspace>:<TEAM-123>; got [redacted].",
+    );
+  }
+  throw invalidFlag(
+    "--results-to",
+    "invalid_value",
+    "expected one of room, thread, none, channel:<id>, or linear:<ISSUE-123>; got [redacted].",
+  );
+}
 
 export function normalizeGitHubWorkflowRunKey(
   raw: string,
@@ -174,6 +283,7 @@ export function createAutomationCommandDefinitions(
       at = option(args, "--at"),
       inDuration = option(args, "--in"),
       cron = option(args, "--cron"),
+      rrule = option(args, "--rrule"),
       waitSource = option(args, "--wait-source"),
       waitRun = option(args, "--wait-run"),
       waitKey = option(args, "--wait-key"),
@@ -194,6 +304,7 @@ export function createAutomationCommandDefinitions(
       at,
       inDuration,
       cron,
+      rrule,
       primaryWait ? "wait" : undefined,
       primaryEventListener ? "event_listener" : undefined,
     ].filter((value) => value !== undefined).length;
@@ -219,16 +330,13 @@ export function createAutomationCommandDefinitions(
         ]);
       return jsonSource(args, reader, "--schedule", "--schedule-file");
     }
-    if (!simple)
-      throw missingFlag([...scheduleFlags.slice(0, 10), "--schedule"]);
+    if (!simple) throw missingFlag([...primaryScheduleFlags, "--schedule"]);
     if (simple > 1)
       throw conflictingFlags(
-        scheduleFlags
-          .slice(0, 10)
-          .filter(
-            (name) =>
-              option(args, name) !== undefined || values(args, name).length > 0,
-          ),
+        primaryScheduleFlags.filter(
+          (name) =>
+            option(args, name) !== undefined || values(args, name).length > 0,
+        ),
       );
     const hasWaitExtras =
       waitKey !== undefined ||
@@ -369,6 +477,21 @@ export function createAutomationCommandDefinitions(
         ...optional("timezone", timezone),
       };
     }
+    if (rrule !== undefined) {
+      if (weekdays.length) throw conflictingFlags(["--rrule", "--weekday"]);
+      const trimmed = rrule.trim();
+      if (!trimmed || /[\r\n\0]/u.test(trimmed) || trimmed.length > 512)
+        throw invalidFlag(
+          "--rrule",
+          "invalid_format",
+          `expected a single-line RFC 5545 RRULE expression (for example "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0"); got ${echo(rrule)}.`,
+        );
+      return {
+        kind: "rrule",
+        rrule: trimmed,
+        ...optional("timezone", timezone),
+      };
+    }
     if (inDuration !== undefined) {
       if (weekdays.length) throw conflictingFlags(["--in", "--weekday"]);
       const runAt = resolveRelativeRfc3339(inDuration, "--in", timezone);
@@ -440,6 +563,7 @@ export function createAutomationCommandDefinitions(
         "--at",
         "--in",
         "--cron",
+        "--rrule",
         "--wait-source",
         "--wait-run",
         "--wait-key",
@@ -665,10 +789,10 @@ export function createAutomationCommandDefinitions(
                 ),
                 ...jsonOptions(
                   "schedule",
-                  "Complete daily, weekly, every_n_minutes, once, cron, once_wait, or event_listener schedule JSON.",
+                  "Complete daily, weekly, every_n_minutes, once, cron, rrule, once_wait, or event_listener schedule JSON.",
                 ),
                 "--on": flag(
-                  'Persistent event listener rule: "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]"; repeat up to 8 rules (OR).',
+                  'Persistent event listener rule: "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]"; repeat up to 8 rules (OR).',
                   true,
                 ),
                 "--daily": flag("Daily local time as HH:MM."),
@@ -678,7 +802,7 @@ export function createAutomationCommandDefinitions(
                   true,
                 ),
                 "--timezone": flag(
-                  "Explicit IANA timezone for daily, weekly, cron, or relative --in/--for formatting.",
+                  "Explicit IANA timezone for daily, weekly, cron, rrule, or relative --in/--for formatting.",
                 ),
                 "--every-minutes": flag(
                   "Repeat every 10-10080 minutes (multiples of 10).",
@@ -694,6 +818,9 @@ export function createAutomationCommandDefinitions(
                 ),
                 "--cron": flag(
                   'Standard 5-field cron expression ("minute hour dom month dow").',
+                ),
+                "--rrule": flag(
+                  'RFC 5545 RRULE expression (e.g. "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0"; minimum 10-minute interval).',
                 ),
                 "--wait-source": flag(
                   "External event source for once_wait: github, linear, webhook, or channel.",
@@ -733,7 +860,7 @@ export function createAutomationCommandDefinitions(
                   "Execution context mode: room (default), new_thread, or fresh_session.",
                 ),
                 "--results-to": flag(
-                  "Result delivery mode: room (default), thread, or none (silent).",
+                  "Result delivery target: room (default), thread, none (silent), channel:<external-channel-id>, or linear:<ISSUE-123> (external targets require permission review).",
                 ),
                 "--precheck": flag(
                   "Optional single-line precheck command; non-zero exit skips waking an Agent (requires permission review).",
@@ -794,6 +921,9 @@ export function createAutomationCommandDefinitions(
                     : "--on";
               throw conflictingFlags([scheduleFlag, "--precheck"]);
             }
+            const parsedResultsTo = parseResultsToFlag(
+              option(args, "--results-to"),
+            );
             const input: Json = {
               name: requiredOption(args, "--name"),
               instruction: await markdownBodySource(args, reader),
@@ -830,14 +960,8 @@ export function createAutomationCommandDefinitions(
                   RUNS_IN_MODE_VALUES,
                 ),
               ),
-              ...optional(
-                "results_to_mode",
-                parseEnumFlag(
-                  option(args, "--results-to"),
-                  "--results-to",
-                  RESULTS_TO_MODE_VALUES,
-                ),
-              ),
+              ...optional("results_to_mode", parsedResultsTo?.mode),
+              ...optional("results_to_target", parsedResultsTo?.target),
               ...optional("precheck_command", precheckCommand),
               ...optional("tracking_item_id", option(args, "--tracking-item")),
               ...optional("tracking_purpose", option(args, "--purpose")),
@@ -938,11 +1062,11 @@ export function createAutomationCommandDefinitions(
         },
         ...jsonOptions(
           "schedule",
-          "Complete daily, weekly, every_n_minutes, once, cron, once_wait, or event_listener schedule JSON.",
+          "Complete daily, weekly, every_n_minutes, once, cron, rrule, once_wait, or event_listener schedule JSON.",
         ),
         "--on": {
           description:
-            'Replace schedule with persistent event listener rule(s): "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [webhook_id=...]"; repeat up to 8 rules (OR). Bare --on without a rule is a deprecated alias for --enable.',
+            'Replace schedule with persistent event listener rule(s): "<source>.<event> [in=...] [subject=...] [contains=...] [from=...] [except=...] [label=...] [project=...] [on=mine] [webhook_id=...]"; repeat up to 8 rules (OR). Bare --on without a rule is a deprecated alias for --enable.',
           repeatable: true,
           optionalValue: true,
           optionalValueMatches: (value) =>
@@ -953,7 +1077,7 @@ export function createAutomationCommandDefinitions(
         "--weekly": flag("Weekly local time as HH:MM."),
         "--weekday": flag("Selected weekday; repeat unique days.", true),
         "--timezone": flag(
-          "Explicit IANA timezone for daily, weekly, cron, or relative --in/--for formatting.",
+          "Explicit IANA timezone for daily, weekly, cron, rrule, or relative --in/--for formatting.",
         ),
         "--every-minutes": flag(
           "Repeat every 10-10080 minutes (multiples of 10).",
@@ -969,6 +1093,9 @@ export function createAutomationCommandDefinitions(
         ),
         "--cron": flag(
           'Standard 5-field cron expression ("minute hour dom month dow").',
+        ),
+        "--rrule": flag(
+          'RFC 5545 RRULE expression (e.g. "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0"; minimum 10-minute interval).',
         ),
         "--wait-source": flag(
           "External event source for once_wait: github, linear, webhook, or channel.",
@@ -1018,7 +1145,7 @@ export function createAutomationCommandDefinitions(
           "Set execution context mode: room, new_thread, or fresh_session.",
         ),
         "--results-to": flag(
-          "Set result delivery mode: room, thread, or none.",
+          "Set result delivery target: room, thread, none, channel:<external-channel-id>, or linear:<ISSUE-123> (external targets require permission review).",
         ),
         "--precheck": flag(
           `Set single-line precheck command for this ${noun} (requires permission review).`,
@@ -1128,10 +1255,8 @@ export function createAutomationCommandDefinitions(
           "--runs-in",
           RUNS_IN_MODE_VALUES,
         );
-        const resultsToMode = parseEnumFlag(
+        const parsedResultsTo = parseResultsToFlag(
           option(args, "--results-to"),
-          "--results-to",
-          RESULTS_TO_MODE_VALUES,
         );
         const precheck = option(args, "--precheck"),
           clearPrecheck = option(args, "--no-precheck") !== undefined;
@@ -1183,7 +1308,12 @@ export function createAutomationCommandDefinitions(
             ? { missed_run_grace_minutes: null }
             : optional("missed_run_grace_minutes", graceMinutes)),
           ...optional("runs_in_mode", runsInMode),
-          ...optional("results_to_mode", resultsToMode),
+          ...(parsedResultsTo !== undefined
+            ? {
+                results_to_mode: parsedResultsTo.mode,
+                results_to_target: parsedResultsTo.target ?? null,
+              }
+            : {}),
           ...(clearPrecheck
             ? { precheck_command: null }
             : optional("precheck_command", precheck)),

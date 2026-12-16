@@ -481,8 +481,10 @@ func (s *Service) deliverSubscribedEvent(
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
 
-	// Re-check external authority inside the routing transaction.
-	if err := event.authorize(ctx, queries); err != nil {
+	// Re-check external authority inside the routing transaction, acquiring
+	// FOR SHARE on webhook_endpoints before task/room locks so concurrent
+	// endpoint deletion or OAuth disconnect (FOR UPDATE) serializes cleanly.
+	if err := event.authorizeLocked(ctx, queries); err != nil {
 		return SubscriptionDeliveryOutcome{}, err
 	}
 	if event.Grant != nil && match.CoordinatorActorID != "" && event.Grant.AgentActorID != match.CoordinatorActorID {

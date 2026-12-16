@@ -34,23 +34,7 @@ func verifyEventListenerCreatorMatchesOwnerTx(
 	queries *store.Queries,
 	tenantID, createdByActorID, ownerActorID string,
 ) error {
-	if createdByActorID == ownerActorID {
-		return nil
-	}
-	sponsor, err := queries.ResolveReminderAgentSponsor(ctx, store.ResolveReminderAgentSponsorParams{
-		AgentActorID: createdByActorID,
-		TenantID:     tenantID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("%w: only the routine creator or the active Sponsor of its creator Agent can convert this routine into an event listener", ErrForbidden)
-	}
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(sponsor.SponsorHumanActorID) != ownerActorID {
-		return fmt.Errorf("%w: only the routine creator or the matching Sponsor of its creator Agent can convert this routine into an event listener", ErrForbidden)
-	}
-	return nil
+	return verifyEventCreatorMatchesOwnerTx(ctx, queries, tenantID, createdByActorID, ownerActorID)
 }
 
 func isEventAuthorityRevoked(err error) bool {
@@ -84,11 +68,15 @@ func verifyEventListenerAuthorityTx(
 	queries *store.Queries,
 	ev EventListenerEvent,
 	roomID string,
+	lockWebhook bool,
 ) error {
 	if compID := strings.TrimSpace(ev.ComputerID); compID != "" {
 		return CheckComputer(ctx, queries, ev.TenantID, ev.OwnerActorID, compID)
 	}
 	if hookID := strings.TrimSpace(ev.WebhookEndpointID); hookID != "" {
+		if lockWebhook {
+			return CheckWebhookEndpointLocked(ctx, queries, ev.TenantID, ev.OwnerActorID, hookID)
+		}
 		return CheckWebhookEndpoint(ctx, queries, ev.TenantID, ev.OwnerActorID, hookID)
 	}
 	if ev.Grant == nil || ev.Grant.TenantID != ev.TenantID {
@@ -124,7 +112,7 @@ func (s *Service) TriggerEventListeners(ctx context.Context, event EventListener
 		return nil, err
 	}
 	queries := store.New(s.pool)
-	if err := verifyEventListenerAuthorityTx(ctx, queries, event, ""); err != nil {
+	if err := verifyEventListenerAuthorityTx(ctx, queries, event, "", false); err != nil {
 		return nil, err
 	}
 	candidates, err := queries.ListActiveEventListenerReminders(ctx, store.ListActiveEventListenerRemindersParams{
@@ -213,11 +201,14 @@ func loadOwnerExternalIdentities(
 	for _, row := range rows {
 		out = append(out, OwnerExternalIdentity{
 			Provider:      row.Provider,
+			ConnectionID:  row.ConnectionID,
+			WorkspaceID:   row.WorkspaceID,
 			RemoteUserID:  row.ExternalUserID,
 			IdentityLabel: row.IdentityLabel,
 			PrincipalKey:  row.PrincipalKey,
 			BotID:         row.BotID,
 			BotHandle:     row.BotHandle,
+			AntiSelfOnly:  row.AntiSelfOnly,
 		})
 	}
 	return out, nil
@@ -282,7 +273,7 @@ func (s *Service) fireOrFoldEventListener(
 	if !record.EventOwnerActorID.Valid || record.EventOwnerActorID.String != event.OwnerActorID {
 		return EventListenerTriggerResult{}, false, nil
 	}
-	if err := verifyEventListenerAuthorityTx(ctx, queries, event, record.RoomID); err != nil {
+	if err := verifyEventListenerAuthorityTx(ctx, queries, event, record.RoomID, true); err != nil {
 		return EventListenerTriggerResult{}, false, err
 	}
 
@@ -416,6 +407,7 @@ func (s *Service) fireOrFoldEventListener(
 		Summary:               fireDetail,
 		TriggerPayloadSummary: payloadSummary,
 		FoldKey:               foldKey,
+		WebhookEndpointID:     event.WebhookEndpointID,
 	})
 	if err != nil {
 		return EventListenerTriggerResult{}, false, err
@@ -590,11 +582,12 @@ func (s *Service) tryFoldIntoRunningRunTx(
 				}
 				fireDetail := formatEventListenerFireDetail(event, matchedRule, nextCount)
 				updatedRun, incErr := queries.IncrementRoutineRunFoldedEventCount(ctx, store.IncrementRoutineRunFoldedEventCountParams{
-					Summary:         truncateRunText(fireDetail, maxRunSummaryRunes),
-					ID:              lockedRun.ID,
-					RoutineID:       record.ID,
-					TenantID:        record.TenantID,
-					RoutineRevision: record.Revision,
+					Summary:           truncateRunText(fireDetail, maxRunSummaryRunes),
+					WebhookEndpointID: optionalNonEmptyText(event.WebhookEndpointID),
+					ID:                lockedRun.ID,
+					RoutineID:         record.ID,
+					TenantID:          record.TenantID,
+					RoutineRevision:   record.Revision,
 				})
 				if errors.Is(incErr, pgx.ErrNoRows) {
 					reason := fmt.Sprintf("fold limit (%d) reached for running execution %s", MaxFoldedEventsPerRun, lockedRun.ID)
@@ -716,11 +709,12 @@ func (s *Service) tryFoldIntoRunningRunTx(
 		nextCount := int(lockedRun.FoldedEventCount) + 1
 		fireDetail := formatEventListenerFireDetail(event, matchedRule, nextCount)
 		updatedRun, incErr := queries.IncrementRoutineRunFoldedEventCount(ctx, store.IncrementRoutineRunFoldedEventCountParams{
-			Summary:         truncateRunText(fireDetail, maxRunSummaryRunes),
-			ID:              lockedRun.ID,
-			RoutineID:       record.ID,
-			TenantID:        record.TenantID,
-			RoutineRevision: record.Revision,
+			Summary:           truncateRunText(fireDetail, maxRunSummaryRunes),
+			WebhookEndpointID: optionalNonEmptyText(event.WebhookEndpointID),
+			ID:                lockedRun.ID,
+			RoutineID:         record.ID,
+			TenantID:          record.TenantID,
+			RoutineRevision:   record.Revision,
 		})
 		if errors.Is(incErr, pgx.ErrNoRows) {
 			reason := fmt.Sprintf("fold limit (%d) reached for running execution %s", MaxFoldedEventsPerRun, lockedRun.ID)

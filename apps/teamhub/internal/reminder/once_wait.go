@@ -214,6 +214,9 @@ func (s *Service) TriggerOnceWaitDetailed(ctx context.Context, event OnceWaitEve
 			}
 			res, handled, woken, err := s.fireWatchPRByEvent(ctx, candidate.ID, event, watchEv)
 			if err != nil {
+				if isEventAuthorityRevoked(err) {
+					return out, err
+				}
 				errs = append(errs, err)
 				continue
 			}
@@ -232,6 +235,9 @@ func (s *Service) TriggerOnceWaitDetailed(ctx context.Context, event OnceWaitEve
 		}
 		triggered, ok, err := s.fireOnceWaitByEvent(ctx, candidate.ID, event)
 		if err != nil {
+			if isEventAuthorityRevoked(err) {
+				return out, err
+			}
 			errs = append(errs, err)
 			continue
 		}
@@ -320,8 +326,12 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 	}
 	if strings.ToLower(strings.TrimSpace(record.WaitEventSource.String)) != source ||
 		strings.ToLower(strings.TrimSpace(record.WaitEventKey.String)) != key ||
+		!matchesEventOwner(record.EventOwnerActorID, event.OwnerActorID) ||
 		!matchesOnceWaitCandidate(record.WaitEventKinds, record.Instruction, event) {
 		return OnceWaitTriggerResult{}, false, nil
+	}
+	if err := checkOptionalWebhookEndpointLocked(ctx, queries, event.TenantID, event.OwnerActorID, event.WebhookEndpointID); err != nil {
+		return OnceWaitTriggerResult{}, false, err
 	}
 	status, err := templateAgentStatus(ctx, queries, record)
 	if err != nil {
@@ -374,6 +384,7 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 			FinishedAt:            &now,
 			Summary:               "bound agent is inactive",
 			TriggerPayloadSummary: payloadSummary,
+			WebhookEndpointID:     event.WebhookEndpointID,
 		}); err != nil {
 			return OnceWaitTriggerResult{}, false, err
 		}
@@ -389,6 +400,7 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 		StartedAt:             now,
 		Summary:               fireDetail,
 		TriggerPayloadSummary: payloadSummary,
+		WebhookEndpointID:     event.WebhookEndpointID,
 	})
 	if err != nil {
 		return OnceWaitTriggerResult{}, false, err

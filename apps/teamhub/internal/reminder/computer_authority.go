@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -32,6 +33,23 @@ func CheckComputer(ctx context.Context, queries *store.Queries, tenantID, ownerA
 // enabled Webhook Endpoint owned by ownerActorID in tenantID.
 func CheckWebhookEndpoint(ctx context.Context, queries *store.Queries, tenantID, ownerActorID, webhookID string) error {
 	enabled, err := queries.IsWebhookEndpointAuthorized(ctx, store.IsWebhookEndpointAuthorizedParams{
+		ID:           webhookID,
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !enabled) {
+		return ErrWebhookRevoked
+	}
+	return err
+}
+
+// CheckWebhookEndpointLocked verifies webhook endpoint authorization while
+// holding FOR SHARE on the webhook_endpoints row until transaction commit so
+// concurrent Disconnect/Delete settlement (which takes FOR UPDATE before
+// scanning wakes and running routine_runs) never misses an uncommitted Run or
+// deletes the endpoint while a routing transaction is writing routine_runs.
+func CheckWebhookEndpointLocked(ctx context.Context, queries *store.Queries, tenantID, ownerActorID, webhookID string) error {
+	enabled, err := queries.LockWebhookEndpointAuthorizedForShare(ctx, store.LockWebhookEndpointAuthorizedForShareParams{
 		ID:           webhookID,
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
@@ -85,4 +103,12 @@ func WakeAuthorized(ctx context.Context, queries *store.Queries, source, tenantI
 		return false, err
 	}
 	return grant.TenantID == tenantID && grant.AgentActorID == agentID, nil
+}
+
+func checkOptionalWebhookEndpointLocked(ctx context.Context, queries *store.Queries, tenantID, ownerActorID, webhookEndpointID string) error {
+	hookID := strings.TrimSpace(webhookEndpointID)
+	if hookID == "" {
+		return nil
+	}
+	return CheckWebhookEndpointLocked(ctx, queries, tenantID, ownerActorID, hookID)
 }

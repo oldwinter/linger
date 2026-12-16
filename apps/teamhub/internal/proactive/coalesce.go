@@ -122,7 +122,7 @@ func CoalesceEvents(events []Event) []Event {
 			if raw.PrimaryState != "" {
 				evState = raw.PrimaryState
 			}
-			pairKey := evState + "\x00" + trimmedSummary
+			pairKey := strings.TrimSpace(raw.Kind) + "\x00" + evState + "\x00" + trimmedSummary
 			seen := seenByKey[key]
 			if seen == nil {
 				seen = make(map[string]struct{})
@@ -245,6 +245,12 @@ func ExpandCoalescedEvents(event Event) []Event {
 			copied := *child.Slack
 			copied.MessageID = strings.TrimSpace(fu.State)
 			copied.Sender = ""
+			copied.Text = ""
+			copied.Reaction = ""
+			copied.IsOnMine = false
+			copied.TargetAuthorID = ""
+			copied.EventKind = strings.ToLower(strings.TrimSpace(child.Kind))
+			copied.IsMention = copied.EventKind == "mention"
 			if fu.Actor != nil {
 				copied.Sender = firstNonEmpty(fu.Actor.ID, fu.Actor.Handle)
 			}
@@ -288,6 +294,11 @@ func ExpandCoalescedEvents(event Event) []Event {
 		} else if child.Linear != nil {
 			copied := *child.Linear
 			copied.CommentID = strings.TrimSpace(fu.State)
+			copied.Labels = nil
+			copied.StateChanged = false
+			copied.AssigneeChanged = false
+			copied.HasMention = false
+			copied.Body = ""
 			child.Linear = &copied
 		}
 		if fu.Webhook != nil {
@@ -478,4 +489,27 @@ func isExplicitHumanMentionEvent(event Event) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(event.Kind), "mention")
+}
+
+// filterSlackMentionFallback expands a coalesced Slack burst and retains only
+// mention items so a preceding non-mention never suppresses a subsequent mention wake.
+func filterSlackMentionFallback(event Event) (Event, bool) {
+	expanded := ExpandCoalescedEvents(event)
+	mentions := make([]Event, 0, len(expanded))
+	for _, item := range expanded {
+		if strings.EqualFold(strings.TrimSpace(item.Kind), "mention") || (item.Slack != nil && item.Slack.IsMention) {
+			mentions = append(mentions, item)
+		}
+	}
+	if len(mentions) == 0 {
+		return Event{}, false
+	}
+	if len(mentions) == len(expanded) {
+		return event, true
+	}
+	rebuilt := CoalesceEvents(mentions)
+	if len(rebuilt) == 0 {
+		return Event{}, false
+	}
+	return rebuilt[0], true
 }

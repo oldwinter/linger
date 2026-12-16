@@ -32,6 +32,7 @@ import {
   isEditableRoutine,
   isScheduled,
   routineEventRules,
+  sanitizeExternalTargetDisplay,
   waitEventSourceLabel,
 } from "@/features/rooms/task-sidebar/routine-cadence";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -72,6 +73,7 @@ function fireStatusTone(
     case "fired":
     case "event_triggered":
     case "deadline_triggered":
+    case "rrule_completed":
       return "success";
     case "failed_missing_source":
       return "danger";
@@ -98,6 +100,7 @@ const KNOWN_FIRE_STATUSES = new Set<string>([
   "failed_missing_source",
   "event_triggered",
   "deadline_triggered",
+  "rrule_completed",
 ]);
 
 function routineFireStatusLabel(
@@ -147,6 +150,7 @@ function runsInModeLabel(
 
 function resultsToModeLabel(
   mode: string,
+  target: string | undefined,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
   switch (mode) {
@@ -157,6 +161,18 @@ function resultsToModeLabel(
       return t(rm.resultsToThread);
     case "none":
       return t(rm.resultsToNone);
+    case "external_channel": {
+      const cleaned = sanitizeExternalTargetDisplay(target, "external_channel");
+      return cleaned
+        ? t(rm.resultsToExternalChannelTarget, { target: cleaned })
+        : t(rm.resultsToExternalChannel);
+    }
+    case "linear_issue": {
+      const cleaned = sanitizeExternalTargetDisplay(target, "linear_issue");
+      return cleaned
+        ? t(rm.resultsToLinearIssueTarget, { target: cleaned })
+        : t(rm.resultsToLinearIssue);
+    }
     default:
       return t(m.unknownModeValue, { value: mode });
   }
@@ -267,6 +283,7 @@ export function RoutineListRow({
   const deletable = scheduled && !archived;
   const toggleDisabled = archived || done || toggling || deleting;
   const isCron = scheduled && routine.cadence.kind === "cron";
+  const isRrule = scheduled && routine.cadence.kind === "rrule";
   const isEventWait = scheduled && routine.cadence.kind === "once_wait";
   const isEventListener =
     scheduled && routine.cadence.kind === "event_listener";
@@ -402,6 +419,8 @@ export function RoutineListRow({
                 <StatusPill tone="info">{t(rm.badgeEventWait)}</StatusPill>
               ) : isCron ? (
                 <StatusPill tone="neutral">{t(rm.badgeCron)}</StatusPill>
+              ) : isRrule ? (
+                <StatusPill tone="neutral">{t(rm.badgeRrule)}</StatusPill>
               ) : isListener ? (
                 <StatusPill tone="neutral">{t(m.badgeListener)}</StatusPill>
               ) : isOnce ? (
@@ -417,6 +436,17 @@ export function RoutineListRow({
               {archived ? (
                 <StatusPill tone="warning">
                   {t(m.groupArchivedReadOnly)}
+                </StatusPill>
+              ) : null}
+
+              {routine.results_to_mode === "external_channel" ||
+              routine.results_to_mode === "linear_issue" ? (
+                <StatusPill tone="info">
+                  {resultsToModeLabel(
+                    routine.results_to_mode,
+                    routine.results_to_target,
+                    t,
+                  )}
                 </StatusPill>
               ) : null}
 
@@ -826,6 +856,15 @@ export function RoutineListRow({
               </>
             ) : null}
 
+            {isRrule && routine.cadence.rrule ? (
+              <>
+                <dt className="text-muted-foreground">{t(rm.detailRrule)}</dt>
+                <dd className="min-w-0 [overflow-wrap:anywhere]">
+                  <RoutineMonoChip>{routine.cadence.rrule}</RoutineMonoChip>
+                </dd>
+              </>
+            ) : null}
+
             {isEventListener && eventRules.length > 0 ? (
               <>
                 <dt className="text-muted-foreground">
@@ -968,7 +1007,11 @@ export function RoutineListRow({
                   {t(rm.detailResultsTo)}
                 </dt>
                 <dd className="text-foreground">
-                  {resultsToModeLabel(routine.results_to_mode, t)}
+                  {resultsToModeLabel(
+                    routine.results_to_mode,
+                    routine.results_to_target,
+                    t,
+                  )}
                 </dd>
               </>
             ) : null}

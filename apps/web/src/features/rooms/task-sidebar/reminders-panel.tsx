@@ -867,6 +867,8 @@ export function formatFireStatus(
       return t(m.fireStatusEventTriggered);
     case "deadline_triggered":
       return t(m.fireStatusDeadlineTriggered);
+    case "rrule_completed":
+      return t(m.fireStatusRruleCompleted);
     default:
       return String(status);
   }
@@ -932,6 +934,7 @@ function InspectableRoutineRow({
   }, [copyState]);
 
   const isCron = routine.cadence.kind === "cron";
+  const isRrule = routine.cadence.kind === "rrule";
   const isEventListener = routine.cadence.kind === "event_listener";
   const eventRules = isEventListener ? routineEventRules(routine.cadence) : [];
   const cronExpression = routine.cadence.cron_expression ?? "* * * * *";
@@ -981,13 +984,15 @@ function InspectableRoutineRow({
               >
                 {routine.name}
               </span>
-              <StatusPill tone={isCron ? "neutral" : "info"}>
+              <StatusPill tone={isCron || isRrule ? "neutral" : "info"}>
                 {t(
                   isCron
                     ? m.badgeCron
-                    : isEventListener
-                      ? m.badgeEventListener
-                      : m.badgeEventWait,
+                    : isRrule
+                      ? m.badgeRrule
+                      : isEventListener
+                        ? m.badgeEventListener
+                        : m.badgeEventWait,
                 )}
               </StatusPill>
             </span>
@@ -1072,6 +1077,15 @@ function InspectableRoutineRow({
                     </dd>
                   </>
                 ) : null}
+              </>
+            ) : isRrule ? (
+              <>
+                <dt className="text-muted-foreground">{t(m.detailRrule)}</dt>
+                <dd className="min-w-0 [overflow-wrap:anywhere]">
+                  <code className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground ring-1 ring-border">
+                    {routine.cadence.rrule ?? ""}
+                  </code>
+                </dd>
               </>
             ) : isEventListener ? (
               <>

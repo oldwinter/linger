@@ -152,7 +152,7 @@ RETURNING id, tenant_id, agent_actor_id, provider, workspace_id, external_user_i
 SELECT id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
        external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
        relay_route_id, credentials_ciphertext, credential_metadata_json,
-       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at
+       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision
 FROM external_channel_bindings
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND agent_actor_id = sqlc.arg(agent_actor_id)::text
@@ -162,7 +162,7 @@ ORDER BY created_at DESC, id DESC;
 SELECT id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
        external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
        relay_route_id, credentials_ciphertext, credential_metadata_json,
-       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at
+       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision
 FROM external_channel_bindings
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
@@ -172,7 +172,7 @@ WHERE id = sqlc.arg(id)::text
 SELECT id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
        external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
        relay_route_id, credentials_ciphertext, credential_metadata_json,
-       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at
+       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision
 FROM external_channel_bindings
 WHERE relay_route_id = sqlc.arg(relay_route_id)::text;
 
@@ -204,7 +204,7 @@ VALUES (
 RETURNING id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
           external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
           relay_route_id, credentials_ciphertext, credential_metadata_json,
-          mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at;
+          mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision;
 
 -- name: UpdateExternalChannelBinding :one
 UPDATE external_channel_bindings
@@ -217,14 +217,15 @@ SET workspace_name = sqlc.arg(workspace_name)::text,
     credential_metadata_json = sqlc.arg(credential_metadata_json)::jsonb,
     mirror_owner_replies = sqlc.arg(mirror_owner_replies)::boolean,
     enabled = sqlc.arg(enabled)::boolean,
-    updated_at = now()
+    revision = revision + 1,
+    updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
   AND agent_actor_id = sqlc.arg(agent_actor_id)::text
 RETURNING id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
           external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
           relay_route_id, credentials_ciphertext, credential_metadata_json,
-          mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at;
+          mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision;
 
 -- name: DeleteExternalChannelBinding :execrows
 DELETE FROM external_channel_bindings

@@ -234,8 +234,19 @@ func (s *Service) ApplyEventUpgrade(
 		if len(current.Trigger) > 0 {
 			return Result{}, ErrAppListener
 		}
-		ownerActorID := resolveAdvisorOwnerActorID(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID)
-		sources, err := loadOwnerConnectedSources(ctx, queries, authority.TenantID, ownerActorID)
+		if isOwnedOnceWaitRoutine(current) {
+			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
+				return Result{}, ownerErr
+			}
+		}
+		upgradeOwnerID, err := resolveRequiredEventOwnerTx(ctx, queries, authority)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := verifyEventCreatorMatchesOwnerTx(ctx, queries, authority.TenantID, current.CreatedByActorID, upgradeOwnerID); err != nil {
+			return Result{}, err
+		}
+		sources, err := loadOwnerConnectedSources(ctx, queries, authority.TenantID, upgradeOwnerID)
 		if err != nil {
 			return Result{}, err
 		}
@@ -258,16 +269,17 @@ func (s *Service) ApplyEventUpgrade(
 			return Result{}, err
 		}
 		record, err := queries.ApplyRoomReminderEventUpgrade(ctx, store.ApplyRoomReminderEventUpgradeParams{
-			RunAt:            requiredTimestamptz(compiled.Deadline),
-			WaitEventSource:  compiled.WaitEventSource,
-			WaitEventKey:     compiled.WaitEventKey,
-			WaitEventKinds:   compiled.WaitEventKinds,
-			NextRunAt:        requiredTimestamptz(compiled.Deadline),
-			RollbackCadence:  rollbackJSON,
-			ID:               current.ID,
-			TenantID:         authority.TenantID,
-			RoomID:           authority.RoomID,
-			ExpectedRevision: current.Revision,
+			RunAt:             requiredTimestamptz(compiled.Deadline),
+			WaitEventSource:   compiled.WaitEventSource,
+			WaitEventKey:      compiled.WaitEventKey,
+			WaitEventKinds:    compiled.WaitEventKinds,
+			EventOwnerActorID: upgradeOwnerID,
+			NextRunAt:         requiredTimestamptz(compiled.Deadline),
+			RollbackCadence:   rollbackJSON,
+			ID:                current.ID,
+			TenantID:          authority.TenantID,
+			RoomID:            authority.RoomID,
+			ExpectedRevision:  current.Revision,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Result{}, ErrConflict
@@ -303,6 +315,11 @@ func (s *Service) DismissEventUpgrade(
 	) (Result, error) {
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
+		}
+		if isOwnedOnceWaitRoutine(current) {
+			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
+				return Result{}, ownerErr
+			}
 		}
 		if current.Revision != expectedRevision {
 			return Result{}, ErrConflict
@@ -343,6 +360,11 @@ func (s *Service) RollbackEventUpgrade(
 	) (Result, error) {
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
+		}
+		if isOwnedOnceWaitRoutine(current) {
+			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
+				return Result{}, ownerErr
+			}
 		}
 		if current.Revision != expectedRevision {
 			return Result{}, ErrConflict

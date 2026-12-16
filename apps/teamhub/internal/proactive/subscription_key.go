@@ -73,25 +73,43 @@ type GitHubRef struct {
 
 // LinearRef identifies one Linear issue carried on a proactive Event.
 type LinearRef struct {
-	TeamKey     string `json:"team_key"`
-	Number      int64  `json:"number"`
-	EventType   string `json:"event_type,omitempty"`
-	CommentID   string `json:"comment_id,omitempty"`
-	ProjectName string `json:"project_name,omitempty"`
-	ProjectID   string `json:"project_id,omitempty"`
+	TeamKey           string   `json:"team_key"`
+	TeamID            string   `json:"team_id,omitempty"`
+	TeamName          string   `json:"team_name,omitempty"`
+	Number            int64    `json:"number"`
+	EventType         string   `json:"event_type,omitempty"`
+	CommentID         string   `json:"comment_id,omitempty"`
+	ProjectName       string   `json:"project_name,omitempty"`
+	ProjectID         string   `json:"project_id,omitempty"`
+	ProjectSlug       string   `json:"project_slug,omitempty"`
+	Labels            []string `json:"labels,omitempty"`
+	StateName         string   `json:"state_name,omitempty"`
+	PreviousStateName string   `json:"previous_state_name,omitempty"`
+	StateChanged      bool     `json:"state_changed,omitempty"`
+	AssigneeID        string   `json:"assignee_id,omitempty"`
+	AssigneeName      string   `json:"assignee_name,omitempty"`
+	AssigneeEmail     string   `json:"assignee_email,omitempty"`
+	AssigneeChanged   bool     `json:"assignee_changed,omitempty"`
+	HasMention        bool     `json:"has_mention,omitempty"`
+	Title             string   `json:"title,omitempty"`
+	Body              string   `json:"body,omitempty"`
 }
 
 // SlackRef carries structured Slack metadata for persistent event listener matching.
 type SlackRef struct {
-	Channel   string `json:"channel,omitempty"`
-	ChannelID string `json:"channel_id,omitempty"`
-	ThreadID  string `json:"thread_id,omitempty"`
-	MessageID string `json:"message_id,omitempty"`
-	Sender    string `json:"sender,omitempty"`
-	EventKind string `json:"event_kind,omitempty"`
-	IsMention bool   `json:"is_mention,omitempty"`
-	Reaction  string `json:"reaction,omitempty"`
-	IsOnMine  bool   `json:"is_on_mine,omitempty"`
+	Channel        string `json:"channel,omitempty"`
+	ChannelID      string `json:"channel_id,omitempty"`
+	WorkspaceID    string `json:"workspace_id,omitempty"`
+	ThreadID       string `json:"thread_id,omitempty"`
+	MessageID      string `json:"message_id,omitempty"`
+	Sender         string `json:"sender,omitempty"`
+	Text           string `json:"text,omitempty"`
+	EventKind      string `json:"event_kind,omitempty"`
+	IsMention      bool   `json:"is_mention,omitempty"`
+	Reaction       string `json:"reaction,omitempty"`
+	IsOnMine       bool   `json:"is_on_mine,omitempty"`
+	TargetAuthorID string `json:"target_author_id,omitempty"`
+	TargetBotID    string `json:"target_bot_id,omitempty"`
 }
 
 // MailRef carries structured mail metadata for persistent event listener matching.
@@ -797,11 +815,25 @@ type LinearEventInput struct {
 	TenantID          string
 	OwnerActorID      string
 	TeamKey           string
+	TeamID            string
+	TeamName          string
 	Number            int64
 	EventType         string
 	CommentID         string
 	ProjectName       string
 	ProjectID         string
+	ProjectSlug       string
+	Labels            []string
+	StateName         string
+	PreviousStateName string
+	StateChanged      bool
+	AssigneeID        string
+	AssigneeName      string
+	AssigneeEmail     string
+	AssigneeChanged   bool
+	HasMention        bool
+	Title             string
+	Body              string
 	State             string
 	Summary           string
 	Urgent            bool
@@ -823,6 +855,12 @@ func LinearEvent(input LinearEventInput) (Event, error) {
 	if state == "" {
 		state = strings.TrimSpace(input.CommentID)
 	}
+	var cleanLabels []string
+	for _, lbl := range input.Labels {
+		if trimmed := strings.TrimSpace(lbl); trimmed != "" {
+			cleanLabels = append(cleanLabels, trimmed)
+		}
+	}
 	return Event{
 		Grant:             input.Grant,
 		WebhookEndpointID: strings.TrimSpace(input.WebhookEndpointID),
@@ -836,12 +874,26 @@ func LinearEvent(input LinearEventInput) (Event, error) {
 		Urgent:            input.Urgent,
 		Actor:             input.Actor,
 		Linear: &LinearRef{
-			TeamKey:     strings.ToLower(strings.TrimSpace(input.TeamKey)),
-			Number:      input.Number,
-			EventType:   kind,
-			CommentID:   strings.TrimSpace(input.CommentID),
-			ProjectName: strings.TrimSpace(input.ProjectName),
-			ProjectID:   strings.TrimSpace(input.ProjectID),
+			TeamKey:           strings.ToLower(strings.TrimSpace(input.TeamKey)),
+			TeamID:            strings.TrimSpace(input.TeamID),
+			TeamName:          strings.TrimSpace(input.TeamName),
+			Number:            input.Number,
+			EventType:         kind,
+			CommentID:         strings.TrimSpace(input.CommentID),
+			ProjectName:       strings.TrimSpace(input.ProjectName),
+			ProjectID:         strings.TrimSpace(input.ProjectID),
+			ProjectSlug:       strings.TrimSpace(input.ProjectSlug),
+			Labels:            cleanLabels,
+			StateName:         strings.TrimSpace(input.StateName),
+			PreviousStateName: strings.TrimSpace(input.PreviousStateName),
+			StateChanged:      input.StateChanged,
+			AssigneeID:        strings.TrimSpace(input.AssigneeID),
+			AssigneeName:      strings.TrimSpace(input.AssigneeName),
+			AssigneeEmail:     strings.TrimSpace(input.AssigneeEmail),
+			AssigneeChanged:   input.AssigneeChanged,
+			HasMention:        input.HasMention,
+			Title:             strings.TrimSpace(input.Title),
+			Body:              strings.TrimSpace(input.Body),
 		},
 	}, nil
 }

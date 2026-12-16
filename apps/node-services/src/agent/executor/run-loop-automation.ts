@@ -8,7 +8,13 @@ import {
 import type { SessionRecoveryReason } from "./context-runtime-state.js";
 import type { NonEmptyReadonlyArray } from "./types.js";
 
-export type AutomationResultsToMode = "room" | "thread" | "none" | undefined;
+export type AutomationResultsToMode =
+  | "room"
+  | "thread"
+  | "none"
+  | "external_channel"
+  | "linear_issue"
+  | undefined;
 
 export interface AutomationSessionState {
   readonly freshSession: boolean;
@@ -129,7 +135,11 @@ export function automationStartSpecOverrides(
 export function isSilentResultsMode(
   resultsToMode: AutomationResultsToMode,
 ): boolean {
-  return resultsToMode === "none";
+  return (
+    resultsToMode === "none" ||
+    resultsToMode === "external_channel" ||
+    resultsToMode === "linear_issue"
+  );
 }
 
 export const runtimeSessionIdentity = (session: RuntimeSession): string => {

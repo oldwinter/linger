@@ -85,7 +85,7 @@ func TestAppCatalogKeepsManagedAvailabilitySeparateFromImportCapabilities(t *tes
 		{"github", true, true},
 		{"notion", true, true},
 		{"facebook", false, false},
-		{"linear", false, false},
+		{"linear", false, true},
 		{"figma", false, false},
 		{"canva", false, false},
 		{"higgsfield", false, false},

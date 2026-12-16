@@ -69,7 +69,7 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "tracking-items add": "allow",
   "tracking-items update": "allow",
   "tracking-items done": "allow",
-  // Low-risk automation writes (create/update escalate to "judge" when --precheck is present).
+  // Low-risk automation writes (create/update escalate to "judge" when --precheck or external --results-to is present).
   "automation create": "allow",
   "automation update": "allow",
   "automation pause": "allow",
@@ -168,6 +168,47 @@ export function hasPrecheckFlag(rawArgs: readonly string[]): boolean {
   return false;
 }
 
+const LOCAL_RESULTS_TO_VALUES = new Set(["room", "thread", "none"]);
+
+function isLocalResultsToValue(raw: string): boolean {
+  return LOCAL_RESULTS_TO_VALUES.has(raw.trim().toLowerCase());
+}
+
+/**
+ * Reports whether `rawArgs` contains any `--results-to` flag whose target is
+ * NOT one of the local modes (`room`, `thread`, `none`), or any direct
+ * `--results-to-target` token. Handles `--results-to <val>`, `--results-to=<val>`,
+ * quotes, mixed case, duplicate flags, and missing values (fail-closed).
+ */
+export function hasExternalResultsToFlag(rawArgs: readonly string[]): boolean {
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i]!;
+    const trimmed = arg.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower === "--results-to") {
+      const next = rawArgs[i + 1];
+      if (next === undefined || !isLocalResultsToValue(next)) {
+        return true;
+      }
+      continue;
+    }
+    if (lower.startsWith("--results-to=")) {
+      const value = trimmed.slice("--results-to=".length);
+      if (!isLocalResultsToValue(value)) {
+        return true;
+      }
+      continue;
+    }
+    if (
+      lower === "--results-to-target" ||
+      lower.startsWith("--results-to-target=")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveCommandJudgeFlags(
   definition: Pick<CommandDefinition, "command" | "judgeFlags">,
 ): readonly string[] {
@@ -189,10 +230,10 @@ export function resolveCommandJudgeFlags(
 
 /**
  * Evaluates effective approval for a concrete CLI invocation (command tokens +
- * argument tokens). Any `--precheck` token (either `--precheck` or
- * `--precheck=...`, in any position) globally forces `"judge"` before any
- * prefix allow rule applies; any other argument matching a command's
- * `judge_flags` likewise forces `"judge"`.
+ * argument tokens). Any `--precheck` token or external `--results-to` target
+ * (anything other than `room`, `thread`, or `none`, in any position) globally
+ * forces `"judge"` before any prefix allow rule applies; any other argument
+ * matching a command's `judge_flags` likewise forces `"judge"`.
  */
 export function resolveCommandApprovalForArgs(
   definition: Pick<
@@ -201,7 +242,7 @@ export function resolveCommandApprovalForArgs(
   >,
   rawArgs: readonly string[],
 ): CommandApproval {
-  if (hasPrecheckFlag(rawArgs)) {
+  if (hasPrecheckFlag(rawArgs) || hasExternalResultsToFlag(rawArgs)) {
     return "judge";
   }
   const base = resolveCommandApproval(definition);
